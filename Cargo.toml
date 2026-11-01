@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/purloom-core",
+    "crates/purloom-audio-io",
+    "crates/purloom-engine",
+    "crates/purloom-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"

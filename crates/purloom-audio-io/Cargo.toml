@@ -1,0 +1,5 @@
+[package]
+name = "purloom-audio-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true

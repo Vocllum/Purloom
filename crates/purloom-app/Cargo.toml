@@ -1,0 +1,9 @@
+[package]
+name = "purloom-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "purloom"
+path = "src/main.rs"
