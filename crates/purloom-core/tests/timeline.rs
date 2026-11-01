@@ -1,0 +1,343 @@
+use purloom_core::{AssetId, Clip, ClipId, Error, InvariantViolation, Project, TrackId};
+
+fn fixture() -> (Project, AssetId, TrackId, TrackId) {
+    let mut project = Project::new();
+    let asset = project
+        .add_asset("audio/source.wav", "a".repeat(64), 2, 1_000_000)
+        .unwrap();
+    let first = project.add_track("First").unwrap();
+    let second = project.add_track("Second").unwrap();
+    (project, asset, first, second)
+}
+
+fn ids(clips: impl IntoIterator<Item = impl std::borrow::Borrow<Clip>>) -> Vec<ClipId> {
+    clips.into_iter().map(|clip| clip.borrow().id).collect()
+}
+
+fn sorted_visible_ids(project: &Project, track: TrackId, t0: i64, t1: i64) -> Vec<ClipId> {
+    let mut result = ids(project.visible_clips(track, t0, t1));
+    result.sort();
+    result
+}
+
+fn brute_force_ids(project: &Project, track: TrackId, t0: i64, t1: i64) -> Vec<ClipId> {
+    if t0 >= t1 {
+        return Vec::new();
+    }
+    project
+        .clips()
+        .values()
+        .filter(|clip| {
+            clip.track == track
+                && clip.start < t1
+                && i128::from(clip.start) + i128::from(clip.length) > i128::from(t0)
+        })
+        .map(|clip| clip.id)
+        .collect()
+}
+
+#[test]
+fn project_defaults_and_shared_ids_are_monotonic() {
+    let mut project = Project::new();
+    assert_eq!(project.sample_rate(), 48_000);
+    assert_eq!(project.next_id(), 1);
+    assert!(project.assets().is_empty());
+    assert!(project.tracks().is_empty());
+    assert!(project.clips().is_empty());
+    let asset = project
+        .add_asset("audio/a.wav", "0123456789abcdef".repeat(4), 1, 100)
+        .unwrap();
+    let track = project.add_track("A").unwrap();
+    let first = project.add_clip(track, asset, 0, 0, 10).unwrap();
+    assert_eq!(asset, AssetId(1));
+    assert_eq!(track, TrackId(2));
+    assert_eq!(first, ClipId(3));
+    project.remove_clip(first).unwrap();
+    let second = project.add_clip(track, asset, 0, 0, 10).unwrap();
+    assert_eq!(second, ClipId(4));
+    assert_eq!(project.next_id(), 5);
+}
+
+#[test]
+fn invalid_assets_leave_project_and_allocator_unchanged() {
+    let mut project = Project::new();
+    let original = project.clone();
+    for (hash, channels, frames, expected) in [
+        ("a".repeat(64), 0, 100, InvariantViolation::AssetChannels),
+        ("a".repeat(64), 1, -1, InvariantViolation::AssetFrames),
+        ("g".repeat(64), 1, 100, InvariantViolation::ContentHash),
+        ("a".repeat(63), 1, 100, InvariantViolation::ContentHash),
+    ] {
+        assert!(matches!(
+            project.add_asset("audio/source.wav", hash, channels, frames),
+            Err(Error::InvariantViolation(actual)) if actual == expected
+        ));
+        assert_eq!(project, original);
+    }
+    let empty = project
+        .add_asset("audio/empty.wav", "ABCDEF0123456789".repeat(4), 1, 0)
+        .unwrap();
+    assert_eq!(project.assets()[&empty].frames, 0);
+}
+
+#[test]
+fn invalid_clip_fields_leave_project_and_allocator_unchanged() {
+    let (mut project, asset, track, _) = fixture();
+    let original = project.clone();
+    for (start, offset, length, expected) in [
+        (-1, 0, 10, InvariantViolation::ClipStart),
+        (0, -1, 10, InvariantViolation::SourceOffset),
+        (0, 0, 0, InvariantViolation::ClipLength),
+        (0, 0, -1, InvariantViolation::ClipLength),
+        (0, 999_999, 2, InvariantViolation::SourceRange),
+        (0, i64::MAX, 1, InvariantViolation::SourceRange),
+    ] {
+        assert!(matches!(
+            project.add_clip(track, asset, start, offset, length),
+            Err(Error::InvariantViolation(actual)) if actual == expected
+        ));
+        assert_eq!(project, original);
+    }
+}
+
+#[test]
+fn missing_clip_references_are_typed_errors_and_do_not_mutate() {
+    let (mut project, asset, track, _) = fixture();
+    let original = project.clone();
+    let missing_track = TrackId(500);
+    let missing_asset = AssetId(600);
+    let missing_clip = ClipId(700);
+    assert!(matches!(
+        project.add_clip(missing_track, asset, 0, 0, 1),
+        Err(Error::MissingTrack(id)) if id == missing_track
+    ));
+    assert!(matches!(
+        project.add_clip(track, missing_asset, 0, 0, 1),
+        Err(Error::MissingAsset(id)) if id == missing_asset
+    ));
+    assert!(matches!(
+        project.set_clip_position(missing_clip, track, 0),
+        Err(Error::MissingClip(id)) if id == missing_clip
+    ));
+    assert!(matches!(
+        project.set_clip_trim(missing_clip, 0, 0, 1),
+        Err(Error::MissingClip(id)) if id == missing_clip
+    ));
+    assert!(matches!(
+        project.remove_clip(missing_clip),
+        Err(Error::MissingClip(id)) if id == missing_clip
+    ));
+    assert_eq!(project, original);
+    assert!(project.clips_on_track(missing_track).next().is_none());
+    assert!(project.visible_clips(missing_track, 0, 1).is_empty());
+}
+
+#[test]
+fn invalid_position_and_trim_are_atomic() {
+    let (mut project, asset, track, _) = fixture();
+    let clip = project.add_clip(track, asset, 30, 10, 100).unwrap();
+    let original = project.clone();
+    assert!(matches!(
+        project.set_clip_position(clip, TrackId(400), 0),
+        Err(Error::MissingTrack(TrackId(400)))
+    ));
+    assert_eq!(project, original);
+    assert!(matches!(
+        project.set_clip_position(clip, track, -1),
+        Err(Error::InvariantViolation(InvariantViolation::ClipStart))
+    ));
+    assert_eq!(project, original);
+    for (start, offset, length) in [(-1, 0, 1), (0, -1, 1), (0, 0, 0), (0, 999_999, 2)] {
+        assert!(matches!(
+            project.set_clip_trim(clip, start, offset, length),
+            Err(Error::InvariantViolation(_))
+        ));
+        assert_eq!(project, original);
+    }
+    assert_eq!(ids(project.clips_on_track(track)), vec![clip]);
+    assert_eq!(ids(project.visible_clips(track, 30, 31)), vec![clip]);
+}
+
+#[test]
+fn indexes_follow_add_move_trim_and_remove() {
+    let (mut project, asset, first_track, second_track) = fixture();
+    let last = project.add_clip(first_track, asset, 50, 0, 10).unwrap();
+    let tie_first = project.add_clip(first_track, asset, 10, 0, 10).unwrap();
+    let tie_second = project.add_clip(first_track, asset, 10, 0, 10).unwrap();
+    assert_eq!(
+        ids(project.clips_on_track(first_track)),
+        vec![tie_first, tie_second, last]
+    );
+    let next_id = project.next_id();
+    project.set_clip_position(last, second_track, 5).unwrap();
+    assert_eq!(
+        ids(project.clips_on_track(first_track)),
+        vec![tie_first, tie_second]
+    );
+    assert_eq!(ids(project.clips_on_track(second_track)), vec![last]);
+    assert!(project.visible_clips(first_track, 50, 60).is_empty());
+    assert_eq!(ids(project.visible_clips(second_track, 5, 6)), vec![last]);
+    project.set_clip_trim(tie_second, 0, 20, 5).unwrap();
+    assert_eq!(
+        ids(project.clips_on_track(first_track)),
+        vec![tie_second, tie_first]
+    );
+    assert_eq!(
+        ids(project.visible_clips(first_track, 0, 5)),
+        vec![tie_second]
+    );
+    assert_eq!(
+        ids(project.visible_clips(first_track, 10, 20)),
+        vec![tie_first]
+    );
+    let before_remove = project.clips()[&tie_second];
+    assert_eq!(project.remove_clip(tie_second).unwrap(), before_remove);
+    assert_eq!(ids(project.clips_on_track(first_track)), vec![tie_first]);
+    assert!(project.visible_clips(first_track, 0, 5).is_empty());
+    assert_eq!(project.next_id(), next_id);
+}
+
+#[test]
+fn position_and_trim_updates_are_exact_and_symmetric() {
+    let (mut project, asset, first, second) = fixture();
+    let id = project.add_clip(first, asset, 10, 20, 30).unwrap();
+    let original = project.clone();
+    project.set_clip_position(id, second, 40).unwrap();
+    let moved = &project.clips()[&id];
+    assert_eq!(
+        (moved.id, moved.asset, moved.src_offset, moved.length),
+        (id, asset, 20, 30)
+    );
+    assert_eq!((moved.track, moved.start), (second, 40));
+    project.set_clip_position(id, first, 10).unwrap();
+    assert_eq!(project, original);
+    project.set_clip_trim(id, 50, 60, 70).unwrap();
+    let trimmed = &project.clips()[&id];
+    assert_eq!(
+        (trimmed.id, trimmed.track, trimmed.asset),
+        (id, first, asset)
+    );
+    assert_eq!(
+        (trimmed.start, trimmed.src_offset, trimmed.length),
+        (50, 60, 70)
+    );
+    project.set_clip_trim(id, 10, 20, 30).unwrap();
+    assert_eq!(project, original);
+}
+
+#[test]
+fn visible_clips_use_half_open_intervals_and_handle_empty_ranges() {
+    let (mut project, asset, track, _) = fixture();
+    let ending = project.add_clip(track, asset, 0, 0, 10).unwrap();
+    let middle = project.add_clip(track, asset, 10, 0, 10).unwrap();
+    let starting = project.add_clip(track, asset, 20, 0, 10).unwrap();
+    let enclosing = project.add_clip(track, asset, 0, 0, 40).unwrap();
+    let mut expected = vec![middle, enclosing];
+    expected.sort();
+    assert_eq!(sorted_visible_ids(&project, track, 10, 20), expected);
+    assert!(!ids(project.visible_clips(track, 10, 20)).contains(&ending));
+    assert!(!ids(project.visible_clips(track, 10, 20)).contains(&starting));
+    assert!(project.visible_clips(track, 10, 10).is_empty());
+    assert!(project.visible_clips(track, 20, 10).is_empty());
+    assert!(project.visible_clips(track, -20, -1).is_empty());
+    assert_eq!(
+        sorted_visible_ids(&project, track, -1, 1),
+        vec![ending, enclosing]
+    );
+}
+
+#[test]
+fn visible_clips_do_not_overflow_near_i64_max() {
+    let (mut project, asset, track, _) = fixture();
+    let crossing = project.add_clip(track, asset, i64::MAX - 5, 0, 10).unwrap();
+    let ending = project.add_clip(track, asset, i64::MAX - 10, 0, 5).unwrap();
+    assert_eq!(
+        ids(project.visible_clips(track, i64::MAX - 5, i64::MAX)),
+        vec![crossing]
+    );
+    assert_eq!(
+        sorted_visible_ids(&project, track, i64::MAX - 10, i64::MAX),
+        vec![crossing, ending]
+    );
+    project
+        .set_clip_trim(crossing, i64::MAX - 1, 1, 20)
+        .unwrap();
+    assert_eq!(
+        ids(project.visible_clips(track, i64::MAX - 1, i64::MAX)),
+        vec![crossing]
+    );
+}
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        self.0
+    }
+
+    fn frame(&mut self, bound: u64) -> i64 {
+        (self.next() % bound) as i64
+    }
+}
+
+fn check_random_queries(project: &Project, tracks: [TrackId; 2], random: &mut Lcg) {
+    for track in tracks {
+        for _ in 0..250 {
+            let t0 = random.frame(300_000) - 50_000;
+            let t1 = t0 + random.frame(50_000);
+            assert_eq!(
+                sorted_visible_ids(project, track, t0, t1),
+                brute_force_ids(project, track, t0, t1),
+                "track={track:?}, range={t0}..{t1}"
+            );
+        }
+        let ordered = project.clips_on_track(track).collect::<Vec<_>>();
+        assert!(ordered
+            .windows(2)
+            .all(|pair| { (pair[0].start, pair[0].id) < (pair[1].start, pair[1].id) }));
+        for cached in ordered {
+            assert_eq!(cached, &project.clips()[&cached.id]);
+        }
+    }
+}
+
+#[test]
+fn visible_clips_match_brute_force_for_1000_lcg_clips_after_mutations() {
+    let (mut project, asset, first, second) = fixture();
+    let tracks = [first, second];
+    let mut random = Lcg(0x751a_32b8_ee92_014d);
+    let mut clip_ids = Vec::new();
+    for _ in 0..1000 {
+        let track = tracks[((random.next() >> 32) % 2) as usize];
+        let start = random.frame(200_000);
+        let offset = random.frame(100_000);
+        let length = random.frame(100_000) + 1;
+        clip_ids.push(
+            project
+                .add_clip(track, asset, start, offset, length)
+                .unwrap(),
+        );
+    }
+    assert_eq!(project.clips().len(), 1000);
+    check_random_queries(&project, tracks, &mut random);
+    for id in clip_ids.iter().take(200) {
+        let track = tracks[((random.next() >> 32) % 2) as usize];
+        let start = random.frame(200_000);
+        project.set_clip_position(*id, track, start).unwrap();
+    }
+    for id in clip_ids.iter().skip(200).take(200) {
+        let start = random.frame(200_000);
+        let offset = random.frame(100_000);
+        let length = random.frame(100_000) + 1;
+        project.set_clip_trim(*id, start, offset, length).unwrap();
+    }
+    for id in clip_ids.iter().skip(400).take(200) {
+        project.remove_clip(*id).unwrap();
+    }
+    assert_eq!(project.clips().len(), 800);
+    check_random_queries(&project, tracks, &mut random);
+}

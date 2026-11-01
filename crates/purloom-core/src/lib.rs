@@ -1,9 +1,10 @@
-//! Platform-independent project model, commands, undo, and project file stub.
+//! Sample-frame timeline model and deterministic project files.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_name_matches_manifest() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "purloom-core");
-    }
-}
+mod error;
+mod index;
+mod model;
+mod project_file;
+
+pub use error::{Error, InvariantViolation, Result};
+pub use model::{Asset, AssetId, Clip, ClipId, Project, Track, TrackId, SAMPLE_RATE};
+pub use project_file::{load_from_str, save_atomic, save_to_string};
