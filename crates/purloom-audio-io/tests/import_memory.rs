@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::import_wav;
+use purloom_audio_io::{import_wav, Error, WavReader};
 
 struct Counting;
 
@@ -18,6 +18,16 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: same layout contract as the caller's.
         let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        pointer
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: same layout contract as the caller's.
+        let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             PEAK.fetch_max(live, Ordering::Relaxed);
@@ -39,7 +49,7 @@ const FILE_BYTES: usize = 64 * 1024 * 1024;
 const HEAP_LIMIT: usize = 16 * 1024 * 1024;
 
 #[test]
-fn importing_a_large_file_keeps_heap_far_below_its_size() {
+fn heap_stays_bounded_for_large_files_and_forged_chunk_sizes() {
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("long.wav");
@@ -77,5 +87,17 @@ fn importing_a_large_file_keeps_heap_far_below_its_size() {
     assert!(
         peak < HEAP_LIMIT,
         "peak heap during import was {peak} bytes for a {FILE_BYTES}-byte file"
+    );
+
+    let mut forged = builder.build(&[]);
+    forged[16..20].copy_from_slice(&0x7FFF_FFF0u32.to_le_bytes());
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let result = WavReader::new(forged.as_slice());
+    let peak = PEAK.load(Ordering::Relaxed) - baseline;
+    assert!(matches!(result, Err(Error::Malformed(_))), "{result:?}");
+    assert!(
+        peak < 1024 * 1024,
+        "a forged fmt size made the header parser allocate {peak} bytes"
     );
 }

@@ -8,6 +8,7 @@ const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const SUBFORMAT_GUID_TAIL: [u8; 14] = [
     0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
 ];
+const FMT_EXTENSIBLE_BYTES: u32 = 40;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,12 +154,10 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
     if size < 16 {
         return Err(Error::Malformed("fmt chunk shorter than 16 bytes"));
     }
-    let mut fmt =
-        vec![0; usize::try_from(size).map_err(|_| Error::Malformed("fmt chunk too large"))?];
+    let kept = size.min(FMT_EXTENSIBLE_BYTES);
+    let mut fmt = vec![0; kept as usize];
     read_header(inner, &mut fmt)?;
-    if size & 1 == 1 {
-        skip(inner, 1)?;
-    }
+    skip(inner, u64::from(size - kept) + u64::from(size & 1))?;
     let field16 = |offset: usize| u16::from_le_bytes([fmt[offset], fmt[offset + 1]]);
     let mut format_tag = field16(0);
     let channels = field16(2);
