@@ -1,0 +1,32 @@
+{
+  "format": "purloom-project",
+  "version": 0,
+  "sample_rate": 48000,
+  "next_id": 4,
+  "assets": [
+    {
+      "id": 1,
+      "rel_path": "audio/basic.wav",
+      "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "channels": 2,
+      "frames": 96000
+    }
+  ],
+  "tracks": [
+    {
+      "id": 2,
+      "name": "Main",
+      "order": 0
+    }
+  ],
+  "clips": [
+    {
+      "id": 3,
+      "track": 2,
+      "asset": 1,
+      "start": 24000,
+      "src_offset": 12000,
+      "length": 48000
+    }
+  ]
+}
