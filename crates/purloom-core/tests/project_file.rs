@@ -394,6 +394,15 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn directory_entries(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut entries: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    entries
+}
+
 #[test]
 fn save_atomic_creates_backup_on_overwrite_and_correct_target() {
     let directory = TestDirectory::new();
@@ -436,10 +445,51 @@ fn save_atomic_reports_io_errors_and_preserves_existing_target() {
 
     let path = directory.path().join("existing.purloom");
     fs::write(&path, "existing target bytes").unwrap();
-    fs::create_dir(suffixed(&path, ".tmp")).unwrap();
+    fs::create_dir(suffixed(&path, ".bak")).unwrap();
+    let before = directory_entries(directory.path());
     assert!(matches!(
         save_atomic(&basic_project(), &path),
         Err(Error::Io(_))
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), "existing target bytes");
+    assert_eq!(directory_entries(directory.path()), before);
+}
+
+#[test]
+fn save_atomic_ignores_a_preexisting_fixed_temp_directory() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("basic.purloom");
+    let stale = suffixed(&path, ".tmp");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("sentinel"), b"untouched").unwrap();
+
+    save_atomic(&basic_project(), &path).unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), GOLDEN);
+    assert_eq!(fs::read(stale.join("sentinel")).unwrap(), b"untouched");
+    assert_eq!(
+        directory_entries(directory.path()),
+        ["basic.purloom", "basic.purloom.tmp"].map(std::ffi::OsString::from)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_atomic_does_not_follow_a_preexisting_fixed_temp_symlink() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("basic.purloom");
+    let sentinel = directory.path().join("sentinel");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let stale = suffixed(&path, ".tmp");
+    std::os::unix::fs::symlink(&sentinel, &stale).unwrap();
+
+    save_atomic(&basic_project(), &path).unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), GOLDEN);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert!(fs::symlink_metadata(&stale).unwrap().is_symlink());
+    assert_eq!(
+        directory_entries(directory.path()),
+        ["basic.purloom", "basic.purloom.tmp", "sentinel"].map(std::ffi::OsString::from)
+    );
 }

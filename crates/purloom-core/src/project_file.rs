@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +8,9 @@ use crate::{Asset, Clip, Error, InvariantViolation, Project, Result, Track, Trac
 
 const FORMAT: &str = "purloom-project";
 const VERSION: u64 = 0;
+
+#[path = "atomic_save.rs"]
+mod atomic_save;
 
 #[derive(Deserialize)]
 struct Header {
@@ -136,26 +137,5 @@ pub fn load_from_str(source: &str) -> Result<Project> {
 
 /// Saves through a synced temporary file, backing up an existing target.
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
-    let path = path.as_ref();
-    let temporary = suffixed_path(path, ".tmp");
-    let mut file = File::create(&temporary)?;
-    file.write_all(save_to_string(project).as_bytes())?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    match fs::metadata(path) {
-        Ok(_) => {
-            fs::copy(path, suffixed_path(path, ".bak"))?;
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    fs::rename(temporary, path)?;
-    Ok(())
-}
-
-fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
+    atomic_save::save_atomic(project, path.as_ref())
 }
