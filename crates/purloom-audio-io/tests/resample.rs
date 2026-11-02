@@ -88,3 +88,26 @@ fn mono_low_rate_sine_is_aligned() {
 fn power_of_two_rate_with_odd_output_block_is_aligned() {
     assert_tracks_reference_sine(32_768, 1);
 }
+
+#[test]
+fn short_impulse_lands_on_its_project_rate_frame() {
+    for rate in [8_000, 22_050, 32_768, 44_100, 96_000, 192_000] {
+        let source_frames = rate as usize / 50;
+        let impulse_at = (rate as usize * 7).div_ceil(1_000);
+        let mut samples = vec![0.0; source_frames];
+        samples[impulse_at] = 1.0;
+        let bytes = WavBuilder::new(1, rate, Encoding::Float32).build(&samples);
+        let (frames, out) = resample(&bytes);
+        let peak = out
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.abs().total_cmp(&right.1.abs()))
+            .unwrap()
+            .0;
+        let expected = impulse_at as f64 * 48_000.0 / f64::from(rate);
+        assert!(
+            (peak as f64 - expected).abs() <= 1.0,
+            "{rate} Hz: impulse at output frame {peak}, expected {expected} of {frames}"
+        );
+    }
+}
