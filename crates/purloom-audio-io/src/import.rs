@@ -119,8 +119,14 @@ fn link_or_copy_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
             let mut target = File::create_new(to)?;
-            io::copy(&mut File::open(from)?, &mut target)?;
-            target.sync_all()
+            let copied = File::open(from)
+                .and_then(|mut source| io::copy(&mut source, &mut target))
+                .and_then(|_| target.sync_all());
+            if copied.is_err() {
+                drop(target);
+                let _ = fs::remove_file(to);
+            }
+            copied
         }
         result => result,
     }
