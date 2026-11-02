@@ -1,9 +1,7 @@
-//! Platform-independent WAV decoding, resampling, and waveform pyramid stub.
+//! WAV decoding, resampling to the project rate, waveform pyramids, and media import.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_name_matches_manifest() {
-        assert_eq!(env!("CARGO_PKG_NAME"), "purloom-audio-io");
-    }
-}
+mod error;
+mod wav;
+
+pub use error::{Error, Result};
+pub use wav::{SampleFormat, WavReader, WavSpec};

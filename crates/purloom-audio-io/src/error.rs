@@ -1,0 +1,58 @@
+use std::fmt;
+use std::io;
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Malformed(&'static str),
+    UnsupportedFormat {
+        format_tag: u16,
+        bits_per_sample: u16,
+    },
+    Truncated,
+    Resample(String),
+    Project(purloom_core::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "I/O error: {error}"),
+            Self::Malformed(reason) => write!(formatter, "malformed WAV file: {reason}"),
+            Self::UnsupportedFormat {
+                format_tag,
+                bits_per_sample,
+            } => write!(
+                formatter,
+                "unsupported WAV encoding: format tag {format_tag:#06x}, {bits_per_sample} bits per sample"
+            ),
+            Self::Truncated => write!(formatter, "WAV audio data ends before its declared size"),
+            Self::Resample(reason) => write!(formatter, "resampling failed: {reason}"),
+            Self::Project(error) => write!(formatter, "project error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Project(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<purloom_core::Error> for Error {
+    fn from(error: purloom_core::Error) -> Self {
+        Self::Project(error)
+    }
+}

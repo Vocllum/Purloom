@@ -92,6 +92,9 @@ version = "0.1.0"
 [[package]]
 name = "purloom-audio-io"
 version = "0.1.0"
+dependencies = [
+ "purloom-core",
+]
 
 [[package]]
 name = "purloom-core"
