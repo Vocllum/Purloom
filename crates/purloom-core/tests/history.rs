@@ -595,10 +595,7 @@ impl Oracle {
     fn push(&mut self, snapshot: Snapshot) {
         self.undo.push(snapshot);
         while self.undo.len() > self.limit {
-            let removed = self.undo.remove(0);
-            if self.saved == Some(removed.after_position) {
-                self.saved = None;
-            }
+            self.undo.remove(0);
         }
     }
 
