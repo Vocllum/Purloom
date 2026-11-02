@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use purloom_core::{
     save_to_string, AssetId, Clip, ClipId, Error, InvariantViolation, Project, TrackId,
 };
@@ -412,15 +414,15 @@ fn visible_clips_do_not_overflow_near_i64_max() {
     );
 }
 
-struct Lcg(u64);
+struct SplitMix64(u64);
 
-impl Lcg {
+impl SplitMix64 {
     fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        self.0
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
     }
 
     fn frame(&mut self, bound: u64) -> i64 {
@@ -428,7 +430,7 @@ impl Lcg {
     }
 }
 
-fn check_random_queries(project: &Project, tracks: [TrackId; 2], random: &mut Lcg) {
+fn check_random_queries(project: &Project, tracks: [TrackId; 2], random: &mut SplitMix64) {
     for track in tracks {
         for _ in 0..250 {
             let t0 = random.frame(300_000) - 50_000;
@@ -443,6 +445,14 @@ fn check_random_queries(project: &Project, tracks: [TrackId; 2], random: &mut Lc
         assert!(ordered
             .windows(2)
             .all(|pair| { (pair[0].start, pair[0].id) < (pair[1].start, pair[1].id) }));
+        let actual: BTreeSet<_> = ordered.iter().map(|clip| clip.id).collect();
+        let expected: BTreeSet<_> = project
+            .clips()
+            .values()
+            .filter(|clip| clip.track == track)
+            .map(|clip| clip.id)
+            .collect();
+        assert_eq!(actual, expected, "incomplete clip index for {track:?}");
         for cached in ordered {
             assert_eq!(cached, &project.clips()[&cached.id]);
         }
@@ -450,10 +460,10 @@ fn check_random_queries(project: &Project, tracks: [TrackId; 2], random: &mut Lc
 }
 
 #[test]
-fn visible_clips_match_brute_force_for_1000_lcg_clips_after_mutations() {
+fn visible_clips_match_brute_force_for_1000_splitmix64_clips_after_mutations() {
     let (mut project, asset, first, second) = fixture();
     let tracks = [first, second];
-    let mut random = Lcg(0x751a_32b8_ee92_014d);
+    let mut random = SplitMix64(0x751a_32b8_ee92_014d);
     let mut clip_ids = Vec::new();
     for _ in 0..1000 {
         let track = tracks[((random.next() >> 32) % 2) as usize];
@@ -467,6 +477,12 @@ fn visible_clips_match_brute_force_for_1000_lcg_clips_after_mutations() {
         );
     }
     assert_eq!(project.clips().len(), 1000);
+    let residues: BTreeSet<_> = project
+        .clips()
+        .values()
+        .map(|clip| clip.start % 4)
+        .collect();
+    assert_eq!(residues, BTreeSet::from([0, 1, 2, 3]));
     check_random_queries(&project, tracks, &mut random);
     for id in clip_ids.iter().take(200) {
         let track = tracks[((random.next() >> 32) % 2) as usize];
