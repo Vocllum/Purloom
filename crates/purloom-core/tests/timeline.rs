@@ -1,4 +1,6 @@
-use purloom_core::{AssetId, Clip, ClipId, Error, InvariantViolation, Project, TrackId};
+use purloom_core::{
+    save_to_string, AssetId, Clip, ClipId, Error, InvariantViolation, Project, TrackId,
+};
 
 fn fixture() -> (Project, AssetId, TrackId, TrackId) {
     let mut project = Project::new();
@@ -195,6 +197,144 @@ fn indexes_follow_add_move_trim_and_remove() {
     assert_eq!(ids(project.clips_on_track(first_track)), vec![tie_first]);
     assert!(project.visible_clips(first_track, 0, 5).is_empty());
     assert_eq!(project.next_id(), next_id);
+}
+
+#[test]
+fn restore_clip_reinstates_original_state_allocator_queries_and_saved_bytes() {
+    let (mut project, asset, first, second) = fixture();
+    for (track, start, offset, length) in [
+        (first, 50, 30, 100),
+        (first, 10, 20, 10),
+        (first, 10, 40, 20),
+        (first, 0, 0, 200),
+        (second, i64::MAX - 5, 50, 10),
+    ] {
+        project
+            .add_clip(track, asset, start, offset, length)
+            .unwrap();
+    }
+    let original = project.clone();
+    let saved = save_to_string(&original);
+    for clip in original.clips().values() {
+        let removed = project.remove_clip(clip.id).unwrap();
+        assert_eq!(removed, *clip);
+        assert_eq!(project.next_id(), original.next_id());
+        assert!(!project.clips().contains_key(&clip.id));
+        assert!(!ids(project.clips_on_track(clip.track)).contains(&clip.id));
+        assert!(!ids(project.visible_clips(clip.track, 0, i64::MAX)).contains(&clip.id));
+
+        project.restore_clip(removed).unwrap();
+
+        assert_eq!(project.clips(), original.clips());
+        assert_eq!(project.next_id(), original.next_id());
+        for track in [first, second, TrackId(999)] {
+            assert_eq!(
+                project.clips_on_track(track).collect::<Vec<_>>(),
+                original.clips_on_track(track).collect::<Vec<_>>()
+            );
+            for (t0, t1) in [
+                (-100, 0),
+                (0, 10),
+                (10, 20),
+                (20, 50),
+                (50, 150),
+                (150, 200),
+                (0, i64::MAX),
+                (i64::MAX - 5, i64::MAX),
+                (10, 10),
+                (20, 10),
+            ] {
+                assert_eq!(
+                    project.visible_clips(track, t0, t1),
+                    original.visible_clips(track, t0, t1),
+                    "track={track:?}, range={t0}..{t1}"
+                );
+            }
+        }
+        assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+        assert_eq!(project, original);
+    }
+}
+
+#[test]
+fn restore_clip_rejects_live_ids_without_mutation() {
+    let (mut project, asset, first, second) = fixture();
+    let id = project.add_clip(first, asset, 10, 20, 30).unwrap();
+    let clip = project.clips()[&id];
+    let original = project.clone();
+    let saved = save_to_string(&original);
+    for id in [id, ClipId(asset.0), ClipId(first.0), ClipId(second.0)] {
+        assert!(matches!(
+            project.restore_clip(Clip { id, ..clip }),
+            Err(Error::DuplicateId { id: actual }) if actual == id.0
+        ));
+        assert_eq!(project, original);
+        assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+    }
+}
+
+#[test]
+fn restore_clip_rejects_unissued_ids_without_mutation() {
+    let (mut project, asset, first, second) = fixture();
+    let id = project.add_clip(first, asset, 10, 20, 30).unwrap();
+    project.add_clip(second, asset, 40, 50, 60).unwrap();
+    let removed = project.remove_clip(id).unwrap();
+    let original = project.clone();
+    let saved = save_to_string(&original);
+    let next_id = project.next_id();
+    for id in [ClipId(next_id), ClipId(next_id + 1), ClipId(u64::MAX)] {
+        assert!(matches!(
+            project.restore_clip(Clip { id, ..removed }),
+            Err(Error::IdNotBelowNextId { id: actual, next_id: actual_next })
+                if actual == id.0 && actual_next == next_id
+        ));
+        assert_eq!(project, original);
+        assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+    }
+}
+
+#[test]
+fn restore_clip_rejects_invalid_fields_without_mutation() {
+    let (mut project, asset, first, second) = fixture();
+    let id = project.add_clip(first, asset, 10, 20, 30).unwrap();
+    project.add_clip(second, asset, 40, 50, 60).unwrap();
+    let removed = project.remove_clip(id).unwrap();
+    let original = project.clone();
+    let saved = save_to_string(&original);
+    assert!(matches!(
+        project.restore_clip(Clip {
+            track: TrackId(500),
+            ..removed
+        }),
+        Err(Error::MissingTrack(TrackId(500)))
+    ));
+    assert_eq!(project, original);
+    assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+    assert!(matches!(
+        project.restore_clip(Clip {
+            asset: AssetId(600),
+            ..removed
+        }),
+        Err(Error::MissingAsset(AssetId(600)))
+    ));
+    assert_eq!(project, original);
+    assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+    for (start, src_offset, length, expected) in [
+        (-1, 0, 10, InvariantViolation::ClipStart),
+        (0, -1, 10, InvariantViolation::SourceOffset),
+        (0, 0, 0, InvariantViolation::ClipLength),
+        (0, 0, -1, InvariantViolation::ClipLength),
+        (0, 999_999, 2, InvariantViolation::SourceRange),
+        (0, i64::MAX, 1, InvariantViolation::SourceRange),
+        (0, 1, i64::MAX, InvariantViolation::SourceRange),
+    ] {
+        assert!(matches!(
+            project.restore_clip(Clip { start, src_offset, length, ..removed }),
+            Err(Error::InvariantViolation(actual)) if actual == expected
+        ));
+        assert_eq!(project, original);
+        assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+    }
 }
 
 #[test]

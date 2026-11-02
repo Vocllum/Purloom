@@ -326,6 +326,22 @@ fn persisted_next_id_allocates_monotonically_without_reusing_removed_ids() {
 }
 
 #[test]
+fn restore_clip_preserves_an_exhausted_allocator_and_saved_bytes() {
+    let mut value = basic_json();
+    value["next_id"] = json!(u64::MAX);
+    let mut project = load_value(&value).unwrap();
+    let original = project.clone();
+    let saved = save_to_string(&original);
+    let removed = project.remove_clip(ClipId(3)).unwrap();
+
+    project.restore_clip(removed).unwrap();
+
+    assert_eq!(project, original);
+    assert_eq!(project.next_id(), u64::MAX);
+    assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
+}
+
+#[test]
 fn allocator_exhaustion_returns_error_without_mutation() {
     let mut value = basic_json();
     value["next_id"] = json!(u64::MAX);

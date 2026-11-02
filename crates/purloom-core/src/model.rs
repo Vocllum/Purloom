@@ -209,6 +209,26 @@ impl Project {
         Ok(removed)
     }
 
+    pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
+        let id = clip.id.0;
+        if self.clips.contains_key(&clip.id)
+            || self.assets.contains_key(&AssetId(id))
+            || self.tracks.iter().any(|track| track.id.0 == id)
+        {
+            return Err(Error::DuplicateId { id });
+        }
+        if id >= self.next_id {
+            return Err(Error::IdNotBelowNextId {
+                id,
+                next_id: self.next_id,
+            });
+        }
+        self.validate_clip(&clip)?;
+        self.clips.insert(clip.id, clip);
+        self.rebuild_track(clip.track);
+        Ok(())
+    }
+
     /// Iterates clips in ascending (start, id) order.
     pub fn clips_on_track(&self, track: TrackId) -> impl Iterator<Item = &Clip> {
         self.index
