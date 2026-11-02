@@ -65,17 +65,22 @@ struct Staged {
 impl Staged {
     fn copy_from(source: &Path, media_dir: &Path) -> Result<Self> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let staged = Self {
-            path: media_dir.join(format!(
+        loop {
+            let path = media_dir.join(format!(
                 ".import-{}-{}.partial",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
-            )),
-        };
-        let mut target = File::create_new(&staged.path)?;
-        io::copy(&mut File::open(source)?, &mut target)?;
-        target.sync_all()?;
-        Ok(staged)
+            ));
+            let mut target = match File::create_new(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let staged = Self { path };
+            io::copy(&mut File::open(source)?, &mut target)?;
+            target.sync_all()?;
+            return Ok(staged);
+        }
     }
 }
 

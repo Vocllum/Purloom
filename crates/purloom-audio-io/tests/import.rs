@@ -189,3 +189,29 @@ fn file_names_that_would_break_portable_paths_are_rewritten() {
     assert_eq!(imported.rel_path, "media/a_b.wav");
     Project::new().apply(imported.add_asset()).unwrap();
 }
+
+#[test]
+fn staging_never_deletes_a_file_it_did_not_create() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let media = project_dir.path().join("media");
+    fs::create_dir(&media).unwrap();
+    let foreign: Vec<_> = (0..64)
+        .map(|serial| media.join(format!(".import-{}-{serial}.partial", std::process::id())))
+        .collect();
+    for path in &foreign {
+        fs::write(path, b"not ours").unwrap();
+    }
+    let source = sources.path().join("snare.wav");
+    write(
+        &source,
+        &WavBuilder::new(1, 48_000, Encoding::Int16).build(&[0.25]),
+    );
+
+    let imported = import_wav(project_dir.path(), &source).unwrap();
+
+    assert_eq!(imported.rel_path, "media/snare.wav");
+    for path in &foreign {
+        assert_eq!(fs::read(path).unwrap(), b"not ours", "{}", path.display());
+    }
+}
