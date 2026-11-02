@@ -694,6 +694,16 @@ impl Oracle {
             self.saved
         );
         assert_eq!(project.next_id(), self.next_id_high_water);
+        assert_eq!(
+            project.tracks(),
+            self.project.tracks(),
+            "operation={operation}"
+        );
+        assert_eq!(
+            project.assets(),
+            self.project.assets(),
+            "operation={operation}"
+        );
         for track in project.tracks() {
             assert_eq!(
                 project.clips_on_track(track.id).collect::<Vec<_>>(),
