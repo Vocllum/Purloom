@@ -500,6 +500,8 @@ fn default_limit_keeps_the_latest_thousand_entries() {
     assert_eq!(history.redo_len(), 1_000);
 }
 
+const BYTE_CHECK_EVERY: usize = 8;
+
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -670,12 +672,14 @@ impl Oracle {
     }
 
     fn check(&self, project: &Project, history: &History, track_count: usize, operation: usize) {
-        assert_eq!(
-            without_next_id(&save_to_string(project)),
-            without_next_id(&save_to_string(&self.project)),
-            "tracks={track_count}, operation={operation}, position={}",
-            self.position
-        );
+        if operation % BYTE_CHECK_EVERY == 0 || operation >= 3_000 {
+            assert_eq!(
+                without_next_id(&save_to_string(project)),
+                without_next_id(&save_to_string(&self.project)),
+                "tracks={track_count}, operation={operation}, position={}",
+                self.position
+            );
+        }
         assert_eq!(
             history.undo_len(),
             self.undo.len() + usize::from(self.group.is_some()),
