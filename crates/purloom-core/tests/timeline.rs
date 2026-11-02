@@ -80,6 +80,10 @@ fn invalid_assets_leave_project_and_allocator_unchanged() {
         .add_asset("audio/empty.wav", "ABCDEF0123456789".repeat(4), 1, 0)
         .unwrap();
     assert_eq!(project.assets()[&empty].frames, 0);
+    assert_eq!(
+        project.assets()[&empty].content_hash,
+        "abcdef0123456789".repeat(4)
+    );
 }
 
 #[test]

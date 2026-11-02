@@ -107,7 +107,7 @@ impl Project {
         channels: u16,
         frames: i64,
     ) -> Result<AssetId> {
-        let asset = Asset {
+        let mut asset = Asset {
             id: AssetId(self.next_id),
             rel_path: rel_path.into(),
             content_hash: content_hash.into(),
@@ -115,6 +115,7 @@ impl Project {
             frames,
         };
         validate_asset(&asset)?;
+        asset.content_hash.make_ascii_lowercase();
         self.allocate_id()?;
         let id = asset.id;
         self.assets.insert(id, asset);

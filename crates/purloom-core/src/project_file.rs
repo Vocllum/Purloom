@@ -100,8 +100,9 @@ pub fn load_from_str(source: &str) -> Result<Project> {
             });
         }
     }
-    for asset in &file.assets {
+    for asset in &mut file.assets {
         validate_asset(asset)?;
+        asset.content_hash.make_ascii_lowercase();
     }
     file.tracks.sort_unstable_by_key(|track| track.order);
     for (order, track) in file.tracks.iter().enumerate() {
