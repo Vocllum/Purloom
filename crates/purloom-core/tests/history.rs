@@ -694,12 +694,10 @@ impl Oracle {
     }
 }
 
-fn without_next_id(bytes: &str) -> String {
-    bytes
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("\"next_id\":"))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn without_next_id(bytes: &str) -> Value {
+    let mut value: Value = serde_json::from_str(bytes).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("next_id").is_some());
+    value
 }
 
 fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command> {
