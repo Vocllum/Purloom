@@ -164,6 +164,7 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
     let sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
     let block_align = field16(12);
     let bits_per_sample = field16(14);
+    let mut valid_bits = bits_per_sample;
 
     if format_tag == FORMAT_EXTENSIBLE {
         if fmt.len() < 40 {
@@ -177,6 +178,12 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
                 bits_per_sample,
             });
         }
+        if field16(16) < 22 {
+            return Err(Error::Malformed(
+                "extensible fmt extension shorter than 22 bytes",
+            ));
+        }
+        valid_bits = field16(18);
         format_tag = field16(24);
     }
 
@@ -192,6 +199,15 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
             })
         }
     };
+    let valid_bits_ok = match format {
+        SampleFormat::Float32 => valid_bits == 32,
+        _ => (1..=bits_per_sample).contains(&valid_bits),
+    };
+    if !valid_bits_ok {
+        return Err(Error::Malformed(
+            "valid bits do not fit the sample container",
+        ));
+    }
     if channels == 0 {
         return Err(Error::Malformed("zero channels"));
     }

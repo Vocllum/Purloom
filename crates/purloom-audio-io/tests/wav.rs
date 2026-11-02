@@ -194,3 +194,40 @@ fn extensible_header_with_a_foreign_subformat_guid_is_rejected() {
         })
     ));
 }
+
+#[test]
+fn extensible_header_checks_extension_size_and_valid_bits() {
+    let extensible = |encoding| {
+        let mut builder = WavBuilder::new(1, 48_000, encoding);
+        builder.extensible = true;
+        builder
+    };
+    let with = |encoding, offset: usize, value: u16| {
+        let builder = extensible(encoding);
+        let mut fmt = builder.fmt_chunk();
+        fmt[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        builder.build_raw(fmt, vec![0; 4])
+    };
+    for bytes in [
+        with(Encoding::Int16, 16, 0),
+        with(Encoding::Int16, 16, 21),
+        with(Encoding::Int16, 18, 0),
+        with(Encoding::Int16, 18, 17),
+        with(Encoding::Float32, 18, 24),
+        with(Encoding::Int32, 18, 33),
+    ] {
+        assert!(
+            matches!(WavReader::new(bytes.as_slice()), Err(Error::Malformed(_))),
+            "{:?}",
+            WavReader::new(bytes.as_slice())
+        );
+    }
+    let twenty_in_twenty_four = with(Encoding::Int24, 18, 20);
+    assert_eq!(
+        WavReader::new(twenty_in_twenty_four.as_slice())
+            .unwrap()
+            .spec()
+            .format,
+        SampleFormat::Int24
+    );
+}
