@@ -82,6 +82,18 @@ impl Applied {
     pub fn redo(&self, project: &mut Project) -> Result<()> {
         self.forward.apply(project)
     }
+
+    pub(crate) fn coalesce_move(&mut self, later: &Self) -> bool {
+        if matches!(
+            (&self.forward, &later.forward),
+            (Edit::MoveClip { id: first, .. }, Edit::MoveClip { id: last, .. }) if first == last
+        ) {
+            self.forward = later.forward.clone();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Edit {
