@@ -556,6 +556,12 @@ impl Oracle {
     fn do_(&mut self, real_before: &Project, command: Command) {
         let before = self.project.clone();
         self.project = real_before.clone();
+        if matches!(
+            command,
+            Command::AddTrack { .. } | Command::AddAsset { .. } | Command::AddClip { .. }
+        ) {
+            self.next_id_high_water += 1;
+        }
         match command {
             Command::MoveClip { id, track, start } => {
                 self.project.set_clip_position(id, track, start).unwrap();
@@ -597,7 +603,6 @@ impl Oracle {
                     .unwrap();
             }
         }
-        self.next_id_high_water = self.project.next_id();
         let before_position = self.position;
         self.position = self.next_position;
         self.next_position += 1;
