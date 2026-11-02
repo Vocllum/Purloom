@@ -215,3 +215,53 @@ fn staging_never_deletes_a_file_it_did_not_create() {
         assert_eq!(fs::read(path).unwrap(), b"not ours", "{}", path.display());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn file_names_are_made_portable_to_windows() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let cases = [
+        ("a<b>c|d?e*f\"g.wav", "a_b_c_d_e_f_g.wav"),
+        ("\u{1}tab\tname.wav", "_tab_name.wav"),
+        ("CON.wav", "_CON.wav"),
+        ("com1.take.wav", "_com1.take.wav"),
+        ("Lpt9 .wav", "_Lpt9 .wav"),
+        ("console.wav", "console.wav"),
+        ("song.wav. .", "song.wav"),
+        ("...", "audio.wav"),
+    ];
+    for (index, (name, expected)) in cases.iter().enumerate() {
+        let source = sources.path().join(name);
+        let sample = index as f64 / 16.0;
+        write(
+            &source,
+            &WavBuilder::new(1, 48_000, Encoding::Int16).build(&[sample]),
+        );
+        let imported = import_wav(project_dir.path(), &source).unwrap();
+        assert_eq!(imported.rel_path, format!("media/{expected}"), "{name:?}");
+        Project::new().apply(imported.add_asset()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn numbered_names_stay_within_the_255_byte_component_limit() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let name = format!("{}é.wav", "a".repeat(249));
+    assert_eq!(name.len(), 255);
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    let mut names = Vec::new();
+    for (folder, sample) in [("x", 0.1), ("y", 0.2)] {
+        fs::create_dir(sources.path().join(folder)).unwrap();
+        let source = sources.path().join(folder).join(&name);
+        write(&source, &builder.build(&[sample]));
+        names.push(import_wav(project_dir.path(), &source).unwrap().rel_path);
+    }
+    assert_eq!(names[0], format!("media/{name}"));
+    let second = names[1].strip_prefix("media/").unwrap();
+    assert!(second.len() <= 255, "{} bytes", second.len());
+    assert!(second.ends_with("-2.wav"), "{second}");
+    assert!(second.starts_with(&"a".repeat(249)));
+}

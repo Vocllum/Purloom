@@ -8,6 +8,39 @@ use purloom_core::{hash_file, Command};
 use crate::{resample_to_project_rate, PyramidBuilder, Result, WavReader, WaveformPyramid};
 
 const MEDIA_DIR: &str = "media";
+const MAX_NAME_BYTES: usize = 255;
+const MAX_EXTENSION_BYTES: usize = 16;
+const WINDOWS_FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+const WINDOWS_DEVICES: [&str; 28] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT\u{b9}",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedWav {
@@ -91,16 +124,8 @@ impl Drop for Staged {
 }
 
 fn place(staged: Staged, media_dir: &Path, name: &str, content_hash: &str) -> Result<String> {
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
-        _ => (name, ""),
-    };
     for attempt in 1u64.. {
-        let candidate = if attempt == 1 {
-            name.to_owned()
-        } else {
-            format!("{stem}-{attempt}{extension}")
-        };
+        let candidate = numbered(name, attempt);
         let target = media_dir.join(&candidate);
         match link_or_copy_new(&staged.path, &target) {
             Ok(()) => return Ok(candidate),
@@ -133,20 +158,50 @@ fn link_or_copy_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 fn portable_name(source: &Path) -> String {
-    let name = source
+    let name: String = source
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name: String = name
+        .unwrap_or_default()
         .chars()
-        .map(|character| match character {
-            '\\' | '/' | ':' | '\0' => '_',
-            other => other,
+        .map(|character| {
+            if character.is_control() || WINDOWS_FORBIDDEN.contains(&character) {
+                '_'
+            } else {
+                character
+            }
         })
         .collect();
-    if name.is_empty() || name == "." || name == ".." {
-        "audio.wav".to_owned()
-    } else {
-        name
+    // Windows drops trailing dots and spaces from names, so keep them out of stored paths.
+    let name = name.trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        return "audio.wav".to_owned();
     }
+    let device = name.split('.').next().unwrap_or_default().trim_end();
+    if WINDOWS_DEVICES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(device))
+    {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn numbered(name: &str, attempt: u64) -> String {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= MAX_EXTENSION_BYTES => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let suffix = if attempt == 1 {
+        String::new()
+    } else {
+        format!("-{attempt}")
+    };
+    let mut keep = stem
+        .len()
+        .min(MAX_NAME_BYTES - suffix.len() - extension.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{suffix}{extension}", &stem[..keep])
 }
