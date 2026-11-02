@@ -6,20 +6,16 @@ use serde::{Deserialize, Serialize};
 use crate::index::TrackIndex;
 use crate::{Error, InvariantViolation, Result};
 
-/// The fixed project rate in sample frames per second.
 pub const SAMPLE_RATE: u32 = 48_000;
 
-/// A project-wide clip identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ClipId(pub u64);
 
-/// A project-wide track identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TrackId(pub u64);
 
-/// A project-wide asset identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AssetId(pub u64);
@@ -47,7 +43,6 @@ pub struct Clip {
     pub length: i64,
 }
 
-/// An ordered timeline track.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Track {
     pub id: TrackId,
@@ -84,17 +79,14 @@ impl Project {
         Self::default()
     }
 
-    /// Returns the project rate in sample frames per second.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    /// Returns the next unallocated project-wide identifier.
     pub fn next_id(&self) -> u64 {
         self.next_id
     }
 
-    /// Returns assets keyed by identifier.
     pub fn assets(&self) -> &BTreeMap<AssetId, Asset> {
         &self.assets
     }
@@ -104,12 +96,10 @@ impl Project {
         &self.tracks
     }
 
-    /// Returns clips keyed by identifier.
     pub fn clips(&self) -> &BTreeMap<ClipId, Clip> {
         &self.clips
     }
 
-    /// Validates and adds source audio metadata.
     pub fn add_asset(
         &mut self,
         rel_path: impl Into<String>,
@@ -140,7 +130,6 @@ impl Project {
         Ok(id)
     }
 
-    /// Validates and adds a source range to a track.
     pub fn add_clip(
         &mut self,
         track: TrackId,
@@ -164,7 +153,6 @@ impl Project {
         Ok(clip.id)
     }
 
-    /// Sets only the clip's track and timeline start.
     pub fn set_clip_position(&mut self, id: ClipId, track: TrackId, start: i64) -> Result<()> {
         let original = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
         let updated = Clip {
@@ -181,7 +169,6 @@ impl Project {
         Ok(())
     }
 
-    /// Sets only the clip's timeline start and source range.
     pub fn set_clip_trim(
         &mut self,
         id: ClipId,

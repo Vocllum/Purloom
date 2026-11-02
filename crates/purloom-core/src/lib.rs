@@ -1,5 +1,3 @@
-//! Sample-frame timeline model and deterministic project files.
-
 mod error;
 mod index;
 mod model;

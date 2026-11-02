@@ -65,7 +65,6 @@ pub fn save_to_string(project: &Project) -> String {
     serialized
 }
 
-/// Loads and validates project file v0.
 pub fn load_from_str(source: &str) -> Result<Project> {
     let header: Header = serde_json::from_str(source)?;
     if header.format != FORMAT {

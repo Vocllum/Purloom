@@ -2,7 +2,6 @@ use std::fmt;
 
 use crate::{AssetId, ClipId, TrackId};
 
-/// A violated project invariant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvariantViolation {
     SampleRate,
@@ -16,7 +15,6 @@ pub enum InvariantViolation {
     TrackOrder,
 }
 
-/// A project mutation or file error.
 #[derive(Debug)]
 pub enum Error {
     InvalidFormat { found: String },
@@ -32,7 +30,6 @@ pub enum Error {
     Io(std::io::Error),
 }
 
-/// A project operation result.
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
