@@ -1,4 +1,10 @@
-use purloom_core::{load_from_str, save_to_string, Error, InvariantViolation, Project};
+mod common;
+#[path = "common/open.rs"]
+mod open;
+
+use open::open_from_string;
+
+use purloom_core::{save_to_string, Error, InvariantViolation, Project};
 use serde_json::{json, Value};
 
 const INVALID_PATHS: &[&str] = &[
@@ -54,7 +60,7 @@ fn load_rejects_unsafe_asset_paths_without_mutating_source_project() {
         value["assets"][0]["rel_path"] = json!(path);
         assert!(
             matches!(
-                load_from_str(&serde_json::to_string(&value).unwrap()),
+                open_from_string(&serde_json::to_string(&value).unwrap()),
                 Err(Error::InvariantViolation(InvariantViolation::AssetPath))
             ),
             "accepted {path:?}"
@@ -74,7 +80,7 @@ fn valid_relative_paths_round_trip() {
     ] {
         let mut project = Project::new();
         let id = project.add_asset(path, "a".repeat(64), 1, 100).unwrap();
-        let loaded = load_from_str(&save_to_string(&project)).unwrap();
+        let loaded = open_from_string(&save_to_string(&project)).unwrap();
         assert_eq!(loaded.assets()[&id].rel_path, path);
         assert_eq!(loaded, project);
     }

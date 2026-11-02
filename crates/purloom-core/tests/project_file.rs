@@ -1,11 +1,16 @@
+mod common;
+#[path = "common/open.rs"]
+mod open;
+
+use common::TestDirectory;
+use open::open_from_string;
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use purloom_core::{
-    load_from_str, save_atomic, save_to_string, AssetId, ClipId, Error, InvariantViolation,
-    Project, TrackId,
+    open_project, save_atomic, save_to_string, AssetId, ClipId, Error, InvariantViolation, Project,
+    TrackId,
 };
 use serde_json::{json, Value};
 
@@ -28,14 +33,14 @@ fn basic_json() -> Value {
 }
 
 fn load_value(value: &Value) -> Result<Project, Error> {
-    load_from_str(&serde_json::to_string(value).unwrap())
+    open_from_string(&serde_json::to_string(value).unwrap())
 }
 
 #[test]
 fn round_trip_is_equal_and_byte_identical() {
     let original = basic_project();
     let first = save_to_string(&original);
-    let loaded = load_from_str(&first).unwrap();
+    let loaded = open_from_string(&first).unwrap();
     assert_eq!(loaded, original);
     assert_eq!(save_to_string(&loaded), first);
 }
@@ -44,7 +49,7 @@ fn round_trip_is_equal_and_byte_identical() {
 fn empty_project_round_trip_is_equal() {
     let original = Project::new();
     let serialized = save_to_string(&original);
-    assert_eq!(load_from_str(&serialized).unwrap(), original);
+    assert_eq!(open_from_string(&serialized).unwrap(), original);
     assert!(serialized.ends_with('\n'));
 }
 
@@ -84,7 +89,7 @@ fn large_integer_ids_and_times_survive_unchanged() {
     let serialized = save_to_string(&project);
     assert!(serialized.contains(&format!("\"next_id\": {}", base + 3)));
     assert!(serialized.contains(&format!("\"start\": {large_start}")));
-    let loaded = load_from_str(&serialized).unwrap();
+    let loaded = open_from_string(&serialized).unwrap();
     assert_eq!(loaded, project);
     assert_eq!(save_to_string(&loaded), serialized);
 }
@@ -128,7 +133,7 @@ fn arrays_sort_by_id_and_tracks_restore_explicit_order() {
     }
     assert_eq!(serialized["tracks"][0]["order"], json!(1));
     assert_eq!(serialized["tracks"][1]["order"], json!(0));
-    let loaded = load_from_str(&saved).unwrap();
+    let loaded = open_from_string(&saved).unwrap();
     assert_eq!(loaded, project);
     assert_eq!(save_to_string(&loaded), saved);
     assert_eq!(loaded.clips_on_track(TrackId(5)).count(), 1);
@@ -290,7 +295,10 @@ fn load_rejects_duplicate_and_non_contiguous_track_order() {
 #[test]
 fn load_rejects_malformed_and_noninteger_json() {
     for input in ["", "{", "null", "[]"] {
-        assert!(matches!(load_from_str(input), Err(Error::InvalidJson(_))));
+        assert!(matches!(
+            open_from_string(input),
+            Err(Error::InvalidJson(_))
+        ));
     }
     for (field, invalid) in [
         ("next_id", json!(4.5)),
@@ -322,7 +330,10 @@ fn persisted_next_id_allocates_monotonically_without_reusing_removed_ids() {
         ClipId(initial + 1)
     );
     assert_eq!(project.next_id(), initial + 2);
-    assert_eq!(load_from_str(&save_to_string(&project)).unwrap(), project);
+    assert_eq!(
+        open_from_string(&save_to_string(&project)).unwrap(),
+        project
+    );
 }
 
 #[test]
@@ -359,35 +370,6 @@ fn allocator_exhaustion_returns_error_without_mutation() {
     assert_eq!(project, original);
 }
 
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn new() -> Self {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "purloom-project-file-{}-{nonce}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
@@ -420,10 +402,7 @@ fn save_atomic_creates_backup_on_overwrite_and_correct_target() {
     assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     assert_eq!(fs::read_to_string(suffixed(&path, ".bak")).unwrap(), GOLDEN);
     assert!(!suffixed(&path, ".tmp").exists());
-    assert_eq!(
-        load_from_str(&fs::read_to_string(&path).unwrap()).unwrap(),
-        project
-    );
+    assert_eq!(open_project(&path).unwrap().project, project);
 
     project.add_track("Third save").unwrap();
     save_atomic(&project, &path).unwrap();

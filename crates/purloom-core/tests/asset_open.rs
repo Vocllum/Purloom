@@ -1,43 +1,17 @@
+mod common;
+#[path = "common/open.rs"]
+mod open;
+
+use common::TestDirectory;
+use open::open_from_string;
+
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use purloom_core::{
-    hash_file, load_from_str, open_project, save_to_string, AssetStatus, Error, InvariantViolation,
-    Project,
+    hash_file, open_project, save_to_string, AssetStatus, Error, InvariantViolation, Project,
 };
 use serde_json::{json, Value};
-
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn new() -> Self {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "purloom-asset-open-{}-{nonce}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn hash_file_matches_known_vectors_and_multibuffer_input() {
@@ -136,13 +110,13 @@ fn uppercase_hashes_normalize_on_add_and_load_and_save_stably() {
     let mut value: Value = serde_json::from_str(&expected).unwrap();
     value["assets"][0]["content_hash"] = json!(upper);
 
-    let loaded = load_from_str(&serde_json::to_string(&value).unwrap()).unwrap();
+    let loaded = open_from_string(&serde_json::to_string(&value).unwrap()).unwrap();
 
     assert_eq!(loaded.assets()[&id].content_hash, lower);
     assert_eq!(loaded, project);
     assert_eq!(save_to_string(&loaded), expected);
     assert_eq!(
-        save_to_string(&load_from_str(&save_to_string(&loaded)).unwrap()),
+        save_to_string(&open_from_string(&save_to_string(&loaded)).unwrap()),
         expected
     );
 }
@@ -167,7 +141,7 @@ fn invalid_hashes_are_typed_errors_on_add_and_load() {
         assert_eq!(project, before);
         value["assets"][0]["content_hash"] = json!(hash);
         assert!(matches!(
-            load_from_str(&serde_json::to_string(&value).unwrap()),
+            open_from_string(&serde_json::to_string(&value).unwrap()),
             Err(Error::InvariantViolation(InvariantViolation::ContentHash))
         ));
     }
