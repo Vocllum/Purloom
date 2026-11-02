@@ -122,7 +122,6 @@ impl Project {
         Ok(id)
     }
 
-    /// Appends a track to the timeline.
     pub fn add_track(&mut self, name: impl Into<String>) -> Result<TrackId> {
         let name = name.into();
         let id = TrackId(self.allocate_id()?);
