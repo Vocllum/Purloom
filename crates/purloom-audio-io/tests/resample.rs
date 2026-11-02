@@ -1,0 +1,85 @@
+mod common;
+
+use common::{sine, Encoding, WavBuilder};
+use purloom_audio_io::{project_frames, resample_to_project_rate, WavReader};
+
+fn resample(bytes: &[u8]) -> (u64, Vec<f32>) {
+    let mut reader = WavReader::new(bytes).unwrap();
+    let mut out = Vec::new();
+    let frames = resample_to_project_rate(&mut reader, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    (frames, out)
+}
+
+#[test]
+fn project_rate_input_passes_through_bit_exact() {
+    let samples = sine(10_007, 2, 48_000, 440.0, 0.8);
+    let bytes = WavBuilder::new(2, 48_000, Encoding::Float32).build(&samples);
+    let (frames, out) = resample(&bytes);
+    assert_eq!(frames, 10_007);
+    let expected: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn output_length_is_within_one_frame_of_the_exact_ratio() {
+    for (rate, source_frames) in [
+        (44_100, 0),
+        (44_100, 1),
+        (44_100, 1_000),
+        (44_100, 44_100),
+        (44_100, 44_101),
+        (22_050, 123_457),
+        (96_000, 99_999),
+        (8_000, 3),
+    ] {
+        let bytes = WavBuilder::new(1, rate, Encoding::Int16).build(&vec![0.0; source_frames]);
+        let (frames, out) = resample(&bytes);
+        let exact = source_frames as f64 * 48_000.0 / f64::from(rate);
+        assert!(
+            (frames as f64 - exact).abs() < 1.0,
+            "{rate} Hz, {source_frames} frames: got {frames}, exact {exact}"
+        );
+        assert_eq!(frames, project_frames(source_frames as u64, rate));
+        assert_eq!(out.len() as u64, frames);
+    }
+}
+
+fn assert_tracks_reference_sine(rate: u32, channels: u16) {
+    let source_frames = rate as usize * 2;
+    let samples = sine(source_frames, channels, rate, 1_000.0, 0.5);
+    let bytes = WavBuilder::new(channels, rate, Encoding::Float32).build(&samples);
+    let (frames, out) = resample(&bytes);
+    let expected = sine(frames as usize, channels, 48_000, 1_000.0, 0.5);
+    let channel_count = usize::from(channels);
+    let middle = (frames as usize / 10)..(frames as usize * 9 / 10);
+    let mut worst = 0.0f64;
+    for frame in middle {
+        for channel in 0..channel_count {
+            let index = frame * channel_count + channel;
+            worst = worst.max((f64::from(out[index]) - expected[index]).abs());
+        }
+    }
+    assert!(
+        worst < 2e-3,
+        "{rate} Hz x{channels}: worst deviation {worst}"
+    );
+}
+
+#[test]
+fn upsampled_sine_keeps_frequency_amplitude_phase_and_channel_order() {
+    assert_tracks_reference_sine(44_100, 2);
+}
+
+#[test]
+fn downsampled_sine_keeps_frequency_amplitude_phase_and_channel_order() {
+    assert_tracks_reference_sine(96_000, 2);
+}
+
+#[test]
+fn mono_low_rate_sine_is_aligned() {
+    assert_tracks_reference_sine(22_050, 1);
+}
