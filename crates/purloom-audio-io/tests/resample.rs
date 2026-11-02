@@ -83,3 +83,8 @@ fn downsampled_sine_keeps_frequency_amplitude_phase_and_channel_order() {
 fn mono_low_rate_sine_is_aligned() {
     assert_tracks_reference_sine(22_050, 1);
 }
+
+#[test]
+fn power_of_two_rate_with_odd_output_block_is_aligned() {
+    assert_tracks_reference_sine(32_768, 1);
+}
