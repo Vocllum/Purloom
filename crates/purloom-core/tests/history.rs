@@ -705,6 +705,17 @@ fn without_next_id(bytes: &str) -> Value {
     value
 }
 
+fn command_kind(command: &Command) -> usize {
+    match command {
+        Command::AddTrack { .. } => 0,
+        Command::AddAsset { .. } => 1,
+        Command::AddClip { .. } => 2,
+        Command::RemoveClip { .. } => 3,
+        Command::MoveClip { .. } => 4,
+        Command::TrimClip { .. } => 5,
+    }
+}
+
 fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command> {
     let tracks: Vec<_> = project.tracks().iter().map(|track| track.id).collect();
     let assets: Vec<_> = project.assets().keys().copied().collect();
@@ -760,6 +771,7 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
         let mut oracle = Oracle::new(project.clone(), 17);
         let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
         let mut counts = [0_usize; 6];
+        let mut kinds = [0_usize; 6];
         for operation in 0..3_000 {
             match random.choose(12) {
                 0 if !oracle.grouping => {
@@ -787,6 +799,7 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
                 }
                 _ => {
                     if let Some(command) = random_command(&project, &mut random) {
+                        kinds[command_kind(&command)] += 1;
                         let before = project.clone();
                         history.do_(&mut project, command.clone()).unwrap();
                         oracle.do_(&before, command);
@@ -806,6 +819,10 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
         assert!(
             counts.into_iter().all(|count| count > 0),
             "counts={counts:?}"
+        );
+        assert!(
+            kinds.into_iter().all(|count| count > 0),
+            "tracks={track_count}, command kinds={kinds:?}"
         );
         if oracle.grouping {
             history.end_group().unwrap();
