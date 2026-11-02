@@ -75,7 +75,7 @@ fn save_point_decision_records_identity_branching_and_eviction() {
             "midpoint",
             "1000",
             "Oldest",
-            "permanently dirty",
+            "unreachable",
         ],
     );
 }

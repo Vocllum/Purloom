@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::{Applied, Command, Error, Project, Result};
@@ -28,12 +29,12 @@ struct Entry {
 
 #[derive(Debug)]
 pub struct History {
-    undo: Vec<Entry>,
+    undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     limit: usize,
     group: Option<Entry>,
     current: Position,
-    saved: Option<Position>,
+    saved: Position,
 }
 
 impl Default for History {
@@ -50,11 +51,11 @@ impl History {
     pub fn with_limit(limit: usize) -> Self {
         let current = Position::new();
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             limit,
             group: None,
-            saved: Some(current.clone()),
+            saved: current.clone(),
             current,
         }
     }
@@ -85,7 +86,7 @@ impl History {
 
     pub fn undo(&mut self, project: &mut Project) -> Result<bool> {
         self.require_closed_group()?;
-        let Some(entry) = self.undo.last() else {
+        let Some(entry) = self.undo.back() else {
             return Ok(false);
         };
         let mut staged = project.clone();
@@ -94,7 +95,7 @@ impl History {
         }
         *project = staged;
         self.current = entry.before.clone();
-        let entry = self.undo.pop().expect("undo entry validated");
+        let entry = self.undo.pop_back().expect("undo entry validated");
         self.redo.push(entry);
         Ok(true)
     }
@@ -149,20 +150,17 @@ impl History {
     }
 
     pub fn mark_saved(&mut self) {
-        self.saved = Some(self.current.clone());
+        self.saved = self.current.clone();
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.saved.as_ref() != Some(&self.current)
+        self.saved != self.current
     }
 
     fn push(&mut self, entry: Entry) {
-        self.undo.push(entry);
+        self.undo.push_back(entry);
         if self.undo.len() > self.limit {
-            let removed = self.undo.remove(0);
-            if self.saved.as_ref() == Some(&removed.after) {
-                self.saved = None;
-            }
+            self.undo.pop_front();
         }
     }
 
@@ -270,5 +268,36 @@ mod tests {
         assert_eq!(crate::save_to_string(&project), before);
         history.redo(&mut project).unwrap();
         assert_eq!(crate::save_to_string(&project), after);
+    }
+    #[test]
+    fn save_point_at_oldest_reachable_state_stays_clean_after_eviction() {
+        let mut project = Project::new();
+        let mut history = History::with_limit(2);
+        for name in ["A", "B", "C"] {
+            history
+                .do_(&mut project, Command::AddTrack { name: name.into() })
+                .unwrap();
+            if name == "A" {
+                history.mark_saved();
+            }
+        }
+        assert!(history.is_dirty());
+        assert!(history.undo(&mut project).unwrap());
+        assert!(history.undo(&mut project).unwrap());
+        assert!(!history.undo(&mut project).unwrap());
+        assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn save_point_before_evicted_entry_is_permanently_dirty() {
+        let mut project = Project::new();
+        let mut history = History::with_limit(1);
+        for name in ["A", "B"] {
+            history
+                .do_(&mut project, Command::AddTrack { name: name.into() })
+                .unwrap();
+        }
+        while history.undo(&mut project).unwrap() {}
+        assert!(history.is_dirty());
     }
 }

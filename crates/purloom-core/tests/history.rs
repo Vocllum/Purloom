@@ -415,7 +415,7 @@ fn grouped_undo_and_redo_failures_roll_back_earlier_edits() {
 }
 
 #[test]
-fn history_limit_evicts_saved_entry_even_at_retained_boundary() {
+fn history_limit_keeps_save_point_clean_at_retained_boundary() {
     let (mut project, _, tracks, clips) = fixture(1);
     let mut history = History::with_limit(2);
     history
@@ -432,11 +432,12 @@ fn history_limit_evicts_saved_entry_even_at_retained_boundary() {
     history.undo(&mut project).unwrap();
     history.undo(&mut project).unwrap();
     assert_eq!(save_to_string(&project), saved);
-    assert!(history.is_dirty());
+    assert!(!history.is_dirty());
     assert!(!history.undo(&mut project).unwrap());
     history.redo(&mut project).unwrap();
-    history.undo(&mut project).unwrap();
     assert!(history.is_dirty());
+    history.undo(&mut project).unwrap();
+    assert!(!history.is_dirty());
     history.mark_saved();
     assert!(!history.is_dirty());
 }
