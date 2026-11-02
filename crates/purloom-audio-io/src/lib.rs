@@ -1,5 +1,3 @@
-//! WAV decoding, resampling to the project rate, waveform pyramids, and media import.
-
 mod error;
 mod import;
 mod pyramid;
