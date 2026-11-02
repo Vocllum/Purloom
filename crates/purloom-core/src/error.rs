@@ -7,6 +7,7 @@ pub enum InvariantViolation {
     SampleRate,
     AssetChannels,
     AssetFrames,
+    AssetPath,
     ContentHash,
     ClipStart,
     ClipLength,

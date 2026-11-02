@@ -296,6 +296,19 @@ impl Project {
 }
 
 pub(crate) fn validate_asset(asset: &Asset) -> Result<()> {
+    let path = &asset.rel_path;
+    let drive_prefix = path
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':');
+    if drive_prefix
+        || path.contains(['\\', '\0'])
+        || path
+            .split('/')
+            .any(|component| matches!(component, "" | "." | ".."))
+    {
+        return Err(Error::InvariantViolation(InvariantViolation::AssetPath));
+    }
     if asset.channels == 0 {
         return Err(Error::InvariantViolation(InvariantViolation::AssetChannels));
     }
