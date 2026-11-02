@@ -1,0 +1,423 @@
+mod common;
+#[path = "common/open.rs"]
+mod project_open;
+
+use purloom_core::{
+    save_to_string, AssetId, ClipId, Command, Error, InvariantViolation, Project, TrackId,
+};
+use serde_json::{json, Value};
+
+fn fixture() -> (Project, AssetId, TrackId, TrackId, ClipId) {
+    let mut project = Project::new();
+    let asset = project
+        .add_asset("audio/source.wav", "a".repeat(64), 2, 10_000)
+        .unwrap();
+    let first = project.add_track("First").unwrap();
+    let second = project.add_track("Second").unwrap();
+    let clip = project.add_clip(first, asset, 10, 20, 30).unwrap();
+    (project, asset, first, second, clip)
+}
+
+fn expected_with_next_id(project: &Project, next_id: u64) -> String {
+    let mut value: Value = serde_json::from_str(&save_to_string(project)).unwrap();
+    value["next_id"] = json!(next_id);
+    save_to_string(&project_open::open_from_string(&value.to_string()).unwrap())
+}
+
+fn check_round_trip(mut project: Project, command: Command, allocates: bool) {
+    let original = project.clone();
+    let before = save_to_string(&original);
+    let applied = project.apply(command).unwrap();
+    let forward = project.clone();
+    let after = save_to_string(&forward);
+    let high_water = original.next_id() + u64::from(allocates);
+    assert_eq!(project.next_id(), high_water);
+
+    applied.undo(&mut project).unwrap();
+
+    assert_eq!(project.next_id(), high_water);
+    assert_eq!(project.assets(), original.assets());
+    assert_eq!(project.tracks(), original.tracks());
+    assert_eq!(project.clips(), original.clips());
+    let expected = if allocates {
+        expected_with_next_id(&original, high_water)
+    } else {
+        before
+    };
+    assert_eq!(save_to_string(&project).as_bytes(), expected.as_bytes());
+    for track in original.tracks() {
+        assert_eq!(
+            project.clips_on_track(track.id).collect::<Vec<_>>(),
+            original.clips_on_track(track.id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            project.visible_clips(track.id, 0, i64::MAX),
+            original.visible_clips(track.id, 0, i64::MAX)
+        );
+    }
+
+    applied.redo(&mut project).unwrap();
+
+    assert_eq!(project, forward);
+    assert_eq!(save_to_string(&project).as_bytes(), after.as_bytes());
+    assert_eq!(project.next_id(), high_water);
+}
+
+#[test]
+fn add_track_has_an_exact_inverse_without_rewinding_ids() {
+    let (project, _, _, _, _) = fixture();
+    check_round_trip(
+        project,
+        Command::AddTrack {
+            name: "Added".into(),
+        },
+        true,
+    );
+}
+
+#[test]
+fn add_asset_has_an_exact_inverse_without_rewinding_ids() {
+    let (project, _, _, _, _) = fixture();
+    check_round_trip(
+        project,
+        Command::AddAsset {
+            rel_path: "audio/added.wav".into(),
+            content_hash: "B".repeat(64),
+            channels: 1,
+            frames: 2_000,
+        },
+        true,
+    );
+}
+
+#[test]
+fn add_clip_has_an_exact_inverse_without_rewinding_ids() {
+    let (project, asset, _, second, _) = fixture();
+    check_round_trip(
+        project,
+        Command::AddClip {
+            track: second,
+            asset,
+            start: i64::MAX,
+            src_offset: 100,
+            length: 200,
+        },
+        true,
+    );
+}
+
+#[test]
+fn remove_clip_restores_every_field_and_exact_bytes() {
+    let (project, _, _, _, id) = fixture();
+    check_round_trip(project, Command::RemoveClip { id }, false);
+}
+
+#[test]
+fn move_clip_restores_track_and_start_and_exact_bytes() {
+    let (project, _, _, second, id) = fixture();
+    check_round_trip(
+        project,
+        Command::MoveClip {
+            id,
+            track: second,
+            start: i64::MAX,
+        },
+        false,
+    );
+}
+
+#[test]
+fn trim_clip_restores_source_range_and_timeline_start_and_exact_bytes() {
+    let (project, _, _, _, id) = fixture();
+    check_round_trip(
+        project,
+        Command::TrimClip {
+            id,
+            start: 90,
+            src_offset: 8_000,
+            length: 2_000,
+        },
+        false,
+    );
+}
+
+#[test]
+fn undoing_additions_never_reuses_an_id_for_any_entity_kind() {
+    let (mut project, asset, first, _, _) = fixture();
+    for command in [
+        Command::AddTrack { name: "A".into() },
+        Command::AddAsset {
+            rel_path: "a.wav".into(),
+            content_hash: "a".repeat(64),
+            channels: 1,
+            frames: 100,
+        },
+        Command::AddClip {
+            track: first,
+            asset,
+            start: 0,
+            src_offset: 0,
+            length: 1,
+        },
+    ] {
+        let issued = project.next_id();
+        let applied = project.apply(command.clone()).unwrap();
+        applied.undo(&mut project).unwrap();
+        assert_eq!(project.next_id(), issued + 1);
+        let later = project.apply(command).unwrap();
+        assert_eq!(project.next_id(), issued + 2);
+        later.undo(&mut project).unwrap();
+        applied.redo(&mut project).unwrap();
+        assert_eq!(project.next_id(), issued + 2);
+        assert!(
+            project.assets().contains_key(&AssetId(issued))
+                || project
+                    .tracks()
+                    .iter()
+                    .any(|track| track.id == TrackId(issued))
+                || project.clips().contains_key(&ClipId(issued))
+        );
+        applied.undo(&mut project).unwrap();
+    }
+}
+
+#[test]
+fn undo_add_track_refuses_references_and_preserves_track_order() {
+    let (mut project, asset, _, _, _) = fixture();
+    let id = TrackId(project.next_id());
+    let applied = project
+        .apply(Command::AddTrack {
+            name: "Added".into(),
+        })
+        .unwrap();
+    let later = project.add_track("Later").unwrap();
+    let clip = project.add_clip(id, asset, 0, 0, 1).unwrap();
+    let before = project.clone();
+    let bytes = save_to_string(&project);
+    assert!(matches!(
+        applied.undo(&mut project),
+        Err(Error::TrackInUse(actual)) if actual == id
+    ));
+    assert_eq!(project, before);
+    assert_eq!(save_to_string(&project), bytes);
+    project.remove_clip(clip).unwrap();
+    let before = project.clone();
+    let bytes = save_to_string(&project);
+    applied.undo(&mut project).unwrap();
+    assert_eq!(project.tracks().last().unwrap().id, later);
+    applied.redo(&mut project).unwrap();
+    assert_eq!(project, before);
+    assert_eq!(save_to_string(&project), bytes);
+}
+
+#[test]
+fn undo_add_asset_refuses_references_without_mutation() {
+    let (mut project, _, first, _, _) = fixture();
+    let id = AssetId(project.next_id());
+    let applied = project
+        .apply(Command::AddAsset {
+            rel_path: "added.wav".into(),
+            content_hash: "b".repeat(64),
+            channels: 1,
+            frames: 100,
+        })
+        .unwrap();
+    let clip = project.add_clip(first, id, 0, 0, 1).unwrap();
+    let before = project.clone();
+    let bytes = save_to_string(&project);
+    assert!(matches!(
+        applied.undo(&mut project),
+        Err(Error::AssetInUse(actual)) if actual == id
+    ));
+    assert_eq!(project, before);
+    assert_eq!(save_to_string(&project), bytes);
+    project.remove_clip(clip).unwrap();
+    let before = project.clone();
+    applied.undo(&mut project).unwrap();
+    applied.redo(&mut project).unwrap();
+    assert_eq!(project, before);
+}
+
+fn assert_failed_apply_is_atomic(project: &mut Project, command: Command) {
+    let before = project.clone();
+    let bytes = save_to_string(project);
+    assert!(project.apply(command).is_err());
+    assert_eq!(*project, before);
+    assert_eq!(save_to_string(project).as_bytes(), bytes.as_bytes());
+    assert_eq!(project.next_id(), before.next_id());
+}
+
+#[test]
+fn invalid_add_asset_commands_are_atomic() {
+    let (mut project, _, _, _, _) = fixture();
+    for (rel_path, content_hash, channels, frames) in [
+        ("../bad.wav", "a".repeat(64), 1, 100),
+        ("a.wav", "bad".into(), 1, 100),
+        ("a.wav", "a".repeat(64), 0, 100),
+        ("a.wav", "a".repeat(64), 1, -1),
+    ] {
+        assert_failed_apply_is_atomic(
+            &mut project,
+            Command::AddAsset {
+                rel_path: rel_path.into(),
+                content_hash,
+                channels,
+                frames,
+            },
+        );
+    }
+}
+
+#[test]
+fn invalid_clip_commands_are_atomic() {
+    let (mut project, asset, first, second, id) = fixture();
+    for (track, asset, start, src_offset, length) in [
+        (TrackId(999), asset, 0, 0, 1),
+        (first, AssetId(999), 0, 0, 1),
+        (first, asset, -1, 0, 1),
+        (first, asset, 0, -1, 1),
+        (first, asset, 0, 0, 0),
+        (first, asset, 0, 0, -1),
+        (first, asset, 0, 9_999, 2),
+        (first, asset, 0, i64::MAX, 1),
+        (first, asset, 0, 1, i64::MAX),
+    ] {
+        assert_failed_apply_is_atomic(
+            &mut project,
+            Command::AddClip {
+                track,
+                asset,
+                start,
+                src_offset,
+                length,
+            },
+        );
+    }
+    for command in [
+        Command::RemoveClip { id: ClipId(999) },
+        Command::MoveClip {
+            id: ClipId(999),
+            track: first,
+            start: 0,
+        },
+        Command::MoveClip {
+            id,
+            track: TrackId(999),
+            start: 0,
+        },
+        Command::MoveClip {
+            id,
+            track: second,
+            start: -1,
+        },
+        Command::TrimClip {
+            id: ClipId(999),
+            start: 0,
+            src_offset: 0,
+            length: 1,
+        },
+    ] {
+        assert_failed_apply_is_atomic(&mut project, command);
+    }
+    for (start, src_offset, length) in [
+        (-1, 0, 1),
+        (0, -1, 1),
+        (0, 0, 0),
+        (0, 0, -1),
+        (0, 9_999, 2),
+        (0, i64::MAX, 1),
+        (0, 1, i64::MAX),
+    ] {
+        assert_failed_apply_is_atomic(
+            &mut project,
+            Command::TrimClip {
+                id,
+                start,
+                src_offset,
+                length,
+            },
+        );
+    }
+}
+
+#[test]
+fn apply_preserves_typed_errors() {
+    let (mut project, _, first, _, _) = fixture();
+    assert!(matches!(
+        project.apply(Command::RemoveClip { id: ClipId(999) }),
+        Err(Error::MissingClip(ClipId(999)))
+    ));
+    assert!(matches!(
+        project.apply(Command::MoveClip {
+            id: ClipId(999),
+            track: first,
+            start: 0
+        }),
+        Err(Error::MissingClip(ClipId(999)))
+    ));
+    assert!(matches!(
+        project.apply(Command::AddAsset {
+            rel_path: "../bad.wav".into(),
+            content_hash: "a".repeat(64),
+            channels: 1,
+            frames: 100,
+        }),
+        Err(Error::InvariantViolation(InvariantViolation::AssetPath))
+    ));
+}
+
+#[test]
+fn allocator_exhaustion_makes_every_add_command_atomic() {
+    let (project, asset, first, _, _) = fixture();
+    let mut value: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
+    value["next_id"] = json!(u64::MAX);
+    let mut project = project_open::open_from_string(&value.to_string()).unwrap();
+    for command in [
+        Command::AddTrack {
+            name: "Full".into(),
+        },
+        Command::AddAsset {
+            rel_path: "a.wav".into(),
+            content_hash: "a".repeat(64),
+            channels: 1,
+            frames: 100,
+        },
+        Command::AddClip {
+            track: first,
+            asset,
+            start: 0,
+            src_offset: 0,
+            length: 1,
+        },
+    ] {
+        let before = project.clone();
+        let bytes = save_to_string(&project);
+        assert!(matches!(project.apply(command), Err(Error::IdExhausted)));
+        assert_eq!(project, before);
+        assert_eq!(save_to_string(&project), bytes);
+    }
+}
+
+#[test]
+fn duplicate_inverse_and_redo_restores_fail_atomically() {
+    let (mut project, _, _, _, id) = fixture();
+    let removed = project.apply(Command::RemoveClip { id }).unwrap();
+    removed.undo(&mut project).unwrap();
+    let before = project.clone();
+    assert!(matches!(
+        removed.undo(&mut project),
+        Err(Error::DuplicateId { .. })
+    ));
+    assert_eq!(project, before);
+    let added = project
+        .apply(Command::AddTrack {
+            name: "Added".into(),
+        })
+        .unwrap();
+    let before = project.clone();
+    assert!(matches!(
+        added.redo(&mut project),
+        Err(Error::DuplicateId { .. })
+    ));
+    assert_eq!(project, before);
+}

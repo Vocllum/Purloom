@@ -198,19 +198,7 @@ impl Project {
     }
 
     pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
-        let id = clip.id.0;
-        if self.clips.contains_key(&clip.id)
-            || self.assets.contains_key(&AssetId(id))
-            || self.tracks.iter().any(|track| track.id.0 == id)
-        {
-            return Err(Error::DuplicateId { id });
-        }
-        if id >= self.next_id {
-            return Err(Error::IdNotBelowNextId {
-                id,
-                next_id: self.next_id,
-            });
-        }
+        self.validate_restore_id(clip.id.0)?;
         self.validate_clip(&clip)?;
         self.clips.insert(clip.id, clip);
         self.rebuild_track(clip.track);
@@ -235,6 +223,62 @@ impl Project {
     /// Saves through a synced temporary file, backing up an existing target.
     pub fn save_atomic(&self, path: impl AsRef<Path>) -> Result<()> {
         crate::save_atomic(self, path)
+    }
+
+    pub(crate) fn remove_track(&mut self, id: TrackId) -> Result<Track> {
+        let position = self
+            .tracks
+            .iter()
+            .position(|track| track.id == id)
+            .ok_or(Error::MissingTrack(id))?;
+        if self.clips.values().any(|clip| clip.track == id) {
+            return Err(Error::TrackInUse(id));
+        }
+        self.index.remove(&id);
+        Ok(self.tracks.remove(position))
+    }
+
+    pub(crate) fn remove_asset(&mut self, id: AssetId) -> Result<Asset> {
+        if !self.assets.contains_key(&id) {
+            return Err(Error::MissingAsset(id));
+        }
+        if self.clips.values().any(|clip| clip.asset == id) {
+            return Err(Error::AssetInUse(id));
+        }
+        Ok(self.assets.remove(&id).expect("asset existence validated"))
+    }
+
+    pub(crate) fn restore_track(&mut self, track: Track, position: usize) -> Result<()> {
+        self.validate_restore_id(track.id.0)?;
+        if position > self.tracks.len() {
+            return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
+        }
+        self.index.insert(track.id, TrackIndex::default());
+        self.tracks.insert(position, track);
+        Ok(())
+    }
+
+    pub(crate) fn restore_asset(&mut self, asset: Asset) -> Result<()> {
+        self.validate_restore_id(asset.id.0)?;
+        validate_asset(&asset)?;
+        self.assets.insert(asset.id, asset);
+        Ok(())
+    }
+
+    fn validate_restore_id(&self, id: u64) -> Result<()> {
+        if self.clips.contains_key(&ClipId(id))
+            || self.assets.contains_key(&AssetId(id))
+            || self.tracks.iter().any(|track| track.id.0 == id)
+        {
+            return Err(Error::DuplicateId { id });
+        }
+        if id >= self.next_id {
+            return Err(Error::IdNotBelowNextId {
+                id,
+                next_id: self.next_id,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_clip(&self, clip: &Clip) -> Result<()> {
