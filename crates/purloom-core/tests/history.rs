@@ -417,7 +417,7 @@ fn grouped_undo_and_redo_failures_roll_back_earlier_edits() {
 #[test]
 fn history_limit_keeps_save_point_clean_at_retained_boundary() {
     let (mut project, _, tracks, clips) = fixture(1);
-    let mut history = History::with_limit(2);
+    let mut history = History::with_limit(2).unwrap();
     history
         .do_(&mut project, move_clip(clips[0], tracks[0], 10))
         .unwrap();
@@ -443,19 +443,17 @@ fn history_limit_keeps_save_point_clean_at_retained_boundary() {
 }
 
 #[test]
-fn zero_limit_and_single_group_limit_drop_whole_entries() {
-    let (mut project, _, tracks, clips) = fixture(1);
-    let mut history = History::with_limit(0);
-    history
-        .do_(&mut project, move_clip(clips[0], tracks[0], 10))
-        .unwrap();
-    assert_eq!((history.undo_len(), history.redo_len()), (0, 0));
-    assert!(history.is_dirty());
-    assert!(!history.undo(&mut project).unwrap());
-    history.mark_saved();
-    assert!(!history.is_dirty());
+fn zero_limit_is_rejected() {
+    assert!(matches!(
+        History::with_limit(0),
+        Err(Error::ZeroHistoryLimit)
+    ));
+}
 
-    let mut history = History::with_limit(1);
+#[test]
+fn single_group_limit_drops_whole_entries() {
+    let (mut project, _, tracks, clips) = fixture(1);
+    let mut history = History::with_limit(1).unwrap();
     history.begin_group().unwrap();
     for start in 20..=30 {
         history
@@ -753,7 +751,7 @@ fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command>
 fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_track_count() {
     for track_count in 1..=3 {
         let (mut project, _, _, _) = fixture(track_count);
-        let mut history = History::with_limit(17);
+        let mut history = History::with_limit(17).unwrap();
         let mut oracle = Oracle::new(project.clone(), 17);
         let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
         let mut counts = [0_usize; 6];

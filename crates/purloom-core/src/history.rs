@@ -39,7 +39,7 @@ pub struct History {
 
 impl Default for History {
     fn default() -> Self {
-        Self::with_limit(1_000)
+        Self::with_limit(1_000).expect("default limit is nonzero")
     }
 }
 
@@ -48,16 +48,19 @@ impl History {
         Self::default()
     }
 
-    pub fn with_limit(limit: usize) -> Self {
+    pub fn with_limit(limit: usize) -> Result<Self> {
+        if limit == 0 {
+            return Err(Error::ZeroHistoryLimit);
+        }
         let current = Position::new();
-        Self {
+        Ok(Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
             limit,
             group: None,
             saved: current.clone(),
             current,
-        }
+        })
     }
 
     pub fn do_(&mut self, project: &mut Project, command: Command) -> Result<()> {
@@ -272,7 +275,7 @@ mod tests {
     #[test]
     fn save_point_at_oldest_reachable_state_stays_clean_after_eviction() {
         let mut project = Project::new();
-        let mut history = History::with_limit(2);
+        let mut history = History::with_limit(2).unwrap();
         for name in ["A", "B", "C"] {
             history
                 .do_(&mut project, Command::AddTrack { name: name.into() })
@@ -291,7 +294,7 @@ mod tests {
     #[test]
     fn save_point_before_evicted_entry_is_permanently_dirty() {
         let mut project = Project::new();
-        let mut history = History::with_limit(1);
+        let mut history = History::with_limit(1).unwrap();
         for name in ["A", "B"] {
             history
                 .do_(&mut project, Command::AddTrack { name: name.into() })
