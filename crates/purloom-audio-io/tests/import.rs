@@ -4,7 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use common::{sine, Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::{import_wav, project_frames, Error, WavReader, LEAF_FRAMES};
+use purloom_audio_io::{
+    import_wav, project_frames, resample_to_project_rate, Error, WavReader, LEAF_FRAMES,
+};
 use purloom_core::{hash_file, Project};
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -264,4 +266,45 @@ fn numbered_names_stay_within_the_255_byte_component_limit() {
     assert!(second.len() <= 255, "{} bytes", second.len());
     assert!(second.ends_with("-2.wav"), "{second}");
     assert!(second.starts_with(&"a".repeat(249)));
+}
+
+#[test]
+fn pyramid_leaves_of_a_resampled_file_are_the_min_max_of_the_resampled_pcm() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let source = sources.path().join("cd.wav");
+    let bytes =
+        WavBuilder::new(2, 44_100, Encoding::Int16).build(&sine(10_000, 2, 44_100, 523.0, 0.8));
+    write(&source, &bytes);
+
+    let imported = import_wav(project_dir.path(), &source).unwrap();
+
+    let mut reader = WavReader::new(bytes.as_slice()).unwrap();
+    let mut pcm = Vec::new();
+    resample_to_project_rate(&mut reader, |chunk| {
+        pcm.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    let frames = pcm.len() / 2;
+    assert_eq!(frames as u64, project_frames(10_000, 44_100));
+    assert_eq!(imported.pyramid.frames(), frames as u64);
+    let leaves = imported.pyramid.level(0);
+    assert_eq!(leaves.len(), frames.div_ceil(LEAF_FRAMES) * 2);
+    for (index, leaf) in leaves.iter().enumerate() {
+        let (bucket, channel) = (index / 2, index % 2);
+        let samples = pcm[bucket * LEAF_FRAMES * 2..((bucket + 1) * LEAF_FRAMES).min(frames) * 2]
+            .iter()
+            .skip(channel)
+            .step_by(2)
+            .copied();
+        let (min, max) = samples.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| {
+            (lo.min(s), hi.max(s))
+        });
+        assert_eq!(
+            (leaf.min, leaf.max),
+            (min, max),
+            "bucket {bucket} channel {channel}"
+        );
+    }
 }
