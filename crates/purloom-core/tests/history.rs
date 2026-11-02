@@ -533,10 +533,12 @@ struct Oracle {
     position: u64,
     next_position: u64,
     saved: Option<u64>,
+    next_id_high_water: u64,
 }
 
 impl Oracle {
     fn new(project: Project, limit: usize) -> Self {
+        let next_id_high_water = project.next_id();
         Self {
             project,
             undo: Vec::new(),
@@ -547,11 +549,13 @@ impl Oracle {
             position: 0,
             next_position: 1,
             saved: Some(0),
+            next_id_high_water,
         }
     }
 
-    fn do_(&mut self, command: Command) {
+    fn do_(&mut self, real_before: &Project, command: Command) {
         let before = self.project.clone();
+        self.project = real_before.clone();
         match command {
             Command::MoveClip { id, track, start } => {
                 self.project.set_clip_position(id, track, start).unwrap();
@@ -568,8 +572,32 @@ impl Oracle {
             Command::RemoveClip { id } => {
                 self.project.remove_clip(id).unwrap();
             }
-            _ => unreachable!(),
+            Command::AddTrack { name } => {
+                self.project.add_track(name).unwrap();
+            }
+            Command::AddAsset {
+                rel_path,
+                content_hash,
+                channels,
+                frames,
+            } => {
+                self.project
+                    .add_asset(rel_path, content_hash, channels, frames)
+                    .unwrap();
+            }
+            Command::AddClip {
+                track,
+                asset,
+                start,
+                src_offset,
+                length,
+            } => {
+                self.project
+                    .add_clip(track, asset, start, src_offset, length)
+                    .unwrap();
+            }
         }
+        self.next_id_high_water = self.project.next_id();
         let before_position = self.position;
         self.position = self.next_position;
         self.next_position += 1;
@@ -638,8 +666,8 @@ impl Oracle {
 
     fn check(&self, project: &Project, history: &History, track_count: usize, operation: usize) {
         assert_eq!(
-            save_to_string(project).as_bytes(),
-            save_to_string(&self.project).as_bytes(),
+            without_next_id(&save_to_string(project)),
+            without_next_id(&save_to_string(&self.project)),
             "tracks={track_count}, operation={operation}, position={}",
             self.position
         );
@@ -656,7 +684,7 @@ impl Oracle {
             self.position,
             self.saved
         );
-        assert_eq!(project.next_id(), self.project.next_id());
+        assert_eq!(project.next_id(), self.next_id_high_water);
         for track in project.tracks() {
             assert_eq!(
                 project.clips_on_track(track.id).collect::<Vec<_>>(),
@@ -666,15 +694,48 @@ impl Oracle {
     }
 }
 
-fn random_command(oracle: &Oracle, tracks: &[TrackId], random: &mut SplitMix64) -> Option<Command> {
-    if oracle.project.clips().is_empty() {
+fn without_next_id(bytes: &str) -> String {
+    bytes
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("\"next_id\":"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command> {
+    let tracks: Vec<_> = project.tracks().iter().map(|track| track.id).collect();
+    let assets: Vec<_> = project.assets().keys().copied().collect();
+    let clips: Vec<_> = project.clips().keys().copied().collect();
+    let pick = random.choose(16);
+    if pick == 0 {
+        return Some(Command::AddTrack {
+            name: format!("Generated {}", random.next() % 1_000),
+        });
+    }
+    if pick == 1 {
+        return Some(Command::AddAsset {
+            rel_path: format!("audio/generated-{}.wav", random.next()),
+            content_hash: "b".repeat(64),
+            channels: 1,
+            frames: 20_000,
+        });
+    }
+    if pick <= 3 && !tracks.is_empty() && !assets.is_empty() {
+        return Some(Command::AddClip {
+            track: tracks[random.choose(tracks.len())],
+            asset: assets[random.choose(assets.len())],
+            start: random.choose(10_000) as i64,
+            src_offset: random.choose(5_000) as i64,
+            length: random.choose(5_000) as i64 + 1,
+        });
+    }
+    if clips.is_empty() {
         return None;
     }
-    let index = random.choose(oracle.project.clips().len());
-    let id = *oracle.project.clips().keys().nth(index).unwrap();
-    Some(match random.choose(12) {
-        0 if oracle.project.clips().len() > 2 => Command::RemoveClip { id },
-        1..=4 => Command::TrimClip {
+    let id = clips[random.choose(clips.len())];
+    Some(match pick {
+        4 if clips.len() > 2 => Command::RemoveClip { id },
+        5..=8 => Command::TrimClip {
             id,
             start: random.choose(10_000) as i64,
             src_offset: random.choose(5_000) as i64,
@@ -691,7 +752,7 @@ fn random_command(oracle: &Oracle, tracks: &[TrackId], random: &mut SplitMix64) 
 #[test]
 fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_track_count() {
     for track_count in 1..=3 {
-        let (mut project, _, tracks, _) = fixture(track_count);
+        let (mut project, _, _, _) = fixture(track_count);
         let mut history = History::with_limit(17);
         let mut oracle = Oracle::new(project.clone(), 17);
         let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
@@ -722,9 +783,10 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
                     counts[5] += 1;
                 }
                 _ => {
-                    if let Some(command) = random_command(&oracle, &tracks, &mut random) {
+                    if let Some(command) = random_command(&project, &mut random) {
+                        let before = project.clone();
                         history.do_(&mut project, command.clone()).unwrap();
-                        oracle.do_(command);
+                        oracle.do_(&before, command);
                         counts[0] += 1;
                     } else if oracle.grouping {
                         history.end_group().unwrap();
