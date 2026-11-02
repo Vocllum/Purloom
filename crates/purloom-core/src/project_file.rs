@@ -66,7 +66,7 @@ pub fn save_to_string(project: &Project) -> String {
     serialized
 }
 
-pub fn load_from_str(source: &str) -> Result<Project> {
+pub(crate) fn load_from_str(source: &str) -> Result<Project> {
     let header: Header = serde_json::from_str(source)?;
     if header.format != FORMAT {
         return Err(Error::InvalidFormat {
