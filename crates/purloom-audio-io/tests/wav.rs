@@ -231,3 +231,17 @@ fn extensible_header_checks_extension_size_and_valid_bits() {
         SampleFormat::Int24
     );
 }
+
+#[test]
+fn declared_partial_frame_that_is_missing_is_reported_as_truncated() {
+    let mut builder = WavBuilder::new(2, 8_000, Encoding::Int16);
+    builder.data_size_override = Some(5);
+    let bytes = builder.build(&[0.5, -0.5]);
+    let mut reader = WavReader::new(bytes.as_slice()).unwrap();
+    let mut buffer = vec![0.0; 8];
+    assert_eq!(reader.read_frames(&mut buffer).unwrap(), 1);
+    assert!(matches!(
+        reader.read_frames(&mut buffer),
+        Err(Error::Truncated)
+    ));
+}

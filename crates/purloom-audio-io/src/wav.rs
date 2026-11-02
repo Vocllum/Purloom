@@ -41,6 +41,7 @@ pub struct WavReader<R> {
     inner: R,
     spec: WavSpec,
     remaining_frames: u64,
+    remainder_bytes: usize,
     bytes: Vec<u8>,
 }
 
@@ -88,6 +89,7 @@ impl<R: Read> WavReader<R> {
                         inner,
                         spec,
                         remaining_frames: spec.frames,
+                        remainder_bytes: (u64::from(size) % block_align) as usize,
                         bytes: Vec::new(),
                     });
                 }
@@ -107,16 +109,15 @@ impl<R: Read> WavReader<R> {
         let capacity = (out.len() / channels).min((READ_CHUNK_BYTES / frame_bytes).max(1));
         let frames = capacity.min(usize::try_from(self.remaining_frames).unwrap_or(usize::MAX));
         if frames == 0 {
+            if self.remainder_bytes > 0 {
+                self.bytes.resize(self.remainder_bytes, 0);
+                read_data(&mut self.inner, &mut self.bytes)?;
+                self.remainder_bytes = 0;
+            }
             return Ok(0);
         }
         self.bytes.resize(frames * frame_bytes, 0);
-        self.inner.read_exact(&mut self.bytes).map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                Error::Truncated
-            } else {
-                Error::Io(error)
-            }
-        })?;
+        read_data(&mut self.inner, &mut self.bytes)?;
         convert(self.spec.format, &self.bytes, &mut out[..frames * channels]);
         self.remaining_frames -= frames as u64;
         Ok(frames)
@@ -220,6 +221,16 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
         ));
     }
     Ok((channels, sample_rate, format))
+}
+
+fn read_data(inner: &mut impl Read, buffer: &mut [u8]) -> Result<()> {
+    inner.read_exact(buffer).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            Error::Truncated
+        } else {
+            Error::Io(error)
+        }
+    })
 }
 
 fn read_header(inner: &mut impl Read, buffer: &mut [u8]) -> Result<()> {
