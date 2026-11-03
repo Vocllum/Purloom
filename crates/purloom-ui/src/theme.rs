@@ -1,0 +1,63 @@
+use purloom_gfx::Color;
+
+use crate::{FontRole, TextStyle, Weight};
+
+pub const SHELL_BASE: Color = Color::rgb(0x0D, 0x0E, 0x10);
+pub const SHELL_INSET: Color = Color::rgb(0x08, 0x09, 0x0A);
+pub const SURFACE_PANEL: Color = Color::rgb(0x14, 0x16, 0x19);
+pub const SURFACE_RAISED: Color = Color::rgb(0x1A, 0x1D, 0x21);
+pub const SURFACE_HOVER: Color = Color::rgb(0x22, 0x26, 0x2B);
+pub const SURFACE_ACTIVE: Color = Color::rgb(0x2A, 0x2F, 0x35);
+pub const BORDER_SUBTLE: Color = Color::rgb(0x23, 0x26, 0x2B);
+pub const BORDER_STRONG: Color = Color::rgb(0x34, 0x39, 0x41);
+pub const TEXT_PRIMARY: Color = Color::rgb(0xE8, 0xEA, 0xED);
+pub const TEXT_SECONDARY: Color = Color::rgb(0xA2, 0xA8, 0xB0);
+pub const TEXT_MUTED: Color = Color::rgb(0x8A, 0x90, 0x99);
+pub const TEXT_DISABLED: Color = Color::rgb(0x68, 0x6E, 0x77);
+pub const ACCENT_SELECTION: Color = Color::rgb(0x4D, 0xA3, 0xF5);
+pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xE0, 0xA0, 0x63);
+pub const ACCENT_RECORD: Color = Color::rgb(0xE0, 0x6C, 0x75);
+pub const RAISED_TOP: Color = Color::rgb(0x1C, 0x20, 0x24);
+pub const RAISED_BOTTOM: Color = Color::rgb(0x17, 0x1A, 0x1E);
+
+pub const TRACK_DRUMS: Color = Color::rgb(0x7E, 0x9C, 0xB8);
+pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x8E, 0x9B, 0x88);
+pub const TRACK_GUITAR: Color = Color::rgb(0x9C, 0x8A, 0x64);
+pub const TRACK_VOCAL: Color = Color::rgb(0xA4, 0x81, 0x7D);
+pub const TRACK_TEXTURE: Color = Color::rgb(0x6F, 0x8C, 0x8F);
+pub const TRACK_MASTER: Color = Color::rgb(0xC4, 0xC8, 0xCB);
+
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_6: f32 = 24.0;
+
+pub const RADIUS_MARK: f32 = 2.0;
+pub const RADIUS_CONTROL: f32 = 4.0;
+pub const RADIUS_PANEL: f32 = 8.0;
+pub const RADIUS_WINDOW: f32 = 12.0;
+
+pub const CONTROL_COMPACT: f32 = 24.0;
+pub const CONTROL_STANDARD: f32 = 28.0;
+pub const CONTROL_PRIMARY: f32 = 32.0;
+
+pub const HOVER_SECONDS: f32 = 0.12;
+pub const PRESS_SECONDS: f32 = 0.08;
+
+const fn ui(size: f32, line_height: f32) -> TextStyle {
+    TextStyle {
+        size,
+        line_height,
+        role: FontRole::Ui,
+        weight: Weight::Regular,
+        tabular: false,
+    }
+}
+
+pub const TEXT_10: TextStyle = ui(10.0, 14.0);
+pub const TEXT_11: TextStyle = ui(11.0, 15.0);
+pub const TEXT_12: TextStyle = ui(12.0, 16.0);
+pub const TEXT_13: TextStyle = ui(13.0, 18.0);
+pub const TEXT_15: TextStyle = ui(15.0, 20.0);
+pub const TEXT_18: TextStyle = ui(18.0, 24.0);

@@ -4,6 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+purloom-canvas = { path = "../purloom-canvas" }
+purloom-core = { path = "../purloom-core" }
+purloom-engine = { path = "../purloom-engine" }
+purloom-gfx = { path = "../purloom-gfx" }
+purloom-ui = { path = "../purloom-ui" }
+
+[target.'cfg(windows)'.dependencies]
+softbuffer = "0.4"
+winit = "0.30"
+
 [[bin]]
 name = "purloom"
 path = "src/main.rs"

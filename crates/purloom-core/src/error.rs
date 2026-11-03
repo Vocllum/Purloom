@@ -14,6 +14,9 @@ pub enum InvariantViolation {
     SourceOffset,
     SourceRange,
     TrackOrder,
+    Tempo,
+    TempoMap,
+    Meter,
 }
 
 #[derive(Debug)]

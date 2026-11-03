@@ -1,0 +1,485 @@
+use std::f32::consts::PI;
+
+use purloom_gfx::{Color, Command, Point, Rect};
+
+use crate::layout::{inset, split_bottom, split_top};
+use crate::theme::{
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, HOVER_SECONDS,
+    PRESS_SECONDS, RADIUS_CONTROL, RADIUS_PANEL, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET,
+    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_PRIMARY,
+    TEXT_SECONDARY, TRACK_INSTRUMENTS,
+};
+use crate::{Interaction, TextStyle, Ui, WidgetId};
+
+pub const KNOB_DRAG_PIXELS: f32 = 200.0;
+pub const WHEEL_STEP: f32 = 0.01;
+pub const FINE_WHEEL_STEP: f32 = 0.001;
+pub const METER_FLOOR_DB: f32 = -60.0;
+pub const METER_CEILING_DB: f32 = 6.0;
+const DIAL_START: f32 = 0.75 * PI;
+const DIAL_SWEEP: f32 = 1.5 * PI;
+const HOVER_CHANNEL: u8 = 0;
+const PRESS_CHANNEL: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Recessed,
+    Base,
+    Raised,
+    Floating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Response {
+    pub hovered: bool,
+    pub active: bool,
+    pub clicked: bool,
+    /// Press on the widget; opens an undo group for the edits that follow.
+    pub drag_started: bool,
+    /// Release after a press on the widget; closes the undo group.
+    pub drag_ended: bool,
+    /// New normalized value in 0..=1.
+    pub changed: Option<f32>,
+}
+
+impl Response {
+    fn from(interaction: Interaction) -> Self {
+        Self {
+            hovered: interaction.hovered,
+            active: interaction.active,
+            clicked: interaction.clicked,
+            drag_started: interaction.pressed,
+            drag_ended: interaction.released,
+            changed: None,
+        }
+    }
+}
+
+/// A continuous parameter shown as a dial; values are normalized to 0..=1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Knob<'a> {
+    pub label: &'a str,
+    pub value: f32,
+    pub default: f32,
+    /// Draws the value arc from the centre, for pan-like parameters.
+    pub bipolar: bool,
+    /// Normalized range the modulated value sweeps.
+    pub modulation: Option<(f32, f32)>,
+    pub display: &'a str,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fader<'a> {
+    pub value: f32,
+    pub default: f32,
+    pub display: &'a str,
+    pub color: Color,
+}
+
+pub fn dial_angle(value: f32) -> f32 {
+    DIAL_START + value.clamp(0.0, 1.0) * DIAL_SWEEP
+}
+
+pub fn meter_fraction(level_db: f32) -> f32 {
+    if level_db.is_nan() {
+        return 0.0;
+    }
+    ((level_db - METER_FLOOR_DB) / (METER_CEILING_DB - METER_FLOOR_DB)).clamp(0.0, 1.0)
+}
+
+fn snapped(rect: Rect) -> Rect {
+    let (x, y) = (rect.x.round(), rect.y.round());
+    Rect::new(
+        x,
+        y,
+        (rect.right().round() - x).max(0.0),
+        (rect.bottom().round() - y).max(0.0),
+    )
+}
+
+fn adjust(value: f32, interaction: &Interaction, drag_pixels: f32, default: f32) -> Option<f32> {
+    let mut next = if interaction.double_clicked {
+        default
+    } else {
+        value - interaction.drag.y / drag_pixels
+    };
+    next += interaction.wheel
+        * if interaction.modifiers.shift {
+            FINE_WHEEL_STEP
+        } else {
+            WHEEL_STEP
+        };
+    let next = next.clamp(0.0, 1.0);
+    (next != value).then_some(next)
+}
+
+impl Ui {
+    pub fn panel(&mut self, rect: Rect, material: Material) {
+        let rect = snapped(rect);
+        let scene = self.scene();
+        match material {
+            Material::Recessed => {
+                scene.push(Command::Rect {
+                    rect,
+                    radius: RADIUS_CONTROL,
+                    color: SHELL_INSET,
+                });
+                let (top, _) = split_top(rect, 1.0);
+                let (bottom, _) = split_bottom(rect, 1.0);
+                scene.push(Command::Rect {
+                    rect: inset(top, RADIUS_CONTROL, 0.0),
+                    radius: 0.0,
+                    color: Color::rgb(255, 255, 255).with_alpha(0.04),
+                });
+                scene.push(Command::Rect {
+                    rect: inset(bottom, RADIUS_CONTROL, 0.0),
+                    radius: 0.0,
+                    color: Color::rgb(0, 0, 0).with_alpha(0.5),
+                });
+            }
+            Material::Base => {
+                scene.push(Command::Rect {
+                    rect,
+                    radius: RADIUS_PANEL,
+                    color: SURFACE_PANEL,
+                });
+                scene.push(Command::Outline {
+                    rect,
+                    radius: RADIUS_PANEL,
+                    width: 1.0,
+                    color: BORDER_SUBTLE,
+                });
+            }
+            Material::Raised => raised(scene, rect, RAISED_TOP, RAISED_BOTTOM),
+            Material::Floating => {
+                for layer in 1..=8 {
+                    let spread = 3.0 * layer as f32;
+                    let shadow = Rect::new(
+                        rect.x - spread,
+                        rect.y + 20.0 - spread,
+                        rect.width + 2.0 * spread,
+                        rect.height + 2.0 * spread,
+                    );
+                    scene.push(Command::Rect {
+                        rect: shadow,
+                        radius: RADIUS_PANEL + spread,
+                        color: Color::rgb(0, 0, 0).with_alpha(0.45 / 8.0),
+                    });
+                }
+                scene.push(Command::Rect {
+                    rect,
+                    radius: RADIUS_PANEL,
+                    color: SURFACE_RAISED,
+                });
+                scene.push(Command::Outline {
+                    rect,
+                    radius: RADIUS_PANEL,
+                    width: 1.0,
+                    color: BORDER_STRONG,
+                });
+            }
+        }
+    }
+
+    /// One line, cut with an ellipsis to the rect width and centred vertically.
+    pub fn label(&mut self, rect: Rect, text: &str, style: TextStyle, color: Color, align: Align) {
+        let (scene, system) = self.parts();
+        let layout = system.truncated(text, style, rect.width.max(0.0));
+        let x = match align {
+            Align::Start => rect.x,
+            Align::Center => rect.x + (rect.width - layout.width()) / 2.0,
+            Align::End => rect.right() - layout.width(),
+        };
+        let y = rect.y + (rect.height - layout.height()) / 2.0;
+        system.draw(scene, &layout, Point::new(x.round(), y.round()), color);
+    }
+
+    pub fn button(&mut self, id: WidgetId, rect: Rect, label: &str) -> Response {
+        let interaction = self.interact(id, rect);
+        let (hover, press) = self.feedback(id, &interaction);
+        let rect = snapped(rect);
+        let top = RAISED_TOP
+            .mix(SURFACE_HOVER, hover)
+            .mix(SHELL_INSET, 0.03 * press);
+        let bottom = RAISED_BOTTOM
+            .mix(SURFACE_HOVER, hover)
+            .mix(SHELL_INSET, 0.03 * press);
+        raised(self.scene(), rect, top, bottom);
+        let content = Rect::new(rect.x, rect.y + press.round(), rect.width, rect.height);
+        self.label(
+            inset(content, 8.0, 0.0),
+            label,
+            TEXT_12.medium(),
+            TEXT_PRIMARY,
+            Align::Center,
+        );
+        Response::from(interaction)
+    }
+
+    pub fn toggle(&mut self, id: WidgetId, rect: Rect, label: &str, on: bool) -> Response {
+        let interaction = self.interact(id, rect);
+        let (hover, press) = self.feedback(id, &interaction);
+        let rect = snapped(rect);
+        let base = if on { SURFACE_ACTIVE } else { RAISED_BOTTOM };
+        let fill = base
+            .mix(SURFACE_HOVER, hover)
+            .mix(SHELL_INSET, 0.03 * press);
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect,
+            radius: RADIUS_CONTROL,
+            color: fill,
+        });
+        scene.push(Command::Outline {
+            rect,
+            radius: RADIUS_CONTROL,
+            width: 1.0,
+            color: BORDER_SUBTLE,
+        });
+        if on {
+            scene.push(Command::Rect {
+                rect: Rect::new(
+                    rect.x + 4.0,
+                    rect.y + 6.0,
+                    3.0,
+                    (rect.height - 12.0).max(0.0),
+                ),
+                radius: 1.5,
+                color: ACCENT_SELECTION,
+            });
+        }
+        let color = if on { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        self.label(
+            inset(rect, 12.0, 0.0),
+            label,
+            TEXT_12.medium(),
+            color,
+            Align::Center,
+        );
+        Response::from(interaction)
+    }
+
+    pub fn knob(&mut self, id: WidgetId, rect: Rect, knob: &Knob) -> Response {
+        let interaction = self.interact(id, rect);
+        let (hover, _) = self.feedback(id, &interaction);
+        let mut response = Response::from(interaction);
+        response.changed = adjust(knob.value, &interaction, KNOB_DRAG_PIXELS, knob.default);
+        let value = response.changed.unwrap_or(knob.value);
+
+        let line = TEXT_11.line_height;
+        let (text, dial_area) = split_bottom(rect, 2.0 * line);
+        let diameter = dial_area.width.min(dial_area.height).max(0.0);
+        let center = Point::new(
+            (dial_area.center().x).round(),
+            (dial_area.y + diameter / 2.0).round(),
+        );
+        let radius = (diameter / 2.0 - 4.0).max(0.0);
+        let scene = self.scene();
+        scene.push(Command::Arc {
+            center,
+            radius,
+            start: DIAL_START,
+            sweep: DIAL_SWEEP,
+            width: 3.0,
+            color: BORDER_STRONG,
+        });
+        let origin = if knob.bipolar { 0.5 } else { 0.0 };
+        scene.push(Command::Arc {
+            center,
+            radius,
+            start: dial_angle(origin),
+            sweep: dial_angle(value) - dial_angle(origin),
+            width: 3.0,
+            color: knob.color,
+        });
+        if let Some((low, high)) = knob.modulation {
+            scene.push(Command::Arc {
+                center,
+                radius: radius + 3.5,
+                start: dial_angle(low),
+                sweep: dial_angle(high) - dial_angle(low),
+                width: 1.5,
+                color: knob.color.with_alpha(0.6),
+            });
+        }
+        let body = (radius - 5.0).max(0.0);
+        scene.push(Command::Circle {
+            center,
+            radius: body,
+            color: BORDER_SUBTLE.mix(BORDER_STRONG, hover),
+        });
+        scene.push(Command::Circle {
+            center,
+            radius: (body - 1.0).max(0.0),
+            color: SURFACE_RAISED.mix(SURFACE_HOVER, hover),
+        });
+        let angle = dial_angle(value);
+        let reach = (body - 3.0).max(0.0);
+        scene.push(Command::Line {
+            from: Point::new(
+                center.x + angle.cos() * reach * 0.35,
+                center.y + angle.sin() * reach * 0.35,
+            ),
+            to: Point::new(
+                center.x + angle.cos() * reach,
+                center.y + angle.sin() * reach,
+            ),
+            width: 2.0,
+            color: TEXT_PRIMARY,
+        });
+
+        let (label_row, value_row) = split_top(text, line);
+        let emphasis = if response.hovered || response.active {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        self.label(
+            label_row,
+            knob.label,
+            TEXT_11,
+            TEXT_SECONDARY,
+            Align::Center,
+        );
+        self.label(
+            value_row,
+            knob.display,
+            TEXT_11.mono(),
+            emphasis,
+            Align::Center,
+        );
+        response
+    }
+
+    pub fn fader(&mut self, id: WidgetId, rect: Rect, fader: &Fader) -> Response {
+        let interaction = self.interact(id, rect);
+        let (hover, _) = self.feedback(id, &interaction);
+        let (value_row, track_area) = split_bottom(rect, TEXT_11.line_height + 4.0);
+        let track_area = inset(track_area, 0.0, 6.0);
+        let mut response = Response::from(interaction);
+        response.changed = adjust(
+            fader.value,
+            &interaction,
+            track_area.height.max(1.0),
+            fader.default,
+        );
+        let value = response.changed.unwrap_or(fader.value);
+        let slot = snapped(Rect::new(
+            track_area.center().x - 2.0,
+            track_area.y,
+            4.0,
+            track_area.height,
+        ));
+        let level_y = track_area.bottom() - value * track_area.height;
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect: slot,
+            radius: 2.0,
+            color: SHELL_INSET,
+        });
+        scene.push(Command::Rect {
+            rect: Rect::new(slot.x, level_y, slot.width, slot.bottom() - level_y),
+            radius: 2.0,
+            color: fader.color,
+        });
+        let thumb = snapped(Rect::new(
+            track_area.center().x - 11.0,
+            level_y - 5.0,
+            22.0,
+            10.0,
+        ));
+        raised(
+            scene,
+            thumb,
+            RAISED_TOP.mix(SURFACE_HOVER, hover),
+            RAISED_BOTTOM.mix(SURFACE_HOVER, hover),
+        );
+        scene.push(Command::Rect {
+            rect: Rect::new(
+                thumb.x + 5.0,
+                thumb.center().y - 0.5,
+                thumb.width - 10.0,
+                1.0,
+            ),
+            radius: 0.0,
+            color: TEXT_SECONDARY,
+        });
+        self.label(
+            value_row,
+            fader.display,
+            TEXT_11.mono(),
+            TEXT_SECONDARY,
+            Align::Center,
+        );
+        response
+    }
+
+    /// Stereo peak meter; levels in dBFS.
+    pub fn meter(&mut self, rect: Rect, levels_db: [f32; 2]) {
+        let rect = snapped(rect);
+        let width = ((rect.width - 2.0) / 2.0).floor().max(1.0);
+        let scene = self.scene();
+        for (channel, level) in levels_db.into_iter().enumerate() {
+            let bar = Rect::new(
+                rect.x + channel as f32 * (width + 2.0),
+                rect.y,
+                width,
+                rect.height,
+            );
+            scene.push(Command::Rect {
+                rect: bar,
+                radius: 1.0,
+                color: SHELL_INSET,
+            });
+            let mut drawn = 0.0;
+            for (until_db, color) in [
+                (-6.0, TRACK_INSTRUMENTS),
+                (0.0, ACCENT_PLAYHEAD),
+                (METER_CEILING_DB, ACCENT_RECORD),
+            ] {
+                let top = meter_fraction(level.min(until_db));
+                if top > drawn {
+                    let from = bar.bottom() - top * bar.height;
+                    let to = bar.bottom() - drawn * bar.height;
+                    scene.push(Command::Rect {
+                        rect: Rect::new(bar.x, from, bar.width, to - from),
+                        radius: 0.0,
+                        color,
+                    });
+                    drawn = top;
+                }
+            }
+        }
+    }
+
+    fn feedback(&mut self, id: WidgetId, interaction: &Interaction) -> (f32, f32) {
+        let hover_target = if interaction.hovered { 1.0 } else { 0.0 };
+        let press_target = if interaction.active { 1.0 } else { 0.0 };
+        (
+            self.ease(id, HOVER_CHANNEL, hover_target, HOVER_SECONDS),
+            self.ease(id, PRESS_CHANNEL, press_target, PRESS_SECONDS),
+        )
+    }
+}
+
+fn raised(scene: &mut purloom_gfx::Scene, rect: Rect, top: Color, bottom: Color) {
+    scene.push(Command::Rect {
+        rect: Rect::new(rect.x, rect.y + 1.0, rect.width, rect.height),
+        radius: RADIUS_CONTROL,
+        color: Color::rgb(0, 0, 0).with_alpha(0.5),
+    });
+    scene.push(Command::Gradient {
+        rect,
+        radius: RADIUS_CONTROL,
+        top,
+        bottom,
+    });
+}

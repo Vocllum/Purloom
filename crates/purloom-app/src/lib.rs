@@ -1,4 +1,24 @@
-//! Purloom Studio application stub; windowing and rendering are planned.
+mod chain_state;
+mod compile;
+mod demo;
+mod picture;
+#[cfg(windows)]
+mod shell;
+mod sketch;
+mod snapshot;
+mod wav;
+
+pub use chain_state::apply_chain_action;
+pub use compile::compile;
+pub use demo::{write_demo, DemoError, DemoReport};
+pub use picture::paint;
+#[cfg(windows)]
+pub use shell::{run_window, ShellError};
+pub use sketch::{demo_sketch, Layer, Sketch};
+pub use snapshot::{
+    render_device_chain, sample_chain, write_ui_snapshot, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH,
+};
+pub use wav::encode_wav;
 
 /// The application version from the package manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
