@@ -1,4 +1,13 @@
-//! Realtime mixer and snapshot exchange stub.
+mod engine;
+mod offline;
+mod plan;
+mod processor;
+mod voice;
+
+pub use engine::{Engine, EngineConfig, EngineError};
+pub use offline::render_offline;
+pub use plan::{Instrument, PlanError, PlanNote, PlanTrack, RenderPlan};
+pub use processor::Processor;
 
 #[cfg(windows)]
 pub mod wasapi {

@@ -1,3 +1,56 @@
-fn main() {
-    println!("Purloom Studio {}", purloom_app::VERSION);
+use std::path::Path;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {
+            println!("Purloom Studio {}", purloom_app::VERSION);
+            ExitCode::SUCCESS
+        }
+        [command, dir] if command == "demo" => match purloom_app::write_demo(Path::new(dir)) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("demo failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        [command, dir] if command == "ui-snapshot" => {
+            match purloom_app::write_ui_snapshot(Path::new(dir)) {
+                Ok(path) => {
+                    println!("picture: {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("ui snapshot failed: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        [command] if command == "window" => window(),
+        _ => {
+            eprintln!("usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | window]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn window() -> ExitCode {
+    match purloom_app::run_window() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("window failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn window() -> ExitCode {
+    eprintln!("the window shell is built for Windows only");
+    ExitCode::from(2)
 }

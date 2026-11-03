@@ -3,3 +3,6 @@ name = "purloom-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+rtrb = "0.3"
