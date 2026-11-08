@@ -58,7 +58,10 @@ fn parameter_conversion_never_allocates_or_frees() {
         let input = Normalized::new((frame % 1001) as f32 / 1000.0).unwrap();
         for parameter in [parameter, linear] {
             let value = std::hint::black_box(parameter).denormalize(input);
-            sum += parameter.normalize(std::hint::black_box(value)).unwrap().value();
+            sum += parameter
+                .normalize(std::hint::black_box(value))
+                .unwrap()
+                .value();
         }
     }
     COUNTING.store(false, Ordering::SeqCst);

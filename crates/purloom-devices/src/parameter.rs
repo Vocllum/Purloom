@@ -63,7 +63,9 @@ pub enum ParameterError {
 impl std::fmt::Display for ParameterError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidId => "parameter ID must be a nonempty ASCII name using letters, digits, '.', '_' or '-'",
+            Self::InvalidId => {
+                "parameter ID must be a nonempty ASCII name using letters, digits, '.', '_' or '-'"
+            }
             Self::NonFinite => "parameter values must be finite",
             Self::InvalidRange => "parameter minimum must be less than maximum",
             Self::InvalidDefault => "parameter default must lie within its range",

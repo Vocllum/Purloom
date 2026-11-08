@@ -42,25 +42,49 @@ fn invalid_descriptors_are_rejected_before_processing() {
         ParameterSpec::new(id, min, max, default, Unit::Unitless, curve, false)
     };
     for (min, max) in [(1.0, 1.0), (2.0, 1.0)] {
-        assert_eq!(make(min, max, min, Curve::Linear), Err(ParameterError::InvalidRange));
+        assert_eq!(
+            make(min, max, min, Curve::Linear),
+            Err(ParameterError::InvalidRange)
+        );
     }
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(make(value, 10.0, 5.0, Curve::Linear), Err(ParameterError::NonFinite));
-        assert_eq!(make(0.0, value, 5.0, Curve::Linear), Err(ParameterError::NonFinite));
-        assert_eq!(make(0.0, 10.0, value, Curve::Linear), Err(ParameterError::NonFinite));
+        assert_eq!(
+            make(value, 10.0, 5.0, Curve::Linear),
+            Err(ParameterError::NonFinite)
+        );
+        assert_eq!(
+            make(0.0, value, 5.0, Curve::Linear),
+            Err(ParameterError::NonFinite)
+        );
+        assert_eq!(
+            make(0.0, 10.0, value, Curve::Linear),
+            Err(ParameterError::NonFinite)
+        );
     }
     for default in [-1.0, 11.0] {
-        assert_eq!(make(0.0, 10.0, default, Curve::Linear), Err(ParameterError::InvalidDefault));
+        assert_eq!(
+            make(0.0, 10.0, default, Curve::Linear),
+            Err(ParameterError::InvalidDefault)
+        );
     }
     for min in [-1.0, 0.0] {
-        assert_eq!(make(min, 10.0, 1.0, Curve::Logarithmic), Err(ParameterError::InvalidLogRange));
+        assert_eq!(
+            make(min, 10.0, 1.0, Curve::Logarithmic),
+            Err(ParameterError::InvalidLogRange)
+        );
     }
 }
 
 #[test]
 fn linear_values_have_exact_endpoints_and_expected_midpoint() {
     let p = spec(Curve::Linear, -60.0, 12.0, -6.0);
-    for (value, expected) in [(-60.0, 0.0), (-24.0, 0.5), (12.0, 1.0), (-100.0, 0.0), (100.0, 1.0)] {
+    for (value, expected) in [
+        (-60.0, 0.0),
+        (-24.0, 0.5),
+        (12.0, 1.0),
+        (-100.0, 0.0),
+        (100.0, 1.0),
+    ] {
         let n = p.normalize(value).unwrap();
         assert_eq!(n.value(), expected);
         assert_eq!(p.denormalize(n), value.clamp(-60.0, 12.0));
@@ -89,7 +113,12 @@ fn both_curves_are_monotonic_and_round_trip_at_full_f32_dynamic_range() {
     for p in [
         spec(Curve::Linear, -f32::MAX, f32::MAX, 0.0),
         spec(Curve::Logarithmic, f32::MIN_POSITIVE, f32::MAX, 1.0),
-        spec(Curve::Logarithmic, f32::from_bits(1), f32::from_bits(100), f32::from_bits(50)),
+        spec(
+            Curve::Logarithmic,
+            f32::from_bits(1),
+            f32::from_bits(100),
+            f32::from_bits(50),
+        ),
     ] {
         let mut previous = p.denormalize(Normalized::new(0.0).unwrap());
         for i in 0..=1000 {
@@ -98,7 +127,11 @@ fn both_curves_are_monotonic_and_round_trip_at_full_f32_dynamic_range() {
             assert!(value.is_finite() && value >= previous);
             let back = p.normalize(value).unwrap().value();
             let tolerance = if value.is_subnormal() { 0.11 } else { 2e-6 };
-            assert!((back - n.value()).abs() < tolerance, "{value}: {back} vs {}", n.value());
+            assert!(
+                (back - n.value()).abs() < tolerance,
+                "{value}: {back} vs {}",
+                n.value()
+            );
             previous = value;
         }
     }
