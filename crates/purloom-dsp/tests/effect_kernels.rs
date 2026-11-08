@@ -1,5 +1,6 @@
 use purloom_dsp::{
-    apply_gain, Allpass, Biquad, BiquadCoefficients, Comb, GainComputer, PeakFollower, WetDry,
+    apply_gain, Adsr, Allpass, Biquad, BiquadCoefficients, Comb, Compressor, DelayLine,
+    GainComputer, Lfo, OnePole, Oscillator, PeakFollower, PeakingEq, Svf, WetDry,
 };
 
 fn near(actual: f32, expected: f32) {
@@ -292,11 +293,11 @@ fn follower_invalid_rates_use_48khz_attack_and_release() {
 }
 
 #[test]
-fn follower_positive_rates_preserve_hz_with_one_hz_minimum() {
+fn follower_positive_rates_preserve_hz_without_clamping() {
     for rate in [0.5_f32, 1.0, 32.0, 44_100.0, 48_000.0, 96_000.0] {
         let mut follower = PeakFollower::new();
         follower.set(10.0, 20.0, rate);
-        let expected = 1.0 - 0.001_f64.powf(1.0 / (10.0 * f64::from(rate.max(1.0))));
+        let expected = 1.0 - 0.001_f64.powf(1.0 / (10.0 * f64::from(rate)));
         let actual = follower.process(1.0);
         assert!(
             (f64::from(actual) - expected).abs() < 6e-8,
@@ -324,5 +325,157 @@ fn feedback_kernels_nonfinite_samples_match_zero_without_poisoning_history() {
             assert_eq!(comb.process(0.0), zero_comb.process(0.0));
             assert_eq!(allpass.process(0.0), zero_allpass.process(0.0));
         }
+    }
+}
+
+#[test]
+fn delay_line_sanitizes_nonfinite_writes_before_and_after_clear() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for clear in [false, true] {
+            let mut line = DelayLine::new(8);
+            for sample in [1.0, -0.5, 0.25, 0.0] {
+                line.push(sample);
+            }
+            if clear {
+                line.clear();
+            }
+            let mut zero = line.clone();
+            line.push(invalid);
+            zero.push(0.0);
+            for _ in 0..32 {
+                for delay in [0.0, 0.5, 1.0, 2.5, 8.0] {
+                    let actual = line.read(delay);
+                    assert!(
+                        actual.is_finite(),
+                        "invalid={invalid}, clear={clear}, delay={delay}"
+                    );
+                    assert_eq!(actual, zero.read(delay));
+                }
+                line.push(0.0);
+                zero.push(0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn feedback_kernels_sanitize_nonfinite_samples_after_reset() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut comb = Comb::new(8);
+        comb.set(3.0, 0.7, 0.3);
+        let mut allpass = Allpass::new(8);
+        allpass.set(3, 0.7);
+        for reset in [false, true] {
+            comb.process(1.0);
+            allpass.process(1.0);
+            if reset {
+                comb.reset();
+                allpass.reset();
+            }
+            for n in 0..128 {
+                let sample = if n == 0 { invalid } else { 0.0 };
+                assert!(
+                    comb.process(sample).is_finite(),
+                    "comb invalid={invalid} reset={reset} n={n}"
+                );
+                assert!(
+                    allpass.process(sample).is_finite(),
+                    "allpass invalid={invalid} reset={reset} n={n}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn all_rate_consumers_default_invalid_rates_to_48khz() {
+    for rate in [
+        0.0,
+        -0.0,
+        -1.0,
+        -48_000.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let mut oscillator = Oscillator::default();
+        let mut oscillator_ref = oscillator;
+        oscillator.set_frequency(440.0, rate);
+        oscillator_ref.set_frequency(440.0, 48_000.0);
+        assert_eq!(oscillator, oscillator_ref, "oscillator rate={rate}");
+        let mut lfo = Lfo::new(42);
+        let mut lfo_ref = lfo;
+        lfo.set_rate(2.0, rate);
+        lfo_ref.set_rate(2.0, 48_000.0);
+        assert_eq!(lfo, lfo_ref, "lfo rate={rate}");
+        let mut adsr = Adsr::default();
+        let mut adsr_ref = adsr;
+        adsr.set(0.01, 0.1, 0.7, 0.2, rate);
+        adsr_ref.set(0.01, 0.1, 0.7, 0.2, 48_000.0);
+        assert_eq!(adsr, adsr_ref, "adsr rate={rate}");
+        assert_eq!(
+            OnePole::new(0.01, rate, 0.0),
+            OnePole::new(0.01, 48_000.0, 0.0),
+            "onepole rate={rate}"
+        );
+        let mut svf = Svf::default();
+        let mut svf_ref = svf;
+        svf.set(1000.0, 0.7, rate);
+        svf_ref.set(1000.0, 0.7, 48_000.0);
+        assert_eq!(svf, svf_ref, "svf rate={rate}");
+        assert_eq!(
+            BiquadCoefficients::peaking(3000.0, 1.0, 12.0, rate),
+            BiquadCoefficients::peaking(3000.0, 1.0, 12.0, 48_000.0),
+            "biquad rate={rate}"
+        );
+        let mut follower = PeakFollower::new();
+        let mut follower_ref = follower;
+        follower.set(0.01, 0.1, rate);
+        follower_ref.set(0.01, 0.1, 48_000.0);
+        assert_eq!(follower, follower_ref, "follower rate={rate}");
+        let mut compressor = Compressor::new();
+        let mut compressor_ref = compressor;
+        compressor.set(-12.0, 4.0, 0.01, 0.1, 6.0, rate);
+        compressor_ref.set(-12.0, 4.0, 0.01, 0.1, 6.0, 48_000.0);
+        let mut eq = PeakingEq::new();
+        let mut eq_ref = eq;
+        eq.set(3000.0, 1.0, 12.0, rate);
+        eq_ref.set(3000.0, 1.0, 12.0, 48_000.0);
+        for _ in 0..128 {
+            assert_eq!(compressor.process(0.75), compressor_ref.process(0.75));
+            assert_eq!(eq.process(0.75), eq_ref.process(0.75));
+        }
+    }
+}
+
+#[test]
+fn filter_frequency_bounds_remain_valid_at_positive_low_sample_rates() {
+    for rate in [0.5_f32, 1.0, 16.0, 32.0] {
+        let mut svf = Svf::default();
+        svf.set(1000.0, 0.7, rate);
+        let mut biquad = Biquad::new();
+        biquad.set_coefficients(BiquadCoefficients::peaking(1000.0, 0.7, 6.0, rate));
+        for n in 0..128 {
+            let input = if n == 0 { 1.0 } else { 0.0 };
+            let output = svf.process(input);
+            assert!(output.low.is_finite() && output.band.is_finite() && output.high.is_finite());
+            assert!(biquad.process(input).is_finite());
+        }
+    }
+}
+
+#[test]
+fn comb_damping_state_recovers_from_nonfinite_arithmetic_before_and_after_reset() {
+    let mut comb = Comb::new(8);
+    comb.set(1.0, 0.5, 0.5);
+    for reset in [false, true] {
+        if reset {
+            comb.reset();
+        }
+        for input in [f32::MAX, -f32::MAX * 0.25, -f32::MAX * 0.9, 0.0] {
+            assert!(comb.process(input).is_finite());
+        }
+        assert_eq!(comb.process(1.0), 0.0);
+        assert_eq!(comb.process(0.0), 1.0);
     }
 }

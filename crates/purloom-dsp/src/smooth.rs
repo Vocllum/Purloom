@@ -61,6 +61,7 @@ pub struct OnePole {
 
 impl OnePole {
     pub fn new(time: f32, sample_rate: f32, initial: f32) -> Self {
+        let sample_rate = crate::sample_rate::validated(sample_rate);
         let samples = time * sample_rate;
         let coefficient = if samples > 0.0 {
             (-1.0 / samples).exp()

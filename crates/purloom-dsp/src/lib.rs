@@ -11,6 +11,7 @@ mod lfo;
 mod mix;
 mod oscillator;
 mod reverb;
+mod sample_rate;
 mod smooth;
 mod units;
 

@@ -45,6 +45,7 @@ impl Lfo {
     }
 
     pub fn set_rate(&mut self, hz: f32, sample_rate: f32) {
+        let sample_rate = crate::sample_rate::validated(sample_rate);
         self.increment = (hz.max(0.0) / sample_rate).min(0.5);
     }
 

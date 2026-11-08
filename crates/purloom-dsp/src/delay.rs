@@ -23,7 +23,7 @@ impl DelayLine {
 
     pub fn push(&mut self, input: f32) {
         self.write = (self.write + 1) % self.buffer.len();
-        self.buffer[self.write] = input;
+        self.buffer[self.write] = crate::dynamics::finite(input, 0.0);
     }
 
     /// Sample written `delay` pushes ago, clamped to 0..=max_delay.

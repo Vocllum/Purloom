@@ -31,7 +31,7 @@ impl Comb {
     }
     pub fn process(&mut self, input: f32) -> f32 {
         let delayed = self.line.read(self.delay - 1.0);
-        self.filtered = delayed + (self.filtered - delayed) * self.damping;
+        self.filtered = finite(delayed + (self.filtered - delayed) * self.damping, 0.0);
         self.line.push(finite(
             finite(input, 0.0) + self.filtered * self.feedback,
             0.0,

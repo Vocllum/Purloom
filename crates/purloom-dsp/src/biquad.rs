@@ -37,8 +37,9 @@ impl BiquadCoefficients {
 
     /// RBJ Audio EQ Cookbook peaking coefficients; invalid/unrepresentable results fall back to unity.
     pub fn peaking(frequency: f32, q: f32, gain_db: f32, sample_rate: f32) -> Self {
-        let rate = f64::from(finite(sample_rate, 48_000.0).max(32.0));
-        let frequency = f64::from(finite(frequency, 1_000.0)).clamp(10.0, 0.49 * rate);
+        let rate = f64::from(crate::sample_rate::validated(sample_rate));
+        let frequency =
+            f64::from(finite(frequency, 1_000.0)).clamp(10.0_f64.min(0.49 * rate), 0.49 * rate);
         let q = f64::from(finite(q, 0.707).clamp(0.1, 40.0));
         let a = 10f64.powf(f64::from(finite(gain_db, 0.0).clamp(-120.0, 120.0)) / 40.0);
         let (sin, cos) = (std::f64::consts::TAU * frequency / rate).sin_cos();
