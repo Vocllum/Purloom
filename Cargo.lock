@@ -1274,6 +1274,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "purloom-devices"
+version = "0.1.0"
+dependencies = [
+ "purloom-dsp",
+]
+
+[[package]]
 name = "purloom-dsp"
 version = "0.1.0"
 

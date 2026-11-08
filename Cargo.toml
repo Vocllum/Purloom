@@ -5,6 +5,7 @@ members = [
     "crates/purloom-engine",
     "crates/purloom-canvas",
     "crates/purloom-dsp",
+    "crates/purloom-devices",
     "crates/purloom-gfx",
     "crates/purloom-ui",
     "crates/purloom-app",
