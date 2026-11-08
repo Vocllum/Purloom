@@ -177,7 +177,14 @@ fn allpass_impulse_energy_is_unity() {
     let energy: f64 = (0..300)
         .map(|n| f64::from(filter.process(if n == 0 { 1.0 } else { 0.0 })).powi(2))
         .sum();
-    assert!((energy - 1.0).abs() < 1e-6, "energy={energy}");
+    let feedback = f64::from(0.7_f32);
+    let captured_echoes = (300 - 1) / 3;
+    let omitted_energy = (1.0 - feedback * feedback) * feedback.powi(2 * captured_echoes);
+    assert!(omitted_energy < 1e-30);
+    assert!(
+        (energy - (1.0 - omitted_energy)).abs() < 1e-6,
+        "energy={energy}, omitted_energy={omitted_energy}"
+    );
 }
 
 #[test]
@@ -205,6 +212,52 @@ fn invalid_kernel_controls_have_finite_fallbacks() {
         for _ in 0..8 {
             assert!(comb.process(invalid).is_finite());
             assert!(allpass.process(invalid).is_finite());
+        }
+    }
+}
+
+#[test]
+fn allpass_frequency_magnitude_and_phase_match_analytic_transfer() {
+    let samples = 12_000;
+    for delay in [1, 3, 7] {
+        for feedback in [-0.7_f32, 0.7, 0.99] {
+            let mut filter = Allpass::new(8);
+            filter.set(delay, feedback);
+            let impulse: Vec<f64> = (0..samples)
+                .map(|n| f64::from(filter.process(if n == 0 { 1.0 } else { 0.0 })))
+                .collect();
+            let g = f64::from(feedback);
+            let echoes = (samples - 1) / delay;
+            let omitted_energy = (1.0 - g * g) * g.powi(2 * echoes as i32);
+            assert!(omitted_energy < 1e-15);
+            for frequency in [0.0, 0.03125, 0.125, 0.333, 0.49] {
+                let omega = std::f64::consts::TAU * frequency;
+                let (sine, cosine) = (-omega * delay as f64).sin_cos();
+                let denominator_re = 1.0 - g * cosine;
+                let denominator_im = -g * sine;
+                let norm = denominator_re.powi(2) + denominator_im.powi(2);
+                let expected_re = ((cosine - g) * denominator_re + sine * denominator_im) / norm;
+                let expected_im = (sine * denominator_re - (cosine - g) * denominator_im) / norm;
+                let (actual_re, actual_im) =
+                    impulse
+                        .iter()
+                        .enumerate()
+                        .fold((0.0, 0.0), |(re, im), (n, value)| {
+                            let (sin, cos) = (-omega * n as f64).sin_cos();
+                            (re + value * cos, im + value * sin)
+                        });
+                let magnitude = actual_re.hypot(actual_im);
+                let phase_error = (actual_im * expected_re - actual_re * expected_im)
+                    .atan2(actual_re * expected_re + actual_im * expected_im);
+                assert!(
+                    (magnitude - 1.0).abs() < 2e-5,
+                    "D={delay} g={feedback} f={frequency} magnitude={magnitude}"
+                );
+                assert!(
+                    phase_error.abs() < 2e-5,
+                    "D={delay} g={feedback} f={frequency} phase_error={phase_error}"
+                );
+            }
         }
     }
 }
