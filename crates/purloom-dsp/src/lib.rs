@@ -1,9 +1,14 @@
+mod allpass;
+mod biquad;
+mod comb;
 mod compressor;
 mod delay;
+mod dynamics;
 mod envelope;
 mod eq;
 mod filter;
 mod lfo;
+mod mix;
 mod oscillator;
 mod reverb;
 mod smooth;
@@ -19,3 +24,9 @@ pub use oscillator::{Oscillator, Waveform};
 pub use reverb::Reverb;
 pub use smooth::{OnePole, Ramp};
 pub use units::{db_to_gain, equal_power_pan, gain_to_db, midi_to_hz, SILENCE_DB};
+
+pub use allpass::Allpass;
+pub use biquad::{Biquad, BiquadCoefficients};
+pub use comb::Comb;
+pub use dynamics::{GainComputer, PeakFollower};
+pub use mix::{apply_gain, WetDry};

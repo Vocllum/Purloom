@@ -153,3 +153,26 @@ fn effects_reject_nothing_at_construction_and_stay_finite() {
         assert!(y.is_finite(), "non-finite at {}", n);
     }
 }
+
+#[test]
+fn compressor_composition_matches_exposed_kernels_and_below_threshold_makeup() {
+    use purloom_dsp::{apply_gain, GainComputer, PeakFollower};
+    let mut compressor = Compressor::new();
+    compressor.set(-12.0, 4.0, 0.01, 0.05, 6.0, RATE);
+    let mut follower = PeakFollower::new();
+    follower.set(0.01, 0.05, RATE);
+    let mut gain = GainComputer::new();
+    gain.set(-12.0, 4.0, 6.0);
+    for n in 0..8_000 {
+        let input = if n < 1_000 {
+            0.05
+        } else {
+            (n as f32 * 0.01).sin()
+        };
+        let expected = apply_gain(input, gain.process(follower.process(input)));
+        assert_eq!(compressor.process(input), expected);
+        if n < 1_000 {
+            assert!((expected - 0.05 * 10f32.powf(6.0 / 20.0)).abs() < 1e-6);
+        }
+    }
+}
