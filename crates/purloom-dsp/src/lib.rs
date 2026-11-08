@@ -1,15 +1,21 @@
+mod compressor;
 mod delay;
 mod envelope;
+mod eq;
 mod filter;
 mod lfo;
 mod oscillator;
+mod reverb;
 mod smooth;
 mod units;
 
+pub use compressor::Compressor;
 pub use delay::DelayLine;
 pub use envelope::{Adsr, AdsrStage};
+pub use eq::PeakingEq;
 pub use filter::{Svf, SvfOutput};
 pub use lfo::{Lfo, LfoShape};
 pub use oscillator::{Oscillator, Waveform};
+pub use reverb::Reverb;
 pub use smooth::{OnePole, Ramp};
 pub use units::{db_to_gain, equal_power_pan, gain_to_db, midi_to_hz, SILENCE_DB};

@@ -1,7 +1,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use purloom_dsp::{Adsr, DelayLine, Lfo, LfoShape, OnePole, Oscillator, Ramp, Svf, Waveform};
+use purloom_dsp::{
+    Adsr, Compressor, DelayLine, Lfo, LfoShape, OnePole, Oscillator, PeakingEq, Ramp, Reverb, Svf,
+    Waveform,
+};
 
 struct Counting;
 
@@ -40,6 +43,12 @@ fn processing_primitives_never_touches_the_heap() {
     let mut delay = DelayLine::new(48_000);
     let mut ramp = Ramp::new(0.0);
     let mut smoother = OnePole::new(0.02, rate, 0.0);
+    let mut compressor = Compressor::new();
+    let mut eq = PeakingEq::new();
+    let mut reverb = Reverb::new(48_000);
+    compressor.set(-18.0, 4.0, 0.005, 0.05, 0.0, rate);
+    eq.set(2_000.0, 0.7, 3.0, rate);
+    reverb.set(0.2, 0.7, 0.3, 0.8);
     lfo.set_rate(3.0, rate);
     envelope.set(0.001, 0.05, 0.4, 0.1, rate);
     let mut sum = 0.0;
@@ -61,7 +70,8 @@ fn processing_primitives_never_touches_the_heap() {
         let voice =
             filter.process(oscillator.next_sample(Waveform::Saw)).low * envelope.next_level();
         delay.push(voice);
-        sum += voice + 0.4 * delay.read(14_400.5);
+        let shaped = eq.process(compressor.process(voice));
+        sum += shaped + 0.4 * delay.read(14_400.5) + reverb.process(shaped);
     }
     COUNTING.store(false, Ordering::SeqCst);
 
