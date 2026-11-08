@@ -261,3 +261,68 @@ fn allpass_frequency_magnitude_and_phase_match_analytic_transfer() {
         }
     }
 }
+
+#[test]
+fn follower_invalid_rates_use_48khz_attack_and_release() {
+    for rate in [
+        0.0,
+        -0.0,
+        -1.0,
+        -48_000.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let mut follower = PeakFollower::new();
+        follower.set(0.01, 0.1, rate);
+        let attack = follower.process(1.0);
+        let expected_attack = 1.0 - 0.001_f64.powf(1.0 / (f64::from(0.01_f32) * 48_000.0));
+        assert!(
+            (f64::from(attack) - expected_attack).abs() < 6e-8,
+            "rate={rate} attack={attack} expected={expected_attack}"
+        );
+        let release = follower.process(0.0);
+        let expected_release =
+            f64::from(attack) * 0.001_f64.powf(1.0 / (f64::from(0.1_f32) * 48_000.0));
+        assert!(
+            (f64::from(release) - expected_release).abs() < 2e-9,
+            "rate={rate} release={release} expected={expected_release}"
+        );
+    }
+}
+
+#[test]
+fn follower_positive_rates_preserve_hz_with_one_hz_minimum() {
+    for rate in [0.5_f32, 1.0, 32.0, 44_100.0, 48_000.0, 96_000.0] {
+        let mut follower = PeakFollower::new();
+        follower.set(10.0, 20.0, rate);
+        let expected = 1.0 - 0.001_f64.powf(1.0 / (10.0 * f64::from(rate.max(1.0))));
+        let actual = follower.process(1.0);
+        assert!(
+            (f64::from(actual) - expected).abs() < 6e-8,
+            "rate={rate} actual={actual} expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn feedback_kernels_nonfinite_samples_match_zero_without_poisoning_history() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut comb = Comb::new(8);
+        comb.set(3.0, 0.7, 0.3);
+        let mut allpass = Allpass::new(8);
+        allpass.set(3, 0.7);
+        for sample in [1.0, -0.5, 0.25, 0.0] {
+            comb.process(sample);
+            allpass.process(sample);
+        }
+        let mut zero_comb = comb.clone();
+        let mut zero_allpass = allpass.clone();
+        assert_eq!(comb.process(invalid), zero_comb.process(0.0));
+        assert_eq!(allpass.process(invalid), zero_allpass.process(0.0));
+        for _ in 0..128 {
+            assert_eq!(comb.process(0.0), zero_comb.process(0.0));
+            assert_eq!(allpass.process(0.0), zero_allpass.process(0.0));
+        }
+    }
+}

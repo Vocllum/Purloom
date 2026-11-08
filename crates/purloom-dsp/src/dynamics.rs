@@ -12,7 +12,11 @@ impl PeakFollower {
 
     /// Times are seconds to settle 60 dB; rate is samples per second.
     pub fn set(&mut self, attack_seconds: f32, release_seconds: f32, sample_rate: f32) {
-        let rate = finite(sample_rate, 48_000.0).max(1.0);
+        let rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate.max(1.0)
+        } else {
+            48_000.0
+        };
         self.attack = coefficient(attack_seconds, rate);
         self.release = coefficient(release_seconds, rate);
     }
