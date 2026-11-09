@@ -1,27 +1,32 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use purloom_dsp::{Adsr, DelayLine, Lfo, LfoShape, OnePole, Oscillator, Ramp, Svf, Waveform};
 
 struct Counting;
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static EVENTS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static EVENTS: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
-// SAFETY: forwards every call to the system allocator unchanged and only adds an atomic counter.
+fn record_event() {
+    let _ = EVENTS.try_with(|events| {
+        if let Some(count) = events.get() {
+            events.set(Some(count + 1));
+        }
+    });
+}
+
+// SAFETY: forwards every call to the system allocator unchanged and only adds thread-local bookkeeping.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            EVENTS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_event();
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which System shares.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        if COUNTING.load(Ordering::Relaxed) {
-            EVENTS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_event();
         // SAFETY: `pointer` came from `alloc` above with the same layout, which used System.
         unsafe { System.dealloc(pointer, layout) }
     }
@@ -44,7 +49,7 @@ fn processing_primitives_never_touches_the_heap() {
     envelope.set(0.001, 0.05, 0.4, 0.1, rate);
     let mut sum = 0.0;
 
-    COUNTING.store(true, Ordering::SeqCst);
+    EVENTS.set(Some(0));
     for frame in 0..96_000u32 {
         if frame % 32 == 0 {
             let modulation = lfo.advance(32, LfoShape::SmoothRandom);
@@ -63,8 +68,10 @@ fn processing_primitives_never_touches_the_heap() {
         delay.push(voice);
         sum += voice + 0.4 * delay.read(14_400.5);
     }
-    COUNTING.store(false, Ordering::SeqCst);
+    lfo.set_rate(24_000.0, rate);
+    sum += lfo.advance(std::hint::black_box(u32::MAX), LfoShape::SmoothRandom);
+    let events = EVENTS.replace(None).unwrap();
 
-    assert_eq!(EVENTS.load(Ordering::SeqCst), 0);
+    assert_eq!(events, 0);
     assert!(sum.is_finite());
 }
