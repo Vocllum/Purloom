@@ -248,6 +248,63 @@ fn errors_display_and_convert_to_error_objects() {
 }
 
 #[test]
+fn error_messages_state_the_limit_the_route_and_the_cycle() {
+    let (_, nodes) = globals(3);
+    let cases = [
+        (
+            RoutingError::TooManyNodes,
+            "a routing plan holds at most 64 nodes",
+        ),
+        (
+            RoutingError::TooManyOutputs,
+            "a routing plan holds at most 256 outputs",
+        ),
+        (
+            RoutingError::TooManyRoutes,
+            "a routing plan holds at most 512 routes",
+        ),
+        (
+            RoutingError::UnknownNode,
+            "a route names a node this builder did not issue",
+        ),
+        (
+            RoutingError::UnknownOutput,
+            "a route names an output this builder did not issue",
+        ),
+        (RoutingError::InvalidSlot, "a node slot must be below 16"),
+        (
+            RoutingError::InvalidAmount,
+            "a route amount must be finite and within -1..=1",
+        ),
+        (
+            RoutingError::ScopeMismatch { route: 4 },
+            "route 4 would send a voice source to a global target",
+        ),
+        (
+            RoutingError::FanInExceeded {
+                target: node(nodes[1]),
+            },
+            "Node(NodeId(1), 0) receives more than 32 enabled routes",
+        ),
+        (
+            RoutingError::Cycle {
+                path: vec![nodes[0], nodes[2]],
+            },
+            "enabled routes form a cycle through nodes 0 -> 2 -> 0",
+        ),
+        (RoutingError::UnknownRoute, "no route exists at this index"),
+    ];
+    for (error, message) in cases {
+        assert_eq!(error.to_string(), message);
+    }
+    let error = graph(3, &[(0, 1), (1, 2), (2, 0)]).compile().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "enabled routes form a cycle through nodes 0 -> 1 -> 2 -> 0"
+    );
+}
+
+#[test]
 fn node_limit_is_exactly_max_nodes() {
     let mut builder = RoutingBuilder::new();
     for expected in 0..MAX_NODES {
