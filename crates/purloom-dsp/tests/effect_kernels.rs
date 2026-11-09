@@ -205,7 +205,7 @@ fn invalid_kernel_controls_have_finite_fallbacks() {
             invalid, invalid, invalid, invalid,
         ));
         near(biquad.process(invalid), 0.0);
-        assert!(BiquadCoefficients::new([invalid, 0.0, 0.0], [0.0, 0.0]).is_none());
+        assert!(BiquadCoefficients::new([f64::from(invalid), 0.0, 0.0], [0.0, 0.0]).is_none());
         let mut comb = Comb::new(0);
         comb.set(invalid, invalid, invalid);
         let mut allpass = Allpass::new(0);

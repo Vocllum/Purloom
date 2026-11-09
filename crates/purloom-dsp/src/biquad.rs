@@ -2,8 +2,8 @@ use crate::dynamics::finite;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BiquadCoefficients {
-    numerator: [f32; 3],
-    denominator: [f32; 2],
+    numerator: [f64; 3],
+    denominator: [f64; 2],
 }
 
 impl Default for BiquadCoefficients {
@@ -17,8 +17,8 @@ impl Default for BiquadCoefficients {
 
 impl BiquadCoefficients {
     /// Normalized denominator is 1 + a1 z^-1 + a2 z^-2; unstable or nonfinite values return None.
-    pub fn new(numerator: [f32; 3], denominator: [f32; 2]) -> Option<Self> {
-        let [a1, a2] = denominator.map(f64::from);
+    pub fn new(numerator: [f64; 3], denominator: [f64; 2]) -> Option<Self> {
+        let [a1, a2] = denominator;
         if !numerator
             .iter()
             .chain(denominator.iter())
@@ -50,9 +50,8 @@ impl BiquadCoefficients {
                 (1.0 + alpha * a) / a0,
                 -2.0 * cos / a0,
                 (1.0 - alpha * a) / a0,
-            ]
-            .map(|x| x as f32),
-            [-2.0 * cos / a0, (1.0 - alpha / a) / a0].map(|x| x as f32),
+            ],
+            [-2.0 * cos / a0, (1.0 - alpha / a) / a0],
         )
         .unwrap_or_default()
     }
@@ -61,8 +60,8 @@ impl BiquadCoefficients {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Biquad {
     coefficients: BiquadCoefficients,
-    inputs: [f32; 2],
-    outputs: [f32; 2],
+    inputs: [f64; 2],
+    outputs: [f64; 2],
 }
 
 impl Biquad {
@@ -77,17 +76,18 @@ impl Biquad {
         self.outputs = [0.0; 2];
     }
     pub fn process(&mut self, input: f32) -> f32 {
-        let input = finite(input, 0.0);
+        let input = f64::from(finite(input, 0.0));
         let [b0, b1, b2] = self.coefficients.numerator;
         let [a1, a2] = self.coefficients.denominator;
-        let output = finite(
-            b0 * input + b1 * self.inputs[0] + b2 * self.inputs[1]
-                - a1 * self.outputs[0]
-                - a2 * self.outputs[1],
-            0.0,
-        );
+        let computed = b0 * input + b1 * self.inputs[0] + b2 * self.inputs[1]
+            - a1 * self.outputs[0]
+            - a2 * self.outputs[1];
+        let (output, audio) = match computed as f32 {
+            rounded if rounded.is_finite() => (computed, rounded),
+            _ => (0.0, 0.0),
+        };
         self.inputs = [input, self.inputs[0]];
         self.outputs = [output, self.outputs[0]];
-        output
+        audio
     }
 }
