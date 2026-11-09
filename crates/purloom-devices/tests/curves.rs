@@ -27,6 +27,78 @@ fn next_float(value: f32) -> f32 {
     f32::from_bits(value.to_bits() + 1)
 }
 
+fn above(value: f32) -> f32 {
+    if value == 0.0 {
+        f32::from_bits(1)
+    } else if value > 0.0 {
+        f32::from_bits(value.to_bits() + 1)
+    } else {
+        f32::from_bits(value.to_bits() - 1)
+    }
+}
+
+fn below(value: f32) -> f32 {
+    -above(-value)
+}
+
+fn two_levels(min: f32, max: f32) -> ParameterSpec {
+    spec(Curve::Stepped { levels: 2 }, min, max, min)
+}
+
+fn pick(p: ParameterSpec, value: f32) -> f32 {
+    p.denormalize(p.normalize(value).unwrap())
+}
+
+fn decompose(value: f32) -> (i128, i32) {
+    let bits = value.to_bits();
+    let field = ((bits >> 23) & 0xff) as i32;
+    let fraction = i128::from(bits & 0x7f_ffff);
+    let (magnitude, exponent) = if field == 0 {
+        (fraction, -149)
+    } else {
+        (fraction | (1 << 23), field - 150)
+    };
+    (
+        if bits >> 31 == 1 {
+            -magnitude
+        } else {
+            magnitude
+        },
+        exponent,
+    )
+}
+
+fn is_nearer_to_lower(lower: f32, upper: f32, value: f32) -> Option<bool> {
+    let parts = [decompose(lower), decompose(upper), decompose(value)];
+    let nonzero = parts.iter().filter(|(magnitude, _)| *magnitude != 0);
+    let floor = nonzero.clone().map(|(_, exponent)| *exponent).min()?;
+    let ceiling = nonzero.map(|(_, exponent)| *exponent).max()?;
+    if ceiling - floor > 100 {
+        return None;
+    }
+    let scaled = |(magnitude, exponent): (i128, i32)| {
+        if magnitude == 0 {
+            0
+        } else {
+            magnitude << (exponent - floor)
+        }
+    };
+    Some(2 * scaled(parts[2]) < scaled(parts[0]) + scaled(parts[1]))
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+fn random_float(state: &mut u64, exponent_field: u32) -> f32 {
+    let random = next_random(state);
+    let sign = ((random >> 63) as u32) << 31;
+    f32::from_bits(sign | (exponent_field << 23) | ((random as u32) & 0x7f_ffff))
+}
+
 fn assert_copy<T: Copy>() {}
 
 #[test]
@@ -471,6 +543,101 @@ fn stepped_levels_must_stay_distinct_up_to_the_last_interval() {
         Curve::Stepped { levels: 3 }
     )
     .is_ok());
+}
+
+#[test]
+fn a_value_strictly_nearer_the_lower_level_is_never_rounded_into_a_tie() {
+    let tiny = 1e-20f32;
+    let negative_side = two_levels(-1.0, tiny);
+    assert_eq!(pick(negative_side, -0.5), -1.0);
+    assert_eq!(pick(negative_side, below(-0.5)), -1.0);
+    assert_eq!(pick(negative_side, above(-0.5)), tiny);
+    let positive_side = two_levels(tiny, 1.0);
+    assert_eq!(pick(positive_side, 0.5), tiny);
+    assert_eq!(pick(positive_side, below(0.5)), tiny);
+    assert_eq!(pick(positive_side, above(0.5)), 1.0);
+    let mirrored_negative = two_levels(-1.0, -tiny);
+    assert_eq!(pick(mirrored_negative, -0.5), -tiny);
+    assert_eq!(pick(mirrored_negative, below(-0.5)), -1.0);
+    let mirrored_positive = two_levels(-tiny, 1.0);
+    assert_eq!(pick(mirrored_positive, 0.5), 1.0);
+    assert_eq!(pick(mirrored_positive, below(0.5)), -tiny);
+}
+
+#[test]
+fn nearest_level_is_exact_between_the_largest_and_smallest_magnitudes() {
+    let smallest = f32::from_bits(1);
+    let half_max = f32::MAX / 2.0;
+    let from_subnormal = two_levels(smallest, f32::MAX);
+    assert_eq!(pick(from_subnormal, half_max), smallest);
+    assert_eq!(pick(from_subnormal, below(half_max)), smallest);
+    assert_eq!(pick(from_subnormal, above(half_max)), f32::MAX);
+    let to_subnormal = two_levels(-f32::MAX, smallest);
+    assert_eq!(pick(to_subnormal, -half_max), -f32::MAX);
+    assert_eq!(pick(to_subnormal, below(-half_max)), -f32::MAX);
+    assert_eq!(pick(to_subnormal, above(-half_max)), smallest);
+    let below_zero = two_levels(-f32::MAX, -smallest);
+    assert_eq!(pick(below_zero, -half_max), -smallest);
+    assert_eq!(pick(below_zero, below(-half_max)), -f32::MAX);
+}
+
+#[test]
+fn exact_ties_go_to_the_upper_level_at_every_scale() {
+    let symmetric = two_levels(-f32::MAX, f32::MAX);
+    assert_eq!(pick(symmetric, 0.0), f32::MAX);
+    assert_eq!(pick(symmetric, -0.0), f32::MAX);
+    assert_eq!(pick(symmetric, below(0.0)), -f32::MAX);
+    assert_eq!(pick(symmetric, above(0.0)), f32::MAX);
+    let three = spec(Curve::Stepped { levels: 3 }, -f32::MAX, f32::MAX, 0.0);
+    assert_eq!(pick(three, -f32::MAX / 2.0), 0.0);
+    assert_eq!(pick(three, below(-f32::MAX / 2.0)), -f32::MAX);
+    assert_eq!(pick(three, f32::MAX / 2.0), f32::MAX);
+    assert_eq!(pick(three, below(f32::MAX / 2.0)), 0.0);
+    let subnormal = two_levels(0.0, f32::from_bits(2));
+    assert_eq!(pick(subnormal, f32::from_bits(1)), f32::from_bits(2));
+    let ordinary = two_levels(3.0, 5.0);
+    assert_eq!(pick(ordinary, 4.0), 5.0);
+    assert_eq!(pick(ordinary, below(4.0)), 3.0);
+    assert_eq!(pick(ordinary, above(4.0)), 5.0);
+}
+
+#[test]
+fn nearest_level_agrees_with_exact_integer_arithmetic_for_wide_two_level_ranges() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut checked = 0;
+    for _ in 0..20_000 {
+        let anchor = 1 + (next_random(&mut state) % 150) as u32;
+        let subnormal = anchor < 60 && next_random(&mut state) % 8 == 0;
+        let gap = (next_random(&mut state) % if subnormal { 40 } else { 91 }) as u32;
+        let first = random_float(&mut state, anchor + gap);
+        let second = random_float(&mut state, if subnormal { 0 } else { anchor });
+        let (min, max) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        if min == max {
+            continue;
+        }
+        let p = two_levels(min, max);
+        let midpoint = ((f64::from(min) + f64::from(max)) / 2.0) as f32;
+        let mut candidate = below(below(midpoint));
+        for _ in 0..5 {
+            if candidate > min && candidate < max {
+                if let Some(lower) = is_nearer_to_lower(min, max, candidate) {
+                    let expected = if lower { min } else { max };
+                    assert_eq!(
+                        pick(p, candidate),
+                        expected,
+                        "{min:e}..={max:e} at {candidate:e}"
+                    );
+                    checked += 1;
+                }
+            }
+            candidate = above(candidate);
+        }
+    }
+    assert!(checked > 40_000, "{checked}");
 }
 
 #[test]

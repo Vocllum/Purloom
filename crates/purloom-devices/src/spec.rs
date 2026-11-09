@@ -27,6 +27,13 @@ fn canonical_zero(value: f32) -> f32 {
     }
 }
 
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let virtual_b = sum - a;
+    let error = (a - (sum - virtual_b)) + (b - virtual_b);
+    (sum, error)
+}
+
 impl ParameterSpec {
     /// A default must map back exactly: stepped defaults are levels, and no default rounds onto an endpoint it differs from.
     pub fn new(
@@ -209,9 +216,13 @@ impl ParameterSpec {
                 high = middle;
             }
         }
+        if low == 0 {
+            return 0;
+        }
         let lower = f64::from(self.level_value(u32::from(low - 1), intervals));
         let upper = f64::from(self.level_value(u32::from(low), intervals));
-        if f64::from(value) - lower < upper - f64::from(value) {
+        let (sum, error) = two_sum(lower, upper);
+        if (2.0 * f64::from(value) - sum) - error < 0.0 {
             low - 1
         } else {
             low

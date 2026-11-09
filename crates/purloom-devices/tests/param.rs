@@ -113,6 +113,17 @@ fn finite_raw_writes_clamp_to_the_range() {
 }
 
 #[test]
+fn actual_value_writes_pick_the_strictly_nearer_level_when_endpoints_differ_hugely_in_magnitude() {
+    let tiny = 1e-20f32;
+    let mut negative_side = Param::new(spec(Curve::Stepped { levels: 2 }, -1.0, tiny, -1.0, true));
+    negative_side.set_value(-0.5).unwrap();
+    assert_eq!(negative_side.value(), -1.0);
+    let mut positive_side = Param::new(spec(Curve::Stepped { levels: 2 }, tiny, 1.0, tiny, true));
+    positive_side.set_value(0.5).unwrap();
+    assert_eq!(positive_side.value(), tiny);
+}
+
+#[test]
 fn actual_value_writes_snap_stepped_values_and_keep_defaults_and_levels_exact() {
     let mut stepped = Param::new(mode());
     stepped.set_value(-1.49).unwrap();
