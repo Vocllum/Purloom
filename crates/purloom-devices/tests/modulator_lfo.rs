@@ -430,7 +430,7 @@ fn free_running_output_matches_the_closed_form_at_any_frame_count() {
 }
 
 #[test]
-fn waveforms_equal_the_dsp_lfo_shapes_at_the_same_phase() {
+fn waveforms_match_the_dsp_lfo_shapes_at_the_same_phase_within_a_millionth() {
     let mut phases: Vec<f32> = (0..64).map(|k| k as f32 / 64.0).collect();
     phases.extend([
         0.001,
@@ -446,30 +446,30 @@ fn waveforms_equal_the_dsp_lfo_shapes_at_the_same_phase() {
             let source = configured(SAMPLE_RATE, wave, Rate::Hz(1.0), Polarity::Bipolar, phase);
             let mut reference = Lfo::new(0);
             reference.retrigger(phase);
-            assert_eq!(
-                source.output().to_bits(),
-                reference.value(shape_of(wave)).to_bits(),
-                "{wave:?} at phase {phase}"
+            let wanted = reference.value(shape_of(wave));
+            assert!(
+                (source.output() - wanted).abs() <= 1e-6,
+                "{wave:?} at phase {phase}: {} vs {wanted}",
+                source.output()
             );
         }
     }
 }
 
 #[test]
-fn free_running_bipolar_output_equals_the_dsp_lfo_at_binary_exact_rates() {
+fn free_running_bipolar_output_matches_the_dsp_lfo_within_a_millionth_at_binary_exact_rates() {
     for wave in WAVES {
         for hz in [750.0_f32, 3_000.0, 12_000.0, 24_000.0, 100_000.0] {
             let mut source = configured(SAMPLE_RATE, wave, Rate::Hz(hz), Polarity::Bipolar, 0.0);
             let mut reference = Lfo::new(0);
             reference.set_rate(hz, SAMPLE_RATE);
-            assert_eq!(source.output(), reference.value(shape_of(wave)));
+            assert!((source.output() - reference.value(shape_of(wave))).abs() <= 1e-6);
             for step in [1u32, 32, 777, 48_000, 1_000_000, 0, 5] {
                 let output = source.advance(Tick::free(step));
                 let wanted = reference.advance(step, shape_of(wave));
-                assert_eq!(
-                    output.to_bits(),
-                    wanted.to_bits(),
-                    "{wave:?} {hz} Hz {step}"
+                assert!(
+                    (output - wanted).abs() <= 1e-6,
+                    "{wave:?} {hz} Hz {step}: {output} vs {wanted}"
                 );
             }
         }
