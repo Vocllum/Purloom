@@ -457,6 +457,39 @@ fn lfo_invalid_rates_stop_and_invalid_phases_reset() {
 }
 
 #[test]
+fn lfo_retrigger_wraps_every_finite_phase() {
+    for (input, expected) in [
+        (1.25f32, 0.25f32),
+        (-0.25, 0.75),
+        (2.5, 0.5),
+        (-1.75, 0.25),
+        (16_777_216.0, 0.0),
+        (-16_777_216.0, 0.0),
+        (f32::MAX, 0.0),
+        (-f32::MAX, 0.0),
+        (-1e-20, 0.0),
+        (-1e-10, 0.0),
+    ] {
+        let mut lfo = Lfo::new(1);
+        lfo.retrigger(input);
+        assert_eq!(lfo.phase(), expected, "retrigger({input:e})");
+    }
+}
+
+#[test]
+fn lfo_rate_rounds_to_the_nearest_phase_unit() {
+    let after_one_frame = |hz: f32| {
+        let mut lfo = Lfo::new(1);
+        lfo.set_rate(hz, RATE);
+        lfo.advance(1, LfoShape::SawUp);
+        lfo.phase()
+    };
+    assert_eq!(after_one_frame(1.0), 89_478.0 / 4_294_967_296.0);
+    assert_eq!(after_one_frame(5.0e-6), 0.0);
+    assert_eq!(after_one_frame(6.0e-6), 1.0 / 4_294_967_296.0);
+}
+
+#[test]
 fn delay_lines_read_whole_and_fractional_delays() {
     let mut line = DelayLine::new(8);
     assert_eq!(line.max_delay(), 8.0);
