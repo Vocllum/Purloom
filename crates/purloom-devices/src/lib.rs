@@ -2,6 +2,7 @@ mod error;
 mod normalized;
 mod param;
 mod parameter;
+pub mod routing;
 mod spec;
 
 pub use error::ParameterError;
