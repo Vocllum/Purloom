@@ -115,6 +115,24 @@ impl fmt::Display for RoutingError {
 
 impl std::error::Error for RoutingError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatherError {
+    pub required: usize,
+    pub provided: usize,
+}
+
+impl fmt::Display for GatherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a gather needs room for {} modulations but the buffer holds {}",
+            self.required, self.provided
+        )
+    }
+}
+
+impl std::error::Error for GatherError {}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoutingBuilder {
     nodes: Vec<Scope>,
@@ -439,14 +457,25 @@ impl RoutingPlan {
         self.span(target).map_or(0, |span| span.len())
     }
 
-    /// Missing node outputs read as 0.0; values and amounts pass through unclamped.
-    pub fn gather(&self, target: Target, node_outputs: &[f32], out: &mut [Modulation]) -> usize {
+    /// Needs `out.len() >= fan_in(target)`, else writes nothing; missing node outputs read as 0.0 and values pass through unclamped.
+    pub fn gather(
+        &self,
+        target: Target,
+        node_outputs: &[f32],
+        out: &mut [Modulation],
+    ) -> Result<usize, GatherError> {
         // Real-time: no allocation or locks; work is bounded by MAX_FAN_IN.
         let Some(span) = self.span(target) else {
-            return 0;
+            return Ok(0);
         };
-        let mut written = 0;
-        for (slot, entry) in out.iter_mut().zip(&self.entries[span]) {
+        let entries = &self.entries[span];
+        if out.len() < entries.len() {
+            return Err(GatherError {
+                required: entries.len(),
+                provided: out.len(),
+            });
+        }
+        for (slot, entry) in out.iter_mut().zip(entries) {
             *slot = Modulation {
                 source: node_outputs
                     .get(entry.source.index())
@@ -454,9 +483,8 @@ impl RoutingPlan {
                     .unwrap_or(0.0),
                 amount: entry.amount,
             };
-            written += 1;
         }
-        written
+        Ok(entries.len())
     }
 
     fn span(&self, target: Target) -> Option<std::ops::Range<usize>> {

@@ -1,8 +1,8 @@
 mod common;
 
 use purloom_devices::routing::{
-    NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target, MAX_FAN_IN,
-    MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
+    GatherError, NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target,
+    MAX_FAN_IN, MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
 };
 use purloom_devices::Modulation;
 use std::collections::HashSet;
@@ -573,8 +573,14 @@ fn slot_bounds_are_zero_to_fifteen() {
         source: 9.0,
         amount: 9.0,
     }; 2];
-    assert_eq!(plan.gather(Target::Node(b, 16), &[1.0, 1.0], &mut out), 0);
-    assert_eq!(plan.gather(Target::Node(b, 255), &[1.0, 1.0], &mut out), 0);
+    assert_eq!(
+        plan.gather(Target::Node(b, 16), &[1.0, 1.0], &mut out),
+        Ok(0)
+    );
+    assert_eq!(
+        plan.gather(Target::Node(b, 255), &[1.0, 1.0], &mut out),
+        Ok(0)
+    );
     assert_eq!(out[0].source, 9.0);
 }
 
@@ -772,7 +778,10 @@ fn disabled_routes_do_not_count_anywhere_in_the_plan() {
     assert_eq!(plan.fan_in(Target::Node(w.n[1], 0)), 0);
     assert_eq!(plan.fan_in(Target::Node(w.n[0], 0)), 1);
     let mut out = [sentinel(); 4];
-    assert_eq!(plan.gather(Target::Node(w.n[1], 0), &[0.5; 5], &mut out), 0);
+    assert_eq!(
+        plan.gather(Target::Node(w.n[1], 0), &[0.5; 5], &mut out),
+        Ok(0)
+    );
     w.b.set_route_enabled(cycle_a, true).unwrap();
     assert_eq!(w.cycle(), vec![0, 1]);
     w.b.set_route_enabled(cycle_b, false).unwrap();
@@ -807,7 +816,8 @@ fn set_route_enabled_and_amount_do_not_reorder_routes() {
     let mut out = [sentinel(); 4];
     let n = w
         .plan()
-        .gather(Target::Node(w.n[2], 0), &[0.1, 0.2, 0.3], &mut out);
+        .gather(Target::Node(w.n[2], 0), &[0.1, 0.2, 0.3], &mut out)
+        .unwrap();
     assert_eq!(n, 2);
     assert_eq!((out[0].source, out[0].amount), (0.1, -0.5));
     assert_eq!((out[1].source, out[1].amount), (0.2, 0.5));
@@ -954,7 +964,7 @@ fn a_plan_is_a_snapshot_independent_of_later_builder_edits() {
     let mut out = [sentinel(); 2];
     assert_eq!(
         plan.gather(Target::Node(w.n[1], 0), &[0.9, 0.0, 0.0], &mut out),
-        1
+        Ok(1)
     );
     assert_eq!((out[0].source, out[0].amount), (0.9, 0.5));
     assert_ne!(w.plan(), plan);
@@ -975,7 +985,10 @@ fn empty_builder_compiles_to_an_empty_plan() {
     assert_eq!(plan.fan_in(Target::Node(nodes[0], 0)), 0);
     assert_eq!(plan.fan_in(Target::Output(outputs[0])), 0);
     let mut out = [sentinel(); 1];
-    assert_eq!(plan.gather(Target::Output(outputs[0]), &[], &mut out), 0);
+    assert_eq!(
+        plan.gather(Target::Output(outputs[0]), &[], &mut out),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -1278,7 +1291,7 @@ fn gather_writes_enabled_routes_in_insertion_order_with_values() {
     let plan = w.plan();
     let outputs = [0.1, 0.2, 0.3, 0.4];
     let mut out = [sentinel(); 8];
-    let n = plan.gather(t, &outputs, &mut out);
+    let n = plan.gather(t, &outputs, &mut out).unwrap();
     assert_eq!(n, 4);
     assert_eq!(plan.fan_in(t), 4);
     let expected = [(0.1, 0.25), (0.3, -0.5), (0.1, 1.0), (0.3, 0.125)];
@@ -1289,12 +1302,24 @@ fn gather_writes_enabled_routes_in_insertion_order_with_values() {
         assert_eq!((untouched.source, untouched.amount), (7.0, 7.0));
     }
     let mut out = [sentinel(); 2];
-    assert_eq!(plan.gather(Target::Node(w.n[3], 0), &outputs, &mut out), 1);
+    assert_eq!(
+        plan.gather(Target::Node(w.n[3], 0), &outputs, &mut out),
+        Ok(1)
+    );
     assert_eq!((out[0].source, out[0].amount), (0.3, 0.9));
-    assert_eq!(plan.gather(Target::Output(w.o[0]), &outputs, &mut out), 1);
+    assert_eq!(
+        plan.gather(Target::Output(w.o[0]), &outputs, &mut out),
+        Ok(1)
+    );
     assert_eq!((out[0].source, out[0].amount), (0.3, 0.1));
-    assert_eq!(plan.gather(Target::Output(w.o[1]), &outputs, &mut out), 0);
-    assert_eq!(plan.gather(Target::Node(w.n[0], 0), &outputs, &mut out), 0);
+    assert_eq!(
+        plan.gather(Target::Output(w.o[1]), &outputs, &mut out),
+        Ok(0)
+    );
+    assert_eq!(
+        plan.gather(Target::Node(w.n[0], 0), &outputs, &mut out),
+        Ok(0)
+    );
 }
 
 #[test]
@@ -1315,7 +1340,7 @@ fn gather_with_short_node_outputs_reads_zero_for_missing_sources() {
     ];
     for (outputs, expected) in cases {
         out.fill(sentinel());
-        assert_eq!(plan.gather(t, outputs, &mut out), 4);
+        assert_eq!(plan.gather(t, outputs, &mut out), Ok(4));
         let got: Vec<f32> = out.iter().map(|m| m.source).collect();
         assert_eq!(got, expected, "{outputs:?}");
         assert!(out.iter().all(|m| m.amount == 0.5));
@@ -1323,7 +1348,7 @@ fn gather_with_short_node_outputs_reads_zero_for_missing_sources() {
 }
 
 #[test]
-fn gather_with_short_out_truncates_to_the_slice() {
+fn gather_with_a_short_out_is_refused_and_leaves_the_slice_alone() {
     let mut w = globals(4);
     let t = Target::Output(w.o[1]);
     for (source, amount) in [(0, 0.1), (1, 0.2), (2, 0.3), (3, 0.4)] {
@@ -1332,11 +1357,29 @@ fn gather_with_short_out_truncates_to_the_slice() {
     let plan = w.plan();
     let outputs = [1.0, 2.0, 3.0, 4.0];
     let mut none: [Modulation; 0] = [];
-    assert_eq!(plan.gather(t, &outputs, &mut none), 0);
+    assert_eq!(
+        plan.gather(t, &outputs, &mut none),
+        Err(GatherError {
+            required: 4,
+            provided: 0
+        })
+    );
     for len in 1..=6usize {
         let mut out = vec![sentinel(); len];
-        let n = plan.gather(t, &outputs, &mut out);
-        assert_eq!(n, len.min(4));
+        let result = plan.gather(t, &outputs, &mut out);
+        if len < 4 {
+            assert_eq!(
+                result,
+                Err(GatherError {
+                    required: 4,
+                    provided: len
+                })
+            );
+            assert!(out.iter().all(|m| *m == sentinel()), "{len}");
+            continue;
+        }
+        let n = result.unwrap();
+        assert_eq!(n, 4);
         for i in 0..n {
             assert_eq!(out[i].source, outputs[i]);
             assert_eq!(out[i].amount, [0.1, 0.2, 0.3, 0.4][i]);
@@ -1366,7 +1409,7 @@ fn gather_and_fan_in_return_zero_for_out_of_range_targets() {
     ];
     for target in hostile {
         assert_eq!(plan.fan_in(target), 0, "{target:?}");
-        assert_eq!(plan.gather(target, &[1.0, 1.0, 1.0], &mut out), 0);
+        assert_eq!(plan.gather(target, &[1.0, 1.0, 1.0], &mut out), Ok(0));
     }
     assert!(out.iter().all(|m| m.source == 7.0));
     assert_eq!(plan.fan_in(Target::Node(w.n[1], 0)), 1);
@@ -1400,7 +1443,11 @@ fn out_of_range_targets_never_alias_neighbouring_targets() {
     let mut out = [sentinel(); 4];
     for target in hostile {
         assert_eq!(plan.fan_in(target), 0, "{target:?}");
-        assert_eq!(plan.gather(target, &[0.5; 3], &mut out), 0, "{target:?}");
+        assert_eq!(
+            plan.gather(target, &[0.5; 3], &mut out),
+            Ok(0),
+            "{target:?}"
+        );
     }
     assert!(out.iter().all(|m| *m == sentinel()));
     assert_eq!(plan.fan_in(Target::Node(w.n[1], 0)), 1);
@@ -1420,7 +1467,7 @@ fn gather_passes_values_through_without_clamping_or_sanitising() {
     let plan = w.plan();
     let values = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 37.5, -0.0];
     let mut out = [sentinel(); 6];
-    assert_eq!(plan.gather(t, &values, &mut out), 6);
+    assert_eq!(plan.gather(t, &values, &mut out), Ok(6));
     for i in 0..5 {
         assert_eq!(out[i].source.to_bits(), values[i].to_bits());
         assert_eq!(out[i].amount.to_bits(), (-1.0f32).to_bits());
@@ -1441,7 +1488,7 @@ fn duplicate_routes_between_the_same_pair_stack() {
     assert_eq!(plan.route_count(), 3);
     assert_eq!(plan.cost(), 5);
     let mut out = [sentinel(); 3];
-    assert_eq!(plan.gather(t, &[0.6, 0.0], &mut out), 3);
+    assert_eq!(plan.gather(t, &[0.6, 0.0], &mut out), Ok(3));
     let amounts: Vec<f32> = out.iter().map(|m| m.amount).collect();
     assert_eq!(amounts, vec![0.5, 0.5, -0.25]);
     assert!(out.iter().all(|m| m.source == 0.6));
@@ -1578,6 +1625,7 @@ fn zero_heap_events_for_gather_fan_in_and_accessors() {
     let mut out = [sentinel(); 4];
     let mut small = [sentinel(); 1];
     let mut total = 0usize;
+    let mut refused = 0usize;
     let events = common::heap_events(|| {
         for round in 0..100_000usize {
             let target = targets[round % targets.len()];
@@ -1586,9 +1634,16 @@ fn zero_heap_events_for_gather_fan_in_and_accessors() {
             } else {
                 &node_outputs
             };
-            total += plan.gather(black_box(target), black_box(outputs), &mut out);
-            total += plan.gather(black_box(target), black_box(outputs), &mut small);
-            total += plan.gather(black_box(target), black_box(outputs), &mut []);
+            for result in [
+                plan.gather(black_box(target), black_box(outputs), &mut out),
+                plan.gather(black_box(target), black_box(outputs), &mut small),
+                plan.gather(black_box(target), black_box(outputs), &mut []),
+            ] {
+                match result {
+                    Ok(written) => total += written,
+                    Err(_) => refused += 1,
+                }
+            }
             total += plan.fan_in(black_box(target));
             total += plan.node_count() + plan.output_count() + plan.route_count() + plan.cost();
             total += plan.order().len() + plan.global_order().len() + plan.voice_order().len();
@@ -1598,6 +1653,7 @@ fn zero_heap_events_for_gather_fan_in_and_accessors() {
     });
     assert_eq!(events, 0);
     assert!(total > 0);
+    assert!(refused > 0);
 }
 
 #[test]

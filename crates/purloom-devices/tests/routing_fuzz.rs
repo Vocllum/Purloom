@@ -1,6 +1,6 @@
 use purloom_devices::routing::{
-    NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target, MAX_FAN_IN,
-    MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
+    GatherError, NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target,
+    MAX_FAN_IN, MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
 };
 use purloom_devices::Modulation;
 
@@ -417,8 +417,24 @@ impl World {
             amount: -77.0,
         };
         let mut out = vec![sentinel; capacity];
-        let written = plan.gather(real, outputs, &mut out);
-        assert_eq!(written, into.len().min(capacity));
+        let result = plan.gather(real, outputs, &mut out);
+        if capacity < into.len() {
+            assert_eq!(
+                result,
+                Err(GatherError {
+                    required: into.len(),
+                    provided: capacity
+                }),
+                "{target:?}"
+            );
+            for slot in &out {
+                assert_eq!(slot.source.to_bits(), sentinel.source.to_bits());
+                assert_eq!(slot.amount.to_bits(), sentinel.amount.to_bits());
+            }
+            return;
+        }
+        let written = result.unwrap();
+        assert_eq!(written, into.len());
         for (i, slot) in out.iter().enumerate() {
             if i < written {
                 let route = into[i];

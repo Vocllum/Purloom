@@ -6,8 +6,8 @@ use std::fmt::Debug;
 use std::hint::black_box;
 
 use purloom_devices::routing::{
-    NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target, MAX_FAN_IN,
-    MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
+    GatherError, NodeId, OutputId, Route, RoutingBuilder, RoutingError, RoutingPlan, Scope, Target,
+    MAX_FAN_IN, MAX_NODES, MAX_OUTPUTS, MAX_ROUTES, MAX_SLOTS,
 };
 use purloom_devices::{
     Curve, Modulation, Normalized, Param, ParameterDefinition, ParameterId, ParameterSpec, Unit,
@@ -159,8 +159,8 @@ fn gathering() -> Gathering {
 
 fn collect(plan: &RoutingPlan, target: Target, node_outputs: &[f32]) -> Vec<Modulation> {
     let mut out = [SENTINEL; MAX_FAN_IN + 4];
-    let written = plan.gather(target, node_outputs, &mut out);
-    assert_eq!(written, plan.fan_in(target).min(out.len()));
+    let written = plan.gather(target, node_outputs, &mut out).unwrap();
+    assert_eq!(written, plan.fan_in(target));
     assert!(out[written..].iter().all(|entry| *entry == SENTINEL));
     out[..written].to_vec()
 }
@@ -302,6 +302,29 @@ fn error_messages_state_the_limit_the_route_and_the_cycle() {
         error.to_string(),
         "enabled routes form a cycle through nodes 0 -> 1 -> 2 -> 0"
     );
+}
+
+#[test]
+fn the_gather_error_says_how_much_room_is_missing() {
+    let error = GatherError {
+        required: 3,
+        provided: 1,
+    };
+    assert_eq!(
+        error.to_string(),
+        "a gather needs room for 3 modulations but the buffer holds 1"
+    );
+    let copy = error;
+    assert_eq!(copy, error);
+    assert_ne!(
+        error,
+        GatherError {
+            required: 1,
+            provided: 3
+        }
+    );
+    let boxed: Box<dyn Error> = Box::new(error);
+    assert_eq!(boxed.to_string(), error.to_string());
 }
 
 #[test]
@@ -1033,7 +1056,7 @@ fn disabled_routes_do_not_take_part_in_cycles_order_or_counts() {
     assert_eq!(plan.fan_in(node(nodes[0])), 0);
     assert_eq!(plan.fan_in(node(nodes[2])), 0);
     let mut out = [SENTINEL; 4];
-    assert_eq!(plan.gather(node(nodes[0]), &[1.0; 4], &mut out), 0);
+    assert_eq!(plan.gather(node(nodes[0]), &[1.0; 4], &mut out), Ok(0));
     assert_eq!(out, [SENTINEL; 4]);
 
     builder.set_route_enabled(reorder, true).unwrap();
@@ -1287,26 +1310,59 @@ fn gather_reads_missing_node_outputs_as_zero() {
 }
 
 #[test]
-fn gather_writes_only_as_many_entries_as_fit() {
-    let Gathering { plan, nodes, .. } = gathering();
+fn gather_refuses_a_buffer_that_cannot_hold_every_route() {
+    let Gathering {
+        plan,
+        nodes,
+        outputs,
+    } = gathering();
     let target = node(nodes[2]);
+    assert_eq!(plan.fan_in(target), 3);
     let values = [0.1, 0.2, 0.3, 0.4];
+    let all = [
+        modulation(0.1, 0.5),
+        modulation(0.4, 1.0),
+        modulation(0.1, 0.25),
+    ];
 
-    let mut buffer = [SENTINEL; 5];
-    assert_eq!(plan.gather(target, &values, &mut buffer[..2]), 2);
-    assert_eq!(buffer[0], modulation(0.1, 0.5));
-    assert_eq!(buffer[1], modulation(0.4, 1.0));
-    assert!(buffer[2..].iter().all(|entry| *entry == SENTINEL));
+    for capacity in 0..3 {
+        let mut buffer = [SENTINEL; 5];
+        assert_eq!(
+            plan.gather(target, &values, &mut buffer[..capacity]),
+            Err(GatherError {
+                required: 3,
+                provided: capacity
+            }),
+            "capacity {capacity}"
+        );
+        assert_eq!(buffer, [SENTINEL; 5], "capacity {capacity}");
+    }
 
-    let mut buffer = [SENTINEL; 5];
-    assert_eq!(plan.gather(target, &values, &mut buffer), 3);
-    assert_eq!(buffer[2], modulation(0.1, 0.25));
-    assert!(buffer[3..].iter().all(|entry| *entry == SENTINEL));
+    let mut exact = [SENTINEL; 3];
+    assert_eq!(plan.gather(target, &values, &mut exact), Ok(3));
+    assert_eq!(exact, all);
 
-    let mut buffer = [SENTINEL; 3];
-    assert_eq!(plan.gather(target, &values, &mut buffer[..0]), 0);
-    assert_eq!(plan.gather(target, &values, &mut []), 0);
-    assert_eq!(buffer, [SENTINEL; 3]);
+    let mut roomy = [SENTINEL; 5];
+    assert_eq!(plan.gather(target, &values, &mut roomy), Ok(3));
+    assert_eq!(roomy[..3], all);
+    assert!(roomy[3..].iter().all(|entry| *entry == SENTINEL));
+
+    let mut two = [SENTINEL; 2];
+    assert_eq!(
+        plan.gather(Target::Output(outputs[0]), &values, &mut two),
+        Ok(2)
+    );
+    assert_eq!(
+        plan.gather(Target::Output(outputs[0]), &values, &mut two[..1]),
+        Err(GatherError {
+            required: 2,
+            provided: 1
+        })
+    );
+
+    let idle = node(nodes[0]);
+    assert_eq!(plan.fan_in(idle), 0);
+    assert_eq!(plan.gather(idle, &values, &mut []), Ok(0));
 }
 
 #[test]
@@ -1325,8 +1381,13 @@ fn gather_ignores_targets_outside_the_plan() {
     for target in outside {
         let mut buffer = [SENTINEL; 4];
         assert_eq!(plan.fan_in(target), 0, "{target:?}");
-        assert_eq!(plan.gather(target, &[0.5; 4], &mut buffer), 0, "{target:?}");
+        assert_eq!(
+            plan.gather(target, &[0.5; 4], &mut buffer),
+            Ok(0),
+            "{target:?}"
+        );
         assert_eq!(buffer, [SENTINEL; 4]);
+        assert_eq!(plan.gather(target, &[0.5; 4], &mut []), Ok(0), "{target:?}");
     }
     assert_eq!(plan.scope_of_node(strangers[4]), None);
     assert_eq!(plan.scope_of_node(nodes[3]), Some(VOICE));
@@ -1370,8 +1431,17 @@ fn a_full_fan_in_gathers_every_route_in_order() {
         .collect();
     assert_eq!(collect(&plan, target, &values), expected);
     let mut exact = [SENTINEL; MAX_FAN_IN];
-    assert_eq!(plan.gather(target, &values, &mut exact), MAX_FAN_IN);
+    assert_eq!(plan.gather(target, &values, &mut exact), Ok(MAX_FAN_IN));
     assert_eq!(exact.to_vec(), expected);
+    let mut short = [SENTINEL; MAX_FAN_IN - 1];
+    assert_eq!(
+        plan.gather(target, &values, &mut short),
+        Err(GatherError {
+            required: MAX_FAN_IN,
+            provided: MAX_FAN_IN - 1
+        })
+    );
+    assert_eq!(short, [SENTINEL; MAX_FAN_IN - 1]);
 }
 
 #[test]
@@ -1416,12 +1486,16 @@ fn gathered_modulations_drive_a_parameter_like_the_sum_of_their_products() {
     let Gathering { plan, nodes, .. } = gathering();
     let param = Param::new(level_definition(true).spec());
     let mut out = [SENTINEL; MAX_FAN_IN];
-    let written = plan.gather(node(nodes[2]), &[0.1, 0.2, 0.3, 0.4], &mut out);
+    let written = plan
+        .gather(node(nodes[2]), &[0.1, 0.2, 0.3, 0.4], &mut out)
+        .unwrap();
     let effective = param.effective_normalized(&out[..written]).value();
     assert!((effective - 0.975).abs() < 1e-6, "{effective}");
     let value = param.effective_value(&out[..written]);
     assert!((value - 97.5).abs() < 1e-4, "{value}");
-    let written = plan.gather(node(nodes[2]), &[1.0, 0.0, 0.0, 1.0], &mut out);
+    let written = plan
+        .gather(node(nodes[2]), &[1.0, 0.0, 0.0, 1.0], &mut out)
+        .unwrap();
     assert_eq!(param.effective_normalized(&out[..written]), Normalized::ONE);
 }
 
@@ -1435,7 +1509,7 @@ fn the_parameter_not_the_plan_drops_non_finite_outputs_and_clamps_the_rest() {
         ([0.1, 0.0, 0.0, f32::INFINITY], 0.575),
         ([0.1, 0.0, 0.0, -7.0], 0.0),
     ] {
-        let written = plan.gather(node(nodes[2]), &values, &mut out);
+        let written = plan.gather(node(nodes[2]), &values, &mut out).unwrap();
         assert_eq!(written, 3);
         assert_eq!(out[0].source.to_bits(), values[0].to_bits());
         assert_eq!(out[1].source.to_bits(), values[3].to_bits());
@@ -1452,13 +1526,55 @@ fn a_parameter_that_is_not_modulatable_ignores_what_the_plan_gathers() {
     let Gathering { plan, nodes, .. } = gathering();
     let param = Param::new(level_definition(false).spec());
     let mut out = [SENTINEL; MAX_FAN_IN];
-    let written = plan.gather(node(nodes[2]), &[1.0, 1.0, 1.0, 1.0], &mut out);
+    let written = plan
+        .gather(node(nodes[2]), &[1.0, 1.0, 1.0, 1.0], &mut out)
+        .unwrap();
     assert_eq!(written, 3);
     assert_eq!(
         param.effective_normalized(&out[..written]),
         param.normalized()
     );
     assert_eq!(param.effective_value(&out[..written]), param.value());
+}
+
+#[test]
+fn a_short_buffer_can_no_longer_change_what_the_parameter_receives() {
+    for positive_first in [true, false] {
+        let (mut builder, nodes) = globals(3);
+        let (first, second) = if positive_first {
+            (1.0, -1.0)
+        } else {
+            (-1.0, 1.0)
+        };
+        builder
+            .add_route(Route::new(nodes[0], node(nodes[2]), first))
+            .unwrap();
+        builder
+            .add_route(Route::new(nodes[1], node(nodes[2]), second))
+            .unwrap();
+        let plan = builder.compile().unwrap();
+        let param = Param::new(level_definition(true).spec());
+        let target = node(nodes[2]);
+        let values = [1.0, 1.0, 0.0];
+
+        let mut full = [SENTINEL; 2];
+        let written = plan.gather(target, &values, &mut full).unwrap();
+        assert_eq!(written, 2);
+        assert_eq!(param.effective_normalized(&full[..written]).value(), 0.5);
+
+        for capacity in [1usize, 0] {
+            let mut short = vec![SENTINEL; capacity];
+            assert_eq!(
+                plan.gather(target, &values, &mut short),
+                Err(GatherError {
+                    required: 2,
+                    provided: capacity
+                }),
+                "positive first {positive_first}, capacity {capacity}"
+            );
+            assert!(short.iter().all(|entry| *entry == SENTINEL));
+        }
+    }
 }
 
 #[test]
@@ -1585,12 +1701,19 @@ fn reading_a_plan_never_touches_the_heap() {
     let mut out = [SENTINEL; 2];
     let mut wide_out = [SENTINEL; MAX_FAN_IN];
     let mut total = 0usize;
+    let mut refused = 0usize;
     let mut expected = 0usize;
+    let mut expected_refused = 0usize;
     let events = common::heap_events(|| {
         for iteration in 0..100_000usize {
             let (target, _) = targets[iteration % targets.len()];
-            total += plan.gather(black_box(target), black_box(&values), &mut wide_out);
-            total += plan.gather(black_box(target), black_box(&values[..1]), &mut out);
+            total += plan
+                .gather(black_box(target), black_box(&values), &mut wide_out)
+                .unwrap();
+            match plan.gather(black_box(target), black_box(&values[..1]), &mut out) {
+                Ok(written) => total += written,
+                Err(_) => refused += 1,
+            }
             total += plan.fan_in(black_box(target));
             total += plan.node_count() + plan.output_count() + plan.route_count() + plan.cost();
             total += plan.order().len() + plan.global_order().len() + plan.voice_order().len();
@@ -1602,10 +1725,15 @@ fn reading_a_plan_never_touches_the_heap() {
     });
     for iteration in 0..100_000usize {
         let (_, fan_in) = targets[iteration % targets.len()];
-        expected += fan_in + fan_in.min(2) + fan_in + (4 + 2 + 7 + 11) + (4 + 2 + 2) + 1;
+        let fits = fan_in <= 2;
+        expected +=
+            fan_in + if fits { fan_in } else { 0 } + fan_in + (4 + 2 + 7 + 11) + (4 + 2 + 2) + 1;
+        expected_refused += usize::from(!fits);
     }
     assert_eq!(events, 0);
     assert_eq!(total, expected);
+    assert_eq!(refused, expected_refused);
+    assert!(refused > 0);
     assert!(common::heap_events(|| drop(black_box(vec![1u8, 2, 3]))) > 0);
 }
 
