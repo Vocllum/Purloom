@@ -340,6 +340,113 @@ fn adsr_changing_the_sustain_mid_decay_keeps_the_level_continuous() {
     }
 }
 
+fn attack_envelope(attack: f32, rate: f32) -> Adsr {
+    let mut adsr = Adsr::default();
+    adsr.set(attack, 0.1, 0.5, 0.1, rate);
+    adsr.gate_on();
+    adsr
+}
+
+fn frames_until_the_peak(adsr: &mut Adsr) -> u64 {
+    let mut frames = 0;
+    while adsr.stage() == AdsrStage::Attack {
+        adsr.next_level();
+        frames += 1;
+    }
+    frames
+}
+
+#[test]
+fn adsr_attack_lasts_its_set_time_at_every_audio_rate() {
+    for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        for attack in [0.005, 0.01, 0.1, 1.0, 5.0, 30.0] {
+            let expected = f64::from(attack) * f64::from(rate);
+            let frames = frames_until_the_peak(&mut attack_envelope(attack, rate));
+            assert!(
+                (frames as f64 - expected).abs() <= 1.0,
+                "{attack} s at {rate} Hz: {frames} frames, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adsr_attack_is_a_straight_line_whatever_its_length() {
+    for (attack, rate) in [
+        (0.01, 48_000.0),
+        (1.0, 96_000.0),
+        (5.0, 192_000.0),
+        (30.0, 384_000.0),
+    ] {
+        let expected = f64::from(attack) * f64::from(rate);
+        let mut adsr = attack_envelope(attack, rate);
+        let mut frames = 0;
+        for quarter in 1..=3u64 {
+            while frames < expected as u64 * quarter / 4 {
+                adsr.next_level();
+                frames += 1;
+            }
+            let wanted = frames as f64 / expected;
+            assert!(
+                (f64::from(adsr.level()) - wanted).abs() <= 1e-6,
+                "{attack} s at {rate} Hz, {frames} frames: {} vs {wanted}",
+                adsr.level()
+            );
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Attack);
+    }
+}
+
+#[test]
+fn adsr_retriggering_a_long_attack_finishes_the_remaining_distance_on_time() {
+    let rate = 384_000.0;
+    let total = 30.0 * f64::from(rate);
+    let mut adsr = attack_envelope(30.0, rate);
+    for _ in 0..(total * 0.4) as u64 {
+        adsr.next_level();
+    }
+    adsr.gate_off();
+    for _ in 0..20_000 {
+        adsr.next_level();
+    }
+    let start = adsr.level();
+    assert!(start > 0.0 && start < 0.05, "{start}");
+    adsr.gate_on();
+    let frames = frames_until_the_peak(&mut adsr);
+    let expected = (1.0 - f64::from(start)) * total;
+    assert!(
+        (frames as f64 - expected).abs() <= 1.0,
+        "{frames} frames, expected {expected}"
+    );
+}
+
+#[test]
+fn adsr_attack_time_changes_continue_from_the_current_level() {
+    let mut adsr = attack_envelope(0.01, RATE);
+    for _ in 0..240 {
+        adsr.next_level();
+    }
+    assert!((adsr.level() - 0.5).abs() <= 1e-6, "{}", adsr.level());
+    adsr.set(0.02, 0.1, 0.5, 0.1, RATE);
+    let remaining = frames_until_the_peak(&mut adsr);
+    assert!((remaining as i64 - 480).abs() <= 1, "{remaining}");
+}
+
+#[test]
+fn adsr_gate_on_during_the_attack_does_not_disturb_the_ramp() {
+    let mut plain = attack_envelope(30.0, 384_000.0);
+    let mut retriggered = plain;
+    for _ in 0..6_250 {
+        retriggered.gate_on();
+        for _ in 0..32 {
+            plain.next_level();
+            retriggered.next_level();
+        }
+    }
+    assert_eq!(plain, retriggered);
+    assert_eq!(plain.stage(), AdsrStage::Attack);
+}
+
 #[test]
 fn lfo_shapes_follow_their_phase() {
     let mut lfo = Lfo::new(1);

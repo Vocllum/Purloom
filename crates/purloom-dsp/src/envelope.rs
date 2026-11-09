@@ -16,7 +16,9 @@ pub struct Adsr {
     stage: AdsrStage,
     level: f32,
     excess: f32,
-    attack_step: f32,
+    // f64: an f32 running sum drifts and then stalls over a long attack (30 s at 384 kHz ran 21 % late).
+    attack_position: f64,
+    attack_step: f64,
     decay_coefficient: f32,
     sustain: f32,
     release_coefficient: f32,
@@ -37,6 +39,7 @@ impl Default for Adsr {
             stage: AdsrStage::Idle,
             level: 0.0,
             excess: 0.0,
+            attack_position: 0.0,
             attack_step: 1.0,
             decay_coefficient: 0.0,
             sustain: 1.0,
@@ -50,7 +53,7 @@ impl Default for Adsr {
 impl Adsr {
     /// Times in seconds; sustain is a level in 0..=1.
     pub fn set(&mut self, attack: f32, decay: f32, sustain: f32, release: f32, sample_rate: f32) {
-        let attack_samples = attack.max(0.0) * sample_rate;
+        let attack_samples = f64::from(attack.max(0.0)) * f64::from(sample_rate);
         self.attack_step = if attack_samples >= 1.0 {
             1.0 / attack_samples
         } else {
@@ -67,6 +70,9 @@ impl Adsr {
 
     /// Starts the attack from the current level, so retriggering does not click.
     pub fn gate_on(&mut self) {
+        if self.stage != AdsrStage::Attack {
+            self.attack_position = f64::from(self.level);
+        }
         self.stage = AdsrStage::Attack;
         self.excess = 0.0;
     }
@@ -82,6 +88,7 @@ impl Adsr {
         self.stage = AdsrStage::Idle;
         self.level = 0.0;
         self.excess = 0.0;
+        self.attack_position = 0.0;
     }
 
     pub fn stage(&self) -> AdsrStage {
@@ -100,11 +107,13 @@ impl Adsr {
         match self.stage {
             AdsrStage::Idle => {}
             AdsrStage::Attack => {
-                self.level += self.attack_step;
-                if self.level >= 1.0 {
+                self.attack_position += self.attack_step;
+                if self.attack_position >= 1.0 {
                     self.level = 1.0;
                     self.excess = 1.0 - self.sustain;
                     self.stage = AdsrStage::Decay;
+                } else {
+                    self.level = self.attack_position as f32;
                 }
             }
             AdsrStage::Decay => {

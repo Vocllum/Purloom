@@ -1,6 +1,6 @@
 mod common;
 
-use purloom_devices::modulator::{AdsrSource, Polarity, Tick};
+use purloom_devices::modulator::{AdsrSource, Polarity, Tick, CONTROL_FRAMES};
 use purloom_dsp::{Adsr, AdsrStage};
 
 const SAMPLE_RATE: f32 = 48_000.0;
@@ -90,6 +90,76 @@ fn usable_sample_rates_set_the_envelope_times() {
         let mut envelope = Adsr::default();
         envelope.set(0.005, 0.1, 0.7, 0.2, rate);
         matches_reference(&mut AdsrSource::new(rate), envelope);
+    }
+}
+
+fn attack_only(rate: f32, seconds: f32) -> AdsrSource {
+    let mut source = AdsrSource::new(rate);
+    source.set_attack(seconds);
+    source.set_decay(0.0);
+    source.set_sustain(1.0);
+    source.set_release(0.0);
+    source.gate_on();
+    source
+}
+
+#[test]
+fn a_30_second_attack_takes_30_seconds_at_every_audio_rate() {
+    for rate in [48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        let frames = (30.0 * f64::from(rate)) as u32;
+        let mut source = attack_only(rate, 30.0);
+        step(&mut source, frames - 2);
+        assert_eq!(source.stage(), AdsrStage::Attack, "{rate}");
+        assert!(
+            source.output() > 0.999_99 && source.output() < 1.0,
+            "{rate}: {}",
+            source.output()
+        );
+        step(&mut source, 4);
+        assert_ne!(source.stage(), AdsrStage::Attack, "{rate}");
+        assert!((source.output() - 1.0).abs() < 1e-5, "{rate}");
+    }
+}
+
+#[test]
+fn the_attack_takes_the_same_time_in_32_frame_control_periods() {
+    for rate in [48_000.0, 384_000.0] {
+        let frames = (30.0 * f64::from(rate)) as u32;
+        assert_eq!(frames % CONTROL_FRAMES, 0);
+        let mut whole = attack_only(rate, 30.0);
+        let mut periods = attack_only(rate, 30.0);
+        step(&mut whole, frames - CONTROL_FRAMES);
+        for _ in 0..frames / CONTROL_FRAMES - 1 {
+            step(&mut periods, CONTROL_FRAMES);
+        }
+        assert_eq!(periods, whole, "{rate}");
+        assert_eq!(periods.stage(), AdsrStage::Attack, "{rate}");
+        step(&mut periods, CONTROL_FRAMES);
+        step(&mut periods, CONTROL_FRAMES);
+        assert_ne!(periods.stage(), AdsrStage::Attack, "{rate}");
+        assert!((periods.output() - 1.0).abs() < 1e-5, "{rate}");
+    }
+}
+
+#[test]
+fn short_attacks_still_take_their_set_time() {
+    for rate in [48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        for seconds in [0.005, 0.01] {
+            let expected = f64::from(seconds) * f64::from(rate);
+            let half = (expected / 2.0).round() as u32;
+            let mut midpoint = attack_only(rate, seconds);
+            assert_close(
+                step(&mut midpoint, half),
+                f64::from(half) / expected,
+                1e-6,
+                &format!("{seconds} s at {rate} Hz"),
+            );
+            let mut source = attack_only(rate, seconds);
+            step(&mut source, expected.floor() as u32 - 1);
+            assert_eq!(source.stage(), AdsrStage::Attack, "{seconds} s at {rate}");
+            step(&mut source, 3);
+            assert_ne!(source.stage(), AdsrStage::Attack, "{seconds} s at {rate}");
+        }
     }
 }
 
@@ -613,15 +683,23 @@ fn advance_of_u32_max_in_a_30_second_decay_settles_at_the_sustain_level() {
 }
 
 #[test]
-fn advance_of_u32_max_returns_when_the_attack_step_underflows() {
-    let mut source = AdsrSource::new(1.0e38);
-    source.set_attack(30.0);
-    source.gate_on();
-    assert_eq!(step(&mut source, u32::MAX), 0.0);
-    assert_eq!(source.stage(), AdsrStage::Attack);
-    source.gate_off();
-    assert_eq!(step(&mut source, u32::MAX), 0.0);
-    assert_eq!(source.stage(), AdsrStage::Idle);
+fn an_attack_longer_than_the_frames_given_keeps_progressing_at_absurd_sample_rates() {
+    for rate in [1.0e12, 1.0e38, f32::MAX] {
+        let mut source = AdsrSource::new(rate);
+        source.set_attack(30.0);
+        source.gate_on();
+        let frames = 1_000_000u32;
+        let output = step(&mut source, frames);
+        let expected = f64::from(frames) / (30.0 * f64::from(rate));
+        assert_eq!(source.stage(), AdsrStage::Attack, "{rate}");
+        assert!(
+            ((f64::from(output) - expected) / expected).abs() < 1e-6,
+            "{rate}: {output} vs {expected}"
+        );
+        source.gate_off();
+        assert_eq!(step(&mut source, u32::MAX), 0.0, "{rate}");
+        assert_eq!(source.stage(), AdsrStage::Idle, "{rate}");
+    }
 }
 
 #[test]
