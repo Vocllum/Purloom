@@ -123,7 +123,7 @@ fn a_30_second_attack_takes_30_seconds_at_every_audio_rate() {
 
 #[test]
 fn the_attack_takes_the_same_time_in_32_frame_control_periods() {
-    for rate in [48_000.0, 384_000.0] {
+    for rate in [48_000.0, 96_000.0, 192_000.0, 384_000.0] {
         let frames = (30.0 * f64::from(rate)) as u32;
         assert_eq!(frames % CONTROL_FRAMES, 0);
         let mut whole = attack_only(rate, 30.0);
