@@ -16,7 +16,6 @@ pub struct Adsr {
     stage: AdsrStage,
     level: f32,
     excess: f32,
-    // f64: an f32 running sum drifts and then stalls over a long attack (30 s at 384 kHz ran 21 % late).
     attack_position: f64,
     attack_step: f64,
     decay_coefficient: f32,

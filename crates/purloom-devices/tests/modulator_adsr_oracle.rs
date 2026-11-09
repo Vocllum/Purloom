@@ -59,7 +59,6 @@ impl Rng {
     }
 }
 
-// Wraps the production Adsr: checks the source wrapper, not the DSP durations (see primitives.rs).
 struct Model {
     env: Adsr,
     sample_rate: f32,
