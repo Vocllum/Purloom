@@ -1,3 +1,11 @@
+mod error;
+mod normalized;
+mod param;
 mod parameter;
+mod spec;
 
-pub use parameter::{Curve, Normalized, ParameterError, ParameterId, ParameterSpec, Unit};
+pub use error::ParameterError;
+pub use normalized::Normalized;
+pub use param::{Modulation, Param};
+pub use parameter::{ParameterDefinition, ParameterId, ParameterSet, Unit};
+pub use spec::{Curve, ParameterSpec};

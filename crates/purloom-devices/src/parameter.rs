@@ -1,43 +1,32 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ParameterId(&'static str);
+use std::collections::HashSet;
+use std::fmt;
+
+use crate::{ParameterError, ParameterSpec};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParameterId(Box<str>);
 
 impl ParameterId {
-    pub fn new(id: &'static str) -> Result<Self, ParameterError> {
+    pub fn new(id: &str) -> Result<Self, ParameterError> {
         if id.is_empty()
             || !id
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         {
             return Err(ParameterError::InvalidId);
         }
-        Ok(Self(id))
+        Ok(Self(id.into()))
     }
 
-    pub fn as_str(self) -> &'static str {
-        self.0
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Normalized(f32);
-
-impl Normalized {
-    pub fn new(value: f32) -> Result<Self, ParameterError> {
-        if !value.is_finite() {
-            return Err(ParameterError::NonFinite);
-        }
-        Ok(Self(value.clamp(0.0, 1.0)))
-    }
-
-    pub fn value(self) -> f32 {
-        self.0
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Curve {
-    Linear,
-    Logarithmic,
+impl fmt::Display for ParameterId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,156 +40,70 @@ pub enum Unit {
     Semitones,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParameterError {
-    InvalidId,
-    NonFinite,
-    InvalidRange,
-    InvalidDefault,
-    InvalidLogRange,
-}
-
-impl std::fmt::Display for ParameterError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidId => {
-                "parameter ID must be a nonempty ASCII name using letters, digits, '.', '_' or '-'"
-            }
-            Self::NonFinite => "parameter values must be finite",
-            Self::InvalidRange => "parameter minimum must be less than maximum",
-            Self::InvalidDefault => "parameter default must lie within its range",
-            Self::InvalidLogRange => "logarithmic parameter minimum must be positive",
-        })
-    }
-}
-
-impl std::error::Error for ParameterError {}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ParameterSpec {
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterDefinition {
     id: ParameterId,
-    min: f32,
-    max: f32,
-    default: f32,
+    name: Box<str>,
     unit: Unit,
-    curve: Curve,
-    modulatable: bool,
-    log_min: f64,
-    log_span: f64,
+    spec: ParameterSpec,
 }
 
-impl ParameterSpec {
+impl ParameterDefinition {
     pub fn new(
         id: ParameterId,
-        min: f32,
-        max: f32,
-        default: f32,
+        name: &str,
         unit: Unit,
-        curve: Curve,
-        modulatable: bool,
+        spec: ParameterSpec,
     ) -> Result<Self, ParameterError> {
-        if !min.is_finite() || !max.is_finite() || !default.is_finite() {
-            return Err(ParameterError::NonFinite);
+        if name.trim().is_empty() {
+            return Err(ParameterError::EmptyName);
         }
-        if min >= max {
-            return Err(ParameterError::InvalidRange);
-        }
-        if !(min..=max).contains(&default) {
-            return Err(ParameterError::InvalidDefault);
-        }
-        if curve == Curve::Logarithmic && min <= 0.0 {
-            return Err(ParameterError::InvalidLogRange);
-        }
-        let (log_min, log_span) = match curve {
-            Curve::Linear => (0.0, 0.0),
-            Curve::Logarithmic => {
-                let log_min = f64::from(min).ln();
-                (log_min, f64::from(max).ln() - log_min)
-            }
-        };
         Ok(Self {
             id,
-            min,
-            max,
-            default,
+            name: name.into(),
             unit,
-            curve,
-            modulatable,
-            log_min,
-            log_span,
+            spec,
         })
     }
 
-    pub fn id(self) -> ParameterId {
-        self.id
+    pub fn id(&self) -> &ParameterId {
+        &self.id
     }
 
-    pub fn unit(self) -> Unit {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn unit(&self) -> Unit {
         self.unit
     }
 
-    pub fn is_modulatable(self) -> bool {
-        self.modulatable
+    pub fn spec(&self) -> ParameterSpec {
+        self.spec
     }
+}
 
-    pub fn min(self) -> f32 {
-        self.min
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterSet(Box<[ParameterDefinition]>);
 
-    pub fn max(self) -> f32 {
-        self.max
-    }
-
-    pub fn curve(self) -> Curve {
-        self.curve
-    }
-
-    pub fn default_value(self) -> f32 {
-        self.default
-    }
-
-    pub fn default_normalized(self) -> Normalized {
-        self.normalized_finite(self.default)
-    }
-
-    pub fn normalize(self, value: f32) -> Result<Normalized, ParameterError> {
-        if !value.is_finite() {
-            return Err(ParameterError::NonFinite);
-        }
-        Ok(self.normalized_finite(value))
-    }
-
-    fn normalized_finite(self, value: f32) -> Normalized {
-        if value <= self.min {
-            return Normalized(0.0);
-        }
-        if value >= self.max {
-            return Normalized(1.0);
-        }
-        let value = f64::from(value);
-        let normalized = match self.curve {
-            Curve::Linear => {
-                (value - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
+impl ParameterSet {
+    pub fn new(definitions: Vec<ParameterDefinition>) -> Result<Self, ParameterError> {
+        let mut seen = HashSet::with_capacity(definitions.len());
+        for definition in &definitions {
+            if !seen.insert(definition.id().as_str()) {
+                return Err(ParameterError::DuplicateId);
             }
-            Curve::Logarithmic => (value.ln() - self.log_min) / self.log_span,
-        };
-        Normalized((normalized as f32).clamp(0.0, 1.0))
+        }
+        Ok(Self(definitions.into_boxed_slice()))
     }
 
-    pub fn denormalize(self, value: Normalized) -> f32 {
-        if value.0 == 0.0 {
-            return self.min;
-        }
-        if value.0 == 1.0 {
-            return self.max;
-        }
-        let normalized = f64::from(value.0);
-        let value = match self.curve {
-            Curve::Linear => {
-                f64::from(self.min) + normalized * (f64::from(self.max) - f64::from(self.min))
-            }
-            Curve::Logarithmic => (self.log_min + normalized * self.log_span).exp(),
-        };
-        (value as f32).clamp(self.min, self.max)
+    pub fn definitions(&self) -> &[ParameterDefinition] {
+        &self.0
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ParameterDefinition> {
+        self.0
+            .iter()
+            .find(|definition| definition.id().as_str() == id)
     }
 }
