@@ -1,4 +1,7 @@
-use crate::{dynamics::finite, DelayLine};
+use crate::{
+    dynamics::{finite, flush_tiny},
+    DelayLine,
+};
 
 /// Schroeder allpass: H(z) = (z^-D - g) / (1 - g z^-D).
 #[derive(Clone, Debug, PartialEq)]
@@ -28,7 +31,8 @@ impl Allpass {
         let input = finite(input, 0.0);
         let delayed = self.line.read(self.delay as f32 - 1.0);
         let output = finite(delayed - self.feedback * input, 0.0);
-        self.line.push(finite(input + self.feedback * output, 0.0));
+        self.line
+            .push(flush_tiny(finite(input + self.feedback * output, 0.0)));
         output
     }
 }

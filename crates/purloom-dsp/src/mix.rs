@@ -4,10 +4,16 @@ pub fn apply_gain(input: f32, linear_gain: f32) -> f32 {
     finite(finite(input, 0.0) * finite(linear_gain, 0.0), 0.0)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WetDry {
     wet: f32,
     dry: f32,
+}
+
+impl Default for WetDry {
+    fn default() -> Self {
+        Self { wet: 0.0, dry: 1.0 }
+    }
 }
 
 impl WetDry {

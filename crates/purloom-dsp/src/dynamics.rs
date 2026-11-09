@@ -31,7 +31,7 @@ impl PeakFollower {
         } else {
             self.release
         };
-        self.level = coefficient * self.level + (1.0 - coefficient) * target;
+        self.level = flush_tiny(coefficient * self.level + (1.0 - coefficient) * target);
         self.level
     }
 }
@@ -50,6 +50,14 @@ pub(crate) fn finite(value: f32, fallback: f32) -> f32 {
         value
     } else {
         fallback
+    }
+}
+
+pub(crate) fn flush_tiny(value: f32) -> f32 {
+    if value.abs() < 1.0e-30 {
+        0.0
+    } else {
+        value
     }
 }
 
