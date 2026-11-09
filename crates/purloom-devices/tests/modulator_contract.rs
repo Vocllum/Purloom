@@ -300,6 +300,9 @@ fn restart_places_the_requested_start_phase_at_the_given_moment() {
     synced.advance(Tick::new(32, 12.0));
     assert_eq!(synced.phase().cycle, 1);
     assert!((synced.phase().fraction - 0.25).abs() < 1e-12);
+    synced.restart(10.0, 0.3);
+    assert_eq!(synced.phase().cycle, 0);
+    assert!((synced.phase().fraction - 0.3).abs() < 1e-12);
 
     let mut free = clock(Rate::Hz(2.0));
     free.advance(Tick::free(100_000));
