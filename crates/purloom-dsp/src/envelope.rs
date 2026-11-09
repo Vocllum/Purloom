@@ -15,6 +15,7 @@ pub enum AdsrStage {
 pub struct Adsr {
     stage: AdsrStage,
     level: f32,
+    excess: f32,
     attack_step: f32,
     decay_coefficient: f32,
     sustain: f32,
@@ -35,6 +36,7 @@ impl Default for Adsr {
         let mut envelope = Self {
             stage: AdsrStage::Idle,
             level: 0.0,
+            excess: 0.0,
             attack_step: 1.0,
             decay_coefficient: 0.0,
             sustain: 1.0,
@@ -55,24 +57,31 @@ impl Adsr {
             1.0
         };
         self.decay_coefficient = coefficient(decay, sample_rate);
+        let previous = self.sustain;
         self.sustain = sustain.clamp(0.0, 1.0);
         self.release_coefficient = coefficient(release, sample_rate);
+        if self.stage == AdsrStage::Decay {
+            self.excess += previous - self.sustain;
+        }
     }
 
     /// Starts the attack from the current level, so retriggering does not click.
     pub fn gate_on(&mut self) {
         self.stage = AdsrStage::Attack;
+        self.excess = 0.0;
     }
 
     pub fn gate_off(&mut self) {
         if self.stage != AdsrStage::Idle {
             self.stage = AdsrStage::Release;
+            self.excess = 0.0;
         }
     }
 
     pub fn reset(&mut self) {
         self.stage = AdsrStage::Idle;
         self.level = 0.0;
+        self.excess = 0.0;
     }
 
     pub fn stage(&self) -> AdsrStage {
@@ -94,14 +103,16 @@ impl Adsr {
                 self.level += self.attack_step;
                 if self.level >= 1.0 {
                     self.level = 1.0;
+                    self.excess = 1.0 - self.sustain;
                     self.stage = AdsrStage::Decay;
                 }
             }
             AdsrStage::Decay => {
-                self.level = self.sustain + (self.level - self.sustain) * self.decay_coefficient;
-                if (self.level - self.sustain).abs() <= DECAY_RATIO * (1.0 - self.sustain) + SILENT
-                {
+                self.excess *= self.decay_coefficient;
+                self.level = self.sustain + self.excess;
+                if self.excess.abs() <= DECAY_RATIO * (1.0 - self.sustain) + SILENT {
                     self.level = self.sustain;
+                    self.excess = 0.0;
                     self.stage = AdsrStage::Sustain;
                 }
             }

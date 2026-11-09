@@ -257,6 +257,90 @@ fn retriggering_continues_from_the_current_level() {
 }
 
 #[test]
+fn adsr_long_decays_follow_the_exponential_and_reach_the_sustain_level() {
+    for (decay, sustain) in [
+        (0.5, 0.7),
+        (2.0, 0.7),
+        (10.0, 0.25),
+        (30.0, 0.7),
+        (30.0, 0.95),
+    ] {
+        let mut adsr = Adsr::default();
+        adsr.set(0.0, decay, sustain, 0.1, RATE);
+        adsr.gate_on();
+        assert_eq!(adsr.next_level(), 1.0);
+        let half = (decay * RATE / 2.0) as usize;
+        for _ in 1..half {
+            adsr.next_level();
+        }
+        let expected = (1.0 - sustain) * 0.001f32.sqrt();
+        let excess = adsr.next_level() - sustain;
+        assert!(
+            (excess - expected).abs() <= expected * 0.03,
+            "{decay} s, sustain {sustain}: {excess} vs {expected}"
+        );
+        for _ in half..(decay * RATE * 1.02) as usize + 64 {
+            adsr.next_level();
+        }
+        assert_eq!(
+            adsr.stage(),
+            AdsrStage::Sustain,
+            "{decay} s, sustain {sustain}"
+        );
+        assert_eq!(adsr.level(), sustain);
+    }
+}
+
+#[test]
+fn adsr_repeated_identical_settings_do_not_disturb_a_long_decay() {
+    for (decay, sustain) in [(30.0, 0.9), (30.0, 0.7), (10.0, 0.95)] {
+        let mut plain = Adsr::default();
+        plain.set(0.0, decay, sustain, 0.1, RATE);
+        plain.gate_on();
+        let mut reapplied = plain;
+        for block in 0..(decay * RATE * 1.02) as usize / 32 {
+            reapplied.set(0.0, decay, sustain, 0.1, RATE);
+            for _ in 0..32 {
+                plain.next_level();
+                reapplied.next_level();
+            }
+            assert_eq!(
+                plain, reapplied,
+                "{decay} s, sustain {sustain}, block {block}"
+            );
+        }
+        assert_eq!(reapplied.stage(), AdsrStage::Sustain);
+        assert_eq!(reapplied.level(), sustain);
+    }
+}
+
+#[test]
+fn adsr_changing_the_sustain_mid_decay_keeps_the_level_continuous() {
+    for (from, to) in [(0.7, 0.4), (0.7, 0.0), (0.4, 0.8), (0.5, 1.0)] {
+        let mut adsr = Adsr::default();
+        adsr.set(0.0, 1.0, from, 0.1, RATE);
+        adsr.gate_on();
+        for _ in 0..4_000 {
+            adsr.next_level();
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Decay);
+        let before = adsr.level();
+        adsr.set(0.0, 1.0, to, 0.1, RATE);
+        let after = adsr.next_level();
+        assert!(
+            (after - before).abs() < 0.01,
+            "{from}->{to}: {before} -> {after}"
+        );
+        assert_eq!(adsr.stage(), AdsrStage::Decay);
+        for _ in 0..(RATE * 2.0) as usize {
+            adsr.next_level();
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Sustain, "{from}->{to}");
+        assert_eq!(adsr.level(), to);
+    }
+}
+
+#[test]
 fn lfo_shapes_follow_their_phase() {
     let mut lfo = Lfo::new(1);
     lfo.set_rate(2.0, RATE);
