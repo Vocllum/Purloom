@@ -40,6 +40,7 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
 
 impl Oscillator {
     pub fn set_frequency(&mut self, hz: f32, sample_rate: f32) {
+        let sample_rate = crate::sample_rate::validated(sample_rate);
         self.increment = (hz / sample_rate).clamp(0.0, 0.5);
     }
 

@@ -257,6 +257,197 @@ fn retriggering_continues_from_the_current_level() {
 }
 
 #[test]
+fn adsr_long_decays_follow_the_exponential_and_reach_the_sustain_level() {
+    for (decay, sustain) in [
+        (0.5, 0.7),
+        (2.0, 0.7),
+        (10.0, 0.25),
+        (30.0, 0.7),
+        (30.0, 0.95),
+    ] {
+        let mut adsr = Adsr::default();
+        adsr.set(0.0, decay, sustain, 0.1, RATE);
+        adsr.gate_on();
+        assert_eq!(adsr.next_level(), 1.0);
+        let half = (decay * RATE / 2.0) as usize;
+        for _ in 1..half {
+            adsr.next_level();
+        }
+        let expected = (1.0 - sustain) * 0.001f32.sqrt();
+        let excess = adsr.next_level() - sustain;
+        assert!(
+            (excess - expected).abs() <= expected * 0.03,
+            "{decay} s, sustain {sustain}: {excess} vs {expected}"
+        );
+        for _ in half..(decay * RATE * 1.02) as usize + 64 {
+            adsr.next_level();
+        }
+        assert_eq!(
+            adsr.stage(),
+            AdsrStage::Sustain,
+            "{decay} s, sustain {sustain}"
+        );
+        assert_eq!(adsr.level(), sustain);
+    }
+}
+
+#[test]
+fn adsr_repeated_identical_settings_do_not_disturb_a_long_decay() {
+    for (decay, sustain) in [(30.0, 0.9), (30.0, 0.7), (10.0, 0.95)] {
+        let mut plain = Adsr::default();
+        plain.set(0.0, decay, sustain, 0.1, RATE);
+        plain.gate_on();
+        let mut reapplied = plain;
+        for block in 0..(decay * RATE * 1.02) as usize / 32 {
+            reapplied.set(0.0, decay, sustain, 0.1, RATE);
+            for _ in 0..32 {
+                plain.next_level();
+                reapplied.next_level();
+            }
+            assert_eq!(
+                plain, reapplied,
+                "{decay} s, sustain {sustain}, block {block}"
+            );
+        }
+        assert_eq!(reapplied.stage(), AdsrStage::Sustain);
+        assert_eq!(reapplied.level(), sustain);
+    }
+}
+
+#[test]
+fn adsr_changing_the_sustain_mid_decay_keeps_the_level_continuous() {
+    for (from, to) in [(0.7, 0.4), (0.7, 0.0), (0.4, 0.8), (0.5, 1.0)] {
+        let mut adsr = Adsr::default();
+        adsr.set(0.0, 1.0, from, 0.1, RATE);
+        adsr.gate_on();
+        for _ in 0..4_000 {
+            adsr.next_level();
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Decay);
+        let before = adsr.level();
+        adsr.set(0.0, 1.0, to, 0.1, RATE);
+        let after = adsr.next_level();
+        assert!(
+            (after - before).abs() < 0.01,
+            "{from}->{to}: {before} -> {after}"
+        );
+        assert_eq!(adsr.stage(), AdsrStage::Decay);
+        for _ in 0..(RATE * 2.0) as usize {
+            adsr.next_level();
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Sustain, "{from}->{to}");
+        assert_eq!(adsr.level(), to);
+    }
+}
+
+fn attack_envelope(attack: f32, rate: f32) -> Adsr {
+    let mut adsr = Adsr::default();
+    adsr.set(attack, 0.1, 0.5, 0.1, rate);
+    adsr.gate_on();
+    adsr
+}
+
+fn frames_until_the_peak(adsr: &mut Adsr) -> u64 {
+    let mut frames = 0;
+    while adsr.stage() == AdsrStage::Attack {
+        adsr.next_level();
+        frames += 1;
+    }
+    frames
+}
+
+#[test]
+fn adsr_attack_lasts_its_set_time_at_every_audio_rate() {
+    for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        for attack in [0.005, 0.01, 0.1, 1.0, 5.0, 30.0] {
+            let expected = f64::from(attack) * f64::from(rate);
+            let frames = frames_until_the_peak(&mut attack_envelope(attack, rate));
+            assert!(
+                (frames as f64 - expected).abs() <= 1.0,
+                "{attack} s at {rate} Hz: {frames} frames, expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adsr_attack_is_a_straight_line_whatever_its_length() {
+    for (attack, rate) in [
+        (0.01, 48_000.0),
+        (1.0, 96_000.0),
+        (5.0, 192_000.0),
+        (30.0, 384_000.0),
+    ] {
+        let expected = f64::from(attack) * f64::from(rate);
+        let mut adsr = attack_envelope(attack, rate);
+        let mut frames = 0;
+        for quarter in 1..=3u64 {
+            while frames < expected as u64 * quarter / 4 {
+                adsr.next_level();
+                frames += 1;
+            }
+            let wanted = frames as f64 / expected;
+            assert!(
+                (f64::from(adsr.level()) - wanted).abs() <= 1e-6,
+                "{attack} s at {rate} Hz, {frames} frames: {} vs {wanted}",
+                adsr.level()
+            );
+        }
+        assert_eq!(adsr.stage(), AdsrStage::Attack);
+    }
+}
+
+#[test]
+fn adsr_retriggering_a_long_attack_finishes_the_remaining_distance_on_time() {
+    let rate = 384_000.0;
+    let total = 30.0 * f64::from(rate);
+    let mut adsr = attack_envelope(30.0, rate);
+    for _ in 0..(total * 0.4) as u64 {
+        adsr.next_level();
+    }
+    adsr.gate_off();
+    for _ in 0..20_000 {
+        adsr.next_level();
+    }
+    let start = adsr.level();
+    assert!(start > 0.0 && start < 0.05, "{start}");
+    adsr.gate_on();
+    let frames = frames_until_the_peak(&mut adsr);
+    let expected = (1.0 - f64::from(start)) * total;
+    assert!(
+        (frames as f64 - expected).abs() <= 1.0,
+        "{frames} frames, expected {expected}"
+    );
+}
+
+#[test]
+fn adsr_attack_time_changes_continue_from_the_current_level() {
+    let mut adsr = attack_envelope(0.01, RATE);
+    for _ in 0..240 {
+        adsr.next_level();
+    }
+    assert!((adsr.level() - 0.5).abs() <= 1e-6, "{}", adsr.level());
+    adsr.set(0.02, 0.1, 0.5, 0.1, RATE);
+    let remaining = frames_until_the_peak(&mut adsr);
+    assert!((remaining as i64 - 480).abs() <= 1, "{remaining}");
+}
+
+#[test]
+fn adsr_gate_on_during_the_attack_does_not_disturb_the_ramp() {
+    let mut plain = attack_envelope(30.0, 384_000.0);
+    let mut retriggered = plain;
+    for _ in 0..6_250 {
+        retriggered.gate_on();
+        for _ in 0..32 {
+            plain.next_level();
+            retriggered.next_level();
+        }
+    }
+    assert_eq!(plain, retriggered);
+    assert_eq!(plain.stage(), AdsrStage::Attack);
+}
+
+#[test]
 fn lfo_shapes_follow_their_phase() {
     let mut lfo = Lfo::new(1);
     lfo.set_rate(2.0, RATE);
@@ -316,6 +507,167 @@ fn random_lfo_shapes_are_reproducible_and_change_once_per_cycle() {
         .map(|pair| (pair[1] - pair[0]).abs())
         .fold(0.0, f32::max);
     assert!(jump < 0.01, "{jump}");
+}
+
+#[test]
+fn lfo_advances_the_maximum_frame_count_without_losing_fractional_phase() {
+    let mut lfo = Lfo::new(7);
+    lfo.set_rate(12_000.0, RATE);
+    lfo.retrigger(0.125);
+    assert_eq!(lfo.advance(u32::MAX, LfoShape::SawUp), 0.75);
+    assert_eq!(lfo.phase(), 0.875);
+    assert_eq!(lfo.value(LfoShape::SampleHold).to_bits(), 0xbf1a_d4f2);
+    lfo.set_rate(0.0, RATE);
+    lfo.retrigger(f32::from_bits(1.0f32.to_bits() - 1));
+    assert!(lfo.phase() < 1.0);
+}
+
+#[test]
+fn lfo_rates_above_nyquist_run_at_half_the_sample_rate() {
+    let mut fast = Lfo::new(1);
+    fast.set_rate(100_000.0, RATE);
+    let mut nyquist = Lfo::new(1);
+    nyquist.set_rate(RATE / 2.0, RATE);
+    assert_eq!(fast, nyquist);
+}
+
+#[test]
+fn lfo_phase_stays_below_one_when_the_integer_phase_rounds_up() {
+    let mut lfo = Lfo::new(1);
+    lfo.set_rate(0.001_743_2, RATE);
+    lfo.retrigger(f32::from_bits(1.0f32.to_bits() - 1));
+    lfo.advance(1, LfoShape::SawUp);
+    assert!(lfo.phase() < 1.0, "{}", lfo.phase());
+    assert!(lfo.value(LfoShape::SawUp) < 1.0);
+}
+
+#[test]
+fn lfo_retrigger_with_a_non_finite_phase_restarts_from_zero() {
+    for phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut lfo = Lfo::new(9);
+        lfo.set_rate(5.0, RATE);
+        lfo.advance(10_000, LfoShape::SampleHold);
+        assert!(lfo.phase() > 0.0);
+        lfo.retrigger(phase);
+        let mut fresh = Lfo::new(9);
+        fresh.set_rate(5.0, RATE);
+        fresh.retrigger(0.0);
+        assert_eq!(lfo.phase(), 0.0);
+        assert_eq!(lfo, fresh);
+    }
+}
+
+#[test]
+fn lfo_block_sizes_preserve_phase_and_random_state() {
+    for hz in [0.0, 0.37, 123.456, 12_000.0, 24_000.0] {
+        for phase in [0.0, 0.125, -0.25] {
+            let mut whole = Lfo::new(71);
+            whole.set_rate(hz, RATE);
+            whole.retrigger(phase);
+            let mut chunks = whole;
+            whole.advance(u32::MAX, LfoShape::Sine);
+            chunks.advance(1_000_000_001, LfoShape::SampleHold);
+            chunks.advance(2_000_000_002, LfoShape::Square);
+            chunks.advance(u32::MAX - 3_000_000_003, LfoShape::SmoothRandom);
+            assert_eq!(whole, chunks, "{hz} Hz at phase {phase}");
+            for shape in [
+                LfoShape::Sine,
+                LfoShape::Triangle,
+                LfoShape::SawUp,
+                LfoShape::SawDown,
+                LfoShape::Square,
+                LfoShape::SampleHold,
+                LfoShape::SmoothRandom,
+            ] {
+                assert_eq!(whole.value(shape), chunks.value(shape));
+            }
+        }
+    }
+}
+
+#[test]
+fn lfo_random_skip_matches_individually_observed_cycles() {
+    for cycles in [0, 1, 2, 3, 47, 1_024] {
+        let mut whole = Lfo::new(3);
+        whole.set_rate(12_000.0, RATE);
+        whole.retrigger(0.125);
+        let mut single = whole;
+        whole.advance(cycles * 4 + 2, LfoShape::SmoothRandom);
+        for _ in 0..cycles {
+            single.advance(4, LfoShape::SampleHold);
+        }
+        single.advance(2, LfoShape::SmoothRandom);
+        assert_eq!(whole, single);
+        assert_eq!(whole.phase(), 0.625);
+    }
+}
+
+#[test]
+fn lfo_retrigger_replays_after_a_large_skip_and_zero_frames_hold_state() {
+    let mut lfo = Lfo::new(19);
+    lfo.set_rate(20_000.0, RATE);
+    lfo.retrigger(0.25);
+    let before = lfo;
+    assert_eq!(
+        lfo.advance(0, LfoShape::SampleHold),
+        before.value(LfoShape::SampleHold)
+    );
+    assert_eq!(lfo, before);
+    let value = lfo.advance(u32::MAX, LfoShape::SmoothRandom);
+    lfo.retrigger(0.25);
+    assert_eq!(lfo, before);
+    assert_eq!(lfo.advance(u32::MAX, LfoShape::SmoothRandom), value);
+}
+
+#[test]
+fn lfo_invalid_frequencies_stop_and_invalid_phases_reset() {
+    for hz in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        let mut lfo = Lfo::new(1);
+        lfo.set_rate(hz, RATE);
+        lfo.retrigger(0.25);
+        let before = lfo;
+        assert_eq!(lfo.advance(100, LfoShape::Sine), 1.0);
+        assert_eq!(lfo, before, "{hz} Hz");
+    }
+    for phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut lfo = Lfo::new(1);
+        lfo.retrigger(phase);
+        assert_eq!(lfo.phase(), 0.0);
+        assert_eq!(lfo, Lfo::new(1));
+    }
+}
+
+#[test]
+fn lfo_retrigger_wraps_every_finite_phase() {
+    for (input, expected) in [
+        (1.25f32, 0.25f32),
+        (-0.25, 0.75),
+        (2.5, 0.5),
+        (-1.75, 0.25),
+        (16_777_216.0, 0.0),
+        (-16_777_216.0, 0.0),
+        (f32::MAX, 0.0),
+        (-f32::MAX, 0.0),
+        (-1e-20, 0.0),
+        (-1e-10, 0.0),
+    ] {
+        let mut lfo = Lfo::new(1);
+        lfo.retrigger(input);
+        assert_eq!(lfo.phase(), expected, "retrigger({input:e})");
+    }
+}
+
+#[test]
+fn lfo_rate_rounds_to_the_nearest_phase_unit() {
+    let after_one_frame = |hz: f32| {
+        let mut lfo = Lfo::new(1);
+        lfo.set_rate(hz, RATE);
+        lfo.advance(1, LfoShape::SawUp);
+        lfo.phase()
+    };
+    assert_eq!(after_one_frame(1.0), 89_478.0 / 4_294_967_296.0);
+    assert_eq!(after_one_frame(5.0e-6), 0.0);
+    assert_eq!(after_one_frame(6.0e-6), 1.0 / 4_294_967_296.0);
 }
 
 #[test]
