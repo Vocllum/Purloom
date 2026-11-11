@@ -9,6 +9,7 @@ thread_local! {
     static HEAP_EVENTS: Cell<usize> = const { Cell::new(0) };
 }
 
+// SAFETY: allocation and deallocation forward unchanged to System after counting the call.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         HEAP_EVENTS.with(|events| events.set(events.get() + 1));

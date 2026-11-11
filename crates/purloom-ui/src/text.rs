@@ -84,7 +84,6 @@ impl TextLayout {
         self.lines
     }
 
-    /// Glyphs that no loaded font could supply.
     pub fn missing_glyphs(&self) -> usize {
         self.missing
     }
@@ -107,7 +106,7 @@ pub struct TextSystem {
 }
 
 impl TextSystem {
-    /// Only the bundled Geist faces, so layout and pixels are identical on every machine.
+    /// Loads only the bundled Geist faces.
     pub fn bundled() -> Self {
         let mut database = fontdb::Database::new();
         for font in BUNDLED_FONTS {
@@ -177,7 +176,7 @@ impl TextSystem {
         layout
     }
 
-    /// Single line that fits `max_width`, cut at a character boundary and ended with an ellipsis.
+    /// Truncates at a character boundary with an ellipsis when text exceeds `max_width`.
     pub fn truncated(&mut self, text: &str, style: TextStyle, max_width: f32) -> TextLayout {
         let full = self.layout(text, style, None);
         if full.width <= max_width {
@@ -198,7 +197,7 @@ impl TextSystem {
         self.layout(&format!("{}{ELLIPSIS}", prefix.trim_end()), style, None)
     }
 
-    /// Rasterizes glyphs at the scene's scale so text stays sharp on high-DPI displays.
+    /// Draws glyphs using the scene's scale; `origin` is in logical pixels.
     pub fn draw(&mut self, scene: &mut Scene, layout: &TextLayout, origin: Point, color: Color) {
         let scale = scene.scale();
         for (glyph, baseline) in &layout.glyphs {

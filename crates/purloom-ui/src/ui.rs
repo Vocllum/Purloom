@@ -9,7 +9,6 @@ const DOUBLE_CLICK_SECONDS: f64 = 0.4;
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 const FINE_DRAG: f32 = 0.1;
 
-/// What happened to one widget during the events of the current frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Interaction {
     pub hovered: bool,
@@ -30,8 +29,7 @@ struct LastPress {
     target: Option<WidgetId>,
 }
 
-/// Immediate-mode interface context. Events are resolved against the hit regions of the
-/// previous frame, which is what the user saw when acting.
+/// Resolves input against the previous frame's hit regions.
 pub struct Ui {
     text: TextSystem,
     scene: Scene,
@@ -128,7 +126,7 @@ impl Ui {
         interaction
     }
 
-    /// Moves an animated value linearly toward `target` over `seconds`; starts at `target`.
+    /// Starts at `target`, then moves toward it at one unit per `seconds` seconds.
     pub fn ease(&mut self, id: WidgetId, channel: u8, target: f32, seconds: f32) -> f32 {
         let elapsed = self.elapsed;
         let value = self.animations.entry((id, channel)).or_insert(target);

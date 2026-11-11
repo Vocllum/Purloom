@@ -188,7 +188,6 @@ fn grid_width(columns: usize) -> f32 {
     columns * KNOB_WIDTH + (columns - 1.0) * SPACE_2
 }
 
-/// Lowest point of the knob ring, inside the gap the dial leaves open at the bottom.
 fn dial_inlet(cell: Rect) -> Point {
     let diameter = cell.width.min(cell.height - 2.0 * TEXT_11.line_height);
     let center = Point::new(cell.center().x.round(), (cell.y + diameter / 2.0).round());
