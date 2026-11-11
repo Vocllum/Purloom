@@ -500,6 +500,8 @@ fn default_limit_keeps_the_latest_thousand_entries() {
     assert_eq!(history.redo_len(), 1_000);
 }
 
+const BYTE_CHECK_EVERY: usize = 8;
+
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -556,6 +558,12 @@ impl Oracle {
     fn do_(&mut self, real_before: &Project, command: Command) {
         let before = self.project.clone();
         self.project = real_before.clone();
+        if matches!(
+            command,
+            Command::AddTrack { .. } | Command::AddAsset { .. } | Command::AddClip { .. }
+        ) {
+            self.next_id_high_water += 1;
+        }
         match command {
             Command::MoveClip { id, track, start } => {
                 self.project.set_clip_position(id, track, start).unwrap();
@@ -597,7 +605,6 @@ impl Oracle {
                     .unwrap();
             }
         }
-        self.next_id_high_water = self.project.next_id();
         let before_position = self.position;
         self.position = self.next_position;
         self.next_position += 1;
@@ -665,12 +672,14 @@ impl Oracle {
     }
 
     fn check(&self, project: &Project, history: &History, track_count: usize, operation: usize) {
-        assert_eq!(
-            without_next_id(&save_to_string(project)),
-            without_next_id(&save_to_string(&self.project)),
-            "tracks={track_count}, operation={operation}, position={}",
-            self.position
-        );
+        if operation % BYTE_CHECK_EVERY == 0 || operation >= 3_000 {
+            assert_eq!(
+                without_next_id(&save_to_string(project)),
+                without_next_id(&save_to_string(&self.project)),
+                "tracks={track_count}, operation={operation}, position={}",
+                self.position
+            );
+        }
         assert_eq!(
             history.undo_len(),
             self.undo.len() + usize::from(self.group.is_some()),
@@ -685,6 +694,16 @@ impl Oracle {
             self.saved
         );
         assert_eq!(project.next_id(), self.next_id_high_water);
+        assert_eq!(
+            project.tracks(),
+            self.project.tracks(),
+            "operation={operation}"
+        );
+        assert_eq!(
+            project.assets(),
+            self.project.assets(),
+            "operation={operation}"
+        );
         for track in project.tracks() {
             assert_eq!(
                 project.clips_on_track(track.id).collect::<Vec<_>>(),
@@ -694,12 +713,21 @@ impl Oracle {
     }
 }
 
-fn without_next_id(bytes: &str) -> String {
-    bytes
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("\"next_id\":"))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn without_next_id(bytes: &str) -> Value {
+    let mut value: Value = serde_json::from_str(bytes).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("next_id").is_some());
+    value
+}
+
+fn command_kind(command: &Command) -> usize {
+    match command {
+        Command::AddTrack { .. } => 0,
+        Command::AddAsset { .. } => 1,
+        Command::AddClip { .. } => 2,
+        Command::RemoveClip { .. } => 3,
+        Command::MoveClip { .. } => 4,
+        Command::TrimClip { .. } => 5,
+    }
 }
 
 fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command> {
@@ -757,6 +785,7 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
         let mut oracle = Oracle::new(project.clone(), 17);
         let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
         let mut counts = [0_usize; 6];
+        let mut kinds = [0_usize; 6];
         for operation in 0..3_000 {
             match random.choose(12) {
                 0 if !oracle.grouping => {
@@ -784,6 +813,7 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
                 }
                 _ => {
                     if let Some(command) = random_command(&project, &mut random) {
+                        kinds[command_kind(&command)] += 1;
                         let before = project.clone();
                         history.do_(&mut project, command.clone()).unwrap();
                         oracle.do_(&before, command);
@@ -803,6 +833,10 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
         assert!(
             counts.into_iter().all(|count| count > 0),
             "counts={counts:?}"
+        );
+        assert!(
+            kinds.into_iter().all(|count| count > 0),
+            "tracks={track_count}, command kinds={kinds:?}"
         );
         if oracle.grouping {
             history.end_group().unwrap();

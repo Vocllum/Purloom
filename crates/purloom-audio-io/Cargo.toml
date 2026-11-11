@@ -3,3 +3,7 @@ name = "purloom-audio-io"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+purloom-core = { path = "../purloom-core" }
+rubato = "=4.0.0"
