@@ -48,6 +48,7 @@ impl Default for Adsr {
 impl Adsr {
     /// Times in seconds; sustain is a level in 0..=1.
     pub fn set(&mut self, attack: f32, decay: f32, sustain: f32, release: f32, sample_rate: f32) {
+        let sample_rate = crate::sample_rate::validated(sample_rate);
         let attack_samples = attack.max(0.0) * sample_rate;
         self.attack_step = if attack_samples >= 1.0 {
             1.0 / attack_samples

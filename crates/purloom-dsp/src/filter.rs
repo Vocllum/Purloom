@@ -39,9 +39,10 @@ impl Default for Svf {
 }
 
 impl Svf {
-    /// Cutoff is limited to 10 Hz..0.49 of the sample rate and Q to 0.1..=40.
+    /// Cutoff has a 10 Hz floor when below 0.49 of the sample rate; Q is limited to 0.1..=40.
     pub fn set(&mut self, cutoff_hz: f32, q: f32, sample_rate: f32) {
-        let cutoff = cutoff_hz.clamp(10.0, sample_rate * 0.49);
+        let sample_rate = crate::sample_rate::validated(sample_rate);
+        let cutoff = cutoff_hz.clamp(10.0_f32.min(sample_rate * 0.49), sample_rate * 0.49);
         let g = (std::f32::consts::PI * cutoff / sample_rate).tan();
         self.k = 1.0 / q.clamp(0.1, 40.0);
         self.a1 = 1.0 / (1.0 + g * (g + self.k));
