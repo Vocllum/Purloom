@@ -3,6 +3,11 @@ members = [
     "crates/purloom-core",
     "crates/purloom-audio-io",
     "crates/purloom-engine",
+    "crates/purloom-canvas",
+    "crates/purloom-dsp",
+    "crates/purloom-devices",
+    "crates/purloom-gfx",
+    "crates/purloom-ui",
     "crates/purloom-app",
 ]
 resolver = "2"
