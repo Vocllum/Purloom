@@ -1,11 +1,12 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use common::{Encoding, TestDirectory, WavBuilder};
+use common::{header_only, Encoding, TestDirectory, WavBuilder};
 use purloom_audio_io::{import_wav, Error, WavReader};
 
 struct Counting;
@@ -47,9 +48,17 @@ static ALLOCATOR: Counting = Counting;
 
 const FILE_BYTES: usize = 64 * 1024 * 1024;
 const HEAP_LIMIT: usize = 16 * 1024 * 1024;
+const SMALL_HEAP_LIMIT: usize = 1024 * 1024;
+
+static EXCLUSIVE: Mutex<()> = Mutex::new(());
+
+fn exclusive() -> MutexGuard<'static, ()> {
+    EXCLUSIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[test]
 fn heap_stays_bounded_for_large_files_and_forged_chunk_sizes() {
+    let _exclusive = exclusive();
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("long.wav");
@@ -97,7 +106,47 @@ fn heap_stays_bounded_for_large_files_and_forged_chunk_sizes() {
     let peak = PEAK.load(Ordering::Relaxed) - baseline;
     assert!(matches!(result, Err(Error::Malformed(_))), "{result:?}");
     assert!(
-        peak < 1024 * 1024,
+        peak < SMALL_HEAP_LIMIT,
         "a forged fmt size made the header parser allocate {peak} bytes"
     );
+}
+
+fn assert_import_rejects_cheaply(bytes: &[u8], is_expected: fn(&Error) -> bool) {
+    let _exclusive = exclusive();
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let source = sources.path().join("hostile.wav");
+    fs::write(&source, bytes).unwrap();
+
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let result = import_wav(project_dir.path(), &source);
+    let peak = PEAK.load(Ordering::Relaxed) - baseline;
+
+    assert!(
+        matches!(&result, Err(error) if is_expected(error)),
+        "{result:?}"
+    );
+    assert!(
+        peak < SMALL_HEAP_LIMIT,
+        "a rejected header made import_wav allocate {peak} bytes"
+    );
+    assert!(
+        !project_dir.path().join("media").exists(),
+        "a rejected header created the media folder"
+    );
+}
+
+fn is_unsupported_rate(error: &Error) -> bool {
+    matches!(error, Error::UnsupportedSampleRate { .. })
+}
+
+#[test]
+fn a_one_hertz_header_is_rejected_before_any_buffer_is_created() {
+    assert_import_rejects_cheaply(&header_only(1, 1), is_unsupported_rate);
+}
+
+#[test]
+fn a_header_claiming_u32_max_hertz_is_rejected_before_any_buffer_is_created() {
+    assert_import_rejects_cheaply(&header_only(1, u32::MAX), is_unsupported_rate);
 }

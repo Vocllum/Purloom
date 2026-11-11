@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Encoding, WavBuilder};
+use common::{header_only, Encoding, WavBuilder};
 use purloom_audio_io::{Error, SampleFormat, WavReader};
 
 fn decode(bytes: &[u8]) -> (purloom_audio_io::WavSpec, Vec<f32>) {
@@ -244,4 +244,35 @@ fn declared_partial_frame_that_is_missing_is_reported_as_truncated() {
         reader.read_frames(&mut buffer),
         Err(Error::Truncated)
     ));
+}
+
+#[test]
+fn source_rates_from_8_to_192_khz_are_accepted() {
+    for rate in [8_000, 44_100, 48_000, 96_000, 192_000] {
+        let bytes = header_only(1, rate);
+        let reader = WavReader::new(bytes.as_slice())
+            .unwrap_or_else(|error| panic!("{rate} Hz was rejected: {error}"));
+        assert_eq!(reader.spec().sample_rate, rate);
+    }
+}
+
+#[test]
+fn source_rates_outside_8_to_192_khz_are_unsupported() {
+    let mut wrong = Vec::new();
+    for rate in [0, 1, 7_999, 192_001, u32::MAX] {
+        let bytes = header_only(1, rate);
+        match WavReader::new(bytes.as_slice()) {
+            Err(error @ Error::UnsupportedSampleRate { sample_rate })
+                if sample_rate == rate
+                    && error
+                        .to_string()
+                        .starts_with(&format!("unsupported WAV sample rate: {rate} Hz")) => {}
+            other => wrong.push(format!("{rate} Hz: {other:?}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "expected UnsupportedSampleRate for:\n{}",
+        wrong.join("\n")
+    );
 }

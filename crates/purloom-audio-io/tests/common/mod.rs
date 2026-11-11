@@ -172,3 +172,15 @@ pub fn sine(frames: usize, channels: u16, rate: u32, hz: f64, amplitude: f64) ->
     }
     samples
 }
+
+pub fn header_only(channels: u16, sample_rate: u32) -> Vec<u8> {
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    let block_align = channels.wrapping_mul(2);
+    let byte_rate = sample_rate.wrapping_mul(u32::from(block_align));
+    let mut fmt = builder.fmt_chunk();
+    fmt[2..4].copy_from_slice(&channels.to_le_bytes());
+    fmt[4..8].copy_from_slice(&sample_rate.to_le_bytes());
+    fmt[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+    fmt[12..14].copy_from_slice(&block_align.to_le_bytes());
+    builder.build_raw(fmt, Vec::new())
+}

@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use crate::wav::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -8,6 +10,9 @@ pub enum Error {
     UnsupportedFormat {
         format_tag: u16,
         bits_per_sample: u16,
+    },
+    UnsupportedSampleRate {
+        sample_rate: u32,
     },
     Truncated,
     Resample(String),
@@ -27,6 +32,10 @@ impl fmt::Display for Error {
             } => write!(
                 formatter,
                 "unsupported WAV encoding: format tag {format_tag:#06x}, {bits_per_sample} bits per sample"
+            ),
+            Self::UnsupportedSampleRate { sample_rate } => write!(
+                formatter,
+                "unsupported WAV sample rate: {sample_rate} Hz, accepted {MIN_SAMPLE_RATE} to {MAX_SAMPLE_RATE} Hz"
             ),
             Self::Truncated => write!(formatter, "WAV audio data ends before its declared size"),
             Self::Resample(reason) => write!(formatter, "resampling failed: {reason}"),

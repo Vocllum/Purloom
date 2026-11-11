@@ -10,6 +10,8 @@ const SUBFORMAT_GUID_TAIL: [u8; 14] = [
 ];
 const FMT_EXTENSIBLE_BYTES: u32 = 40;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_SAMPLE_RATE: u32 = 192_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -212,8 +214,8 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
     if channels == 0 {
         return Err(Error::Malformed("zero channels"));
     }
-    if sample_rate == 0 {
-        return Err(Error::Malformed("zero sample rate"));
+    if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(Error::UnsupportedSampleRate { sample_rate });
     }
     if usize::from(block_align) != usize::from(channels) * format.bytes() {
         return Err(Error::Malformed(
