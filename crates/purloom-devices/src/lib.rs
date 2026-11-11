@@ -1,4 +1,5 @@
 mod error;
+pub mod modulator;
 mod normalized;
 mod param;
 mod parameter;
