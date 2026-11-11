@@ -1,0 +1,8 @@
+[package]
+name = "purloom-devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+purloom-dsp = { path = "../purloom-dsp" }

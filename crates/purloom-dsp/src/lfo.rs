@@ -44,8 +44,14 @@ impl Lfo {
         lfo
     }
 
+    /// A non-finite or non-positive `hz` stops the oscillator; an invalid `sample_rate` counts as 48 kHz.
     pub fn set_rate(&mut self, hz: f32, sample_rate: f32) {
-        self.increment = (hz.max(0.0) / sample_rate).min(0.5);
+        let sample_rate = crate::sample_rate::validated(sample_rate);
+        self.increment = if hz.is_finite() && hz > 0.0 {
+            (hz / sample_rate).min(0.5)
+        } else {
+            0.0
+        };
     }
 
     /// Restarts at `phase` and replays the same random sequence.

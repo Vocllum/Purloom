@@ -3,6 +3,7 @@ mod envelope;
 mod filter;
 mod lfo;
 mod oscillator;
+pub mod sample_rate;
 mod smooth;
 mod units;
 
