@@ -150,3 +150,17 @@ fn a_one_hertz_header_is_rejected_before_any_buffer_is_created() {
 fn a_header_claiming_u32_max_hertz_is_rejected_before_any_buffer_is_created() {
     assert_import_rejects_cheaply(&header_only(1, u32::MAX), is_unsupported_rate);
 }
+
+fn is_unsupported_channel_count(error: &Error) -> bool {
+    matches!(error, Error::UnsupportedChannelCount { .. })
+}
+
+#[test]
+fn a_32767_channel_header_at_48_khz_is_rejected_before_any_buffer_is_created() {
+    assert_import_rejects_cheaply(&header_only(32_767, 48_000), is_unsupported_channel_count);
+}
+
+#[test]
+fn a_32767_channel_header_at_44_1_khz_is_rejected_before_any_buffer_is_created() {
+    assert_import_rejects_cheaply(&header_only(32_767, 44_100), is_unsupported_channel_count);
+}

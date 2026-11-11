@@ -308,3 +308,19 @@ fn pyramid_leaves_of_a_resampled_file_are_the_min_max_of_the_resampled_pcm() {
         );
     }
 }
+
+#[test]
+fn a_file_with_the_maximum_128_channels_imports_and_resamples() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let source = sources.path().join("wide.wav");
+    let bytes =
+        WavBuilder::new(128, 44_100, Encoding::Int16).build(&sine(4_410, 128, 44_100, 440.0, 0.5));
+    write(&source, &bytes);
+
+    let imported = import_wav(project_dir.path(), &source).unwrap();
+
+    assert_eq!(imported.channels, 128);
+    assert_eq!(imported.frames as u64, project_frames(4_410, 44_100));
+    assert_eq!(imported.pyramid.channels(), 128);
+}

@@ -276,3 +276,34 @@ fn source_rates_outside_8_to_192_khz_are_unsupported() {
         wrong.join("\n")
     );
 }
+
+#[test]
+fn channel_counts_up_to_128_are_accepted() {
+    for channels in [1, 2, 127, 128] {
+        let bytes = header_only(channels, 48_000);
+        let reader = WavReader::new(bytes.as_slice())
+            .unwrap_or_else(|error| panic!("{channels} channels were rejected: {error}"));
+        assert_eq!(reader.spec().channels, channels);
+    }
+}
+
+#[test]
+fn channel_counts_above_128_are_unsupported() {
+    let mut wrong = Vec::new();
+    for channels in [129, 32_767, u16::MAX] {
+        let bytes = header_only(channels, 48_000);
+        match WavReader::new(bytes.as_slice()) {
+            Err(error @ Error::UnsupportedChannelCount { channels: reported })
+                if reported == channels
+                    && error
+                        .to_string()
+                        .starts_with(&format!("unsupported WAV channel count: {channels}")) => {}
+            other => wrong.push(format!("{channels} channels: {other:?}")),
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "expected UnsupportedChannelCount for:\n{}",
+        wrong.join("\n")
+    );
+}

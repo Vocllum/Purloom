@@ -12,6 +12,7 @@ const FMT_EXTENSIBLE_BYTES: u32 = 40;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
+pub const MAX_CHANNELS: u16 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -213,6 +214,9 @@ fn parse_format(inner: &mut impl Read, size: u32) -> Result<(u16, u32, SampleFor
     }
     if channels == 0 {
         return Err(Error::Malformed("zero channels"));
+    }
+    if channels > MAX_CHANNELS {
+        return Err(Error::UnsupportedChannelCount { channels });
     }
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&sample_rate) {
         return Err(Error::UnsupportedSampleRate { sample_rate });

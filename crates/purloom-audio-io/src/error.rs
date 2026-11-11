@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
 
-use crate::wav::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+use crate::wav::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 
 #[derive(Debug)]
 pub enum Error {
@@ -13,6 +13,9 @@ pub enum Error {
     },
     UnsupportedSampleRate {
         sample_rate: u32,
+    },
+    UnsupportedChannelCount {
+        channels: u16,
     },
     Truncated,
     Resample(String),
@@ -36,6 +39,10 @@ impl fmt::Display for Error {
             Self::UnsupportedSampleRate { sample_rate } => write!(
                 formatter,
                 "unsupported WAV sample rate: {sample_rate} Hz, accepted {MIN_SAMPLE_RATE} to {MAX_SAMPLE_RATE} Hz"
+            ),
+            Self::UnsupportedChannelCount { channels } => write!(
+                formatter,
+                "unsupported WAV channel count: {channels}, at most {MAX_CHANNELS} are accepted"
             ),
             Self::Truncated => write!(formatter, "WAV audio data ends before its declared size"),
             Self::Resample(reason) => write!(formatter, "resampling failed: {reason}"),
