@@ -2,6 +2,7 @@ mod common;
 
 use common::{sine, Encoding, WavBuilder};
 use purloom_audio_io::{project_frames, resample_to_project_rate, WavReader};
+use purloom_core::SAMPLE_RATE;
 
 fn resample(bytes: &[u8]) -> (u64, Vec<f32>) {
     let mut reader = WavReader::new(bytes).unwrap();
@@ -110,4 +111,70 @@ fn short_impulse_lands_on_its_project_rate_frame() {
             "{rate} Hz: impulse at output frame {peak}, expected {expected} of {frames}"
         );
     }
+}
+
+const ALIGNMENT_RATES: [u32; 17] = [
+    8_000, 8_001, 11_025, 22_050, 25_000, 28_000, 32_000, 32_768, 44_056, 44_100, 47_250, 50_000,
+    50_400, 88_200, 96_000, 176_400, 192_000,
+];
+const PULSE_CENTRES_SECONDS: [f64; 2] = [0.006_013, 0.100_031];
+const PULSE_SIGMA_SECONDS: f64 = 250e-6;
+const PULSE_FILE_SECONDS: f64 = 0.2;
+const MAX_OFFSET_FRAMES: f64 = 0.05;
+const MAX_GAIN_ERROR: f64 = 5e-3;
+
+struct PulseMeasurement {
+    offset_frames: f64,
+    gain: f64,
+}
+
+fn measure_pulse(rate: u32, centre_seconds: f64) -> PulseMeasurement {
+    let rate_hz = f64::from(rate);
+    let source_frames = (rate_hz * PULSE_FILE_SECONDS).ceil() as usize;
+    let centre = centre_seconds * rate_hz;
+    let sigma = PULSE_SIGMA_SECONDS * rate_hz;
+    let samples: Vec<f64> = (0..source_frames)
+        .map(|frame| {
+            let distance = (frame as f64 - centre) / sigma;
+            (-0.5 * distance * distance).exp()
+        })
+        .collect();
+    let bytes = WavBuilder::new(1, rate, Encoding::Float32).build(&samples);
+    let (_, out) = resample(&bytes);
+
+    let project_rate = f64::from(SAMPLE_RATE);
+    let source_mass: f64 = samples.iter().sum();
+    let mass: f64 = out.iter().map(|&value| f64::from(value)).sum();
+    let moment: f64 = out
+        .iter()
+        .enumerate()
+        .map(|(frame, &value)| frame as f64 * f64::from(value))
+        .sum();
+    PulseMeasurement {
+        offset_frames: moment / mass - centre_seconds * project_rate,
+        gain: mass / source_mass * rate_hz / project_rate,
+    }
+}
+
+#[test]
+fn pulse_centroid_lands_on_its_exact_project_rate_position_at_sub_frame_precision() {
+    let mut wrong = Vec::new();
+    for rate in ALIGNMENT_RATES {
+        for centre in PULSE_CENTRES_SECONDS {
+            let measured = measure_pulse(rate, centre);
+            if measured.offset_frames.abs() > MAX_OFFSET_FRAMES
+                || (measured.gain - 1.0).abs() > MAX_GAIN_ERROR
+            {
+                wrong.push(format!(
+                    "{rate} Hz, pulse at {centre} s: offset {:+.4} frames, gain {:.5}",
+                    measured.offset_frames, measured.gain
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "pulse misplaced or mis-scaled:\n{}",
+        wrong.join("\n")
+    );
 }

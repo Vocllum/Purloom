@@ -86,12 +86,7 @@ fn fft_resampler(source_rate: u32, channels: usize) -> Result<Fft<f32>> {
     let project_rate = SAMPLE_RATE as usize;
     let gcd = greatest_common_divisor(source_rate, project_rate);
     let min_in = source_rate / gcd;
-    let min_out = project_rate / gcd;
-    let mut blocks = SUB_CHUNK_FRAMES.div_ceil(min_in);
-    // rubato's output delay is half the output FFT block, truncated; an even block keeps it exact.
-    if min_out % 2 == 1 && blocks % 2 == 1 {
-        blocks += 1;
-    }
+    let blocks = even_block_count(min_in);
     let sub_chunk = blocks * min_in;
     let sub_chunks = (CHUNK_FRAMES / sub_chunk).max(1);
     Fft::new_custom(
@@ -104,6 +99,10 @@ fn fft_resampler(source_rate: u32, channels: usize) -> Result<Fft<f32>> {
         FixedSync::Input,
     )
     .map_err(|error| Error::Resample(error.to_string()))
+}
+
+fn even_block_count(min_in: usize) -> usize {
+    SUB_CHUNK_FRAMES.div_ceil(min_in).next_multiple_of(2)
 }
 
 fn greatest_common_divisor(mut a: usize, mut b: usize) -> usize {
