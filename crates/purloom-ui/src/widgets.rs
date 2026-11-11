@@ -41,9 +41,9 @@ pub struct Response {
     pub hovered: bool,
     pub active: bool,
     pub clicked: bool,
-    /// Press on the widget; opens an undo group for the edits that follow.
+    /// Pointer press; the caller can begin an undo group.
     pub drag_started: bool,
-    /// Release after a press on the widget; closes the undo group.
+    /// Pointer release after a press; the caller can end its undo group.
     pub drag_ended: bool,
     /// New normalized value in 0..=1.
     pub changed: Option<f32>,

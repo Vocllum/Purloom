@@ -10,9 +10,7 @@ pub use plan::{Instrument, PlanError, PlanNote, PlanTrack, RenderPlan};
 pub use processor::Processor;
 
 #[cfg(windows)]
-pub mod wasapi {
-    //! Windows-only WASAPI output stub.
-}
+pub mod wasapi {}
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,3 @@
-//! Platform-independent WAV decoding, resampling, and waveform pyramid stub.
-
 #[cfg(test)]
 mod tests {
     #[test]

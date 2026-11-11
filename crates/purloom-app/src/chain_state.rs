@@ -9,7 +9,6 @@ fn percent(param: &mut ParamView, value: f32) {
     };
 }
 
-/// Applies a view action to the illustrative chain state used by the window shell.
 pub fn apply_chain_action(view: &mut DeviceChainView, action: ChainAction) {
     match action {
         ChainAction::Edit(edit) => {

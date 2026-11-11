@@ -20,7 +20,6 @@ pub use snapshot::{
 };
 pub use wav::encode_wav;
 
-/// The application version from the package manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
