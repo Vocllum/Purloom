@@ -68,6 +68,8 @@ fn processing_primitives_never_touches_the_heap() {
         delay.push(voice);
         sum += voice + 0.4 * delay.read(14_400.5);
     }
+    lfo.set_rate(24_000.0, rate);
+    sum += lfo.advance(std::hint::black_box(u32::MAX), LfoShape::SmoothRandom);
     let events = EVENTS.replace(None).unwrap();
 
     assert_eq!(events, 0);

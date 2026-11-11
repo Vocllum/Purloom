@@ -319,6 +319,167 @@ fn random_lfo_shapes_are_reproducible_and_change_once_per_cycle() {
 }
 
 #[test]
+fn lfo_advances_the_maximum_frame_count_without_losing_fractional_phase() {
+    let mut lfo = Lfo::new(7);
+    lfo.set_rate(12_000.0, RATE);
+    lfo.retrigger(0.125);
+    assert_eq!(lfo.advance(u32::MAX, LfoShape::SawUp), 0.75);
+    assert_eq!(lfo.phase(), 0.875);
+    assert_eq!(lfo.value(LfoShape::SampleHold).to_bits(), 0xbf1a_d4f2);
+    lfo.set_rate(0.0, RATE);
+    lfo.retrigger(f32::from_bits(1.0f32.to_bits() - 1));
+    assert!(lfo.phase() < 1.0);
+}
+
+#[test]
+fn lfo_rates_above_nyquist_run_at_half_the_sample_rate() {
+    let mut fast = Lfo::new(1);
+    fast.set_rate(100_000.0, RATE);
+    let mut nyquist = Lfo::new(1);
+    nyquist.set_rate(RATE / 2.0, RATE);
+    assert_eq!(fast, nyquist);
+}
+
+#[test]
+fn lfo_phase_stays_below_one_when_the_integer_phase_rounds_up() {
+    let mut lfo = Lfo::new(1);
+    lfo.set_rate(0.001_743_2, RATE);
+    lfo.retrigger(f32::from_bits(1.0f32.to_bits() - 1));
+    lfo.advance(1, LfoShape::SawUp);
+    assert!(lfo.phase() < 1.0, "{}", lfo.phase());
+    assert!(lfo.value(LfoShape::SawUp) < 1.0);
+}
+
+#[test]
+fn lfo_retrigger_with_a_non_finite_phase_restarts_from_zero() {
+    for phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut lfo = Lfo::new(9);
+        lfo.set_rate(5.0, RATE);
+        lfo.advance(10_000, LfoShape::SampleHold);
+        assert!(lfo.phase() > 0.0);
+        lfo.retrigger(phase);
+        let mut fresh = Lfo::new(9);
+        fresh.set_rate(5.0, RATE);
+        fresh.retrigger(0.0);
+        assert_eq!(lfo.phase(), 0.0);
+        assert_eq!(lfo, fresh);
+    }
+}
+
+#[test]
+fn lfo_block_sizes_preserve_phase_and_random_state() {
+    for hz in [0.0, 0.37, 123.456, 12_000.0, 24_000.0] {
+        for phase in [0.0, 0.125, -0.25] {
+            let mut whole = Lfo::new(71);
+            whole.set_rate(hz, RATE);
+            whole.retrigger(phase);
+            let mut chunks = whole;
+            whole.advance(u32::MAX, LfoShape::Sine);
+            chunks.advance(1_000_000_001, LfoShape::SampleHold);
+            chunks.advance(2_000_000_002, LfoShape::Square);
+            chunks.advance(u32::MAX - 3_000_000_003, LfoShape::SmoothRandom);
+            assert_eq!(whole, chunks, "{hz} Hz at phase {phase}");
+            for shape in [
+                LfoShape::Sine,
+                LfoShape::Triangle,
+                LfoShape::SawUp,
+                LfoShape::SawDown,
+                LfoShape::Square,
+                LfoShape::SampleHold,
+                LfoShape::SmoothRandom,
+            ] {
+                assert_eq!(whole.value(shape), chunks.value(shape));
+            }
+        }
+    }
+}
+
+#[test]
+fn lfo_random_skip_matches_individually_observed_cycles() {
+    for cycles in [0, 1, 2, 3, 47, 1_024] {
+        let mut whole = Lfo::new(3);
+        whole.set_rate(12_000.0, RATE);
+        whole.retrigger(0.125);
+        let mut single = whole;
+        whole.advance(cycles * 4 + 2, LfoShape::SmoothRandom);
+        for _ in 0..cycles {
+            single.advance(4, LfoShape::SampleHold);
+        }
+        single.advance(2, LfoShape::SmoothRandom);
+        assert_eq!(whole, single);
+        assert_eq!(whole.phase(), 0.625);
+    }
+}
+
+#[test]
+fn lfo_retrigger_replays_after_a_large_skip_and_zero_frames_hold_state() {
+    let mut lfo = Lfo::new(19);
+    lfo.set_rate(20_000.0, RATE);
+    lfo.retrigger(0.25);
+    let before = lfo;
+    assert_eq!(
+        lfo.advance(0, LfoShape::SampleHold),
+        before.value(LfoShape::SampleHold)
+    );
+    assert_eq!(lfo, before);
+    let value = lfo.advance(u32::MAX, LfoShape::SmoothRandom);
+    lfo.retrigger(0.25);
+    assert_eq!(lfo, before);
+    assert_eq!(lfo.advance(u32::MAX, LfoShape::SmoothRandom), value);
+}
+
+#[test]
+fn lfo_invalid_frequencies_stop_and_invalid_phases_reset() {
+    for hz in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        let mut lfo = Lfo::new(1);
+        lfo.set_rate(hz, RATE);
+        lfo.retrigger(0.25);
+        let before = lfo;
+        assert_eq!(lfo.advance(100, LfoShape::Sine), 1.0);
+        assert_eq!(lfo, before, "{hz} Hz");
+    }
+    for phase in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut lfo = Lfo::new(1);
+        lfo.retrigger(phase);
+        assert_eq!(lfo.phase(), 0.0);
+        assert_eq!(lfo, Lfo::new(1));
+    }
+}
+
+#[test]
+fn lfo_retrigger_wraps_every_finite_phase() {
+    for (input, expected) in [
+        (1.25f32, 0.25f32),
+        (-0.25, 0.75),
+        (2.5, 0.5),
+        (-1.75, 0.25),
+        (16_777_216.0, 0.0),
+        (-16_777_216.0, 0.0),
+        (f32::MAX, 0.0),
+        (-f32::MAX, 0.0),
+        (-1e-20, 0.0),
+        (-1e-10, 0.0),
+    ] {
+        let mut lfo = Lfo::new(1);
+        lfo.retrigger(input);
+        assert_eq!(lfo.phase(), expected, "retrigger({input:e})");
+    }
+}
+
+#[test]
+fn lfo_rate_rounds_to_the_nearest_phase_unit() {
+    let after_one_frame = |hz: f32| {
+        let mut lfo = Lfo::new(1);
+        lfo.set_rate(hz, RATE);
+        lfo.advance(1, LfoShape::SawUp);
+        lfo.phase()
+    };
+    assert_eq!(after_one_frame(1.0), 89_478.0 / 4_294_967_296.0);
+    assert_eq!(after_one_frame(5.0e-6), 0.0);
+    assert_eq!(after_one_frame(6.0e-6), 1.0 / 4_294_967_296.0);
+}
+
+#[test]
 fn delay_lines_read_whole_and_fractional_delays() {
     let mut line = DelayLine::new(8);
     assert_eq!(line.max_delay(), 8.0);
