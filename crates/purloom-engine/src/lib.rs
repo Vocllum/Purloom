@@ -1,4 +1,5 @@
 mod bus;
+mod compile;
 mod engine;
 mod mix;
 mod offline;
@@ -7,6 +8,10 @@ mod processor;
 mod voice;
 
 pub use bus::ClipMap;
+pub use compile::{
+    compile, place_clip, prepare_assets, CompileError, Compiled, Diagnostic, DiagnosticKind,
+    Placement, Severity, Subject,
+};
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};

@@ -101,14 +101,8 @@ fn check_layers(
             workspace_edges(audio_io)
         ));
     }
-    let allowed = names(&[
-        "purloom-core",
-        "purloom-audio-io",
-        "purloom-devices",
-        "purloom-dsp",
-    ]);
     let engine_edges = workspace_edges(engine);
-    if !engine_edges.is_subset(&allowed) {
+    if engine_edges != names(&["purloom-audio-io", "purloom-core", "purloom-devices"]) {
         return Err(format!("engine depends on {engine_edges:?}"));
     }
     Ok(())
@@ -163,7 +157,9 @@ fn the_workspace_manifests_follow_the_dependency_direction() {
 fn the_engine_reaches_audio_io_and_devices_and_nothing_above_them() {
     let edges = workspace_edges(&manifest("purloom-engine"));
     assert!(
-        edges.contains("purloom-audio-io") && edges.contains("purloom-devices"),
+        edges.contains("purloom-audio-io")
+            && edges.contains("purloom-core")
+            && edges.contains("purloom-devices"),
         "{edges:?}"
     );
     for forbidden in ["purloom-app", "purloom-ui", "purloom-gfx", "purloom-canvas"] {
@@ -176,7 +172,7 @@ const CLEAN: [&str; 5] = [
     "[package]\nname = \"purloom-dsp\"\n[dependencies]\n",
     "[package]\nname = \"purloom-devices\"\n[dependencies]\npurloom-dsp = { path = \"../purloom-dsp\" }\n",
     "[package]\nname = \"purloom-audio-io\"\n[dependencies]\npurloom-core = { path = \"../purloom-core\" }\nrubato = \"=4.0.0\"\n",
-    "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-devices.path = \"../y\"\nrtrb = \"0.3\"\n",
+    "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-core = { path = \"../c\" }\npurloom-devices.path = \"../y\"\nrtrb = \"0.3\"\n",
 ];
 
 fn with(index: usize, extra: &str) -> [String; 5] {
@@ -229,10 +225,17 @@ fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
     let mut missing_edge = CLEAN.map(str::to_owned);
     missing_edge[2] = "[package]\nname = \"purloom-devices\"\n[dependencies]\n".to_owned();
     assert!(verdict(&missing_edge).is_err());
-    let mut engine_with_core = CLEAN.map(str::to_owned);
-    engine_with_core[4]
-        .push_str("purloom-core = { path = \"../c\" }\npurloom-dsp = { path = \"../d\" }\n");
-    assert_eq!(verdict(&engine_with_core), Ok(()));
+    let mut engine_with_dsp = CLEAN.map(str::to_owned);
+    engine_with_dsp[4].push_str("purloom-dsp = { path = \"../d\" }\n");
+    assert!(verdict(&engine_with_dsp).is_err());
+    let mut engine_without_core = CLEAN.map(str::to_owned);
+    engine_without_core[4] =
+        engine_without_core[4].replace("purloom-core = { path = \"../c\" }\n", "");
+    assert!(verdict(&engine_without_core).is_err());
+    let mut engine_without_devices = CLEAN.map(str::to_owned);
+    engine_without_devices[4] =
+        engine_without_devices[4].replace("purloom-devices.path = \"../y\"\n", "");
+    assert!(verdict(&engine_without_devices).is_err());
 }
 
 #[test]
@@ -244,6 +247,61 @@ fn the_runtime_sources_know_neither_the_project_model_nor_more_than_pcm_of_audio
         assert!(!text.trim().is_empty(), "{file} is empty");
         assert_eq!(check_source(file, &text), Ok(()), "{file}");
     }
+}
+
+fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
+    let entries =
+        fs::read_dir(directory).unwrap_or_else(|error| panic!("{}: {error}", directory.display()));
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn only_the_compile_tree_names_the_project_model_and_nothing_else_reaches_into_it() {
+    let source = workspace().join("crates/purloom-engine/src");
+    let mut files = Vec::new();
+    rust_files(&source, &mut files);
+    let relative: BTreeSet<String> = files
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&source)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    for known in ["lib.rs", "plan.rs", "bus.rs", "mix.rs", "compile/mod.rs"] {
+        assert!(
+            relative.contains(known),
+            "{known} not scanned: {relative:?}"
+        );
+    }
+    let mut compile_files_naming_core = 0;
+    for path in &files {
+        let name = path.strip_prefix(&source).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        if name.starts_with("compile") {
+            compile_files_naming_core += usize::from(text.contains("purloom_core"));
+        } else {
+            assert!(
+                !text.contains("purloom_core"),
+                "{} names purloom_core",
+                name.display()
+            );
+            assert!(
+                name == Path::new("lib.rs") || !text.contains("crate::compile"),
+                "{} reaches into the compile tree",
+                name.display()
+            );
+        }
+    }
+    assert!(compile_files_naming_core > 0);
 }
 
 #[test]

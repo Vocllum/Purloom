@@ -1373,6 +1373,7 @@ name = "purloom-engine"
 version = "0.1.0"
 dependencies = [
  "purloom-audio-io",
+ "purloom-core",
  "purloom-devices",
  "rtrb",
 ]
