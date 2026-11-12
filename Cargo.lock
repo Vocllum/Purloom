@@ -1323,6 +1323,7 @@ dependencies = [
 name = "purloom-app"
 version = "0.1.0"
 dependencies = [
+ "purloom-audio-io",
  "purloom-canvas",
  "purloom-core",
  "purloom-engine",

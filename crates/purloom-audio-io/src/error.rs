@@ -18,6 +18,15 @@ pub enum Error {
         channels: u16,
     },
     Truncated,
+    TooLarge,
+    FrameCount {
+        declared: u64,
+        actual: u64,
+    },
+    PartialFrame {
+        samples: usize,
+        channels: u16,
+    },
     Resample(String),
     Project(purloom_core::Error),
 }
@@ -45,6 +54,18 @@ impl fmt::Display for Error {
                 "unsupported WAV channel count: {channels}, at most {MAX_CHANNELS} are accepted"
             ),
             Self::Truncated => write!(formatter, "WAV audio data ends before its declared size"),
+            Self::TooLarge => write!(
+                formatter,
+                "WAV output would exceed the 4 GiB RIFF size limit"
+            ),
+            Self::FrameCount { declared, actual } => write!(
+                formatter,
+                "WAV writer received {actual} frames but {declared} were declared"
+            ),
+            Self::PartialFrame { samples, channels } => write!(
+                formatter,
+                "{samples} interleaved samples are not a whole number of {channels}-channel frames"
+            ),
             Self::Resample(reason) => write!(formatter, "resampling failed: {reason}"),
             Self::Project(error) => write!(formatter, "project error: {error}"),
         }

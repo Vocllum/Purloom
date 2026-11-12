@@ -39,7 +39,31 @@ fn wav_headers_describe_sixteen_bit_stereo() {
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect();
-    assert_eq!(samples, vec![0, 16_384, -32_767, 32_767, 0, -8_192]);
+    assert_eq!(samples, vec![0, 16_384, -32_768, 32_767, 0, -8_192]);
+}
+
+#[test]
+fn the_wav_wrapper_rounds_plainly_without_dither() {
+    let frames = 4_096;
+    let bytes = encode_wav(&vec![0.25; frames * 2], 48_000);
+    let samples: Vec<i16> = bytes[44..]
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    assert_eq!(samples.len(), frames * 2);
+    assert!(samples.iter().all(|&sample| sample == 8_192));
+}
+
+#[test]
+#[should_panic(expected = "cannot encode the WAV file")]
+fn the_wav_wrapper_refuses_a_partial_frame() {
+    encode_wav(&[0.0, 0.5, -0.5], 48_000);
+}
+
+#[test]
+#[should_panic(expected = "cannot encode the WAV file")]
+fn the_wav_wrapper_refuses_a_rate_the_reader_would_refuse() {
+    encode_wav(&[0.0, 0.5], 7_999);
 }
 
 #[test]

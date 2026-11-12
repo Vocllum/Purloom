@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+purloom-audio-io = { path = "../purloom-audio-io" }
 purloom-canvas = { path = "../purloom-canvas" }
 purloom-core = { path = "../purloom-core" }
 purloom-engine = { path = "../purloom-engine" }
