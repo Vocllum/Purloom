@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use purloom_core::{hash_file, Command};
 
-use crate::{resample_to_project_rate, PyramidBuilder, Result, WavReader, WaveformPyramid};
+use crate::{PyramidBuilder, Result, WavReader, WaveformPyramid};
 
 const MEDIA_DIR: &str = "media";
 const MAX_NAME_BYTES: usize = 255;
 const MAX_EXTENSION_BYTES: usize = 16;
 const WINDOWS_FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-const WINDOWS_DEVICES: [&str; 28] = [
+const WINDOWS_DEVICES: [&str; 30] = [
     "CON",
     "PRN",
     "AUX",
@@ -40,6 +40,8 @@ const WINDOWS_DEVICES: [&str; 28] = [
     "COM\u{b2}",
     "COM\u{b3}",
     "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,8 +49,8 @@ pub struct ImportedWav {
     pub rel_path: String,
     pub content_hash: String,
     pub channels: u16,
+    pub sample_rate: u32,
     pub frames: i64,
-    pub source_rate: u32,
     pub pyramid: WaveformPyramid,
 }
 
@@ -58,12 +60,13 @@ impl ImportedWav {
             rel_path: self.rel_path.clone(),
             content_hash: self.content_hash.clone(),
             channels: self.channels,
+            sample_rate: self.sample_rate,
             frames: self.frames,
         }
     }
 }
 
-/// Copies `source` into the project's media folder and measures it; the caller applies [`ImportedWav::add_asset`].
+/// Copies `source` into the project's media folder and measures it at its native rate; the caller applies [`ImportedWav::add_asset`].
 pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
     WavReader::new(BufReader::new(File::open(source)?))?;
     let media_dir = project_dir.join(MEDIA_DIR);
@@ -73,7 +76,7 @@ pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
     let mut reader = WavReader::new(BufReader::new(File::open(&staged.path)?))?;
     let spec = reader.spec();
     let mut pyramid = PyramidBuilder::new(spec.channels);
-    let frames = resample_to_project_rate(&mut reader, |chunk| {
+    let frames = reader.stream(|chunk| {
         pyramid.push(chunk);
         Ok(())
     })?;
@@ -85,8 +88,8 @@ pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
         rel_path: format!("{MEDIA_DIR}/{file_name}"),
         content_hash,
         channels: spec.channels,
+        sample_rate: spec.sample_rate,
         frames,
-        source_rate: spec.sample_rate,
         pyramid: pyramid.finish(),
     })
 }
@@ -203,5 +206,11 @@ fn numbered(name: &str, attempt: u64) -> String {
     while !stem.is_char_boundary(keep) {
         keep -= 1;
     }
-    format!("{}{suffix}{extension}", &stem[..keep])
+    let kept = &stem[..keep];
+    let kept = if suffix.is_empty() && extension.is_empty() {
+        kept.trim_end_matches(['.', ' '])
+    } else {
+        kept
+    };
+    format!("{kept}{suffix}{extension}")
 }

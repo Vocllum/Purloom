@@ -1,42 +1,35 @@
 use std::io::Read;
 
-use purloom_core::SAMPLE_RATE;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 
+use crate::wav::CHUNK_FRAMES;
 use crate::{Error, Result, WavReader};
 
-const CHUNK_FRAMES: usize = 4_096;
 const SUB_CHUNK_FRAMES: usize = 256;
 
-pub fn project_frames(source_frames: u64, source_rate: u32) -> u64 {
-    let scaled = u128::from(source_frames) * u128::from(SAMPLE_RATE);
-    let rate = u128::from(source_rate);
-    u64::try_from(scaled.div_ceil(rate)).unwrap_or(u64::MAX)
+pub fn resampled_frames(source_frames: u64, from_rate: u32, to_rate: u32) -> u64 {
+    let scaled = u128::from(source_frames) * u128::from(to_rate);
+    u64::try_from(scaled.div_ceil(u128::from(from_rate))).unwrap_or(u64::MAX)
 }
 
-/// Streams the reader's audio at the project rate into `sink` as interleaved chunks; returns frames emitted.
-pub fn resample_to_project_rate<R: Read>(
+/// Streams the reader's audio at `target_rate` into `sink` as interleaved chunks; returns frames emitted.
+pub fn resample_to_rate<R: Read>(
     reader: &mut WavReader<R>,
+    target_rate: u32,
     mut sink: impl FnMut(&[f32]) -> Result<()>,
 ) -> Result<u64> {
+    if target_rate == 0 {
+        return Err(Error::Resample("target rate must be positive".to_owned()));
+    }
     let spec = reader.spec();
     let channels = usize::from(spec.channels);
-    if spec.sample_rate == SAMPLE_RATE {
-        let mut buffer = vec![0.0; CHUNK_FRAMES * channels];
-        let mut emitted = 0;
-        loop {
-            let frames = reader.read_frames(&mut buffer)?;
-            if frames == 0 {
-                return Ok(emitted);
-            }
-            sink(&buffer[..frames * channels])?;
-            emitted += frames as u64;
-        }
+    if spec.sample_rate == target_rate {
+        return reader.stream(sink);
     }
 
-    let target = project_frames(spec.frames, spec.sample_rate);
-    let mut resampler = fft_resampler(spec.sample_rate, channels)?;
+    let target = resampled_frames(spec.frames, spec.sample_rate, target_rate);
+    let mut resampler = fft_resampler(spec.sample_rate, target_rate, channels)?;
     let input_frames = resampler.input_frames_max();
     let output_frames = resampler.output_frames_max();
     let mut input = vec![0.0; input_frames * channels];
@@ -81,17 +74,17 @@ pub fn resample_to_project_rate<R: Read>(
     Ok(emitted)
 }
 
-fn fft_resampler(source_rate: u32, channels: usize) -> Result<Fft<f32>> {
+fn fft_resampler(source_rate: u32, target_rate: u32, channels: usize) -> Result<Fft<f32>> {
     let source_rate = source_rate as usize;
-    let project_rate = SAMPLE_RATE as usize;
-    let gcd = greatest_common_divisor(source_rate, project_rate);
+    let target_rate = target_rate as usize;
+    let gcd = greatest_common_divisor(source_rate, target_rate);
     let min_in = source_rate / gcd;
     let blocks = even_block_count(min_in);
     let sub_chunk = blocks * min_in;
     let sub_chunks = (CHUNK_FRAMES / sub_chunk).max(1);
     Fft::new_custom(
         source_rate,
-        project_rate,
+        target_rate,
         sub_chunk * sub_chunks,
         sub_chunks,
         channels,

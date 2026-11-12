@@ -1,13 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::Value;
 
-use crate::model::validate_asset;
-use crate::{Asset, Clip, Error, InvariantViolation, Project, Result, Track, TrackId, SAMPLE_RATE};
+use crate::dto::{prune_unknown_fields, FileV1};
+use crate::migrate::{migrate, CURRENT_VERSION};
+use crate::{Error, Project, Result};
 
 const FORMAT: &str = "purloom-project";
-const VERSION: u64 = 0;
 
 #[path = "atomic_save.rs"]
 mod atomic_save;
@@ -16,50 +19,19 @@ mod atomic_save;
 struct Header {
     format: String,
     version: u64,
+    #[serde(default)]
+    min_reader: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectFile {
-    format: String,
-    version: u64,
-    sample_rate: u32,
-    next_id: u64,
-    assets: Vec<Asset>,
-    tracks: Vec<FileTrack>,
-    clips: Vec<Clip>,
+impl Header {
+    fn required_version(&self) -> u64 {
+        self.version.max(self.min_reader.unwrap_or(0))
+    }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileTrack {
-    id: TrackId,
-    name: String,
-    order: u64,
-}
-
-/// Serializes project file v0 with a trailing newline.
+/// Serializes project file v1 with a trailing newline.
 pub fn save_to_string(project: &Project) -> String {
-    let mut tracks: Vec<_> = project
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(order, track)| FileTrack {
-            id: track.id,
-            name: track.name.clone(),
-            order: order as u64,
-        })
-        .collect();
-    tracks.sort_unstable_by_key(|track| track.id);
-    let file = ProjectFile {
-        format: FORMAT.to_owned(),
-        version: VERSION,
-        sample_rate: project.sample_rate,
-        next_id: project.next_id,
-        assets: project.assets.values().cloned().collect(),
-        tracks,
-        clips: project.clips.values().copied().collect(),
-    };
+    let file = FileV1::from_project(project, FORMAT, CURRENT_VERSION);
     let mut serialized = serde_json::to_string_pretty(&file)
         .expect("project file fields have infallible JSON serialization");
     serialized.push('\n');
@@ -73,70 +45,51 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
             found: header.format,
         });
     }
-    if header.version != VERSION {
+    if header
+        .min_reader
+        .is_some_and(|min_reader| min_reader > CURRENT_VERSION)
+    {
         return Err(Error::UnsupportedVersion {
-            version: header.version,
+            version: header.required_version(),
         });
     }
-    let mut file: ProjectFile = serde_json::from_str(source)?;
-    if file.sample_rate != SAMPLE_RATE {
-        return Err(Error::InvariantViolation(InvariantViolation::SampleRate));
-    }
-    let mut seen = BTreeSet::new();
-    let ids = file
-        .assets
-        .iter()
-        .map(|asset| asset.id.0)
-        .chain(file.tracks.iter().map(|track| track.id.0))
-        .chain(file.clips.iter().map(|clip| clip.id.0));
-    for id in ids {
-        if !seen.insert(id) {
-            return Err(Error::DuplicateId { id });
+    let file: FileV1 = match header.version.cmp(&CURRENT_VERSION) {
+        Ordering::Less => {
+            let value = migrate(serde_json::from_str::<Value>(source)?, header.version)?;
+            serde_json::from_value(value)?
         }
-        if id >= file.next_id {
-            return Err(Error::IdNotBelowNextId {
-                id,
-                next_id: file.next_id,
-            });
+        Ordering::Equal => serde_json::from_str(source)?,
+        Ordering::Greater => {
+            let mut value: Value = serde_json::from_str(source)?;
+            prune_unknown_fields(&mut value);
+            serde_json::from_value(value)?
         }
-    }
-    for asset in &mut file.assets {
-        validate_asset(asset)?;
-        asset.content_hash.make_ascii_lowercase();
-    }
-    file.tracks.sort_unstable_by_key(|track| track.order);
-    for (order, track) in file.tracks.iter().enumerate() {
-        if track.order != order as u64 {
-            return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
-        }
-    }
-    let mut project = Project {
-        sample_rate: file.sample_rate,
-        next_id: file.next_id,
-        assets: file
-            .assets
-            .into_iter()
-            .map(|asset| (asset.id, asset))
-            .collect(),
-        tracks: file
-            .tracks
-            .into_iter()
-            .map(|track| Track {
-                id: track.id,
-                name: track.name,
-            })
-            .collect(),
-        clips: file.clips.into_iter().map(|clip| (clip.id, clip)).collect(),
-        index: BTreeMap::new(),
     };
-    for clip in project.clips.values() {
-        project.validate_clip(clip)?;
-    }
-    project.rebuild_indexes();
-    Ok(project)
+    file.into_project()
 }
 
-/// Saves through a synced temporary file, backing up an existing target.
+/// Saves through a synced temporary file, backing up an existing target; refuses to replace a newer file.
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
+    refuse_newer_target(path.as_ref())?;
     atomic_save::save_atomic(project, path.as_ref())
+}
+
+pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) -> Result<()> {
+    atomic_save::save_atomic(project, path.as_ref())
+}
+
+fn refuse_newer_target(path: &Path) -> Result<()> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match serde_json::from_slice::<Header>(&bytes) {
+        Ok(header) if header.format == FORMAT && header.required_version() > CURRENT_VERSION => {
+            Err(Error::FileIsNewer {
+                version: header.required_version(),
+            })
+        }
+        _ => Ok(()),
+    }
 }

@@ -4,6 +4,70 @@ use std::fs;
 use std::process::Command;
 
 use common::TestDirectory;
+use purloom_core::{
+    Asset, AssetId, Clip, ClipId, Command as EditCommand, Device, DeviceId, Meter, MeterMap,
+    ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
+};
+
+macro_rules! implements {
+    ($type:ty: $($bound:tt)+) => {{
+        #[allow(dead_code)]
+        trait DoesNotImplement {
+            const IMPLEMENTS: bool = false;
+        }
+        impl<T: ?Sized> DoesNotImplement for T {}
+        struct Probe<T: ?Sized>(std::marker::PhantomData<T>);
+        #[allow(dead_code)]
+        impl<T: ?Sized + $($bound)+> Probe<T> {
+            const IMPLEMENTS: bool = true;
+        }
+        <Probe<$type>>::IMPLEMENTS
+    }};
+}
+
+macro_rules! assert_not_serializable {
+    ($($type:ty),+ $(,)?) => {$(
+        assert!(
+            !implements!($type: serde::Serialize),
+            concat!(stringify!($type), " must not implement Serialize")
+        );
+        assert!(
+            !implements!($type: serde::de::DeserializeOwned),
+            concat!(stringify!($type), " must not implement Deserialize")
+        );
+    )+};
+}
+
+#[test]
+fn the_probe_detects_serialization_when_a_type_has_it() {
+    assert!(implements!(String: serde::Serialize));
+    assert!(implements!(String: serde::de::DeserializeOwned));
+    assert!(!implements!(std::fs::File: serde::Serialize));
+}
+
+#[test]
+fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
+    assert_not_serializable!(
+        Project,
+        Asset,
+        Track,
+        TrackMix,
+        Device,
+        Clip,
+        TrackId,
+        AssetId,
+        ClipId,
+        DeviceId,
+        Tick,
+        Tempo,
+        TempoMap,
+        Meter,
+        MeterMap,
+        ModuleKind,
+        ParamKey,
+        EditCommand,
+    );
+}
 
 #[test]
 fn public_opening_requires_asset_checks() {

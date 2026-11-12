@@ -10,20 +10,20 @@ use std::path::{Path, PathBuf};
 
 use purloom_core::{
     open_project, save_atomic, save_to_string, AssetId, ClipId, Error, InvariantViolation, Project,
-    TrackId,
+    Tick, TrackId, MAX_TIME,
 };
 use serde_json::{json, Value};
 
-const GOLDEN: &str = include_str!("golden/v0_basic.purloom");
+const GOLDEN: &str = include_str!("golden/v1_basic.purloom");
 
 fn basic_project() -> Project {
     let mut project = Project::new();
     let asset = project
-        .add_asset("audio/basic.wav", "a".repeat(64), 2, 96_000)
+        .add_asset("audio/basic.wav", "a".repeat(64), 2, 48_000, 96_000)
         .unwrap();
     let track = project.add_track("Main").unwrap();
     project
-        .add_clip(track, asset, 24_000, 12_000, 48_000)
+        .add_clip(track, asset, Tick(960), 12_000, 48_000)
         .unwrap();
     project
 }
@@ -61,30 +61,30 @@ fn save_matches_checked_in_golden_bytes() {
 #[test]
 fn large_integer_ids_and_times_survive_unchanged() {
     let base = (1_u64 << 60) + 123;
-    let large_start = (1_i64 << 60) + 7;
-    let large_offset = (1_i64 << 54) + 11;
-    let large_length = (1_i64 << 54) + 13;
+    let large_start = (1_i64 << 52) + 7;
+    let large_offset = (1_i64 << 52) + 11;
+    let large_length = (1_i64 << 52) - 11;
     let mut value = basic_json();
     value["next_id"] = json!(base + 3);
     value["assets"][0]["id"] = json!(base);
-    value["assets"][0]["frames"] = json!(i64::MAX);
+    value["assets"][0]["frames"] = json!(MAX_TIME);
     value["tracks"][0]["id"] = json!(base + 1);
     value["clips"][0]["id"] = json!(base + 2);
     value["clips"][0]["track"] = json!(base + 1);
     value["clips"][0]["asset"] = json!(base);
     value["clips"][0]["start"] = json!(large_start);
-    value["clips"][0]["src_offset"] = json!(large_offset);
-    value["clips"][0]["length"] = json!(large_length);
+    value["clips"][0]["source_offset"] = json!(large_offset);
+    value["clips"][0]["source_frames"] = json!(large_length);
 
     let project = load_value(&value).unwrap();
     assert_eq!(project.next_id(), base + 3);
-    assert_eq!(project.assets()[&AssetId(base)].frames, i64::MAX);
+    assert_eq!(project.assets()[&AssetId(base)].frames, MAX_TIME);
     let clip = &project.clips()[&ClipId(base + 2)];
     assert_eq!(clip.track, TrackId(base + 1));
     assert_eq!(clip.asset, AssetId(base));
-    assert_eq!(clip.start, large_start);
-    assert_eq!(clip.src_offset, large_offset);
-    assert_eq!(clip.length, large_length);
+    assert_eq!(clip.start, Tick(large_start));
+    assert_eq!(clip.source_offset, large_offset);
+    assert_eq!(clip.source_frames, large_length);
 
     let serialized = save_to_string(&project);
     assert!(serialized.contains(&format!("\"next_id\": {}", base + 3)));
@@ -95,18 +95,17 @@ fn large_integer_ids_and_times_survive_unchanged() {
 }
 
 #[test]
-fn arrays_sort_by_id_and_tracks_restore_explicit_order() {
+fn arrays_sort_by_id_and_tracks_keep_timeline_order() {
     let mut value = basic_json();
     value["next_id"] = json!(7);
     let mut second_asset = value["assets"][0].clone();
     second_asset["id"] = json!(4);
     second_asset["rel_path"] = json!("audio/second.wav");
     value["assets"] = json!([second_asset, value["assets"][0].clone()]);
-    value["tracks"][0]["order"] = json!(1);
-    value["tracks"] = json!([
-        { "id": 5, "name": "First in order", "order": 0 },
-        value["tracks"][0].clone()
-    ]);
+    let mut first_in_order = value["tracks"][0].clone();
+    first_in_order["id"] = json!(5);
+    first_in_order["name"] = json!("First in order");
+    value["tracks"] = json!([first_in_order, value["tracks"][0].clone()]);
     let mut second_clip = value["clips"][0].clone();
     second_clip["id"] = json!(6);
     second_clip["track"] = json!(5);
@@ -120,7 +119,7 @@ fn arrays_sort_by_id_and_tracks_restore_explicit_order() {
     let serialized: Value = serde_json::from_str(&saved).unwrap();
     for (field, expected) in [
         ("assets", [1_u64, 4]),
-        ("tracks", [2_u64, 5]),
+        ("tracks", [5_u64, 2]),
         ("clips", [3_u64, 6]),
     ] {
         let ids: Vec<_> = serialized[field]
@@ -131,13 +130,17 @@ fn arrays_sort_by_id_and_tracks_restore_explicit_order() {
             .collect();
         assert_eq!(ids, expected);
     }
-    assert_eq!(serialized["tracks"][0]["order"], json!(1));
-    assert_eq!(serialized["tracks"][1]["order"], json!(0));
+    assert!(serialized["tracks"][0].get("order").is_none());
     let loaded = open_from_string(&saved).unwrap();
     assert_eq!(loaded, project);
     assert_eq!(save_to_string(&loaded), saved);
     assert_eq!(loaded.clips_on_track(TrackId(5)).count(), 1);
-    assert_eq!(loaded.visible_clips(TrackId(5), 30_000, 31_000).len(), 1);
+    assert_eq!(
+        loaded
+            .visible_clips(TrackId(5), Tick(1_000), Tick(1_100))
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -151,13 +154,16 @@ fn load_rejects_wrong_format() {
 }
 
 #[test]
-fn load_rejects_unknown_version() {
-    let mut value = basic_json();
-    value["version"] = json!(1);
-    assert!(matches!(
-        load_value(&value),
-        Err(Error::UnsupportedVersion { version: 1 })
-    ));
+fn load_rejects_a_file_that_needs_a_newer_reader() {
+    for (version, min_reader) in [(2, 2), (3, 2), (2, 9), (u64::MAX, u64::MAX)] {
+        let mut value = basic_json();
+        value["version"] = json!(version);
+        value["min_reader"] = json!(min_reader);
+        assert!(matches!(
+            load_value(&value),
+            Err(Error::UnsupportedVersion { version: found }) if found == version.max(min_reader)
+        ));
+    }
 }
 
 #[test]
@@ -221,20 +227,40 @@ fn load_rejects_missing_asset() {
 }
 
 #[test]
-fn load_rejects_sample_rate_invariant() {
-    let mut value = basic_json();
-    value["sample_rate"] = json!(44_100);
-    assert!(matches!(
-        load_value(&value),
-        Err(Error::InvariantViolation(InvariantViolation::SampleRate))
-    ));
+fn load_rejects_preferred_sample_rate_outside_the_supported_range() {
+    for rate in [0, 7_999, 192_001, u32::MAX] {
+        let mut value = basic_json();
+        value["preferred_sample_rate"] = json!(rate);
+        assert!(matches!(
+            load_value(&value),
+            Err(Error::InvariantViolation(InvariantViolation::SampleRate))
+        ));
+    }
+    for rate in [8_000, 44_100, 192_000] {
+        let mut value = basic_json();
+        value["preferred_sample_rate"] = json!(rate);
+        assert_eq!(load_value(&value).unwrap().preferred_sample_rate(), rate);
+    }
 }
 
 #[test]
 fn load_rejects_asset_invariants() {
     for (field, invalid, expected) in [
         ("channels", json!(0), InvariantViolation::AssetChannels),
+        ("channels", json!(129), InvariantViolation::AssetChannels),
+        ("sample_rate", json!(0), InvariantViolation::SampleRate),
+        ("sample_rate", json!(7_999), InvariantViolation::SampleRate),
+        (
+            "sample_rate",
+            json!(192_001),
+            InvariantViolation::SampleRate,
+        ),
         ("frames", json!(-1), InvariantViolation::AssetFrames),
+        (
+            "frames",
+            json!(MAX_TIME + 1),
+            InvariantViolation::AssetFrames,
+        ),
         (
             "content_hash",
             json!("bad"),
@@ -259,12 +285,14 @@ fn load_rejects_asset_invariants() {
 fn load_rejects_clip_invariants_and_source_overflow() {
     for (field, invalid, expected) in [
         ("start", -1_i64, InvariantViolation::ClipStart),
-        ("length", 0, InvariantViolation::ClipLength),
-        ("length", -1, InvariantViolation::ClipLength),
-        ("src_offset", -1, InvariantViolation::SourceOffset),
-        ("length", 96_001, InvariantViolation::SourceRange),
-        ("src_offset", i64::MAX, InvariantViolation::SourceRange),
-        ("length", i64::MAX, InvariantViolation::SourceRange),
+        ("start", MAX_TIME + 1, InvariantViolation::ClipStart),
+        ("start", MAX_TIME, InvariantViolation::ClipEnd),
+        ("source_frames", 0, InvariantViolation::ClipLength),
+        ("source_frames", -1, InvariantViolation::ClipLength),
+        ("source_offset", -1, InvariantViolation::SourceOffset),
+        ("source_frames", 96_001, InvariantViolation::SourceRange),
+        ("source_offset", i64::MAX, InvariantViolation::SourceRange),
+        ("source_frames", i64::MAX, InvariantViolation::SourceRange),
     ] {
         let mut value = basic_json();
         value["clips"][0][field] = json!(invalid);
@@ -276,20 +304,18 @@ fn load_rejects_clip_invariants_and_source_overflow() {
 }
 
 #[test]
-fn load_rejects_duplicate_and_non_contiguous_track_order() {
-    for invalid_order in [0_u64, 2, u64::MAX] {
-        let mut value = basic_json();
-        value["next_id"] = json!(5);
-        value["tracks"].as_array_mut().unwrap().push(json!({
-            "id": 4,
-            "name": "Second",
-            "order": invalid_order
-        }));
-        assert!(matches!(
-            load_value(&value),
-            Err(Error::InvariantViolation(InvariantViolation::TrackOrder))
-        ));
-    }
+fn load_accepts_a_clip_that_ends_exactly_at_the_time_bound() {
+    let mut value = basic_json();
+    value["clips"][0]["start"] = json!(MAX_TIME - 1_920);
+    value["clips"][0]["source_offset"] = json!(0);
+    value["clips"][0]["source_frames"] = json!(48_000);
+    let project = load_value(&value).unwrap();
+    assert_eq!(project.clip_end(ClipId(3)), Some(Tick(MAX_TIME)));
+    value["clips"][0]["source_frames"] = json!(48_001);
+    assert!(matches!(
+        load_value(&value),
+        Err(Error::InvariantViolation(InvariantViolation::ClipEnd))
+    ));
 }
 
 #[test]
@@ -303,7 +329,7 @@ fn load_rejects_malformed_and_noninteger_json() {
     for (field, invalid) in [
         ("next_id", json!(4.5)),
         ("next_id", json!(-1)),
-        ("sample_rate", json!(48_000.5)),
+        ("preferred_sample_rate", json!(48_000.5)),
     ] {
         let mut value = basic_json();
         value[field] = invalid;
@@ -326,7 +352,9 @@ fn persisted_next_id_allocates_monotonically_without_reusing_removed_ids() {
     assert_eq!(project.add_track("Later").unwrap(), TrackId(initial));
     assert_eq!(project.next_id(), initial + 1);
     assert_eq!(
-        project.add_clip(TrackId(2), AssetId(1), 0, 0, 1).unwrap(),
+        project
+            .add_clip(TrackId(2), AssetId(1), Tick(0), 0, 1)
+            .unwrap(),
         ClipId(initial + 1)
     );
     assert_eq!(project.next_id(), initial + 2);
@@ -360,11 +388,11 @@ fn allocator_exhaustion_returns_error_without_mutation() {
     let original = project.clone();
     assert!(matches!(project.add_track("Full"), Err(Error::IdExhausted)));
     assert!(matches!(
-        project.add_asset("audio/more.wav", "b".repeat(64), 1, 10),
+        project.add_asset("audio/more.wav", "b".repeat(64), 1, 48_000, 10),
         Err(Error::IdExhausted)
     ));
     assert!(matches!(
-        project.add_clip(TrackId(2), AssetId(1), 0, 0, 1),
+        project.add_clip(TrackId(2), AssetId(1), Tick(0), 0, 1),
         Err(Error::IdExhausted)
     ));
     assert_eq!(project, original);

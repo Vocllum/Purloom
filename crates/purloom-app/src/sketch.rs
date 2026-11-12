@@ -1,7 +1,7 @@
 use std::f32::consts::TAU;
 
 use purloom_canvas::{Brush, Gesture, GesturePoint, Harmony, Scale, Stroke, StrokeId};
-use purloom_core::{Meter, Tempo, TempoMap, Tick, SAMPLE_RATE};
+use purloom_core::{Meter, Tempo, TempoMap, Tick};
 use purloom_engine::Instrument;
 use purloom_gfx::Color;
 
@@ -131,7 +131,7 @@ pub fn demo_sketch() -> Result<Sketch, DemoError> {
     };
     Ok(Sketch {
         harmony: Harmony::new(2, Scale::Dorian)?,
-        tempo: TempoMap::constant(SAMPLE_RATE, Tempo::from_bpm(92)?)?,
+        tempo: TempoMap::constant(Tempo::from_bpm(92)?),
         meter: Meter::COMMON,
         bars: 8,
         layers: vec![

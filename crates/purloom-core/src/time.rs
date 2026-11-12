@@ -3,6 +3,7 @@ use std::ops::{Add, Sub};
 use crate::{Error, InvariantViolation, Result};
 
 pub const PPQ: i64 = 960;
+pub const MAX_TIME: i64 = 1 << 53;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub i64);
@@ -46,6 +47,7 @@ impl Sub for Tick {
 pub struct Tempo(u32);
 
 impl Tempo {
+    pub const DEFAULT: Self = Self(120_000);
     pub const MIN_MILLI_BPM: u32 = 10_000;
     pub const MAX_MILLI_BPM: u32 = 999_000;
 
@@ -109,54 +111,47 @@ impl Meter {
     }
 }
 
-/// Piecewise-constant tempo; every conversion floors to the containing tick or frame.
+/// Piecewise-constant tempo without a sample rate; see [`RateMap`] for conversions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TempoMap {
-    sample_rate: u32,
-    segments: Vec<Segment>,
+    segments: Vec<TempoSegment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Segment {
+struct TempoSegment {
     tick: i64,
-    frame: i64,
     tempo: Tempo,
 }
 
+impl Default for TempoMap {
+    fn default() -> Self {
+        Self::constant(Tempo::DEFAULT)
+    }
+}
+
 impl TempoMap {
-    pub fn constant(sample_rate: u32, tempo: Tempo) -> Result<Self> {
-        Self::new(sample_rate, tempo, &[])
+    pub fn constant(tempo: Tempo) -> Self {
+        Self {
+            segments: vec![TempoSegment { tick: 0, tempo }],
+        }
     }
 
-    /// Each change must start at a positive tick later than the previous change.
-    pub fn new(sample_rate: u32, initial: Tempo, changes: &[(Tick, Tempo)]) -> Result<Self> {
-        if sample_rate == 0 {
-            return Err(Error::InvariantViolation(InvariantViolation::SampleRate));
-        }
-        let mut segments = vec![Segment {
+    /// Each change must start at a positive tick later than the previous change and not after `MAX_TIME`.
+    pub fn new(initial: Tempo, changes: &[(Tick, Tempo)]) -> Result<Self> {
+        let mut segments = vec![TempoSegment {
             tick: 0,
-            frame: 0,
             tempo: initial,
         }];
         for &(tick, tempo) in changes {
-            let previous = segments[segments.len() - 1];
-            if tick.0 <= previous.tick {
+            if tick.0 <= segments[segments.len() - 1].tick || tick.0 > MAX_TIME {
                 return Err(Error::InvariantViolation(InvariantViolation::TempoMap));
             }
-            segments.push(Segment {
+            segments.push(TempoSegment {
                 tick: tick.0,
-                frame: previous.frame_at(tick.0, sample_rate),
                 tempo,
             });
         }
-        Ok(Self {
-            sample_rate,
-            segments,
-        })
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        Ok(Self { segments })
     }
 
     pub fn changes(&self) -> impl Iterator<Item = (Tick, Tempo)> + '_ {
@@ -166,29 +161,81 @@ impl TempoMap {
     }
 
     pub fn tempo_at(&self, tick: Tick) -> Tempo {
-        self.segment_containing_tick(tick.0).tempo
+        let next = self
+            .segments
+            .partition_point(|segment| segment.tick <= tick.0);
+        self.segments[next.saturating_sub(1)].tempo
+    }
+
+    pub fn at_rate(&self, rate: u32) -> Result<RateMap> {
+        if rate == 0 {
+            return Err(Error::InvariantViolation(InvariantViolation::SampleRate));
+        }
+        let mut segments: Vec<RateSegment> = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            let frame = segments
+                .last()
+                .map_or(0, |previous| previous.frame_at(segment.tick, rate));
+            segments.push(RateSegment {
+                tick: segment.tick,
+                frame,
+                tempo: segment.tempo,
+            });
+        }
+        Ok(RateMap { rate, segments })
+    }
+}
+
+/// A tempo map bound to one sample rate; `frame_at` and `tick_at` floor, `ceil_tick_at` rounds up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateMap {
+    rate: u32,
+    segments: Vec<RateSegment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RateSegment {
+    tick: i64,
+    frame: i128,
+    tempo: Tempo,
+}
+
+impl RateMap {
+    pub fn rate(&self) -> u32 {
+        self.rate
     }
 
     pub fn frame_at(&self, tick: Tick) -> i64 {
-        self.segment_containing_tick(tick.0)
-            .frame_at(tick.0, self.sample_rate)
+        saturate(self.frame_at_wide(tick.0))
     }
 
     pub fn tick_at(&self, frame: i64) -> Tick {
-        Tick(
-            self.segment_containing_frame(frame)
-                .tick_at(frame, self.sample_rate),
-        )
+        let segment = self.segment_containing_frame(i128::from(frame));
+        Tick(saturate(segment.tick_at(
+            i128::from(frame),
+            self.rate,
+            false,
+        )))
     }
 
-    fn segment_containing_tick(&self, tick: i64) -> &Segment {
+    /// The first tick whose position is at or after `frame`.
+    pub fn ceil_tick_at(&self, frame: i64) -> Tick {
+        Tick(saturate(self.ceil_tick_at_wide(i128::from(frame))))
+    }
+
+    pub(crate) fn frame_at_wide(&self, tick: i64) -> i128 {
         let next = self
             .segments
             .partition_point(|segment| segment.tick <= tick);
-        &self.segments[next.saturating_sub(1)]
+        self.segments[next.saturating_sub(1)].frame_at(tick, self.rate)
     }
 
-    fn segment_containing_frame(&self, frame: i64) -> &Segment {
+    pub(crate) fn ceil_tick_at_wide(&self, frame: i128) -> i128 {
+        self.segment_containing_frame(frame)
+            .tick_at(frame, self.rate, true)
+    }
+
+    fn segment_containing_frame(&self, frame: i128) -> &RateSegment {
         let next = self
             .segments
             .partition_point(|segment| segment.frame <= frame);
@@ -196,22 +243,69 @@ impl TempoMap {
     }
 }
 
-impl Segment {
-    fn frame_at(&self, tick: i64, sample_rate: u32) -> i64 {
+impl RateSegment {
+    fn frame_at(&self, tick: i64, rate: u32) -> i128 {
         let elapsed = i128::from(tick) - i128::from(self.tick);
-        let numerator = elapsed * 60_000 * i128::from(sample_rate);
+        let numerator = elapsed * 60_000 * i128::from(rate);
         let denominator = i128::from(self.tempo.0) * i128::from(PPQ);
-        saturate(i128::from(self.frame) + numerator.div_euclid(denominator))
+        self.frame + numerator.div_euclid(denominator)
     }
 
-    fn tick_at(&self, frame: i64, sample_rate: u32) -> i64 {
-        let elapsed = i128::from(frame) - i128::from(self.frame);
+    fn tick_at(&self, frame: i128, rate: u32, round_up: bool) -> i128 {
+        let elapsed = frame - self.frame;
         let numerator = elapsed * i128::from(self.tempo.0) * i128::from(PPQ);
-        let denominator = 60_000 * i128::from(sample_rate);
-        saturate(i128::from(self.tick) + numerator.div_euclid(denominator))
+        let denominator = 60_000 * i128::from(rate);
+        let elapsed_ticks = if round_up {
+            -(-numerator).div_euclid(denominator)
+        } else {
+            numerator.div_euclid(denominator)
+        };
+        i128::from(self.tick) + elapsed_ticks
     }
 }
 
 fn saturate(value: i128) -> i64 {
     i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Meter changes; the first entry sits at tick 0 and later entries strictly increase up to `MAX_TIME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeterMap {
+    entries: Vec<(Tick, Meter)>,
+}
+
+impl Default for MeterMap {
+    fn default() -> Self {
+        Self::constant(Meter::COMMON)
+    }
+}
+
+impl MeterMap {
+    pub fn constant(meter: Meter) -> Self {
+        Self {
+            entries: vec![(Tick::ZERO, meter)],
+        }
+    }
+
+    pub fn new(entries: &[(Tick, Meter)]) -> Result<Self> {
+        let valid = entries.first().is_some_and(|first| first.0 == Tick::ZERO)
+            && entries.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && entries.iter().all(|entry| entry.0 .0 <= MAX_TIME);
+        if valid {
+            Ok(Self {
+                entries: entries.to_vec(),
+            })
+        } else {
+            Err(Error::InvariantViolation(InvariantViolation::MeterMap))
+        }
+    }
+
+    pub fn entries(&self) -> &[(Tick, Meter)] {
+        &self.entries
+    }
+
+    pub fn meter_at(&self, tick: Tick) -> Meter {
+        let next = self.entries.partition_point(|entry| entry.0 <= tick);
+        self.entries[next.saturating_sub(1)].1
+    }
 }

@@ -1,0 +1,136 @@
+{
+  "format": "purloom-project",
+  "version": 1,
+  "min_reader": 1,
+  "preferred_sample_rate": 44100,
+  "next_id": 11,
+  "tempo_map": {
+    "initial_milli_bpm": 128000,
+    "changes": [
+      {
+        "tick": 3840,
+        "milli_bpm": 90000
+      },
+      {
+        "tick": 7680,
+        "milli_bpm": 133333
+      }
+    ]
+  },
+  "meter_map": [
+    {
+      "tick": 0,
+      "numerator": 4,
+      "denominator": 4
+    },
+    {
+      "tick": 3840,
+      "numerator": 7,
+      "denominator": 8
+    },
+    {
+      "tick": 9600,
+      "numerator": 3,
+      "denominator": 4
+    }
+  ],
+  "assets": [
+    {
+      "id": 1,
+      "rel_path": "audio/kick.wav",
+      "content_hash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "channels": 1,
+      "sample_rate": 44100,
+      "frames": 88200
+    },
+    {
+      "id": 2,
+      "rel_path": "samples/ピアノ.wav",
+      "content_hash": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "channels": 2,
+      "sample_rate": 96000,
+      "frames": 192000
+    }
+  ],
+  "tracks": [
+    {
+      "id": 3,
+      "name": "Drums",
+      "mix": {
+        "gain": 0.8,
+        "pan": -0.25,
+        "mute": false,
+        "solo": true
+      },
+      "devices": [
+        {
+          "id": 8,
+          "kind": "gain",
+          "module_version": 1,
+          "enabled": true,
+          "params": {
+            "level": 0.75
+          }
+        },
+        {
+          "id": 9,
+          "kind": "filter",
+          "module_version": 2,
+          "enabled": false,
+          "params": {
+            "cutoff": 0.3,
+            "resonance": 0.15
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "Keys \"lead\"",
+      "mix": {
+        "gain": 1.5,
+        "pan": 0.5,
+        "mute": true,
+        "solo": false
+      },
+      "devices": [
+        {
+          "id": 10,
+          "kind": "delay",
+          "module_version": 1,
+          "enabled": true,
+          "params": {
+            "feedback": 0.5,
+            "time": 0.125
+          }
+        }
+      ]
+    }
+  ],
+  "clips": [
+    {
+      "id": 5,
+      "track": 3,
+      "asset": 1,
+      "start": 0,
+      "source_offset": 0,
+      "source_frames": 44100
+    },
+    {
+      "id": 6,
+      "track": 3,
+      "asset": 1,
+      "start": 960,
+      "source_offset": 22050,
+      "source_frames": 22050
+    },
+    {
+      "id": 7,
+      "track": 4,
+      "asset": 2,
+      "start": 1920,
+      "source_offset": 4800,
+      "source_frames": 96000
+    }
+  ]
+}

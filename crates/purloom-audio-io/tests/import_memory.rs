@@ -92,7 +92,8 @@ fn heap_stays_bounded_for_large_files_and_forged_chunk_sizes() {
     let imported = import_wav(project_dir.path(), &source).unwrap();
     let peak = PEAK.load(Ordering::Relaxed) - baseline;
 
-    assert_eq!(imported.frames as usize, frames / 2);
+    assert_eq!(imported.frames as usize, frames);
+    assert_eq!(imported.sample_rate, 96_000);
     assert!(
         peak < HEAP_LIMIT,
         "peak heap during import was {peak} bytes for a {FILE_BYTES}-byte file"

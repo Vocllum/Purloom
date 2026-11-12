@@ -7,5 +7,5 @@ mod wav;
 pub use error::{Error, Result};
 pub use import::{import_wav, ImportedWav};
 pub use pyramid::{Peak, PyramidBuilder, WaveformPyramid, LEAF_FRAMES};
-pub use resample::{project_frames, resample_to_project_rate};
+pub use resample::{resample_to_rate, resampled_frames};
 pub use wav::{SampleFormat, WavReader, WavSpec, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};

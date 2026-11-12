@@ -1,0 +1,51 @@
+{
+  "format": "purloom-project",
+  "version": 1,
+  "min_reader": 1,
+  "preferred_sample_rate": 48000,
+  "next_id": 4,
+  "tempo_map": {
+    "initial_milli_bpm": 120000,
+    "changes": []
+  },
+  "meter_map": [
+    {
+      "tick": 0,
+      "numerator": 4,
+      "denominator": 4
+    }
+  ],
+  "assets": [
+    {
+      "id": 1,
+      "rel_path": "audio/basic.wav",
+      "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "channels": 2,
+      "sample_rate": 48000,
+      "frames": 96000
+    }
+  ],
+  "tracks": [
+    {
+      "id": 2,
+      "name": "Main",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": []
+    }
+  ],
+  "clips": [
+    {
+      "id": 3,
+      "track": 2,
+      "asset": 1,
+      "start": 960,
+      "source_offset": 12000,
+      "source_frames": 48000
+    }
+  ]
+}

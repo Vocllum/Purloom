@@ -59,17 +59,19 @@ fn open_reports_every_asset_status_without_changing_saved_bytes() {
             "audio/ok.wav",
             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
             1,
+            48_000,
             100,
         )
         .unwrap();
     let missing = project
-        .add_asset("audio/missing.wav", "0".repeat(64), 1, 100)
+        .add_asset("audio/missing.wav", "0".repeat(64), 1, 48_000, 100)
         .unwrap();
     let mismatch = project
         .add_asset(
             "audio/modified.wav",
             blake3::hash(b"original bytes").to_hex().to_string(),
             1,
+            48_000,
             100,
         )
         .unwrap();
@@ -104,7 +106,7 @@ fn uppercase_hashes_normalize_on_add_and_load_and_save_stably() {
     let lower = "abcdef0123456789".repeat(4);
     let upper = lower.to_ascii_uppercase();
     let mut project = Project::new();
-    let id = project.add_asset("a.wav", &upper, 1, 100).unwrap();
+    let id = project.add_asset("a.wav", &upper, 1, 48_000, 100).unwrap();
     assert_eq!(project.assets()[&id].content_hash, lower);
     let expected = save_to_string(&project);
     let mut value: Value = serde_json::from_str(&expected).unwrap();
@@ -124,7 +126,9 @@ fn uppercase_hashes_normalize_on_add_and_load_and_save_stably() {
 #[test]
 fn invalid_hashes_are_typed_errors_on_add_and_load() {
     let mut project = Project::new();
-    project.add_asset("a.wav", "a".repeat(64), 1, 100).unwrap();
+    project
+        .add_asset("a.wav", "a".repeat(64), 1, 48_000, 100)
+        .unwrap();
     let before = project.clone();
     let mut value: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
     for hash in [
@@ -135,7 +139,7 @@ fn invalid_hashes_are_typed_errors_on_add_and_load() {
         "é".repeat(32),
     ] {
         assert!(matches!(
-            project.add_asset("b.wav", &hash, 1, 100),
+            project.add_asset("b.wav", &hash, 1, 48_000, 100),
             Err(Error::InvariantViolation(InvariantViolation::ContentHash))
         ));
         assert_eq!(project, before);
