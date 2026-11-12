@@ -1,0 +1,352 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufReader, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use purloom_core::{hash_file, Asset};
+
+use crate::{resample_to_rate, resampled_frames, Error, Pcm, WavReader};
+
+pub const DEFAULT_BUDGET_BYTES: u64 = 1 << 30;
+
+const SAMPLE_BYTES: u64 = 4;
+const MAX_KEPT_CHANNELS: u16 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetFailure {
+    Missing,
+    Unreadable(String),
+    Changed,
+    TooLarge { needed: u64, budget: u64 },
+    NotLoaded,
+}
+
+impl fmt::Display for AssetFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(formatter, "the audio file is missing"),
+            Self::Unreadable(reason) => {
+                write!(formatter, "the audio file cannot be read: {reason}")
+            }
+            Self::Changed => write!(
+                formatter,
+                "the audio file no longer matches the project's record"
+            ),
+            Self::TooLarge { needed, budget } => write!(
+                formatter,
+                "the decoded audio needs {needed} bytes but the budget is {budget} bytes"
+            ),
+            Self::NotLoaded => write!(formatter, "the audio has not been loaded"),
+        }
+    }
+}
+
+impl std::error::Error for AssetFailure {}
+
+type PcmKey = (String, u32);
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FailureKey {
+    hash: String,
+    rate: u32,
+    path: String,
+    channels: u16,
+    native_rate: u32,
+    frames: i64,
+}
+
+struct Entry {
+    pcm: Arc<Pcm>,
+    used: AtomicU64,
+}
+
+pub struct AssetStore {
+    media_root: PathBuf,
+    budget: u64,
+    clock: AtomicU64,
+    entries: BTreeMap<PcmKey, Entry>,
+    failures: BTreeMap<FailureKey, AssetFailure>,
+}
+
+impl fmt::Debug for AssetStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AssetStore")
+            .field("media_root", &self.media_root)
+            .field("budget", &self.budget)
+            .field("entries", &self.entries.len())
+            .field("resident_bytes", &self.resident_bytes())
+            .field("failures", &self.failures.len())
+            .finish()
+    }
+}
+
+impl AssetStore {
+    pub fn new(media_root: PathBuf, budget_bytes: u64) -> Self {
+        Self {
+            media_root,
+            budget: budget_bytes,
+            clock: AtomicU64::new(0),
+            entries: BTreeMap::new(),
+            failures: BTreeMap::new(),
+        }
+    }
+
+    pub fn ensure(&mut self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {
+        let key = pcm_key(asset, rate);
+        if let Some(pcm) = self.lookup(&key) {
+            return Ok(pcm);
+        }
+        let failure_key = failure_key(asset, rate);
+        match self.failures.get(&failure_key) {
+            None | Some(AssetFailure::TooLarge { .. }) => {}
+            Some(failure) => return Err(failure.clone()),
+        }
+        match self.load(asset, rate) {
+            Ok(pcm) => {
+                self.failures
+                    .retain(|failed, _| !(failed.hash == key.0 && failed.rate == key.1));
+                Ok(self.insert(key, pcm))
+            }
+            Err(failure) => {
+                self.failures.insert(failure_key, failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    pub fn get(&self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {
+        if let Some(pcm) = self.lookup(&pcm_key(asset, rate)) {
+            return Ok(pcm);
+        }
+        Err(self
+            .failures
+            .get(&failure_key(asset, rate))
+            .cloned()
+            .unwrap_or(AssetFailure::NotLoaded))
+    }
+
+    /// Stores `pcm` untouched under `(content_hash, rate)`, ignoring the budget; for tests and sources without a file.
+    pub fn insert_synthetic(&mut self, content_hash: &str, rate: u32, pcm: Pcm) -> Arc<Pcm> {
+        self.insert((content_hash.to_ascii_lowercase(), rate), pcm)
+    }
+
+    /// Drops every entry nobody else holds; returns the bytes freed.
+    pub fn evict_unused(&mut self) -> u64 {
+        let before = self.resident_bytes();
+        self.entries
+            .retain(|_, entry| Arc::strong_count(&entry.pcm) > 1);
+        before - self.resident_bytes()
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|entry| pcm_bytes(&entry.pcm))
+            .sum()
+    }
+
+    pub fn forget_failures(&mut self) {
+        self.failures.clear();
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn lookup(&self, key: &PcmKey) -> Option<Arc<Pcm>> {
+        let entry = self.entries.get(key)?;
+        entry.used.store(self.tick(), Ordering::Relaxed);
+        Some(Arc::clone(&entry.pcm))
+    }
+
+    fn insert(&mut self, key: PcmKey, pcm: Pcm) -> Arc<Pcm> {
+        let pcm = Arc::new(pcm);
+        let entry = Entry {
+            pcm: Arc::clone(&pcm),
+            used: AtomicU64::new(self.tick()),
+        };
+        self.entries.insert(key, entry);
+        pcm
+    }
+
+    fn load(&mut self, asset: &Asset, rate: u32) -> Result<Pcm, AssetFailure> {
+        if let Some(reason) = record_flaw(asset, rate) {
+            return Err(AssetFailure::Unreadable(reason.to_owned()));
+        }
+        let needed = needed_bytes(asset, rate);
+        if needed > self.budget || !self.make_room(needed) {
+            return Err(AssetFailure::TooLarge {
+                needed,
+                budget: self.budget,
+            });
+        }
+        let path = resolve(&self.media_root, &asset.rel_path)?;
+        verify_hash(&path, asset)?;
+        decode(&path, asset, rate, self.budget)
+    }
+
+    fn make_room(&mut self, needed: u64) -> bool {
+        let mut resident = self.resident_bytes();
+        if resident.saturating_add(needed) <= self.budget {
+            return true;
+        }
+        let mut unused: Vec<(u64, PcmKey, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| Arc::strong_count(&entry.pcm) == 1)
+            .map(|(key, entry)| {
+                (
+                    entry.used.load(Ordering::Relaxed),
+                    key.clone(),
+                    pcm_bytes(&entry.pcm),
+                )
+            })
+            .collect();
+        let reclaimable: u64 = unused.iter().map(|(_, _, bytes)| bytes).sum();
+        if (resident - reclaimable).saturating_add(needed) > self.budget {
+            return false;
+        }
+        unused.sort_unstable();
+        for (_, key, bytes) in unused {
+            if resident.saturating_add(needed) <= self.budget {
+                break;
+            }
+            self.entries.remove(&key);
+            resident -= bytes;
+        }
+        true
+    }
+}
+
+pub fn needed_bytes(asset: &Asset, rate: u32) -> u64 {
+    let Ok(frames) = u64::try_from(asset.frames) else {
+        return 0;
+    };
+    if asset.sample_rate == 0 || rate == 0 {
+        return 0;
+    }
+    resampled_frames(frames, asset.sample_rate, rate)
+        .saturating_mul(u64::from(asset.channels.min(MAX_KEPT_CHANNELS)))
+        .saturating_mul(SAMPLE_BYTES)
+}
+
+pub fn channels_dropped(asset: &Asset) -> bool {
+    asset.channels > MAX_KEPT_CHANNELS
+}
+
+fn pcm_bytes(pcm: &Pcm) -> u64 {
+    pcm.samples.len() as u64 * SAMPLE_BYTES
+}
+
+fn pcm_key(asset: &Asset, rate: u32) -> PcmKey {
+    (asset.content_hash.to_ascii_lowercase(), rate)
+}
+
+fn failure_key(asset: &Asset, rate: u32) -> FailureKey {
+    FailureKey {
+        hash: asset.content_hash.to_ascii_lowercase(),
+        rate,
+        path: asset.rel_path.clone(),
+        channels: asset.channels,
+        native_rate: asset.sample_rate,
+        frames: asset.frames,
+    }
+}
+
+fn record_flaw(asset: &Asset, rate: u32) -> Option<&'static str> {
+    if rate == 0 {
+        Some("the engine sample rate must be positive")
+    } else if asset.sample_rate == 0 {
+        Some("the asset record has a zero sample rate")
+    } else if asset.frames < 0 {
+        Some("the asset record has a negative length")
+    } else {
+        None
+    }
+}
+
+fn resolve(root: &Path, rel_path: &str) -> Result<PathBuf, AssetFailure> {
+    let relative = Path::new(rel_path);
+    let plain = !rel_path.is_empty()
+        && relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+    if plain {
+        Ok(root.join(relative))
+    } else {
+        Err(AssetFailure::Unreadable(
+            "the asset path must be a plain relative path inside the project folder".to_owned(),
+        ))
+    }
+}
+
+fn io_failure(error: &io::Error) -> AssetFailure {
+    if error.kind() == ErrorKind::NotFound {
+        AssetFailure::Missing
+    } else {
+        AssetFailure::Unreadable(error.to_string())
+    }
+}
+
+fn unreadable(error: Error) -> AssetFailure {
+    AssetFailure::Unreadable(error.to_string())
+}
+
+fn verify_hash(path: &Path, asset: &Asset) -> Result<(), AssetFailure> {
+    match hash_file(path) {
+        Ok(hash) if hash.eq_ignore_ascii_case(&asset.content_hash) => Ok(()),
+        Ok(_) => Err(AssetFailure::Changed),
+        Err(purloom_core::Error::Io(error)) => Err(io_failure(&error)),
+        Err(error) => Err(AssetFailure::Unreadable(error.to_string())),
+    }
+}
+
+fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, AssetFailure> {
+    let file = File::open(path).map_err(|error| io_failure(&error))?;
+    let mut reader = WavReader::new(BufReader::new(file)).map_err(unreadable)?;
+    let spec = reader.spec();
+    if spec.channels != asset.channels
+        || spec.sample_rate != asset.sample_rate
+        || spec.frames != asset.frames as u64
+    {
+        return Err(AssetFailure::Changed);
+    }
+
+    let source_channels = usize::from(spec.channels);
+    let kept_channels = source_channels.min(usize::from(MAX_KEPT_CHANNELS));
+    let output_samples =
+        resampled_frames(spec.frames, spec.sample_rate, rate).saturating_mul(kept_channels as u64);
+    let too_large = AssetFailure::TooLarge {
+        needed: output_samples.saturating_mul(SAMPLE_BYTES),
+        budget,
+    };
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(usize::try_from(output_samples).map_err(|_| too_large.clone())?)
+        .map_err(|_| too_large)?;
+
+    resample_to_rate(&mut reader, rate, |chunk| {
+        let start = samples.len();
+        if source_channels == kept_channels {
+            samples.extend_from_slice(chunk);
+        } else {
+            for frame in chunk.chunks_exact(source_channels) {
+                samples.extend_from_slice(&frame[..kept_channels]);
+            }
+        }
+        for sample in &mut samples[start..] {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
+        Ok(())
+    })
+    .map_err(unreadable)?;
+
+    Pcm::new(kept_channels as u8, samples.into_boxed_slice()).ok_or_else(|| {
+        AssetFailure::Unreadable("the decoded samples are not a whole number of frames".to_owned())
+    })
+}

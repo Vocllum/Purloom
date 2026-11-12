@@ -1,3 +1,4 @@
+mod asset_store;
 mod error;
 mod import;
 mod pcm;
@@ -6,6 +7,9 @@ mod resample;
 mod wav;
 mod wav_writer;
 
+pub use asset_store::{
+    channels_dropped, needed_bytes, AssetFailure, AssetStore, DEFAULT_BUDGET_BYTES,
+};
 pub use error::{Error, Result};
 pub use import::{import_wav, ImportedWav};
 pub use pcm::Pcm;

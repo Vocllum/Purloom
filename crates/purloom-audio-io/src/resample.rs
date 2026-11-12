@@ -7,13 +7,14 @@ use crate::wav::CHUNK_FRAMES;
 use crate::{Error, Result, WavReader};
 
 const SUB_CHUNK_FRAMES: usize = 256;
+const FFT_SAFE_AMPLITUDE: f32 = 1.0e30;
 
 pub fn resampled_frames(source_frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     let scaled = u128::from(source_frames) * u128::from(to_rate);
     u64::try_from(scaled.div_ceil(u128::from(from_rate))).unwrap_or(u64::MAX)
 }
 
-/// Streams the reader's audio at `target_rate` into `sink` as interleaved chunks; returns frames emitted.
+/// Streams the reader's audio at `target_rate` into `sink` as interleaved chunks, reading non-finite input as 0.0 and limiting magnitudes to 1e30 when the rate changes; returns frames emitted.
 pub fn resample_to_rate<R: Read>(
     reader: &mut WavReader<R>,
     target_rate: u32,
@@ -45,6 +46,9 @@ pub fn resample_to_rate<R: Read>(
             if frames == 0 {
                 input_done = true;
             }
+            for sample in &mut input[filled * channels..(filled + frames) * channels] {
+                *sample = fft_safe(*sample);
+            }
             filled += frames;
         }
         let indexing = Indexing {
@@ -72,6 +76,14 @@ pub fn resample_to_rate<R: Read>(
         }
     }
     Ok(emitted)
+}
+
+fn fft_safe(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-FFT_SAFE_AMPLITUDE, FFT_SAFE_AMPLITUDE)
+    } else {
+        0.0
+    }
 }
 
 fn fft_resampler(source_rate: u32, target_rate: u32, channels: usize) -> Result<Fft<f32>> {
