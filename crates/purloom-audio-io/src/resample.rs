@@ -6,7 +6,7 @@ use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
 use crate::wav::CHUNK_FRAMES;
 use crate::{Error, Result, WavReader};
 
-const SUB_CHUNK_FRAMES: usize = 256;
+const SUB_CHUNK_FRAMES: usize = 2_048;
 const FFT_SAFE_AMPLITUDE: f32 = 1.0e30;
 
 pub fn resampled_frames(source_frames: u64, from_rate: u32, to_rate: u32) -> u64 {
@@ -91,7 +91,8 @@ fn fft_resampler(source_rate: u32, target_rate: u32, channels: usize) -> Result<
     let target_rate = target_rate as usize;
     let gcd = greatest_common_divisor(source_rate, target_rate);
     let min_in = source_rate / gcd;
-    let blocks = even_block_count(min_in);
+    let min_out = target_rate / gcd;
+    let blocks = even_block_count(min_in.min(min_out));
     let sub_chunk = blocks * min_in;
     let sub_chunks = (CHUNK_FRAMES / sub_chunk).max(1);
     Fft::new_custom(
@@ -106,8 +107,8 @@ fn fft_resampler(source_rate: u32, target_rate: u32, channels: usize) -> Result<
     .map_err(|error| Error::Resample(error.to_string()))
 }
 
-fn even_block_count(min_in: usize) -> usize {
-    SUB_CHUNK_FRAMES.div_ceil(min_in).next_multiple_of(2)
+fn even_block_count(smaller_side: usize) -> usize {
+    SUB_CHUNK_FRAMES.div_ceil(smaller_side).next_multiple_of(2)
 }
 
 fn greatest_common_divisor(mut a: usize, mut b: usize) -> usize {
