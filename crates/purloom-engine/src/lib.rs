@@ -27,6 +27,16 @@ pub use plan::{
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;
 
+mod clock;
+mod host;
+mod telemetry;
+
+pub use clock::{Clock, ManualClock, MonotonicClock};
+pub use host::{
+    DeviceFormat, DeviceSample, HostError, Pump, PumpConfig, DEFAULT_STAGE_FRAMES, MAX_STAGE_FRAMES,
+};
+pub use telemetry::{HostState, Telemetry};
+
 #[cfg(windows)]
 pub mod wasapi {}
 

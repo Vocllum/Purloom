@@ -1,0 +1,409 @@
+mod common;
+mod host_common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use host_common::{pump_on, Callback, Run, SimDriver};
+use purloom_audio_io::Pcm;
+use purloom_devices::StereoEffect;
+use purloom_engine::{
+    bus_target, Clock, DeviceFormat, DeviceSample, Engine, HostState, ManualClock, MonotonicClock,
+    PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
+};
+
+struct CountingAllocator;
+
+thread_local! {
+    static HEAP_EVENTS: Cell<usize> = const { Cell::new(0) };
+}
+
+// SAFETY: allocation and deallocation forward unchanged to System after counting the call.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        HEAP_EVENTS.with(|events| events.set(events.get() + 1));
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        HEAP_EVENTS.with(|events| events.set(events.get() + 1));
+        // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+fn heap_events() -> usize {
+    HEAP_EVENTS.with(Cell::get)
+}
+
+fn heap_events_during(work: impl FnOnce()) -> usize {
+    let before = heap_events();
+    work();
+    heap_events() - before
+}
+
+struct Shared {
+    a: Arc<Pcm>,
+    b: Arc<Pcm>,
+    c: Arc<Pcm>,
+    seen: Arc<AtomicUsize>,
+    lowest: Arc<AtomicUsize>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let mut poisoned = common::noise(1_200, 3);
+        poisoned[10] = f32::NAN;
+        poisoned[20] = f32::INFINITY;
+        poisoned[30] = f32::NEG_INFINITY;
+        Self {
+            a: common::stereo(&common::noise(3_000, 1), &common::noise(3_000, 2)),
+            b: common::mono(&common::noise(2_500, 4)),
+            c: common::mono(&poisoned),
+            seen: Arc::new(AtomicUsize::new(0)),
+            lowest: Arc::new(AtomicUsize::new(usize::MAX)),
+        }
+    }
+
+    fn probe(&self) -> Box<dyn StereoEffect> {
+        Box::new(common::Probe::sharing(&self.a, &self.seen, &self.lowest))
+    }
+
+    fn buses(&self, muted: bool, extra: bool) -> Vec<PlanBus> {
+        let mut buses = vec![
+            common::bus_with(
+                1,
+                vec![
+                    common::whole(&self.a, 0),
+                    common::clip(&self.a, 1_000, 200, 1_500),
+                ],
+                vec![
+                    Box::new(common::HardClip(0.4)),
+                    Box::new(common::Feedback::new(0.5)),
+                    self.probe(),
+                ],
+                bus_target(0.8, 0.3, !muted),
+            ),
+            common::bus_with(
+                2,
+                vec![common::whole(&self.b, 700)],
+                vec![common::peq(common::RATE)],
+                bus_target(1.0, -0.6, true),
+            ),
+            common::bus(
+                3,
+                vec![common::whole(&self.c, 0)],
+                bus_target(1.5, 0.0, true),
+            ),
+        ];
+        if extra {
+            buses.push(common::bus_with(
+                4,
+                vec![common::clip(&self.b, 100, 0, 900)],
+                vec![Box::new(common::HardClip(0.3))],
+                bus_target(2.0, 0.0, true),
+            ));
+        }
+        buses
+    }
+
+    fn first_plan(&self) -> RenderPlan {
+        common::notes_plan()
+            .with_buses(common::RATE, self.buses(false, false))
+            .unwrap()
+    }
+
+    fn second_plan(&self) -> RenderPlan {
+        common::notes_plan()
+            .with_buses(common::RATE, self.buses(true, true))
+            .unwrap()
+    }
+}
+
+struct Rig<T: DeviceSample + Send + 'static> {
+    shared: Shared,
+    engine: Engine,
+    driver: SimDriver<T>,
+    telemetry: Arc<Telemetry>,
+    clock: Arc<ManualClock>,
+}
+
+impl<T: DeviceSample + Send + 'static> Rig<T> {
+    fn start(config: PumpConfig, poison: T, real_clock: bool) -> Self {
+        let shared = Shared::new();
+        let clock = Arc::new(ManualClock::new(0));
+        let pump_clock: Arc<dyn Clock> = if real_clock {
+            Arc::new(MonotonicClock::new())
+        } else {
+            clock.clone()
+        };
+        let (engine, pump) = pump_on(shared.first_plan(), config, pump_clock);
+        let telemetry = pump.telemetry();
+        let driver = SimDriver::start(
+            pump,
+            usize::from(config.channels),
+            common::RATE,
+            poison,
+            (!real_clock).then(|| clock.clone()),
+            Some(heap_events),
+        );
+        Self {
+            shared,
+            engine,
+            driver,
+            telemetry,
+            clock,
+        }
+    }
+
+    fn measured(&self, script: &[Callback], label: &str) -> Run<T> {
+        self.shared.seen.store(0, Ordering::Relaxed);
+        self.shared.lowest.store(usize::MAX, Ordering::Relaxed);
+        let before = Arc::strong_count(&self.shared.a);
+        let telemetry_before = Arc::strong_count(&self.telemetry);
+        let clock_before = Arc::strong_count(&self.clock);
+        let run = self.driver.run(script);
+        assert_eq!(
+            run.heap_events, 0,
+            "{label}: heap events on the audio thread"
+        );
+        assert_ne!(run.thread, thread::current().id(), "{label}");
+        assert_eq!(
+            Arc::strong_count(&self.shared.a),
+            before,
+            "{label}: clip buffer count"
+        );
+        assert_eq!(
+            Arc::strong_count(&self.telemetry),
+            telemetry_before,
+            "{label}: telemetry count"
+        );
+        assert_eq!(
+            Arc::strong_count(&self.clock),
+            clock_before,
+            "{label}: clock count"
+        );
+        assert_eq!(
+            self.shared.seen.load(Ordering::Relaxed),
+            before,
+            "{label}: highest count in the chain"
+        );
+        assert_eq!(
+            self.shared.lowest.load(Ordering::Relaxed),
+            before,
+            "{label}: lowest count in the chain"
+        );
+        run
+    }
+}
+
+fn blocks(count: usize, frames: usize) -> Vec<Callback> {
+    vec![Callback::frames(frames); count]
+}
+
+fn walk_through_every_change<T: DeviceSample + Send + 'static>(
+    config: PumpConfig,
+    poison: T,
+    real_clock: bool,
+) {
+    let mut rig = Rig::start(config, poison, real_clock);
+    rig.engine.set_loop(Some(500..2_600)).unwrap();
+    rig.engine.play().unwrap();
+    rig.measured(&blocks(50, 128), "loop");
+    rig.engine.seek(1_234).unwrap();
+    rig.measured(&blocks(20, 128), "seek into the middle of two clips");
+
+    let before_second = Arc::strong_count(&rig.shared.a);
+    let second = rig.shared.second_plan();
+    assert_eq!(Arc::strong_count(&rig.shared.a), before_second + 3);
+    rig.engine.swap_plan(second).unwrap();
+    rig.measured(&blocks(10, 128), "swap with a mute toggle and a new bus");
+    rig.engine.stop().unwrap();
+    rig.measured(&blocks(5, 128), "stopped");
+    rig.engine.play().unwrap();
+    rig.measured(&blocks(10, 128), "play again");
+    rig.engine.set_loop(None).unwrap();
+    rig.measured(&blocks(10, 128), "loop off");
+
+    let ragged = [
+        Callback::frames(1),
+        Callback::frames(63),
+        Callback::ragged(481, 1),
+        Callback::frames(4_097),
+        Callback::ragged(2_048, 1),
+        Callback::frames(1),
+    ];
+    rig.measured(&ragged, "ragged and oversized callbacks");
+    rig.engine.seek(0).unwrap();
+    rig.engine.play().unwrap();
+    rig.measured(&blocks(40, 256), "clipping and non-finite input");
+
+    assert!(rig.telemetry.clipped() > 0, "the loud buses never clipped");
+    assert_eq!(rig.telemetry.state(), HostState::Running);
+    assert!(rig.telemetry.callbacks() > 150);
+
+    let before = Arc::strong_count(&rig.shared.a);
+    let mut collected = 0;
+    let events = heap_events_during(|| collected = rig.engine.collect_retired());
+    assert_eq!(collected, 1);
+    assert!(
+        events > 0,
+        "freeing a replaced plan happens here and frees memory"
+    );
+    assert_eq!(Arc::strong_count(&rig.shared.a), before - 3);
+
+    let pump = rig.driver.finish();
+    let events = heap_events_during(|| drop(pump));
+    assert!(
+        events > 0,
+        "the pump is dropped here, on the control thread"
+    );
+    assert_eq!(Arc::strong_count(&rig.telemetry), 1);
+}
+
+#[test]
+fn a_stereo_f32_pump_makes_no_heap_events_through_a_busy_session() {
+    walk_through_every_change(PumpConfig::new(DeviceFormat::F32, 2), 0.25_f32, false);
+}
+
+#[test]
+fn a_staged_f32_mono_pump_makes_no_heap_events_through_a_busy_session() {
+    let config = PumpConfig {
+        stage_frames: 300,
+        ..PumpConfig::new(DeviceFormat::F32, 1)
+    };
+    walk_through_every_change(config, 0.25_f32, false);
+}
+
+#[test]
+fn an_i16_pump_with_dither_makes_no_heap_events_through_a_busy_session() {
+    walk_through_every_change(PumpConfig::new(DeviceFormat::I16, 2), 4_321_i16, false);
+}
+
+#[test]
+fn an_i32_six_channel_pump_makes_no_heap_events_through_a_busy_session() {
+    let config = PumpConfig {
+        stage_frames: 1_000,
+        ..PumpConfig::new(DeviceFormat::I32, 6)
+    };
+    walk_through_every_change(config, 99_i32, false);
+}
+
+#[test]
+fn the_real_monotonic_clock_costs_no_heap_events_either() {
+    walk_through_every_change(PumpConfig::new(DeviceFormat::I16, 2), 4_321_i16, true);
+}
+
+struct Allocating;
+
+impl StereoEffect for Allocating {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        let scratch = vec![0_u8; 64];
+        std::hint::black_box(&scratch);
+    }
+}
+
+#[test]
+fn the_probe_inside_the_driver_thread_does_see_an_allocation_made_in_the_chain() {
+    let pcm = common::mono(&common::noise(1_000, 3));
+    let plan = common::plan(vec![common::bus_with(
+        1,
+        vec![common::whole(&pcm, 0)],
+        vec![Box::new(Allocating)],
+        [1.0, 1.0],
+    )]);
+    let clock = Arc::new(ManualClock::new(0));
+    let (mut engine, pump) = pump_on(plan, PumpConfig::new(DeviceFormat::F32, 2), clock.clone());
+    engine.play().unwrap();
+    let driver = SimDriver::start(
+        pump,
+        2,
+        common::RATE,
+        0.5_f32,
+        Some(clock),
+        Some(heap_events),
+    );
+    let run = driver.run(&blocks(3, 64));
+    assert_eq!(run.heap_events, 6);
+    drop(driver.finish());
+}
+
+struct Bomb {
+    calls: usize,
+    explode_at: usize,
+}
+
+impl StereoEffect for Bomb {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        self.calls += 1;
+        if self.calls == self.explode_at {
+            resume_unwind(Box::new("bomb"));
+        }
+    }
+}
+
+#[test]
+fn after_a_panic_the_callbacks_make_no_heap_events_and_before_it_none_either() {
+    let pcm = common::mono(&common::noise(30_000, 3));
+    let plan = common::plan(vec![common::bus_with(
+        1,
+        vec![common::whole(&pcm, 0)],
+        vec![Box::new(Bomb {
+            calls: 0,
+            explode_at: 4,
+        })],
+        [0.5, 0.5],
+    )]);
+    let clock = Arc::new(ManualClock::new(0));
+    let config = PumpConfig {
+        stage_frames: 32,
+        ..PumpConfig::new(DeviceFormat::I16, 2)
+    };
+    let (mut engine, pump) = pump_on(plan, config, clock.clone());
+    engine.play().unwrap();
+    let telemetry = pump.telemetry();
+    let driver = SimDriver::start(pump, 2, common::RATE, 9_i16, Some(clock), Some(heap_events));
+    let before = driver.run(&blocks(1, 96));
+    assert_eq!(before.heap_events, 0);
+    assert_eq!(telemetry.state(), HostState::Running);
+    let faulting = driver.run(&blocks(1, 96));
+    assert!(faulting.heap_events > 0, "the panic machinery allocates");
+    assert!(faulting.output.iter().all(|code| *code == 0));
+    assert_eq!(telemetry.state(), HostState::Faulted);
+    for round in 0..20 {
+        let silent = driver.run(&[Callback::frames(64), Callback::ragged(33, 1)]);
+        assert_eq!(silent.heap_events, 0, "round {round}");
+        assert!(silent.output.iter().all(|code| *code == 0));
+    }
+    drop(driver.finish());
+}
+
+#[test]
+fn a_callback_of_the_wrong_sample_type_makes_no_heap_events() {
+    let pcm = common::mono(&common::noise(3_000, 3));
+    let plan = common::plan(vec![common::bus(
+        1,
+        vec![common::whole(&pcm, 0)],
+        [0.5, 0.5],
+    )]);
+    let clock = Arc::new(ManualClock::new(0));
+    let (mut engine, pump) = pump_on(plan, PumpConfig::new(DeviceFormat::I16, 2), clock.clone());
+    engine.play().unwrap();
+    let telemetry = pump.telemetry();
+    let driver: SimDriver<f32> =
+        SimDriver::start(pump, 2, common::RATE, 0.5, Some(clock), Some(heap_events));
+    let run = driver.run(&blocks(10, 64));
+    assert_eq!(run.heap_events, 0);
+    assert!(run.output.iter().all(|x| x.to_bits() == 0));
+    assert_eq!(telemetry.state(), HostState::Faulted);
+    drop(driver.finish());
+    let _: Option<Pump> = None;
+}
