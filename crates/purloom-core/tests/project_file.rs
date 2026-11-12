@@ -1,8 +1,11 @@
 mod common;
+#[path = "common/frozen.rs"]
+mod frozen;
 #[path = "common/open.rs"]
 mod open;
 
 use common::TestDirectory;
+use frozen::Frozen;
 use open::open_from_string;
 
 use std::fs;
@@ -369,13 +372,13 @@ fn restore_clip_preserves_an_exhausted_allocator_and_saved_bytes() {
     let mut value = basic_json();
     value["next_id"] = json!(u64::MAX);
     let mut project = load_value(&value).unwrap();
-    let original = project.clone();
-    let saved = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let saved = save_to_string(&project);
     let removed = project.remove_clip(ClipId(3)).unwrap();
 
     project.restore_clip(removed).unwrap();
 
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     assert_eq!(project.next_id(), u64::MAX);
     assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
 }
@@ -385,7 +388,7 @@ fn allocator_exhaustion_returns_error_without_mutation() {
     let mut value = basic_json();
     value["next_id"] = json!(u64::MAX);
     let mut project = load_value(&value).unwrap();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     assert!(matches!(project.add_track("Full"), Err(Error::IdExhausted)));
     assert!(matches!(
         project.add_asset("audio/more.wav", "b".repeat(64), 1, 48_000, 10),
@@ -395,7 +398,7 @@ fn allocator_exhaustion_returns_error_without_mutation() {
         project.add_clip(TrackId(2), AssetId(1), Tick(0), 0, 1),
         Err(Error::IdExhausted)
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {

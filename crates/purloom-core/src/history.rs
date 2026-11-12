@@ -69,7 +69,7 @@ impl History {
             if !group
                 .edits
                 .last_mut()
-                .is_some_and(|last| last.coalesce_move(&applied))
+                .is_some_and(|last| last.coalesce(&applied))
             {
                 group.edits.push(applied);
             }
@@ -89,11 +89,7 @@ impl History {
         let Some(entry) = self.undo.back() else {
             return Ok(false);
         };
-        let mut staged = project.clone();
-        for applied in entry.edits.iter().rev() {
-            applied.undo(&mut staged)?;
-        }
-        *project = staged;
+        replay_entry(project, &entry.edits, Direction::Undo)?;
         self.current = entry.before.clone();
         let entry = self.undo.pop_back().expect("undo entry validated");
         self.redo.push(entry);
@@ -105,11 +101,7 @@ impl History {
         let Some(entry) = self.redo.last() else {
             return Ok(false);
         };
-        let mut staged = project.clone();
-        for applied in &entry.edits {
-            applied.redo(&mut staged)?;
-        }
-        *project = staged;
+        replay_entry(project, &entry.edits, Direction::Redo)?;
         self.current = entry.after.clone();
         let entry = self.redo.pop().expect("redo entry validated");
         self.push(entry);
@@ -172,6 +164,47 @@ impl History {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Undo,
+    Redo,
+}
+
+impl Direction {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Undo => Self::Redo,
+            Self::Redo => Self::Undo,
+        }
+    }
+
+    fn apply(self, applied: &Applied, project: &mut Project) -> Result<()> {
+        match self {
+            Self::Undo => applied.undo(project),
+            Self::Redo => applied.redo(project),
+        }
+    }
+}
+
+fn replay_entry(project: &mut Project, edits: &[Applied], direction: Direction) -> Result<()> {
+    let ordered: Vec<&Applied> = match direction {
+        Direction::Undo => edits.iter().rev().collect(),
+        Direction::Redo => edits.iter().collect(),
+    };
+    for (done, applied) in ordered.iter().enumerate() {
+        if let Err(error) = direction.apply(applied, project) {
+            for earlier in ordered[..done].iter().rev() {
+                direction.opposite().apply(earlier, project)?;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod coalescing;
 
 #[cfg(test)]
 mod tests {

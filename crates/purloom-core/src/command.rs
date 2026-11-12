@@ -94,6 +94,25 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
     steps: Vec<Step>,
+    key: Option<MergeKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MergeKey {
+    Clip(ClipId),
+    Mix(TrackId),
+    Param(DeviceId, ParamKey),
+}
+
+impl MergeKey {
+    fn of(command: &Command) -> Option<Self> {
+        match command {
+            Command::MoveClip { id, .. } => Some(Self::Clip(*id)),
+            Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
+            Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,15 +213,14 @@ impl Applied {
         )
     }
 
-    pub(crate) fn coalesce_move(&mut self, later: &Self) -> bool {
-        match (self.steps.as_mut_slice(), later.steps.as_slice()) {
-            ([first], [last])
-                if matches!(
-                    (&first.forward, &last.forward),
-                    (Edit::MoveClip { id: first_id, .. }, Edit::MoveClip { id: last_id, .. })
-                        if first_id == last_id
-                ) =>
-            {
+    pub(crate) fn coalesce(&mut self, later: &Self) -> bool {
+        match (
+            &self.key,
+            &later.key,
+            self.steps.as_mut_slice(),
+            later.steps.as_slice(),
+        ) {
+            (Some(first_key), Some(last_key), [first], [last]) if first_key == last_key => {
                 first.forward = last.forward.clone();
                 true
             }
@@ -283,9 +301,13 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
-            command => Ok(Applied {
-                steps: vec![self.apply_single(command)?],
-            }),
+            command => {
+                let key = MergeKey::of(&command);
+                Ok(Applied {
+                    steps: vec![self.apply_single(command)?],
+                    key,
+                })
+            }
         }
     }
 
@@ -299,13 +321,13 @@ impl Project {
             match self.apply(command) {
                 Ok(applied) => steps.extend(applied.steps),
                 Err(error) => {
-                    Applied { steps }.undo(self)?;
+                    Applied { steps, key: None }.undo(self)?;
                     self.next_id = next_id;
                     return Err(error);
                 }
             }
         }
-        Ok(Applied { steps })
+        Ok(Applied { steps, key: None })
     }
 
     fn apply_single(&mut self, command: Command) -> Result<Step> {

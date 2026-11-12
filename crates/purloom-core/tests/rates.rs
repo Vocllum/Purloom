@@ -338,12 +338,11 @@ fn assert_matches_brute_force(project: &Project, model: &Model, random: &mut Spl
             ranges.push((t0, t0 + random.choose(5_000) as i64));
         }
         for (t0, t1) in ranges {
-            let mut actual: Vec<u64> = project
+            let actual: Vec<u64> = project
                 .visible_clips(track.id, Tick(t0), Tick(t1))
                 .iter()
                 .map(|clip| clip.id.0)
                 .collect();
-            actual.sort_unstable();
             assert_eq!(
                 actual,
                 visible(&placements, track.id.0, t0, t1),

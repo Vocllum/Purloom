@@ -1,7 +1,10 @@
 mod common;
+#[path = "common/frozen.rs"]
+mod frozen;
 #[path = "common/open.rs"]
 mod open;
 
+use frozen::Frozen;
 use open::open_from_string;
 
 use purloom_core::{save_to_string, Error, InvariantViolation, Project};
@@ -101,7 +104,7 @@ const INVALID_PATHS: &[&str] = &[
 fn add_rejects_unsafe_asset_paths_without_mutation() {
     let mut project = Project::new();
     project.add_track("Existing").unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     for path in INVALID_PATHS {
         assert!(
             matches!(
@@ -110,7 +113,7 @@ fn add_rejects_unsafe_asset_paths_without_mutation() {
             ),
             "accepted {path:?}"
         );
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
     }
 }
 
@@ -120,7 +123,7 @@ fn load_rejects_unsafe_asset_paths_without_mutating_source_project() {
     project
         .add_asset("audio/a.wav", "a".repeat(64), 1, 48_000, 100)
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let saved = save_to_string(&project);
     let mut value: Value = serde_json::from_str(&saved).unwrap();
     for path in INVALID_PATHS {
@@ -132,7 +135,7 @@ fn load_rejects_unsafe_asset_paths_without_mutating_source_project() {
             ),
             "accepted {path:?}"
         );
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
         assert_eq!(save_to_string(&project), saved);
     }
 }
@@ -183,12 +186,12 @@ fn component_and_total_length_limits_accept_the_boundary_and_reject_one_more() {
         assert!(project
             .add_asset(&valid, "a".repeat(64), 1, 48_000, 100)
             .is_ok());
-        let before = project.clone();
+        let before = Frozen::of(&project);
         assert!(matches!(
             project.add_asset(&invalid, "a".repeat(64), 1, 48_000, 100),
             Err(Error::InvariantViolation(InvariantViolation::AssetPath))
         ));
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
     }
     assert_eq!(path_of(&[255, 255, 255, 254, 1]).len(), 1_024);
     assert_eq!(path_of(&[255, 255, 255, 255, 1]).len(), 1_025);
@@ -225,7 +228,7 @@ fn paths_that_differ_only_by_case_are_duplicates_on_add_without_mutation() {
         project
             .add_asset(first, "a".repeat(64), 1, 48_000, 100)
             .unwrap();
-        let before = project.clone();
+        let before = Frozen::of(&project);
         assert!(
             matches!(
                 project.add_asset(second, "b".repeat(64), 1, 48_000, 100),
@@ -235,7 +238,7 @@ fn paths_that_differ_only_by_case_are_duplicates_on_add_without_mutation() {
             ),
             "{first:?} and {second:?}"
         );
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
     }
 }
 
@@ -299,14 +302,14 @@ fn restoring_a_removed_asset_cannot_collide_with_a_later_path() {
     project
         .add_asset("Audio/A.wav", "b".repeat(64), 1, 48_000, 100)
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     assert!(matches!(
         removed.undo(&mut project),
         Err(Error::InvariantViolation(
             InvariantViolation::AssetPathDuplicate
         ))
     ));
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
 }
 
 fn accepted(path: &str) -> bool {

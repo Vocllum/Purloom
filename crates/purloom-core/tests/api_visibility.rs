@@ -5,8 +5,9 @@ use std::process::Command;
 
 use common::TestDirectory;
 use purloom_core::{
-    Asset, AssetId, Clip, ClipId, Command as EditCommand, Device, DeviceId, Meter, MeterMap,
-    ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
+    Applied, Asset, AssetId, Clip, ClipId, Command as EditCommand, Device, DeviceId, IndexStats,
+    Meter, MeterMap, ModuleKind, OpenedProject, ParamKey, Project, Tempo, TempoMap, Tick, Track,
+    TrackId, TrackMix,
 };
 
 macro_rules! implements {
@@ -67,6 +68,55 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         ParamKey,
         EditCommand,
     );
+}
+
+#[test]
+fn the_probe_detects_clone_and_thread_bounds_when_a_type_has_them() {
+    assert!(implements!(String: Clone));
+    assert!(implements!(String: Send + Sync));
+    assert!(!implements!(std::rc::Rc<u8>: Send));
+    assert!(!implements!(std::cell::Cell<u8>: Sync));
+}
+
+#[test]
+fn project_cannot_be_cloned_so_undo_cannot_stage_whole_project_copies() {
+    assert!(!implements!(Project: Clone));
+    assert!(!implements!(OpenedProject: Clone));
+    assert!(implements!(EditCommand: Clone));
+    assert!(implements!(Applied: Clone));
+}
+
+#[test]
+fn project_stays_shareable_between_threads_with_its_diagnostic_counters() {
+    assert!(implements!(Project: Send + Sync));
+    assert!(implements!(IndexStats: Send + Sync + Copy));
+
+    let mut project = Project::new();
+    let asset = project
+        .add_asset("audio/a.wav", "a".repeat(64), 1, 48_000, 48_000)
+        .unwrap();
+    let track = project.add_track("Shared").unwrap();
+    for position in 0..50 {
+        project
+            .add_clip(track, asset, Tick(position * 100), 0, 2_500)
+            .unwrap();
+    }
+    let before = project.index_stats();
+    let found: Vec<usize> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| project.visible_clips(track, Tick(0), Tick(1_000)).len()))
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(found, vec![10; 4]);
+    let spent = project.index_stats().since(before);
+    assert_eq!(spent.queries, 4);
+    assert_eq!((spent.inserts, spent.removes, spent.rebuilds), (0, 0, 0));
+    assert!(spent.visits >= 4 * 10);
+    project.check_index().unwrap();
 }
 
 #[test]

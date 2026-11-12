@@ -1,7 +1,10 @@
 mod common;
+#[path = "common/frozen.rs"]
+mod frozen;
 #[path = "common/open.rs"]
 mod project_open;
 
+use frozen::Frozen;
 use purloom_core::{
     save_to_string, AssetId, ClipId, Command, Error, InvariantViolation, Project, Tick, TrackId,
     MAX_TIME,
@@ -19,18 +22,18 @@ fn fixture() -> (Project, AssetId, TrackId, TrackId, ClipId) {
     (project, asset, first, second, clip)
 }
 
-fn expected_with_next_id(project: &Project, next_id: u64) -> String {
-    let mut value: Value = serde_json::from_str(&save_to_string(project)).unwrap();
+fn expected_with_next_id(saved: &str, next_id: u64) -> String {
+    let mut value: Value = serde_json::from_str(saved).unwrap();
     value["next_id"] = json!(next_id);
     save_to_string(&project_open::open_from_string(&value.to_string()).unwrap())
 }
 
 fn check_round_trip(mut project: Project, command: Command, allocates: bool) {
-    let original = project.clone();
-    let before = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let before = original.bytes().to_owned();
     let applied = project.apply(command).unwrap();
-    let forward = project.clone();
-    let after = save_to_string(&forward);
+    let forward = Frozen::of(&project);
+    let after = forward.bytes().to_owned();
     let high_water = original.next_id() + u64::from(allocates);
     assert_eq!(project.next_id(), high_water);
 
@@ -41,25 +44,28 @@ fn check_round_trip(mut project: Project, command: Command, allocates: bool) {
     assert_eq!(project.tracks(), original.tracks());
     assert_eq!(project.clips(), original.clips());
     let expected = if allocates {
-        expected_with_next_id(&original, high_water)
+        expected_with_next_id(&before, high_water)
     } else {
         before
     };
     assert_eq!(save_to_string(&project).as_bytes(), expected.as_bytes());
+    project.check_index().unwrap();
     for track in original.tracks() {
+        let listed: Vec<_> = project.clips_on_track(track.id).copied().collect();
+        assert_eq!(listed, original.clips_on_track(track.id));
         assert_eq!(
-            project.clips_on_track(track.id).collect::<Vec<_>>(),
-            original.clips_on_track(track.id).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            project.visible_clips(track.id, Tick(0), Tick(i64::MAX)),
-            original.visible_clips(track.id, Tick(0), Tick(i64::MAX))
+            project
+                .visible_clips(track.id, Tick(i64::MIN), Tick(i64::MAX))
+                .into_iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            original.overlaps(track.id)
         );
     }
 
     applied.redo(&mut project).unwrap();
 
-    assert_eq!(project, forward);
+    forward.assert_unchanged(&project);
     assert_eq!(save_to_string(&project).as_bytes(), after.as_bytes());
     assert_eq!(project.next_id(), high_water);
 }
@@ -195,21 +201,21 @@ fn undo_add_track_refuses_references_and_preserves_track_order() {
         .unwrap();
     let later = project.add_track("Later").unwrap();
     let clip = project.add_clip(id, asset, Tick(0), 0, 1).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     assert!(matches!(
         applied.undo(&mut project),
         Err(Error::TrackInUse(actual)) if actual == id
     ));
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
     assert_eq!(save_to_string(&project), bytes);
     project.remove_clip(clip).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     applied.undo(&mut project).unwrap();
     assert_eq!(project.tracks().last().unwrap().id, later);
     applied.redo(&mut project).unwrap();
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
     assert_eq!(save_to_string(&project), bytes);
 }
 
@@ -227,26 +233,26 @@ fn undo_add_asset_refuses_references_without_mutation() {
         })
         .unwrap();
     let clip = project.add_clip(first, id, Tick(0), 0, 1).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     assert!(matches!(
         applied.undo(&mut project),
         Err(Error::AssetInUse(actual)) if actual == id
     ));
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
     assert_eq!(save_to_string(&project), bytes);
     project.remove_clip(clip).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     applied.undo(&mut project).unwrap();
     applied.redo(&mut project).unwrap();
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
 }
 
 fn assert_failed_apply_is_atomic(project: &mut Project, command: Command) {
-    let before = project.clone();
+    let before = Frozen::of(project);
     let bytes = save_to_string(project);
     assert!(project.apply(command).is_err());
-    assert_eq!(*project, before);
+    before.assert_unchanged(project);
     assert_eq!(save_to_string(project).as_bytes(), bytes.as_bytes());
     assert_eq!(project.next_id(), before.next_id());
 }
@@ -401,10 +407,10 @@ fn allocator_exhaustion_makes_every_add_command_atomic() {
             source_frames: 1,
         },
     ] {
-        let before = project.clone();
+        let before = Frozen::of(&project);
         let bytes = save_to_string(&project);
         assert!(matches!(project.apply(command), Err(Error::IdExhausted)));
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
         assert_eq!(save_to_string(&project), bytes);
     }
 }
@@ -414,21 +420,21 @@ fn duplicate_inverse_and_redo_restores_fail_atomically() {
     let (mut project, _, _, _, id) = fixture();
     let removed = project.apply(Command::RemoveClip { id }).unwrap();
     removed.undo(&mut project).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     assert!(matches!(
         removed.undo(&mut project),
         Err(Error::DuplicateId { .. })
     ));
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
     let added = project
         .apply(Command::AddTrack {
             name: "Added".into(),
         })
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     assert!(matches!(
         added.redo(&mut project),
         Err(Error::DuplicateId { .. })
     ));
-    assert_eq!(project, before);
+    before.assert_unchanged(&project);
 }

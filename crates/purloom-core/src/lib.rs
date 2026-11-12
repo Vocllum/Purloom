@@ -1,5 +1,6 @@
 mod asset_path;
 mod command;
+mod diagnostics;
 mod dto;
 mod error;
 mod history;
@@ -12,6 +13,8 @@ mod project_open;
 mod time;
 
 pub use command::{Applied, Command};
+#[doc(hidden)]
+pub use diagnostics::IndexStats;
 pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use model::{

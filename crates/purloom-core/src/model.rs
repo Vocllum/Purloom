@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::asset_path::{path_key, validate_rel_path};
+use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
 use crate::{Error, InvariantViolation, ModuleKind, ParamKey, Result};
@@ -85,7 +86,7 @@ pub struct Track {
     pub devices: Vec<Device>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Project {
     pub(crate) preferred_sample_rate: u32,
     pub(crate) next_id: u64,
@@ -95,6 +96,32 @@ pub struct Project {
     pub(crate) tracks: Vec<Track>,
     pub(crate) clips: BTreeMap<ClipId, Clip>,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
+    pub(crate) asset_refs: BTreeMap<AssetId, usize>,
+    pub(crate) stats: Counters,
+}
+
+impl PartialEq for Project {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            preferred_sample_rate,
+            next_id,
+            tempo_map,
+            meter_map,
+            assets,
+            tracks,
+            clips,
+            index: _,
+            asset_refs: _,
+            stats: _,
+        } = self;
+        *preferred_sample_rate == other.preferred_sample_rate
+            && *next_id == other.next_id
+            && *tempo_map == other.tempo_map
+            && *meter_map == other.meter_map
+            && *assets == other.assets
+            && *tracks == other.tracks
+            && *clips == other.clips
+    }
 }
 
 impl Default for Project {
@@ -108,6 +135,8 @@ impl Default for Project {
             tracks: Vec::new(),
             clips: BTreeMap::new(),
             index: BTreeMap::new(),
+            asset_refs: BTreeMap::new(),
+            stats: Counters::default(),
         }
     }
 }
@@ -353,10 +382,10 @@ impl Project {
             source_offset,
             source_frames,
         };
-        self.validate_clip(&clip)?;
+        let end = self.checked_end(&clip, &mut RateViews::default())?;
         self.allocate_id()?;
         self.clips.insert(clip.id, clip);
-        self.rebuild_track(track);
+        self.attach(Placed { clip, end: end.0 });
         Ok(clip.id)
     }
 
@@ -367,12 +396,8 @@ impl Project {
             start,
             ..original
         };
-        self.validate_clip(&updated)?;
-        self.clips.insert(id, updated);
-        self.rebuild_track(original.track);
-        if track != original.track {
-            self.rebuild_track(track);
-        }
+        let end = self.checked_end(&updated, &mut RateViews::default())?;
+        self.replace_clip(original, updated, end);
         Ok(())
     }
 
@@ -390,24 +415,23 @@ impl Project {
             source_frames,
             ..original
         };
-        self.validate_clip(&updated)?;
-        self.clips.insert(id, updated);
-        self.rebuild_track(original.track);
+        let end = self.checked_end(&updated, &mut RateViews::default())?;
+        self.replace_clip(original, updated, end);
         Ok(())
     }
 
     /// Removes a clip without recycling its identifier.
     pub fn remove_clip(&mut self, id: ClipId) -> Result<Clip> {
         let removed = self.clips.remove(&id).ok_or(Error::MissingClip(id))?;
-        self.rebuild_track(removed.track);
+        self.detach(&removed);
         Ok(removed)
     }
 
     pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
         self.validate_restore_id(clip.id.0)?;
-        self.validate_clip(&clip)?;
+        let end = self.checked_end(&clip, &mut RateViews::default())?;
         self.clips.insert(clip.id, clip);
-        self.rebuild_track(clip.track);
+        self.attach(Placed { clip, end: end.0 });
         Ok(())
     }
 
@@ -419,11 +443,74 @@ impl Project {
             .flat_map(|index| index.clips())
     }
 
-    /// Returns overlaps with [t0, t1) in O(log n + k), in deterministic tree order.
+    /// Returns clips overlapping [t0, t1) in ascending (start, id) order, in O(log n + k log(n / k + 1)).
     pub fn visible_clips(&self, track: TrackId, t0: Tick, t1: Tick) -> Vec<&Clip> {
-        self.index
-            .get(&track)
-            .map_or_else(Vec::new, |index| index.visible(t0.0, t1.0))
+        let Some(index) = self.index.get(&track) else {
+            return Vec::new();
+        };
+        let (found, work) = index.visible(t0.0, t1.0);
+        self.stats.queried(work);
+        found
+    }
+
+    #[doc(hidden)]
+    pub fn index_stats(&self) -> IndexStats {
+        self.stats.snapshot()
+    }
+
+    #[doc(hidden)]
+    pub fn index_height(&self, track: TrackId) -> Option<usize> {
+        self.index.get(&track).map(TrackIndex::height)
+    }
+
+    #[doc(hidden)]
+    pub fn check_index(&self) -> std::result::Result<(), String> {
+        if self.index.len() != self.tracks.len()
+            || self
+                .tracks
+                .iter()
+                .any(|track| !self.index.contains_key(&track.id))
+        {
+            return Err("the indexed tracks differ from the tracks".to_owned());
+        }
+        for (track, index) in &self.index {
+            index
+                .check()
+                .map_err(|problem| format!("track {}: {problem}", track.0))?;
+        }
+        let mut views = RateViews::default();
+        let mut references: BTreeMap<AssetId, usize> = BTreeMap::new();
+        for clip in self.clips.values() {
+            let placed = self
+                .index
+                .get(&clip.track)
+                .and_then(|index| index.get(clip.start.0, clip.id))
+                .ok_or_else(|| format!("clip {} is missing from its track index", clip.id.0))?;
+            if placed.clip != *clip {
+                return Err(format!("clip {} is stale in its track index", clip.id.0));
+            }
+            let end = self
+                .checked_end(clip, &mut views)
+                .map_err(|error| format!("clip {} fails validation: {error:?}", clip.id.0))?;
+            if placed.end != end.0 {
+                return Err(format!(
+                    "clip {} is indexed to end at {} but ends at {}",
+                    clip.id.0, placed.end, end.0
+                ));
+            }
+            *references.entry(clip.asset).or_default() += 1;
+        }
+        let indexed: usize = self.index.values().map(TrackIndex::len).sum();
+        if indexed != self.clips.len() {
+            return Err(format!(
+                "the indexes hold {indexed} entries for {} clips",
+                self.clips.len()
+            ));
+        }
+        if references != self.asset_refs {
+            return Err("the asset reference counts differ from the clips".to_owned());
+        }
+        Ok(())
     }
 
     /// Saves through a synced temporary file, backing up an existing target.
@@ -433,7 +520,7 @@ impl Project {
 
     pub(crate) fn remove_track(&mut self, id: TrackId) -> Result<(Track, usize)> {
         let position = self.track_position(id)?;
-        if self.clips.values().any(|clip| clip.track == id) {
+        if self.index.get(&id).is_some_and(|index| !index.is_empty()) {
             return Err(Error::TrackInUse(id));
         }
         self.index.remove(&id);
@@ -444,7 +531,7 @@ impl Project {
         if !self.assets.contains_key(&id) {
             return Err(Error::MissingAsset(id));
         }
-        if self.clips.values().any(|clip| clip.asset == id) {
+        if self.asset_refs.contains_key(&id) {
             return Err(Error::AssetInUse(id));
         }
         Ok(self.assets.remove(&id).expect("asset existence validated"))
@@ -498,16 +585,21 @@ impl Project {
 
     pub(crate) fn set_tempo_map(&mut self, tempo_map: TempoMap) -> Result<TempoMap> {
         let mut views = RateViews::default();
+        let mut placed = Vec::with_capacity(self.clips.len());
         for clip in self.clips.values() {
             let asset = self
                 .assets
                 .get(&clip.asset)
                 .ok_or(Error::MissingAsset(clip.asset))?;
             let view = views.get(&tempo_map, asset.sample_rate)?;
-            derived_end(view, clip.start, clip.source_frames)?;
+            let end = derived_end(view, clip.start, clip.source_frames)?;
+            placed.push(Placed {
+                clip: *clip,
+                end: end.0,
+            });
         }
         let old = std::mem::replace(&mut self.tempo_map, tempo_map);
-        self.rebuild_indexes();
+        self.rebuild_indexes(placed);
         Ok(old)
     }
 
@@ -666,11 +758,6 @@ impl Project {
         Ok(())
     }
 
-    pub(crate) fn validate_clip(&self, clip: &Clip) -> Result<()> {
-        self.checked_end(clip, &mut RateViews::default())
-            .map(|_| ())
-    }
-
     pub(crate) fn checked_end(&self, clip: &Clip, views: &mut RateViews) -> Result<Tick> {
         if !self.index.contains_key(&clip.track) {
             return Err(Error::MissingTrack(clip.track));
@@ -699,39 +786,58 @@ impl Project {
         derived_end(view, clip.start, clip.source_frames)
     }
 
-    fn placed(&self, clip: &Clip, views: &mut RateViews) -> Placed {
-        let end = self
-            .checked_end(clip, views)
-            .map_or(clip.start.0, |end| end.0);
-        Placed { clip: *clip, end }
-    }
-
-    pub(crate) fn rebuild_indexes(&mut self) {
-        let mut views = RateViews::default();
+    pub(crate) fn rebuild_indexes(&mut self, placed: Vec<Placed>) {
         let mut grouped: BTreeMap<TrackId, Vec<Placed>> = self
             .tracks
             .iter()
             .map(|track| (track.id, Vec::new()))
             .collect();
-        for clip in self.clips.values() {
-            let placed = self.placed(clip, &mut views);
-            grouped.entry(clip.track).or_default().push(placed);
+        for entry in placed {
+            grouped.entry(entry.clip.track).or_default().push(entry);
         }
         self.index = grouped
             .into_iter()
-            .map(|(track, placed)| (track, TrackIndex::new(placed)))
+            .map(|(track, mut entries)| {
+                entries.sort_unstable_by_key(Placed::key);
+                self.stats.rebuilt();
+                (track, TrackIndex::from_sorted(entries))
+            })
             .collect();
     }
 
-    fn rebuild_track(&mut self, track: TrackId) {
-        let mut views = RateViews::default();
-        let placed = self
-            .clips
-            .values()
-            .filter(|clip| clip.track == track)
-            .map(|clip| self.placed(clip, &mut views))
-            .collect();
-        self.index.insert(track, TrackIndex::new(placed));
+    fn attach(&mut self, placed: Placed) {
+        let index = self
+            .index
+            .get_mut(&placed.clip.track)
+            .expect("clip tracks are validated before they are indexed");
+        let (_, work) = index.insert(placed);
+        self.stats.inserted(work);
+        *self.asset_refs.entry(placed.clip.asset).or_default() += 1;
+    }
+
+    fn detach(&mut self, clip: &Clip) {
+        let index = self
+            .index
+            .get_mut(&clip.track)
+            .expect("clips sit on tracks that have an index");
+        let (_, work) = index.remove(clip.start.0, clip.id);
+        self.stats.removed(work);
+        if let Entry::Occupied(mut references) = self.asset_refs.entry(clip.asset) {
+            if *references.get() > 1 {
+                *references.get_mut() -= 1;
+            } else {
+                references.remove();
+            }
+        }
+    }
+
+    fn replace_clip(&mut self, original: Clip, updated: Clip, end: Tick) {
+        self.detach(&original);
+        self.clips.insert(updated.id, updated);
+        self.attach(Placed {
+            clip: updated,
+            end: end.0,
+        });
     }
 
     fn allocate_id(&mut self) -> Result<u64> {

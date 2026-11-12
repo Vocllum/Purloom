@@ -1,5 +1,9 @@
+#[path = "common/frozen.rs"]
+mod frozen;
+
 use std::collections::BTreeSet;
 
+use frozen::Frozen;
 use purloom_core::{
     save_to_string, AssetId, Clip, ClipId, Error, InvariantViolation, Project, Tick, TrackId,
     MAX_TIME,
@@ -82,7 +86,7 @@ fn project_defaults_and_shared_ids_are_monotonic() {
 #[test]
 fn invalid_assets_leave_project_and_allocator_unchanged() {
     let mut project = Project::new();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     for (hash, channels, frames, expected) in [
         ("a".repeat(64), 0, 100, InvariantViolation::AssetChannels),
         ("a".repeat(64), 1, -1, InvariantViolation::AssetFrames),
@@ -93,7 +97,7 @@ fn invalid_assets_leave_project_and_allocator_unchanged() {
             project.add_asset("audio/source.wav", hash, channels, 48_000, frames),
             Err(Error::InvariantViolation(actual)) if actual == expected
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
     }
     let empty = project
         .add_asset(
@@ -114,7 +118,7 @@ fn invalid_assets_leave_project_and_allocator_unchanged() {
 #[test]
 fn invalid_clip_fields_leave_project_and_allocator_unchanged() {
     let (mut project, asset, track, _) = fixture();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     for (start, offset, length, expected) in [
         (-1, 0, 10, InvariantViolation::ClipStart),
         (MAX_TIME + 1, 0, 10, InvariantViolation::ClipStart),
@@ -130,14 +134,14 @@ fn invalid_clip_fields_leave_project_and_allocator_unchanged() {
             project.add_clip(track, asset, Tick(start), offset, length),
             Err(Error::InvariantViolation(actual)) if actual == expected
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
     }
 }
 
 #[test]
 fn missing_clip_references_are_typed_errors_and_do_not_mutate() {
     let (mut project, asset, track, _) = fixture();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     let missing_track = TrackId(500);
     let missing_asset = AssetId(600);
     let missing_clip = ClipId(700);
@@ -161,7 +165,7 @@ fn missing_clip_references_are_typed_errors_and_do_not_mutate() {
         project.remove_clip(missing_clip),
         Err(Error::MissingClip(id)) if id == missing_clip
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     assert!(project.clips_on_track(missing_track).next().is_none());
     assert!(project
         .visible_clips(missing_track, Tick(0), Tick(1))
@@ -172,23 +176,23 @@ fn missing_clip_references_are_typed_errors_and_do_not_mutate() {
 fn invalid_position_and_trim_are_atomic() {
     let (mut project, asset, track, _) = fixture();
     let clip = project.add_clip(track, asset, Tick(30), 10, 100).unwrap();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     assert!(matches!(
         project.set_clip_position(clip, TrackId(400), Tick(0)),
         Err(Error::MissingTrack(TrackId(400)))
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     assert!(matches!(
         project.set_clip_position(clip, track, Tick(-1)),
         Err(Error::InvariantViolation(InvariantViolation::ClipStart))
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     for (start, offset, length) in [(-1, 0, 1), (0, -1, 1), (0, 0, 0), (0, 999_999, 2)] {
         assert!(matches!(
             project.set_clip_trim(clip, Tick(start), offset, length),
             Err(Error::InvariantViolation(_))
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
     }
     assert_eq!(ids(project.clips_on_track(track)), vec![clip]);
     assert_eq!(
@@ -265,8 +269,8 @@ fn restore_clip_reinstates_original_state_allocator_queries_and_saved_bytes() {
             .add_clip(track, asset, Tick(start), offset, length)
             .unwrap();
     }
-    let original = project.clone();
-    let saved = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let saved = original.bytes().to_owned();
     for clip in original.clips().values() {
         let removed = project.remove_clip(clip.id).unwrap();
         assert_eq!(removed, *clip);
@@ -283,8 +287,8 @@ fn restore_clip_reinstates_original_state_allocator_queries_and_saved_bytes() {
         assert_eq!(project.next_id(), original.next_id());
         for track in [first, second, TrackId(999)] {
             assert_eq!(
-                project.clips_on_track(track).collect::<Vec<_>>(),
-                original.clips_on_track(track).collect::<Vec<_>>()
+                project.clips_on_track(track).copied().collect::<Vec<_>>(),
+                original.clips_on_track(track)
             );
             for (t0, t1) in [
                 (-100, 0),
@@ -300,14 +304,18 @@ fn restore_clip_reinstates_original_state_allocator_queries_and_saved_bytes() {
                 (20, 10),
             ] {
                 assert_eq!(
-                    project.visible_clips(track, Tick(t0), Tick(t1)),
-                    original.visible_clips(track, Tick(t0), Tick(t1)),
+                    project
+                        .visible_clips(track, Tick(t0), Tick(t1))
+                        .into_iter()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    original.overlapping(track, t0, t1),
                     "track={track:?}, range={t0}..{t1}"
                 );
             }
         }
         assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
     }
 }
 
@@ -316,14 +324,14 @@ fn restore_clip_rejects_live_ids_without_mutation() {
     let (mut project, asset, first, second) = fixture();
     let id = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
     let clip = project.clips()[&id];
-    let original = project.clone();
-    let saved = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let saved = original.bytes().to_owned();
     for id in [id, ClipId(asset.0), ClipId(first.0), ClipId(second.0)] {
         assert!(matches!(
             project.restore_clip(Clip { id, ..clip }),
             Err(Error::DuplicateId { id: actual }) if actual == id.0
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
         assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
     }
 }
@@ -334,8 +342,8 @@ fn restore_clip_rejects_unissued_ids_without_mutation() {
     let id = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
     project.add_clip(second, asset, Tick(40), 50, 60).unwrap();
     let removed = project.remove_clip(id).unwrap();
-    let original = project.clone();
-    let saved = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let saved = original.bytes().to_owned();
     let next_id = project.next_id();
     for id in [ClipId(next_id), ClipId(next_id + 1), ClipId(u64::MAX)] {
         assert!(matches!(
@@ -343,7 +351,7 @@ fn restore_clip_rejects_unissued_ids_without_mutation() {
             Err(Error::IdNotBelowNextId { id: actual, next_id: actual_next })
                 if actual == id.0 && actual_next == next_id
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
         assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
     }
 }
@@ -354,8 +362,8 @@ fn restore_clip_rejects_invalid_fields_without_mutation() {
     let id = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
     project.add_clip(second, asset, Tick(40), 50, 60).unwrap();
     let removed = project.remove_clip(id).unwrap();
-    let original = project.clone();
-    let saved = save_to_string(&original);
+    let original = Frozen::of(&project);
+    let saved = original.bytes().to_owned();
     assert!(matches!(
         project.restore_clip(Clip {
             track: TrackId(500),
@@ -363,7 +371,7 @@ fn restore_clip_rejects_invalid_fields_without_mutation() {
         }),
         Err(Error::MissingTrack(TrackId(500)))
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
     assert!(matches!(
         project.restore_clip(Clip {
@@ -372,7 +380,7 @@ fn restore_clip_rejects_invalid_fields_without_mutation() {
         }),
         Err(Error::MissingAsset(AssetId(600)))
     ));
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
     for (start, source_offset, source_frames, expected) in [
         (-1, 0, 10, InvariantViolation::ClipStart),
@@ -394,7 +402,7 @@ fn restore_clip_rejects_invalid_fields_without_mutation() {
             }),
             Err(Error::InvariantViolation(actual)) if actual == expected
         ));
-        assert_eq!(project, original);
+        original.assert_unchanged(&project);
         assert_eq!(save_to_string(&project).as_bytes(), saved.as_bytes());
     }
 }
@@ -403,7 +411,7 @@ fn restore_clip_rejects_invalid_fields_without_mutation() {
 fn position_and_trim_updates_are_exact_and_symmetric() {
     let (mut project, asset, first, second) = fixture();
     let id = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
-    let original = project.clone();
+    let original = Frozen::of(&project);
     project.set_clip_position(id, second, Tick(40)).unwrap();
     let moved = &project.clips()[&id];
     assert_eq!(
@@ -417,7 +425,7 @@ fn position_and_trim_updates_are_exact_and_symmetric() {
     );
     assert_eq!((moved.track, moved.start), (second, Tick(40)));
     project.set_clip_position(id, first, Tick(10)).unwrap();
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
     project.set_clip_trim(id, Tick(50), 60, 70).unwrap();
     let trimmed = &project.clips()[&id];
     assert_eq!(
@@ -429,7 +437,7 @@ fn position_and_trim_updates_are_exact_and_symmetric() {
         (Tick(50), 60, 70)
     );
     project.set_clip_trim(id, Tick(10), 20, 30).unwrap();
-    assert_eq!(project, original);
+    original.assert_unchanged(&project);
 }
 
 #[test]

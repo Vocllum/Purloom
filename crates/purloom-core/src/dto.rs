@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::index::Placed;
 use crate::model::{
     check_unique_paths, validate_asset, validate_mix, validate_param_value, validate_params,
     validate_preferred_rate, RateViews, MAX_DEVICES_PER_TRACK,
@@ -260,8 +261,11 @@ impl FileV1 {
                 .collect(),
             tracks,
             clips: BTreeMap::new(),
+            asset_refs: BTreeMap::new(),
+            stats: Default::default(),
         };
         let mut views = RateViews::default();
+        let mut placed = Vec::with_capacity(self.clips.len());
         for dto in self.clips {
             let clip = Clip {
                 id: ClipId(dto.id),
@@ -271,10 +275,12 @@ impl FileV1 {
                 source_offset: dto.source_offset,
                 source_frames: dto.source_frames,
             };
-            project.checked_end(&clip, &mut views)?;
+            let end = project.checked_end(&clip, &mut views)?;
             project.clips.insert(clip.id, clip);
+            *project.asset_refs.entry(clip.asset).or_default() += 1;
+            placed.push(Placed { clip, end: end.0 });
         }
-        project.rebuild_indexes();
+        project.rebuild_indexes(placed);
         Ok(project)
     }
 }

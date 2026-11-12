@@ -1,9 +1,12 @@
 mod common;
+#[path = "common/frozen.rs"]
+mod frozen;
 #[path = "common/open.rs"]
 mod open;
 
 use std::collections::BTreeMap;
 
+use frozen::Frozen;
 use open::open_from_string;
 use purloom_core::{
     save_to_string, AssetId, ClipId, Command, DeviceId, Error, History, InvariantViolation,
@@ -583,13 +586,11 @@ fn failing_cases(world: World) -> Vec<(&'static str, Command, Expect)> {
     ]
 }
 
-fn assert_unchanged(project: &Project, before: &Project, bytes: &str, title: &str) {
+fn assert_unchanged(project: &Project, before: &Frozen, bytes: &str, title: &str) {
     assert_eq!(project.next_id(), before.next_id(), "{title}: next_id");
     assert_eq!(save_to_string(project), bytes, "{title}: bytes");
-    assert!(
-        project == before,
-        "{title}: project differs from the original"
-    );
+    assert_eq!(bytes, before.bytes(), "{title}: frozen bytes");
+    before.assert_unchanged(project);
 }
 
 fn with_next_id(serialized: &str, next_id: u64) -> String {
@@ -605,7 +606,7 @@ fn with_next_id(serialized: &str, next_id: u64) -> String {
 #[test]
 fn every_failing_branch_of_every_command_leaves_the_project_and_history_untouched() {
     let (mut project, world) = world();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     let cases = failing_cases(world);
     assert!(cases.len() >= 60);
@@ -632,7 +633,7 @@ fn an_exhausted_allocator_fails_every_add_command_and_every_batch_holding_one() 
     let mut value: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
     value["next_id"] = json!(u64::MAX);
     let mut project = open_from_string(&value.to_string()).unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     let adds = [
         Command::AddTrack { name: "New".into() },
@@ -718,7 +719,7 @@ fn a_batch_with_dependent_ids_applies_and_undoes_as_one_unit() {
 #[test]
 fn a_failing_batch_rolls_back_every_earlier_command_wherever_the_failure_sits() {
     let (mut project, world) = world();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     let commands = valid_batch(world, project.next_id());
     let failing = Command::RemoveClip { id: ClipId(9_999) };
@@ -743,7 +744,7 @@ fn a_failing_batch_rolls_back_every_earlier_command_wherever_the_failure_sits() 
 #[test]
 fn nested_batches_roll_back_as_a_whole_and_inner_failures_surface() {
     let (mut project, world) = world();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     let commands = valid_batch(world, project.next_id());
     let inner_failure = Command::Batch(vec![
@@ -789,7 +790,7 @@ fn nested_batches_roll_back_as_a_whole_and_inner_failures_surface() {
 #[test]
 fn the_same_command_twice_fails_on_the_second_and_restores_the_first() {
     let (mut project, world) = world();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
     for (command, expected) in [
         (
@@ -828,7 +829,7 @@ fn an_undo_that_fails_part_way_restores_every_step_it_had_already_undone() {
     project
         .add_clip(temp, world.asset, Tick(50), 0, 10)
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
 
     assert!(matches!(
@@ -853,7 +854,7 @@ fn a_redo_that_fails_part_way_restores_every_step_it_had_already_redone() {
     project
         .add_asset("AUDIO/REDO.WAV", "0".repeat(64), 1, 48_000, 100)
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let bytes = save_to_string(&project);
 
     assert!(matches!(
