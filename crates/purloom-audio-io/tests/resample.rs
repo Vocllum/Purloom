@@ -235,3 +235,53 @@ fn pulse_centroid_lands_on_its_exact_target_rate_position_at_sub_frame_precision
         wrong.join("\n")
     );
 }
+
+fn float_file(rate: u32, samples: &[f64]) -> Vec<u8> {
+    WavBuilder::new(1, rate, Encoding::Float32).build(samples)
+}
+
+fn bit_patterns(samples: &[f32]) -> Vec<u32> {
+    samples.iter().map(|sample| sample.to_bits()).collect()
+}
+
+#[test]
+fn non_finite_input_resamples_as_silence_and_never_panics() {
+    let clean = sine(4_000, 1, 44_100, 441.0, 0.5);
+    let mut hostile = clean.clone();
+    let mut zeroed = clean;
+    for (frame, value) in [
+        (10, f64::NAN),
+        (1_500, f64::INFINITY),
+        (3_999, f64::NEG_INFINITY),
+    ] {
+        hostile[frame] = value;
+        zeroed[frame] = 0.0;
+    }
+    let (frames, out) = resample_at(&float_file(44_100, &hostile), TARGET_RATE);
+    let (_, expected) = resample_at(&float_file(44_100, &zeroed), TARGET_RATE);
+    assert_eq!(frames, resampled_frames(4_000, 44_100, TARGET_RATE));
+    assert_eq!(bit_patterns(&out), bit_patterns(&expected));
+}
+
+#[test]
+fn enormous_input_is_limited_before_the_fft_instead_of_overflowing_it() {
+    for (rate, target) in [(44_100, 48_000), (22_050, 192_000), (192_000, 8_000)] {
+        let loud: Vec<f64> = (0..3_000)
+            .map(|frame| if frame % 2 == 0 { 3.0e38 } else { -3.0e38 })
+            .collect();
+        let limited: Vec<f64> = loud.iter().map(|value| value.signum() * 1.0e30).collect();
+        let (frames, out) = resample_at(&float_file(rate, &loud), target);
+        let (_, expected) = resample_at(&float_file(rate, &limited), target);
+        assert_eq!(frames, resampled_frames(3_000, rate, target));
+        assert!(out.iter().all(|sample| sample.is_finite()), "{rate} Hz");
+        assert_eq!(bit_patterns(&out), bit_patterns(&expected), "{rate} Hz");
+    }
+}
+
+#[test]
+fn input_at_the_target_rate_keeps_enormous_values_untouched() {
+    let samples = [3.0e38, -3.0e38, 1.0e31, 0.5];
+    let (_, out) = resample_at(&float_file(TARGET_RATE, &samples), TARGET_RATE);
+    let expected: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
+    assert_eq!(bit_patterns(&out), bit_patterns(&expected));
+}

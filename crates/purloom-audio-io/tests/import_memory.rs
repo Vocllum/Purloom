@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::{header_only, Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::{import_wav, Error, WavReader};
+use purloom_audio_io::{
+    encode_wav, import_wav, needed_bytes, AssetFailure, AssetStore, Dither, Error, OutputFormat,
+    WavReader, DEFAULT_BUDGET_BYTES,
+};
+use purloom_core::{hash_file, Asset, AssetId};
 
 struct Counting;
 
@@ -164,4 +168,118 @@ fn a_32767_channel_header_at_48_khz_is_rejected_before_any_buffer_is_created() {
 #[test]
 fn a_32767_channel_header_at_44_1_khz_is_rejected_before_any_buffer_is_created() {
     assert_import_rejects_cheaply(&header_only(32_767, 44_100), is_unsupported_channel_count);
+}
+
+const DECODE_WORKSPACE_LIMIT: usize = 192 * 1024;
+const WORKSPACE_GROWTH_LIMIT: usize = 128 * 1024;
+const REFUSAL_HEAP_LIMIT: usize = 64 * 1024;
+
+fn stored_asset(
+    dir: &TestDirectory,
+    name: &str,
+    bytes: &[u8],
+    channels: u16,
+    sample_rate: u32,
+    frames: i64,
+) -> Asset {
+    let path = dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    Asset {
+        id: AssetId(1),
+        rel_path: name.to_owned(),
+        content_hash: hash_file(&path).unwrap(),
+        channels,
+        sample_rate,
+        frames,
+    }
+}
+
+fn float_stereo_file(frames: usize, rate: u32) -> Vec<u8> {
+    let samples: Vec<f32> = (0..frames * 2)
+        .map(|index| ((index % 97) as f32 / 48.0) - 1.0)
+        .collect();
+    encode_wav(&samples, 2, rate, OutputFormat::Float32, Dither::None).unwrap()
+}
+
+fn ensure_with_peak(store: &mut AssetStore, asset: &Asset, rate: u32) -> (usize, usize) {
+    let baseline = LIVE.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let pcm = store.ensure(asset, rate).unwrap();
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+    (peak, pcm.samples.len() * 4)
+}
+
+#[test]
+fn a_decoded_asset_at_the_native_rate_peaks_at_its_final_size() {
+    let _exclusive = exclusive();
+    let dir = TestDirectory::new();
+    let frames = 8 * 48_000;
+    let bytes = float_stereo_file(frames, 48_000);
+    let asset = stored_asset(&dir, "long.wav", &bytes, 2, 48_000, frames as i64);
+    let mut store = AssetStore::new(dir.path().to_path_buf(), DEFAULT_BUDGET_BYTES);
+
+    let (peak, final_size) = ensure_with_peak(&mut store, &asset, 48_000);
+
+    assert_eq!(final_size, frames * 8);
+    assert!(
+        peak >= final_size,
+        "peak {peak} below the result {final_size}"
+    );
+    assert!(
+        peak <= final_size + DECODE_WORKSPACE_LIMIT,
+        "decoding {final_size} bytes peaked at {peak} bytes"
+    );
+}
+
+#[test]
+fn the_resampler_workspace_does_not_grow_with_the_length_of_the_asset() {
+    let _exclusive = exclusive();
+    let dir = TestDirectory::new();
+    let mut overhead = Vec::new();
+    for (name, frames) in [("short.wav", 22_050), ("long.wav", 110_250)] {
+        let bytes = float_stereo_file(frames, 44_100);
+        let asset = stored_asset(&dir, name, &bytes, 2, 44_100, frames as i64);
+        let mut store = AssetStore::new(dir.path().to_path_buf(), DEFAULT_BUDGET_BYTES);
+        let (peak, final_size) = ensure_with_peak(&mut store, &asset, 48_000);
+        assert_eq!(final_size as u64, needed_bytes(&asset, 48_000));
+        assert!(peak >= final_size);
+        overhead.push(peak - final_size);
+    }
+    assert!(
+        overhead[1] <= overhead[0] + WORKSPACE_GROWTH_LIMIT,
+        "heap above the result grew from {} to {} bytes with a five times longer file",
+        overhead[0],
+        overhead[1]
+    );
+}
+
+#[test]
+fn a_forged_record_is_refused_before_any_large_allocation() {
+    let _exclusive = exclusive();
+    let dir = TestDirectory::new();
+    let bytes = float_stereo_file(8, 48_000);
+    let real = stored_asset(&dir, "tiny.wav", &bytes, 2, 48_000, 8);
+    let forged = Asset {
+        frames: 1 << 40,
+        ..real
+    };
+    for (budget, over_budget) in [(DEFAULT_BUDGET_BYTES, true), (u64::MAX, false)] {
+        let mut store = AssetStore::new(dir.path().to_path_buf(), budget);
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        let result = store.ensure(&forged, 48_000);
+        let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+        if over_budget {
+            assert!(
+                matches!(result, Err(AssetFailure::TooLarge { .. })),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(AssetFailure::Changed)), "{result:?}");
+        }
+        assert!(
+            peak < REFUSAL_HEAP_LIMIT,
+            "refusing a forged record allocated {peak} bytes (budget {budget})"
+        );
+    }
 }
