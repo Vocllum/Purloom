@@ -5,4 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+purloom-audio-io = { path = "../purloom-audio-io" }
+purloom-devices = { path = "../purloom-devices" }
 rtrb = "0.3"

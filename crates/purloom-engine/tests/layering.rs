@@ -1,0 +1,291 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const RUNTIME_SOURCES: [&str; 5] = [
+    "plan.rs",
+    "bus.rs",
+    "processor.rs",
+    "engine.rs",
+    "offline.rs",
+];
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn manifest(crate_name: &str) -> String {
+    let path = workspace()
+        .join("crates")
+        .join(crate_name)
+        .join("Cargo.toml");
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn dependency_header(header: &str) -> Option<Option<String>> {
+    for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if header == kind || header.ends_with(&format!(".{kind}")) {
+            return Some(None);
+        }
+        if let Some(index) = header.rfind(&format!("{kind}.")) {
+            if index == 0 || header.as_bytes()[index - 1] == b'.' {
+                let name = header[index + kind.len() + 1..].trim_matches(['"', '\'']);
+                return Some(Some(name.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn dependencies(manifest: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut inside_table = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let header = line.trim_start_matches('[').trim_end_matches(']').trim();
+            inside_table = false;
+            match dependency_header(header) {
+                Some(Some(name)) => {
+                    found.insert(name);
+                }
+                Some(None) => inside_table = true,
+                None => {}
+            }
+            continue;
+        }
+        if inside_table {
+            let key = line.split('=').next().unwrap_or("");
+            let name = key.split('.').next().unwrap_or("").trim().trim_matches('"');
+            if !name.is_empty() {
+                found.insert(name.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn workspace_edges(manifest: &str) -> BTreeSet<String> {
+    dependencies(manifest)
+        .into_iter()
+        .filter(|name| name.starts_with("purloom-"))
+        .collect()
+}
+
+fn names(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn check_layers(
+    core: &str,
+    dsp: &str,
+    devices: &str,
+    audio_io: &str,
+    engine: &str,
+) -> Result<(), String> {
+    if !workspace_edges(core).is_empty() {
+        return Err(format!("core depends on {:?}", workspace_edges(core)));
+    }
+    if !dependencies(dsp).is_empty() {
+        return Err(format!("dsp depends on {:?}", dependencies(dsp)));
+    }
+    if workspace_edges(devices) != names(&["purloom-dsp"]) {
+        return Err(format!("devices depends on {:?}", workspace_edges(devices)));
+    }
+    if workspace_edges(audio_io) != names(&["purloom-core"]) {
+        return Err(format!(
+            "audio-io depends on {:?}",
+            workspace_edges(audio_io)
+        ));
+    }
+    let allowed = names(&[
+        "purloom-core",
+        "purloom-audio-io",
+        "purloom-devices",
+        "purloom-dsp",
+    ]);
+    let engine_edges = workspace_edges(engine);
+    if !engine_edges.is_subset(&allowed) {
+        return Err(format!("engine depends on {engine_edges:?}"));
+    }
+    Ok(())
+}
+
+fn item_is_pcm(after_path: &str) -> bool {
+    if let Some(group) = after_path.strip_prefix('{') {
+        let inside = group.split('}').next().unwrap_or("");
+        let items: Vec<&str> = inside
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        return !items.is_empty() && items.iter().all(|item| *item == "Pcm");
+    }
+    after_path
+        .strip_prefix("Pcm")
+        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
+fn check_source(name: &str, text: &str) -> Result<(), String> {
+    if text.contains("purloom_core") {
+        return Err(format!("{name} names purloom_core"));
+    }
+    let mut rest = text;
+    while let Some(index) = rest.find("purloom_audio_io") {
+        let after = &rest[index + "purloom_audio_io".len()..];
+        if !after.strip_prefix("::").is_some_and(item_is_pcm) {
+            let context: String = rest[index..].chars().take(40).collect();
+            return Err(format!(
+                "{name} uses more of purloom_audio_io than Pcm: {context}"
+            ));
+        }
+        rest = after;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_workspace_manifests_follow_the_dependency_direction() {
+    let result = check_layers(
+        &manifest("purloom-core"),
+        &manifest("purloom-dsp"),
+        &manifest("purloom-devices"),
+        &manifest("purloom-audio-io"),
+        &manifest("purloom-engine"),
+    );
+    assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn the_engine_reaches_audio_io_and_devices_and_nothing_above_them() {
+    let edges = workspace_edges(&manifest("purloom-engine"));
+    assert!(
+        edges.contains("purloom-audio-io") && edges.contains("purloom-devices"),
+        "{edges:?}"
+    );
+    for forbidden in ["purloom-app", "purloom-ui", "purloom-gfx", "purloom-canvas"] {
+        assert!(!edges.contains(forbidden), "{forbidden}");
+    }
+}
+
+const CLEAN: [&str; 5] = [
+    "[package]\nname = \"purloom-core\"\n[dependencies]\nblake3 = \"1\"\nserde = { version = \"1\" }\n",
+    "[package]\nname = \"purloom-dsp\"\n[dependencies]\n",
+    "[package]\nname = \"purloom-devices\"\n[dependencies]\npurloom-dsp = { path = \"../purloom-dsp\" }\n",
+    "[package]\nname = \"purloom-audio-io\"\n[dependencies]\npurloom-core = { path = \"../purloom-core\" }\nrubato = \"=4.0.0\"\n",
+    "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-devices.path = \"../y\"\nrtrb = \"0.3\"\n",
+];
+
+fn with(index: usize, extra: &str) -> [String; 5] {
+    let mut manifests = CLEAN.map(str::to_owned);
+    manifests[index].push_str(extra);
+    manifests
+}
+
+fn verdict(manifests: &[String; 5]) -> Result<(), String> {
+    check_layers(
+        &manifests[0],
+        &manifests[1],
+        &manifests[2],
+        &manifests[3],
+        &manifests[4],
+    )
+}
+
+#[test]
+fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
+    assert_eq!(verdict(&CLEAN.map(str::to_owned)), Ok(()));
+    let violations = [
+        (0, "purloom-engine = { path = \"../e\" }\n"),
+        (
+            0,
+            "\n[dev-dependencies]\npurloom-dsp = { path = \"../d\" }\n",
+        ),
+        (
+            0,
+            "\n[target.'cfg(windows)'.dependencies]\npurloom-ui.path = \"../u\"\n",
+        ),
+        (0, "\n[dependencies.purloom-gfx]\npath = \"../g\"\n"),
+        (1, "serde = \"1\"\n"),
+        (1, "\n[build-dependencies]\ncc = \"1\"\n"),
+        (2, "purloom-core = { path = \"../c\" }\n"),
+        (3, "purloom-devices = { path = \"../d\" }\n"),
+        (4, "purloom-ui = { path = \"../u\" }\n"),
+        (
+            4,
+            "\n[dev-dependencies]\npurloom-app = { path = \"../a\" }\n",
+        ),
+        (4, "\n[dependencies.purloom-canvas]\npath = \"../c\"\n"),
+    ];
+    for (index, extra) in violations {
+        assert!(
+            verdict(&with(index, extra)).is_err(),
+            "manifest {index} plus {extra:?}"
+        );
+    }
+    let mut missing_edge = CLEAN.map(str::to_owned);
+    missing_edge[2] = "[package]\nname = \"purloom-devices\"\n[dependencies]\n".to_owned();
+    assert!(verdict(&missing_edge).is_err());
+    let mut engine_with_core = CLEAN.map(str::to_owned);
+    engine_with_core[4]
+        .push_str("purloom-core = { path = \"../c\" }\npurloom-dsp = { path = \"../d\" }\n");
+    assert_eq!(verdict(&engine_with_core), Ok(()));
+}
+
+#[test]
+fn the_runtime_sources_know_neither_the_project_model_nor_more_than_pcm_of_audio_io() {
+    for file in RUNTIME_SOURCES {
+        let path = workspace().join("crates/purloom-engine/src").join(file);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(!text.trim().is_empty(), "{file} is empty");
+        assert_eq!(check_source(file, &text), Ok(()), "{file}");
+    }
+}
+
+#[test]
+fn the_scanner_reads_real_content_and_tells_allowed_from_forbidden_references() {
+    let plan = fs::read_to_string(workspace().join("crates/purloom-engine/src/plan.rs")).unwrap();
+    assert!(plan.contains("purloom_audio_io::Pcm"));
+    assert_eq!(
+        check_source(
+            "ok",
+            "use purloom_audio_io::Pcm;\nlet p: Arc<purloom_audio_io::Pcm>;"
+        ),
+        Ok(())
+    );
+    assert_eq!(check_source("ok", "use purloom_audio_io::{Pcm};"), Ok(()));
+    assert_eq!(
+        check_source("ok", "use purloom_audio_io::{ Pcm , Pcm };"),
+        Ok(())
+    );
+    assert_eq!(check_source("ok", "fn nothing() {}"), Ok(()));
+    for bad in [
+        "use purloom_core::Project;",
+        "let x: purloom_core::TrackId;",
+        "use purloom_audio_io::AssetStore;",
+        "use purloom_audio_io::{Pcm, WavWriter};",
+        "use purloom_audio_io::{};",
+        "use purloom_audio_io::Pcmx;",
+        "use purloom_audio_io::Pcm_;",
+        "use purloom_audio_io;",
+        "use purloom_audio_io as io;",
+        "use purloom_audio_io::*;",
+        "use purloom_audio_io::Pcm;\nuse purloom_audio_io::resample_to_rate;",
+    ] {
+        assert!(check_source("bad", bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_dependency_parser_reads_every_table_form() {
+    let text = "[package]\nname = \"x\"\n\n[dependencies]\n# comment\na = \"1\"\nb.workspace = true\n\"c\" = { path = \"p\" }\n\n[dev-dependencies]\nd = \"1\"\n\n[target.'cfg(windows)'.dependencies]\ne = \"1\"\n\n[dependencies.f]\nversion = \"1\"\n\n[build-dependencies.g]\npath = \"x\"\n\n[[bin]]\nname = \"h\"\n";
+    let expected: BTreeSet<String> = ["a", "b", "c", "d", "e", "f", "g"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(dependencies(text), expected);
+}

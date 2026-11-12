@@ -1,0 +1,249 @@
+use purloom_audio_io::Pcm;
+
+use crate::plan::{PlanBus, PlanClip, PlanError, MAX_OVERLAP, MAX_PLAN_FRAMES};
+use crate::processor::ProcessStats;
+
+/// Which clips of one bus sound at each frame, as a pure function of the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipMap {
+    bounds: Box<[i64]>,
+    offsets: Box<[u32]>,
+    active: Box<[u32]>,
+}
+
+impl ClipMap {
+    pub fn build(clips: &[PlanClip]) -> Result<Self, PlanError> {
+        for clip in clips {
+            check_clip(clip)?;
+        }
+        let count = u32::try_from(clips.len()).map_err(|_| PlanError::ClipRange)?;
+        let mut bounds: Vec<i64> = clips
+            .iter()
+            .flat_map(|clip| [clip.start, clip.end()])
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut by_start: Vec<u32> = (0..count).collect();
+        by_start.sort_unstable_by_key(|&index| (clips[index as usize].start, index));
+        let mut upcoming = by_start.into_iter().peekable();
+        let mut live: Vec<u32> = Vec::new();
+        let mut offsets: Vec<u32> = vec![0, 0];
+        let mut active: Vec<u32> = Vec::new();
+        for &bound in &bounds {
+            live.retain(|&index| clips[index as usize].end() > bound);
+            while let Some(index) = upcoming.next_if(|&index| clips[index as usize].start == bound)
+            {
+                live.push(index);
+            }
+            live.sort_unstable();
+            if live.len() > MAX_OVERLAP {
+                return Err(PlanError::BusOverlap);
+            }
+            active.extend_from_slice(&live);
+            offsets.push(u32::try_from(active.len()).map_err(|_| PlanError::ClipRange)?);
+        }
+        Ok(Self {
+            bounds: bounds.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+            active: active.into_boxed_slice(),
+        })
+    }
+
+    /// Indices into the bus's clips, in summation order, of the clips sounding at `frame`.
+    pub fn active_at(&self, frame: i64) -> &[u32] {
+        self.active_in(self.locate(frame))
+    }
+
+    pub fn bounds(&self) -> &[i64] {
+        &self.bounds
+    }
+
+    pub fn intervals(&self) -> usize {
+        self.bounds.len() + 1
+    }
+
+    pub fn entries(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn max_active(&self) -> usize {
+        self.offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn locate(&self, frame: i64) -> usize {
+        self.bounds.partition_point(|bound| *bound <= frame)
+    }
+
+    fn end_of(&self, interval: usize) -> Option<i64> {
+        self.bounds.get(interval).copied()
+    }
+
+    fn active_in(&self, interval: usize) -> &[u32] {
+        &self.active[self.offsets[interval] as usize..self.offsets[interval + 1] as usize]
+    }
+}
+
+fn check_clip(clip: &PlanClip) -> Result<(), PlanError> {
+    let pcm: &Pcm = &clip.pcm;
+    let channels = usize::from(pcm.channels);
+    if !matches!(channels, 1 | 2) {
+        return Err(PlanError::ClipRange);
+    }
+    let available = pcm.frames.min((pcm.samples.len() / channels) as u64);
+    let inside_audio = clip
+        .pcm_start
+        .checked_add(clip.frames)
+        .is_some_and(|end| end <= available);
+    let inside_timeline = clip.start >= 0
+        && clip.frames <= MAX_PLAN_FRAMES as u64
+        && clip.start <= MAX_PLAN_FRAMES - clip.frames as i64;
+    if clip.frames == 0 || !inside_audio || !inside_timeline {
+        return Err(PlanError::ClipRange);
+    }
+    Ok(())
+}
+
+/// Multipliers of one bus; a fade is the linear ramp of `purloom_dsp::Ramp` run on both sides at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BusState {
+    value: [f32; 2],
+    target: [f32; 2],
+    step: [f32; 2],
+    remaining: u32,
+}
+
+impl BusState {
+    pub(crate) fn new(target: [f32; 2]) -> Self {
+        Self {
+            value: target,
+            target,
+            step: [0.0; 2],
+            remaining: 0,
+        }
+    }
+
+    pub(crate) fn value(&self) -> [f32; 2] {
+        self.value
+    }
+
+    pub(crate) fn fade_from(&mut self, from: [f32; 2], frames: u32) {
+        if frames == 0 {
+            *self = Self::new(self.target);
+            return;
+        }
+        self.value = from;
+        self.step = [
+            (self.target[0] - from[0]) / frames as f32,
+            (self.target[1] - from[1]) / frames as f32,
+        ];
+        self.remaining = frames;
+    }
+
+    fn next_frame(&mut self) -> [f32; 2] {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.value = if self.remaining == 0 {
+                self.target
+            } else {
+                [self.value[0] + self.step[0], self.value[1] + self.step[1]]
+            };
+        }
+        self.value
+    }
+
+    fn accumulate(&mut self, out: &mut [f32], left: &[f32], right: &[f32]) {
+        let mut frames = out.chunks_exact_mut(2).zip(left).zip(right);
+        for ((out, &l), &r) in frames.by_ref().take(self.remaining as usize) {
+            let [gain_left, gain_right] = self.next_frame();
+            out[0] += l * gain_left;
+            out[1] += r * gain_right;
+        }
+        let [gain_left, gain_right] = self.value;
+        for ((out, &l), &r) in frames {
+            out[0] += l * gain_left;
+            out[1] += r * gain_right;
+        }
+    }
+}
+
+/// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × MAX_OVERLAP.
+pub(crate) fn render(
+    bus: &mut PlanBus,
+    state: &mut BusState,
+    position: Option<i64>,
+    out: &mut [f32],
+    left: &mut [f32],
+    right: &mut [f32],
+    stats: &mut ProcessStats,
+) {
+    left.fill(0.0);
+    right.fill(0.0);
+    if let Some(position) = position {
+        sum_clips(bus, position, left, right, stats);
+    }
+    for effect in &mut bus.chain {
+        effect.process(left, right);
+    }
+    state.accumulate(out, left, right);
+}
+
+fn sum_clips(
+    bus: &PlanBus,
+    position: i64,
+    left: &mut [f32],
+    right: &mut [f32],
+    stats: &mut ProcessStats,
+) {
+    if bus.clips.is_empty() {
+        return;
+    }
+    let end = position + left.len() as i64;
+    let mut interval = bus.map.locate(position);
+    stats.lookups += 1;
+    let mut at = position;
+    while at < end {
+        let until = bus.map.end_of(interval).map_or(end, |bound| bound.min(end));
+        let active = bus.map.active_in(interval);
+        stats.max_active = stats.max_active.max(active.len() as u32);
+        let (from, to) = ((at - position) as usize, (until - position) as usize);
+        for &index in active {
+            add_clip(
+                &bus.clips[index as usize],
+                at,
+                &mut left[from..to],
+                &mut right[from..to],
+            );
+        }
+        at = until;
+        interval += 1;
+    }
+}
+
+fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
+    let first = clip.pcm_start as usize + (at - clip.start) as usize;
+    let frames = left.len();
+    let samples = &clip.pcm.samples;
+    if clip.pcm.channels == 1 {
+        for ((l, r), &sample) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(&samples[first..first + frames])
+        {
+            *l += sample;
+            *r += sample;
+        }
+    } else {
+        for ((l, r), frame) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(samples[first * 2..(first + frames) * 2].chunks_exact(2))
+        {
+            *l += frame[0];
+            *r += frame[1];
+        }
+    }
+}

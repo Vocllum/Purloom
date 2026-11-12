@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_PI_4;
 
 use rtrb::{Consumer, Producer, PushError};
 
+use crate::bus;
 use crate::voice::{NoteOn, Voice};
 use crate::{EngineConfig, RenderPlan};
 
@@ -19,11 +20,23 @@ pub(crate) enum Command {
     Swap(Box<RenderPlan>),
 }
 
+/// Integer counters kept on the audio thread, for tests and export reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessStats {
+    pub sanitized: u64,
+    pub lookups: u64,
+    pub max_active: u32,
+}
+
 pub struct Processor {
     plan: Box<RenderPlan>,
     commands: Consumer<Command>,
     retired: Producer<Box<RenderPlan>>,
     voices: Vec<Voice>,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
+    fade_frames: u32,
+    stats: ProcessStats,
     notes_started: u64,
     position: i64,
     playing: bool,
@@ -44,6 +57,10 @@ impl Processor {
             voices: (0..config.voices)
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
+            scratch_left: vec![0.0; config.scratch_frames],
+            scratch_right: vec![0.0; config.scratch_frames],
+            fade_frames: config.sample_rate.saturating_add(50) / 100,
+            stats: ProcessStats::default(),
             notes_started: 0,
             position: 0,
             playing: false,
@@ -67,29 +84,48 @@ impl Processor {
         self.notes_started
     }
 
+    pub fn stats(&self) -> ProcessStats {
+        self.stats
+    }
+
     /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
     pub fn process(&mut self, out: &mut [f32]) {
         // Real-time: runs on the audio thread. No allocation, locks or frees; plans are moved
-        // to the retire queue instead of dropped, and work is bounded by voices × frames.
+        // to the retire queue instead of dropped, and work is bounded by voices × frames plus
+        // buses × frames × MAX_OVERLAP.
         self.apply_commands();
         out.fill(0.0);
         let frames = out.len() / 2;
         let mut done = 0;
         while done < frames {
+            let limit = (frames - done).min(self.scratch_left.len());
             let span = if self.playing {
                 self.trigger_due_notes();
-                self.frames_until_next_event(frames - done)
+                self.frames_until_next_event(limit)
             } else {
-                frames - done
+                limit
             };
             let block = &mut out[done * 2..(done + span) * 2];
             for voice in self.voices.iter_mut().filter(|voice| voice.is_active()) {
                 voice.render(block);
             }
+            self.mix_buses(block);
+            sanitise(block, &mut self.stats);
             done += span;
             if self.playing {
                 self.advance(span);
             }
+        }
+    }
+
+    fn mix_buses(&mut self, block: &mut [f32]) {
+        let frames = block.len() / 2;
+        let position = self.playing.then_some(self.position);
+        let plan = &mut *self.plan;
+        let left = &mut self.scratch_left[..frames];
+        let right = &mut self.scratch_right[..frames];
+        for (bus, state) in plan.buses.iter_mut().zip(plan.bus_state.iter_mut()) {
+            bus::render(bus, state, position, block, left, right, &mut self.stats);
         }
     }
 
@@ -110,7 +146,8 @@ impl Processor {
                     self.release_all();
                 }
                 Command::Loop(range) => self.looping = range,
-                Command::Swap(plan) => {
+                Command::Swap(mut plan) => {
+                    plan.inherit_from(&self.plan, self.fade_frames);
                     let replaced = std::mem::replace(&mut self.plan, plan);
                     self.rewind_cursors();
                     if let Err(PushError::Full(replaced)) = self.retired.push(replaced) {
@@ -206,5 +243,17 @@ impl Processor {
             }
         }
         (next - self.position).max(1) as usize
+    }
+}
+
+/// Real-time: non-finite samples become 0.0 and are counted; adding 0.0 turns -0.0 into +0.0. Nothing is limited.
+fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {
+    for sample in block {
+        if sample.is_finite() {
+            *sample += 0.0;
+        } else {
+            *sample = 0.0;
+            stats.sanitized += 1;
+        }
     }
 }
