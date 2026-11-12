@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -30,9 +31,16 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [command, rest @ ..] if command == "export" => ExitCode::from(purloom_app::export_command(
+            rest,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )),
         [command] if command == "window" => window(),
         _ => {
-            eprintln!("usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | window]");
+            eprintln!(
+                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | window]"
+            );
             ExitCode::from(2)
         }
     }

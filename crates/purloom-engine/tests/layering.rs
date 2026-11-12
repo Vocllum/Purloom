@@ -262,8 +262,10 @@ fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+const CONTROL_TREES: [&str; 2] = ["compile", "export"];
+
 #[test]
-fn only_the_compile_tree_names_the_project_model_and_nothing_else_reaches_into_it() {
+fn only_the_control_trees_name_the_project_model_and_nothing_else_reaches_into_them() {
     let source = workspace().join("crates/purloom-engine/src");
     let mut files = Vec::new();
     rust_files(&source, &mut files);
@@ -276,18 +278,25 @@ fn only_the_compile_tree_names_the_project_model_and_nothing_else_reaches_into_i
                 .replace('\\', "/")
         })
         .collect();
-    for known in ["lib.rs", "plan.rs", "bus.rs", "mix.rs", "compile/mod.rs"] {
+    for known in [
+        "lib.rs",
+        "plan.rs",
+        "bus.rs",
+        "mix.rs",
+        "compile/mod.rs",
+        "export/mod.rs",
+    ] {
         assert!(
             relative.contains(known),
             "{known} not scanned: {relative:?}"
         );
     }
-    let mut compile_files_naming_core = 0;
+    let mut control_files_naming_core = 0;
     for path in &files {
         let name = path.strip_prefix(&source).unwrap();
         let text = fs::read_to_string(path).unwrap();
-        if name.starts_with("compile") {
-            compile_files_naming_core += usize::from(text.contains("purloom_core"));
+        if CONTROL_TREES.iter().any(|tree| name.starts_with(tree)) {
+            control_files_naming_core += usize::from(text.contains("purloom_core"));
         } else {
             assert!(
                 !text.contains("purloom_core"),
@@ -295,13 +304,21 @@ fn only_the_compile_tree_names_the_project_model_and_nothing_else_reaches_into_i
                 name.display()
             );
             assert!(
-                name == Path::new("lib.rs") || !text.contains("crate::compile"),
-                "{} reaches into the compile tree",
+                name == Path::new("lib.rs")
+                    || !(text.contains("crate::compile") || text.contains("crate::export")),
+                "{} reaches into a control tree",
+                name.display()
+            );
+        }
+        if name.starts_with("export") {
+            assert!(
+                !text.contains("crate::compile"),
+                "{} reaches into the compile tree instead of its public items",
                 name.display()
             );
         }
     }
-    assert!(compile_files_naming_core > 0);
+    assert!(control_files_naming_core > 0);
 }
 
 #[test]

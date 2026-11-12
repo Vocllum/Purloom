@@ -6,8 +6,17 @@ use crate::{Error, Result};
 
 const FORMAT_PCM: u16 = 0x0001;
 const FORMAT_IEEE_FLOAT: u16 = 0x0003;
-const PCM_HEADER_BYTES: usize = 44;
-const FLOAT_HEADER_BYTES: usize = 56;
+const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+const SUBFORMAT_GUID_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+const RIFF_PREAMBLE_BYTES: usize = 12;
+const CHUNK_HEADER_BYTES: usize = 8;
+const FMT_PLAIN_BYTES: usize = 16;
+const FMT_FLOAT_BYTES: usize = 18;
+const FMT_EXTENSIBLE_BYTES: usize = 40;
+const EXTENSIBLE_EXTENSION_BYTES: u16 = 22;
+const FACT_CHUNK_BYTES: usize = 12;
 const BATCH_FRAMES: usize = 4_096;
 const DITHER_SEED: u64 = 0x7075_726C_6F6F_6D31;
 const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -43,11 +52,27 @@ impl OutputFormat {
         }
     }
 
-    fn header_bytes(self) -> usize {
-        match self {
-            Self::Pcm16 | Self::Pcm24 => PCM_HEADER_BYTES,
-            Self::Float32 => FLOAT_HEADER_BYTES,
+    fn fmt_bytes(self, channels: u16) -> usize {
+        if channels > 2 {
+            FMT_EXTENSIBLE_BYTES
+        } else if self == Self::Float32 {
+            FMT_FLOAT_BYTES
+        } else {
+            FMT_PLAIN_BYTES
         }
+    }
+
+    fn header_bytes(self, channels: u16) -> usize {
+        let fact = if self == Self::Float32 {
+            FACT_CHUNK_BYTES
+        } else {
+            0
+        };
+        RIFF_PREAMBLE_BYTES
+            + CHUNK_HEADER_BYTES
+            + self.fmt_bytes(channels)
+            + fact
+            + CHUNK_HEADER_BYTES
     }
 
     fn full_scale(self) -> f64 {
@@ -104,6 +129,7 @@ pub struct WavWriter<W: Write> {
     dither: Dither,
     declared: u64,
     written: u64,
+    dither_origin: u64,
     clipped: u64,
     sanitized: u64,
     peak: f32,
@@ -139,23 +165,40 @@ impl<W: Write> WavWriter<W> {
             return Err(Error::UnsupportedChannelCount { channels });
         }
         let sample_bytes = format.sample_bytes();
+        let header_bytes = format.header_bytes(channels);
         let data_bytes = u128::from(frames) * u128::from(channels) * u128::from(sample_bytes);
         let pad = data_bytes & 1;
-        let riff_bytes = (format.header_bytes() as u128 - 8) + data_bytes + pad;
+        let riff_bytes = (header_bytes as u128 - 8) + data_bytes + pad;
         let riff_len = u32::try_from(riff_bytes).map_err(|_| Error::TooLarge)?;
         let data_len = u32::try_from(data_bytes).map_err(|_| Error::TooLarge)?;
         let block_align = channels * sample_bytes;
-        let mut header = Vec::with_capacity(format.header_bytes());
+        let container_bits = sample_bytes * 8;
+        let extensible = channels > 2;
+        let format_tag = if extensible {
+            FORMAT_EXTENSIBLE
+        } else {
+            format.format_tag()
+        };
+        let mut header = Vec::with_capacity(header_bytes);
         header.extend_from_slice(b"RIFF");
         header.extend_from_slice(&riff_len.to_le_bytes());
         header.extend_from_slice(b"WAVEfmt ");
-        header.extend_from_slice(&16_u32.to_le_bytes());
-        header.extend_from_slice(&format.format_tag().to_le_bytes());
+        header.extend_from_slice(&(format.fmt_bytes(channels) as u32).to_le_bytes());
+        header.extend_from_slice(&format_tag.to_le_bytes());
         header.extend_from_slice(&channels.to_le_bytes());
         header.extend_from_slice(&sample_rate.to_le_bytes());
         header.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
         header.extend_from_slice(&block_align.to_le_bytes());
-        header.extend_from_slice(&(sample_bytes * 8).to_le_bytes());
+        header.extend_from_slice(&container_bits.to_le_bytes());
+        if extensible {
+            header.extend_from_slice(&EXTENSIBLE_EXTENSION_BYTES.to_le_bytes());
+            header.extend_from_slice(&container_bits.to_le_bytes());
+            header.extend_from_slice(&0_u32.to_le_bytes());
+            header.extend_from_slice(&format.format_tag().to_le_bytes());
+            header.extend_from_slice(&SUBFORMAT_GUID_TAIL);
+        } else if format == OutputFormat::Float32 {
+            header.extend_from_slice(&0_u16.to_le_bytes());
+        }
         if format == OutputFormat::Float32 {
             let fact_frames = u32::try_from(frames).map_err(|_| Error::TooLarge)?;
             header.extend_from_slice(b"fact");
@@ -172,12 +215,19 @@ impl<W: Write> WavWriter<W> {
             dither,
             declared: frames,
             written: 0,
+            dither_origin: 0,
             clipped: 0,
             sanitized: 0,
             peak: 0.0,
             pad: pad == 1,
             buffer: Vec::new(),
         })
+    }
+
+    /// Makes the dither counter of the file's first frame `frame`, so a partial export equals the slice of the full one.
+    pub fn with_dither_origin(mut self, frame: u64) -> Self {
+        self.dither_origin = frame;
+        self
     }
 
     /// Appends whole interleaved frames; a call that would pass the declared length writes nothing.
@@ -229,7 +279,9 @@ impl<W: Write> WavWriter<W> {
         let width = usize::from(self.format.sample_bytes());
         self.buffer.clear();
         for (offset, frame) in batch.chunks_exact(channels).enumerate() {
-            let index = self.written + offset as u64;
+            let index = self
+                .dither_origin
+                .wrapping_add(self.written + offset as u64);
             for (channel, &raw) in frame.iter().enumerate() {
                 let value = self.sanitize(raw);
                 if self.format == OutputFormat::Float32 {
@@ -284,7 +336,7 @@ pub fn encode_wav(
         });
     }
     let mut out = Vec::with_capacity(
-        format.header_bytes() + samples.len() * usize::from(format.sample_bytes()) + 1,
+        format.header_bytes(channels) + samples.len() * usize::from(format.sample_bytes()) + 1,
     );
     let mut writer = WavWriter::new(
         &mut out,
