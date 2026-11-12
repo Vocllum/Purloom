@@ -1,0 +1,381 @@
+use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
+use crate::{Clock, Processor, Telemetry};
+
+pub const DEFAULT_STAGE_FRAMES: usize = 4096;
+pub const MAX_STAGE_FRAMES: usize = 1 << 20;
+
+const DITHER_SEED: u64 = 0x7075_726C_6F6F_6D31;
+const DITHER_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+const TWO_POW_32: f64 = 4_294_967_296.0;
+const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceFormat {
+    F32,
+    I32,
+    I16,
+}
+
+mod sealed {
+    pub trait Sealed: Copy {
+        const SILENCE: Self;
+        const DITHERED: bool;
+        fn quantise(value: f32, dither: f64) -> Self;
+        fn as_f32_mut(samples: &mut [Self]) -> Option<&mut [f32]>;
+    }
+}
+
+/// Sample types a device callback can hand to `Pump::render`: `f32`, `i32` and `i16`.
+pub trait DeviceSample: sealed::Sealed {
+    const FORMAT: DeviceFormat;
+}
+
+impl sealed::Sealed for f32 {
+    const SILENCE: Self = 0.0;
+    const DITHERED: bool = false;
+
+    fn quantise(value: f32, _dither: f64) -> Self {
+        value + 0.0
+    }
+
+    fn as_f32_mut(samples: &mut [Self]) -> Option<&mut [f32]> {
+        Some(samples)
+    }
+}
+
+impl DeviceSample for f32 {
+    const FORMAT: DeviceFormat = DeviceFormat::F32;
+}
+
+impl sealed::Sealed for i32 {
+    const SILENCE: Self = 0;
+    const DITHERED: bool = false;
+
+    fn quantise(value: f32, _dither: f64) -> Self {
+        let code = (f64::from(value) * 2_147_483_648.0).round_ties_even() as i64;
+        code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    fn as_f32_mut(_samples: &mut [Self]) -> Option<&mut [f32]> {
+        None
+    }
+}
+
+impl DeviceSample for i32 {
+    const FORMAT: DeviceFormat = DeviceFormat::I32;
+}
+
+impl sealed::Sealed for i16 {
+    const SILENCE: Self = 0;
+    const DITHERED: bool = true;
+
+    fn quantise(value: f32, dither: f64) -> Self {
+        let code = (f64::from(value) * 32_768.0 + dither).round_ties_even() as i64;
+        code.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+    }
+
+    fn as_f32_mut(_samples: &mut [Self]) -> Option<&mut [f32]> {
+        None
+    }
+}
+
+impl DeviceSample for i16 {
+    const FORMAT: DeviceFormat = DeviceFormat::I16;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PumpConfig {
+    pub format: DeviceFormat,
+    pub channels: u16,
+    pub stage_frames: usize,
+    /// Reserved: `Pump::render` does not read it.
+    pub declick: bool,
+}
+
+impl PumpConfig {
+    pub fn new(format: DeviceFormat, channels: u16) -> Self {
+        Self {
+            format,
+            channels,
+            stage_frames: DEFAULT_STAGE_FRAMES,
+            declick: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostError {
+    Rate,
+    Channels,
+    StageFrames,
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rate => "the sample rate must be 8000 to 384000 Hz",
+            Self::Channels => "the device needs at least one channel",
+            Self::StageFrames => "the staging buffer must hold 1 to 1048576 frames",
+        })
+    }
+}
+
+impl std::error::Error for HostError {}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Exit {
+    clipped: u64,
+    peak: [f32; 2],
+}
+
+impl Exit {
+    fn merge(&mut self, other: Exit) {
+        self.clipped += other.clipped;
+        for (peak, other) in self.peak.iter_mut().zip(other.peak) {
+            if other > *peak {
+                *peak = other;
+            }
+        }
+    }
+}
+
+struct Rendered {
+    exit: Exit,
+    position: i64,
+    playing: bool,
+}
+
+/// The audio-thread half of the host: owns the processor and turns its stereo output into device frames.
+pub struct Pump {
+    processor: Processor,
+    stage: Box<[f32]>,
+    telemetry: Arc<Telemetry>,
+    clock: Arc<dyn Clock>,
+    format: DeviceFormat,
+    channels: usize,
+    sample_rate: u32,
+    output_frames: u64,
+    previous: Option<(u64, u64)>,
+    faulted: bool,
+}
+
+impl Pump {
+    /// `sample_rate` is the rate `processor` was built for.
+    pub fn new(
+        processor: Processor,
+        sample_rate: u32,
+        config: PumpConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, HostError> {
+        if !(MIN_ENGINE_RATE..=MAX_ENGINE_RATE).contains(&sample_rate) {
+            return Err(HostError::Rate);
+        }
+        if config.channels == 0 {
+            return Err(HostError::Channels);
+        }
+        if !(1..=MAX_STAGE_FRAMES).contains(&config.stage_frames) {
+            return Err(HostError::StageFrames);
+        }
+        Ok(Self {
+            processor,
+            stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
+            telemetry: Arc::new(Telemetry::new()),
+            clock,
+            format: config.format,
+            channels: usize::from(config.channels),
+            sample_rate,
+            output_frames: 0,
+            previous: None,
+            faulted: false,
+        })
+    }
+
+    pub fn telemetry(&self) -> Arc<Telemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Fills `out` with interleaved device frames; a trailing partial frame is silence.
+    pub fn render<T: DeviceSample>(&mut self, out: &mut [T]) {
+        // Real-time: audio thread. No allocation, locks or frees; work is bounded by the buffer length,
+        // rendered in pieces of at most `stage_frames` frames.
+        let frames = out.len() / self.channels;
+        if frames == 0 {
+            out.fill(T::SILENCE);
+            return;
+        }
+        let started = self.clock.now_ns();
+        let rendered = self.guarded(out);
+        let ended = self.clock.now_ns();
+        self.publish(started, ended, frames as u64, rendered);
+    }
+
+    fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Option<Rendered> {
+        if !self.faulted && T::FORMAT != self.format {
+            self.fault();
+        }
+        if self.faulted {
+            out.fill(T::SILENCE);
+            return None;
+        }
+        match catch_unwind(AssertUnwindSafe(|| self.process_all(out))) {
+            Ok(rendered) => Some(rendered),
+            Err(payload) => {
+                // Real-time: the payload is leaked so that none of its destructors runs on the audio thread.
+                std::mem::forget(payload);
+                self.fault();
+                out.fill(T::SILENCE);
+                None
+            }
+        }
+    }
+
+    fn fault(&mut self) {
+        self.faulted = true;
+        self.telemetry.faulted.store(true, Ordering::Release);
+        self.telemetry.playing.store(false, Ordering::Relaxed);
+    }
+
+    fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
+        let exit = if self.channels == 2 {
+            match T::as_f32_mut(out) {
+                Some(samples) => self.render_direct(samples),
+                None => self.render_staged(out),
+            }
+        } else {
+            self.render_staged(out)
+        };
+        Rendered {
+            exit,
+            position: self.processor.position(),
+            playing: self.processor.is_playing(),
+        }
+    }
+
+    fn render_direct(&mut self, out: &mut [f32]) -> Exit {
+        let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
+        tail.fill(0.0);
+        self.processor.process(body);
+        clamp_stereo(body)
+    }
+
+    fn render_staged<T: DeviceSample>(&mut self, out: &mut [T]) -> Exit {
+        let channels = self.channels;
+        let frames = out.len() / channels;
+        let (body, tail) = out.split_at_mut(frames * channels);
+        tail.fill(T::SILENCE);
+        let mut exit = Exit::default();
+        let mut done = 0;
+        while done < frames {
+            let piece = (frames - done).min(self.stage.len() / 2);
+            let stage = &mut self.stage[..piece * 2];
+            self.processor.process(stage);
+            exit.merge(clamp_stereo(stage));
+            convert(
+                stage,
+                &mut body[done * channels..(done + piece) * channels],
+                channels,
+                self.output_frames + done as u64,
+            );
+            done += piece;
+        }
+        exit
+    }
+
+    fn publish(&mut self, started: u64, ended: u64, frames: u64, rendered: Option<Rendered>) {
+        let telemetry = &*self.telemetry;
+        telemetry.callbacks.fetch_add(1, Ordering::Relaxed);
+        telemetry.frames.fetch_add(frames, Ordering::Relaxed);
+        let duration = ended.saturating_sub(started);
+        telemetry
+            .max_callback_ns
+            .fetch_max(duration, Ordering::Relaxed);
+        if over_budget(duration, frames, self.sample_rate, 1) {
+            telemetry.deadline_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((previous_start, previous_frames)) = self.previous {
+            let interval = started.saturating_sub(previous_start);
+            if over_budget(interval, previous_frames, self.sample_rate, 2) {
+                telemetry.late_callbacks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.previous = Some((started, frames));
+        if let Some(rendered) = rendered {
+            telemetry
+                .clipped
+                .fetch_add(rendered.exit.clipped, Ordering::Relaxed);
+            telemetry.raise_peaks(rendered.exit.peak);
+            telemetry.playing.store(rendered.playing, Ordering::Relaxed);
+            self.output_frames += frames;
+            telemetry
+                .position
+                .store(rendered.position, Ordering::Release);
+        }
+    }
+}
+
+// Real-time: audio thread; no allocation, bounded by the block length.
+fn clamp_stereo(block: &mut [f32]) -> Exit {
+    let mut exit = Exit::default();
+    for frame in block.chunks_exact_mut(2) {
+        let over = frame[0].abs() > 1.0 || frame[1].abs() > 1.0;
+        exit.clipped += u64::from(over);
+        for (sample, peak) in frame.iter_mut().zip(&mut exit.peak) {
+            let clamped = sample.clamp(-1.0, 1.0);
+            *sample = clamped;
+            if clamped.abs() > *peak {
+                *peak = clamped.abs();
+            }
+        }
+    }
+    exit
+}
+
+// Real-time: audio thread; no allocation, bounded by the block length.
+fn convert<T: DeviceSample>(stage: &[f32], out: &mut [T], channels: usize, first_frame: u64) {
+    let frames = stage.chunks_exact(2).zip(out.chunks_exact_mut(channels));
+    if channels == 1 {
+        for (index, (pair, device)) in frames.enumerate() {
+            let frame = first_frame + index as u64;
+            device[0] = T::quantise((pair[0] + pair[1]) * 0.5, dither::<T>(frame, 0, 1));
+        }
+    } else {
+        for (index, (pair, device)) in frames.enumerate() {
+            let frame = first_frame + index as u64;
+            device[0] = T::quantise(pair[0], dither::<T>(frame, 0, channels));
+            device[1] = T::quantise(pair[1], dither::<T>(frame, 1, channels));
+            device[2..].fill(T::SILENCE);
+        }
+    }
+}
+
+fn dither<T: DeviceSample>(frame: u64, channel: usize, channels: usize) -> f64 {
+    if T::DITHERED {
+        tpdf(frame, channel as u64, channels as u64)
+    } else {
+        0.0
+    }
+}
+
+// TPDF offset in LSB: the difference of two uniform variates (Lipshitz, Wannamaker and Vanderkooy, JAES 1992).
+fn tpdf(frame: u64, channel: u64, channels: u64) -> f64 {
+    let counter = frame.wrapping_mul(channels).wrapping_add(channel);
+    let bits = splitmix64(DITHER_SEED ^ counter.wrapping_mul(DITHER_STRIDE));
+    (f64::from((bits >> 32) as u32) - f64::from(bits as u32)) / TWO_POW_32
+}
+
+// SplitMix64 finalizer (Steele, Lea and Flood, OOPSLA 2014).
+fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+fn over_budget(elapsed_ns: u64, frames: u64, sample_rate: u32, allowance: u64) -> bool {
+    u128::from(elapsed_ns) * u128::from(sample_rate)
+        > u128::from(frames) * u128::from(allowance) * NANOS_PER_SECOND
+}

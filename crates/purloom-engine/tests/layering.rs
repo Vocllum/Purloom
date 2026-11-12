@@ -2,12 +2,15 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_SOURCES: [&str; 5] = [
+const RUNTIME_SOURCES: [&str; 8] = [
     "plan.rs",
     "bus.rs",
     "processor.rs",
     "engine.rs",
     "offline.rs",
+    "clock.rs",
+    "telemetry.rs",
+    "host.rs",
 ];
 
 fn workspace() -> PathBuf {
@@ -363,4 +366,105 @@ fn the_dependency_parser_reads_every_table_form() {
         .map(str::to_owned)
         .collect();
     assert_eq!(dependencies(text), expected);
+}
+
+const HOST_SOURCES: [&str; 3] = ["clock.rs", "telemetry.rs", "host.rs"];
+
+const HOST_FORBIDDEN: [&str; 7] = [
+    "purloom_core",
+    "cpal",
+    "midir",
+    "Mutex",
+    "RwLock",
+    "mpsc",
+    "unsafe",
+];
+
+const PLATFORM_AUDIO_PREFIXES: [&str; 5] = ["cpal", "midir", "windows", "coreaudio", "alsa"];
+
+fn forbidden_in_host_source(text: &str) -> Vec<&'static str> {
+    HOST_FORBIDDEN
+        .into_iter()
+        .filter(|word| text.contains(word))
+        .collect()
+}
+
+fn platform_audio_dependencies(manifest: &str) -> Vec<String> {
+    dependencies(manifest)
+        .into_iter()
+        .filter(|name| {
+            PLATFORM_AUDIO_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+#[test]
+fn the_host_sources_name_no_platform_audio_crate_lock_channel_or_unsafe_code() {
+    for file in HOST_SOURCES {
+        assert!(
+            RUNTIME_SOURCES.contains(&file),
+            "{file} is not a runtime source"
+        );
+        let path = workspace().join("crates/purloom-engine/src").join(file);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(!text.trim().is_empty(), "{file} is empty");
+        assert_eq!(
+            forbidden_in_host_source(&text),
+            Vec::<&str>::new(),
+            "{file}"
+        );
+    }
+    let host = fs::read_to_string(workspace().join("crates/purloom-engine/src/host.rs")).unwrap();
+    assert!(host.contains("pub struct Pump") && host.contains("catch_unwind"));
+    let telemetry =
+        fs::read_to_string(workspace().join("crates/purloom-engine/src/telemetry.rs")).unwrap();
+    assert!(telemetry.contains("AtomicI64") && telemetry.contains("fetch_max"));
+}
+
+#[test]
+fn the_host_source_scanner_notices_every_forbidden_word() {
+    assert_eq!(
+        forbidden_in_host_source("fn render(&mut self) {}"),
+        Vec::<&str>::new()
+    );
+    for word in HOST_FORBIDDEN {
+        let text = format!("fn f() {{ let x = {word}; }}");
+        assert_eq!(forbidden_in_host_source(&text), vec![word], "{word}");
+    }
+    assert_eq!(
+        forbidden_in_host_source("use std::sync::Mutex; unsafe { }"),
+        vec!["Mutex", "unsafe"]
+    );
+    assert_eq!(
+        forbidden_in_host_source("use std::sync::mpsc::channel;"),
+        vec!["mpsc"]
+    );
+}
+
+#[test]
+fn the_engine_manifest_names_no_platform_audio_crate() {
+    let engine = manifest("purloom-engine");
+    assert_eq!(platform_audio_dependencies(&engine), Vec::<String>::new());
+    assert!(dependencies(&engine).contains("rtrb"));
+}
+
+#[test]
+fn the_platform_audio_check_notices_every_table_form_and_leaves_other_crates_alone() {
+    for bad in [
+        "[dependencies]\ncpal = \"0.18\"\n",
+        "[dependencies]\nmidir.version = \"0.11\"\n",
+        "[target.'cfg(windows)'.dependencies]\nwindows = \"0.58\"\n",
+        "[target.'cfg(windows)'.dependencies]\nwindows-sys = \"0.59\"\n",
+        "[dependencies.coreaudio-rs]\nversion = \"0.13\"\n",
+        "[build-dependencies]\nalsa-sys = \"0.3\"\n",
+        "[dev-dependencies]\nalsa = \"0.9\"\n",
+    ] {
+        let manifest = format!("[package]\nname = \"x\"\n{bad}");
+        assert_eq!(platform_audio_dependencies(&manifest).len(), 1, "{bad}");
+    }
+    let fine = "[package]\nname = \"x\"\n[dependencies]\nrtrb = \"0.3\"\npurloom-devices = { path = \"../d\" }\n";
+    assert_eq!(platform_audio_dependencies(fine), Vec::<String>::new());
 }
