@@ -1,8 +1,11 @@
 mod common;
+#[path = "common/frozen.rs"]
+mod frozen;
 #[path = "common/open.rs"]
 mod open;
 
 use common::TestDirectory;
+use frozen::Frozen;
 use open::open_from_string;
 
 use std::fs::{self, File};
@@ -129,7 +132,7 @@ fn invalid_hashes_are_typed_errors_on_add_and_load() {
     project
         .add_asset("a.wav", "a".repeat(64), 1, 48_000, 100)
         .unwrap();
-    let before = project.clone();
+    let before = Frozen::of(&project);
     let mut value: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
     for hash in [
         String::new(),
@@ -142,7 +145,7 @@ fn invalid_hashes_are_typed_errors_on_add_and_load() {
             project.add_asset("b.wav", &hash, 1, 48_000, 100),
             Err(Error::InvariantViolation(InvariantViolation::ContentHash))
         ));
-        assert_eq!(project, before);
+        before.assert_unchanged(&project);
         value["assets"][0]["content_hash"] = json!(hash);
         assert!(matches!(
             open_from_string(&serde_json::to_string(&value).unwrap()),

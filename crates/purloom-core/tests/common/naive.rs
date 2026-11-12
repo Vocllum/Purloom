@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_core::{Command, Project};
 
@@ -10,43 +10,43 @@ const MAX_DEVICES_PER_TRACK: usize = 256;
 const MAX_PARAMS_PER_DEVICE: usize = 1_024;
 
 #[derive(Clone, Debug)]
-struct Asset {
-    id: u64,
-    rel_path: String,
-    content_hash: String,
-    channels: u16,
-    sample_rate: u32,
-    frames: i64,
+pub struct Asset {
+    pub id: u64,
+    pub rel_path: String,
+    pub content_hash: String,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub frames: i64,
 }
 
 #[derive(Clone, Debug)]
-struct Device {
-    id: u64,
-    kind: String,
-    module_version: u32,
-    enabled: bool,
-    params: BTreeMap<String, f64>,
+pub struct Device {
+    pub id: u64,
+    pub kind: String,
+    pub module_version: u32,
+    pub enabled: bool,
+    pub params: BTreeMap<String, f64>,
 }
 
 #[derive(Clone, Debug)]
-struct Track {
-    id: u64,
-    name: String,
-    gain: f32,
-    pan: f32,
-    mute: bool,
-    solo: bool,
-    devices: Vec<Device>,
+pub struct Track {
+    pub id: u64,
+    pub name: String,
+    pub gain: f32,
+    pub pan: f32,
+    pub mute: bool,
+    pub solo: bool,
+    pub devices: Vec<Device>,
 }
 
 #[derive(Clone, Debug)]
-struct Clip {
-    id: u64,
-    track: u64,
-    asset: u64,
-    start: i64,
-    source_offset: i64,
-    source_frames: i64,
+pub struct Clip {
+    pub id: u64,
+    pub track: u64,
+    pub asset: u64,
+    pub start: i64,
+    pub source_offset: i64,
+    pub source_frames: i64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,13 +61,106 @@ pub fn visible(placements: &[Placement], track: u64, t0: i64, t1: i64) -> Vec<u6
     if t0 >= t1 {
         return Vec::new();
     }
-    let mut ids: Vec<u64> = placements
+    let mut hits: Vec<&Placement> = placements
         .iter()
         .filter(|placement| placement.track == track && placement.start < t1 && placement.end > t0)
-        .map(|placement| placement.id)
         .collect();
-    ids.sort_unstable();
-    ids
+    hits.sort_unstable_by_key(|placement| (placement.start, placement.id));
+    hits.into_iter().map(|placement| placement.id).collect()
+}
+
+pub fn listing(placements: &[Placement], track: u64) -> Vec<(u64, i64, i64)> {
+    let mut hits: Vec<&Placement> = placements
+        .iter()
+        .filter(|placement| placement.track == track)
+        .collect();
+    hits.sort_unstable_by_key(|placement| (placement.start, placement.id));
+    hits.into_iter()
+        .map(|placement| (placement.id, placement.start, placement.end))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    RestoreTrack {
+        track: Track,
+        position: usize,
+    },
+    RemoveTrack {
+        id: u64,
+    },
+    Rename {
+        id: u64,
+        name: String,
+    },
+    MoveTrack {
+        id: u64,
+        position: usize,
+    },
+    Mix {
+        id: u64,
+        gain: f32,
+        pan: f32,
+        mute: bool,
+        solo: bool,
+    },
+    RestoreAsset {
+        asset: Asset,
+    },
+    RemoveAsset {
+        id: u64,
+    },
+    RestoreClip {
+        clip: Clip,
+    },
+    RemoveClip {
+        id: u64,
+    },
+    Place {
+        id: u64,
+        track: u64,
+        start: i64,
+    },
+    Trim {
+        id: u64,
+        start: i64,
+        source_offset: i64,
+        source_frames: i64,
+    },
+    Tempo {
+        tempo: Vec<(i64, u32)>,
+    },
+    Meter {
+        meter: Vec<(i64, u8, u8)>,
+    },
+    RestoreDevice {
+        track: u64,
+        position: usize,
+        device: Device,
+    },
+    RemoveDevice {
+        id: u64,
+    },
+    MoveDevice {
+        id: u64,
+        track: u64,
+        position: usize,
+    },
+    Enable {
+        id: u64,
+        enabled: bool,
+    },
+    Param {
+        id: u64,
+        key: String,
+        value: Option<f64>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub forward: Op,
+    pub inverse: Op,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +282,14 @@ impl Model {
         self.next_id
     }
 
+    pub fn some_asset(&self, seed: u64) -> Option<u64> {
+        (!self.assets.is_empty()).then(|| self.assets[seed as usize % self.assets.len()].id)
+    }
+
+    pub fn some_track(&self, seed: u64) -> Option<u64> {
+        (!self.tracks.is_empty()).then(|| self.tracks[seed as usize % self.tracks.len()].id)
+    }
+
     pub fn set_next_id(&mut self, next_id: u64) {
         self.next_id = next_id;
     }
@@ -197,6 +298,487 @@ impl Model {
         let mut staged = self.clone();
         staged.apply_in_place(command)?;
         Some(staged)
+    }
+
+    pub fn execute(&mut self, command: &Command) -> Option<Vec<Step>> {
+        let saved = self.clone();
+        let steps = self.execute_in_place(command);
+        if steps.is_none() {
+            *self = saved;
+        }
+        steps
+    }
+
+    pub fn perform(&mut self, op: &Op) -> Option<()> {
+        let saved = self.clone();
+        let done = self.perform_in_place(op);
+        if done.is_none() {
+            *self = saved;
+        }
+        done
+    }
+
+    fn execute_in_place(&mut self, command: &Command) -> Option<Vec<Step>> {
+        if let Command::Batch(members) = command {
+            if members.is_empty() {
+                return None;
+            }
+            let mut steps = Vec::new();
+            for member in members {
+                steps.extend(self.execute_in_place(member)?);
+            }
+            return Some(steps);
+        }
+        let before = self.clone();
+        self.apply_in_place(command)?;
+        Some(vec![before.step_for(command, self)])
+    }
+
+    fn mix_op(&self, id: u64) -> Op {
+        let track = &self.tracks[self.track_index(id).expect("the track exists")];
+        Op::Mix {
+            id,
+            gain: track.gain,
+            pan: track.pan,
+            mute: track.mute,
+            solo: track.solo,
+        }
+    }
+
+    fn step_for(&self, command: &Command, after: &Self) -> Step {
+        match command {
+            Command::AddTrack { .. } => {
+                let track = after.tracks.last().expect("a track was added").clone();
+                Step {
+                    inverse: Op::RemoveTrack { id: track.id },
+                    forward: Op::RestoreTrack {
+                        track,
+                        position: self.tracks.len(),
+                    },
+                }
+            }
+            Command::RemoveTrack { id } => {
+                let position = self.track_index(id.0).expect("the track exists");
+                Step {
+                    forward: Op::RemoveTrack { id: id.0 },
+                    inverse: Op::RestoreTrack {
+                        track: self.tracks[position].clone(),
+                        position,
+                    },
+                }
+            }
+            Command::RenameTrack { id, name } => {
+                let old = self.tracks[self.track_index(id.0).expect("the track exists")]
+                    .name
+                    .clone();
+                Step {
+                    forward: Op::Rename {
+                        id: id.0,
+                        name: name.clone(),
+                    },
+                    inverse: Op::Rename {
+                        id: id.0,
+                        name: old,
+                    },
+                }
+            }
+            Command::MoveTrack { id, position } => Step {
+                forward: Op::MoveTrack {
+                    id: id.0,
+                    position: *position,
+                },
+                inverse: Op::MoveTrack {
+                    id: id.0,
+                    position: self.track_index(id.0).expect("the track exists"),
+                },
+            },
+            Command::SetTrackMix { id, .. } => Step {
+                forward: after.mix_op(id.0),
+                inverse: self.mix_op(id.0),
+            },
+            Command::AddAsset { .. } => {
+                let asset = after.assets.last().expect("an asset was added").clone();
+                Step {
+                    inverse: Op::RemoveAsset { id: asset.id },
+                    forward: Op::RestoreAsset { asset },
+                }
+            }
+            Command::RemoveAsset { id } => {
+                let asset = self
+                    .assets
+                    .iter()
+                    .find(|asset| asset.id == id.0)
+                    .expect("the asset exists")
+                    .clone();
+                Step {
+                    forward: Op::RemoveAsset { id: id.0 },
+                    inverse: Op::RestoreAsset { asset },
+                }
+            }
+            Command::AddClip { .. } => {
+                let clip = after.clips.last().expect("a clip was added").clone();
+                Step {
+                    inverse: Op::RemoveClip { id: clip.id },
+                    forward: Op::RestoreClip { clip },
+                }
+            }
+            Command::RemoveClip { id } => {
+                let clip = self.clips[self.clip_index(id.0).expect("the clip exists")].clone();
+                Step {
+                    forward: Op::RemoveClip { id: id.0 },
+                    inverse: Op::RestoreClip { clip },
+                }
+            }
+            Command::MoveClip { id, track, start } => {
+                let old = &self.clips[self.clip_index(id.0).expect("the clip exists")];
+                Step {
+                    forward: Op::Place {
+                        id: id.0,
+                        track: track.0,
+                        start: start.0,
+                    },
+                    inverse: Op::Place {
+                        id: id.0,
+                        track: old.track,
+                        start: old.start,
+                    },
+                }
+            }
+            Command::TrimClip {
+                id,
+                start,
+                source_offset,
+                source_frames,
+            } => {
+                let old = &self.clips[self.clip_index(id.0).expect("the clip exists")];
+                Step {
+                    forward: Op::Trim {
+                        id: id.0,
+                        start: start.0,
+                        source_offset: *source_offset,
+                        source_frames: *source_frames,
+                    },
+                    inverse: Op::Trim {
+                        id: id.0,
+                        start: old.start,
+                        source_offset: old.source_offset,
+                        source_frames: old.source_frames,
+                    },
+                }
+            }
+            Command::SetTempoMap { .. } => Step {
+                forward: Op::Tempo {
+                    tempo: after.tempo.clone(),
+                },
+                inverse: Op::Tempo {
+                    tempo: self.tempo.clone(),
+                },
+            },
+            Command::SetMeterMap { .. } => Step {
+                forward: Op::Meter {
+                    meter: after.meter.clone(),
+                },
+                inverse: Op::Meter {
+                    meter: self.meter.clone(),
+                },
+            },
+            Command::AddDevice {
+                track, position, ..
+            } => {
+                let owner = after.track_index(track.0).expect("the track exists");
+                let device = after.tracks[owner].devices[*position].clone();
+                Step {
+                    inverse: Op::RemoveDevice { id: device.id },
+                    forward: Op::RestoreDevice {
+                        track: track.0,
+                        position: *position,
+                        device,
+                    },
+                }
+            }
+            Command::RemoveDevice { id } => {
+                let (owner, position) = self.device_index(id.0).expect("the device exists");
+                Step {
+                    forward: Op::RemoveDevice { id: id.0 },
+                    inverse: Op::RestoreDevice {
+                        track: self.tracks[owner].id,
+                        position,
+                        device: self.tracks[owner].devices[position].clone(),
+                    },
+                }
+            }
+            Command::MoveDevice {
+                id,
+                track,
+                position,
+            } => {
+                let (owner, old_position) = self.device_index(id.0).expect("the device exists");
+                Step {
+                    forward: Op::MoveDevice {
+                        id: id.0,
+                        track: track.0,
+                        position: *position,
+                    },
+                    inverse: Op::MoveDevice {
+                        id: id.0,
+                        track: self.tracks[owner].id,
+                        position: old_position,
+                    },
+                }
+            }
+            Command::SetDeviceEnabled { id, enabled } => {
+                let (owner, position) = self.device_index(id.0).expect("the device exists");
+                Step {
+                    forward: Op::Enable {
+                        id: id.0,
+                        enabled: *enabled,
+                    },
+                    inverse: Op::Enable {
+                        id: id.0,
+                        enabled: self.tracks[owner].devices[position].enabled,
+                    },
+                }
+            }
+            Command::SetDeviceParam { id, key, value } => {
+                let (owner, position) = self.device_index(id.0).expect("the device exists");
+                let old = self.tracks[owner].devices[position]
+                    .params
+                    .get(key.as_str())
+                    .copied();
+                Step {
+                    forward: Op::Param {
+                        id: id.0,
+                        key: key.as_str().to_owned(),
+                        value: Some(*value + 0.0),
+                    },
+                    inverse: Op::Param {
+                        id: id.0,
+                        key: key.as_str().to_owned(),
+                        value: old,
+                    },
+                }
+            }
+            Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
+        }
+    }
+
+    fn id_in_use(&self, id: u64) -> bool {
+        self.assets.iter().any(|asset| asset.id == id)
+            || self.clips.iter().any(|clip| clip.id == id)
+            || self
+                .tracks
+                .iter()
+                .any(|track| track.id == id || track.devices.iter().any(|device| device.id == id))
+    }
+
+    fn restorable(&self, id: u64) -> bool {
+        id < self.next_id && !self.id_in_use(id)
+    }
+
+    fn perform_in_place(&mut self, op: &Op) -> Option<()> {
+        match op {
+            Op::RestoreTrack { track, position } => {
+                let mut ids = vec![track.id];
+                ids.extend(track.devices.iter().map(|device| device.id));
+                let valid = ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+                    && ids.iter().all(|id| self.restorable(*id))
+                    && (0.0..=4.0).contains(&track.gain)
+                    && (-1.0..=1.0).contains(&track.pan)
+                    && track.devices.len() <= MAX_DEVICES_PER_TRACK
+                    && track.devices.iter().all(|device| {
+                        device.params.len() <= MAX_PARAMS_PER_DEVICE
+                            && device
+                                .params
+                                .values()
+                                .all(|value| (0.0..=1.0).contains(value))
+                    })
+                    && *position <= self.tracks.len();
+                if !valid {
+                    return None;
+                }
+                self.tracks.insert(*position, track.clone());
+            }
+            Op::RemoveTrack { id } => {
+                let index = self.track_index(*id)?;
+                if self.clips.iter().any(|clip| clip.track == *id) {
+                    return None;
+                }
+                self.tracks.remove(index);
+            }
+            Op::Rename { id, name } => {
+                let index = self.track_index(*id)?;
+                self.tracks[index].name = name.clone();
+            }
+            Op::MoveTrack { id, position } => {
+                let from = self.track_index(*id)?;
+                if *position >= self.tracks.len() {
+                    return None;
+                }
+                let track = self.tracks.remove(from);
+                self.tracks.insert(*position, track);
+            }
+            Op::Mix {
+                id,
+                gain,
+                pan,
+                mute,
+                solo,
+            } => {
+                let index = self.track_index(*id)?;
+                if !(0.0..=4.0).contains(gain) || !(-1.0..=1.0).contains(pan) {
+                    return None;
+                }
+                let track = &mut self.tracks[index];
+                track.gain = *gain + 0.0;
+                track.pan = *pan + 0.0;
+                track.mute = *mute;
+                track.solo = *solo;
+            }
+            Op::RestoreAsset { asset } => {
+                let key = asset.rel_path.to_lowercase();
+                let valid = self.restorable(asset.id)
+                    && path_is_valid(&asset.rel_path)
+                    && hash_is_valid(&asset.content_hash)
+                    && (1..=128).contains(&asset.channels)
+                    && (8_000..=192_000).contains(&asset.sample_rate)
+                    && (0..=MAX_TIME).contains(&asset.frames)
+                    && !self
+                        .assets
+                        .iter()
+                        .any(|other| other.rel_path.to_lowercase() == key);
+                if !valid {
+                    return None;
+                }
+                self.assets.push(asset.clone());
+            }
+            Op::RemoveAsset { id } => {
+                let index = self.assets.iter().position(|asset| asset.id == *id)?;
+                if self.clips.iter().any(|clip| clip.asset == *id) {
+                    return None;
+                }
+                self.assets.remove(index);
+            }
+            Op::RestoreClip { clip } => {
+                if !self.restorable(clip.id) {
+                    return None;
+                }
+                self.check_clip(
+                    clip.track,
+                    clip.asset,
+                    clip.start,
+                    clip.source_offset,
+                    clip.source_frames,
+                )?;
+                self.clips.push(clip.clone());
+            }
+            Op::RemoveClip { id } => {
+                let index = self.clip_index(*id)?;
+                self.clips.remove(index);
+            }
+            Op::Place { id, track, start } => {
+                let index = self.clip_index(*id)?;
+                let clip = self.clips[index].clone();
+                self.check_clip(
+                    *track,
+                    clip.asset,
+                    *start,
+                    clip.source_offset,
+                    clip.source_frames,
+                )?;
+                self.clips[index].track = *track;
+                self.clips[index].start = *start;
+            }
+            Op::Trim {
+                id,
+                start,
+                source_offset,
+                source_frames,
+            } => {
+                let index = self.clip_index(*id)?;
+                let clip = self.clips[index].clone();
+                self.check_clip(
+                    clip.track,
+                    clip.asset,
+                    *start,
+                    *source_offset,
+                    *source_frames,
+                )?;
+                self.clips[index].start = *start;
+                self.clips[index].source_offset = *source_offset;
+                self.clips[index].source_frames = *source_frames;
+            }
+            Op::Tempo { tempo } => {
+                self.tempo = tempo.clone();
+                if self
+                    .clips
+                    .iter()
+                    .any(|clip| self.clip_end(clip) > i128::from(MAX_TIME))
+                {
+                    return None;
+                }
+            }
+            Op::Meter { meter } => self.meter = meter.clone(),
+            Op::RestoreDevice {
+                track,
+                position,
+                device,
+            } => {
+                let index = self.track_index(*track)?;
+                let length = self.tracks[index].devices.len();
+                let valid = self.restorable(device.id)
+                    && device.params.len() <= MAX_PARAMS_PER_DEVICE
+                    && device
+                        .params
+                        .values()
+                        .all(|value| (0.0..=1.0).contains(value))
+                    && length < MAX_DEVICES_PER_TRACK
+                    && *position <= length;
+                if !valid {
+                    return None;
+                }
+                self.tracks[index].devices.insert(*position, device.clone());
+            }
+            Op::RemoveDevice { id } => {
+                let (track, device) = self.device_index(*id)?;
+                self.tracks[track].devices.remove(device);
+            }
+            Op::MoveDevice {
+                id,
+                track,
+                position,
+            } => {
+                let (from_track, from_device) = self.device_index(*id)?;
+                let to_track = self.track_index(*track)?;
+                let device = self.tracks[from_track].devices.remove(from_device);
+                let target = &mut self.tracks[to_track].devices;
+                if target.len() >= MAX_DEVICES_PER_TRACK || *position > target.len() {
+                    return None;
+                }
+                target.insert(*position, device);
+            }
+            Op::Enable { id, enabled } => {
+                let (track, device) = self.device_index(*id)?;
+                self.tracks[track].devices[device].enabled = *enabled;
+            }
+            Op::Param { id, key, value } => {
+                let (track, device) = self.device_index(*id)?;
+                let params = &mut self.tracks[track].devices[device].params;
+                match value {
+                    Some(value) => {
+                        if !(0.0..=1.0).contains(value)
+                            || (!params.contains_key(key) && params.len() >= MAX_PARAMS_PER_DEVICE)
+                        {
+                            return None;
+                        }
+                        params.insert(key.clone(), *value + 0.0);
+                    }
+                    None => {
+                        params.remove(key)?;
+                    }
+                }
+            }
+        }
+        Some(())
     }
 
     pub fn placements(&self) -> Vec<Placement> {

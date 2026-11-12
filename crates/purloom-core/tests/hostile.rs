@@ -100,17 +100,15 @@ impl Loader {
             );
         }
         for track in project.tracks() {
-            let mut all: Vec<_> = project
+            let all: Vec<_> = project
                 .visible_clips(track.id, Tick(i64::MIN), Tick(i64::MAX))
                 .iter()
                 .map(|clip| clip.id)
                 .collect();
-            let mut on_track: Vec<_> = project
+            let on_track: Vec<_> = project
                 .clips_on_track(track.id)
                 .map(|clip| clip.id)
                 .collect();
-            all.sort();
-            on_track.sort();
             assert_eq!(all, on_track);
         }
     }
