@@ -1,13 +1,20 @@
+mod bus;
 mod engine;
+mod mix;
 mod offline;
 mod plan;
 mod processor;
 mod voice;
 
-pub use engine::{Engine, EngineConfig, EngineError};
-pub use offline::render_offline;
-pub use plan::{Instrument, PlanError, PlanNote, PlanTrack, RenderPlan};
-pub use processor::Processor;
+pub use bus::ClipMap;
+pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
+pub use mix::{audible, bus_target, pan_gains};
+pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
+pub use plan::{
+    Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanTrack, RenderPlan, MAX_ENGINE_RATE,
+    MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+};
+pub use processor::{ProcessStats, Processor};
 
 #[cfg(windows)]
 pub mod wasapi {}

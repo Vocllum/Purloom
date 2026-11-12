@@ -1,4 +1,16 @@
+use std::cmp::Ordering;
 use std::fmt;
+use std::sync::Arc;
+
+use purloom_audio_io::Pcm;
+use purloom_devices::StereoEffect;
+
+use crate::bus::{BusState, ClipMap};
+
+pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
+pub const MAX_OVERLAP: usize = 16;
+pub const MIN_ENGINE_RATE: u32 = 8_000;
+pub const MAX_ENGINE_RATE: u32 = 384_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Instrument {
@@ -29,6 +41,70 @@ pub struct PlanTrack {
     pub notes: Vec<PlanNote>,
 }
 
+/// `frames` of `pcm` from `pcm_start`, placed on the timeline at frame `start`.
+#[derive(Clone, Debug)]
+pub struct PlanClip {
+    pub pcm: Arc<Pcm>,
+    pub start: i64,
+    pub pcm_start: u64,
+    pub frames: u64,
+}
+
+impl PlanClip {
+    pub fn end(&self) -> i64 {
+        self.start
+            .saturating_add(i64::try_from(self.frames).unwrap_or(i64::MAX))
+    }
+}
+
+/// One track's audio: clips summed, device chain, then the L/R `target` multipliers.
+pub struct PlanBus {
+    pub id: u64,
+    pub clips: Box<[PlanClip]>,
+    pub map: ClipMap,
+    pub chain: Vec<Box<dyn StereoEffect>>,
+    pub target: [f32; 2],
+}
+
+impl PlanBus {
+    pub fn new(
+        id: u64,
+        clips: Vec<PlanClip>,
+        chain: Vec<Box<dyn StereoEffect>>,
+        target: [f32; 2],
+    ) -> Result<Self, PlanError> {
+        check_target(target)?;
+        let clips = clips.into_boxed_slice();
+        let map = ClipMap::build(&clips)?;
+        Ok(Self {
+            id,
+            clips,
+            map,
+            chain,
+            target,
+        })
+    }
+
+    fn validate(&self) -> Result<(), PlanError> {
+        check_target(self.target)?;
+        if ClipMap::build(&self.clips)? != self.map {
+            return Err(PlanError::ClipRange);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for PlanBus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlanBus")
+            .field("id", &self.id)
+            .field("clips", &self.clips.len())
+            .field("chain", &self.chain.len())
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
     Gain,
@@ -37,6 +113,11 @@ pub enum PlanError {
     NoteLength,
     Velocity,
     Pitch,
+    BusRate,
+    BusGain,
+    ClipRange,
+    BusOverlap,
+    BusIds,
 }
 
 impl fmt::Display for PlanError {
@@ -48,17 +129,28 @@ impl fmt::Display for PlanError {
             Self::NoteLength => "notes must last at least one frame",
             Self::Velocity => "note velocity must be between 0 and 1",
             Self::Pitch => "note pitch must be between 0 and 127",
+            Self::BusRate => "the bus rate must be between 8000 and 384000 Hz",
+            Self::BusGain => "bus multipliers must be finite and not negative",
+            Self::ClipRange => {
+                "a clip must lie inside its audio and the first 2^40 frames and agree with its clip map"
+            }
+            Self::BusOverlap => "at most 16 clips of one bus may sound at the same frame",
+            Self::BusIds => "bus ids must be unique",
         })
     }
 }
 
 impl std::error::Error for PlanError {}
 
-/// Per-track notes in sample frames, sorted by start.
-#[derive(Clone, Debug)]
+/// Per-track notes in sample frames, sorted by start, and audio buses.
+#[derive(Debug)]
 pub struct RenderPlan {
     pub(crate) tracks: Vec<PlanTrack>,
     pub(crate) cursors: Vec<usize>,
+    pub(crate) buses: Box<[PlanBus]>,
+    pub(crate) bus_state: Box<[BusState]>,
+    pub(crate) bus_order: Box<[u32]>,
+    pub(crate) rate: Option<u32>,
 }
 
 impl RenderPlan {
@@ -68,27 +160,103 @@ impl RenderPlan {
             track.notes.sort_by_key(|note| note.start);
         }
         let cursors = vec![0; tracks.len()];
-        Ok(Self { tracks, cursors })
+        Ok(Self {
+            tracks,
+            cursors,
+            ..Self::empty()
+        })
     }
 
     pub fn empty() -> Self {
         Self {
             tracks: Vec::new(),
             cursors: Vec::new(),
+            buses: Box::new([]),
+            bus_state: Box::new([]),
+            bus_order: Box::new([]),
+            rate: None,
         }
+    }
+
+    /// Replaces the buses; the plan is then compiled for `rate` and only runs at that rate.
+    pub fn with_buses(mut self, rate: u32, buses: Vec<PlanBus>) -> Result<Self, PlanError> {
+        if !(MIN_ENGINE_RATE..=MAX_ENGINE_RATE).contains(&rate) {
+            return Err(PlanError::BusRate);
+        }
+        for bus in &buses {
+            bus.validate()?;
+        }
+        let count = u32::try_from(buses.len()).map_err(|_| PlanError::BusIds)?;
+        let mut order: Vec<u32> = (0..count).collect();
+        order.sort_unstable_by_key(|&index| buses[index as usize].id);
+        if order
+            .windows(2)
+            .any(|pair| buses[pair[0] as usize].id == buses[pair[1] as usize].id)
+        {
+            return Err(PlanError::BusIds);
+        }
+        self.bus_state = buses.iter().map(|bus| BusState::new(bus.target)).collect();
+        self.buses = buses.into_boxed_slice();
+        self.bus_order = order.into_boxed_slice();
+        self.rate = Some(rate);
+        Ok(self)
     }
 
     pub fn tracks(&self) -> &[PlanTrack] {
         &self.tracks
     }
 
+    pub fn buses(&self) -> &[PlanBus] {
+        &self.buses
+    }
+
+    pub fn rate(&self) -> Option<u32> {
+        self.rate
+    }
+
     pub fn end(&self) -> i64 {
-        self.tracks
+        let notes = self
+            .tracks
             .iter()
             .flat_map(|track| &track.notes)
             .map(PlanNote::end)
-            .max()
-            .unwrap_or(0)
+            .max();
+        let clips = self
+            .buses
+            .iter()
+            .flat_map(|bus| bus.clips.iter())
+            .map(PlanClip::end)
+            .max();
+        notes.max(clips).unwrap_or(0)
+    }
+
+    /// Real-time: O(buses of both plans), no allocation; each bus that existed before starts a fade from its current multipliers.
+    pub(crate) fn inherit_from(&mut self, previous: &RenderPlan, fade_frames: u32) {
+        let (mut old, mut new) = (0, 0);
+        while old < previous.bus_order.len() && new < self.bus_order.len() {
+            let (before, after) = (
+                previous.bus_order[old] as usize,
+                self.bus_order[new] as usize,
+            );
+            match previous.buses[before].id.cmp(&self.buses[after].id) {
+                Ordering::Less => old += 1,
+                Ordering::Greater => new += 1,
+                Ordering::Equal => {
+                    let from = previous.bus_state[before].value();
+                    self.bus_state[after].fade_from(from, fade_frames);
+                    old += 1;
+                    new += 1;
+                }
+            }
+        }
+    }
+}
+
+fn check_target(target: [f32; 2]) -> Result<(), PlanError> {
+    if target.iter().all(|gain| gain.is_finite() && *gain >= 0.0) {
+        Ok(())
+    } else {
+        Err(PlanError::BusGain)
     }
 }
 
