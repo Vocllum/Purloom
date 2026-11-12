@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use common::{sine, Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::{import_wav, Error, WavReader, LEAF_FRAMES};
+use purloom_audio_io::{import_wav, Error, ImportedWav, WavReader, LEAF_FRAMES};
 use purloom_core::{hash_file, Project, Tick};
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -514,4 +514,81 @@ fn a_prefixed_device_name_cut_to_255_bytes_never_ends_in_a_dot_or_space() {
         assert!(file_name.starts_with("_CON."), "{file_name:?}");
         Project::new().apply(imported.add_asset()).unwrap();
     }
+}
+
+fn import_as(
+    sources: &TestDirectory,
+    project_dir: &Path,
+    folder: &str,
+    name: &str,
+    sample: f64,
+) -> ImportedWav {
+    fs::create_dir_all(sources.path().join(folder)).unwrap();
+    let source = sources.path().join(folder).join(name);
+    write(
+        &source,
+        &WavBuilder::new(1, 48_000, Encoding::Int16).build(&[sample]),
+    );
+    import_wav(project_dir, &source).unwrap()
+}
+
+#[test]
+fn names_that_differ_only_in_case_are_numbered_apart_and_core_accepts_all_of_them() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let mut project = Project::new();
+    let mut rel_paths = Vec::new();
+    for (folder, name, sample) in [
+        ("a", "Kick.wav", 0.1),
+        ("b", "kick.wav", 0.2),
+        ("c", "KICK.WAV", 0.3),
+    ] {
+        let imported = import_as(&sources, project_dir.path(), folder, name, sample);
+        project.apply(imported.add_asset()).unwrap();
+        rel_paths.push(imported.rel_path);
+    }
+
+    assert_eq!(
+        rel_paths,
+        ["media/Kick.wav", "media/kick-2.wav", "media/KICK-3.WAV"]
+    );
+    assert_eq!(
+        media_files(project_dir.path()),
+        ["KICK-3.WAV", "Kick.wav", "kick-2.wav"]
+    );
+}
+
+#[test]
+fn identical_content_under_a_name_that_differs_only_in_case_reuses_the_existing_spelling() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let rel_paths: Vec<String> = [("a", "Kick.wav"), ("b", "kick.wav"), ("c", "KICK.WAV")]
+        .into_iter()
+        .map(|(folder, name)| import_as(&sources, project_dir.path(), folder, name, 0.25).rel_path)
+        .collect();
+
+    assert_eq!(rel_paths, ["media/Kick.wav"; 3]);
+    assert_eq!(media_files(project_dir.path()), ["Kick.wav"]);
+}
+
+#[test]
+fn numbering_skips_numbered_names_taken_in_another_case_and_reuses_by_hash() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let import = |folder: &str, name: &str, sample: f64| {
+        import_as(&sources, project_dir.path(), folder, name, sample).rel_path
+    };
+    let first = import("a", "kick.wav", 0.1);
+    let second = import("b", "KICK-2.wav", 0.2);
+    let third = import("c", "Kick.wav", 0.3);
+    let again = import("d", "KICK.wav", 0.3);
+
+    assert_eq!(first, "media/kick.wav");
+    assert_eq!(second, "media/KICK-2.wav");
+    assert_eq!(third, "media/Kick-3.wav");
+    assert_eq!(again, "media/Kick-3.wav");
+    assert_eq!(
+        media_files(project_dir.path()),
+        ["KICK-2.wav", "Kick-3.wav", "kick.wav"]
+    );
 }

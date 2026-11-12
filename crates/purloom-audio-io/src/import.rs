@@ -129,18 +129,34 @@ impl Drop for Staged {
 fn place(staged: Staged, media_dir: &Path, name: &str, content_hash: &str) -> Result<String> {
     for attempt in 1u64.. {
         let candidate = numbered(name, attempt);
-        let target = media_dir.join(&candidate);
-        match link_or_copy_new(&staged.path, &target) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if hash_file(&target)? == content_hash {
-                    return Ok(candidate);
+        let mut taken = existing_name(media_dir, &candidate)?;
+        if taken.is_none() {
+            match link_or_copy_new(&staged.path, &media_dir.join(&candidate)) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    taken = existing_name(media_dir, &candidate)?;
                 }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
+        }
+        if let Some(existing) = taken {
+            if hash_file(&media_dir.join(&existing))? == content_hash {
+                return Ok(existing);
+            }
         }
     }
     unreachable!("u64 candidates exhausted")
+}
+
+fn existing_name(media_dir: &Path, candidate: &str) -> io::Result<Option<String>> {
+    let folded = candidate.to_lowercase();
+    for entry in fs::read_dir(media_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.to_lowercase() == folded {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 fn link_or_copy_new(from: &Path, to: &Path) -> io::Result<()> {
