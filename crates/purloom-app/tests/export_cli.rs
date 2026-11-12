@@ -1,0 +1,570 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use purloom_app::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
+use purloom_audio_io::{
+    encode_wav, import_wav, AssetStore, Dither, OutputFormat, WavReader, DEFAULT_BUDGET_BYTES,
+};
+use purloom_core::{AssetId, Command, History, Project, Tick, TrackId, TrackMix};
+use purloom_engine::{export_project, ExportRate, ExportSettings, ModuleRegistry};
+
+struct Scene {
+    dir: PathBuf,
+    project: Project,
+    history: History,
+}
+
+impl Scene {
+    fn new(name: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "purloom-export-cli-{}-{name}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self {
+            dir,
+            project: Project::new(),
+            history: History::new(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn run(&mut self, command: Command) {
+        self.history.do_(&mut self.project, command).unwrap();
+    }
+
+    fn wav(
+        &mut self,
+        file: &str,
+        seed: usize,
+        frames: usize,
+        channels: u16,
+        rate: u32,
+    ) -> (AssetId, String) {
+        let samples: Vec<f32> = (0..frames * usize::from(channels))
+            .map(|index| (((index + seed * 7) * 37 % 200) as f32 - 100.0) / 400.0)
+            .collect();
+        let sources = self.dir.join("sources");
+        fs::create_dir_all(&sources).unwrap();
+        let source = sources.join(file);
+        let bytes = encode_wav(
+            &samples,
+            channels,
+            rate,
+            OutputFormat::Float32,
+            Dither::None,
+        );
+        fs::write(&source, bytes.unwrap()).unwrap();
+        let imported = import_wav(&self.dir, &source).unwrap();
+        let id = AssetId(self.project.next_id());
+        self.run(imported.add_asset());
+        (id, imported.rel_path)
+    }
+
+    fn track(&mut self) -> TrackId {
+        let id = TrackId(self.project.next_id());
+        self.run(Command::AddTrack {
+            name: format!("track {}", id.0),
+        });
+        id
+    }
+
+    fn clip(&mut self, track: TrackId, asset: AssetId, start: i64, frames: i64) {
+        self.run(Command::AddClip {
+            track,
+            asset,
+            start: Tick(start),
+            source_offset: 0,
+            source_frames: frames,
+        });
+    }
+
+    fn mute(&mut self, track: TrackId) {
+        self.run(Command::SetTrackMix {
+            id: track,
+            mix: TrackMix {
+                mute: true,
+                ..TrackMix::default()
+            },
+        });
+    }
+
+    fn save(&self) -> PathBuf {
+        let path = self.path("song.purloom");
+        self.project.save_atomic(&path).unwrap();
+        path
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn library_bytes(&self, settings: ExportSettings) -> Vec<u8> {
+        let mut store = AssetStore::new(self.dir.clone(), DEFAULT_BUDGET_BYTES);
+        let mut bytes = Vec::new();
+        export_project(
+            &self.project,
+            &mut store,
+            &ModuleRegistry::builtin(),
+            self.project.preferred_sample_rate(),
+            &settings,
+            &mut bytes,
+        )
+        .unwrap();
+        bytes
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn cli(args: &[&str]) -> (u8, String, String) {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = export_command(&args, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn simple(name: &str) -> (Scene, PathBuf) {
+    let mut scene = Scene::new(name);
+    let (asset, _) = scene.wav("a.wav", 1, 2_400, 2, 48_000);
+    let track = scene.track();
+    scene.clip(track, asset, 0, 2_400);
+    let project = scene.save();
+    (scene, project)
+}
+
+fn media_file(scene: &Scene, rel_path: &str) -> PathBuf {
+    scene.dir.join(rel_path)
+}
+
+fn header_bits(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[34], bytes[35]])
+}
+
+fn header_rate(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[24..28].try_into().unwrap())
+}
+
+#[test]
+fn a_default_export_writes_the_library_bytes_and_prints_a_summary() {
+    let (scene, project) = simple("default");
+    let output = scene.path("out.wav");
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    for expected in [
+        "exported",
+        "48000 Hz",
+        "2400 frames",
+        "24-bit",
+        "0.050 s",
+        "clipped 0",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+    let written = fs::read(&output).unwrap();
+    assert!(written == scene.library_bytes(ExportSettings::default()));
+    let spec = WavReader::new(&written[..]).unwrap().spec();
+    assert_eq!(
+        (spec.channels, spec.sample_rate, spec.frames),
+        (2, 48_000, 2_400)
+    );
+    assert_eq!(
+        scene.names(),
+        ["media", "out.wav", "song.purloom", "sources"]
+    );
+}
+
+#[test]
+fn options_choose_the_rate_the_format_and_the_dither() {
+    let (scene, project) = simple("options");
+    let cases: [(&[&str], ExportSettings); 5] = [
+        (
+            &["--rate", "96000", "--format", "16", "--dither", "none"],
+            ExportSettings {
+                rate: ExportRate::Hz(96_000),
+                format: OutputFormat::Pcm16,
+                dither: Some(Dither::None),
+                ..ExportSettings::default()
+            },
+        ),
+        (
+            &["--format", "16"],
+            ExportSettings {
+                format: OutputFormat::Pcm16,
+                ..ExportSettings::default()
+            },
+        ),
+        (
+            &["--format", "f32", "--rate", "44100"],
+            ExportSettings {
+                rate: ExportRate::Hz(44_100),
+                format: OutputFormat::Float32,
+                ..ExportSettings::default()
+            },
+        ),
+        (
+            &["--dither", "tpdf"],
+            ExportSettings {
+                dither: Some(Dither::Tpdf),
+                ..ExportSettings::default()
+            },
+        ),
+        (
+            &["--format", "24", "--dither", "none"],
+            ExportSettings {
+                dither: Some(Dither::None),
+                ..ExportSettings::default()
+            },
+        ),
+    ];
+    for (options, settings) in cases {
+        let output = scene.path("out.wav");
+        let mut args = vec![text(&project), text(&output)];
+        args.extend_from_slice(options);
+        let (code, _, stderr) = cli(&args);
+        assert_eq!((code, stderr.as_str()), (0, ""), "{options:?}");
+        let written = fs::read(&output).unwrap();
+        let expected = scene.library_bytes(settings.clone());
+        assert!(written == expected, "{options:?}");
+        let rate = match settings.rate {
+            ExportRate::Hz(hz) => hz,
+            ExportRate::Current => 48_000,
+        };
+        assert_eq!(header_rate(&written), rate, "{options:?}");
+        let bits = match settings.format {
+            OutputFormat::Pcm16 => 16,
+            OutputFormat::Pcm24 => 24,
+            OutputFormat::Float32 => 32,
+        };
+        assert_eq!(header_bits(&written), bits, "{options:?}");
+        fs::remove_file(&output).unwrap();
+    }
+}
+
+#[test]
+fn options_may_come_before_between_and_after_the_paths() {
+    let parsed = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        parse_export_args(&args)
+    };
+    let expected = ExportArgs {
+        project: PathBuf::from("p.purloom"),
+        output: PathBuf::from("o.wav"),
+        rate: ExportRate::Hz(88_200),
+        format: OutputFormat::Float32,
+        dither: Some(Dither::Tpdf),
+        allow_unavailable: true,
+    };
+    for order in [
+        &[
+            "--rate",
+            "88200",
+            "--format",
+            "f32",
+            "--dither",
+            "tpdf",
+            "--allow-unavailable",
+            "p.purloom",
+            "o.wav",
+        ][..],
+        &[
+            "p.purloom",
+            "--rate",
+            "88200",
+            "o.wav",
+            "--format",
+            "f32",
+            "--allow-unavailable",
+            "--dither",
+            "tpdf",
+        ][..],
+        &[
+            "p.purloom",
+            "o.wav",
+            "--allow-unavailable",
+            "--dither",
+            "tpdf",
+            "--format",
+            "f32",
+            "--rate",
+            "88200",
+        ][..],
+    ] {
+        assert_eq!(parsed(order).unwrap(), expected, "{order:?}");
+    }
+    let defaults = parsed(&["p.purloom", "o.wav"]).unwrap();
+    assert_eq!(
+        defaults,
+        ExportArgs {
+            project: PathBuf::from("p.purloom"),
+            output: PathBuf::from("o.wav"),
+            rate: ExportRate::Current,
+            format: OutputFormat::Pcm24,
+            dither: None,
+            allow_unavailable: false,
+        }
+    );
+}
+
+#[test]
+fn bad_arguments_are_usage_errors_that_create_nothing() {
+    let (scene, project) = simple("usage");
+    let output = scene.path("out.wav");
+    let (project, output) = (text(&project), text(&output));
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec![], "expected exactly"),
+        (vec![project], "expected exactly"),
+        (vec![project, output, "extra.wav"], "expected exactly"),
+        (vec![project, output, "--rate"], "--rate needs a value"),
+        (vec![project, output, "--rate", "abc"], "whole number"),
+        (
+            vec![project, output, "--rate", "12345"],
+            "not an export rate",
+        ),
+        (vec![project, output, "--rate", "0"], "not an export rate"),
+        (
+            vec![project, output, "--rate", "22050"],
+            "not an export rate",
+        ),
+        (
+            vec![project, output, "--rate", "48000", "--rate", "96000"],
+            "given twice",
+        ),
+        (vec![project, output, "--format", "8"], "16, 24 or f32"),
+        (vec![project, output, "--format"], "--format needs a value"),
+        (vec![project, output, "--dither", "rpdf"], "none or tpdf"),
+        (vec![project, output, "--bogus"], "unknown option --bogus"),
+    ];
+    for (args, message) in cases {
+        let (code, stdout, stderr) = cli(&args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+        assert!(stderr.contains(EXPORT_USAGE), "{args:?}: {stderr}");
+    }
+    assert_eq!(scene.names(), ["media", "song.purloom", "sources"]);
+}
+
+#[test]
+fn a_missing_or_broken_project_fails_without_touching_the_output() {
+    let scene = Scene::new("broken");
+    let output = scene.path("out.wav");
+    let missing = scene.path("none.purloom");
+    let (code, _, stderr) = cli(&[text(&missing), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cannot open"), "{stderr}");
+    let garbage = scene.path("garbage.purloom");
+    fs::write(&garbage, "this is not a project").unwrap();
+    let (code, _, stderr) = cli(&[text(&garbage), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cannot open"), "{stderr}");
+    assert_eq!(scene.names(), ["garbage.purloom"]);
+}
+
+#[test]
+fn a_failed_export_leaves_no_temporary_file_and_keeps_an_existing_output() {
+    let mut scene = Scene::new("nothing");
+    scene.track();
+    let project = scene.save();
+    let output = scene.path("out.wav");
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("nothing to export"), "{stderr}");
+    assert_eq!(scene.names(), ["song.purloom"]);
+
+    fs::write(&output, b"previous export").unwrap();
+    let (code, _, _) = cli(&[text(&project), text(&output)]);
+    assert_eq!(code, 1);
+    assert_eq!(fs::read(&output).unwrap(), b"previous export");
+    assert_eq!(scene.names(), ["out.wav", "song.purloom"]);
+}
+
+#[test]
+fn an_unwritable_destination_fails_without_leaving_a_temporary_file() {
+    let (scene, project) = simple("destination");
+    let missing_directory = scene.path("no-such-dir").join("out.wav");
+    let (code, _, stderr) = cli(&[text(&project), text(&missing_directory)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cannot create"), "{stderr}");
+
+    let in_the_way = scene.path("out.wav");
+    fs::create_dir(&in_the_way).unwrap();
+    let (code, _, stderr) = cli(&[text(&project), text(&in_the_way)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cannot write"), "{stderr}");
+    assert_eq!(
+        scene.names(),
+        ["media", "out.wav", "song.purloom", "sources"]
+    );
+    assert!(in_the_way.is_dir());
+}
+
+#[test]
+fn an_unavailable_asset_fails_unless_allowed_but_the_file_is_written() {
+    let mut scene = Scene::new("unavailable");
+    let (good, _) = scene.wav("good.wav", 1, 2_400, 2, 48_000);
+    let (gone, gone_path) = scene.wav("gone.wav", 2, 2_400, 2, 48_000);
+    let (first, second) = (scene.track(), scene.track());
+    scene.clip(first, good, 0, 2_400);
+    scene.clip(second, gone, 0, 2_400);
+    let project = scene.save();
+    fs::remove_file(media_file(&scene, &gone_path)).unwrap();
+    let output = scene.path("out.wav");
+
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("error: asset #"), "{stdout}");
+    assert!(stdout.contains(&gone_path), "{stdout}");
+    assert!(stdout.contains("missing"), "{stdout}");
+    assert!(!stdout.contains("not audible"), "{stdout}");
+    assert!(stderr.contains("1 audible error"), "{stderr}");
+    let strict = fs::read(&output).unwrap();
+    assert_eq!(WavReader::new(&strict[..]).unwrap().spec().frames, 2_400);
+
+    fs::remove_file(&output).unwrap();
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output), "--allow-unavailable"]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert!(stdout.contains("error: asset #"), "{stdout}");
+    assert!(fs::read(&output).unwrap() == strict);
+}
+
+#[test]
+fn an_unavailable_asset_on_a_muted_track_is_listed_but_does_not_fail() {
+    let mut scene = Scene::new("muted");
+    let (good, _) = scene.wav("good.wav", 1, 2_400, 2, 48_000);
+    let (gone, gone_path) = scene.wav("gone.wav", 2, 2_400, 2, 48_000);
+    let (audible, quiet) = (scene.track(), scene.track());
+    scene.clip(audible, good, 0, 2_400);
+    scene.clip(quiet, gone, 0, 2_400);
+    scene.mute(quiet);
+    let project = scene.save();
+    fs::remove_file(media_file(&scene, &gone_path)).unwrap();
+    let output = scene.path("out.wav");
+
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert!(stdout.contains("error: asset #"), "{stdout}");
+    assert!(stdout.contains("(not audible)"), "{stdout}");
+
+    scene.clip(audible, gone, 100, 1_000);
+    scene.save();
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(!stdout.contains("(not audible)"), "{stdout}");
+    assert!(stderr.contains("1 audible error"), "{stderr}");
+}
+
+#[test]
+fn nothing_to_export_still_names_the_unavailable_assets() {
+    let mut scene = Scene::new("lost");
+    let (gone, gone_path) = scene.wav("gone.wav", 2, 2_400, 2, 48_000);
+    let track = scene.track();
+    scene.clip(track, gone, 0, 2_400);
+    let project = scene.save();
+    fs::remove_file(media_file(&scene, &gone_path)).unwrap();
+    let output = scene.path("out.wav");
+    let (code, _, stderr) = cli(&[text(&project), text(&output)]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("nothing to export"), "{stderr}");
+    assert!(stderr.contains(&gone_path), "{stderr}");
+    assert!(stderr.contains("missing"), "{stderr}");
+    assert!(!output.exists());
+}
+
+#[test]
+fn the_output_may_not_replace_the_project_or_one_of_its_audio_files() {
+    let mut scene = Scene::new("clobber");
+    let (asset, rel_path) = scene.wav("a.wav", 1, 2_400, 2, 48_000);
+    let track = scene.track();
+    scene.clip(track, asset, 0, 2_400);
+    let project = scene.save();
+    let project_bytes = fs::read(&project).unwrap();
+    let audio = media_file(&scene, &rel_path);
+    let audio_bytes = fs::read(&audio).unwrap();
+
+    let (code, _, stderr) = cli(&[text(&project), text(&project)]);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("is the project file"), "{stderr}");
+    let (code, _, stderr) = cli(&[text(&project), text(&audio)]);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("is the audio file of asset"), "{stderr}");
+    assert_eq!(fs::read(&project).unwrap(), project_bytes);
+    assert_eq!(fs::read(&audio).unwrap(), audio_bytes);
+    assert!(scene.names().iter().all(|name| !name.ends_with(".partial")));
+}
+
+#[test]
+fn a_relative_project_path_uses_its_own_folder_as_the_media_root() {
+    let (scene, _) = simple("relative");
+    let binary = env!("CARGO_BIN_EXE_purloom");
+    let output = Process::new(binary)
+        .current_dir(&scene.dir)
+        .args(["export", "song.purloom", "out.wav", "--format", "16"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let written = fs::read(scene.path("out.wav")).unwrap();
+    let expected = scene.library_bytes(ExportSettings {
+        format: OutputFormat::Pcm16,
+        ..ExportSettings::default()
+    });
+    assert!(written == expected);
+}
+
+#[test]
+fn the_binary_reports_usage_and_failures_with_the_documented_exit_codes() {
+    let (scene, project) = simple("binary");
+    let binary = env!("CARGO_BIN_EXE_purloom");
+    let run = |args: &[&str]| Process::new(binary).args(args).output().unwrap();
+
+    let output = scene.path("out.wav");
+    let done = run(&["export", text(&project), text(&output)]);
+    assert_eq!(done.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&done.stdout).contains("2400 frames"));
+    assert!(output.exists());
+
+    let bad_rate = run(&["export", text(&project), text(&output), "--rate", "12345"]);
+    assert_eq!(bad_rate.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_rate.stderr).contains("not an export rate"));
+
+    let no_arguments = run(&["export"]);
+    assert_eq!(no_arguments.status.code(), Some(2));
+
+    let missing = scene.path("none.purloom");
+    let failed = run(&["export", text(&missing), text(&output)]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot open"));
+
+    let unknown = run(&["bounce"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    let usage = String::from_utf8_lossy(&unknown.stderr);
+    assert!(usage.contains("export <project> <out.wav>"), "{usage}");
+    assert!(usage.contains("demo <output-dir>"), "{usage}");
+}

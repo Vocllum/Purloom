@@ -1,6 +1,7 @@
 mod chain_state;
 mod compile;
 mod demo;
+mod export;
 mod picture;
 #[cfg(windows)]
 mod shell;
@@ -11,6 +12,7 @@ mod wav;
 pub use chain_state::apply_chain_action;
 pub use compile::compile;
 pub use demo::{write_demo, DemoError, DemoReport};
+pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use picture::paint;
 #[cfg(windows)]
 pub use shell::{run_window, ShellError};

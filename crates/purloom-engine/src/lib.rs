@@ -1,6 +1,7 @@
 mod bus;
 mod compile;
 mod engine;
+mod export;
 mod mix;
 mod offline;
 mod plan;
@@ -13,6 +14,10 @@ pub use compile::{
     Placement, Severity, Subject,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
+pub use export::{
+    audible_errors, export_project, ExportError, ExportRange, ExportRate, ExportReport,
+    ExportSettings, Tail, EXPORT_RATES,
+};
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
 pub use plan::{
@@ -20,6 +25,7 @@ pub use plan::{
     MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
 };
 pub use processor::{ProcessStats, Processor};
+pub use purloom_devices::ModuleRegistry;
 
 #[cfg(windows)]
 pub mod wasapi {}

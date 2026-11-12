@@ -17,11 +17,17 @@ const FORMATS: [OutputFormat; 3] = [
     OutputFormat::Float32,
 ];
 
-fn header_len(format: OutputFormat) -> usize {
-    match format {
-        OutputFormat::Float32 => 56,
-        OutputFormat::Pcm16 | OutputFormat::Pcm24 => 44,
+fn header_len(format: OutputFormat, channels: u16) -> usize {
+    match (format, channels > 2) {
+        (OutputFormat::Float32, false) => 58,
+        (OutputFormat::Float32, true) => 80,
+        (_, false) => 44,
+        (_, true) => 68,
     }
+}
+
+fn riff_overhead(format: OutputFormat, channels: u16) -> u64 {
+    header_len(format, channels) as u64 - 8
 }
 
 fn sample_bytes(format: OutputFormat) -> usize {
@@ -192,6 +198,10 @@ impl Write for LimitedSink {
     }
 }
 
+const EXTENSIBLE_GUID_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 struct HeaderCase {
     format: OutputFormat,
     channels: u16,
@@ -293,16 +303,17 @@ fn header_cases() -> Vec<HeaderCase> {
             frames: 4,
             header: join(&[
                 b"RIFF",
-                &le32(64),
+                &le32(66),
                 b"WAVE",
                 b"fmt ",
-                &le32(16),
+                &le32(18),
                 &le16(3),
                 &le16(1),
                 &le32(48_000),
                 &le32(192_000),
                 &le16(4),
                 &le16(32),
+                &le16(0),
                 b"fact",
                 &le32(4),
                 &le32(4),
@@ -317,21 +328,129 @@ fn header_cases() -> Vec<HeaderCase> {
             frames: 7,
             header: join(&[
                 b"RIFF",
-                &le32(104),
+                &le32(106),
                 b"WAVE",
                 b"fmt ",
-                &le32(16),
+                &le32(18),
                 &le16(3),
                 &le16(2),
                 &le32(192_000),
                 &le32(1_536_000),
                 &le16(8),
                 &le16(32),
+                &le16(0),
                 b"fact",
                 &le32(4),
                 &le32(7),
                 b"data",
                 &le32(56),
+            ]),
+        },
+        HeaderCase {
+            format: OutputFormat::Pcm16,
+            channels: 3,
+            rate: 44_100,
+            frames: 2,
+            header: join(&[
+                b"RIFF",
+                &le32(72),
+                b"WAVE",
+                b"fmt ",
+                &le32(40),
+                &le16(0xFFFE),
+                &le16(3),
+                &le32(44_100),
+                &le32(264_600),
+                &le16(6),
+                &le16(16),
+                &le16(22),
+                &le16(16),
+                &le32(0),
+                &le16(1),
+                &EXTENSIBLE_GUID_TAIL,
+                b"data",
+                &le32(12),
+            ]),
+        },
+        HeaderCase {
+            format: OutputFormat::Pcm24,
+            channels: 6,
+            rate: 96_000,
+            frames: 3,
+            header: join(&[
+                b"RIFF",
+                &le32(114),
+                b"WAVE",
+                b"fmt ",
+                &le32(40),
+                &le16(0xFFFE),
+                &le16(6),
+                &le32(96_000),
+                &le32(1_728_000),
+                &le16(18),
+                &le16(24),
+                &le16(22),
+                &le16(24),
+                &le32(0),
+                &le16(1),
+                &EXTENSIBLE_GUID_TAIL,
+                b"data",
+                &le32(54),
+            ]),
+        },
+        HeaderCase {
+            format: OutputFormat::Float32,
+            channels: 8,
+            rate: 48_000,
+            frames: 2,
+            header: join(&[
+                b"RIFF",
+                &le32(136),
+                b"WAVE",
+                b"fmt ",
+                &le32(40),
+                &le16(0xFFFE),
+                &le16(8),
+                &le32(48_000),
+                &le32(1_536_000),
+                &le16(32),
+                &le16(32),
+                &le16(22),
+                &le16(32),
+                &le32(0),
+                &le16(3),
+                &EXTENSIBLE_GUID_TAIL,
+                b"fact",
+                &le32(4),
+                &le32(2),
+                b"data",
+                &le32(64),
+            ]),
+        },
+        HeaderCase {
+            format: OutputFormat::Pcm16,
+            channels: 128,
+            rate: 192_000,
+            frames: 1,
+            header: join(&[
+                b"RIFF",
+                &le32(316),
+                b"WAVE",
+                b"fmt ",
+                &le32(40),
+                &le16(0xFFFE),
+                &le16(128),
+                &le32(192_000),
+                &le32(49_152_000),
+                &le16(256),
+                &le16(16),
+                &le16(22),
+                &le16(16),
+                &le32(0),
+                &le16(1),
+                &EXTENSIBLE_GUID_TAIL,
+                b"data",
+                &le32(256),
             ]),
         },
     ]
@@ -350,7 +469,7 @@ fn headers_match_the_riff_layout_byte_for_byte() {
         let samples = vec![0.0; frames as usize * usize::from(channels)];
         let (bytes, report) = write_whole(format, Dither::None, rate, channels, &samples);
         let label = format!("{format:?} x{channels} at {rate} Hz");
-        assert_eq!(header.len(), header_len(format), "{label}");
+        assert_eq!(header.len(), header_len(format, channels), "{label}");
         assert_eq!(
             bytes.len(),
             header.len() + frames as usize * usize::from(channels) * sample_bytes(format),
@@ -381,6 +500,230 @@ fn the_header_is_written_by_new_before_any_audio() {
         assert_eq!(sink.bytes(), case.header, "{:?}", case.format);
         drop(writer);
     }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
+}
+
+#[test]
+fn the_float_header_puts_fact_data_and_payload_at_the_documented_offsets() {
+    let samples = [0.5f32, -0.25, 0.125, 1.5, -2.0, 0.0];
+    for channels in [1u16, 2] {
+        let frames = samples.len() / usize::from(channels);
+        let data = samples.len() * 4;
+        let (bytes, _) = write_whole(
+            OutputFormat::Float32,
+            Dither::None,
+            48_000,
+            channels,
+            &samples,
+        );
+        assert_eq!(bytes.len(), 58 + data, "x{channels}");
+        assert_eq!(u32_at(&bytes, 4) as usize, 50 + data, "x{channels}");
+        assert_eq!(u32_at(&bytes, 16), 18, "x{channels}");
+        assert_eq!(u16_at(&bytes, 20), 3, "x{channels}");
+        assert_eq!(u16_at(&bytes, 36), 0, "x{channels}");
+        assert_eq!(&bytes[38..42], b"fact", "x{channels}");
+        assert_eq!(u32_at(&bytes, 42), 4, "x{channels}");
+        assert_eq!(u32_at(&bytes, 46) as usize, frames, "x{channels}");
+        assert_eq!(&bytes[50..54], b"data", "x{channels}");
+        assert_eq!(u32_at(&bytes, 54) as usize, data, "x{channels}");
+        assert_eq!(&bytes[58..62], &0.5f32.to_le_bytes(), "x{channels}");
+    }
+}
+
+#[test]
+fn pcm_headers_stay_at_forty_four_bytes_without_fact_or_extension() {
+    for format in [OutputFormat::Pcm16, OutputFormat::Pcm24] {
+        for channels in [1u16, 2] {
+            let (bytes, _) = write_whole(format, Dither::None, 44_100, channels, &[0.5; 4]);
+            assert_eq!(u32_at(&bytes, 16), 16, "{format:?} x{channels}");
+            assert_eq!(&bytes[36..40], b"data", "{format:?} x{channels}");
+            assert!(!bytes.windows(4).any(|window| window == b"fact"));
+        }
+    }
+}
+
+#[test]
+fn more_than_two_channels_use_extensible_with_an_empty_channel_mask() {
+    for format in FORMATS {
+        let (tag, container_bits) = match format {
+            OutputFormat::Pcm16 => (1, 16),
+            OutputFormat::Pcm24 => (1, 24),
+            OutputFormat::Float32 => (3, 32),
+        };
+        for channels in [3u16, 4, 6, 8, MAX_CHANNELS] {
+            let label = format!("{format:?} x{channels}");
+            let samples = vec![0.0; usize::from(channels) * 2];
+            let (bytes, _) = write_whole(format, Dither::None, 48_000, channels, &samples);
+            assert_eq!(u32_at(&bytes, 16), 40, "{label}");
+            assert_eq!(u16_at(&bytes, 20), 0xFFFE, "{label}");
+            assert_eq!(u16_at(&bytes, 22), channels, "{label}");
+            assert_eq!(u16_at(&bytes, 34), container_bits, "{label}");
+            assert_eq!(u16_at(&bytes, 36), 22, "{label}");
+            assert_eq!(u16_at(&bytes, 38), container_bits, "{label}");
+            assert_eq!(u32_at(&bytes, 40), 0, "{label}");
+            assert_eq!(u16_at(&bytes, 44), tag, "{label}");
+            assert_eq!(&bytes[46..60], EXTENSIBLE_GUID_TAIL.as_slice(), "{label}");
+            let data_tag_at = if format == OutputFormat::Float32 {
+                assert_eq!(&bytes[60..64], b"fact", "{label}");
+                assert_eq!(u32_at(&bytes, 68), 2, "{label}");
+                72
+            } else {
+                60
+            };
+            assert_eq!(&bytes[data_tag_at..data_tag_at + 4], b"data", "{label}");
+            assert_eq!(header_len(format, channels), data_tag_at + 8, "{label}");
+        }
+    }
+}
+
+#[test]
+fn two_channels_and_fewer_never_use_the_extensible_tag() {
+    for format in FORMATS {
+        for channels in [1u16, 2] {
+            let (bytes, _) = write_whole(format, Dither::None, 48_000, channels, &[0.0; 4]);
+            let expected = if format == OutputFormat::Float32 {
+                3
+            } else {
+                1
+            };
+            assert_eq!(u16_at(&bytes, 20), expected, "{format:?} x{channels}");
+        }
+    }
+}
+
+#[test]
+fn an_odd_extensible_data_length_is_padded_inside_the_riff_length() {
+    let (bytes, _) = write_whole(
+        OutputFormat::Pcm24,
+        Dither::None,
+        48_000,
+        3,
+        &[0.25, -0.5, 0.75],
+    );
+    assert_eq!(bytes.len(), 68 + 9 + 1);
+    assert_eq!(u32_at(&bytes, 4), 60 + 9 + 1);
+    assert_eq!(u32_at(&bytes, 64), 9);
+    assert_eq!(bytes[77], 0);
+    assert_eq!(
+        i24_codes(&bytes[68..77]),
+        [2_097_152, -4_194_304, 6_291_456]
+    );
+    assert_eq!(decode(&bytes).1, [0.25, -0.5, 0.75]);
+}
+
+fn write_from(
+    format: OutputFormat,
+    channels: u16,
+    samples: &[f32],
+    origin: u64,
+    chunk_frames: usize,
+) -> Vec<u8> {
+    let frames = (samples.len() / usize::from(channels)) as u64;
+    let mut out = Vec::new();
+    let mut writer = WavWriter::new(&mut out, 48_000, channels, format, Dither::Tpdf, frames)
+        .unwrap()
+        .with_dither_origin(origin);
+    for chunk in samples.chunks(chunk_frames.max(1) * usize::from(channels)) {
+        writer.write_frames(chunk).unwrap();
+    }
+    writer.finish().unwrap();
+    out
+}
+
+#[test]
+fn two_partial_files_joined_equal_the_full_dithered_file_sample_for_sample() {
+    let frames = 9_001usize;
+    let samples = signal(frames, 2, 21);
+    for format in [OutputFormat::Pcm16, OutputFormat::Pcm24] {
+        let full = write_from(format, 2, &samples, 0, frames);
+        let header = header_len(format, 2);
+        for split in [1usize, 7, 1_000, 4_095, 4_096, 4_097, 9_000] {
+            let first = write_from(format, 2, &samples[..split * 2], 0, 4_096);
+            let second = write_from(format, 2, &samples[split * 2..], split as u64, 4_096);
+            let joined = [&first[header..], &second[header..]].concat();
+            assert!(joined == full[header..], "{format:?} split at {split}");
+        }
+    }
+}
+
+#[test]
+fn a_dither_origin_continues_the_pinned_codes_of_the_construction() {
+    let n16: [i32; 32] = [
+        -2000, -692, 616, 1924, -769, 539, 1847, -846, 462, 1770, -923, 385, 1693, -1000, 308,
+        1616, -1077, 231, 1539, -1154, 154, 1462, -1231, 77, 1385, -1308, 0, 1308, -1385, -77,
+        1231, -1462,
+    ];
+    let codes16: [i32; 32] = [
+        -1000, -346, 308, 963, -385, 270, 923, -422, 231, 885, -462, 193, 846, -501, 155, 808,
+        -539, 116, 769, -577, 77, 730, -615, 38, 693, -654, 0, 654, -692, -39, 616, -731,
+    ];
+    let samples: Vec<f32> = n16.iter().map(|&n| n as f32 / 65_536.0).collect();
+    let header = header_len(OutputFormat::Pcm16, 2);
+    let second_half = write_from(OutputFormat::Pcm16, 2, &samples[16..], 8, 1_000);
+    assert_eq!(i16_codes(&second_half[header..]), codes16[16..]);
+    let from_zero = write_from(OutputFormat::Pcm16, 2, &samples[16..], 0, 1_000);
+    assert_ne!(i16_codes(&from_zero[header..]), codes16[16..]);
+}
+
+#[test]
+fn the_dither_origin_survives_every_chunking_of_the_writes() {
+    let samples = signal(10_007, 2, 5);
+    let whole = write_from(OutputFormat::Pcm16, 2, &samples, 12_345, 10_007);
+    for chunk_frames in [1usize, 2, 7, 480, 4_095, 4_096, 4_097] {
+        let chunked = write_from(OutputFormat::Pcm16, 2, &samples, 12_345, chunk_frames);
+        assert!(chunked == whole, "chunk {chunk_frames}");
+    }
+    let unshifted = write_from(OutputFormat::Pcm16, 2, &samples, 0, 10_007);
+    assert!(unshifted != whole);
+}
+
+#[test]
+fn the_dither_counter_wraps_at_the_end_of_the_u64_range_without_panicking() {
+    let samples = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let header = header_len(OutputFormat::Pcm16, 2);
+    let wrapped = write_from(OutputFormat::Pcm16, 2, &samples, u64::MAX, 3);
+    let from_zero = write_from(OutputFormat::Pcm16, 2, &samples[..4], 0, 3);
+    assert_eq!(
+        i16_codes(&wrapped[header + 4..]),
+        i16_codes(&from_zero[header..])
+    );
+}
+
+#[test]
+fn the_dither_origin_changes_nothing_without_dither_and_in_float() {
+    let samples = signal(2_000, 2, 8);
+    for format in FORMATS {
+        let plain = |origin: u64| {
+            let mut out = Vec::new();
+            let mut writer = WavWriter::new(&mut out, 48_000, 2, format, Dither::None, 2_000)
+                .unwrap()
+                .with_dither_origin(origin);
+            writer.write_frames(&samples).unwrap();
+            writer.finish().unwrap();
+            out
+        };
+        assert!(plain(0) == plain(777), "{format:?}");
+    }
+    let float_dithered = |origin: u64| {
+        let mut out = Vec::new();
+        let mut writer = WavWriter::new(
+            &mut out,
+            48_000,
+            2,
+            OutputFormat::Float32,
+            Dither::Tpdf,
+            2_000,
+        )
+        .unwrap()
+        .with_dither_origin(origin);
+        writer.write_frames(&samples).unwrap();
+        writer.finish().unwrap();
+        out
+    };
+    assert!(float_dithered(0) == float_dithered(777));
 }
 
 #[test]
@@ -698,7 +1041,7 @@ fn non_finite_samples_are_written_as_silence_and_counted() {
     ];
     for format in FORMATS {
         let (bytes, report) = write_whole(format, Dither::None, 48_000, 1, &samples);
-        let header = header_len(format);
+        let header = header_len(format, 1);
         let width = sample_bytes(format);
         let silence = vec![0u8; 7 * width];
         assert_eq!(
@@ -720,7 +1063,7 @@ fn non_finite_samples_are_written_as_silence_and_counted() {
 fn negative_zero_is_normalised_without_being_counted() {
     for format in FORMATS {
         let (bytes, report) = write_whole(format, Dither::None, 48_000, 2, &[-0.0, 0.0]);
-        let header = header_len(format);
+        let header = header_len(format, 2);
         assert!(
             bytes[header..].iter().all(|&byte| byte == 0),
             "{format:?} {:?}",
@@ -1028,7 +1371,7 @@ fn zero_length_and_empty_chunks_are_harmless() {
                 sanitized: 0
             }
         );
-        assert_eq!(out.len(), header_len(format));
+        assert_eq!(out.len(), header_len(format, 2));
         let (spec, decoded) = decode(&out);
         assert_eq!((spec.frames, decoded.len()), (0, 0));
     }
@@ -1061,15 +1404,15 @@ fn boundary_cases() -> Vec<BoundaryCase> {
     let table: [(OutputFormat, u16, u64); 12] = [
         (OutputFormat::Pcm16, 1, 2_147_483_629),
         (OutputFormat::Pcm16, 2, 1_073_741_814),
-        (OutputFormat::Pcm16, 3, 715_827_876),
+        (OutputFormat::Pcm16, 3, 715_827_872),
         (OutputFormat::Pcm16, 128, 16_777_215),
         (OutputFormat::Pcm24, 1, 1_431_655_752),
         (OutputFormat::Pcm24, 2, 715_827_876),
-        (OutputFormat::Pcm24, 3, 477_218_584),
+        (OutputFormat::Pcm24, 3, 477_218_581),
         (OutputFormat::Pcm24, 128, 11_184_810),
         (OutputFormat::Float32, 1, 1_073_741_811),
         (OutputFormat::Float32, 2, 536_870_905),
-        (OutputFormat::Float32, 3, 357_913_937),
+        (OutputFormat::Float32, 3, 357_913_935),
         (OutputFormat::Float32, 128, 8_388_607),
     ];
     table
@@ -1128,12 +1471,8 @@ fn the_largest_declared_length_is_written_without_wrapping() {
         let header = sink.bytes();
         let data = case.largest * u64::from(case.channels) * sample_bytes(case.format) as u64;
         let pad = data & 1;
-        let overhead = if case.format == OutputFormat::Float32 {
-            48
-        } else {
-            36
-        };
-        assert_eq!(header.len(), header_len(case.format));
+        let overhead = riff_overhead(case.format, case.channels);
+        assert_eq!(header.len(), header_len(case.format, case.channels));
         assert_eq!(
             u64::from(u32_at(&header, 4)),
             overhead + data + pad,
@@ -1243,7 +1582,7 @@ fn even_data_lengths_get_no_pad_byte() {
         let data = frames * usize::from(channels) * sample_bytes(format);
         assert_eq!(
             bytes.len(),
-            header_len(format) + data,
+            header_len(format, channels) + data,
             "{format:?} x{channels}"
         );
         assert_eq!(
