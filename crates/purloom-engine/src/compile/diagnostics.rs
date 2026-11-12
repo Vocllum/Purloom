@@ -1,0 +1,118 @@
+use std::cmp::Ordering;
+
+use purloom_audio_io::AssetFailure;
+use purloom_core::{AssetId, ClipId, DeviceId, TrackId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Subject {
+    Track(TrackId),
+    Clip(ClipId),
+    Asset(AssetId),
+    Device(DeviceId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    AssetUnavailable(AssetFailure),
+    ChannelsDropped,
+    ClipTooShort,
+    ClipOutOfRange,
+    OverlapDepthExceeded,
+    UnknownModule,
+    UnknownParam(String),
+}
+
+impl DiagnosticKind {
+    pub fn severity(&self) -> Severity {
+        match self {
+            Self::AssetUnavailable(_)
+            | Self::ClipOutOfRange
+            | Self::OverlapDepthExceeded
+            | Self::UnknownModule => Severity::Error,
+            Self::ChannelsDropped | Self::ClipTooShort | Self::UnknownParam(_) => Severity::Warning,
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self {
+            Self::AssetUnavailable(_) => 0,
+            Self::ChannelsDropped => 1,
+            Self::ClipTooShort => 2,
+            Self::ClipOutOfRange => 3,
+            Self::OverlapDepthExceeded => 4,
+            Self::UnknownModule => 5,
+            Self::UnknownParam(_) => 6,
+        }
+    }
+}
+
+impl PartialOrd for DiagnosticKind {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DiagnosticKind {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank()
+            .cmp(&other.rank())
+            .then_with(|| match (self, other) {
+                (Self::AssetUnavailable(a), Self::AssetUnavailable(b)) => failure_order(a, b),
+                (Self::UnknownParam(a), Self::UnknownParam(b)) => a.cmp(b),
+                _ => Ordering::Equal,
+            })
+    }
+}
+
+fn failure_rank(failure: &AssetFailure) -> u8 {
+    match failure {
+        AssetFailure::Missing => 0,
+        AssetFailure::Unreadable(_) => 1,
+        AssetFailure::Changed => 2,
+        AssetFailure::TooLarge { .. } => 3,
+        AssetFailure::NotLoaded => 4,
+    }
+}
+
+fn failure_order(a: &AssetFailure, b: &AssetFailure) -> Ordering {
+    failure_rank(a)
+        .cmp(&failure_rank(b))
+        .then_with(|| match (a, b) {
+            (AssetFailure::Unreadable(a), AssetFailure::Unreadable(b)) => a.cmp(b),
+            (
+                AssetFailure::TooLarge { needed, budget },
+                AssetFailure::TooLarge {
+                    needed: other_needed,
+                    budget: other_budget,
+                },
+            ) => (needed, budget).cmp(&(other_needed, other_budget)),
+            _ => Ordering::Equal,
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub subject: Subject,
+    pub kind: DiagnosticKind,
+}
+
+impl Diagnostic {
+    pub fn new(subject: Subject, kind: DiagnosticKind) -> Self {
+        Self {
+            severity: kind.severity(),
+            subject,
+            kind,
+        }
+    }
+}
+
+pub(crate) fn sort(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|a, b| a.subject.cmp(&b.subject).then_with(|| a.kind.cmp(&b.kind)));
+}

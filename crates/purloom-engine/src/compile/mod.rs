@@ -1,0 +1,239 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
+use purloom_core::{Asset, AssetId, Project, RateMap, Track};
+use purloom_devices::ModuleRegistry;
+
+use crate::mix::{audible, bus_target};
+use crate::plan::{PlanBus, PlanClip, MAX_ENGINE_RATE, MIN_ENGINE_RATE};
+use crate::RenderPlan;
+
+mod chain;
+mod diagnostics;
+mod overlap;
+mod time;
+
+pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
+pub use time::{place_clip, Placement};
+
+const MAX_TAIL_SECONDS: u64 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    Rate(u32),
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rate(rate) => write!(
+                f,
+                "the engine rate {rate} Hz is outside {MIN_ENGINE_RATE} to {MAX_ENGINE_RATE} Hz"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+#[derive(Debug)]
+pub struct Compiled {
+    pub plan: RenderPlan,
+    pub diagnostics: Vec<Diagnostic>,
+    pub content_end: i64,
+    pub tail_frames: u64,
+}
+
+/// Loads the audio of every asset that a clip uses, none evicting another; failures stay in the store.
+pub fn prepare_assets(
+    project: &Project,
+    store: &mut AssetStore,
+    rate: u32,
+) -> Result<(), CompileError> {
+    check_rate(rate)?;
+    let used: BTreeSet<AssetId> = project.clips().values().map(|clip| clip.asset).collect();
+    let held: Vec<Arc<Pcm>> = used
+        .into_iter()
+        .filter_map(|id| project.assets().get(&id))
+        .filter_map(|asset| store.ensure(asset, rate).ok())
+        .collect();
+    drop(held);
+    Ok(())
+}
+
+/// A pure function of the project, the store's contents, the registry and the rate; reads no disk.
+pub fn compile(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+) -> Result<Compiled, CompileError> {
+    check_rate(rate)?;
+    let view = project
+        .tempo_map()
+        .at_rate(rate)
+        .map_err(|_| CompileError::Rate(rate))?;
+    let any_solo = project.tracks().iter().any(|track| track.mix.solo);
+    let mut sources = Sources {
+        project,
+        store,
+        rate,
+        resolved: BTreeMap::new(),
+    };
+    let mut diagnostics = Vec::new();
+    let mut buses = Vec::with_capacity(project.tracks().len());
+    let (mut content_end, mut tail) = (0_i64, 0_u64);
+    for track in project.tracks() {
+        let placed = place_track(project, track, &view, &mut sources, &mut diagnostics);
+        let chain = chain::build(track, registry, rate, &mut diagnostics);
+        let heard = audible(any_solo, track.mix.solo, track.mix.mute);
+        if heard {
+            content_end = content_end.max(placed.end);
+            tail = tail.max(chain.tail);
+        }
+        let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
+        buses.push(
+            PlanBus::new(track.id.0, placed.clips, chain.effects, target)
+                .expect("every clip of the bus was checked against its audio and the timeline"),
+        );
+    }
+    let plan = RenderPlan::empty()
+        .with_buses(rate, buses)
+        .expect("the rate was checked and every track gives one bus with its own id");
+    diagnostics::sort(&mut diagnostics);
+    Ok(Compiled {
+        plan,
+        diagnostics,
+        content_end,
+        tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
+    })
+}
+
+fn check_rate(rate: u32) -> Result<(), CompileError> {
+    if (MIN_ENGINE_RATE..=MAX_ENGINE_RATE).contains(&rate) {
+        Ok(())
+    } else {
+        Err(CompileError::Rate(rate))
+    }
+}
+
+fn available_frames(pcm: &Pcm) -> u64 {
+    match pcm.channels {
+        1 | 2 => pcm
+            .frames
+            .min((pcm.samples.len() / usize::from(pcm.channels)) as u64),
+        _ => 0,
+    }
+}
+
+struct Source<'a> {
+    asset: &'a Asset,
+    pcm: Arc<Pcm>,
+}
+
+struct Sources<'a> {
+    project: &'a Project,
+    store: &'a AssetStore,
+    rate: u32,
+    resolved: BTreeMap<AssetId, Option<Source<'a>>>,
+}
+
+impl<'a> Sources<'a> {
+    fn resolve(&mut self, id: AssetId, diagnostics: &mut Vec<Diagnostic>) -> Option<&Source<'a>> {
+        let (project, store, rate) = (self.project, self.store, self.rate);
+        self.resolved
+            .entry(id)
+            .or_insert_with(|| load(project, store, rate, id, diagnostics))
+            .as_ref()
+    }
+}
+
+fn load<'a>(
+    project: &'a Project,
+    store: &AssetStore,
+    rate: u32,
+    id: AssetId,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Source<'a>> {
+    let unavailable = |failure| {
+        Diagnostic::new(
+            Subject::Asset(id),
+            DiagnosticKind::AssetUnavailable(failure),
+        )
+    };
+    let Some(asset) = project.assets().get(&id) else {
+        diagnostics.push(unavailable(AssetFailure::Missing));
+        return None;
+    };
+    match store.get(asset, rate) {
+        Ok(pcm) => {
+            if channels_dropped(asset) {
+                diagnostics.push(Diagnostic::new(
+                    Subject::Asset(id),
+                    DiagnosticKind::ChannelsDropped,
+                ));
+            }
+            Some(Source { asset, pcm })
+        }
+        Err(failure) => {
+            diagnostics.push(unavailable(failure));
+            None
+        }
+    }
+}
+
+struct Placed {
+    clips: Vec<PlanClip>,
+    end: i64,
+}
+
+fn place_track(
+    project: &Project,
+    track: &Track,
+    view: &RateMap,
+    sources: &mut Sources<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Placed {
+    let mut layers = overlap::Layers::new();
+    let mut placed = Placed {
+        clips: Vec::new(),
+        end: 0,
+    };
+    for clip in project.clips_on_track(track.id) {
+        let Some(source) = sources.resolve(clip.asset, diagnostics) else {
+            continue;
+        };
+        let subject = Subject::Clip(clip.id);
+        let slice = time::place_clip(
+            view,
+            clip,
+            source.asset.sample_rate,
+            available_frames(&source.pcm),
+        );
+        let slice = match slice {
+            Ok(slice) => slice,
+            Err(kind) => {
+                diagnostics.push(Diagnostic::new(subject, kind));
+                continue;
+            }
+        };
+        let end = slice.start + slice.frames as i64;
+        if !layers.admit(slice.start, end) {
+            diagnostics.push(Diagnostic::new(
+                subject,
+                DiagnosticKind::OverlapDepthExceeded,
+            ));
+            continue;
+        }
+        placed.end = placed.end.max(end);
+        placed.clips.push(PlanClip {
+            pcm: Arc::clone(&source.pcm),
+            start: slice.start,
+            pcm_start: slice.pcm_start,
+            frames: slice.frames,
+        });
+    }
+    placed
+}
