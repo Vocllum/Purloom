@@ -12,7 +12,7 @@ pub enum AssetStatus {
     HashMismatch,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OpenedProject {
     pub project: Project,
     pub asset_statuses: BTreeMap<AssetId, AssetStatus>,

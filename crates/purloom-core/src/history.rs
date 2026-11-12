@@ -172,23 +172,25 @@ impl History {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Tick;
 
     #[test]
     fn consecutive_moves_in_an_open_group_keep_first_inverse_and_last_forward() {
         let mut project = Project::new();
         let asset = project
-            .add_asset("audio/source.wav", "a".repeat(64), 1, 1_000)
+            .add_asset("audio/source.wav", "a".repeat(64), 1, 48_000, 1_000)
             .unwrap();
         let first = project.add_track("First").unwrap();
         let second = project.add_track("Second").unwrap();
-        let clip = project.add_clip(first, asset, 10, 20, 30).unwrap();
+        let clip = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
         let before = crate::save_to_string(&project);
         let mut history = History::new();
         history.begin_group().unwrap();
-        for (track, start) in [(second, 40), (first, 50), (second, 60)] {
+        for (track, start) in [(second, Tick(40)), (first, Tick(50)), (second, Tick(60))] {
             history
                 .do_(
                     &mut project,
@@ -213,11 +215,11 @@ mod tests {
     fn another_clip_or_trim_breaks_a_move_coalescing_run() {
         let mut project = Project::new();
         let asset = project
-            .add_asset("audio/source.wav", "a".repeat(64), 1, 1_000)
+            .add_asset("audio/source.wav", "a".repeat(64), 1, 48_000, 1_000)
             .unwrap();
         let track = project.add_track("Main").unwrap();
-        let first = project.add_clip(track, asset, 10, 20, 30).unwrap();
-        let second = project.add_clip(track, asset, 40, 50, 60).unwrap();
+        let first = project.add_clip(track, asset, Tick(10), 20, 30).unwrap();
+        let second = project.add_clip(track, asset, Tick(40), 50, 60).unwrap();
         let before = crate::save_to_string(&project);
         let mut history = History::new();
         history.begin_group().unwrap();
@@ -225,38 +227,38 @@ mod tests {
             Command::MoveClip {
                 id: first,
                 track,
-                start: 100,
+                start: Tick(100),
             },
             Command::MoveClip {
                 id: first,
                 track,
-                start: 200,
+                start: Tick(200),
             },
             Command::MoveClip {
                 id: second,
                 track,
-                start: 300,
+                start: Tick(300),
             },
             Command::MoveClip {
                 id: first,
                 track,
-                start: 400,
+                start: Tick(400),
             },
             Command::TrimClip {
                 id: first,
-                start: 500,
-                src_offset: 600,
-                length: 100,
+                start: Tick(500),
+                source_offset: 600,
+                source_frames: 100,
             },
             Command::MoveClip {
                 id: first,
                 track,
-                start: 700,
+                start: Tick(700),
             },
             Command::MoveClip {
                 id: first,
                 track,
-                start: 800,
+                start: Tick(800),
             },
         ] {
             history.do_(&mut project, command).unwrap();
@@ -269,6 +271,7 @@ mod tests {
         history.redo(&mut project).unwrap();
         assert_eq!(crate::save_to_string(&project), after);
     }
+
     #[test]
     fn save_point_at_oldest_reachable_state_stays_clean_after_eviction() {
         let mut project = Project::new();

@@ -10,6 +10,7 @@ const SUBFORMAT_GUID_TAIL: [u8; 14] = [
 ];
 const FMT_EXTENSIBLE_BYTES: u32 = 40;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const CHUNK_FRAMES: usize = 4_096;
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
 pub const MAX_CHANNELS: u16 = 128;
@@ -103,6 +104,20 @@ impl<R: Read> WavReader<R> {
 
     pub fn spec(&self) -> WavSpec {
         self.spec
+    }
+
+    pub(crate) fn stream(&mut self, mut sink: impl FnMut(&[f32]) -> Result<()>) -> Result<u64> {
+        let channels = usize::from(self.spec.channels);
+        let mut buffer = vec![0.0; CHUNK_FRAMES * channels];
+        let mut emitted = 0;
+        loop {
+            let frames = self.read_frames(&mut buffer)?;
+            if frames == 0 {
+                return Ok(emitted);
+            }
+            sink(&buffer[..frames * channels])?;
+            emitted += frames as u64;
+        }
     }
 
     /// Fills `out` with interleaved samples; returns frames written, 0 at the end of data.

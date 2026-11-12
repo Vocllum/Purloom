@@ -2,7 +2,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use purloom_canvas::CanvasError;
-use purloom_core::SAMPLE_RATE;
 use purloom_engine::{render_offline, EngineConfig, EngineError, PlanError};
 use purloom_gfx::{rasterize, RasterError};
 
@@ -12,6 +11,7 @@ const PICTURE_WIDTH: u32 = 1_600;
 const PICTURE_HEIGHT: u32 = 900;
 const TAIL_SECONDS: u32 = 3;
 const PEAK: f32 = 0.891;
+const SAMPLE_RATE: u32 = 48_000;
 
 #[derive(Debug)]
 pub enum DemoError {
@@ -81,7 +81,7 @@ impl fmt::Display for DemoReport {
 
 pub fn write_demo(dir: &Path) -> Result<DemoReport, DemoError> {
     let sketch = demo_sketch()?;
-    let plan = compile(&sketch)?;
+    let plan = compile(&sketch, &sketch.tempo.at_rate(SAMPLE_RATE)?)?;
     let notes_per_layer = sketch
         .layers
         .iter()

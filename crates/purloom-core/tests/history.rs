@@ -1,10 +1,18 @@
-use purloom_core::{save_to_string, AssetId, ClipId, Command, Error, History, Project, TrackId};
+#[path = "common/naive.rs"]
+mod naive;
+
+use naive::{Model, MAX_TIME};
+use purloom_core::{
+    save_to_string, AssetId, ClipId, Command, DeviceId, Error, History, Meter, MeterMap,
+    ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick, TrackId, TrackMix,
+};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 fn fixture(track_count: usize) -> (Project, AssetId, Vec<TrackId>, Vec<ClipId>) {
     let mut project = Project::new();
     let asset = project
-        .add_asset("audio/source.wav", "a".repeat(64), 2, 10_000)
+        .add_asset("audio/source.wav", "a".repeat(64), 2, 48_000, 10_000)
         .unwrap();
     let tracks: Vec<_> = (0..track_count)
         .map(|index| project.add_track(format!("Track {index}")).unwrap())
@@ -15,7 +23,7 @@ fn fixture(track_count: usize) -> (Project, AssetId, Vec<TrackId>, Vec<ClipId>) 
                 .add_clip(
                     tracks[index % track_count],
                     asset,
-                    index as i64 * 100,
+                    Tick(index as i64 * 100),
                     10,
                     40,
                 )
@@ -26,7 +34,11 @@ fn fixture(track_count: usize) -> (Project, AssetId, Vec<TrackId>, Vec<ClipId>) 
 }
 
 fn move_clip(id: ClipId, track: TrackId, start: i64) -> Command {
-    Command::MoveClip { id, track, start }
+    Command::MoveClip {
+        id,
+        track,
+        start: Tick(start),
+    }
 }
 
 fn with_next_id(serialized: &str, next_id: u64) -> String {
@@ -68,9 +80,9 @@ fn history_restores_bytes_and_tracks_saved_positions_in_both_directions() {
             &mut project,
             Command::TrimClip {
                 id: clips[1],
-                start: 222,
-                src_offset: 333,
-                length: 444,
+                start: Tick(222),
+                source_offset: 333,
+                source_frames: 444,
             },
         )
         .unwrap();
@@ -160,9 +172,9 @@ fn drag_group_restores_first_state_and_redoes_last_state_as_one_step() {
             &mut project,
             Command::TrimClip {
                 id: clips[0],
-                start: 200,
-                src_offset: 300,
-                length: 400,
+                start: Tick(200),
+                source_offset: 300,
+                source_frames: 400,
             },
         )
         .unwrap();
@@ -272,6 +284,7 @@ fn grouped_additions_undo_in_dependency_order_and_redo_original_ids() {
                 rel_path: "audio/source.wav".into(),
                 content_hash: "A".repeat(64),
                 channels: 2,
+                sample_rate: 48_000,
                 frames: 1_000,
             },
         )
@@ -283,9 +296,9 @@ fn grouped_additions_undo_in_dependency_order_and_redo_original_ids() {
             Command::AddClip {
                 track,
                 asset,
-                start: 100,
-                src_offset: 200,
-                length: 300,
+                start: Tick(100),
+                source_offset: 200,
+                source_frames: 300,
             },
         )
         .unwrap();
@@ -337,14 +350,15 @@ fn failed_commands_preserve_bytes_allocator_history_and_redo() {
         move_clip(clips[0], tracks[0], -1),
         Command::TrimClip {
             id: clips[0],
-            start: 0,
-            src_offset: 9_999,
-            length: 2,
+            start: Tick(0),
+            source_offset: 9_999,
+            source_frames: 2,
         },
         Command::AddAsset {
             rel_path: "../source.wav".into(),
             content_hash: "a".repeat(64),
             channels: 1,
+            sample_rate: 48_000,
             frames: 100,
         },
         Command::RemoveClip {
@@ -500,8 +514,6 @@ fn default_limit_keeps_the_latest_thousand_entries() {
     assert_eq!(history.redo_len(), 1_000);
 }
 
-const BYTE_CHECK_EVERY: usize = 8;
-
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -519,14 +531,14 @@ impl SplitMix64 {
 }
 
 struct Snapshot {
-    before: Project,
-    after: Project,
+    before: Model,
+    after: Model,
     before_position: u64,
     after_position: u64,
 }
 
 struct Oracle {
-    project: Project,
+    model: Model,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     group: Option<Snapshot>,
@@ -535,14 +547,12 @@ struct Oracle {
     position: u64,
     next_position: u64,
     saved: Option<u64>,
-    next_id_high_water: u64,
 }
 
 impl Oracle {
-    fn new(project: Project, limit: usize) -> Self {
-        let next_id_high_water = project.next_id();
+    fn new(model: Model, limit: usize) -> Self {
         Self {
-            project,
+            model,
             undo: Vec::new(),
             redo: Vec::new(),
             group: None,
@@ -551,71 +561,25 @@ impl Oracle {
             position: 0,
             next_position: 1,
             saved: Some(0),
-            next_id_high_water,
         }
     }
 
-    fn do_(&mut self, real_before: &Project, command: Command) {
-        let before = self.project.clone();
-        self.project = real_before.clone();
-        if matches!(
-            command,
-            Command::AddTrack { .. } | Command::AddAsset { .. } | Command::AddClip { .. }
-        ) {
-            self.next_id_high_water += 1;
-        }
-        match command {
-            Command::MoveClip { id, track, start } => {
-                self.project.set_clip_position(id, track, start).unwrap();
-            }
-            Command::TrimClip {
-                id,
-                start,
-                src_offset,
-                length,
-            } => self
-                .project
-                .set_clip_trim(id, start, src_offset, length)
-                .unwrap(),
-            Command::RemoveClip { id } => {
-                self.project.remove_clip(id).unwrap();
-            }
-            Command::AddTrack { name } => {
-                self.project.add_track(name).unwrap();
-            }
-            Command::AddAsset {
-                rel_path,
-                content_hash,
-                channels,
-                frames,
-            } => {
-                self.project
-                    .add_asset(rel_path, content_hash, channels, frames)
-                    .unwrap();
-            }
-            Command::AddClip {
-                track,
-                asset,
-                start,
-                src_offset,
-                length,
-            } => {
-                self.project
-                    .add_clip(track, asset, start, src_offset, length)
-                    .unwrap();
-            }
-        }
+    fn do_(&mut self, command: &Command) -> bool {
+        let Some(after) = self.model.apply(command) else {
+            return false;
+        };
+        let before = std::mem::replace(&mut self.model, after);
         let before_position = self.position;
         self.position = self.next_position;
         self.next_position += 1;
         self.redo.clear();
         if let Some(group) = &mut self.group {
-            group.after = self.project.clone();
+            group.after = self.model.clone();
             group.after_position = self.position;
         } else {
             let snapshot = Snapshot {
                 before,
-                after: self.project.clone(),
+                after: self.model.clone(),
                 before_position,
                 after_position: self.position,
             };
@@ -625,6 +589,7 @@ impl Oracle {
                 self.push(snapshot);
             }
         }
+        true
     }
 
     fn push(&mut self, snapshot: Snapshot) {
@@ -649,144 +614,501 @@ impl Oracle {
 
     fn undo(&mut self) -> bool {
         assert!(!self.grouping);
-        if let Some(snapshot) = self.undo.pop() {
-            self.project = snapshot.before.clone();
-            self.position = snapshot.before_position;
-            self.redo.push(snapshot);
-            true
-        } else {
-            false
-        }
+        let Some(snapshot) = self.undo.pop() else {
+            return false;
+        };
+        let next_id = self.model.next_id();
+        self.model = snapshot.before.clone();
+        self.model.set_next_id(next_id);
+        self.position = snapshot.before_position;
+        self.redo.push(snapshot);
+        true
     }
 
     fn redo(&mut self) -> bool {
         assert!(!self.grouping);
-        if let Some(snapshot) = self.redo.pop() {
-            self.project = snapshot.after.clone();
-            self.position = snapshot.after_position;
-            self.push(snapshot);
-            true
-        } else {
-            false
-        }
+        let Some(snapshot) = self.redo.pop() else {
+            return false;
+        };
+        let next_id = self.model.next_id();
+        self.model = snapshot.after.clone();
+        self.model.set_next_id(next_id);
+        self.position = snapshot.after_position;
+        self.push(snapshot);
+        true
     }
 
-    fn check(&self, project: &Project, history: &History, track_count: usize, operation: usize) {
-        if operation % BYTE_CHECK_EVERY == 0 || operation >= 3_000 {
-            assert_eq!(
-                without_next_id(&save_to_string(project)),
-                without_next_id(&save_to_string(&self.project)),
-                "tracks={track_count}, operation={operation}, position={}",
-                self.position
-            );
-        }
+    fn check(&self, project: &Project, history: &History, context: &str) {
+        assert_eq!(
+            save_to_string(project),
+            self.model.render(),
+            "{context}: bytes differ"
+        );
         assert_eq!(
             history.undo_len(),
             self.undo.len() + usize::from(self.group.is_some()),
-            "tracks={track_count}, operation={operation}"
+            "{context}: undo length"
         );
-        assert_eq!(history.redo_len(), self.redo.len());
+        assert_eq!(
+            history.redo_len(),
+            self.redo.len(),
+            "{context}: redo length"
+        );
         assert_eq!(
             history.is_dirty(),
             self.saved != Some(self.position),
-            "tracks={track_count}, operation={operation}, position={}, saved={:?}",
+            "{context}: dirty flag at position {} saved {:?}",
             self.position,
             self.saved
         );
-        assert_eq!(project.next_id(), self.next_id_high_water);
-        assert_eq!(
-            project.tracks(),
-            self.project.tracks(),
-            "operation={operation}"
-        );
-        assert_eq!(
-            project.assets(),
-            self.project.assets(),
-            "operation={operation}"
-        );
-        for track in project.tracks() {
+        let placements = self.model.placements();
+        for placement in &placements {
             assert_eq!(
-                project.clips_on_track(track.id).collect::<Vec<_>>(),
-                self.project.clips_on_track(track.id).collect::<Vec<_>>()
+                project.clip_end(ClipId(placement.id)),
+                Some(Tick(placement.end)),
+                "{context}: end tick of clip {}",
+                placement.id
             );
+        }
+        let mut random = SplitMix64(self.position ^ project.next_id().rotate_left(32));
+        for _ in 0..4 {
+            let Some(track) = project
+                .tracks()
+                .get(random.choose(project.tracks().len().max(1)))
+            else {
+                break;
+            };
+            for _ in 0..2 {
+                let t0 = random.choose(30_000) as i64 - 2_000;
+                let t1 = t0 + random.choose(4_000) as i64 - 500;
+                let mut actual: Vec<u64> = project
+                    .visible_clips(track.id, Tick(t0), Tick(t1))
+                    .iter()
+                    .map(|clip| clip.id.0)
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(
+                    actual,
+                    naive::visible(&placements, track.id.0, t0, t1),
+                    "{context}: visible clips on {:?} in {t0}..{t1}",
+                    track.id
+                );
+            }
         }
     }
 }
 
-fn without_next_id(bytes: &str) -> Value {
-    let mut value: Value = serde_json::from_str(bytes).unwrap();
-    assert!(value.as_object_mut().unwrap().remove("next_id").is_some());
-    value
-}
+const KIND_NAMES: [&str; 19] = [
+    "AddTrack",
+    "RemoveTrack",
+    "RenameTrack",
+    "MoveTrack",
+    "SetTrackMix",
+    "AddAsset",
+    "RemoveAsset",
+    "AddClip",
+    "RemoveClip",
+    "MoveClip",
+    "TrimClip",
+    "SetTempoMap",
+    "SetMeterMap",
+    "AddDevice",
+    "RemoveDevice",
+    "MoveDevice",
+    "SetDeviceEnabled",
+    "SetDeviceParam",
+    "Batch",
+];
 
 fn command_kind(command: &Command) -> usize {
     match command {
         Command::AddTrack { .. } => 0,
-        Command::AddAsset { .. } => 1,
-        Command::AddClip { .. } => 2,
-        Command::RemoveClip { .. } => 3,
-        Command::MoveClip { .. } => 4,
-        Command::TrimClip { .. } => 5,
+        Command::RemoveTrack { .. } => 1,
+        Command::RenameTrack { .. } => 2,
+        Command::MoveTrack { .. } => 3,
+        Command::SetTrackMix { .. } => 4,
+        Command::AddAsset { .. } => 5,
+        Command::RemoveAsset { .. } => 6,
+        Command::AddClip { .. } => 7,
+        Command::RemoveClip { .. } => 8,
+        Command::MoveClip { .. } => 9,
+        Command::TrimClip { .. } => 10,
+        Command::SetTempoMap { .. } => 11,
+        Command::SetMeterMap { .. } => 12,
+        Command::AddDevice { .. } => 13,
+        Command::RemoveDevice { .. } => 14,
+        Command::MoveDevice { .. } => 15,
+        Command::SetDeviceEnabled { .. } => 16,
+        Command::SetDeviceParam { .. } => 17,
+        Command::Batch(_) => 18,
     }
 }
 
-fn random_command(project: &Project, random: &mut SplitMix64) -> Option<Command> {
-    let tracks: Vec<_> = project.tracks().iter().map(|track| track.id).collect();
-    let assets: Vec<_> = project.assets().keys().copied().collect();
-    let clips: Vec<_> = project.clips().keys().copied().collect();
-    let pick = random.choose(16);
-    if pick == 0 {
-        return Some(Command::AddTrack {
-            name: format!("Generated {}", random.next() % 1_000),
-        });
+const KINDS_THAT_CANNOT_FAIL: [usize; 2] = [0, 12];
+const RATES: [u32; 7] = [8_000, 22_050, 44_100, 48_000, 88_200, 96_000, 192_000];
+const BPMS: [u32; 8] = [10, 60, 90, 120, 128, 174, 480, 999];
+
+fn track_id(project: &Project, random: &mut SplitMix64) -> TrackId {
+    let ids: Vec<_> = project.tracks().iter().map(|track| track.id).collect();
+    if ids.is_empty() || random.choose(12) == 0 {
+        TrackId(9_000_000 + random.next() % 100)
+    } else {
+        ids[random.choose(ids.len())]
     }
-    if pick == 1 {
-        return Some(Command::AddAsset {
-            rel_path: format!("audio/generated-{}.wav", random.next()),
-            content_hash: "b".repeat(64),
-            channels: 1,
-            frames: 20_000,
-        });
+}
+
+fn removable_track_id(project: &Project, random: &mut SplitMix64) -> TrackId {
+    let empty: Vec<_> = project
+        .tracks()
+        .iter()
+        .map(|track| track.id)
+        .filter(|id| project.clips_on_track(*id).next().is_none())
+        .collect();
+    if empty.is_empty() || random.choose(10) < 3 {
+        track_id(project, random)
+    } else {
+        empty[random.choose(empty.len())]
     }
-    if pick <= 3 && !tracks.is_empty() && !assets.is_empty() {
-        return Some(Command::AddClip {
-            track: tracks[random.choose(tracks.len())],
-            asset: assets[random.choose(assets.len())],
-            start: random.choose(10_000) as i64,
-            src_offset: random.choose(5_000) as i64,
-            length: random.choose(5_000) as i64 + 1,
-        });
+}
+
+fn asset_id(project: &Project, random: &mut SplitMix64) -> AssetId {
+    let ids: Vec<_> = project.assets().keys().copied().collect();
+    if ids.is_empty() || random.choose(12) == 0 {
+        AssetId(9_000_000 + random.next() % 100)
+    } else {
+        ids[random.choose(ids.len())]
     }
-    if clips.is_empty() {
-        return None;
+}
+
+fn clip_id(project: &Project, random: &mut SplitMix64) -> ClipId {
+    let ids: Vec<_> = project.clips().keys().copied().collect();
+    if ids.is_empty() || random.choose(12) == 0 {
+        ClipId(9_000_000 + random.next() % 100)
+    } else {
+        ids[random.choose(ids.len())]
     }
-    let id = clips[random.choose(clips.len())];
-    Some(match pick {
-        4 if clips.len() > 2 => Command::RemoveClip { id },
-        5..=8 => Command::TrimClip {
-            id,
-            start: random.choose(10_000) as i64,
-            src_offset: random.choose(5_000) as i64,
-            length: random.choose(5_000) as i64 + 1,
-        },
-        _ => move_clip(
-            id,
-            tracks[random.choose(tracks.len())],
-            random.choose(10_000) as i64,
+}
+
+fn device_id(project: &Project, random: &mut SplitMix64) -> DeviceId {
+    let ids: Vec<_> = project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.devices.iter().map(|device| device.id))
+        .collect();
+    if ids.is_empty() || random.choose(12) == 0 {
+        DeviceId(9_000_000 + random.next() % 100)
+    } else {
+        ids[random.choose(ids.len())]
+    }
+}
+
+fn random_start(random: &mut SplitMix64) -> Tick {
+    match random.choose(40) {
+        0 => Tick(MAX_TIME - random.choose(200) as i64),
+        1 => Tick(-1 - random.choose(5) as i64),
+        2 => Tick(MAX_TIME + 1 + random.choose(3) as i64),
+        _ => Tick(random.choose(20_000) as i64),
+    }
+}
+
+fn random_source_range(random: &mut SplitMix64) -> (i64, i64) {
+    match random.choose(40) {
+        0 => (-1, 10),
+        1 => (0, 0),
+        2 => (0, -5),
+        3 => (9_999_999, 10),
+        4 => (i64::MAX, 1),
+        5 => (1, i64::MAX),
+        _ => (random.choose(4_000) as i64, random.choose(5_000) as i64 + 1),
+    }
+}
+
+fn random_param_value(random: &mut SplitMix64) -> f64 {
+    match random.choose(24) {
+        0 => 1.5,
+        1 => -0.25,
+        2 => f64::NAN,
+        3 => -0.0,
+        4 => 0.0,
+        5 => 1.0,
+        6 => f64::INFINITY,
+        _ => (random.next() >> 11) as f64 / (1_u64 << 53) as f64,
+    }
+}
+
+fn random_key(random: &mut SplitMix64) -> ParamKey {
+    ParamKey::new(format!("p{}", random.choose(12))).unwrap()
+}
+
+fn random_kind(random: &mut SplitMix64) -> ModuleKind {
+    ModuleKind::new(["gain", "filter", "delay", "comp"][random.choose(4)]).unwrap()
+}
+
+fn random_mix(random: &mut SplitMix64) -> TrackMix {
+    let gain = match random.choose(20) {
+        0 => 4.0001,
+        1 => -0.0,
+        2 => f32::NAN,
+        3 => 4.0,
+        4 => 0.0,
+        _ => (random.next() % 4_001) as f32 / 1_000.0,
+    };
+    let pan = match random.choose(20) {
+        0 => 1.0001,
+        1 => -0.0,
+        2 => f32::INFINITY,
+        3 => -1.0,
+        _ => (random.next() % 2_001) as f32 / 1_000.0 - 1.0,
+    };
+    TrackMix {
+        gain,
+        pan,
+        mute: random.choose(2) == 0,
+        solo: random.choose(3) == 0,
+    }
+}
+
+fn random_tempo_map(random: &mut SplitMix64) -> TempoMap {
+    let initial = Tempo::from_bpm(BPMS[random.choose(BPMS.len())]).unwrap();
+    let mut tick = 0;
+    let mut changes = Vec::new();
+    for _ in 0..random.choose(4) {
+        tick += 1 + random.choose(6_000) as i64;
+        let milli_bpm = 10_000 + (random.next() % 989_001) as u32;
+        changes.push((Tick(tick), Tempo::from_milli_bpm(milli_bpm).unwrap()));
+    }
+    TempoMap::new(initial, &changes).unwrap()
+}
+
+fn random_meter(random: &mut SplitMix64) -> Meter {
+    let denominator = [1, 2, 4, 8, 16, 32][random.choose(6)];
+    Meter::new(1 + random.choose(12) as u8, denominator).unwrap()
+}
+
+fn random_meter_map(random: &mut SplitMix64) -> MeterMap {
+    let mut entries = vec![(Tick(0), random_meter(random))];
+    let mut tick = 0;
+    for _ in 0..random.choose(3) {
+        tick += 1 + random.choose(5_000) as i64;
+        entries.push((Tick(tick), random_meter(random)));
+    }
+    MeterMap::new(&entries).unwrap()
+}
+
+fn random_asset(random: &mut SplitMix64) -> Command {
+    let mut rel_path = format!("audio/generated-{}.wav", random.choose(40));
+    match random.choose(24) {
+        0 => rel_path = rel_path.to_uppercase(),
+        1 => {
+            rel_path = [
+                "../x.wav",
+                "CON.wav",
+                "a:b.wav",
+                "trail.",
+                "audio/NUL.txt",
+                "x\\y.wav",
+                "",
+                "audio//a.wav",
+                "LPT1",
+                "aux ",
+                "a<b.wav",
+                "what?.wav",
+                "tab\t.wav",
+                "pipe|.wav",
+            ][random.choose(14)]
+            .to_owned();
+        }
+        _ => {}
+    }
+    let content_hash = match random.choose(20) {
+        0 => "c".repeat(63),
+        1 => "B".repeat(64),
+        _ => "b".repeat(64),
+    };
+    let channels = match random.choose(30) {
+        0 => 0,
+        1 => 129,
+        2 => 128,
+        _ => 1 + random.choose(2) as u16,
+    };
+    let sample_rate = match random.choose(30) {
+        0 => 7_999,
+        1 => 192_001,
+        _ => RATES[random.choose(RATES.len())],
+    };
+    let frames = [20_000, 100_000, 20_000, 0, MAX_TIME, 50_000, -1][random.choose(7)];
+    Command::AddAsset {
+        rel_path,
+        content_hash,
+        channels,
+        sample_rate,
+        frames,
+    }
+}
+
+fn random_batch(project: &Project, random: &mut SplitMix64, depth: u32) -> Command {
+    let next = project.next_id();
+    let (offset, frames) = random_source_range(random);
+    match random.choose(6) {
+        0 => Command::Batch(vec![
+            Command::AddTrack {
+                name: "Batch track".into(),
+            },
+            Command::AddClip {
+                track: TrackId(next),
+                asset: asset_id(project, random),
+                start: random_start(random),
+                source_offset: offset,
+                source_frames: frames,
+            },
+        ]),
+        1 => Command::Batch(vec![
+            Command::AddAsset {
+                rel_path: format!("audio/batch-{}.wav", random.next()),
+                content_hash: "d".repeat(64),
+                channels: 2,
+                sample_rate: RATES[random.choose(RATES.len())],
+                frames: 30_000,
+            },
+            Command::AddClip {
+                track: track_id(project, random),
+                asset: AssetId(next),
+                start: random_start(random),
+                source_offset: offset,
+                source_frames: frames,
+            },
+        ]),
+        2 => Command::Batch(vec![
+            Command::AddTrack {
+                name: "Chain".into(),
+            },
+            Command::AddDevice {
+                track: TrackId(next),
+                position: 0,
+                kind: random_kind(random),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+            Command::SetDeviceParam {
+                id: DeviceId(next + 1),
+                key: random_key(random),
+                value: random_param_value(random),
+            },
+        ]),
+        _ => Command::Batch(
+            (0..random.choose(5))
+                .map(|_| random_command(project, random, depth + 1))
+                .collect(),
         ),
-    })
+    }
 }
 
-#[test]
-fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_track_count() {
-    for track_count in 1..=3 {
+fn random_command(project: &Project, random: &mut SplitMix64, depth: u32) -> Command {
+    let (offset, frames) = random_source_range(random);
+    match random.choose(106) {
+        0..=1 => Command::AddTrack {
+            name: ["Track", "Quote \"d\"", "tab\there", "音轨", "back\\slash"][random.choose(5)]
+                .into(),
+        },
+        2..=7 => Command::RemoveTrack {
+            id: removable_track_id(project, random),
+        },
+        8..=9 => Command::RenameTrack {
+            id: track_id(project, random),
+            name: format!("Renamed {}", random.choose(100)),
+        },
+        10..=11 => Command::MoveTrack {
+            id: track_id(project, random),
+            position: random.choose(project.tracks().len() + 1),
+        },
+        12..=15 => Command::SetTrackMix {
+            id: track_id(project, random),
+            mix: random_mix(random),
+        },
+        16..=19 => random_asset(random),
+        20..=23 => Command::RemoveAsset {
+            id: asset_id(project, random),
+        },
+        24..=34 => Command::AddClip {
+            track: track_id(project, random),
+            asset: asset_id(project, random),
+            start: random_start(random),
+            source_offset: offset,
+            source_frames: frames,
+        },
+        35..=43 => Command::RemoveClip {
+            id: clip_id(project, random),
+        },
+        44..=53 => Command::MoveClip {
+            id: clip_id(project, random),
+            track: track_id(project, random),
+            start: random_start(random),
+        },
+        54..=61 => Command::TrimClip {
+            id: clip_id(project, random),
+            start: random_start(random),
+            source_offset: offset,
+            source_frames: frames,
+        },
+        62..=65 => Command::SetTempoMap {
+            tempo_map: random_tempo_map(random),
+        },
+        66..=67 => Command::SetMeterMap {
+            meter_map: random_meter_map(random),
+        },
+        68..=73 => {
+            let track = track_id(project, random);
+            let length = project
+                .tracks()
+                .iter()
+                .find(|entry| entry.id == track)
+                .map_or(0, |entry| entry.devices.len());
+            Command::AddDevice {
+                track,
+                position: random.choose(length + 2),
+                kind: random_kind(random),
+                module_version: 1 + random.choose(3) as u32,
+                enabled: random.choose(2) == 0,
+                params: (0..random.choose(4))
+                    .map(|_| (random_key(random), random_param_value(random)))
+                    .collect(),
+            }
+        }
+        74..=77 => Command::RemoveDevice {
+            id: device_id(project, random),
+        },
+        78..=81 => Command::MoveDevice {
+            id: device_id(project, random),
+            track: track_id(project, random),
+            position: random.choose(4),
+        },
+        82..=84 => Command::SetDeviceEnabled {
+            id: device_id(project, random),
+            enabled: random.choose(2) == 0,
+        },
+        85..=92 => Command::SetDeviceParam {
+            id: device_id(project, random),
+            key: random_key(random),
+            value: random_param_value(random),
+        },
+        _ if depth < 2 => random_batch(project, random, depth),
+        _ => Command::AddTrack {
+            name: "Nested".into(),
+        },
+    }
+}
+
+fn differential_run(track_count: usize) {
+    {
         let (mut project, _, _, _) = fixture(track_count);
         let mut history = History::with_limit(17);
-        let mut oracle = Oracle::new(project.clone(), 17);
+        let mut oracle = Oracle::new(Model::from_project(&project), 17);
         let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
         let mut counts = [0_usize; 6];
-        let mut kinds = [0_usize; 6];
+        let mut outcomes = [[0_usize; 2]; 19];
         for operation in 0..3_000 {
+            let mut context = format!("tracks={track_count}, operation={operation}");
             match random.choose(12) {
                 0 if !oracle.grouping => {
                     history.begin_group().unwrap();
@@ -812,44 +1134,59 @@ fn splitmix64_history_matches_independent_snapshots_for_three_thousand_ops_per_t
                     counts[5] += 1;
                 }
                 _ => {
-                    if let Some(command) = random_command(&project, &mut random) {
-                        kinds[command_kind(&command)] += 1;
-                        let before = project.clone();
-                        history.do_(&mut project, command.clone()).unwrap();
-                        oracle.do_(&before, command);
-                        counts[0] += 1;
-                    } else if oracle.grouping {
-                        history.end_group().unwrap();
-                        oracle.end_group();
-                        counts[4] += 1;
-                    } else {
-                        assert_eq!(history.undo(&mut project).unwrap(), oracle.undo());
-                        counts[1] += 1;
-                    }
+                    let command = random_command(&project, &mut random, 0);
+                    context.push_str(&format!(", command={command:?}"));
+                    let applied = history.do_(&mut project, command.clone()).is_ok();
+                    assert_eq!(applied, oracle.do_(&command), "{context}");
+                    outcomes[command_kind(&command)][usize::from(!applied)] += 1;
+                    counts[0] += 1;
                 }
             }
-            oracle.check(&project, &history, track_count, operation);
+            oracle.check(&project, &history, &context);
         }
         assert!(
             counts.into_iter().all(|count| count > 0),
             "counts={counts:?}"
         );
-        assert!(
-            kinds.into_iter().all(|count| count > 0),
-            "tracks={track_count}, command kinds={kinds:?}"
-        );
+        for (kind, [applied, rejected]) in outcomes.into_iter().enumerate() {
+            assert!(
+                applied > 0,
+                "tracks={track_count}: {} never applied",
+                KIND_NAMES[kind]
+            );
+            assert!(
+                rejected > 0 || KINDS_THAT_CANNOT_FAIL.contains(&kind),
+                "tracks={track_count}: {} never rejected",
+                KIND_NAMES[kind]
+            );
+        }
         if oracle.grouping {
             history.end_group().unwrap();
             oracle.end_group();
-            oracle.check(&project, &history, track_count, 3_000);
+            oracle.check(&project, &history, "closing the last group");
         }
         while !oracle.undo.is_empty() {
             assert_eq!(history.undo(&mut project).unwrap(), oracle.undo());
-            oracle.check(&project, &history, track_count, 3_001);
+            oracle.check(&project, &history, "unwinding all undo entries");
         }
         while !oracle.redo.is_empty() {
             assert_eq!(history.redo(&mut project).unwrap(), oracle.redo());
-            oracle.check(&project, &history, track_count, 3_002);
+            oracle.check(&project, &history, "replaying all redo entries");
         }
     }
+}
+
+#[test]
+fn naive_model_matches_history_byte_for_byte_over_3000_splitmix64_ops_from_one_track() {
+    differential_run(1);
+}
+
+#[test]
+fn naive_model_matches_history_byte_for_byte_over_3000_splitmix64_ops_from_two_tracks() {
+    differential_run(2);
+}
+
+#[test]
+fn naive_model_matches_history_byte_for_byte_over_3000_splitmix64_ops_from_three_tracks() {
+    differential_run(3);
 }

@@ -1,0 +1,494 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::model::{
+    check_unique_paths, validate_asset, validate_mix, validate_param_value, validate_params,
+    validate_preferred_rate, RateViews, MAX_DEVICES_PER_TRACK,
+};
+use crate::{
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, Meter, MeterMap,
+    ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileV1 {
+    pub(crate) format: String,
+    pub(crate) version: u64,
+    pub(crate) min_reader: u64,
+    pub(crate) preferred_sample_rate: u32,
+    pub(crate) next_id: u64,
+    pub(crate) tempo_map: TempoMapDto,
+    pub(crate) meter_map: Vec<MeterChangeDto>,
+    pub(crate) assets: Vec<AssetDto>,
+    pub(crate) tracks: Vec<TrackDto>,
+    pub(crate) clips: Vec<ClipDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TempoMapDto {
+    pub(crate) initial_milli_bpm: u32,
+    pub(crate) changes: Vec<TempoChangeDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TempoChangeDto {
+    pub(crate) tick: i64,
+    pub(crate) milli_bpm: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MeterChangeDto {
+    pub(crate) tick: i64,
+    pub(crate) numerator: u8,
+    pub(crate) denominator: u8,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssetDto {
+    pub(crate) id: u64,
+    pub(crate) rel_path: String,
+    pub(crate) content_hash: String,
+    pub(crate) channels: u16,
+    pub(crate) sample_rate: u32,
+    pub(crate) frames: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TrackDto {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) mix: MixDto,
+    pub(crate) devices: Vec<DeviceDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MixDto {
+    pub(crate) gain: f32,
+    pub(crate) pan: f32,
+    pub(crate) mute: bool,
+    pub(crate) solo: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceDto {
+    pub(crate) id: u64,
+    pub(crate) kind: String,
+    pub(crate) module_version: u32,
+    pub(crate) enabled: bool,
+    pub(crate) params: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClipDto {
+    pub(crate) id: u64,
+    pub(crate) track: u64,
+    pub(crate) asset: u64,
+    pub(crate) start: i64,
+    pub(crate) source_offset: i64,
+    pub(crate) source_frames: i64,
+}
+
+const ROOT_KEYS: [&str; 10] = [
+    "format",
+    "version",
+    "min_reader",
+    "preferred_sample_rate",
+    "next_id",
+    "tempo_map",
+    "meter_map",
+    "assets",
+    "tracks",
+    "clips",
+];
+const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
+const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
+const METER_CHANGE_KEYS: [&str; 3] = ["tick", "numerator", "denominator"];
+const ASSET_KEYS: [&str; 6] = [
+    "id",
+    "rel_path",
+    "content_hash",
+    "channels",
+    "sample_rate",
+    "frames",
+];
+const TRACK_KEYS: [&str; 4] = ["id", "name", "mix", "devices"];
+const MIX_KEYS: [&str; 4] = ["gain", "pan", "mute", "solo"];
+const DEVICE_KEYS: [&str; 5] = ["id", "kind", "module_version", "enabled", "params"];
+const CLIP_KEYS: [&str; 6] = [
+    "id",
+    "track",
+    "asset",
+    "start",
+    "source_offset",
+    "source_frames",
+];
+
+fn retain_keys<'a>(value: &'a mut Value, keys: &[&str]) -> Option<&'a mut Map<String, Value>> {
+    let map = value.as_object_mut()?;
+    map.retain(|key, _| keys.contains(&key.as_str()));
+    Some(map)
+}
+
+fn items(value: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
+    value.and_then(Value::as_array_mut).into_iter().flatten()
+}
+
+fn prune_all(value: Option<&mut Value>, keys: &[&str]) {
+    for item in items(value) {
+        retain_keys(item, keys);
+    }
+}
+
+pub(crate) fn prune_unknown_fields(root: &mut Value) {
+    let Some(root) = retain_keys(root, &ROOT_KEYS) else {
+        return;
+    };
+    if let Some(tempo_map) = root
+        .get_mut("tempo_map")
+        .and_then(|value| retain_keys(value, &TEMPO_MAP_KEYS))
+    {
+        prune_all(tempo_map.get_mut("changes"), &TEMPO_CHANGE_KEYS);
+    }
+    prune_all(root.get_mut("meter_map"), &METER_CHANGE_KEYS);
+    prune_all(root.get_mut("assets"), &ASSET_KEYS);
+    for track in items(root.get_mut("tracks")) {
+        if let Some(track) = retain_keys(track, &TRACK_KEYS) {
+            if let Some(mix) = track.get_mut("mix") {
+                retain_keys(mix, &MIX_KEYS);
+            }
+            prune_all(track.get_mut("devices"), &DEVICE_KEYS);
+        }
+    }
+    prune_all(root.get_mut("clips"), &CLIP_KEYS);
+}
+
+impl FileV1 {
+    pub(crate) fn from_project(project: &Project, format: &str, version: u64) -> Self {
+        Self {
+            format: format.to_owned(),
+            version,
+            min_reader: version,
+            preferred_sample_rate: project.preferred_sample_rate,
+            next_id: project.next_id,
+            tempo_map: tempo_map_dto(&project.tempo_map),
+            meter_map: project
+                .meter_map
+                .entries()
+                .iter()
+                .map(|(tick, meter)| MeterChangeDto {
+                    tick: tick.0,
+                    numerator: meter.numerator(),
+                    denominator: meter.denominator(),
+                })
+                .collect(),
+            assets: project
+                .assets
+                .values()
+                .map(|asset| AssetDto {
+                    id: asset.id.0,
+                    rel_path: asset.rel_path.clone(),
+                    content_hash: asset.content_hash.clone(),
+                    channels: asset.channels,
+                    sample_rate: asset.sample_rate,
+                    frames: asset.frames,
+                })
+                .collect(),
+            tracks: project.tracks.iter().map(track_dto).collect(),
+            clips: project
+                .clips
+                .values()
+                .map(|clip| ClipDto {
+                    id: clip.id.0,
+                    track: clip.track.0,
+                    asset: clip.asset.0,
+                    start: clip.start.0,
+                    source_offset: clip.source_offset,
+                    source_frames: clip.source_frames,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn into_project(self) -> Result<Project> {
+        if self.min_reader == 0 || self.min_reader > self.version {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        validate_preferred_rate(self.preferred_sample_rate)?;
+        check_ids(&self)?;
+        let tempo_map = build_tempo_map(&self.tempo_map)?;
+        let meter_map = build_meter_map(&self.meter_map)?;
+        let mut assets = BTreeMap::new();
+        for dto in self.assets {
+            let mut asset = Asset {
+                id: AssetId(dto.id),
+                rel_path: dto.rel_path,
+                content_hash: dto.content_hash,
+                channels: dto.channels,
+                sample_rate: dto.sample_rate,
+                frames: dto.frames,
+            };
+            validate_asset(&asset)?;
+            asset.content_hash.make_ascii_lowercase();
+            assets.insert(asset.id, asset);
+        }
+        check_unique_paths(assets.values())?;
+        let tracks = self
+            .tracks
+            .into_iter()
+            .map(build_track)
+            .collect::<Result<Vec<_>>>()?;
+        let mut project = Project {
+            preferred_sample_rate: self.preferred_sample_rate,
+            next_id: self.next_id,
+            tempo_map,
+            meter_map,
+            assets,
+            index: tracks
+                .iter()
+                .map(|track| (track.id, Default::default()))
+                .collect(),
+            tracks,
+            clips: BTreeMap::new(),
+        };
+        let mut views = RateViews::default();
+        for dto in self.clips {
+            let clip = Clip {
+                id: ClipId(dto.id),
+                track: TrackId(dto.track),
+                asset: AssetId(dto.asset),
+                start: Tick(dto.start),
+                source_offset: dto.source_offset,
+                source_frames: dto.source_frames,
+            };
+            project.checked_end(&clip, &mut views)?;
+            project.clips.insert(clip.id, clip);
+        }
+        project.rebuild_indexes();
+        Ok(project)
+    }
+}
+
+fn check_ids(file: &FileV1) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let ids = file
+        .assets
+        .iter()
+        .map(|asset| asset.id)
+        .chain(file.tracks.iter().map(|track| track.id))
+        .chain(
+            file.tracks
+                .iter()
+                .flat_map(|track| track.devices.iter().map(|device| device.id)),
+        )
+        .chain(file.clips.iter().map(|clip| clip.id));
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(Error::DuplicateId { id });
+        }
+        if id >= file.next_id {
+            return Err(Error::IdNotBelowNextId {
+                id,
+                next_id: file.next_id,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn tempo_map_dto(tempo_map: &TempoMap) -> TempoMapDto {
+    let mut changes = tempo_map.changes();
+    let initial_milli_bpm = changes
+        .next()
+        .map_or(Tempo::DEFAULT.milli_bpm(), |(_, tempo)| tempo.milli_bpm());
+    TempoMapDto {
+        initial_milli_bpm,
+        changes: changes
+            .map(|(tick, tempo)| TempoChangeDto {
+                tick: tick.0,
+                milli_bpm: tempo.milli_bpm(),
+            })
+            .collect(),
+    }
+}
+
+fn build_tempo_map(dto: &TempoMapDto) -> Result<TempoMap> {
+    let changes = dto
+        .changes
+        .iter()
+        .map(|change| Ok((Tick(change.tick), Tempo::from_milli_bpm(change.milli_bpm)?)))
+        .collect::<Result<Vec<_>>>()?;
+    TempoMap::new(Tempo::from_milli_bpm(dto.initial_milli_bpm)?, &changes)
+}
+
+fn build_meter_map(entries: &[MeterChangeDto]) -> Result<MeterMap> {
+    let entries = entries
+        .iter()
+        .map(|entry| {
+            Ok((
+                Tick(entry.tick),
+                Meter::new(entry.numerator, entry.denominator)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    MeterMap::new(&entries)
+}
+
+fn track_dto(track: &Track) -> TrackDto {
+    TrackDto {
+        id: track.id.0,
+        name: track.name.clone(),
+        mix: MixDto {
+            gain: track.mix.gain,
+            pan: track.mix.pan,
+            mute: track.mix.mute,
+            solo: track.mix.solo,
+        },
+        devices: track
+            .devices
+            .iter()
+            .map(|device| DeviceDto {
+                id: device.id.0,
+                kind: device.kind.as_str().to_owned(),
+                module_version: device.module_version,
+                enabled: device.enabled,
+                params: device
+                    .params
+                    .iter()
+                    .map(|(key, value)| (key.as_str().to_owned(), *value))
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn build_track(dto: TrackDto) -> Result<Track> {
+    if dto.devices.len() > MAX_DEVICES_PER_TRACK {
+        return Err(Error::InvariantViolation(InvariantViolation::DeviceCount));
+    }
+    let mix = validate_mix(TrackMix {
+        gain: dto.mix.gain,
+        pan: dto.mix.pan,
+        mute: dto.mix.mute,
+        solo: dto.mix.solo,
+    })?;
+    let devices = dto
+        .devices
+        .into_iter()
+        .map(build_device)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Track {
+        id: TrackId(dto.id),
+        name: dto.name,
+        mix,
+        devices,
+    })
+}
+
+fn build_device(dto: DeviceDto) -> Result<Device> {
+    let mut params = BTreeMap::new();
+    for (key, value) in dto.params {
+        params.insert(ParamKey::new(key)?, validate_param_value(value)?);
+    }
+    Ok(Device {
+        id: DeviceId(dto.id),
+        kind: ModuleKind::new(dto.kind)?,
+        module_version: dto.module_version,
+        enabled: dto.enabled,
+        params: validate_params(params)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Value {
+        let mut project = Project::new();
+        let asset = project
+            .add_asset("audio/a.wav", "a".repeat(64), 2, 44_100, 1_000)
+            .unwrap();
+        let track = project.add_track("T").unwrap();
+        project.add_clip(track, asset, Tick(0), 0, 10).unwrap();
+        project
+            .add_device(
+                track,
+                0,
+                ModuleKind::new("gain").unwrap(),
+                1,
+                true,
+                BTreeMap::from([(ParamKey::new("level").unwrap(), 0.5)]),
+            )
+            .unwrap();
+        assert_eq!(project.tempo_map.changes().count(), 1);
+        serde_json::to_value(FileV1::from_project(&project, "purloom-project", 1)).unwrap()
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn sorted(keys: &[&str]) -> Vec<String> {
+        let mut keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn known_key_lists_match_the_serialized_shape_at_every_level() {
+        let mut value = sample();
+        value["tempo_map"]["changes"] = serde_json::json!([{ "tick": 5, "milli_bpm": 90_000 }]);
+        let expect = |value: &Value, known: &[&str]| {
+            assert_eq!(
+                keys(value)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+                sorted(known)
+            );
+        };
+        expect(&value, &ROOT_KEYS);
+        expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
+        expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
+        expect(&value["meter_map"][0], &METER_CHANGE_KEYS);
+        expect(&value["assets"][0], &ASSET_KEYS);
+        expect(&value["tracks"][0], &TRACK_KEYS);
+        expect(&value["tracks"][0]["mix"], &MIX_KEYS);
+        expect(&value["tracks"][0]["devices"][0], &DEVICE_KEYS);
+        expect(&value["clips"][0], &CLIP_KEYS);
+    }
+
+    #[test]
+    fn pruning_removes_unknown_keys_at_every_level_and_keeps_known_ones() {
+        let original = sample();
+        let mut value = original.clone();
+        let extra = serde_json::json!("future");
+        value["extra"] = extra.clone();
+        value["tempo_map"]["extra"] = extra.clone();
+        value["meter_map"][0]["extra"] = extra.clone();
+        value["assets"][0]["extra"] = extra.clone();
+        value["tracks"][0]["extra"] = extra.clone();
+        value["tracks"][0]["mix"]["extra"] = extra.clone();
+        value["tracks"][0]["devices"][0]["extra"] = extra.clone();
+        value["clips"][0]["extra"] = extra;
+        prune_unknown_fields(&mut value);
+        assert_eq!(value, original);
+    }
+}

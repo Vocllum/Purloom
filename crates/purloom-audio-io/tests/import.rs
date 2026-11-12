@@ -4,10 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{sine, Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::{
-    import_wav, project_frames, resample_to_project_rate, Error, WavReader, LEAF_FRAMES,
-};
-use purloom_core::{hash_file, Project};
+use purloom_audio_io::{import_wav, Error, WavReader, LEAF_FRAMES};
+use purloom_core::{hash_file, Project, Tick};
 
 fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
@@ -25,7 +23,7 @@ fn media_files(project_dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn import_copies_hashes_and_measures_at_the_project_rate() {
+fn import_copies_hashes_and_measures_at_the_native_rate() {
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("tone.wav");
@@ -42,10 +40,9 @@ fn import_copies_hashes_and_measures_at_the_project_rate() {
     );
     assert_eq!(imported.content_hash, hash_file(&source).unwrap());
     assert_eq!(imported.channels, 2);
-    assert_eq!(imported.source_rate, 44_100);
-    assert_eq!(imported.frames, 48_000);
-    assert_eq!(imported.frames as u64, project_frames(44_100, 44_100));
-    assert_eq!(imported.pyramid.frames(), 48_000);
+    assert_eq!(imported.sample_rate, 44_100);
+    assert_eq!(imported.frames, 44_100);
+    assert_eq!(imported.pyramid.frames(), 44_100);
     assert_eq!(imported.pyramid.channels(), 2);
 
     let mut project = Project::new();
@@ -56,15 +53,22 @@ fn import_copies_hashes_and_measures_at_the_project_rate() {
             asset.rel_path.as_str(),
             asset.content_hash.as_str(),
             asset.channels,
+            asset.sample_rate,
             asset.frames
         ),
-        ("media/tone.wav", imported.content_hash.as_str(), 2, 48_000)
+        (
+            "media/tone.wav",
+            imported.content_hash.as_str(),
+            2,
+            44_100,
+            44_100
+        )
     );
     assert_eq!(media_files(project_dir.path()), ["tone.wav"]);
 }
 
 #[test]
-fn pyramid_leaves_are_the_true_min_max_of_project_rate_pcm() {
+fn pyramid_leaves_are_the_true_min_max_of_native_pcm() {
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("pcm.wav");
@@ -229,6 +233,10 @@ fn file_names_are_made_portable_to_windows() {
         ("CON.wav", "_CON.wav"),
         ("com1.take.wav", "_com1.take.wav"),
         ("Lpt9 .wav", "_Lpt9 .wav"),
+        ("LPT\u{b2}.wav", "_LPT\u{b2}.wav"),
+        ("lpt\u{b3}", "_lpt\u{b3}"),
+        ("COM\u{b9} .wav", "_COM\u{b9} .wav"),
+        ("COM\u{b2}.take.wav", "_COM\u{b2}.take.wav"),
         ("console.wav", "console.wav"),
         ("song.wav. .", "song.wav"),
         ("...", "audio.wav"),
@@ -269,7 +277,7 @@ fn numbered_names_stay_within_the_255_byte_component_limit() {
 }
 
 #[test]
-fn pyramid_leaves_of_a_resampled_file_are_the_min_max_of_the_resampled_pcm() {
+fn pyramid_leaves_of_a_44100_hz_file_are_the_min_max_of_its_native_pcm() {
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("cd.wav");
@@ -280,14 +288,11 @@ fn pyramid_leaves_of_a_resampled_file_are_the_min_max_of_the_resampled_pcm() {
     let imported = import_wav(project_dir.path(), &source).unwrap();
 
     let mut reader = WavReader::new(bytes.as_slice()).unwrap();
-    let mut pcm = Vec::new();
-    resample_to_project_rate(&mut reader, |chunk| {
-        pcm.extend_from_slice(chunk);
-        Ok(())
-    })
-    .unwrap();
+    let mut pcm = vec![0.0; 10_000 * 2];
+    assert_eq!(reader.read_frames(&mut pcm).unwrap(), 10_000);
     let frames = pcm.len() / 2;
-    assert_eq!(frames as u64, project_frames(10_000, 44_100));
+    assert_eq!(imported.frames, 10_000);
+    assert_eq!(imported.sample_rate, 44_100);
     assert_eq!(imported.pyramid.frames(), frames as u64);
     let leaves = imported.pyramid.level(0);
     assert_eq!(leaves.len(), frames.div_ceil(LEAF_FRAMES) * 2);
@@ -310,7 +315,7 @@ fn pyramid_leaves_of_a_resampled_file_are_the_min_max_of_the_resampled_pcm() {
 }
 
 #[test]
-fn a_file_with_the_maximum_128_channels_imports_and_resamples() {
+fn a_file_with_the_maximum_128_channels_imports_at_its_native_rate() {
     let sources = TestDirectory::new();
     let project_dir = TestDirectory::new();
     let source = sources.path().join("wide.wav");
@@ -321,6 +326,192 @@ fn a_file_with_the_maximum_128_channels_imports_and_resamples() {
     let imported = import_wav(project_dir.path(), &source).unwrap();
 
     assert_eq!(imported.channels, 128);
-    assert_eq!(imported.frames as u64, project_frames(4_410, 44_100));
+    assert_eq!(imported.sample_rate, 44_100);
+    assert_eq!(imported.frames, 4_410);
     assert_eq!(imported.pyramid.channels(), 128);
+    assert_eq!(imported.pyramid.frames(), 4_410);
+}
+
+#[test]
+fn import_keeps_the_native_rate_and_frame_count_for_every_supported_rate() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    for (index, rate) in [
+        8_000, 11_025, 22_050, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frames = rate as usize / 4 + 3;
+        let samples = sine(frames, 2, rate, 440.0, 0.5);
+        let bytes = WavBuilder::new(2, rate, Encoding::Float32).build(&samples);
+        let source = sources.path().join(format!("rate-{index}.wav"));
+        write(&source, &bytes);
+
+        let imported = import_wav(project_dir.path(), &source).unwrap();
+
+        assert_eq!(
+            (imported.sample_rate, imported.frames),
+            (rate, frames as i64)
+        );
+        assert_eq!(imported.pyramid.frames(), frames as u64);
+        let pcm: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
+        for (leaf_index, leaf) in imported.pyramid.level(0).iter().enumerate() {
+            let (bucket, channel) = (leaf_index / 2, leaf_index % 2);
+            let (min, max) = pcm
+                [bucket * LEAF_FRAMES * 2..((bucket + 1) * LEAF_FRAMES).min(frames) * 2]
+                .iter()
+                .skip(channel)
+                .step_by(2)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &s| {
+                    (lo.min(s), hi.max(s))
+                });
+            assert_eq!(
+                (leaf.min, leaf.max),
+                (min, max),
+                "{rate} Hz leaf {leaf_index}"
+            );
+        }
+
+        let mut project = Project::new();
+        project.apply(imported.add_asset()).unwrap();
+        let asset = project.assets().values().next().unwrap();
+        assert_eq!((asset.sample_rate, asset.frames), (rate, frames as i64));
+        let asset_id = asset.id;
+        let track = project.add_track("T").unwrap();
+        let clip = project
+            .add_clip(track, asset_id, Tick(0), 0, i64::from(rate) / 4)
+            .unwrap();
+        assert_eq!(project.clip_end(clip), Some(Tick(480)), "{rate} Hz");
+    }
+}
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+const NAME_PIECES: [&str; 32] = [
+    "a",
+    "B",
+    "é",
+    "音",
+    "😀",
+    "\u{301}",
+    " ",
+    ".",
+    "..",
+    "<",
+    ">",
+    ":",
+    "\"",
+    "|",
+    "?",
+    "*",
+    "\\",
+    "\u{1}",
+    "\t",
+    "\u{7f}",
+    "\u{85}",
+    "CON",
+    "nul",
+    "com1",
+    "LPT\u{b2}",
+    "Aux.",
+    "-",
+    "_",
+    ".wav",
+    "-2",
+    " .",
+    ". ",
+];
+
+fn hostile_name(random: &mut SplitMix64) -> String {
+    let mut name = String::new();
+    if random.below(3) == 0 {
+        let filler = ["a", "é", "音", "😀"][random.below(4)];
+        let target = 244 + random.below(12);
+        while name.len() + filler.len() <= target {
+            name.push_str(filler);
+        }
+        for _ in 0..random.below(3) {
+            name.push_str(NAME_PIECES[random.below(NAME_PIECES.len())]);
+        }
+        while name.len() > 255 {
+            name.pop();
+        }
+    } else {
+        for _ in 0..1 + random.below(6) {
+            name.push_str(NAME_PIECES[random.below(NAME_PIECES.len())]);
+        }
+    }
+    name
+}
+
+#[cfg(unix)]
+#[test]
+fn every_imported_name_satisfies_the_core_path_rules() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    let mut random = SplitMix64(0x5EED_1234);
+    let mut imports = 0;
+    for round in 0..400u32 {
+        let name = hostile_name(&mut random);
+        for copy in 0..3u32 {
+            let folder = sources.path().join(format!("{round}-{copy}"));
+            fs::create_dir(&folder).unwrap();
+            let source = folder.join(&name);
+            let sample = f64::from(round * 3 + copy) / 2_048.0;
+            if fs::write(&source, builder.build(&[sample])).is_err() {
+                break;
+            }
+            let imported = import_wav(project_dir.path(), &source).unwrap();
+            let accepted = Project::new().apply(imported.add_asset());
+            assert!(
+                accepted.is_ok(),
+                "{name:?} -> {:?}: {accepted:?}",
+                imported.rel_path
+            );
+            let file_name = imported.rel_path.strip_prefix("media/").unwrap();
+            assert!(file_name.len() <= 255, "{name:?} -> {file_name:?}");
+            let stored = hash_file(&project_dir.path().join(&imported.rel_path)).unwrap();
+            assert_eq!(stored, imported.content_hash, "{name:?}");
+            imports += 1;
+        }
+    }
+    assert!(imports > 900, "{imports} imports");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prefixed_device_name_cut_to_255_bytes_never_ends_in_a_dot_or_space() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    for (index, joint) in [" ", ".", ". ", " ."].into_iter().enumerate() {
+        let name = format!("CON.{}{joint}b", "a".repeat(250 - joint.len()));
+        assert_eq!(name.len(), 255);
+        let folder = sources.path().join(index.to_string());
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join(&name);
+        write(&source, &builder.build(&[index as f64 / 8.0]));
+        let imported = import_wav(project_dir.path(), &source).unwrap();
+        let file_name = imported.rel_path.strip_prefix("media/").unwrap();
+        assert!(file_name.len() <= 255, "{} bytes", file_name.len());
+        assert!(!file_name.ends_with(['.', ' ']), "{file_name:?}");
+        assert!(file_name.starts_with("_CON."), "{file_name:?}");
+        Project::new().apply(imported.add_asset()).unwrap();
+    }
 }

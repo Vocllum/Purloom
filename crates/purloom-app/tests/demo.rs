@@ -57,7 +57,6 @@ fn compiling_places_notes_on_frames_through_the_tempo_map() {
     let sketch = Sketch {
         harmony: Harmony::new(2, Scale::Dorian).unwrap(),
         tempo: TempoMap::new(
-            48_000,
             Tempo::from_bpm(120).unwrap(),
             &[(Tick(480), Tempo::from_bpm(60).unwrap())],
         )
@@ -73,7 +72,7 @@ fn compiling_places_notes_on_frames_through_the_tempo_map() {
             strokes: vec![dab],
         }],
     };
-    let plan = compile(&sketch).unwrap();
+    let plan = compile(&sketch, &sketch.tempo.at_rate(48_000).unwrap()).unwrap();
     let track = &plan.tracks()[0];
     assert_eq!(
         (track.instrument, track.gain, track.pan),
@@ -89,7 +88,7 @@ fn compiling_places_notes_on_frames_through_the_tempo_map() {
 #[test]
 fn the_demo_sketch_paints_every_layer_inside_its_harmony() {
     let sketch = demo_sketch().unwrap();
-    let plan = compile(&sketch).unwrap();
+    let plan = compile(&sketch, &sketch.tempo.at_rate(48_000).unwrap()).unwrap();
     assert_eq!(plan.tracks().len(), 4);
     for (layer, track) in sketch.layers.iter().zip(plan.tracks()) {
         assert!(!track.notes.is_empty(), "{}", layer.name);

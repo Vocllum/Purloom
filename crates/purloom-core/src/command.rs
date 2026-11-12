@@ -1,22 +1,47 @@
-use crate::{Asset, AssetId, Clip, ClipId, Project, Result, Track, TrackId};
+use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+use crate::model::{validate_mix, validate_param_value};
+use crate::{
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, MeterMap,
+    ModuleKind, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId, TrackMix,
+};
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     AddTrack {
         name: String,
+    },
+    RemoveTrack {
+        id: TrackId,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    MoveTrack {
+        id: TrackId,
+        position: usize,
+    },
+    SetTrackMix {
+        id: TrackId,
+        mix: TrackMix,
     },
     AddAsset {
         rel_path: String,
         content_hash: String,
         channels: u16,
+        sample_rate: u32,
         frames: i64,
+    },
+    RemoveAsset {
+        id: AssetId,
     },
     AddClip {
         track: TrackId,
         asset: AssetId,
-        start: i64,
-        src_offset: i64,
-        length: i64,
+        start: Tick,
+        source_offset: i64,
+        source_frames: i64,
     },
     RemoveClip {
         id: ClipId,
@@ -24,23 +49,60 @@ pub enum Command {
     MoveClip {
         id: ClipId,
         track: TrackId,
-        start: i64,
+        start: Tick,
     },
     TrimClip {
         id: ClipId,
-        start: i64,
-        src_offset: i64,
-        length: i64,
+        start: Tick,
+        source_offset: i64,
+        source_frames: i64,
     },
+    SetTempoMap {
+        tempo_map: TempoMap,
+    },
+    SetMeterMap {
+        meter_map: MeterMap,
+    },
+    AddDevice {
+        track: TrackId,
+        position: usize,
+        kind: ModuleKind,
+        module_version: u32,
+        enabled: bool,
+        params: BTreeMap<ParamKey, f64>,
+    },
+    RemoveDevice {
+        id: DeviceId,
+    },
+    MoveDevice {
+        id: DeviceId,
+        track: TrackId,
+        position: usize,
+    },
+    SetDeviceEnabled {
+        id: DeviceId,
+        enabled: bool,
+    },
+    SetDeviceParam {
+        id: DeviceId,
+        key: ParamKey,
+        value: f64,
+    },
+    Batch(Vec<Command>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Applied {
+    steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
     forward: Edit,
     inverse: Edit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Edit {
     RestoreTrack {
         track: Track,
@@ -48,6 +110,18 @@ enum Edit {
     },
     RemoveTrack {
         id: TrackId,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    MoveTrack {
+        id: TrackId,
+        position: usize,
+    },
+    SetTrackMix {
+        id: TrackId,
+        mix: TrackMix,
     },
     RestoreAsset {
         asset: Asset,
@@ -64,36 +138,94 @@ enum Edit {
     MoveClip {
         id: ClipId,
         track: TrackId,
-        start: i64,
+        start: Tick,
     },
     TrimClip {
         id: ClipId,
-        start: i64,
-        src_offset: i64,
-        length: i64,
+        start: Tick,
+        source_offset: i64,
+        source_frames: i64,
+    },
+    SetTempoMap {
+        tempo_map: TempoMap,
+    },
+    SetMeterMap {
+        meter_map: MeterMap,
+    },
+    RestoreDevice {
+        track: TrackId,
+        position: usize,
+        device: Device,
+    },
+    RemoveDevice {
+        id: DeviceId,
+    },
+    MoveDevice {
+        id: DeviceId,
+        track: TrackId,
+        position: usize,
+    },
+    SetDeviceEnabled {
+        id: DeviceId,
+        enabled: bool,
+    },
+    SetDeviceParam {
+        id: DeviceId,
+        key: ParamKey,
+        value: Option<f64>,
     },
 }
 
 impl Applied {
     pub fn undo(&self, project: &mut Project) -> Result<()> {
-        self.inverse.apply(project)
+        replay(
+            project,
+            self.steps
+                .iter()
+                .rev()
+                .map(|step| (&step.inverse, &step.forward)),
+        )
     }
 
     pub fn redo(&self, project: &mut Project) -> Result<()> {
-        self.forward.apply(project)
+        replay(
+            project,
+            self.steps.iter().map(|step| (&step.forward, &step.inverse)),
+        )
     }
 
     pub(crate) fn coalesce_move(&mut self, later: &Self) -> bool {
-        if matches!(
-            (&self.forward, &later.forward),
-            (Edit::MoveClip { id: first, .. }, Edit::MoveClip { id: last, .. }) if first == last
-        ) {
-            self.forward = later.forward.clone();
-            true
-        } else {
-            false
+        match (self.steps.as_mut_slice(), later.steps.as_slice()) {
+            ([first], [last])
+                if matches!(
+                    (&first.forward, &last.forward),
+                    (Edit::MoveClip { id: first_id, .. }, Edit::MoveClip { id: last_id, .. })
+                        if first_id == last_id
+                ) =>
+            {
+                first.forward = last.forward.clone();
+                true
+            }
+            _ => false,
         }
     }
+}
+
+fn replay<'a>(
+    project: &mut Project,
+    edits: impl Iterator<Item = (&'a Edit, &'a Edit)>,
+) -> Result<()> {
+    let mut reverses = Vec::new();
+    for (edit, reverse) in edits {
+        if let Err(error) = edit.apply(project) {
+            for reverse in reverses.into_iter().rev() {
+                Edit::apply(reverse, project)?;
+            }
+            return Err(error);
+        }
+        reverses.push(reverse);
+    }
+    Ok(())
 }
 
 impl Edit {
@@ -103,6 +235,9 @@ impl Edit {
                 project.restore_track(track.clone(), *position)
             }
             Self::RemoveTrack { id } => project.remove_track(*id).map(|_| ()),
+            Self::RenameTrack { id, name } => project.rename_track(*id, name.clone()).map(|_| ()),
+            Self::MoveTrack { id, position } => project.move_track(*id, *position).map(|_| ()),
+            Self::SetTrackMix { id, mix } => project.set_track_mix(*id, *mix).map(|_| ()),
             Self::RestoreAsset { asset } => project.restore_asset(asset.clone()),
             Self::RemoveAsset { id } => project.remove_asset(*id).map(|_| ()),
             Self::RestoreClip { clip } => project.restore_clip(*clip),
@@ -111,20 +246,74 @@ impl Edit {
             Self::TrimClip {
                 id,
                 start,
-                src_offset,
-                length,
-            } => project.set_clip_trim(*id, *start, *src_offset, *length),
+                source_offset,
+                source_frames,
+            } => project.set_clip_trim(*id, *start, *source_offset, *source_frames),
+            Self::SetTempoMap { tempo_map } => project.set_tempo_map(tempo_map.clone()).map(|_| ()),
+            Self::SetMeterMap { meter_map } => {
+                project.set_meter_map(meter_map.clone());
+                Ok(())
+            }
+            Self::RestoreDevice {
+                track,
+                position,
+                device,
+            } => project.restore_device(*track, *position, device.clone()),
+            Self::RemoveDevice { id } => project.remove_device(*id).map(|_| ()),
+            Self::MoveDevice {
+                id,
+                track,
+                position,
+            } => project.move_device(*id, *track, *position).map(|_| ()),
+            Self::SetDeviceEnabled { id, enabled } => {
+                project.set_device_enabled(*id, *enabled).map(|_| ())
+            }
+            Self::SetDeviceParam { id, key, value } => project
+                .set_device_param(*id, key.clone(), *value)
+                .map(|_| ()),
         }
     }
 }
 
+fn step(forward: Edit, inverse: Edit) -> Step {
+    Step { forward, inverse }
+}
+
 impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
-        let (forward, inverse) = match command {
+        match command {
+            Command::Batch(commands) => self.apply_batch(commands),
+            command => Ok(Applied {
+                steps: vec![self.apply_single(command)?],
+            }),
+        }
+    }
+
+    fn apply_batch(&mut self, commands: Vec<Command>) -> Result<Applied> {
+        if commands.is_empty() {
+            return Err(Error::InvariantViolation(InvariantViolation::EmptyBatch));
+        }
+        let next_id = self.next_id;
+        let mut steps = Vec::new();
+        for command in commands {
+            match self.apply(command) {
+                Ok(applied) => steps.extend(applied.steps),
+                Err(error) => {
+                    Applied { steps }.undo(self)?;
+                    self.next_id = next_id;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Applied { steps })
+    }
+
+    fn apply_single(&mut self, command: Command) -> Result<Step> {
+        Ok(match command {
             Command::AddTrack { name } => {
-                let position = self.tracks.len();
                 let id = self.add_track(name)?;
-                (
+                let position = self.tracks.len() - 1;
+                step(
                     Edit::RestoreTrack {
                         track: self.tracks[position].clone(),
                         position,
@@ -132,29 +321,63 @@ impl Project {
                     Edit::RemoveTrack { id },
                 )
             }
+            Command::RemoveTrack { id } => {
+                let (track, position) = self.remove_track(id)?;
+                step(
+                    Edit::RemoveTrack { id },
+                    Edit::RestoreTrack { track, position },
+                )
+            }
+            Command::RenameTrack { id, name } => {
+                let old = self.rename_track(id, name.clone())?;
+                step(
+                    Edit::RenameTrack { id, name },
+                    Edit::RenameTrack { id, name: old },
+                )
+            }
+            Command::MoveTrack { id, position } => {
+                let old = self.move_track(id, position)?;
+                step(
+                    Edit::MoveTrack { id, position },
+                    Edit::MoveTrack { id, position: old },
+                )
+            }
+            Command::SetTrackMix { id, mix } => {
+                let mix = validate_mix(mix)?;
+                let old = self.set_track_mix(id, mix)?;
+                step(
+                    Edit::SetTrackMix { id, mix },
+                    Edit::SetTrackMix { id, mix: old },
+                )
+            }
             Command::AddAsset {
                 rel_path,
                 content_hash,
                 channels,
+                sample_rate,
                 frames,
             } => {
-                let id = self.add_asset(rel_path, content_hash, channels, frames)?;
-                (
+                let id = self.add_asset(rel_path, content_hash, channels, sample_rate, frames)?;
+                step(
                     Edit::RestoreAsset {
                         asset: self.assets[&id].clone(),
                     },
                     Edit::RemoveAsset { id },
                 )
             }
+            Command::RemoveAsset { id } => {
+                let asset = self.remove_asset(id)?;
+                step(Edit::RemoveAsset { id }, Edit::RestoreAsset { asset })
+            }
             Command::AddClip {
                 track,
                 asset,
                 start,
-                src_offset,
-                length,
+                source_offset,
+                source_frames,
             } => {
-                let id = self.add_clip(track, asset, start, src_offset, length)?;
-                (
+                let id = self.add_clip(track, asset, start, source_offset, source_frames)?;
+                step(
                     Edit::RestoreClip {
                         clip: self.clips[&id],
                     },
@@ -163,16 +386,12 @@ impl Project {
             }
             Command::RemoveClip { id } => {
                 let clip = self.remove_clip(id)?;
-                (Edit::RemoveClip { id }, Edit::RestoreClip { clip })
+                step(Edit::RemoveClip { id }, Edit::RestoreClip { clip })
             }
             Command::MoveClip { id, track, start } => {
-                let old = self
-                    .clips
-                    .get(&id)
-                    .copied()
-                    .ok_or(crate::Error::MissingClip(id))?;
+                let old = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
                 self.set_clip_position(id, track, start)?;
-                (
+                step(
                     Edit::MoveClip { id, track, start },
                     Edit::MoveClip {
                         id,
@@ -184,31 +403,113 @@ impl Project {
             Command::TrimClip {
                 id,
                 start,
-                src_offset,
-                length,
+                source_offset,
+                source_frames,
             } => {
-                let old = self
-                    .clips
-                    .get(&id)
-                    .copied()
-                    .ok_or(crate::Error::MissingClip(id))?;
-                self.set_clip_trim(id, start, src_offset, length)?;
-                (
+                let old = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
+                self.set_clip_trim(id, start, source_offset, source_frames)?;
+                step(
                     Edit::TrimClip {
                         id,
                         start,
-                        src_offset,
-                        length,
+                        source_offset,
+                        source_frames,
                     },
                     Edit::TrimClip {
                         id,
                         start: old.start,
-                        src_offset: old.src_offset,
-                        length: old.length,
+                        source_offset: old.source_offset,
+                        source_frames: old.source_frames,
                     },
                 )
             }
-        };
-        Ok(Applied { forward, inverse })
+            Command::SetTempoMap { tempo_map } => {
+                let old = self.set_tempo_map(tempo_map.clone())?;
+                step(
+                    Edit::SetTempoMap { tempo_map },
+                    Edit::SetTempoMap { tempo_map: old },
+                )
+            }
+            Command::SetMeterMap { meter_map } => {
+                let old = self.set_meter_map(meter_map.clone());
+                step(
+                    Edit::SetMeterMap { meter_map },
+                    Edit::SetMeterMap { meter_map: old },
+                )
+            }
+            Command::AddDevice {
+                track,
+                position,
+                kind,
+                module_version,
+                enabled,
+                params,
+            } => {
+                let id = self.add_device(track, position, kind, module_version, enabled, params)?;
+                let device = self.device(id).cloned().ok_or(Error::MissingDevice(id))?;
+                step(
+                    Edit::RestoreDevice {
+                        track,
+                        position,
+                        device,
+                    },
+                    Edit::RemoveDevice { id },
+                )
+            }
+            Command::RemoveDevice { id } => {
+                let (track, position, device) = self.remove_device(id)?;
+                step(
+                    Edit::RemoveDevice { id },
+                    Edit::RestoreDevice {
+                        track,
+                        position,
+                        device,
+                    },
+                )
+            }
+            Command::MoveDevice {
+                id,
+                track,
+                position,
+            } => {
+                let (old_track, old_position) = self.move_device(id, track, position)?;
+                step(
+                    Edit::MoveDevice {
+                        id,
+                        track,
+                        position,
+                    },
+                    Edit::MoveDevice {
+                        id,
+                        track: old_track,
+                        position: old_position,
+                    },
+                )
+            }
+            Command::SetDeviceEnabled { id, enabled } => {
+                let old = self.set_device_enabled(id, enabled)?;
+                step(
+                    Edit::SetDeviceEnabled { id, enabled },
+                    Edit::SetDeviceEnabled { id, enabled: old },
+                )
+            }
+            Command::SetDeviceParam { id, key, value } => {
+                let value = validate_param_value(value)?;
+                let old = self.set_device_param(id, key.clone(), Some(value))?;
+                step(
+                    Edit::SetDeviceParam {
+                        id,
+                        key: key.clone(),
+                        value: Some(value),
+                    },
+                    Edit::SetDeviceParam {
+                        id,
+                        key,
+                        value: old,
+                    },
+                )
+            }
+            Command::Batch(_) => unreachable!("batches are expanded by apply"),
+        })
     }
 }
