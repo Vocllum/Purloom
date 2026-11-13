@@ -18,12 +18,14 @@ winit = "0.30"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.18"
+midir = "0.11"
 
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 cpal = { version = "0.18", optional = true }
+midir = { version = "0.11", optional = true }
 
 [features]
-linux-audio = ["dep:cpal"]
+linux-audio = ["dep:cpal", "dep:midir"]
 
 [[bin]]
 name = "purloom"

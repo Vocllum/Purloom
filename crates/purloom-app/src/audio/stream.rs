@@ -40,6 +40,13 @@ impl<T> Drop for Lent<T> {
 }
 
 impl<T> Claim<T> {
+    pub fn is_parked(&self) -> bool {
+        self.parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     pub fn take(&self) -> Option<T> {
         self.parked
             .lock()
@@ -51,7 +58,7 @@ impl<T> Claim<T> {
 /// A started driver stream; the stream field comes first so that it is dropped before the pump is freed.
 pub struct Running<S> {
     stream: S,
-    _claim: Claim<Pump>,
+    claim: Claim<Pump>,
 }
 
 impl<S> Running<S> {
@@ -60,7 +67,11 @@ impl<S> Running<S> {
     }
 }
 
-impl<S: Send> RunningStream for Running<S> {}
+impl<S: Send> RunningStream for Running<S> {
+    fn released(&self) -> bool {
+        self.claim.is_parked()
+    }
+}
 
 /// Builds a stream around `pump`, once for `choice` and once more with the default buffer when a fixed one is refused.
 pub fn open_stream<S>(
@@ -84,8 +95,5 @@ pub fn open_stream<S>(
         },
         |error| *error == BackendError::UnsupportedConfig,
     )?;
-    Ok(Running {
-        stream,
-        _claim: claim,
-    })
+    Ok(Running { stream, claim })
 }

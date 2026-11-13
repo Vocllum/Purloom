@@ -146,9 +146,12 @@ impl Declick {
         if taken == 0 {
             return;
         }
+        if enabled && batch.seek.is_some() {
+            telemetry.seek_pending.store(true, Ordering::Release);
+        }
         telemetry
             .transport_requests
-            .fetch_add(taken, Ordering::Relaxed);
+            .fetch_add(taken, Ordering::Release);
         if !enabled {
             telemetry
                 .transport_executed
@@ -159,6 +162,9 @@ impl Declick {
             .transport_merged
             .fetch_add(merged, Ordering::Relaxed);
         self.admit(batch, processor, telemetry);
+        telemetry
+            .seek_pending
+            .store(self.pending.seek.is_some(), Ordering::Release);
     }
 
     fn admit(&mut self, batch: Pending, processor: &mut Processor, telemetry: &Telemetry) {
@@ -189,6 +195,7 @@ impl Declick {
     fn execute(&mut self, processor: &mut Processor, telemetry: &Telemetry) {
         std::mem::take(&mut self.pending).apply(processor);
         telemetry.transport_executed.fetch_add(1, Ordering::Relaxed);
+        telemetry.seek_pending.store(false, Ordering::Release);
         self.phase = Phase::Up;
     }
 
