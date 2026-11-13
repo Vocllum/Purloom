@@ -1,9 +1,11 @@
 mod common;
 mod host_common;
 
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use host_common::{cycle, plan_one, pump_on, Callback, ScriptedClock, SimDriver};
 use purloom_engine::{
@@ -56,7 +58,7 @@ fn a_manual_clock_moves_only_when_told_to_and_never_wraps() {
 #[test]
 fn the_monotonic_clock_shares_one_origin_and_never_runs_backwards() {
     let first = MonotonicClock::new();
-    let second = MonotonicClock;
+    let second = MonotonicClock::default();
     let mut last = 0;
     for index in 0..1_000 {
         let reading = if index % 2 == 0 { &first } else { &second }.now_ns();
@@ -67,6 +69,11 @@ fn the_monotonic_clock_shares_one_origin_and_never_runs_backwards() {
         .join()
         .unwrap();
     assert!(MonotonicClock::new().now_ns() >= started);
+}
+
+#[test]
+fn a_monotonic_clock_carries_its_origin_so_a_reading_touches_nothing_shared() {
+    assert_eq!(size_of::<MonotonicClock>(), size_of::<Instant>());
 }
 
 #[test]

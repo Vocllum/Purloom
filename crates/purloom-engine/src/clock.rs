@@ -10,20 +10,30 @@ pub trait Clock: Send + Sync {
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 /// Reads `Instant`, measured from one process-wide origin.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MonotonicClock;
+#[derive(Clone, Copy, Debug)]
+pub struct MonotonicClock {
+    origin: Instant,
+}
 
 impl MonotonicClock {
     pub fn new() -> Self {
-        ORIGIN.get_or_init(Instant::now);
-        Self
+        let clock = Self {
+            origin: *ORIGIN.get_or_init(Instant::now),
+        };
+        clock.now_ns();
+        clock
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Clock for MonotonicClock {
     fn now_ns(&self) -> u64 {
-        let origin = ORIGIN.get_or_init(Instant::now);
-        u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 }
 
