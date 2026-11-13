@@ -36,16 +36,18 @@ pub use purloom_devices::ModuleRegistry;
 
 mod clock;
 mod host;
+mod negotiate;
 mod telemetry;
 
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use host::{
     DeviceFormat, DeviceSample, HostError, Pump, PumpConfig, DEFAULT_STAGE_FRAMES, MAX_STAGE_FRAMES,
 };
+pub use negotiate::{
+    negotiate, open_with_default_fallback, BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps,
+    NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
+};
 pub use telemetry::{HostState, Telemetry};
-
-#[cfg(windows)]
-pub mod wasapi {}
 
 #[cfg(test)]
 mod tests {

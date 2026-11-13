@@ -36,10 +36,13 @@ fn main() -> ExitCode {
             &mut io::stdout(),
             &mut io::stderr(),
         )),
+        [command] if command == "devices" => {
+            ExitCode::from(purloom_app::devices_command(&mut io::stdout()))
+        }
         [command] if command == "window" => window(),
         _ => {
             eprintln!(
-                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | window]"
+                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | devices | window]"
             );
             ExitCode::from(2)
         }

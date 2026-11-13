@@ -21,6 +21,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace
+      - name: Check that the default Linux build has no audio backend
+        run: |
+          tree=$(cargo tree --locked -p purloom-app --target x86_64-unknown-linux-gnu -e normal)
+          if echo "$tree" | grep -E 'cpal|midir|alsa'; then
+            echo "the default Linux build must not depend on an audio backend"
+            exit 1
+          fi
+      - name: Install the ALSA development files
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Run Clippy with the Linux audio backend
+        run: cargo clippy -p purloom-app --all-targets --features linux-audio -- -D warnings
+      - name: Run the app tests with the Linux audio backend
+        run: cargo test -p purloom-app --features linux-audio
 
   windows:
     runs-on: windows-latest

@@ -1,0 +1,16 @@
+mod backend;
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
+mod cpal_backend;
+mod listing;
+mod selector;
+mod stream;
+
+pub use backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
+pub use cpal_backend::{backend_error, caps_from_ranges, event_for, CpalBackend};
+pub use listing::{
+    devices_command, enumerate_output_devices, format_listing, write_listing, DeviceListing,
+    DeviceReport, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE,
+};
+pub use selector::{DeviceSelector, SelectorError};
+pub use stream::{lend, open_stream, Claim, Lent, Running};

@@ -20,3 +20,5 @@ jobs:
         run: cargo build --release -p purloom-app
       - name: Write the demo files without opening an audio device
         run: target/release/purloom demo "$RUNNER_TEMP/demo"
+      - name: List the audio devices without opening a stream
+        run: target/release/purloom devices

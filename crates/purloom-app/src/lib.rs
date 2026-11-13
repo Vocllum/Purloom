@@ -1,3 +1,4 @@
+mod audio;
 mod chain_state;
 mod compile;
 mod demo;
@@ -9,6 +10,13 @@ mod sketch;
 mod snapshot;
 mod wav;
 
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
+pub use audio::{backend_error, caps_from_ranges, event_for, CpalBackend};
+pub use audio::{
+    devices_command, enumerate_output_devices, format_listing, lend, open_stream, write_listing,
+    Backend, BackendError, BackendEvent, Claim, DeviceListing, DeviceReport, DeviceSelector,
+    EventSink, Lent, Running, RunningStream, SelectorError, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE,
+};
 pub use chain_state::apply_chain_action;
 pub use compile::compile;
 pub use demo::{write_demo, DemoError, DemoReport};
