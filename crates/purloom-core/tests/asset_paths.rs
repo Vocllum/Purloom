@@ -326,7 +326,7 @@ fn every_ascii_character_inside_a_name_is_classified_by_the_windows_rules() {
         if character == '/' {
             continue;
         }
-        let rejected = code < 0x20 || forbidden.contains(&character);
+        let rejected = character.is_ascii_control() || forbidden.contains(&character);
         let at_end_is_rejected = rejected || matches!(character, '.' | ' ');
         assert_eq!(
             accepted(&format!("a{character}b.wav")),
@@ -352,7 +352,7 @@ fn every_ascii_character_inside_a_name_is_classified_by_the_windows_rules() {
 }
 
 #[test]
-fn only_the_c0_controls_are_rejected_and_characters_around_them_stay_valid() {
+fn controls_are_rejected_and_characters_around_them_stay_valid() {
     for character in [
         ' ',
         '!',
@@ -376,9 +376,6 @@ fn only_the_c0_controls_are_rejected_and_characters_around_them_stay_valid() {
         '{',
         '}',
         '~',
-        '\u{7f}',
-        '\u{80}',
-        '\u{9f}',
         '\u{a0}',
         'é',
         '音',
@@ -390,7 +387,9 @@ fn only_the_c0_controls_are_rejected_and_characters_around_them_stay_valid() {
             character as u32
         );
     }
-    for character in ['\u{0}', '\u{1}', '\u{1f}'] {
+    for character in [
+        '\u{0}', '\u{1}', '\u{1f}', '\u{7f}', '\u{80}', '\u{85}', '\u{9f}',
+    ] {
         assert!(
             !accepted(&format!("a{character}b.wav")),
             "U+{:04X}",
@@ -408,14 +407,16 @@ fn control_characters_in_a_file_are_rejected_even_when_json_escapes_them() {
         .add_asset("audio/a.wav", "a".repeat(64), 1, 48_000, 100)
         .unwrap();
     let saved = save_to_string(&project);
-    for escaped in ["\\u0000", "\\u0001", "\\u001f", "\\n", "\\t"] {
+    for escaped in [
+        "\\u0000", "\\u0001", "\\u001f", "\\u007f", "\\u0085", "\\u009f", "\\n", "\\t",
+    ] {
         let text = saved.replace("audio/a.wav", &format!("audio/a{escaped}.wav"));
         assert!(matches!(
             open_from_string(&text),
             Err(Error::InvariantViolation(InvariantViolation::AssetPath))
         ));
     }
-    for allowed in ["\\u0020", "\\u007f", "\\u00e9"] {
+    for allowed in ["\\u0020", "\\u00a0", "\\u00e9"] {
         let text = saved.replace("audio/a.wav", &format!("audio/a{allowed}.wav"));
         assert!(open_from_string(&text).is_ok(), "{allowed}");
     }

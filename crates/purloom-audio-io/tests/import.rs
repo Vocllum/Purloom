@@ -592,3 +592,66 @@ fn numbering_skips_numbered_names_taken_in_another_case_and_reuses_by_hash() {
         ["KICK-2.wav", "Kick-3.wav", "kick.wav"]
     );
 }
+
+#[cfg(unix)]
+const TRICKY_NAMES: [&str; 31] = [
+    "CON",
+    "con.wav",
+    "CON .wav",
+    "Con  .take.wav",
+    "COM\u{b9}",
+    "lpt\u{b3}.wav",
+    "COM0.wav",
+    "LPT0",
+    "aux.",
+    "nul .wav",
+    "CON\u{a0}.wav",
+    "CON\u{3000}.wav",
+    "console.wav",
+    "a\u{7f}b.wav",
+    "a\u{85}b.wav",
+    "a\u{9f}b.wav",
+    "\u{7f}",
+    "a:stream",
+    "a\"b|c?d*e<f>g.wav",
+    "dots...",
+    "trailing ",
+    "ends. ",
+    " lead.wav",
+    "\u{a0}.wav",
+    "İstanbul.wav",
+    "STRASSE.wav",
+    "ǅ.wav",
+    "é.wav",
+    "a\u{301}.wav",
+    "😀.wav",
+    "audio.wav",
+];
+
+#[cfg(unix)]
+#[test]
+fn the_sanitiser_keeps_every_name_the_validator_accepts_and_fixes_every_other() {
+    let sources = TestDirectory::new();
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    for (index, name) in TRICKY_NAMES.iter().enumerate() {
+        let project_dir = TestDirectory::new();
+        let folder = sources.path().join(index.to_string());
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join(name);
+        write(&source, &builder.build(&[index as f64 / 64.0]));
+        let imported = import_wav(project_dir.path(), &source).unwrap();
+        let raw_accepted = Project::new()
+            .add_asset(format!("media/{name}"), "a".repeat(64), 1, 48_000, 1)
+            .is_ok();
+        assert!(
+            Project::new().apply(imported.add_asset()).is_ok(),
+            "{name:?} -> {:?}",
+            imported.rel_path
+        );
+        assert!(
+            !raw_accepted || imported.rel_path == format!("media/{name}"),
+            "{name:?} was changed to {:?}",
+            imported.rel_path
+        );
+    }
+}

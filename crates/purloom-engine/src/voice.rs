@@ -268,7 +268,9 @@ impl Voice {
         let current = self.string[self.string_pos];
         let averaged = 0.5 * (current + self.string_previous) * self.string_damping;
         self.string_previous = current;
-        let tuned = self.tuning * averaged + self.tuning_input - self.tuning * self.tuning_output;
+        let tuned = flush_tiny(
+            self.tuning * averaged + self.tuning_input - self.tuning * self.tuning_output,
+        );
         self.tuning_input = averaged;
         self.tuning_output = tuned;
         self.string[self.string_pos] = tuned;
@@ -277,6 +279,14 @@ impl Voice {
             self.string_pos = 0;
         }
         current
+    }
+}
+
+fn flush_tiny(value: f32) -> f32 {
+    if value.abs() < 1.0e-30 {
+        0.0
+    } else {
+        value
     }
 }
 
@@ -293,5 +303,65 @@ impl Noise {
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         (self.0 >> 8) as f32 / (1_u32 << 23) as f32 - 1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIRST_TWO_SECONDS: u64 = 9_388_869_458_141_233_453;
+    const DAMPING_BITS: u32 = 1_064_937_036;
+
+    fn fnv1a(hash: u64, samples: &[f32]) -> u64 {
+        samples.iter().fold(hash, |hash, sample| {
+            sample
+                .to_bits()
+                .to_le_bytes()
+                .iter()
+                .fold(hash, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3)
+                })
+        })
+    }
+
+    fn holds_subnormal(voice: &Voice) -> bool {
+        voice
+            .string
+            .iter()
+            .chain([
+                &voice.string_previous,
+                &voice.tuning_input,
+                &voice.tuning_output,
+            ])
+            .any(|value| value.is_subnormal())
+    }
+
+    #[test]
+    fn a_held_pluck_decays_to_exact_zero_instead_of_sticking_in_the_subnormal_range() {
+        let mut voice = Voice::new(48_000);
+        let note = NoteOn {
+            instrument: Instrument::Pluck,
+            pitch: 45,
+            velocity: 0.8,
+            gate: i64::MAX,
+            left: 1.0,
+            right: 1.0,
+            key: None,
+        };
+        voice.start(note, 1);
+        voice.string_damping = f32::from_bits(DAMPING_BITS);
+        let mut block = vec![0.0; 2 * 480];
+        let mut hash = 0xCBF2_9CE4_8422_2325;
+        let mut subnormal_blocks = 0;
+        for index in 0..6_000 {
+            block.fill(0.0);
+            voice.render(&mut block);
+            if index < 200 {
+                hash = fnv1a(hash, &block);
+            }
+            subnormal_blocks += usize::from(holds_subnormal(&voice));
+        }
+        assert_eq!((hash, subnormal_blocks), (FIRST_TWO_SECONDS, 0));
     }
 }

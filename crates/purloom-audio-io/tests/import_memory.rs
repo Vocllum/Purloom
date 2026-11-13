@@ -173,6 +173,7 @@ fn a_32767_channel_header_at_44_1_khz_is_rejected_before_any_buffer_is_created()
 const DECODE_WORKSPACE_LIMIT: usize = 192 * 1024;
 const WORKSPACE_GROWTH_LIMIT: usize = 128 * 1024;
 const REFUSAL_HEAP_LIMIT: usize = 64 * 1024;
+const WIDE_WORKSPACE_MARGIN: usize = 256 * 1024;
 
 fn stored_asset(
     dir: &TestDirectory,
@@ -248,6 +249,42 @@ fn the_resampler_workspace_does_not_grow_with_the_length_of_the_asset() {
     assert!(
         overhead[1] <= overhead[0] + WORKSPACE_GROWTH_LIMIT,
         "heap above the result grew from {} to {} bytes with a five times longer file",
+        overhead[0],
+        overhead[1]
+    );
+}
+
+fn float_file(frames: usize, channels: u16, rate: u32) -> Vec<u8> {
+    let samples: Vec<f32> = (0..frames * usize::from(channels))
+        .map(|index| ((index % 97) as f32 / 48.0) - 1.0)
+        .collect();
+    encode_wav(
+        &samples,
+        channels,
+        rate,
+        OutputFormat::Float32,
+        Dither::None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_sixteen_channel_file_needs_no_more_workspace_than_a_stereo_one() {
+    let _exclusive = exclusive();
+    let dir = TestDirectory::new();
+    let frames = 44_100;
+    let mut overhead = Vec::new();
+    for (name, channels) in [("stereo.wav", 2), ("wide.wav", 16)] {
+        let bytes = float_file(frames, channels, 44_100);
+        let asset = stored_asset(&dir, name, &bytes, channels, 44_100, frames as i64);
+        let mut store = AssetStore::new(dir.path().to_path_buf(), DEFAULT_BUDGET_BYTES);
+        let (peak, final_size) = ensure_with_peak(&mut store, &asset, 48_000);
+        assert_eq!(final_size as u64, needed_bytes(&asset, 48_000));
+        overhead.push(peak - final_size);
+    }
+    assert!(
+        overhead[1] <= overhead[0] + WIDE_WORKSPACE_MARGIN,
+        "heap above the result: {} bytes for stereo, {} bytes for 16 channels",
         overhead[0],
         overhead[1]
     );

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io;
 
-use crate::wav::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+use purloom_core::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 
 #[derive(Debug)]
 pub enum Error {
@@ -24,6 +24,10 @@ pub enum Error {
         actual: u64,
     },
     PartialFrame {
+        samples: usize,
+        channels: u16,
+    },
+    BufferTooSmall {
         samples: usize,
         channels: u16,
     },
@@ -65,6 +69,10 @@ impl fmt::Display for Error {
             Self::PartialFrame { samples, channels } => write!(
                 formatter,
                 "{samples} interleaved samples are not a whole number of {channels}-channel frames"
+            ),
+            Self::BufferTooSmall { samples, channels } => write!(
+                formatter,
+                "a buffer of {samples} samples cannot hold one {channels}-channel frame"
             ),
             Self::Resample(reason) => write!(formatter, "resampling failed: {reason}"),
             Self::Project(error) => write!(formatter, "project error: {error}"),

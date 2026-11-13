@@ -305,7 +305,6 @@ impl Processor {
     }
 }
 
-/// Real-time: non-finite samples become 0.0 and are counted; adding 0.0 turns -0.0 into +0.0. Nothing is limited.
 fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {
     for sample in block {
         if sample.is_finite() {

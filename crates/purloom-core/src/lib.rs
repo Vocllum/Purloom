@@ -12,6 +12,9 @@ mod project_file;
 mod project_open;
 mod time;
 
+pub use asset_path::{
+    is_forbidden_character, is_reserved_device_name, path_key, MAX_COMPONENT_BYTES,
+};
 pub use command::{Applied, Command};
 #[doc(hidden)]
 pub use diagnostics::IndexStats;

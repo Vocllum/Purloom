@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use crate::{load_from_str, AssetId, Error, Project, Result};
+use crate::{load_from_str, AssetId, Project, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetStatus {
     Ok,
     Missing,
     HashMismatch,
+    Unreadable(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -19,6 +20,16 @@ pub struct OpenedProject {
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
+    Ok(hash_regular_file(path)?)
+}
+
+fn hash_regular_file(path: &Path) -> io::Result<String> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
@@ -32,11 +43,11 @@ pub fn open_project(path: &Path) -> Result<OpenedProject> {
         .unwrap_or_else(|| Path::new("."));
     let mut asset_statuses = BTreeMap::new();
     for asset in project.assets().values() {
-        let status = match hash_file(&project_dir.join(&asset.rel_path)) {
+        let status = match hash_regular_file(&project_dir.join(&asset.rel_path)) {
             Ok(hash) if hash == asset.content_hash => AssetStatus::Ok,
             Ok(_) => AssetStatus::HashMismatch,
-            Err(Error::Io(error)) if names_no_existing_file(&error) => AssetStatus::Missing,
-            Err(error) => return Err(error),
+            Err(error) if names_no_existing_file(&error) => AssetStatus::Missing,
+            Err(error) => AssetStatus::Unreadable(error.to_string()),
         };
         asset_statuses.insert(asset.id, status);
     }

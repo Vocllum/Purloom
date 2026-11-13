@@ -13,7 +13,8 @@ pub use asset_store::{
 pub use error::{Error, Result};
 pub use import::{import_wav, ImportedWav};
 pub use pcm::Pcm;
+pub use purloom_core::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 pub use pyramid::{Peak, PyramidBuilder, WaveformPyramid, LEAF_FRAMES};
-pub use resample::{resample_to_rate, resampled_frames};
-pub use wav::{SampleFormat, WavReader, WavSpec, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+pub use resample::{resample_channels, resample_to_rate, resampled_frames};
+pub use wav::{SampleFormat, WavReader, WavSpec};
 pub use wav_writer::{encode_wav, Dither, OutputFormat, WavWriter, WriteReport};

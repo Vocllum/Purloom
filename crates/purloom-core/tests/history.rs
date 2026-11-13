@@ -410,6 +410,30 @@ fn grouped_undo_and_redo_failures_roll_back_earlier_edits() {
 }
 
 #[test]
+fn a_failed_group_undo_restores_what_the_project_held_not_what_the_entry_recorded() {
+    let (mut project, _, tracks, clips) = fixture(2);
+    let mut history = History::new();
+    history.begin_group().unwrap();
+    history
+        .do_(&mut project, move_clip(clips[0], tracks[0], 111))
+        .unwrap();
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[1], 222))
+        .unwrap();
+    history.end_group().unwrap();
+    project.remove_clip(clips[0]).unwrap();
+    project
+        .set_clip_position(clips[1], tracks[1], Tick(333))
+        .unwrap();
+    let before = Frozen::of(&project);
+
+    assert!(history.undo(&mut project).is_err());
+    before.assert_unchanged(&project);
+    assert_eq!(project.clips()[&clips[1]].start, Tick(333));
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 0));
+}
+
+#[test]
 fn history_limit_keeps_save_point_clean_at_retained_boundary() {
     let (mut project, _, tracks, clips) = fixture(1);
     let mut history = History::with_limit(2);

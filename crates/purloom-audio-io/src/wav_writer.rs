@@ -1,7 +1,8 @@
 use std::fmt;
 use std::io::Write;
 
-use crate::wav::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+use purloom_core::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+
 use crate::{Error, Result};
 
 const FORMAT_PCM: u16 = 0x0001;

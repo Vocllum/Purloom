@@ -1,6 +1,6 @@
 use crate::{Error, InvariantViolation, Result};
 
-const MAX_COMPONENT_BYTES: usize = 255;
+pub const MAX_COMPONENT_BYTES: usize = 255;
 const MAX_PATH_BYTES: usize = 1_024;
 const FORBIDDEN_CHARACTERS: [char; 8] = ['\\', ':', '"', '*', '<', '>', '?', '|'];
 const RESERVED_DEVICES: [&str; 30] = [
@@ -39,9 +39,7 @@ const RESERVED_DEVICES: [&str; 30] = [
 pub(crate) fn validate_rel_path(path: &str) -> Result<()> {
     let valid = !path.is_empty()
         && path.len() <= MAX_PATH_BYTES
-        && !path
-            .chars()
-            .any(|character| character < '\u{20}' || FORBIDDEN_CHARACTERS.contains(&character))
+        && !path.chars().any(is_forbidden_character)
         && path.split('/').all(is_valid_component);
     if valid {
         Ok(())
@@ -50,18 +48,18 @@ pub(crate) fn validate_rel_path(path: &str) -> Result<()> {
     }
 }
 
-pub(crate) fn path_key(path: &str) -> String {
+/// The form under which two asset paths count as the same file on a case-insensitive disk.
+pub fn path_key(path: &str) -> String {
     path.to_lowercase()
 }
 
-fn is_valid_component(component: &str) -> bool {
-    !matches!(component, "" | "." | "..")
-        && component.len() <= MAX_COMPONENT_BYTES
-        && !component.ends_with(['.', ' '])
-        && !is_reserved_device(component)
+/// Control characters (C0, DEL, C1) and the Windows-forbidden `\ : " * < > ? |`.
+pub fn is_forbidden_character(character: char) -> bool {
+    character.is_control() || FORBIDDEN_CHARACTERS.contains(&character)
 }
 
-fn is_reserved_device(component: &str) -> bool {
+/// Whether Windows treats the name of this path component as a device, judged on the part before the first dot.
+pub fn is_reserved_device_name(component: &str) -> bool {
     let stem = component
         .split('.')
         .next()
@@ -70,4 +68,11 @@ fn is_reserved_device(component: &str) -> bool {
     RESERVED_DEVICES
         .iter()
         .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+}
+
+fn is_valid_component(component: &str) -> bool {
+    !matches!(component, "" | "." | "..")
+        && component.len() <= MAX_COMPONENT_BYTES
+        && !component.ends_with(['.', ' '])
+        && !is_reserved_device_name(component)
 }

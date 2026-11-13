@@ -1,5 +1,7 @@
 use std::io::{self, Read};
 
+use purloom_core::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
+
 use crate::{Error, Result};
 
 const FORMAT_PCM: u16 = 0x0001;
@@ -11,9 +13,6 @@ const SUBFORMAT_GUID_TAIL: [u8; 14] = [
 const FMT_EXTENSIBLE_BYTES: u32 = 40;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) const CHUNK_FRAMES: usize = 4_096;
-pub const MIN_SAMPLE_RATE: u32 = 8_000;
-pub const MAX_SAMPLE_RATE: u32 = 192_000;
-pub const MAX_CHANNELS: u16 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
@@ -120,9 +119,15 @@ impl<R: Read> WavReader<R> {
         }
     }
 
-    /// Fills `out` with interleaved samples; returns frames written, 0 at the end of data.
+    /// Fills `out` with interleaved samples; returns frames written, 0 at the end of data; a buffer smaller than one frame is an error.
     pub fn read_frames(&mut self, out: &mut [f32]) -> Result<usize> {
         let channels = usize::from(self.spec.channels);
+        if out.len() < channels {
+            return Err(Error::BufferTooSmall {
+                samples: out.len(),
+                channels: self.spec.channels,
+            });
+        }
         let frame_bytes = channels * self.spec.format.bytes();
         let capacity = (out.len() / channels).min((READ_CHUNK_BYTES / frame_bytes).max(1));
         let frames = capacity.min(usize::try_from(self.remaining_frames).unwrap_or(usize::MAX));

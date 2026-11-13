@@ -10,6 +10,8 @@ use open::open_from_string;
 
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 
 use purloom_core::{
     hash_file, open_project, save_to_string, AssetStatus, Error, InvariantViolation, Project,
@@ -165,5 +167,121 @@ fn missing_project_and_hash_file_return_typed_io_errors() {
     assert!(matches!(
         open_project(&path),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+}
+
+#[cfg(unix)]
+fn within_ten_seconds<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} did not return within 10 seconds"))
+}
+
+#[cfg(unix)]
+fn special_files(directory: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    fs::create_dir_all(directory.join("media")).unwrap();
+    let zero = directory.join("media/zero.wav");
+    symlink("/dev/zero", &zero).unwrap();
+    let pipe = directory.join("media/pipe.wav");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    fs::write(directory.join("media/real.wav"), b"abc").unwrap();
+    let link = directory.join("media/link.wav");
+    symlink("real.wav", &link).unwrap();
+    (zero, pipe, link)
+}
+
+#[cfg(unix)]
+#[test]
+fn hashing_a_special_file_fails_at_once_and_a_link_to_a_regular_file_still_works() {
+    let directory = TestDirectory::new();
+    let (zero, pipe, link) = special_files(directory.path());
+    for path in [zero, pipe] {
+        let shown = path.display().to_string();
+        let result = within_ten_seconds(&shown, move || hash_file(&path));
+        assert!(result.is_err(), "{shown}");
+    }
+    assert_eq!(
+        hash_file(&link).unwrap(),
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_project_does_not_hang_on_special_files() {
+    let directory = TestDirectory::new();
+    special_files(directory.path());
+    let mut project = Project::new();
+    let zero = project
+        .add_asset("media/zero.wav", "0".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let pipe = project
+        .add_asset("media/pipe.wav", "1".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let linked = project
+        .add_asset(
+            "media/link.wav",
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+            1,
+            48_000,
+            100,
+        )
+        .unwrap();
+    let path = directory.path().join("project.purloom");
+    project.save_atomic(&path).unwrap();
+
+    let opened = within_ten_seconds("open_project", move || open_project(&path)).unwrap();
+
+    assert_eq!(opened.asset_statuses[&linked], AssetStatus::Ok);
+    for id in [zero, pipe] {
+        assert!(matches!(
+            &opened.asset_statuses[&id],
+            AssetStatus::Unreadable(text) if text == "not a regular file"
+        ));
+    }
+}
+
+#[test]
+fn an_asset_that_cannot_be_read_does_not_make_the_project_unopenable() {
+    let directory = TestDirectory::new();
+    fs::create_dir_all(directory.path().join("media/folder.wav")).unwrap();
+    fs::write(directory.path().join("media/file"), b"x").unwrap();
+    fs::write(directory.path().join("media/ok.wav"), b"abc").unwrap();
+    let mut project = Project::new();
+    let folder = project
+        .add_asset("media/folder.wav", "2".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let beneath = project
+        .add_asset("media/file/inner.wav", "3".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let ok = project
+        .add_asset(
+            "media/ok.wav",
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+            1,
+            48_000,
+            100,
+        )
+        .unwrap();
+    let path = directory.path().join("project.purloom");
+    project.save_atomic(&path).unwrap();
+
+    let opened = open_project(&path).expect("one unreadable asset must not abort the open");
+
+    assert_eq!(opened.asset_statuses[&ok], AssetStatus::Ok);
+    let status = |id| &opened.asset_statuses[&id];
+    assert!(matches!(status(folder), AssetStatus::Unreadable(_)));
+    assert!(matches!(
+        status(beneath),
+        AssetStatus::Unreadable(_) | AssetStatus::Missing
     ));
 }

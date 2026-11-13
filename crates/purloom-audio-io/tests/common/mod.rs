@@ -184,3 +184,16 @@ pub fn header_only(channels: u16, sample_rate: u32) -> Vec<u8> {
     fmt[12..14].copy_from_slice(&block_align.to_le_bytes());
     builder.build_raw(fmt, Vec::new())
 }
+
+pub fn within_ten_seconds<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} did not return within 10 seconds"))
+}

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use purloom_core::{hash_file, Asset};
 
-use crate::{resample_to_rate, resampled_frames, Error, Pcm, WavReader};
+use crate::{resample_channels, resampled_frames, Error, Pcm, WavReader};
 
 pub const DEFAULT_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -105,11 +105,7 @@ impl AssetStore {
             Some(failure) => return Err(failure.clone()),
         }
         match self.load(asset, rate) {
-            Ok(pcm) => {
-                self.failures
-                    .retain(|failed, _| !(failed.hash == key.0 && failed.rate == key.1));
-                Ok(self.insert(key, pcm))
-            }
+            Ok(pcm) => Ok(self.insert(key, pcm)),
             Err(failure) => {
                 self.failures.insert(failure_key, failure.clone());
                 Err(failure)
@@ -163,6 +159,8 @@ impl AssetStore {
     }
 
     fn insert(&mut self, key: PcmKey, pcm: Pcm) -> Arc<Pcm> {
+        self.failures
+            .retain(|failed, _| !(failed.hash == key.0 && failed.rate == key.1));
         let pcm = Arc::new(pcm);
         let entry = Entry {
             pcm: Arc::clone(&pcm),
@@ -315,8 +313,7 @@ fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, Ass
         return Err(AssetFailure::Changed);
     }
 
-    let source_channels = usize::from(spec.channels);
-    let kept_channels = source_channels.min(usize::from(MAX_KEPT_CHANNELS));
+    let kept_channels = usize::from(spec.channels.min(MAX_KEPT_CHANNELS));
     let output_samples =
         resampled_frames(spec.frames, spec.sample_rate, rate).saturating_mul(kept_channels as u64);
     let too_large = AssetFailure::TooLarge {
@@ -328,15 +325,9 @@ fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, Ass
         .try_reserve_exact(usize::try_from(output_samples).map_err(|_| too_large.clone())?)
         .map_err(|_| too_large)?;
 
-    resample_to_rate(&mut reader, rate, |chunk| {
+    resample_channels(&mut reader, rate, MAX_KEPT_CHANNELS, |chunk| {
         let start = samples.len();
-        if source_channels == kept_channels {
-            samples.extend_from_slice(chunk);
-        } else {
-            for frame in chunk.chunks_exact(source_channels) {
-                samples.extend_from_slice(&frame[..kept_channels]);
-            }
-        }
+        samples.extend_from_slice(chunk);
         for sample in &mut samples[start..] {
             if !sample.is_finite() {
                 *sample = 0.0;
