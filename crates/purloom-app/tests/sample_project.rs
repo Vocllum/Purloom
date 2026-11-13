@@ -887,12 +887,20 @@ fn binary(args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn quote() -> char {
+    if cfg!(windows) {
+        '"'
+    } else {
+        '\''
+    }
+}
+
 fn words(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let (mut word, mut quoted, mut started) = (String::new(), false, false);
     for character in line.chars() {
         match character {
-            '"' => {
+            quote if quote == self::quote() => {
                 quoted = !quoted;
                 started = true;
             }
@@ -995,7 +1003,12 @@ fn a_relative_folder_and_a_folder_with_a_space_work_and_are_quoted_when_needed()
     let stdout = String::from_utf8(spaced.stdout).unwrap();
     let project = Path::new("my sample").join(PROJECT_FILE);
     assert!(
-        stdout.contains(&format!("purloom play \"{}\"", project.display())),
+        stdout.contains(&format!(
+            "purloom play {}{}{}",
+            quote(),
+            project.display(),
+            quote()
+        )),
         "{stdout}"
     );
     let play = printed_command(&stdout, "play it:   purloom ");
@@ -1092,4 +1105,61 @@ fn a_folder_without_write_permission_fails_and_creates_nothing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot create"), "{stderr}");
     assert!(snapshot(&locked).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_printed_commands_survive_a_real_shell_for_awkward_folder_names() {
+    let scratch = Scratch::new("shell-quoting");
+    for name in [
+        "demo$HOME",
+        "it's",
+        "a `b` c",
+        "say \"hi\"",
+        "back\\slash",
+        "semi;colon && more",
+    ] {
+        let created = Process::new(env!("CARGO_BIN_EXE_purloom"))
+            .current_dir(&scratch.0)
+            .args(["sample-project", name])
+            .output()
+            .unwrap();
+        assert_eq!(created.status.code(), Some(0), "{name}");
+        let stdout = String::from_utf8(created.stdout).unwrap();
+        let line = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("play it:   purloom "))
+            .unwrap_or_else(|| panic!("no play line for {name:?} in {stdout}"));
+        let shown = Process::new("sh")
+            .current_dir(&scratch.0)
+            .args(["-c", &format!("printf '%s\\n' {line}")])
+            .output()
+            .unwrap();
+        let echoed = String::from_utf8(shown.stdout).unwrap();
+        let expected = format!("play\n{}\n", Path::new(name).join(PROJECT_FILE).display());
+        assert_eq!(echoed, expected, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_case_folded_neighbour_of_an_asset_name_is_refused_before_anything_is_written() {
+    let scratch = Scratch::new("case-folded");
+    let dir = scratch.path("sample");
+    let media = dir.join("media");
+    fs::create_dir_all(&media).unwrap();
+    let stray = media.join("KICK.wav");
+    fs::write(&stray, b"not audio").unwrap();
+    let outcome = write_sample_project(&dir);
+    assert!(
+        matches!(outcome, Err(SampleError::Exists(_))),
+        "{outcome:?}"
+    );
+    let mut left: Vec<_> = fs::read_dir(&media)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, [std::ffi::OsString::from("KICK.wav")]);
+    assert!(!dir.join(PROJECT_FILE).exists());
 }

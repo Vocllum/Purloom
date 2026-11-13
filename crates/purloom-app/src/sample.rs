@@ -225,13 +225,18 @@ impl fmt::Display for SampleReport {
 
 fn shell_word(path: &Path) -> String {
     let text = path.display().to_string();
+    let separator = if cfg!(windows) { '\\' } else { '/' };
     let plain = text.chars().all(|c| {
-        c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | ':' | '+' | ',')
+        c.is_alphanumeric()
+            || c == separator
+            || matches!(c, '/' | '.' | '_' | '-' | ':' | '+' | ',')
     });
     if plain {
         text
+    } else if cfg!(windows) {
+        format!("\"{}\"", text.replace('"', "\"\""))
     } else {
-        format!("\"{text}\"")
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 
@@ -248,6 +253,9 @@ pub fn write_sample_project(dir: &Path) -> Result<SampleReport, SampleError> {
         if occupied(&target)? {
             return Err(SampleError::Exists(target));
         }
+    }
+    if let Some(existing) = case_folded_neighbour(&media_dir)? {
+        return Err(SampleError::Exists(existing));
     }
 
     let mut created = Created::default();
@@ -330,6 +338,22 @@ pub fn sample_project_command(
             1
         }
     }
+}
+
+fn case_folded_neighbour(media_dir: &Path) -> Result<Option<PathBuf>, SampleError> {
+    let entries = match fs::read_dir(media_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(SampleError::io("inspect", media_dir, source)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|source| SampleError::io("inspect", media_dir, source))?;
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if ASSETS.iter().any(|spec| spec.name.to_lowercase() == name) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 fn occupied(path: &Path) -> Result<bool, SampleError> {
