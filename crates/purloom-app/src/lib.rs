@@ -4,6 +4,7 @@ mod compile;
 mod demo;
 mod export;
 mod picture;
+mod sample;
 #[cfg(windows)]
 mod shell;
 mod sketch;
@@ -22,6 +23,9 @@ pub use compile::compile;
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use picture::paint;
+pub use sample::{
+    sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
+};
 #[cfg(windows)]
 pub use shell::{run_window, ShellError};
 pub use sketch::{demo_sketch, Layer, Sketch};

@@ -39,10 +39,13 @@ fn main() -> ExitCode {
         [command] if command == "devices" => {
             ExitCode::from(purloom_app::devices_command(&mut io::stdout()))
         }
+        [command, rest @ ..] if command == "sample-project" => ExitCode::from(
+            purloom_app::sample_project_command(rest, &mut io::stdout(), &mut io::stderr()),
+        ),
         [command] if command == "window" => window(),
         _ => {
             eprintln!(
-                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | devices | window]"
+                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | devices | sample-project <dir> | window]"
             );
             ExitCode::from(2)
         }
