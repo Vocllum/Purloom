@@ -648,10 +648,10 @@ impl Session {
             ..
         }) = self.host.take()
         {
+            drop(stream);
             if telemetry.callbacks() > 0 && !control.seek_unapplied() {
                 self.intent.position = telemetry.position();
             }
-            drop(stream);
             control.shutdown();
         }
     }
