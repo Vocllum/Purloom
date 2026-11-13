@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_pair, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
-    MidiPorts, Preference, PumpConfig, RenderPlan, Telemetry, MAX_PLAN_FRAMES,
+    host_with_midi, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
+    Preference, PumpConfig, RenderPlan, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
@@ -557,14 +557,12 @@ impl Session {
         self.building = None;
         let engine = EngineConfig::new(choice.rate);
         let pump_config = PumpConfig::new(choice.format, choice.channels);
-        let (mut control, pump) =
-            match host_pair(engine, pump_config, plan, Arc::clone(&self.clock)) {
-                Ok(pair) => pair,
+        let (mut control, pump, ports) =
+            match host_with_midi(engine, pump_config, plan, Arc::clone(&self.clock)) {
+                Ok(parts) => parts,
                 Err(error) => return self.fail(error.to_string()),
             };
         let telemetry = control.telemetry();
-        let (ports, consumers) = MidiPorts::new(Arc::clone(&self.clock), Arc::clone(&telemetry));
-        let pump = pump.with_midi(consumers);
         self.restore_intent(&mut control, choice.rate);
         let reported = Arc::clone(&telemetry);
         let realtime_denied = Arc::new(AtomicBool::new(false));

@@ -14,9 +14,9 @@ use host_common::{
 };
 use midi_common::*;
 use purloom_engine::{
-    offset_in_block, parse_midi, DeviceFormat, DeviceSample, Engine, HostState, Instrument,
-    LiveEvent, MidiEvent, MidiParse, MidiPorts, Pump, PumpConfig, RenderPlan, Telemetry,
-    MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
+    host_with_midi, offset_in_block, parse_midi, DeviceFormat, DeviceSample, Engine, HostState,
+    Instrument, LiveEvent, ManualClock, MidiEvent, MidiParse, MidiPorts, Pump, PumpConfig,
+    RenderPlan, Telemetry, MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
 };
 
 fn kept(status: u8, a: u8, b: u8) -> MidiParse {
@@ -1030,6 +1030,29 @@ fn a_disconnect_that_finds_the_queue_full_still_silences_every_voice_after_the_b
         is_silent(&output[output.len() - 48_000..]),
         "a voice outlived the disconnect"
     );
+}
+
+#[test]
+fn ports_made_with_the_host_share_the_clock_and_telemetry_of_its_pump() {
+    let clock = Arc::new(ManualClock::new(0));
+    let (control, mut pump, mut ports) = host_with_midi(
+        pluck_config(4),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        RenderPlan::empty(),
+        clock.clone(),
+    )
+    .unwrap();
+    let mut sender = ports.take_sender(0).unwrap();
+    send_at(&clock, &mut sender, 50_000_000, &bytes_on(0, 60, 100));
+    assert_eq!(control.telemetry().midi_accepted(), 1);
+    clock.set(10_000_000);
+    let mut out = vec![0.0_f32; 960];
+    pump.render(&mut out);
+    assert!(is_silent(&out));
+    clock.set(60_000_000);
+    pump.render(&mut out);
+    pump.render(&mut out);
+    assert!(peak(&out) > 0.0);
 }
 
 #[test]
