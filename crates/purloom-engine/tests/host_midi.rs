@@ -1002,6 +1002,49 @@ fn the_disconnect_call_reports_what_did_not_fit() {
     assert_eq!(rig.telemetry.midi_dropped(), 12);
 }
 
+#[test]
+fn a_disconnect_that_finds_the_queue_full_still_silences_every_voice_after_the_backlog_has_played()
+{
+    let mut rig = stereo_rig(pad_config(8));
+    let mut sender = rig.sender(0);
+    let s0 = 1_000_000_000_u64;
+    for bytes in [
+        bytes_on(0, 60, 100),
+        bytes_on(15, 67, 80),
+        bytes_pedal(1, 127),
+    ] {
+        send_at(&rig.clock, &mut sender, s0 - 10, &bytes);
+    }
+    let mut output = rig.render(s0, 480);
+    for _ in 0..MIDI_QUEUE_EVENTS {
+        send_at(&rig.clock, &mut sender, s0 + 1_000, &bytes_on(2, 70, 100));
+    }
+    rig.clock.set(s0 + 5_000_000);
+    assert!(!sender.all_notes_off());
+    assert_eq!(rig.telemetry.midi_dropped(), 16);
+    for callback in 1..400_u64 {
+        output.extend(rig.render(s0 + callback * 10_000_000, 480));
+    }
+    assert!(peak(&output[..9_600]) > 0.01);
+    assert!(
+        is_silent(&output[output.len() - 48_000..]),
+        "a voice outlived the disconnect"
+    );
+}
+
+#[test]
+fn a_disconnect_that_fits_lets_the_voices_release_instead_of_cutting_them() {
+    let mut rig = stereo_rig(pad_config(4));
+    let mut sender = rig.sender(0);
+    let s0 = 1_000_000_000_u64;
+    send_at(&rig.clock, &mut sender, s0 - 10, &bytes_on(0, 60, 100));
+    rig.render(s0, 480);
+    rig.clock.set(s0 + 5_000_000);
+    assert!(sender.all_notes_off());
+    let released = rig.render(s0 + 10_000_000, 480);
+    assert!(peak(&released[480..]) > 0.0);
+}
+
 fn format_scenario<T: DeviceSample>(
     format: DeviceFormat,
     channels: u16,
