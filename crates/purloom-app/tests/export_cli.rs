@@ -455,6 +455,76 @@ fn an_unavailable_asset_fails_unless_allowed_but_the_file_is_written() {
     assert!(fs::read(&output).unwrap() == strict);
 }
 
+const HOSTILE_PATH: &str = "media/a\u{202e}b.wav";
+
+fn scene_with_hostile_asset(name: &str) -> (Scene, PathBuf) {
+    let mut scene = Scene::new(name);
+    let (good, _) = scene.wav("good.wav", 1, 2_400, 2, 48_000);
+    let bad = AssetId(scene.project.next_id());
+    scene.run(Command::AddAsset {
+        rel_path: HOSTILE_PATH.to_owned(),
+        content_hash: "0".repeat(64),
+        channels: 2,
+        sample_rate: 48_000,
+        frames: 2_400,
+    });
+    let (first, second) = (scene.track(), scene.track());
+    scene.clip(first, good, 0, 2_400);
+    scene.clip(second, bad, 0, 2_400);
+    let project = scene.save();
+    (scene, project)
+}
+
+#[test]
+fn asset_paths_are_printed_escaped_so_a_hostile_name_cannot_steer_the_terminal() {
+    let (scene, project) = scene_with_hostile_asset("escaped");
+    let output = scene.path("out.wav");
+
+    let (code, stdout, _) = cli(&[text(&project), text(&output), "--allow-unavailable"]);
+
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("\\u{202e}"), "{stdout}");
+    assert!(!stdout.contains('\u{202e}'), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_refusal_to_overwrite_an_audio_file_prints_its_path_escaped() {
+    let (scene, project) = scene_with_hostile_asset("escaped-refusal");
+    fs::create_dir_all(scene.path("media")).unwrap();
+    fs::write(scene.path(HOSTILE_PATH), b"x").unwrap();
+    std::os::unix::fs::symlink(scene.path(HOSTILE_PATH), scene.path("plain.wav")).unwrap();
+
+    let (code, _, stderr) = cli(&[text(&project), text(&scene.path("plain.wav"))]);
+
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("\\u{202e}"), "{stderr}");
+    assert!(!stderr.contains('\u{202e}'), "{stderr}");
+}
+
+#[test]
+fn a_directory_where_an_audio_file_should_be_is_one_unavailable_asset_not_a_failed_open() {
+    let mut scene = Scene::new("folder");
+    let (good, _) = scene.wav("good.wav", 1, 2_400, 2, 48_000);
+    let (blocked, blocked_path) = scene.wav("blocked.wav", 2, 2_400, 2, 48_000);
+    let (first, second) = (scene.track(), scene.track());
+    scene.clip(first, good, 0, 2_400);
+    scene.clip(second, blocked, 0, 2_400);
+    let project = scene.save();
+    let blocker = media_file(&scene, &blocked_path);
+    fs::remove_file(&blocker).unwrap();
+    fs::create_dir(&blocker).unwrap();
+    let output = scene.path("out.wav");
+
+    let (code, stdout, stderr) = cli(&[text(&project), text(&output), "--allow-unavailable"]);
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("error: asset #"), "{stdout}");
+    assert!(stdout.contains("cannot be read"), "{stdout}");
+    let written = fs::read(&output).unwrap();
+    assert_eq!(WavReader::new(&written[..]).unwrap().spec().frames, 2_400);
+}
+
 #[test]
 fn an_unavailable_asset_on_a_muted_track_is_listed_but_does_not_fail() {
     let mut scene = Scene::new("muted");

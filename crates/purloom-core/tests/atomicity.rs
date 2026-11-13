@@ -865,3 +865,38 @@ fn a_redo_that_fails_part_way_restores_every_step_it_had_already_redone() {
     ));
     assert_unchanged(&project, &before, &bytes, "partial redo");
 }
+
+#[test]
+fn a_failed_undo_restores_what_the_project_held_not_what_the_entry_recorded() {
+    let (mut project, world) = world();
+    let temp = TrackId(project.next_id());
+    let applied = project
+        .apply(Command::Batch(vec![
+            Command::AddTrack {
+                name: "Temp".into(),
+            },
+            Command::RenameTrack {
+                id: world.first,
+                name: "Y".into(),
+            },
+        ]))
+        .unwrap();
+    project
+        .apply(Command::RenameTrack {
+            id: world.first,
+            name: "Z".into(),
+        })
+        .unwrap();
+    project
+        .add_clip(temp, world.asset, Tick(50), 0, 10)
+        .unwrap();
+    let before = Frozen::of(&project);
+    let bytes = save_to_string(&project);
+
+    assert!(matches!(
+        applied.undo(&mut project),
+        Err(Error::TrackInUse(found)) if found == temp
+    ));
+    assert_unchanged(&project, &before, &bytes, "undo after outside edits");
+    assert_eq!(project.tracks()[0].name, "Z");
+}

@@ -208,7 +208,7 @@ fn refuse_to_replace(
         .find(|asset| same(&media_root.join(&asset.rel_path)))
     {
         return Err(Failure::Usage(format!(
-            "{} is the audio file of asset #{} ({}); choose another output",
+            "{} is the audio file of asset #{} ({:?}); choose another output",
             args.output.display(),
             asset.id.0,
             asset.rel_path
@@ -293,7 +293,7 @@ fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
             None => format!("clip #{}", id.0),
         },
         Subject::Asset(id) => match project.assets().get(&id) {
-            Some(asset) => format!("asset #{} ({})", id.0, asset.rel_path),
+            Some(asset) => format!("asset #{} ({:?})", id.0, asset.rel_path),
             None => format!("asset #{}", id.0),
         },
         Subject::Device(id) => match project.device(id) {

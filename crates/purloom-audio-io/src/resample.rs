@@ -8,6 +8,8 @@ use crate::{Error, Result, WavReader};
 
 const SUB_CHUNK_FRAMES: usize = 2_048;
 const FFT_SAFE_AMPLITUDE: f32 = 1.0e30;
+const WIDE_READ_BYTES: usize = 64 * 1024;
+const SAMPLE_BYTES: usize = 4;
 
 pub fn resampled_frames(source_frames: u64, from_rate: u32, to_rate: u32) -> u64 {
     let scaled = u128::from(source_frames) * u128::from(to_rate);
@@ -18,15 +20,44 @@ pub fn resampled_frames(source_frames: u64, from_rate: u32, to_rate: u32) -> u64
 pub fn resample_to_rate<R: Read>(
     reader: &mut WavReader<R>,
     target_rate: u32,
+    sink: impl FnMut(&[f32]) -> Result<()>,
+) -> Result<u64> {
+    resample_channels(reader, target_rate, u16::MAX, sink)
+}
+
+/// Like `resample_to_rate`, but only the first `keep_channels` channels are resampled and handed to `sink`.
+pub fn resample_channels<R: Read>(
+    reader: &mut WavReader<R>,
+    target_rate: u32,
+    keep_channels: u16,
     mut sink: impl FnMut(&[f32]) -> Result<()>,
 ) -> Result<u64> {
     if target_rate == 0 {
         return Err(Error::Resample("target rate must be positive".to_owned()));
     }
+    if keep_channels == 0 {
+        return Err(Error::Resample(
+            "at least one channel must be kept".to_owned(),
+        ));
+    }
     let spec = reader.spec();
-    let channels = usize::from(spec.channels);
+    let source_channels = usize::from(spec.channels);
+    let channels = source_channels.min(usize::from(keep_channels));
+    let mut narrow = Narrow::new(source_channels, channels);
     if spec.sample_rate == target_rate {
-        return reader.stream(sink);
+        if channels == source_channels {
+            return reader.stream(sink);
+        }
+        let mut chunk = vec![0.0; CHUNK_FRAMES * channels];
+        let mut emitted = 0;
+        loop {
+            let frames = narrow.read(reader, &mut chunk)?;
+            if frames == 0 {
+                return Ok(emitted);
+            }
+            sink(&chunk[..frames * channels])?;
+            emitted += frames as u64;
+        }
     }
 
     let target = resampled_frames(spec.frames, spec.sample_rate, target_rate);
@@ -42,7 +73,7 @@ pub fn resample_to_rate<R: Read>(
     while emitted < target {
         let mut filled = 0;
         while !input_done && filled < resampler.input_frames_next() {
-            let frames = reader.read_frames(&mut input[filled * channels..])?;
+            let frames = narrow.read(reader, &mut input[filled * channels..])?;
             if frames == 0 {
                 input_done = true;
             }
@@ -76,6 +107,43 @@ pub fn resample_to_rate<R: Read>(
         }
     }
     Ok(emitted)
+}
+
+struct Narrow {
+    source_channels: usize,
+    channels: usize,
+    wide: Vec<f32>,
+}
+
+impl Narrow {
+    fn new(source_channels: usize, channels: usize) -> Self {
+        let wide_frames = if channels < source_channels {
+            (WIDE_READ_BYTES / (SAMPLE_BYTES * source_channels)).max(1)
+        } else {
+            0
+        };
+        Self {
+            source_channels,
+            channels,
+            wide: vec![0.0; wide_frames * source_channels],
+        }
+    }
+
+    fn read<R: Read>(&mut self, reader: &mut WavReader<R>, out: &mut [f32]) -> Result<usize> {
+        if self.wide.is_empty() {
+            return reader.read_frames(out);
+        }
+        let wanted = (out.len() / self.channels).min(self.wide.len() / self.source_channels);
+        let frames = reader.read_frames(&mut self.wide[..wanted * self.source_channels])?;
+        let kept = out.chunks_exact_mut(self.channels);
+        for (kept, frame) in kept
+            .zip(self.wide.chunks_exact(self.source_channels))
+            .take(frames)
+        {
+            kept.copy_from_slice(&frame[..self.channels]);
+        }
+        Ok(frames)
+    }
 }
 
 fn fft_safe(sample: f32) -> f32 {

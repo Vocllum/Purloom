@@ -3,46 +3,15 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use purloom_core::{hash_file, Command};
+use purloom_core::{
+    hash_file, is_forbidden_character, is_reserved_device_name, path_key, Command,
+    MAX_COMPONENT_BYTES,
+};
 
 use crate::{PyramidBuilder, Result, WavReader, WaveformPyramid};
 
 const MEDIA_DIR: &str = "media";
-const MAX_NAME_BYTES: usize = 255;
 const MAX_EXTENSION_BYTES: usize = 16;
-const WINDOWS_FORBIDDEN: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
-const WINDOWS_DEVICES: [&str; 30] = [
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    "COM0",
-    "COM1",
-    "COM2",
-    "COM3",
-    "COM4",
-    "COM5",
-    "COM6",
-    "COM7",
-    "COM8",
-    "COM9",
-    "LPT0",
-    "LPT1",
-    "LPT2",
-    "LPT3",
-    "LPT4",
-    "LPT5",
-    "LPT6",
-    "LPT7",
-    "LPT8",
-    "LPT9",
-    "COM\u{b9}",
-    "COM\u{b2}",
-    "COM\u{b3}",
-    "LPT\u{b9}",
-    "LPT\u{b2}",
-    "LPT\u{b3}",
-];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedWav {
@@ -149,10 +118,10 @@ fn place(staged: Staged, media_dir: &Path, name: &str, content_hash: &str) -> Re
 }
 
 fn existing_name(media_dir: &Path, candidate: &str) -> io::Result<Option<String>> {
-    let folded = candidate.to_lowercase();
+    let folded = path_key(candidate);
     for entry in fs::read_dir(media_dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if name.to_lowercase() == folded {
+        if path_key(&name) == folded {
             return Ok(Some(name));
         }
     }
@@ -183,7 +152,7 @@ fn portable_name(source: &Path) -> String {
         .unwrap_or_default()
         .chars()
         .map(|character| {
-            if character.is_control() || WINDOWS_FORBIDDEN.contains(&character) {
+            if is_forbidden_character(character) || character == '/' {
                 '_'
             } else {
                 character
@@ -195,11 +164,7 @@ fn portable_name(source: &Path) -> String {
     if name.is_empty() {
         return "audio.wav".to_owned();
     }
-    let device = name.split('.').next().unwrap_or_default().trim_end();
-    if WINDOWS_DEVICES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(device))
-    {
+    if is_reserved_device_name(name) {
         format!("_{name}")
     } else {
         name.to_owned()
@@ -218,7 +183,7 @@ fn numbered(name: &str, attempt: u64) -> String {
     };
     let mut keep = stem
         .len()
-        .min(MAX_NAME_BYTES - suffix.len() - extension.len());
+        .min(MAX_COMPONENT_BYTES - suffix.len() - extension.len());
     while !stem.is_char_boundary(keep) {
         keep -= 1;
     }

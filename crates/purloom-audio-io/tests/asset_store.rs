@@ -1489,3 +1489,62 @@ fn a_successful_load_keeps_the_failures_of_other_assets() {
     load(&mut store, &present);
     assert_eq!(store.get(&absent, RATE).unwrap_err(), AssetFailure::Missing);
 }
+
+#[test]
+fn an_insert_removes_the_failure_records_of_its_key() {
+    let media = Media::new();
+    let samples = varied_floats(100, 31);
+    let present = media.float("present.wav", &samples, 1, RATE);
+    let absent = Asset {
+        id: AssetId(2),
+        rel_path: "absent.wav".to_owned(),
+        ..present.clone()
+    };
+    let mut store = media.store(DEFAULT_BUDGET_BYTES);
+    assert_eq!(
+        store.ensure(&absent, RATE).unwrap_err(),
+        AssetFailure::Missing
+    );
+
+    let pcm = Pcm::new(1, samples.clone().into()).unwrap();
+    drop(store.insert_synthetic(&present.content_hash, RATE, pcm));
+    assert!(store.evict_unused() > 0);
+    assert_eq!(
+        store.get(&absent, RATE).unwrap_err(),
+        AssetFailure::NotLoaded
+    );
+    media.put("absent.wav", &float_wav(&samples, 1, RATE));
+    assert!(store.ensure(&absent, RATE).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn special_files_are_unreadable_assets_and_never_hang_the_store() {
+    use std::os::unix::fs::symlink;
+    let media = Media::new();
+    let real = media.float("real.wav", &varied_floats(100, 32), 1, RATE);
+    symlink("/dev/zero", media.path("zero.wav")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(media.path("pipe.wav"))
+        .status();
+    assert!(made.unwrap().success());
+    symlink("real.wav", media.path("link.wav")).unwrap();
+
+    for name in ["zero.wav", "pipe.wav"] {
+        let asset = Asset {
+            rel_path: name.to_owned(),
+            ..real.clone()
+        };
+        let mut store = media.store(DEFAULT_BUDGET_BYTES);
+        let result = common::within_ten_seconds(name, move || store.ensure(&asset, RATE));
+        assert_unreadable(result, name);
+    }
+    let linked = Asset {
+        rel_path: "link.wav".to_owned(),
+        ..real
+    };
+    assert!(media
+        .store(DEFAULT_BUDGET_BYTES)
+        .ensure(&linked, RATE)
+        .is_ok());
+}

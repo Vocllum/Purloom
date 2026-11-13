@@ -197,20 +197,19 @@ enum Edit {
 
 impl Applied {
     pub fn undo(&self, project: &mut Project) -> Result<()> {
-        replay(
-            project,
-            self.steps
-                .iter()
-                .rev()
-                .map(|step| (&step.inverse, &step.forward)),
-        )
+        self.undo_logged(project).map(drop)
     }
 
     pub fn redo(&self, project: &mut Project) -> Result<()> {
-        replay(
-            project,
-            self.steps.iter().map(|step| (&step.forward, &step.inverse)),
-        )
+        self.redo_logged(project).map(drop)
+    }
+
+    pub(crate) fn undo_logged(&self, project: &mut Project) -> Result<Reverts> {
+        replay(project, self.steps.iter().rev().map(|step| &step.inverse))
+    }
+
+    pub(crate) fn redo_logged(&self, project: &mut Project) -> Result<Reverts> {
+        replay(project, self.steps.iter().map(|step| &step.forward))
     }
 
     pub(crate) fn coalesce(&mut self, later: &Self) -> bool {
@@ -229,67 +228,141 @@ impl Applied {
     }
 }
 
-fn replay<'a>(
-    project: &mut Project,
-    edits: impl Iterator<Item = (&'a Edit, &'a Edit)>,
-) -> Result<()> {
-    let mut reverses = Vec::new();
-    for (edit, reverse) in edits {
-        if let Err(error) = edit.apply(project) {
-            for reverse in reverses.into_iter().rev() {
-                Edit::apply(reverse, project)?;
-            }
-            return Err(error);
-        }
-        reverses.push(reverse);
+#[derive(Default)]
+pub(crate) struct Reverts(Vec<Edit>);
+
+impl Reverts {
+    pub(crate) fn append(&mut self, later: Self) {
+        self.0.extend(later.0);
     }
-    Ok(())
+
+    pub(crate) fn apply(self, project: &mut Project) -> Result<()> {
+        for edit in self.0.into_iter().rev() {
+            edit.apply(project)?;
+        }
+        Ok(())
+    }
+}
+
+fn replay<'a>(project: &mut Project, edits: impl Iterator<Item = &'a Edit>) -> Result<Reverts> {
+    let mut done = Reverts::default();
+    for edit in edits {
+        match edit.apply(project) {
+            Ok(revert) => done.0.push(revert),
+            Err(error) => {
+                done.apply(project)?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(done)
 }
 
 impl Edit {
-    fn apply(&self, project: &mut Project) -> Result<()> {
-        match self {
+    fn apply(&self, project: &mut Project) -> Result<Edit> {
+        Ok(match self {
             Self::RestoreTrack { track, position } => {
-                project.restore_track(track.clone(), *position)
+                project.restore_track(track.clone(), *position)?;
+                Self::RemoveTrack { id: track.id }
             }
-            Self::RemoveTrack { id } => project.remove_track(*id).map(|_| ()),
-            Self::RenameTrack { id, name } => project.rename_track(*id, name.clone()).map(|_| ()),
-            Self::MoveTrack { id, position } => project.move_track(*id, *position).map(|_| ()),
-            Self::SetTrackMix { id, mix } => project.set_track_mix(*id, *mix).map(|_| ()),
-            Self::RestoreAsset { asset } => project.restore_asset(asset.clone()),
-            Self::RemoveAsset { id } => project.remove_asset(*id).map(|_| ()),
-            Self::RestoreClip { clip } => project.restore_clip(*clip),
-            Self::RemoveClip { id } => project.remove_clip(*id).map(|_| ()),
-            Self::MoveClip { id, track, start } => project.set_clip_position(*id, *track, *start),
+            Self::RemoveTrack { id } => {
+                let (track, position) = project.remove_track(*id)?;
+                Self::RestoreTrack { track, position }
+            }
+            Self::RenameTrack { id, name } => Self::RenameTrack {
+                id: *id,
+                name: project.rename_track(*id, name.clone())?,
+            },
+            Self::MoveTrack { id, position } => Self::MoveTrack {
+                id: *id,
+                position: project.move_track(*id, *position)?,
+            },
+            Self::SetTrackMix { id, mix } => Self::SetTrackMix {
+                id: *id,
+                mix: project.set_track_mix(*id, *mix)?,
+            },
+            Self::RestoreAsset { asset } => {
+                project.restore_asset(asset.clone())?;
+                Self::RemoveAsset { id: asset.id }
+            }
+            Self::RemoveAsset { id } => Self::RestoreAsset {
+                asset: project.remove_asset(*id)?,
+            },
+            Self::RestoreClip { clip } => {
+                project.restore_clip(*clip)?;
+                Self::RemoveClip { id: clip.id }
+            }
+            Self::RemoveClip { id } => Self::RestoreClip {
+                clip: project.remove_clip(*id)?,
+            },
+            Self::MoveClip { id, track, start } => {
+                let old = project.clip(*id)?;
+                project.set_clip_position(*id, *track, *start)?;
+                Self::MoveClip {
+                    id: *id,
+                    track: old.track,
+                    start: old.start,
+                }
+            }
             Self::TrimClip {
                 id,
                 start,
                 source_offset,
                 source_frames,
-            } => project.set_clip_trim(*id, *start, *source_offset, *source_frames),
-            Self::SetTempoMap { tempo_map } => project.set_tempo_map(tempo_map.clone()).map(|_| ()),
-            Self::SetMeterMap { meter_map } => {
-                project.set_meter_map(meter_map.clone());
-                Ok(())
+            } => {
+                let old = project.clip(*id)?;
+                project.set_clip_trim(*id, *start, *source_offset, *source_frames)?;
+                Self::TrimClip {
+                    id: *id,
+                    start: old.start,
+                    source_offset: old.source_offset,
+                    source_frames: old.source_frames,
+                }
             }
+            Self::SetTempoMap { tempo_map } => Self::SetTempoMap {
+                tempo_map: project.set_tempo_map(tempo_map.clone())?,
+            },
+            Self::SetMeterMap { meter_map } => Self::SetMeterMap {
+                meter_map: project.set_meter_map(meter_map.clone()),
+            },
             Self::RestoreDevice {
                 track,
                 position,
                 device,
-            } => project.restore_device(*track, *position, device.clone()),
-            Self::RemoveDevice { id } => project.remove_device(*id).map(|_| ()),
+            } => {
+                project.restore_device(*track, *position, device.clone())?;
+                Self::RemoveDevice { id: device.id }
+            }
+            Self::RemoveDevice { id } => {
+                let (track, position, device) = project.remove_device(*id)?;
+                Self::RestoreDevice {
+                    track,
+                    position,
+                    device,
+                }
+            }
             Self::MoveDevice {
                 id,
                 track,
                 position,
-            } => project.move_device(*id, *track, *position).map(|_| ()),
-            Self::SetDeviceEnabled { id, enabled } => {
-                project.set_device_enabled(*id, *enabled).map(|_| ())
+            } => {
+                let (track, position) = project.move_device(*id, *track, *position)?;
+                Self::MoveDevice {
+                    id: *id,
+                    track,
+                    position,
+                }
             }
-            Self::SetDeviceParam { id, key, value } => project
-                .set_device_param(*id, key.clone(), *value)
-                .map(|_| ()),
-        }
+            Self::SetDeviceEnabled { id, enabled } => Self::SetDeviceEnabled {
+                id: *id,
+                enabled: project.set_device_enabled(*id, *enabled)?,
+            },
+            Self::SetDeviceParam { id, key, value } => Self::SetDeviceParam {
+                id: *id,
+                key: key.clone(),
+                value: project.set_device_param(*id, key.clone(), *value)?,
+            },
+        })
     }
 }
 
@@ -298,6 +371,10 @@ fn step(forward: Edit, inverse: Edit) -> Step {
 }
 
 impl Project {
+    fn clip(&self, id: ClipId) -> Result<Clip> {
+        self.clips.get(&id).copied().ok_or(Error::MissingClip(id))
+    }
+
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
@@ -411,7 +488,7 @@ impl Project {
                 step(Edit::RemoveClip { id }, Edit::RestoreClip { clip })
             }
             Command::MoveClip { id, track, start } => {
-                let old = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
+                let old = self.clip(id)?;
                 self.set_clip_position(id, track, start)?;
                 step(
                     Edit::MoveClip { id, track, start },
@@ -428,7 +505,7 @@ impl Project {
                 source_offset,
                 source_frames,
             } => {
-                let old = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
+                let old = self.clip(id)?;
                 self.set_clip_trim(id, start, source_offset, source_frames)?;
                 step(
                     Edit::TrimClip {

@@ -247,6 +247,27 @@ fn declared_partial_frame_that_is_missing_is_reported_as_truncated() {
 }
 
 #[test]
+fn a_buffer_smaller_than_one_frame_is_an_error_and_changes_nothing() {
+    let builder = WavBuilder::new(2, 8_000, Encoding::Int16);
+    let mut data = Vec::new();
+    for sample in [0.5, -0.5, 0.25, -0.25] {
+        Encoding::Int16.encode(sample, &mut data);
+    }
+    data.push(0x7F);
+    let bytes = builder.build_raw(builder.fmt_chunk(), data);
+    let mut reader = WavReader::new(bytes.as_slice()).unwrap();
+
+    for samples in [0, 1] {
+        assert!(reader.read_frames(&mut vec![0.0; samples]).is_err());
+    }
+
+    let mut buffer = [0.0; 8];
+    assert_eq!(reader.read_frames(&mut buffer).unwrap(), 2);
+    assert_eq!(buffer[..4], [0.5, -0.5, 0.25, -0.25]);
+    assert_eq!(reader.read_frames(&mut buffer).unwrap(), 0);
+}
+
+#[test]
 fn source_rates_from_8_to_192_khz_are_accepted() {
     for rate in [8_000, 44_100, 48_000, 96_000, 192_000] {
         let bytes = header_only(1, rate);

@@ -518,3 +518,95 @@ fn the_transport_sources_hold_the_queue_the_scheduler_and_the_pair_constructor()
     let telemetry = source("telemetry.rs");
     assert!(telemetry.contains("fetch_or") && telemetry.contains("swap(0"));
 }
+
+fn panic_values(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(index) = rest.find("panic") {
+        let standalone = rest[..index].chars().next_back().is_none_or(|before| {
+            !(before.is_ascii_alphanumeric() || before == '_' || before == '-')
+        });
+        let after = rest[index + "panic".len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start();
+        if let (true, Some(value)) = (standalone, after.strip_prefix('=')) {
+            let value = value.trim_start();
+            let end = value.find([',', '}']).unwrap_or(value.len());
+            found.push(value[..end].trim().trim_matches(['"', '\'']).to_owned());
+        }
+        rest = &rest[index + "panic".len()..];
+    }
+    found
+}
+
+fn profile_panic_strategies(manifest: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut inside_profile = false;
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.starts_with('[') {
+            let header = line.trim_matches(['[', ']']).trim();
+            inside_profile = header == "profile" || header.starts_with("profile.");
+        } else if inside_profile || line.starts_with("profile") {
+            found.extend(panic_values(line));
+        }
+    }
+    found
+}
+
+fn keeps_unwinding(manifest: &str) -> bool {
+    profile_panic_strategies(manifest)
+        .iter()
+        .all(|strategy| strategy == "unwind")
+}
+
+#[test]
+fn no_cargo_profile_of_the_workspace_turns_panics_into_aborts() {
+    let root = workspace();
+    let mut files = vec![root.join("Cargo.toml"), root.join(".cargo/config.toml")];
+    for entry in fs::read_dir(root.join("crates")).unwrap() {
+        files.push(entry.unwrap().path().join("Cargo.toml"));
+    }
+    let mut scanned = 0;
+    for path in files {
+        if let Ok(text) = fs::read_to_string(&path) {
+            scanned += 1;
+            assert!(keeps_unwinding(&text), "{} sets panic", path.display());
+        }
+    }
+    assert!(scanned >= 10, "{scanned} manifests scanned");
+}
+
+#[test]
+fn the_panic_scanner_finds_every_spelling_of_the_key_and_ignores_the_rest() {
+    let aborting = [
+        "[profile.release]\npanic = \"abort\"\n",
+        "[profile.dev]\nopt-level = 1\npanic='abort'\n",
+        "[profile.release.package.\"*\"]\npanic = \"abort\"\n",
+        "[profile]\nrelease = { lto = true, panic = \"abort\" }\n",
+        "[profile]\nrelease.panic = \"abort\"\n",
+        "profile.release.panic = \"abort\"\n[package]\nname = \"x\"\n",
+        "[profile.release]\n\"panic\" = \"abort\"  # shrink the binary\n",
+        "[profile.release]\npanic = \"immediate-abort\"\n",
+    ];
+    for text in aborting {
+        assert!(!keeps_unwinding(text), "{text}");
+    }
+    let harmless = [
+        "[profile.release]\npanic = \"unwind\"\n",
+        "[profile.release]\n# panic = \"abort\"\nlto = true\n",
+        "[package]\nname = \"panic\"\npanic = \"abort\"\n",
+        "[dependencies]\npanic-probe = \"1\"\n[profile.dev]\ndebug = true\n",
+        "[profile.dev]\nno-panic = true\n",
+        "",
+    ];
+    for text in harmless {
+        assert!(keeps_unwinding(text), "{text}");
+    }
+    assert_eq!(
+        profile_panic_strategies(
+            "[profile.dev]\npanic = \"unwind\"\n[profile.release]\npanic = \"abort\"\n"
+        ),
+        ["unwind", "abort"]
+    );
+}

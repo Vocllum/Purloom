@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use crate::command::Reverts;
 use crate::{Applied, Command, Error, Project, Result};
 
 #[derive(Clone, Debug)]
@@ -172,17 +173,10 @@ enum Direction {
 }
 
 impl Direction {
-    fn opposite(self) -> Self {
+    fn apply(self, applied: &Applied, project: &mut Project) -> Result<Reverts> {
         match self {
-            Self::Undo => Self::Redo,
-            Self::Redo => Self::Undo,
-        }
-    }
-
-    fn apply(self, applied: &Applied, project: &mut Project) -> Result<()> {
-        match self {
-            Self::Undo => applied.undo(project),
-            Self::Redo => applied.redo(project),
+            Self::Undo => applied.undo_logged(project),
+            Self::Redo => applied.redo_logged(project),
         }
     }
 }
@@ -192,12 +186,14 @@ fn replay_entry(project: &mut Project, edits: &[Applied], direction: Direction) 
         Direction::Undo => edits.iter().rev().collect(),
         Direction::Redo => edits.iter().collect(),
     };
-    for (done, applied) in ordered.iter().enumerate() {
-        if let Err(error) = direction.apply(applied, project) {
-            for earlier in ordered[..done].iter().rev() {
-                direction.opposite().apply(earlier, project)?;
+    let mut done = Reverts::default();
+    for applied in ordered {
+        match direction.apply(applied, project) {
+            Ok(reverts) => done.append(reverts),
+            Err(error) => {
+                done.apply(project)?;
+                return Err(error);
             }
-            return Err(error);
         }
     }
     Ok(())

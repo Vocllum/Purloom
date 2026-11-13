@@ -41,6 +41,7 @@ pub fn render_blocks<E>(
     }
     let (mut engine, mut processor) = Engine::new(config, plan).map_err(RenderError::Engine)?;
     engine.seek(start).map_err(RenderError::Engine)?;
+    processor.process(&mut []);
     engine.play().map_err(RenderError::Engine)?;
     let capacity = usize::try_from(frames).map_or(block, |frames| frames.min(block));
     let mut buffer = vec![0.0; capacity * 2];

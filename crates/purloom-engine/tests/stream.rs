@@ -74,3 +74,31 @@ fn render_offline_keeps_its_signature_and_returns_zero_frames_for_zero() {
     assert_eq!(silence.len(), 2_000);
     assert!(silence.iter().all(|&sample| sample.to_bits() == 0));
 }
+
+#[test]
+fn a_one_slot_command_queue_renders_from_any_start_and_for_zero_frames() {
+    let pcm = mono(&counting(100));
+    let build = || plan(vec![bus(1, vec![whole(&pcm, 0)], [1.0, 1.0])]);
+    let config = EngineConfig {
+        commands: 1,
+        ..light()
+    };
+    let mut out = Vec::new();
+    render_blocks(config, build(), 40, 10, 4, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok::<(), Infallible>(())
+    })
+    .unwrap();
+    let expected: Vec<f32> = (41..=50)
+        .flat_map(|value| [value as f32, value as f32])
+        .collect();
+    assert_same_bits("one command slot", &expected, &out);
+
+    let mut calls = 0;
+    render_blocks(config, build(), 40, 0, 4, |_| {
+        calls += 1;
+        Ok::<(), Infallible>(())
+    })
+    .unwrap();
+    assert_eq!(calls, 0);
+}

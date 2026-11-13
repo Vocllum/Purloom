@@ -1,7 +1,7 @@
 mod common;
 
 use common::{sine, Encoding, WavBuilder};
-use purloom_audio_io::{resample_to_rate, resampled_frames, Error, WavReader};
+use purloom_audio_io::{resample_channels, resample_to_rate, resampled_frames, Error, WavReader};
 
 const TARGET_RATE: u32 = 48_000;
 
@@ -284,4 +284,54 @@ fn input_at_the_target_rate_keeps_enormous_values_untouched() {
     let (_, out) = resample_at(&float_file(TARGET_RATE, &samples), TARGET_RATE);
     let expected: Vec<f32> = samples.iter().map(|&value| value as f32).collect();
     assert_eq!(bit_patterns(&out), bit_patterns(&expected));
+}
+
+fn keep_first(bytes: &[u8], target_rate: u32, keep: u16) -> (u64, Vec<f32>) {
+    let mut reader = WavReader::new(bytes).unwrap();
+    let mut out = Vec::new();
+    let frames = resample_channels(&mut reader, target_rate, keep, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    (frames, out)
+}
+
+#[test]
+fn keeping_the_first_channels_equals_those_channels_of_the_full_path_bit_for_bit() {
+    for (rate, channels, keep) in [
+        (44_100, 16, 2),
+        (96_000, 5, 2),
+        (44_100, 3, 1),
+        (48_000, 16, 2),
+        (48_000, 3, 1),
+        (44_100, 2, 2),
+        (44_100, 1, 2),
+    ] {
+        let samples = sine(5_000, channels, rate, 440.0, 0.8);
+        let bytes = WavBuilder::new(channels, rate, Encoding::Float32).build(&samples);
+        let (frames, full) = resample_at(&bytes, TARGET_RATE);
+        let (kept_frames, kept) = keep_first(&bytes, TARGET_RATE, keep);
+        let width = usize::from(channels.min(keep));
+        let expected: Vec<f32> = full
+            .chunks_exact(usize::from(channels))
+            .flat_map(|frame| frame[..width].iter().copied())
+            .collect();
+        assert_eq!(kept_frames, frames);
+        assert_eq!(
+            bit_patterns(&kept),
+            bit_patterns(&expected),
+            "{channels} channels at {rate} Hz, keep {keep}"
+        );
+    }
+}
+
+#[test]
+fn keeping_no_channel_is_an_error_and_not_a_panic() {
+    let bytes = WavBuilder::new(2, 44_100, Encoding::Int16).build(&[0.0; 16]);
+    let mut reader = WavReader::new(bytes.as_slice()).unwrap();
+    assert!(matches!(
+        resample_channels(&mut reader, TARGET_RATE, 0, |_| Ok(())),
+        Err(Error::Resample(_))
+    ));
 }
