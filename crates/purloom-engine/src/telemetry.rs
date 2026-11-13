@@ -119,7 +119,6 @@ impl Telemetry {
         [0, 1].map(|side| f32::from_bits(self.peak[side].swap(0, Ordering::Relaxed)))
     }
 
-    // Real-time: the bit patterns of non-negative floats order like integers, so one atomic max keeps the peak.
     pub(crate) fn raise_peaks(&self, peaks: [f32; 2]) {
         for (cell, peak) in self.peak.iter().zip(peaks) {
             cell.fetch_max(peak.to_bits(), Ordering::Relaxed);

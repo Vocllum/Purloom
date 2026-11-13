@@ -17,7 +17,6 @@ pub enum Transport {
     Seek(i64),
 }
 
-/// Control-thread end of the transport queue.
 pub struct TransportSender {
     queue: Producer<Transport>,
 }
