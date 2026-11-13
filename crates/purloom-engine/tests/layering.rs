@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_SOURCES: [&str; 8] = [
+const RUNTIME_SOURCES: [&str; 9] = [
     "plan.rs",
     "bus.rs",
     "processor.rs",
@@ -11,6 +11,7 @@ const RUNTIME_SOURCES: [&str; 8] = [
     "clock.rs",
     "telemetry.rs",
     "host.rs",
+    "negotiate.rs",
 ];
 
 fn workspace() -> PathBuf {
@@ -368,7 +369,7 @@ fn the_dependency_parser_reads_every_table_form() {
     assert_eq!(dependencies(text), expected);
 }
 
-const HOST_SOURCES: [&str; 3] = ["clock.rs", "telemetry.rs", "host.rs"];
+const HOST_SOURCES: [&str; 4] = ["clock.rs", "telemetry.rs", "host.rs", "negotiate.rs"];
 
 const HOST_FORBIDDEN: [&str; 7] = [
     "purloom_core",
@@ -422,6 +423,9 @@ fn the_host_sources_name_no_platform_audio_crate_lock_channel_or_unsafe_code() {
     let telemetry =
         fs::read_to_string(workspace().join("crates/purloom-engine/src/telemetry.rs")).unwrap();
     assert!(telemetry.contains("AtomicI64") && telemetry.contains("fetch_max"));
+    let negotiate =
+        fs::read_to_string(workspace().join("crates/purloom-engine/src/negotiate.rs")).unwrap();
+    assert!(negotiate.contains("pub fn negotiate") && negotiate.contains("pub struct DeviceCaps"));
 }
 
 #[test]
