@@ -1,17 +1,29 @@
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use purloom_core::{
-    hash_file, is_forbidden_character, is_reserved_device_name, path_key, Command,
-    MAX_COMPONENT_BYTES,
+    hash_file, is_forbidden_character, is_reserved_device_name, path_key, Asset, AssetId, Command,
+    Project, MAX_COMPONENT_BYTES,
 };
 
 use crate::{PyramidBuilder, Result, WavReader, WaveformPyramid};
 
 const MEDIA_DIR: &str = "media";
 const MAX_EXTENSION_BYTES: usize = 16;
+
+thread_local! {
+    static LISTINGS: Cell<usize> = const { Cell::new(0) };
+    static HASHES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn import_counts() -> (usize, usize) {
+    (LISTINGS.get(), HASHES.get())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedWav {
@@ -21,6 +33,8 @@ pub struct ImportedWav {
     pub sample_rate: u32,
     pub frames: i64,
     pub pyramid: WaveformPyramid,
+    /// The project's asset that already holds this content at this path; apply [`ImportedWav::add_asset`] only when it is `None`.
+    pub existing: Option<AssetId>,
 }
 
 impl ImportedWav {
@@ -37,6 +51,14 @@ impl ImportedWav {
 
 /// Copies `source` into the project's media folder and measures it at its native rate; the caller applies [`ImportedWav::add_asset`].
 pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
+    import_wav_into(project_dir, source, &Project::new())
+}
+
+pub fn import_wav_into(
+    project_dir: &Path,
+    source: &Path,
+    project: &Project,
+) -> Result<ImportedWav> {
     WavReader::new(BufReader::new(File::open(source)?))?;
     let media_dir = project_dir.join(MEDIA_DIR);
     fs::create_dir_all(&media_dir)?;
@@ -51,7 +73,8 @@ pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
     })?;
     let frames = i64::try_from(frames).map_err(|_| crate::Error::Malformed("audio too long"))?;
     let content_hash = hash_file(&staged.path)?;
-    let file_name = place(staged, &media_dir, &portable_name(source), &content_hash)?;
+    let name = portable_name(source);
+    let (file_name, existing) = place(staged, &media_dir, project, &name, &content_hash)?;
 
     Ok(ImportedWav {
         rel_path: format!("{MEDIA_DIR}/{file_name}"),
@@ -60,6 +83,7 @@ pub fn import_wav(project_dir: &Path, source: &Path) -> Result<ImportedWav> {
         sample_rate: spec.sample_rate,
         frames,
         pyramid: pyramid.finish(),
+        existing,
     })
 }
 
@@ -95,37 +119,88 @@ impl Drop for Staged {
     }
 }
 
-fn place(staged: Staged, media_dir: &Path, name: &str, content_hash: &str) -> Result<String> {
-    for attempt in 1u64.. {
-        let candidate = numbered(name, attempt);
-        let mut taken = existing_name(media_dir, &candidate)?;
-        if taken.is_none() {
-            match link_or_copy_new(&staged.path, &media_dir.join(&candidate)) {
-                Ok(()) => return Ok(candidate),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    taken = existing_name(media_dir, &candidate)?;
-                }
-                Err(error) => return Err(error.into()),
+struct Names<'a> {
+    on_disk: HashMap<String, String>,
+    in_project: HashMap<String, &'a Asset>,
+}
+
+impl<'a> Names<'a> {
+    fn collect(media_dir: &Path, project: &'a Project) -> io::Result<Self> {
+        LISTINGS.set(LISTINGS.get() + 1);
+        let mut on_disk = HashMap::new();
+        for entry in fs::read_dir(media_dir)? {
+            if let Ok(name) = entry?.file_name().into_string() {
+                on_disk.entry(path_key(&name)).or_insert(name);
             }
         }
-        if let Some(existing) = taken {
-            if hash_file(&media_dir.join(&existing))? == content_hash {
-                return Ok(existing);
+        let in_project = project
+            .assets()
+            .values()
+            .map(|asset| (path_key(&asset.rel_path), asset))
+            .collect();
+        Ok(Self {
+            on_disk,
+            in_project,
+        })
+    }
+
+    fn asset(&self, candidate: &str) -> Option<&'a Asset> {
+        let key = path_key(&format!("{MEDIA_DIR}/{candidate}"));
+        self.in_project.get(&key).copied()
+    }
+
+    fn file(&self, candidate: &str) -> Option<&str> {
+        self.on_disk.get(&path_key(candidate)).map(String::as_str)
+    }
+}
+
+fn place(
+    staged: Staged,
+    media_dir: &Path,
+    project: &Project,
+    name: &str,
+    content_hash: &str,
+) -> Result<(String, Option<AssetId>)> {
+    let names = Names::collect(media_dir, project)?;
+    for attempt in 1u64.. {
+        let candidate = numbered(name, attempt);
+        if let Some(asset) = names.asset(&candidate) {
+            if asset.content_hash == content_hash {
+                let file_name = file_name_of(&asset.rel_path);
+                create_if_missing(&staged.path, &media_dir.join(file_name))?;
+                return Ok((file_name.to_owned(), Some(asset.id)));
+            }
+        } else if let Some(existing) = names.file(&candidate) {
+            if hash_existing(&media_dir.join(existing))? == content_hash {
+                return Ok((existing.to_owned(), None));
+            }
+        } else {
+            match link_or_copy_new(&staged.path, &media_dir.join(&candidate)) {
+                Ok(()) => return Ok((candidate, None)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
     unreachable!("u64 candidates exhausted")
 }
 
-fn existing_name(media_dir: &Path, candidate: &str) -> io::Result<Option<String>> {
-    let folded = path_key(candidate);
-    for entry in fs::read_dir(media_dir)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if path_key(&name) == folded {
-            return Ok(Some(name));
-        }
+fn hash_existing(path: &Path) -> Result<String> {
+    HASHES.set(HASHES.get() + 1);
+    Ok(hash_file(path)?)
+}
+
+fn file_name_of(rel_path: &str) -> &str {
+    rel_path
+        .split_once('/')
+        .map_or(rel_path, |(_, file_name)| file_name)
+}
+
+fn create_if_missing(from: &Path, to: &Path) -> io::Result<()> {
+    match link_or_copy_new(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
     }
-    Ok(None)
 }
 
 fn link_or_copy_new(from: &Path, to: &Path) -> io::Result<()> {

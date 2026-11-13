@@ -1,11 +1,14 @@
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{sine, Encoding, TestDirectory, WavBuilder};
-use purloom_audio_io::{import_wav, Error, ImportedWav, WavReader, LEAF_FRAMES};
-use purloom_core::{hash_file, Project, Tick};
+use purloom_audio_io::{
+    import_counts, import_wav, import_wav_into, Error, ImportedWav, WavReader, LEAF_FRAMES,
+};
+use purloom_core::{hash_file, AssetId, Project, Tick};
 
 fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
@@ -516,6 +519,16 @@ fn a_prefixed_device_name_cut_to_255_bytes_never_ends_in_a_dot_or_space() {
     }
 }
 
+fn source_of(sources: &TestDirectory, folder: &str, name: &str, sample: f64) -> PathBuf {
+    fs::create_dir_all(sources.path().join(folder)).unwrap();
+    let source = sources.path().join(folder).join(name);
+    write(
+        &source,
+        &WavBuilder::new(1, 48_000, Encoding::Int16).build(&[sample]),
+    );
+    source
+}
+
 fn import_as(
     sources: &TestDirectory,
     project_dir: &Path,
@@ -523,13 +536,7 @@ fn import_as(
     name: &str,
     sample: f64,
 ) -> ImportedWav {
-    fs::create_dir_all(sources.path().join(folder)).unwrap();
-    let source = sources.path().join(folder).join(name);
-    write(
-        &source,
-        &WavBuilder::new(1, 48_000, Encoding::Int16).build(&[sample]),
-    );
-    import_wav(project_dir, &source).unwrap()
+    import_wav(project_dir, &source_of(sources, folder, name, sample)).unwrap()
 }
 
 #[test]
@@ -653,5 +660,172 @@ fn the_sanitiser_keeps_every_name_the_validator_accepts_and_fixes_every_other() 
             "{name:?} was changed to {:?}",
             imported.rel_path
         );
+    }
+}
+
+fn outcome(imported: &ImportedWav) -> (&str, Option<AssetId>) {
+    (imported.rel_path.as_str(), imported.existing)
+}
+
+fn recorded(project: &mut Project, rel_path: &str, source: &Path) -> AssetId {
+    let hash = hash_file(source).unwrap();
+    project.add_asset(rel_path, hash, 1, 48_000, 1).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_media_entry_that_is_not_valid_utf8_never_matches_a_candidate() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let media = project_dir.path().join("media");
+    fs::create_dir(&media).unwrap();
+    let odd = media.join(std::ffi::OsStr::from_bytes(b"\xff.wav"));
+    if fs::write(&odd, b"odd").is_err() {
+        return;
+    }
+
+    let imported = import_as(&sources, project_dir.path(), "a", "\u{fffd}.wav", 0.25);
+
+    assert_eq!(imported.rel_path, "media/\u{fffd}.wav");
+    assert!(media.join("\u{fffd}.wav").is_file());
+    assert_eq!(fs::read(&odd).unwrap(), b"odd");
+}
+
+#[test]
+fn placing_a_name_lists_media_once_and_hashes_only_the_files_it_probes() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let media = project_dir.path().join("media");
+    fs::create_dir(&media).unwrap();
+    let builder = WavBuilder::new(1, 48_000, Encoding::Int16);
+    for number in 1..=250u32 {
+        let name = match number {
+            1 => "kick.wav".to_owned(),
+            2..=200 => format!("Kick-{number}.WAV"),
+            _ => format!("snare-{number}.wav"),
+        };
+        let bytes = builder.build(&[f64::from(number) / 512.0]);
+        write(&media.join(name), &bytes);
+    }
+    let taken: HashSet<String> = media_files(project_dir.path())
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let free = (2..)
+        .map(|number| format!("kick-{number}.wav"))
+        .find(|name| !taken.contains(name))
+        .unwrap();
+    let source = source_of(&sources, "new", "kick.wav", 0.9);
+    let (listed, hashed) = import_counts();
+
+    let imported = import_wav(project_dir.path(), &source).unwrap();
+
+    let (listings, hashes) = (import_counts().0 - listed, import_counts().1 - hashed);
+    assert_eq!(imported.rel_path, format!("media/{free}"));
+    assert_eq!(listings, 1);
+    assert!(hashes <= 200, "{hashes} hashes for 200 probed files");
+}
+
+#[test]
+fn a_missing_file_of_a_project_asset_is_recreated_and_the_recorded_hash_decides() {
+    let sources = TestDirectory::new();
+    let project_dir = TestDirectory::new();
+    let kick = source_of(&sources, "a", "kick.wav", 0.1);
+    let mut project = Project::new();
+    let id = recorded(&mut project, "media/kick.wav", &kick);
+    let on_disk = project_dir.path().join("media/kick.wav");
+    let (_, hashed) = import_counts();
+
+    for _ in 0..2 {
+        let imported = import_wav_into(project_dir.path(), &kick, &project).unwrap();
+        assert_eq!(outcome(&imported), ("media/kick.wav", Some(id)));
+        assert_eq!(fs::read(&on_disk).unwrap(), fs::read(&kick).unwrap());
+    }
+    let changed = source_of(&sources, "b", "kick.wav", 0.2);
+    fs::copy(&changed, &on_disk).unwrap();
+    let imported = import_wav_into(project_dir.path(), &kick, &project).unwrap();
+
+    assert_eq!(outcome(&imported), ("media/kick.wav", Some(id)));
+    assert_eq!(fs::read(&on_disk).unwrap(), fs::read(&changed).unwrap());
+    assert_eq!(import_counts().1, hashed);
+}
+
+#[test]
+fn a_project_asset_keeps_its_name_in_any_case_and_other_content_is_numbered_past_it() {
+    for recorded_as in ["media/kick.wav", "media/KICK.wav"] {
+        let sources = TestDirectory::new();
+        let project_dir = TestDirectory::new();
+        let mut project = Project::new();
+        let held = source_of(&sources, "a", "kick.wav", 0.1);
+        let id = recorded(&mut project, recorded_as, &held);
+        let other = source_of(&sources, "b", "kick.wav", 0.2);
+
+        let numbered = import_wav_into(project_dir.path(), &other, &project).unwrap();
+        let reused = import_wav_into(project_dir.path(), &held, &project).unwrap();
+
+        assert_eq!(outcome(&numbered), ("media/kick-2.wav", None));
+        assert_eq!(outcome(&reused), (recorded_as, Some(id)));
+        project.apply(numbered.add_asset()).unwrap();
+    }
+}
+
+fn expected_import(
+    known: &[(AssetId, String, String)],
+    name: &str,
+    hash: &str,
+) -> (String, Option<AssetId>) {
+    if let Some((id, path, _)) = known.iter().find(|(_, _, held)| held == hash) {
+        return (path.clone(), Some(*id));
+    }
+    let (stem, extension) = name.rsplit_once('.').unwrap();
+    let suffix = match known.len() {
+        0 => String::new(),
+        taken => format!("-{}", taken + 1),
+    };
+    (format!("media/{stem}{suffix}.{extension}"), None)
+}
+
+#[test]
+fn random_imports_into_one_project_follow_the_model_and_leave_no_orphans() {
+    const NAMES: [&str; 4] = ["kick.wav", "Kick.wav", "KICK.WAV", "kIcK.wav"];
+    for seed in 0..6 {
+        let sources = TestDirectory::new();
+        let project_dir = TestDirectory::new();
+        let mut random = SplitMix64(0xC0FF_EE00 + seed);
+        let mut project = Project::new();
+        let mut known: Vec<(AssetId, String, String)> = Vec::new();
+        for step in 0..30 {
+            if !known.is_empty() && random.below(4) == 0 {
+                let victim = &known[random.below(known.len())].1;
+                let _ = fs::remove_file(project_dir.path().join(victim));
+            }
+            let (name, content) = (NAMES[random.below(4)], random.below(10));
+            let source = source_of(&sources, &step.to_string(), name, content as f64 / 16.0);
+            let hash = hash_file(&source).unwrap();
+            let (path, existing) = expected_import(&known, name, &hash);
+            let context = format!("seed {seed} step {step}: {name}, content {content}");
+
+            let imported = import_wav_into(project_dir.path(), &source, &project).unwrap();
+
+            assert_eq!(imported.rel_path, path, "{context}");
+            assert_eq!(imported.existing, existing, "{context}");
+            let stored = hash_file(&project_dir.path().join(&path)).unwrap();
+            assert_eq!(stored, hash, "{context}");
+            if existing.is_none() {
+                known.push((AssetId(project.next_id()), path, hash));
+                project.apply(imported.add_asset()).unwrap();
+            }
+            let held: Vec<&str> = known.iter().map(|(_, path, _)| path.as_str()).collect();
+            for file in media_files(project_dir.path()) {
+                let path = format!("media/{file}");
+                assert!(held.contains(&path.as_str()), "orphan {path}: {context}");
+            }
+            let folded: HashSet<_> = held.iter().map(|path| path.to_lowercase()).collect();
+            let hashes: HashSet<_> = known.iter().map(|(_, _, hash)| hash).collect();
+            assert_eq!(folded.len(), known.len(), "{context}");
+            assert_eq!(hashes.len(), known.len(), "{context}");
+        }
     }
 }

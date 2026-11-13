@@ -11,7 +11,9 @@ pub use asset_store::{
     channels_dropped, needed_bytes, AssetFailure, AssetStore, DEFAULT_BUDGET_BYTES,
 };
 pub use error::{Error, Result};
-pub use import::{import_wav, ImportedWav};
+#[doc(hidden)]
+pub use import::import_counts;
+pub use import::{import_wav, import_wav_into, ImportedWav};
 pub use pcm::Pcm;
 pub use purloom_core::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 pub use pyramid::{Peak, PyramidBuilder, WaveformPyramid, LEAF_FRAMES};
