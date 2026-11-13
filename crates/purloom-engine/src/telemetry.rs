@@ -17,6 +17,11 @@ pub struct Telemetry {
     pub(crate) deadline_misses: AtomicU64,
     pub(crate) late_callbacks: AtomicU64,
     pub(crate) max_callback_ns: AtomicU64,
+    pub(crate) midi_accepted: AtomicU64,
+    pub(crate) midi_dropped: AtomicU64,
+    pub(crate) midi_late: AtomicU64,
+    pub(crate) midi_unsupported: AtomicU64,
+    pub(crate) midi_invalid: AtomicU64,
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
 }
@@ -58,6 +63,30 @@ impl Telemetry {
 
     pub fn max_callback_ns(&self) -> u64 {
         self.max_callback_ns.load(Ordering::Relaxed)
+    }
+
+    /// MIDI messages queued for the audio thread.
+    pub fn midi_accepted(&self) -> u64 {
+        self.midi_accepted.load(Ordering::Relaxed)
+    }
+
+    /// Well formed messages lost because their queue was full.
+    pub fn midi_dropped(&self) -> u64 {
+        self.midi_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Messages applied although they were older than twice the previous callback's budget.
+    pub fn midi_late(&self) -> u64 {
+        self.midi_late.load(Ordering::Relaxed)
+    }
+
+    /// Well formed messages the engine does not play.
+    pub fn midi_unsupported(&self) -> u64 {
+        self.midi_unsupported.load(Ordering::Relaxed)
+    }
+
+    pub fn midi_invalid(&self) -> u64 {
+        self.midi_invalid.load(Ordering::Relaxed)
     }
 
     pub fn state(&self) -> HostState {

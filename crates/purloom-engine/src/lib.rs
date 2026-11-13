@@ -2,6 +2,8 @@ mod bus;
 mod compile;
 mod engine;
 mod export;
+mod live;
+mod midi;
 mod mix;
 mod offline;
 mod plan;
@@ -17,6 +19,11 @@ pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, export_project, ExportError, ExportRange, ExportRate, ExportReport,
     ExportSettings, Tail, EXPORT_RATES,
+};
+pub use live::{LiveConfig, LiveEvent};
+pub use midi::{
+    offset_in_block, parse_midi, MidiConsumers, MidiEvent, MidiParse, MidiPorts, MidiSender,
+    MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
 };
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};

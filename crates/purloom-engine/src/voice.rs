@@ -14,6 +14,7 @@ pub(crate) struct NoteOn {
     pub(crate) gate: i64,
     pub(crate) left: f32,
     pub(crate) right: f32,
+    pub(crate) key: Option<(u8, u8)>,
 }
 
 pub(crate) struct Voice {
@@ -23,6 +24,8 @@ pub(crate) struct Voice {
     instrument: Instrument,
     gate: i64,
     released: bool,
+    key: Option<(u8, u8)>,
+    sustained: bool,
     level: f32,
     attack: f32,
     attack_step: f32,
@@ -55,6 +58,8 @@ impl Voice {
             instrument: Instrument::Pad,
             gate: 0,
             released: true,
+            key: None,
+            sustained: false,
             level: 0.0,
             attack: 0.0,
             attack_step: 1.0,
@@ -91,7 +96,34 @@ impl Voice {
 
     pub(crate) fn release(&mut self) {
         self.released = true;
+        self.sustained = false;
         self.gate = 0;
+    }
+
+    pub(crate) fn silence(&mut self) {
+        self.release();
+        self.active = false;
+        self.key = None;
+    }
+
+    pub(crate) fn key(&self) -> Option<(u8, u8)> {
+        self.key
+    }
+
+    pub(crate) fn channel(&self) -> Option<u8> {
+        self.key.map(|(channel, _)| channel)
+    }
+
+    pub(crate) fn is_held_by(&self, key: (u8, u8)) -> bool {
+        self.active && !self.released && self.key == Some(key)
+    }
+
+    pub(crate) fn is_sustained(&self) -> bool {
+        self.sustained
+    }
+
+    pub(crate) fn sustain(&mut self) {
+        self.sustained = true;
     }
 
     pub(crate) fn start(&mut self, note: NoteOn, serial: u64) {
@@ -101,6 +133,8 @@ impl Voice {
         self.instrument = note.instrument;
         self.gate = note.gate;
         self.released = false;
+        self.key = note.key;
+        self.sustained = false;
         self.level = note.velocity;
         self.attack = 0.0;
         self.left = note.left;

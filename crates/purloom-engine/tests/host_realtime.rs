@@ -302,6 +302,133 @@ fn the_real_monotonic_clock_costs_no_heap_events_either() {
     walk_through_every_change(PumpConfig::new(DeviceFormat::I16, 2), 4_321_i16, true);
 }
 
+mod midi_common;
+
+use midi_common::{midi_rig, MidiRig};
+use purloom_engine::{MidiSender, MAX_MIDI_PORTS};
+
+fn flood(clock: &ManualClock, senders: &mut [MidiSender], base: u64, pushes: usize, seed: u64) {
+    let mut rng = common::Rng::new(seed + 1);
+    for (port, sender) in senders.iter_mut().enumerate() {
+        for index in 0..pushes {
+            clock.set(base + index as u64 * 1_000 + port as u64);
+            let channel = rng.below(16) as u8;
+            let pitch = 24 + rng.below(73) as u8;
+            let velocity = 1 + rng.below(127) as u8;
+            match rng.below(16) {
+                0..=5 => sender.push_raw(&[0x90 | channel, pitch, velocity]),
+                6..=8 => sender.push_raw(&[0x80 | channel, pitch, 64]),
+                9 => {
+                    sender.push_raw(&[0xB0 | channel, 64, if rng.below(2) == 0 { 127 } else { 0 }])
+                }
+                10 => sender.push_raw(&[0xB0 | channel, 123, 0]),
+                11 => sender.push_raw(&[0xB0 | channel, 120, 0]),
+                12 => sender.push_raw(&[0xE0 | channel, 0, 64]),
+                13 => sender.push_raw(&[0x90 | channel, 200, 1]),
+                14 => sender.push_raw(&[0x40]),
+                _ => sender.push_raw(&[0x90 | channel, pitch, 0]),
+            }
+        }
+    }
+}
+
+fn flood_through_a_pump<T: DeviceSample + Send + 'static>(config: PumpConfig, poison: T) {
+    let shared = Shared::new();
+    let MidiRig {
+        mut engine,
+        pump,
+        mut ports,
+        telemetry,
+        clock,
+    } = midi_rig(common::config(), shared.first_plan(), config);
+    let mut senders: Vec<MidiSender> = (0..MAX_MIDI_PORTS)
+        .map(|slot| ports.take_sender(slot).unwrap())
+        .collect();
+    engine.play().unwrap();
+    let driver = SimDriver::start(
+        pump,
+        usize::from(config.channels),
+        common::RATE,
+        poison,
+        Some(clock.clone()),
+        Some(heap_events),
+    );
+    let clips = Arc::strong_count(&shared.a);
+    let telemetry_count = Arc::strong_count(&telemetry);
+    let clock_count = Arc::strong_count(&clock);
+    let ragged = [
+        Callback::frames(1),
+        Callback::frames(63),
+        Callback::ragged(481, 1),
+        Callback::frames(4_097),
+        Callback::ragged(2_048, 1),
+        Callback::frames(1),
+    ];
+    for round in 0..4_u64 {
+        let base = 1_000_000_000 + round * 5_000_000_000;
+        let pushing = heap_events_during(|| flood(&clock, &mut senders, base, 1_500, round));
+        assert_eq!(pushing, 0, "round {round}: heap events on the MIDI thread");
+        clock.set(base + 3_000_000_000);
+        let script: Vec<Callback> = match round {
+            0 => blocks(60, 128),
+            1 => ragged.iter().copied().cycle().take(60).collect(),
+            2 => blocks(30, 1_000),
+            _ => blocks(300, 1),
+        };
+        shared.seen.store(0, Ordering::Relaxed);
+        shared.lowest.store(usize::MAX, Ordering::Relaxed);
+        let run = driver.run(&script);
+        assert_eq!(
+            run.heap_events, 0,
+            "round {round}: heap events on the audio thread"
+        );
+        assert_ne!(run.thread, thread::current().id());
+        assert_eq!(Arc::strong_count(&shared.a), clips, "round {round}");
+        assert_eq!(
+            Arc::strong_count(&telemetry),
+            telemetry_count,
+            "round {round}"
+        );
+        assert_eq!(Arc::strong_count(&clock), clock_count, "round {round}");
+        assert_eq!(shared.seen.load(Ordering::Relaxed), clips, "round {round}");
+        assert_eq!(
+            shared.lowest.load(Ordering::Relaxed),
+            clips,
+            "round {round}"
+        );
+    }
+    let (accepted, dropped) = (telemetry.midi_accepted(), telemetry.midi_dropped());
+    let (unsupported, invalid) = (telemetry.midi_unsupported(), telemetry.midi_invalid());
+    assert!(accepted > 8_000 && dropped > 0, "{accepted} {dropped}");
+    assert!(unsupported > 0 && invalid > 0);
+    assert!(
+        telemetry.midi_late() > 0,
+        "the flood never produced a late event"
+    );
+    assert_eq!(
+        accepted + dropped + unsupported + invalid,
+        4 * MAX_MIDI_PORTS as u64 * 1_500
+    );
+    assert_eq!(telemetry.state(), HostState::Running);
+    drop(driver.finish());
+    drop(senders);
+}
+
+#[test]
+fn a_midi_flood_with_overflow_invalid_input_and_late_events_makes_no_heap_events_on_either_thread()
+{
+    flood_through_a_pump(PumpConfig::new(DeviceFormat::F32, 2), 0.25_f32);
+}
+
+#[test]
+fn a_midi_flood_through_a_staged_converting_pump_makes_no_heap_events_either() {
+    let config = PumpConfig {
+        stage_frames: 300,
+        ..PumpConfig::new(DeviceFormat::I16, 1)
+    };
+    flood_through_a_pump(config, 4_321_i16);
+}
+
 struct Allocating;
 
 impl StereoEffect for Allocating {
