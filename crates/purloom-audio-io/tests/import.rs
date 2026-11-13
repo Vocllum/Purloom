@@ -754,7 +754,7 @@ fn a_missing_file_of_a_project_asset_is_recreated_and_the_recorded_hash_decides(
 
 #[test]
 fn a_project_asset_keeps_its_name_in_any_case_and_other_content_is_numbered_past_it() {
-    for recorded_as in ["media/kick.wav", "media/KICK.wav"] {
+    for recorded_as in ["media/kick.wav", "media/KICK.wav", "Media/kick.wav"] {
         let sources = TestDirectory::new();
         let project_dir = TestDirectory::new();
         let mut project = Project::new();
@@ -767,6 +767,7 @@ fn a_project_asset_keeps_its_name_in_any_case_and_other_content_is_numbered_past
 
         assert_eq!(outcome(&numbered), ("media/kick-2.wav", None));
         assert_eq!(outcome(&reused), (recorded_as, Some(id)));
+        assert!(project_dir.path().join(recorded_as).is_file());
         project.apply(numbered.add_asset()).unwrap();
     }
 }

@@ -74,10 +74,10 @@ pub fn import_wav_into(
     let frames = i64::try_from(frames).map_err(|_| crate::Error::Malformed("audio too long"))?;
     let content_hash = hash_file(&staged.path)?;
     let name = portable_name(source);
-    let (file_name, existing) = place(staged, &media_dir, project, &name, &content_hash)?;
+    let (rel_path, existing) = place(staged, project_dir, project, &name, &content_hash)?;
 
     Ok(ImportedWav {
-        rel_path: format!("{MEDIA_DIR}/{file_name}"),
+        rel_path,
         content_hash,
         channels: spec.channels,
         sample_rate: spec.sample_rate,
@@ -156,27 +156,31 @@ impl<'a> Names<'a> {
 
 fn place(
     staged: Staged,
-    media_dir: &Path,
+    project_dir: &Path,
     project: &Project,
     name: &str,
     content_hash: &str,
 ) -> Result<(String, Option<AssetId>)> {
-    let names = Names::collect(media_dir, project)?;
+    let media_dir = project_dir.join(MEDIA_DIR);
+    let names = Names::collect(&media_dir, project)?;
     for attempt in 1u64.. {
         let candidate = numbered(name, attempt);
         if let Some(asset) = names.asset(&candidate) {
             if asset.content_hash == content_hash {
-                let file_name = file_name_of(&asset.rel_path);
-                create_if_missing(&staged.path, &media_dir.join(file_name))?;
-                return Ok((file_name.to_owned(), Some(asset.id)));
+                let target = project_dir.join(&asset.rel_path);
+                if let Some(folder) = target.parent() {
+                    fs::create_dir_all(folder)?;
+                }
+                create_if_missing(&staged.path, &target)?;
+                return Ok((asset.rel_path.clone(), Some(asset.id)));
             }
         } else if let Some(existing) = names.file(&candidate) {
             if hash_existing(&media_dir.join(existing))? == content_hash {
-                return Ok((existing.to_owned(), None));
+                return Ok((format!("{MEDIA_DIR}/{existing}"), None));
             }
         } else {
             match link_or_copy_new(&staged.path, &media_dir.join(&candidate)) {
-                Ok(()) => return Ok((candidate, None)),
+                Ok(()) => return Ok((format!("{MEDIA_DIR}/{candidate}"), None)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
@@ -188,12 +192,6 @@ fn place(
 fn hash_existing(path: &Path) -> Result<String> {
     HASHES.set(HASHES.get() + 1);
     Ok(hash_file(path)?)
-}
-
-fn file_name_of(rel_path: &str) -> &str {
-    rel_path
-        .split_once('/')
-        .map_or(rel_path, |(_, file_name)| file_name)
 }
 
 fn create_if_missing(from: &Path, to: &Path) -> io::Result<()> {
