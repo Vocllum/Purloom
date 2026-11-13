@@ -4,6 +4,8 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::bus;
 use crate::live::{LiveEvent, LiveState};
+use crate::plan::MAX_PLAN_FRAMES;
+use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
 use crate::{EngineConfig, RenderPlan};
 
@@ -151,22 +153,31 @@ impl Processor {
         }
     }
 
+    /// Applies a transport change at once; a seek target is held to 0..=2^40 frames.
+    pub fn apply_transport(&mut self, request: Transport) {
+        match request {
+            Transport::Play => {
+                self.playing = true;
+                self.rewind_cursors();
+            }
+            Transport::Stop => {
+                self.playing = false;
+                self.release_all();
+            }
+            Transport::Seek(frame) => {
+                self.position = frame.clamp(0, MAX_PLAN_FRAMES);
+                self.rewind_cursors();
+                self.release_all();
+            }
+        }
+    }
+
     fn apply_commands(&mut self) {
         while let Ok(command) = self.commands.pop() {
             match command {
-                Command::Play => {
-                    self.playing = true;
-                    self.rewind_cursors();
-                }
-                Command::Stop => {
-                    self.playing = false;
-                    self.release_all();
-                }
-                Command::Seek(frame) => {
-                    self.position = frame;
-                    self.rewind_cursors();
-                    self.release_all();
-                }
+                Command::Play => self.apply_transport(Transport::Play),
+                Command::Stop => self.apply_transport(Transport::Stop),
+                Command::Seek(frame) => self.apply_transport(Transport::Seek(frame)),
                 Command::Loop(range) => self.looping = range,
                 Command::Swap(mut plan) => {
                     plan.inherit_from(&self.plan, self.fade_frames);

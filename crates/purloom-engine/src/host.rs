@@ -3,9 +3,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::midi::{MidiConsumers, MidiIntake, Window};
+use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
-use crate::{Clock, Processor, Telemetry};
+use crate::transport::{Declick, TransportReceiver};
+use crate::{Clock, EngineError, Processor, Telemetry};
 
 pub const DEFAULT_STAGE_FRAMES: usize = 4096;
 pub const MAX_STAGE_FRAMES: usize = 1 << 20;
@@ -94,7 +95,7 @@ pub struct PumpConfig {
     pub format: DeviceFormat,
     pub channels: u16,
     pub stage_frames: usize,
-    /// Reserved: `Pump::render` does not read it.
+    /// Ramps the output around queued transport changes instead of applying them at once.
     pub declick: bool,
 }
 
@@ -114,15 +115,17 @@ pub enum HostError {
     Rate,
     Channels,
     StageFrames,
+    Engine(EngineError),
 }
 
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Rate => "the sample rate must be 8000 to 384000 Hz",
-            Self::Channels => "the device needs at least one channel",
-            Self::StageFrames => "the staging buffer must hold 1 to 1048576 frames",
-        })
+        match self {
+            Self::Rate => f.write_str("the sample rate must be 8000 to 384000 Hz"),
+            Self::Channels => f.write_str("the device needs at least one channel"),
+            Self::StageFrames => f.write_str("the staging buffer must hold 1 to 1048576 frames"),
+            Self::Engine(error) => error.fmt(f),
+        }
     }
 }
 
@@ -157,6 +160,7 @@ pub struct Pump {
     stage: Box<[f32]>,
     telemetry: Arc<Telemetry>,
     clock: Arc<dyn Clock>,
+    declick: Declick,
     format: DeviceFormat,
     channels: usize,
     sample_rate: u32,
@@ -188,6 +192,7 @@ impl Pump {
             stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
             telemetry: Arc::new(Telemetry::new()),
             clock,
+            declick: Declick::new(sample_rate, config.declick),
             format: config.format,
             channels: usize::from(config.channels),
             sample_rate,
@@ -206,6 +211,12 @@ impl Pump {
 
     pub fn telemetry(&self) -> Arc<Telemetry> {
         Arc::clone(&self.telemetry)
+    }
+
+    /// Lets the pump take transport requests from `queue` at the start of each callback.
+    pub fn with_transport(mut self, queue: TransportReceiver) -> Self {
+        self.declick.attach(queue);
+        self
     }
 
     /// Fills `out` with interleaved device frames; a trailing partial frame is silence.
@@ -266,6 +277,7 @@ impl Pump {
     }
 
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
+        self.declick.drain(&mut self.processor, &self.telemetry);
         let exit = if self.channels == 2 {
             match T::as_f32_mut(out) {
                 Some(samples) => self.render_direct(samples),
@@ -285,7 +297,8 @@ impl Pump {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
         let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
-        self.processor.process_with(body, events);
+        self.declick
+            .process(&mut self.processor, body, events, &self.telemetry);
         clamp_stereo(body)
     }
 
@@ -301,16 +314,9 @@ impl Pump {
             let piece = (frames - done).min(self.stage.len() / 2);
             let stage = &mut self.stage[..piece * 2];
             let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
-            let ready = events[taken..]
-                .iter()
-                .take_while(|(offset, _)| *offset < done + piece)
-                .count();
-            let batch = &mut events[taken..taken + ready];
-            for (offset, _) in batch.iter_mut() {
-                *offset = offset.saturating_sub(done);
-            }
-            self.processor.process_with(stage, batch);
-            taken += ready;
+            let batch = take_events(events, &mut taken, done, piece);
+            self.declick
+                .process(&mut self.processor, stage, batch, &self.telemetry);
             exit.merge(clamp_stereo(stage));
             convert(
                 stage,

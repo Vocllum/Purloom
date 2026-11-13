@@ -34,6 +34,16 @@ pub use plan::{
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;
 
+mod control;
+mod transport;
+
+pub use control::{host_pair, HostControl, PollReport};
+pub use telemetry::DriverEvent;
+pub use transport::{
+    transport_queue, Transport, TransportReceiver, TransportSender, MAX_TRANSPORT_PER_CALLBACK,
+    TRANSPORT_QUEUE_CAPACITY,
+};
+
 mod clock;
 mod host;
 mod negotiate;

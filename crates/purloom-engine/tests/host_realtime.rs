@@ -534,3 +534,244 @@ fn a_callback_of_the_wrong_sample_type_makes_no_heap_events() {
     drop(driver.finish());
     let _: Option<Pump> = None;
 }
+
+use std::sync::atomic::AtomicBool;
+
+use purloom_engine::{host_pair, DriverEvent, HostControl};
+
+struct Reporter(Arc<Telemetry>);
+
+impl StereoEffect for Reporter {
+    fn process(&mut self, _left: &mut [f32], _right: &mut [f32]) {
+        self.0.report(DriverEvent::XRUN);
+    }
+}
+
+fn reporting_plan(shared: &Shared, telemetry: &Arc<Telemetry>) -> RenderPlan {
+    let mut buses = shared.buses(false, false);
+    buses.push(common::bus_with(
+        9,
+        vec![common::whole(&shared.b, 0)],
+        vec![Box::new(Reporter(Arc::clone(telemetry)))],
+        [0.1, 0.1],
+    ));
+    common::notes_plan()
+        .with_buses(common::RATE, buses)
+        .unwrap()
+}
+
+struct HostRig {
+    shared: Shared,
+    control: HostControl,
+    driver: SimDriver<f32>,
+    telemetry: Arc<Telemetry>,
+}
+
+impl HostRig {
+    fn start(config: PumpConfig) -> Self {
+        let shared = Shared::new();
+        let clock = Arc::new(ManualClock::new(0));
+        let (control, pump) =
+            host_pair(common::config(), config, shared.first_plan(), clock.clone()).unwrap();
+        let telemetry = control.telemetry();
+        let driver = SimDriver::start(
+            pump,
+            usize::from(config.channels),
+            common::RATE,
+            0.25_f32,
+            Some(clock),
+            Some(heap_events),
+        );
+        Self {
+            shared,
+            control,
+            driver,
+            telemetry,
+        }
+    }
+
+    fn measured(&self, script: &[Callback], label: &str) -> Run<f32> {
+        self.shared.seen.store(0, Ordering::Relaxed);
+        self.shared.lowest.store(usize::MAX, Ordering::Relaxed);
+        let clips = Arc::strong_count(&self.shared.a);
+        let telemetry = Arc::strong_count(&self.telemetry);
+        let run = self.driver.run(script);
+        assert_eq!(
+            run.heap_events, 0,
+            "{label}: heap events on the audio thread"
+        );
+        assert_ne!(run.thread, thread::current().id(), "{label}");
+        assert_eq!(
+            Arc::strong_count(&self.shared.a),
+            clips,
+            "{label}: clip buffer count"
+        );
+        assert_eq!(
+            Arc::strong_count(&self.telemetry),
+            telemetry,
+            "{label}: telemetry count"
+        );
+        assert_eq!(
+            self.shared.seen.load(Ordering::Relaxed),
+            clips,
+            "{label}: highest count in the chain"
+        );
+        assert_eq!(
+            self.shared.lowest.load(Ordering::Relaxed),
+            clips,
+            "{label}: lowest count in the chain"
+        );
+        run
+    }
+}
+
+fn walk_through_the_transport(config: PumpConfig) {
+    let mut rig = HostRig::start(config);
+    rig.control.set_loop(Some(500..2_600)).unwrap();
+    rig.control.play().unwrap();
+    rig.measured(&blocks(20, 128), "play from a stopped transport");
+    rig.control.seek(1_234).unwrap();
+    rig.measured(&blocks(20, 128), "seek while playing");
+    rig.control.stop().unwrap();
+    rig.measured(&blocks(20, 128), "stop");
+    rig.control.play().unwrap();
+    rig.measured(&blocks(10, 128), "play after a stop");
+    for target in 0..16 {
+        rig.control.seek(100 * target).unwrap();
+    }
+    rig.measured(&blocks(20, 128), "a storm of sixteen seeks");
+    rig.control.stop().unwrap();
+    rig.measured(&blocks(2, 128), "a stop starts a ramp");
+    rig.control.play().unwrap();
+    rig.control.seek(77).unwrap();
+    rig.measured(&blocks(2, 128), "requests merged into a running ramp");
+    rig.control.stop().unwrap();
+    rig.measured(&blocks(20, 128), "the merged requests execute");
+    rig.control.play().unwrap();
+    rig.measured(&blocks(10, 128), "play again");
+
+    for _ in 0..16 {
+        rig.control.seek(5).unwrap();
+    }
+    assert!(rig.control.stop().is_err());
+    rig.measured(&blocks(3, 128), "a full queue drains");
+
+    rig.telemetry
+        .report(DriverEvent::LOST | DriverEvent::REBUILD);
+    rig.measured(&blocks(3, 128), "events reported from outside");
+    let reporting = reporting_plan(&rig.shared, &rig.telemetry);
+    rig.control.swap_plan(reporting).unwrap();
+    rig.measured(
+        &blocks(10, 128),
+        "a plan reporting from inside the callback",
+    );
+    rig.control.seek(0).unwrap();
+    rig.measured(&blocks(10, 128), "seek with a reporting plan");
+
+    let before = Arc::strong_count(&rig.shared.a);
+    let mut report = Default::default();
+    let events = heap_events_during(|| report = rig.control.poll());
+    assert_eq!(report.collected, 1);
+    assert!(events > 0, "the replaced plan is freed in poll");
+    assert_eq!(Arc::strong_count(&rig.shared.a), before - 3);
+    assert_eq!(
+        report.events,
+        DriverEvent::LOST | DriverEvent::REBUILD | DriverEvent::XRUN
+    );
+    assert!(!report.faulted);
+    assert_eq!(rig.telemetry.state(), HostState::Running);
+    assert_eq!(rig.telemetry.transport_requests(), 42);
+
+    let HostRig {
+        shared: _shared,
+        control,
+        driver,
+        telemetry,
+    } = rig;
+    drop(driver.finish());
+    assert_eq!(control.shutdown(), 0);
+    assert_eq!(Arc::strong_count(&telemetry), 1);
+}
+
+#[test]
+fn transport_ramps_seek_storms_and_event_reports_make_no_heap_events_on_the_audio_thread() {
+    walk_through_the_transport(PumpConfig::new(DeviceFormat::F32, 2));
+}
+
+#[test]
+fn the_same_walk_makes_no_heap_events_in_a_staged_mono_pump_either() {
+    let config = PumpConfig {
+        stage_frames: 200,
+        ..PumpConfig::new(DeviceFormat::F32, 1)
+    };
+    walk_through_the_transport(config);
+}
+
+#[test]
+fn the_same_walk_makes_no_heap_events_without_the_de_click() {
+    let config = PumpConfig {
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 2)
+    };
+    walk_through_the_transport(config);
+}
+
+#[test]
+fn a_control_thread_hammering_the_queue_and_the_event_bits_costs_the_audio_thread_nothing() {
+    let shared = Shared::new();
+    let clock = Arc::new(ManualClock::new(0));
+    let (control, pump) = host_pair(
+        common::config(),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        shared.first_plan(),
+        clock.clone(),
+    )
+    .unwrap();
+    let telemetry = control.telemetry();
+    let driver = SimDriver::start(
+        pump,
+        2,
+        common::RATE,
+        0.25_f32,
+        Some(clock),
+        Some(heap_events),
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let hammer = {
+        let done = Arc::clone(&done);
+        let started = Arc::clone(&started);
+        let telemetry = Arc::clone(&telemetry);
+        thread::spawn(move || {
+            let mut control = control;
+            let mut count = 0_u64;
+            while !done.load(Ordering::Acquire) {
+                let _ = match count % 6 {
+                    0 => control.play(),
+                    1 => control.seek(((count * 37) % 5_000) as i64),
+                    2 => control.stop(),
+                    3 => control.seek(100),
+                    4 => control.play(),
+                    _ => control.seek(0),
+                };
+                telemetry.report(DriverEvent::XRUN);
+                started.store(true, Ordering::Release);
+                count += 1;
+                thread::yield_now();
+            }
+            control
+        })
+    };
+    while !started.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    let run = driver.run(&blocks(2_000, 64));
+    done.store(true, Ordering::Release);
+    let mut control = hammer.join().unwrap();
+    assert_eq!(run.heap_events, 0);
+    assert_eq!(telemetry.callbacks(), 2_000);
+    assert_eq!(telemetry.state(), HostState::Running);
+    assert_eq!(control.poll().events, DriverEvent::XRUN);
+    drop(driver.finish());
+    drop(control);
+}

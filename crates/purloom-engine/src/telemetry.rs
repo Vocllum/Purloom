@@ -24,6 +24,11 @@ pub struct Telemetry {
     pub(crate) midi_invalid: AtomicU64,
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
+    pub(crate) events: AtomicU32,
+    pub(crate) transport_requests: AtomicU64,
+    pub(crate) transport_merged: AtomicU64,
+    pub(crate) transport_executed: AtomicU64,
+    pub(crate) ramped_frames: AtomicU64,
 }
 
 impl Telemetry {
@@ -107,5 +112,47 @@ impl Telemetry {
         for (cell, peak) in self.peak.iter().zip(peaks) {
             cell.fetch_max(peak.to_bits(), Ordering::Relaxed);
         }
+    }
+}
+
+/// Bits a driver error callback reports with `Telemetry::report`.
+pub enum DriverEvent {}
+
+impl DriverEvent {
+    pub const LOST: u32 = 1;
+    pub const REBUILD: u32 = 1 << 1;
+    pub const XRUN: u32 = 1 << 2;
+    pub const REROUTED: u32 = 1 << 3;
+    pub const OTHER: u32 = 1 << 4;
+}
+
+impl Telemetry {
+    /// Merges `event` bits into the pending driver events; any thread may call it at any time.
+    pub fn report(&self, event: u32) {
+        self.events.fetch_or(event, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_events(&self) -> u32 {
+        self.events.swap(0, Ordering::Relaxed)
+    }
+
+    /// Transport requests the audio thread has taken from the queue.
+    pub fn transport_requests(&self) -> u64 {
+        self.transport_requests.load(Ordering::Relaxed)
+    }
+
+    /// Requests absorbed by a later request of the same kind before they could act.
+    pub fn transport_merged(&self) -> u64 {
+        self.transport_merged.load(Ordering::Relaxed)
+    }
+
+    /// Times a merged set of requests was applied to the processor.
+    pub fn transport_executed(&self) -> u64 {
+        self.transport_executed.load(Ordering::Relaxed)
+    }
+
+    /// Frames whose output was multiplied by a de-click gain below the steady 1.0.
+    pub fn ramped_frames(&self) -> u64 {
+        self.ramped_frames.load(Ordering::Relaxed)
     }
 }
