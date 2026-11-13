@@ -3,6 +3,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::midi::{MidiConsumers, MidiIntake, Window};
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
 use crate::{Clock, Processor, Telemetry};
 
@@ -162,6 +163,7 @@ pub struct Pump {
     output_frames: u64,
     previous: Option<(u64, u64)>,
     faulted: bool,
+    midi: Option<MidiIntake>,
 }
 
 impl Pump {
@@ -192,7 +194,14 @@ impl Pump {
             output_frames: 0,
             previous: None,
             faulted: false,
+            midi: None,
         })
+    }
+
+    /// Takes the consumer ends made together with this pump's clock and telemetry by `MidiPorts::new`.
+    pub fn with_midi(mut self, consumers: MidiConsumers) -> Self {
+        self.midi = Some(MidiIntake::new(consumers));
+        self
     }
 
     pub fn telemetry(&self) -> Arc<Telemetry> {
@@ -209,9 +218,25 @@ impl Pump {
             return;
         }
         let started = self.clock.now_ns();
+        self.collect_midi(started, frames);
         let rendered = self.guarded(out);
         let ended = self.clock.now_ns();
         self.publish(started, ended, frames as u64, rendered);
+    }
+
+    fn collect_midi(&mut self, started: u64, frames: usize) {
+        if self.faulted {
+            return;
+        }
+        if let Some(midi) = &mut self.midi {
+            let window = Window {
+                now_ns: started,
+                previous: self.previous,
+                frames,
+                sample_rate: self.sample_rate,
+            };
+            midi.collect(&window, &self.telemetry);
+        }
     }
 
     fn guarded<T: DeviceSample>(&mut self, out: &mut [T]) -> Option<Rendered> {
@@ -259,7 +284,8 @@ impl Pump {
     fn render_direct(&mut self, out: &mut [f32]) -> Exit {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
-        self.processor.process(body);
+        let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
+        self.processor.process_with(body, events);
         clamp_stereo(body)
     }
 
@@ -270,10 +296,21 @@ impl Pump {
         tail.fill(T::SILENCE);
         let mut exit = Exit::default();
         let mut done = 0;
+        let mut taken = 0;
         while done < frames {
             let piece = (frames - done).min(self.stage.len() / 2);
             let stage = &mut self.stage[..piece * 2];
-            self.processor.process(stage);
+            let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
+            let ready = events[taken..]
+                .iter()
+                .take_while(|(offset, _)| *offset < done + piece)
+                .count();
+            let batch = &mut events[taken..taken + ready];
+            for (offset, _) in batch.iter_mut() {
+                *offset = offset.saturating_sub(done);
+            }
+            self.processor.process_with(stage, batch);
+            taken += ready;
             exit.merge(clamp_stereo(stage));
             convert(
                 stage,

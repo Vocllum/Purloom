@@ -3,19 +3,21 @@ use std::ops::Range;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::live::LiveConfig;
 use crate::plan::{MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
 use crate::processor::{Command, LoopRange};
 use crate::{Processor, RenderPlan};
 
 pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineConfig {
     pub sample_rate: u32,
     pub voices: usize,
     pub commands: usize,
     pub plans_in_flight: usize,
     pub scratch_frames: usize,
+    pub live: LiveConfig,
 }
 
 impl EngineConfig {
@@ -26,6 +28,7 @@ impl EngineConfig {
             commands: 64,
             plans_in_flight: 4,
             scratch_frames: 1024,
+            live: LiveConfig::default(),
         }
     }
 }
@@ -44,7 +47,7 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Config => {
-                "sample rate must be 8000 to 384000 Hz, voices and queue sizes must be positive, scratch frames 1 to 65536"
+                "sample rate must be 8000 to 384000 Hz, voices and queue sizes must be positive, scratch frames 1 to 65536, live gain finite and not negative, live pan between -1 and 1"
             }
             Self::QueueFull => "the audio thread has not drained earlier commands",
             Self::PlanBacklog => "too many replaced plans are waiting to be collected",
@@ -72,6 +75,7 @@ impl Engine {
             || config.commands == 0
             || config.plans_in_flight == 0
             || !(1..=MAX_SCRATCH_FRAMES).contains(&config.scratch_frames)
+            || !config.live.is_valid()
         {
             return Err(EngineError::Config);
         }

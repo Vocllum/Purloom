@@ -3,6 +3,7 @@ use std::f32::consts::FRAC_PI_4;
 use rtrb::{Consumer, Producer, PushError};
 
 use crate::bus;
+use crate::live::{LiveEvent, LiveState};
 use crate::voice::{NoteOn, Voice};
 use crate::{EngineConfig, RenderPlan};
 
@@ -33,6 +34,7 @@ pub struct Processor {
     commands: Consumer<Command>,
     retired: Producer<Box<RenderPlan>>,
     voices: Vec<Voice>,
+    live: LiveState,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
     fade_frames: u32,
@@ -57,6 +59,7 @@ impl Processor {
             voices: (0..config.voices)
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
+            live: LiveState::new(config.live),
             scratch_left: vec![0.0; config.scratch_frames],
             scratch_right: vec![0.0; config.scratch_frames],
             fade_frames: config.sample_rate.saturating_add(50) / 100,
@@ -90,6 +93,11 @@ impl Processor {
 
     /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
     pub fn process(&mut self, out: &mut [f32]) {
+        self.process_with(out, &[]);
+    }
+
+    /// Like `process`, applying each live event at its frame offset in `out`, in list order; offsets past the end apply after the last frame.
+    pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
         // Real-time: runs on the audio thread. No allocation, locks or frees; plans are moved
         // to the retire queue instead of dropped, and work is bounded by voices × frames plus
         // buses × frames × MAX_OVERLAP.
@@ -97,8 +105,19 @@ impl Processor {
         out.fill(0.0);
         let frames = out.len() / 2;
         let mut done = 0;
+        let mut pending = events;
         while done < frames {
-            let limit = (frames - done).min(self.scratch_left.len());
+            while let Some((&(offset, event), rest)) = pending.split_first() {
+                if offset > done {
+                    break;
+                }
+                self.apply_live(event);
+                pending = rest;
+            }
+            let mut limit = (frames - done).min(self.scratch_left.len());
+            if let Some(&(offset, _)) = pending.first() {
+                limit = limit.min(offset - done);
+            }
             let span = if self.playing {
                 self.trigger_due_notes();
                 self.frames_until_next_event(limit)
@@ -115,6 +134,9 @@ impl Processor {
             if self.playing {
                 self.advance(span);
             }
+        }
+        for &(_, event) in pending {
+            self.apply_live(event);
         }
     }
 
@@ -209,7 +231,33 @@ impl Processor {
             gate: note.length,
             left,
             right,
+            key: None,
         })
+    }
+
+    fn apply_live(&mut self, event: LiveEvent) {
+        match event {
+            LiveEvent::NoteOn {
+                channel,
+                pitch,
+                velocity,
+            } => {
+                if let Some(note) = self.live.note(channel, pitch, velocity) {
+                    LiveState::retrigger(&mut self.voices, (channel, pitch));
+                    self.start_voice(note);
+                }
+            }
+            LiveEvent::NoteOff { channel, pitch } => {
+                self.live.note_off(&mut self.voices, channel, pitch);
+            }
+            LiveEvent::Sustain { channel, down } => {
+                self.live.sustain(&mut self.voices, channel, down);
+            }
+            LiveEvent::AllNotesOff { channel } => {
+                self.live.all_notes_off(&mut self.voices, channel);
+            }
+            LiveEvent::AllSoundOff => self.live.all_sound_off(&mut self.voices),
+        }
     }
 
     fn start_voice(&mut self, note: NoteOn) {

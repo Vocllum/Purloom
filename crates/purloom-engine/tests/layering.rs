@@ -444,6 +444,30 @@ fn the_host_source_scanner_notices_every_forbidden_word() {
     );
 }
 
+const MIDI_SOURCES: [&str; 2] = ["midi.rs", "live.rs"];
+
+#[test]
+fn the_midi_sources_follow_the_rules_of_the_host_sources() {
+    for file in MIDI_SOURCES {
+        let path = workspace().join("crates/purloom-engine/src").join(file);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(!text.trim().is_empty(), "{file} is empty");
+        assert_eq!(check_source(file, &text), Ok(()), "{file}");
+        assert_eq!(
+            forbidden_in_host_source(&text),
+            Vec::<&str>::new(),
+            "{file}"
+        );
+    }
+    let source = |file: &str| {
+        fs::read_to_string(workspace().join("crates/purloom-engine/src").join(file)).unwrap()
+    };
+    assert!(source("midi.rs").contains("pub struct MidiSender"));
+    assert!(source("midi.rs").contains("Producer<MidiEvent>"));
+    assert!(source("live.rs").contains("pub enum LiveEvent"));
+}
+
 #[test]
 fn the_engine_manifest_names_no_platform_audio_crate() {
     let engine = manifest("purloom-engine");
