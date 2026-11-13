@@ -44,7 +44,7 @@ impl Telemetry {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
+        self.playing.load(Ordering::Relaxed) && !self.faulted.load(Ordering::Acquire)
     }
 
     pub fn callbacks(&self) -> u64 {
@@ -169,5 +169,19 @@ impl Telemetry {
     /// Frames whose output was multiplied by a de-click gain below the steady 1.0.
     pub fn ramped_frames(&self) -> u64 {
         self.ramped_frames.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_faulted_host_is_never_reported_as_playing() {
+        let telemetry = Telemetry::new();
+        telemetry.playing.store(true, Ordering::Relaxed);
+        telemetry.faulted.store(true, Ordering::Release);
+        assert_eq!(telemetry.state(), HostState::Faulted);
+        assert!(!telemetry.is_playing());
     }
 }
