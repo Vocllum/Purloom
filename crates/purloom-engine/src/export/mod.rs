@@ -11,8 +11,8 @@ use purloom_devices::ModuleRegistry;
 
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::{
-    compile, prepare_assets, render_blocks, CompileError, Compiled, Diagnostic, EngineConfig,
-    RenderError,
+    compile_with_edge_fade, prepare_assets, render_blocks, CompileError, Compiled, Diagnostic,
+    EngineConfig, RenderError, EDGE_FADE_MS,
 };
 
 mod heard;
@@ -133,9 +133,30 @@ pub fn export_project<W: Write>(
     settings: &ExportSettings,
     out: W,
 ) -> Result<ExportReport, ExportError> {
+    export_project_with_edge_fade(
+        project,
+        store,
+        registry,
+        engine_rate,
+        settings,
+        EDGE_FADE_MS,
+        out,
+    )
+}
+
+#[doc(hidden)]
+pub fn export_project_with_edge_fade<W: Write>(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    edge_fade_ms: f64,
+    out: W,
+) -> Result<ExportReport, ExportError> {
     let rate = export_rate(settings.rate, engine_rate)?;
     prepare_assets(project, store, rate)?;
-    let compiled = compile(project, store, registry, rate)?;
+    let compiled = compile_with_edge_fade(project, store, registry, rate, edge_fade_ms)?;
     let span = export_span(project, &compiled, settings, rate)?;
     let dither = settings
         .dither

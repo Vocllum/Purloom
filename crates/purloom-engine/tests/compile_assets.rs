@@ -11,8 +11,8 @@ use purloom_audio_io::{resampled_frames, AssetFailure, AssetStore, OutputFormat,
 use purloom_core::{AssetId, ClipId, Command, DeviceId, TrackId};
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    compile, prepare_assets, CompileError, Compiled, Diagnostic, DiagnosticKind, Engine,
-    EngineConfig, Severity, Subject,
+    compile, compile_with_edge_fade, prepare_assets, CompileError, Compiled, Diagnostic,
+    DiagnosticKind, Engine, EngineConfig, Severity, Subject,
 };
 
 const RATE: u32 = 48_000;
@@ -349,7 +349,8 @@ fn compiling_reads_no_disk_when_the_store_already_holds_the_audio() {
     let pcm = Pcm::new(2, constant_stereo(0.25, 0.5, 100).into()).unwrap();
     store.insert_synthetic(&hash, RATE, pcm);
     prepare_assets(&studio.project, &mut store, RATE).unwrap();
-    let compiled = compile(&studio.project, &store, &ModuleRegistry::builtin(), RATE).unwrap();
+    let registry = ModuleRegistry::builtin();
+    let compiled = compile_with_edge_fade(&studio.project, &store, &registry, RATE, 0.0).unwrap();
     assert!(compiled.diagnostics.is_empty());
     assert_eq!(compiled.plan.buses()[0].clips.len(), 1);
     assert_eq!(compiled.content_end, 50);

@@ -8,7 +8,9 @@ use purloom_devices::{
     Curve, ModuleEntry, ModuleRegistry, ParameterDefinition, ParameterId, ParameterSet,
     ParameterSpec, StereoEffect, Unit,
 };
-use purloom_engine::{export_project, ExportError, ExportReport, ExportSettings};
+use purloom_engine::{
+    export_project, export_project_with_edge_fade, ExportError, ExportReport, ExportSettings,
+};
 
 use super::compile_common::{Studio, BUDGET};
 
@@ -76,7 +78,25 @@ pub fn export_into(
     settings: &ExportSettings,
     out: &mut Vec<u8>,
 ) -> Result<ExportReport, ExportError> {
-    export_project(project, store, &registry(), engine_rate, settings, out)
+    export_project_with_edge_fade(project, store, &registry(), engine_rate, settings, 0.0, out)
+}
+
+pub fn export_faded_ok(
+    studio: &Studio,
+    engine_rate: u32,
+    settings: &ExportSettings,
+) -> (Vec<u8>, ExportReport) {
+    let mut bytes = Vec::new();
+    let report = export_project(
+        &studio.project,
+        &mut studio.store(BUDGET),
+        &registry(),
+        engine_rate,
+        settings,
+        &mut bytes,
+    )
+    .unwrap();
+    (bytes, report)
 }
 
 pub struct Capped {

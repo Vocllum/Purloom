@@ -41,13 +41,15 @@ pub struct PlanTrack {
     pub notes: Vec<PlanNote>,
 }
 
-/// `frames` of `pcm` from `pcm_start`, placed on the timeline at frame `start`.
+/// `fade_in` and `fade_out` are linear gain ramps in frames over the first and last frames of the clip.
 #[derive(Clone, Debug)]
 pub struct PlanClip {
     pub pcm: Arc<Pcm>,
     pub start: i64,
     pub pcm_start: u64,
     pub frames: u64,
+    pub fade_in: u32,
+    pub fade_out: u32,
 }
 
 impl PlanClip {
@@ -116,6 +118,7 @@ pub enum PlanError {
     BusRate,
     BusGain,
     ClipRange,
+    ClipFade,
     BusOverlap,
     BusIds,
 }
@@ -134,6 +137,7 @@ impl fmt::Display for PlanError {
             Self::ClipRange => {
                 "a clip must lie inside its audio and the first 2^40 frames and agree with its clip map"
             }
+            Self::ClipFade => "the fade-in and the fade-out of a clip must fit inside the clip together",
             Self::BusOverlap => "at most 16 clips of one bus may sound at the same frame",
             Self::BusIds => "bus ids must be unique",
         })

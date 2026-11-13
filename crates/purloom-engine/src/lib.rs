@@ -12,13 +12,13 @@ mod voice;
 
 pub use bus::ClipMap;
 pub use compile::{
-    compile, place_clip, prepare_assets, CompileError, Compiled, Diagnostic, DiagnosticKind,
-    Placement, Severity, Subject,
+    compile, compile_with_edge_fade, place_clip, prepare_assets, CompileError, Compiled,
+    Diagnostic, DiagnosticKind, Placement, Severity, Subject, EDGE_FADE_MS,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
-    audible_errors, export_project, ExportError, ExportRange, ExportRate, ExportReport,
-    ExportSettings, Tail, EXPORT_RATES,
+    audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,
+    ExportRate, ExportReport, ExportSettings, Tail, EXPORT_RATES,
 };
 pub use live::{LiveConfig, LiveEvent};
 pub use midi::{

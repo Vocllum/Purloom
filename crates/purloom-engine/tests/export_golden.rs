@@ -4,11 +4,13 @@ mod export_common;
 use std::fs;
 
 use compile_common::Studio;
-use export_common::{export_ok, float_settings, RATE};
+use export_common::{export_faded_ok, export_ok, float_settings, RATE};
 use purloom_core::hash_file;
 
 const FRAMES: usize = 2_450;
-const GOLDEN_BLAKE3: &str = "7fc2732b4ae0f4ddf2837212ef0fde85ee8ea65d1c07968ec5f64889370128ea";
+const FADE: usize = 192;
+const PLAIN_BLAKE3: &str = "7fc2732b4ae0f4ddf2837212ef0fde85ee8ea65d1c07968ec5f64889370128ea";
+const FADED_BLAKE3: &str = "9c8ee9c80bbfa282a7d9cfd3664bd85d219877892d93a266c5410d71c69c280b";
 
 fn a_samples() -> Vec<f32> {
     (0..2_400_u32)
@@ -40,22 +42,34 @@ fn fixture() -> Studio {
     studio
 }
 
-fn expected_file() -> Vec<u8> {
+fn edge_gain(index: usize, frames: usize, fade: usize) -> f32 {
+    let fade = fade.min(frames / 2);
+    if index < fade {
+        index as f32 / fade as f32
+    } else if index + fade >= frames {
+        (frames - 1 - index) as f32 / fade as f32
+    } else {
+        1.0
+    }
+}
+
+fn expected_file(fade: usize) -> Vec<u8> {
     let (a, b) = (a_samples(), b_samples());
     let mut samples: Vec<f32> = Vec::with_capacity(FRAMES * 2);
     for frame in 0..FRAMES {
-        let (mut left, mut right) = (0.0_f64, 0.0_f64);
+        let (mut left, mut right) = (0.0_f32, 0.0_f32);
         if frame < 2_400 {
-            left += f64::from(a[2 * frame]) * 0.5;
-            right += f64::from(a[2 * frame + 1]) * 0.5;
+            let gain = edge_gain(frame, 2_400, fade);
+            left += a[2 * frame] * gain * 0.5;
+            right += a[2 * frame + 1] * gain * 0.5;
         }
         if frame >= 1_250 {
-            let value = f64::from(b[frame - 1_250]);
+            let value = b[frame - 1_250] * edge_gain(frame - 1_250, 1_200, fade);
             left += value * 0.0;
             right += value * 0.25;
         }
-        samples.push((left + 0.0) as f32);
-        samples.push((right + 0.0) as f32);
+        samples.push(left + 0.0);
+        samples.push(right + 0.0);
     }
     let data = (FRAMES * 8) as u32;
     let mut file = Vec::new();
@@ -81,15 +95,30 @@ fn expected_file() -> Vec<u8> {
     file
 }
 
+fn pinned(studio: &Studio, bytes: &[u8], pin: &str) {
+    let path = studio.dir.path().join("golden.wav");
+    fs::write(&path, bytes).unwrap();
+    let actual = hash_file(&path).unwrap();
+    assert_eq!(actual, pin, "actual BLAKE3: {actual}");
+}
+
 #[test]
-fn the_float_export_is_the_independently_built_file_with_a_pinned_hash() {
+fn the_float_export_without_edge_fades_is_the_file_built_before_fades_existed() {
     let studio = fixture();
     let (bytes, report) = export_ok(&studio, RATE, &float_settings());
     assert_eq!(report.frames, FRAMES as u64);
     assert!(report.diagnostics.is_empty());
-    assert!(bytes == expected_file());
-    let path = studio.dir.path().join("golden.wav");
-    fs::write(&path, &bytes).unwrap();
-    let actual = hash_file(&path).unwrap();
-    assert_eq!(actual, GOLDEN_BLAKE3, "actual BLAKE3: {actual}");
+    assert!(bytes == expected_file(0));
+    pinned(&studio, &bytes, PLAIN_BLAKE3);
+}
+
+#[test]
+fn the_float_export_with_the_default_edge_fades_is_the_independently_built_file_with_a_pinned_hash()
+{
+    let studio = fixture();
+    let (bytes, report) = export_faded_ok(&studio, RATE, &float_settings());
+    assert_eq!(report.frames, FRAMES as u64);
+    assert!(report.diagnostics.is_empty());
+    assert!(bytes == expected_file(FADE));
+    pinned(&studio, &bytes, FADED_BLAKE3);
 }
