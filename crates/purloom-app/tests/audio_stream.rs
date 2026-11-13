@@ -354,3 +354,74 @@ fn the_running_stream_and_its_pieces_can_cross_threads() {
     assert_send::<Lent<Pump>>();
     assert_send::<Box<dyn RunningStream>>();
 }
+
+#[test]
+fn a_claim_can_look_at_the_parked_value_without_taking_it() {
+    let drops = Arc::new(Mutex::new(0));
+    let (lent, claim) = lend(Counted(Arc::clone(&drops)));
+    assert!(!claim.is_parked());
+    drop(lent);
+    assert!(claim.is_parked());
+    assert!(claim.is_parked());
+    assert_eq!(*drops.lock().unwrap(), 0);
+    assert!(claim.take().is_some());
+    assert!(!claim.is_parked());
+}
+
+fn releasing_worker_stream(
+    mut lent: Lent<Pump>,
+) -> (WorkerStream, mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (stop, stopped) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let (dropped_signal, dropped) = mpsc::channel::<()>();
+    let (ready, started) = mpsc::channel::<()>();
+    let worker = thread::spawn(move || {
+        lent.get_mut().unwrap().render(&mut [1.0_f32; 128]);
+        ready.send(()).unwrap();
+        let _ = released.recv();
+        drop(lent);
+        dropped_signal.send(()).unwrap();
+        let _ = stopped.recv();
+    });
+    started.recv().unwrap();
+    let stream = WorkerStream {
+        stop: Some(stop),
+        worker: Some(worker),
+    };
+    (stream, release, dropped)
+}
+
+#[test]
+fn a_driver_that_drops_its_callback_while_the_stream_is_held_makes_it_report_released() {
+    let (pump, freed_on, _telemetry) = watched_pump();
+    let mut signals = None;
+    let running: Box<dyn RunningStream> = Box::new(
+        open_stream(&choice(FIXED), pump, |_, lent| {
+            let (stream, release, dropped) = releasing_worker_stream(lent);
+            signals = Some((release, dropped));
+            Ok(stream)
+        })
+        .unwrap(),
+    );
+    let (release, dropped) = signals.unwrap();
+    assert!(!running.released());
+    release.send(()).unwrap();
+    dropped.recv().unwrap();
+    assert!(running.released());
+    assert!(running.released());
+    assert_eq!(*freed_on.lock().unwrap(), None);
+    drop(running);
+    assert_eq!(*freed_on.lock().unwrap(), Some(thread::current().id()));
+}
+
+#[test]
+fn a_stream_whose_callback_is_alive_is_not_released() {
+    let (pump, observer) = watched();
+    let log: Log = Arc::default();
+    let running = open_stream(&choice(FIXED), pump, |_, lent| {
+        Ok(InlineStream::new(lent, &log, &observer))
+    })
+    .unwrap();
+    assert!(!running.released());
+    assert!(!observer.is_freed());
+}

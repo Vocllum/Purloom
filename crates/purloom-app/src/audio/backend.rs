@@ -46,7 +46,10 @@ impl fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 /// Dropping it stops the callback and releases the pump on the dropping thread.
-pub trait RunningStream: Send {}
+pub trait RunningStream: Send {
+    /// True when the driver has dropped the callback while this stream is still held.
+    fn released(&self) -> bool;
+}
 
 pub trait Backend {
     fn probe(&mut self, selector: &DeviceSelector) -> Result<DeviceCaps, BackendError>;

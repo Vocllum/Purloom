@@ -1,0 +1,754 @@
+use std::fmt;
+use std::ops::Range;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use purloom_core::TempoMap;
+use purloom_engine::{
+    host_pair, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
+    MidiPorts, Preference, PumpConfig, RenderPlan, Telemetry, MAX_PLAN_FRAMES,
+};
+
+use super::backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
+use super::selector::DeviceSelector;
+use crate::midi_inputs::{MidiBackend, MidiInputs};
+
+pub const REOPEN_INTERVAL_NS: u64 = 1_000_000_000;
+pub const MAX_RENEGOTIATIONS: u32 = 3;
+pub const MAX_REOPENS: u32 = 3;
+const MAX_NOTICES: usize = 32;
+
+/// Compiles the project for an engine rate; runs on the session's worker thread.
+pub type CompileFn = Box<dyn FnMut(u32) -> Result<RenderPlan, String> + Send>;
+
+/// Maps a playhead frame at one engine rate to the frame of the same musical position at another.
+pub type PositionFn = Box<dyn Fn(u32, u32, i64) -> i64>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionState {
+    Starting,
+    Running,
+    Rebuilding,
+    Silent,
+    Faulted,
+    Failed,
+}
+
+impl fmt::Display for SessionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Rebuilding => "rebuilding",
+            Self::Silent => "silent",
+            Self::Faulted => "faulted",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionCounters {
+    pub stale_dropped: u64,
+    pub swaps: u64,
+    pub rebuilds: u64,
+    pub reopen_attempts: u64,
+    pub open_failures: u64,
+    pub compile_errors: u64,
+    pub driver_xruns: u64,
+    pub driver_other: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub position: i64,
+    pub playing: bool,
+    pub callbacks: u64,
+    pub frames: u64,
+    pub clipped: u64,
+    pub deadline_misses: u64,
+    pub late_callbacks: u64,
+    pub max_callback_ns: u64,
+    pub midi_accepted: u64,
+    pub midi_dropped: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStatus {
+    pub state: SessionState,
+    pub rate: Option<u32>,
+    pub device: String,
+    pub muted: bool,
+    pub plan_version: u64,
+    pub compiling: bool,
+    pub snapshot: Snapshot,
+    pub counters: SessionCounters,
+    pub midi_ports: Vec<String>,
+    pub notices: Vec<String>,
+    pub notices_total: u64,
+}
+
+pub struct SessionInputs {
+    pub backend: Box<dyn Backend>,
+    pub clock: Arc<dyn Clock>,
+    pub selector: DeviceSelector,
+    pub preference: Preference,
+    pub midi: Option<Box<dyn MidiBackend>>,
+    pub compile: CompileFn,
+    pub position: PositionFn,
+    pub muted: bool,
+}
+
+/// The engine bit a backend event sets in `Telemetry::report`; `RealtimeDenied` is a notice and has none.
+pub fn driver_bits(event: BackendEvent) -> Option<u32> {
+    match event {
+        BackendEvent::Lost => Some(DriverEvent::LOST),
+        BackendEvent::Rebuild => Some(DriverEvent::REBUILD),
+        BackendEvent::Rerouted => Some(DriverEvent::REROUTED),
+        BackendEvent::Xrun => Some(DriverEvent::XRUN),
+        BackendEvent::RealtimeDenied => None,
+        BackendEvent::Other => Some(DriverEvent::OTHER),
+    }
+}
+
+/// Playhead conversion through the tempo map: the old rate's `tick_at`, then the new rate's `frame_at`.
+pub fn tick_position(tempo: TempoMap) -> PositionFn {
+    Box::new(
+        move |from, to, frame| match (tempo.at_rate(from), tempo.at_rate(to)) {
+            (Ok(old), Ok(new)) => new.frame_at(old.tick_at(frame)),
+            _ => frame,
+        },
+    )
+}
+
+struct Request {
+    version: u64,
+    rate: u32,
+}
+
+struct Outcome {
+    version: u64,
+    rate: u32,
+    plan: Result<RenderPlan, String>,
+}
+
+struct Worker {
+    requests: Option<Sender<Request>>,
+    results: Receiver<Outcome>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn spawn_worker(mut compile: CompileFn) -> std::io::Result<Worker> {
+    let (request_sender, requests) = mpsc::channel::<Request>();
+    let (result_sender, results) = mpsc::channel::<Outcome>();
+    let handle = thread::Builder::new()
+        .name("purloom-compile".to_owned())
+        .spawn(move || {
+            while let Ok(mut request) = requests.recv() {
+                while let Ok(newer) = requests.try_recv() {
+                    request = newer;
+                }
+                let plan = catch_unwind(AssertUnwindSafe(|| compile(request.rate)))
+                    .unwrap_or_else(|_| Err("the compile step panicked".to_owned()));
+                let outcome = Outcome {
+                    version: request.version,
+                    rate: request.rate,
+                    plan,
+                };
+                if result_sender.send(outcome).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(Worker {
+        requests: Some(request_sender),
+        results,
+        handle: Some(handle),
+    })
+}
+
+struct Host {
+    control: HostControl,
+    stream: Box<dyn RunningStream>,
+    telemetry: Arc<Telemetry>,
+    choice: Choice,
+    realtime_denied: Arc<AtomicBool>,
+}
+
+struct Intent {
+    rate: u32,
+    position: i64,
+    playing: bool,
+    looping: Option<Range<i64>>,
+    muted: bool,
+}
+
+/// Drives a backend, the engine and a compile closure from one control thread; the owner calls `tick` about every 100 ms.
+pub struct Session {
+    backend: Box<dyn Backend>,
+    clock: Arc<dyn Clock>,
+    selector: DeviceSelector,
+    preference: Preference,
+    position: PositionFn,
+    midi: Option<MidiInputs>,
+    worker: Option<Worker>,
+    host: Option<Host>,
+    state: SessionState,
+    building: Option<Choice>,
+    retry_at: Option<u64>,
+    attempts: u32,
+    spacing_ns: u64,
+    recovering: bool,
+    opened_before: bool,
+    version: u64,
+    answered: u64,
+    plan_version: u64,
+    refused_swap: bool,
+    intent: Intent,
+    counters: SessionCounters,
+    notices: Vec<String>,
+    notices_total: u64,
+}
+
+impl Session {
+    pub fn start(inputs: SessionInputs) -> Self {
+        let SessionInputs {
+            backend,
+            clock,
+            selector,
+            preference,
+            midi,
+            compile,
+            position,
+            muted,
+        } = inputs;
+        let midi = midi.map(|backend| MidiInputs::new(backend, Arc::clone(&clock)));
+        let mut session = Self {
+            backend,
+            clock,
+            selector,
+            preference,
+            position,
+            midi,
+            worker: None,
+            host: None,
+            state: SessionState::Starting,
+            building: None,
+            retry_at: None,
+            attempts: 0,
+            spacing_ns: 0,
+            recovering: false,
+            opened_before: false,
+            version: 0,
+            answered: 0,
+            plan_version: 0,
+            refused_swap: false,
+            intent: Intent {
+                rate: 0,
+                position: 0,
+                playing: false,
+                looping: None,
+                muted,
+            },
+            counters: SessionCounters::default(),
+            notices: Vec::new(),
+            notices_total: 0,
+        };
+        match spawn_worker(compile) {
+            Ok(worker) => {
+                session.worker = Some(worker);
+                session.begin_attempt();
+            }
+            Err(error) => session.fail(format!("cannot start the compile thread: {error}")),
+        }
+        session
+    }
+
+    pub fn play(&mut self) -> Result<(), EngineError> {
+        if let Some(host) = self.host.as_mut() {
+            host.control.play()?;
+        }
+        self.intent.playing = true;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), EngineError> {
+        if let Some(host) = self.host.as_mut() {
+            host.control.stop()?;
+        }
+        self.intent.playing = false;
+        Ok(())
+    }
+
+    pub fn seek(&mut self, frame: i64) -> Result<(), EngineError> {
+        if !(0..=MAX_PLAN_FRAMES).contains(&frame) {
+            return Err(EngineError::Seek);
+        }
+        if let Some(host) = self.host.as_mut() {
+            host.control.seek(frame)?;
+        }
+        self.intent.position = frame;
+        Ok(())
+    }
+
+    pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {
+        if range
+            .as_ref()
+            .is_some_and(|r| r.start < 0 || r.end <= r.start || r.end > MAX_PLAN_FRAMES)
+        {
+            return Err(EngineError::LoopRange);
+        }
+        if let Some(host) = self.host.as_mut() {
+            host.control.set_loop(range.clone())?;
+        }
+        self.intent.looping = range;
+        Ok(())
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        if let Some(host) = self.host.as_ref() {
+            host.control.set_muted(muted);
+        }
+        self.intent.muted = muted;
+    }
+
+    /// The project changed: compile it again at the current rate and swap the result in.
+    pub fn edited(&mut self) {
+        if let Some(rate) = self.target_rate() {
+            self.request(rate);
+        }
+    }
+
+    /// Largest absolute sample per side since the previous call; zero without a stream.
+    pub fn take_peaks(&self) -> [f32; 2] {
+        self.host
+            .as_ref()
+            .map_or([0.0; 2], |host| host.telemetry.take_peaks())
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        let (rate, snapshot) = match self.host.as_ref() {
+            Some(host) => (Some(host.choice.rate), snapshot_of(&host.telemetry)),
+            None => (
+                None,
+                Snapshot {
+                    position: self.intent.position,
+                    playing: self.intent.playing,
+                    ..Snapshot::default()
+                },
+            ),
+        };
+        SessionStatus {
+            state: self.state,
+            rate,
+            device: self.selector.to_string(),
+            muted: self.intent.muted,
+            plan_version: self.plan_version,
+            compiling: self.version > self.answered,
+            snapshot,
+            counters: self.counters,
+            midi_ports: self
+                .midi
+                .as_ref()
+                .map_or_else(Vec::new, MidiInputs::connected_names),
+            notices: self.notices.clone(),
+            notices_total: self.notices_total,
+        }
+    }
+
+    /// Collects driver events and compile results, retries a failed open when it is due and scans for MIDI ports.
+    pub fn tick(&mut self) {
+        self.poll_host();
+        self.drain_results();
+        self.retry_refused_swap();
+        if self.retry_at.is_some_and(|at| self.clock.now_ns() >= at) {
+            self.begin_attempt();
+        }
+        if self.host.is_some() {
+            if let Some(midi) = self.midi.as_mut() {
+                midi.poll();
+            }
+            self.collect_midi_notices();
+        }
+    }
+
+    /// Closes the MIDI inputs, stops the stream, frees the retired plans and the engine, then joins the compile thread.
+    pub fn shutdown(mut self) {
+        self.close();
+    }
+
+    fn close(&mut self) {
+        self.close_host();
+        if let Some(mut worker) = self.worker.take() {
+            drop(worker.requests.take());
+            if let Some(handle) = worker.handle.take() {
+                drop(handle.join());
+            }
+        }
+    }
+
+    fn target_rate(&self) -> Option<u32> {
+        self.building
+            .map(|choice| choice.rate)
+            .or_else(|| self.host.as_ref().map(|host| host.choice.rate))
+    }
+
+    fn note(&mut self, message: String) {
+        if self.notices.len() == MAX_NOTICES {
+            self.notices.remove(0);
+        }
+        self.notices.push(message);
+        self.notices_total += 1;
+    }
+
+    fn collect_midi_notices(&mut self) {
+        let notices = self.midi.as_mut().map(MidiInputs::take_notices);
+        for notice in notices.into_iter().flatten() {
+            self.note(notice);
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.building = None;
+        self.retry_at = None;
+        if self.state != SessionState::Failed {
+            self.state = SessionState::Failed;
+            self.note(message);
+        }
+    }
+
+    fn request(&mut self, rate: u32) {
+        self.version += 1;
+        let sent = self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.requests.as_ref())
+            .is_some_and(|requests| {
+                requests
+                    .send(Request {
+                        version: self.version,
+                        rate,
+                    })
+                    .is_ok()
+            });
+        if !sent {
+            self.fail("the compile thread has stopped".to_owned());
+        }
+    }
+
+    fn negotiated(&mut self) -> Result<Choice, String> {
+        let caps = self
+            .backend
+            .probe(&self.selector)
+            .map_err(|error| error.to_string())?;
+        negotiate(&caps, &self.preference).map_err(|error| error.to_string())
+    }
+
+    fn begin_attempt(&mut self) {
+        self.retry_at = None;
+        if self.recovering {
+            self.counters.reopen_attempts += 1;
+        }
+        match self.negotiated() {
+            Ok(choice) => self.build(choice),
+            Err(error) => self.attempt_failed(error),
+        }
+    }
+
+    fn build(&mut self, choice: Choice) {
+        self.building = Some(choice);
+        self.request(choice.rate);
+    }
+
+    fn attempt_failed(&mut self, error: String) {
+        self.attempts += 1;
+        self.building = None;
+        let allowed = if self.recovering {
+            MAX_REOPENS
+        } else {
+            1 + MAX_RENEGOTIATIONS
+        };
+        if self.attempts >= allowed {
+            self.retry_at = None;
+            if self.recovering {
+                self.state = SessionState::Silent;
+            } else {
+                self.state = SessionState::Failed;
+            }
+            self.note(format!("giving up after {allowed} attempts: {error}"));
+        } else {
+            let attempt = self.attempts;
+            self.note(format!("attempt {attempt} failed: {error}"));
+            self.retry_at = Some(self.clock.now_ns().saturating_add(self.spacing_ns));
+        }
+    }
+
+    fn drain_results(&mut self) {
+        loop {
+            let received = match self.worker.as_ref() {
+                Some(worker) => worker.results.try_recv(),
+                None => return,
+            };
+            match received {
+                Ok(outcome) => self.accept(outcome),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.fail("the compile thread has stopped".to_owned());
+                    return;
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, outcome: Outcome) {
+        self.answered = self.answered.max(outcome.version);
+        if outcome.version < self.version || self.target_rate() != Some(outcome.rate) {
+            self.counters.stale_dropped += 1;
+            return;
+        }
+        match outcome.plan {
+            Err(message) => self.compile_failed(message),
+            Ok(plan) => match self.building {
+                Some(choice) => self.open_host(plan, choice, outcome.version),
+                None => self.install(plan, outcome.version),
+            },
+        }
+    }
+
+    fn compile_failed(&mut self, message: String) {
+        self.counters.compile_errors += 1;
+        if self.building.is_some() {
+            self.fail(message);
+        } else {
+            self.note(format!("compile failed: {message}"));
+        }
+    }
+
+    fn install(&mut self, plan: RenderPlan, version: u64) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        match host.control.swap_plan(plan) {
+            Ok(()) => {
+                self.counters.swaps += 1;
+                self.plan_version = version;
+            }
+            Err(EngineError::PlanBacklog | EngineError::QueueFull) => self.refused_swap = true,
+            Err(error) => self.note(format!("cannot swap the plan: {error}")),
+        }
+    }
+
+    fn retry_refused_swap(&mut self) {
+        let caught_up = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.control.plans_in_flight() == 0);
+        if self.refused_swap && caught_up {
+            self.refused_swap = false;
+            self.edited();
+        }
+    }
+
+    fn open_host(&mut self, plan: RenderPlan, choice: Choice, version: u64) {
+        self.building = None;
+        let engine = EngineConfig::new(choice.rate);
+        let pump_config = PumpConfig::new(choice.format, choice.channels);
+        let (mut control, pump) =
+            match host_pair(engine, pump_config, plan, Arc::clone(&self.clock)) {
+                Ok(pair) => pair,
+                Err(error) => return self.fail(error.to_string()),
+            };
+        let telemetry = control.telemetry();
+        let (ports, consumers) = MidiPorts::new(Arc::clone(&self.clock), Arc::clone(&telemetry));
+        let pump = pump.with_midi(consumers);
+        self.restore_intent(&mut control, choice.rate);
+        let reported = Arc::clone(&telemetry);
+        let realtime_denied = Arc::new(AtomicBool::new(false));
+        let denied = Arc::clone(&realtime_denied);
+        let sink: EventSink = Arc::new(move |event| match driver_bits(event) {
+            Some(bits) => reported.report(bits),
+            None => denied.store(true, Ordering::Relaxed),
+        });
+        match self.backend.open(&self.selector, &choice, pump, sink) {
+            Ok(stream) => {
+                self.counters.rebuilds += u64::from(self.opened_before);
+                self.opened_before = true;
+                self.attempts = 0;
+                self.recovering = false;
+                self.retry_at = None;
+                self.plan_version = version;
+                self.state = SessionState::Running;
+                self.host = Some(Host {
+                    control,
+                    stream,
+                    telemetry,
+                    choice,
+                    realtime_denied,
+                });
+                if let Some(midi) = self.midi.as_mut() {
+                    midi.bind(ports);
+                }
+                self.collect_midi_notices();
+            }
+            Err(error) => self.open_failed(&error),
+        }
+    }
+
+    fn open_failed(&mut self, error: &BackendError) {
+        self.counters.open_failures += 1;
+        if matches!(
+            error,
+            BackendError::HostUnavailable | BackendError::Permission
+        ) {
+            self.fail(error.to_string());
+        } else {
+            self.attempt_failed(error.to_string());
+        }
+    }
+
+    fn restore_intent(&mut self, control: &mut HostControl, rate: u32) {
+        if self.intent.rate != 0 && self.intent.rate != rate {
+            let (from, to) = (self.intent.rate, rate);
+            self.intent.position = (self.position)(from, to, self.intent.position);
+            self.intent.looping = self.intent.looping.take().and_then(|range| {
+                let start = (self.position)(from, to, range.start);
+                let end = (self.position)(from, to, range.end);
+                (start < end).then_some(start..end)
+            });
+        }
+        self.intent.rate = rate;
+        control.set_muted(self.intent.muted);
+        let mut refused = Vec::new();
+        if self.intent.position != 0 {
+            refused.extend(control.seek(self.intent.position).err());
+        }
+        if let Some(range) = self.intent.looping.clone() {
+            refused.extend(control.set_loop(Some(range)).err());
+        }
+        if self.intent.playing {
+            refused.extend(control.play().err());
+        }
+        for error in refused {
+            self.note(format!("cannot restore the transport: {error}"));
+        }
+    }
+
+    fn close_host(&mut self) {
+        self.refused_swap = false;
+        if let Some(midi) = self.midi.as_mut() {
+            midi.close_all();
+        }
+        if let Some(Host {
+            control,
+            stream,
+            telemetry,
+            ..
+        }) = self.host.take()
+        {
+            if telemetry.callbacks() > 0 {
+                self.intent.position = telemetry.position();
+            }
+            drop(stream);
+            control.shutdown();
+        }
+    }
+
+    fn poll_host(&mut self) {
+        if self.state == SessionState::Faulted {
+            return;
+        }
+        let (report, released, denied) = match self.host.as_mut() {
+            Some(host) => (
+                host.control.poll(),
+                host.stream.released(),
+                host.realtime_denied.swap(false, Ordering::Relaxed),
+            ),
+            None => return,
+        };
+        if denied {
+            self.note("the driver refused real-time priority to the audio thread".to_owned());
+        }
+        if report.faulted {
+            self.state = SessionState::Faulted;
+            self.note("the audio callback failed and stays silent".to_owned());
+            return;
+        }
+        let events = report.events | if released { DriverEvent::LOST } else { 0 };
+        if events & DriverEvent::XRUN != 0 {
+            self.counters.driver_xruns += 1;
+        }
+        if events & DriverEvent::OTHER != 0 {
+            self.counters.driver_other += 1;
+            self.note("the driver reported an error".to_owned());
+        }
+        if events & DriverEvent::LOST != 0 {
+            self.lost();
+        } else if events & DriverEvent::REBUILD != 0 {
+            self.recover("the stream was invalidated", REOPEN_INTERVAL_NS);
+        } else if events & DriverEvent::REROUTED != 0 {
+            self.rerouted();
+        }
+    }
+
+    fn lost(&mut self) {
+        if matches!(self.selector, DeviceSelector::Id(_)) {
+            self.close_host();
+            self.state = SessionState::Silent;
+            let message = format!(
+                "the output device {} was lost; staying silent",
+                self.selector
+            );
+            self.note(message);
+        } else {
+            self.recover("the default output device was lost", REOPEN_INTERVAL_NS);
+        }
+    }
+
+    fn rerouted(&mut self) {
+        let Some(current) = self.host.as_ref().map(|host| host.choice.rate) else {
+            return;
+        };
+        match self.negotiated() {
+            Ok(choice) if choice.rate != current => {
+                self.recover("the device sample rate changed", 0);
+            }
+            Ok(_) => {}
+            Err(_) => self.lost(),
+        }
+    }
+
+    fn recover(&mut self, reason: &str, wait_ns: u64) {
+        self.close_host();
+        self.state = SessionState::Rebuilding;
+        self.recovering = true;
+        self.attempts = 0;
+        self.spacing_ns = REOPEN_INTERVAL_NS;
+        self.building = None;
+        self.retry_at = Some(self.clock.now_ns().saturating_add(wait_ns));
+        self.note(format!("{reason}; reopening"));
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn snapshot_of(telemetry: &Telemetry) -> Snapshot {
+    Snapshot {
+        position: telemetry.position(),
+        playing: telemetry.is_playing(),
+        callbacks: telemetry.callbacks(),
+        frames: telemetry.frames(),
+        clipped: telemetry.clipped(),
+        deadline_misses: telemetry.deadline_misses(),
+        late_callbacks: telemetry.late_callbacks(),
+        max_callback_ns: telemetry.max_callback_ns(),
+        midi_accepted: telemetry.midi_accepted(),
+        midi_dropped: telemetry.midi_dropped(),
+    }
+}

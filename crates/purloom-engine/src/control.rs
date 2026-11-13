@@ -43,6 +43,11 @@ impl HostControl {
         self.engine.swap_plan(plan)
     }
 
+    /// Makes the pump write exact zeros from the next callback on; the processor and the meters keep running.
+    pub fn set_muted(&self, muted: bool) {
+        self.telemetry.set_muted(muted);
+    }
+
     /// Frees plans the audio thread has replaced and takes the driver events reported since the last poll.
     pub fn poll(&mut self) -> PollReport {
         PollReport {

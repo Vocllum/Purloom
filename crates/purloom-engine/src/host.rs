@@ -286,6 +286,9 @@ impl Pump {
         } else {
             self.render_staged(out)
         };
+        if self.telemetry.is_muted() {
+            out.fill(T::SILENCE);
+        }
         Rendered {
             exit,
             position: self.processor.position(),

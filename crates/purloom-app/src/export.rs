@@ -282,7 +282,7 @@ fn write_summary(
     Ok(())
 }
 
-fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
+pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
     let subject = match diagnostic.subject {
         Subject::Track(id) => match project.tracks().iter().find(|track| track.id == id) {
             Some(track) => format!("track {:?}", track.name),

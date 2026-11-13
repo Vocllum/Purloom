@@ -24,6 +24,7 @@ pub struct Telemetry {
     pub(crate) midi_invalid: AtomicU64,
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
+    pub(crate) muted: AtomicBool,
     pub(crate) events: AtomicU32,
     pub(crate) transport_requests: AtomicU64,
     pub(crate) transport_merged: AtomicU64,
@@ -94,6 +95,10 @@ impl Telemetry {
         self.midi_invalid.load(Ordering::Relaxed)
     }
 
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     pub fn state(&self) -> HostState {
         if self.faulted.load(Ordering::Acquire) {
             HostState::Faulted
@@ -130,6 +135,10 @@ impl Telemetry {
     /// Merges `event` bits into the pending driver events; any thread may call it at any time.
     pub fn report(&self, event: u32) {
         self.events.fetch_or(event, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
     }
 
     pub(crate) fn take_events(&self) -> u32 {

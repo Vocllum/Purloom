@@ -3,7 +3,11 @@ mod chain_state;
 mod compile;
 mod demo;
 mod export;
+mod midi_inputs;
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
+mod midir_backend;
 mod picture;
+mod play;
 mod sample;
 #[cfg(windows)]
 mod shell;
@@ -14,15 +18,27 @@ mod wav;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 pub use audio::{backend_error, caps_from_ranges, event_for, CpalBackend};
 pub use audio::{
-    devices_command, enumerate_output_devices, format_listing, lend, open_stream, write_listing,
-    Backend, BackendError, BackendEvent, Claim, DeviceListing, DeviceReport, DeviceSelector,
-    EventSink, Lent, Running, RunningStream, SelectorError, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE,
+    devices_command, driver_bits, enumerate_output_devices, format_listing, lend, open_stream,
+    tick_position, write_listing, Backend, BackendError, BackendEvent, Claim, CompileFn,
+    DeviceListing, DeviceReport, DeviceSelector, EventSink, Lent, PositionFn, Running,
+    RunningStream, SelectorError, Session, SessionCounters, SessionInputs, SessionState,
+    SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, NOT_BUILT_MESSAGE,
+    NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
 };
 pub use chain_state::apply_chain_action;
 pub use compile::compile;
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
+pub use midi_inputs::{
+    MidiBackend, MidiConnection, MidiError, MidiInputs, PortInfo, SCAN_INTERVAL_NS,
+};
+#[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
+pub use midir_backend::MidirBackend;
 pub use picture::paint;
+pub use play::{
+    format_status_line, parse_play_args, play_command, play_project, run_play, PlayArgs,
+    PlayLimits, NOTHING_TO_PLAY, PLAY_USAGE,
+};
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
 };
