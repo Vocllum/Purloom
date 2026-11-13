@@ -22,11 +22,11 @@ pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use model::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, Project, Track, TrackId, TrackMix,
-    DEFAULT_PREFERRED_SAMPLE_RATE, MAX_CHANNELS, MAX_DEVICES_PER_TRACK, MAX_GAIN,
+    DEFAULT_PREFERRED_SAMPLE_RATE, MAX_ASSET_RATES, MAX_CHANNELS, MAX_DEVICES_PER_TRACK, MAX_GAIN,
     MAX_PARAMS_PER_DEVICE, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE,
 };
 pub use names::{ModuleKind, ParamKey};
 pub(crate) use project_file::load_from_str;
 pub use project_file::{save_atomic, save_atomic_overwriting_newer, save_to_string};
 pub use project_open::{hash_file, open_project, AssetStatus, OpenedProject};
-pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, MAX_TIME, PPQ};
+pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, MAX_TEMPO_CHANGES, MAX_TIME, PPQ};

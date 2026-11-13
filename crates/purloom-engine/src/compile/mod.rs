@@ -13,12 +13,14 @@ use crate::RenderPlan;
 mod chain;
 mod diagnostics;
 mod overlap;
+mod seam;
 mod time;
 
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 pub use time::{place_clip, Placement};
 
 const MAX_TAIL_SECONDS: u64 = 10;
+pub const EDGE_FADE_MS: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileError {
@@ -70,6 +72,17 @@ pub fn compile(
     registry: &ModuleRegistry,
     rate: u32,
 ) -> Result<Compiled, CompileError> {
+    compile_with_edge_fade(project, store, registry, rate, EDGE_FADE_MS)
+}
+
+#[doc(hidden)]
+pub fn compile_with_edge_fade(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    edge_fade_ms: f64,
+) -> Result<Compiled, CompileError> {
     check_rate(rate)?;
     let view = project
         .tempo_map()
@@ -86,7 +99,14 @@ pub fn compile(
     let mut buses = Vec::with_capacity(project.tracks().len());
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
-        let placed = place_track(project, track, &view, &mut sources, &mut diagnostics);
+        let placed = place_track(
+            project,
+            track,
+            &view,
+            &mut sources,
+            &mut diagnostics,
+            edge_fade_ms,
+        );
         let chain = chain::build(track, registry, rate, &mut diagnostics);
         let heard = audible(any_solo, track.mix.solo, track.mix.mute);
         if heard {
@@ -195,13 +215,14 @@ fn place_track(
     view: &RateMap,
     sources: &mut Sources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
+    edge_fade_ms: f64,
 ) -> Placed {
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
         clips: Vec::new(),
         end: 0,
     };
-    for clip in project.clips_on_track(track.id) {
+    for clip in &seam::merged_runs(project, track.id) {
         let Some(source) = sources.resolve(clip.asset, diagnostics) else {
             continue;
         };
@@ -228,11 +249,14 @@ fn place_track(
             continue;
         }
         placed.end = placed.end.max(end);
+        let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
         placed.clips.push(PlanClip {
             pcm: Arc::clone(&source.pcm),
             start: slice.start,
             pcm_start: slice.pcm_start,
             frames: slice.frames,
+            fade_in: fade,
+            fade_out: fade,
         });
     }
     placed

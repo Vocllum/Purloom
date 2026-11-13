@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use purloom_audio_io::{encode_wav, AssetStore, Dither, OutputFormat};
+use purloom_audio_io::{encode_wav, resampled_frames, AssetStore, Dither, OutputFormat, Pcm};
 use purloom_core::{
     hash_file, AssetId, ClipId, Command, DeviceId, History, ModuleKind, ParamKey, Project, Tick,
     TrackId, TrackMix,
 };
 use purloom_devices::ModuleRegistry;
-use purloom_engine::{compile, prepare_assets, render_blocks, Compiled, EngineConfig};
+use purloom_engine::{
+    compile, compile_with_edge_fade, prepare_assets, render_blocks, Compiled, EngineConfig,
+};
 
 pub const BUDGET: u64 = 1 << 28;
 
@@ -229,6 +231,11 @@ pub fn build(project: &Project, store: &mut AssetStore, rate: u32) -> Compiled {
     build_with(project, store, &ModuleRegistry::builtin(), rate)
 }
 
+pub fn build_faded(project: &Project, store: &mut AssetStore, rate: u32) -> Compiled {
+    prepare_assets(project, store, rate).unwrap();
+    compile(project, store, &ModuleRegistry::builtin(), rate).unwrap()
+}
+
 pub fn build_with(
     project: &Project,
     store: &mut AssetStore,
@@ -236,7 +243,74 @@ pub fn build_with(
     rate: u32,
 ) -> Compiled {
     prepare_assets(project, store, rate).unwrap();
-    compile(project, store, registry, rate).unwrap()
+    compile_with_edge_fade(project, store, registry, rate, 0.0).unwrap()
+}
+
+pub struct Synthetic {
+    pub studio: Studio,
+    pub store: AssetStore,
+    pub track: TrackId,
+    pub rate: u32,
+}
+
+impl Synthetic {
+    pub fn new(rate: u32) -> Self {
+        let mut studio = Studio::new();
+        let store = AssetStore::new(studio.dir.path().join("no-media-here"), BUDGET);
+        let track = studio.track();
+        Self {
+            studio,
+            store,
+            track,
+            rate,
+        }
+    }
+
+    pub fn asset(&mut self, serial: u64, native: u32, frames: i64, pcm: Pcm) -> AssetId {
+        let hash = format!("{serial:064x}");
+        let channels = u16::from(pcm.channels);
+        let name = format!("a{serial}.wav");
+        let id = self
+            .studio
+            .record(&name, hash.clone(), channels, native, frames);
+        self.store.insert_synthetic(&hash, self.rate, pcm);
+        id
+    }
+
+    pub fn constant(&mut self, serial: u64, native: u32, frames: i64, value: f32) -> AssetId {
+        let length = resampled_frames(frames as u64, native, self.rate) as usize;
+        let pcm = Pcm::new(1, vec![value; length].into_boxed_slice()).unwrap();
+        self.asset(serial, native, frames, pcm)
+    }
+
+    pub fn clip(&mut self, asset: AssetId, start: i64, offset: i64, frames: i64) -> ClipId {
+        self.studio.clip(self.track, asset, start, offset, frames)
+    }
+
+    pub fn follow(&mut self, previous: ClipId, offset: i64, frames: i64) -> ClipId {
+        let asset = self.studio.project.clips()[&previous].asset;
+        let start = self.studio.project.clip_end(previous).unwrap().0;
+        self.clip(asset, start, offset, frames)
+    }
+
+    pub fn compile(&mut self, faded: bool) -> Compiled {
+        let build = if faded { build_faded } else { build };
+        build(&self.studio.project, &mut self.store, self.rate)
+    }
+
+    pub fn placements(&mut self) -> Vec<(i64, u64, u64)> {
+        let compiled = self.compile(false);
+        let clips = &compiled.plan.buses()[0].clips;
+        clips
+            .iter()
+            .map(|clip| (clip.start, clip.pcm_start, clip.frames))
+            .collect()
+    }
+
+    pub fn heard(&mut self, frames: u64, faded: bool) -> Vec<f32> {
+        let compiled = self.compile(faded);
+        channel(&samples(compiled, self.rate, 0, frames, 480), 0)
+    }
 }
 
 pub fn samples(compiled: Compiled, rate: u32, start: i64, frames: u64, block: usize) -> Vec<f32> {

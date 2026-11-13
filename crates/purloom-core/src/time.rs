@@ -4,6 +4,7 @@ use crate::{Error, InvariantViolation, Result};
 
 pub const PPQ: i64 = 960;
 pub const MAX_TIME: i64 = 1 << 53;
+pub const MAX_TEMPO_CHANGES: usize = 8_192;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub i64);
@@ -138,6 +139,11 @@ impl TempoMap {
 
     /// Each change must start at a positive tick later than the previous change and not after `MAX_TIME`.
     pub fn new(initial: Tempo, changes: &[(Tick, Tempo)]) -> Result<Self> {
+        if changes.len() > MAX_TEMPO_CHANGES {
+            return Err(Error::InvariantViolation(
+                InvariantViolation::TempoChangeCount,
+            ));
+        }
         let mut segments = vec![TempoSegment {
             tick: 0,
             tempo: initial,

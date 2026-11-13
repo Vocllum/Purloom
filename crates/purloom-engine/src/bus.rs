@@ -104,6 +104,9 @@ fn check_clip(clip: &PlanClip) -> Result<(), PlanError> {
     if clip.frames == 0 || !inside_audio || !inside_timeline {
         return Err(PlanError::ClipRange);
     }
+    if u64::from(clip.fade_in) + u64::from(clip.fade_out) > clip.frames {
+        return Err(PlanError::ClipFade);
+    }
     Ok(())
 }
 
@@ -224,10 +227,69 @@ fn sum_clips(
 }
 
 fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
-    let first = clip.pcm_start as usize + (at - clip.start) as usize;
+    let offset = (at - clip.start) as u64;
+    let block = left.len();
+    let rise = u64::from(clip.fade_in)
+        .saturating_sub(offset)
+        .min(block as u64) as usize;
+    let fall = (clip.frames - u64::from(clip.fade_out))
+        .saturating_sub(offset)
+        .min(block as u64) as usize;
+    let first = clip.pcm_start as usize + offset as usize;
+    let pcm = &clip.pcm;
+    if rise > 0 {
+        let ramp = Ramp {
+            numerator: offset,
+            rising: true,
+            length: clip.fade_in,
+        };
+        add_ramped(pcm, first, &mut left[..rise], &mut right[..rise], ramp);
+    }
+    add_plain(
+        pcm,
+        first + rise,
+        &mut left[rise..fall],
+        &mut right[rise..fall],
+    );
+    if fall < block {
+        let ramp = Ramp {
+            numerator: clip.frames - 1 - offset - fall as u64,
+            rising: false,
+            length: clip.fade_out,
+        };
+        add_ramped(
+            pcm,
+            first + fall,
+            &mut left[fall..],
+            &mut right[fall..],
+            ramp,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ramp {
+    numerator: u64,
+    rising: bool,
+    length: u32,
+}
+
+impl Ramp {
+    fn gain(self, index: usize) -> f32 {
+        let step = index as u64;
+        let numerator = if self.rising {
+            self.numerator + step
+        } else {
+            self.numerator - step
+        };
+        numerator as f32 / self.length as f32
+    }
+}
+
+fn add_plain(pcm: &Pcm, first: usize, left: &mut [f32], right: &mut [f32]) {
     let frames = left.len();
-    let samples = &clip.pcm.samples;
-    if clip.pcm.channels == 1 {
+    let samples = &pcm.samples;
+    if pcm.channels == 1 {
         for ((l, r), &sample) in left
             .iter_mut()
             .zip(right.iter_mut())
@@ -244,6 +306,34 @@ fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
         {
             *l += frame[0];
             *r += frame[1];
+        }
+    }
+}
+
+fn add_ramped(pcm: &Pcm, first: usize, left: &mut [f32], right: &mut [f32], ramp: Ramp) {
+    let frames = left.len();
+    let samples = &pcm.samples;
+    if pcm.channels == 1 {
+        for (index, ((l, r), &sample)) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(&samples[first..first + frames])
+            .enumerate()
+        {
+            let value = sample * ramp.gain(index);
+            *l += value;
+            *r += value;
+        }
+    } else {
+        for (index, ((l, r), frame)) in left
+            .iter_mut()
+            .zip(right.iter_mut())
+            .zip(samples[first * 2..(first + frames) * 2].chunks_exact(2))
+            .enumerate()
+        {
+            let gain = ramp.gain(index);
+            *l += frame[0] * gain;
+            *r += frame[1] * gain;
         }
     }
 }

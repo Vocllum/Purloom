@@ -6,11 +6,12 @@ use serde_json::{Map, Value};
 use crate::index::Placed;
 use crate::model::{
     check_unique_paths, validate_asset, validate_mix, validate_param_value, validate_params,
-    validate_preferred_rate, RateViews, MAX_DEVICES_PER_TRACK,
+    validate_preferred_rate, RateViews, MAX_ASSET_RATES, MAX_DEVICES_PER_TRACK,
 };
 use crate::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, Meter, MeterMap,
     ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
+    MAX_TEMPO_CHANGES,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,6 +231,7 @@ impl FileV1 {
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
         let mut assets = BTreeMap::new();
+        let mut rates = BTreeSet::new();
         for dto in self.assets {
             let mut asset = Asset {
                 id: AssetId(dto.id),
@@ -240,6 +242,11 @@ impl FileV1 {
                 frames: dto.frames,
             };
             validate_asset(&asset)?;
+            if rates.insert(asset.sample_rate) && rates.len() > MAX_ASSET_RATES {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::AssetRateCount,
+                ));
+            }
             asset.content_hash.make_ascii_lowercase();
             assets.insert(asset.id, asset);
         }
@@ -329,6 +336,11 @@ fn tempo_map_dto(tempo_map: &TempoMap) -> TempoMapDto {
 }
 
 fn build_tempo_map(dto: &TempoMapDto) -> Result<TempoMap> {
+    if dto.changes.len() > MAX_TEMPO_CHANGES {
+        return Err(Error::InvariantViolation(
+            InvariantViolation::TempoChangeCount,
+        ));
+    }
     let changes = dto
         .changes
         .iter()

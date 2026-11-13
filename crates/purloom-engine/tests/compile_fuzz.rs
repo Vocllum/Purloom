@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use compile_common::{bits, nearest, reference_start, samples, SplitMix, Studio, BUDGET};
 use purloom_audio_io::{resampled_frames, AssetFailure, AssetStore, Pcm};
-use purloom_core::{AssetId, Command, Tempo, TempoMap, Tick, TrackId};
+use purloom_core::{AssetId, Clip, Command, Project, Tempo, TempoMap, Tick, TrackId};
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
     audible, compile, prepare_assets, Compiled, Diagnostic, DiagnosticKind, Severity, Subject,
@@ -142,6 +142,30 @@ fn generate(seed: u64) -> Case {
             studio.device(track, kind, version, !random.chance(1, 6), &params);
         }
     }
+    let mut follow = SplitMix(seed ^ 0xC0DE_5EA3);
+    for &track in &tracks {
+        for _ in 0..follow.below(4) {
+            let existing: Vec<Clip> = studio.project.clips_on_track(track).copied().collect();
+            if existing.is_empty() {
+                break;
+            }
+            let previous = follow.pick(&existing);
+            let offset = previous.source_offset + previous.source_frames;
+            let frames = studio.project.assets()[&previous.asset].frames;
+            let Some(start) = studio.project.clip_end(previous.id) else {
+                continue;
+            };
+            if offset < frames {
+                studio.try_run(Command::AddClip {
+                    track,
+                    asset: previous.asset,
+                    start,
+                    source_offset: offset,
+                    source_frames: follow.between(1, (frames - offset).min(60)),
+                });
+            }
+        }
+    }
     Case {
         studio,
         store,
@@ -176,6 +200,33 @@ fn fits(kept: &[Kept], start: i128, end: i128) -> bool {
     })
 }
 
+fn merge(project: &Project, clips: &[&Clip]) -> Vec<Clip> {
+    let mut runs: Vec<Clip> = Vec::new();
+    let mut ends: Vec<(i64, i64)> = Vec::new();
+    for clip in clips {
+        let wanted = (clip.source_offset, clip.start.0);
+        let open = runs
+            .iter()
+            .zip(&ends)
+            .position(|(run, end)| run.asset == clip.asset && *end == wanted);
+        let end = (
+            clip.source_offset + clip.source_frames,
+            project.clip_end(clip.id).unwrap().0,
+        );
+        match open {
+            Some(at) => {
+                runs[at].source_frames += clip.source_frames;
+                ends[at] = end;
+            }
+            None => {
+                runs.push(**clip);
+                ends.push(end);
+            }
+        }
+    }
+    runs
+}
+
 struct Expected {
     buses: Vec<(u64, Vec<Kept>)>,
     diagnostics: Vec<(Subject, DiagnosticKind)>,
@@ -196,7 +247,7 @@ fn expect(case: &Case) -> Expected {
             .collect();
         clips.sort_by_key(|clip| (clip.start, clip.id));
         let mut kept: Vec<Kept> = Vec::new();
-        for clip in clips {
+        for clip in merge(project, &clips) {
             referenced.insert(clip.asset);
             if !case.available.contains(&clip.asset) {
                 continue;

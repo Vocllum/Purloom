@@ -15,6 +15,16 @@ fn nearest_frame(frame: i128, engine_rate: u32, native_rate: u32) -> i128 {
     (2 * frame * engine + native).div_euclid(2 * native)
 }
 
+pub(super) fn edge_fade_frames(rate: u32, milliseconds: f64, clip_frames: u64) -> u32 {
+    let wanted = (f64::from(rate) * milliseconds / 1_000.0).round();
+    let wanted = if wanted > 0.0 {
+        wanted.min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    };
+    wanted.min(u32::try_from(clip_frames / 2).unwrap_or(u32::MAX))
+}
+
 pub fn place_clip(
     view: &RateMap,
     clip: &Clip,

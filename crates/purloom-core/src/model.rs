@@ -15,6 +15,7 @@ pub const DEFAULT_PREFERRED_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_GAIN: f32 = 4.0;
 pub const MAX_DEVICES_PER_TRACK: usize = 256;
 pub const MAX_PARAMS_PER_DEVICE: usize = 1_024;
+pub const MAX_ASSET_RATES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClipId(pub u64);
@@ -735,6 +736,23 @@ impl Project {
         {
             return Err(Error::InvariantViolation(
                 InvariantViolation::AssetPathDuplicate,
+            ));
+        }
+        self.check_asset_rate(asset.sample_rate)
+    }
+
+    fn check_asset_rate(&self, rate: u32) -> Result<()> {
+        if self.assets.values().any(|other| other.sample_rate == rate) {
+            return Ok(());
+        }
+        let distinct: BTreeSet<u32> = self
+            .assets
+            .values()
+            .map(|other| other.sample_rate)
+            .collect();
+        if distinct.len() >= MAX_ASSET_RATES {
+            return Err(Error::InvariantViolation(
+                InvariantViolation::AssetRateCount,
             ));
         }
         Ok(())

@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{AssetId, ClipId, DeviceId, TrackId};
+use crate::{AssetId, ClipId, DeviceId, TrackId, MAX_ASSET_RATES, MAX_TEMPO_CHANGES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvariantViolation {
@@ -18,6 +18,8 @@ pub enum InvariantViolation {
     TrackOrder,
     Tempo,
     TempoMap,
+    TempoChangeCount,
+    AssetRateCount,
     Meter,
     MeterMap,
     MixGain,
@@ -76,6 +78,14 @@ impl fmt::Display for Error {
             Self::IdNotBelowNextId { id, next_id } => {
                 write!(f, "project id {id} is not below next_id {next_id}")
             }
+            Self::InvariantViolation(InvariantViolation::TempoChangeCount) => write!(
+                f,
+                "project invariant violated: TempoChangeCount (a tempo map holds at most {MAX_TEMPO_CHANGES} changes)"
+            ),
+            Self::InvariantViolation(InvariantViolation::AssetRateCount) => write!(
+                f,
+                "project invariant violated: AssetRateCount (the assets of a project use at most {MAX_ASSET_RATES} distinct sample rates)"
+            ),
             Self::InvariantViolation(invariant) => {
                 write!(f, "project invariant violated: {invariant:?}")
             }
