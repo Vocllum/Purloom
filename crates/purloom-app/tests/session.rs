@@ -10,7 +10,7 @@ use purloom_app::{
 use purloom_core::{Tempo, TempoMap, Tick};
 use purloom_engine::{
     BufferChoice, Choice, DeviceFormat, DriverEvent, Engine, EngineConfig, EngineError, LiveEvent,
-    RenderPlan, MAX_PLAN_FRAMES,
+    RenderPlan, MAX_PLAN_FRAMES, MIDI_QUEUE_EVENTS,
 };
 use sim::{parts, Rig, SECOND};
 
@@ -395,6 +395,40 @@ fn a_seek_that_no_callback_has_applied_yet_survives_a_loss() {
     rig.running();
     rig.sim.render(480).unwrap();
     assert_eq!(rig.sim.telemetry().position(), 5_000);
+}
+
+#[test]
+fn a_seek_that_waits_for_the_de_click_ramp_survives_a_loss() {
+    let mut rig = parts(48_000, true).start(DeviceSelector::Default);
+    rig.running();
+    rig.session.play().unwrap();
+    rig.sim.render(1_000).unwrap();
+    rig.session.seek(100_000).unwrap();
+    rig.sim.render(100).unwrap();
+    assert_ne!(rig.sim.telemetry().position(), 100_000);
+    rig.sim.emit(BackendEvent::Lost);
+    rig.session.tick();
+    assert_eq!(rig.session.status().snapshot.position, 100_000);
+    rig.advance(SECOND);
+    rig.running();
+    rig.sim.render(480).unwrap();
+    assert!(rig.sim.telemetry().position() >= 100_000);
+}
+
+#[test]
+fn a_seek_that_a_callback_has_carried_out_is_replaced_by_where_the_playhead_is_when_the_stream_is_lost(
+) {
+    let mut rig = parts(48_000, true).start(DeviceSelector::Default);
+    rig.running();
+    rig.session.play().unwrap();
+    rig.sim.render(1_000).unwrap();
+    rig.session.seek(100_000).unwrap();
+    rig.sim.render(2_000).unwrap();
+    let played = rig.sim.telemetry().position();
+    assert!(played > 100_000);
+    rig.sim.emit(BackendEvent::Lost);
+    rig.session.tick();
+    assert_eq!(rig.session.status().snapshot.position, played);
 }
 
 #[test]
@@ -802,6 +836,42 @@ fn a_midi_port_plugged_in_while_running_is_connected_on_the_next_scan() {
     rig.session.tick();
     assert_eq!(rig.midi.closes(), vec!["midi:late"]);
     assert!(rig.session.status().midi_ports.is_empty());
+}
+
+#[test]
+fn an_all_notes_off_that_found_the_queue_full_is_retried_until_it_fits() {
+    let parts = parts(48_000, false);
+    parts.midi.add_port("midi:a", "Keys");
+    let mut rig = parts.start(DeviceSelector::Default);
+    rig.running();
+    let telemetry = rig.sim.telemetry();
+    for _ in 0..MIDI_QUEUE_EVENTS {
+        rig.midi.send("midi:a", &[0x90, 64, 90]);
+    }
+    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64);
+    rig.midi.remove_port("midi:a");
+    rig.advance(SECOND);
+    rig.session.tick();
+    assert_eq!(rig.midi.closes(), vec!["midi:a"]);
+    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64);
+    assert_eq!(telemetry.midi_dropped(), 32);
+
+    rig.midi.add_port("midi:b", "Pad");
+    rig.advance(SECOND);
+    rig.session.tick();
+    assert_eq!(telemetry.midi_dropped(), 48);
+
+    for _ in 0..8 {
+        rig.sim.render(480).unwrap();
+    }
+    rig.advance(SECOND);
+    rig.session.tick();
+    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64 + 16);
+    assert_eq!(telemetry.midi_dropped(), 48);
+    rig.advance(SECOND);
+    rig.session.tick();
+    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64 + 16);
+    assert_eq!(telemetry.midi_dropped(), 48);
 }
 
 #[test]

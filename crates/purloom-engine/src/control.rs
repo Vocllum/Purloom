@@ -20,19 +20,34 @@ pub struct HostControl {
     transport: TransportSender,
     engine: Engine,
     telemetry: Arc<Telemetry>,
+    sent: u64,
+    last_seek: u64,
 }
 
 impl HostControl {
     pub fn play(&mut self) -> Result<(), EngineError> {
-        self.transport.send(Transport::Play)
+        self.send(Transport::Play)
     }
 
     pub fn stop(&mut self) -> Result<(), EngineError> {
-        self.transport.send(Transport::Stop)
+        self.send(Transport::Stop)
     }
 
     pub fn seek(&mut self, frame: i64) -> Result<(), EngineError> {
-        self.transport.send(Transport::Seek(frame))
+        self.send(Transport::Seek(frame))?;
+        self.last_seek = self.sent;
+        Ok(())
+    }
+
+    /// True while the last accepted seek is still queued or waiting for a de-click ramp to end.
+    pub fn seek_unapplied(&self) -> bool {
+        self.last_seek > self.telemetry.transport_requests() || self.telemetry.seek_pending()
+    }
+
+    fn send(&mut self, request: Transport) -> Result<(), EngineError> {
+        self.transport.send(request)?;
+        self.sent += 1;
+        Ok(())
     }
 
     pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {
@@ -77,6 +92,7 @@ impl HostControl {
             transport,
             mut engine,
             telemetry,
+            ..
         } = self;
         drop(stream);
         let collected = engine.collect_retired();
@@ -107,6 +123,8 @@ fn assemble(
         transport: sender,
         engine: handle,
         telemetry: pump.telemetry(),
+        sent: 0,
+        last_seek: 0,
     };
     Ok(Parts { control, pump })
 }

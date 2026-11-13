@@ -169,6 +169,28 @@ fn ports_beyond_the_eighth_are_left_unused_with_one_notice_each() {
 }
 
 #[test]
+fn a_port_left_unused_for_lack_of_a_slot_is_connected_when_a_slot_frees_up() {
+    let mut rig = rig();
+    for index in 0..MAX_MIDI_PORTS + 2 {
+        rig.midi
+            .add_port(&format!("p{index}"), &format!("Port {index}"));
+    }
+    rig.bind();
+    rig.inputs.take_notices();
+    rig.midi.remove_port("p0");
+    rig.after(SECOND);
+    assert_eq!(rig.midi.connects().len(), MAX_MIDI_PORTS + 1);
+    assert_eq!(rig.midi.slot_of("p8"), Some(0));
+    assert_eq!(
+        rig.inputs.take_notices(),
+        vec!["MIDI input Port 0 disconnected".to_owned()]
+    );
+    rig.after(SECOND);
+    assert!(rig.inputs.take_notices().is_empty());
+    assert_eq!(rig.midi.slot_of("p9"), None);
+}
+
+#[test]
 fn closing_everything_sends_all_notes_off_on_each_port_and_stops_scanning() {
     let mut rig = rig();
     for id in ["a", "b", "c"] {

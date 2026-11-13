@@ -25,6 +25,7 @@ pub struct Telemetry {
     pub(crate) peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
     pub(crate) muted: AtomicBool,
+    pub(crate) seek_pending: AtomicBool,
     pub(crate) events: AtomicU32,
     pub(crate) transport_requests: AtomicU64,
     pub(crate) transport_merged: AtomicU64,
@@ -143,6 +144,11 @@ impl Telemetry {
 
     pub(crate) fn take_events(&self) -> u32 {
         self.events.swap(0, Ordering::Relaxed)
+    }
+
+    /// True while a seek the audio thread has taken waits for a de-click ramp to end.
+    pub fn seek_pending(&self) -> bool {
+        self.seek_pending.load(Ordering::Acquire)
     }
 
     /// Transport requests the audio thread has taken from the queue.
