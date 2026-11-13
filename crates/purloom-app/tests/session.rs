@@ -1,6 +1,7 @@
 mod sim;
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use purloom_app::{
@@ -9,8 +10,8 @@ use purloom_app::{
 };
 use purloom_core::{Tempo, TempoMap, Tick};
 use purloom_engine::{
-    BufferChoice, Choice, DeviceFormat, DriverEvent, Engine, EngineConfig, EngineError, LiveEvent,
-    RenderPlan, MAX_PLAN_FRAMES, MIDI_QUEUE_EVENTS,
+    BufferChoice, Choice, Clock, DeviceFormat, DriverEvent, Engine, EngineConfig, EngineError,
+    LiveEvent, RenderPlan, MAX_PLAN_FRAMES, MIDI_QUEUE_EVENTS,
 };
 use sim::{parts, Rig, SECOND};
 
@@ -997,4 +998,26 @@ fn a_position_one_frame_short_of_a_tick_falls_back_to_the_tick_before_it() {
     let convert = tick_position(TempoMap::default());
     assert_eq!(convert(44_100, 48_000, 2_227), 96 * 25);
     assert_eq!(convert(44_100, 48_000, 2_228), 97 * 25);
+}
+
+struct StepClock(AtomicU64);
+
+impl Clock for StepClock {
+    fn now_ns(&self) -> u64 {
+        self.0.fetch_add(1_000, Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn the_snapshot_carries_the_longest_callback_since_the_previous_status() {
+    let clock = Arc::new(StepClock(AtomicU64::new(0)));
+    let mut rig =
+        parts(48_000, true).start_on(clock, DeviceSelector::Default, TempoMap::default(), false);
+    rig.running();
+    rig.sim.render(480).unwrap();
+    rig.sim.render(480).unwrap();
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 1_000);
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 0);
+    rig.sim.render(480).unwrap();
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 1_000);
 }

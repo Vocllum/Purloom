@@ -71,6 +71,7 @@ pub struct Snapshot {
     pub clipped: u64,
     pub deadline_misses: u64,
     pub late_callbacks: u64,
+    /// Longest callback since the previous status call.
     pub max_callback_ns: u64,
     pub midi_accepted: u64,
     pub midi_dropped: u64,
@@ -747,7 +748,7 @@ fn snapshot_of(telemetry: &Telemetry) -> Snapshot {
         clipped: telemetry.clipped(),
         deadline_misses: telemetry.deadline_misses(),
         late_callbacks: telemetry.late_callbacks(),
-        max_callback_ns: telemetry.max_callback_ns(),
+        max_callback_ns: telemetry.take_max_callback_ns(),
         midi_accepted: telemetry.midi_accepted(),
         midi_dropped: telemetry.midi_dropped(),
     }

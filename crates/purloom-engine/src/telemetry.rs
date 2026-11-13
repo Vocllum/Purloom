@@ -68,8 +68,14 @@ impl Telemetry {
         self.late_callbacks.load(Ordering::Relaxed)
     }
 
+    /// Longest callback since the pump started or since the last `take_max_callback_ns`.
     pub fn max_callback_ns(&self) -> u64 {
         self.max_callback_ns.load(Ordering::Relaxed)
+    }
+
+    /// Longest callback since the previous call, which resets it to zero.
+    pub fn take_max_callback_ns(&self) -> u64 {
+        self.max_callback_ns.swap(0, Ordering::Relaxed)
     }
 
     /// MIDI messages queued for the audio thread.

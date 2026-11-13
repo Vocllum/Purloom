@@ -128,6 +128,20 @@ fn deadline_misses_accumulate_and_the_longest_callback_is_kept() {
 }
 
 #[test]
+fn taking_the_longest_callback_resets_it_so_a_shorter_later_one_shows() {
+    let clock = Arc::new(ScriptedClock::new(vec![0, 50, 100, 120, 200, 230]));
+    let mut pump = timing_pump(48_000, clock);
+    let telemetry = pump.telemetry();
+    pump.render(&mut [0.0_f32; 64]);
+    assert_eq!(telemetry.take_max_callback_ns(), 50);
+    assert_eq!(telemetry.max_callback_ns(), 0);
+    pump.render(&mut [0.0_f32; 64]);
+    pump.render(&mut [0.0_f32; 64]);
+    assert_eq!(telemetry.take_max_callback_ns(), 30);
+    assert_eq!(telemetry.take_max_callback_ns(), 0);
+}
+
+#[test]
 fn a_clock_that_runs_backwards_counts_as_a_zero_length_callback_and_never_as_late() {
     let (telemetry, _) = timed(48_000, &[(480, 5_000_000, 1_000), (480, 1_000, 500)]);
     assert_eq!(telemetry.deadline_misses(), 0);
