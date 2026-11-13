@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_SOURCES: [&str; 9] = [
+const RUNTIME_SOURCES: [&str; 11] = [
     "plan.rs",
     "bus.rs",
     "processor.rs",
@@ -12,6 +12,8 @@ const RUNTIME_SOURCES: [&str; 9] = [
     "telemetry.rs",
     "host.rs",
     "negotiate.rs",
+    "transport.rs",
+    "control.rs",
 ];
 
 fn workspace() -> PathBuf {
@@ -369,7 +371,14 @@ fn the_dependency_parser_reads_every_table_form() {
     assert_eq!(dependencies(text), expected);
 }
 
-const HOST_SOURCES: [&str; 4] = ["clock.rs", "telemetry.rs", "host.rs", "negotiate.rs"];
+const HOST_SOURCES: [&str; 6] = [
+    "clock.rs",
+    "telemetry.rs",
+    "host.rs",
+    "negotiate.rs",
+    "transport.rs",
+    "control.rs",
+];
 
 const HOST_FORBIDDEN: [&str; 7] = [
     "purloom_core",
@@ -495,4 +504,17 @@ fn the_platform_audio_check_notices_every_table_form_and_leaves_other_crates_alo
     }
     let fine = "[package]\nname = \"x\"\n[dependencies]\nrtrb = \"0.3\"\npurloom-devices = { path = \"../d\" }\n";
     assert_eq!(platform_audio_dependencies(fine), Vec::<String>::new());
+}
+
+#[test]
+fn the_transport_sources_hold_the_queue_the_scheduler_and_the_pair_constructor() {
+    let source = |file: &str| {
+        fs::read_to_string(workspace().join("crates/purloom-engine/src").join(file)).unwrap()
+    };
+    let transport = source("transport.rs");
+    assert!(transport.contains("RingBuffer") && transport.contains("MAX_TRANSPORT_PER_CALLBACK"));
+    let control = source("control.rs");
+    assert!(control.contains("pub fn host_pair") && control.contains("collect_retired"));
+    let telemetry = source("telemetry.rs");
+    assert!(telemetry.contains("fetch_or") && telemetry.contains("swap(0"));
 }

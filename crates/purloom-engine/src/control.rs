@@ -1,0 +1,118 @@
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
+use crate::{
+    Clock, Engine, EngineConfig, EngineError, HostError, HostState, Pump, PumpConfig, RenderPlan,
+    Telemetry,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollReport {
+    pub collected: usize,
+    pub events: u32,
+    pub faulted: bool,
+}
+
+/// Control-thread half of the host: transport and plan edits go in, retired plans and driver events come out.
+pub struct HostControl {
+    stream: Option<Box<dyn Send>>,
+    transport: TransportSender,
+    engine: Engine,
+    telemetry: Arc<Telemetry>,
+}
+
+impl HostControl {
+    pub fn play(&mut self) -> Result<(), EngineError> {
+        self.transport.send(Transport::Play)
+    }
+
+    pub fn stop(&mut self) -> Result<(), EngineError> {
+        self.transport.send(Transport::Stop)
+    }
+
+    pub fn seek(&mut self, frame: i64) -> Result<(), EngineError> {
+        self.transport.send(Transport::Seek(frame))
+    }
+
+    pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {
+        self.engine.set_loop(range)
+    }
+
+    pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
+        self.engine.swap_plan(plan)
+    }
+
+    /// Frees plans the audio thread has replaced and takes the driver events reported since the last poll.
+    pub fn poll(&mut self) -> PollReport {
+        PollReport {
+            collected: self.engine.collect_retired(),
+            events: self.telemetry.take_events(),
+            faulted: self.telemetry.state() == HostState::Faulted,
+        }
+    }
+
+    pub fn telemetry(&self) -> Arc<Telemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    pub fn plans_in_flight(&self) -> usize {
+        self.engine.plans_in_flight()
+    }
+
+    /// Hands over the running stream, which `shutdown` drops before it collects the retired plans.
+    pub fn attach<S: Send + 'static>(&mut self, running: S) {
+        self.stream = Some(Box::new(running));
+    }
+
+    /// Stops the attached stream, frees the plans it retired and returns how many that was.
+    pub fn shutdown(self) -> usize {
+        let Self {
+            stream,
+            transport,
+            mut engine,
+            telemetry,
+        } = self;
+        drop(stream);
+        let collected = engine.collect_retired();
+        drop(engine);
+        drop(transport);
+        drop(telemetry);
+        collected
+    }
+}
+
+struct Parts {
+    control: HostControl,
+    pump: Pump,
+}
+
+fn assemble(
+    engine: EngineConfig,
+    pump_config: PumpConfig,
+    plan: RenderPlan,
+    clock: Arc<dyn Clock>,
+) -> Result<Parts, HostError> {
+    let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
+    let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
+    let pump =
+        Pump::new(processor, engine.sample_rate, pump_config, clock)?.with_transport(receiver);
+    let control = HostControl {
+        stream: None,
+        transport: sender,
+        engine: handle,
+        telemetry: pump.telemetry(),
+    };
+    Ok(Parts { control, pump })
+}
+
+/// Builds the control-thread and audio-thread halves of one host around a single engine.
+pub fn host_pair(
+    engine: EngineConfig,
+    pump: PumpConfig,
+    plan: RenderPlan,
+    clock: Arc<dyn Clock>,
+) -> Result<(HostControl, Pump), HostError> {
+    let Parts { control, pump } = assemble(engine, pump, plan, clock)?;
+    Ok((control, pump))
+}

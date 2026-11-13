@@ -309,3 +309,23 @@ impl MidiIntake {
         best.map(|(port, _)| port)
     }
 }
+
+// Real-time: audio thread. Only slices and rewrites offsets in place; no allocation.
+/// Cuts the next events of `events` whose offset lies before `done + piece`, advances `taken` past them and rebases their offsets to start at `done`.
+pub(crate) fn take_events<'a>(
+    events: &'a mut [(usize, LiveEvent)],
+    taken: &mut usize,
+    done: usize,
+    piece: usize,
+) -> &'a mut [(usize, LiveEvent)] {
+    let ready = events[*taken..]
+        .iter()
+        .take_while(|(offset, _)| *offset < done + piece)
+        .count();
+    let batch = &mut events[*taken..*taken + ready];
+    for (offset, _) in batch.iter_mut() {
+        *offset = offset.saturating_sub(done);
+    }
+    *taken += ready;
+    batch
+}
