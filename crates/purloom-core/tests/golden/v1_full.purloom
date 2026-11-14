@@ -34,6 +34,10 @@
       "denominator": 4
     }
   ],
+  "loop_range": {
+    "start": 1920,
+    "end": 7680
+  },
   "assets": [
     {
       "id": 1,

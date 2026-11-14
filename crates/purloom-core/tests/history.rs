@@ -11,7 +11,9 @@ use frozen::Frozen;
 use gen::{command_kind, fixture, random_command, SplitMix64, KINDS_THAT_CANNOT_FAIL, KIND_NAMES};
 use naive::Model;
 use oracle::Oracle;
-use purloom_core::{save_to_string, ClipId, Command, Error, History, Project, Tick, TrackId};
+use purloom_core::{
+    save_to_string, ClipId, Command, Error, History, LoopRange, Project, Tick, TrackId,
+};
 use serde_json::Value;
 
 fn move_clip(id: ClipId, track: TrackId, start: i64) -> Command {
@@ -30,6 +32,84 @@ fn with_next_id(serialized: &str, next_id: u64) -> String {
         &format!("\"next_id\": {next_id}"),
         1,
     )
+}
+
+fn range(start: i64, end: i64) -> Option<LoopRange> {
+    Some(LoopRange {
+        start: Tick(start),
+        end: Tick(end),
+    })
+}
+
+#[test]
+fn loop_range_edits_undo_redo_and_move_the_saved_position() {
+    let (mut project, _, _, _) = fixture(1);
+    let mut history = History::new();
+    assert!(history
+        .do_(&mut project, Command::SetLoopRange(range(5, 5)))
+        .is_err());
+    assert_eq!((history.undo_len(), history.is_dirty()), (0, false));
+
+    history
+        .do_(&mut project, Command::SetLoopRange(range(10, 500)))
+        .unwrap();
+    assert_eq!(project.loop_range(), range(10, 500));
+    assert!(history.is_dirty());
+    history.mark_saved();
+    history
+        .do_(&mut project, Command::SetLoopRange(None))
+        .unwrap();
+    assert_eq!(project.loop_range(), None);
+    assert!(history.is_dirty());
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), range(10, 500));
+    assert!(!history.is_dirty());
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), None);
+    assert!(history.is_dirty());
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), range(10, 500));
+    assert!(!history.is_dirty());
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), None);
+    assert!(history.is_dirty());
+
+    history.begin_group().unwrap();
+    for end in [100, 200, 300] {
+        history
+            .do_(&mut project, Command::SetLoopRange(range(0, end)))
+            .unwrap();
+    }
+    history.end_group().unwrap();
+    assert_eq!(project.loop_range(), range(0, 300));
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), None);
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.loop_range(), range(0, 300));
+}
+
+#[test]
+fn snapshots_of_random_projects_equal_the_original_and_never_share_state() {
+    let (mut project, _, _, _) = fixture(2);
+    let mut random = SplitMix64(0x5eed_5a9e_0c1d_2b3f);
+    let mut with_range = 0;
+    for round in 0..200 {
+        let mut snapshot = project.snapshot();
+        assert!(snapshot == project, "round {round}");
+        assert_eq!(save_to_string(&snapshot), save_to_string(&project));
+        with_range += usize::from(project.loop_range().is_some());
+        let original = Frozen::of(&project);
+        for _ in 0..5 {
+            let _ = snapshot.apply(random_command(&snapshot, &mut random, 0));
+        }
+        original.assert_unchanged(&project);
+        let edited = Frozen::of(&snapshot);
+        for _ in 0..5 {
+            let _ = project.apply(random_command(&project, &mut random, 0));
+        }
+        edited.assert_unchanged(&snapshot);
+    }
+    assert!(with_range > 0);
 }
 
 #[test]
@@ -524,9 +604,9 @@ fn differential_run(track_count: usize) {
         let (mut project, _, _, _) = fixture(track_count);
         let mut history = History::with_limit(17);
         let mut oracle = Oracle::new(Model::from_project(&project), 17);
-        let mut random = SplitMix64(0x092a_e8d3_045b_71c6 ^ track_count as u64);
+        let mut random = SplitMix64(0x0123_4567_89ab_cdef ^ track_count as u64);
         let mut counts = [0_usize; 6];
-        let mut outcomes = [[0_usize; 2]; 19];
+        let mut outcomes = [[0_usize; 2]; KIND_NAMES.len()];
         for operation in 0..3_000 {
             let mut context = format!("tracks={track_count}, operation={operation}");
             match random.choose(12) {

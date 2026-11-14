@@ -133,6 +133,9 @@ pub enum Op {
     Meter {
         meter: Vec<(i64, u8, u8)>,
     },
+    Loop {
+        range: Option<(i64, i64)>,
+    },
     RestoreDevice {
         track: u64,
         position: usize,
@@ -169,9 +172,14 @@ pub struct Model {
     next_id: u64,
     tempo: Vec<(i64, u32)>,
     meter: Vec<(i64, u8, u8)>,
+    loop_range: Option<(i64, i64)>,
     assets: Vec<Asset>,
     tracks: Vec<Track>,
     clips: Vec<Clip>,
+}
+
+fn loop_range_is_valid(range: Option<(i64, i64)>) -> bool {
+    range.is_none_or(|(start, end)| 0 <= start && start < end && end <= MAX_TIME)
 }
 
 fn path_is_valid(path: &str) -> bool {
@@ -224,6 +232,9 @@ impl Model {
                 .iter()
                 .map(|(tick, meter)| (tick.0, meter.numerator(), meter.denominator()))
                 .collect(),
+            loop_range: project
+                .loop_range()
+                .map(|range| (range.start.0, range.end.0)),
             assets: project
                 .assets()
                 .values()
@@ -482,6 +493,14 @@ impl Model {
                     meter: self.meter.clone(),
                 },
             },
+            Command::SetLoopRange(_) => Step {
+                forward: Op::Loop {
+                    range: after.loop_range,
+                },
+                inverse: Op::Loop {
+                    range: self.loop_range,
+                },
+            },
             Command::AddDevice {
                 track, position, ..
             } => {
@@ -718,6 +737,12 @@ impl Model {
                 }
             }
             Op::Meter { meter } => self.meter = meter.clone(),
+            Op::Loop { range } => {
+                if !loop_range_is_valid(*range) {
+                    return None;
+                }
+                self.loop_range = *range;
+            }
             Op::RestoreDevice {
                 track,
                 position,
@@ -1048,6 +1073,13 @@ impl Model {
                     .map(|(tick, meter)| (tick.0, meter.numerator(), meter.denominator()))
                     .collect();
             }
+            Command::SetLoopRange(range) => {
+                let range = range.map(|range| (range.start.0, range.end.0));
+                if !loop_range_is_valid(range) {
+                    return None;
+                }
+                self.loop_range = range;
+            }
             Command::AddDevice {
                 track,
                 position,
@@ -1131,7 +1163,7 @@ impl Model {
         assets.sort_by_key(|asset| asset.id);
         let mut clips: Vec<&Clip> = self.clips.iter().collect();
         clips.sort_by_key(|clip| clip.id);
-        let root = object(vec![
+        let mut fields = vec![
             ("format", text("purloom-project")),
             ("version", raw(1)),
             ("min_reader", raw(1)),
@@ -1212,7 +1244,13 @@ impl Model {
                         .collect(),
                 ),
             ),
-        ]);
+        ];
+        let loop_range = self.loop_range.map(|(start, end)| {
+            let range = object(vec![("start", raw(start)), ("end", raw(end))]);
+            ("loop_range", range)
+        });
+        fields.splice(7..7, loop_range);
+        let root = object(fields);
         let mut output = String::new();
         write_json(&root, 0, &mut output);
         output.push('\n');

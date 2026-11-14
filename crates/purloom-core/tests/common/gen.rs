@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use purloom_core::{
-    AssetId, ClipId, Command, DeviceId, Meter, MeterMap, ModuleKind, ParamKey, Project, Tempo,
-    TempoMap, Tick, TrackId, TrackMix,
+    AssetId, ClipId, Command, DeviceId, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project,
+    Tempo, TempoMap, Tick, TrackId, TrackMix,
 };
 
 use crate::naive::MAX_TIME;
@@ -49,7 +49,7 @@ pub fn fixture(track_count: usize) -> (Project, AssetId, Vec<TrackId>, Vec<ClipI
     (project, asset, tracks, clips)
 }
 
-pub const KIND_NAMES: [&str; 19] = [
+pub const KIND_NAMES: [&str; 20] = [
     "AddTrack",
     "RemoveTrack",
     "RenameTrack",
@@ -69,6 +69,7 @@ pub const KIND_NAMES: [&str; 19] = [
     "SetDeviceEnabled",
     "SetDeviceParam",
     "Batch",
+    "SetLoopRange",
 ];
 
 pub fn command_kind(command: &Command) -> usize {
@@ -92,6 +93,7 @@ pub fn command_kind(command: &Command) -> usize {
         Command::SetDeviceEnabled { .. } => 16,
         Command::SetDeviceParam { .. } => 17,
         Command::Batch(_) => 18,
+        Command::SetLoopRange(_) => 19,
     }
 }
 
@@ -246,6 +248,26 @@ pub fn random_meter_map(random: &mut SplitMix64) -> MeterMap {
     MeterMap::new(&entries).unwrap()
 }
 
+pub fn random_loop_range(random: &mut SplitMix64) -> Option<LoopRange> {
+    let (start, end) = match random.choose(12) {
+        0 => return None,
+        1 => (5, 5),
+        2 => (9, 3),
+        3 => (-1, 100),
+        4 => (0, MAX_TIME + 1),
+        5 => (0, MAX_TIME),
+        6 => (MAX_TIME - 1, MAX_TIME),
+        _ => {
+            let start = random.choose(20_000) as i64;
+            (start, start + 1 + random.choose(20_000) as i64)
+        }
+    };
+    Some(LoopRange {
+        start: Tick(start),
+        end: Tick(end),
+    })
+}
+
 pub fn random_asset(random: &mut SplitMix64) -> Command {
     let mut rel_path = format!("audio/generated-{}.wav", random.choose(40));
     match random.choose(24) {
@@ -357,7 +379,7 @@ pub fn random_batch(project: &Project, random: &mut SplitMix64, depth: u32) -> C
 
 pub fn random_command(project: &Project, random: &mut SplitMix64, depth: u32) -> Command {
     let (offset, frames) = random_source_range(random);
-    match random.choose(106) {
+    match random.choose(109) {
         0..=1 => Command::AddTrack {
             name: ["Track", "Quote \"d\"", "tab\there", "音轨", "back\\slash"][random.choose(5)]
                 .into(),
@@ -443,6 +465,7 @@ pub fn random_command(project: &Project, random: &mut SplitMix64, depth: u32) ->
             key: random_key(random),
             value: random_param_value(random),
         },
+        93..=95 => Command::SetLoopRange(random_loop_range(random)),
         _ if depth < 2 => random_batch(project, random, depth),
         _ => Command::AddTrack {
             name: "Nested".into(),

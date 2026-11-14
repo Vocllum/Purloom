@@ -6,8 +6,8 @@ use std::process::Command;
 use common::TestDirectory;
 use purloom_core::{
     Applied, Asset, AssetId, Clip, ClipId, Command as EditCommand, Device, DeviceId, IndexStats,
-    Meter, MeterMap, ModuleKind, OpenedProject, ParamKey, Project, Tempo, TempoMap, Tick, Track,
-    TrackId, TrackMix,
+    LoopRange, Meter, MeterMap, ModuleKind, OpenedProject, ParamKey, Project, Tempo, TempoMap,
+    Tick, Track, TrackId, TrackMix,
 };
 
 macro_rules! implements {
@@ -67,7 +67,26 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         ModuleKind,
         ParamKey,
         EditCommand,
+        LoopRange,
     );
+}
+
+#[test]
+fn loop_ranges_are_plain_values_and_snapshots_move_to_other_threads() {
+    assert!(implements!(LoopRange: Copy + Send + Sync));
+    let mut project = Project::new();
+    let range = LoopRange {
+        start: Tick(0),
+        end: Tick(960),
+    };
+    project
+        .apply(EditCommand::SetLoopRange(Some(range)))
+        .unwrap();
+    let snapshot = project.snapshot();
+    let moved = std::thread::spawn(move || snapshot.loop_range())
+        .join()
+        .unwrap();
+    assert_eq!(moved, Some(range));
 }
 
 #[test]

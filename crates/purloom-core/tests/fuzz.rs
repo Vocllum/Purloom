@@ -345,7 +345,7 @@ fn fuzz_one_track_with_a_small_limit() {
 fn fuzz_two_tracks_with_a_tiny_limit() {
     fuzz(Plan {
         name: "two tracks, limit 4",
-        seed: 0x00f0_0d02,
+        seed: 0x00f0_0d22,
         tracks: 2,
         limit: 4,
         steps: 6_000,
