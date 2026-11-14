@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+stubs="$work/stubs"
+repo="$work/repo"
+mkdir -p "$stubs" "$repo" "$work/home"
+
+cat > "$stubs/cargo" << 'EOF'
+#!/usr/bin/env bash
+printf '%s|%s\n' "$*" "${RUSTFLAGS:-unset}" >> "$STUB_LOG"
+verb="$1"
+if [ "$verb" = tree ]; then
+  echo "purloom-app v0.1.0"
+  exit 0
+fi
+if [ -n "${STUB_FAIL_VERB:-}" ] && [ "$verb" = "$STUB_FAIL_VERB" ]; then
+  echo "error: stub failure"
+  exit 101
+fi
+if [ "$verb" = test ]; then
+  echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+fi
+if [ -n "${STUB_EDIT_FILE:-}" ]; then
+  echo edited >> "$STUB_EDIT_FILE"
+fi
+if [ -n "${STUB_SPAWN:-}" ]; then
+  sleep 4 &
+fi
+exit 0
+EOF
+cat > "$stubs/rustup" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1 $2" = "target list" ]; then
+  printf '%s\n' aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu
+fi
+exit 0
+EOF
+cat > "$stubs/rustc" << 'EOF'
+#!/usr/bin/env bash
+echo "rustc 1.85.1 (stub)"
+EOF
+cat > "$stubs/pkg-config" << 'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$stubs"/*
+
+git -C "$repo" init -q
+git -C "$repo" config user.name test
+git -C "$repo" config user.email test@example.invalid
+printf 'fn main() {}\n' > "$repo/a.rs"
+git -C "$repo" add a.rs
+git -C "$repo" commit -q -m init
+tree=$(git -C "$repo" rev-parse 'HEAD^{tree}')
+
+failures=0
+runs=0
+out=""
+code=0
+
+run_gate() {
+  runs=$((runs + 1))
+  : > "$work/cargo.log"
+  out=$(cd "$repo" && env HOME="$work/home" PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" \
+    GATE_CACHE_DIR="$work/cache" GATE_LOG_DIR="$work/logs-$runs" GATE_LOCK_FILE="$work/lock" \
+    GATE_MIN_FREE_GB=0 CARGO_TARGET_DIR="$work/target" "$@" 2>&1)
+  code=$?
+}
+
+expect() {
+  local name="$1" want_code="$2" want_text="$3"
+  if [ "$code" -ne "$want_code" ] || ! grep -q -- "$want_text" <<< "$out"; then
+    failures=$((failures + 1))
+    printf 'FAIL %s: exit %s (want %s), looking for "%s"\n' "$name" "$code" "$want_code" "$want_text"
+    printf '%s\n' "$out" | sed 's/^/    | /'
+  else
+    printf 'ok   %s\n' "$name"
+  fi
+}
+
+run_gate "$gate"
+expect "a clean full run passes" 0 "GATE PASS head="
+expect "the verdict carries the tree hash" 0 "tree=$tree"
+expect "the test counts come from this run" 0 "workspace passed=3 failed=0 ignored=1 suites=1"
+
+run_gate "$gate" --fast
+expect "--fast does not count as a pass" 3 "GATE FAST-PASS"
+if grep -q '^test ' "$work/cargo.log"; then
+  failures=$((failures + 1))
+  echo "FAIL --fast ran the tests"
+fi
+
+run_gate env GATE_LOG_DIR="$work/shared" "$gate"
+run_gate env GATE_LOG_DIR="$work/shared" "$gate" --fast
+expect "test counts of an earlier run in the same log directory are not reused" 3 "tests: workspace n/a"
+
+run_gate "$gate" --skip tree
+expect "--skip does not count as a pass" 3 "GATE PASS-WITH-SKIPS"
+
+run_gate "$gate" --skip nonsense
+expect "an unknown step is refused" 2 "unknown step"
+
+run_gate "$gate" --skip "fmt clippy"
+expect "a skip list in one argument is refused" 2 "unknown step"
+
+run_gate "$gate" --fast --skip fmt --skip clippy
+expect "an empty selection is refused" 2 "no step is selected"
+
+run_gate env STUB_FAIL_VERB=clippy "$gate"
+expect "a failing step fails the gate" 1 "GATE FAIL"
+expect "the failing step is named" 1 "clippy *FAIL"
+
+run_gate env STUB_EDIT_FILE="$repo/a.rs" "$gate"
+expect "a change during the run fails the gate" 1 "state changed during the run"
+git -C "$repo" checkout -q -- a.rs
+
+printf 'x\n' > "$repo/untracked.txt"
+run_gate "$gate"
+expect "a dirty tree is refused" 2 "working tree is not clean"
+run_gate "$gate" --allow-dirty
+expect "--allow-dirty does not count as a pass" 3 "GATE PASS-DIRTY"
+rm -f "$repo/untracked.txt"
+
+run_gate env -u HOME "$gate"
+expect "a missing HOME is a precondition failure" 2 "HOME is not set"
+
+run_gate env GATE_MIN_FREE_GB=abc "$gate"
+expect "a malformed override is a precondition failure" 2 "must be whole numbers"
+
+run_gate env RUSTFLAGS=-Dwarnings "$gate"
+expect "ambient RUSTFLAGS is ignored and reported" 0 "ignored environment: RUSTFLAGS"
+if grep -q '|-Dwarnings$' "$work/cargo.log"; then
+  failures=$((failures + 1))
+  echo "FAIL RUSTFLAGS reached cargo"
+fi
+
+run_gate env STUB_SPAWN=1 "$gate"
+if flock -n "$work/lock" true; then
+  echo "ok   children of a step do not keep the lock"
+else
+  failures=$((failures + 1))
+  echo "FAIL a child of a step still holds the lock"
+fi
+
+flock "$work/lock" sleep 3 &
+holder=$!
+sleep 1
+run_gate env GATE_LOCK_WAIT_SECONDS=1 "$gate"
+expect "a held lock is waited for and then given up" 2 "gave up waiting for the gate lock"
+wait "$holder"
+
+printf '%s runs, %s failures\n' "$runs" "$failures"
+[ "$failures" -eq 0 ]

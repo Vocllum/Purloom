@@ -11,7 +11,10 @@ usage() {
     'usage: scripts/gate.sh [--fast] [--allow-dirty] [--skip STEP]...' \
     "steps: $steps_all" \
     "--fast runs only: $steps_fast" \
-    'exit status: 0 pass, 1 a step failed, 2 a precondition failed'
+    'exit status: 0 full pass on a clean tree' \
+    '             1 a step failed or the tree changed during the run' \
+    '             2 a precondition failed' \
+    '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)'
 }
 
 die() {
@@ -19,9 +22,24 @@ die() {
   exit 2
 }
 
+is_step() {
+  local step
+  for step in $steps_all; do
+    [ "$step" = "$1" ] && return 0
+  done
+  return 1
+}
+
+absolute() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *) printf '%s/%s' "$PWD" "$1" ;;
+  esac
+}
+
 fast=0
 allow_dirty=0
-skipped=" "
+skipped=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --fast) fast=1 ;;
@@ -29,8 +47,8 @@ while [ $# -gt 0 ]; do
     --skip)
       shift
       [ $# -gt 0 ] || die "--skip needs a step name"
-      [[ " $steps_all " == *" $1 "* ]] || die "unknown step $1"
-      skipped="$skipped$1 "
+      is_step "$1" || die "unknown step '$1'"
+      skipped="$skipped $1"
       ;;
     -h | --help)
       usage
@@ -44,36 +62,102 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-command -v cargo > /dev/null || die "cargo is not on PATH"
+[ -n "${HOME:-}" ] || die "HOME is not set"
+for tool in git flock df rustup rustc cargo; do
+  command -v "$tool" > /dev/null || die "$tool is not on PATH"
+done
+
+min_free_gb="${GATE_MIN_FREE_GB:-5}"
+lock_wait="${GATE_LOCK_WAIT_SECONDS:-7200}"
+case "$min_free_gb$lock_wait" in
+  *[!0-9]*) die "GATE_MIN_FREE_GB and GATE_LOCK_WAIT_SECONDS must be whole numbers" ;;
+esac
+
+cache_dir=$(absolute "${GATE_CACHE_DIR:-$HOME/.cache/pluto-gate}")
+lock_file=$(absolute "${GATE_LOCK_FILE:-$cache_dir/gate.lock}")
+alsa_prefix=$(absolute "${GATE_ALSA_PREFIX:-$cache_dir/alsa}")
+CARGO_TARGET_DIR=$(absolute "${CARGO_TARGET_DIR:-$cache_dir/target}")
+cross_target_dir=$(absolute "${GATE_CROSS_TARGET_DIR:-${CARGO_TARGET_DIR}-cross}")
+log_dir_request="${GATE_LOG_DIR:-}"
+[ -z "$log_dir_request" ] || log_dir_request=$(absolute "$log_dir_request")
+export CARGO_TARGET_DIR
+export CARGO_TERM_COLOR=never
+export CARGO_INCREMENTAL=0
+
 repo_root=$(git rev-parse --show-toplevel 2> /dev/null) || die "not inside a git work tree"
 cd "$repo_root" || die "cannot enter $repo_root"
 
-cache_dir="${GATE_CACHE_DIR:-$HOME/.cache/pluto-gate}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache_dir/target}"
-cross_target_dir="${GATE_CROSS_TARGET_DIR:-${CARGO_TARGET_DIR}-cross}"
-export CARGO_TERM_COLOR=never
-export CARGO_INCREMENTAL=0
-log_dir="${GATE_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/pluto-gate.XXXXXX")}"
-mkdir -p "$cache_dir" "$log_dir" || die "cannot create $cache_dir or $log_dir"
+tree_state() {
+  local status head tree
+  status=$(git status --porcelain) || return 1
+  head=$(git rev-parse HEAD) || return 1
+  tree=$(git rev-parse 'HEAD^{tree}') || return 1
+  printf '%s %s %s\n' "$head" "$tree" "$(printf '%s' "$status" | git hash-object --stdin)"
+}
 
-exec 9> "${GATE_LOCK_FILE:-${TMPDIR:-/tmp}/pluto-gate.lock}"
-flock -w "${GATE_LOCK_WAIT_SECONDS:-7200}" 9 || die "another gate run still holds the lock"
+assert_clean_enough() {
+  local status
+  status=$(git status --porcelain) || die "cannot read the git status"
+  dirty=0
+  if [ -n "$status" ]; then
+    [ "$allow_dirty" -eq 1 ] || die "working tree is not clean (commit or stash, or pass --allow-dirty)"
+    dirty=1
+  fi
+}
 
 dirty=0
-if [ -n "$(git status --porcelain)" ]; then
-  [ "$allow_dirty" -eq 1 ] || die "working tree is not clean (commit or stash, or pass --allow-dirty)"
-  dirty=1
+assert_clean_enough
+
+to_run=0
+for step in $steps_all; do
+  [[ " $skipped " == *" $step "* ]] && continue
+  if [ "$fast" -eq 1 ] && [[ " $steps_fast " != *" $step "* ]]; then
+    continue
+  fi
+  to_run=$((to_run + 1))
+done
+[ "$to_run" -gt 0 ] || die "no step is selected"
+
+check_free() {
+  local free
+  mkdir -p "$1" || die "cannot create $1"
+  free=$(df -B1 --output=avail "$1" | tail -n 1 | tr -dc '0-9')
+  [ -n "$free" ] || die "cannot read the free space under $1"
+  [ "$free" -ge $((min_free_gb * 1073741824)) ] || die "less than $min_free_gb GiB free under $1"
+}
+check_free "$cache_dir"
+check_free "$CARGO_TARGET_DIR"
+check_free "$cross_target_dir"
+
+mkdir -p "$(dirname "$lock_file")" || die "cannot create the directory of $lock_file"
+exec 9> "$lock_file" || die "cannot open the lock file $lock_file"
+if ! flock -n 9; then
+  printf 'waiting for the gate lock %s\n' "$lock_file" >&2
+  flock -w "$lock_wait" 9 || die "gave up waiting for the gate lock after ${lock_wait}s"
 fi
 
-min_free_gb="${GATE_MIN_FREE_GB:-5}"
-free_gb=$(df --output=avail -BG "$cache_dir" | tail -n 1 | tr -dc '0-9')
-[ "${free_gb:-0}" -ge "$min_free_gb" ] || die "less than $min_free_gb GB free under $cache_dir"
-
-head_sha=$(git rev-parse HEAD)
-tree_sha=$(git rev-parse 'HEAD^{tree}')
+assert_clean_enough
+state_before=$(tree_state) || die "cannot read the git state"
+read -r head_sha tree_sha _ <<< "$state_before"
 [ "$dirty" -eq 0 ] || tree_sha="dirty"
 
-git ls-files -z -- '*.rs' | xargs -0 -r touch
+if [ -n "$log_dir_request" ]; then
+  log_dir="$log_dir_request"
+  mkdir -p "$log_dir" || die "cannot create $log_dir"
+else
+  log_dir=$(mktemp -d "${TMPDIR:-/tmp}/pluto-gate.XXXXXX") || die "cannot create a log directory"
+fi
+
+ignored_env=""
+for var in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTDOCFLAGS CARGO_BUILD_TARGET CARGO_FEATURE_PURE; do
+  if [ -n "${!var:-}" ]; then
+    ignored_env="$ignored_env $var"
+    unset "$var"
+  fi
+done
+
+started=$SECONDS
+git ls-files -z | xargs -0 -r touch -c || die "cannot touch the tracked files"
 
 summary=""
 failed=0
@@ -82,6 +166,7 @@ skip_count=0
 record() {
   printf 'STEP %-20s %-6s %4ss\n' "$1" "$2" "$3"
   summary="$summary$1=$2/$3s "
+  printf -v "status_${1//-/_}" '%s' "$2"
   case "$2" in
     FAIL) failed=$((failed + 1)) ;;
     SKIP) skip_count=$((skip_count + 1)) ;;
@@ -89,43 +174,47 @@ record() {
 }
 
 run_step() {
-  local name="$1" fn start rc
-  fn="step_${name//-/_}"
+  local name="$1" begin rc
+  rm -f "$log_dir/$name.log"
   if [ "$fast" -eq 1 ] && [[ " $steps_fast " != *" $name "* ]]; then
     record "$name" NOTRUN 0
     return
   fi
-  if [[ "$skipped" == *" $name "* ]]; then
+  if [[ " $skipped " == *" $name "* ]]; then
     record "$name" SKIP 0
     return
   fi
-  start=$SECONDS
-  "$fn" > "$log_dir/$name.log" 2>&1
+  begin=$SECONDS
+  (invoke_step "$name") > "$log_dir/$name.log" 2>&1 9>&-
   rc=$?
   if [ "$rc" -eq 0 ]; then
-    record "$name" PASS $((SECONDS - start))
+    record "$name" PASS $((SECONDS - begin))
   else
-    record "$name" FAIL $((SECONDS - start))
+    record "$name" FAIL $((SECONDS - begin))
     tail -n 15 "$log_dir/$name.log" | sed 's/^/    | /' >&2
   fi
 }
 
 provide_alsa() {
-  local prefix lib work runtime
+  local arch lib work runtime
   if pkg-config --exists alsa 2> /dev/null; then
     return 0
   fi
-  prefix="${GATE_ALSA_PREFIX:-$cache_dir/alsa}"
-  lib="$prefix/usr/lib/x86_64-linux-gnu"
-  if [ ! -f "$lib/pkgconfig/alsa.pc" ]; then
-    command -v apt-get > /dev/null || return 1
+  command -v apt-get > /dev/null || return 1
+  command -v dpkg > /dev/null || return 1
+  arch=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2> /dev/null || printf '%s-linux-gnu' "$(uname -m)")
+  lib="$alsa_prefix/usr/lib/$arch"
+  if [ ! -f "$alsa_prefix/.complete" ]; then
     work=$(mktemp -d) || return 1
-    (cd "$work" && apt-get download libasound2-dev) || return 1
-    dpkg -x "$work"/libasound2-dev_*.deb "$prefix" || return 1
+    if ! (cd "$work" && apt-get download libasound2-dev && dpkg -x "$work"/libasound2-dev_*.deb "$alsa_prefix"); then
+      rm -rf "$work"
+      return 1
+    fi
     rm -rf "$work"
-    runtime=$(readlink -f /usr/lib/x86_64-linux-gnu/libasound.so.2) || return 1
+    runtime=$(readlink -f "/usr/lib/$arch/libasound.so.2") || return 1
     rm -f "$lib/libasound.so"
     ln -s "$runtime" "$lib/libasound.so" || return 1
+    touch "$alsa_prefix/.complete" || return 1
   fi
   export PKG_CONFIG_PATH="$lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -198,9 +287,26 @@ step_clippy_windows() {
   cross clippy "$windows_target" -- -D warnings
 }
 
+invoke_step() {
+  case "$1" in
+    fmt) step_fmt ;;
+    clippy) step_clippy ;;
+    test) step_test ;;
+    tree) step_tree ;;
+    clippy-linux-audio) step_clippy_linux_audio ;;
+    test-linux-audio) step_test_linux_audio ;;
+    check-macos) step_check_macos ;;
+    clippy-macos) step_clippy_macos ;;
+    check-windows) step_check_windows ;;
+    clippy-windows) step_clippy_windows ;;
+  esac
+}
+
 count_tests() {
-  if [ -f "$1" ]; then
-    awk '/^test result:/ {p += $4; f += $6; i += $8; n++} END {printf "passed=%d failed=%d ignored=%d suites=%d", p, f, i, n}' "$1"
+  local status_name="status_${1//-/_}" status
+  status="${!status_name:-}"
+  if [ "$status" = PASS ] || [ "$status" = FAIL ]; then
+    awk '/^test result:/ {p += $4; f += $6; i += $8; n++} END {printf "passed=%d failed=%d ignored=%d suites=%d", p, f, i, n}' "$log_dir/$1.log"
   else
     printf 'n/a'
   fi
@@ -210,23 +316,47 @@ for name in $steps_all; do
   run_step "$name"
 done
 
-if [ "$failed" -gt 0 ]; then
-  verdict=FAIL
-elif [ "$fast" -eq 1 ]; then
-  verdict=FAST-PASS
-elif [ "$skip_count" -gt 0 ]; then
-  verdict=PASS-WITH-SKIPS
-else
-  verdict=PASS
+changed=0
+state_after=$(tree_state) || state_after="unreadable"
+if [ "$state_after" != "$state_before" ]; then
+  changed=1
+  echo "the git state changed during the run" >&2
 fi
 
+if [ "$failed" -gt 0 ] || [ "$changed" -eq 1 ]; then
+  verdict=FAIL
+  code=1
+elif [ "$fast" -eq 1 ]; then
+  verdict=FAST-PASS
+  code=3
+elif [ "$skip_count" -gt 0 ]; then
+  verdict=PASS-WITH-SKIPS
+  code=3
+elif [ "$dirty" -eq 1 ]; then
+  verdict=PASS-DIRTY
+  code=3
+else
+  verdict=PASS
+  code=0
+fi
+
+cross_ran=0
+for name in check-macos clippy-macos check-windows clippy-windows; do
+  status_name="status_${name//-/_}"
+  if [ "${!status_name:-}" = PASS ]; then
+    cross_ran=1
+  fi
+done
+
 {
-  printf 'GATE %s head=%s tree=%s elapsed=%ss\n' "$verdict" "$head_sha" "$tree_sha" "$SECONDS"
+  printf 'GATE %s head=%s tree=%s elapsed=%ss\n' "$verdict" "$head_sha" "$tree_sha" "$((SECONDS - started))"
   printf 'toolchain: %s on %s\n' "$(rustc -V)" "$(uname -sm)"
   printf 'steps: %s\n' "$summary"
-  printf 'tests: workspace %s | linux-audio %s\n' "$(count_tests "$log_dir/test.log")" "$(count_tests "$log_dir/test-linux-audio.log")"
-  printf 'not proven by the macOS and Windows steps: linking, running, file-system semantics, real audio and MIDI devices\n'
+  printf 'tests: workspace %s | linux-audio %s\n' "$(count_tests test)" "$(count_tests test-linux-audio)"
+  [ -z "$ignored_env" ] || printf 'ignored environment:%s\n' "$ignored_env"
+  [ "$changed" -eq 0 ] || printf 'the head, tree or working-tree state differs from the start of the run\n'
+  [ "$cross_ran" -eq 0 ] || printf 'not proven by the macOS and Windows steps: linking, running, file-system semantics, real audio and MIDI devices\n'
   printf 'logs: %s\n' "$log_dir"
 } | tee "$log_dir/summary.txt"
 
-[ "$failed" -eq 0 ]
+exit "$code"
