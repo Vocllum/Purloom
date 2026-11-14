@@ -9,6 +9,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain
