@@ -95,13 +95,14 @@ pub enum Control {
     Volume,
 }
 
-/// One edit gesture on a continuous control; `began` and `ended` bracket an undo group.
+/// One edit gesture on a continuous control; `began` opens an undo group, `ended` commits it and `cancelled` abandons it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edit {
     pub control: Control,
     pub value: Option<f32>,
     pub began: bool,
     pub ended: bool,
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -149,12 +150,14 @@ fn control_id(control: Control) -> WidgetId {
 
 fn record(output: &mut ChainOutput, control: Control, cell: Rect, response: Response) {
     output.controls.push((control, cell));
-    if response.drag_started || response.drag_ended || response.changed.is_some() {
+    let closed = response.drag_ended || response.drag_cancelled;
+    if response.drag_started || closed || response.changed.is_some() {
         output.actions.push(ChainAction::Edit(Edit {
             control,
             value: response.changed,
             began: response.drag_started,
             ended: response.drag_ended,
+            cancelled: response.drag_cancelled,
         }));
     }
 }
@@ -419,7 +422,7 @@ impl Ui {
         }
         let content = below_header(rect);
         let tint = if device.enabled { color } else { TEXT_DISABLED };
-        self.scene().push(Command::PushClip(content));
+        self.push_clip(content);
         for (param, (cell, view)) in knob_cells(content, device.params.len(), device.columns)
             .into_iter()
             .zip(&device.params)
@@ -431,7 +434,7 @@ impl Ui {
             };
             self.param_knob(cell, control, view, tint, output);
         }
-        self.scene().push(Command::PopClip);
+        self.pop_clip();
     }
 
     fn channel_strip(

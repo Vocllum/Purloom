@@ -45,6 +45,8 @@ pub struct Response {
     pub drag_started: bool,
     /// Pointer release after a press; the caller can end its undo group.
     pub drag_ended: bool,
+    /// Press abandoned by lost focus or pointer capture; the caller can end or roll back its undo group.
+    pub drag_cancelled: bool,
     /// New normalized value in 0..=1.
     pub changed: Option<f32>,
 }
@@ -57,6 +59,7 @@ impl Response {
             clicked: interaction.clicked,
             drag_started: interaction.pressed,
             drag_ended: interaction.released,
+            drag_cancelled: interaction.cancelled,
             changed: None,
         }
     }
