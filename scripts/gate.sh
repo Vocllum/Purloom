@@ -90,7 +90,7 @@ cd "$repo_root" || die "cannot enter $repo_root"
 
 tree_state() {
   local status head tree
-  status=$(git status --porcelain) || return 1
+  status=$(git status --porcelain --untracked-files=all) || return 1
   head=$(git rev-parse HEAD) || return 1
   tree=$(git rev-parse 'HEAD^{tree}') || return 1
   printf '%s %s %s\n' "$head" "$tree" "$(printf '%s' "$status" | git hash-object --stdin)"
@@ -98,7 +98,7 @@ tree_state() {
 
 assert_clean_enough() {
   local status
-  status=$(git status --porcelain) || die "cannot read the git status"
+  status=$(git status --porcelain --untracked-files=all) || die "cannot read the git status"
   dirty=0
   if [ -n "$status" ]; then
     [ "$allow_dirty" -eq 1 ] || die "working tree is not clean (commit or stash, or pass --allow-dirty)"
@@ -205,17 +205,21 @@ provide_alsa() {
   command -v dpkg > /dev/null || return 1
   arch=$(dpkg-architecture -qDEB_HOST_MULTIARCH 2> /dev/null || printf '%s-linux-gnu' "$(uname -m)")
   lib="$alsa_prefix/usr/lib/$arch"
-  if [ ! -f "$alsa_prefix/.complete" ]; then
+  runtime=$(readlink -f "${GATE_ALSA_RUNTIME:-/usr/lib/$arch/libasound.so.2}")
+  if [ ! -e "$runtime" ]; then
+    echo "the ALSA runtime library is missing: install libasound2 (libasound2t64 on newer releases) or libasound2-dev"
+    return 1
+  fi
+  if [ ! -f "$alsa_prefix/.complete-v2" ]; then
     work=$(mktemp -d) || return 1
     if ! (cd "$work" && apt-get download libasound2-dev && dpkg -x "$work"/libasound2-dev_*.deb "$alsa_prefix"); then
       rm -rf "$work"
       return 1
     fi
     rm -rf "$work"
-    runtime=$(readlink -f "/usr/lib/$arch/libasound.so.2") || return 1
     rm -f "$lib/libasound.so"
     ln -s "$runtime" "$lib/libasound.so" || return 1
-    touch "$alsa_prefix/.complete" || return 1
+    touch "$alsa_prefix/.complete-v2" || return 1
   fi
   export PKG_CONFIG_PATH="$lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
@@ -343,8 +347,8 @@ elif [ "$fast" -eq 1 ]; then
 elif [ "$skip_count" -gt 0 ]; then
   verdict=PASS-WITH-SKIPS
   code=3
-elif [ "$dirty" -eq 1 ]; then
-  verdict=PASS-DIRTY
+elif [ "$allow_dirty" -eq 1 ]; then
+  verdict=PASS-ALLOW-DIRTY
   code=3
 else
   verdict=PASS

@@ -45,7 +45,37 @@ echo "rustc 1.85.1 (stub)"
 EOF
 cat > "$stubs/pkg-config" << 'EOF'
 #!/usr/bin/env bash
+if [ -n "${STUB_ALSA_SYSTEM:-}" ]; then
+  exit 0
+fi
+IFS=: read -ra dirs <<< "${PKG_CONFIG_PATH:-}"
+for dir in "${dirs[@]}"; do
+  [ -f "$dir/alsa.pc" ] && exit 0
+done
+exit 1
+EOF
+cat > "$stubs/apt-get" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = download ]; then
+  for package in "${@:2}"; do
+    : > "${package}_1_amd64.deb"
+  done
+fi
 exit 0
+EOF
+cat > "$stubs/dpkg" << 'EOF'
+#!/usr/bin/env bash
+if [ "$1" = -x ]; then
+  lib="$3/usr/lib/x86_64-linux-gnu"
+  mkdir -p "$lib/pkgconfig"
+  : > "$lib/pkgconfig/alsa.pc"
+  ln -sf libasound.so.2.0.0 "$lib/libasound.so"
+fi
+exit 0
+EOF
+cat > "$stubs/dpkg-architecture" << 'EOF'
+#!/usr/bin/env bash
+echo x86_64-linux-gnu
 EOF
 chmod +x "$stubs"/*
 
@@ -65,7 +95,7 @@ code=0
 run_gate() {
   runs=$((runs + 1))
   : > "$work/cargo.log"
-  out=$(cd "$repo" && env HOME="$work/home" PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" \
+  out=$(cd "$repo" && env HOME="$work/home" PATH="$stubs:$PATH" STUB_LOG="$work/cargo.log" STUB_ALSA_SYSTEM=1 \
     GATE_CACHE_DIR="$work/cache" GATE_LOG_DIR="$work/logs-$runs" GATE_LOCK_FILE="$work/lock" \
     GATE_MIN_FREE_GB=0 CARGO_TARGET_DIR="$work/target" "$@" 2>&1)
   code=$?
@@ -122,8 +152,40 @@ printf 'x\n' > "$repo/untracked.txt"
 run_gate "$gate"
 expect "a dirty tree is refused" 2 "working tree is not clean"
 run_gate "$gate" --allow-dirty
-expect "--allow-dirty does not count as a pass" 3 "GATE PASS-DIRTY"
+expect "--allow-dirty on a dirty tree does not count as a pass" 3 "GATE PASS-ALLOW-DIRTY"
 rm -f "$repo/untracked.txt"
+run_gate "$gate" --allow-dirty
+expect "--allow-dirty on a clean tree does not count as a pass either" 3 "GATE PASS-ALLOW-DIRTY"
+
+git -C "$repo" config status.showUntrackedFiles no
+printf 'x\n' > "$repo/untracked.txt"
+run_gate "$gate"
+expect "untracked files count even when git is configured to hide them" 2 "working tree is not clean"
+rm -f "$repo/untracked.txt"
+run_gate env STUB_EDIT_FILE="$repo/created.rs" "$gate"
+expect "a file created during the run is noticed even when git hides untracked files" 1 "state changed during the run"
+rm -f "$repo/created.rs"
+git -C "$repo" config --unset status.showUntrackedFiles
+
+runtime_file="$work/libasound.so.2"
+: > "$runtime_file"
+alsa_lib="$work/cache/alsa/usr/lib/x86_64-linux-gnu"
+run_gate env STUB_ALSA_SYSTEM= GATE_ALSA_RUNTIME="$work/no-such-libasound.so.2" "$gate"
+expect "a missing ALSA runtime fails the run" 1 "GATE FAIL"
+if grep -q "the ALSA runtime library is missing" "$work/logs-$runs/clippy-linux-audio.log" && [ ! -e "$work/cache/alsa/.complete-v2" ]; then
+  echo "ok   a missing ALSA runtime is explained and nothing is cached as complete"
+else
+  failures=$((failures + 1))
+  echo "FAIL a missing ALSA runtime was not explained, or a completion marker was written"
+fi
+run_gate env STUB_ALSA_SYSTEM= GATE_ALSA_RUNTIME="$runtime_file" "$gate"
+expect "the rootless ALSA fallback passes when the runtime exists" 0 "GATE PASS head="
+if [ "$(readlink -f "$alsa_lib/libasound.so")" = "$(readlink -f "$runtime_file")" ] && [ -f "$work/cache/alsa/.complete-v2" ]; then
+  echo "ok   the fallback links the development symlink to the runtime and marks the cache complete"
+else
+  failures=$((failures + 1))
+  echo "FAIL the fallback layout is wrong"
+fi
 
 run_gate env -u HOME "$gate"
 expect "a missing HOME is a precondition failure" 2 "HOME is not set"
