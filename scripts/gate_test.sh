@@ -146,6 +146,32 @@ else
   echo "FAIL a child of a step still holds the lock"
 fi
 
+deps="$work/target/debug/deps"
+mkdir -p "$deps"
+make_deps() {
+  : > "$deps/suite-0123abcd"
+  chmod +x "$deps/suite-0123abcd"
+  : > "$deps/libdep-0123abcd.rlib"
+  : > "$deps/libmacro-0123abcd.so"
+  chmod +x "$deps/libmacro-0123abcd.so"
+}
+make_deps
+run_gate "$gate"
+if [ ! -e "$deps/suite-0123abcd" ] && [ -e "$deps/libdep-0123abcd.rlib" ] && [ -e "$deps/libmacro-0123abcd.so" ]; then
+  echo "ok   test executables are pruned after a run and the dependency outputs are kept"
+else
+  failures=$((failures + 1))
+  echo "FAIL pruning removed the wrong files or none"
+fi
+make_deps
+run_gate env GATE_KEEP_BINARIES=1 "$gate"
+if [ -e "$deps/suite-0123abcd" ]; then
+  echo "ok   GATE_KEEP_BINARIES keeps the test executables"
+else
+  failures=$((failures + 1))
+  echo "FAIL GATE_KEEP_BINARIES did not keep the test executables"
+fi
+
 flock "$work/lock" sleep 3 &
 holder=$!
 sleep 1

@@ -14,7 +14,8 @@ usage() {
     'exit status: 0 full pass on a clean tree' \
     '             1 a step failed or the tree changed during the run' \
     '             2 a precondition failed' \
-    '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)'
+    '             3 the steps passed but the run does not meet the merge standard (--fast, --skip, --allow-dirty)' \
+    'the test executables in the target directory are deleted after a run to save disk (a run rebuilds them anyway); GATE_KEEP_BINARIES=1 keeps them'
 }
 
 die() {
@@ -312,9 +313,19 @@ count_tests() {
   fi
 }
 
+prune_binaries() {
+  local dir
+  for dir in "$CARGO_TARGET_DIR/debug/deps" "$cross_target_dir"/*/debug/deps; do
+    [ -d "$dir" ] || continue
+    find "$dir" -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.*' -delete
+  done
+}
+
 for name in $steps_all; do
   run_step "$name"
 done
+
+[ -n "${GATE_KEEP_BINARIES:-}" ] || prune_binaries
 
 changed=0
 state_after=$(tree_state) || state_after="unreadable"
