@@ -14,9 +14,9 @@ use host_common::{
 };
 use midi_common::*;
 use purloom_engine::{
-    offset_in_block, parse_midi, DeviceFormat, DeviceSample, Engine, HostState, Instrument,
-    LiveEvent, MidiEvent, MidiParse, MidiPorts, Pump, PumpConfig, RenderPlan, Telemetry,
-    MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
+    host_with_midi, offset_in_block, parse_midi, DeviceFormat, DeviceSample, Engine, HostState,
+    Instrument, LiveEvent, ManualClock, MidiEvent, MidiParse, MidiPorts, Pump, PumpConfig,
+    RenderPlan, Telemetry, MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
 };
 
 fn kept(status: u8, a: u8, b: u8) -> MidiParse {
@@ -1000,6 +1000,72 @@ fn the_disconnect_call_reports_what_did_not_fit() {
     assert!(!sender.all_notes_off());
     assert_eq!(rig.telemetry.midi_accepted(), 1_024);
     assert_eq!(rig.telemetry.midi_dropped(), 12);
+}
+
+#[test]
+fn a_disconnect_that_finds_the_queue_full_still_silences_every_voice_after_the_backlog_has_played()
+{
+    let mut rig = stereo_rig(pad_config(8));
+    let mut sender = rig.sender(0);
+    let s0 = 1_000_000_000_u64;
+    for bytes in [
+        bytes_on(0, 60, 100),
+        bytes_on(15, 67, 80),
+        bytes_pedal(1, 127),
+    ] {
+        send_at(&rig.clock, &mut sender, s0 - 10, &bytes);
+    }
+    let mut output = rig.render(s0, 480);
+    for _ in 0..MIDI_QUEUE_EVENTS {
+        send_at(&rig.clock, &mut sender, s0 + 1_000, &bytes_on(2, 70, 100));
+    }
+    rig.clock.set(s0 + 5_000_000);
+    assert!(!sender.all_notes_off());
+    assert_eq!(rig.telemetry.midi_dropped(), 16);
+    for callback in 1..400_u64 {
+        output.extend(rig.render(s0 + callback * 10_000_000, 480));
+    }
+    assert!(peak(&output[..9_600]) > 0.01);
+    assert!(
+        is_silent(&output[output.len() - 48_000..]),
+        "a voice outlived the disconnect"
+    );
+}
+
+#[test]
+fn ports_made_with_the_host_share_the_clock_and_telemetry_of_its_pump() {
+    let clock = Arc::new(ManualClock::new(0));
+    let (control, mut pump, mut ports) = host_with_midi(
+        pluck_config(4),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        RenderPlan::empty(),
+        clock.clone(),
+    )
+    .unwrap();
+    let mut sender = ports.take_sender(0).unwrap();
+    send_at(&clock, &mut sender, 50_000_000, &bytes_on(0, 60, 100));
+    assert_eq!(control.telemetry().midi_accepted(), 1);
+    clock.set(10_000_000);
+    let mut out = vec![0.0_f32; 960];
+    pump.render(&mut out);
+    assert!(is_silent(&out));
+    clock.set(60_000_000);
+    pump.render(&mut out);
+    pump.render(&mut out);
+    assert!(peak(&out) > 0.0);
+}
+
+#[test]
+fn a_disconnect_that_fits_lets_the_voices_release_instead_of_cutting_them() {
+    let mut rig = stereo_rig(pad_config(4));
+    let mut sender = rig.sender(0);
+    let s0 = 1_000_000_000_u64;
+    send_at(&rig.clock, &mut sender, s0 - 10, &bytes_on(0, 60, 100));
+    rig.render(s0, 480);
+    rig.clock.set(s0 + 5_000_000);
+    assert!(sender.all_notes_off());
+    let released = rig.render(s0 + 10_000_000, 480);
+    assert!(peak(&released[480..]) > 0.0);
 }
 
 fn format_scenario<T: DeviceSample>(

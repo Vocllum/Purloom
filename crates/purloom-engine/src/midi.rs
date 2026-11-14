@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -120,6 +120,7 @@ pub struct MidiSender {
     producer: Producer<MidiEvent>,
     clock: Arc<dyn Clock>,
     telemetry: Arc<Telemetry>,
+    sound_off: Arc<AtomicU64>,
     slot: usize,
 }
 
@@ -150,7 +151,7 @@ impl MidiSender {
         }
     }
 
-    /// Queues All Notes Off for the 16 channels; true when all of them fit.
+    /// Queues All Notes Off for the 16 channels; true when all of them fit, else the pump is asked for All Sound Off.
     pub fn all_notes_off(&mut self) -> bool {
         let time_ns = self.clock.now_ns();
         let mut all_queued = true;
@@ -160,6 +161,10 @@ impl MidiSender {
                 status: 0xB0 | channel,
                 data: [CONTROL_ALL_NOTES_OFF, 0],
             });
+        }
+        if !all_queued {
+            self.sound_off
+                .fetch_max(time_ns.saturating_add(1), Ordering::Release);
         }
         all_queued
     }
@@ -188,6 +193,7 @@ impl fmt::Debug for MidiSender {
 
 pub struct MidiConsumers {
     queues: Box<[Consumer<MidiEvent>]>,
+    sound_off: Arc<AtomicU64>,
 }
 
 pub struct MidiPorts {
@@ -199,12 +205,14 @@ impl MidiPorts {
     pub fn new(clock: Arc<dyn Clock>, telemetry: Arc<Telemetry>) -> (Self, MidiConsumers) {
         let mut senders = Vec::with_capacity(MAX_MIDI_PORTS);
         let mut queues = Vec::with_capacity(MAX_MIDI_PORTS);
+        let sound_off = Arc::new(AtomicU64::new(0));
         for slot in 0..MAX_MIDI_PORTS {
             let (producer, consumer) = RingBuffer::new(MIDI_QUEUE_EVENTS);
             senders.push(Some(MidiSender {
                 producer,
                 clock: Arc::clone(&clock),
                 telemetry: Arc::clone(&telemetry),
+                sound_off: Arc::clone(&sound_off),
                 slot,
             }));
             queues.push(consumer);
@@ -215,6 +223,7 @@ impl MidiPorts {
             },
             MidiConsumers {
                 queues: queues.into_boxed_slice(),
+                sound_off,
             },
         )
     }
@@ -252,6 +261,7 @@ pub(crate) struct Window {
 
 pub(crate) struct MidiIntake {
     queues: Box<[Consumer<MidiEvent>]>,
+    sound_off: Arc<AtomicU64>,
     staged: Box<[(usize, LiveEvent)]>,
     count: usize,
 }
@@ -260,6 +270,7 @@ impl MidiIntake {
     pub(crate) fn new(consumers: MidiConsumers) -> Self {
         Self {
             queues: consumers.queues,
+            sound_off: consumers.sound_off,
             staged: vec![(0, LiveEvent::AllSoundOff); MAX_MIDI_EVENTS_PER_CALLBACK]
                 .into_boxed_slice(),
             count: 0,
@@ -276,7 +287,21 @@ impl MidiIntake {
         self.count = 0;
         let (origin, origin_frames) = window.previous.unwrap_or((window.now_ns, 0));
         while self.count < MAX_MIDI_EVENTS_PER_CALLBACK {
-            let Some(port) = self.earliest(window.now_ns) else {
+            let requested = self.sound_off.load(Ordering::Acquire);
+            let queued = self.earliest(window.now_ns);
+            if let Some(time_ns) = due_request(requested, queued, window.now_ns) {
+                let _ = self.sound_off.compare_exchange(
+                    requested,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                let offset = offset_in_block(time_ns, origin, window.frames, window.sample_rate);
+                self.staged[self.count] = (offset, LiveEvent::AllSoundOff);
+                self.count += 1;
+                continue;
+            }
+            let Some((port, _)) = queued else {
                 break;
             };
             let Ok(event) = self.queues[port].pop() else {
@@ -296,7 +321,7 @@ impl MidiIntake {
         }
     }
 
-    fn earliest(&self, now_ns: u64) -> Option<usize> {
+    fn earliest(&self, now_ns: u64) -> Option<(usize, u64)> {
         let mut best: Option<(usize, u64)> = None;
         for (port, queue) in self.queues.iter().enumerate() {
             let Ok(event) = queue.peek() else {
@@ -306,8 +331,13 @@ impl MidiIntake {
                 best = Some((port, event.time_ns));
             }
         }
-        best.map(|(port, _)| port)
+        best
     }
+}
+
+fn due_request(requested: u64, queued: Option<(usize, u64)>, now_ns: u64) -> Option<u64> {
+    let time_ns = requested.checked_sub(1)?;
+    (time_ns <= now_ns && queued.is_none_or(|(_, head)| time_ns < head)).then_some(time_ns)
 }
 
 // Real-time: audio thread. Only slices and rewrites offsets in place; no allocation.

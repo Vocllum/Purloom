@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
-    Clock, Engine, EngineConfig, EngineError, HostError, HostState, Pump, PumpConfig, RenderPlan,
-    Telemetry,
+    Clock, Engine, EngineConfig, EngineError, HostError, HostState, MidiPorts, Pump, PumpConfig,
+    RenderPlan, Telemetry,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,4 +138,16 @@ pub fn host_pair(
 ) -> Result<(HostControl, Pump), HostError> {
     let Parts { control, pump } = assemble(engine, pump, plan, clock)?;
     Ok((control, pump))
+}
+
+/// Like `host_pair`, with MIDI sender slots made from the pump's own clock and telemetry.
+pub fn host_with_midi(
+    engine: EngineConfig,
+    pump: PumpConfig,
+    plan: RenderPlan,
+    clock: Arc<dyn Clock>,
+) -> Result<(HostControl, Pump, MidiPorts), HostError> {
+    let Parts { control, pump } = assemble(engine, pump, plan, Arc::clone(&clock))?;
+    let (ports, consumers) = MidiPorts::new(clock, control.telemetry());
+    Ok((control, pump.with_midi(consumers), ports))
 }

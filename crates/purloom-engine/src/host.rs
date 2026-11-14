@@ -272,8 +272,8 @@ impl Pump {
 
     fn fault(&mut self) {
         self.faulted = true;
-        self.telemetry.faulted.store(true, Ordering::Release);
         self.telemetry.playing.store(false, Ordering::Relaxed);
+        self.telemetry.faulted.store(true, Ordering::Release);
     }
 
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {

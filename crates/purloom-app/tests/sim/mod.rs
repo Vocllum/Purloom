@@ -508,9 +508,20 @@ impl Parts {
     }
 
     pub fn start_with(self, selector: DeviceSelector, tempo: TempoMap, muted: bool) -> Rig {
+        let clock = self.clock.clone();
+        self.start_on(clock, selector, tempo, muted)
+    }
+
+    pub fn start_on(
+        self,
+        clock: Arc<dyn Clock>,
+        selector: DeviceSelector,
+        tempo: TempoMap,
+        muted: bool,
+    ) -> Rig {
         let session = Session::start(SessionInputs {
             backend: self.sim.backend(),
-            clock: self.clock.clone(),
+            clock,
             selector,
             preference: Preference::default(),
             midi: Some(self.midi.backend()),

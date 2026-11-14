@@ -42,7 +42,6 @@ pub fn format_listing(listing: &DeviceListing) -> String {
     }
 }
 
-/// Sound-server bridges first, then ALSA's `default`, then `plughw:`, then the rest in the order the host gave.
 fn list_rank(id: &str) -> u8 {
     match id.strip_prefix("alsa:") {
         Some(device) if device.starts_with("pipewire") || device.starts_with("pulse") => 0,

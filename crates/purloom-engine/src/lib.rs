@@ -37,7 +37,7 @@ pub use purloom_devices::ModuleRegistry;
 mod control;
 mod transport;
 
-pub use control::{host_pair, HostControl, PollReport};
+pub use control::{host_pair, host_with_midi, HostControl, PollReport};
 pub use telemetry::DriverEvent;
 pub use transport::{
     transport_queue, Transport, TransportReceiver, TransportSender, MAX_TRANSPORT_PER_CALLBACK,

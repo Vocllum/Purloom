@@ -1,6 +1,7 @@
 mod sim;
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use purloom_app::{
@@ -9,8 +10,8 @@ use purloom_app::{
 };
 use purloom_core::{Tempo, TempoMap, Tick};
 use purloom_engine::{
-    BufferChoice, Choice, DeviceFormat, DriverEvent, Engine, EngineConfig, EngineError, LiveEvent,
-    RenderPlan, MAX_PLAN_FRAMES, MIDI_QUEUE_EVENTS,
+    BufferChoice, Choice, Clock, DeviceFormat, DriverEvent, Engine, EngineConfig, EngineError,
+    LiveEvent, RenderPlan, MAX_PLAN_FRAMES, MIDI_QUEUE_EVENTS,
 };
 use sim::{parts, Rig, SECOND};
 
@@ -839,7 +840,7 @@ fn a_midi_port_plugged_in_while_running_is_connected_on_the_next_scan() {
 }
 
 #[test]
-fn an_all_notes_off_that_found_the_queue_full_is_retried_until_it_fits() {
+fn a_disconnect_that_finds_the_queue_full_still_silences_the_held_note() {
     let parts = parts(48_000, false);
     parts.midi.add_port("midi:a", "Keys");
     let mut rig = parts.start(DeviceSelector::Default);
@@ -854,24 +855,15 @@ fn an_all_notes_off_that_found_the_queue_full_is_retried_until_it_fits() {
     rig.session.tick();
     assert_eq!(rig.midi.closes(), vec!["midi:a"]);
     assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64);
-    assert_eq!(telemetry.midi_dropped(), 32);
-
-    rig.midi.add_port("midi:b", "Pad");
-    rig.advance(SECOND);
-    rig.session.tick();
-    assert_eq!(telemetry.midi_dropped(), 48);
-
-    for _ in 0..8 {
+    assert_eq!(telemetry.midi_dropped(), 16);
+    assert!(!is_silent(&rig.sim.render(480).unwrap()));
+    for _ in 0..3 {
         rig.sim.render(480).unwrap();
     }
+    assert!(is_silent(&rig.sim.render(480).unwrap()));
     rig.advance(SECOND);
     rig.session.tick();
-    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64 + 16);
-    assert_eq!(telemetry.midi_dropped(), 48);
-    rig.advance(SECOND);
-    rig.session.tick();
-    assert_eq!(telemetry.midi_accepted(), MIDI_QUEUE_EVENTS as u64 + 16);
-    assert_eq!(telemetry.midi_dropped(), 48);
+    assert_eq!(telemetry.midi_dropped(), 16);
 }
 
 #[test]
@@ -997,4 +989,26 @@ fn a_position_one_frame_short_of_a_tick_falls_back_to_the_tick_before_it() {
     let convert = tick_position(TempoMap::default());
     assert_eq!(convert(44_100, 48_000, 2_227), 96 * 25);
     assert_eq!(convert(44_100, 48_000, 2_228), 97 * 25);
+}
+
+struct StepClock(AtomicU64);
+
+impl Clock for StepClock {
+    fn now_ns(&self) -> u64 {
+        self.0.fetch_add(1_000, Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn the_snapshot_carries_the_longest_callback_since_the_previous_status() {
+    let clock = Arc::new(StepClock(AtomicU64::new(0)));
+    let mut rig =
+        parts(48_000, true).start_on(clock, DeviceSelector::Default, TempoMap::default(), false);
+    rig.running();
+    rig.sim.render(480).unwrap();
+    rig.sim.render(480).unwrap();
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 1_000);
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 0);
+    rig.sim.render(480).unwrap();
+    assert_eq!(rig.session.status().snapshot.max_callback_ns, 1_000);
 }
