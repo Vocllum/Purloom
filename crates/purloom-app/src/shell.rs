@@ -175,7 +175,8 @@ impl ApplicationHandler for Shell {
                 };
                 Some(Event::Wheel {
                     at: self.pointer,
-                    lines,
+                    dx: 0.0,
+                    dy: lines,
                     modifiers: self.modifiers,
                 })
             }
@@ -185,6 +186,7 @@ impl ApplicationHandler for Shell {
                     shift: state.shift_key(),
                     control: state.control_key(),
                     alt: state.alt_key(),
+                    meta: state.super_key(),
                 };
                 Some(Event::ModifiersChanged(self.modifiers))
             }
@@ -202,7 +204,7 @@ impl ApplicationHandler for Shell {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(surface) = &self.surface else { return };
-        if self.last_input.elapsed() < ANIMATION_WINDOW || self.ui.is_dragging() {
+        if self.last_input.elapsed() < ANIMATION_WINDOW || self.ui.needs_frame() {
             surface.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
         } else {

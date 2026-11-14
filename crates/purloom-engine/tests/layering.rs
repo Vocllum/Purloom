@@ -481,6 +481,128 @@ fn the_midi_sources_follow_the_rules_of_the_host_sources() {
     assert!(source("live.rs").contains("pub enum LiveEvent"));
 }
 
+const AUDIO_SOURCES: [&str; 10] = [
+    "processor.rs",
+    "bus.rs",
+    "voice.rs",
+    "live.rs",
+    "plan.rs",
+    "transport.rs",
+    "midi.rs",
+    "host.rs",
+    "clock.rs",
+    "telemetry.rs",
+];
+
+const ALLOCATING: [&str; 14] = [
+    "Vec::new",
+    "Vec::with_capacity",
+    "Box::new",
+    "Arc::new",
+    "vec![",
+    "format!",
+    "println!",
+    "String::from",
+    ".to_vec(",
+    ".to_string(",
+    ".to_owned(",
+    ".collect()",
+    ".collect::<",
+    ".lock(",
+];
+
+const CONSTRUCTION: [(&str, &str); 8] = [
+    ("bus.rs", "build"),
+    ("host.rs", "new"),
+    ("midi.rs", "new"),
+    ("plan.rs", "empty"),
+    ("plan.rs", "new"),
+    ("plan.rs", "with_buses"),
+    ("processor.rs", "new"),
+    ("voice.rs", "new"),
+];
+
+fn function_name(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let rest = line
+        .strip_prefix("fn ")
+        .or_else(|| line.split_once(" fn ").map(|(_, rest)| rest))?;
+    rest.split(['(', '<']).next()
+}
+
+fn allocation_hits(text: &str) -> Vec<(usize, String, &'static str)> {
+    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+    let mut function = "";
+    let mut hits = Vec::new();
+    for (index, line) in code.lines().enumerate() {
+        let line = line.split("//").next().unwrap_or_default();
+        function = function_name(line).unwrap_or(function);
+        for word in ALLOCATING {
+            if line.contains(word) {
+                hits.push((index + 1, function.to_owned(), word));
+            }
+        }
+    }
+    hits
+}
+
+fn allocations_outside_constructors(file: &str, text: &str) -> Vec<String> {
+    allocation_hits(text)
+        .into_iter()
+        .filter(|(_, function, _)| !CONSTRUCTION.contains(&(file, function.as_str())))
+        .map(|(line, function, word)| format!("{file}:{line} in fn {function}: {word}"))
+        .collect()
+}
+
+#[test]
+fn the_audio_thread_sources_allocate_only_while_a_host_is_being_built() {
+    let mut allocating_constructors = BTreeSet::new();
+    for file in AUDIO_SOURCES {
+        let path = workspace().join("crates/purloom-engine/src").join(file);
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert!(!text.trim().is_empty(), "{file} is empty");
+        assert_eq!(
+            forbidden_in_host_source(&text),
+            Vec::<&str>::new(),
+            "{file}"
+        );
+        assert_eq!(
+            allocations_outside_constructors(file, &text),
+            Vec::<String>::new()
+        );
+        allocating_constructors.extend(
+            allocation_hits(&text)
+                .into_iter()
+                .map(|(_, function, _)| (file, function)),
+        );
+    }
+    for (file, function) in CONSTRUCTION {
+        assert!(
+            allocating_constructors.contains(&(file, function.to_owned())),
+            "{file}: fn {function} allocates nothing and needs no entry"
+        );
+    }
+}
+
+#[test]
+fn the_allocation_scanner_flags_every_banned_call_outside_the_allowed_constructors() {
+    for word in ALLOCATING {
+        let call = |function: &str| format!("fn {function}() {{\n    let x = {word};\n}}\n");
+        assert_eq!(
+            allocations_outside_constructors("host.rs", &call("render")),
+            vec![format!("host.rs:2 in fn render: {word}")]
+        );
+        assert!(allocations_outside_constructors("host.rs", &call("new")).is_empty());
+        assert_eq!(
+            allocations_outside_constructors("telemetry.rs", &call("new")).len(),
+            1
+        );
+    }
+    let quiet = "fn render() {\n    // Vec::new() would allocate\n    out.fill(0.0);\n}\n/// vec![]\n#[cfg(test)]\nmod tests {\n    fn t() { let v = vec![1]; }\n}\n";
+    assert!(allocations_outside_constructors("host.rs", quiet).is_empty());
+}
+
 #[test]
 fn the_engine_manifest_names_no_platform_audio_crate() {
     let engine = manifest("purloom-engine");

@@ -44,7 +44,7 @@ impl Telemetry {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
+        self.playing.load(Ordering::Relaxed) && !self.faulted.load(Ordering::Acquire)
     }
 
     pub fn callbacks(&self) -> u64 {
@@ -68,8 +68,14 @@ impl Telemetry {
         self.late_callbacks.load(Ordering::Relaxed)
     }
 
+    /// Longest callback since the pump started or since the last `take_max_callback_ns`.
     pub fn max_callback_ns(&self) -> u64 {
         self.max_callback_ns.load(Ordering::Relaxed)
+    }
+
+    /// Longest callback since the previous call, which resets it to zero.
+    pub fn take_max_callback_ns(&self) -> u64 {
+        self.max_callback_ns.swap(0, Ordering::Relaxed)
     }
 
     /// MIDI messages queued for the audio thread.
@@ -113,7 +119,6 @@ impl Telemetry {
         [0, 1].map(|side| f32::from_bits(self.peak[side].swap(0, Ordering::Relaxed)))
     }
 
-    // Real-time: the bit patterns of non-negative floats order like integers, so one atomic max keeps the peak.
     pub(crate) fn raise_peaks(&self, peaks: [f32; 2]) {
         for (cell, peak) in self.peak.iter().zip(peaks) {
             cell.fetch_max(peak.to_bits(), Ordering::Relaxed);
@@ -169,5 +174,19 @@ impl Telemetry {
     /// Frames whose output was multiplied by a de-click gain below the steady 1.0.
     pub fn ramped_frames(&self) -> u64 {
         self.ramped_frames.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_faulted_host_is_never_reported_as_playing() {
+        let telemetry = Telemetry::new();
+        telemetry.playing.store(true, Ordering::Relaxed);
+        telemetry.faulted.store(true, Ordering::Release);
+        assert_eq!(telemetry.state(), HostState::Faulted);
+        assert!(!telemetry.is_playing());
     }
 }

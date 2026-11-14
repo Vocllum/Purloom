@@ -1,9 +1,11 @@
 mod common;
 mod host_common;
 
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use host_common::{cycle, plan_one, pump_on, Callback, ScriptedClock, SimDriver};
 use purloom_engine::{
@@ -56,7 +58,7 @@ fn a_manual_clock_moves_only_when_told_to_and_never_wraps() {
 #[test]
 fn the_monotonic_clock_shares_one_origin_and_never_runs_backwards() {
     let first = MonotonicClock::new();
-    let second = MonotonicClock;
+    let second = MonotonicClock::default();
     let mut last = 0;
     for index in 0..1_000 {
         let reading = if index % 2 == 0 { &first } else { &second }.now_ns();
@@ -67,6 +69,11 @@ fn the_monotonic_clock_shares_one_origin_and_never_runs_backwards() {
         .join()
         .unwrap();
     assert!(MonotonicClock::new().now_ns() >= started);
+}
+
+#[test]
+fn a_monotonic_clock_carries_its_origin_so_a_reading_touches_nothing_shared() {
+    assert_eq!(size_of::<MonotonicClock>(), size_of::<Instant>());
 }
 
 #[test]
@@ -125,6 +132,20 @@ fn deadline_misses_accumulate_and_the_longest_callback_is_kept() {
     assert_eq!(telemetry.max_callback_ns(), 20_000_000);
     assert_eq!(telemetry.callbacks(), 5);
     assert_eq!(telemetry.frames(), 2_400);
+}
+
+#[test]
+fn taking_the_longest_callback_resets_it_so_a_shorter_later_one_shows() {
+    let clock = Arc::new(ScriptedClock::new(vec![0, 50, 100, 120, 200, 230]));
+    let mut pump = timing_pump(48_000, clock);
+    let telemetry = pump.telemetry();
+    pump.render(&mut [0.0_f32; 64]);
+    assert_eq!(telemetry.take_max_callback_ns(), 50);
+    assert_eq!(telemetry.max_callback_ns(), 0);
+    pump.render(&mut [0.0_f32; 64]);
+    pump.render(&mut [0.0_f32; 64]);
+    assert_eq!(telemetry.take_max_callback_ns(), 30);
+    assert_eq!(telemetry.take_max_callback_ns(), 0);
 }
 
 #[test]

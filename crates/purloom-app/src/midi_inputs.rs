@@ -53,7 +53,6 @@ pub struct MidiInputs {
     connected: Vec<Connected>,
     refused: BTreeSet<String>,
     over_capacity: BTreeSet<String>,
-    cleaning: Vec<MidiSender>,
     next_scan_ns: u64,
     listing_failed: bool,
     notices: Vec<String>,
@@ -68,7 +67,6 @@ impl MidiInputs {
             connected: Vec::new(),
             refused: BTreeSet::new(),
             over_capacity: BTreeSet::new(),
-            cleaning: Vec::new(),
             next_scan_ns: 0,
             listing_failed: false,
             notices: Vec::new(),
@@ -95,11 +93,9 @@ impl MidiInputs {
     pub fn close_all(&mut self) {
         if let Some(ports) = self.ports.as_mut() {
             for connected in std::mem::take(&mut self.connected) {
-                release(ports, &mut self.cleaning, connected);
+                release(ports, connected);
             }
-            finish_cleaning(ports, &mut self.cleaning);
         }
-        self.cleaning.clear();
         self.ports = None;
     }
 
@@ -122,7 +118,6 @@ impl MidiInputs {
             connected,
             refused,
             over_capacity,
-            cleaning,
             listing_failed,
             notices,
             ..
@@ -149,9 +144,8 @@ impl MidiInputs {
         *connected = kept;
         for connected in vanished {
             notices.push(format!("MIDI input {} disconnected", connected.name));
-            release(ports, cleaning, connected);
+            release(ports, connected);
         }
-        finish_cleaning(ports, cleaning);
         refused.retain(|id| listed.iter().any(|port| port.id == *id));
         over_capacity.retain(|id| listed.iter().any(|port| port.id == *id));
         for port in &listed {
@@ -184,21 +178,8 @@ impl MidiInputs {
     }
 }
 
-fn release(ports: &mut MidiPorts, cleaning: &mut Vec<MidiSender>, connected: Connected) {
+fn release(ports: &mut MidiPorts, connected: Connected) {
     let mut sender = connected.connection.close();
-    if sender.all_notes_off() {
-        drop(ports.return_sender(sender.slot(), sender));
-    } else {
-        cleaning.push(sender);
-    }
-}
-
-fn finish_cleaning(ports: &mut MidiPorts, cleaning: &mut Vec<MidiSender>) {
-    for mut sender in std::mem::take(cleaning) {
-        if sender.all_notes_off() {
-            drop(ports.return_sender(sender.slot(), sender));
-        } else {
-            cleaning.push(sender);
-        }
-    }
+    sender.all_notes_off();
+    drop(ports.return_sender(sender.slot(), sender));
 }

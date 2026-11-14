@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use purloom_gfx::Point;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5,10 +7,106 @@ pub struct Modifiers {
     pub shift: bool,
     pub control: bool,
     pub alt: bool,
+    pub meta: bool,
 }
 
-/// Primary-button pointer input and modifier changes in logical pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+impl Modifiers {
+    /// Control on Windows and Linux, Meta (Cmd) on macOS.
+    pub fn primary(self) -> bool {
+        self.primary_for(cfg!(target_os = "macos"))
+    }
+
+    pub fn primary_for(self, mac: bool) -> bool {
+        if mac {
+            self.meta
+        } else {
+            self.control
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Button {
+    Primary,
+    Secondary,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Space,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Delete,
+    Comma,
+    Period,
+    Slash,
+    Plus,
+    Minus,
+    /// Platform key code of a key without a variant.
+    Other(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImeEvent {
+    Enabled,
+    /// `cursor` is the byte range of the caret or selection inside `text`.
+    Preedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
+    Commit(String),
+    Disabled,
+}
+
+/// Positions are in logical pixels.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     PointerMoved(Point),
     PointerPressed {
@@ -18,14 +116,37 @@ pub enum Event {
     PointerReleased {
         at: Point,
     },
-    /// Positive lines scroll up, away from the user.
+    ButtonPressed {
+        button: Button,
+        at: Point,
+        modifiers: Modifiers,
+    },
+    ButtonReleased {
+        button: Button,
+        at: Point,
+    },
+    /// In lines; positive `dx` moves the content right and positive `dy` moves it down.
     Wheel {
         at: Point,
-        lines: f32,
+        dx: f32,
+        dy: f32,
         modifiers: Modifiers,
     },
     ModifiersChanged(Modifiers),
     PointerLeft,
+    Key {
+        key: Key,
+        pressed: bool,
+        repeat: bool,
+        modifiers: Modifiers,
+    },
+    /// Committed text, not preedit.
+    Text(String),
+    Ime(ImeEvent),
+    Focus(bool),
+    FilesHovered(Vec<PathBuf>),
+    FilesDropped(Vec<PathBuf>),
+    FilesCancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

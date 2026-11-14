@@ -3,8 +3,9 @@ mod host_common;
 
 use std::fmt::Debug;
 use std::panic::resume_unwind;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 use host_common::{pump_on, ScriptedClock};
 use purloom_devices::StereoEffect;
@@ -367,4 +368,32 @@ fn a_healthy_pump_stays_running() {
     }
     assert_eq!(pump.telemetry().state(), HostState::Running);
     assert_eq!(calls.load(Ordering::SeqCst), 50);
+}
+
+#[test]
+fn a_reader_that_sees_the_pump_faulted_never_sees_it_playing() {
+    for _ in 0..2_000 {
+        let (mut engine, mut pump) = pump_on(
+            RenderPlan::empty(),
+            PumpConfig::new(DeviceFormat::F32, 2),
+            Arc::new(ManualClock::new(0)),
+        );
+        engine.play().unwrap();
+        pump.render(&mut [0.0_f32; 64]);
+        let telemetry = pump.telemetry();
+        assert!(telemetry.is_playing());
+        let polling = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                polling.store(true, Ordering::Release);
+                while telemetry.state() != HostState::Faulted {}
+                telemetry.is_playing()
+            });
+            while !polling.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            pump.render(&mut [0_i16; 64]);
+            assert!(!reader.join().unwrap());
+        });
+    }
 }

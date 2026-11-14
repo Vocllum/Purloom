@@ -405,6 +405,7 @@ impl SplitMix64 {
     }
 }
 
+#[cfg(unix)]
 const NAME_PIECES: [&str; 32] = [
     "a",
     "B",
@@ -440,6 +441,7 @@ const NAME_PIECES: [&str; 32] = [
     ". ",
 ];
 
+#[cfg(unix)]
 fn hostile_name(random: &mut SplitMix64) -> String {
     let mut name = String::new();
     if random.below(3) == 0 {

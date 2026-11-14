@@ -7,6 +7,7 @@ fn edit(control: Control, value: Option<f32>) -> ChainAction {
         value,
         began: false,
         ended: false,
+        cancelled: false,
     })
 }
 

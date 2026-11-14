@@ -208,7 +208,8 @@ fn the_wheel_steps_the_hovered_knob_and_shift_steps_finely() {
         0.5,
         &[Event::Wheel {
             at: KNOB_CENTER,
-            lines: 2.0,
+            dx: 0.0,
+            dy: 2.0,
             modifiers: Modifiers::default(),
         }],
     );
@@ -218,7 +219,8 @@ fn the_wheel_steps_the_hovered_knob_and_shift_steps_finely() {
         0.5,
         &[Event::Wheel {
             at: KNOB_CENTER,
-            lines: -1.0,
+            dx: 0.0,
+            dy: -1.0,
             modifiers: shift(),
         }],
     );
@@ -227,7 +229,8 @@ fn the_wheel_steps_the_hovered_knob_and_shift_steps_finely() {
         0.5,
         &[Event::Wheel {
             at: Point::new(150.0, 100.0),
-            lines: 3.0,
+            dx: 0.0,
+            dy: 3.0,
             modifiers: Modifiers::default(),
         }],
     );

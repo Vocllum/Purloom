@@ -1,13 +1,23 @@
 use std::collections::HashMap;
 
-use purloom_gfx::{Point, Rect, Scene};
+use purloom_gfx::{Command, Point, Rect, Scene};
 
 use crate::theme::SHELL_BASE;
-use crate::{Event, Modifiers, TextSystem, WidgetId};
+use crate::{Button, Event, Modifiers, TextSystem, WidgetId};
 
 const DOUBLE_CLICK_SECONDS: f64 = 0.4;
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 const FINE_DRAG: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorIcon {
+    #[default]
+    Default,
+    Text,
+    ResizeHorizontal,
+    Grab,
+    Grabbing,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Interaction {
@@ -17,9 +27,12 @@ pub struct Interaction {
     pub double_clicked: bool,
     pub released: bool,
     pub clicked: bool,
+    /// Focus or pointer capture was lost during the press; no release or click follows.
+    pub cancelled: bool,
     /// Pointer movement while active, scaled down while Shift is held.
     pub drag: Point,
     pub wheel: f32,
+    pub wheel_x: f32,
     pub modifiers: Modifiers,
 }
 
@@ -27,6 +40,7 @@ struct LastPress {
     time: f64,
     at: Point,
     target: Option<WidgetId>,
+    button: Button,
 }
 
 /// Resolves input against the previous frame's hit regions.
@@ -38,11 +52,17 @@ pub struct Ui {
     elapsed: f32,
     pointer: Option<Point>,
     modifiers: Modifiers,
-    active: Option<WidgetId>,
+    active: Option<(WidgetId, Button)>,
+    lost: Vec<(WidgetId, Button)>,
+    loss_requested: bool,
+    hover: Option<WidgetId>,
     last_press: Option<LastPress>,
+    clips: Vec<Rect>,
+    cursor: CursorIcon,
     shown: Vec<(WidgetId, Rect)>,
     building: Vec<(WidgetId, Rect)>,
-    interactions: HashMap<WidgetId, Interaction>,
+    interactions: HashMap<(WidgetId, Button), Interaction>,
+    wheels: HashMap<WidgetId, Point>,
     animations: HashMap<(WidgetId, u8), f32>,
 }
 
@@ -57,10 +77,16 @@ impl Ui {
             pointer: None,
             modifiers: Modifiers::default(),
             active: None,
+            lost: Vec::new(),
+            loss_requested: false,
+            hover: None,
             last_press: None,
+            clips: Vec::new(),
+            cursor: CursorIcon::Default,
             shown: Vec::new(),
             building: Vec::new(),
             interactions: HashMap::new(),
+            wheels: HashMap::new(),
             animations: HashMap::new(),
         }
     }
@@ -82,18 +108,28 @@ impl Ui {
         self.now = Some(now);
         self.building.clear();
         self.interactions.clear();
-        for event in events {
-            self.apply(*event);
+        self.wheels.clear();
+        self.clips.clear();
+        self.cursor = CursorIcon::Default;
+        let requested = std::mem::take(&mut self.loss_requested).then_some(Event::Focus(false));
+        for event in events.iter().chain(&requested) {
+            self.apply(event);
         }
-        let hovered = match self.active {
-            Some(active) => Some(active),
+        while let Some((id, button)) = self.lost.pop() {
+            self.wheels.remove(&id);
+            let interaction = self.entry(id, button);
+            *interaction = Interaction {
+                pressed: interaction.pressed,
+                cancelled: true,
+                ..Interaction::default()
+            };
+        }
+        self.hover = match self.active {
+            Some((id, _)) => Some(id),
             None => self.pointer.and_then(|at| self.topmost(at)),
         };
-        if let Some(id) = hovered {
-            self.entry(id).hovered = true;
-        }
-        if let Some(id) = self.active {
-            self.entry(id).active = true;
+        if let Some((id, button)) = self.active {
+            self.entry(id, button).active = true;
         }
     }
 
@@ -118,10 +154,57 @@ impl Ui {
         self.active.is_some()
     }
 
-    /// Registers `rect` as the hit region of `id` for the next frame and returns this frame's events.
+    pub fn needs_frame(&self) -> bool {
+        self.is_dragging() || self.loss_requested
+    }
+
+    /// Queues `Event::Focus(false)` behind the events of the next frame.
+    pub fn capture_lost(&mut self) {
+        self.loss_requested = true;
+    }
+
+    /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.
+    pub fn push_clip(&mut self, rect: Rect) {
+        let clip = self
+            .clips
+            .last()
+            .map_or(rect, |outer| outer.intersect(rect));
+        self.clips.push(clip);
+        self.scene.push(Command::PushClip(rect));
+    }
+
+    pub fn pop_clip(&mut self) {
+        if self.clips.pop().is_some() {
+            self.scene.push(Command::PopClip);
+        }
+    }
+
+    /// The last request of a frame wins; every frame starts with `CursorIcon::Default`.
+    pub fn request_cursor(&mut self, icon: CursorIcon) {
+        self.cursor = icon;
+    }
+
+    pub fn cursor(&self) -> CursorIcon {
+        self.cursor
+    }
+
+    /// Registers `rect`, cut to the current clip, as the primary-button hit region of `id` for the next frame.
     pub fn interact(&mut self, id: WidgetId, rect: Rect) -> Interaction {
-        self.building.push((id, rect));
-        let mut interaction = self.interactions.get(&id).copied().unwrap_or_default();
+        self.interact_button(id, rect, Button::Primary)
+    }
+
+    pub fn interact_button(&mut self, id: WidgetId, rect: Rect, button: Button) -> Interaction {
+        let shape = self.clips.last().map_or(rect, |clip| rect.intersect(*clip));
+        self.building.push((id, shape));
+        let wheel = self.wheels.get(&id).copied().unwrap_or_default();
+        let mut interaction = self
+            .interactions
+            .get(&(id, button))
+            .copied()
+            .unwrap_or_default();
+        interaction.hovered = self.hover == Some(id);
+        interaction.wheel = wheel.y;
+        interaction.wheel_x = wheel.x;
         interaction.modifiers = self.modifiers;
         interaction
     }
@@ -139,8 +222,15 @@ impl Ui {
         *value
     }
 
-    fn entry(&mut self, id: WidgetId) -> &mut Interaction {
-        self.interactions.entry(id).or_default()
+    fn entry(&mut self, id: WidgetId, button: Button) -> &mut Interaction {
+        self.interactions.entry((id, button)).or_default()
+    }
+
+    fn abandon(&mut self) {
+        if let Some(press) = self.active.take() {
+            self.lost.push(press);
+            self.last_press = None;
+        }
     }
 
     fn topmost(&self, at: Point) -> Option<WidgetId> {
@@ -160,66 +250,103 @@ impl Ui {
     }
 
     fn move_to(&mut self, at: Point) {
-        if let (Some(active), Some(from)) = (self.active, self.pointer) {
+        if let (Some((id, button)), Some(from)) = (self.active, self.pointer) {
             let scale = if self.modifiers.shift { FINE_DRAG } else { 1.0 };
-            let drag = &mut self.entry(active).drag;
+            let drag = &mut self.entry(id, button).drag;
             drag.x += (at.x - from.x) * scale;
             drag.y += (at.y - from.y) * scale;
         }
         self.pointer = Some(at);
     }
 
-    fn apply(&mut self, event: Event) {
+    fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.move_to(at);
+        if self.active.is_some_and(|(_, held)| held != button) {
+            return;
+        }
+        self.abandon();
+        let target = self.topmost(at);
+        if target.is_some_and(|id| self.lost.contains(&(id, button))) {
+            return;
+        }
+        let now = self.now.unwrap_or_default();
+        let repeated = self.last_press.as_ref().is_some_and(|last| {
+            last.target == target
+                && last.button == button
+                && now - last.time <= DOUBLE_CLICK_SECONDS
+                && (at.x - last.at.x).hypot(at.y - last.at.y) <= DOUBLE_CLICK_DISTANCE
+        });
+        self.last_press = (!repeated).then_some(LastPress {
+            time: now,
+            at,
+            target,
+            button,
+        });
+        if let Some(id) = target {
+            self.active = Some((id, button));
+            let interaction = self.entry(id, button);
+            interaction.pressed = true;
+            interaction.double_clicked = repeated;
+        }
+    }
+
+    fn release(&mut self, button: Button, at: Point) {
+        self.move_to(at);
+        if let Some((id, held)) = self.active.filter(|(_, held)| *held == button) {
+            self.active = None;
+            let inside = self.region(id).is_some_and(|rect| rect.contains(at));
+            let interaction = self.entry(id, held);
+            interaction.released = true;
+            interaction.clicked = inside;
+        }
+    }
+
+    fn scroll(&mut self, at: Point, lines: Point, modifiers: Modifiers) {
+        self.modifiers = modifiers;
+        self.pointer = Some(at);
+        let target = self.active.map(|(id, _)| id).or_else(|| self.topmost(at));
+        if let Some(id) = target {
+            let wheel = self.wheels.entry(id).or_default();
+            wheel.x += lines.x;
+            wheel.y += lines.y;
+        }
+    }
+
+    fn apply(&mut self, event: &Event) {
         match event {
-            Event::PointerMoved(at) => self.move_to(at),
+            Event::PointerMoved(at) => self.move_to(*at),
             Event::PointerPressed { at, modifiers } => {
-                self.modifiers = modifiers;
-                self.move_to(at);
-                let target = self.topmost(at);
-                let now = self.now.unwrap_or_default();
-                let repeated = self.last_press.as_ref().is_some_and(|last| {
-                    last.target == target
-                        && now - last.time <= DOUBLE_CLICK_SECONDS
-                        && (at.x - last.at.x).hypot(at.y - last.at.y) <= DOUBLE_CLICK_DISTANCE
-                });
-                self.last_press = (!repeated).then_some(LastPress {
-                    time: now,
-                    at,
-                    target,
-                });
-                if let Some(id) = target {
-                    self.active = Some(id);
-                    let interaction = self.entry(id);
-                    interaction.pressed = true;
-                    interaction.double_clicked = repeated;
-                }
+                self.press(Button::Primary, *at, *modifiers);
             }
-            Event::PointerReleased { at } => {
-                self.move_to(at);
-                if let Some(id) = self.active.take() {
-                    let inside = self.region(id).is_some_and(|rect| rect.contains(at));
-                    let interaction = self.entry(id);
-                    interaction.released = true;
-                    interaction.clicked = inside;
-                }
-            }
+            Event::ButtonPressed {
+                button,
+                at,
+                modifiers,
+            } => self.press(*button, *at, *modifiers),
+            Event::PointerReleased { at } => self.release(Button::Primary, *at),
+            Event::ButtonReleased { button, at } => self.release(*button, *at),
             Event::Wheel {
                 at,
-                lines,
+                dx,
+                dy,
                 modifiers,
-            } => {
-                self.modifiers = modifiers;
-                self.pointer = Some(at);
-                if let Some(id) = self.active.or_else(|| self.topmost(at)) {
-                    self.entry(id).wheel += lines;
-                }
+            } => self.scroll(*at, Point::new(*dx, *dy), *modifiers),
+            Event::ModifiersChanged(modifiers) | Event::Key { modifiers, .. } => {
+                self.modifiers = *modifiers;
             }
-            Event::ModifiersChanged(modifiers) => self.modifiers = modifiers,
             Event::PointerLeft => {
                 if self.active.is_none() {
                     self.pointer = None;
                 }
             }
+            Event::Focus(false) => self.abandon(),
+            Event::Focus(true)
+            | Event::Text(_)
+            | Event::Ime(_)
+            | Event::FilesHovered(_)
+            | Event::FilesDropped(_)
+            | Event::FilesCancelled => {}
         }
     }
 }
