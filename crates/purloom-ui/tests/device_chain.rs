@@ -1,75 +1,11 @@
-use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui::views::{
-    ChainAction, ChainOutput, ChannelView, ComponentView, Control, DeviceChainView, DeviceView,
-    Edit, ModulatorShape, ModulatorView, ParamView, Target,
-};
+use purloom_gfx::{Command, Point, Rect};
+use purloom_ui::views::{ChainAction, ChainOutput, Control, DeviceChainView, Edit};
 use purloom_ui::{Event, Modifiers, TextSystem, Ui, KNOB_DRAG_PIXELS};
 
+mod common;
+use common::view;
+
 const AREA: Rect = Rect::new(0.0, 0.0, 1200.0, 520.0);
-
-fn param(label: &str, value: f32) -> ParamView {
-    ParamView {
-        label: label.to_owned(),
-        value,
-        default: 0.5,
-        bipolar: false,
-        modulation: None,
-        display: format!("{value:.2}"),
-    }
-}
-
-fn view(selected_modulator: Option<usize>) -> DeviceChainView {
-    DeviceChainView {
-        track: "Bass".to_owned(),
-        color: Color::rgb(0x8E, 0x9B, 0x88),
-        component: Some(ComponentView {
-            name: "Night".to_owned(),
-            variations: vec!["A".to_owned(), "B".to_owned()],
-            selected: 1,
-            morph: param("Morph", 0.4),
-            macros: vec![param("Tone", 0.6), param("Motion", 0.3)],
-        }),
-        devices: vec![DeviceView {
-            name: "Polysynth".to_owned(),
-            kind: "Instrument".to_owned(),
-            enabled: true,
-            columns: 2,
-            params: vec![param("Shape", 0.2), param("Cutoff", 0.5)],
-        }],
-        modulators: vec![
-            ModulatorView {
-                name: "LFO 1".to_owned(),
-                detail: "Sine".to_owned(),
-                shape: ModulatorShape::Sine,
-                targets: vec![
-                    Target::Param {
-                        device: 0,
-                        param: 1,
-                    },
-                    Target::Morph,
-                    Target::Param {
-                        device: 3,
-                        param: 0,
-                    },
-                ],
-            },
-            ModulatorView {
-                name: "Env 2".to_owned(),
-                detail: "ADSR".to_owned(),
-                shape: ModulatorShape::Envelope,
-                targets: vec![Target::Macro(1)],
-            },
-        ],
-        selected_modulator,
-        channel: ChannelView {
-            volume: 0.7,
-            volume_default: 0.75,
-            volume_display: "-4.5 dB".to_owned(),
-            pan: param("Pan", 0.5),
-            meter_db: [-12.0, -10.0],
-        },
-    }
-}
 
 struct Harness {
     ui: Ui,
@@ -179,7 +115,8 @@ fn dragging_a_parameter_knob_brackets_its_edits() {
             control,
             value: None,
             began: true,
-            ended: false
+            ended: false,
+            cancelled: false
         })]
     );
     let moved = h.frame(&[Event::PointerMoved(Point::new(at.x, at.y - 40.0))]);
@@ -189,7 +126,8 @@ fn dragging_a_parameter_knob_brackets_its_edits() {
             control,
             value: Some(0.5 + 40.0 / KNOB_DRAG_PIXELS),
             began: false,
-            ended: false
+            ended: false,
+            cancelled: false
         })]
     );
     let ended = h.frame(&[Event::PointerReleased {
@@ -201,7 +139,8 @@ fn dragging_a_parameter_knob_brackets_its_edits() {
             control,
             value: None,
             began: false,
-            ended: true
+            ended: true,
+            cancelled: false
         })]
     );
     assert!(h.frame(&[]).actions.is_empty());
@@ -235,4 +174,130 @@ fn threads_are_drawn_only_for_the_selected_modulator_and_existing_targets() {
     assert_eq!(ribbons(Some(0)), 2);
     assert_eq!(ribbons(Some(1)), 1);
     assert_eq!(ribbons(Some(9)), 0);
+}
+
+#[test]
+fn a_knob_cut_off_by_its_panel_cannot_be_pressed_through_the_hidden_part() {
+    let area = Rect::new(0.0, 0.0, 1200.0, 260.0);
+    let view = view(None);
+    let mut ui = Ui::new(TextSystem::bundled());
+    let mut now = 0.0;
+    let mut frame = |events: &[Event]| {
+        now += 0.5;
+        ui.begin_frame(1200, 260, now, events);
+        let output = ui.device_chain(area, &view);
+        ui.end_frame();
+        output
+    };
+    let cutoff = Control::Param {
+        device: 0,
+        param: 1,
+    };
+    let rect = cell(&frame(&[]), cutoff);
+    let hidden = Point::new(rect.center().x, rect.y + 70.0);
+    assert!(frame(&[press(hidden)]).actions.is_empty());
+    frame(&[Event::PointerReleased { at: hidden }]);
+    let shown = frame(&[press(Point::new(rect.center().x, rect.y + 20.0))]);
+    assert_eq!(shown.actions.len(), 1);
+}
+
+#[test]
+fn losing_focus_cancels_a_knob_edit_instead_of_ending_it() {
+    let mut h = Harness::new();
+    let control = Control::Param {
+        device: 0,
+        param: 1,
+    };
+    let rect = cell(&h.frame(&[]), control);
+    let at = Point::new(rect.center().x, rect.y + 20.0);
+    h.frame(&[
+        press(at),
+        Event::PointerMoved(Point::new(at.x, at.y - 40.0)),
+    ]);
+    let lost = h.frame(&[
+        Event::PointerMoved(Point::new(at.x, at.y - 80.0)),
+        Event::Focus(false),
+    ]);
+    assert_eq!(
+        lost.actions,
+        vec![ChainAction::Edit(Edit {
+            control,
+            value: None,
+            began: false,
+            ended: false,
+            cancelled: true
+        })]
+    );
+    assert!(h.frame(&[Event::PointerReleased { at }]).actions.is_empty());
+}
+
+#[test]
+fn losing_the_pointer_capture_cancels_a_fader_edit_and_a_later_press_starts_a_new_one() {
+    let mut h = Harness::new();
+    let at = cell(&h.frame(&[]), Control::Volume).center();
+    let edit = |began, ended, cancelled| {
+        vec![ChainAction::Edit(Edit {
+            control: Control::Volume,
+            value: None,
+            began,
+            ended,
+            cancelled,
+        })]
+    };
+    assert_eq!(h.frame(&[press(at)]).actions, edit(true, false, false));
+    h.ui.capture_lost();
+    assert_eq!(h.frame(&[]).actions, edit(false, false, true));
+    assert!(h.frame(&[Event::PointerReleased { at }]).actions.is_empty());
+    assert_eq!(h.frame(&[press(at)]).actions, edit(true, false, false));
+    let release = h.frame(&[Event::PointerReleased { at }]);
+    assert_eq!(release.actions, edit(false, true, false));
+}
+
+#[test]
+fn pressing_a_second_knob_cancels_the_edit_of_the_first_instead_of_leaving_it_open() {
+    let first = Control::Param {
+        device: 0,
+        param: 0,
+    };
+    let second = Control::Param {
+        device: 0,
+        param: 1,
+    };
+    for (stale, fresh) in [(first, second), (second, first)] {
+        let mut h = Harness::new();
+        let output = h.frame(&[]);
+        let grip = |control| {
+            let rect = cell(&output, control);
+            Point::new(rect.center().x, rect.y + 20.0)
+        };
+        let edit = |control, began, ended, cancelled| {
+            ChainAction::Edit(Edit {
+                control,
+                value: None,
+                began,
+                ended,
+                cancelled,
+            })
+        };
+        assert_eq!(
+            h.frame(&[press(grip(stale))]).actions,
+            vec![edit(stale, true, false, false)]
+        );
+        let swapped = h.frame(&[press(grip(fresh))]).actions;
+        assert_eq!(swapped.len(), 2, "{swapped:?}");
+        assert!(
+            swapped.contains(&edit(stale, false, false, true)),
+            "{swapped:?}"
+        );
+        assert!(
+            swapped.contains(&edit(fresh, true, false, false)),
+            "{swapped:?}"
+        );
+        let release = Event::PointerReleased { at: grip(fresh) };
+        assert_eq!(
+            h.frame(&[release]).actions,
+            vec![edit(fresh, false, true, false)]
+        );
+        assert!(h.frame(&[]).actions.is_empty());
+    }
 }
