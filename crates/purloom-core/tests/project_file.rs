@@ -12,8 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    open_project, save_atomic, save_to_string, AssetId, ClipId, Error, InvariantViolation, Project,
-    Tick, TrackId, MAX_TIME,
+    open_project, save_atomic, save_to_string, AssetId, ClipId, Command, Error, InvariantViolation,
+    LoopRange, Project, Tick, TrackId, MAX_TIME,
 };
 use serde_json::{json, Value};
 
@@ -37,6 +37,84 @@ fn basic_json() -> Value {
 
 fn load_value(value: &Value) -> Result<Project, Error> {
     open_from_string(&serde_json::to_string(value).unwrap())
+}
+
+fn range(start: i64, end: i64) -> Option<LoopRange> {
+    Some(LoopRange {
+        start: Tick(start),
+        end: Tick(end),
+    })
+}
+
+#[test]
+fn a_loop_range_round_trips_and_snapshots_stay_independent() {
+    let mut project = basic_project();
+    assert!(!save_to_string(&project).contains("loop_range"));
+    project
+        .apply(Command::SetLoopRange(range(960, 3_840)))
+        .unwrap();
+    let saved = save_to_string(&project);
+    let written: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(written["loop_range"], json!({ "start": 960, "end": 3_840 }));
+    let loaded = open_from_string(&saved).unwrap();
+    assert_eq!(loaded.loop_range(), range(960, 3_840));
+    assert_eq!(loaded, project);
+    assert_eq!(save_to_string(&loaded), saved);
+
+    let mut copy = project.snapshot();
+    assert_eq!(copy, project);
+    copy.apply(Command::SetLoopRange(None)).unwrap();
+    assert_eq!(project.loop_range(), range(960, 3_840));
+    project.apply(Command::SetLoopRange(range(0, 1))).unwrap();
+    assert_eq!(copy.loop_range(), None);
+    assert_ne!(copy, project);
+}
+
+#[test]
+fn a_v1_file_without_the_key_has_no_loop_range() {
+    assert!(!GOLDEN.contains("loop_range"));
+    assert_eq!(open_from_string(GOLDEN).unwrap().loop_range(), None);
+}
+
+#[test]
+fn loop_ranges_in_a_file_follow_the_same_rule_as_the_command() {
+    for (start, end) in [
+        (5, 5),
+        (6, 5),
+        (-1, 5),
+        (i64::MIN, 0),
+        (0, MAX_TIME + 1),
+        (MAX_TIME, MAX_TIME),
+    ] {
+        let mut value = basic_json();
+        value["loop_range"] = json!({ "start": start, "end": end });
+        assert!(
+            matches!(
+                load_value(&value),
+                Err(Error::InvariantViolation(InvariantViolation::LoopRange))
+            ),
+            "{start}..{end}"
+        );
+    }
+    for (start, end) in [(0, 1), (MAX_TIME - 1, MAX_TIME), (0, MAX_TIME)] {
+        let mut value = basic_json();
+        value["loop_range"] = json!({ "start": start, "end": end });
+        assert_eq!(load_value(&value).unwrap().loop_range(), range(start, end));
+    }
+    for shape in [
+        json!({ "start": 1 }),
+        json!({ "end": 2 }),
+        json!({ "start": 1, "end": 2, "extra": 0 }),
+        json!({ "start": 0.5, "end": 2 }),
+        json!(5),
+    ] {
+        let mut value = basic_json();
+        value["loop_range"] = shape.clone();
+        assert!(
+            matches!(load_value(&value), Err(Error::InvalidJson(_))),
+            "{shape}"
+        );
+    }
 }
 
 #[test]

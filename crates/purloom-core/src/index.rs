@@ -23,7 +23,7 @@ pub(crate) struct Work {
     pub(crate) rotations: u64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Node {
     placed: Placed,
     max_end: i64,
@@ -32,7 +32,7 @@ struct Node {
     height: u8,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TrackIndex {
     nodes: Vec<Node>,
     root: u32,
