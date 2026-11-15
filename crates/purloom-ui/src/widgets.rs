@@ -530,7 +530,8 @@ impl Ui {
             slot_height,
         ));
         let value = extent(slider.value).min(1.0);
-        let (drag, travel) = (interaction.drag.x, slot.width.max(1.0));
+        let drag = Some(interaction.drag.x).filter(|x| x.is_finite());
+        let (drag, travel) = (drag.unwrap_or(0.0), slot.width.max(1.0));
         let step = adjust(value, &interaction, drag, travel, slider.default);
         let mut response = Response::from(interaction);
         response.changed = step.filter(|next| !next.is_nan());

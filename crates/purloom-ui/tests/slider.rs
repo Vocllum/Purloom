@@ -76,6 +76,14 @@ fn drags_clamp_shift_refines_the_wheel_steps_and_a_double_click_resets() {
 }
 
 #[test]
+fn a_drag_step_that_is_not_finite_changes_nothing() {
+    for jump in ["+inf", "-inf"] {
+        let script = format!("down45 | move{jump} | move105 | move115 | up115");
+        assert_eq!(walk(0.25, 0.5, &script), [0.25, 0.25, 0.25, 0.333, 0.333]);
+    }
+}
+
+#[test]
 fn the_response_reports_the_gesture_and_a_cancel_changes_nothing() {
     let mut gain = Gain::new(0.25, 0.5);
     let begun = gain.play("down45");

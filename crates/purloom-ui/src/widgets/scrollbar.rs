@@ -116,11 +116,11 @@ impl Ui {
         let after = self.interact(id.child(AFTER_THUMB), part(end, (track - end).max(0.0)));
         let began = scroll.offset;
         if thumb.cancelled {
-            if let Some(grab) = scroll.grab {
+            if let Some(grab) = scroll.grab.filter(|_| !thumb.pressed) {
                 scroll.offset = grab.offset.min(limit);
             }
         } else {
-            let gripped = thumb.active || (thumb.pressed && thumb.released);
+            let gripped = thumb.active || thumb.released;
             if gripped && (thumb.pressed || scroll.grab.is_none()) {
                 scroll.grab = Some(Grab {
                     offset: scroll.offset,

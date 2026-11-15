@@ -397,6 +397,39 @@ fn a_cancel_after_a_release_and_a_press_in_one_frame_puts_back_the_offset_the_fr
 }
 
 #[test]
+fn a_cancel_in_the_frame_of_a_new_press_keeps_what_an_earlier_release_ended() {
+    for script in [
+        "down100 move124 | up124 down124 lose",
+        "down100 move124 | move130 up130 down130 lose",
+        "down100 move124 | up124 down124 move140 lose",
+    ] {
+        walks(script, &[384.0, 384.0]);
+    }
+}
+
+#[test]
+fn a_scroll_rebuilt_every_frame_still_applies_the_travel_of_the_release_frame() {
+    for axis in AXES {
+        let mut bar = Bar::new(axis, 288.0);
+        let offsets = ["down100", "move124", "move130 up130"].map(|frame| {
+            bar.scroll = scroll_at(bar.scroll.offset);
+            bar.play(frame);
+            bar.scroll.offset
+        });
+        assert_eq!(offsets, [288.0, 384.0, 408.0], "{axis:?}");
+    }
+    walks("down100 | move124 | move130 up130", &[288.0, 384.0, 408.0]);
+}
+
+#[test]
+fn a_frame_folds_two_gestures_into_one_so_some_pages_and_steps_are_lost() {
+    walks("down240 up240 down240 up240", &[544.0]);
+    walks("down240 up240 | down240 up240", &[544.0, 768.0]);
+    walks("down240 up240 down100", &[288.0]);
+    walks("wheel100/0/-1 down100", &[288.0]);
+}
+
+#[test]
 fn a_page_that_cancels_the_grab_starts_from_the_offset_clamped_to_the_current_range() {
     for axis in AXES {
         let mut bar = Bar::new(axis, 700.0);
