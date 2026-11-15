@@ -47,29 +47,16 @@ fn main() -> ExitCode {
         [command, rest @ ..] if command == "sample-project" => ExitCode::from(
             purloom_app::sample_project_command(rest, &mut io::stdout(), &mut io::stderr()),
         ),
-        [command] if command == "window" => window(),
+        [command, rest @ ..] if command == "window" => ExitCode::from(purloom_app::window_command(
+            rest,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )),
         _ => {
             eprintln!(
-                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | play <project> [options] | devices | sample-project <dir> | window]"
+                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> | export <project> <out.wav> [options] | play <project> [options] | devices | sample-project <dir> | window [--device-chain] [--frames N] [--exit]]"
             );
             ExitCode::from(2)
         }
     }
-}
-
-#[cfg(windows)]
-fn window() -> ExitCode {
-    match purloom_app::run_window() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("window failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn window() -> ExitCode {
-    eprintln!("the window shell is built for Windows only");
-    ExitCode::from(2)
 }
