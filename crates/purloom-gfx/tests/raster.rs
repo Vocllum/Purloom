@@ -1,4 +1,4 @@
-use purloom_gfx::{rasterize, Color, Command, Point, RasterError, Rect, RibbonPoint, Scene};
+use purloom_gfx::{rasterize, Color, Command, Image, Point, RasterError, Rect, RibbonPoint, Scene};
 
 const INK: Color = Color::rgb(20, 22, 26);
 const INK_PIXEL: [u8; 4] = [20, 22, 26, 255];
@@ -204,6 +204,21 @@ fn png_output_is_deterministic_and_has_the_scene_size() {
     assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 33);
     assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 17);
     assert_eq!(png, encode());
+}
+
+#[test]
+fn decoding_what_was_encoded_returns_the_same_opaque_pixels() {
+    let rect = Command::Rect {
+        rect: Rect::new(2.0, 1.0, 5.0, 3.0),
+        radius: 0.0,
+        color: Color::rgb(200, 40, 90),
+    };
+    let image = rasterize(&scene(20, 11, vec![rect])).unwrap();
+    let decoded = Image::decode_png(&image.encode_png().unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (20, 11));
+    for (x, y) in (0..11).flat_map(|y| (0..20).map(move |x| (x, y))) {
+        assert_eq!(decoded.pixel(x, y), image.pixel(x, y), "({x}, {y})");
+    }
 }
 
 #[test]

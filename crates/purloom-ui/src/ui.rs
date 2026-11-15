@@ -272,6 +272,11 @@ impl Ui {
         self.cursor
     }
 
+    /// Position of the latest event that carried one; `None` before the first and after `PointerLeft` unless a press is held.
+    pub fn pointer(&self) -> Option<Point> {
+        self.pointer
+    }
+
     /// Registers `rect`, cut to the current clip, as the primary-button hit region of `id` for the next frame.
     pub fn interact(&mut self, id: WidgetId, rect: Rect) -> Interaction {
         self.interact_button(id, rect, Button::Primary)

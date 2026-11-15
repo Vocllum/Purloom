@@ -8,11 +8,21 @@ use tiny_skia::{
 use crate::{Color, Command, Mask, Point, Rect, RibbonPoint, Scene};
 
 const QUARTER_CIRCLE_HANDLE: f32 = 0.552_284_8;
+const MAX_DECODED_PIXELS: u64 = 1 << 24;
+
+fn claimed_pixels(png: &[u8]) -> Option<u64> {
+    let be = |at: usize| -> Option<u32> {
+        let field: [u8; 4] = png.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(field))
+    };
+    Some(u64::from(be(16)?) * u64::from(be(20)?))
+}
 
 #[derive(Debug)]
 pub enum RasterError {
     Size,
     Encode(String),
+    Decode(String),
 }
 
 impl fmt::Display for RasterError {
@@ -20,6 +30,7 @@ impl fmt::Display for RasterError {
         match self {
             Self::Size => f.write_str("image width and height must be positive"),
             Self::Encode(reason) => write!(f, "PNG encoding failed: {reason}"),
+            Self::Decode(reason) => write!(f, "PNG decoding failed: {reason}"),
         }
     }
 }
@@ -62,6 +73,18 @@ impl Image {
         self.pixmap
             .encode_png()
             .map_err(|error| RasterError::Encode(error.to_string()))
+    }
+
+    /// 8-bit PNG of at most 2^24 pixels; opaque pixels round-trip exactly, translucent ones within premultiplication rounding.
+    pub fn decode_png(bytes: &[u8]) -> Result<Self, RasterError> {
+        if claimed_pixels(bytes).is_some_and(|pixels| pixels > MAX_DECODED_PIXELS) {
+            return Err(RasterError::Decode(
+                "the header claims more than 16777216 pixels".to_owned(),
+            ));
+        }
+        Pixmap::decode_png(bytes)
+            .map(|pixmap| Self { pixmap })
+            .map_err(|error| RasterError::Decode(error.to_string()))
     }
 }
 

@@ -1,0 +1,66 @@
+mod clips;
+mod draw;
+mod frame;
+mod headers;
+mod layout;
+mod model;
+mod navigate;
+mod overlap;
+
+use purloom_gfx::Rect;
+
+use crate::timeline::ruler;
+use crate::{Ui, WidgetId};
+
+pub use layout::{arrangement_layout, ArrangementLayout};
+pub use model::{
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipLook, ClipView,
+    TrackView, WaveLook,
+};
+pub use navigate::ZOOM_STEP;
+
+use frame::Frame;
+
+const ROOT: WidgetId = WidgetId::new("arrangement");
+const ROWS: WidgetId = ROOT.child(1);
+const RULER: WidgetId = ROOT.child(2);
+const LOOP_BAR: WidgetId = ROOT.child(3);
+const HEADERS: WidgetId = ROOT.child(4);
+const HBAR: WidgetId = ROOT.child(5);
+const VBAR: WidgetId = ROOT.child(6);
+const HEADER_ID: WidgetId = ROOT.child(7);
+
+impl Ui {
+    pub fn arrangement(
+        &mut self,
+        rect: Rect,
+        view: &ArrangementView,
+        state: &mut ArrangementState,
+    ) -> ArrangementOutput {
+        let layout = arrangement_layout(rect);
+        let actions = navigate::run(self, view, &layout, state);
+        let frame = Frame::new(view, layout, state.vertical.offset);
+        let overlaps = overlap::sweep(&view.clips, view.tracks.len());
+        let mut output = ArrangementOutput {
+            actions,
+            clips: Vec::new(),
+            headers: Vec::new(),
+            overlaps: overlaps.pairs,
+            layout,
+        };
+        let empty = view.tracks.is_empty();
+        let marks = ruler(view.viewport, f64::from(frame.area.width), &view.meters);
+        draw::backgrounds(self, &frame);
+        if empty {
+            draw::empty_hint(self, &frame);
+        } else {
+            draw::grid(self, &frame, &marks);
+            headers::draw(self, &frame, &mut output);
+            clips::draw(self, &frame, &overlaps, &mut output);
+        }
+        draw::ruler_band(self, &frame, &marks);
+        draw::loop_band(self, &frame);
+        draw::markers(self, &frame, empty);
+        output
+    }
+}

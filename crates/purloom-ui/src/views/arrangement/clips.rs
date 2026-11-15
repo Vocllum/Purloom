@@ -1,0 +1,179 @@
+use purloom_gfx::{Command, Point, Rect};
+
+use crate::theme::{
+    ACCENT_SELECTION, BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, HATCH_LINE,
+    HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, TEXT_11, TEXT_DISABLED,
+    TEXT_PRIMARY, TRACK_ROW_HEIGHT, WAVE_MIX,
+};
+use crate::Ui;
+
+use super::frame::{fill, one_line, Frame};
+use super::model::{ArrangementOutput, ClipLook, ClipView, WaveLook};
+use super::overlap::{is_drawn, Overlaps};
+
+const MISSING_SUFFIX: &str = " (missing)";
+const MIN_HATCH_PX: f32 = 2.0;
+const SELECTED_BORDER: f32 = 2.0;
+
+type Run = (i64, i64, f32, f32);
+
+fn border(ui: &mut Ui, rect: Rect, bounds: Rect, width: f32, color: purloom_gfx::Color) {
+    let edges = [
+        Rect::new(rect.x, rect.y, rect.width, width),
+        Rect::new(rect.x, rect.bottom() - width, rect.width, width),
+        Rect::new(rect.x, rect.y, width, rect.height),
+        Rect::new(rect.right() - width, rect.y, width, rect.height),
+    ];
+    for edge in edges {
+        fill(ui, edge.intersect(bounds), color);
+    }
+}
+
+fn unit(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(-1.0, 1.0)
+    }
+}
+
+fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx::Color) {
+    let inner = Rect::new(
+        rect.x + 1.0,
+        rect.y + CLIP_NAME_HEIGHT,
+        (rect.width - 2.0).max(0.0),
+        (rect.height - CLIP_NAME_HEIGHT - 1.0).max(0.0),
+    );
+    let (mid, half) = (inner.y + inner.height / 2.0, inner.height / 2.0);
+    let area = f.area;
+    match &clip.wave {
+        WaveLook::Absent => {}
+        WaveLook::Loading => {
+            let line = Rect::new(inner.x, mid.round(), inner.width, 1.0);
+            fill(ui, line.intersect(area), color.with_alpha(BASELINE_ALPHA));
+        }
+        WaveLook::Columns { first, values } => {
+            let first = i64::from(*first);
+            let from = ((inner.x - area.x).ceil() as i64).max(0).max(first);
+            let to = ((inner.right() - area.x).floor() as i64)
+                .min(area.width.floor() as i64)
+                .min(first + values.len() as i64);
+            let flush = |ui: &mut Ui, run: Option<Run>| {
+                if let Some((start, end, top, bottom)) = run {
+                    let bar = Rect::new(
+                        area.x + start as f32,
+                        top,
+                        (end - start) as f32,
+                        bottom - top,
+                    );
+                    fill(ui, bar.intersect(area), color);
+                }
+            };
+            let mut run: Option<Run> = None;
+            for column in from..to {
+                let Some((min, max)) = values[(column - first) as usize] else {
+                    flush(ui, run.take());
+                    continue;
+                };
+                let (low, high) = (unit(min).min(unit(max)), unit(min).max(unit(max)));
+                let top = (mid - high * half).round();
+                let bottom = (mid - low * half).round().max(top + 1.0);
+                run = match run.take() {
+                    Some((start, end, t, b)) if end == column && t == top && b == bottom => {
+                        Some((start, column + 1, t, b))
+                    }
+                    previous => {
+                        flush(ui, previous);
+                        Some((column, column + 1, top, bottom))
+                    }
+                };
+            }
+            flush(ui, run);
+        }
+    }
+}
+
+fn label(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, visible: Rect) {
+    if visible.width < MIN_CLIP_LABEL_PX || !f.text {
+        return;
+    }
+    let name = one_line(&clip.name);
+    let text = match clip.look {
+        ClipLook::Normal => name,
+        ClipLook::Missing => format!("{name}{MISSING_SUFFIX}"),
+    };
+    let (scene, system) = ui.parts();
+    let layout = system.truncated(&text, TEXT_11, visible.width - 2.0 * SPACE_1);
+    let y = rect.y + 1.0;
+    if y >= f.area.y && y + layout.height() <= f.area.bottom() {
+        let at = Point::new((visible.x + SPACE_1).round(), y.round());
+        system.draw(scene, &layout, at, TEXT_PRIMARY);
+    }
+}
+
+pub(super) fn draw(ui: &mut Ui, f: &Frame, overlaps: &Overlaps, output: &mut ArrangementOutput) {
+    for clip in &f.view.clips {
+        if !is_drawn(clip, f.view.tracks.len()) || !f.tracks.contains(&clip.track) {
+            continue;
+        }
+        let color = f.view.tracks[clip.track].color;
+        let left = f.x(clip.start).round();
+        let right = f.x(clip.end).round().max(left + 1.0);
+        let rect = Rect::new(
+            left,
+            f.row_top(clip.track) + CLIP_INSET,
+            right - left,
+            TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET,
+        );
+        let visible = rect.intersect(f.area);
+        if visible.width <= 0.0 || visible.height <= 0.0 {
+            continue;
+        }
+        let (body, edge) = match clip.look {
+            ClipLook::Normal => (SHELL_BASE.mix(color, CLIP_FILL_MIX), color),
+            ClipLook::Missing => (MISSING_FILL, TEXT_DISABLED),
+        };
+        fill(ui, visible, body);
+        if clip.look == ClipLook::Normal {
+            wave(ui, f, clip, rect, color.mix(TEXT_PRIMARY, WAVE_MIX));
+        }
+        if clip.selected {
+            border(ui, rect, f.area, SELECTED_BORDER, ACCENT_SELECTION);
+        } else {
+            border(ui, rect, f.area, 1.0, edge);
+        }
+        label(ui, f, clip, rect, visible);
+        output.clips.push((clip.id, rect));
+    }
+    for &(track, start, end) in &overlaps.spans {
+        if !f.tracks.contains(&track) {
+            continue;
+        }
+        let (left, right) = (f.x(start).round(), f.x(end).round());
+        let row = Rect::new(
+            left,
+            f.row_top(track) + CLIP_INSET,
+            right - left,
+            TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET,
+        );
+        hatch(ui, row.intersect(f.area));
+    }
+}
+
+fn hatch(ui: &mut Ui, span: Rect) {
+    if span.width < MIN_HATCH_PX || span.height <= 0.0 {
+        return;
+    }
+    ui.push_clip(span);
+    let lines = ((span.width + span.height) / HATCH_SPACING).ceil() as usize + 1;
+    for index in 0..lines {
+        let x = span.x - span.height + index as f32 * HATCH_SPACING;
+        ui.scene().push(Command::Line {
+            from: Point::new(x, span.bottom()),
+            to: Point::new(x + span.height, span.y),
+            width: 1.0,
+            color: HATCH_LINE,
+        });
+    }
+    ui.pop_clip();
+}

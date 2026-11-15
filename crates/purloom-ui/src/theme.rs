@@ -50,6 +50,34 @@ pub const SLIDER_THUMB_BREADTH: f32 = 22.0;
 pub const ICON_SIZE: f32 = 12.0;
 pub const ICON_STROKE: f32 = 2.0;
 
+pub const TRACK_HEADER_WIDTH: f32 = 220.0;
+pub const RULER_HEIGHT: f32 = 28.0;
+pub const LOOP_BAR_HEIGHT: f32 = 10.0;
+pub const TRACK_ROW_HEIGHT: f32 = 72.0;
+pub const CLIP_INSET: f32 = 3.0;
+pub const CLIP_NAME_HEIGHT: f32 = 16.0;
+pub const ARRANGEMENT_BAR: f32 = 12.0;
+pub const MIN_CLIP_LABEL_PX: f32 = 28.0;
+pub const HATCH_SPACING: f32 = 7.0;
+pub const CLIP_FILL_MIX: f32 = 0.30;
+pub const WAVE_MIX: f32 = 0.45;
+pub const BASELINE_ALPHA: f32 = 0.5;
+
+const fn translucent(color: Color, alpha: f32) -> Color {
+    Color { a: alpha, ..color }
+}
+
+pub const GRID_LINE: Color = translucent(BORDER_SUBTLE, 0.7);
+pub const GRID_BAR_LINE: Color = translucent(BORDER_STRONG, 0.9);
+pub const RULER_BACKGROUND: Color = SURFACE_RAISED;
+pub const LOOP_FILL: Color = translucent(ACCENT_SELECTION, 0.28);
+pub const LOOP_EDGE: Color = ACCENT_SELECTION;
+pub const LOOP_FILL_OFF: Color = translucent(TEXT_DISABLED, 0.22);
+pub const LOOP_EDGE_OFF: Color = TEXT_DISABLED;
+pub const HATCH_LINE: Color = translucent(TEXT_PRIMARY, 0.32);
+pub const MISSING_FILL: Color = translucent(ACCENT_RECORD, 0.16);
+pub const PLAY_START_MARK: Color = TEXT_PRIMARY;
+
 pub const HOVER_SECONDS: f32 = 0.12;
 pub const PRESS_SECONDS: f32 = 0.08;
 
