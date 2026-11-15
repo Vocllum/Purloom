@@ -735,6 +735,32 @@ fn a_press_after_a_silent_return_is_not_cancelled_by_the_loss_that_came_before_i
 }
 
 #[test]
+fn a_press_on_the_widget_the_loss_just_cancelled_is_dropped_in_that_frame_and_starts_in_the_next() {
+    let id = WidgetId::new("only");
+    let area = Rect::new(0.0, 0.0, 50.0, 50.0);
+    let mut ui = Ui::new(TextSystem::bundled());
+    let frame = |ui: &mut Ui, now: f64, events: &[Event]| {
+        ui.begin_frame(100, 100, now, events);
+        let seen = ui.interact(id, area);
+        ui.end_frame();
+        seen
+    };
+    frame(&mut ui, 0.0, &[]);
+    let events = play(vec![
+        moved(10.0, 10.0),
+        press(Left),
+        leave(),
+        enter(),
+        moved(12.0, 10.0),
+        press(Left),
+    ]);
+    let same = frame(&mut ui, 0.016, &events);
+    assert!(same.pressed && same.cancelled && !same.active);
+    let next = frame(&mut ui, 0.5, &play(vec![press(Left)]));
+    assert!(next.pressed && next.active && !next.cancelled);
+}
+
+#[test]
 fn the_cursor_icons_map_to_winit_cursors() {
     let rows = [
         (CursorIcon::Default, WinitCursor::Default),
