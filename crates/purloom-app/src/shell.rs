@@ -84,11 +84,8 @@ struct Shell {
 impl Shell {
     fn pull_input(&mut self) {
         let queued = self.events.len();
-        let lost = self.translator.flush(&mut self.events);
-        if lost {
-            self.ui.capture_lost();
-        }
-        if lost || self.events.len() > queued {
+        self.translator.flush(&mut self.events);
+        if self.events.len() > queued {
             self.last_input = Instant::now();
             self.dirty = true;
         }

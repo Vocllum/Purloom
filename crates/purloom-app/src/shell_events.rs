@@ -140,7 +140,6 @@ pub struct Translator {
     left_while_held: bool,
     composing: bool,
     events: Vec<Event>,
-    capture_lost: bool,
 }
 
 impl Default for Translator {
@@ -159,7 +158,6 @@ impl Translator {
             left_while_held: false,
             composing: false,
             events: Vec::new(),
-            capture_lost: false,
         }
     }
 
@@ -175,7 +173,7 @@ impl Translator {
             WindowEvent::CursorEntered { .. } => {
                 if std::mem::take(&mut self.left_while_held) && self.held.contains(&true) {
                     self.held = [false; 3];
-                    self.capture_lost = true;
+                    self.events.push(Event::Focus(false));
                 }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -219,9 +217,8 @@ impl Translator {
         }
     }
 
-    pub fn flush(&mut self, out: &mut Vec<Event>) -> bool {
+    pub fn flush(&mut self, out: &mut Vec<Event>) {
         out.append(&mut self.events);
-        std::mem::take(&mut self.capture_lost)
     }
 
     fn moved(&mut self, x: f64, y: f64) {

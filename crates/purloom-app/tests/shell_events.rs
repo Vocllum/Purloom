@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use purloom_app::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Pacing, Translator};
-use purloom_gfx::{rasterize, Color, Point, Scene};
+use purloom_gfx::{rasterize, Color, Point, Rect, Scene};
 use purloom_ui::theme::SHELL_BASE;
-use purloom_ui::{Button, CursorIcon, Event, ImeEvent, Key, Modifiers, TextSystem, Ui};
+use purloom_ui::{Button, CursorIcon, Event, ImeEvent, Key, Modifiers, TextSystem, Ui, WidgetId};
 use winit::dpi::PhysicalPosition;
 use winit::event::MouseButton::{Back, Forward, Left, Middle, Other, Right};
 use winit::event::{DeviceId, ElementState, Ime, Modifiers as WinitModifiers, MouseButton};
@@ -25,25 +25,24 @@ enum Step {
 
 use Step::{Flush, Keyboard, Scale, Synthetic, Win};
 
-fn run(translator: &mut Translator, step: Step, out: &mut Vec<Event>) -> bool {
+fn run(translator: &mut Translator, step: Step, out: &mut Vec<Event>) {
     match step {
         Win(event) => translator.window_event(&event),
         Keyboard(input) => translator.key(&input, false),
         Synthetic(input) => translator.key(&input, true),
         Scale(scale) => translator.set_scale(scale),
-        Flush => return translator.flush(out),
+        Flush => translator.flush(out),
     }
-    false
 }
 
-fn play(steps: Vec<Step>) -> (Vec<Event>, bool) {
+fn play(steps: Vec<Step>) -> Vec<Event> {
     let mut translator = Translator::new();
-    let (mut events, mut lost) = (Vec::new(), false);
+    let mut events = Vec::new();
     for step in steps {
-        lost |= run(&mut translator, step, &mut events);
+        run(&mut translator, step, &mut events);
     }
-    lost |= translator.flush(&mut events);
-    (events, lost)
+    translator.flush(&mut events);
+    events
 }
 
 fn moved(x: f64, y: f64) -> Step {
@@ -165,7 +164,7 @@ fn typed(text: &str) -> KeyInput {
 }
 
 fn key_of(input: KeyInput) -> Key {
-    match play(vec![Keyboard(input)]).0.as_slice() {
+    match play(vec![Keyboard(input)]).as_slice() {
         [Event::Key { key, .. }, ..] => *key,
         other => panic!("no key event in {other:?}"),
     }
@@ -197,12 +196,11 @@ fn the_three_buttons_map_to_the_primary_shorthand_or_the_spelled_out_events() {
         ),
     ];
     for (button, pressed, released) in rows {
-        let (events, lost) = play(vec![moved(30.0, 20.0), press(button), release(button)]);
+        let events = play(vec![moved(30.0, 20.0), press(button), release(button)]);
         assert_eq!(events, [Event::PointerMoved(here), pressed, released]);
-        assert!(!lost, "{button:?}");
     }
     for button in [Back, Forward, Other(9)] {
-        assert!(play(vec![press(button), release(button)]).0.is_empty());
+        assert!(play(vec![press(button), release(button)]).is_empty());
     }
 }
 
@@ -213,14 +211,14 @@ fn positions_are_divided_by_the_scale_and_only_finite_ones_and_valid_scales_coun
         (2.0, (30.0, 20.0), (15.0, 10.0)),
         (1.5, (30.0, 45.0), (20.0, 30.0)),
     ] {
-        let (events, _) = play(vec![Scale(scale), moved(x, y), press(Left)]);
+        let events = play(vec![Scale(scale), moved(x, y), press(Left)]);
         assert_eq!(
             events,
             [Event::PointerMoved(at(lx, ly)), down(at(lx, ly), none)]
         );
     }
     for bad in [f64::NAN, 0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
-        let (events, _) = play(vec![Scale(2.0), Scale(bad), moved(30.0, 20.0)]);
+        let events = play(vec![Scale(2.0), Scale(bad), moved(30.0, 20.0)]);
         assert_eq!(events, [Event::PointerMoved(at(15.0, 10.0))], "scale {bad}");
     }
     for (x, y) in [
@@ -229,7 +227,7 @@ fn positions_are_divided_by_the_scale_and_only_finite_ones_and_valid_scales_coun
         (f64::NEG_INFINITY, 0.0),
         (1e300, 1.0),
     ] {
-        let (events, _) = play(vec![moved(10.0, 12.0), moved(x, y), press(Left)]);
+        let events = play(vec![moved(10.0, 12.0), moved(x, y), press(Left)]);
         let here = at(10.0, 12.0);
         assert_eq!(
             events,
@@ -252,7 +250,7 @@ fn both_axes_of_a_wheel_turn_share_one_event_in_lines() {
         (pixels(f64::NEG_INFINITY, f64::NAN), 0.0, 0.0),
     ];
     for (delta, dx, dy) in rows {
-        let (events, _) = play(vec![moved(4.0, 8.0), scroll(delta)]);
+        let events = play(vec![moved(4.0, 8.0), scroll(delta)]);
         let expected = [
             Event::PointerMoved(at(4.0, 8.0)),
             wheel(at(4.0, 8.0), dx, dy, none),
@@ -265,7 +263,7 @@ fn both_axes_of_a_wheel_turn_share_one_event_in_lines() {
         (2.0, Delta::LineDelta(1.0, -2.0), 1.0, -2.0),
     ];
     for (scale, delta, dx, dy) in scaled_rows {
-        let (events, _) = play(vec![Scale(scale), scroll(delta)]);
+        let events = play(vec![Scale(scale), scroll(delta)]);
         let expected = [wheel(at(0.0, 0.0), dx, dy, none)];
         assert_eq!(events, expected, "{delta:?} at {scale}");
     }
@@ -304,7 +302,7 @@ fn modifier_state_is_reported_and_carried_by_presses_wheels_and_keys() {
             wheel(o, 0.0, 1.0, m),
             key_event(Key::A, true, false, m),
         ];
-        assert_eq!(play(steps).0, expected, "{state:?}");
+        assert_eq!(play(steps), expected, "{state:?}");
     }
 }
 
@@ -434,7 +432,7 @@ fn a_key_without_a_variant_is_other_with_the_platform_scancode_of_its_physical_k
             ..chars("a", "a", C::KeyA)
         };
         let expected = key_event(Key::A, pressed, repeat, Modifiers::default());
-        assert_eq!(play(vec![Keyboard(key)]).0, [expected]);
+        assert_eq!(play(vec![Keyboard(key)]), [expected]);
     }
 }
 
@@ -486,11 +484,11 @@ fn text_follows_a_press_unless_a_shortcut_a_control_character_or_a_composition_i
         ("no text", none, chars("a", "a", C::KeyA), ""),
     ];
     for (name, modifiers, key, expected) in rows {
-        let (events, _) = play(vec![mods(modifiers), Keyboard(key)]);
+        let events = play(vec![mods(modifiers), Keyboard(key)]);
         assert_eq!(texts(&events), expected, "{name}");
         assert_eq!(events.len(), 2 + expected.len().min(1), "{name}");
     }
-    let (events, _) = play(vec![Keyboard(typed("a"))]);
+    let events = play(vec![Keyboard(typed("a"))]);
     let key = key_event(Key::A, true, false, Modifiers::default());
     assert_eq!(events, [key, Event::Text("a".into())]);
 }
@@ -514,7 +512,7 @@ fn synthetic_keys_that_winit_replays_queue_neither_a_key_nor_text() {
         Event::Text("b".into()),
         key_event(Key::B, false, false, none),
     ];
-    assert_eq!(play(steps).0, expected);
+    assert_eq!(play(steps), expected);
 }
 
 #[test]
@@ -540,7 +538,7 @@ fn the_four_ime_states_map_one_to_one_and_text_waits_only_while_a_preedit_is_ope
         ImeEvent::Commit("你好".to_owned()),
         ImeEvent::Disabled,
     ];
-    assert_eq!(play(steps).0, expected.map(Event::Ime));
+    assert_eq!(play(steps), expected.map(Event::Ime));
     let rows = [
         ("open", vec![preedit("n")], 0),
         ("cleared", vec![preedit("n"), preedit("")], 1),
@@ -550,7 +548,7 @@ fn the_four_ime_states_map_one_to_one_and_text_waits_only_while_a_preedit_is_ope
     ];
     for (name, mut steps, expected) in rows {
         steps.push(Keyboard(typed("a")));
-        assert_eq!(texts(&play(steps).0).len(), expected, "{name}");
+        assert_eq!(texts(&play(steps)).len(), expected, "{name}");
     }
 }
 
@@ -596,13 +594,13 @@ fn the_files_of_one_drag_merge_into_one_event_and_a_cancel_stands_alone() {
         ),
     ];
     for (steps, expected) in rows {
-        assert_eq!(play(steps).0, expected);
+        assert_eq!(play(steps), expected);
     }
 }
 
 #[test]
 fn focus_changes_keep_their_place_among_the_events() {
-    let (events, lost) = play(vec![
+    let events = play(vec![
         moved(1.0, 1.0),
         focus(false),
         moved(2.0, 2.0),
@@ -618,64 +616,122 @@ fn focus_changes_keep_their_place_among_the_events() {
             Event::Focus(true)
         ]
     );
-    assert!(!lost);
 }
 
 #[test]
-fn a_pointer_that_comes_back_silent_with_a_button_down_reports_a_lost_capture() {
+fn a_pointer_that_comes_back_silent_with_a_button_down_queues_a_loss_where_it_came_back() {
+    let none = Modifiers::default();
+    let origin = at(0.0, 0.0);
+    let pressed = |button| match button {
+        Left => down(origin, none),
+        Right => spelled(Button::Secondary, origin, none),
+        _ => spelled(Button::Middle, origin, none),
+    };
+    let up = Event::PointerReleased { at: origin };
+    let (gone, lost) = (Event::PointerLeft, Event::Focus(false));
     let rows = [
-        ("silent return", vec![press(Left), leave(), enter()], true),
+        (
+            "silent return",
+            vec![press(Left), leave(), enter()],
+            vec![pressed(Left), gone.clone(), lost.clone()],
+        ),
         (
             "captured drag",
             vec![press(Left), leave(), moved(-20.0, 5.0), enter()],
-            false,
+            vec![
+                pressed(Left),
+                gone.clone(),
+                Event::PointerMoved(at(-20.0, 5.0)),
+            ],
         ),
         (
             "released first",
             vec![press(Left), release(Left), leave(), enter()],
-            false,
+            vec![pressed(Left), up.clone(), gone.clone()],
         ),
         (
             "released outside",
             vec![press(Left), leave(), release(Left), enter()],
-            false,
+            vec![pressed(Left), gone.clone(), up.clone()],
         ),
         (
             "focus lost outside",
             vec![press(Left), leave(), focus(false), enter()],
-            false,
+            vec![pressed(Left), gone.clone(), lost.clone()],
         ),
-        ("secondary", vec![press(Right), leave(), enter()], true),
-        ("middle", vec![press(Middle), leave(), enter()], true),
+        (
+            "secondary",
+            vec![press(Right), leave(), enter()],
+            vec![pressed(Right), gone.clone(), lost.clone()],
+        ),
+        (
+            "middle",
+            vec![press(Middle), leave(), enter()],
+            vec![pressed(Middle), gone.clone(), lost.clone()],
+        ),
         (
             "one of two",
             vec![press(Left), press(Right), release(Left), leave(), enter()],
-            true,
+            vec![
+                pressed(Left),
+                pressed(Right),
+                up.clone(),
+                gone.clone(),
+                lost.clone(),
+            ],
         ),
         (
             "focus loss first",
             vec![press(Left), focus(false), leave(), enter()],
-            false,
+            vec![pressed(Left), lost.clone(), gone.clone()],
         ),
-        ("no leave", vec![press(Left), enter()], false),
-        ("ignored button", vec![press(Back), leave(), enter()], false),
+        ("no leave", vec![press(Left), enter()], vec![pressed(Left)]),
+        (
+            "ignored button",
+            vec![press(Back), leave(), enter()],
+            vec![gone.clone()],
+        ),
     ];
     for (name, steps, expected) in rows {
-        assert_eq!(play(steps).1, expected, "{name}");
+        assert_eq!(play(steps), expected, "{name}");
     }
     let mut translator = Translator::new();
     let mut out = Vec::new();
-    for step in [press(Left), leave(), enter()] {
+    for step in [press(Left), leave(), enter(), Flush, Flush] {
         run(&mut translator, step, &mut out);
     }
-    assert!(run(&mut translator, Flush, &mut out));
-    assert!(!run(&mut translator, Flush, &mut out));
-    for step in [leave(), enter()] {
+    for step in [leave(), enter(), Flush] {
         run(&mut translator, step, &mut out);
     }
-    assert!(!run(&mut translator, Flush, &mut out));
-    let pressed = down(at(0.0, 0.0), Modifiers::default());
-    assert_eq!(out, [pressed, Event::PointerLeft, Event::PointerLeft]);
+    assert_eq!(out, [pressed(Left), gone.clone(), lost, gone]);
+}
+
+#[test]
+fn a_press_after_a_silent_return_is_not_cancelled_by_the_loss_that_came_before_it() {
+    let (first, second) = (WidgetId::new("first"), WidgetId::new("second"));
+    let (left, right) = (
+        Rect::new(0.0, 0.0, 50.0, 50.0),
+        Rect::new(60.0, 0.0, 50.0, 50.0),
+    );
+    let mut ui = Ui::new(TextSystem::bundled());
+    let frame = |ui: &mut Ui, now: f64, events: &[Event]| {
+        ui.begin_frame(200, 100, now, events);
+        let seen = (ui.interact(first, left), ui.interact(second, right));
+        ui.end_frame();
+        seen
+    };
+    frame(&mut ui, 0.0, &[]);
+    let events = play(vec![
+        moved(10.0, 10.0),
+        press(Left),
+        leave(),
+        enter(),
+        moved(70.0, 10.0),
+        press(Left),
+    ]);
+    let (old, new) = frame(&mut ui, 0.016, &events);
+    assert!(old.pressed && old.cancelled && !old.active);
+    assert!(new.pressed && new.active && !new.cancelled);
 }
 
 #[test]
