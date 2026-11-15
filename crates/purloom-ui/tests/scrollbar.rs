@@ -389,6 +389,14 @@ fn a_cancel_puts_back_the_offset_of_the_latest_press_not_of_the_first() {
 }
 
 #[test]
+fn a_cancel_after_a_release_and_a_press_in_one_frame_puts_back_the_offset_the_frame_began_with() {
+    walks(
+        "down100 move124 | move130 up130 down130 move140 | lose",
+        &[384.0, 448.0, 384.0],
+    );
+}
+
+#[test]
 fn a_page_that_cancels_the_grab_starts_from_the_offset_clamped_to_the_current_range() {
     for axis in AXES {
         let mut bar = Bar::new(axis, 700.0);
