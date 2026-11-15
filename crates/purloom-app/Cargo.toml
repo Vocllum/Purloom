@@ -11,8 +11,6 @@ purloom-core = { path = "../purloom-core" }
 purloom-engine = { path = "../purloom-engine" }
 purloom-gfx = { path = "../purloom-gfx" }
 purloom-ui = { path = "../purloom-ui" }
-
-[target.'cfg(windows)'.dependencies]
 softbuffer = "0.4"
 winit = "0.30"
 
