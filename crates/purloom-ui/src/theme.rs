@@ -42,6 +42,14 @@ pub const CONTROL_COMPACT: f32 = 24.0;
 pub const CONTROL_STANDARD: f32 = 28.0;
 pub const CONTROL_PRIMARY: f32 = 32.0;
 
+pub const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+pub const SCROLLBAR_INSET: f32 = 2.0;
+pub const SLIDER_SLOT: f32 = 4.0;
+pub const SLIDER_THUMB_LENGTH: f32 = 10.0;
+pub const SLIDER_THUMB_BREADTH: f32 = 22.0;
+pub const ICON_SIZE: f32 = 12.0;
+pub const ICON_STROKE: f32 = 2.0;
+
 pub const HOVER_SECONDS: f32 = 0.12;
 pub const PRESS_SECONDS: f32 = 0.08;
 
