@@ -323,6 +323,14 @@ fn spaced(mut marks: Vec<RulerMark>, scale: f64, gap: f64) -> Vec<RulerMark> {
         .collect()
 }
 
+fn naive_stride(length: i64, scale: f64) -> i64 {
+    let mut stride = 1;
+    while length as f64 * scale * (stride as f64) < 48.0 {
+        stride *= 2;
+    }
+    stride
+}
+
 fn label_thinned(mut marks: Vec<RulerMark>, scale: f64) -> Vec<RulerMark> {
     let mut order: Vec<usize> = (0..marks.len())
         .filter(|&i| marks[i].label.is_some())
@@ -368,12 +376,14 @@ fn expected_ruler(meters: &[MeterEntry], view: Viewport) -> Vec<RulerMark> {
     for &(start, number, beat, length, end) in &bars {
         let step = naive_step(beat, length, view.scale);
         let wide = label_step(beat, length, view.scale);
+        let stride = naive_stride(length, view.scale);
         let mut at = start;
         while at < end {
             let in_bar = (at - start) / beat + 1;
             let named = beat as f64 * view.scale >= 48.0;
             if shown(at) && in_bar == 1 {
-                marks.push(mark(at, RulerLevel::Bar, Some(number.to_string())));
+                let label = ((number - 1) % stride == 0).then(|| number.to_string());
+                marks.push(mark(at, RulerLevel::Bar, label));
             } else if shown(at) {
                 let label = named.then(|| format!("{number}.{in_bar}"));
                 marks.push(mark(at, RulerLevel::Beat, label));
@@ -616,6 +626,91 @@ fn a_bar_or_beat_mark_replaces_the_tick_that_crowds_it() {
     }
     let two = ruler(vp(4500.0, 2.0), 1200.0, &CUT);
     assert!(two.contains(&beat) && two.iter().any(|item| item.tick == 4800));
+}
+
+#[test]
+fn a_tick_that_a_beat_and_a_bar_in_a_chain_would_replace_stays_when_the_bar_is_far_enough() {
+    let meters = [m(0, 4, 960), m(3841, 4, 960), m(4802, 4, 960)];
+    let marks = ruler(vp(4700.0, 1.2), 200.0, &meters);
+    let near: Vec<(i64, RulerLevel)> = marks
+        .iter()
+        .filter(|item| (4770..=4830).contains(&item.tick))
+        .map(|item| (item.tick, item.level))
+        .collect();
+    let (tick, bar) = (RulerLevel::Tick, RulerLevel::Bar);
+    let want = [(4770, tick), (4785, tick), (4800, tick), (4802, bar)];
+    assert_eq!(near, [&want[..], &[(4815, tick), (4830, tick)]].concat());
+}
+
+#[test]
+fn marks_exactly_two_pixels_apart_both_stay() {
+    let meters = [m(0, 4, 960), m(3844, 4, 960)];
+    let marks = ruler(vp(4700.0, 0.5), 200.0, &meters);
+    let near: Vec<&RulerMark> = marks
+        .iter()
+        .filter(|item| (4770..=4830).contains(&item.tick))
+        .collect();
+    let beat = mark(4804, RulerLevel::Beat, Some("3.2".to_owned()));
+    let tick = |at| mark(at, RulerLevel::Tick, None);
+    assert_eq!(near, [&tick(4770), &tick(4800), &beat, &tick(4830)]);
+}
+
+fn bar_labels(meters: &[MeterEntry], left: f64, scale: f64) -> Vec<String> {
+    let marks = ruler(vp(left, scale), 400.0, meters);
+    let bars = marks
+        .into_iter()
+        .filter(|item| item.level == RulerLevel::Bar);
+    bars.filter_map(|item| item.label).collect()
+}
+
+#[test]
+fn bars_narrower_than_48_pixels_are_numbered_by_absolute_bar_number_whatever_the_view() {
+    let quarter = [m(0, 1, 960)];
+    for left in [0.0, 960.0, 1920.0, 6720.0] {
+        let labels = bar_labels(&quarter, left, 0.03);
+        let odd = labels
+            .iter()
+            .all(|text| text.parse::<u32>().unwrap() % 2 == 1);
+        assert!(odd && labels.len() >= 6, "{left}: {labels:?}");
+    }
+    assert_eq!(bar_labels(&quarter, 0.0, 0.03)[..4], ["1", "3", "5", "7"]);
+    assert_eq!(bar_labels(&quarter, 960.0, 0.03)[..3], ["3", "5", "7"]);
+    assert_eq!(bar_labels(&quarter, 0.0, 0.0249)[..3], ["1", "5", "9"]);
+    assert_eq!(bar_labels(&quarter, 0.0, 0.025)[..3], ["1", "3", "5"]);
+    let wide = [m(0, 1, 768)];
+    assert_eq!(bar_labels(&wide, 0.0, 0.0625)[..4], ["1", "2", "3", "4"]);
+}
+
+#[test]
+fn labels_stay_where_they_are_when_the_view_scrolls() {
+    let mut rng = SplitMix64(0x5EED_0090);
+    for meters in [
+        &[m(0, 1, 960)][..],
+        &[m(0, 1, 480)][..],
+        &FOUR_FOUR[..],
+        &UNALIGNED[..],
+        &CUT[..],
+    ] {
+        for _ in 0..150 {
+            let scale = rng.log(0.02, 0.4);
+            let first = (rng.unit() * 40_000.0).floor();
+            let second = first + (rng.unit() * 3000.0).floor();
+            let inside = |left: f64| -> Vec<RulerMark> {
+                let pixel = |tick: i64| (tick as f64 - left) * scale;
+                let marks = ruler(vp(left, scale), 1000.0, meters);
+                marks
+                    .into_iter()
+                    .filter(|item| (60.0..=940.0).contains(&pixel(item.tick)))
+                    .collect()
+            };
+            let (a, b) = (inside(first), inside(second));
+            for item in &a {
+                if let Some(other) = b.iter().find(|other| other.tick == item.tick) {
+                    assert_eq!(item, other, "{meters:?} {scale} {first} {second}");
+                }
+            }
+        }
+    }
 }
 
 fn random_meters(rng: &mut SplitMix64) -> Vec<MeterEntry> {

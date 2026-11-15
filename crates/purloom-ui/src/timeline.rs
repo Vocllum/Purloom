@@ -249,30 +249,6 @@ pub struct RulerMark {
     pub label: Option<String>,
 }
 
-struct Marks {
-    list: Vec<RulerMark>,
-    scale: f64,
-    gap: f64,
-}
-
-impl Marks {
-    fn push(&mut self, tick: i64, level: RulerLevel, label: impl FnOnce() -> Option<String>) {
-        if let Some(last) = self.list.last() {
-            if (tick - last.tick) as f64 * self.scale < self.gap {
-                if level >= last.level {
-                    return;
-                }
-                self.list.pop();
-            }
-        }
-        self.list.push(RulerMark {
-            tick,
-            level,
-            label: label(),
-        });
-    }
-}
-
 pub fn ruler(view: Viewport, width_px: f64, meters: &[MeterEntry]) -> Vec<RulerMark> {
     let view = view.sane();
     let lo = view.left.ceil() as i64;
@@ -288,55 +264,81 @@ pub fn ruler(view: Viewport, width_px: f64, meters: &[MeterEntry]) -> Vec<RulerM
     let beat = visible.iter().map(|span| span.beat).min();
     let beat_px = beat.unwrap_or(DEFAULT_BEAT) as f64 * view.scale;
     let bars_only = beat_px < BEAT_DETAIL_PX;
-    let mut marks = Marks {
-        list: Vec::new(),
-        scale: view.scale,
-        gap: if bars_only { MIN_LABEL_PX } else { MIN_MARK_PX },
-    };
+    let mut marks = Vec::new();
     if bars_only {
-        bar_marks(&mut marks, visible, (lo, hi));
+        bar_marks(&mut marks, visible, (lo, hi), view.scale);
     } else {
-        beat_marks(&mut marks, visible, (lo, hi), beat_px >= TICK_DETAIL_PX);
-        thin_labels(&mut marks.list, view.scale);
+        beat_marks(
+            &mut marks,
+            visible,
+            (lo, hi),
+            view.scale,
+            beat_px >= TICK_DETAIL_PX,
+        );
     }
-    marks.list
+    let gap = if bars_only { MIN_LABEL_PX } else { MIN_MARK_PX };
+    let items: Vec<(RulerLevel, i64)> = marks.iter().map(|mark| (mark.level, mark.tick)).collect();
+    let mut kept = keep_apart(&items, view.scale, gap).into_iter();
+    marks.retain(|_| kept.next().unwrap_or(false));
+    if !bars_only {
+        thin_labels(&mut marks, view.scale);
+    }
+    marks
 }
 
-fn thin_labels(marks: &mut [RulerMark], scale: f64) {
-    let mut kept: Vec<i64> = Vec::new();
+fn keep_apart(items: &[(RulerLevel, i64)], scale: f64, gap: f64) -> Vec<bool> {
+    let mut kept = vec![false; items.len()];
+    let mut placed: Vec<i64> = Vec::new();
     for level in [RulerLevel::Bar, RulerLevel::Beat, RulerLevel::Tick] {
         let mut added: Vec<i64> = Vec::new();
-        let labelled = marks
-            .iter_mut()
-            .filter(|mark| mark.level == level && mark.label.is_some());
-        for mark in labelled {
-            let split = kept.partition_point(|&tick| tick < mark.tick);
+        for (index, &(_, tick)) in items.iter().enumerate().filter(|(_, item)| item.0 == level) {
+            let split = placed.partition_point(|&other| other < tick);
             let near = [
-                split.checked_sub(1).map(|index| kept[index]),
-                kept.get(split).copied(),
+                split.checked_sub(1).map(|before| placed[before]),
+                placed.get(split).copied(),
                 added.last().copied(),
             ];
             let crowded = near
                 .into_iter()
                 .flatten()
-                .any(|tick| (mark.tick - tick).abs() as f64 * scale < MIN_LABEL_PX);
-            if crowded {
-                mark.label = None;
-            } else {
-                added.push(mark.tick);
+                .any(|other| (tick - other).abs() as f64 * scale < gap);
+            if !crowded {
+                kept[index] = true;
+                added.push(tick);
             }
         }
-        kept.extend(added);
-        kept.sort_unstable();
+        placed.extend(added);
+        placed.sort_unstable();
+    }
+    kept
+}
+
+fn thin_labels(marks: &mut [RulerMark], scale: f64) {
+    let labelled: Vec<usize> = (0..marks.len())
+        .filter(|&index| marks[index].label.is_some())
+        .collect();
+    let items: Vec<(RulerLevel, i64)> = labelled
+        .iter()
+        .map(|&index| (marks[index].level, marks[index].tick))
+        .collect();
+    for (&index, keep) in labelled.iter().zip(keep_apart(&items, scale, MIN_LABEL_PX)) {
+        if !keep {
+            marks[index].label = None;
+        }
     }
 }
 
-fn bar_marks(marks: &mut Marks, visible: &[Span], (lo, hi): (i64, i64)) {
-    let bar_px = visible.iter().map(|span| span.bar).min().unwrap_or(1) as f64 * marks.scale;
+fn bar_stride(bar_ticks: i64, scale: f64) -> i128 {
     let mut stride = 1_i128;
-    while bar_px * (stride as f64) < MIN_LABEL_PX && stride < 1 << 62 {
+    while bar_ticks as f64 * scale * (stride as f64) < MIN_LABEL_PX && stride < 1 << 62 {
         stride *= 2;
     }
+    stride
+}
+
+fn bar_marks(marks: &mut Vec<RulerMark>, visible: &[Span], (lo, hi): (i64, i64), scale: f64) {
+    let shortest = visible.iter().map(|span| span.bar).min().unwrap_or(1);
+    let stride = bar_stride(shortest, scale);
     for span in visible {
         let bar = i128::from(span.bar);
         let first = (i128::from(lo.max(span.start) - span.start) + bar - 1) / bar;
@@ -344,43 +346,56 @@ fn bar_marks(marks: &mut Marks, visible: &[Span], (lo, hi): (i64, i64)) {
         let mut index = first + (stride - phase) % stride;
         let last = i128::from(hi.min(span.end - 1));
         while i128::from(span.start) + index * bar <= last {
-            let tick = (i128::from(span.start) + index * bar) as i64;
-            marks.push(tick, RulerLevel::Bar, || {
-                Some((span.first_bar + index).to_string())
+            marks.push(RulerMark {
+                tick: (i128::from(span.start) + index * bar) as i64,
+                level: RulerLevel::Bar,
+                label: Some((span.first_bar + index).to_string()),
             });
             index += stride;
         }
     }
 }
 
-fn beat_marks(marks: &mut Marks, visible: &[Span], (lo, hi): (i64, i64), ticks: bool) {
-    let scale = marks.scale;
+fn beat_marks(
+    marks: &mut Vec<RulerMark>,
+    visible: &[Span],
+    (lo, hi): (i64, i64),
+    scale: f64,
+    ticks: bool,
+) {
     for span in visible {
         let (beat, beats) = (i128::from(span.beat), i128::from(span.beats));
         let step = i128::from(adaptive_step(span.beat, span.bar, scale));
         let wide = label_step(span.beat, span.bar, scale).map(i128::from);
+        let stride = bar_stride(span.bar, scale);
         let last = i128::from(hi.min(span.end - 1));
         let mut index = i128::from(lo.max(span.start) - span.start) / beat;
         while i128::from(span.start) + index * beat <= last {
             let at = i128::from(span.start) + index * beat;
             let (bar, in_bar) = (span.first_bar + index / beats, index % beats + 1);
             if at >= i128::from(lo) {
-                if in_bar == 1 {
-                    marks.push(at as i64, RulerLevel::Bar, || Some(bar.to_string()));
+                let (level, label) = if in_bar == 1 {
+                    let numbered = (bar - 1).rem_euclid(stride) == 0;
+                    (RulerLevel::Bar, numbered.then(|| bar.to_string()))
                 } else {
                     let named = span.beat as f64 * scale >= MIN_LABEL_PX;
-                    marks.push(at as i64, RulerLevel::Beat, || {
-                        named.then(|| format!("{bar}.{in_bar}"))
-                    });
-                }
+                    (RulerLevel::Beat, named.then(|| format!("{bar}.{in_bar}")))
+                };
+                marks.push(RulerMark {
+                    tick: at as i64,
+                    level,
+                    label,
+                });
             }
             let next = (at + beat).min(i128::from(span.end));
             let mut tick = (at / step + 1) * step;
             while ticks && tick < next && tick <= last {
                 if tick >= i128::from(lo) {
                     let named = wide.is_some_and(|wide| tick % wide == 0);
-                    marks.push(tick as i64, RulerLevel::Tick, || {
-                        named.then(|| format!("{bar}.{in_bar}.{}", tick - at + 1))
+                    marks.push(RulerMark {
+                        tick: tick as i64,
+                        level: RulerLevel::Tick,
+                        label: named.then(|| format!("{bar}.{in_bar}.{}", tick - at + 1)),
                     });
                 }
                 tick += step;
