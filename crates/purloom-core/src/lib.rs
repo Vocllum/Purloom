@@ -21,7 +21,7 @@ pub use diagnostics::IndexStats;
 pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use model::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Project, Track, TrackId, TrackMix,
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,
     DEFAULT_PREFERRED_SAMPLE_RATE, MAX_ASSET_RATES, MAX_CHANNELS, MAX_DEVICES_PER_TRACK, MAX_GAIN,
     MAX_PARAMS_PER_DEVICE, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE,
 };

@@ -41,6 +41,7 @@ fn v0_fields_map_to_the_documented_v1_values() {
     let project = open_from_string(V0_GOLDEN).unwrap();
     assert_eq!(project.preferred_sample_rate(), 48_000);
     assert_eq!(project.next_id(), 4);
+    assert_eq!(project.loop_range(), None);
     assert_eq!(project.tempo_map().changes().count(), 1);
     assert_eq!(project.tempo_map().tempo_at(Tick(0)).milli_bpm(), 120_000);
     assert_eq!(project.meter_map().entries().len(), 1);

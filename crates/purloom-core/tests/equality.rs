@@ -4,8 +4,8 @@ mod open;
 
 use open::open_from_string;
 use purloom_core::{
-    save_to_string, AssetId, ClipId, Command, Meter, MeterMap, ModuleKind, Project, Tempo,
-    TempoMap, Tick, TrackId, TrackMix,
+    save_to_string, AssetId, ClipId, Command, LoopRange, Meter, MeterMap, ModuleKind, Project,
+    Tempo, TempoMap, Tick, TrackId, TrackMix,
 };
 
 type Change = fn(&mut Project);
@@ -27,7 +27,7 @@ fn build() -> Project {
 #[test]
 fn equality_sees_every_logical_field() {
     assert!(build() == build());
-    let changes: [(&str, Change); 14] = [
+    let changes: [(&str, Change); 15] = [
         ("an unused asset removed", |project| {
             project
                 .apply(Command::RemoveAsset { id: AssetId(5) })
@@ -108,6 +108,14 @@ fn equality_sees_every_logical_field() {
                 .apply(Command::SetMeterMap {
                     meter_map: MeterMap::new(&[(Tick(0), Meter::new(3, 4).unwrap())]).unwrap(),
                 })
+                .unwrap();
+        }),
+        ("the loop range", |project| {
+            project
+                .apply(Command::SetLoopRange(Some(LoopRange {
+                    start: Tick(0),
+                    end: Tick(960),
+                })))
                 .unwrap();
         }),
         ("the clip's source range", |project| {

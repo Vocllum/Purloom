@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::model::{validate_mix, validate_param_value};
 use crate::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, MeterMap,
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, MeterMap,
     ModuleKind, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId, TrackMix,
 };
 
@@ -63,6 +63,7 @@ pub enum Command {
     SetMeterMap {
         meter_map: MeterMap,
     },
+    SetLoopRange(Option<LoopRange>),
     AddDevice {
         track: TrackId,
         position: usize,
@@ -171,6 +172,7 @@ enum Edit {
     SetMeterMap {
         meter_map: MeterMap,
     },
+    SetLoopRange(Option<LoopRange>),
     RestoreDevice {
         track: TrackId,
         position: usize,
@@ -325,6 +327,7 @@ impl Edit {
             Self::SetMeterMap { meter_map } => Self::SetMeterMap {
                 meter_map: project.set_meter_map(meter_map.clone()),
             },
+            Self::SetLoopRange(range) => Self::SetLoopRange(project.set_loop_range(*range)?),
             Self::RestoreDevice {
                 track,
                 position,
@@ -535,6 +538,10 @@ impl Project {
                     Edit::SetMeterMap { meter_map },
                     Edit::SetMeterMap { meter_map: old },
                 )
+            }
+            Command::SetLoopRange(range) => {
+                let old = self.set_loop_range(range)?;
+                step(Edit::SetLoopRange(range), Edit::SetLoopRange(old))
             }
             Command::AddDevice {
                 track,

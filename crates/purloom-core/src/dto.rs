@@ -5,13 +5,13 @@ use serde_json::{Map, Value};
 
 use crate::index::Placed;
 use crate::model::{
-    check_unique_paths, validate_asset, validate_mix, validate_param_value, validate_params,
-    validate_preferred_rate, RateViews, MAX_ASSET_RATES, MAX_DEVICES_PER_TRACK,
+    check_unique_paths, validate_asset, validate_loop_range, validate_mix, validate_param_value,
+    validate_params, validate_preferred_rate, RateViews, MAX_ASSET_RATES, MAX_DEVICES_PER_TRACK,
 };
 use crate::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, Meter, MeterMap,
-    ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
-    MAX_TEMPO_CHANGES,
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, Meter,
+    MeterMap, ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId,
+    TrackMix, MAX_TEMPO_CHANGES,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,9 +24,18 @@ pub(crate) struct FileV1 {
     pub(crate) next_id: u64,
     pub(crate) tempo_map: TempoMapDto,
     pub(crate) meter_map: Vec<MeterChangeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) loop_range: Option<LoopRangeDto>,
     pub(crate) assets: Vec<AssetDto>,
     pub(crate) tracks: Vec<TrackDto>,
     pub(crate) clips: Vec<ClipDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LoopRangeDto {
+    pub(crate) start: i64,
+    pub(crate) end: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -101,7 +110,7 @@ pub(crate) struct ClipDto {
     pub(crate) source_frames: i64,
 }
 
-const ROOT_KEYS: [&str; 10] = [
+const ROOT_KEYS: [&str; 11] = [
     "format",
     "version",
     "min_reader",
@@ -109,6 +118,7 @@ const ROOT_KEYS: [&str; 10] = [
     "next_id",
     "tempo_map",
     "meter_map",
+    "loop_range",
     "assets",
     "tracks",
     "clips",
@@ -116,6 +126,7 @@ const ROOT_KEYS: [&str; 10] = [
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
 const METER_CHANGE_KEYS: [&str; 3] = ["tick", "numerator", "denominator"];
+const LOOP_RANGE_KEYS: [&str; 2] = ["start", "end"];
 const ASSET_KEYS: [&str; 6] = [
     "id",
     "rel_path",
@@ -163,6 +174,9 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
         prune_all(tempo_map.get_mut("changes"), &TEMPO_CHANGE_KEYS);
     }
     prune_all(root.get_mut("meter_map"), &METER_CHANGE_KEYS);
+    if let Some(range) = root.get_mut("loop_range") {
+        retain_keys(range, &LOOP_RANGE_KEYS);
+    }
     prune_all(root.get_mut("assets"), &ASSET_KEYS);
     for track in items(root.get_mut("tracks")) {
         if let Some(track) = retain_keys(track, &TRACK_KEYS) {
@@ -194,6 +208,10 @@ impl FileV1 {
                     denominator: meter.denominator(),
                 })
                 .collect(),
+            loop_range: project.loop_range.map(|range| LoopRangeDto {
+                start: range.start.0,
+                end: range.end.0,
+            }),
             assets: project
                 .assets
                 .values()
@@ -230,6 +248,7 @@ impl FileV1 {
         check_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
+        let loop_range = self.loop_range.map(build_loop_range).transpose()?;
         let mut assets = BTreeMap::new();
         let mut rates = BTreeSet::new();
         for dto in self.assets {
@@ -261,6 +280,7 @@ impl FileV1 {
             next_id: self.next_id,
             tempo_map,
             meter_map,
+            loop_range,
             assets,
             index: tracks
                 .iter()
@@ -362,6 +382,13 @@ fn build_meter_map(entries: &[MeterChangeDto]) -> Result<MeterMap> {
     MeterMap::new(&entries)
 }
 
+fn build_loop_range(dto: LoopRangeDto) -> Result<LoopRange> {
+    validate_loop_range(LoopRange {
+        start: Tick(dto.start),
+        end: Tick(dto.end),
+    })
+}
+
 fn track_dto(track: &Track) -> TrackDto {
     TrackDto {
         id: track.id.0,
@@ -449,6 +476,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(project.tempo_map.changes().count(), 1);
+        project
+            .set_loop_range(Some(LoopRange {
+                start: Tick(0),
+                end: Tick(10),
+            }))
+            .unwrap();
         serde_json::to_value(FileV1::from_project(&project, "purloom-project", 1)).unwrap()
     }
 
@@ -486,6 +519,7 @@ mod tests {
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
         expect(&value["meter_map"][0], &METER_CHANGE_KEYS);
+        expect(&value["loop_range"], &LOOP_RANGE_KEYS);
         expect(&value["assets"][0], &ASSET_KEYS);
         expect(&value["tracks"][0], &TRACK_KEYS);
         expect(&value["tracks"][0]["mix"], &MIX_KEYS);
@@ -501,6 +535,7 @@ mod tests {
         value["extra"] = extra.clone();
         value["tempo_map"]["extra"] = extra.clone();
         value["meter_map"][0]["extra"] = extra.clone();
+        value["loop_range"]["extra"] = extra.clone();
         value["assets"][0]["extra"] = extra.clone();
         value["tracks"][0]["extra"] = extra.clone();
         value["tracks"][0]["mix"]["extra"] = extra.clone();
