@@ -9,7 +9,7 @@ pub enum Size {
     Fill(f32),
 }
 
-fn coordinate(value: f32) -> f32 {
+pub(crate) fn coordinate(value: f32) -> f32 {
     if value.is_nan() {
         0.0
     } else {
@@ -17,7 +17,7 @@ fn coordinate(value: f32) -> f32 {
     }
 }
 
-fn extent(value: f32) -> f32 {
+pub(crate) fn extent(value: f32) -> f32 {
     if value.is_nan() {
         0.0
     } else {
@@ -25,7 +25,7 @@ fn extent(value: f32) -> f32 {
     }
 }
 
-fn tidy(rect: Rect) -> Rect {
+pub(crate) fn tidy(rect: Rect) -> Rect {
     Rect::new(
         coordinate(rect.x),
         coordinate(rect.y),

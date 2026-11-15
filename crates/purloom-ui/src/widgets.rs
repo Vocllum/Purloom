@@ -2,14 +2,18 @@ use std::f32::consts::PI;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use crate::layout::{inset, split_bottom, split_top};
+use crate::layout::{extent, inset, split_bottom, split_top, tidy};
 use crate::theme::{
     ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, HOVER_SECONDS,
-    PRESS_SECONDS, RADIUS_CONTROL, RADIUS_PANEL, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET,
-    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_PRIMARY,
-    TEXT_SECONDARY, TRACK_INSTRUMENTS,
+    ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL,
+    RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SLIDER_SLOT, SLIDER_THUMB_BREADTH, SLIDER_THUMB_LENGTH,
+    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_15,
+    TEXT_PRIMARY, TEXT_SECONDARY, TRACK_INSTRUMENTS,
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
+
+mod scrollbar;
+pub use scrollbar::{offset_at, thumb_span, wheel_offset, Axis, Scroll, SCROLL_LINE_PIXELS};
 
 pub const KNOB_DRAG_PIXELS: f32 = 200.0;
 pub const WHEEL_STEP: f32 = 0.01;
@@ -18,6 +22,7 @@ pub const METER_FLOOR_DB: f32 = -60.0;
 pub const METER_CEILING_DB: f32 = 6.0;
 const DIAL_START: f32 = 0.75 * PI;
 const DIAL_SWEEP: f32 = 1.5 * PI;
+const GLYPH_REACH: f32 = 1.0e6;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
 
@@ -47,7 +52,7 @@ pub struct Response {
     pub drag_ended: bool,
     /// Press abandoned by lost focus or pointer capture; the caller can end or roll back its undo group.
     pub drag_cancelled: bool,
-    /// New normalized value in 0..=1.
+    /// New value: normalized 0..=1 for dials, faders and sliders, pixels for a scrollbar offset.
     pub changed: Option<f32>,
 }
 
@@ -87,6 +92,28 @@ pub struct Fader<'a> {
     pub color: Color,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slider {
+    pub value: f32,
+    pub default: f32,
+    /// Fills from the centre, for pan-like parameters.
+    pub bipolar: bool,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Stop,
+    Plus,
+    Minus,
+    Close,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+}
+
 pub fn dial_angle(value: f32) -> f32 {
     DIAL_START + value.clamp(0.0, 1.0) * DIAL_SWEEP
 }
@@ -108,11 +135,17 @@ fn snapped(rect: Rect) -> Rect {
     )
 }
 
-fn adjust(value: f32, interaction: &Interaction, drag_pixels: f32, default: f32) -> Option<f32> {
+fn adjust(
+    value: f32,
+    interaction: &Interaction,
+    increase: f32,
+    drag_pixels: f32,
+    default: f32,
+) -> Option<f32> {
     let mut next = if interaction.double_clicked {
         default
     } else {
-        value - interaction.drag.y / drag_pixels
+        value + increase / drag_pixels
     };
     next += interaction.wheel
         * if interaction.modifiers.shift {
@@ -227,6 +260,57 @@ impl Ui {
         Response::from(interaction)
     }
 
+    pub fn icon_button(&mut self, id: WidgetId, rect: Rect, icon: Icon) -> Response {
+        let rect = tidy(rect);
+        let interaction = self.interact(id, rect);
+        let (hover, press) = self.feedback(id, &interaction);
+        let rect = snapped(rect);
+        let top = RAISED_TOP
+            .mix(SURFACE_HOVER, hover)
+            .mix(SHELL_INSET, 0.03 * press);
+        let bottom = RAISED_BOTTOM
+            .mix(SURFACE_HOVER, hover)
+            .mix(SHELL_INSET, 0.03 * press);
+        raised(self.scene(), rect, top, bottom);
+        let side = ICON_SIZE.min(rect.width).min(rect.height);
+        let sink = press.round().min(rect.height - side);
+        let square = Rect::new(
+            (rect.x + (rect.width - side) / 2.0).floor(),
+            (rect.y + (rect.height - side) / 2.0).floor() + sink,
+            side,
+            side,
+        );
+        let center = square.center();
+        let width = ICON_STROKE.min(side);
+        let reach = (side - width) / 2.0;
+        match icon {
+            Icon::Play => self.glyph_icon(center, "\u{25B6}"),
+            Icon::ArrowUp => self.glyph_icon(center, "\u{2191}"),
+            Icon::ArrowDown => self.glyph_icon(center, "\u{2193}"),
+            Icon::ArrowLeft => self.glyph_icon(center, "\u{2190}"),
+            Icon::ArrowRight => self.glyph_icon(center, "\u{2192}"),
+            Icon::Stop => self.scene().push(Command::Rect {
+                rect: square,
+                radius: RADIUS_MARK,
+                color: TEXT_PRIMARY,
+            }),
+            Icon::Plus => {
+                let scene = self.scene();
+                scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0)));
+                scene.push(stroke(center, width, (0.0, -reach), (0.0, reach)));
+            }
+            Icon::Minus => self
+                .scene()
+                .push(stroke(center, width, (-reach, 0.0), (reach, 0.0))),
+            Icon::Close => {
+                let scene = self.scene();
+                scene.push(stroke(center, width, (-reach, -reach), (reach, reach)));
+                scene.push(stroke(center, width, (-reach, reach), (reach, -reach)));
+            }
+        }
+        Response::from(interaction)
+    }
+
     pub fn toggle(&mut self, id: WidgetId, rect: Rect, label: &str, on: bool) -> Response {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
@@ -274,7 +358,13 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, _) = self.feedback(id, &interaction);
         let mut response = Response::from(interaction);
-        response.changed = adjust(knob.value, &interaction, KNOB_DRAG_PIXELS, knob.default);
+        response.changed = adjust(
+            knob.value,
+            &interaction,
+            -interaction.drag.y,
+            KNOB_DRAG_PIXELS,
+            knob.default,
+        );
         let value = response.changed.unwrap_or(knob.value);
 
         let line = TEXT_11.line_height;
@@ -371,6 +461,7 @@ impl Ui {
         response.changed = adjust(
             fader.value,
             &interaction,
+            -interaction.drag.y,
             track_area.height.max(1.0),
             fader.default,
         );
@@ -425,6 +516,69 @@ impl Ui {
         response
     }
 
+    pub fn slider(&mut self, id: WidgetId, rect: Rect, slider: &Slider) -> Response {
+        let rect = tidy(rect);
+        let interaction = self.interact(id, rect);
+        let (hover, _) = self.feedback(id, &interaction);
+        let thumb_length = SLIDER_THUMB_LENGTH.min(rect.width);
+        let track = inset(rect, thumb_length / 2.0, 0.0);
+        let slot_height = SLIDER_SLOT.min(rect.height);
+        let slot = snapped(Rect::new(
+            track.x,
+            track.center().y - slot_height / 2.0,
+            track.width,
+            slot_height,
+        ));
+        let value = extent(slider.value).min(1.0);
+        let (drag, travel) = (interaction.drag.x, slot.width.max(1.0));
+        let step = adjust(value, &interaction, drag, travel, slider.default);
+        let mut response = Response::from(interaction);
+        response.changed = step.filter(|next| !next.is_nan());
+        let shown = response.changed.unwrap_or(value);
+        let level = slot.x + shown * slot.width;
+        let origin = slot.x + f32::from(slider.bipolar) * slot.width / 2.0;
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect: slot,
+            radius: RADIUS_MARK,
+            color: SHELL_INSET,
+        });
+        scene.push(Command::Rect {
+            rect: Rect::new(
+                origin.min(level),
+                slot.y,
+                (level - origin).abs(),
+                slot.height,
+            ),
+            radius: RADIUS_MARK,
+            color: slider.color,
+        });
+        let breadth = SLIDER_THUMB_BREADTH.min(rect.height);
+        let thumb = snapped(Rect::new(
+            level - thumb_length / 2.0,
+            rect.center().y - breadth / 2.0,
+            thumb_length,
+            breadth,
+        ));
+        raised(
+            scene,
+            thumb,
+            RAISED_TOP.mix(SURFACE_HOVER, hover),
+            RAISED_BOTTOM.mix(SURFACE_HOVER, hover),
+        );
+        scene.push(Command::Rect {
+            rect: Rect::new(
+                thumb.center().x - 0.5,
+                thumb.y + thumb.width / 2.0,
+                1.0,
+                (thumb.height - thumb.width).max(0.0),
+            ),
+            radius: 0.0,
+            color: TEXT_SECONDARY,
+        });
+        response
+    }
+
     /// Stereo peak meter; levels in dBFS.
     pub fn meter(&mut self, rect: Rect, levels_db: [f32; 2]) {
         let rect = snapped(rect);
@@ -463,6 +617,20 @@ impl Ui {
         }
     }
 
+    fn glyph_icon(&mut self, center: Point, glyph: &str) {
+        let (scene, system) = self.parts();
+        let layout = system.layout(glyph, TEXT_15, None);
+        let origin = Point::new(
+            (center.x - layout.width() / 2.0)
+                .round()
+                .clamp(-GLYPH_REACH, GLYPH_REACH),
+            (center.y - layout.height() / 2.0)
+                .round()
+                .clamp(-GLYPH_REACH, GLYPH_REACH),
+        );
+        system.draw(scene, &layout, origin, TEXT_PRIMARY);
+    }
+
     fn feedback(&mut self, id: WidgetId, interaction: &Interaction) -> (f32, f32) {
         let hover_target = if interaction.hovered { 1.0 } else { 0.0 };
         let press_target = if interaction.active { 1.0 } else { 0.0 };
@@ -470,6 +638,15 @@ impl Ui {
             self.ease(id, HOVER_CHANNEL, hover_target, HOVER_SECONDS),
             self.ease(id, PRESS_CHANNEL, press_target, PRESS_SECONDS),
         )
+    }
+}
+
+fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32)) -> Command {
+    Command::Line {
+        from: Point::new(center.x + from.0, center.y + from.1),
+        to: Point::new(center.x + to.0, center.y + to.1),
+        width,
+        color: TEXT_PRIMARY,
     }
 }
 
