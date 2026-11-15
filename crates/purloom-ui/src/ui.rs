@@ -43,6 +43,12 @@ struct LastPress {
     button: Button,
 }
 
+struct Layer {
+    scene: Scene,
+    regions: Vec<(WidgetId, Rect)>,
+    clips: Vec<Rect>,
+}
+
 /// Resolves input against the previous frame's hit regions.
 pub struct Ui {
     text: TextSystem,
@@ -50,14 +56,19 @@ pub struct Ui {
     scale: f32,
     now: Option<f64>,
     elapsed: f32,
+    events: Vec<Event>,
     pointer: Option<Point>,
     modifiers: Modifiers,
+    focus: Option<WidgetId>,
+    overtaken: Vec<WidgetId>,
     active: Option<(WidgetId, Button)>,
     lost: Vec<(WidgetId, Button)>,
     loss_requested: bool,
     hover: Option<WidgetId>,
     last_press: Option<LastPress>,
     clips: Vec<Rect>,
+    parked: Layer,
+    overlay_depth: usize,
     cursor: CursorIcon,
     shown: Vec<(WidgetId, Rect)>,
     building: Vec<(WidgetId, Rect)>,
@@ -74,14 +85,23 @@ impl Ui {
             scale: 1.0,
             now: None,
             elapsed: 0.0,
+            events: Vec::new(),
             pointer: None,
             modifiers: Modifiers::default(),
+            focus: None,
+            overtaken: Vec::new(),
             active: None,
             lost: Vec::new(),
             loss_requested: false,
             hover: None,
             last_press: None,
             clips: Vec::new(),
+            parked: Layer {
+                scene: Scene::new(1, 1, SHELL_BASE),
+                regions: Vec::new(),
+                clips: Vec::new(),
+            },
+            overlay_depth: 0,
             cursor: CursorIcon::Default,
             shown: Vec::new(),
             building: Vec::new(),
@@ -101,20 +121,28 @@ impl Ui {
     /// `width` and `height` are logical pixels; `now` is in seconds and must not decrease.
     pub fn begin_frame(&mut self, width: u32, height: u32, now: f64, events: &[Event]) {
         let device = |logical: u32| (logical as f32 * self.scale).ceil() as u32;
-        self.scene = Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
+        let fresh = || Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
+        self.scene = fresh();
+        self.parked.scene = fresh();
         self.elapsed = self
             .now
             .map_or(0.0, |previous| (now - previous).max(0.0) as f32);
         self.now = Some(now);
         self.building.clear();
+        self.parked.regions.clear();
         self.interactions.clear();
         self.wheels.clear();
         self.clips.clear();
+        self.parked.clips.clear();
         self.cursor = CursorIcon::Default;
         let requested = std::mem::take(&mut self.loss_requested).then_some(Event::Focus(false));
-        for event in events.iter().chain(&requested) {
+        self.events.clear();
+        self.events.extend(events.iter().cloned().chain(requested));
+        let applied = std::mem::take(&mut self.events);
+        for event in &applied {
             self.apply(event);
         }
+        self.events = applied;
         while let Some((id, button)) = self.lost.pop() {
             self.wheels.remove(&id);
             let interaction = self.entry(id, button);
@@ -134,8 +162,64 @@ impl Ui {
     }
 
     pub fn end_frame(&mut self) -> Scene {
+        self.overtaken.clear();
+        if self.overlay_depth > 0 {
+            self.close_overlay();
+        }
+        self.close_clips();
+        self.building.append(&mut self.parked.regions);
+        let overlay = std::mem::replace(&mut self.parked.scene, Scene::new(1, 1, SHELL_BASE));
+        for command in overlay.commands() {
+            self.scene.push(command.clone());
+        }
         std::mem::swap(&mut self.shown, &mut self.building);
         std::mem::replace(&mut self.scene, Scene::new(1, 1, SHELL_BASE))
+    }
+
+    /// The events `begin_frame` applied this frame, a `Focus(false)` from `capture_lost` last.
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    /// Takes the focus now, also for widgets drawn later in this frame, unless a later press of the frame overtook the press of `id`.
+    pub fn focus(&mut self, id: WidgetId) {
+        if !self.overtaken.contains(&id) {
+            self.focus = Some(id);
+        }
+    }
+
+    pub fn blur(&mut self) {
+        self.focus = None;
+    }
+
+    pub fn focused(&self) -> Option<WidgetId> {
+        self.focus
+    }
+
+    pub fn has_focus(&self, id: WidgetId) -> bool {
+        self.focus == Some(id)
+    }
+
+    /// True while some widget holds the keyboard focus.
+    pub fn wants_keyboard(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// Draws and registers hit regions above the whole frame until the matching `end_overlay`.
+    pub fn begin_overlay(&mut self) {
+        self.overlay_depth += 1;
+        if self.overlay_depth == 1 {
+            self.swap_layers();
+        }
+    }
+
+    /// Ends the innermost open overlay; with none open it does nothing.
+    pub fn end_overlay(&mut self) {
+        match self.overlay_depth {
+            0 => {}
+            1 => self.close_overlay(),
+            _ => self.overlay_depth -= 1,
+        }
     }
 
     pub fn scene(&mut self) -> &mut Scene {
@@ -233,6 +317,24 @@ impl Ui {
         }
     }
 
+    fn swap_layers(&mut self) {
+        std::mem::swap(&mut self.scene, &mut self.parked.scene);
+        std::mem::swap(&mut self.building, &mut self.parked.regions);
+        std::mem::swap(&mut self.clips, &mut self.parked.clips);
+    }
+
+    fn close_clips(&mut self) {
+        while !self.clips.is_empty() {
+            self.pop_clip();
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        self.close_clips();
+        self.swap_layers();
+        self.overlay_depth = 0;
+    }
+
     fn topmost(&self, at: Point) -> Option<WidgetId> {
         self.shown
             .iter()
@@ -259,6 +361,16 @@ impl Ui {
         self.pointer = Some(at);
     }
 
+    fn overtake(&mut self, target: Option<WidgetId>) {
+        self.overtaken.clear();
+        self.overtaken.extend(
+            self.interactions
+                .iter()
+                .filter(|((id, _), hit)| hit.pressed && Some(*id) != target)
+                .map(|((id, _), _)| *id),
+        );
+    }
+
     fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.move_to(at);
@@ -270,6 +382,10 @@ impl Ui {
         if target.is_some_and(|id| self.lost.contains(&(id, button))) {
             return;
         }
+        if self.focus != target {
+            self.focus = None;
+        }
+        self.overtake(target);
         let now = self.now.unwrap_or_default();
         let repeated = self.last_press.as_ref().is_some_and(|last| {
             last.target == target
