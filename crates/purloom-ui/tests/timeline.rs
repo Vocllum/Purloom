@@ -323,6 +323,23 @@ fn spaced(mut marks: Vec<RulerMark>, scale: f64, gap: f64) -> Vec<RulerMark> {
         .collect()
 }
 
+fn label_thinned(mut marks: Vec<RulerMark>, scale: f64) -> Vec<RulerMark> {
+    let mut order: Vec<usize> = (0..marks.len())
+        .filter(|&i| marks[i].label.is_some())
+        .collect();
+    order.sort_by_key(|&i| (marks[i].level, marks[i].tick));
+    let mut kept: Vec<usize> = Vec::new();
+    for i in order {
+        let crowded = |j: &usize| (marks[i].tick - marks[*j].tick).abs() as f64 * scale < 48.0;
+        if kept.iter().any(crowded) {
+            marks[i].label = None;
+        } else {
+            kept.push(i);
+        }
+    }
+    marks
+}
+
 fn expected_ruler(meters: &[MeterEntry], view: Viewport) -> Vec<RulerMark> {
     let (lo, hi) = bounds(view);
     let shown = |tick: i64| (lo..=hi).contains(&tick);
@@ -373,7 +390,15 @@ fn expected_ruler(meters: &[MeterEntry], view: Viewport) -> Vec<RulerMark> {
             at += beat;
         }
     }
-    spaced(marks, view.scale, 2.0)
+    label_thinned(spaced(marks, view.scale, 2.0), view.scale)
+}
+
+fn assert_labels_apart(marks: &[RulerMark], view: Viewport) {
+    let labelled: Vec<&RulerMark> = marks.iter().filter(|item| item.label.is_some()).collect();
+    for pair in labelled.windows(2) {
+        let apart = (pair[1].tick - pair[0].tick) as f64 * view.scale;
+        assert!(apart >= 48.0, "{view:?}: {pair:?}");
+    }
 }
 
 fn assert_ordered(marks: &[RulerMark], view: Viewport) {
@@ -396,6 +421,7 @@ fn the_ruler_matches_a_bar_by_bar_walk_and_its_marks_strictly_increase() {
             let view = vp(left, rng.log(0.0004, MAX_SCALE));
             let marks = ruler(view, WIDTH, meters);
             assert_ordered(&marks, view);
+            assert_labels_apart(&marks, view);
             assert_eq!(marks, expected_ruler(meters, view), "{view:?}");
         }
     }
@@ -476,11 +502,45 @@ fn tick_labels_sit_on_multiples_of_the_label_step_counted_from_tick_zero() {
     assert_eq!(four[0].1, "1.1.31");
     let shifted = labelled_ticks(&UNALIGNED, 5000.0, 0.5);
     let texts: Vec<_> = shifted[..8].iter().map(|item| item.1.as_str()).collect();
-    let first = ["3.1.41", "3.1.161", "3.1.281", "3.1.401"];
-    let second = ["3.2.41", "3.2.161", "3.2.281", "3.2.401"];
+    let first = ["3.1.161", "3.1.281", "3.2.161", "3.2.281"];
+    let second = ["3.3.161", "3.3.281", "4.1.161", "4.1.281"];
     assert_eq!(texts, [first, second].concat());
     let ticks: Vec<i64> = shifted[..8].iter().map(|item| item.0).collect();
-    assert_eq!(ticks, [5040, 5160, 5280, 5400, 5520, 5640, 5760, 5880]);
+    assert_eq!(ticks, [5160, 5280, 5640, 5760, 6120, 6240, 6600, 6720]);
+}
+
+#[test]
+fn a_label_gives_way_to_a_label_of_a_higher_level_within_48_pixels() {
+    let marks = ruler(vp(5000.0, 0.5), WIDTH, &UNALIGNED);
+    let at = |tick: i64| marks.iter().find(|item| item.tick == tick).unwrap();
+    let text = |value: &str| Some(value.to_owned());
+    assert_eq!(at(5000), &mark(5000, RulerLevel::Bar, text("3")));
+    assert_eq!(at(5480), &mark(5480, RulerLevel::Beat, text("3.2")));
+    assert_eq!(at(5160), &mark(5160, RulerLevel::Tick, text("3.1.161")));
+    for tick in [5040, 5400, 5520, 5880, 6000, 6360] {
+        assert_eq!(at(tick), &mark(tick, RulerLevel::Tick, None), "{tick}");
+    }
+    let cut = [m(0, 4, 960), m(4850, 3, 480)];
+    let marks = ruler(vp(3800.0, 0.5), WIDTH, &cut);
+    let at = |tick: i64| marks.iter().find(|item| item.tick == tick).unwrap();
+    assert_eq!(at(4800), &mark(4800, RulerLevel::Beat, None));
+    assert_eq!(at(4850), &mark(4850, RulerLevel::Bar, text("3")));
+    let short = [m(0, 4, 960), m(3900, 3, 480)];
+    let marks = ruler(vp(3800.0, 0.5), WIDTH, &short);
+    let at = |tick: i64| marks.iter().find(|item| item.tick == tick).unwrap();
+    assert_eq!(at(3840), &mark(3840, RulerLevel::Bar, text("2")));
+    assert_eq!(at(3900), &mark(3900, RulerLevel::Bar, None));
+}
+
+#[test]
+fn labels_exactly_48_pixels_apart_are_all_kept() {
+    let meters = [m(0, 4, 768)];
+    let ticks: Vec<i64> = labelled_ticks(&meters, 0.0, 0.5)
+        .iter()
+        .map(|item| item.0)
+        .collect();
+    assert_eq!(ticks[..9], [96, 192, 288, 384, 480, 576, 672, 864, 960]);
+    assert_eq!(labelled_ticks(&meters, 0.0, 0.5)[0].1, "1.1.97");
 }
 
 #[test]
@@ -500,7 +560,7 @@ fn the_ticks_of_a_beat_without_a_label_step_carry_no_label() {
 }
 
 #[test]
-fn tick_labels_never_crowd_and_every_beat_with_room_has_one() {
+fn tick_labels_never_crowd_and_every_whole_beat_on_the_label_step_has_one() {
     let mut rng = SplitMix64(0x5EED_0070);
     for meters in LISTS {
         for _ in 0..200 {
@@ -520,7 +580,7 @@ fn tick_labels_never_crowd_and_every_beat_with_room_has_one() {
                 let wide = label_step(beat, length, scale);
                 for at in (start..end).step_by(beat as usize) {
                     let stop = (at + beat).min(end);
-                    let room = wide.is_some_and(|wide| stop - at > wide);
+                    let room = wide.is_some_and(|wide| stop - at == beat && at % wide == 0);
                     let here = labelled.iter().any(|item| item.0 > at && item.0 < stop);
                     assert!(here || !room || at < lo || stop > hi + 1, "{view:?} {at}");
                 }
@@ -586,6 +646,7 @@ fn ruler_marks_keep_their_distance_whatever_the_meter_list() {
         let bars_only = shortest as f64 * view.scale < 24.0;
         let marks = ruler(view, WIDTH, &meters);
         assert_eq!(marks, expected_ruler(&meters, view), "{view:?} {meters:?}");
+        assert_labels_apart(&marks, view);
         assert!(marks.len() as f64 <= WIDTH / 2.0 + 1.0, "{view:?}");
         for pair in marks.windows(2) {
             let apart = (pair[1].tick - pair[0].tick) as f64 * view.scale;

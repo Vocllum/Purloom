@@ -297,8 +297,38 @@ pub fn ruler(view: Viewport, width_px: f64, meters: &[MeterEntry]) -> Vec<RulerM
         bar_marks(&mut marks, visible, (lo, hi));
     } else {
         beat_marks(&mut marks, visible, (lo, hi), beat_px >= TICK_DETAIL_PX);
+        thin_labels(&mut marks.list, view.scale);
     }
     marks.list
+}
+
+fn thin_labels(marks: &mut [RulerMark], scale: f64) {
+    let mut kept: Vec<i64> = Vec::new();
+    for level in [RulerLevel::Bar, RulerLevel::Beat, RulerLevel::Tick] {
+        let mut added: Vec<i64> = Vec::new();
+        let labelled = marks
+            .iter_mut()
+            .filter(|mark| mark.level == level && mark.label.is_some());
+        for mark in labelled {
+            let split = kept.partition_point(|&tick| tick < mark.tick);
+            let near = [
+                split.checked_sub(1).map(|index| kept[index]),
+                kept.get(split).copied(),
+                added.last().copied(),
+            ];
+            let crowded = near
+                .into_iter()
+                .flatten()
+                .any(|tick| (mark.tick - tick).abs() as f64 * scale < MIN_LABEL_PX);
+            if crowded {
+                mark.label = None;
+            } else {
+                added.push(mark.tick);
+            }
+        }
+        kept.extend(added);
+        kept.sort_unstable();
+    }
 }
 
 fn bar_marks(marks: &mut Marks, visible: &[Span], (lo, hi): (i64, i64)) {
