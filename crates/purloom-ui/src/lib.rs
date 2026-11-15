@@ -2,6 +2,7 @@ mod input;
 pub mod layout;
 mod text;
 pub mod theme;
+pub mod timeline;
 mod ui;
 pub mod views;
 mod widgets;

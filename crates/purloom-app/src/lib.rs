@@ -13,6 +13,7 @@ mod sample;
 mod shell;
 mod sketch;
 mod snapshot;
+mod timeline_map;
 mod wav;
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
@@ -48,6 +49,7 @@ pub use sketch::{demo_sketch, Layer, Sketch};
 pub use snapshot::{
     render_device_chain, sample_chain, write_ui_snapshot, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH,
 };
+pub use timeline_map::{content_ticks, meters_for_ui, source_frame_at};
 pub use wav::encode_wav;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
