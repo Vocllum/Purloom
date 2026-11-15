@@ -15,6 +15,7 @@ mod sketch;
 mod snapshot;
 mod timeline_map;
 mod wav;
+mod waveforms;
 mod window;
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
@@ -51,6 +52,7 @@ pub use snapshot::{
 };
 pub use timeline_map::{content_ticks, meters_for_ui, source_frame_at};
 pub use wav::encode_wav;
+pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,3 +1,10 @@
+use std::fmt;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use crate::{Error, WavReader};
+
 pub const LEAF_FRAMES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,4 +132,39 @@ impl PyramidBuilder {
         self.current.fill(Peak::EMPTY);
         self.current_frames = 0;
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PyramidError {
+    Unreadable(String),
+    Empty,
+}
+
+impl fmt::Display for PyramidError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(reason) => write!(formatter, "cannot read the audio file: {reason}"),
+            Self::Empty => write!(formatter, "the audio file holds no frames"),
+        }
+    }
+}
+
+impl std::error::Error for PyramidError {}
+
+pub fn build_pyramid(path: &Path) -> Result<WaveformPyramid, PyramidError> {
+    let unreadable = |error: Error| PyramidError::Unreadable(error.to_string());
+    let file = File::open(path).map_err(|error| unreadable(error.into()))?;
+    let mut reader = WavReader::new(BufReader::new(file)).map_err(unreadable)?;
+    let mut builder = PyramidBuilder::new(reader.spec().channels);
+    reader
+        .stream(|chunk| {
+            builder.push(chunk);
+            Ok(())
+        })
+        .map_err(unreadable)?;
+    let pyramid = builder.finish();
+    if pyramid.frames() == 0 {
+        return Err(PyramidError::Empty);
+    }
+    Ok(pyramid)
 }

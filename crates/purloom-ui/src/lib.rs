@@ -5,6 +5,7 @@ pub mod theme;
 pub mod timeline;
 mod ui;
 pub mod views;
+pub mod waveform;
 mod widgets;
 
 pub use input::{Button, Event, ImeEvent, Key, Modifiers, WidgetId};
