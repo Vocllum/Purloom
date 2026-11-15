@@ -1,6 +1,7 @@
 mod audio;
 mod chain_state;
 mod compile;
+mod content;
 mod demo;
 mod export;
 mod midi_inputs;
@@ -17,6 +18,7 @@ mod timeline_map;
 mod wav;
 mod waveforms;
 mod window;
+mod workbench;
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 pub use audio::{backend_error, caps_from_ranges, event_for, CpalBackend};
@@ -30,6 +32,7 @@ pub use audio::{
 };
 pub use chain_state::apply_chain_action;
 pub use compile::compile;
+pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use midi_inputs::{
@@ -48,12 +51,18 @@ pub use sample::{
 pub use shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Pacing, Translator};
 pub use sketch::{demo_sketch, Layer, Sketch};
 pub use snapshot::{
-    render_device_chain, sample_chain, write_ui_snapshot, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH,
+    render_device_chain, render_workbench, sample_chain, snapshot_command, write_ui_snapshot,
+    SNAPSHOT_HEIGHT, SNAPSHOT_USAGE, SNAPSHOT_WIDTH,
 };
 pub use timeline_map::{content_ticks, meters_for_ui, source_frame_at};
 pub use wav::encode_wav;
 pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
+pub use workbench::{
+    arrangement_view, asset_name, content_of, display_text, key_action, key_actions, left_meter,
+    open_workbench, open_workbench_for_snapshot, track_color, window_title, KeyAction, ViewState,
+    WaveSource, Workbench, WorkbenchError,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

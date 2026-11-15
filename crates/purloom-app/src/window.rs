@@ -1,13 +1,16 @@
+use std::ffi::OsStr;
 use std::io::Write;
+use std::path::PathBuf;
 
 use crate::shell::run_window;
 
-pub const WINDOW_USAGE: &str = "usage: purloom window [--device-chain] [--frames N] [--exit]";
-const PROJECT_FOLDER: &str =
-    "a project folder is not supported yet: the window shows only the device chain view";
+pub const WINDOW_USAGE: &str =
+    "usage: purloom window [<project-folder>] [--device-chain] [--frames N] [--exit]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowArgs {
+    pub folder: Option<PathBuf>,
+    pub device_chain: bool,
     pub frames: Option<u32>,
     pub exit: bool,
 }
@@ -19,7 +22,8 @@ fn once(flag: &mut bool, token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_frames(value: &str) -> Result<u32, String> {
+fn parse_frames(value: &OsStr) -> Result<u32, String> {
+    let value = value.to_string_lossy();
     match value.parse::<u32>() {
         Ok(frames) if frames > 0 => Ok(frames),
         _ => Err(format!(
@@ -29,33 +33,52 @@ fn parse_frames(value: &str) -> Result<u32, String> {
     }
 }
 
-pub fn parse_window_args(args: &[String]) -> Result<WindowArgs, String> {
+pub fn parse_window_args(args: &[impl AsRef<OsStr>]) -> Result<WindowArgs, String> {
     let (mut frames, mut exit, mut device_chain) = (None, false, false);
-    let mut tokens = args.iter();
+    let mut folder: Option<PathBuf> = None;
+    let mut tokens = args.iter().map(|arg| -> &OsStr { arg.as_ref() });
     while let Some(token) = tokens.next() {
-        match token.as_str() {
-            "--device-chain" => once(&mut device_chain, token)?,
-            "--exit" => once(&mut exit, token)?,
-            "--frames" => {
+        match token.to_str() {
+            Some(flag @ "--device-chain") => once(&mut device_chain, flag)?,
+            Some(flag @ "--exit") => once(&mut exit, flag)?,
+            Some(flag @ "--frames") => {
                 let value = tokens
                     .next()
-                    .ok_or_else(|| format!("{token} needs a value"))?;
+                    .ok_or_else(|| format!("{flag} needs a value"))?;
                 if frames.replace(parse_frames(value)?).is_some() {
-                    return Err(format!("{token} is given twice"));
+                    return Err(format!("{flag} is given twice"));
                 }
             }
-            option if option.starts_with("--") => return Err(format!("unknown option {option}")),
-            _ => return Err(PROJECT_FOLDER.to_owned()),
+            Some(option) if option.starts_with('-') => {
+                return Err(format!("unknown option {option}"))
+            }
+            _ => {
+                if folder.replace(PathBuf::from(token)).is_some() {
+                    return Err("only one project folder".to_owned());
+                }
+            }
         }
+    }
+    if device_chain && folder.is_some() {
+        return Err("--device-chain and a project folder exclude each other".to_owned());
     }
     if exit && frames.is_none() {
         return Err("--exit needs --frames".to_owned());
     }
-    Ok(WindowArgs { frames, exit })
+    Ok(WindowArgs {
+        folder,
+        device_chain,
+        frames,
+        exit,
+    })
 }
 
 /// Runs `purloom window`; returns the process exit code: 0 closed, 1 could not open or draw, 2 usage.
-pub fn window_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+pub fn window_command(
+    args: &[impl AsRef<OsStr>],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
     let parsed = match parse_window_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {

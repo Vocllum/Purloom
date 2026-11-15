@@ -4,7 +4,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use purloom_gfx::{rasterize, Rect};
-use purloom_ui::views::DeviceChainView;
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -12,9 +11,10 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+use crate::content::{open_content, Content};
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Translator};
 use crate::window::WindowArgs;
-use crate::{apply_chain_action, sample_chain, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
+use crate::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 
 const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
 const MIN_WIDTH: u32 = 640;
@@ -33,6 +33,11 @@ impl std::error::Error for ShellError {}
 
 fn failure(error: impl fmt::Display) -> ShellError {
     ShellError(error.to_string())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UserEvent {
+    Wake,
 }
 
 struct Surface {
@@ -63,7 +68,7 @@ impl Surface {
 struct Shell {
     surface: Option<Surface>,
     ui: Ui,
-    view: DeviceChainView,
+    content: Content,
     translator: Translator,
     events: Vec<Event>,
     image: Vec<u32>,
@@ -95,6 +100,7 @@ impl Shell {
         self.dirty
             || self.frames_left > 0
             || self.ui.needs_frame()
+            || self.content.loading()
             || self.last_input.elapsed() < ANIMATION_WINDOW
     }
 
@@ -105,10 +111,7 @@ impl Shell {
         self.ui
             .begin_frame(width, height, self.started.elapsed().as_secs_f64(), &events);
         let area = Rect::new(0.0, 0.0, width as f32, height as f32);
-        let output = self.ui.device_chain(area, &self.view);
-        for action in output.actions {
-            apply_chain_action(&mut self.view, action);
-        }
+        self.content.draw(&mut self.ui, area, &events);
         let scene = self.ui.end_frame();
         self.fill = xrgb(scene.background());
         let image = rasterize(&scene).map_err(failure)?;
@@ -163,13 +166,13 @@ impl Shell {
     }
 }
 
-impl ApplicationHandler for Shell {
+impl ApplicationHandler<UserEvent> for Shell {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.surface.is_some() {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("Purloom Studio")
+            .with_title(self.content.title())
             .with_inner_size(LogicalSize::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let created = event_loop
@@ -194,6 +197,17 @@ impl ApplicationHandler for Shell {
             Err(error) => {
                 self.error = Some(error);
                 event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => {
+                self.dirty = true;
+                if let Some(surface) = &self.surface {
+                    surface.window.request_redraw();
+                }
             }
         }
     }
@@ -242,18 +256,26 @@ impl ApplicationHandler for Shell {
     }
 }
 
-fn create_event_loop() -> Result<EventLoop<()>, ShellError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(EventLoop::new))
+fn create_event_loop() -> Result<EventLoop<UserEvent>, ShellError> {
+    let build = || EventLoop::<UserEvent>::with_user_event().build();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
         .map_err(|_| failure("the window system could not be started"))?
         .map_err(failure)
 }
 
 pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
+    let mut content = open_content(args).map_err(failure)?;
     let event_loop = create_event_loop()?;
+    if let Content::Workbench(workbench) = &mut content {
+        let proxy = event_loop.create_proxy();
+        workbench.load_waveforms(move || {
+            let _ = proxy.send_event(UserEvent::Wake);
+        });
+    }
     let mut shell = Shell {
         surface: None,
         ui: Ui::new(TextSystem::with_system_fonts()),
-        view: sample_chain(),
+        content,
         translator: Translator::new(),
         events: Vec::new(),
         image: Vec::new(),

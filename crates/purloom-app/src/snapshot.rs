@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use purloom_gfx::{rasterize, Rect, Scene};
@@ -8,10 +10,13 @@ use purloom_ui::views::{
 };
 use purloom_ui::{TextSystem, Ui};
 
+use crate::workbench::{open_workbench_for_snapshot, Workbench};
 use crate::DemoError;
 
 pub const SNAPSHOT_WIDTH: u32 = 1_440;
 pub const SNAPSHOT_HEIGHT: u32 = 560;
+const ARRANGEMENT_SNAPSHOT_HEIGHT: u32 = 800;
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir> [--project <folder>]";
 
 fn param(label: &str, value: f32, display: &str) -> ParamView {
     ParamView {
@@ -188,4 +193,61 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
     let path = dir.join("device-chain.png");
     std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
     Ok(path)
+}
+
+pub fn render_workbench(workbench: &mut Workbench, width: u32, height: u32, scale: f32) -> Scene {
+    let mut ui = Ui::new(TextSystem::bundled());
+    ui.set_scale(scale);
+    ui.begin_frame(width, height, 0.0, &[]);
+    let area = Rect::new(0.0, 0.0, width as f32, height as f32);
+    workbench.draw(&mut ui, area, &[]);
+    ui.end_frame()
+}
+
+fn write_workbench_snapshot(dir: &Path, workbench: &mut Workbench) -> Result<PathBuf, DemoError> {
+    let scene = render_workbench(workbench, SNAPSHOT_WIDTH, ARRANGEMENT_SNAPSHOT_HEIGHT, 1.0);
+    let image = rasterize(&scene).map_err(DemoError::Raster)?;
+    let path = dir.join("arrangement.png");
+    std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
+    Ok(path)
+}
+
+fn write_pictures(
+    dir: &Path,
+    project: Option<&Path>,
+    stdout: &mut dyn Write,
+) -> Result<(), DemoError> {
+    let workbench = project.map(open_workbench_for_snapshot).transpose();
+    let mut workbench = workbench.map_err(DemoError::Workbench)?;
+    let path = write_ui_snapshot(dir)?;
+    let _ = writeln!(stdout, "picture: {}", path.display());
+    if let Some(workbench) = workbench.as_mut() {
+        let path = write_workbench_snapshot(dir, workbench)?;
+        let _ = writeln!(stdout, "picture: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Runs `purloom ui-snapshot`; returns the process exit code: 0 written, 1 failed, 2 usage.
+pub fn snapshot_command(
+    args: &[impl AsRef<OsStr>],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_ref()).collect();
+    let (dir, project) = match args.as_slice() {
+        [dir] => (dir, None),
+        [dir, option, folder] if *option == "--project" => (dir, Some(Path::new(folder))),
+        _ => {
+            let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+            return 2;
+        }
+    };
+    match write_pictures(Path::new(dir), project, stdout) {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(stderr, "ui snapshot failed: {error}");
+            1
+        }
+    }
 }

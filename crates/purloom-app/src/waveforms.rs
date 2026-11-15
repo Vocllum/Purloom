@@ -93,6 +93,7 @@ fn run(
     results: Sender<Done>,
     newest: Arc<AtomicU64>,
     mut build: impl FnMut(&Path) -> Result<WaveformPyramid, PyramidError>,
+    wake: impl Fn(),
 ) {
     while let Ok(job) = jobs.recv() {
         if job.generation < newest.load(Ordering::SeqCst) {
@@ -111,16 +112,28 @@ fn run(
         if results.send(done).is_err() {
             return;
         }
+        wake();
     }
 }
 
 impl PyramidWorker {
     pub fn start() -> Self {
-        Self::with_builder(build_pyramid)
+        Self::start_with_wake(|| {})
+    }
+
+    pub fn start_with_wake(wake: impl Fn() + Send + 'static) -> Self {
+        Self::with_builder_and_wake(build_pyramid, wake)
     }
 
     pub fn with_builder(
         build: impl FnMut(&Path) -> Result<WaveformPyramid, PyramidError> + Send + 'static,
+    ) -> Self {
+        Self::with_builder_and_wake(build, || {})
+    }
+
+    pub fn with_builder_and_wake(
+        build: impl FnMut(&Path) -> Result<WaveformPyramid, PyramidError> + Send + 'static,
+        wake: impl Fn() + Send + 'static,
     ) -> Self {
         let (jobs, job_receiver) = mpsc::channel();
         let (result_sender, results) = mpsc::channel();
@@ -128,7 +141,7 @@ impl PyramidWorker {
         let shared = Arc::clone(&newest);
         let handle = thread::Builder::new()
             .name("purloom-waveforms".to_owned())
-            .spawn(move || run(job_receiver, result_sender, shared, build))
+            .spawn(move || run(job_receiver, result_sender, shared, build, wake))
             .ok();
         Self {
             jobs: Some(jobs),
