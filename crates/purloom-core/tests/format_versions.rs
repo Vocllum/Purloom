@@ -20,11 +20,12 @@ use serde_json::{json, Value};
 const V1_FULL: &str = include_str!("golden/v1_full.purloom");
 const V0_BASIC: &str = include_str!("golden/v0_basic.purloom");
 
-const LEVELS: [&str; 9] = [
+const LEVELS: [&str; 10] = [
     "",
     "/tempo_map",
     "/tempo_map/changes/0",
     "/meter_map/0",
+    "/loop_range",
     "/assets/0",
     "/tracks/0",
     "/tracks/0/mix",
@@ -140,6 +141,8 @@ fn a_newer_file_must_still_satisfy_every_rule_this_reader_knows() {
         "/tracks/0/devices/0/kind",
         "/tracks/0/devices/0/params",
         "/clips/0/source_frames",
+        "/loop_range/start",
+        "/loop_range/end",
     ] {
         let mut value = future(2, 1);
         let (parent, key) = pointer.rsplit_once('/').unwrap();
@@ -172,6 +175,12 @@ fn a_newer_file_must_still_satisfy_every_rule_this_reader_knows() {
     assert!(matches!(
         load(&value),
         Err(Error::InvariantViolation(InvariantViolation::SourceRange))
+    ));
+    let mut value = future(2, 1);
+    value["loop_range"]["end"] = value["loop_range"]["start"].clone();
+    assert!(matches!(
+        load(&value),
+        Err(Error::InvariantViolation(InvariantViolation::LoopRange))
     ));
 }
 

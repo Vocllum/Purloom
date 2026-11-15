@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use purloom_core::{
-    Command, Meter, MeterMap, ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick, TrackMix,
+    Command, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick,
+    TrackMix,
 };
 
 fn device(
@@ -45,6 +46,12 @@ pub fn full_project() -> Project {
     ])
     .unwrap();
     project.apply(Command::SetMeterMap { meter_map }).unwrap();
+    project
+        .apply(Command::SetLoopRange(Some(LoopRange {
+            start: Tick(1_920),
+            end: Tick(7_680),
+        })))
+        .unwrap();
 
     let kick = project
         .add_asset(

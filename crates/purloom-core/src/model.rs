@@ -51,6 +51,12 @@ pub struct Clip {
     pub source_frames: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopRange {
+    pub start: Tick,
+    pub end: Tick,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackMix {
     pub gain: f32,
@@ -93,6 +99,7 @@ pub struct Project {
     pub(crate) next_id: u64,
     pub(crate) tempo_map: TempoMap,
     pub(crate) meter_map: MeterMap,
+    pub(crate) loop_range: Option<LoopRange>,
     pub(crate) assets: BTreeMap<AssetId, Asset>,
     pub(crate) tracks: Vec<Track>,
     pub(crate) clips: BTreeMap<ClipId, Clip>,
@@ -108,6 +115,7 @@ impl PartialEq for Project {
             next_id,
             tempo_map,
             meter_map,
+            loop_range,
             assets,
             tracks,
             clips,
@@ -119,6 +127,7 @@ impl PartialEq for Project {
             && *next_id == other.next_id
             && *tempo_map == other.tempo_map
             && *meter_map == other.meter_map
+            && *loop_range == other.loop_range
             && *assets == other.assets
             && *tracks == other.tracks
             && *clips == other.clips
@@ -132,6 +141,7 @@ impl Default for Project {
             next_id: 1,
             tempo_map: TempoMap::default(),
             meter_map: MeterMap::default(),
+            loop_range: None,
             assets: BTreeMap::new(),
             tracks: Vec::new(),
             clips: BTreeMap::new(),
@@ -191,6 +201,13 @@ pub(crate) fn validate_mix(mix: TrackMix) -> Result<TrackMix> {
         pan: normalize_f32(mix.pan),
         ..mix
     })
+}
+
+pub(crate) fn validate_loop_range(range: LoopRange) -> Result<LoopRange> {
+    if range.start.0 < 0 || range.end <= range.start || range.end.0 > MAX_TIME {
+        return Err(Error::InvariantViolation(InvariantViolation::LoopRange));
+    }
+    Ok(range)
 }
 
 pub(crate) fn validate_param_value(value: f64) -> Result<f64> {
@@ -303,8 +320,28 @@ impl Project {
         &self.meter_map
     }
 
+    pub fn loop_range(&self) -> Option<LoopRange> {
+        self.loop_range
+    }
+
     pub fn next_id(&self) -> u64 {
         self.next_id
+    }
+
+    pub fn snapshot(&self) -> Self {
+        Self {
+            preferred_sample_rate: self.preferred_sample_rate,
+            next_id: self.next_id,
+            tempo_map: self.tempo_map.clone(),
+            meter_map: self.meter_map.clone(),
+            loop_range: self.loop_range,
+            assets: self.assets.clone(),
+            tracks: self.tracks.clone(),
+            clips: self.clips.clone(),
+            index: self.index.clone(),
+            asset_refs: self.asset_refs.clone(),
+            stats: Counters::default(),
+        }
     }
 
     pub fn assets(&self) -> &BTreeMap<AssetId, Asset> {
@@ -606,6 +643,11 @@ impl Project {
 
     pub(crate) fn set_meter_map(&mut self, meter_map: MeterMap) -> MeterMap {
         std::mem::replace(&mut self.meter_map, meter_map)
+    }
+
+    pub(crate) fn set_loop_range(&mut self, range: Option<LoopRange>) -> Result<Option<LoopRange>> {
+        let range = range.map(validate_loop_range).transpose()?;
+        Ok(std::mem::replace(&mut self.loop_range, range))
     }
 
     pub(crate) fn add_device(

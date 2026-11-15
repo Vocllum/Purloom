@@ -22,6 +22,7 @@ pub enum InvariantViolation {
     AssetRateCount,
     Meter,
     MeterMap,
+    LoopRange,
     MixGain,
     MixPan,
     ModuleKind,

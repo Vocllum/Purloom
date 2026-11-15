@@ -6,8 +6,8 @@ mod project_open;
 
 use frozen::Frozen;
 use purloom_core::{
-    save_to_string, AssetId, ClipId, Command, Error, InvariantViolation, Project, Tick, TrackId,
-    MAX_TIME,
+    save_to_string, AssetId, ClipId, Command, Error, InvariantViolation, LoopRange, Project, Tick,
+    TrackId, MAX_TIME,
 };
 use serde_json::{json, Value};
 
@@ -20,6 +20,13 @@ fn fixture() -> (Project, AssetId, TrackId, TrackId, ClipId) {
     let second = project.add_track("Second").unwrap();
     let clip = project.add_clip(first, asset, Tick(10), 20, 30).unwrap();
     (project, asset, first, second, clip)
+}
+
+fn range(start: i64, end: i64) -> Option<LoopRange> {
+    Some(LoopRange {
+        start: Tick(start),
+        end: Tick(end),
+    })
 }
 
 fn expected_with_next_id(saved: &str, next_id: u64) -> String {
@@ -150,6 +157,19 @@ fn trim_clip_restores_source_range_and_timeline_start_and_exact_bytes() {
 }
 
 #[test]
+fn set_loop_range_has_an_exact_inverse_for_every_transition() {
+    for (before, after) in [
+        (None, range(10, 500)),
+        (range(10, 500), range(0, MAX_TIME)),
+        (range(10, 500), None),
+    ] {
+        let (mut project, _, _, _, _) = fixture();
+        project.apply(Command::SetLoopRange(before)).unwrap();
+        check_round_trip(project, Command::SetLoopRange(after), false);
+    }
+}
+
+#[test]
 fn undoing_additions_never_reuses_an_id_for_any_entity_kind() {
     let (mut project, asset, first, _, _) = fixture();
     for command in [
@@ -277,6 +297,63 @@ fn invalid_add_asset_commands_are_atomic() {
             },
         );
     }
+}
+
+#[test]
+fn invalid_loop_ranges_are_refused_and_the_edges_are_accepted() {
+    let (mut project, _, _, _, _) = fixture();
+    project
+        .apply(Command::SetLoopRange(range(10, 500)))
+        .unwrap();
+    for (start, end) in [
+        (5, 5),
+        (6, 5),
+        (-1, 5),
+        (i64::MIN, 0),
+        (0, MAX_TIME + 1),
+        (MAX_TIME, MAX_TIME),
+        (MAX_TIME, MAX_TIME + 1),
+        (0, i64::MAX),
+    ] {
+        assert_failed_apply_is_atomic(&mut project, Command::SetLoopRange(range(start, end)));
+        assert!(matches!(
+            project.apply(Command::SetLoopRange(range(start, end))),
+            Err(Error::InvariantViolation(InvariantViolation::LoopRange))
+        ));
+        assert_eq!(project.loop_range(), range(10, 500));
+    }
+    for (start, end) in [(0, 1), (MAX_TIME - 1, MAX_TIME), (0, MAX_TIME)] {
+        project
+            .apply(Command::SetLoopRange(range(start, end)))
+            .unwrap();
+        assert_eq!(project.loop_range(), range(start, end));
+    }
+}
+
+#[test]
+fn a_failing_command_rolls_a_loop_range_back_inside_a_batch() {
+    let (mut project, _, _, _, _) = fixture();
+    project
+        .apply(Command::SetLoopRange(range(10, 500)))
+        .unwrap();
+    for failing in [
+        Command::RemoveClip { id: ClipId(999) },
+        Command::SetLoopRange(range(7, 7)),
+    ] {
+        let batch = Command::Batch(vec![Command::SetLoopRange(range(20, 900)), failing]);
+        assert_failed_apply_is_atomic(&mut project, batch);
+        assert_eq!(project.loop_range(), range(10, 500));
+    }
+    let applied = project
+        .apply(Command::Batch(vec![
+            Command::SetLoopRange(range(20, 900)),
+            Command::SetLoopRange(None),
+            Command::SetLoopRange(range(30, 40)),
+        ]))
+        .unwrap();
+    assert_eq!(project.loop_range(), range(30, 40));
+    applied.undo(&mut project).unwrap();
+    assert_eq!(project.loop_range(), range(10, 500));
 }
 
 #[test]

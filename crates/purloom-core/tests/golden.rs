@@ -27,6 +27,14 @@ fn the_full_project_saves_exactly_the_checked_in_golden_bytes() {
 }
 
 #[test]
+fn a_snapshot_of_the_full_project_equals_it_and_saves_the_golden_bytes() {
+    let project = full_project();
+    let snapshot = project.snapshot();
+    assert!(snapshot == project);
+    assert_eq!(save_to_string(&snapshot).as_bytes(), V1_FULL.as_bytes());
+}
+
+#[test]
 fn the_independent_writer_produces_the_same_golden_bytes() {
     assert_eq!(
         Model::from_project(&full_project()).render().as_bytes(),
