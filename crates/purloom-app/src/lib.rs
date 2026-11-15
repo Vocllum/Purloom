@@ -9,11 +9,12 @@ mod midir_backend;
 mod picture;
 mod play;
 mod sample;
-#[cfg(windows)]
 mod shell;
+mod shell_events;
 mod sketch;
 mod snapshot;
 mod wav;
+mod window;
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 pub use audio::{backend_error, caps_from_ranges, event_for, CpalBackend};
@@ -42,13 +43,13 @@ pub use play::{
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
 };
-#[cfg(windows)]
-pub use shell::{run_window, ShellError};
+pub use shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Pacing, Translator};
 pub use sketch::{demo_sketch, Layer, Sketch};
 pub use snapshot::{
     render_device_chain, sample_chain, write_ui_snapshot, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH,
 };
 pub use wav::encode_wav;
+pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

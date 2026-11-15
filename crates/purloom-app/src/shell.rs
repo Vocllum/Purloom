@@ -3,23 +3,25 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use purloom_gfx::{rasterize, Point, Rect};
+use purloom_gfx::{rasterize, Rect};
 use purloom_ui::views::DeviceChainView;
-use purloom_ui::{Event, Modifiers, TextSystem, Ui};
+use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
+use crate::shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Translator};
+use crate::window::WindowArgs;
 use crate::{apply_chain_action, sample_chain, SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 
 const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
-const FRAME: Duration = Duration::from_millis(16);
-const PIXELS_PER_LINE: f32 = 40.0;
+const MIN_WIDTH: u32 = 640;
+const MIN_HEIGHT: u32 = 400;
 
 #[derive(Debug)]
-pub struct ShellError(String);
+pub(crate) struct ShellError(String);
 
 impl fmt::Display for ShellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -39,73 +41,128 @@ struct Surface {
     target: softbuffer::Surface<Rc<Window>, Rc<Window>>,
 }
 
+struct Geometry {
+    physical: PhysicalSize<u32>,
+    scale: f64,
+    logical: (u32, u32),
+}
+
+impl Surface {
+    fn geometry(&self) -> Option<Geometry> {
+        let physical = self.window.inner_size();
+        let scale = self.window.scale_factor();
+        let logical = logical_size((physical.width, physical.height), scale);
+        (logical.0 > 0 && logical.1 > 0).then_some(Geometry {
+            physical,
+            scale,
+            logical,
+        })
+    }
+}
+
 struct Shell {
     surface: Option<Surface>,
     ui: Ui,
     view: DeviceChainView,
+    translator: Translator,
     events: Vec<Event>,
-    pointer: Point,
-    modifiers: Modifiers,
+    image: Vec<u32>,
+    image_size: (u32, u32),
+    fill: u32,
+    buffer_size: (u32, u32),
+    cursor: CursorIcon,
+    dirty: bool,
     started: Instant,
     last_input: Instant,
+    next_frame: Instant,
+    frames_left: u32,
+    drawn: u32,
+    exit_when_done: bool,
     error: Option<ShellError>,
 }
 
 impl Shell {
-    fn logical(&self, x: f64, y: f64) -> Point {
-        let scale = self
-            .surface
-            .as_ref()
-            .map_or(1.0, |surface| surface.window.scale_factor());
-        Point::new((x / scale) as f32, (y / scale) as f32)
+    fn pull_input(&mut self) {
+        let queued = self.events.len();
+        let lost = self.translator.flush(&mut self.events);
+        if lost {
+            self.ui.capture_lost();
+        }
+        if lost || self.events.len() > queued {
+            self.last_input = Instant::now();
+            self.dirty = true;
+        }
     }
 
-    fn redraw(&mut self) -> Result<(), ShellError> {
-        let Some(surface) = self.surface.as_mut() else {
-            return Ok(());
-        };
-        let size = surface.window.inner_size();
-        let (Some(width), Some(height)) =
-            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
-            return Ok(());
-        };
-        surface.target.resize(width, height).map_err(failure)?;
-        let scale = surface.window.scale_factor() as f32;
-        self.ui.set_scale(scale);
+    fn wants_frame(&self) -> bool {
+        self.dirty
+            || self.frames_left > 0
+            || self.ui.needs_frame()
+            || self.last_input.elapsed() < ANIMATION_WINDOW
+    }
+
+    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
         let events = std::mem::take(&mut self.events);
-        self.ui.begin_frame(
-            (size.width as f32 / scale).floor() as u32,
-            (size.height as f32 / scale).floor() as u32,
-            self.started.elapsed().as_secs_f64(),
-            &events,
-        );
-        let area = Rect::new(
-            0.0,
-            0.0,
-            size.width as f32 / scale,
-            size.height as f32 / scale,
-        );
+        let (width, height) = geometry.logical;
+        self.ui.set_scale(geometry.scale as f32);
+        self.ui
+            .begin_frame(width, height, self.started.elapsed().as_secs_f64(), &events);
+        let area = Rect::new(0.0, 0.0, width as f32, height as f32);
         let output = self.ui.device_chain(area, &self.view);
         for action in output.actions {
             apply_chain_action(&mut self.view, action);
         }
-        let image = rasterize(&self.ui.end_frame()).map_err(failure)?;
-        let mut buffer = surface.target.buffer_mut().map_err(failure)?;
-        let mut pixels = vec![0; image.width() as usize * image.height() as usize];
-        image.write_xrgb(&mut pixels);
-        let base = 0x000D_0E10;
-        for y in 0..size.height as usize {
-            for x in 0..size.width as usize {
-                let inside = x < image.width() as usize && y < image.height() as usize;
-                buffer[y * size.width as usize + x] = if inside {
-                    pixels[y * image.width() as usize + x]
-                } else {
-                    base
-                };
+        let scene = self.ui.end_frame();
+        self.fill = xrgb(scene.background());
+        let image = rasterize(&scene).map_err(failure)?;
+        self.image_size = (image.width(), image.height());
+        self.image
+            .resize(image.width() as usize * image.height() as usize, 0);
+        image.write_xrgb(&mut self.image);
+        self.dirty = false;
+        let icon = self.ui.cursor();
+        if icon != self.cursor {
+            if let Some(surface) = &self.surface {
+                surface.window.set_cursor(cursor_icon(icon));
             }
+            self.cursor = icon;
         }
-        buffer.present().map_err(failure)
+        Ok(())
+    }
+
+    fn redraw(&mut self) -> Result<(), ShellError> {
+        self.pull_input();
+        let Some(geometry) = self.surface.as_ref().and_then(Surface::geometry) else {
+            return Ok(());
+        };
+        let physical = (geometry.physical.width, geometry.physical.height);
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(physical.0), NonZeroU32::new(physical.1))
+        else {
+            return Ok(());
+        };
+        if self.wants_frame() {
+            self.render(&geometry)?;
+        }
+        let Some(surface) = self.surface.as_mut() else {
+            return Ok(());
+        };
+        if self.buffer_size != physical {
+            surface.target.resize(width, height).map_err(failure)?;
+            self.buffer_size = physical;
+        }
+        let mut buffer = surface.target.buffer_mut().map_err(failure)?;
+        blit(
+            &mut buffer,
+            physical,
+            &self.image,
+            self.image_size,
+            self.fill,
+        );
+        buffer.present().map_err(failure)?;
+        self.drawn = self.drawn.saturating_add(1);
+        self.frames_left = self.frames_left.saturating_sub(1);
+        Ok(())
     }
 }
 
@@ -116,7 +173,8 @@ impl ApplicationHandler for Shell {
         }
         let attributes = Window::default_attributes()
             .with_title("Purloom Studio")
-            .with_inner_size(LogicalSize::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT));
+            .with_inner_size(LogicalSize::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let created = event_loop
             .create_window(attributes)
             .map_err(failure)
@@ -131,7 +189,11 @@ impl ApplicationHandler for Shell {
                 })
             });
         match created {
-            Ok(surface) => self.surface = Some(surface),
+            Ok(surface) => {
+                self.translator.set_scale(surface.window.scale_factor());
+                surface.window.request_redraw();
+                self.surface = Some(surface);
+            }
             Err(error) => {
                 self.error = Some(error);
                 event_loop.exit();
@@ -140,93 +202,77 @@ impl ApplicationHandler for Shell {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let input = match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
-                None
-            }
-            WindowEvent::RedrawRequested => {
-                if let Err(error) = self.redraw() {
+        match &event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::RedrawRequested => match self.redraw() {
+                Ok(()) if self.exit_when_done && self.frames_left == 0 => event_loop.exit(),
+                Ok(()) => {}
+                Err(error) => {
                     self.error = Some(error);
                     event_loop.exit();
                 }
-                None
+            },
+            WindowEvent::Resized(_) => self.dirty = true,
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.translator.set_scale(*scale_factor);
+                self.dirty = true;
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = self.logical(position.x, position.y);
-                Some(Event::PointerMoved(self.pointer))
-            }
-            WindowEvent::CursorLeft { .. } => Some(Event::PointerLeft),
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
                 ..
-            } => Some(match state {
-                ElementState::Pressed => Event::PointerPressed {
-                    at: self.pointer,
-                    modifiers: self.modifiers,
-                },
-                ElementState::Released => Event::PointerReleased { at: self.pointer },
-            }),
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pixels) => pixels.y as f32 / PIXELS_PER_LINE,
-                };
-                Some(Event::Wheel {
-                    at: self.pointer,
-                    dx: 0.0,
-                    dy: lines,
-                    modifiers: self.modifiers,
-                })
-            }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                let state = modifiers.state();
-                self.modifiers = Modifiers {
-                    shift: state.shift_key(),
-                    control: state.control_key(),
-                    alt: state.alt_key(),
-                    meta: state.super_key(),
-                };
-                Some(Event::ModifiersChanged(self.modifiers))
-            }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.last_input = Instant::now();
-                None
-            }
-            _ => None,
-        };
-        if let Some(input) = input {
-            self.events.push(input);
-            self.last_input = Instant::now();
+            } => self.translator.key(&KeyInput::from(event), *is_synthetic),
+            other => self.translator.window_event(other),
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(surface) = &self.surface else { return };
-        if self.last_input.elapsed() < ANIMATION_WINDOW || self.ui.needs_frame() {
+        self.pull_input();
+        let usable = self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.geometry().is_some());
+        let pacing = pace(Instant::now(), self.next_frame, self.wants_frame(), usable);
+        self.next_frame = pacing.next_frame;
+        if let Some(surface) = self.surface.as_ref().filter(|_| pacing.redraw) {
             surface.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
+        event_loop.set_control_flow(
+            pacing
+                .wake_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
     }
 }
 
-/// Opens the device chain view in a native window and blocks until it closes.
-pub fn run_window() -> Result<(), ShellError> {
-    let event_loop = EventLoop::new().map_err(failure)?;
+fn create_event_loop() -> Result<EventLoop<()>, ShellError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(EventLoop::new))
+        .map_err(|_| failure("the window system could not be started"))?
+        .map_err(failure)
+}
+
+pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
+    let event_loop = create_event_loop()?;
     let mut shell = Shell {
         surface: None,
         ui: Ui::new(TextSystem::with_system_fonts()),
         view: sample_chain(),
+        translator: Translator::new(),
         events: Vec::new(),
-        pointer: Point::default(),
-        modifiers: Modifiers::default(),
+        image: Vec::new(),
+        image_size: (0, 0),
+        fill: 0,
+        buffer_size: (0, 0),
+        cursor: CursorIcon::Default,
+        dirty: true,
         started: Instant::now(),
         last_input: Instant::now(),
+        next_frame: Instant::now(),
+        frames_left: args.frames.unwrap_or(0),
+        drawn: 0,
+        exit_when_done: args.exit,
         error: None,
     };
     event_loop.run_app(&mut shell).map_err(failure)?;
-    shell.error.map_or(Ok(()), Err)
+    shell.error.map_or(Ok(shell.drawn), Err)
 }
