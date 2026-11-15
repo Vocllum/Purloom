@@ -106,6 +106,7 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
             numerator: 4,
             denominator: 4,
         }],
+        loop_range: None,
         assets: file
             .assets
             .into_iter()

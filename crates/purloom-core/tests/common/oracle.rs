@@ -291,7 +291,7 @@ impl Oracle {
                 .model
                 .some_track(seed)
                 .map(|track| Command::RemoveTrack { id: TrackId(track) }),
-            Op::Tempo { .. } | Op::Meter { .. } => None,
+            Op::Tempo { .. } | Op::Meter { .. } | Op::Loop { .. } => None,
         }
     }
 

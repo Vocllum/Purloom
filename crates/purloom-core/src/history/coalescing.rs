@@ -1,5 +1,5 @@
 use super::*;
-use crate::{save_to_string, DeviceId, ModuleKind, ParamKey, Tick, TrackId, TrackMix};
+use crate::{save_to_string, DeviceId, LoopRange, ModuleKind, ParamKey, Tick, TrackId, TrackMix};
 
 struct World {
     project: Project,
@@ -215,6 +215,25 @@ fn different_command_kinds_never_merge_with_each_other() {
     world.run(world.mix(world.first, 0.6));
     world.run(world.param(world.device, "cutoff", 0.6));
     assert_eq!(world.edits(), 6);
+}
+
+#[test]
+fn loop_range_edits_never_merge_and_end_a_clip_move_run() {
+    let mut world = world();
+    let before = world.bytes();
+    world.history.begin_group().unwrap();
+    world.run(world.move_clip(world.clip, world.first, 20));
+    for (end, edits) in [(100, 2), (200, 3), (300, 4)] {
+        world.run(Command::SetLoopRange(Some(LoopRange {
+            start: Tick(0),
+            end: Tick(end),
+        })));
+        assert_eq!(world.edits(), edits, "end {end}");
+    }
+    world.run(world.move_clip(world.clip, world.first, 30));
+    assert_eq!(world.edits(), 5);
+    let after = world.bytes();
+    world.undo_and_redo_are_exact(&before, &after);
 }
 
 #[test]
