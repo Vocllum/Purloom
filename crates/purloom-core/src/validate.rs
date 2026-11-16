@@ -1,0 +1,196 @@
+use std::collections::BTreeSet;
+
+use crate::index::Placed;
+use crate::model::{
+    check_unique_paths, validate_asset, validate_loop_range, validate_preferred_rate,
+    validate_track_contents, within_cap, RateViews,
+};
+use crate::{
+    validate_track_name, Error, InvariantViolation, Project, Result, MAX_ASSETS, MAX_ASSET_RATES,
+    MAX_CLIPS, MAX_TRACKS,
+};
+
+pub(crate) fn check_ids(ids: impl Iterator<Item = u64>, next_id: u64) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(Error::DuplicateId { id });
+        }
+        if id >= next_id {
+            return Err(Error::IdNotBelowNextId { id, next_id });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed)) -> Result<()> {
+    validate_preferred_rate(project.preferred_sample_rate)?;
+    within_cap(
+        project.tracks.len(),
+        MAX_TRACKS,
+        InvariantViolation::TrackCount,
+    )?;
+    within_cap(
+        project.assets.len(),
+        MAX_ASSETS,
+        InvariantViolation::AssetCount,
+    )?;
+    within_cap(
+        project.clips.len(),
+        MAX_CLIPS,
+        InvariantViolation::ClipCount,
+    )?;
+    let ids = project
+        .assets
+        .values()
+        .map(|asset| asset.id.0)
+        .chain(project.tracks.iter().map(|track| track.id.0))
+        .chain(
+            project
+                .tracks
+                .iter()
+                .flat_map(|track| track.devices.iter().map(|device| device.id.0)),
+        )
+        .chain(project.clips.values().map(|clip| clip.id.0));
+    check_ids(ids, project.next_id)?;
+    project.loop_range.map(validate_loop_range).transpose()?;
+    let mut rates = BTreeSet::new();
+    for asset in project.assets.values() {
+        validate_asset(asset)?;
+        if rates.insert(asset.sample_rate) && rates.len() > MAX_ASSET_RATES {
+            return Err(Error::InvariantViolation(
+                InvariantViolation::AssetRateCount,
+            ));
+        }
+    }
+    check_unique_paths(project.assets.values())?;
+    for track in &project.tracks {
+        validate_track_name(&track.name)?;
+        validate_track_contents(track)?;
+    }
+    let mut views = RateViews::default();
+    for clip in project.clips.values() {
+        let end = project.checked_end(clip, &mut views)?;
+        placed(Placed {
+            clip: *clip,
+            end: end.0,
+        });
+    }
+    Ok(())
+}
+
+/// Checks every invariant a loaded project meets, then that the clip indexes and asset counts match the clips.
+pub fn validate_project(project: &Project) -> Result<()> {
+    validate_entities(project, drop)?;
+    project
+        .check_index()
+        .map_err(|_| Error::InvariantViolation(InvariantViolation::IndexMismatch))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::index::TrackIndex;
+    use crate::{
+        Asset, AssetId, Clip, ClipId, DeviceId, LoopRange, ModuleKind, ParamKey, Tick, Track,
+        TrackId, TrackMix, MAX_CLIPS, MAX_TIME,
+    };
+
+    fn valid() -> Project {
+        let mut project = Project::new();
+        let asset = project
+            .add_asset("audio/a.wav", "a".repeat(64), 2, 48_000, 1_000)
+            .unwrap();
+        let track = project.add_track("Main").unwrap();
+        project.add_clip(track, asset, Tick(0), 0, 100).unwrap();
+        let kind = ModuleKind::new("gain").unwrap();
+        project
+            .add_device(track, 0, kind, 1, true, BTreeMap::new())
+            .unwrap();
+        project.next_id += 1_000_000;
+        project
+    }
+
+    fn add_asset(project: &mut Project, id: u64, path: &str, sample_rate: u32) {
+        let asset = Asset {
+            id: AssetId(id),
+            rel_path: path.into(),
+            content_hash: "b".repeat(64),
+            channels: 1,
+            sample_rate,
+            frames: 10,
+        };
+        project.assets.insert(asset.id, asset);
+    }
+
+    fn first_asset(project: &mut Project) -> &mut Asset {
+        project.assets.values_mut().next().unwrap()
+    }
+
+    fn first_clip(project: &mut Project) -> &mut Clip {
+        project.clips.values_mut().next().unwrap()
+    }
+
+    type Mutation = fn(&mut Project);
+
+    #[test]
+    fn a_valid_project_passes() {
+        validate_project(&valid()).unwrap();
+        validate_project(&Project::new()).unwrap();
+    }
+
+    #[test]
+    fn every_broken_invariant_is_named() {
+        #[rustfmt::skip]
+        let cases: Vec<(&str, Mutation, &str)> = vec![
+            ("next_id", |p| p.next_id = 1, "IdNotBelowNextId"),
+            ("track id", |p| p.tracks.push(p.tracks[0].clone()), "DuplicateId"),
+            ("device id", |p| p.tracks[0].devices[0].id = DeviceId(p.tracks[0].id.0), "DuplicateId"),
+            ("asset id", |p| first_asset(p).id = AssetId(p.tracks[0].id.0), "DuplicateId"),
+            ("clip id", |p| first_clip(p).id = ClipId(p.tracks[0].id.0), "DuplicateId"),
+            ("clip id too high", |p| { let next = p.next_id; first_clip(p).id = ClipId(next); }, "IdNotBelowNextId"),
+            ("preferred rate", |p| p.preferred_sample_rate = 7_999, "InvariantViolation(SampleRate)"),
+            ("loop", |p| p.loop_range = Some(LoopRange { start: Tick(5), end: Tick(5) }), "InvariantViolation(LoopRange)"),
+            ("channels", |p| first_asset(p).channels = 0, "InvariantViolation(AssetChannels)"),
+            ("hash", |p| first_asset(p).content_hash = "x".into(), "InvariantViolation(ContentHash)"),
+            ("frames", |p| first_asset(p).frames = -1, "InvariantViolation(AssetFrames)"),
+            ("path", |p| first_asset(p).rel_path = "../a.wav".into(), "InvariantViolation(AssetPath)"),
+            ("asset rate", |p| first_asset(p).sample_rate = 1, "InvariantViolation(SampleRate)"),
+            ("same path", |p| add_asset(p, 900, "audio/a.wav", 48_000), "InvariantViolation(AssetPathDuplicate)"),
+            ("rate count", |p| (0..64).for_each(|i| add_asset(p, 1_000 + i, &format!("audio/{i}.wav"), 8_001 + i as u32)), "InvariantViolation(AssetRateCount)"),
+            ("blank name", |p| p.tracks[0].name = String::new(), "InvariantViolation(TrackName)"),
+            ("control name", |p| p.tracks[0].name = "a\tb".into(), "InvariantViolation(TrackName)"),
+            ("gain", |p| p.tracks[0].mix.gain = 4.5, "InvariantViolation(MixGain)"),
+            ("pan", |p| p.tracks[0].mix.pan = -1.5, "InvariantViolation(MixPan)"),
+            ("negative zero", |p| p.tracks[0].mix.gain = -0.0, "InvariantViolation(MixGain)"),
+            ("device count", |p| (0..256).for_each(|i| { let mut device = p.tracks[0].devices[0].clone(); device.id = DeviceId(2_000 + i); p.tracks[0].devices.push(device); }), "InvariantViolation(DeviceCount)"),
+            ("param count", |p| (0..1_025).for_each(|i| { p.tracks[0].devices[0].params.insert(ParamKey::new(format!("p{i}")).unwrap(), 0.5); }), "InvariantViolation(ParamCount)"),
+            ("param value", |p| { p.tracks[0].devices[0].params.insert(ParamKey::new("p").unwrap(), 2.0); }, "InvariantViolation(ParamValue)"),
+            ("clip track", |p| first_clip(p).track = TrackId(999_999), "MissingTrack"),
+            ("clip asset", |p| first_clip(p).asset = AssetId(999_999), "MissingAsset"),
+            ("clip start", |p| first_clip(p).start = Tick(-1), "InvariantViolation(ClipStart)"),
+            ("clip length", |p| first_clip(p).source_frames = 0, "InvariantViolation(ClipLength)"),
+            ("clip offset", |p| first_clip(p).source_offset = -1, "InvariantViolation(SourceOffset)"),
+            ("clip range", |p| first_clip(p).source_frames = 2_000, "InvariantViolation(SourceRange)"),
+            ("clip end", |p| first_clip(p).start = Tick(MAX_TIME), "InvariantViolation(ClipEnd)"),
+            ("track cap", |p| (0..MAX_TRACKS as u64).for_each(|i| p.tracks.push(Track { id: TrackId(3_000 + i), name: "t".into(), mix: TrackMix::default(), devices: Vec::new() })), "InvariantViolation(TrackCount)"),
+            ("asset cap", |p| (0..MAX_ASSETS as u64).for_each(|i| add_asset(p, 10_000 + i, &format!("a/{i}.wav"), 48_000)), "InvariantViolation(AssetCount)"),
+            ("clip cap", |p| { let clip = *first_clip(p); (0..MAX_CLIPS as u64).for_each(|i| { p.clips.insert(ClipId(100_000 + i), Clip { id: ClipId(100_000 + i), ..clip }); }); }, "InvariantViolation(ClipCount)"),
+            ("emptied index", |p| { let track = p.tracks[0].id; p.index.insert(track, TrackIndex::default()); }, "InvariantViolation(IndexMismatch)"),
+            ("reference counts", |p| p.asset_refs.clear(), "InvariantViolation(IndexMismatch)"),
+            ("unindexed clip", |p| { let clip = Clip { id: ClipId(500), ..*first_clip(p) }; p.clips.insert(clip.id, clip); }, "InvariantViolation(IndexMismatch)"),
+            ("stale end", |p| { let clip = *first_clip(p); let index = p.index.get_mut(&clip.track).unwrap(); let mut placed = index.remove(clip.start.0, clip.id).0.unwrap(); placed.end += 1; index.insert(placed); }, "InvariantViolation(IndexMismatch)"),
+        ];
+        for (label, mutate, expected) in cases {
+            let mut project = valid();
+            mutate(&mut project);
+            let error = validate_project(&project).unwrap_err();
+            assert!(
+                format!("{error:?}").starts_with(expected),
+                "{label}: {error:?}"
+            );
+        }
+    }
+}

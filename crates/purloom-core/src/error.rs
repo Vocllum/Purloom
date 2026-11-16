@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crate::{AssetId, ClipId, DeviceId, TrackId, MAX_ASSET_RATES, MAX_TEMPO_CHANGES};
+use crate::{
+    AssetId, ClipId, DeviceId, TrackId, MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS,
+    MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvariantViolation {
@@ -34,6 +37,12 @@ pub enum InvariantViolation {
     ParamCount,
     EmptyBatch,
     MinReader,
+    TrackCount,
+    ClipCount,
+    AssetCount,
+    FileSize,
+    TrackName,
+    IndexMismatch,
 }
 
 #[derive(Debug)]
@@ -86,6 +95,26 @@ impl fmt::Display for Error {
             Self::InvariantViolation(InvariantViolation::AssetRateCount) => write!(
                 f,
                 "project invariant violated: AssetRateCount (the assets of a project use at most {MAX_ASSET_RATES} distinct sample rates)"
+            ),
+            Self::InvariantViolation(InvariantViolation::TrackCount) => write!(
+                f,
+                "project invariant violated: TrackCount (a project holds at most {MAX_TRACKS} tracks)"
+            ),
+            Self::InvariantViolation(InvariantViolation::ClipCount) => write!(
+                f,
+                "project invariant violated: ClipCount (a project holds at most {MAX_CLIPS} clips)"
+            ),
+            Self::InvariantViolation(InvariantViolation::AssetCount) => write!(
+                f,
+                "project invariant violated: AssetCount (a project holds at most {MAX_ASSETS} assets)"
+            ),
+            Self::InvariantViolation(InvariantViolation::FileSize) => write!(
+                f,
+                "project invariant violated: FileSize (a project file holds at most {MAX_PROJECT_FILE_BYTES} bytes)"
+            ),
+            Self::InvariantViolation(InvariantViolation::TrackName) => write!(
+                f,
+                "project invariant violated: TrackName (1 to 128 characters, no control, direction or zero-width characters, not blank)"
             ),
             Self::InvariantViolation(invariant) => {
                 write!(f, "project invariant violated: {invariant:?}")

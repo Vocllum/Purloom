@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -8,9 +8,35 @@ use serde_json::Value;
 
 use crate::dto::{prune_unknown_fields, FileV1};
 use crate::migrate::{migrate, CURRENT_VERSION};
-use crate::{Error, Project, Result};
+use crate::{Error, InvariantViolation, Project, Result};
 
 const FORMAT: &str = "purloom-project";
+const MAX_SHOWN_FORMAT_CHARS: usize = 64;
+pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn check_file_len(len: u64, limit: u64) -> Result<()> {
+    if len <= limit {
+        Ok(())
+    } else {
+        Err(Error::InvariantViolation(InvariantViolation::FileSize))
+    }
+}
+
+fn read_bounded(reader: impl Read, declared_len: u64, limit: u64) -> Result<String> {
+    check_file_len(declared_len, limit)?;
+    let mut source = String::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut source)?;
+    check_file_len(source.len() as u64, limit)?;
+    Ok(source)
+}
+
+pub(crate) fn read_project_source(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let declared_len = file.metadata()?.len();
+    read_bounded(file, declared_len, MAX_PROJECT_FILE_BYTES)
+}
 
 #[path = "atomic_save.rs"]
 mod atomic_save;
@@ -29,6 +55,24 @@ impl Header {
     }
 }
 
+fn excerpt(text: &str) -> String {
+    let mut shown: String = text
+        .chars()
+        .take(MAX_SHOWN_FORMAT_CHARS)
+        .map(|character| {
+            if character.is_control() {
+                '\u{FFFD}'
+            } else {
+                character
+            }
+        })
+        .collect();
+    if text.chars().nth(MAX_SHOWN_FORMAT_CHARS).is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// Serializes project file v1 with a trailing newline.
 pub fn save_to_string(project: &Project) -> String {
     let file = FileV1::from_project(project, FORMAT, CURRENT_VERSION);
@@ -42,7 +86,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
     let header: Header = serde_json::from_str(source)?;
     if header.format != FORMAT {
         return Err(Error::InvalidFormat {
-            found: header.format,
+            found: excerpt(&header.format),
         });
     }
     if header
@@ -68,7 +112,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
     file.into_project()
 }
 
-/// Saves through a synced temporary file, backing up an existing target; refuses to replace a newer file.
+/// Saves through a synced temporary file, backing up an existing target; refuses a newer target and a file over the size cap.
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
     refuse_newer_target(path.as_ref())?;
     atomic_save::save_atomic(project, path.as_ref())
@@ -79,6 +123,11 @@ pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) 
 }
 
 fn refuse_newer_target(path: &Path) -> Result<()> {
+    match fs::metadata(path) {
+        Ok(metadata) => check_file_len(metadata.len(), MAX_PROJECT_FILE_BYTES)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -91,5 +140,51 @@ fn refuse_newer_target(path: &Path) -> Result<()> {
             })
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor};
+
+    use super::*;
+
+    fn is_file_size<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        matches!(
+            result,
+            Err(Error::InvariantViolation(InvariantViolation::FileSize))
+        )
+    }
+
+    struct Unreadable;
+
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("a file over the limit must not be read");
+        }
+    }
+
+    #[test]
+    fn the_file_limit_admits_exactly_the_limit() {
+        for len in [0, MAX_PROJECT_FILE_BYTES] {
+            assert!(check_file_len(len, MAX_PROJECT_FILE_BYTES).is_ok());
+        }
+        for len in [MAX_PROJECT_FILE_BYTES + 1, u64::MAX] {
+            assert!(is_file_size(check_file_len(len, MAX_PROJECT_FILE_BYTES)));
+        }
+    }
+
+    #[test]
+    fn a_declared_length_over_the_limit_is_refused_before_a_byte_is_read() {
+        assert!(is_file_size(read_bounded(Unreadable, 11, 10)));
+    }
+
+    #[test]
+    fn a_stream_longer_than_declared_is_cut_one_byte_past_the_limit_and_refused() {
+        let at_limit = read_bounded(Cursor::new(b"0123456789"), 0, 10).unwrap();
+        assert_eq!(at_limit, "0123456789");
+        let mut longer = Cursor::new(vec![b'a'; 1_000]);
+        assert!(is_file_size(read_bounded(&mut longer, 0, 10)));
+        assert_eq!(longer.position(), 11);
     }
 }

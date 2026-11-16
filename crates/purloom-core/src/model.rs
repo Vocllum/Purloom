@@ -6,7 +6,7 @@ use crate::asset_path::{path_key, validate_rel_path};
 use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
-use crate::{Error, InvariantViolation, ModuleKind, ParamKey, Result};
+use crate::{validate_track_name, Error, InvariantViolation, ModuleKind, ParamKey, Result};
 
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
@@ -16,6 +16,9 @@ pub const MAX_GAIN: f32 = 4.0;
 pub const MAX_DEVICES_PER_TRACK: usize = 256;
 pub const MAX_PARAMS_PER_DEVICE: usize = 1_024;
 pub const MAX_ASSET_RATES: usize = 64;
+pub const MAX_TRACKS: usize = 4_096;
+pub const MAX_CLIPS: usize = 2_000_000;
+pub const MAX_ASSETS: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClipId(pub u64);
@@ -186,6 +189,14 @@ fn normalize_f64(value: f64) -> f64 {
         0.0
     } else {
         value
+    }
+}
+
+pub(crate) fn within_cap(count: usize, cap: usize, violation: InvariantViolation) -> Result<()> {
+    if count <= cap {
+        Ok(())
+    } else {
+        Err(Error::InvariantViolation(violation))
     }
 }
 
@@ -375,6 +386,11 @@ impl Project {
         sample_rate: u32,
         frames: i64,
     ) -> Result<AssetId> {
+        within_cap(
+            self.assets.len() + 1,
+            MAX_ASSETS,
+            InvariantViolation::AssetCount,
+        )?;
         let mut asset = Asset {
             id: AssetId(self.next_id),
             rel_path: rel_path.into(),
@@ -393,6 +409,12 @@ impl Project {
 
     pub fn add_track(&mut self, name: impl Into<String>) -> Result<TrackId> {
         let name = name.into();
+        validate_track_name(&name)?;
+        within_cap(
+            self.tracks.len() + 1,
+            MAX_TRACKS,
+            InvariantViolation::TrackCount,
+        )?;
         let id = TrackId(self.allocate_id()?);
         self.tracks.push(Track {
             id,
@@ -412,6 +434,11 @@ impl Project {
         source_offset: i64,
         source_frames: i64,
     ) -> Result<ClipId> {
+        within_cap(
+            self.clips.len() + 1,
+            MAX_CLIPS,
+            InvariantViolation::ClipCount,
+        )?;
         let clip = Clip {
             id: ClipId(self.next_id),
             track,
@@ -466,6 +493,11 @@ impl Project {
     }
 
     pub fn restore_clip(&mut self, clip: Clip) -> Result<()> {
+        within_cap(
+            self.clips.len() + 1,
+            MAX_CLIPS,
+            InvariantViolation::ClipCount,
+        )?;
         self.validate_restore_id(clip.id.0)?;
         let end = self.checked_end(&clip, &mut RateViews::default())?;
         self.clips.insert(clip.id, clip);
@@ -576,6 +608,11 @@ impl Project {
     }
 
     pub(crate) fn restore_track(&mut self, track: Track, position: usize) -> Result<()> {
+        within_cap(
+            self.tracks.len() + 1,
+            MAX_TRACKS,
+            InvariantViolation::TrackCount,
+        )?;
         self.validate_restore_id(track.id.0)?;
         validate_track_contents(&track)?;
         let mut ids = BTreeSet::from([track.id.0]);
@@ -594,6 +631,11 @@ impl Project {
     }
 
     pub(crate) fn restore_asset(&mut self, asset: Asset) -> Result<()> {
+        within_cap(
+            self.assets.len() + 1,
+            MAX_ASSETS,
+            InvariantViolation::AssetCount,
+        )?;
         self.validate_restore_id(asset.id.0)?;
         self.validate_new_asset(&asset)?;
         self.assets.insert(asset.id, asset);
@@ -601,6 +643,7 @@ impl Project {
     }
 
     pub(crate) fn rename_track(&mut self, id: TrackId, name: String) -> Result<String> {
+        validate_track_name(&name)?;
         let position = self.track_position(id)?;
         Ok(std::mem::replace(&mut self.tracks[position].name, name))
     }

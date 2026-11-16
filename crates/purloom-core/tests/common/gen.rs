@@ -381,7 +381,7 @@ pub fn random_command(project: &Project, random: &mut SplitMix64, depth: u32) ->
     let (offset, frames) = random_source_range(random);
     match random.choose(109) {
         0..=1 => Command::AddTrack {
-            name: ["Track", "Quote \"d\"", "tab\there", "音轨", "back\\slash"][random.choose(5)]
+            name: ["Track", "Quote \"d\"", "emoji 🎵", "音轨", "back\\slash"][random.choose(5)]
                 .into(),
         },
         2..=7 => Command::RemoveTrack {

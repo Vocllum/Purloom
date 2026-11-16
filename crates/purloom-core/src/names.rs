@@ -3,6 +3,39 @@ use std::fmt;
 use crate::{Error, InvariantViolation, Result};
 
 const MAX_NAME_BYTES: usize = 128;
+const MAX_TRACK_NAME_SCALARS: usize = 128;
+
+fn is_direction_or_zero_width(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Accepts 1 to 128 scalar values with no control, direction or zero-width character and a visible one.
+pub fn validate_track_name(name: &str) -> Result<()> {
+    let mut scalars = 0;
+    let mut visible = false;
+    for character in name.chars() {
+        scalars += 1;
+        if scalars > MAX_TRACK_NAME_SCALARS
+            || character.is_control()
+            || is_direction_or_zero_width(character)
+        {
+            return Err(Error::InvariantViolation(InvariantViolation::TrackName));
+        }
+        visible |= !character.is_whitespace();
+    }
+    if visible {
+        Ok(())
+    } else {
+        Err(Error::InvariantViolation(InvariantViolation::TrackName))
+    }
+}
 
 fn is_valid(name: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&name.len())

@@ -1,17 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::index::Placed;
 use crate::model::{
-    check_unique_paths, validate_asset, validate_loop_range, validate_mix, validate_param_value,
-    validate_params, validate_preferred_rate, RateViews, MAX_ASSET_RATES, MAX_DEVICES_PER_TRACK,
+    validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
 };
+use crate::validate::{check_ids, validate_entities};
 use crate::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, Meter,
     MeterMap, ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId,
-    TrackMix, MAX_TEMPO_CHANGES,
+    TrackMix, MAX_ASSETS, MAX_CLIPS, MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,76 +243,86 @@ impl FileV1 {
         if self.min_reader == 0 || self.min_reader > self.version {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
-        validate_preferred_rate(self.preferred_sample_rate)?;
-        check_ids(&self)?;
+        within_cap(
+            self.tracks.len(),
+            MAX_TRACKS,
+            InvariantViolation::TrackCount,
+        )?;
+        within_cap(
+            self.assets.len(),
+            MAX_ASSETS,
+            InvariantViolation::AssetCount,
+        )?;
+        within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
+        check_file_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
-        let loop_range = self.loop_range.map(build_loop_range).transpose()?;
-        let mut assets = BTreeMap::new();
-        let mut rates = BTreeSet::new();
-        for dto in self.assets {
-            let mut asset = Asset {
-                id: AssetId(dto.id),
-                rel_path: dto.rel_path,
-                content_hash: dto.content_hash,
-                channels: dto.channels,
-                sample_rate: dto.sample_rate,
-                frames: dto.frames,
-            };
-            validate_asset(&asset)?;
-            if rates.insert(asset.sample_rate) && rates.len() > MAX_ASSET_RATES {
-                return Err(Error::InvariantViolation(
-                    InvariantViolation::AssetRateCount,
-                ));
-            }
-            asset.content_hash.make_ascii_lowercase();
-            assets.insert(asset.id, asset);
-        }
-        check_unique_paths(assets.values())?;
+        let assets = self
+            .assets
+            .into_iter()
+            .map(|dto| {
+                let mut asset = Asset {
+                    id: AssetId(dto.id),
+                    rel_path: dto.rel_path,
+                    content_hash: dto.content_hash,
+                    channels: dto.channels,
+                    sample_rate: dto.sample_rate,
+                    frames: dto.frames,
+                };
+                asset.content_hash.make_ascii_lowercase();
+                (asset.id, asset)
+            })
+            .collect();
         let tracks = self
             .tracks
             .into_iter()
             .map(build_track)
             .collect::<Result<Vec<_>>>()?;
+        let clips = self
+            .clips
+            .into_iter()
+            .map(|dto| {
+                let clip = Clip {
+                    id: ClipId(dto.id),
+                    track: TrackId(dto.track),
+                    asset: AssetId(dto.asset),
+                    start: Tick(dto.start),
+                    source_offset: dto.source_offset,
+                    source_frames: dto.source_frames,
+                };
+                (clip.id, clip)
+            })
+            .collect();
         let mut project = Project {
             preferred_sample_rate: self.preferred_sample_rate,
             next_id: self.next_id,
             tempo_map,
             meter_map,
-            loop_range,
+            loop_range: self.loop_range.map(|dto| LoopRange {
+                start: Tick(dto.start),
+                end: Tick(dto.end),
+            }),
             assets,
             index: tracks
                 .iter()
                 .map(|track| (track.id, Default::default()))
                 .collect(),
             tracks,
-            clips: BTreeMap::new(),
+            clips,
             asset_refs: BTreeMap::new(),
             stats: Default::default(),
         };
-        let mut views = RateViews::default();
-        let mut placed = Vec::with_capacity(self.clips.len());
-        for dto in self.clips {
-            let clip = Clip {
-                id: ClipId(dto.id),
-                track: TrackId(dto.track),
-                asset: AssetId(dto.asset),
-                start: Tick(dto.start),
-                source_offset: dto.source_offset,
-                source_frames: dto.source_frames,
-            };
-            let end = project.checked_end(&clip, &mut views)?;
-            project.clips.insert(clip.id, clip);
-            *project.asset_refs.entry(clip.asset).or_default() += 1;
-            placed.push(Placed { clip, end: end.0 });
+        let mut placed = Vec::with_capacity(project.clips.len());
+        validate_entities(&project, |entry| placed.push(entry))?;
+        for entry in &placed {
+            *project.asset_refs.entry(entry.clip.asset).or_default() += 1;
         }
         project.rebuild_indexes(placed);
         Ok(project)
     }
 }
 
-fn check_ids(file: &FileV1) -> Result<()> {
-    let mut seen = BTreeSet::new();
+fn check_file_ids(file: &FileV1) -> Result<()> {
     let ids = file
         .assets
         .iter()
@@ -325,18 +334,7 @@ fn check_ids(file: &FileV1) -> Result<()> {
                 .flat_map(|track| track.devices.iter().map(|device| device.id)),
         )
         .chain(file.clips.iter().map(|clip| clip.id));
-    for id in ids {
-        if !seen.insert(id) {
-            return Err(Error::DuplicateId { id });
-        }
-        if id >= file.next_id {
-            return Err(Error::IdNotBelowNextId {
-                id,
-                next_id: file.next_id,
-            });
-        }
-    }
-    Ok(())
+    check_ids(ids, file.next_id)
 }
 
 fn tempo_map_dto(tempo_map: &TempoMap) -> TempoMapDto {
@@ -380,13 +378,6 @@ fn build_meter_map(entries: &[MeterChangeDto]) -> Result<MeterMap> {
         })
         .collect::<Result<Vec<_>>>()?;
     MeterMap::new(&entries)
-}
-
-fn build_loop_range(dto: LoopRangeDto) -> Result<LoopRange> {
-    validate_loop_range(LoopRange {
-        start: Tick(dto.start),
-        end: Tick(dto.end),
-    })
 }
 
 fn track_dto(track: &Track) -> TrackDto {
@@ -483,6 +474,35 @@ mod tests {
             }))
             .unwrap();
         serde_json::to_value(FileV1::from_project(&project, "purloom-project", 1)).unwrap()
+    }
+
+    #[test]
+    fn a_clip_list_over_the_cap_is_refused_before_any_clip_is_checked() {
+        let with_clips = |count: usize| {
+            let mut file: FileV1 = serde_json::from_value(sample()).unwrap();
+            file.next_id = 10 + count as u64;
+            file.clips = (0..count)
+                .map(|index| ClipDto {
+                    id: 10 + index as u64,
+                    track: 0,
+                    asset: 0,
+                    start: 0,
+                    source_offset: 0,
+                    source_frames: 1,
+                })
+                .collect();
+            file
+        };
+        assert!(matches!(
+            with_clips(MAX_CLIPS).into_project(),
+            Err(Error::MissingTrack(_))
+        ));
+        let mut hostile = with_clips(MAX_CLIPS + 1);
+        hostile.clips[MAX_CLIPS].id = 10;
+        assert!(matches!(
+            hostile.into_project(),
+            Err(Error::InvariantViolation(InvariantViolation::ClipCount))
+        ));
     }
 
     fn keys(value: &Value) -> Vec<&str> {
