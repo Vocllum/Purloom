@@ -18,6 +18,7 @@ mod shell;
 mod shell_events;
 mod sketch;
 mod snapshot;
+pub mod studio;
 mod timeline_map;
 mod wav;
 mod waveforms;
