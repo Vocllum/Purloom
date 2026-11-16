@@ -229,7 +229,7 @@ impl Editor {
         self.gesture.is_some() || self.control.is_some() || self.looping.is_some()
     }
 
-    pub(crate) fn prune(&mut self, project: &Project) {
+    fn prune(&mut self, project: &Project) {
         self.selection.retain_existing(project);
     }
 

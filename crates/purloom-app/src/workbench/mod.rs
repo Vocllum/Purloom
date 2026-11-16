@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use purloom_core::{open_project, AssetId, AssetStatus, Command, History, Project};
+use purloom_core::{AssetId, AssetStatus, Command, History, Project};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{arrangement_layout, ArrangementAction, ArrangementOutput, ContextTarget};
 use purloom_ui::waveform::ColumnCache;
@@ -17,6 +17,7 @@ pub use state::ViewState;
 pub use view::{arrangement_view, content_of, left_meter, WaveSource};
 
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
+use crate::studio::{Services, Studio};
 use crate::waveforms::{PyramidRequest, PyramidState, PyramidWorker};
 
 const PROJECT_FILE: &str = "project.purloom";
@@ -64,17 +65,13 @@ impl WaveSource for Waves {
 }
 
 pub struct Workbench {
-    project: Project,
-    history: History,
-    editor: Editor,
-    statuses: BTreeMap<AssetId, AssetStatus>,
-    folder: PathBuf,
+    studio: Studio,
     content: f64,
     view: ViewState,
     waves: Waves,
 }
 
-fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
+pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
     let owned = || folder.to_path_buf();
     if !folder.exists() {
         return Err(WorkbenchError::NoFolder(owned()));
@@ -91,24 +88,7 @@ fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
 }
 
 pub fn open_workbench(folder: &Path) -> Result<Workbench, WorkbenchError> {
-    let file = locate(folder)?;
-    let opened = open_project(&file).map_err(|source| WorkbenchError::Open {
-        folder: folder.to_path_buf(),
-        source,
-    })?;
-    Ok(Workbench {
-        content: content_of(&opened.project),
-        project: opened.project,
-        history: History::new(),
-        editor: Editor::default(),
-        statuses: opened.asset_statuses,
-        folder: folder.to_path_buf(),
-        view: ViewState::default(),
-        waves: Waves {
-            worker: None,
-            cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
-        },
-    })
+    Studio::open_folder(folder, Services::headless()).map(Workbench::from_studio)
 }
 
 pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, WorkbenchError> {
@@ -119,91 +99,95 @@ pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, Workbench
 }
 
 impl Workbench {
+    pub fn from_studio(studio: Studio) -> Self {
+        Self {
+            content: content_of(studio.project()),
+            studio,
+            view: ViewState::default(),
+            waves: Waves {
+                worker: None,
+                cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
+            },
+        }
+    }
+
+    pub fn studio(&self) -> &Studio {
+        &self.studio
+    }
+
     pub fn project(&self) -> &Project {
-        &self.project
+        self.studio.project()
     }
 
     pub fn history(&self) -> &History {
-        &self.history
+        self.studio.history()
     }
 
     pub fn editor(&self) -> &Editor {
-        &self.editor
+        self.studio.editor()
     }
 
     pub fn statuses(&self) -> &BTreeMap<AssetId, AssetStatus> {
-        &self.statuses
+        self.studio.statuses()
     }
 
     fn settled(&mut self, applied: Applied) -> Applied {
         if applied.changed {
-            self.content = content_of(&self.project);
+            self.content = content_of(self.studio.project());
         }
         applied
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
-        let (project, history) = (&mut self.project, &mut self.history);
-        let applied = self.editor.apply(project, history, action, ctx);
+        let applied = self.studio.apply(action, ctx);
         self.settled(applied)
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
-        let view_key = matches!(
-            action,
-            AppAction::ZoomIn
-                | AppAction::ZoomOut
-                | AppAction::GridFiner
-                | AppAction::GridCoarser
-                | AppAction::ToggleAdaptiveGrid
-        );
-        if view_key {
-            let meter = left_meter(&self.project, self.view.viewport);
+        if action.view_level() {
+            let meter = left_meter(self.studio.project(), self.view.viewport);
             self.view
                 .apply_key(action, meter, self.content, ctx.width_px);
             return Applied::default();
         }
-        let (project, history) = (&mut self.project, &mut self.history);
-        let applied = self.editor.perform(project, history, action, ctx);
+        let applied = self.studio.perform(action, ctx);
         self.settled(applied)
     }
 
     pub fn commit(&mut self, command: Command) -> Applied {
-        let (project, history) = (&mut self.project, &mut self.history);
-        let applied = self.editor.commit(project, history, command);
+        let applied = self.studio.commit(command);
         self.settled(applied)
     }
 
     pub fn commit_rename(&mut self, name: String) -> Applied {
-        let (project, history) = (&mut self.project, &mut self.history);
-        let applied = self.editor.commit_rename(project, history, name);
+        let applied = self.studio.commit_rename(name);
         self.settled(applied)
     }
 
     pub fn cancel_rename(&mut self) {
-        self.editor.cancel_rename();
+        self.studio.cancel_rename();
     }
 
     pub fn take_context_menu(&mut self) -> Option<(ContextTarget, Point)> {
-        self.editor.take_context_menu()
+        self.studio.take_context_menu()
     }
 
     pub fn undo(&mut self) -> Applied {
-        let applied = self.editor.undo(&mut self.project, &mut self.history);
+        let applied = self.studio.undo();
         self.settled(applied)
     }
 
     pub fn redo(&mut self) -> Applied {
-        let applied = self.editor.redo(&mut self.project, &mut self.history);
+        let applied = self.studio.redo();
         self.settled(applied)
     }
 
     pub fn set_play_start(&mut self, tick: f64) {
-        self.editor.set_play_start(tick);
+        self.studio.set_play_start(tick);
     }
 
     pub fn folder(&self) -> &Path {
-        &self.folder
+        self.studio.folder().unwrap_or(Path::new(""))
     }
 
     pub fn view_state(&self) -> &ViewState {
@@ -211,14 +195,13 @@ impl Workbench {
     }
 
     pub fn load_waveforms(&mut self, wake: impl Fn() + Send + 'static) {
-        let requests = self
-            .project
-            .assets()
-            .values()
-            .filter(|asset| self.statuses.get(&asset.id) == Some(&AssetStatus::Ok))
+        let (folder, statuses) = (self.folder(), self.studio.statuses());
+        let assets = self.studio.project().assets().values();
+        let requests = assets
+            .filter(|asset| statuses.get(&asset.id) == Some(&AssetStatus::Ok))
             .map(|asset| PyramidRequest {
                 asset: asset.id,
-                path: self.folder.join(&asset.rel_path),
+                path: folder.join(&asset.rel_path),
             })
             .collect();
         let mut worker = PyramidWorker::start_with_wake(wake);
@@ -260,23 +243,27 @@ impl Workbench {
         for action in key_actions(events, ui.wants_keyboard()) {
             self.perform(action, self.context(width));
         }
-        if let Some(track) = self.editor.take_reveal() {
-            let row = self.project.tracks().iter().position(|t| t.id == track);
+        if let Some(track) = self.studio.take_reveal() {
+            let row = self
+                .studio
+                .project()
+                .tracks()
+                .iter()
+                .position(|t| t.id == track);
             if let Some(row) = row {
                 self.view.reveal_row(row, rows.height);
             }
         }
-        self.editor.prune(&self.project);
         let content = self.content;
         let mut view = arrangement_view(
-            &self.project,
-            &self.statuses,
+            self.studio.project(),
+            self.studio.statuses(),
             &self.view,
             content,
             width,
             &mut self.waves,
         );
-        self.editor.overlay(&mut view);
+        self.studio.editor().overlay(&mut view);
         let ctx = self.context(width);
         let output = ui.arrangement(area, &view, &mut self.view.state);
         for action in &output.actions {

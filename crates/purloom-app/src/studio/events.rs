@@ -1,0 +1,46 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+pub const EVENT_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StudioEvent {
+    Notice { kind: NoticeKind, text: String },
+    Opened { folder: PathBuf },
+    Saved,
+    ImportFinished { added: usize, skipped: usize },
+    ExportCancelled,
+    ExportFailed(String),
+}
+
+#[derive(Debug, Default)]
+pub struct EventQueue {
+    events: VecDeque<StudioEvent>,
+    dropped: u64,
+}
+
+impl EventQueue {
+    pub fn push(&mut self, event: StudioEvent) {
+        if self.events.len() >= EVENT_LIMIT {
+            self.events.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.events.push_back(event);
+    }
+
+    pub fn take(&mut self) -> Vec<StudioEvent> {
+        self.events.drain(..).collect()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}

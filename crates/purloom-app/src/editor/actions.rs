@@ -35,6 +35,17 @@ pub enum AppAction {
 }
 
 impl AppAction {
+    pub(crate) fn view_level(self) -> bool {
+        matches!(
+            self,
+            Self::ZoomIn
+                | Self::ZoomOut
+                | Self::GridFiner
+                | Self::GridCoarser
+                | Self::ToggleAdaptiveGrid
+        )
+    }
+
     pub(super) fn repeats(self) -> bool {
         matches!(
             self,
@@ -95,6 +106,45 @@ impl Editor {
         };
         self.message.clone_from(&applied.message);
         applied
+    }
+
+    pub(crate) fn permits(&self, project: &Project, history: &History, action: AppAction) -> bool {
+        let idle = !self.busy();
+        let tracks = !self.selection.tracks.is_empty();
+        let picked = || {
+            self.selection
+                .clips
+                .iter()
+                .any(|id| project.clips().contains_key(id))
+        };
+        match action {
+            AppAction::Undo => idle && history.undo_len() > 0,
+            AppAction::Redo => idle && history.redo_len() > 0,
+            AppAction::SelectAll => tracks || !project.clips().is_empty(),
+            AppAction::Escape => !idle || tracks || !self.selection.clips.is_empty(),
+            AppAction::SelectClipPrev { .. }
+            | AppAction::SelectClipNext { .. }
+            | AppAction::SelectTrackAbove
+            | AppAction::SelectTrackBelow => !project.clips().is_empty(),
+            AppAction::DeleteSelection => idle && (tracks || picked()),
+            AppAction::DuplicateSelection => idle && picked(),
+            AppAction::SplitAtPlayStart => idle && self.can_split(project),
+            AppAction::NudgeLeft { .. } | AppAction::NudgeRight { .. } => idle && picked(),
+            AppAction::AddAudioTrack => idle,
+            AppAction::MoveTrackUp => idle && self.can_move_track(project, false),
+            AppAction::MoveTrackDown => idle && self.can_move_track(project, true),
+            AppAction::ToggleLoop | AppAction::ToggleSnap => true,
+            AppAction::PlayStop
+            | AppAction::StopOrHome
+            | AppAction::NewProject
+            | AppAction::OpenProject
+            | AppAction::SaveProject
+            | AppAction::ZoomIn
+            | AppAction::ZoomOut
+            | AppAction::GridFiner
+            | AppAction::GridCoarser
+            | AppAction::ToggleAdaptiveGrid => false,
+        }
     }
 
     fn escape(&mut self, project: &mut Project, history: &mut History) -> Applied {

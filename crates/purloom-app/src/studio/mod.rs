@@ -1,3 +1,207 @@
+mod capabilities;
+mod events;
 mod lifecycle;
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use purloom_core::{open_project, AssetId, AssetStatus, Command, History, Project, TrackId};
+use purloom_gfx::Point;
+use purloom_ui::views::{ArrangementAction, ContextTarget};
+
+use crate::editor::{AppAction, Applied, Editor, ViewContext};
+use crate::workbench::{locate, WorkbenchError};
+
+pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
+
+const NO_PROJECT: &str = "no project is open";
+
+#[non_exhaustive]
+pub struct Services {
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Services {
+    pub fn headless() -> Self {
+        Self {
+            wake: Arc::new(|| {}),
+        }
+    }
+}
+
+pub struct Studio {
+    project: Project,
+    history: History,
+    editor: Editor,
+    statuses: BTreeMap<AssetId, AssetStatus>,
+    folder: Option<PathBuf>,
+    lifecycle: Lifecycle,
+    events: EventQueue,
+}
+
+fn refused() -> Applied {
+    Applied {
+        message: Some(NO_PROJECT.to_owned()),
+        ..Applied::default()
+    }
+}
+
+impl Studio {
+    fn assemble(
+        project: Project,
+        statuses: BTreeMap<AssetId, AssetStatus>,
+        (folder, lifecycle): (Option<PathBuf>, Lifecycle),
+    ) -> Self {
+        Self {
+            project,
+            history: History::new(),
+            editor: Editor::default(),
+            statuses,
+            folder,
+            lifecycle,
+            events: EventQueue::default(),
+        }
+    }
+
+    pub fn empty(_services: Services) -> Self {
+        Self::assemble(Project::new(), BTreeMap::new(), (None, Lifecycle::new()))
+    }
+
+    pub fn from_project(
+        project: Project,
+        statuses: BTreeMap<AssetId, AssetStatus>,
+        folder: PathBuf,
+        _services: Services,
+    ) -> Self {
+        let open = (Some(folder), Lifecycle::with_project());
+        Self::assemble(project, statuses, open)
+    }
+
+    pub fn open_folder(folder: &Path, services: Services) -> Result<Self, WorkbenchError> {
+        let file = locate(folder)?;
+        let opened = open_project(&file).map_err(|source| WorkbenchError::Open {
+            folder: folder.to_path_buf(),
+            source,
+        })?;
+        let (project, statuses) = (opened.project, opened.asset_statuses);
+        Ok(Self::from_project(
+            project,
+            statuses,
+            folder.to_path_buf(),
+            services,
+        ))
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    pub fn statuses(&self) -> &BTreeMap<AssetId, AssetStatus> {
+        &self.statuses
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.lifecycle.is_open()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.is_open() && self.history.is_dirty()
+    }
+
+    pub fn edits(&self) -> u64 {
+        self.lifecycle.edits()
+    }
+
+    pub fn question(&self) -> Option<Question> {
+        self.lifecycle.question()
+    }
+
+    pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
+        self.edit(|editor, project, history| editor.apply(project, history, action, ctx))
+    }
+
+    pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
+        let new_or_open = matches!(action, AppAction::NewProject | AppAction::OpenProject);
+        if action.view_level() || (new_or_open && !self.is_open()) {
+            return Applied {
+                deferred: Some(action),
+                ..Applied::default()
+            };
+        }
+        self.edit(|editor, project, history| editor.perform(project, history, action, ctx))
+    }
+
+    pub fn commit(&mut self, command: Command) -> Applied {
+        self.edit(|editor, project, history| editor.commit(project, history, command))
+    }
+
+    pub fn commit_rename(&mut self, name: String) -> Applied {
+        self.edit(|editor, project, history| editor.commit_rename(project, history, name))
+    }
+
+    pub fn undo(&mut self) -> Applied {
+        self.edit(Editor::undo)
+    }
+
+    pub fn redo(&mut self) -> Applied {
+        self.edit(Editor::redo)
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.editor.cancel_rename();
+    }
+
+    pub fn set_play_start(&mut self, tick: f64) {
+        if self.is_open() {
+            self.editor.set_play_start(tick);
+        }
+    }
+
+    pub fn take_context_menu(&mut self) -> Option<(ContextTarget, Point)> {
+        self.editor.take_context_menu()
+    }
+
+    pub fn take_reveal(&mut self) -> Option<TrackId> {
+        self.editor.take_reveal()
+    }
+
+    pub fn take_events(&mut self) -> Vec<StudioEvent> {
+        self.events.take()
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.events.dropped()
+    }
+
+    fn edit(
+        &mut self,
+        run: impl FnOnce(&mut Editor, &mut Project, &mut History) -> Applied,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let applied = run(&mut self.editor, &mut self.project, &mut self.history);
+        self.settle(applied)
+    }
+
+    fn settle(&mut self, applied: Applied) -> Applied {
+        if applied.changed {
+            self.lifecycle.step(Input::Edited);
+        }
+        applied
+    }
+}

@@ -50,6 +50,12 @@ fn halves(project: &Project, clip: &Clip, at: Tick) -> Option<[Command; 2]> {
 }
 
 impl Editor {
+    pub(super) fn can_split(&self, project: &Project) -> bool {
+        let clips = self.selection.clips.iter();
+        let mut found = clips.filter_map(|id| project.clips().get(id));
+        found.any(|clip| halves(project, clip, self.play_start).is_some())
+    }
+
     pub(super) fn delete_selection(
         &mut self,
         project: &mut Project,

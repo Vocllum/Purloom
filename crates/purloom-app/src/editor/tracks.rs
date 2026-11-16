@@ -196,6 +196,20 @@ impl Editor {
         }
     }
 
+    pub(super) fn can_move_track(&self, project: &Project, down: bool) -> bool {
+        let tracks = project.tracks();
+        let row = tracks
+            .iter()
+            .position(|track| self.selection.tracks.contains(&track.id));
+        row.is_some_and(|row| {
+            if down {
+                row + 1 < tracks.len()
+            } else {
+                row > 0
+            }
+        })
+    }
+
     pub(super) fn move_track(
         &mut self,
         project: &mut Project,
