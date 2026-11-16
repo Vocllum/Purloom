@@ -1,4 +1,5 @@
 mod live;
+mod real;
 mod source;
 mod time_map;
 mod transport;
@@ -8,6 +9,7 @@ use purloom_core::{LoopRange, Project, Tick};
 use crate::audio::SessionState;
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
+pub(crate) use real::real_playback;
 pub use source::{compile_published, live_compile, Published, Reported};
 pub use time_map::TimeMap;
 pub use transport::{stop_play_start, Step, Wanted};

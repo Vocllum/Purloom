@@ -246,7 +246,10 @@ fn checked_perform(studio: &mut Studio, action: A, ctx: ViewContext) -> bool {
         assert_eq!(fingerprint(studio), before, "{action:?}");
         let editor = studio.editor();
         assert_eq!(editor.renaming(), None, "{action:?}");
-        assert_eq!(editor.message(), applied.message.as_deref(), "{action:?}");
+        let answered_by_the_studio = matches!(action, A::PlayStop | A::StopOrHome);
+        if !answered_by_the_studio {
+            assert_eq!(editor.message(), applied.message.as_deref(), "{action:?}");
+        }
     }
     can
 }

@@ -6,8 +6,8 @@ impl Studio {
         match action {
             _ if action.view_level() => true,
             AppAction::NewProject | AppAction::OpenProject => true,
-            AppAction::PlayStop | AppAction::StopOrHome => false,
             _ if !self.is_open() => false,
+            AppAction::PlayStop | AppAction::StopOrHome => self.audio.attached(),
             AppAction::SaveProject => true,
             _ => self.editor.permits(&self.project, &self.history, action),
         }

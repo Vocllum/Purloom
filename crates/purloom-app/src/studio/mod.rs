@@ -1,6 +1,7 @@
 mod capabilities;
 mod events;
 mod lifecycle;
+mod playback;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -11,22 +12,35 @@ use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget};
 
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
+use crate::playback::real_playback;
 use crate::workbench::{locate, WorkbenchError};
 
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
+pub use playback::{PlaybackFactory, Polled};
+
+use playback::Audio;
 
 const NO_PROJECT: &str = "no project is open";
 
 #[non_exhaustive]
 pub struct Services {
     pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub playback: Option<PlaybackFactory>,
 }
 
 impl Services {
     pub fn headless() -> Self {
         Self {
             wake: Arc::new(|| {}),
+            playback: None,
+        }
+    }
+
+    pub fn real(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            wake,
+            playback: Some(Box::new(real_playback)),
         }
     }
 }
@@ -39,6 +53,7 @@ pub struct Studio {
     folder: Option<PathBuf>,
     lifecycle: Lifecycle,
     events: EventQueue,
+    audio: Audio,
 }
 
 fn refused() -> Applied {
@@ -53,8 +68,9 @@ impl Studio {
         project: Project,
         statuses: BTreeMap<AssetId, AssetStatus>,
         (folder, lifecycle): (Option<PathBuf>, Lifecycle),
+        playback: Option<PlaybackFactory>,
     ) -> Self {
-        Self {
+        let mut studio = Self {
             project,
             history: History::new(),
             editor: Editor::default(),
@@ -62,21 +78,28 @@ impl Studio {
             folder,
             lifecycle,
             events: EventQueue::default(),
+            audio: Audio::new(playback),
+        };
+        if let Some(folder) = studio.folder.as_deref() {
+            studio.audio.create(folder, &studio.project);
+            studio.sync_loop();
         }
+        studio
     }
 
-    pub fn empty(_services: Services) -> Self {
-        Self::assemble(Project::new(), BTreeMap::new(), (None, Lifecycle::new()))
+    pub fn empty(services: Services) -> Self {
+        let closed = (None, Lifecycle::new());
+        Self::assemble(Project::new(), BTreeMap::new(), closed, services.playback)
     }
 
     pub fn from_project(
         project: Project,
         statuses: BTreeMap<AssetId, AssetStatus>,
         folder: PathBuf,
-        _services: Services,
+        services: Services,
     ) -> Self {
         let open = (Some(folder), Lifecycle::with_project());
-        Self::assemble(project, statuses, open)
+        Self::assemble(project, statuses, open, services.playback)
     }
 
     pub fn open_folder(folder: &Path, services: Services) -> Result<Self, WorkbenchError> {
@@ -131,7 +154,12 @@ impl Studio {
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
-        self.edit(|editor, project, history| editor.apply(project, history, action, ctx))
+        let applied =
+            self.edit(|editor, project, history| editor.apply(project, history, action, ctx));
+        if matches!(action, ArrangementAction::SetPlayStart { .. }) {
+            self.follow_marker();
+        }
+        applied
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
@@ -142,7 +170,12 @@ impl Studio {
                 ..Applied::default()
             };
         }
-        self.edit(|editor, project, history| editor.perform(project, history, action, ctx))
+        let applied =
+            self.edit(|editor, project, history| editor.perform(project, history, action, ctx));
+        match applied.deferred {
+            Some(AppAction::PlayStop | AppAction::StopOrHome) => self.transport(action),
+            _ => applied,
+        }
     }
 
     pub fn commit(&mut self, command: Command) -> Applied {
@@ -201,7 +234,9 @@ impl Studio {
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
             self.lifecycle.step(Input::Edited);
+            self.audio.project_changed(&self.project);
         }
+        self.sync_loop();
         applied
     }
 }

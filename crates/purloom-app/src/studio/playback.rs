@@ -1,0 +1,210 @@
+use std::path::Path;
+
+use purloom_core::{LoopRange, Project};
+
+use super::{NoticeKind, Studio, StudioEvent};
+use crate::editor::{AppAction, Applied};
+use crate::playback::{stop_play_start, PlaybackPort, PlaybackState, PlaybackStatus};
+
+pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPort>>;
+
+const NOT_ATTACHED: &str = "audio playback is not attached";
+const POLL_INTERVAL: f64 = 0.1;
+const POLL_SLACK: f64 = 1e-9;
+const NOTICES_PER_POLL: usize = 8;
+const RESTART_POLLS: u8 = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Polled {
+    pub wants_frame: bool,
+    pub wake_at: Option<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct Audio {
+    port: Option<Box<dyn PlaybackPort>>,
+    factory: Option<PlaybackFactory>,
+    status: Option<PlaybackStatus>,
+    loop_sent: Option<Option<LoopRange>>,
+    last_poll: Option<f64>,
+    restart_polls: u8,
+    play_requested: bool,
+}
+
+impl Audio {
+    pub(super) fn new(factory: Option<PlaybackFactory>) -> Self {
+        Self {
+            factory,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn attached(&self) -> bool {
+        self.port.is_some()
+    }
+
+    fn attach(&mut self, port: Box<dyn PlaybackPort>) {
+        *self = Self {
+            port: Some(port),
+            factory: self.factory.take(),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn create(&mut self, folder: &Path, project: &Project) {
+        if let Some(factory) = self.factory.as_mut() {
+            let port = factory(folder, project);
+            self.attach(port);
+        }
+    }
+
+    pub(super) fn project_changed(&mut self, project: &Project) {
+        let Some(port) = self.port.as_mut() else {
+            return;
+        };
+        port.project_changed(project);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.state == PlaybackState::Failed)
+        {
+            self.restart_polls = RESTART_POLLS;
+        }
+    }
+
+    fn sync_loop(&mut self, wanted: Option<LoopRange>) {
+        if self.loop_sent == Some(wanted) {
+            return;
+        }
+        if let Some(port) = self.port.as_mut() {
+            port.set_loop(wanted);
+            self.loop_sent = Some(wanted);
+        }
+    }
+}
+
+impl Studio {
+    pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
+        self.audio.attach(port);
+        self.audio.project_changed(&self.project);
+        self.sync_loop();
+    }
+
+    pub fn audio(&self) -> Option<&PlaybackStatus> {
+        self.audio.status.as_ref()
+    }
+
+    pub fn take_peaks(&mut self) -> [f32; 2] {
+        self.audio
+            .port
+            .as_mut()
+            .map_or([0.0; 2], |port| port.take_peaks())
+    }
+
+    pub fn restart_audio(&mut self) {
+        if let Some(port) = self.audio.port.as_mut() {
+            port.restart();
+            self.audio.restart_polls = RESTART_POLLS;
+        }
+    }
+
+    pub fn wants_frame(&self) -> bool {
+        self.polled().wants_frame
+    }
+
+    pub fn poll(&mut self, now: f64) -> Polled {
+        let due = now.is_finite()
+            && self
+                .audio
+                .last_poll
+                .is_none_or(|at| now < at || now >= at + POLL_INTERVAL - POLL_SLACK);
+        if due {
+            self.pull();
+            self.audio.last_poll = Some(now);
+        }
+        self.polled()
+    }
+
+    fn polled(&self) -> Polled {
+        let Some(status) = self.audio.status.as_ref() else {
+            return Polled::default();
+        };
+        let waiting = matches!(
+            status.state,
+            PlaybackState::Starting | PlaybackState::Rebuilding
+        );
+        let wants_frame = status.playing || status.compiling || waiting;
+        let next = self.audio.last_poll.map(|at| at + POLL_INTERVAL);
+        Polled {
+            wants_frame,
+            wake_at: next.filter(|_| wants_frame || self.audio.restart_polls > 0),
+        }
+    }
+
+    fn pull(&mut self) {
+        let Some(port) = self.audio.port.as_mut() else {
+            return;
+        };
+        port.poll();
+        let mut status = port.status();
+        let before = self.audio.status.as_ref().map(|known| known.state);
+        if before != Some(status.state) {
+            self.events.push(StudioEvent::AudioState(status.state));
+        }
+        let notices = std::mem::take(&mut status.notices);
+        let skipped = notices.len().saturating_sub(NOTICES_PER_POLL);
+        self.events.discard(skipped);
+        for text in notices.into_iter().skip(skipped) {
+            let kind = NoticeKind::Warning;
+            self.events.push(StudioEvent::Notice { kind, text });
+        }
+        self.audio.restart_polls = self.audio.restart_polls.saturating_sub(1);
+        self.audio.status = Some(status);
+    }
+
+    pub(super) fn sync_loop(&mut self) {
+        let wanted = self
+            .editor
+            .loop_enabled()
+            .then(|| self.project.loop_range())
+            .flatten();
+        self.audio.sync_loop(wanted);
+    }
+
+    pub(super) fn follow_marker(&mut self) {
+        if self.audio.play_requested {
+            let tick = self.editor.play_start();
+            if let Some(port) = self.audio.port.as_mut() {
+                port.seek(tick);
+            }
+        }
+    }
+
+    pub(super) fn transport(&mut self, action: AppAction) -> Applied {
+        self.pull();
+        let (Some(port), Some(status)) = (self.audio.port.as_mut(), self.audio.status.as_ref())
+        else {
+            return Applied {
+                message: Some(NOT_ATTACHED.to_owned()),
+                ..Applied::default()
+            };
+        };
+        let start = if self.audio.play_requested {
+            self.audio.play_requested = false;
+            Some(stop_play_start(true, port.stop()))
+        } else if action == AppAction::PlayStop {
+            self.audio.play_requested = true;
+            port.play_from(self.editor.play_start());
+            None
+        } else {
+            let start = stop_play_start(false, status.position);
+            port.seek(start);
+            Some(start)
+        };
+        if let Some(start) = start {
+            self.editor.set_play_start(start.0 as f64);
+        }
+        Applied::default()
+    }
+}

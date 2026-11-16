@@ -98,7 +98,12 @@ fn a_new_track_scrolls_into_view_and_the_entry_points_hand_out_requests() {
     let scale = wb.view_state().viewport.scale;
     assert!(perform(&mut wb, A::ZoomIn).deferred.is_none());
     assert!(wb.view_state().viewport.scale > scale);
-    assert_eq!(perform(&mut wb, A::PlayStop).deferred, Some(A::PlayStop));
+    let transport = perform(&mut wb, A::PlayStop);
+    assert!(transport.deferred.is_none() && !transport.changed);
+    assert_eq!(
+        transport.message.as_deref(),
+        Some("audio playback is not attached")
+    );
     for _ in 0..12 {
         assert!(perform(&mut wb, A::AddAudioTrack).changed);
     }

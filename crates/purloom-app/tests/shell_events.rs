@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use purloom_app::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Pacing, Translator};
+use purloom_app::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
+use purloom_app::{KeyInput, Pacing, Translator};
 use purloom_gfx::{rasterize, Color, Point, Rect, Scene};
 use purloom_ui::theme::SHELL_BASE;
 use purloom_ui::{Button, CursorIcon, Event, ImeEvent, Key, Modifiers, TextSystem, Ui, WidgetId};
@@ -798,7 +799,11 @@ fn a_redraw_needs_a_wanted_frame_a_usable_surface_and_a_deadline_that_has_come()
             next_frame: t(next),
             wake_at: wake.map(t),
         };
-        assert_eq!(pace(t(now), t(16), wanted, usable), expected, "{name}");
+        assert_eq!(
+            pace(t(now), t(16), wanted, usable, None),
+            expected,
+            "{name}"
+        );
     }
 }
 
@@ -808,7 +813,7 @@ fn a_late_wake_up_leaves_the_deadline_ahead_so_no_catch_up_redraws_follow() {
     let t = |ms: u64| base + Duration::from_millis(ms);
     let (mut next_frame, mut redrawn) = (t(16), Vec::new());
     for ms in [116, 116, 117, 120, 131, 132, 133, 148, 150, 164] {
-        let pacing = pace(t(ms), next_frame, true, true);
+        let pacing = pace(t(ms), next_frame, true, true, None);
         assert!(pacing.wake_at.is_some_and(|wake| wake > t(ms)), "{ms}");
         next_frame = pacing.next_frame;
         if pacing.redraw {
@@ -816,6 +821,57 @@ fn a_late_wake_up_leaves_the_deadline_ahead_so_no_catch_up_redraws_follow() {
         }
     }
     assert_eq!(redrawn, [116, 132, 148, 164]);
+}
+
+#[test]
+fn a_poll_time_of_the_studio_is_an_instant_after_the_start_or_nothing() {
+    let base = Instant::now();
+    let t = |ms: u64| base + Duration::from_millis(ms);
+    assert_eq!(poll_instant(base, None), None);
+    assert_eq!(poll_instant(base, Some(0.0)), Some(base));
+    assert_eq!(poll_instant(base, Some(0.25)), Some(t(250)));
+    assert_eq!(
+        poll_instant(base, Some(86_400.0)),
+        Some(base + Duration::from_secs(86_400))
+    );
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.5,
+        -1e-300,
+        1e300,
+        f64::MAX,
+    ] {
+        assert_eq!(poll_instant(base, Some(bad)), None, "{bad}");
+    }
+    let _ = poll_instant(base, Some(1e18));
+    let overflow = poll_instant(base, Some(1.8e19));
+    assert!(!cfg!(unix) || overflow.is_none());
+}
+
+#[test]
+fn the_wake_up_is_the_sooner_of_the_next_frame_and_the_poll_even_when_no_frame_can_be_drawn() {
+    let base = Instant::now();
+    let t = |ms: u64| base + Duration::from_millis(ms);
+    let rows = [
+        ("a poll, no frame wanted", (5, false, true, 50), 50),
+        ("a poll, no surface", (5, true, false, 50), 50),
+        ("the frame is sooner", (5, true, true, 50), 16),
+        ("the poll is sooner", (5, true, true, 10), 10),
+        ("both at once", (5, true, true, 16), 16),
+        ("a poll already due", (116, true, true, 100), 100),
+        ("a redraw, a later poll", (16, true, true, 40), 32),
+    ];
+    for (name, (now, wanted, usable, poll), wake) in rows {
+        let plain = pace(t(now), t(16), wanted, usable, None);
+        let expected = Pacing {
+            wake_at: Some(t(wake)),
+            ..plain
+        };
+        let pacing = pace(t(now), t(16), wanted, usable, Some(t(poll)));
+        assert_eq!(pacing, expected, "{name}");
+    }
 }
 
 const SCALES: [(u64, u64); 7] = [(1, 1), (11, 10), (5, 4), (3, 2), (7, 4), (2, 1), (5, 2)];

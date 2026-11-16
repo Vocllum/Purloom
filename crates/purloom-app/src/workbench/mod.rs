@@ -17,7 +17,7 @@ pub use state::ViewState;
 pub use view::{arrangement_view, content_of, left_meter, WaveSource};
 
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
-use crate::studio::{Services, Studio};
+use crate::studio::{Polled, Services, Studio};
 use crate::waveforms::{PyramidRequest, PyramidState, PyramidWorker};
 
 const PROJECT_FILE: &str = "project.purloom";
@@ -184,6 +184,10 @@ impl Workbench {
 
     pub fn set_play_start(&mut self, tick: f64) {
         self.studio.set_play_start(tick);
+    }
+
+    pub fn poll(&mut self, now: f64) -> Polled {
+        self.studio.poll(now)
     }
 
     pub fn folder(&self) -> &Path {

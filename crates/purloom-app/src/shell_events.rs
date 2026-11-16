@@ -340,12 +340,18 @@ pub struct Pacing {
     pub wake_at: Option<Instant>,
 }
 
-pub fn pace(now: Instant, next_frame: Instant, wanted: bool, usable: bool) -> Pacing {
+pub fn pace(
+    now: Instant,
+    next_frame: Instant,
+    wanted: bool,
+    usable: bool,
+    polling: Option<Instant>,
+) -> Pacing {
     if !(wanted && usable) {
         return Pacing {
             redraw: false,
             next_frame,
-            wake_at: None,
+            wake_at: polling,
         };
     }
     let redraw = now >= next_frame;
@@ -353,8 +359,13 @@ pub fn pace(now: Instant, next_frame: Instant, wanted: bool, usable: bool) -> Pa
     Pacing {
         redraw,
         next_frame,
-        wake_at: Some(next_frame),
+        wake_at: Some(polling.map_or(next_frame, |poll| poll.min(next_frame))),
     }
+}
+
+pub fn poll_instant(started: Instant, at: Option<f64>) -> Option<Instant> {
+    let after = Duration::try_from_secs_f64(at?).ok()?;
+    started.checked_add(after)
 }
 
 pub fn blit(dst: &mut [u32], dst_size: (u32, u32), src: &[u32], src_size: (u32, u32), fill: u32) {

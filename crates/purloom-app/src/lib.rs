@@ -65,7 +65,9 @@ pub use playback::{
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
 };
-pub use shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Pacing, Translator};
+pub use shell_events::{
+    blit, cursor_icon, logical_size, pace, poll_instant, xrgb, KeyInput, Pacing, Translator,
+};
 pub use sketch::{demo_sketch, Layer, Sketch};
 pub use snapshot::{
     render_device_chain, render_workbench, sample_chain, snapshot_command, write_ui_snapshot,

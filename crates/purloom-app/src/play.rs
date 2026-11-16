@@ -240,7 +240,7 @@ pub(crate) fn real_backend() -> Result<Box<dyn Backend>, String> {
 }
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
-fn real_midi() -> (Option<Box<dyn MidiBackend>>, Option<String>) {
+pub(crate) fn real_midi() -> (Option<Box<dyn MidiBackend>>, Option<String>) {
     match crate::midir_backend::MidirBackend::new() {
         Ok(backend) => (Some(Box::new(backend)), None),
         Err(error) => (None, Some(format!("MIDI input is unavailable: {error}"))),
@@ -248,7 +248,7 @@ fn real_midi() -> (Option<Box<dyn MidiBackend>>, Option<String>) {
 }
 
 #[cfg(not(any(windows, target_os = "macos", feature = "linux-audio")))]
-fn real_midi() -> (Option<Box<dyn MidiBackend>>, Option<String>) {
+pub(crate) fn real_midi() -> (Option<Box<dyn MidiBackend>>, Option<String>) {
     (None, None)
 }
 

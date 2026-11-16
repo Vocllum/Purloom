@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use purloom_gfx::{rasterize, Rect};
@@ -11,9 +12,11 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use crate::content::{open_content, Content};
+use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
-use crate::shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Translator};
+use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
+use crate::shell_events::{KeyInput, Translator};
+use crate::studio::Services;
 use crate::window::WindowArgs;
 use crate::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 
@@ -256,11 +259,14 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pull_input();
+        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
         let usable = self
             .surface
             .as_ref()
             .is_some_and(|surface| surface.geometry().is_some());
-        let pacing = pace(Instant::now(), self.next_frame, self.wants_frame(), usable);
+        let polling = poll_instant(self.started, polled.wake_at);
+        let now = Instant::now();
+        let pacing = pace(now, self.next_frame, self.wants_frame(), usable, polling);
         self.next_frame = pacing.next_frame;
         if let Some(surface) = self.surface.as_ref().filter(|_| pacing.redraw) {
             surface.window.request_redraw();
@@ -280,9 +286,23 @@ fn create_event_loop() -> Result<EventLoop<UserEvent>, ShellError> {
         .map_err(failure)
 }
 
+fn wake_of(event_loop: &EventLoop<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
+    let proxy = Mutex::new(event_loop.create_proxy());
+    Arc::new(move || {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Wake);
+        }
+    })
+}
+
 pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
-    let mut content = open_content(args).map_err(failure)?;
-    let event_loop = create_event_loop()?;
+    let looped = create_event_loop();
+    let services = || match &looped {
+        Ok(event_loop) => Services::real(wake_of(event_loop)),
+        Err(_) => Services::headless(),
+    };
+    let mut content = open_content_with(args, services).map_err(failure)?;
+    let event_loop = looped?;
     if let Content::Workbench(workbench) = &mut content {
         let proxy = event_loop.create_proxy();
         workbench.load_waveforms(move || {

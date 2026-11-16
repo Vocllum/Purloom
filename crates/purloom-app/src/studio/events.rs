@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use crate::playback::PlaybackState;
+
 pub const EVENT_LIMIT: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub enum StudioEvent {
     ImportFinished { added: usize, skipped: usize },
     ExportCancelled,
     ExportFailed(String),
+    AudioState(PlaybackState),
 }
 
 #[derive(Debug, Default)]
@@ -34,6 +37,10 @@ impl EventQueue {
             self.dropped = self.dropped.saturating_add(1);
         }
         self.events.push_back(event);
+    }
+
+    pub(super) fn discard(&mut self, count: usize) {
+        self.dropped = self.dropped.saturating_add(count as u64);
     }
 
     pub fn take(&mut self) -> Vec<StudioEvent> {

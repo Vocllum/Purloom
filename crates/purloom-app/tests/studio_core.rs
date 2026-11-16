@@ -40,6 +40,16 @@ fn stepped(studio: &mut Studio, run: impl FnOnce(&mut Studio) -> Applied) -> App
     applied
 }
 
+fn unattached(applied: Applied) -> Applied {
+    match applied.deferred {
+        Some(A::PlayStop | A::StopOrHome) => Applied {
+            message: Some("audio playback is not attached".to_owned()),
+            ..Applied::default()
+        },
+        _ => applied,
+    }
+}
+
 fn counted(studio: &mut Studio, changed: bool, run: impl FnOnce(&mut Studio) -> Applied) {
     let before = studio.edits();
     let applied = run(studio);
@@ -258,7 +268,7 @@ fn a_studio_and_a_workbench_add_nothing_to_the_editor() {
             } else {
                 let action = dice.pick(&ACTIONS);
                 let (project, history) = (&mut raw.project, &mut raw.history);
-                expected = raw.editor.perform(project, history, action, ctx);
+                expected = unattached(raw.editor.perform(project, history, action, ctx));
                 (through, direct) = (bench.perform(action, ctx), bare.perform(action, ctx));
                 let view = Applied::default();
                 assert_eq!(
