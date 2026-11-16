@@ -137,6 +137,12 @@ impl ProjectWorker {
     pub fn poll(&self) -> Vec<Done> {
         self.results.try_iter().collect()
     }
+
+    pub fn is_alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
 }
 
 impl Drop for ProjectWorker {
@@ -224,12 +230,13 @@ fn import(folder: &Path, files: Vec<PathBuf>, snapshot: Project) -> Vec<ImportOu
     files
         .into_iter()
         .map(|source| {
-            let result = run_guarded(|| import_one(folder, &source, &working));
-            if let Ok(wav) = &result {
+            let result = run_guarded(|| {
+                let wav = import_one(folder, &source, &working)?;
                 if wav.existing.is_none() {
                     let _ = working.apply(wav.add_asset());
                 }
-            }
+                Ok(wav)
+            });
             ImportOutcome { source, result }
         })
         .collect()

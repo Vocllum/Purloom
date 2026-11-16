@@ -32,6 +32,8 @@ pub enum AppAction {
     NewProject,
     OpenProject,
     SaveProject,
+    ImportAudio,
+    ExportAudio,
 }
 
 impl AppAction {
@@ -139,6 +141,8 @@ impl Editor {
             | AppAction::NewProject
             | AppAction::OpenProject
             | AppAction::SaveProject
+            | AppAction::ImportAudio
+            | AppAction::ExportAudio
             | AppAction::ZoomIn
             | AppAction::ZoomOut
             | AppAction::GridFiner

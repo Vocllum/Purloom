@@ -33,7 +33,7 @@ const STATES: [PlaybackState; 7] = [
     PlaybackState::Faulted,
     PlaybackState::Failed,
 ];
-const KEYS: [A; 26] = [
+const KEYS: [A; 25] = [
     A::Undo,
     A::Redo,
     A::SelectAll,
@@ -58,7 +58,6 @@ const KEYS: [A; 26] = [
     A::ToggleLoop,
     A::ToggleSnap,
     A::ZoomIn,
-    A::SaveProject,
     A::OpenProject,
 ];
 

@@ -17,8 +17,9 @@ pub use state::ViewState;
 pub use view::{arrangement_view, content_of, left_meter, WaveSource};
 
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
-use crate::studio::{Polled, Services, Studio};
-use crate::waveforms::{PyramidRequest, PyramidState, PyramidWorker};
+use crate::lifecycle::{Choice, Generation};
+use crate::studio::{Polled, Request, Services, Studio, StudioEvent};
+use crate::waveforms::PyramidState;
 
 const PROJECT_FILE: &str = "project.purloom";
 const COLUMN_CACHE_COLUMNS: usize = 1 << 16;
@@ -49,18 +50,18 @@ impl fmt::Display for WorkbenchError {
 
 impl std::error::Error for WorkbenchError {}
 
-struct Waves {
-    worker: Option<PyramidWorker>,
-    cache: ColumnCache,
+struct Waves<'a> {
+    studio: &'a Studio,
+    cache: &'a mut ColumnCache,
 }
 
-impl WaveSource for Waves {
+impl WaveSource for Waves<'_> {
     fn state(&self, asset: AssetId) -> Option<PyramidState> {
-        self.worker.as_ref()?.state(asset).cloned()
+        self.studio.waveform_state(asset).cloned()
     }
 
     fn cache(&mut self) -> &mut ColumnCache {
-        &mut self.cache
+        self.cache
     }
 }
 
@@ -68,7 +69,8 @@ pub struct Workbench {
     studio: Studio,
     content: f64,
     view: ViewState,
-    waves: Waves,
+    cache: ColumnCache,
+    seen: (Generation, u64),
 }
 
 pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
@@ -102,12 +104,10 @@ impl Workbench {
     pub fn from_studio(studio: Studio) -> Self {
         Self {
             content: content_of(studio.project()),
+            seen: (studio.generation(), studio.edits()),
             studio,
             view: ViewState::default(),
-            waves: Waves {
-                worker: None,
-                cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
-            },
+            cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
         }
     }
 
@@ -132,9 +132,7 @@ impl Workbench {
     }
 
     fn settled(&mut self, applied: Applied) -> Applied {
-        if applied.changed {
-            self.content = content_of(self.studio.project());
-        }
+        self.follow();
         applied
     }
 
@@ -187,7 +185,38 @@ impl Workbench {
     }
 
     pub fn poll(&mut self, now: f64) -> Polled {
-        self.studio.poll(now)
+        let polled = self.studio.poll(now);
+        self.follow();
+        polled
+    }
+
+    pub fn request(&mut self, request: Request) -> Applied {
+        let applied = self.studio.request(request);
+        self.follow();
+        applied
+    }
+
+    pub fn answer(&mut self, choice: Choice) -> Applied {
+        let applied = self.studio.answer(choice);
+        self.follow();
+        applied
+    }
+
+    pub fn take_events(&mut self) -> Vec<StudioEvent> {
+        self.studio.take_events()
+    }
+
+    fn follow(&mut self) {
+        let seen = (self.studio.generation(), self.studio.edits());
+        if seen == self.seen {
+            return;
+        }
+        if seen.0 != self.seen.0 {
+            self.view = ViewState::default();
+            self.cache.clear();
+        }
+        self.seen = seen;
+        self.content = content_of(self.studio.project());
     }
 
     pub fn folder(&self) -> &Path {
@@ -199,33 +228,20 @@ impl Workbench {
     }
 
     pub fn load_waveforms(&mut self, wake: impl Fn() + Send + 'static) {
-        let (folder, statuses) = (self.folder(), self.studio.statuses());
-        let assets = self.studio.project().assets().values();
-        let requests = assets
-            .filter(|asset| statuses.get(&asset.id) == Some(&AssetStatus::Ok))
-            .map(|asset| PyramidRequest {
-                asset: asset.id,
-                path: folder.join(&asset.rel_path),
-            })
-            .collect();
-        let mut worker = PyramidWorker::start_with_wake(wake);
-        worker.open(requests);
-        self.waves.cache.clear();
-        self.waves.worker = Some(worker);
+        self.studio.start_waveforms_with(wake);
+        self.cache.clear();
     }
 
     pub fn wait_waveforms(&mut self) {
-        if let Some(worker) = &mut self.waves.worker {
-            worker.wait();
-        }
+        self.studio.wait_waveforms();
     }
 
     pub fn waveform_state(&self, asset: AssetId) -> Option<&PyramidState> {
-        self.waves.worker.as_ref()?.state(asset)
+        self.studio.waveform_state(asset)
     }
 
     pub fn pending_waveforms(&self) -> usize {
-        self.waves.worker.as_ref().map_or(0, PyramidWorker::pending)
+        self.studio.pending_waveforms()
     }
 
     fn context(&self, width_px: f64) -> ViewContext {
@@ -238,9 +254,8 @@ impl Workbench {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> ArrangementOutput {
-        if let Some(worker) = &mut self.waves.worker {
-            worker.poll();
-        }
+        self.studio.poll_waveforms();
+        self.follow();
         let rows = arrangement_layout(area).rows;
         let width = f64::from(rows.width);
         self.view.fit(self.content, width);
@@ -259,13 +274,17 @@ impl Workbench {
             }
         }
         let content = self.content;
+        let mut waves = Waves {
+            studio: &self.studio,
+            cache: &mut self.cache,
+        };
         let mut view = arrangement_view(
             self.studio.project(),
             self.studio.statuses(),
             &self.view,
             content,
             width,
-            &mut self.waves,
+            &mut waves,
         );
         self.studio.editor().overlay(&mut view);
         let ctx = self.context(width);

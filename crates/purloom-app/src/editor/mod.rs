@@ -225,7 +225,7 @@ impl Editor {
         self.reveal.take()
     }
 
-    fn busy(&self) -> bool {
+    pub fn busy(&self) -> bool {
         self.gesture.is_some() || self.control.is_some() || self.looping.is_some()
     }
 

@@ -112,7 +112,7 @@ fn run(
         if results.send(done).is_err() {
             return;
         }
-        wake();
+        let _ = catch_unwind(AssertUnwindSafe(&wake));
     }
 }
 
@@ -191,6 +191,11 @@ impl PyramidWorker {
 
     pub fn state(&self, asset: AssetId) -> Option<&PyramidState> {
         self.states.get(&asset)
+    }
+
+    pub fn insert(&mut self, asset: AssetId, pyramid: WaveformPyramid) {
+        self.states
+            .insert(asset, PyramidState::Ready(Arc::new(pyramid)));
     }
 
     pub fn pending(&self) -> usize {

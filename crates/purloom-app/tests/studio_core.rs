@@ -252,6 +252,10 @@ fn the_empty_studio_refuses_every_edit_and_changes_nothing() {
 #[test]
 fn a_studio_and_a_workbench_add_nothing_to_the_editor() {
     let ctx = context();
+    let pool: Vec<A> = ACTIONS
+        .into_iter()
+        .filter(|action| *action != A::SaveProject)
+        .collect();
     for seed in SEEDS {
         let mut dice = Dice(seed);
         let project = random_project(&mut dice);
@@ -266,7 +270,7 @@ fn a_studio_and_a_workbench_add_nothing_to_the_editor() {
                 (through, direct) = (bench.apply(act, ctx), bare.apply(act, ctx));
                 assert_eq!(through, expected);
             } else {
-                let action = dice.pick(&ACTIONS);
+                let action = dice.pick(&pool);
                 let (project, history) = (&mut raw.project, &mut raw.history);
                 expected = unattached(raw.editor.perform(project, history, action, ctx));
                 (through, direct) = (bench.perform(action, ctx), bare.perform(action, ctx));

@@ -19,6 +19,7 @@ const RESTART_POLLS: u8 = 12;
 pub struct Polled {
     pub wants_frame: bool,
     pub wake_at: Option<f64>,
+    pub exit: bool,
 }
 
 #[derive(Default)]
@@ -53,9 +54,13 @@ impl Audio {
     }
 
     pub(super) fn create(&mut self, folder: &Path, project: &Project) {
-        if let Some(factory) = self.factory.as_mut() {
-            let port = factory(folder, project);
-            self.attach(port);
+        let port = self
+            .factory
+            .as_mut()
+            .map(|factory| factory(folder, project));
+        match port {
+            Some(port) => self.attach(port),
+            None => *self = Self::default(),
         }
     }
 
@@ -114,6 +119,8 @@ impl Studio {
     }
 
     pub fn poll(&mut self, now: f64) -> Polled {
+        self.drain_worker();
+        self.poll_waveforms();
         let due = now.is_finite()
             && self
                 .audio
@@ -127,6 +134,17 @@ impl Studio {
     }
 
     fn polled(&self) -> Polled {
+        let jobs = self.jobs();
+        let working = jobs.saving || jobs.opening || jobs.importing > 0;
+        let audio = self.audio_polled();
+        Polled {
+            wants_frame: audio.wants_frame || working || self.pending_waveforms() > 0,
+            exit: self.exec.exit,
+            ..audio
+        }
+    }
+
+    fn audio_polled(&self) -> Polled {
         let Some(status) = self.audio.status.as_ref() else {
             return Polled::default();
         };
@@ -139,6 +157,7 @@ impl Studio {
         Polled {
             wants_frame,
             wake_at: next.filter(|_| wants_frame || self.audio.restart_polls > 0),
+            exit: false,
         }
     }
 

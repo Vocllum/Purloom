@@ -62,3 +62,16 @@ fn every_result_of_the_real_builder_wakes_once() {
     drop(worker);
     assert_eq!(wake_receiver.iter().count(), 4);
 }
+
+#[test]
+fn a_wake_that_panics_does_not_end_the_worker() {
+    let wake = || panic!("the frontend wake failed");
+    let mut worker = PyramidWorker::with_builder_and_wake(|_: &Path| Ok(tiny()), wake);
+    worker.open(requests(3));
+    worker.wait();
+    assert_eq!(worker.pending(), 0);
+    for asset in 1..=3 {
+        let state = worker.state(AssetId(asset));
+        assert!(matches!(state, Some(PyramidState::Ready(_))), "{asset}");
+    }
+}

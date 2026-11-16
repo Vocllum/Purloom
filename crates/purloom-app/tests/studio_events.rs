@@ -5,7 +5,8 @@ mod workbench_common;
 use std::path::PathBuf;
 
 use purloom_app::studio::{EventQueue, NoticeKind, Services, Studio, StudioEvent, EVENT_LIMIT};
-use studio_stream::{arrangement, context, open, random_project, Dice, ACTIONS};
+use purloom_app::AppAction;
+use studio_stream::{arrangement, context, open, random_project, Dice, ACTIONS, SEEDS};
 
 fn notice(n: usize) -> StudioEvent {
     let kind = NoticeKind::Info;
@@ -57,17 +58,23 @@ fn a_full_queue_drops_the_oldest_and_counts_every_loss_across_takes() {
 
 #[test]
 fn a_studio_queues_no_event_until_a_slice_produces_one() {
-    let mut dice = Dice(5);
-    let mut studio = open(random_project(&mut dice));
-    for _ in 0..60 {
-        let act = arrangement(&mut dice, studio.project());
-        studio.apply(act, context());
-        studio.perform(dice.pick(&ACTIONS), context());
-    }
-    let mut empty = Studio::empty(Services::headless());
-    empty.commit_rename("x".into());
-    for studio in [&mut studio, &mut empty] {
-        assert!(studio.take_events().is_empty());
-        assert_eq!(studio.dropped_events(), 0);
+    let pool: Vec<AppAction> = ACTIONS
+        .into_iter()
+        .filter(|action| *action != AppAction::SaveProject)
+        .collect();
+    for seed in SEEDS {
+        let mut dice = Dice(seed);
+        let mut studio = open(random_project(&mut dice));
+        for _ in 0..60 {
+            let act = arrangement(&mut dice, studio.project());
+            studio.apply(act, context());
+            studio.perform(dice.pick(&pool), context());
+        }
+        let mut empty = Studio::empty(Services::headless());
+        empty.commit_rename("x".into());
+        for studio in [&mut studio, &mut empty] {
+            assert!(studio.take_events().is_empty(), "{seed}");
+            assert_eq!(studio.dropped_events(), 0);
+        }
     }
 }

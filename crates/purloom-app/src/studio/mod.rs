@@ -1,6 +1,9 @@
 mod capabilities;
+mod document;
 mod events;
+mod exec;
 mod lifecycle;
+mod peaks;
 mod playback;
 
 use std::collections::BTreeMap;
@@ -12,13 +15,17 @@ use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget};
 
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
+use crate::lifecycle::Generation;
 use crate::playback::real_playback;
+use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
+pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 
+use exec::Exec;
 use playback::Audio;
 
 const NO_PROJECT: &str = "no project is open";
@@ -54,6 +61,8 @@ pub struct Studio {
     lifecycle: Lifecycle,
     events: EventQueue,
     audio: Audio,
+    exec: Exec,
+    waves: Option<PyramidWorker>,
 }
 
 fn refused() -> Applied {
@@ -68,7 +77,7 @@ impl Studio {
         project: Project,
         statuses: BTreeMap<AssetId, AssetStatus>,
         (folder, lifecycle): (Option<PathBuf>, Lifecycle),
-        playback: Option<PlaybackFactory>,
+        services: Services,
     ) -> Self {
         let mut studio = Self {
             project,
@@ -78,18 +87,24 @@ impl Studio {
             folder,
             lifecycle,
             events: EventQueue::default(),
-            audio: Audio::new(playback),
+            audio: Audio::new(services.playback),
+            exec: Exec::new(services.wake),
+            waves: None,
         };
-        if let Some(folder) = studio.folder.as_deref() {
-            studio.audio.create(folder, &studio.project);
-            studio.sync_loop();
-        }
+        studio.bind_audio();
         studio
+    }
+
+    fn bind_audio(&mut self) {
+        if let Some(folder) = self.folder.as_deref() {
+            self.audio.create(folder, &self.project);
+            self.sync_loop();
+        }
     }
 
     pub fn empty(services: Services) -> Self {
         let closed = (None, Lifecycle::new());
-        Self::assemble(Project::new(), BTreeMap::new(), closed, services.playback)
+        Self::assemble(Project::new(), BTreeMap::new(), closed, services)
     }
 
     pub fn from_project(
@@ -99,7 +114,7 @@ impl Studio {
         services: Services,
     ) -> Self {
         let open = (Some(folder), Lifecycle::with_project());
-        Self::assemble(project, statuses, open, services.playback)
+        Self::assemble(project, statuses, open, services)
     }
 
     pub fn open_folder(folder: &Path, services: Services) -> Result<Self, WorkbenchError> {
@@ -149,6 +164,10 @@ impl Studio {
         self.lifecycle.edits()
     }
 
+    pub fn generation(&self) -> Generation {
+        self.lifecycle.generation()
+    }
+
     pub fn question(&self) -> Option<Question> {
         self.lifecycle.question()
     }
@@ -163,6 +182,9 @@ impl Studio {
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
+        if action == AppAction::SaveProject {
+            return self.request(Request::Save);
+        }
         let new_or_open = matches!(action, AppAction::NewProject | AppAction::OpenProject);
         if action.view_level() || (new_or_open && !self.is_open()) {
             return Applied {
