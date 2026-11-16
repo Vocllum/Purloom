@@ -94,6 +94,22 @@ pub struct ArrangementState {
     pub(super) grip: Option<Grip>,
 }
 
+impl ArrangementState {
+    /// The vertical scroll offset of the track rows in logical pixels.
+    pub fn scroll_rows(&self) -> f32 {
+        self.vertical.offset
+    }
+
+    /// A negative or non-finite offset counts as 0; the view clamps the rest against its content.
+    pub fn set_scroll_rows(&mut self, top_px: f32) {
+        self.vertical.offset = if top_px.is_finite() {
+            top_px.max(0.0)
+        } else {
+            0.0
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragPhase {
     Begin,

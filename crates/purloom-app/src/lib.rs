@@ -38,7 +38,10 @@ pub use chain_state::apply_chain_action;
 pub use compile::compile;
 pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
-pub use editor::{Applied, Editor, Selection, ViewContext};
+pub use editor::{
+    key_actions, resolve, resolve_for, AppAction, Applied, Binding, Editor, Selection, ViewContext,
+    BINDINGS,
+};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use ime_sync::{ImeCall, ImeSync};
 pub use midi_inputs::{
@@ -70,9 +73,9 @@ pub use wav::encode_wav;
 pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 pub use workbench::{
-    arrangement_view, asset_name, content_of, display_text, key_action, key_actions, left_meter,
-    open_workbench, open_workbench_for_snapshot, track_color, window_title, KeyAction, ViewState,
-    WaveSource, Workbench, WorkbenchError,
+    arrangement_view, asset_name, content_of, display_text, left_meter, open_workbench,
+    open_workbench_for_snapshot, track_color, window_title, ViewState, WaveSource, Workbench,
+    WorkbenchError,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

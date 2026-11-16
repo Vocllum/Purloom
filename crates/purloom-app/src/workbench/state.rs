@@ -1,7 +1,9 @@
 use purloom_core::Meter;
+use purloom_ui::theme::TRACK_ROW_HEIGHT;
 use purloom_ui::timeline::{fit_scale, GridMode, Viewport, MAX_SCALE};
 use purloom_ui::views::{ArrangementAction, ArrangementState, ZOOM_STEP};
-use purloom_ui::{Event, Key, Modifiers};
+
+use crate::editor::AppAction;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewState {
@@ -23,47 +25,6 @@ impl Default for ViewState {
             fitted: false,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyAction {
-    ZoomIn,
-    ZoomOut,
-    GridFiner,
-    GridCoarser,
-    GridAdaptive,
-}
-
-impl KeyAction {
-    fn repeats(self) -> bool {
-        matches!(self, Self::ZoomIn | Self::ZoomOut)
-    }
-}
-
-pub fn key_action(key: Key, modifiers: Modifiers) -> Option<KeyAction> {
-    if modifiers.control || modifiers.alt || modifiers.meta {
-        return None;
-    }
-    match key {
-        Key::Plus => Some(KeyAction::ZoomIn),
-        Key::Minus => Some(KeyAction::ZoomOut),
-        Key::Comma => Some(KeyAction::GridFiner),
-        Key::Period => Some(KeyAction::GridCoarser),
-        Key::Slash => Some(KeyAction::GridAdaptive),
-        _ => None,
-    }
-}
-
-pub fn key_actions(events: &[Event]) -> impl Iterator<Item = KeyAction> + '_ {
-    events.iter().filter_map(|event| match event {
-        Event::Key {
-            key,
-            pressed: true,
-            repeat,
-            modifiers,
-        } => key_action(*key, *modifiers).filter(|action| !*repeat || action.repeats()),
-        _ => None,
-    })
 }
 
 impl ViewState {
@@ -100,18 +61,30 @@ impl ViewState {
 
     pub fn apply_key(
         &mut self,
-        action: KeyAction,
+        action: AppAction,
         meter: Meter,
         content_ticks: f64,
         timeline_width: f64,
     ) {
         let (beat, bar, scale) = (meter.beat().0, meter.bar().0, self.viewport.scale);
         match action {
-            KeyAction::ZoomIn => self.zoom_middle(ZOOM_STEP, content_ticks, timeline_width),
-            KeyAction::ZoomOut => self.zoom_middle(1.0 / ZOOM_STEP, content_ticks, timeline_width),
-            KeyAction::GridFiner => self.grid = self.grid.finer(beat, bar, scale),
-            KeyAction::GridCoarser => self.grid = self.grid.coarser(beat, bar, scale),
-            KeyAction::GridAdaptive => self.grid = self.grid.toggled(beat, bar, scale),
+            AppAction::ZoomIn => self.zoom_middle(ZOOM_STEP, content_ticks, timeline_width),
+            AppAction::ZoomOut => self.zoom_middle(1.0 / ZOOM_STEP, content_ticks, timeline_width),
+            AppAction::GridFiner => self.grid = self.grid.finer(beat, bar, scale),
+            AppAction::GridCoarser => self.grid = self.grid.coarser(beat, bar, scale),
+            AppAction::ToggleAdaptiveGrid => self.grid = self.grid.toggled(beat, bar, scale),
+            _ => {}
+        }
+    }
+
+    pub fn reveal_row(&mut self, row: usize, rows_height: f32) {
+        let top = row as f32 * TRACK_ROW_HEIGHT;
+        let bottom = top + TRACK_ROW_HEIGHT;
+        let offset = self.state.scroll_rows();
+        if top < offset {
+            self.state.set_scroll_rows(top);
+        } else if bottom > offset + rows_height {
+            self.state.set_scroll_rows(bottom - rows_height);
         }
     }
 

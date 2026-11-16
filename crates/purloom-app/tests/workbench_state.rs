@@ -1,7 +1,8 @@
 mod workbench_common;
 
-use purloom_app::{key_action, key_actions, KeyAction as K, ViewState};
+use purloom_app::{key_actions, resolve, AppAction as K, ViewState};
 use purloom_core::Meter;
+use purloom_ui::theme::TRACK_ROW_HEIGHT;
 use purloom_ui::timeline::{Viewport, MAX_SCALE};
 use purloom_ui::views::{ArrangementAction as Act, ZOOM_STEP};
 use purloom_ui::{Event, Key, Modifiers};
@@ -98,17 +99,17 @@ fn the_key_table_has_five_keys_that_yield_to_control_alt_and_meta() {
         K::ZoomOut,
         K::GridFiner,
         K::GridCoarser,
-        K::GridAdaptive,
+        K::ToggleAdaptiveGrid,
     ];
     for (key, action) in keys.into_iter().zip(actions) {
-        assert_eq!(key_action(key, Modifiers::default()), Some(action));
-        assert_eq!(key_action(key, held("shift")), Some(action));
+        assert_eq!(resolve(key, Modifiers::default(), false), Some(action));
+        assert_eq!(resolve(key, held("shift"), false), Some(action));
         for name in ["control", "alt", "meta"] {
-            assert_eq!(key_action(key, held(name)), None, "{key:?} {name}");
+            assert_eq!(resolve(key, held(name), false), None, "{key:?} {name}");
         }
     }
-    assert_eq!(key_action(Key::A, Modifiers::default()), None);
-    assert_eq!(key_action(Key::Other(5), Modifiers::default()), None);
+    assert_eq!(resolve(Key::A, Modifiers::default(), false), None);
+    assert_eq!(resolve(Key::Other(5), Modifiers::default(), false), None);
 }
 
 #[test]
@@ -128,8 +129,8 @@ fn only_presses_count_and_only_the_zoom_keys_repeat() {
         key(Key::Comma, true, true),
         Event::Text("+".to_owned()),
     ];
-    let taken: Vec<K> = key_actions(&events).collect();
-    assert_eq!(taken, [K::ZoomIn, K::ZoomIn, K::GridAdaptive]);
+    let taken: Vec<K> = key_actions(&events, false).collect();
+    assert_eq!(taken, [K::ZoomIn, K::ZoomIn, K::ToggleAdaptiveGrid]);
 }
 
 #[test]
@@ -151,11 +152,32 @@ fn the_zoom_keys_zoom_about_the_middle_and_the_grid_keys_move_one_rung() {
     let grids = presses.map(|action| press(action, Meter::COMMON));
     assert_eq!(grids.map(|grid| grid.step), [240, 120, 240, 480]);
     assert!(grids.iter().all(|grid| !grid.adaptive));
-    let toggled = press(K::GridAdaptive, Meter::COMMON);
+    let toggled = press(K::ToggleAdaptiveGrid, Meter::COMMON);
     assert_eq!((toggled.adaptive, toggled.step), (true, 480));
-    assert_eq!(press(K::GridAdaptive, Meter::COMMON).step, 480);
+    assert_eq!(press(K::ToggleAdaptiveGrid, Meter::COMMON).step, 480);
     assert_eq!(press(K::GridCoarser, Meter::COMMON).step, 960);
     let mut state = state_at(0.0, FIT);
     state.apply_key(K::GridCoarser, Meter::new(7, 8).unwrap(), CONTENT, WIDTH);
     assert_eq!(state.grid.step, 3_360);
+}
+
+#[test]
+fn revealing_a_row_scrolls_by_the_least_and_any_height_leaves_a_finite_offset() {
+    let (row, mut state) = (TRACK_ROW_HEIGHT, ViewState::default());
+    for (at, height, want) in [(3, 2.0, 2.0), (1, 2.0, 1.0), (2, 2.0, 1.0), (0, 2.0, 0.0)] {
+        state.reveal_row(at, height * row);
+        assert_eq!(state.state.scroll_rows(), want * row, "{at}");
+    }
+    for height in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.0,
+        -1.0,
+        1.0e30,
+    ] {
+        state.reveal_row(usize::MAX, height);
+        let offset = state.state.scroll_rows();
+        assert!(offset.is_finite() && offset >= 0.0, "{height}");
+    }
 }

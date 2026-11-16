@@ -1,0 +1,173 @@
+use std::collections::BTreeSet;
+
+use purloom_core::{Clip, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
+
+use super::drag::Drag;
+use super::geometry::step_at;
+use super::{Applied, Editor, Scene, ViewContext};
+
+fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
+    let found = editor.selection.clips.iter();
+    found
+        .filter_map(|id| project.clips().get(id).copied())
+        .collect()
+}
+
+fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for track in project.tracks().iter().filter(|t| tracks.contains(&t.id)) {
+        let clips = project.clips_on_track(track.id);
+        commands.extend(clips.map(|clip| Command::RemoveClip { id: clip.id }));
+        commands.push(Command::RemoveTrack { id: track.id });
+    }
+    commands
+}
+
+fn halves(project: &Project, clip: &Clip, at: Tick) -> Option<[Command; 2]> {
+    let end = project.clip_end(clip.id)?;
+    if !(clip.start < at && at < end) {
+        return None;
+    }
+    let rate = project.assets().get(&clip.asset)?.sample_rate;
+    let native = project.tempo_map().at_rate(rate).ok()?;
+    let first = native.frame_at(at) - native.frame_at(clip.start);
+    let rest = clip.source_frames - first;
+    (first > 0 && rest > 0).then_some([
+        Command::TrimClip {
+            id: clip.id,
+            start: clip.start,
+            source_offset: clip.source_offset,
+            source_frames: first,
+        },
+        Command::AddClip {
+            track: clip.track,
+            asset: clip.asset,
+            start: at,
+            source_offset: clip.source_offset + first,
+            source_frames: rest,
+        },
+    ])
+}
+
+impl Editor {
+    pub(super) fn delete_selection(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+    ) -> Applied {
+        let commands: Vec<Command> = if self.selection.tracks.is_empty() {
+            let clips = self.selection.clips.iter();
+            clips.map(|id| Command::RemoveClip { id: *id }).collect()
+        } else {
+            removal(project, &self.selection.tracks)
+        };
+        if commands.is_empty() {
+            return Applied::failed(&"nothing is selected to delete");
+        }
+        match self.submit(project, history, commands) {
+            Ok(done) => {
+                self.selection.clear();
+                done.applied
+            }
+            Err(refused) => refused,
+        }
+    }
+
+    pub(super) fn duplicate_selection(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+    ) -> Applied {
+        if !self.selection.tracks.is_empty() {
+            return Applied::failed(&"duplicating tracks is not part of W1");
+        }
+        let clips = selected_clips(self, project);
+        let end_of = |clip: &Clip| project.clip_end(clip.id).map(|end| end.0);
+        let first = clips.iter().map(|clip| clip.start.0).min();
+        let last = clips.iter().filter_map(end_of).max();
+        let (Some(first), Some(last)) = (first, last) else {
+            return Applied::failed(&"nothing is selected to duplicate");
+        };
+        let shift = last - first;
+        let copy = |clip: &Clip| Command::AddClip {
+            track: clip.track,
+            asset: clip.asset,
+            start: Tick(clip.start.0 + shift),
+            source_offset: clip.source_offset,
+            source_frames: clip.source_frames,
+        };
+        let commands = clips.iter().map(copy).collect();
+        match self.submit(project, history, commands) {
+            Ok(done) => {
+                self.anchor = done.made.last().copied();
+                self.selection.replace(done.made);
+                done.applied
+            }
+            Err(refused) => refused,
+        }
+    }
+
+    pub(super) fn split_at_play_start(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+    ) -> Applied {
+        let at = self.play_start;
+        let clips = selected_clips(self, project);
+        let parts: Vec<[Command; 2]> = clips
+            .iter()
+            .filter_map(|clip| halves(project, clip, at))
+            .collect();
+        if parts.is_empty() {
+            return Applied::failed(&"no selected clip can be split at the play start");
+        }
+        match self.submit(project, history, parts.into_iter().flatten().collect()) {
+            Ok(done) => {
+                self.anchor = done.made.last().copied().or(self.anchor);
+                self.selection.add(done.made);
+                done.applied
+            }
+            Err(refused) => refused,
+        }
+    }
+
+    pub(super) fn nudge(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        ctx: &ViewContext,
+        (right, fine): (bool, bool),
+    ) -> Applied {
+        let clips = selected_clips(self, project);
+        let edge = if right {
+            clips.iter().max_by_key(|clip| clip.start)
+        } else {
+            clips.iter().min_by_key(|clip| clip.start)
+        };
+        let Some(edge) = edge else {
+            return Applied::failed(&"select clips to move first");
+        };
+        let scene = Scene {
+            project,
+            ctx,
+            snap: self.snap,
+        };
+        let step = step_at(&scene, edge.start.0).clamp(1, MAX_TIME);
+        let step = if fine { (step / 16).max(1) } else { step };
+        let wanted = if right { step } else { -step };
+        let ids: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
+        let delta = Drag::begin(project, &ids, edge.id).map_or(0, |drag| drag.limit_delta(wanted));
+        if delta == 0 {
+            return Applied::failed(&"the selection cannot move further");
+        }
+        let commands = clips
+            .iter()
+            .map(|clip| Command::MoveClip {
+                id: clip.id,
+                track: clip.track,
+                start: Tick(clip.start.0 + delta),
+            })
+            .collect();
+        self.run(project, history, commands)
+    }
+}

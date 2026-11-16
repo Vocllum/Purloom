@@ -73,7 +73,7 @@ impl Drag {
         end_at(&self.rates[&moving.rate], start, moving.clip.source_frames).is_some()
     }
 
-    fn limit_delta(&self, wanted: i64) -> i64 {
+    pub(super) fn limit_delta(&self, wanted: i64) -> i64 {
         let lowest = -self
             .moving
             .iter()

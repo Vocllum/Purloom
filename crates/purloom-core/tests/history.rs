@@ -324,6 +324,97 @@ fn group_lifecycle_errors_leave_project_and_history_unchanged() {
 }
 
 #[test]
+fn cancelling_a_group_undoes_it_and_leaves_undo_redo_and_the_save_point_as_begun() {
+    let (mut project, _, tracks, clips) = fixture(2);
+    let mut history = History::new();
+    history
+        .do_(&mut project, move_clip(clips[0], tracks[0], 25))
+        .unwrap();
+    history.mark_saved();
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[1], 35))
+        .unwrap();
+    history.undo(&mut project).unwrap();
+    let begun = save_to_string(&project);
+    history.begin_group().unwrap();
+    history.cancel_group(&mut project).unwrap();
+    assert_eq!(save_to_string(&project), begun);
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 1));
+
+    history.begin_group().unwrap();
+    for start in [100, 200] {
+        let command = move_clip(clips[0], tracks[1], start);
+        history.do_(&mut project, command).unwrap();
+    }
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[0], 300))
+        .unwrap();
+    assert!(history.is_dirty());
+    assert_eq!((history.undo_len(), history.redo_len()), (2, 0));
+    history.cancel_group(&mut project).unwrap();
+    assert_eq!(save_to_string(&project), begun);
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 1));
+    assert!(!history.is_dirty());
+    assert!(matches!(
+        history.cancel_group(&mut project),
+        Err(Error::NoOpenGroup)
+    ));
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.clips()[&clips[1]].start, Tick(35));
+}
+
+#[test]
+fn cancelling_a_group_gives_back_several_redo_steps_in_their_order() {
+    let (mut project, _, tracks, clips) = fixture(2);
+    let mut history = History::new();
+    for start in [11, 22, 33] {
+        let command = move_clip(clips[0], tracks[0], start);
+        history.do_(&mut project, command).unwrap();
+    }
+    history.undo(&mut project).unwrap();
+    history.undo(&mut project).unwrap();
+    history.begin_group().unwrap();
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[1], 777))
+        .unwrap();
+    assert_eq!(history.redo_len(), 0);
+    history.cancel_group(&mut project).unwrap();
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 2));
+    for start in [22, 33] {
+        assert!(history.redo(&mut project).unwrap());
+        assert_eq!(project.clips()[&clips[0]].start, Tick(start));
+    }
+    assert!(!history.redo(&mut project).unwrap());
+}
+
+#[test]
+fn a_group_that_cannot_be_cancelled_is_recorded_as_a_step_with_the_error() {
+    let (mut project, _, tracks, clips) = fixture(2);
+    let mut history = History::new();
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[1], 35))
+        .unwrap();
+    history.undo(&mut project).unwrap();
+    history.begin_group().unwrap();
+    history
+        .do_(&mut project, move_clip(clips[0], tracks[1], 111))
+        .unwrap();
+    project.remove_clip(clips[0]).unwrap();
+    let before = Frozen::of(&project);
+    assert!(history.cancel_group(&mut project).is_err());
+    before.assert_unchanged(&project);
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 0));
+    assert!(matches!(history.end_group(), Err(Error::NoOpenGroup)));
+    assert!(history.is_dirty());
+    history.begin_group().unwrap();
+    history
+        .do_(&mut project, move_clip(clips[1], tracks[0], 77))
+        .unwrap();
+    history.cancel_group(&mut project).unwrap();
+    assert_eq!((history.undo_len(), history.redo_len()), (1, 0));
+}
+
+#[test]
 fn grouped_additions_undo_in_dependency_order_and_redo_original_ids() {
     let mut project = Project::new();
     let initial = save_to_string(&project);

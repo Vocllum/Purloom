@@ -44,9 +44,8 @@ impl Selection {
     pub(super) fn retain_existing(&mut self, project: &Project) {
         self.clips.retain(|id| project.clips().contains_key(id));
         if !self.tracks.is_empty() {
-            let tracks = project.tracks();
-            self.tracks
-                .retain(|id| tracks.iter().any(|track| track.id == *id));
+            let rows = project.tracks().iter().map(|track| track.id);
+            self.tracks = rows.filter(|id| self.tracks.contains(id)).collect();
         }
     }
 }

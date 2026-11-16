@@ -32,6 +32,7 @@ struct Entry {
 pub struct History {
     undo: VecDeque<Entry>,
     redo: Vec<Entry>,
+    parked: Vec<Entry>,
     limit: usize,
     group: Option<Entry>,
     current: Position,
@@ -54,6 +55,7 @@ impl History {
         Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
+            parked: Vec::new(),
             limit,
             group: None,
             saved: current.clone(),
@@ -65,8 +67,8 @@ impl History {
         let applied = project.apply(command)?;
         let before = self.current.clone();
         self.current = Position::new();
-        self.redo.clear();
         if let Some(group) = &mut self.group {
+            self.parked.append(&mut self.redo);
             if !group
                 .edits
                 .last_mut()
@@ -76,6 +78,7 @@ impl History {
             }
             group.after = self.current.clone();
         } else {
+            self.redo.clear();
             self.push(Entry {
                 edits: vec![applied],
                 before,
@@ -123,10 +126,23 @@ impl History {
 
     pub fn end_group(&mut self) -> Result<()> {
         let group = self.group.take().ok_or(Error::NoOpenGroup)?;
-        if !group.edits.is_empty() {
-            self.push(group);
-        }
+        self.record(group);
         Ok(())
+    }
+
+    pub fn cancel_group(&mut self, project: &mut Project) -> Result<()> {
+        let group = self.group.take().ok_or(Error::NoOpenGroup)?;
+        match replay_entry(project, &group.edits, Direction::Undo) {
+            Ok(()) => {
+                self.current = group.before;
+                self.redo.append(&mut self.parked);
+                Ok(())
+            }
+            Err(error) => {
+                self.record(group);
+                Err(error)
+            }
+        }
     }
 
     pub fn undo_len(&self) -> usize {
@@ -148,6 +164,13 @@ impl History {
 
     pub fn is_dirty(&self) -> bool {
         self.saved != self.current
+    }
+
+    fn record(&mut self, group: Entry) {
+        self.parked.clear();
+        if !group.edits.is_empty() {
+            self.push(group);
+        }
     }
 
     fn push(&mut self, entry: Entry) {

@@ -175,7 +175,11 @@ fn run_seed(seed: u64) -> (usize, usize) {
                 assert!(ghost.end <= MAX_TIME, "{note}");
             }
             let ok = |condition: bool| assert!(condition, "{note}");
-            ok(rig.undo_len() - steps == usize::from(applied.changed) && applied.message.is_none());
+            let hint_only = applied
+                .message
+                .as_deref()
+                .is_none_or(|text| text.starts_with("Clips overlap on "));
+            ok(rig.undo_len() - steps == usize::from(applied.changed) && hint_only);
             if !applied.changed {
                 ok(rig.project == before);
                 continue;

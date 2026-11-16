@@ -1,0 +1,183 @@
+use purloom_app::{key_actions, resolve_for, AppAction as A, BINDINGS};
+use purloom_ui::{Event, Key, Modifiers};
+
+const MAC: bool = cfg!(target_os = "macos");
+
+fn keys() -> Vec<Key> {
+    let extra = [
+        Key::B,
+        Key::Digit1,
+        Key::Tab,
+        Key::Enter,
+        Key::End,
+        Key::Other(0),
+        Key::Other(9),
+    ];
+    let mut all: Vec<Key> = Vec::new();
+    for key in BINDINGS.iter().map(|row| row.key).chain(extra) {
+        if !all.contains(&key) {
+            all.push(key);
+        }
+    }
+    all
+}
+
+fn held(bits: u8) -> Modifiers {
+    let on = |bit: u8| bits & bit != 0;
+    Modifiers {
+        shift: on(1),
+        control: on(2),
+        alt: on(4),
+        meta: on(8),
+    }
+}
+
+fn expected(key: Key, m: Modifiers, mac: bool) -> Option<A> {
+    let (primary, other) = if mac {
+        (m.meta, m.control)
+    } else {
+        (m.control, m.meta)
+    };
+    let (shift, alt) = (m.shift, m.alt);
+    if other {
+        return None;
+    }
+    match (key, primary, alt) {
+        (Key::Z, true, false) => Some(if shift { A::Redo } else { A::Undo }),
+        (Key::Y, true, false) if !mac && !shift => Some(A::Redo),
+        (Key::A, true, false) if !shift => Some(A::SelectAll),
+        (Key::D, true, false) if !shift => Some(A::DuplicateSelection),
+        (Key::E, true, false) if !shift => Some(A::SplitAtPlayStart),
+        (Key::N, true, false) if !shift => Some(A::NewProject),
+        (Key::O, true, false) if !shift => Some(A::OpenProject),
+        (Key::S, true, false) if !shift => Some(A::SaveProject),
+        (Key::Escape, false, false) if !shift => Some(A::Escape),
+        (Key::Delete | Key::Backspace, false, false) if !shift => Some(A::DeleteSelection),
+        (Key::Left, false, false) => Some(A::SelectClipPrev { extend: shift }),
+        (Key::Right, false, false) => Some(A::SelectClipNext { extend: shift }),
+        (Key::Up, false, false) if !shift => Some(A::SelectTrackAbove),
+        (Key::Down, false, false) if !shift => Some(A::SelectTrackBelow),
+        (Key::Left, false, true) => Some(A::NudgeLeft { fine: shift }),
+        (Key::Right, false, true) => Some(A::NudgeRight { fine: shift }),
+        (Key::Space | Key::P, false, false) if !shift => Some(A::PlayStop),
+        (Key::Home, false, false) if !shift => Some(A::StopOrHome),
+        (Key::Plus, false, false) => Some(A::ZoomIn),
+        (Key::Minus, false, false) => Some(A::ZoomOut),
+        (Key::Comma, false, false) => Some(A::GridFiner),
+        (Key::Period, false, false) => Some(A::GridCoarser),
+        (Key::Slash, false, false) => Some(A::ToggleAdaptiveGrid),
+        _ => None,
+    }
+}
+
+fn press(key: Key, modifiers: Modifiers, pressed: bool, repeat: bool) -> [Event; 1] {
+    [Event::Key {
+        key,
+        pressed,
+        repeat,
+        modifiers,
+    }]
+}
+
+#[test]
+fn every_key_with_every_modifier_set_resolves_as_the_spec_says_on_both_platforms() {
+    let mut resolved = 0;
+    for mac in [false, true] {
+        for key in keys() {
+            for bits in 0..16 {
+                let want = expected(key, held(bits), mac);
+                let got = resolve_for(mac, key, held(bits), false);
+                assert_eq!(got, want, "{key:?} {bits:04b} {mac}");
+                resolved += usize::from(want.is_some());
+            }
+        }
+    }
+    assert_eq!(resolved, 35 + 34);
+}
+
+#[test]
+fn no_two_rows_share_a_chord() {
+    for (index, a) in BINDINGS.iter().enumerate() {
+        for b in &BINDINGS[index + 1..] {
+            let shifts = a.shift.zip(b.shift).is_none_or(|(x, y)| x == y);
+            let same = a.key == b.key && a.primary == b.primary && a.alt == b.alt && shifts;
+            assert!(!same, "{:?} and {:?} share a chord", a.action, b.action);
+        }
+    }
+}
+
+#[test]
+fn text_focus_swallows_every_key_and_only_presses_and_listed_repeats_resolve() {
+    for mac in [false, true] {
+        for key in keys() {
+            assert!((0..16).all(|bits| resolve_for(mac, key, held(bits), true).is_none()));
+        }
+    }
+    let plain = Modifiers::default();
+    let primary = Modifiers {
+        control: !MAC,
+        meta: MAC,
+        ..plain
+    };
+    let alt = Modifiers { alt: true, ..plain };
+    let redo = held(if MAC { 9 } else { 3 });
+    let repeating = [
+        (Key::Z, primary),
+        (Key::Left, plain),
+        (Key::Right, held(1)),
+        (Key::Up, plain),
+        (Key::Down, plain),
+    ];
+    let repeating = [
+        &repeating[..],
+        &[
+            (Key::Left, alt),
+            (Key::Right, alt),
+            (Key::Z, redo),
+            (Key::Delete, plain),
+            (Key::Backspace, plain),
+            (Key::Plus, plain),
+            (Key::Minus, plain),
+        ],
+    ]
+    .concat();
+    let once = [
+        (Key::Escape, plain),
+        (Key::Space, plain),
+        (Key::P, plain),
+        (Key::Home, plain),
+        (Key::Comma, plain),
+    ];
+    let once = [
+        &once[..],
+        &[
+            (Key::Period, plain),
+            (Key::Slash, plain),
+            (Key::A, primary),
+            (Key::S, primary),
+            (Key::D, primary),
+            (Key::E, primary),
+            (Key::N, primary),
+            (Key::O, primary),
+        ],
+    ]
+    .concat();
+    for chord @ (key, m) in repeating.iter().chain(&once) {
+        let (text, release) = (press(*key, *m, true, false), press(*key, *m, false, false));
+        let (action, held_down) = (
+            resolve_for(MAC, *key, *m, false),
+            press(*key, *m, true, true),
+        );
+        assert_eq!(key_actions(&text, false).next(), action);
+        assert!(action.is_some() && key_actions(&text, true).next().is_none());
+        assert_eq!(key_actions(&release, false).count(), 0);
+        let again = key_actions(&held_down, false).next().is_some();
+        assert_eq!(again, repeating.contains(chord), "{key:?}");
+    }
+    let others = [
+        Event::Text("z".to_owned()),
+        Event::Focus(true),
+        Event::ModifiersChanged(held(2)),
+    ];
+    assert_eq!(key_actions(&others, false).count(), 0);
+}

@@ -21,19 +21,21 @@ pub(super) fn end_at(native: &RateMap, start: i64, frames: i64) -> Option<i64> {
     i64::try_from(end).ok().filter(|end| *end <= MAX_TIME)
 }
 
+pub(super) fn step_at(scene: &Scene, tick: i64) -> i64 {
+    let Scene { project, ctx, .. } = *scene;
+    let meter = project.meter_map().meter_at(Tick(tick.clamp(0, MAX_TIME)));
+    ctx.grid
+        .effective(meter.beat().0, meter.bar().0, ctx.viewport.scale)
+}
+
 pub(super) fn snapped(
     scene: &Scene,
     target: i64,
     invert: bool,
     skip: &dyn Fn(ClipId) -> bool,
 ) -> i64 {
-    let Scene { project, ctx, snap } = *scene;
-    let meter = project
-        .meter_map()
-        .meter_at(Tick(target.clamp(0, MAX_TIME)));
-    let step = ctx
-        .grid
-        .effective(meter.beat().0, meter.bar().0, ctx.viewport.scale);
+    let snap = scene.snap;
+    let step = step_at(scene, target);
     let edges = if snap.enabled != invert && snap.to_edges {
         nearby_edges(scene, target, skip)
     } else {
