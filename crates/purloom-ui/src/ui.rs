@@ -54,6 +54,7 @@ pub struct Ui {
     text: TextSystem,
     scene: Scene,
     scale: f32,
+    size: (u32, u32),
     now: Option<f64>,
     elapsed: f32,
     events: Vec<Event>,
@@ -69,6 +70,7 @@ pub struct Ui {
     clips: Vec<Rect>,
     parked: Layer,
     overlay_depth: usize,
+    pub(crate) modals: Vec<crate::widgets::Dismissal>,
     cursor: CursorIcon,
     shown: Vec<(WidgetId, Rect)>,
     building: Vec<(WidgetId, Rect)>,
@@ -83,6 +85,7 @@ impl Ui {
             text,
             scene: Scene::new(1, 1, SHELL_BASE),
             scale: 1.0,
+            size: (0, 0),
             now: None,
             elapsed: 0.0,
             events: Vec::new(),
@@ -102,6 +105,7 @@ impl Ui {
                 clips: Vec::new(),
             },
             overlay_depth: 0,
+            modals: Vec::new(),
             cursor: CursorIcon::Default,
             shown: Vec::new(),
             building: Vec::new(),
@@ -124,6 +128,8 @@ impl Ui {
         let fresh = || Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
         self.scene = fresh();
         self.parked.scene = fresh();
+        self.size = (width, height);
+        self.modals.clear();
         self.elapsed = self
             .now
             .map_or(0.0, |previous| (now - previous).max(0.0) as f32);
@@ -174,6 +180,15 @@ impl Ui {
         }
         std::mem::swap(&mut self.shown, &mut self.building);
         std::mem::replace(&mut self.scene, Scene::new(1, 1, SHELL_BASE))
+    }
+
+    /// Logical size of the current frame; zero before the first `begin_frame`.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        self.now.unwrap_or_default()
     }
 
     /// The events `begin_frame` applied this frame, a `Focus(false)` from `capture_lost` last.
@@ -348,7 +363,7 @@ impl Ui {
             .map(|(id, _)| *id)
     }
 
-    fn region(&self, id: WidgetId) -> Option<Rect> {
+    pub(crate) fn region(&self, id: WidgetId) -> Option<Rect> {
         self.shown
             .iter()
             .rev()

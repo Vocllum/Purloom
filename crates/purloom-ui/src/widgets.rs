@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use purloom_gfx::{Color, Command, Point, Rect};
@@ -12,8 +13,15 @@ use crate::theme::{
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
 
+mod menu;
+mod menu_bar;
+mod modal;
 mod scrollbar;
+mod toast;
+pub use menu::{place_popup, MenuItem, MenuResponse, MenuState, MAX_MENU_ITEMS};
+pub(crate) use modal::Dismissal;
 pub use scrollbar::{offset_at, thumb_span, wheel_offset, Axis, Scroll, SCROLL_LINE_PIXELS};
+pub use toast::{ToastKind, Toasts};
 
 pub const KNOB_DRAG_PIXELS: f32 = 200.0;
 pub const WHEEL_STEP: f32 = 0.01;
@@ -132,6 +140,32 @@ fn snapped(rect: Rect) -> Rect {
         y,
         (rect.right().round() - x).max(0.0),
         (rect.bottom().round() - y).max(0.0),
+    )
+}
+
+fn reach(value: f32) -> f32 {
+    value.round().clamp(-GLYPH_REACH, GLYPH_REACH)
+}
+
+fn one_line(text: &str) -> Cow<'_, str> {
+    let separator = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !text.contains(separator) {
+        return Cow::Borrowed(text);
+    }
+    let words: Vec<_> = text
+        .split(separator)
+        .filter(|part| !part.is_empty())
+        .collect();
+    Cow::Owned(words.join(" "))
+}
+
+fn window_rect(ui: &Ui) -> Rect {
+    let (width, height) = ui.size();
+    Rect::new(
+        0.0,
+        0.0,
+        (width as f32).min(GLYPH_REACH),
+        (height as f32).min(GLYPH_REACH),
     )
 }
 
@@ -622,12 +656,8 @@ impl Ui {
         let (scene, system) = self.parts();
         let layout = system.layout(glyph, TEXT_15, None);
         let origin = Point::new(
-            (center.x - layout.width() / 2.0)
-                .round()
-                .clamp(-GLYPH_REACH, GLYPH_REACH),
-            (center.y - layout.height() / 2.0)
-                .round()
-                .clamp(-GLYPH_REACH, GLYPH_REACH),
+            reach(center.x - layout.width() / 2.0),
+            reach(center.y - layout.height() / 2.0),
         );
         system.draw(scene, &layout, origin, TEXT_PRIMARY);
     }

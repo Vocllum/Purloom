@@ -19,6 +19,10 @@ pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xE0, 0xA0, 0x63);
 pub const ACCENT_RECORD: Color = Color::rgb(0xE0, 0x6C, 0x75);
 pub const RAISED_TOP: Color = Color::rgb(0x1C, 0x20, 0x24);
 pub const RAISED_BOTTOM: Color = Color::rgb(0x17, 0x1A, 0x1E);
+pub const MODAL_SCRIM: Color = Color {
+    a: 0.55,
+    ..SHELL_BASE
+};
 
 pub const TRACK_DRUMS: Color = Color::rgb(0x7E, 0x9C, 0xB8);
 pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x8E, 0x9B, 0x88);
@@ -77,6 +81,19 @@ pub const LOOP_EDGE_OFF: Color = TEXT_DISABLED;
 pub const HATCH_LINE: Color = translucent(TEXT_PRIMARY, 0.32);
 pub const MISSING_FILL: Color = translucent(ACCENT_RECORD, 0.16);
 pub const PLAY_START_MARK: Color = TEXT_PRIMARY;
+
+pub const MENU_ROW_HEIGHT: f32 = 24.0;
+pub const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
+pub const MENU_MIN_WIDTH: f32 = 160.0;
+pub const MENU_MAX_WIDTH: f32 = 360.0;
+pub const MENU_CHECK_RADIUS: f32 = 3.0;
+pub const DROPDOWN_ARROW_WIDTH: f32 = 20.0;
+pub const MODAL_TITLE_HEIGHT: f32 = 40.0;
+pub const TOAST_HEIGHT: f32 = 34.0;
+pub const TOAST_MIN_WIDTH: f32 = 24.0;
+pub const TOAST_MAX_WIDTH: f32 = 420.0;
+pub const TOAST_EDGE: f32 = 2.0;
+pub const TOAST_BOTTOM_CLEARANCE: f32 = SPACE_4 + CONTROL_COMPACT;
 
 pub const HOVER_SECONDS: f32 = 0.12;
 pub const PRESS_SECONDS: f32 = 0.08;
