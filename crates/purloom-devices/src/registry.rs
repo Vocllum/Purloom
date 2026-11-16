@@ -1,7 +1,7 @@
 use std::fmt;
 
 use crate::builtin;
-use crate::{Normalized, Param, ParameterSet, StereoEffect};
+use crate::{ModuleDef, ModuleMigration, Normalized, Param, ParameterSet, StereoEffect};
 
 #[derive(Clone, Debug)]
 pub struct ModuleEntry {
@@ -76,6 +76,16 @@ impl std::error::Error for DuplicateModule {}
 #[derive(Clone, Debug, Default)]
 pub struct ModuleRegistry {
     entries: Vec<ModuleEntry>,
+    defs: Vec<ModuleDef>,
+    migrations: Vec<MigrationRow>,
+}
+
+#[derive(Clone, Debug)]
+struct MigrationRow {
+    kind: &'static str,
+    from: u32,
+    to: u32,
+    migration: ModuleMigration,
 }
 
 impl ModuleRegistry {
@@ -86,12 +96,14 @@ impl ModuleRegistry {
     pub fn builtin() -> Self {
         Self {
             entries: builtin::entries(),
+            defs: builtin::defs(),
+            migrations: Vec::new(),
         }
     }
 
-    /// Refuses a second entry for the same kind and version and leaves the registry unchanged.
+    /// Refuses a kind and version already in either table and leaves the registry unchanged.
     pub fn register(&mut self, entry: ModuleEntry) -> Result<(), DuplicateModule> {
-        if self.get(entry.kind, entry.version).is_some() {
+        if self.is_registered(entry.kind, entry.version) {
             return Err(DuplicateModule {
                 kind: entry.kind,
                 version: entry.version,
@@ -110,5 +122,51 @@ impl ModuleRegistry {
     /// Entries in registration order.
     pub fn entries(&self) -> &[ModuleEntry] {
         &self.entries
+    }
+
+    /// Refuses a kind and version already in either table; `module` and `get` each see only their own.
+    pub fn register_module(&mut self, d: ModuleDef) -> Result<(), DuplicateModule> {
+        let (kind, version) = (d.description.kind, d.description.version);
+        if self.is_registered(kind, version) {
+            return Err(DuplicateModule { kind, version });
+        }
+        self.defs.push(d);
+        Ok(())
+    }
+
+    /// Looks only at described modules, as `get` looks only at legacy entries.
+    pub fn module(&self, kind: &str, version: u32) -> Option<&ModuleDef> {
+        self.defs
+            .iter()
+            .find(|def| def.description.kind == kind && def.description.version == version)
+    }
+
+    /// A repeat of a kind, from and to is ignored: the first migration stays.
+    pub fn register_migration(
+        &mut self,
+        kind: &'static str,
+        from: u32,
+        to: u32,
+        m: ModuleMigration,
+    ) {
+        if self.migration(kind, from, to).is_none() {
+            self.migrations.push(MigrationRow {
+                kind,
+                from,
+                to,
+                migration: m,
+            });
+        }
+    }
+
+    pub fn migration(&self, kind: &str, from: u32, to: u32) -> Option<&ModuleMigration> {
+        self.migrations
+            .iter()
+            .find(|row| row.kind == kind && row.from == from && row.to == to)
+            .map(|row| &row.migration)
+    }
+
+    fn is_registered(&self, kind: &str, version: u32) -> bool {
+        self.get(kind, version).is_some() || self.module(kind, version).is_some()
     }
 }

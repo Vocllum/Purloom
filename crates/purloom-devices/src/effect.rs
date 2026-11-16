@@ -6,4 +6,15 @@ pub trait StereoEffect: Send {
     fn tail_frames(&self) -> u64 {
         0
     }
+
+    /// Applies actual parameter values in definition order; coefficients change, state is kept.
+    fn set_params(&mut self, _actual: &[f32]) {}
+
+    /// The default swaps the whole effect with `previous`.
+    fn adopt_memory(&mut self, previous: &mut Self)
+    where
+        Self: Sized,
+    {
+        std::mem::swap(self, previous);
+    }
 }

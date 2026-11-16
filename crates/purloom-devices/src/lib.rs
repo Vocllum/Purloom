@@ -2,17 +2,32 @@ mod builtin;
 mod effect;
 mod error;
 pub mod modulator;
+mod module;
 mod normalized;
 mod param;
 mod parameter;
 mod registry;
+mod rig;
 pub mod routing;
+mod runtime;
 mod spec;
+mod wire;
 
+pub use builtin::EffectModule;
 pub use effect::StereoEffect;
 pub use error::ParameterError;
+pub use module::{
+    Build, Caps, DescriptionError, Dir, Domain, ModuleDef, ModuleDescription, ModuleMigration,
+    PortDesc, ScopeCap,
+};
 pub use normalized::Normalized;
 pub use param::{Modulation, Param};
 pub use parameter::{ParameterDefinition, ParameterId, ParameterSet, Unit};
 pub use registry::{ActualValues, DuplicateModule, ModuleEntry, ModuleRegistry};
+pub use rig::{partition_mismatch, Rig};
+pub use runtime::{
+    AsAnyMut, Event, EventBuf, EventKind, Frame, Io, ModuleRuntime, PortIn, PortOut, Slope,
+    MAX_MODULE_PORTS,
+};
 pub use spec::{Curve, ParameterSpec};
+pub use wire::{check_wire, check_wire_keys, Conversion, WireError};
