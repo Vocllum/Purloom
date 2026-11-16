@@ -1,6 +1,8 @@
 mod clips;
 mod draw;
+mod feedback;
 mod frame;
+mod gesture;
 mod headers;
 mod layout;
 mod model;
@@ -14,8 +16,8 @@ use crate::{Ui, WidgetId};
 
 pub use layout::{arrangement_layout, ArrangementLayout};
 pub use model::{
-    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipLook, ClipView,
-    TrackView, WaveLook,
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipEdge, ClipLook,
+    ClipView, ContextTarget, DragPhase, Ghost, TrackView, WaveLook,
 };
 pub use navigate::ZOOM_STEP;
 
@@ -50,13 +52,21 @@ impl Ui {
         };
         let empty = view.tracks.is_empty();
         let marks = ruler(view.viewport, f64::from(frame.area.width), &view.meters);
+        let mut shown = Vec::new();
         draw::backgrounds(self, &frame);
         if empty {
             draw::empty_hint(self, &frame);
         } else {
             draw::grid(self, &frame, &marks);
             headers::draw(self, &frame, &mut output);
-            clips::draw(self, &frame, &overlaps, &mut output);
+            clips::draw(self, &frame, &overlaps, &mut output, &mut shown);
+        }
+        output
+            .actions
+            .extend(gesture::run(self, &frame, state, shown));
+        if !empty {
+            let marquee = state.press.as_ref().and_then(|press| press.marquee(&frame));
+            feedback::draw(self, &frame, marquee);
         }
         draw::ruler_band(self, &frame, &marks);
         draw::loop_band(self, &frame);

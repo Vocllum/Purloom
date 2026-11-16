@@ -1,8 +1,9 @@
-use purloom_gfx::{Color, Rect};
+use purloom_gfx::{Color, Point, Rect};
 
 use crate::timeline::{MeterEntry, Viewport};
-use crate::Scroll;
+use crate::{Modifiers, Scroll};
 
+use super::gesture::{Press, Shown};
 use super::layout::ArrangementLayout;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +47,15 @@ pub struct ClipView {
     pub selected: bool,
     pub look: ClipLook,
     pub wave: WaveLook,
+    pub dimmed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ghost {
+    pub track: usize,
+    pub start: i64,
+    pub end: i64,
+    pub copy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,13 +70,37 @@ pub struct ArrangementView {
     pub loop_range: Option<(i64, i64)>,
     pub loop_enabled: bool,
     pub content_ticks: f64,
+    pub ghosts: Vec<Ghost>,
+    pub guide: Option<i64>,
 }
 
-/// Kept by the caller across frames; it owns the vertical scroll position and the scrollbar drags in progress.
+/// Kept by the caller across frames; it owns the vertical scroll position, the scrollbar drags and the clip gesture in progress.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArrangementState {
     pub(super) horizontal: Scroll,
     pub(super) vertical: Scroll,
+    pub(super) press: Option<Press>,
+    pub(super) shown: Vec<Shown>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragPhase {
+    Begin,
+    Update,
+    End,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipEdge {
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContextTarget {
+    Clip(u64),
+    Empty { track: Option<usize>, tick: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +115,44 @@ pub enum ArrangementAction {
     },
     ScrollRows {
         top_px: f32,
+    },
+    ClickClip {
+        clip: u64,
+        modifiers: Modifiers,
+    },
+    ClickEmpty {
+        /// `None` below the last track.
+        track: Option<usize>,
+        tick: f64,
+        modifiers: Modifiers,
+    },
+    ClipDrag {
+        clip: u64,
+        phase: DragPhase,
+        /// The tick under the pointer minus the tick under the press, never snapped and not refined by Shift.
+        delta_ticks: f64,
+        /// Track under the pointer minus the clip's track, limited to the existing tracks.
+        delta_rows: i32,
+        modifiers: Modifiers,
+    },
+    Trim {
+        clip: u64,
+        edge: ClipEdge,
+        phase: DragPhase,
+        /// The tick under the pointer, never snapped.
+        tick: f64,
+        modifiers: Modifiers,
+    },
+    Marquee {
+        tick_from: f64,
+        tick_to: f64,
+        row_from: usize,
+        row_to: usize,
+        modifiers: Modifiers,
+    },
+    ContextMenu {
+        target: ContextTarget,
+        at: Point,
     },
 }
 

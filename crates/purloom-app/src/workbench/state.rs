@@ -94,7 +94,7 @@ impl ViewState {
                 }
                 .clamped(content_ticks, timeline_width);
             }
-            ArrangementAction::ScrollRows { .. } => {}
+            _ => {}
         }
     }
 

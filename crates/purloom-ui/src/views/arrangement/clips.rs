@@ -1,9 +1,9 @@
 use purloom_gfx::{Command, Point, Rect};
 
 use crate::theme::{
-    ACCENT_SELECTION, BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, HATCH_LINE,
-    HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, TEXT_11, TEXT_DISABLED,
-    TEXT_PRIMARY, TRACK_ROW_HEIGHT, WAVE_MIX,
+    ACCENT_SELECTION, BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA,
+    HATCH_LINE, HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, TEXT_11,
+    TEXT_DISABLED, TEXT_PRIMARY, TRACK_ROW_HEIGHT, WAVE_MIX,
 };
 use crate::Ui;
 
@@ -11,13 +11,15 @@ use super::frame::{fill, one_line, Frame};
 use super::model::{ArrangementOutput, ClipLook, ClipView, WaveLook};
 use super::overlap::{is_drawn, Overlaps};
 
+use super::gesture::Shown;
+
 const MISSING_SUFFIX: &str = " (missing)";
 const MIN_HATCH_PX: f32 = 2.0;
 const SELECTED_BORDER: f32 = 2.0;
 
 type Run = (i64, i64, f32, f32);
 
-fn border(ui: &mut Ui, rect: Rect, bounds: Rect, width: f32, color: purloom_gfx::Color) {
+pub(super) fn border(ui: &mut Ui, rect: Rect, bounds: Rect, width: f32, color: purloom_gfx::Color) {
     let edges = [
         Rect::new(rect.x, rect.y, rect.width, width),
         Rect::new(rect.x, rect.bottom() - width, rect.width, width),
@@ -27,6 +29,21 @@ fn border(ui: &mut Ui, rect: Rect, bounds: Rect, width: f32, color: purloom_gfx:
     for edge in edges {
         fill(ui, edge.intersect(bounds), color);
     }
+}
+
+fn tone(color: purloom_gfx::Color, dimmed: bool) -> purloom_gfx::Color {
+    if dimmed {
+        color.with_alpha(color.a * DIMMED_ALPHA)
+    } else {
+        color
+    }
+}
+
+pub(super) fn span(f: &Frame, track: usize, start: i64, end: i64) -> Rect {
+    let left = f.x(start).round();
+    let right = f.x(end).round().max(left + 1.0);
+    let height = TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET;
+    Rect::new(left, f.row_top(track) + CLIP_INSET, right - left, height)
 }
 
 fn unit(value: f32) -> f32 {
@@ -50,7 +67,11 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
         WaveLook::Absent => {}
         WaveLook::Loading => {
             let line = Rect::new(inner.x, mid.round(), inner.width, 1.0);
-            fill(ui, line.intersect(area), color.with_alpha(BASELINE_ALPHA));
+            fill(
+                ui,
+                line.intersect(area),
+                color.with_alpha(BASELINE_ALPHA * color.a),
+            );
         }
         WaveLook::Columns { first, values } => {
             let first = i64::from(*first);
@@ -94,6 +115,7 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
 }
 
 fn label(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, visible: Rect) {
+    let ink = tone(TEXT_PRIMARY, clip.dimmed);
     if visible.width < MIN_CLIP_LABEL_PX || !f.text {
         return;
     }
@@ -107,24 +129,23 @@ fn label(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, visible: Rect) {
     let y = rect.y + 1.0;
     if y >= f.area.y && y + layout.height() <= f.area.bottom() {
         let at = Point::new((visible.x + SPACE_1).round(), y.round());
-        system.draw(scene, &layout, at, TEXT_PRIMARY);
+        system.draw(scene, &layout, at, ink);
     }
 }
 
-pub(super) fn draw(ui: &mut Ui, f: &Frame, overlaps: &Overlaps, output: &mut ArrangementOutput) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    f: &Frame,
+    overlaps: &Overlaps,
+    output: &mut ArrangementOutput,
+    shown: &mut Vec<Shown>,
+) {
     for clip in &f.view.clips {
         if !is_drawn(clip, f.view.tracks.len()) || !f.tracks.contains(&clip.track) {
             continue;
         }
         let color = f.view.tracks[clip.track].color;
-        let left = f.x(clip.start).round();
-        let right = f.x(clip.end).round().max(left + 1.0);
-        let rect = Rect::new(
-            left,
-            f.row_top(clip.track) + CLIP_INSET,
-            right - left,
-            TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET,
-        );
+        let rect = span(f, clip.track, clip.start, clip.end);
         let visible = rect.intersect(f.area);
         if visible.width <= 0.0 || visible.height <= 0.0 {
             continue;
@@ -133,17 +154,25 @@ pub(super) fn draw(ui: &mut Ui, f: &Frame, overlaps: &Overlaps, output: &mut Arr
             ClipLook::Normal => (SHELL_BASE.mix(color, CLIP_FILL_MIX), color),
             ClipLook::Missing => (MISSING_FILL, TEXT_DISABLED),
         };
-        fill(ui, visible, body);
+        fill(ui, visible, tone(body, clip.dimmed));
         if clip.look == ClipLook::Normal {
-            wave(ui, f, clip, rect, color.mix(TEXT_PRIMARY, WAVE_MIX));
+            let ink = color.mix(TEXT_PRIMARY, WAVE_MIX);
+            wave(ui, f, clip, rect, tone(ink, clip.dimmed));
         }
         if clip.selected {
-            border(ui, rect, f.area, SELECTED_BORDER, ACCENT_SELECTION);
+            let outline = tone(ACCENT_SELECTION, clip.dimmed);
+            border(ui, rect, f.area, SELECTED_BORDER, outline);
         } else {
-            border(ui, rect, f.area, 1.0, edge);
+            border(ui, rect, f.area, 1.0, tone(edge, clip.dimmed));
         }
         label(ui, f, clip, rect, visible);
         output.clips.push((clip.id, rect));
+        shown.push(Shown {
+            id: clip.id,
+            track: clip.track,
+            rect,
+            visible,
+        });
     }
     for &(track, start, end) in &overlaps.spans {
         if !f.tracks.contains(&track) {

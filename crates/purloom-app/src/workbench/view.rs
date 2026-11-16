@@ -148,6 +148,7 @@ fn clip_views(
                 selected: false,
                 look,
                 wave,
+                dimmed: false,
             });
         }
     }
@@ -180,5 +181,7 @@ pub fn arrangement_view(
             .map(|range| (range.start.0, range.end.0)),
         loop_enabled: false,
         content_ticks: content,
+        ghosts: Vec::new(),
+        guide: None,
     }
 }

@@ -45,6 +45,7 @@ pub fn clip(id: u64, track: usize, start: i64, end: i64) -> ClipView {
         selected: false,
         look: ClipLook::Normal,
         wave: WaveLook::Absent,
+        dimmed: false,
     }
 }
 
@@ -68,6 +69,8 @@ pub fn view(tracks: usize, clips: Vec<ClipView>) -> ArrangementView {
         loop_range: None,
         loop_enabled: true,
         content_ticks: 1.0e6,
+        ghosts: Vec::new(),
+        guide: None,
     }
 }
 

@@ -111,6 +111,7 @@ fn sound(output: &ArrangementOutput, scene: &Scene) {
             }
             ScrollTimeline { left_ticks } => left_ticks.is_finite() && left_ticks >= 0.0,
             ScrollRows { top_px } => top_px.is_finite() && top_px >= 0.0,
+            _ => true,
         };
         assert!(sane, "{action:?}");
     }

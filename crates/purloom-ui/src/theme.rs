@@ -66,6 +66,13 @@ pub const HATCH_SPACING: f32 = 7.0;
 pub const CLIP_FILL_MIX: f32 = 0.30;
 pub const WAVE_MIX: f32 = 0.45;
 pub const BASELINE_ALPHA: f32 = 0.5;
+pub const DRAG_THRESHOLD_PX: f32 = 4.0;
+pub const EDGE_HANDLE_PX: f32 = 6.0;
+pub const DIMMED_ALPHA: f32 = 0.4;
+pub const GHOST_FILL_ALPHA: f32 = 0.3;
+pub const GHOST_BORDER_ALPHA: f32 = 0.5;
+pub const GHOST_PLUS_ARM: f32 = 4.0;
+pub const GHOST_PLUS_STROKE: f32 = 2.0;
 
 const fn translucent(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
@@ -81,6 +88,9 @@ pub const LOOP_EDGE_OFF: Color = TEXT_DISABLED;
 pub const HATCH_LINE: Color = translucent(TEXT_PRIMARY, 0.32);
 pub const MISSING_FILL: Color = translucent(ACCENT_RECORD, 0.16);
 pub const PLAY_START_MARK: Color = TEXT_PRIMARY;
+pub const GUIDE_LINE: Color = translucent(ACCENT_SELECTION, 0.5);
+pub const MARQUEE_FILL: Color = translucent(ACCENT_SELECTION, 0.15);
+pub const MARQUEE_BORDER: Color = ACCENT_SELECTION;
 
 pub const MENU_ROW_HEIGHT: f32 = 24.0;
 pub const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
