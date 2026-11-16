@@ -5,6 +5,7 @@ mod content;
 mod demo;
 mod editor;
 mod export;
+mod ime_sync;
 pub mod lifecycle;
 mod midi_inputs;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
@@ -39,6 +40,7 @@ pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use editor::{Applied, Editor, Selection, ViewContext};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
+pub use ime_sync::{ImeCall, ImeSync};
 pub use midi_inputs::{
     MidiBackend, MidiConnection, MidiError, MidiInputs, PortInfo, SCAN_INTERVAL_NS,
 };

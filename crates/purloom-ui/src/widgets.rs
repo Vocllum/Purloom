@@ -20,7 +20,9 @@ mod scrollbar;
 mod toast;
 pub use menu::{place_popup, MenuItem, MenuResponse, MenuState, MAX_MENU_ITEMS};
 pub(crate) use modal::Dismissal;
+mod text_field;
 pub use scrollbar::{offset_at, thumb_span, wheel_offset, Axis, Scroll, SCROLL_LINE_PIXELS};
+pub use text_field::{FieldResponse, TextField};
 pub use toast::{ToastKind, Toasts};
 
 pub const KNOB_DRAG_PIXELS: f32 = 200.0;

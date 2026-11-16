@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 
 use purloom_gfx::{Command, Point, Rect, Scene};
 
@@ -36,6 +37,13 @@ pub struct Interaction {
     pub modifiers: Modifiers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImeRequest {
+    /// The caret rectangle in logical window pixels, one line tall.
+    pub area: Rect,
+    pub field: WidgetId,
+}
+
 struct LastPress {
     time: f64,
     at: Point,
@@ -60,7 +68,10 @@ pub struct Ui {
     events: Vec<Event>,
     pointer: Option<Point>,
     modifiers: Modifiers,
+    frame_modifiers: Modifiers,
     focus: Option<WidgetId>,
+    handoff: Option<(usize, Option<WidgetId>)>,
+    applying: usize,
     overtaken: Vec<WidgetId>,
     active: Option<(WidgetId, Button)>,
     lost: Vec<(WidgetId, Button)>,
@@ -72,6 +83,8 @@ pub struct Ui {
     overlay_depth: usize,
     pub(crate) modals: Vec<crate::widgets::Dismissal>,
     cursor: CursorIcon,
+    ime: Option<ImeRequest>,
+    clipboard: Option<String>,
     shown: Vec<(WidgetId, Rect)>,
     building: Vec<(WidgetId, Rect)>,
     interactions: HashMap<(WidgetId, Button), Interaction>,
@@ -91,7 +104,10 @@ impl Ui {
             events: Vec::new(),
             pointer: None,
             modifiers: Modifiers::default(),
+            frame_modifiers: Modifiers::default(),
             focus: None,
+            handoff: None,
+            applying: 0,
             overtaken: Vec::new(),
             active: None,
             lost: Vec::new(),
@@ -107,6 +123,8 @@ impl Ui {
             overlay_depth: 0,
             modals: Vec::new(),
             cursor: CursorIcon::Default,
+            ime: None,
+            clipboard: None,
             shown: Vec::new(),
             building: Vec::new(),
             interactions: HashMap::new(),
@@ -124,6 +142,8 @@ impl Ui {
 
     /// `width` and `height` are logical pixels; `now` is in seconds and must not decrease.
     pub fn begin_frame(&mut self, width: u32, height: u32, now: f64, events: &[Event]) {
+        self.text.begin_frame();
+        self.ime = None;
         let device = |logical: u32| (logical as f32 * self.scale).ceil() as u32;
         let fresh = || Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
         self.scene = fresh();
@@ -144,8 +164,11 @@ impl Ui {
         let requested = std::mem::take(&mut self.loss_requested).then_some(Event::Focus(false));
         self.events.clear();
         self.events.extend(events.iter().cloned().chain(requested));
+        self.frame_modifiers = self.modifiers;
         let applied = std::mem::take(&mut self.events);
-        for event in &applied {
+        self.handoff = None;
+        for (index, event) in applied.iter().enumerate() {
+            self.applying = index;
             self.apply(event);
         }
         self.events = applied;
@@ -209,6 +232,17 @@ impl Ui {
 
     pub fn focused(&self) -> Option<WidgetId> {
         self.focus
+    }
+
+    pub(crate) fn focus_span(&self, id: WidgetId) -> Range<usize> {
+        let (cut, holder) = self.handoff.unwrap_or((0, None));
+        let from = if holder == Some(id) { 0 } else { cut };
+        let to = if self.has_focus(id) {
+            self.events.len()
+        } else {
+            cut
+        };
+        from..to
     }
 
     pub fn has_focus(&self, id: WidgetId) -> bool {
@@ -290,6 +324,26 @@ impl Ui {
     /// Position of the latest event that carried one; `None` before the first and after `PointerLeft` unless a press is held.
     pub fn pointer(&self) -> Option<Point> {
         self.pointer
+    }
+
+    pub fn ime_request(&self) -> Option<ImeRequest> {
+        self.ime
+    }
+
+    pub(crate) fn modifiers_at_frame_start(&self) -> Modifiers {
+        self.frame_modifiers
+    }
+
+    pub(crate) fn request_ime(&mut self, request: ImeRequest) {
+        self.ime = Some(request);
+    }
+
+    pub fn clipboard(&self) -> Option<&str> {
+        self.clipboard.as_deref()
+    }
+
+    pub fn set_clipboard(&mut self, text: String) {
+        self.clipboard = Some(text);
     }
 
     /// Registers `rect`, cut to the current clip, as the primary-button hit region of `id` for the next frame.
@@ -403,6 +457,7 @@ impl Ui {
             return;
         }
         if self.focus != target {
+            self.handoff.get_or_insert((self.applying, self.focus));
             self.focus = None;
         }
         self.overtake(target);

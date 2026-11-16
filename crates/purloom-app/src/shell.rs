@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use purloom_gfx::{rasterize, Rect};
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::content::{open_content, Content};
+use crate::ime_sync::{ImeCall, ImeSync};
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, xrgb, KeyInput, Translator};
 use crate::window::WindowArgs;
 use crate::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
@@ -38,6 +39,15 @@ fn failure(error: impl fmt::Display) -> ShellError {
 #[derive(Clone, Copy, Debug)]
 enum UserEvent {
     Wake,
+}
+
+fn apply_ime(window: &Window, call: ImeCall) {
+    match call {
+        ImeCall::Allow(allowed) => window.set_ime_allowed(allowed),
+        ImeCall::Area { x, y, w, h } => {
+            window.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
+        }
+    }
 }
 
 struct Surface {
@@ -70,6 +80,7 @@ struct Shell {
     ui: Ui,
     content: Content,
     translator: Translator,
+    ime: ImeSync,
     events: Vec<Event>,
     image: Vec<u32>,
     image_size: (u32, u32),
@@ -113,6 +124,12 @@ impl Shell {
         let area = Rect::new(0.0, 0.0, width as f32, height as f32);
         self.content.draw(&mut self.ui, area, &events);
         let scene = self.ui.end_frame();
+        let calls = self.ime.step(self.ui.ime_request(), geometry.scale);
+        if let Some(surface) = &self.surface {
+            calls
+                .into_iter()
+                .for_each(|call| apply_ime(&surface.window, call));
+        }
         self.fill = xrgb(scene.background());
         let image = rasterize(&scene).map_err(failure)?;
         self.image_size = (image.width(), image.height());
@@ -277,6 +294,7 @@ pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
         ui: Ui::new(TextSystem::with_system_fonts()),
         content,
         translator: Translator::new(),
+        ime: ImeSync::default(),
         events: Vec::new(),
         image: Vec::new(),
         image_size: (0, 0),

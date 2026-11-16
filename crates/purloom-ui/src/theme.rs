@@ -23,6 +23,10 @@ pub const MODAL_SCRIM: Color = Color {
     a: 0.55,
     ..SHELL_BASE
 };
+pub const FIELD_SELECTION: Color = Color {
+    a: 0.35,
+    ..ACCENT_SELECTION
+};
 
 pub const TRACK_DRUMS: Color = Color::rgb(0x7E, 0x9C, 0xB8);
 pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x8E, 0x9B, 0x88);
