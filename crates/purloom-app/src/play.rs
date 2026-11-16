@@ -7,7 +7,8 @@ use std::time::Duration;
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project};
 use purloom_engine::{
-    audible_errors, compile, prepare_assets, Clock, ModuleRegistry, MonotonicClock, Preference,
+    audible_errors, compile, prepare_assets, Clock, Compiled, ModuleRegistry, MonotonicClock,
+    Preference,
 };
 
 use crate::audio::{
@@ -186,6 +187,21 @@ struct Extent {
     frames: i64,
 }
 
+pub(crate) fn compile_project(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+) -> Result<(Compiled, Vec<String>), String> {
+    prepare_assets(project, store, rate).map_err(|error| error.to_string())?;
+    let compiled = compile(project, store, registry, rate).map_err(|error| error.to_string())?;
+    let audible = audible_errors(project, &compiled.diagnostics)
+        .into_iter()
+        .map(|diagnostic| describe(project, diagnostic))
+        .collect();
+    Ok((compiled, audible))
+}
+
 fn play_compile(
     project: Project,
     media_root: PathBuf,
@@ -195,16 +211,9 @@ fn play_compile(
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
     Box::new(move |rate| {
-        prepare_assets(&project, &mut store, rate).map_err(|error| error.to_string())?;
-        let compiled =
-            compile(&project, &store, &registry, rate).map_err(|error| error.to_string())?;
-        let audible = audible_errors(&project, &compiled.diagnostics);
+        let (compiled, audible) = compile_project(&project, &mut store, &registry, rate)?;
         if !audible.is_empty() {
-            let lines: Vec<String> = audible
-                .iter()
-                .map(|diagnostic| describe(&project, diagnostic))
-                .collect();
-            return Err(lines.join("; "));
+            return Err(audible.join("; "));
         }
         if needs_content && compiled.content_end <= 0 {
             return Err(NOTHING_TO_PLAY.to_owned());
@@ -219,14 +228,14 @@ fn play_compile(
 }
 
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
-fn real_backend() -> Result<Box<dyn Backend>, String> {
+pub(crate) fn real_backend() -> Result<Box<dyn Backend>, String> {
     crate::audio::CpalBackend::new()
         .map(|backend| Box::new(backend) as Box<dyn Backend>)
         .map_err(|error| error.to_string())
 }
 
 #[cfg(not(any(windows, target_os = "macos", feature = "linux-audio")))]
-fn real_backend() -> Result<Box<dyn Backend>, String> {
+pub(crate) fn real_backend() -> Result<Box<dyn Backend>, String> {
     Err(crate::audio::NOT_BUILT_MESSAGE.to_owned())
 }
 

@@ -1,0 +1,77 @@
+mod live;
+mod source;
+mod time_map;
+mod transport;
+
+use purloom_core::{LoopRange, Project, Tick};
+
+use crate::audio::SessionState;
+
+pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
+pub use source::{compile_published, live_compile, Published, Reported};
+pub use time_map::TimeMap;
+pub use transport::{stop_play_start, Step, Wanted};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackState {
+    Unavailable,
+    Starting,
+    Running,
+    Rebuilding,
+    Silent,
+    Faulted,
+    Failed,
+}
+
+impl From<SessionState> for PlaybackState {
+    fn from(state: SessionState) -> Self {
+        match state {
+            SessionState::Starting => Self::Starting,
+            SessionState::Running => Self::Running,
+            SessionState::Rebuilding => Self::Rebuilding,
+            SessionState::Silent => Self::Silent,
+            SessionState::Faulted => Self::Faulted,
+            SessionState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackStatus {
+    pub state: PlaybackState,
+    pub rate: Option<u32>,
+    pub playing: bool,
+    pub position: Tick,
+    pub compiling: bool,
+    pub deadline_misses: u64,
+    pub late_callbacks: u64,
+    pub max_callback_ns: u64,
+    pub notices: Vec<String>,
+    pub banner: Option<String>,
+}
+
+/// The newest notice, or a fixed text per state; none while audio runs.
+pub fn banner(state: PlaybackState, newest_notice: Option<&str>) -> Option<String> {
+    let fixed = match state {
+        PlaybackState::Starting | PlaybackState::Running => return None,
+        PlaybackState::Unavailable => "audio output is not available",
+        PlaybackState::Rebuilding => "audio output is reopening",
+        PlaybackState::Silent => "audio output is silent",
+        PlaybackState::Faulted => "the audio callback failed and stays silent",
+        PlaybackState::Failed => "audio output failed",
+    };
+    Some(newest_notice.unwrap_or(fixed).to_owned())
+}
+
+pub trait PlaybackPort {
+    fn play_from(&mut self, tick: Tick);
+    /// Returns the playhead tick at the request.
+    fn stop(&mut self) -> Tick;
+    fn seek(&mut self, tick: Tick);
+    fn set_loop(&mut self, range: Option<LoopRange>);
+    fn project_changed(&mut self, project: &Project);
+    fn poll(&mut self);
+    fn status(&mut self) -> PlaybackStatus;
+    fn take_peaks(&mut self) -> [f32; 2];
+    fn restart(&mut self) {}
+}

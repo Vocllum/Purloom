@@ -75,6 +75,7 @@ pub struct Snapshot {
     pub max_callback_ns: u64,
     pub midi_accepted: u64,
     pub midi_dropped: u64,
+    pub seek_unapplied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,7 +333,7 @@ impl Session {
 
     pub fn status(&self) -> SessionStatus {
         let (rate, snapshot) = match self.host.as_ref() {
-            Some(host) => (Some(host.choice.rate), snapshot_of(&host.telemetry)),
+            Some(host) => (Some(host.choice.rate), snapshot_of(host)),
             None => (
                 None,
                 Snapshot {
@@ -737,7 +738,8 @@ impl Drop for Session {
     }
 }
 
-fn snapshot_of(telemetry: &Telemetry) -> Snapshot {
+fn snapshot_of(host: &Host) -> Snapshot {
+    let telemetry = &host.telemetry;
     Snapshot {
         position: telemetry.position(),
         playing: telemetry.is_playing(),
@@ -749,5 +751,6 @@ fn snapshot_of(telemetry: &Telemetry) -> Snapshot {
         max_callback_ns: telemetry.take_max_callback_ns(),
         midi_accepted: telemetry.midi_accepted(),
         midi_dropped: telemetry.midi_dropped(),
+        seek_unapplied: host.control.seek_unapplied(),
     }
 }

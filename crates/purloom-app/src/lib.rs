@@ -10,6 +10,7 @@ mod midi_inputs;
 mod midir_backend;
 mod picture;
 mod play;
+mod playback;
 mod sample;
 mod shell;
 mod shell_events;
@@ -45,6 +46,11 @@ pub use picture::paint;
 pub use play::{
     format_status_line, parse_play_args, play_command, play_project, run_play, PlayArgs,
     PlayLimits, NOTHING_TO_PLAY, PLAY_USAGE,
+};
+pub use playback::{
+    banner, compile_published, live_compile, stop_play_start, BackendFactory, LiveConfig,
+    LivePlayback, LiveStats, MidiFactory, PlaybackPort, PlaybackState, PlaybackStatus, Published,
+    Reported, SourceFactory, Step, TimeMap, Wanted,
 };
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
