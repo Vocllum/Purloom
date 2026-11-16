@@ -3,8 +3,12 @@ use purloom_gfx::{Color, Point, Rect};
 use crate::timeline::{MeterEntry, Viewport};
 use crate::{Modifiers, Scroll};
 
+use super::controls::Grip;
 use super::gesture::{Press, Shown};
 use super::layout::ArrangementLayout;
+use super::loops::{Band, BarPress};
+use super::ruler_press::RulerPress;
+use super::tracks::{Cell, HeaderPress};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackView {
@@ -72,15 +76,22 @@ pub struct ArrangementView {
     pub content_ticks: f64,
     pub ghosts: Vec<Ghost>,
     pub guide: Option<i64>,
+    pub loop_preview: Option<(i64, i64)>,
 }
 
-/// Kept by the caller across frames; it owns the vertical scroll position, the scrollbar drags and the clip gesture in progress.
+/// Kept by the caller across frames; it owns the scroll positions, the gestures in progress (clip, ruler, loop bar, header and control) and the regions of the previous frame they pick from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArrangementState {
     pub(super) horizontal: Scroll,
     pub(super) vertical: Scroll,
     pub(super) press: Option<Press>,
     pub(super) shown: Vec<Shown>,
+    pub(super) ruler: Option<RulerPress>,
+    pub(super) bar: Option<BarPress>,
+    pub(super) band: Option<Band>,
+    pub(super) header: Option<HeaderPress>,
+    pub(super) cells: Vec<Cell>,
+    pub(super) grip: Option<Grip>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,10 +108,29 @@ pub enum ClipEdge {
     End,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopGrab {
+    New,
+    Move,
+    Start,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlPhase {
+    Begin,
+    Update,
+    End,
+    /// The track may be gone, and then the action keeps the last row it had.
+    Cancel,
+    Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ContextTarget {
     Clip(u64),
     Empty { track: Option<usize>, tick: f64 },
+    Track(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,6 +183,44 @@ pub enum ArrangementAction {
     ContextMenu {
         target: ContextTarget,
         at: Point,
+    },
+    SetPlayStart {
+        /// The tick under the pointer at the release, never snapped.
+        tick: f64,
+    },
+    Loop {
+        grab: LoopGrab,
+        phase: DragPhase,
+        /// The tick under the pointer at the press; `to_tick` is the one under it now.
+        from_tick: f64,
+        to_tick: f64,
+        modifiers: Modifiers,
+    },
+    ClickTrack {
+        track: usize,
+        modifiers: Modifiers,
+    },
+    RenameTrack {
+        track: usize,
+    },
+    ToggleMute {
+        track: usize,
+    },
+    ToggleSolo {
+        track: usize,
+        modifiers: Modifiers,
+    },
+    SetGain {
+        track: usize,
+        /// Linear, 0 to 4.
+        gain: f32,
+        phase: ControlPhase,
+    },
+    SetPan {
+        track: usize,
+        /// -1 (left) to 1 (right).
+        pan: f32,
+        phase: ControlPhase,
     },
 }
 

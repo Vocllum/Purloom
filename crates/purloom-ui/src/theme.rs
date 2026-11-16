@@ -72,6 +72,7 @@ pub const WAVE_MIX: f32 = 0.45;
 pub const BASELINE_ALPHA: f32 = 0.5;
 pub const DRAG_THRESHOLD_PX: f32 = 4.0;
 pub const EDGE_HANDLE_PX: f32 = 6.0;
+pub const LOOP_PREVIEW_EDGE_PX: f32 = 2.0;
 pub const DIMMED_ALPHA: f32 = 0.4;
 pub const GHOST_FILL_ALPHA: f32 = 0.3;
 pub const GHOST_BORDER_ALPHA: f32 = 0.5;

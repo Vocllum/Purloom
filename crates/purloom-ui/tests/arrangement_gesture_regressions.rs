@@ -66,7 +66,7 @@ fn folded_frames_pair_each_release_with_its_own_press_and_skip_presses_elsewhere
         [press(500.0, 70.0), release(500.0, 70.0), press(900.0, 70.0)] => [click(1)];
         [release(900.0, 70.0)] => [empty_click(Some(0), 680.0)];
         [press(500.0, 20.0), release(500.0, 20.0), press(500.0, 70.0), release(500.0, 70.0)]
-            => [click(1)];
+            => [A::SetPlayStart { tick: 280.0 }, click(1)];
     }
 }
 

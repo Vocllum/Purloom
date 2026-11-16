@@ -76,6 +76,16 @@ fn drags_clamp_shift_refines_the_wheel_steps_and_a_double_click_resets() {
 }
 
 #[test]
+fn the_response_reports_a_second_press_in_time_as_a_double_click() {
+    let mut gain = Gain::new(0.8, 0.25);
+    assert!(!gain.play("down45 up45").double_clicked);
+    assert!(gain.play("down45").double_clicked);
+    assert!(!gain.play("up45").double_clicked);
+    (0..5).for_each(|_| _ = gain.play(""));
+    assert!(!gain.play("down45").double_clicked);
+}
+
+#[test]
 fn a_drag_step_that_is_not_finite_changes_nothing() {
     for jump in ["+inf", "-inf"] {
         let script = format!("down45 | move{jump} | move105 | move115 | up115");

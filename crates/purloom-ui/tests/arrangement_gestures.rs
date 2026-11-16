@@ -1,8 +1,8 @@
 use purloom_gfx::Rect;
 use purloom_ui::theme::ACCENT_SELECTION;
 use purloom_ui::views::ArrangementAction as A;
-use purloom_ui::views::ContextTarget;
 use purloom_ui::views::DragPhase::{Begin, Cancel, End, Update};
+use purloom_ui::views::{ContextTarget, LoopGrab};
 use purloom_ui::CursorIcon::{Default as Normal, Grab, Grabbing, ResizeHorizontal as Resize};
 use purloom_ui::{Event, WidgetId};
 
@@ -425,7 +425,10 @@ fn a_clip_hidden_under_the_loop_bar_or_the_headers_cannot_be_pressed_there() {
     play! { harness;
         [wheel(900.0, 400.0, 0.0, -0.75, plain())] => [A::ScrollRows { top_px: 30.0 }];
         [press(500.0, 37.5)] => [];
-        [moved(540.0, 37.5), release(540.0, 37.5)] => [];
+        [moved(540.0, 37.5), release(540.0, 37.5)] => [
+            A::Loop { grab: LoopGrab::New, phase: Begin, from_tick: 280.0, to_tick: 320.0, modifiers: PLAIN },
+            A::Loop { grab: LoopGrab::New, phase: End, from_tick: 280.0, to_tick: 320.0, modifiers: PLAIN }
+        ];
         [press(500.0, 38.0), release(500.0, 38.0)] => [click(1)];
     }
     harness.view.viewport.left = 150.0;

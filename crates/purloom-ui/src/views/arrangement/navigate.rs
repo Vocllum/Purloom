@@ -1,4 +1,4 @@
-use purloom_gfx::Rect;
+use purloom_gfx::{Point, Rect};
 
 use crate::layout::coordinate;
 use crate::{Axis, Button, CursorIcon, Interaction, Ui, SCROLL_LINE_PIXELS};
@@ -6,6 +6,7 @@ use crate::{Axis, Button, CursorIcon, Interaction, Ui, SCROLL_LINE_PIXELS};
 use super::frame::{content_height, pixels, sane_scale};
 use super::layout::ArrangementLayout;
 use super::model::{ArrangementAction, ArrangementState, ArrangementView};
+use super::ruler_press;
 use super::{HBAR, HEADERS, LOOP_BAR, ROWS, RULER, VBAR};
 
 pub const ZOOM_STEP: f64 = 1.2;
@@ -43,9 +44,9 @@ impl Gesture {
         }
     }
 
-    fn ruler_drag(&mut self, touch: &Interaction) {
-        self.pan -= amount(touch.drag.x);
-        self.zoom -= amount(touch.drag.y) * DRAG_ZOOM_RATE;
+    fn ruler_drag(&mut self, drag: Point) {
+        self.pan -= amount(drag.x);
+        self.zoom -= amount(drag.y) * DRAG_ZOOM_RATE;
     }
 
     fn middle_drag(&mut self, touch: &Interaction) {
@@ -71,7 +72,8 @@ pub(super) fn run(
     for touch in [&on_rows, &on_ruler, &on_loop, &on_headers] {
         gesture.wheel(touch);
     }
-    gesture.ruler_drag(&on_ruler);
+    let (ruler_drag, play_start) = ruler_press::run(ui, view, layout, state, &on_ruler);
+    gesture.ruler_drag(ruler_drag);
     gesture.middle_drag(&on_rows);
     gesture.middle_drag(&on_ruler_middle);
     if on_rows.active || on_ruler.active || on_ruler_middle.active {
@@ -133,5 +135,6 @@ pub(super) fn run(
     actions.extend(left.map(|left_ticks| ArrangementAction::ScrollTimeline { left_ticks }));
     actions.extend(zoom.map(|(anchor_px, factor)| ArrangementAction::Zoom { anchor_px, factor }));
     actions.extend(top.map(|top_px| ArrangementAction::ScrollRows { top_px }));
+    actions.extend(play_start);
     actions
 }

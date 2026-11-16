@@ -71,6 +71,7 @@ pub fn view(tracks: usize, clips: Vec<ClipView>) -> ArrangementView {
         content_ticks: 1.0e6,
         ghosts: Vec::new(),
         guide: None,
+        loop_preview: None,
     }
 }
 
@@ -86,7 +87,7 @@ pub struct Harness {
     pub view: ArrangementView,
     pub state: ArrangementState,
     pub area: Rect,
-    size: (u32, u32),
+    pub size: (u32, u32),
     now: f64,
 }
 

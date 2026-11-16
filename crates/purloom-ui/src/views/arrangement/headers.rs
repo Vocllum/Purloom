@@ -7,14 +7,17 @@ use crate::theme::{
 };
 use crate::{Align, Slider, Ui, WidgetId};
 
+use super::controls::{Param, Reports};
 use super::frame::{bottom_line, fill, one_line, Frame};
-use super::model::{ArrangementOutput, TrackView};
+use super::model::{ArrangementOutput, ArrangementState, TrackView};
+use super::tracks::{self, Cell};
+use super::HEADERS;
 
 const COLOR_BAR: f32 = 4.0;
 const SWITCH_WIDTH: f32 = 40.0;
 const VERTICAL_PAD: f32 = 7.0;
 const UNITY_GAIN: f32 = 0.25;
-const MAX_GAIN: f32 = 4.0;
+pub(super) const MAX_GAIN: f32 = 4.0;
 const MUTE_LABEL: &str = "M";
 const SOLO_LABEL: &str = "S";
 const MUTE: u64 = 1;
@@ -26,7 +29,51 @@ fn track_id(track: &TrackView) -> WidgetId {
     super::HEADER_ID.child(track.id)
 }
 
-fn cell(ui: &mut Ui, cell: Rect, track: &TrackView) {
+pub(super) struct Parts {
+    pub name: Rect,
+    mute: Rect,
+    solo: Rect,
+    gain: Rect,
+    pan: Rect,
+}
+
+impl Parts {
+    pub fn of(cell: Rect) -> Self {
+        let (_, body) = split_left(cell, COLOR_BAR);
+        let inner = inset(body, SPACE_2, VERTICAL_PAD);
+        let lines = column(
+            inner,
+            &[Size::Fixed(CONTROL_COMPACT), Size::Fixed(CONTROL_COMPACT)],
+            SPACE_2,
+        );
+        let top = row(
+            lines[0],
+            &[
+                Size::Fill(1.0),
+                Size::Fixed(SWITCH_WIDTH),
+                Size::Fixed(SWITCH_WIDTH),
+            ],
+            SPACE_1,
+        );
+        let sliders = row(lines[1], &[Size::Fill(1.0), Size::Fill(1.0)], SPACE_3);
+        Self {
+            name: top[0],
+            mute: top[1],
+            solo: top[2],
+            gain: sliders[0],
+            pan: sliders[1],
+        }
+    }
+}
+
+fn cell(
+    ui: &mut Ui,
+    cell: Rect,
+    parts: &Parts,
+    index: usize,
+    track: &TrackView,
+    reports: &mut Reports,
+) {
     let background = if track.selected {
         SURFACE_ACTIVE
     } else {
@@ -34,63 +81,65 @@ fn cell(ui: &mut Ui, cell: Rect, track: &TrackView) {
     };
     fill(ui, cell, background);
     fill(ui, bottom_line(cell), BORDER_SUBTLE);
-    let (bar, body) = split_left(cell, COLOR_BAR);
+    let (bar, _) = split_left(cell, COLOR_BAR);
     fill(
         ui,
         Rect::new(bar.x, bar.y, bar.width, bar.height - 1.0),
         track.color,
     );
-    let inner = inset(body, SPACE_2, VERTICAL_PAD);
-    let lines = column(
-        inner,
-        &[Size::Fixed(CONTROL_COMPACT), Size::Fixed(CONTROL_COMPACT)],
-        SPACE_2,
-    );
-    let top = row(
-        lines[0],
-        &[
-            Size::Fill(1.0),
-            Size::Fixed(SWITCH_WIDTH),
-            Size::Fixed(SWITCH_WIDTH),
-        ],
-        SPACE_1,
-    );
-    let sliders = row(lines[1], &[Size::Fill(1.0), Size::Fill(1.0)], SPACE_3);
     let id = track_id(track);
     ui.label(
-        top[0],
+        parts.name,
         &one_line(&track.name),
         TEXT_13.medium(),
         TEXT_PRIMARY,
         Align::Start,
     );
-    ui.toggle(id.child(MUTE), top[1], MUTE_LABEL, track.mute);
-    ui.toggle(id.child(SOLO), top[2], SOLO_LABEL, track.solo);
+    let mute = ui.toggle(id.child(MUTE), parts.mute, MUTE_LABEL, track.mute);
+    let solo = ui.toggle(id.child(SOLO), parts.solo, SOLO_LABEL, track.solo);
+    reports.toggles(index, &mute, &solo);
     let gain = Slider {
-        value: track.gain / MAX_GAIN,
+        value: Param::Gain.current(track) / MAX_GAIN,
         default: UNITY_GAIN,
         bipolar: false,
         color: track.color,
     };
     let pan = Slider {
-        value: (track.pan + 1.0) / 2.0,
+        value: (Param::Pan.current(track) + 1.0) / 2.0,
         default: 0.5,
         bipolar: true,
         color: track.color,
     };
-    ui.slider(id.child(GAIN), sliders[0], &gain);
-    ui.slider(id.child(PAN), sliders[1], &pan);
+    let reply = ui.slider(id.child(GAIN), parts.gain, &gain);
+    reports.slider((index, track), Param::Gain, reply);
+    let reply = ui.slider(id.child(PAN), parts.pan, &pan);
+    reports.slider((index, track), Param::Pan, reply);
 }
 
-pub(super) fn draw(ui: &mut Ui, f: &Frame, output: &mut ArrangementOutput) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    f: &Frame,
+    state: &mut ArrangementState,
+    output: &mut ArrangementOutput,
+) {
     let headers = f.layout.headers;
-    ui.push_clip(Rect::new(headers.x, f.area.y, headers.width, f.area.height));
-    for index in f.tracks.clone() {
-        let rect = Rect::new(headers.x, f.row_top(index), headers.width, TRACK_ROW_HEIGHT);
-        if f.text {
-            cell(ui, rect, &f.view.tracks[index]);
+    let touch = ui.interact(HEADERS, headers);
+    tracks::run(ui, f, state, &touch, &mut output.actions);
+    let mut reports = Reports::new(touch.modifiers);
+    let mut cells = Vec::new();
+    if !f.tracks.is_empty() {
+        ui.push_clip(Rect::new(headers.x, f.area.y, headers.width, f.area.height));
+        for index in f.tracks.clone() {
+            let rect = Rect::new(headers.x, f.row_top(index), headers.width, TRACK_ROW_HEIGHT);
+            let parts = Parts::of(rect);
+            if f.text {
+                cell(ui, rect, &parts, index, &f.view.tracks[index], &mut reports);
+            }
+            output.headers.push((index, rect));
+            cells.push(Cell::new(f, index, rect, &parts));
         }
-        output.headers.push((index, rect));
+        ui.pop_clip();
     }
-    ui.pop_clip();
+    output.actions.extend(reports.settle(state));
+    state.cells = cells;
 }

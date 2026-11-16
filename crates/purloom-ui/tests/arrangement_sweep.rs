@@ -41,7 +41,9 @@ fn check(open: &mut Option<String>, action: &A, tracks: usize) {
     let Some((key, phase)) = text.split_once(", phase: ") else {
         return;
     };
-    match (phase.split(',').next(), open.as_deref()) {
+    let key = key.split(',').next().unwrap_or(key);
+    match (phase.split([',', ' ']).next(), open.as_deref()) {
+        (Some("Instant"), _) => {}
         (Some("Begin"), None) => *open = Some(key.to_string()),
         (Some("Update"), Some(held)) if held == key => {}
         (Some("End" | "Cancel"), Some(held)) if held == key => *open = None,

@@ -50,15 +50,15 @@ struct Marks {
     menu: Option<Point>,
 }
 
-fn finite(point: Point) -> Option<Point> {
+pub(super) fn finite(point: Point) -> Option<Point> {
     (point.x.is_finite() && point.y.is_finite()).then_some(point)
 }
 
-fn travel(from: Point, to: Point) -> f64 {
+pub(super) fn travel(from: Point, to: Point) -> f64 {
     (f64::from(to.x) - f64::from(from.x)).hypot(f64::from(to.y) - f64::from(from.y))
 }
 
-fn handle(width: f32) -> f32 {
+pub(super) fn handle(width: f32) -> f32 {
     if width < MIN_HANDLED_PX {
         0.0
     } else {
@@ -66,7 +66,7 @@ fn handle(width: f32) -> f32 {
     }
 }
 
-fn tick(f: &Frame, x: f32) -> f64 {
+pub(super) fn tick(f: &Frame, x: f32) -> f64 {
     f.view
         .viewport
         .px_to_tick(f64::from(x) - f64::from(f.layout.rows.x))
@@ -123,7 +123,7 @@ fn with_phase(mut action: ArrangementAction, next: DragPhase) -> ArrangementActi
 }
 
 impl Marks {
-    fn scan(events: &[Event]) -> Self {
+    fn scan(events: &[Event], rows: Rect) -> Self {
         let mut marks = Self::default();
         for event in events {
             match event {
@@ -142,7 +142,7 @@ impl Marks {
                     button: Button::Secondary,
                     at,
                     ..
-                } => marks.menu = finite(*at).or(marks.menu),
+                } => marks.menu = finite(*at).filter(|at| rows.contains(*at)).or(marks.menu),
                 _ => {}
             }
         }
@@ -324,7 +324,7 @@ pub(super) fn run(
     let touch = ui.interact(ROWS, rows);
     let menu = ui.interact_button(ROWS, rows, Button::Secondary);
     let pointer = ui.pointer().and_then(finite);
-    let marks = Marks::scan(ui.events());
+    let marks = Marks::scan(ui.events(), rows);
     let modifiers = touch.modifiers;
     let mut out = Vec::new();
     if menu.pressed {

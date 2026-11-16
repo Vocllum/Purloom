@@ -2,9 +2,9 @@ use purloom_gfx::{Color, Point, Rect};
 
 use crate::theme::{
     ACCENT_PLAYHEAD, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE, GRID_LINE, LOOP_EDGE,
-    LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, PLAY_START_MARK, RULER_BACKGROUND, SHELL_BASE,
-    SHELL_INSET, SURFACE_PANEL, TEXT_10, TEXT_11, TEXT_13, TEXT_DISABLED, TEXT_MUTED,
-    TEXT_SECONDARY, TRACK_ROW_HEIGHT,
+    LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, LOOP_PREVIEW_EDGE_PX, PLAY_START_MARK,
+    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_PANEL, TEXT_10, TEXT_11, TEXT_13,
+    TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
 };
 use crate::timeline::{RulerLevel, RulerMark};
 use crate::{Align, Ui};
@@ -115,8 +115,13 @@ pub(super) fn ruler_band(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
 }
 
 pub(super) fn loop_band(ui: &mut Ui, f: &Frame) {
+    band(ui, f, f.view.loop_range, 1.0);
+    band(ui, f, f.view.loop_preview, LOOP_PREVIEW_EDGE_PX);
+}
+
+fn band(ui: &mut Ui, f: &Frame, range: Option<(i64, i64)>, edge_px: f32) {
     let strip = f.layout.loop_bar;
-    let Some((a, b)) = f.view.loop_range else {
+    let Some((a, b)) = range else {
         return;
     };
     let (start, end) = (a.min(b), a.max(b));
@@ -135,8 +140,8 @@ pub(super) fn loop_band(ui: &mut Ui, f: &Frame) {
         Rect::new(x0, strip.y, x1 - x0, strip.height).intersect(timeline),
         fill_color,
     );
-    for x in [x0, x1 - 1.0] {
-        let edge = Rect::new(x, strip.y, 1.0, strip.height);
+    for x in [x0, x1 - edge_px] {
+        let edge = Rect::new(x, strip.y, edge_px, strip.height);
         fill(ui, edge.intersect(timeline), edge_color);
     }
 }

@@ -183,5 +183,6 @@ pub fn arrangement_view(
         content_ticks: content,
         ghosts: Vec::new(),
         guide: None,
+        loop_preview: None,
     }
 }

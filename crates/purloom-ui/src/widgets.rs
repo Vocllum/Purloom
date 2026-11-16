@@ -62,6 +62,7 @@ pub struct Response {
     pub drag_ended: bool,
     /// Press abandoned by lost focus or pointer capture; the caller can end or roll back its undo group.
     pub drag_cancelled: bool,
+    pub double_clicked: bool,
     /// New value: normalized 0..=1 for dials, faders and sliders, pixels for a scrollbar offset.
     pub changed: Option<f32>,
 }
@@ -75,6 +76,7 @@ impl Response {
             drag_started: interaction.pressed,
             drag_ended: interaction.released,
             drag_cancelled: interaction.cancelled,
+            double_clicked: interaction.double_clicked,
             changed: None,
         }
     }

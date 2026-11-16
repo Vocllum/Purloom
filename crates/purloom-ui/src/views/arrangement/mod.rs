@@ -1,13 +1,18 @@
 mod clips;
+mod controls;
 mod draw;
 mod feedback;
 mod frame;
 mod gesture;
 mod headers;
+mod hold;
 mod layout;
+mod loops;
 mod model;
 mod navigate;
 mod overlap;
+mod ruler_press;
+mod tracks;
 
 use purloom_gfx::Rect;
 
@@ -19,6 +24,7 @@ pub use model::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipEdge, ClipLook,
     ClipView, ContextTarget, DragPhase, Ghost, TrackView, WaveLook,
 };
+pub use model::{ControlPhase, LoopGrab};
 pub use navigate::ZOOM_STEP;
 
 use frame::Frame;
@@ -58,12 +64,15 @@ impl Ui {
             draw::empty_hint(self, &frame);
         } else {
             draw::grid(self, &frame, &marks);
-            headers::draw(self, &frame, &mut output);
+        }
+        headers::draw(self, &frame, state, &mut output);
+        if !empty {
             clips::draw(self, &frame, &overlaps, &mut output, &mut shown);
         }
         output
             .actions
             .extend(gesture::run(self, &frame, state, shown));
+        output.actions.extend(loops::run(self, &frame, state));
         if !empty {
             let marquee = state.press.as_ref().and_then(|press| press.marquee(&frame));
             feedback::draw(self, &frame, marquee);
