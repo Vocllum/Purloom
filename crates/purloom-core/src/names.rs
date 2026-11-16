@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{Error, InvariantViolation, Result};
 
-const MAX_NAME_BYTES: usize = 128;
+pub const MAX_NAME_BYTES: usize = 128;
 const MAX_TRACK_NAME_SCALARS: usize = 128;
 
 fn is_direction_or_zero_width(character: char) -> bool {

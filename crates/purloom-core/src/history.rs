@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::command::Reverts;
-use crate::{Applied, Command, Error, Project, Result};
+use crate::command::{Direction, Reverts};
+use crate::{Applied, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_ENTRIES};
 
 #[derive(Clone, Debug)]
 struct Position(Rc<()>);
@@ -26,6 +26,15 @@ struct Entry {
     edits: Vec<Applied>,
     before: Position,
     after: Position,
+    bytes: usize,
+}
+
+fn edits_bytes(edits: &[Applied]) -> usize {
+    let held = edits
+        .iter()
+        .map(Applied::approx_bytes)
+        .fold(0, usize::saturating_add);
+    std::mem::size_of::<Entry>().saturating_add(held)
 }
 
 #[derive(Debug)]
@@ -33,6 +42,8 @@ pub struct History {
     undo: VecDeque<Entry>,
     redo: Vec<Entry>,
     limit: usize,
+    byte_budget: usize,
+    bytes: usize,
     group: Option<Entry>,
     current: Position,
     saved: Position,
@@ -40,7 +51,7 @@ pub struct History {
 
 impl Default for History {
     fn default() -> Self {
-        Self::with_limit(1_000)
+        Self::with_limit(DEFAULT_HISTORY_ENTRIES)
     }
 }
 
@@ -50,11 +61,17 @@ impl History {
     }
 
     pub fn with_limit(limit: usize) -> Self {
+        Self::with_byte_budget(limit, usize::MAX)
+    }
+
+    pub fn with_byte_budget(entries: usize, bytes: usize) -> Self {
         let current = Position::new();
         Self {
             undo: VecDeque::new(),
             redo: Vec::new(),
-            limit,
+            limit: entries,
+            byte_budget: bytes,
+            bytes: 0,
             group: None,
             saved: current.clone(),
             current,
@@ -62,7 +79,14 @@ impl History {
     }
 
     pub fn do_(&mut self, project: &mut Project, command: Command) -> Result<()> {
+        self.do_changes(project, command).map(drop)
+    }
+
+    pub fn do_changes(&mut self, project: &mut Project, command: Command) -> Result<ChangeSet> {
         let applied = project.apply(command)?;
+        let mut changes = ChangeSet::default();
+        applied.classify(Direction::Redo, &mut changes);
+        changes.keep_last_params();
         let before = self.current.clone();
         self.current = Position::new();
         self.redo.clear();
@@ -80,33 +104,45 @@ impl History {
                 edits: vec![applied],
                 before,
                 after: self.current.clone(),
+                bytes: 0,
             });
         }
-        Ok(())
+        Ok(changes)
     }
 
     pub fn undo(&mut self, project: &mut Project) -> Result<bool> {
+        self.undo_changes(project).map(|changes| changes.is_some())
+    }
+
+    pub fn undo_changes(&mut self, project: &mut Project) -> Result<Option<ChangeSet>> {
         self.require_closed_group()?;
         let Some(entry) = self.undo.back() else {
-            return Ok(false);
+            return Ok(None);
         };
         replay_entry(project, &entry.edits, Direction::Undo)?;
+        let changes = entry_changes(&entry.edits, Direction::Undo);
         self.current = entry.before.clone();
         let entry = self.undo.pop_back().expect("undo entry validated");
+        self.bytes = self.bytes.saturating_sub(entry.bytes);
         self.redo.push(entry);
-        Ok(true)
+        Ok(Some(changes))
     }
 
     pub fn redo(&mut self, project: &mut Project) -> Result<bool> {
+        self.redo_changes(project).map(|changes| changes.is_some())
+    }
+
+    pub fn redo_changes(&mut self, project: &mut Project) -> Result<Option<ChangeSet>> {
         self.require_closed_group()?;
         let Some(entry) = self.redo.last() else {
-            return Ok(false);
+            return Ok(None);
         };
         replay_entry(project, &entry.edits, Direction::Redo)?;
+        let changes = entry_changes(&entry.edits, Direction::Redo);
         self.current = entry.after.clone();
         let entry = self.redo.pop().expect("redo entry validated");
         self.push(entry);
-        Ok(true)
+        Ok(Some(changes))
     }
 
     pub fn begin_group(&mut self) -> Result<()> {
@@ -117,6 +153,7 @@ impl History {
             edits: Vec::new(),
             before: self.current.clone(),
             after: self.current.clone(),
+            bytes: 0,
         });
         Ok(())
     }
@@ -142,6 +179,15 @@ impl History {
         self.redo.len()
     }
 
+    /// Estimated payload bytes of the undo entries and the open group, without allocator overhead.
+    pub fn approx_bytes(&self) -> usize {
+        let open = match &self.group {
+            Some(group) if !group.edits.is_empty() => edits_bytes(&group.edits),
+            _ => 0,
+        };
+        self.bytes.saturating_add(open)
+    }
+
     pub fn mark_saved(&mut self) {
         self.saved = self.current.clone();
     }
@@ -150,10 +196,15 @@ impl History {
         self.saved != self.current
     }
 
-    fn push(&mut self, entry: Entry) {
+    fn push(&mut self, mut entry: Entry) {
+        entry.bytes = edits_bytes(&entry.edits);
+        self.bytes = self.bytes.saturating_add(entry.bytes);
         self.undo.push_back(entry);
-        if self.undo.len() > self.limit {
-            self.undo.pop_front();
+        while self.undo.len() > self.limit || (self.bytes > self.byte_budget && self.undo.len() > 1)
+        {
+            if let Some(evicted) = self.undo.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+            }
         }
     }
 
@@ -166,12 +217,6 @@ impl History {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Direction {
-    Undo,
-    Redo,
-}
-
 impl Direction {
     fn apply(self, applied: &Applied, project: &mut Project) -> Result<Reverts> {
         match self {
@@ -179,6 +224,21 @@ impl Direction {
             Self::Redo => applied.redo_logged(project),
         }
     }
+}
+
+fn entry_changes(edits: &[Applied], direction: Direction) -> ChangeSet {
+    let mut changes = ChangeSet::default();
+    match direction {
+        Direction::Redo => edits
+            .iter()
+            .for_each(|applied| applied.classify(direction, &mut changes)),
+        Direction::Undo => edits
+            .iter()
+            .rev()
+            .for_each(|applied| applied.classify(direction, &mut changes)),
+    }
+    changes.keep_last_params();
+    changes
 }
 
 fn replay_entry(project: &mut Project, edits: &[Applied], direction: Direction) -> Result<()> {
@@ -204,8 +264,22 @@ mod coalescing;
 
 #[cfg(test)]
 mod tests {
+    use std::mem::size_of;
+
     use super::*;
+    use crate::command::Step;
     use crate::Tick;
+
+    #[test]
+    fn an_entry_counts_its_own_size_and_that_of_its_command_and_every_step() {
+        let fixed = size_of::<Entry>() + size_of::<Applied>();
+        for steps in [1, 2, 5] {
+            let mut history = History::new();
+            let batch = Command::Batch(vec![Command::SetLoopRange(None); steps]);
+            history.do_(&mut Project::new(), batch).unwrap();
+            assert_eq!(history.approx_bytes(), fixed + steps * size_of::<Step>());
+        }
+    }
 
     #[test]
     fn consecutive_moves_in_an_open_group_keep_first_inverse_and_last_forward() {

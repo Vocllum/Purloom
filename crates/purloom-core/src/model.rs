@@ -763,12 +763,14 @@ impl Project {
         Ok((self.tracks[from_track].id, from_position))
     }
 
-    pub(crate) fn set_device_enabled(&mut self, id: DeviceId, enabled: bool) -> Result<bool> {
+    pub(crate) fn set_device_enabled(
+        &mut self,
+        id: DeviceId,
+        enabled: bool,
+    ) -> Result<(TrackId, bool)> {
         let (track, position) = self.find_device(id).ok_or(Error::MissingDevice(id))?;
-        Ok(std::mem::replace(
-            &mut self.tracks[track].devices[position].enabled,
-            enabled,
-        ))
+        let old = std::mem::replace(&mut self.tracks[track].devices[position].enabled, enabled);
+        Ok((self.tracks[track].id, old))
     }
 
     pub(crate) fn set_device_param(
@@ -776,22 +778,25 @@ impl Project {
         id: DeviceId,
         key: ParamKey,
         value: Option<f64>,
-    ) -> Result<Option<f64>> {
+    ) -> Result<(TrackId, Option<f64>)> {
         let (track, position) = self.find_device(id).ok_or(Error::MissingDevice(id))?;
+        let owner = self.tracks[track].id;
         let params = &mut self.tracks[track].devices[position].params;
-        match value {
+        let old = match value {
             Some(value) => {
                 let value = validate_param_value(value)?;
                 if !params.contains_key(&key) && params.len() >= MAX_PARAMS_PER_DEVICE {
                     return Err(Error::InvariantViolation(InvariantViolation::ParamCount));
                 }
-                Ok(params.insert(key, value))
+                params.insert(key, value)
             }
-            None => params
-                .remove(&key)
-                .map(Some)
-                .ok_or(Error::InvariantViolation(InvariantViolation::ParamMissing)),
-        }
+            None => Some(
+                params
+                    .remove(&key)
+                    .ok_or(Error::InvariantViolation(InvariantViolation::ParamMissing))?,
+            ),
+        };
+        Ok((owner, old))
     }
 
     fn find_device(&self, id: DeviceId) -> Option<(usize, usize)> {

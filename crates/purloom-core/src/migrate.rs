@@ -5,6 +5,7 @@ use crate::dto::{AssetDto, ClipDto, FileV1, MeterChangeDto, MixDto, TempoMapDto,
 use crate::{Error, InvariantViolation, Result, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
+pub(crate) const READER_VERSION: u64 = 2;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;

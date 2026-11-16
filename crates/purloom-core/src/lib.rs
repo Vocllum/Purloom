@@ -1,10 +1,14 @@
 mod asset_path;
+mod budget;
+mod changes;
 mod command;
 mod diagnostics;
 mod dto;
 mod error;
 mod history;
+mod ids;
 mod index;
+mod limits;
 mod migrate;
 mod model;
 mod names;
@@ -13,25 +17,33 @@ mod project_open;
 mod time;
 mod validate;
 
-pub use asset_path::{
-    is_forbidden_character, is_reserved_device_name, path_key, MAX_COMPONENT_BYTES,
-};
+pub use asset_path::{is_forbidden_character, is_reserved_device_name, path_key};
+pub use changes::ChangeSet;
 pub use command::{Applied, Command};
 #[doc(hidden)]
 pub use diagnostics::IndexStats;
 pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
+pub use ids::{Addr, LaneId, NoteId, PanelId, PresetId, Target, WireId};
+pub use limits::{
+    DEFAULT_HISTORY_BYTES, DEFAULT_HISTORY_ENTRIES, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS,
+    MAX_CLIPS, MAX_COMPONENT_BYTES, MAX_DEVICES_PER_TRACK, MAX_GAIN, MAX_LANES,
+    MAX_LEAF_NODES_PER_DEVICE, MAX_NAME_BYTES, MAX_NESTING, MAX_NODES_PER_PROJECT,
+    MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY,
+    MAX_PANEL_BINDINGS, MAX_PANEL_BLOB_BYTES, MAX_PANEL_BLOB_DEPTH, MAX_PARAMS_PER_DEVICE,
+    MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES, MAX_SAMPLE_RATE,
+    MAX_SUITE_EXPOSED, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PRESETS, MAX_SUITE_WIRES,
+    MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS, MIN_SAMPLE_RATE,
+};
 pub use model::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,
-    DEFAULT_PREFERRED_SAMPLE_RATE, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS, MAX_CLIPS,
-    MAX_DEVICES_PER_TRACK, MAX_GAIN, MAX_PARAMS_PER_DEVICE, MAX_SAMPLE_RATE, MAX_TRACKS,
-    MIN_SAMPLE_RATE,
+    DEFAULT_PREFERRED_SAMPLE_RATE,
 };
 pub use names::{validate_track_name, ModuleKind, ParamKey};
 pub(crate) use project_file::{load_from_str, read_project_source};
 pub use project_file::{
-    save_atomic, save_atomic_overwriting_newer, save_to_string, MAX_PROJECT_FILE_BYTES,
+    required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,
 };
 pub use project_open::{hash_file, open_project, AssetStatus, OpenedProject};
-pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, MAX_TEMPO_CHANGES, MAX_TIME, PPQ};
+pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, PPQ};
 pub use validate::validate_project;

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::changes::ChangeSet;
 use crate::model::{validate_mix, validate_param_value};
 use crate::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, MeterMap,
@@ -117,13 +118,20 @@ impl MergeKey {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Step {
-    forward: Edit,
-    inverse: Edit,
+pub(crate) struct Step {
+    pub(crate) forward: Edit,
+    pub(crate) inverse: Edit,
+    pub(crate) track: Option<TrackId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Edit {
+pub(crate) enum Edit {
     RestoreTrack {
         track: Track,
         position: usize,
@@ -204,6 +212,35 @@ impl Applied {
 
     pub fn redo(&self, project: &mut Project) -> Result<()> {
         self.redo_logged(project).map(drop)
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let key = match &self.key {
+            Some(MergeKey::Param(_, key)) => key.as_str().len(),
+            _ => 0,
+        };
+        let steps = self
+            .steps
+            .iter()
+            .map(Step::approx_bytes)
+            .fold(0, usize::saturating_add);
+        std::mem::size_of::<Self>()
+            .saturating_add(steps)
+            .saturating_add(key)
+    }
+
+    pub(crate) fn classify(&self, direction: Direction, out: &mut ChangeSet) {
+        match direction {
+            Direction::Redo => self
+                .steps
+                .iter()
+                .for_each(|step| step.classify(direction, out)),
+            Direction::Undo => self
+                .steps
+                .iter()
+                .rev()
+                .for_each(|step| step.classify(direction, out)),
+        }
     }
 
     pub(crate) fn undo_logged(&self, project: &mut Project) -> Result<Reverts> {
@@ -358,19 +395,31 @@ impl Edit {
             }
             Self::SetDeviceEnabled { id, enabled } => Self::SetDeviceEnabled {
                 id: *id,
-                enabled: project.set_device_enabled(*id, *enabled)?,
+                enabled: project.set_device_enabled(*id, *enabled)?.1,
             },
             Self::SetDeviceParam { id, key, value } => Self::SetDeviceParam {
                 id: *id,
                 key: key.clone(),
-                value: project.set_device_param(*id, key.clone(), *value)?,
+                value: project.set_device_param(*id, key.clone(), *value)?.1,
             },
         })
     }
 }
 
 fn step(forward: Edit, inverse: Edit) -> Step {
-    Step { forward, inverse }
+    Step {
+        forward,
+        inverse,
+        track: None,
+    }
+}
+
+fn owned_step(track: TrackId, forward: Edit, inverse: Edit) -> Step {
+    Step {
+        forward,
+        inverse,
+        track: Some(track),
+    }
 }
 
 impl Project {
@@ -479,7 +528,8 @@ impl Project {
                 source_frames,
             } => {
                 let id = self.add_clip(track, asset, start, source_offset, source_frames)?;
-                step(
+                owned_step(
+                    track,
                     Edit::RestoreClip {
                         clip: self.clips[&id],
                     },
@@ -488,12 +538,17 @@ impl Project {
             }
             Command::RemoveClip { id } => {
                 let clip = self.remove_clip(id)?;
-                step(Edit::RemoveClip { id }, Edit::RestoreClip { clip })
+                owned_step(
+                    clip.track,
+                    Edit::RemoveClip { id },
+                    Edit::RestoreClip { clip },
+                )
             }
             Command::MoveClip { id, track, start } => {
                 let old = self.clip(id)?;
                 self.set_clip_position(id, track, start)?;
-                step(
+                owned_step(
+                    old.track,
                     Edit::MoveClip { id, track, start },
                     Edit::MoveClip {
                         id,
@@ -510,7 +565,8 @@ impl Project {
             } => {
                 let old = self.clip(id)?;
                 self.set_clip_trim(id, start, source_offset, source_frames)?;
-                step(
+                owned_step(
+                    old.track,
                     Edit::TrimClip {
                         id,
                         start,
@@ -553,7 +609,8 @@ impl Project {
             } => {
                 let id = self.add_device(track, position, kind, module_version, enabled, params)?;
                 let device = self.device(id).cloned().ok_or(Error::MissingDevice(id))?;
-                step(
+                owned_step(
+                    track,
                     Edit::RestoreDevice {
                         track,
                         position,
@@ -564,7 +621,8 @@ impl Project {
             }
             Command::RemoveDevice { id } => {
                 let (track, position, device) = self.remove_device(id)?;
-                step(
+                owned_step(
+                    track,
                     Edit::RemoveDevice { id },
                     Edit::RestoreDevice {
                         track,
@@ -579,7 +637,8 @@ impl Project {
                 position,
             } => {
                 let (old_track, old_position) = self.move_device(id, track, position)?;
-                step(
+                owned_step(
+                    old_track,
                     Edit::MoveDevice {
                         id,
                         track,
@@ -593,16 +652,18 @@ impl Project {
                 )
             }
             Command::SetDeviceEnabled { id, enabled } => {
-                let old = self.set_device_enabled(id, enabled)?;
-                step(
+                let (track, old) = self.set_device_enabled(id, enabled)?;
+                owned_step(
+                    track,
                     Edit::SetDeviceEnabled { id, enabled },
                     Edit::SetDeviceEnabled { id, enabled: old },
                 )
             }
             Command::SetDeviceParam { id, key, value } => {
                 let value = validate_param_value(value)?;
-                let old = self.set_device_param(id, key.clone(), Some(value))?;
-                step(
+                let (track, old) = self.set_device_param(id, key.clone(), Some(value))?;
+                owned_step(
+                    track,
                     Edit::SetDeviceParam {
                         id,
                         key: key.clone(),

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::dto::{prune_unknown_fields, FileV1};
-use crate::migrate::{migrate, CURRENT_VERSION};
+use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
 use crate::{Error, InvariantViolation, Project, Result};
 
 const FORMAT: &str = "purloom-project";
@@ -73,9 +73,18 @@ fn excerpt(text: &str) -> String {
     shown
 }
 
-/// Serializes project file v1 with a trailing newline.
+/// Oldest reader format version that can read everything the project holds.
+pub fn required_reader(_project: &Project) -> u64 {
+    1
+}
+
+/// Serializes the project file with a trailing newline.
 pub fn save_to_string(project: &Project) -> String {
-    let file = FileV1::from_project(project, FORMAT, CURRENT_VERSION);
+    serialize(project, required_reader(project))
+}
+
+fn serialize(project: &Project, reader: u64) -> String {
+    let file = FileV1::from_project(project, FORMAT, reader);
     let mut serialized = serde_json::to_string_pretty(&file)
         .expect("project file fields have infallible JSON serialization");
     serialized.push('\n');
@@ -91,7 +100,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
     }
     if header
         .min_reader
-        .is_some_and(|min_reader| min_reader > CURRENT_VERSION)
+        .is_some_and(|min_reader| min_reader > READER_VERSION)
     {
         return Err(Error::UnsupportedVersion {
             version: header.required_version(),
@@ -162,6 +171,14 @@ mod tests {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             panic!("a file over the limit must not be read");
         }
+    }
+
+    #[test]
+    fn a_file_written_for_reader_two_is_version_two_and_loads_back() {
+        let project = Project::new();
+        let text = serialize(&project, 2);
+        assert!(text.contains("\"version\": 2,\n  \"min_reader\": 2,\n"));
+        assert_eq!(load_from_str(&text).unwrap(), project);
     }
 
     #[test]
