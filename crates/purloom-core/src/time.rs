@@ -229,14 +229,14 @@ impl RateMap {
         Tick(saturate(self.ceil_tick_at_wide(i128::from(frame))))
     }
 
-    pub(crate) fn frame_at_wide(&self, tick: i64) -> i128 {
+    pub fn frame_at_wide(&self, tick: i64) -> i128 {
         let next = self
             .segments
             .partition_point(|segment| segment.tick <= tick);
         self.segments[next.saturating_sub(1)].frame_at(tick, self.rate)
     }
 
-    pub(crate) fn ceil_tick_at_wide(&self, frame: i128) -> i128 {
+    pub fn ceil_tick_at_wide(&self, frame: i128) -> i128 {
         self.segment_containing_frame(frame)
             .tick_at(frame, self.rate, true)
     }

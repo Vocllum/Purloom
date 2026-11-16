@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use purloom_core::{open_project, AssetId, AssetStatus, Project};
+use purloom_core::{open_project, AssetId, AssetStatus, History, Project};
 use purloom_gfx::Rect;
-use purloom_ui::views::{arrangement_layout, ArrangementOutput};
+use purloom_ui::views::{arrangement_layout, ArrangementAction, ArrangementOutput};
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{Event, Ui};
 
@@ -16,6 +16,7 @@ pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::{key_action, key_actions, KeyAction, ViewState};
 pub use view::{arrangement_view, content_of, left_meter, WaveSource};
 
+use crate::editor::{Applied, Editor, ViewContext};
 use crate::waveforms::{PyramidRequest, PyramidState, PyramidWorker};
 
 const PROJECT_FILE: &str = "project.purloom";
@@ -64,6 +65,8 @@ impl WaveSource for Waves {
 
 pub struct Workbench {
     project: Project,
+    history: History,
+    editor: Editor,
     statuses: BTreeMap<AssetId, AssetStatus>,
     folder: PathBuf,
     content: f64,
@@ -96,6 +99,8 @@ pub fn open_workbench(folder: &Path) -> Result<Workbench, WorkbenchError> {
     Ok(Workbench {
         content: content_of(&opened.project),
         project: opened.project,
+        history: History::new(),
+        editor: Editor::default(),
         statuses: opened.asset_statuses,
         folder: folder.to_path_buf(),
         view: ViewState::default(),
@@ -118,8 +123,33 @@ impl Workbench {
         &self.project
     }
 
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
     pub fn statuses(&self) -> &BTreeMap<AssetId, AssetStatus> {
         &self.statuses
+    }
+
+    pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
+        let (project, history) = (&mut self.project, &mut self.history);
+        self.editor.apply(project, history, action, ctx)
+    }
+
+    pub fn undo(&mut self) -> Applied {
+        self.editor.undo(&mut self.project, &mut self.history)
+    }
+
+    pub fn redo(&mut self) -> Applied {
+        self.editor.redo(&mut self.project, &mut self.history)
+    }
+
+    pub fn set_play_start(&mut self, tick: f64) {
+        self.editor.set_play_start(tick);
     }
 
     pub fn folder(&self) -> &Path {
@@ -171,7 +201,8 @@ impl Workbench {
             let meter = left_meter(&self.project, self.view.viewport);
             self.view.apply_key(action, meter, content, width);
         }
-        let view = arrangement_view(
+        self.editor.prune(&self.project);
+        let mut view = arrangement_view(
             &self.project,
             &self.statuses,
             &self.view,
@@ -179,9 +210,17 @@ impl Workbench {
             width,
             &mut self.waves,
         );
+        self.editor.overlay(&mut view);
+        let ctx = ViewContext {
+            viewport: self.view.viewport,
+            width_px: width,
+            grid: self.view.grid,
+            mac: cfg!(target_os = "macos"),
+        };
         let output = ui.arrangement(area, &view, &mut self.view.state);
         for action in &output.actions {
             self.view.apply(*action, content, width);
+            self.apply(*action, ctx);
         }
         output
     }

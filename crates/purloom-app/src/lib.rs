@@ -3,6 +3,7 @@ mod chain_state;
 mod compile;
 mod content;
 mod demo;
+mod editor;
 mod export;
 pub mod lifecycle;
 mod midi_inputs;
@@ -36,6 +37,7 @@ pub use chain_state::apply_chain_action;
 pub use compile::compile;
 pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
+pub use editor::{Applied, Editor, Selection, ViewContext};
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use midi_inputs::{
     MidiBackend, MidiConnection, MidiError, MidiInputs, PortInfo, SCAN_INTERVAL_NS,
