@@ -2,6 +2,7 @@ mod capabilities;
 mod document;
 mod events;
 mod exec;
+mod export;
 mod lifecycle;
 mod peaks;
 mod playback;
@@ -15,6 +16,7 @@ use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget};
 
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
+use crate::export_job::ExportJob;
 use crate::lifecycle::Generation;
 use crate::playback::real_playback;
 use crate::waveforms::PyramidWorker;
@@ -63,6 +65,7 @@ pub struct Studio {
     audio: Audio,
     exec: Exec,
     waves: Option<PyramidWorker>,
+    export: Option<ExportJob>,
 }
 
 fn refused() -> Applied {
@@ -90,6 +93,7 @@ impl Studio {
             audio: Audio::new(services.playback),
             exec: Exec::new(services.wake),
             waves: None,
+            export: None,
         };
         studio.bind_audio();
         studio

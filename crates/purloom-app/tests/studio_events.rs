@@ -29,7 +29,7 @@ fn events_leave_in_the_order_they_arrived_and_only_once() {
             skipped: 1,
         },
         StudioEvent::ExportCancelled,
-        StudioEvent::ExportFailed("disk full".into()),
+        StudioEvent::ExportFailed(vec!["disk full".into()]),
         notice(1),
     ];
     sent.iter().cloned().for_each(|event| queue.push(event));

@@ -6,7 +6,7 @@ use crate::lifecycle::{
 
 const NO_PROJECT: &str = "no project is open";
 const SAVE_RUNNING: &str = "the project is already being saved";
-const BUSY: &str = "another project operation is in progress";
+pub(super) const BUSY: &str = "another project operation is in progress";
 const CHANGED_WHILE_SAVING: &str = "the project changed while it was being saved";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +156,10 @@ impl Lifecycle {
 
     pub fn busy(&self) -> bool {
         self.saving.is_some() || self.replacing.is_some() || self.imports > 0 || self.guard.busy()
+    }
+
+    pub(super) fn replacing_or_closing(&self) -> bool {
+        self.replacing.is_some() || self.guard.busy()
     }
 
     pub fn question(&self) -> Option<Question> {

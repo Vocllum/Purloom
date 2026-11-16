@@ -10,6 +10,7 @@ use crate::lifecycle::{asset_notice_text, import_batch, BatchError, ImportBatch,
 
 impl Studio {
     pub(super) fn replace(&mut self, replacement: Replacement) {
+        self.stop_export();
         let (project, statuses, folder, notices) = match replacement {
             Replacement::Created { folder } => {
                 let project = self.exec.created.take().unwrap_or_default();

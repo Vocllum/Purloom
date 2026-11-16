@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use crate::export_job::ExportSummary;
 use crate::playback::PlaybackState;
 
 pub const EVENT_LIMIT: usize = 256;
@@ -12,15 +13,16 @@ pub enum NoticeKind {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StudioEvent {
     Notice { kind: NoticeKind, text: String },
     Opened { folder: PathBuf },
     Saved,
     ImportFinished { added: usize, skipped: usize },
+    ExportFinished(ExportSummary),
     ExportCancelled,
-    ExportFailed(String),
+    ExportFailed(Vec<String>),
     AudioState(PlaybackState),
 }
 

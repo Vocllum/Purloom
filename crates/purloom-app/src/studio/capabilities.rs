@@ -8,7 +8,8 @@ impl Studio {
             AppAction::NewProject | AppAction::OpenProject => true,
             _ if !self.is_open() => false,
             AppAction::PlayStop | AppAction::StopOrHome => self.audio.attached(),
-            AppAction::SaveProject | AppAction::ImportAudio | AppAction::ExportAudio => true,
+            AppAction::SaveProject | AppAction::ImportAudio => true,
+            AppAction::ExportAudio => self.export.is_none(),
             _ => self.editor.permits(&self.project, &self.history, action),
         }
     }

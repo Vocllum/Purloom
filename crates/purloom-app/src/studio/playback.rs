@@ -121,6 +121,7 @@ impl Studio {
     pub fn poll(&mut self, now: f64) -> Polled {
         self.drain_worker();
         self.poll_waveforms();
+        self.poll_export();
         let due = now.is_finite()
             && self
                 .audio
@@ -135,7 +136,7 @@ impl Studio {
 
     fn polled(&self) -> Polled {
         let jobs = self.jobs();
-        let working = jobs.saving || jobs.opening || jobs.importing > 0;
+        let working = jobs.saving || jobs.opening || jobs.importing > 0 || jobs.export.is_some();
         let audio = self.audio_polled();
         Polled {
             wants_frame: audio.wants_frame || working || self.pending_waveforms() > 0,

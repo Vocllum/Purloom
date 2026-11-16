@@ -8,6 +8,7 @@ use purloom_core::Project;
 
 use super::{Act, Input, NoticeKind, Request, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
+use crate::export_job::ExportProgress;
 use crate::lifecycle::{
     create_project, import_error_text, project_file, Choice, Done, Generation, ImportOutcome, Job,
     LifecycleError, ProjectWorker,
@@ -40,6 +41,7 @@ pub struct Jobs {
     pub opening: bool,
     pub importing: u32,
     pub asking: bool,
+    pub export: Option<ExportProgress>,
 }
 
 enum Flight {
@@ -225,6 +227,7 @@ impl Studio {
                 .any(|flight| matches!(flight, Flight::Open { .. })),
             importing: u32::try_from(importing).unwrap_or(u32::MAX),
             asking: self.question().is_some(),
+            export: self.export_progress(),
         }
     }
 
@@ -331,6 +334,7 @@ impl Studio {
             }
             Act::Ask(_) => Vec::new(),
             Act::Exit => {
+                self.stop_export();
                 self.exec.exit = true;
                 self.exec.held.clear();
                 Vec::new()
