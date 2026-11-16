@@ -13,13 +13,13 @@ use purloom_core::{
 
 use synth::Sound;
 
+use crate::lifecycle::{MEDIA_DIR, PROJECT_FILE};
+
 mod synth;
 
 pub const SAMPLE_PROJECT_USAGE: &str = "usage: purloom sample-project <dir>";
 
-const PROJECT_FILE: &str = "project.purloom";
 const MIX_FILE: &str = "mix.wav";
-const MEDIA_DIR: &str = "media";
 const PREFERRED_RATE: u32 = 48_000;
 const BARS: i64 = 8;
 const OPENING_BPM: u32 = 100;

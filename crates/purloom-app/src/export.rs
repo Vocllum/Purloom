@@ -10,6 +10,8 @@ use purloom_engine::{
     EXPORT_RATES,
 };
 
+use crate::lifecycle::project_folder;
+
 pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--allow-unavailable]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,11 +131,7 @@ fn export_to_file(
         Failure::Run(format!("cannot open {}: {error}", args.project.display()))
     })?;
     let project = opened.project;
-    let media_root = args
-        .project
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let media_root = project_folder(&args.project);
     refuse_to_replace(args, media_root, &project)?;
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root.to_path_buf(), DEFAULT_BUDGET_BYTES);

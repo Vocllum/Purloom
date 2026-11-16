@@ -1,0 +1,191 @@
+use std::fmt;
+use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+
+use purloom_core::{save_atomic, Project};
+
+use super::texts::{file_label, save_error_text, short};
+
+pub const PROJECT_FILE: &str = "project.purloom";
+pub const MEDIA_DIR: &str = "media";
+
+#[derive(Debug)]
+pub enum LifecycleError {
+    NotADirectory(PathBuf),
+    LinkToFile(PathBuf),
+    NotEmpty(PathBuf),
+    ProjectExists(PathBuf),
+    NoProjectFile(PathBuf),
+    NotARegularFile(PathBuf),
+    ParentOfMissing(PathBuf),
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Save {
+        folder: PathBuf,
+        source: purloom_core::Error,
+    },
+}
+
+impl fmt::Display for LifecycleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotADirectory(path) => {
+                write!(formatter, "\"{}\" is not a folder", file_label(path))
+            }
+            Self::LinkToFile(path) => write!(
+                formatter,
+                "\"{}\" is a link that does not lead to a folder",
+                file_label(path)
+            ),
+            Self::NotEmpty(path) => write!(
+                formatter,
+                "\"{}\" is not empty; choose an empty folder",
+                file_label(path)
+            ),
+            Self::ProjectExists(path) => write!(
+                formatter,
+                "\"{}\" already holds a project; open it instead",
+                file_label(path)
+            ),
+            Self::NoProjectFile(path) => write!(
+                formatter,
+                "\"{}\" holds no {PROJECT_FILE} file",
+                file_label(path)
+            ),
+            Self::NotARegularFile(path) => write!(
+                formatter,
+                "the {PROJECT_FILE} in \"{}\" is not a regular file",
+                file_label(path)
+            ),
+            Self::ParentOfMissing(path) => write!(
+                formatter,
+                "\"{}\" cannot be created: \"..\" follows a folder that does not exist",
+                file_label(path)
+            ),
+            Self::Io { path, source } => write!(
+                formatter,
+                "cannot use \"{}\": {}",
+                file_label(path),
+                short(&source.to_string())
+            ),
+            Self::Save { folder, source } => formatter.write_str(&save_error_text(folder, source)),
+        }
+    }
+}
+
+impl std::error::Error for LifecycleError {}
+
+pub fn project_file(folder: &Path) -> PathBuf {
+    folder.join(PROJECT_FILE)
+}
+
+pub fn project_folder(file: &Path) -> &Path {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub fn create_project(folder: &Path) -> Result<Project, LifecycleError> {
+    let created = prepare_folder(folder)?;
+    let project = Project::new();
+    if let Err(source) = save_atomic(&project, project_file(folder)) {
+        remove_created(&created);
+        return Err(LifecycleError::Save {
+            folder: folder.to_path_buf(),
+            source,
+        });
+    }
+    Ok(project)
+}
+
+pub fn open_folder(folder: &Path) -> Result<PathBuf, LifecycleError> {
+    if folder.as_os_str().is_empty() {
+        return Err(LifecycleError::NoProjectFile(folder.to_path_buf()));
+    }
+    let file = project_file(folder);
+    match fs::metadata(&file) {
+        Ok(metadata) if metadata.is_file() => Ok(file),
+        Ok(_) => Err(LifecycleError::NotARegularFile(folder.to_path_buf())),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Err(LifecycleError::NoProjectFile(folder.to_path_buf()))
+        }
+        Err(source) => Err(LifecycleError::Io { path: file, source }),
+    }
+}
+
+fn prepare_folder(folder: &Path) -> Result<Vec<PathBuf>, LifecycleError> {
+    if folder.as_os_str().is_empty() {
+        return Err(LifecycleError::NotADirectory(folder.to_path_buf()));
+    }
+    match fs::symlink_metadata(folder) {
+        Ok(metadata) => {
+            check_existing(folder, &metadata)?;
+            Ok(Vec::new())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => create_missing(folder),
+        Err(source) => Err(LifecycleError::Io {
+            path: folder.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn check_existing(folder: &Path, metadata: &Metadata) -> Result<(), LifecycleError> {
+    let resolved = if metadata.file_type().is_symlink() {
+        match fs::metadata(folder) {
+            Ok(target) if target.is_dir() => target,
+            _ => return Err(LifecycleError::LinkToFile(folder.to_path_buf())),
+        }
+    } else {
+        metadata.clone()
+    };
+    if !resolved.is_dir() {
+        return Err(LifecycleError::NotADirectory(folder.to_path_buf()));
+    }
+    if fs::symlink_metadata(project_file(folder)).is_ok() {
+        return Err(LifecycleError::ProjectExists(folder.to_path_buf()));
+    }
+    let io_error = |source| LifecycleError::Io {
+        path: folder.to_path_buf(),
+        source,
+    };
+    match fs::read_dir(folder).map_err(io_error)?.next() {
+        None => Ok(()),
+        Some(Ok(_)) => Err(LifecycleError::NotEmpty(folder.to_path_buf())),
+        Some(Err(source)) => Err(io_error(source)),
+    }
+}
+
+fn create_missing(folder: &Path) -> Result<Vec<PathBuf>, LifecycleError> {
+    let mut missing: Vec<PathBuf> = folder
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty() && fs::symlink_metadata(path).is_err())
+        .map(Path::to_path_buf)
+        .collect();
+    missing.reverse();
+    if missing
+        .iter()
+        .any(|path| path.components().next_back() == Some(Component::ParentDir))
+    {
+        return Err(LifecycleError::ParentOfMissing(folder.to_path_buf()));
+    }
+    match fs::create_dir_all(folder) {
+        Ok(()) => Ok(missing),
+        Err(source) => {
+            remove_created(&missing);
+            Err(LifecycleError::Io {
+                path: folder.to_path_buf(),
+                source,
+            })
+        }
+    }
+}
+
+fn remove_created(created: &[PathBuf]) {
+    for path in created.iter().rev() {
+        let _ = fs::remove_dir(path);
+    }
+}

@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -15,6 +15,7 @@ use crate::audio::{
     SessionStatus,
 };
 use crate::export::describe;
+use crate::lifecycle::project_folder;
 use crate::midi_inputs::MidiBackend;
 
 pub const PLAY_USAGE: &str = "usage: purloom play <project> [--device ID] [--mute] [--seconds N]";
@@ -295,12 +296,7 @@ pub fn play_project(
         }
     };
     let project = opened.project;
-    let media_root = args
-        .project
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let media_root = project_folder(&args.project).to_path_buf();
     let tempo = project.tempo_map().clone();
     let extent: Arc<Mutex<Option<Extent>>> = Arc::default();
     let compile = play_compile(

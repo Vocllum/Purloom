@@ -4,6 +4,7 @@ mod compile;
 mod content;
 mod demo;
 mod export;
+pub mod lifecycle;
 mod midi_inputs;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 mod midir_backend;

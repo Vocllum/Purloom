@@ -1,0 +1,248 @@
+use std::any::Any;
+use std::fs;
+use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use purloom_audio_io::{import_wav_into, Error as AudioError, ImportedWav};
+use purloom_core::{open_project, save_atomic, AssetStatus, Error as CoreError, Project};
+
+use super::paths::{project_file, project_folder};
+use super::texts::{
+    folder_missing_text, import_error_text, not_a_file_text, open_error_text, save_error_text,
+    short, AssetNotice,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Generation(pub u64);
+
+impl Generation {
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+#[derive(Debug)]
+pub enum Job {
+    Save {
+        generation: Generation,
+        edits: u64,
+        snapshot: Project,
+        folder: PathBuf,
+    },
+    Open {
+        generation: Generation,
+        file: PathBuf,
+    },
+    Import {
+        generation: Generation,
+        folder: PathBuf,
+        files: Vec<PathBuf>,
+        snapshot: Project,
+    },
+}
+
+#[derive(Debug)]
+pub struct Opened {
+    pub folder: PathBuf,
+    pub project: Project,
+    pub statuses: Vec<AssetNotice>,
+}
+
+#[derive(Debug)]
+pub struct ImportOutcome {
+    pub source: PathBuf,
+    pub result: Result<ImportedWav, String>,
+}
+
+#[derive(Debug)]
+pub enum Done {
+    Saved {
+        generation: Generation,
+        edits: u64,
+        result: Result<(), String>,
+    },
+    Opened {
+        generation: Generation,
+        result: Result<Opened, String>,
+    },
+    Imported {
+        generation: Generation,
+        folder: PathBuf,
+        outcomes: Vec<ImportOutcome>,
+    },
+}
+
+impl Done {
+    pub fn generation(&self) -> Generation {
+        match self {
+            Self::Saved { generation, .. }
+            | Self::Opened { generation, .. }
+            | Self::Imported { generation, .. } => *generation,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerStopped;
+
+pub fn should_mark_saved(counter_now: u64, edits: u64, ok: bool) -> bool {
+    ok && counter_now == edits
+}
+
+pub fn run_guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| Err(panic_text(payload.as_ref())))
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned());
+    match message {
+        Some(message) => short(&format!("internal error: {message}")),
+        None => "internal error".to_owned(),
+    }
+}
+
+#[derive(Debug)]
+pub struct ProjectWorker {
+    jobs: Option<Sender<Job>>,
+    results: Receiver<Done>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ProjectWorker {
+    pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let (jobs, job_receiver) = mpsc::channel();
+        let (result_sender, results) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("purloom-project".to_owned())
+            .spawn(move || serve(&job_receiver, &result_sender, wake.as_ref()))?;
+        Ok(Self {
+            jobs: Some(jobs),
+            results,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn submit(&self, job: Job) -> Result<(), WorkerStopped> {
+        let jobs = self.jobs.as_ref().ok_or(WorkerStopped)?;
+        jobs.send(job).map_err(|_| WorkerStopped)
+    }
+
+    pub fn poll(&self) -> Vec<Done> {
+        self.results.try_iter().collect()
+    }
+}
+
+impl Drop for ProjectWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve(jobs: &Receiver<Job>, results: &Sender<Done>, wake: &(dyn Fn() + Send + Sync)) {
+    for job in jobs {
+        if results.send(run(job)).is_ok() {
+            let _ = catch_unwind(AssertUnwindSafe(wake));
+        }
+    }
+}
+
+fn run(job: Job) -> Done {
+    match job {
+        Job::Save {
+            generation,
+            edits,
+            snapshot,
+            folder,
+        } => Done::Saved {
+            generation,
+            edits,
+            result: run_guarded(|| save(&snapshot, &folder)),
+        },
+        Job::Open { generation, file } => Done::Opened {
+            generation,
+            result: run_guarded(|| open(&file)),
+        },
+        Job::Import {
+            generation,
+            folder,
+            files,
+            snapshot,
+        } => Done::Imported {
+            generation,
+            outcomes: import(&folder, files, snapshot),
+            folder,
+        },
+    }
+}
+
+fn refuse_special(file: &Path) -> Result<(), String> {
+    match fs::metadata(file) {
+        Ok(metadata) if !metadata.is_file() => Err(not_a_file_text(file)),
+        _ => Ok(()),
+    }
+}
+
+fn save(snapshot: &Project, folder: &Path) -> Result<(), String> {
+    if folder.as_os_str().is_empty() {
+        let missing = CoreError::Io(io::ErrorKind::NotFound.into());
+        return Err(save_error_text(folder, &missing));
+    }
+    let file = project_file(folder);
+    refuse_special(&file)?;
+    save_atomic(snapshot, &file).map_err(|error| save_error_text(folder, &error))
+}
+
+fn open(file: &Path) -> Result<Opened, String> {
+    refuse_special(file)?;
+    let folder = project_folder(file);
+    let opened = open_project(file).map_err(|error| open_error_text(folder, &error))?;
+    let statuses = opened
+        .asset_statuses
+        .into_iter()
+        .filter(|(_, status)| *status != AssetStatus::Ok)
+        .map(|(id, status)| AssetNotice { id, status })
+        .collect();
+    Ok(Opened {
+        folder: folder.to_path_buf(),
+        project: opened.project,
+        statuses,
+    })
+}
+
+fn import(folder: &Path, files: Vec<PathBuf>, snapshot: Project) -> Vec<ImportOutcome> {
+    let mut working = snapshot;
+    files
+        .into_iter()
+        .map(|source| {
+            let result = run_guarded(|| import_one(folder, &source, &working));
+            if let Ok(wav) = &result {
+                if wav.existing.is_none() {
+                    let _ = working.apply(wav.add_asset());
+                }
+            }
+            ImportOutcome { source, result }
+        })
+        .collect()
+}
+
+fn import_one(folder: &Path, source: &Path, working: &Project) -> Result<ImportedWav, String> {
+    if !fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(folder_missing_text(source));
+    }
+    match fs::metadata(source) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(not_a_file_text(source)),
+        Err(error) => return Err(import_error_text(source, &AudioError::Io(error))),
+    }
+    import_wav_into(folder, source, working).map_err(|error| import_error_text(source, &error))
+}
