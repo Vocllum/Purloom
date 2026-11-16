@@ -5,6 +5,7 @@ mod content;
 mod demo;
 mod editor;
 mod export;
+mod export_job;
 mod ime_sync;
 pub mod lifecycle;
 mod midi_inputs;
@@ -44,6 +45,7 @@ pub use editor::{
     BINDINGS,
 };
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
+pub use export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest, ExportSummary};
 pub use ime_sync::{ImeCall, ImeSync};
 pub use midi_inputs::{
     MidiBackend, MidiConnection, MidiError, MidiInputs, PortInfo, SCAN_INTERVAL_NS,

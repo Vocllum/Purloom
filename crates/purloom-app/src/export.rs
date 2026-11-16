@@ -1,6 +1,9 @@
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use purloom_audio_io::{AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project};
@@ -94,9 +97,31 @@ fn parse_dither(value: &str) -> Result<Dither, String> {
     }
 }
 
-enum Failure {
+#[derive(Debug)]
+pub(crate) enum Failure {
     Usage(String),
     Run(String),
+    Nothing(Vec<String>),
+    Cancelled,
+}
+
+impl Failure {
+    pub(crate) fn into_lines(self) -> Vec<String> {
+        match self {
+            Self::Usage(message) | Self::Run(message) => vec![message],
+            Self::Nothing(reasons) => {
+                let mut lines = vec![ExportError::NothingToExport.to_string()];
+                lines.extend(reasons);
+                lines
+            }
+            Self::Cancelled => vec![Cancelled.to_string()],
+        }
+    }
+}
+
+pub(crate) struct Rendered {
+    pub(crate) report: ExportReport,
+    pub(crate) audible_errors: usize,
 }
 
 /// Runs `purloom export`; returns the process exit code: 0 done, 1 failed or audible errors, 2 usage.
@@ -119,6 +144,17 @@ pub fn export_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
             let _ = writeln!(stderr, "export failed: {message}");
             1
         }
+        Err(Failure::Nothing(reasons)) => {
+            for line in &reasons {
+                let _ = writeln!(stderr, "{line}");
+            }
+            let _ = writeln!(stderr, "export failed: {}", ExportError::NothingToExport);
+            1
+        }
+        Err(Failure::Cancelled) => {
+            let _ = writeln!(stderr, "export failed: {Cancelled}");
+            1
+        }
     }
 }
 
@@ -131,53 +167,22 @@ fn export_to_file(
         Failure::Run(format!("cannot open {}: {error}", args.project.display()))
     })?;
     let project = opened.project;
+    let pending = begin(&args.output, &args.project, &project)?;
+    let settings = settings_for(args.rate, args.format, args.dither);
     let media_root = project_folder(&args.project);
-    refuse_to_replace(args, media_root, &project)?;
-    let registry = ModuleRegistry::builtin();
-    let mut store = AssetStore::new(media_root.to_path_buf(), DEFAULT_BUDGET_BYTES);
-    let settings = ExportSettings {
-        rate: args.rate,
-        format: args.format,
-        dither: args.dither,
-        ..ExportSettings::default()
+    let pace = Pace {
+        gauge: &Gauge::default(),
+        wake: &|| {},
     };
     let engine_rate = project.preferred_sample_rate();
-    let mut pending = PendingFile::create(&args.output).map_err(|error| {
-        Failure::Run(format!("cannot create {}: {error}", args.output.display()))
-    })?;
-    let exported = export_project(
-        &project,
-        &mut store,
-        &registry,
-        engine_rate,
-        &settings,
-        pending.writer(),
-    );
-    let report = match exported {
-        Ok(report) => report,
-        Err(ExportError::NothingToExport) => {
-            let rate = match args.rate {
-                ExportRate::Hz(hz) => hz,
-                ExportRate::Current => engine_rate,
-            };
-            let reasons = explain_silence(&project, &mut store, &registry, rate);
-            for line in &reasons {
-                let _ = writeln!(stderr, "{line}");
-            }
-            return Err(Failure::Run(ExportError::NothingToExport.to_string()));
-        }
-        Err(error) => return Err(Failure::Run(error.to_string())),
-    };
-    pending.commit().map_err(|error| {
-        Failure::Run(format!("cannot write {}: {error}", args.output.display()))
-    })?;
-    let blocking = audible_errors(&project, &report.diagnostics).len();
-    write_summary(stdout, args, &project, &report)
+    let rendered = run_export(&project, media_root, engine_rate, &settings, pending, pace)?;
+    write_summary(stdout, args, &project, &rendered.report)
         .map_err(|error| Failure::Run(error.to_string()))?;
-    if blocking > 0 && !args.allow_unavailable {
+    if rendered.audible_errors > 0 && !args.allow_unavailable {
         let _ = writeln!(
             stderr,
-            "{blocking} audible error(s) above; {} was written anyway, pass --allow-unavailable to accept them",
+            "{} audible error(s) above; {} was written anyway, pass --allow-unavailable to accept them",
+            rendered.audible_errors,
             args.output.display()
         );
         return Ok(false);
@@ -185,21 +190,120 @@ fn export_to_file(
     Ok(true)
 }
 
-fn refuse_to_replace(
-    args: &ExportArgs,
-    media_root: &Path,
+pub(crate) fn settings_for(
+    rate: ExportRate,
+    format: OutputFormat,
+    dither: Option<Dither>,
+) -> ExportSettings {
+    ExportSettings {
+        rate,
+        format,
+        dither,
+        ..ExportSettings::default()
+    }
+}
+
+pub(crate) fn begin(
+    output: &Path,
+    project_file: &Path,
     project: &Project,
-) -> Result<(), Failure> {
-    let same = |other: &Path| match (fs::canonicalize(&args.output), fs::canonicalize(other)) {
+) -> Result<PendingFile, Failure> {
+    refuse_to_replace(output, project_file, project)?;
+    PendingFile::create(output)
+        .map_err(|error| Failure::Run(format!("cannot create {}: {error}", output.display())))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pace<'a> {
+    pub(crate) gauge: &'a Gauge,
+    pub(crate) wake: &'a (dyn Fn() + Send + Sync),
+}
+
+impl Pace<'_> {
+    pub(crate) fn ring(&self) {
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.wake)()));
+    }
+}
+
+pub(crate) fn run_export(
+    project: &Project,
+    media_root: &Path,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    mut pending: PendingFile,
+    pace: Pace<'_>,
+) -> Result<Rendered, Failure> {
+    let report = render_into(
+        project,
+        media_root,
+        engine_rate,
+        settings,
+        pending.writer(),
+        pace,
+    )?;
+    if pace.gauge.is_cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    let target = pending.target.clone();
+    pending
+        .commit()
+        .map_err(|error| Failure::Run(format!("cannot write {}: {error}", target.display())))?;
+    let audible_errors = audible_errors(project, &report.diagnostics).len();
+    Ok(Rendered {
+        report,
+        audible_errors,
+    })
+}
+
+fn render_into<W: Write>(
+    project: &Project,
+    media_root: &Path,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    out: W,
+    pace: Pace<'_>,
+) -> Result<ExportReport, Failure> {
+    if pace.gauge.is_cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    let registry = ModuleRegistry::builtin();
+    let mut store = AssetStore::new(media_root.to_path_buf(), DEFAULT_BUDGET_BYTES);
+    let exported = export_project(
+        project,
+        &mut store,
+        &registry,
+        engine_rate,
+        settings,
+        ProgressWriter::new(out, pace),
+    );
+    match exported {
+        Ok(report) => Ok(report),
+        Err(ExportError::NothingToExport) => {
+            let rate = match settings.rate {
+                ExportRate::Hz(hz) => hz,
+                ExportRate::Current => engine_rate,
+            };
+            Err(Failure::Nothing(explain_silence(
+                project, &mut store, &registry, rate,
+            )))
+        }
+        Err(ExportError::Io(error)) if Cancelled::is_in(&error) => Err(Failure::Cancelled),
+        Err(error) => Err(Failure::Run(error.to_string())),
+    }
+}
+
+fn refuse_to_replace(output: &Path, project_file: &Path, project: &Project) -> Result<(), Failure> {
+    let same = |other: &Path| match (fs::canonicalize(output), fs::canonicalize(other)) {
         (Ok(output), Ok(other)) => output == other,
         _ => false,
     };
-    if same(&args.project) {
+    if same(project_file) {
         return Err(Failure::Usage(format!(
             "{} is the project file; choose another output",
-            args.output.display()
+            output.display()
         )));
     }
+    let media_root = project_folder(project_file);
     if let Some(asset) = project
         .assets()
         .values()
@@ -207,7 +311,7 @@ fn refuse_to_replace(
     {
         return Err(Failure::Usage(format!(
             "{} is the audio file of asset #{} ({:?}); choose another output",
-            args.output.display(),
+            output.display(),
             asset.id.0,
             asset.rel_path
         )));
@@ -313,7 +417,11 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
     format!("{subject}: {problem}")
 }
 
-struct PendingFile {
+pub(crate) fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) struct PendingFile {
     path: PathBuf,
     target: PathBuf,
     writer: Option<BufWriter<File>>,
@@ -347,6 +455,11 @@ impl PendingFile {
         ))
     }
 
+    pub(crate) fn pin(&mut self) {
+        self.path = absolute(&self.path);
+        self.target = absolute(&self.target);
+    }
+
     fn writer(&mut self) -> &mut BufWriter<File> {
         self.writer
             .as_mut()
@@ -374,5 +487,448 @@ impl Drop for PendingFile {
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Gauge {
+    written: AtomicU64,
+    total: AtomicU64,
+    cancel: AtomicBool,
+}
+
+impl Gauge {
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn total(&self) -> Option<u64> {
+        Some(self.total.load(Ordering::Acquire)).filter(|total| *total > 0)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Debug)]
+struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+impl Cancelled {
+    fn error() -> io::Error {
+        io::Error::other(Self)
+    }
+
+    fn is_in(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Cancelled>())
+    }
+}
+
+const HEADER_LIMIT: usize = 256;
+const WAKE_STEPS: u64 = 64;
+
+enum Header {
+    Total(u64),
+    Incomplete,
+    Malformed,
+}
+
+fn stream_length(head: &[u8]) -> Header {
+    if head.len() >= 4 && &head[..4] != b"RIFF" {
+        return Header::Malformed;
+    }
+    if head.len() >= 12 && &head[8..12] != b"WAVE" {
+        return Header::Malformed;
+    }
+    let mut at: u64 = 12;
+    loop {
+        let chunk = usize::try_from(at)
+            .ok()
+            .and_then(|start| head.get(start..start.checked_add(8)?));
+        let Some(chunk) = chunk else {
+            return Header::Incomplete;
+        };
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        let padded = size + (size & 1);
+        if &chunk[..4] == b"data" {
+            return Header::Total(at + 8 + padded);
+        }
+        at += 8 + padded;
+    }
+}
+
+pub(crate) struct ProgressWriter<'a, W: Write> {
+    inner: W,
+    pace: Pace<'a>,
+    head: Vec<u8>,
+    sniffing: bool,
+    steps: u64,
+}
+
+impl<'a, W: Write> ProgressWriter<'a, W> {
+    pub(crate) fn new(inner: W, pace: Pace<'a>) -> Self {
+        Self {
+            inner,
+            pace,
+            head: Vec::new(),
+            sniffing: true,
+            steps: 0,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.sniffing {
+            self.sniff(bytes);
+        }
+        let gauge = self.pace.gauge;
+        let count = bytes.len() as u64;
+        let written = gauge.written.fetch_add(count, Ordering::AcqRel) + count;
+        let Some(total) = gauge.total() else {
+            return;
+        };
+        let step = u128::from(written.min(total)) * u128::from(WAKE_STEPS) / u128::from(total);
+        let step = step as u64;
+        if step > self.steps {
+            self.steps = step;
+            self.pace.ring();
+        }
+    }
+
+    fn sniff(&mut self, bytes: &[u8]) {
+        let room = HEADER_LIMIT - self.head.len();
+        self.head.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        match stream_length(&self.head) {
+            Header::Total(total) => {
+                self.pace.gauge.total.store(total, Ordering::Release);
+                self.sniffing = false;
+            }
+            Header::Incomplete if self.head.len() < HEADER_LIMIT => {}
+            Header::Incomplete | Header::Malformed => self.sniffing = false,
+        }
+        if !self.sniffing {
+            self.head = Vec::new();
+        }
+    }
+}
+
+impl<W: Write> Write for ProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.pace.gauge.is_cancelled() {
+            return Err(Cancelled::error());
+        }
+        let accepted = self.inner.write(buf)?;
+        self.observe(&buf[..accepted]);
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use purloom_audio_io::{encode_wav, import_wav};
+    use purloom_core::{AssetId, Command, History, Tick, TrackId};
+
+    use super::*;
+
+    pub(crate) struct Dir(pub(crate) PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FullAfter(usize);
+
+    impl Write for FullAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            let taken = buf.len().min(self.0);
+            self.0 -= taken;
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn audible_project(dir: &Path) -> Project {
+        let source = dir.join("source.wav");
+        let samples = vec![0.5_f32; 2 * 9_000];
+        let bytes = encode_wav(&samples, 2, 48_000, OutputFormat::Float32, Dither::None);
+        fs::write(&source, bytes.unwrap()).unwrap();
+        let imported = import_wav(dir, &source).unwrap();
+        let mut project = Project::new();
+        let mut history = History::new();
+        let asset = AssetId(project.next_id());
+        history.do_(&mut project, imported.add_asset()).unwrap();
+        let track = TrackId(project.next_id());
+        let name = "track".to_owned();
+        history
+            .do_(&mut project, Command::AddTrack { name })
+            .unwrap();
+        let clip = Command::AddClip {
+            track,
+            asset,
+            start: Tick(0),
+            source_offset: 0,
+            source_frames: 9_000,
+        };
+        history.do_(&mut project, clip).unwrap();
+        project
+    }
+
+    #[test]
+    fn only_the_writers_own_refusal_is_a_cancel_and_any_other_write_error_is_a_failure() {
+        let path =
+            std::env::temp_dir().join(format!("purloom-export-render-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Dir(path);
+        let project = audible_project(&dir.0);
+        let settings = settings_for(ExportRate::Hz(48_000), OutputFormat::Pcm24, None);
+
+        let gauge = Gauge::default();
+        let pace = Pace {
+            gauge: &gauge,
+            wake: &|| {},
+        };
+        let failure = render_into(&project, &dir.0, 48_000, &settings, FullAfter(100), pace);
+        assert!(
+            matches!(&failure, Err(Failure::Run(text)) if text.contains("disk full")),
+            "{failure:?}"
+        );
+
+        let gauge = Gauge::default();
+        let wake = || gauge.cancel();
+        let pace = Pace {
+            gauge: &gauge,
+            wake: &wake,
+        };
+        let failure = render_into(&project, &dir.0, 48_000, &settings, Vec::new(), pace);
+        assert!(matches!(failure, Err(Failure::Cancelled)), "{failure:?}");
+    }
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = id.to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    fn head(chunks: &[Vec<u8>], data_len: u32) -> Vec<u8> {
+        let mut bytes = b"RIFF\0\0\0\0WAVE".to_vec();
+        for chunk in chunks {
+            bytes.extend_from_slice(chunk);
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes
+    }
+
+    fn feed(parts: &[&[u8]]) -> (Gauge, usize, Vec<u8>) {
+        let gauge = Gauge::default();
+        let wakes = AtomicUsize::new(0);
+        let wake = || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut sink = Vec::new();
+        let mut writer = ProgressWriter::new(
+            &mut sink,
+            Pace {
+                gauge: &gauge,
+                wake: &wake,
+            },
+        );
+        for part in parts {
+            writer.write_all(part).unwrap();
+        }
+        drop(writer);
+        (gauge, wakes.into_inner(), sink)
+    }
+
+    fn fmt16() -> Vec<u8> {
+        chunk(b"fmt ", &[0; 16])
+    }
+
+    #[test]
+    fn the_total_is_the_header_plus_the_declared_data_and_its_pad_byte() {
+        let (gauge, _, sink) = feed(&[&head(&[fmt16()], 400)]);
+        assert_eq!((gauge.written(), gauge.total()), (44, Some(444)));
+        assert_eq!(sink.len(), 44);
+        let (gauge, ..) = feed(&[&head(&[fmt16()], 7)]);
+        assert_eq!(gauge.total(), Some(52));
+        let list = chunk(b"LIST", b"abcde");
+        let (gauge, ..) = feed(&[&head(&[fmt16(), list], 100)]);
+        assert_eq!(gauge.total(), Some(158));
+    }
+
+    #[test]
+    fn a_header_split_into_single_bytes_is_found_after_its_last_size_byte() {
+        let bytes = head(&[fmt16()], 400);
+        let gauge = Gauge::default();
+        let mut writer = ProgressWriter::new(
+            Vec::new(),
+            Pace {
+                gauge: &gauge,
+                wake: &|| {},
+            },
+        );
+        for (index, byte) in bytes.iter().enumerate() {
+            assert_eq!(gauge.total(), None, "byte {index}");
+            writer.write_all(&[*byte]).unwrap();
+        }
+        assert_eq!(gauge.total(), Some(444));
+    }
+
+    #[test]
+    fn a_malformed_header_leaves_the_total_unknown_but_still_counts_and_never_wakes() {
+        let audio = [7_u8; 1_000];
+        let mut huge_skip = head(&[], 0)[..12].to_vec();
+        huge_skip.extend_from_slice(b"junk");
+        huge_skip.extend_from_slice(&u32::MAX.to_le_bytes());
+        let cases: [(&str, Vec<u8>); 5] = [
+            ("empty", Vec::new()),
+            ("not riff", b"RIFX\0\0\0\0WAVEdata\0\0\0\0".to_vec()),
+            ("not wave", b"RIFF\0\0\0\0AVI data\0\0\0\0".to_vec()),
+            (
+                "no data chunk",
+                [b"RIFF\0\0\0\0WAVE".to_vec(), vec![0; 300]].concat(),
+            ),
+            ("chunk larger than the limit", huge_skip),
+        ];
+        for (name, bytes) in cases {
+            let (gauge, wakes, _) = feed(&[&bytes, &audio]);
+            assert_eq!(gauge.total(), None, "{name}");
+            assert_eq!(
+                gauge.written(),
+                (bytes.len() + audio.len()) as u64,
+                "{name}"
+            );
+            assert_eq!(wakes, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn wakes_come_once_per_sixty_fourth_of_the_stream_and_coalesce_inside_one_write() {
+        let start = head(&[fmt16()], 6_400);
+        let audio = [1_u8; 6_400];
+        let mut parts: Vec<&[u8]> = vec![&start];
+        parts.extend(audio.chunks(64));
+        let (gauge, wakes, _) = feed(&parts);
+        assert_eq!((gauge.written(), gauge.total()), (6_444, Some(6_444)));
+        assert_eq!(wakes, 64);
+        let whole = [start.clone(), audio.to_vec()].concat();
+        let (_, wakes, _) = feed(&[&whole]);
+        assert_eq!(wakes, 1);
+    }
+
+    #[test]
+    fn a_cancelled_writer_refuses_with_an_error_that_write_all_does_not_retry() {
+        let gauge = Gauge::default();
+        let mut sink = Vec::new();
+        let mut writer = ProgressWriter::new(
+            &mut sink,
+            Pace {
+                gauge: &gauge,
+                wake: &|| {},
+            },
+        );
+        writer.write_all(b"RIFF").unwrap();
+        gauge.cancel();
+        let error = writer.write(b"more").unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(Cancelled::is_in(&error));
+        assert!(writer.write_all(b"more").is_err());
+        assert!(!Cancelled::is_in(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        drop(writer);
+        assert_eq!((gauge.written(), sink.as_slice()), (4, b"RIFF".as_slice()));
+    }
+
+    #[test]
+    fn a_stream_that_outgrows_its_header_still_wakes_at_most_sixty_four_times() {
+        let start = head(&[fmt16()], 6_400);
+        let audio = [1_u8; 9_600];
+        let mut parts: Vec<&[u8]> = vec![&start];
+        parts.extend(audio.chunks(64));
+        let (gauge, wakes, _) = feed(&parts);
+        assert_eq!((gauge.written(), gauge.total()), (9_644, Some(6_444)));
+        assert_eq!(wakes, 64);
+    }
+
+    #[test]
+    fn a_write_that_crosses_many_steps_wakes_once_and_small_writes_inside_the_same_step_do_not() {
+        let start = head(&[fmt16()], 6_400);
+        let audio = [1_u8; 6_400];
+        let mut parts: Vec<&[u8]> = vec![&start, &audio[..3_200]];
+        parts.extend(audio[3_200..3_220].chunks(10));
+        let (gauge, wakes, _) = feed(&parts);
+        assert_eq!((gauge.written(), gauge.total()), (3_264, Some(6_444)));
+        assert_eq!(wakes, 1);
+    }
+
+    #[test]
+    fn the_data_header_is_found_when_it_ends_at_byte_256_and_missed_when_it_ends_later() {
+        for (body, total) in [(204, Some(656)), (206, None)] {
+            let bytes = head(&[fmt16(), chunk(b"LIST", &vec![0; body])], 400);
+            let (gauge, ..) = feed(&[&bytes]);
+            assert_eq!(gauge.total(), total, "a LIST chunk of {body} bytes");
+        }
+    }
+
+    struct Trickle(Vec<u8>);
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let taken = buf.len().min(3);
+            self.0.extend_from_slice(&buf[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_the_bytes_the_sink_accepted_are_counted() {
+        let gauge = Gauge::default();
+        let mut sink = Trickle(Vec::new());
+        let mut writer = ProgressWriter::new(
+            &mut sink,
+            Pace {
+                gauge: &gauge,
+                wake: &|| {},
+            },
+        );
+        writer.write_all(&head(&[fmt16()], 400)).unwrap();
+        writer.write_all(&[1_u8; 400]).unwrap();
+        drop(writer);
+        assert_eq!((gauge.written(), gauge.total()), (444, Some(444)));
+        assert_eq!(sink.0.len(), 444);
     }
 }
