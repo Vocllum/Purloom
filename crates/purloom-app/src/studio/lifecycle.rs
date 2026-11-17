@@ -27,7 +27,7 @@ pub enum Question {
 pub enum Input {
     Request {
         request: Request,
-        /// `History::is_dirty()` at the moment of the request.
+        /// `Studio::is_dirty()` at the moment of the request.
         dirty: bool,
     },
     Answer(Choice),

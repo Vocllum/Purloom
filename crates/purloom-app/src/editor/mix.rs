@@ -33,7 +33,7 @@ impl Level {
 
 pub(super) struct Control {
     pub(super) track: TrackId,
-    edited: bool,
+    pub(super) edited: bool,
 }
 
 impl Editor {
@@ -156,14 +156,6 @@ impl Editor {
             return Applied::default();
         }
         let command = Command::SetTrackMix { id: track, mix };
-        match self.submit(project, history, vec![command]) {
-            Ok(done) => {
-                if let Some(control) = &mut self.control {
-                    control.edited = true;
-                }
-                done.applied
-            }
-            Err(refused) => refused,
-        }
+        self.run(project, history, vec![command])
     }
 }

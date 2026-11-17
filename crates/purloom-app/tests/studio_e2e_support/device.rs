@@ -1,0 +1,130 @@
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use purloom_app::studio::PlaybackFactory;
+use purloom_app::{LiveConfig, LivePlayback, PlaybackPort, PlaybackStatus};
+use purloom_core::{LoopRange, Project, Tick};
+use purloom_engine::ManualClock;
+
+use crate::playback_sim::sim::{Log, Sim};
+
+pub const MS: u64 = 1_000_000;
+
+#[derive(Clone)]
+pub struct Device {
+    pub live: Rc<RefCell<LivePlayback>>,
+    pub sim: Sim,
+    pub clock: Arc<ManualClock>,
+    pub changes: Rc<Cell<usize>>,
+}
+
+#[derive(Default)]
+pub struct Made {
+    count: Cell<usize>,
+    last: RefCell<Option<Device>>,
+}
+
+impl Made {
+    pub fn count(&self) -> usize {
+        self.count.get()
+    }
+
+    pub fn last(&self) -> Option<Device> {
+        self.last.borrow().clone()
+    }
+
+    fn record(&self, device: &Device) {
+        self.count.set(self.count.get() + 1);
+        *self.last.borrow_mut() = Some(device.clone());
+    }
+}
+
+pub type Devices = Rc<Made>;
+
+struct Port(Device);
+
+impl PlaybackPort for Port {
+    fn play_from(&mut self, tick: Tick) {
+        self.0.live.borrow_mut().play_from(tick);
+    }
+
+    fn stop(&mut self) -> Tick {
+        self.0.live.borrow_mut().stop()
+    }
+
+    fn seek(&mut self, tick: Tick) {
+        self.0.live.borrow_mut().seek(tick);
+    }
+
+    fn set_loop(&mut self, range: Option<LoopRange>) {
+        self.0.live.borrow_mut().set_loop(range);
+    }
+
+    fn project_changed(&mut self, project: &Project) {
+        self.0.changes.set(self.0.changes.get() + 1);
+        self.0.live.borrow_mut().project_changed(project);
+    }
+
+    fn poll(&mut self) {
+        self.0.live.borrow_mut().poll();
+    }
+
+    fn status(&mut self) -> PlaybackStatus {
+        self.0.live.borrow_mut().status()
+    }
+
+    fn take_peaks(&mut self) -> [f32; 2] {
+        self.0.live.borrow_mut().take_peaks()
+    }
+
+    fn restart(&mut self) {
+        self.0.live.borrow_mut().restart();
+    }
+}
+
+pub fn factory(rate: u32, made: &Devices) -> PlaybackFactory {
+    let made = Rc::clone(made);
+    Box::new(
+        move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
+            let clock = Arc::new(ManualClock::new(0));
+            let sim = Sim::new(Arc::clone(&clock), Log::default(), rate);
+            let backend_sim = sim.clone();
+            let backend = Box::new(move || Ok(backend_sim.backend()));
+            let config = LiveConfig::new(backend, clock.clone(), folder.to_path_buf());
+            let live = Rc::new(RefCell::new(LivePlayback::start(config, project)));
+            let changes = Rc::new(Cell::new(0));
+            let device = Device {
+                live,
+                sim,
+                clock,
+                changes,
+            };
+            made.record(&device);
+            Box::new(Port(device))
+        },
+    )
+}
+
+impl Device {
+    pub fn advance(&self, ns: u64) {
+        self.clock.advance(ns);
+    }
+
+    pub fn render(&self, frames: usize) -> Vec<f32> {
+        self.sim.render(frames).expect("a stream is open")
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.live.borrow().stats().requests
+    }
+
+    pub fn swaps(&self) -> u64 {
+        self.live.borrow().stats().counters.swaps
+    }
+
+    pub fn rebuilds(&self) -> u64 {
+        self.live.borrow().stats().counters.rebuilds
+    }
+}

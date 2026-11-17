@@ -3,12 +3,12 @@ mod keys_common;
 mod workbench_common;
 
 use editor_common::{clip_at, project, scene, Rig, CTRL, NONE, SHIFT};
-use keys_common::{add_device, click_track, pull, walk, world, Keys};
+use keys_common::{add_device, click_track, gain, pan, pull, walk, world, Keys};
 use purloom_app::AppAction as A;
 use purloom_core::{Clip, ClipId, Command, LoopRange, Tick, MAX_TIME};
 use purloom_ui::views::ArrangementAction as Act;
 use purloom_ui::views::DragPhase::{Begin, End, Update};
-use purloom_ui::views::{ClipEdge, LoopGrab};
+use purloom_ui::views::{ClipEdge, ControlPhase, LoopGrab};
 
 const NEXT: A = A::SelectClipNext { extend: false };
 const PREV: A = A::SelectClipPrev { extend: false };
@@ -375,6 +375,8 @@ fn shut_out(rig: &mut Rig) {
         rig.perform(A::AddAudioTrack),
         rig.commit(Command::SetLoopRange(Some(range))),
         rig.act(Act::ToggleMute { track: 0 }),
+        rig.act(gain(0, 0.5, ControlPhase::Instant)),
+        rig.act(pan(0, 0.5, ControlPhase::Instant)),
     ];
     assert!(attempts.iter().all(|a| !a.changed && a.message.is_some()));
     assert!(world(&rig.project) == before && rig.undo_len() == steps);

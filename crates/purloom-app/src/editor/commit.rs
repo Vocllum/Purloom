@@ -102,6 +102,9 @@ impl Editor {
         history
             .do_(project, command)
             .map_err(|error| Applied::failed(&error))?;
+        if let Some(control) = &mut self.control {
+            control.edited = true;
+        }
         self.prune(project);
         let made = project.clips().range(first_new..).map(|(id, _)| *id);
         Ok(Done {

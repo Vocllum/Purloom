@@ -244,7 +244,11 @@ impl Studio {
     pub(super) fn drain_worker(&mut self) {
         self.release_held();
         for done in self.exec.collect() {
+            let ahead = self.changed_since_the_snapshot(&done);
             self.feed(Input::Done(done));
+            if ahead {
+                self.file_ahead = Some(self.lifecycle.generation());
+            }
         }
     }
 
@@ -255,6 +259,11 @@ impl Studio {
             let held = self.exec.held.remove(0);
             self.commit_import(held.outcomes);
         }
+    }
+
+    fn changed_since_the_snapshot(&self, done: &Done) -> bool {
+        matches!(done, Done::Saved { generation, edits, result: Ok(()) }
+            if *generation == self.lifecycle.generation() && *edits != self.lifecycle.edits())
     }
 
     pub(super) fn warn(&mut self, text: String) {
@@ -324,6 +333,7 @@ impl Studio {
                 Vec::new()
             }
             Act::MarkSaved => {
+                self.file_ahead = None;
                 self.history.mark_saved();
                 self.events.push(StudioEvent::Saved);
                 Vec::new()

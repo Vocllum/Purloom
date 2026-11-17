@@ -66,6 +66,7 @@ pub struct Studio {
     exec: Exec,
     waves: Option<PyramidWorker>,
     export: Option<ExportJob>,
+    file_ahead: Option<Generation>,
 }
 
 fn refused() -> Applied {
@@ -94,6 +95,7 @@ impl Studio {
             exec: Exec::new(services.wake),
             waves: None,
             export: None,
+            file_ahead: None,
         };
         studio.bind_audio();
         studio
@@ -161,7 +163,8 @@ impl Studio {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.is_open() && self.history.is_dirty()
+        let ahead = self.file_ahead == Some(self.lifecycle.generation());
+        self.is_open() && (self.history.is_dirty() || ahead)
     }
 
     pub fn edits(&self) -> u64 {
