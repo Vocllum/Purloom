@@ -2,7 +2,9 @@ mod beats;
 mod build;
 mod flat;
 mod params;
+mod regions;
 mod run;
+mod voices;
 
 pub use beats::{BeatMap, BeatSegment};
 pub use build::{Built, GraphDiag, GraphPlan, GraphStats};
