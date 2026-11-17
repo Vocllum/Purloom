@@ -251,6 +251,15 @@ pub(super) fn save_atomic(project: &Project, path: &Path) -> Result<()> {
     save_atomic_with(project, path, &mut FileSystemSteps)
 }
 
+pub(super) fn save_text(serialized: &str, path: &Path) -> Result<()> {
+    save_serialized(
+        serialized,
+        MAX_PROJECT_FILE_BYTES,
+        path,
+        &mut FileSystemSteps,
+    )
+}
+
 fn path_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

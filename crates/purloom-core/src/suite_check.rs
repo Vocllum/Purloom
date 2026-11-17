@@ -86,6 +86,15 @@ pub(crate) fn check_counts(
     limit(presets <= MAX_SUITE_PRESETS, "suite presets")
 }
 
+pub(crate) fn check_nesting(suite: &Suite, depth: usize) -> Result<()> {
+    limit(depth <= MAX_NESTING, "suite nesting")?;
+    suite
+        .nodes
+        .iter()
+        .filter_map(|node| node.inner.as_deref())
+        .try_for_each(|inner| check_nesting(inner, depth + 1))
+}
+
 pub(crate) fn validate_suite(suite: &Suite, depth: usize) -> Result<()> {
     limit(depth <= MAX_NESTING, "suite nesting")?;
     validate_name(&suite.name)?;

@@ -1,23 +1,28 @@
+use std::collections::BTreeMap;
 use std::mem::{size_of, size_of_val};
 
 use serde_json::Value;
 
 use crate::command::{Edit, Step};
+use crate::lanes::Lane;
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
-use crate::{Device, ParamKey, Tempo, Tick, Track};
+use crate::{Device, LanePoint, ModuleKind, Note, NoteId, ParamKey, Target, Tempo, Tick, Track};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
 
 fn device_bytes(device: &Device) -> usize {
+    instance_bytes(&device.kind, &device.params, device.inner.as_deref())
+}
+
+fn instance_bytes(
+    kind: &ModuleKind,
+    params: &BTreeMap<ParamKey, f64>,
+    inner: Option<&Suite>,
+) -> usize {
     let entry = size_of::<(ParamKey, f64)>() + MAP_ENTRY_OVERHEAD;
-    let keys: usize = device
-        .params
-        .keys()
-        .map(|key| key.as_str().len() + entry)
-        .sum();
-    let inner = device.inner.as_deref().map_or(0, suite_bytes);
-    device.kind.as_str().len() + keys + inner
+    let keys: usize = params.keys().map(|key| key.as_str().len() + entry).sum();
+    kind.as_str().len() + keys + inner.map_or(0, suite_bytes)
 }
 
 fn value_bytes(value: &Value) -> usize {
@@ -84,6 +89,17 @@ fn exposed_bytes(exposed: &Exposed) -> usize {
         + exposed.target.as_str().len()
 }
 
+fn target_bytes(target: &Target) -> usize {
+    match target {
+        Target::Param(addr) => addr.key.as_str().len(),
+        Target::Gain(_) | Target::Pan(_) => 0,
+    }
+}
+
+fn lane_bytes(lane: &Lane) -> usize {
+    lane.points.capacity() * size_of::<LanePoint>() + target_bytes(&lane.target)
+}
+
 fn track_bytes(track: &Track) -> usize {
     let devices: usize = track.devices.iter().map(device_bytes).sum();
     track.name.len() + track.devices.capacity() * size_of::<Device>() + devices
@@ -111,6 +127,9 @@ impl Edit {
             }
             Self::WireSlot { wire, .. } => wire.as_ref().map_or(0, wire_bytes),
             Self::PanelSlot { panel, .. } => panel.as_ref().map_or(0, panel_bytes),
+            Self::ReplaceInstance { instance, .. } => {
+                instance_bytes(&instance.kind, &instance.params, instance.inner.as_deref())
+            }
             Self::SetLists { lists, .. } => match lists {
                 Lists::Ports(ports) => ports
                     .iter()
@@ -119,7 +138,19 @@ impl Edit {
                 Lists::Exposed(exposed) => exposed.iter().map(exposed_bytes).sum(),
                 Lists::Presets(presets) => presets.iter().map(preset_bytes).sum(),
             },
-            Self::RemoveTrack { .. }
+            Self::RestoreNoteClip { clip } => clip.notes.capacity() * size_of::<Note>(),
+            Self::RestoreNotes { notes, .. } | Self::ReplaceNotes { notes, .. } => {
+                notes.capacity() * size_of::<Note>()
+            }
+            Self::RemoveNotes { ids, .. } => ids.capacity() * size_of::<NoteId>(),
+            Self::RestoreLane { lane } => lane_bytes(lane),
+            Self::RetargetLane { target, .. } => target_bytes(target),
+            Self::SpliceLane { insert, .. } => insert.capacity() * size_of::<LanePoint>(),
+            Self::RemoveLane { .. }
+            | Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RemoveTrack { .. }
             | Self::MoveTrack { .. }
             | Self::SetTrackMix { .. }
             | Self::RemoveAsset { .. }
@@ -144,7 +175,9 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Applied, Command, Meter, MeterMap, ModuleKind, Project, TempoMap};
+    use crate::{
+        Applied, ClipId, Command, Meter, MeterMap, ModuleKind, NoteClip, Project, TempoMap, TrackId,
+    };
 
     #[test]
     fn every_command_counts_exactly_the_payload_its_edits_hold() {
@@ -191,5 +224,19 @@ mod tests {
         let slots = project.tracks()[0].devices.capacity() * size_of::<Device>();
         let removed = heap(&mut project, Command::RemoveTrack { id: track });
         assert_eq!(removed, 5 + slots + 6 + (1 + entry) + (3 + entry));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn note_edits_count_the_spare_capacity_of_the_vectors_they_hold() {
+        let (clip, rows) = (ClipId(1), || Vec::<Note>::with_capacity(1_000));
+        let (row_slots, id_slots) = (rows().capacity(), Vec::<NoteId>::with_capacity(1_000).capacity());
+        let held = NoteClip { id: clip, track: TrackId(1), start: Tick(0), length: Tick(1), notes: rows() };
+        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }];
+        for edit in &edits {
+            assert_eq!(edit.heap_bytes(), row_slots * size_of::<Note>());
+        }
+        let removal = Edit::RemoveNotes { clip, ids: Vec::with_capacity(1_000) };
+        assert_eq!(removal.heap_bytes(), id_slots * size_of::<NoteId>());
     }
 }

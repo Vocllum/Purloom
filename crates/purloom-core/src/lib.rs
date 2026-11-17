@@ -4,19 +4,28 @@ mod changes;
 mod command;
 mod diagnostics;
 mod dto;
+mod duplicate;
 mod error;
 mod history;
 mod ids;
 mod index;
+mod lanes;
+mod lanes_dto;
+mod lanes_ops;
 mod limits;
 mod migrate;
 mod model;
 mod names;
+mod notes;
+mod notes_dto;
+mod notes_ops;
 mod project_file;
 mod project_open;
+mod replace;
 mod suite;
 mod suite_check;
 mod suite_dto;
+mod suite_file;
 mod suite_index;
 mod suite_ops;
 mod suite_swap;
@@ -31,6 +40,7 @@ pub use diagnostics::IndexStats;
 pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use ids::{Addr, LaneId, NoteId, PanelId, PresetId, Target, WireId};
+pub use lanes::{DanglingLane, Lane, LanePoint, Shape};
 pub use limits::{
     DEFAULT_HISTORY_BYTES, DEFAULT_HISTORY_ENTRIES, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS,
     MAX_CLIPS, MAX_COMPONENT_BYTES, MAX_DEVICES_PER_TRACK, MAX_GAIN, MAX_LANES,
@@ -38,14 +48,16 @@ pub use limits::{
     MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY,
     MAX_PANEL_BINDINGS, MAX_PANEL_BLOB_BYTES, MAX_PANEL_BLOB_DEPTH, MAX_PARAMS_PER_DEVICE,
     MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES, MAX_SAMPLE_RATE,
-    MAX_SUITE_EXPOSED, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS, MAX_SUITE_PRESETS,
-    MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS, MIN_SAMPLE_RATE,
+    MAX_SUITE_EXPOSED, MAX_SUITE_FILE_BYTES, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS,
+    MAX_SUITE_PRESETS, MAX_SUITE_RENAMES, MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS,
+    MIN_SAMPLE_RATE,
 };
 pub use model::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,
     DEFAULT_PREFERRED_SAMPLE_RATE,
 };
 pub use names::{validate_track_name, ModuleKind, ParamKey};
+pub use notes::{NewNote, Note, NoteClip};
 pub(crate) use project_file::{load_from_str, read_project_source};
 pub use project_file::{
     required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,
@@ -55,5 +67,6 @@ pub use suite::{
     Binding, Dangling, DanglingItem, End, Exposed, IdMap, IdMode, Panel, PortDir, PortDomain,
     Preset, Suite, SuiteInit, SuitePort, SuiteRef, Wire, SUITE_KIND,
 };
+pub use suite_file::{load_suite, load_suite_from_str, save_suite, Rename, SuiteDef};
 pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, PPQ};
 pub use validate::validate_project;

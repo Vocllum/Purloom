@@ -13,6 +13,7 @@ use crate::{Error, InvariantViolation, Project, Result};
 const FORMAT: &str = "purloom-project";
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn check_file_len(len: u64, limit: u64) -> Result<()> {
     if len <= limit {
@@ -32,30 +33,34 @@ fn read_bounded(reader: impl Read, declared_len: u64, limit: u64) -> Result<Stri
     Ok(source)
 }
 
-pub(crate) fn read_project_source(path: &Path) -> Result<String> {
+pub(crate) fn read_source(path: &Path, limit: u64) -> Result<String> {
     let file = File::open(path)?;
     let declared_len = file.metadata()?.len();
-    read_bounded(file, declared_len, MAX_PROJECT_FILE_BYTES)
+    read_bounded(file, declared_len, limit)
+}
+
+pub(crate) fn read_project_source(path: &Path) -> Result<String> {
+    read_source(path, MAX_PROJECT_FILE_BYTES)
 }
 
 #[path = "atomic_save.rs"]
 mod atomic_save;
 
 #[derive(Deserialize)]
-struct Header {
-    format: String,
-    version: u64,
+pub(crate) struct Header {
+    pub(crate) format: String,
+    pub(crate) version: u64,
     #[serde(default)]
-    min_reader: Option<u64>,
+    pub(crate) min_reader: Option<u64>,
 }
 
 impl Header {
-    fn required_version(&self) -> u64 {
+    pub(crate) fn required_version(&self) -> u64 {
         self.version.max(self.min_reader.unwrap_or(0))
     }
 }
 
-fn excerpt(text: &str) -> String {
+pub(crate) fn excerpt(text: &str) -> String {
     let mut shown: String = text
         .chars()
         .take(MAX_SHOWN_FORMAT_CHARS)
@@ -80,7 +85,7 @@ pub fn required_reader(project: &Project) -> u64 {
         .iter()
         .flat_map(|track| &track.devices)
         .any(|device| device.inner.is_some() || device.def != 0);
-    if needs_suite {
+    if needs_suite || !project.note_clips().is_empty() || !project.lanes().is_empty() {
         2
     } else {
         1
@@ -116,6 +121,12 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
         });
     }
     let file: FileV1 = match header.version.cmp(&CURRENT_VERSION) {
+        Ordering::Less if source.len() > MAX_TREE_FILE_BYTES => {
+            return Err(Error::Migration {
+                from: header.version,
+                reason: "the file is over 32 MiB",
+            });
+        }
         Ordering::Less => {
             let value = migrate(serde_json::from_str::<Value>(source)?, header.version)?;
             serde_json::from_value(value)?
@@ -123,6 +134,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
         Ordering::Equal => serde_json::from_str(source)?,
         Ordering::Greater => match serde_json::from_str(source) {
             Ok(file) => file,
+            Err(error) if source.len() > MAX_TREE_FILE_BYTES => return Err(error.into()),
             Err(_) => {
                 let mut value: Value = serde_json::from_str(source)?;
                 prune_unknown_fields(&mut value);
@@ -143,9 +155,25 @@ pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) 
     atomic_save::save_atomic(project, path.as_ref())
 }
 
+pub(crate) fn save_text_atomic(text: &str, path: &Path) -> Result<()> {
+    atomic_save::save_text(text, path)
+}
+
 fn refuse_newer_target(path: &Path) -> Result<()> {
+    refuse_newer(path, MAX_PROJECT_FILE_BYTES, |bytes, header| {
+        header.format == FORMAT
+            && header.required_version() > CURRENT_VERSION
+            && !is_readable_without_loss(bytes, header)
+    })
+}
+
+pub(crate) fn refuse_newer(
+    path: &Path,
+    limit: u64,
+    is_newer: impl Fn(&[u8], &Header) -> bool,
+) -> Result<()> {
     match fs::metadata(path) {
-        Ok(metadata) => check_file_len(metadata.len(), MAX_PROJECT_FILE_BYTES)?,
+        Ok(metadata) => check_file_len(metadata.len(), limit)?,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
@@ -155,15 +183,9 @@ fn refuse_newer_target(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     match serde_json::from_slice::<Header>(&bytes) {
-        Ok(header)
-            if header.format == FORMAT
-                && header.required_version() > CURRENT_VERSION
-                && !is_readable_without_loss(&bytes, &header) =>
-        {
-            Err(Error::FileIsNewer {
-                version: header.required_version(),
-            })
-        }
+        Ok(header) if is_newer(&bytes, &header) => Err(Error::FileIsNewer {
+            version: header.required_version(),
+        }),
         _ => Ok(()),
     }
 }

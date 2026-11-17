@@ -1,0 +1,82 @@
+mod notes_common;
+
+use notes_common::*;
+use purloom_core::*;
+
+#[rustfmt::skip]
+const S0: [Row; 6] = [(4, 0, 480, 60, 90), (8, 0, 10, 72, 3), (7, 240, 10, 71, 2), (3, 480, 240, 64, 100), (5, 480, 120, 62, 80), (6, 480, 10, 70, 1)];
+
+fn seeded() -> (World, ClipId) {
+    let mut world = World::new(1);
+    let clip = world.clip(1, 0, 1920);
+    let first = [(480, 240, 64, 100), (0, 480, 60, 90), (480, 120, 62, 80)];
+    world.add(clip, &first);
+    world.add(clip, &[(480, 10, 70, 1), (240, 10, 71, 2), (0, 10, 72, 3)]);
+    assert_eq!((clip, rows(&world.project, clip)), (ClipId(2), S0.to_vec()));
+    assert_eq!(world.project.next_id(), 9);
+    (world, clip)
+}
+
+fn shape(project: &Project, clip: u64) -> (u64, i64, i64, usize) {
+    let c = &project.note_clips()[&ClipId(clip)];
+    (c.track.0, c.start.0, c.length.0, c.notes().len())
+}
+
+#[test]
+fn a_note_clip_is_added_moved_resized_and_removed_with_exact_inverses() {
+    let mut w = World::new(2);
+    w.roundtrip(clip_on(2, 480, 1920), changes(&[3], &[3]));
+    assert_eq!(shape(&w.project, 3), (2, 480, 1920, 0));
+    w.roundtrip(mv(3, 0), changes(&[3], &[]));
+    assert_eq!(shape(&w.project, 3), (2, 0, 1920, 0));
+    w.roundtrip(mv(3, 0), ChangeSet::default());
+    w.roundtrip(resize(3, 960), changes(&[3], &[]));
+    assert_eq!(shape(&w.project, 3), (2, 0, 960, 0));
+    w.roundtrip(resize(3, 960), ChangeSet::default());
+    w.add(ClipId(3), &[(0, 480, 60, 100), (480, 480, 62, 90)]);
+    let before = w.project.snapshot();
+    w.roundtrip(drop_clip(3), changes(&[3], &[]));
+    assert!(w.project.note_clips().is_empty());
+    w.history.undo(&mut w.project).unwrap();
+    assert!(w.project == before);
+    let expected = [(4, 0, 480, 60, 100), (5, 480, 480, 62, 90)];
+    assert_eq!(rows(&w.project, ClipId(3)), expected);
+}
+
+#[test]
+fn notes_are_removed_and_set_keeping_or_renewing_ids_and_empty_lists_do_nothing() {
+    let (mut w, clip) = seeded();
+    w.roundtrip(remove(2, &[6, 4]), changes(&[2], &[]));
+    assert_eq!(rows(&w.project, clip), [S0[1], S0[2], S0[3], S0[4]]);
+    w.history.undo(&mut w.project).unwrap();
+    w.roundtrip(add(2, &[]), ChangeSet::default());
+    w.roundtrip(remove(2, &[]), ChangeSet::default());
+    assert_eq!(rows(&w.project, clip), S0);
+    w.roundtrip(remove(2, &[8, 3, 7, 4, 5, 6]), changes(&[2], &[]));
+    assert!(rows(&w.project, clip).is_empty());
+    w.history.undo(&mut w.project).unwrap();
+    let set_two = set(2, &[(960, 100, 61, 50), (0, 100, 62, 60)]);
+    w.roundtrip(set_two, changes(&[2], &[9, 10]));
+    assert_eq!(
+        rows(&w.project, clip),
+        [(10, 0, 100, 62, 60), (9, 960, 100, 61, 50)]
+    );
+    w.history.undo(&mut w.project).unwrap();
+    assert_eq!(
+        (rows(&w.project, clip), w.project.next_id()),
+        (S0.to_vec(), 11)
+    );
+    w.roundtrip(set(2, &[]), changes(&[2], &[]));
+}
+
+#[test]
+fn a_batch_unions_clips_and_lists_created_ids_in_order_and_rolls_back_whole() {
+    let (mut w, _) = seeded();
+    let one = [(0, 1, 1, 1)];
+    let batch = Command::Batch(vec![add(2, &one), clip_on(1, 0, 10), add(10, &one)]);
+    w.roundtrip(batch, changes(&[2, 10], &[9, 10, 11]));
+    let broken = Command::Batch(vec![add(2, &one), remove(2, &[999])]);
+    assert_eq!(w.fails(broken), "MissingNote(NoteId(999))");
+    let missing = Command::Batch(vec![clip_on(1, 0, 10), add(99, &one)]);
+    assert_eq!(w.fails(missing), "MissingNoteClip(ClipId(99))");
+}

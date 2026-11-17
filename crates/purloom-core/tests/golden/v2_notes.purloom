@@ -1,0 +1,132 @@
+{
+  "format": "purloom-project",
+  "version": 2,
+  "min_reader": 2,
+  "preferred_sample_rate": 48000,
+  "next_id": 15,
+  "tempo_map": {
+    "initial_milli_bpm": 120000,
+    "changes": []
+  },
+  "meter_map": [
+    {
+      "tick": 0,
+      "numerator": 4,
+      "denominator": 4
+    }
+  ],
+  "assets": [],
+  "tracks": [
+    {
+      "id": 1,
+      "name": "Lead",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": []
+    },
+    {
+      "id": 2,
+      "name": "Bass",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": []
+    }
+  ],
+  "clips": [],
+  "note_clips": [
+    {
+      "id": 3,
+      "track": 1,
+      "start": 0,
+      "length": 1920,
+      "notes": [
+        [
+          6,
+          0,
+          960,
+          60,
+          90
+        ],
+        [
+          7,
+          240,
+          480,
+          60,
+          80
+        ],
+        [
+          5,
+          480,
+          480,
+          64,
+          100
+        ],
+        [
+          8,
+          480,
+          480,
+          67,
+          100
+        ],
+        [
+          9,
+          1800,
+          480,
+          72,
+          110
+        ],
+        [
+          10,
+          2400,
+          240,
+          48,
+          0
+        ]
+      ]
+    },
+    {
+      "id": 4,
+      "track": 2,
+      "start": 960,
+      "length": 480,
+      "notes": [
+        [
+          11,
+          0,
+          120,
+          36,
+          127
+        ],
+        [
+          12,
+          0,
+          120,
+          36,
+          127
+        ],
+        [
+          13,
+          60,
+          120,
+          36,
+          100
+        ],
+        [
+          14,
+          120,
+          240,
+          38,
+          64
+        ]
+      ]
+    }
+  ]
+}

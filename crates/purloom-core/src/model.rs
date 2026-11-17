@@ -5,11 +5,13 @@ use std::path::Path;
 use crate::asset_path::{path_key, validate_rel_path};
 use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
+use crate::lanes::Lane;
+use crate::notes::NoteClip;
 use crate::suite::Suite;
 use crate::suite_check::{check_leaf_kind, validate_device_full};
 use crate::suite_index::{device_entries, IdIndex, Place, Slot};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
-use crate::{validate_track_name, Error, InvariantViolation, ModuleKind, ParamKey, Result};
+use crate::{validate_track_name, Error, InvariantViolation, LaneId, ModuleKind, ParamKey, Result};
 
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
@@ -111,6 +113,8 @@ pub struct Project {
     pub(crate) assets: BTreeMap<AssetId, Asset>,
     pub(crate) tracks: Vec<Track>,
     pub(crate) clips: BTreeMap<ClipId, Clip>,
+    pub(crate) note_clips: BTreeMap<ClipId, NoteClip>,
+    pub(crate) lanes: BTreeMap<LaneId, Lane>,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
     pub(crate) ids: IdIndex,
@@ -128,6 +132,8 @@ impl PartialEq for Project {
             assets,
             tracks,
             clips,
+            note_clips,
+            lanes,
             index: _,
             asset_refs: _,
             ids: _,
@@ -141,6 +147,8 @@ impl PartialEq for Project {
             && *assets == other.assets
             && *tracks == other.tracks
             && *clips == other.clips
+            && *note_clips == other.note_clips
+            && *lanes == other.lanes
     }
 }
 
@@ -155,6 +163,8 @@ impl Default for Project {
             assets: BTreeMap::new(),
             tracks: Vec::new(),
             clips: BTreeMap::new(),
+            note_clips: BTreeMap::new(),
+            lanes: BTreeMap::new(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
             ids: IdIndex::default(),
@@ -220,6 +230,22 @@ pub(crate) fn validate_mix(mix: TrackMix) -> Result<TrackMix> {
         pan: normalize_f32(mix.pan),
         ..mix
     })
+}
+
+pub(crate) fn validate_gain_value(value: f64) -> Result<f64> {
+    if (0.0..=f64::from(MAX_GAIN)).contains(&value) {
+        Ok(normalize_f64(value))
+    } else {
+        Err(Error::InvariantViolation(InvariantViolation::MixGain))
+    }
+}
+
+pub(crate) fn validate_pan_value(value: f64) -> Result<f64> {
+    if (-1.0..=1.0).contains(&value) {
+        Ok(normalize_f64(value))
+    } else {
+        Err(Error::InvariantViolation(InvariantViolation::MixPan))
+    }
 }
 
 pub(crate) fn validate_loop_range(range: LoopRange) -> Result<LoopRange> {
@@ -361,6 +387,8 @@ impl Project {
             assets: self.assets.clone(),
             tracks: self.tracks.clone(),
             clips: self.clips.clone(),
+            note_clips: self.note_clips.clone(),
+            lanes: self.lanes.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
             ids: self.ids.clone(),
@@ -601,7 +629,9 @@ impl Project {
 
     pub(crate) fn remove_track(&mut self, id: TrackId) -> Result<(Track, usize)> {
         let position = self.track_position(id)?;
-        if self.index.get(&id).is_some_and(|index| !index.is_empty()) {
+        if self.index.get(&id).is_some_and(|index| !index.is_empty())
+            || self.note_clips.values().any(|clip| clip.track == id)
+        {
             return Err(Error::TrackInUse(id));
         }
         self.index.remove(&id);
@@ -884,6 +914,8 @@ impl Project {
 
     pub(crate) fn validate_restore_id(&self, id: u64) -> Result<()> {
         if self.clips.contains_key(&ClipId(id))
+            || self.note_clips.contains_key(&ClipId(id))
+            || self.lanes.contains_key(&LaneId(id))
             || self.assets.contains_key(&AssetId(id))
             || self.tracks.iter().any(|track| track.id.0 == id)
             || self.ids.slot(id).is_some()

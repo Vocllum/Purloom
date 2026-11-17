@@ -141,3 +141,115 @@ fn the_suite_commands_and_errors_have_the_contract_shapes() {
     let Dangling { owner, item } = Dangling { owner: DeviceId(1), item: DanglingItem::Exposed(key) };
     let _: (DeviceId, DanglingItem) = (owner, item);
 }
+
+#[test]
+#[rustfmt::skip]
+fn the_suite_data_commands_file_functions_and_types_have_the_contract_shapes() {
+    let _: fn(&SuiteDef, &std::path::Path) -> Result<()> = save_suite;
+    let _: fn(&std::path::Path) -> Result<SuiteDef> = load_suite;
+    let _: fn(&str) -> Result<SuiteDef> = load_suite_from_str;
+    let _: usize = MAX_SUITE_RENAMES;
+    let _: u64 = MAX_SUITE_FILE_BYTES;
+    let SuiteDef { kind, suite_version, name, suite, renames } =
+        SuiteDef { kind: String::new(), suite_version: 1, name: String::new(), suite: SuiteInit(Suite::default()), renames: Vec::new() };
+    let _: (String, u32, String, SuiteInit, Vec<Rename>) = (kind, suite_version, name, suite, renames);
+    let Rename { from_version, def, from, to } = Rename { from_version: 1, def: 2, from: String::new(), to: String::new() };
+    let _: (u32, u32, String, String) = (from_version, def, from, to);
+    let kind = ModuleKind::new(SUITE_KIND).unwrap();
+    let _ = [
+        Command::DuplicateDevice { id: DeviceId(1), track: TrackId(1), position: 0, with_lanes: true },
+        Command::ReplaceInstance { id: DeviceId(1), kind, module_version: 1, params: BTreeMap::new(), inner: Some(Box::new(Suite::default())) },
+    ];
+    let error = Error::IdNotFresh { id: 1, next_id: 2 };
+    assert!(matches!(error, Error::IdNotFresh { id: 1, next_id: 2 }));
+}
+
+#[test]
+#[rustfmt::skip]
+fn the_note_entry_points_commands_and_errors_have_the_contract_shapes() {
+    let _: fn(&Project) -> &BTreeMap<ClipId, NoteClip> = Project::note_clips;
+    let _: fn(&Project, ClipId) -> Option<&NoteClip> = Project::note_clip;
+    let _: fn(&Project, ClipId, Tick, Tick) -> &[Note] = Project::notes_in;
+    let _: fn(&NoteClip) -> &[Note] = NoteClip::notes;
+    let note = NewNote { start: Tick(0), length: Tick(1), key: 60, velocity: 100 };
+    let _ = [
+        Command::AddNoteClip { track: TrackId(1), start: Tick(0), length: Tick(1) },
+        Command::MoveNoteClip { id: ClipId(1), start: Tick(0) },
+        Command::ResizeNoteClip { id: ClipId(1), length: Tick(1) },
+        Command::RemoveNoteClip { id: ClipId(1) },
+        Command::AddNotes { clip: ClipId(1), notes: vec![note] },
+        Command::RemoveNotes { clip: ClipId(1), ids: vec![NoteId(1)] },
+        Command::SetNotes { clip: ClipId(1), notes: vec![note] },
+    ];
+    let _ = [Error::MissingNoteClip(ClipId(1)), Error::MissingNote(NoteId(1))];
+    let _ = InvariantViolation::NoteOrder;
+}
+
+#[test]
+fn the_lane_entry_points_types_commands_errors_and_limits_have_the_contract_shapes() {
+    let _: fn(&Project) -> &BTreeMap<LaneId, Lane> = Project::lanes;
+    let _: fn(&Project, LaneId) -> Option<&Lane> = Project::lane;
+    let _: fn(&Project) -> Vec<DanglingLane> = Project::dangling_lanes;
+    let _: fn(&Project, LaneId) -> Option<Target> = Project::lane_leaf;
+    let _: fn(&Lane) -> &[LanePoint] = Lane::points;
+    let _: fn(&Lane, Tick) -> Option<f64> = Lane::value_at;
+    let point = LanePoint {
+        tick: Tick(0),
+        value: 0.5,
+        shape: Shape::Linear,
+    };
+    let LanePoint { tick, value, shape } = point;
+    let _: (Tick, f64, Shape, Shape) = (tick, value, shape, Shape::Hold);
+    let DanglingLane { lane, target } = DanglingLane {
+        lane: LaneId(1),
+        target: Target::Gain(TrackId(1)),
+    };
+    let _: (LaneId, Target) = (lane, target);
+    let mut project = Project::new();
+    project
+        .apply(Command::AddTrack { name: "t".into() })
+        .unwrap();
+    project
+        .apply(Command::AddLane {
+            target: Target::Gain(TrackId(1)),
+            points: vec![point],
+        })
+        .unwrap();
+    let lane = &project.lanes()[&LaneId(2)];
+    let _: (LaneId, &Target, &[LanePoint]) = (lane.id, &lane.target, lane.points());
+    assert_eq!(
+        project.lanes_of_target(&Target::Gain(TrackId(1))).count(),
+        1
+    );
+    let _ = [
+        Command::AddLane {
+            target: Target::Pan(TrackId(1)),
+            points: vec![point],
+        },
+        Command::RemoveLane { id: LaneId(1) },
+        Command::RetargetLane {
+            id: LaneId(1),
+            target: Target::Gain(TrackId(1)),
+        },
+        Command::EditLane {
+            id: LaneId(1),
+            remove: 0..1,
+            insert: vec![point],
+        },
+    ];
+    let _ = Error::MissingLane(LaneId(1));
+    let _ = [
+        InvariantViolation::LaneTick,
+        InvariantViolation::LaneOrder,
+        InvariantViolation::LaneShape,
+    ];
+    assert_eq!(
+        (MAX_LANES, MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT),
+        (16_384, 65_536, 4_000_000)
+    );
+    assert!(!ChangeSet {
+        lanes: BTreeSet::from([LaneId(2)]),
+        ..ChangeSet::default()
+    }
+    .is_empty());
+}

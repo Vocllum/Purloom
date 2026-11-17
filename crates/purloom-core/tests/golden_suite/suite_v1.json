@@ -1,0 +1,167 @@
+{
+  "format": "purloom-suite",
+  "version": 1,
+  "min_reader": 1,
+  "kind": "purloom.basic-synth",
+  "suite_version": 2,
+  "name": "Basic Synth",
+  "suite": {
+    "name": "Voice",
+    "nodes": [
+      {
+        "id": 1,
+        "kind": "osc",
+        "module_version": 1,
+        "enabled": true,
+        "params": {
+          "tune": 0.5
+        },
+        "def": 7
+      },
+      {
+        "id": 2,
+        "kind": "purloom.suite",
+        "module_version": 1,
+        "enabled": true,
+        "params": {},
+        "inner": {
+          "name": "Bank",
+          "nodes": [
+            {
+              "id": 20,
+              "kind": "lowpass",
+              "module_version": 1,
+              "enabled": true,
+              "params": {
+                "cutoff": 0.5
+              }
+            }
+          ],
+          "wires": [
+            {
+              "id": 21,
+              "from": {
+                "key": "in"
+              },
+              "to": {
+                "node": 20,
+                "key": "in"
+              },
+              "amount": 1.0
+            }
+          ],
+          "ports": [
+            {
+              "key": "in",
+              "domain": "audio",
+              "dir": "in",
+              "channels": 2
+            }
+          ],
+          "exposed": [
+            {
+              "key": "cutoff",
+              "name": "CUTOFF",
+              "node": 20,
+              "target": "cutoff"
+            }
+          ],
+          "panels": [],
+          "presets": []
+        }
+      }
+    ],
+    "wires": [
+      {
+        "id": 3,
+        "from": {
+          "node": 1,
+          "key": "out"
+        },
+        "to": {
+          "node": 2,
+          "key": "in"
+        },
+        "amount": 0.5
+      },
+      {
+        "id": 4,
+        "from": {
+          "key": "notes"
+        },
+        "to": {
+          "node": 1,
+          "key": "notes"
+        },
+        "amount": 1.0
+      }
+    ],
+    "ports": [
+      {
+        "key": "notes",
+        "domain": "event",
+        "dir": "in",
+        "channels": 1
+      }
+    ],
+    "exposed": [
+      {
+        "key": "cutoff",
+        "name": "CUTOFF",
+        "node": 2,
+        "target": "cutoff"
+      }
+    ],
+    "panels": [
+      {
+        "id": 5,
+        "name": "Main",
+        "schema": 1,
+        "bindings": [
+          {
+            "control": "knob",
+            "exposed": "cutoff"
+          }
+        ],
+        "blob": {
+          "layout": [
+            [
+              1,
+              2.5
+            ],
+            "x",
+            null,
+            true
+          ]
+        }
+      }
+    ],
+    "presets": [
+      {
+        "id": 6,
+        "name": "Init",
+        "values": {
+          "cutoff": 0.25
+        }
+      }
+    ],
+    "origin": {
+      "kind": "purloom.basic-synth",
+      "version": 1
+    }
+  },
+  "renames": [
+    {
+      "from_version": 1,
+      "def": 7,
+      "from": "pitch",
+      "to": "tune"
+    },
+    {
+      "from_version": 1,
+      "def": 2,
+      "from": "freq",
+      "to": "cutoff"
+    }
+  ]
+}
