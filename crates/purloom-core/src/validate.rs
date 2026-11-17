@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::index::Placed;
+use crate::lanes::{check_project_lane_counts, validate_lanes};
 use crate::model::{
     check_unique_paths, validate_asset, validate_loop_range, validate_preferred_rate,
     validate_track_contents, within_cap, RateViews,
@@ -43,6 +44,7 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         InvariantViolation::ClipCount,
     )?;
     check_project_note_counts(project)?;
+    check_project_lane_counts(project)?;
     let mut entries = Vec::new();
     for track in &project.tracks {
         for device in &track.devices {
@@ -58,7 +60,8 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         .chain(project.clips.values().map(|clip| clip.id.0))
         .chain(project.note_clips.values().flat_map(|clip| {
             std::iter::once(clip.id.0).chain(clip.notes.iter().map(|note| note.id.0))
-        }));
+        }))
+        .chain(project.lanes.values().map(|lane| lane.id.0));
     check_ids(ids, project.next_id)?;
     if nested_count(&entries) > MAX_NODES_PER_PROJECT {
         return Err(Error::LimitExceeded("nodes per project"));
@@ -86,7 +89,8 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
             end: end.0,
         });
     }
-    validate_note_clips(project)
+    validate_note_clips(project)?;
+    validate_lanes(project)
 }
 
 /// Checks every invariant a loaded project meets, then that the clip indexes and asset counts match the clips.
@@ -103,11 +107,13 @@ mod tests {
 
     use super::*;
     use crate::index::TrackIndex;
+    use crate::lanes::Lane;
     use crate::notes::{NewNote, NoteClip};
     use crate::suite_index::IdIndex;
     use crate::{
-        Asset, AssetId, Clip, ClipId, Command, DeviceId, LoopRange, ModuleKind, NoteId, ParamKey,
-        Tick, Track, TrackId, TrackMix, MAX_CLIPS, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS, MAX_TIME,
+        Addr, Asset, AssetId, Clip, ClipId, Command, DeviceId, LaneId, LanePoint, LoopRange,
+        ModuleKind, NoteId, ParamKey, Shape, Target, Tick, Track, TrackId, TrackMix, MAX_CLIPS,
+        MAX_LANES, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS, MAX_TIME,
     };
 
     fn valid() -> Project {
@@ -136,12 +142,26 @@ mod tests {
         let notes = vec![note(0), note(20)];
         project.apply(add).unwrap();
         project.apply(Command::AddNotes { clip, notes }).unwrap();
+        let point = |tick, value| LanePoint {
+            tick: Tick(tick),
+            value,
+            shape: Shape::Linear,
+        };
+        let lane = Command::AddLane {
+            target: Target::Gain(track),
+            points: vec![point(0, 1.0), point(10, 2.0)],
+        };
+        project.apply(lane).unwrap();
         project.next_id += 1_000_000;
         project
     }
 
     fn first_note_clip(project: &mut Project) -> &mut NoteClip {
         project.note_clips.values_mut().next().unwrap()
+    }
+
+    fn first_lane(project: &mut Project) -> &mut Lane {
+        project.lanes.values_mut().next().unwrap()
     }
 
     fn add_asset(project: &mut Project, id: u64, path: &str, sample_rate: u32) {
@@ -170,6 +190,22 @@ mod tests {
     fn a_valid_project_passes() {
         validate_project(&valid()).unwrap();
         validate_project(&Project::new()).unwrap();
+    }
+
+    #[test]
+    fn a_lane_whose_target_is_gone_is_valid_data() {
+        let mut project = valid();
+        let addr = Addr {
+            device: DeviceId(999_999),
+            key: ParamKey::new("x").unwrap(),
+        };
+        first_lane(&mut project).target = Target::Param(addr);
+        first_lane(&mut project).points.truncate(1);
+        first_lane(&mut project).points[0].value = 0.5;
+        validate_project(&project).unwrap();
+        first_lane(&mut project).target = Target::Pan(TrackId(999_999));
+        validate_project(&project).unwrap();
+        assert_eq!(project.dangling_lanes().len(), 1);
     }
 
     #[test]
@@ -219,6 +255,19 @@ mod tests {
             ("note clip cap", |p| (0..=MAX_NOTE_CLIPS as u64).for_each(|i| { let clip = NoteClip { id: ClipId(100_000 + i), ..first_note_clip(p).clone() }; p.note_clips.insert(clip.id, clip); }), "LimitExceeded(\"note clips\")"),
             ("notes per clip", |p| { let note = first_note_clip(p).notes[0]; first_note_clip(p).notes = vec![note; MAX_NOTES_PER_CLIP + 1]; }, "LimitExceeded(\"notes per clip\")"),
             ("notes per project", |p| { let note = first_note_clip(p).notes[0]; (0..21).for_each(|i| { let clip = NoteClip { id: ClipId(200_000 + i), notes: vec![note; MAX_NOTES_PER_CLIP], ..first_note_clip(p).clone() }; p.note_clips.insert(clip.id, clip); }); }, "LimitExceeded(\"notes per project\")"),
+            ("lane id", |p| first_lane(p).id = LaneId(p.tracks[0].id.0), "DuplicateId"),
+            ("lane id too high", |p| { let next = p.next_id; first_lane(p).id = LaneId(next); }, "IdNotBelowNextId"),
+            ("lane tick", |p| first_lane(p).points[0].tick = Tick(-1), "InvariantViolation(LaneTick)"),
+            ("lane tick end", |p| first_lane(p).points[1].tick = Tick(MAX_TIME + 1), "InvariantViolation(LaneTick)"),
+            ("lane order", |p| first_lane(p).points.reverse(), "InvariantViolation(LaneOrder)"),
+            ("lane equal ticks", |p| { let lane = first_lane(p); lane.points[1].tick = lane.points[0].tick; }, "InvariantViolation(LaneOrder)"),
+            ("lane nan", |p| first_lane(p).points[0].value = f64::NAN, "InvariantViolation(MixGain)"),
+            ("lane negative zero", |p| first_lane(p).points[0].value = -0.0, "InvariantViolation(MixGain)"),
+            ("lane gain", |p| first_lane(p).points[1].value = 4.5, "InvariantViolation(MixGain)"),
+            ("lane value for its target", |p| { let lane = first_lane(p); lane.target = Target::Pan(TrackId(1)); }, "InvariantViolation(MixPan)"),
+            ("lane cap", |p| (0..=MAX_LANES as u64).for_each(|i| { let lane = Lane { id: LaneId(200_000 + i), ..first_lane(p).clone() }; p.lanes.insert(lane.id, lane); }), "LimitExceeded(\"lanes\")"),
+            ("lane points cap", |p| { let point = first_lane(p).points[0]; first_lane(p).points = vec![point; 65_537]; }, "LimitExceeded(\"points per lane\")"),
+            ("lane points total", |p| { let points = (0..65_536).map(|tick| LanePoint { tick: Tick(tick), value: 1.0, shape: Shape::Linear }).collect(); let full = Lane { points, ..first_lane(p).clone() }; (0..62).for_each(|i| { p.lanes.insert(LaneId(300_000 + i), Lane { id: LaneId(300_000 + i), ..full.clone() }); }); }, "LimitExceeded(\"points per project\")"),
             ("clip cap", |p| { let clip = *first_clip(p); (0..MAX_CLIPS as u64).for_each(|i| { p.clips.insert(ClipId(100_000 + i), Clip { id: ClipId(100_000 + i), ..clip }); }); }, "InvariantViolation(ClipCount)"),
             ("emptied index", |p| { let track = p.tracks[0].id; p.index.insert(track, TrackIndex::default()); }, "InvariantViolation(IndexMismatch)"),
             ("reference counts", |p| p.asset_refs.clear(), "InvariantViolation(IndexMismatch)"),

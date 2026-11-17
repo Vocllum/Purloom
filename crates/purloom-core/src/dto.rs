@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::lanes_dto::{
+    build_lanes, check_lane_dto_counts, lane_dtos, lane_ids, prune_lanes, LaneDto,
+};
 use crate::model::{
     validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
 };
@@ -36,6 +39,8 @@ pub(crate) struct FileV1 {
     pub(crate) clips: Vec<ClipDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) note_clips: Vec<NoteClipDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) lanes: Vec<LaneDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,7 +130,7 @@ pub(crate) struct ClipDto {
     pub(crate) source_frames: i64,
 }
 
-const ROOT_KEYS: [&str; 12] = [
+const ROOT_KEYS: [&str; 13] = [
     "format",
     "version",
     "min_reader",
@@ -138,6 +143,7 @@ const ROOT_KEYS: [&str; 12] = [
     "tracks",
     "clips",
     "note_clips",
+    "lanes",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -225,6 +231,7 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
     }
     prune_all(root.get_mut("clips"), &CLIP_KEYS);
     prune_note_clips(root.get_mut("note_clips"));
+    prune_lanes(root.get_mut("lanes"));
 }
 
 impl FileV1 {
@@ -276,6 +283,7 @@ impl FileV1 {
                 })
                 .collect(),
             note_clips: note_clip_dtos(project),
+            lanes: lane_dtos(project),
         }
     }
 
@@ -296,6 +304,7 @@ impl FileV1 {
         within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
         check_file_limits(&self.tracks)?;
         check_note_dto_counts(&self.note_clips)?;
+        check_lane_dto_counts(&self.lanes)?;
         check_file_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
@@ -353,6 +362,7 @@ impl FileV1 {
             tracks,
             clips,
             note_clips: build_note_clips(self.note_clips),
+            lanes: build_lanes(self.lanes)?,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -379,7 +389,8 @@ fn check_file_ids(file: &FileV1) -> Result<()> {
                 .flat_map(|track| track.devices.iter().map(|device| device.id)),
         )
         .chain(file.clips.iter().map(|clip| clip.id))
-        .chain(note_ids(&file.note_clips));
+        .chain(note_ids(&file.note_clips))
+        .chain(lane_ids(&file.lanes));
     check_ids(ids, file.next_id)
 }
 
@@ -505,12 +516,13 @@ pub(crate) fn build_device_at(dto: DeviceDto, level: usize) -> Result<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes_dto::{LANE_KEYS, PARAM_TARGET_KEYS, POINT_COLUMNS, TARGET_KEYS};
     use crate::notes_dto::{NOTE_CLIP_KEYS, NOTE_COLUMNS};
     use crate::suite_dto::{
         BINDING_KEYS, END_KEYS, EXPOSED_KEYS, ORIGIN_KEYS, PANEL_KEYS, PORT_KEYS, PRESET_KEYS,
         SUITE_KEYS, WIRE_KEYS,
     };
-    use crate::{Command, NewNote};
+    use crate::{Addr, Command, LanePoint, NewNote, Shape, Target};
 
     fn sample() -> Value {
         let mut project = Project::new();
@@ -519,7 +531,7 @@ mod tests {
             .unwrap();
         let track = project.add_track("T").unwrap();
         project.add_clip(track, asset, Tick(0), 0, 10).unwrap();
-        project
+        let device = project
             .add_device(
                 track,
                 0,
@@ -536,6 +548,15 @@ mod tests {
             key: 60,
             velocity: 100,
         };
+        let point = LanePoint {
+            tick: Tick(0),
+            value: 0.5,
+            shape: Shape::Linear,
+        };
+        let addr = Addr {
+            device,
+            key: ParamKey::new("level").unwrap(),
+        };
         for command in [
             Command::AddNoteClip {
                 track,
@@ -545,6 +566,18 @@ mod tests {
             Command::AddNotes {
                 clip: note_clip,
                 notes: vec![first_note],
+            },
+            Command::AddLane {
+                target: Target::Param(addr),
+                points: vec![point],
+            },
+            Command::AddLane {
+                target: Target::Gain(track),
+                points: vec![point],
+            },
+            Command::AddLane {
+                target: Target::Pan(track),
+                points: vec![point],
             },
         ] {
             project.apply(command).unwrap();
@@ -630,6 +663,14 @@ mod tests {
         expect(&value["note_clips"][0], &NOTE_CLIP_KEYS);
         let row = value["note_clips"][0]["notes"][0].as_array().unwrap();
         assert_eq!(row.len(), NOTE_COLUMNS);
+        expect(&value["lanes"][0], &LANE_KEYS);
+        let kinds: Vec<&str> = (0..3)
+            .map(|lane| keys(&value["lanes"][lane]["target"])[0])
+            .collect();
+        assert_eq!(kinds, TARGET_KEYS);
+        expect(&value["lanes"][0]["target"]["param"], &PARAM_TARGET_KEYS);
+        let row = value["lanes"][0]["points"][0].as_array().unwrap();
+        assert_eq!(row.len(), POINT_COLUMNS);
     }
 
     fn suite_sample() -> Value {
@@ -736,6 +777,11 @@ mod tests {
         value["clips"][0]["extra"] = extra.clone();
         value["note_clips"][0]["extra"] = extra.clone();
         let row = value["note_clips"][0]["notes"][0].as_array_mut().unwrap();
+        row.extend([extra.clone(), extra.clone()]);
+        value["lanes"][0]["extra"] = extra.clone();
+        value["lanes"][0]["target"]["extra"] = extra.clone();
+        value["lanes"][0]["target"]["param"]["extra"] = extra.clone();
+        let row = value["lanes"][0]["points"][0].as_array_mut().unwrap();
         row.extend([extra.clone(), extra]);
         prune_unknown_fields(&mut value);
         assert_eq!(value, original);

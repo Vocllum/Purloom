@@ -11,6 +11,7 @@ use purloom_core::{
     PortDir, PortDomain, Preset, PresetId, Project, Suite, SuiteInit, SuitePort, SuiteRef, Target,
     Tempo, TempoMap, Tick, Track, TrackId, TrackMix, Wire, WireId,
 };
+use purloom_core::{DanglingLane, Lane, LaneId, LanePoint, Shape};
 
 macro_rules! implements {
     ($type:ty: $($bound:tt)+) => {{
@@ -74,6 +75,11 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         ParamKey,
         EditCommand,
         LoopRange,
+        Lane,
+        LaneId,
+        LanePoint,
+        Shape,
+        DanglingLane,
     );
 }
 

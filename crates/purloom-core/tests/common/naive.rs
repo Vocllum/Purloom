@@ -597,6 +597,10 @@ impl Model {
             | Command::SetNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
+            | Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }
             | Command::RemovePanel { .. } => {
                 unreachable!("the suite commands are modelled in tests/suite_stream.rs")
             }
@@ -1195,6 +1199,10 @@ impl Model {
             | Command::SetNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
+            | Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }
             | Command::RemovePanel { .. } => return None,
         }
         Some(())

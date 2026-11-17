@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::changes::ChangeSet;
+use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value};
 use crate::notes::{NewNote, Note, NoteClip};
 use crate::replace::Instance;
 use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
-    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange,
-    MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, TempoMap, Tick, Track,
-    TrackId, TrackMix, WireId,
+    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
+    LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, Target, TempoMap,
+    Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +189,22 @@ pub enum Command {
         clip: ClipId,
         notes: Vec<NewNote>,
     },
+    AddLane {
+        target: Target,
+        points: Vec<LanePoint>,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    EditLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -356,6 +374,21 @@ pub(crate) enum Edit {
     ReplaceNotes {
         clip: ClipId,
         notes: Vec<Note>,
+    },
+    RestoreLane {
+        lane: Lane,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    SpliceLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
     },
 }
 
@@ -587,6 +620,10 @@ impl Edit {
             | Self::RestoreNotes { .. }
             | Self::RemoveNotes { .. }
             | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            Self::RestoreLane { .. }
+            | Self::RemoveLane { .. }
+            | Self::RetargetLane { .. }
+            | Self::SpliceLane { .. } => project.apply_lane_edit(self, false)?,
         })
     }
 }
@@ -908,6 +945,10 @@ impl Project {
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            command @ (Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }) => self.apply_lane_command(command)?,
             Command::DuplicateDevice { .. } | Command::Batch(_) => {
                 unreachable!("batches and duplicates are expanded by apply")
             }

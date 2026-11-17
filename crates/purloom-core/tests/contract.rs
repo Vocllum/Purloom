@@ -184,3 +184,72 @@ fn the_note_entry_points_commands_and_errors_have_the_contract_shapes() {
     let _ = [Error::MissingNoteClip(ClipId(1)), Error::MissingNote(NoteId(1))];
     let _ = InvariantViolation::NoteOrder;
 }
+
+#[test]
+fn the_lane_entry_points_types_commands_errors_and_limits_have_the_contract_shapes() {
+    let _: fn(&Project) -> &BTreeMap<LaneId, Lane> = Project::lanes;
+    let _: fn(&Project, LaneId) -> Option<&Lane> = Project::lane;
+    let _: fn(&Project) -> Vec<DanglingLane> = Project::dangling_lanes;
+    let _: fn(&Project, LaneId) -> Option<Target> = Project::lane_leaf;
+    let _: fn(&Lane) -> &[LanePoint] = Lane::points;
+    let _: fn(&Lane, Tick) -> Option<f64> = Lane::value_at;
+    let point = LanePoint {
+        tick: Tick(0),
+        value: 0.5,
+        shape: Shape::Linear,
+    };
+    let LanePoint { tick, value, shape } = point;
+    let _: (Tick, f64, Shape, Shape) = (tick, value, shape, Shape::Hold);
+    let DanglingLane { lane, target } = DanglingLane {
+        lane: LaneId(1),
+        target: Target::Gain(TrackId(1)),
+    };
+    let _: (LaneId, Target) = (lane, target);
+    let mut project = Project::new();
+    project
+        .apply(Command::AddTrack { name: "t".into() })
+        .unwrap();
+    project
+        .apply(Command::AddLane {
+            target: Target::Gain(TrackId(1)),
+            points: vec![point],
+        })
+        .unwrap();
+    let lane = &project.lanes()[&LaneId(2)];
+    let _: (LaneId, &Target, &[LanePoint]) = (lane.id, &lane.target, lane.points());
+    assert_eq!(
+        project.lanes_of_target(&Target::Gain(TrackId(1))).count(),
+        1
+    );
+    let _ = [
+        Command::AddLane {
+            target: Target::Pan(TrackId(1)),
+            points: vec![point],
+        },
+        Command::RemoveLane { id: LaneId(1) },
+        Command::RetargetLane {
+            id: LaneId(1),
+            target: Target::Gain(TrackId(1)),
+        },
+        Command::EditLane {
+            id: LaneId(1),
+            remove: 0..1,
+            insert: vec![point],
+        },
+    ];
+    let _ = Error::MissingLane(LaneId(1));
+    let _ = [
+        InvariantViolation::LaneTick,
+        InvariantViolation::LaneOrder,
+        InvariantViolation::LaneShape,
+    ];
+    assert_eq!(
+        (MAX_LANES, MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT),
+        (16_384, 65_536, 4_000_000)
+    );
+    assert!(!ChangeSet {
+        lanes: BTreeSet::from([LaneId(2)]),
+        ..ChangeSet::default()
+    }
+    .is_empty());
+}

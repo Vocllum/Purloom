@@ -171,6 +171,17 @@ impl Edit {
                     out.notes.insert(*clip);
                 }
             }
+            Self::RestoreLane { lane } => {
+                out.lanes.insert(lane.id);
+            }
+            Self::RemoveLane { id } => {
+                out.lanes.insert(*id);
+            }
+            Self::RetargetLane { id, .. } | Self::SpliceLane { id, .. } => {
+                if self != before {
+                    out.lanes.insert(*id);
+                }
+            }
             Self::SetDeviceParam { id, key, value } => match (before, value) {
                 (Self::SetDeviceParam { value: old, .. }, value) if old == value => {}
                 (_, Some(value)) => out.params.push((
@@ -232,6 +243,7 @@ impl Edit {
             },
             Self::RestoreNoteClip { clip } => vec![clip.id.0],
             Self::RestoreNotes { notes, .. } => sorted_ids(notes.iter()),
+            Self::RestoreLane { lane } => vec![lane.id.0],
             Self::ReplaceNotes { notes, .. } => match before {
                 Self::ReplaceNotes { notes: old, .. } => {
                     let known: BTreeSet<NoteId> = old.iter().map(|note| note.id).collect();
@@ -247,6 +259,9 @@ impl Edit {
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }
             | Self::RemoveNotes { .. }
+            | Self::RemoveLane { .. }
+            | Self::RetargetLane { .. }
+            | Self::SpliceLane { .. }
             | Self::RemoveTrack { .. }
             | Self::RenameTrack { .. }
             | Self::MoveTrack { .. }

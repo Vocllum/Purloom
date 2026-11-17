@@ -4,9 +4,10 @@ use std::mem::{size_of, size_of_val};
 use serde_json::Value;
 
 use crate::command::{Edit, Step};
+use crate::lanes::Lane;
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
-use crate::{Device, ModuleKind, Note, NoteId, ParamKey, Tempo, Tick, Track};
+use crate::{Device, LanePoint, ModuleKind, Note, NoteId, ParamKey, Target, Tempo, Tick, Track};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
 
@@ -88,6 +89,17 @@ fn exposed_bytes(exposed: &Exposed) -> usize {
         + exposed.target.as_str().len()
 }
 
+fn target_bytes(target: &Target) -> usize {
+    match target {
+        Target::Param(addr) => addr.key.as_str().len(),
+        Target::Gain(_) | Target::Pan(_) => 0,
+    }
+}
+
+fn lane_bytes(lane: &Lane) -> usize {
+    lane.points.capacity() * size_of::<LanePoint>() + target_bytes(&lane.target)
+}
+
 fn track_bytes(track: &Track) -> usize {
     let devices: usize = track.devices.iter().map(device_bytes).sum();
     track.name.len() + track.devices.capacity() * size_of::<Device>() + devices
@@ -131,7 +143,11 @@ impl Edit {
                 notes.capacity() * size_of::<Note>()
             }
             Self::RemoveNotes { ids, .. } => ids.capacity() * size_of::<NoteId>(),
-            Self::RemoveNoteClip { .. }
+            Self::RestoreLane { lane } => lane_bytes(lane),
+            Self::RetargetLane { target, .. } => target_bytes(target),
+            Self::SpliceLane { insert, .. } => insert.capacity() * size_of::<LanePoint>(),
+            Self::RemoveLane { .. }
+            | Self::RemoveNoteClip { .. }
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }
             | Self::RemoveTrack { .. }

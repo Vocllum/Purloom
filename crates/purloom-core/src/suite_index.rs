@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::suite::{Dangling, DanglingItem, Suite};
 use crate::suite_check::validate_device_at;
 use crate::{
-    Addr, AssetId, ClipId, Device, DeviceId, Error, InvariantViolation, ParamKey, Project, Result,
-    Track, TrackId, MAX_NESTING, MAX_NODES_PER_PROJECT,
+    Addr, AssetId, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId, ParamKey, Project,
+    Result, Track, TrackId, MAX_NESTING, MAX_NODES_PER_PROJECT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +261,7 @@ impl Project {
     pub(crate) fn id_in_use(&self, id: u64) -> bool {
         self.clips.contains_key(&ClipId(id))
             || self.note_clips.contains_key(&ClipId(id))
+            || self.lanes.contains_key(&LaneId(id))
             || self.assets.contains_key(&AssetId(id))
             || self.index.contains_key(&TrackId(id))
             || self.ids.slot(id).is_some()

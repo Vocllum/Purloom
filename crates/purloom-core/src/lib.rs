@@ -9,6 +9,9 @@ mod error;
 mod history;
 mod ids;
 mod index;
+mod lanes;
+mod lanes_dto;
+mod lanes_ops;
 mod limits;
 mod migrate;
 mod model;
@@ -37,6 +40,7 @@ pub use diagnostics::IndexStats;
 pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use ids::{Addr, LaneId, NoteId, PanelId, PresetId, Target, WireId};
+pub use lanes::{DanglingLane, Lane, LanePoint, Shape};
 pub use limits::{
     DEFAULT_HISTORY_BYTES, DEFAULT_HISTORY_ENTRIES, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS,
     MAX_CLIPS, MAX_COMPONENT_BYTES, MAX_DEVICES_PER_TRACK, MAX_GAIN, MAX_LANES,
