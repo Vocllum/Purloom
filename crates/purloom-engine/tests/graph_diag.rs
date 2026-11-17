@@ -208,7 +208,7 @@ fn a_wire_between_different_physical_units_warns_and_still_connects() {
 }
 
 #[test]
-fn a_voice_scoped_module_is_a_region_conflict_until_voices_exist() {
+fn a_voice_region_without_notes_adds_nothing_and_is_no_conflict() {
     let graph = flat(
         vec![node(1, "test.voice"), node(bits(0.5), "test.const")],
         vec![
@@ -216,7 +216,7 @@ fn a_voice_scoped_module_is_a_region_conflict_until_voices_exist() {
             wire(2, (Some(bits(0.5)), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
         ],
     );
-    assert_eq!(diagnose(&graph), [GraphDiag::RegionConflict { node: 1 }]);
+    assert_eq!(diagnose(&graph), []);
     assert!(render(&graph, &silence(32), 32).iter().all(|s| s[0] == 0.5));
 }
 
