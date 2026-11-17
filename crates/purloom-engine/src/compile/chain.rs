@@ -8,6 +8,16 @@ pub(super) struct Chain {
     pub tail: u64,
 }
 
+pub(super) fn needs_chain(track: &Track, registry: &ModuleRegistry) -> bool {
+    track.devices.iter().any(|device| {
+        let (kind, version) = (device.kind.as_str(), device.module_version);
+        device.enabled
+            && device.inner.is_none()
+            && registry.module(kind, version).is_none()
+            && registry.get(kind, version).is_some()
+    })
+}
+
 pub(super) fn build(
     track: &Track,
     registry: &ModuleRegistry,

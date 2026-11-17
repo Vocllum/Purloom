@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use purloom_core::{AssetId, DeviceId, Project, TrackId};
+use purloom_core::{AssetId, Project, TrackId};
 
 use crate::mix::audible;
 use crate::{Diagnostic, Severity, Subject};
@@ -14,10 +14,6 @@ pub fn audible_errors<'a>(project: &Project, diagnostics: &'a [Diagnostic]) -> V
         .filter(|track| audible(any_solo, track.mix.solo, track.mix.mute))
         .collect();
     let tracks: BTreeSet<TrackId> = heard.iter().map(|track| track.id).collect();
-    let devices: BTreeSet<DeviceId> = heard
-        .iter()
-        .flat_map(|track| track.devices.iter().map(|device| device.id))
-        .collect();
     let assets: BTreeSet<AssetId> = project
         .clips()
         .values()
@@ -35,7 +31,9 @@ pub fn audible_errors<'a>(project: &Project, diagnostics: &'a [Diagnostic]) -> V
                         .get(&id)
                         .is_some_and(|clip| tracks.contains(&clip.track)),
                     Subject::Asset(id) => assets.contains(&id),
-                    Subject::Device(id) => devices.contains(&id),
+                    Subject::Device(id) => project
+                        .owner_track(id)
+                        .is_some_and(|track| tracks.contains(&track)),
                 }
         })
         .collect()

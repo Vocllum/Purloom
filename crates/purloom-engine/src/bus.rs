@@ -1,7 +1,10 @@
 use purloom_audio_io::Pcm;
 
+use crate::graph::RunAt;
 use crate::plan::{PlanBus, PlanClip, PlanError, MAX_OVERLAP, MAX_PLAN_FRAMES};
 use crate::processor::ProcessStats;
+
+const FLUSH_BELOW: f32 = 1e-30;
 
 /// Which clips of one bus sound at each frame, as a pure function of the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,11 +176,11 @@ impl BusState {
     }
 }
 
-/// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × MAX_OVERLAP.
+/// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES).
 pub(crate) fn render(
     bus: &mut PlanBus,
     state: &mut BusState,
-    position: Option<i64>,
+    at: RunAt<'_>,
     out: &mut [f32],
     left: &mut [f32],
     right: &mut [f32],
@@ -185,13 +188,28 @@ pub(crate) fn render(
 ) {
     left.fill(0.0);
     right.fill(0.0);
-    if let Some(position) = position {
-        sum_clips(bus, position, left, right, stats);
+    if at.playing {
+        sum_clips(bus, at.timeline, left, right, stats);
     }
-    for effect in &mut bus.chain {
-        effect.process(left, right);
+    match bus.graph.as_deref_mut() {
+        Some(graph) => graph.run(at, &[], left, right),
+        None => {
+            for effect in &mut bus.chain {
+                effect.process(left, right);
+                flush(left);
+                flush(right);
+            }
+        }
     }
     state.accumulate(out, left, right);
+}
+
+fn flush(samples: &mut [f32]) {
+    for sample in samples {
+        if sample.abs() < FLUSH_BELOW {
+            *sample = 0.0;
+        }
+    }
 }
 
 fn sum_clips(

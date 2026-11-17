@@ -3,6 +3,7 @@ use std::f32::consts::FRAC_PI_4;
 use rtrb::{Consumer, Producer, PushError};
 
 use crate::bus;
+use crate::graph::RunAt;
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::MAX_PLAN_FRAMES;
 use crate::transport::Transport;
@@ -43,6 +44,8 @@ pub struct Processor {
     stats: ProcessStats,
     notes_started: u64,
     position: i64,
+    grid: i64,
+    restart: bool,
     playing: bool,
     looping: Option<LoopRange>,
 }
@@ -68,6 +71,8 @@ impl Processor {
             stats: ProcessStats::default(),
             notes_started: 0,
             position: 0,
+            grid: 0,
+            restart: false,
             playing: false,
             looping: None,
         }
@@ -90,7 +95,10 @@ impl Processor {
     }
 
     pub fn stats(&self) -> ProcessStats {
-        self.stats
+        ProcessStats {
+            sanitized: self.stats.sanitized.saturating_add(healed(&self.plan)),
+            ..self.stats
+        }
     }
 
     /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
@@ -102,7 +110,7 @@ impl Processor {
     pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
         // Real-time: runs on the audio thread. No allocation, locks or frees; plans are moved
         // to the retire queue instead of dropped, and work is bounded by voices × frames plus
-        // buses × frames × MAX_OVERLAP.
+        // buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES).
         self.apply_commands();
         out.fill(0.0);
         let frames = out.len() / 2;
@@ -133,6 +141,7 @@ impl Processor {
             self.mix_buses(block);
             sanitise(block, &mut self.stats);
             done += span;
+            self.grid = self.grid.saturating_add(span as i64);
             if self.playing {
                 self.advance(span);
             }
@@ -144,12 +153,25 @@ impl Processor {
 
     fn mix_buses(&mut self, block: &mut [f32]) {
         let frames = block.len() / 2;
-        let position = self.playing.then_some(self.position);
+        let anchor_end = match self.looping {
+            Some(range) if self.playing && self.position < range.end => {
+                self.grid.saturating_add(range.end - self.position)
+            }
+            _ => i64::MAX,
+        };
         let plan = &mut *self.plan;
+        let at = RunAt {
+            frame: self.grid,
+            timeline: self.position,
+            playing: self.playing,
+            restart: std::mem::take(&mut self.restart),
+            anchor_end,
+            beats: &plan.beats,
+        };
         let left = &mut self.scratch_left[..frames];
         let right = &mut self.scratch_right[..frames];
         for (bus, state) in plan.buses.iter_mut().zip(plan.bus_state.iter_mut()) {
-            bus::render(bus, state, position, block, left, right, &mut self.stats);
+            bus::render(bus, state, at, block, left, right, &mut self.stats);
         }
     }
 
@@ -159,15 +181,19 @@ impl Processor {
             Transport::Play => {
                 self.playing = true;
                 self.rewind_cursors();
+                self.anchor();
             }
             Transport::Stop => {
                 self.playing = false;
                 self.release_all();
+                self.release_graphs();
             }
             Transport::Seek(frame) => {
                 self.position = frame.clamp(0, MAX_PLAN_FRAMES);
                 self.rewind_cursors();
                 self.release_all();
+                self.release_graphs();
+                self.anchor();
             }
         }
     }
@@ -182,6 +208,7 @@ impl Processor {
                 Command::Swap(mut plan) => {
                     plan.inherit_from(&self.plan, self.fade_frames);
                     let replaced = std::mem::replace(&mut self.plan, plan);
+                    self.stats.sanitized = self.stats.sanitized.saturating_add(healed(&replaced));
                     self.rewind_cursors();
                     if let Err(PushError::Full(replaced)) = self.retired.push(replaced) {
                         // Real-time: never free on the audio thread. Engine admits at most as many
@@ -199,6 +226,8 @@ impl Processor {
             if self.position == range.end {
                 self.position = range.start;
                 self.rewind_cursors();
+                self.release_graphs();
+                self.anchor();
             }
         }
     }
@@ -215,6 +244,19 @@ impl Processor {
         for voice in &mut self.voices {
             voice.release();
         }
+    }
+
+    fn release_graphs(&mut self) {
+        for bus in self.plan.buses.iter_mut() {
+            if let Some(graph) = bus.graph.as_deref_mut() {
+                graph.release_all();
+            }
+        }
+    }
+
+    fn anchor(&mut self) {
+        self.grid = self.position;
+        self.restart = true;
     }
 
     fn trigger_due_notes(&mut self) {
@@ -303,6 +345,11 @@ impl Processor {
         }
         (next - self.position).max(1) as usize
     }
+}
+
+fn healed(plan: &RenderPlan) -> u64 {
+    let graphs = plan.buses.iter().filter_map(|bus| bus.graph.as_deref());
+    graphs.fold(0, |sum, graph| sum.saturating_add(graph.stats().sanitized))
 }
 
 fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {

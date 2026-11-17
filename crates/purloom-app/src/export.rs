@@ -6,8 +6,8 @@ use purloom_audio_io::{AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project};
 use purloom_engine::{
     audible_errors, compile, export_project, prepare_assets, Diagnostic, DiagnosticKind,
-    ExportError, ExportRate, ExportReport, ExportSettings, ModuleRegistry, Severity, Subject,
-    EXPORT_RATES,
+    ExportError, ExportRate, ExportReport, ExportSettings, GraphDiag, ModuleRegistry, Severity,
+    Subject, EXPORT_RATES,
 };
 
 pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--allow-unavailable]";
@@ -311,8 +311,42 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
         DiagnosticKind::OverlapDepthExceeded => "too many clips overlap on the track".to_owned(),
         DiagnosticKind::UnknownModule => "unknown device module or version, bypassed".to_owned(),
         DiagnosticKind::UnknownParam(key) => format!("unknown parameter {key:?} ignored"),
+        DiagnosticKind::Graph(diag) => graph_problem(diag),
+        DiagnosticKind::TooDeep => {
+            "devices are nested too deeply, the inner ones are skipped".to_owned()
+        }
+        DiagnosticKind::DanglingTarget => {
+            "a parameter that a panel, preset or lane points at no longer exists".to_owned()
+        }
+        DiagnosticKind::LaneConflict => {
+            "two automation lanes drive one parameter, the lower id wins".to_owned()
+        }
     };
     format!("{subject}: {problem}")
+}
+
+fn graph_problem(diag: &GraphDiag) -> String {
+    match diag {
+        GraphDiag::UnknownModule(node) => format!("node #{node} is an unknown module, skipped"),
+        GraphDiag::UnknownKey { node, key } => {
+            format!("node #{node} has no port or parameter {key:?}")
+        }
+        GraphDiag::BadWire { wire, error } => format!("wire #{wire} cannot connect: {error:?}"),
+        GraphDiag::UnitMismatch { wire } => format!("wire #{wire} joins different units"),
+        GraphDiag::VoiceIntoGlobal { wire } => {
+            format!("wire #{wire} leaves a voice region except through a voice sum, skipped")
+        }
+        GraphDiag::RegionConflict { node } => {
+            format!("node #{node} would join two voice regions, skipped")
+        }
+        GraphDiag::Cycle(nodes) => format!("nodes {nodes:?} form a cycle, skipped"),
+        GraphDiag::FanIn { node, key } => {
+            format!("too many wires into {key:?} of node #{node}, the first ones are kept")
+        }
+        GraphDiag::TooLarge(reason) => {
+            format!("the device graph is too large ({reason}), bypassed")
+        }
+    }
 }
 
 struct PendingFile {
@@ -375,6 +409,80 @@ impl Drop for PendingFile {
         self.writer.take();
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_core::{Project, TrackId};
+    use purloom_engine::{Diagnostic, DiagnosticKind, GraphDiag, Subject};
+
+    use super::describe;
+
+    fn said(kind: DiagnosticKind) -> String {
+        let diagnostic = Diagnostic::new(Subject::Track(TrackId(7)), kind);
+        describe(&Project::new(), &diagnostic)
+    }
+
+    #[test]
+    fn the_graph_diagnostics_are_told_in_words() {
+        let key = || "freq".to_owned();
+        let graph = DiagnosticKind::Graph;
+        let cases = [
+            (
+                DiagnosticKind::TooDeep,
+                "devices are nested too deeply, the inner ones are skipped",
+            ),
+            (
+                DiagnosticKind::DanglingTarget,
+                "a parameter that a panel, preset or lane points at no longer exists",
+            ),
+            (
+                DiagnosticKind::LaneConflict,
+                "two automation lanes drive one parameter, the lower id wins",
+            ),
+            (
+                graph(GraphDiag::UnknownModule(3)),
+                "node #3 is an unknown module, skipped",
+            ),
+            (
+                graph(GraphDiag::UnknownKey {
+                    node: 3,
+                    key: key(),
+                }),
+                "node #3 has no port or parameter \"freq\"",
+            ),
+            (
+                graph(GraphDiag::UnitMismatch { wire: 4 }),
+                "wire #4 joins different units",
+            ),
+            (
+                graph(GraphDiag::VoiceIntoGlobal { wire: 4 }),
+                "wire #4 leaves a voice region except through a voice sum, skipped",
+            ),
+            (
+                graph(GraphDiag::RegionConflict { node: 3 }),
+                "node #3 would join two voice regions, skipped",
+            ),
+            (
+                graph(GraphDiag::Cycle(vec![3, 4])),
+                "nodes [3, 4] form a cycle, skipped",
+            ),
+            (
+                graph(GraphDiag::FanIn {
+                    node: 3,
+                    key: key(),
+                }),
+                "too many wires into \"freq\" of node #3, the first ones are kept",
+            ),
+            (
+                graph(GraphDiag::TooLarge("project")),
+                "the device graph is too large (project), bypassed",
+            ),
+        ];
+        for (kind, text) in cases {
+            assert_eq!(said(kind), format!("track #7: {text}"));
         }
     }
 }

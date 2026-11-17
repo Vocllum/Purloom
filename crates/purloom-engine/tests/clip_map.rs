@@ -257,12 +257,11 @@ fn a_bus_whose_map_belongs_to_other_clips_is_refused() {
     let pcm = silent_mono(40);
     let clips: Box<[PlanClip]> = vec![clip(&pcm, 0, 0, 10), clip(&pcm, 20, 0, 10)].into();
     let other = [clip(&pcm, 0, 0, 10), clip(&pcm, 21, 0, 10)];
-    let literal = |clips: Box<[PlanClip]>, map: ClipMap| PlanBus {
-        id: 1,
-        clips,
-        map,
-        chain: Vec::new(),
-        target: [1.0, 1.0],
+    let literal = |clips: Box<[PlanClip]>, map: ClipMap| {
+        let mut bus = PlanBus::new(1, Vec::new(), Vec::new(), [1.0, 1.0]).unwrap();
+        bus.clips = clips;
+        bus.map = map;
+        bus
     };
     let good = literal(clips.clone(), map_of(&clips).unwrap());
     assert!(RenderPlan::empty().with_buses(RATE, vec![good]).is_ok());
@@ -281,12 +280,10 @@ fn a_bus_whose_map_belongs_to_other_clips_is_refused() {
 #[test]
 fn a_literal_bus_cannot_smuggle_in_clips_that_the_map_would_refuse() {
     let pcm = silent_mono(40);
-    let literal = |clips: Vec<PlanClip>| PlanBus {
-        id: 1,
-        clips: clips.into(),
-        map: map_of(&[]).unwrap(),
-        chain: Vec::new(),
-        target: [1.0, 1.0],
+    let literal = |clips: Vec<PlanClip>| {
+        let mut bus = PlanBus::new(1, Vec::new(), Vec::new(), [1.0, 1.0]).unwrap();
+        bus.clips = clips.into();
+        bus
     };
     let too_deep: Vec<PlanClip> = (0..17).map(|_| clip(&pcm, 0, 0, 10)).collect();
     assert_eq!(

@@ -7,8 +7,8 @@ use purloom_audio_io::{resampled_frames, AssetFailure, AssetStore, Pcm};
 use purloom_core::{AssetId, Clip, Command, Project, Tempo, TempoMap, Tick, TrackId};
 use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    audible, compile, prepare_assets, Compiled, Diagnostic, DiagnosticKind, Severity, Subject,
-    MAX_OVERLAP, MAX_PLAN_FRAMES,
+    audible, compile, prepare_assets, Compiled, Diagnostic, DiagnosticKind, GraphDiag, Severity,
+    Subject, MAX_OVERLAP, MAX_PLAN_FRAMES,
 };
 
 const RATES: [u32; 8] = [
@@ -324,10 +324,17 @@ fn severity_of(kind: &DiagnosticKind) -> Severity {
         DiagnosticKind::AssetUnavailable(_)
         | DiagnosticKind::ClipOutOfRange
         | DiagnosticKind::OverlapDepthExceeded
-        | DiagnosticKind::UnknownModule => Severity::Error,
+        | DiagnosticKind::UnknownModule
+        | DiagnosticKind::TooDeep => Severity::Error,
         DiagnosticKind::ChannelsDropped
         | DiagnosticKind::ClipTooShort
-        | DiagnosticKind::UnknownParam(_) => Severity::Warning,
+        | DiagnosticKind::UnknownParam(_)
+        | DiagnosticKind::DanglingTarget
+        | DiagnosticKind::LaneConflict => Severity::Warning,
+        DiagnosticKind::Graph(
+            GraphDiag::UnknownKey { .. } | GraphDiag::UnitMismatch { .. } | GraphDiag::FanIn { .. },
+        ) => Severity::Warning,
+        DiagnosticKind::Graph(_) => Severity::Error,
     }
 }
 

@@ -185,13 +185,8 @@ fn bus_multipliers_must_be_finite_and_not_negative() {
     for target in [[0.0, 0.0], [-0.0, -0.0], [f32::MAX, f32::MAX], [4.0, 0.5]] {
         assert!(make(target).is_ok(), "{target:?}");
     }
-    let literal = PlanBus {
-        id: 1,
-        clips: Box::new([]),
-        map: purloom_engine::ClipMap::build(&[]).unwrap(),
-        chain: Vec::new(),
-        target: [f32::NAN, 1.0],
-    };
+    let mut literal = PlanBus::new(1, Vec::new(), Vec::new(), [1.0, 1.0]).unwrap();
+    literal.target = [f32::NAN, 1.0];
     assert_eq!(
         RenderPlan::empty().with_buses(RATE, vec![literal]).err(),
         Some(PlanError::BusGain)

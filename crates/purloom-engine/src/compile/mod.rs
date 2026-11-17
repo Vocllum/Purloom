@@ -6,17 +6,21 @@ use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
 use purloom_core::{Asset, AssetId, Project, RateMap, Track};
 use purloom_devices::ModuleRegistry;
 
+use crate::graph::LiveHandle;
 use crate::mix::{audible, bus_target};
 use crate::plan::{PlanBus, PlanClip, MAX_ENGINE_RATE, MIN_ENGINE_RATE};
 use crate::RenderPlan;
 
 mod chain;
 mod diagnostics;
+mod flatten;
+mod graph;
 mod overlap;
 mod seam;
 mod time;
 
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
+pub use flatten::flatten;
 pub use time::{place_clip, Placement};
 
 const MAX_TAIL_SECONDS: u64 = 10;
@@ -44,6 +48,7 @@ impl std::error::Error for CompileError {}
 pub struct Compiled {
     pub plan: RenderPlan,
     pub diagnostics: Vec<Diagnostic>,
+    pub live: BTreeMap<u64, LiveHandle>,
     pub content_end: i64,
     pub tail_frames: u64,
 }
@@ -97,6 +102,9 @@ pub fn compile_with_edge_fade(
     };
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
+    let mut live = BTreeMap::new();
+    let dangling = graph::dangling(project);
+    let mut budget = graph::Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
         let placed = place_track(
@@ -107,25 +115,36 @@ pub fn compile_with_edge_fade(
             &mut diagnostics,
             edge_fade_ms,
         );
-        let chain = chain::build(track, registry, rate, &mut diagnostics);
+        let effects = graph::effects(track, registry, rate, &mut budget, &mut diagnostics);
+        let owners = dangling.get(&track.id).into_iter().flatten();
+        diagnostics.extend(
+            owners.map(|&owner| {
+                Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
+            }),
+        );
         let heard = audible(any_solo, track.mix.solo, track.mix.mute);
         if heard {
             content_end = content_end.max(placed.end);
-            tail = tail.max(chain.tail);
+            tail = tail.max(effects.tail);
         }
         let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
-        buses.push(
-            PlanBus::new(track.id.0, placed.clips, chain.effects, target)
-                .expect("every clip of the bus was checked against its audio and the timeline"),
-        );
+        let mut bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
+            .expect("every clip of the bus was checked against its audio and the timeline");
+        if let Some((plan, handle)) = effects.graph {
+            live.insert(track.id.0, handle.clone());
+            bus = bus.with_graph(plan, handle);
+        }
+        buses.push(bus);
     }
     let plan = RenderPlan::empty()
         .with_buses(rate, buses)
-        .expect("the rate was checked and every track gives one bus with its own id");
+        .expect("the rate was checked and every track gives one bus with its own id")
+        .with_beats(graph::beat_map(project, &view));
     diagnostics::sort(&mut diagnostics);
     Ok(Compiled {
         plan,
         diagnostics,
+        live,
         content_end,
         tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
     })
