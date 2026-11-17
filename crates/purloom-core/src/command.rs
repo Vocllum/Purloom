@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::changes::ChangeSet;
+use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value};
-use crate::suite::{End, Exposed, Panel, Preset, SuiteInit, SuitePort, Wire};
+use crate::notes::{NewNote, Note, NoteClip};
+use crate::replace::Instance;
+use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
-    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange,
-    MeterMap, ModuleKind, PanelId, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId,
-    TrackMix, WireId,
+    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
+    LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, Target, TempoMap,
+    Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +148,63 @@ pub enum Command {
         owner: DeviceId,
         id: PanelId,
     },
+    DuplicateDevice {
+        id: DeviceId,
+        track: TrackId,
+        position: usize,
+        with_lanes: bool,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: Option<Box<Suite>>,
+    },
+    AddNoteClip {
+        track: TrackId,
+        start: Tick,
+        length: Tick,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    AddNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    SetNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
+    AddLane {
+        target: Target,
+        points: Vec<LanePoint>,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    EditLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -164,7 +225,9 @@ enum MergeKey {
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } => Some(Self::Clip(*id)),
+            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
+                Some(Self::Clip(*id))
+            }
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
             Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
@@ -281,6 +344,51 @@ pub(crate) enum Edit {
     SetLists {
         owner: DeviceId,
         lists: Lists,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        instance: Instance,
+    },
+    RestoreNoteClip {
+        clip: NoteClip,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RestoreNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    RestoreLane {
+        lane: Lane,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    SpliceLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
     },
 }
 
@@ -501,6 +609,21 @@ impl Edit {
                 panel,
             } => project.apply_panel_slot(*owner, *id, *index, panel.clone())?,
             Self::SetLists { owner, lists } => project.apply_lists(*owner, lists.clone())?,
+            Self::ReplaceInstance { id, instance } => Self::ReplaceInstance {
+                id: *id,
+                instance: project.replace_instance(*id, instance.clone())?,
+            },
+            Self::RestoreNoteClip { .. }
+            | Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RestoreNotes { .. }
+            | Self::RemoveNotes { .. }
+            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            Self::RestoreLane { .. }
+            | Self::RemoveLane { .. }
+            | Self::RetargetLane { .. }
+            | Self::SpliceLane { .. } => project.apply_lane_edit(self, false)?,
         })
     }
 }
@@ -529,6 +652,15 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
+            Command::DuplicateDevice {
+                id,
+                track,
+                position,
+                with_lanes,
+            } => Ok(Applied {
+                steps: self.duplicate_device(id, track, position, with_lanes)?,
+                key: None,
+            }),
             command => {
                 let key = MergeKey::of(&command);
                 Ok(Applied {
@@ -791,7 +923,35 @@ impl Project {
             | Command::SetPresets { .. }
             | Command::SetPanel { .. }
             | Command::RemovePanel { .. }) => self.apply_suite_command(command)?,
-            Command::Batch(_) => unreachable!("batches are expanded by apply"),
+            Command::ReplaceInstance {
+                id,
+                kind,
+                module_version,
+                params,
+                inner,
+            } => {
+                let instance = Instance {
+                    kind,
+                    module_version,
+                    params,
+                    inner,
+                };
+                self.apply_replace(id, instance)?
+            }
+            command @ (Command::AddNoteClip { .. }
+            | Command::MoveNoteClip { .. }
+            | Command::ResizeNoteClip { .. }
+            | Command::RemoveNoteClip { .. }
+            | Command::AddNotes { .. }
+            | Command::RemoveNotes { .. }
+            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            command @ (Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }) => self.apply_lane_command(command)?,
+            Command::DuplicateDevice { .. } | Command::Batch(_) => {
+                unreachable!("batches and duplicates are expanded by apply")
+            }
         })
     }
 }

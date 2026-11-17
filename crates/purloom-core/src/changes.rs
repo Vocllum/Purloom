@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::command::{Direction, Edit, Step};
+use crate::notes::Note;
 use crate::suite_index::device_ids;
 use crate::suite_ops::Lists;
-use crate::{Addr, ClipId, LaneId, Target, TrackId, TrackMix};
+use crate::{Addr, ClipId, LaneId, NoteId, Target, TrackId, TrackMix};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChangeSet {
@@ -77,6 +78,12 @@ impl ChangeSet {
     }
 }
 
+fn sorted_ids<'a>(notes: impl Iterator<Item = &'a Note>) -> Vec<u64> {
+    let mut ids: Vec<u64> = notes.map(|note| note.id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
 impl Step {
     pub(crate) fn classify(&self, direction: Direction, out: &mut ChangeSet) {
         let (edit, before) = match direction {
@@ -129,12 +136,52 @@ impl Edit {
                     }
                 }
             }
-            Self::NodeSlot { .. } | Self::WireSlot { .. } | Self::SetLists { .. } => {
+            Self::NodeSlot { .. }
+            | Self::WireSlot { .. }
+            | Self::SetLists { .. }
+            | Self::ReplaceInstance { .. } => {
                 if self != before {
                     out.touch(track);
                 }
             }
             Self::PanelSlot { .. } => out.presentation |= self != before,
+            Self::RestoreNoteClip { clip } => {
+                out.notes.insert(clip.id);
+            }
+            Self::RemoveNoteClip { id } => {
+                out.notes.insert(*id);
+            }
+            Self::MoveNoteClip { id, .. } | Self::ResizeNoteClip { id, .. } => {
+                if self != before {
+                    out.notes.insert(*id);
+                }
+            }
+            Self::RestoreNotes { clip, notes } => {
+                if !notes.is_empty() {
+                    out.notes.insert(*clip);
+                }
+            }
+            Self::RemoveNotes { clip, ids } => {
+                if !ids.is_empty() {
+                    out.notes.insert(*clip);
+                }
+            }
+            Self::ReplaceNotes { clip, .. } => {
+                if self != before {
+                    out.notes.insert(*clip);
+                }
+            }
+            Self::RestoreLane { lane } => {
+                out.lanes.insert(lane.id);
+            }
+            Self::RemoveLane { id } => {
+                out.lanes.insert(*id);
+            }
+            Self::RetargetLane { id, .. } | Self::SpliceLane { id, .. } => {
+                if self != before {
+                    out.lanes.insert(*id);
+                }
+            }
             Self::SetDeviceParam { id, key, value } => match (before, value) {
                 (Self::SetDeviceParam { value: old, .. }, value) if old == value => {}
                 (_, Some(value)) => out.params.push((
@@ -183,10 +230,38 @@ impl Edit {
                     .collect(),
                 _ => Vec::new(),
             },
+            Self::ReplaceInstance { instance, .. } => match before {
+                Self::ReplaceInstance { instance: old, .. } => {
+                    let known: BTreeSet<u64> = old.inner_ids().into_iter().collect();
+                    instance
+                        .inner_ids()
+                        .into_iter()
+                        .filter(|id| !known.contains(id))
+                        .collect()
+                }
+                _ => Vec::new(),
+            },
+            Self::RestoreNoteClip { clip } => vec![clip.id.0],
+            Self::RestoreNotes { notes, .. } => sorted_ids(notes.iter()),
+            Self::RestoreLane { lane } => vec![lane.id.0],
+            Self::ReplaceNotes { notes, .. } => match before {
+                Self::ReplaceNotes { notes: old, .. } => {
+                    let known: BTreeSet<NoteId> = old.iter().map(|note| note.id).collect();
+                    sorted_ids(notes.iter().filter(|note| !known.contains(&note.id)))
+                }
+                _ => Vec::new(),
+            },
             Self::NodeSlot { .. }
             | Self::WireSlot { .. }
             | Self::PanelSlot { .. }
             | Self::SetLists { .. }
+            | Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RemoveNotes { .. }
+            | Self::RemoveLane { .. }
+            | Self::RetargetLane { .. }
+            | Self::SpliceLane { .. }
             | Self::RemoveTrack { .. }
             | Self::RenameTrack { .. }
             | Self::MoveTrack { .. }
@@ -203,5 +278,21 @@ impl Edit {
             | Self::SetDeviceEnabled { .. }
             | Self::SetDeviceParam { .. } => Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes::NoteClip;
+    use crate::Tick;
+
+    #[test]
+    #[rustfmt::skip]
+    fn a_restored_note_clip_allocates_its_clip_id_and_no_row_id() {
+        let row = |id| Note { id: NoteId(id), start: Tick(0), length: Tick(1), key: 60, velocity: 100 };
+        let clip = NoteClip { id: ClipId(9), track: TrackId(1), start: Tick(0), length: Tick(10), notes: vec![row(12), row(11)] };
+        let before = Edit::RemoveNoteClip { id: ClipId(9) };
+        assert_eq!(Edit::RestoreNoteClip { clip }.allocated(&before), [9]);
     }
 }
