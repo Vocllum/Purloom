@@ -6,31 +6,62 @@ use purloom_core::{ClipId, Command, Project, Tempo, TempoMap, Tick, MAX_TIME};
 use purloom_ui::views::ClipEdge::{self, End as Right, Start as Left};
 use purloom_ui::views::DragPhase;
 
-struct Naive {
-    rate: i128,
-    segments: Vec<[i128; 3]>,
+fn gcd(a: i128, b: i128) -> i128 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
 }
 
-impl Naive {
+struct Exact {
+    rate: i128,
+    segments: Vec<[i128; 2]>,
+    scale: i128,
+}
+
+impl Exact {
     fn new(rate: u32, changes: &[(i64, u32)]) -> Self {
-        let mut naive = Self {
+        let mut segments: Vec<[i128; 2]> = vec![[0, 120_000]];
+        segments.extend(
+            changes
+                .iter()
+                .map(|&(tick, milli)| [tick.into(), milli.into()]),
+        );
+        let scale = segments.iter().fold(1, |scale, &[_, milli]| {
+            scale / gcd(scale, 2 * milli) * 2 * milli
+        });
+        Self {
             rate: rate.into(),
-            segments: vec![[0, 120_000, 0]],
-        };
-        for &(tick, milli) in changes {
-            let frame = naive.frame_at(tick.into());
-            naive.segments.push([tick.into(), milli.into(), frame]);
+            segments,
+            scale,
         }
-        naive
     }
 
     fn frame_at(&self, tick: i128) -> i128 {
-        let [from, milli, frame] = *self
-            .segments
-            .iter()
-            .rfind(|s| s[0] <= tick)
-            .unwrap_or(&self.segments[0]);
-        frame + ((tick - from) * 60_000 * self.rate).div_euclid(milli * 960)
+        let mut scaled = 0_i128;
+        for (index, &[from, milli]) in self.segments.iter().enumerate() {
+            let to = self
+                .segments
+                .get(index + 1)
+                .map_or(tick, |next| next[0].min(tick));
+            let ticks = if index == 0 {
+                to - from
+            } else {
+                (to - from).max(0)
+            };
+            let per_tick = 125 * self.rate * (self.scale / (2 * milli));
+            scaled = ticks
+                .checked_mul(per_tick)
+                .and_then(|term| scaled.checked_add(term))
+                .expect("the exact position leaves i128");
+        }
+        let (frame, rest) = (scaled.div_euclid(self.scale), scaled.rem_euclid(self.scale));
+        assert!(
+            rest == 0 || (self.scale - rest) * (1 << 31) >= self.scale,
+            "tick {tick} lies within 2^-31 frame below the next frame"
+        );
+        frame
     }
 
     fn first_tick_at(&self, frame: i128) -> i128 {
@@ -52,8 +83,8 @@ const STEREO_48: Spec = Spec(48_000, 2, 480_000, &[], [1_920, 5_000, 48_000]);
 const SLOWER: &[(i64, u32)] = &[(3_840, 60_000)];
 const RATE_96: Spec = Spec(96_000, 1, 300_000, SLOWER, [2_880, 1_000, 108_000]);
 const DENSE_8: Spec = Spec(8_000, 1, 6_000, &[(100, 999_000)], [700, 200, 2_000]);
-const ANCHORS: &[(i64, u32)] = &[(1, 999_000), (4, 999_000), (7, 999_000), (10, 999_000)];
-const QUIRK_8: Spec = Spec(8_000, 1, 6_000, ANCHORS, [3, 0, 2]);
+const MARKERS: &[(i64, u32)] = &[(1, 999_000), (4, 999_000), (7, 999_000), (10, 999_000)];
+const MARKED_8: Spec = Spec(8_000, 1, 6_000, MARKERS, [3, 0, 2]);
 const T: i64 = MAX_TIME;
 const SLOW: &[(i64, u32)] = &[(1, 10_000)];
 const LATE: Spec = Spec(192_000, 1, 240_000, SLOW, [T - 200, 60_000, 120_000]);
@@ -109,9 +140,9 @@ fn trimming_either_edge_matches_hand_computed_clips_and_stops_at_every_limit() {
         (&RATE_96, Right, 4_000.0, [2_880, 1_000, 64_000, 4_000]),
         (&RATE_96, Right, 3_000.0, [2_880, 1_000, 6_000, 3_000]),
         (&RATE_96, Right, 4_440.0, [2_880, 1_000, 108_000, 4_440]),
-        (&QUIRK_8, Left, 0.0, [3, 0, 2, 10]),
-        (&QUIRK_8, Left, 12.0, [8, 1, 1, 10]),
-        (&QUIRK_8, Right, 6.0, [3, 0, 1, 7]),
+        (&MARKED_8, Left, 0.0, [3, 0, 2, 7]),
+        (&MARKED_8, Left, 12.0, [6, 1, 1, 7]),
+        (&MARKED_8, Right, 6.0, [3, 0, 1, 5]),
     ];
     let late = [
         (&LATE, Right, T - 150, [T - 200, 60_000, 60_000, T - 150]),
@@ -135,17 +166,17 @@ fn trimming_either_edge_matches_hand_computed_clips_and_stops_at_every_limit() {
 
 fn naive_trim(spec: &Spec, edge: ClipEdge, pointer: i64) -> [i64; 3] {
     let &Spec(rate, _, asset_frames, tempo, [start, offset, frames]) = spec;
-    let naive = Naive::new(rate, tempo);
+    let exact = Exact::new(rate, tempo);
     let pointer = i128::from(pointer.clamp(0, 1 << 53));
-    let base = naive.frame_at(start.into());
+    let base = exact.frame_at(start.into());
     if edge == Right {
-        let wanted = (naive.frame_at(pointer) - base).clamp(1, i128::from(asset_frames - offset));
+        let wanted = (exact.frame_at(pointer) - base).clamp(1, i128::from(asset_frames - offset));
         return [start, offset, wanted as i64];
     }
-    let lowest = naive.first_tick_at(base - i128::from(offset)).max(0);
-    let highest = naive.first_tick_at(base + i128::from(frames)) - 1;
+    let lowest = exact.first_tick_at(base - i128::from(offset)).max(0);
+    let highest = exact.first_tick_at(base + i128::from(frames)) - 1;
     let new = pointer.clamp(lowest, highest);
-    let moved = naive.frame_at(new) - base;
+    let moved = exact.frame_at(new) - base;
     [
         new as i64,
         (i128::from(offset) + moved) as i64,
@@ -155,8 +186,8 @@ fn naive_trim(spec: &Spec, edge: ClipEdge, pointer: i64) -> [i64; 3] {
 
 fn boundaries(spec: &Spec) -> Vec<i64> {
     let &Spec(rate, _, asset_frames, tempo, [start, offset, frames]) = spec;
-    let naive = Naive::new(rate, tempo);
-    let base = naive.frame_at(start.into());
+    let exact = Exact::new(rate, tempo);
+    let base = exact.frame_at(start.into());
     let room = i128::from(asset_frames - offset);
     let marks = [
         base - i128::from(offset),
@@ -166,7 +197,7 @@ fn boundaries(spec: &Spec) -> Vec<i64> {
     ];
     let around = |mark: &i128| {
         (-2..=2)
-            .map(|d| (naive.first_tick_at(*mark) + d) as i64)
+            .map(|d| (exact.first_tick_at(*mark) + d) as i64)
             .collect::<Vec<_>>()
     };
     marks.iter().flat_map(around).collect()
@@ -175,7 +206,7 @@ fn boundaries(spec: &Spec) -> Vec<i64> {
 #[test]
 fn seeded_pointer_ticks_commit_what_a_naive_recomputation_of_the_spec_gives() {
     let mut random = SplitMix64(0x7121_0C0D_E5EE_D001);
-    for (n, spec) in [&MONO_44, &STEREO_48, &RATE_96, &DENSE_8, &QUIRK_8, &LATE]
+    for (n, spec) in [&MONO_44, &STEREO_48, &RATE_96, &DENSE_8, &MARKED_8, &LATE]
         .into_iter()
         .enumerate()
     {

@@ -156,9 +156,13 @@ fn every_conversion_is_total_and_monotone_at_the_extremes_for_every_rate() {
             let mut ticks_of_frames = Vec::new();
             for &frame in &TICKS {
                 let (floor, ceil) = (view.tick_at(frame), view.ceil_tick_at(frame));
-                assert!(floor <= ceil);
                 if floor.0 > i64::MIN && ceil.0 < i64::MAX {
                     assert!(ceil.0 - floor.0 <= 1, "{rate} frame {frame}");
+                    assert_eq!(
+                        view.frame_at(ceil) == frame,
+                        ceil <= floor,
+                        "{rate} frame {frame}"
+                    );
                 }
                 ticks_of_frames.push((floor, ceil));
             }
@@ -172,8 +176,8 @@ fn every_conversion_is_total_and_monotone_at_the_extremes_for_every_rate() {
                 for tick in [0, 1, 960, MAX_TIME - 1, MAX_TIME] {
                     let frame = view.frame_at(Tick(tick));
                     if frame < i64::MAX {
-                        assert!(view.tick_at(frame).0 <= view.ceil_tick_at(frame).0);
                         assert!(view.ceil_tick_at(frame).0 <= tick, "{rate} tick {tick}");
+                        assert!(tick <= view.tick_at(frame).0, "{rate} tick {tick}");
                     }
                 }
             }
@@ -186,9 +190,16 @@ fn every_conversion_is_total_and_monotone_at_the_extremes_for_every_rate() {
 fn conversions_match_hand_computed_constants_at_the_time_bound() {
     let view = constant(120_000).at_rate(48_000).unwrap();
     assert_eq!(view.frame_at(Tick(MAX_TIME)), 225_179_981_368_524_800);
-    assert_eq!(view.frame_at(Tick(-MAX_TIME)), -225_179_981_368_524_800);
+    assert_eq!(view.frame_at(Tick(-MAX_TIME)), -225_179_981_368_524_801);
+    assert_eq!(view.frame_at(Tick(1 - MAX_TIME)), -225_179_981_368_524_776);
     assert_eq!(view.tick_at(225_179_981_368_524_800), Tick(MAX_TIME));
-    assert_eq!(view.ceil_tick_at(-225_179_981_368_524_800), Tick(-MAX_TIME));
+    assert_eq!(view.tick_at(-225_179_981_368_524_800), Tick(-MAX_TIME));
+    assert_eq!(view.tick_at(-225_179_981_368_524_801), Tick(-MAX_TIME));
+    assert_eq!(view.ceil_tick_at(-225_179_981_368_524_801), Tick(-MAX_TIME));
+    assert_eq!(
+        view.ceil_tick_at(-225_179_981_368_524_800),
+        Tick(1 - MAX_TIME)
+    );
 
     let slow = constant(10_000).at_rate(192_000).unwrap();
     assert_eq!(
@@ -199,10 +210,15 @@ fn conversions_match_hand_computed_constants_at_the_time_bound() {
     assert_eq!(slow.frame_at(Tick(MAX_TIME)), i64::MAX);
     assert_eq!(slow.frame_at(Tick(i64::MAX)), i64::MAX);
     assert_eq!(slow.frame_at(Tick(i64::MIN)), i64::MIN);
-    assert_eq!(slow.tick_at(i64::MAX), Tick(7_686_143_364_045_646));
+    assert_eq!(slow.tick_at(i64::MAX), Tick(i64::MAX));
+    assert_eq!(slow.tick_at(i64::MAX - 1), Tick(7_686_143_364_045_646));
     assert_eq!(slow.ceil_tick_at(i64::MAX), Tick(7_686_143_364_045_647));
     assert_eq!(slow.tick_at(i64::MIN), Tick(-7_686_143_364_045_647));
-    assert_eq!(slow.ceil_tick_at(i64::MIN), Tick(-7_686_143_364_045_646));
+    assert_eq!(slow.ceil_tick_at(i64::MIN), Tick(i64::MIN));
+    assert_eq!(
+        slow.ceil_tick_at(i64::MIN + 1),
+        Tick(-7_686_143_364_045_646)
+    );
 
     let fast = constant(999_000).at_rate(8_000).unwrap();
     assert_eq!(fast.tick_at(i64::MAX), Tick(i64::MAX));

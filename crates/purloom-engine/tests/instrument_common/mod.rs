@@ -13,7 +13,7 @@ use purloom_engine::{
     Compiled, Engine, EngineConfig, LiveEvent, PlanNoteEvent, Processor, RenderPlan,
 };
 
-use super::compile_common::{build_with, Studio, BUDGET};
+use super::compile_common::{build_with, reference_start, Studio, BUDGET};
 
 pub type Gate = (i64, i64, u8, u8);
 
@@ -120,17 +120,8 @@ pub fn set_tempo(studio: &mut Studio, initial: u32, changes: &[(i64, u32)]) {
 }
 
 pub fn frame_of(tick: i64, rate: u32, tempos: &[(i64, u32)]) -> i64 {
-    let per = |ticks: i64, milli: u32| {
-        (i128::from(ticks) * 60_000 * i128::from(rate)).div_euclid(i128::from(milli) * 960)
-    };
-    let mut base: i128 = 0;
-    for (index, &(from, milli)) in tempos.iter().enumerate() {
-        match tempos.get(index + 1) {
-            Some(&(next, _)) if tick >= next => base += per(next - from, milli),
-            _ => return i64::try_from(base + per(tick - from, milli)).unwrap_or(i64::MAX),
-        }
-    }
-    0
+    let (&(_, initial), changes) = tempos.split_first().expect("a tempo map has a first tempo");
+    i64::try_from(reference_start(initial, changes, tick, rate)).unwrap_or(i64::MAX)
 }
 
 pub fn gate_events(id: NoteId, (key, velocity): (u8, u8), on: i64, off: i64) -> [PlanNoteEvent; 2] {

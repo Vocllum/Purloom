@@ -158,7 +158,7 @@ fn a_rate_change_after_a_tempo_edit_converts_the_playhead_with_the_new_tempo() {
         s.rate == Some(48_000) && !s.compiling
     });
     pb.render(512);
-    assert_eq!(pb.frames(), 49_900);
+    assert_eq!(pb.frames(), 1_000 * 125 * 48_000 / (2 * 60_000));
 }
 
 #[test]
