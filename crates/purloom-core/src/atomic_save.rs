@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::{check_file_len, MAX_PROJECT_FILE_BYTES};
 use crate::{save_to_string, Project, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,11 +133,11 @@ impl<'a> SaveTransaction<'a> {
         Ok(path)
     }
 
-    fn run(&mut self, project: &Project, steps: &mut impl SaveSteps) -> io::Result<()> {
+    fn run(&mut self, serialized: &str, steps: &mut impl SaveSteps) -> io::Result<()> {
         steps.before(SaveStep::DataTempCreate, None)?;
         let (data_path, mut data) = self.create_temp("data")?;
         steps.before(SaveStep::DataWrite, Some(&mut data))?;
-        data.write_all(save_to_string(project).as_bytes())?;
+        data.write_all(serialized.as_bytes())?;
         steps.before(SaveStep::DataSync, None)?;
         data.sync_all()?;
         drop(data);
@@ -220,9 +221,15 @@ impl<'a> SaveTransaction<'a> {
     }
 }
 
-fn save_atomic_with(project: &Project, path: &Path, steps: &mut impl SaveSteps) -> Result<()> {
+fn save_serialized(
+    serialized: &str,
+    limit: u64,
+    path: &Path,
+    steps: &mut impl SaveSteps,
+) -> Result<()> {
+    check_file_len(serialized.len() as u64, limit)?;
     let mut transaction = SaveTransaction::new(path)?;
-    if let Err(error) = transaction.run(project, steps) {
+    if let Err(error) = transaction.run(serialized, steps) {
         return Err(transaction.recover(error).into());
     }
     if let Err(error) = transaction.cleanup() {
@@ -231,8 +238,26 @@ fn save_atomic_with(project: &Project, path: &Path, steps: &mut impl SaveSteps) 
     Ok(())
 }
 
+fn save_atomic_with(project: &Project, path: &Path, steps: &mut impl SaveSteps) -> Result<()> {
+    save_serialized(
+        &save_to_string(project),
+        MAX_PROJECT_FILE_BYTES,
+        path,
+        steps,
+    )
+}
+
 pub(super) fn save_atomic(project: &Project, path: &Path) -> Result<()> {
     save_atomic_with(project, path, &mut FileSystemSteps)
+}
+
+pub(super) fn save_text(serialized: &str, path: &Path) -> Result<()> {
+    save_serialized(
+        serialized,
+        MAX_PROJECT_FILE_BYTES,
+        path,
+        &mut FileSystemSteps,
+    )
 }
 
 fn path_exists(path: &Path) -> io::Result<bool> {
@@ -260,6 +285,7 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Error, InvariantViolation};
 
     struct TestDirectory(PathBuf);
 
@@ -411,5 +437,26 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(fs::read(&backup).unwrap(), b"older backup");
         assert_eq!(directory.entries(), entries);
+    }
+
+    #[test]
+    fn a_serialization_over_the_limit_is_refused_before_any_file_changes() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        fs::write(&path, b"original target").unwrap();
+        let entries = directory.entries();
+        let text = save_to_string(&Project::new());
+        let limit = text.len() as u64;
+
+        let refusal = save_serialized(&text, limit - 1, &path, &mut FileSystemSteps);
+
+        assert!(matches!(
+            refusal,
+            Err(Error::InvariantViolation(InvariantViolation::FileSize))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"original target");
+        assert_eq!(directory.entries(), entries);
+        save_serialized(&text, limit, &path, &mut FileSystemSteps).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }

@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use crate::{load_from_str, AssetId, Project, Result};
+use crate::{load_from_str, read_project_source, AssetId, Project, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetStatus {
@@ -36,7 +36,7 @@ fn hash_regular_file(path: &Path) -> io::Result<String> {
 }
 
 pub fn open_project(path: &Path) -> Result<OpenedProject> {
-    let project = load_from_str(&fs::read_to_string(path)?)?;
+    let project = load_from_str(&read_project_source(path)?)?;
     let project_dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

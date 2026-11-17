@@ -1,6 +1,9 @@
 use std::fmt;
 
-use crate::{AssetId, ClipId, DeviceId, TrackId, MAX_ASSET_RATES, MAX_TEMPO_CHANGES};
+use crate::{
+    AssetId, ClipId, DeviceId, LaneId, NoteId, PanelId, PresetId, TrackId, WireId, MAX_ASSETS,
+    MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvariantViolation {
@@ -34,6 +37,24 @@ pub enum InvariantViolation {
     ParamCount,
     EmptyBatch,
     MinReader,
+    TrackCount,
+    ClipCount,
+    AssetCount,
+    FileSize,
+    TrackName,
+    IndexMismatch,
+    NotASuite,
+    SuiteDevice,
+    WireEnd,
+    WireAmount,
+    DefDuplicate,
+    SuiteKey,
+    PortChannels,
+    SuiteName,
+    NoteOrder,
+    LaneTick,
+    LaneOrder,
+    LaneShape,
 }
 
 #[derive(Debug)]
@@ -44,11 +65,19 @@ pub enum Error {
     Migration { from: u64, reason: &'static str },
     DuplicateId { id: u64 },
     IdNotBelowNextId { id: u64, next_id: u64 },
+    IdNotFresh { id: u64, next_id: u64 },
     InvariantViolation(InvariantViolation),
     MissingTrack(TrackId),
     MissingAsset(AssetId),
     MissingClip(ClipId),
     MissingDevice(DeviceId),
+    MissingWire(WireId),
+    MissingPanel(PanelId),
+    MissingPreset(PresetId),
+    MissingNoteClip(ClipId),
+    MissingNote(NoteId),
+    MissingLane(LaneId),
+    LimitExceeded(&'static str),
     TrackInUse(TrackId),
     AssetInUse(AssetId),
     GroupAlreadyOpen,
@@ -79,6 +108,10 @@ impl fmt::Display for Error {
             Self::IdNotBelowNextId { id, next_id } => {
                 write!(f, "project id {id} is not below next_id {next_id}")
             }
+            Self::IdNotFresh { id, next_id } => write!(
+                f,
+                "project id {id} is neither owned by the replaced instance nor at or above next_id {next_id}"
+            ),
             Self::InvariantViolation(InvariantViolation::TempoChangeCount) => write!(
                 f,
                 "project invariant violated: TempoChangeCount (a tempo map holds at most {MAX_TEMPO_CHANGES} changes)"
@@ -87,6 +120,26 @@ impl fmt::Display for Error {
                 f,
                 "project invariant violated: AssetRateCount (the assets of a project use at most {MAX_ASSET_RATES} distinct sample rates)"
             ),
+            Self::InvariantViolation(InvariantViolation::TrackCount) => write!(
+                f,
+                "project invariant violated: TrackCount (a project holds at most {MAX_TRACKS} tracks)"
+            ),
+            Self::InvariantViolation(InvariantViolation::ClipCount) => write!(
+                f,
+                "project invariant violated: ClipCount (a project holds at most {MAX_CLIPS} clips)"
+            ),
+            Self::InvariantViolation(InvariantViolation::AssetCount) => write!(
+                f,
+                "project invariant violated: AssetCount (a project holds at most {MAX_ASSETS} assets)"
+            ),
+            Self::InvariantViolation(InvariantViolation::FileSize) => write!(
+                f,
+                "project invariant violated: FileSize (a project file holds at most {MAX_PROJECT_FILE_BYTES} bytes)"
+            ),
+            Self::InvariantViolation(InvariantViolation::TrackName) => write!(
+                f,
+                "project invariant violated: TrackName (1 to 128 characters, no control, direction or zero-width characters, not blank)"
+            ),
             Self::InvariantViolation(invariant) => {
                 write!(f, "project invariant violated: {invariant:?}")
             }
@@ -94,6 +147,13 @@ impl fmt::Display for Error {
             Self::MissingAsset(id) => write!(f, "missing asset: {}", id.0),
             Self::MissingClip(id) => write!(f, "missing clip: {}", id.0),
             Self::MissingDevice(id) => write!(f, "missing device: {}", id.0),
+            Self::MissingWire(id) => write!(f, "missing wire: {}", id.0),
+            Self::MissingPanel(id) => write!(f, "missing panel: {}", id.0),
+            Self::MissingPreset(id) => write!(f, "missing preset: {}", id.0),
+            Self::MissingNoteClip(id) => write!(f, "missing note clip: {}", id.0),
+            Self::MissingNote(id) => write!(f, "missing note: {}", id.0),
+            Self::MissingLane(id) => write!(f, "missing lane: {}", id.0),
+            Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
             Self::AssetInUse(id) => write!(f, "asset is referenced by a clip: {}", id.0),
             Self::GroupAlreadyOpen => f.write_str("history group is already open"),

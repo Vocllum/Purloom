@@ -1,9 +1,17 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 
+use crate::changes::ChangeSet;
+use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value};
+use crate::notes::{NewNote, Note, NoteClip};
+use crate::replace::Instance;
+use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
+use crate::suite_ops::Lists;
 use crate::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, MeterMap,
-    ModuleKind, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId, TrackMix,
+    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
+    LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, Target, TempoMap,
+    Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +97,114 @@ pub enum Command {
         key: ParamKey,
         value: f64,
     },
+    AddSuiteDevice {
+        track: TrackId,
+        position: usize,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: SuiteInit,
+    },
+    AddNode {
+        owner: DeviceId,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: Option<SuiteInit>,
+    },
+    RemoveNode {
+        id: DeviceId,
+    },
+    Connect {
+        owner: DeviceId,
+        from: End,
+        to: End,
+        amount: f64,
+    },
+    Disconnect {
+        id: WireId,
+    },
+    SetWireAmount {
+        id: WireId,
+        amount: f64,
+    },
+    SetSuitePorts {
+        owner: DeviceId,
+        ports: Vec<SuitePort>,
+    },
+    SetExposed {
+        owner: DeviceId,
+        exposed: Vec<Exposed>,
+    },
+    SetPresets {
+        owner: DeviceId,
+        presets: Vec<Preset>,
+    },
+    SetPanel {
+        owner: DeviceId,
+        panel: Panel,
+    },
+    RemovePanel {
+        owner: DeviceId,
+        id: PanelId,
+    },
+    DuplicateDevice {
+        id: DeviceId,
+        track: TrackId,
+        position: usize,
+        with_lanes: bool,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: Option<Box<Suite>>,
+    },
+    AddNoteClip {
+        track: TrackId,
+        start: Tick,
+        length: Tick,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    AddNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    SetNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
+    AddLane {
+        target: Target,
+        points: Vec<LanePoint>,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    EditLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -103,27 +219,38 @@ enum MergeKey {
     Clip(ClipId),
     Mix(TrackId),
     Param(DeviceId, ParamKey),
+    Wire(WireId),
 }
 
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } => Some(Self::Clip(*id)),
+            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
+                Some(Self::Clip(*id))
+            }
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
+            Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
             _ => None,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Step {
-    forward: Edit,
-    inverse: Edit,
+pub(crate) struct Step {
+    pub(crate) forward: Edit,
+    pub(crate) inverse: Edit,
+    pub(crate) track: Option<TrackId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Edit {
+pub(crate) enum Edit {
     RestoreTrack {
         track: Track,
         position: usize,
@@ -195,6 +322,74 @@ enum Edit {
         key: ParamKey,
         value: Option<f64>,
     },
+    NodeSlot {
+        owner: DeviceId,
+        id: DeviceId,
+        index: usize,
+        node: Option<Device>,
+        wires: Vec<(usize, Wire)>,
+    },
+    WireSlot {
+        owner: DeviceId,
+        id: WireId,
+        index: usize,
+        wire: Option<Wire>,
+    },
+    PanelSlot {
+        owner: DeviceId,
+        id: PanelId,
+        index: usize,
+        panel: Option<Panel>,
+    },
+    SetLists {
+        owner: DeviceId,
+        lists: Lists,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        instance: Instance,
+    },
+    RestoreNoteClip {
+        clip: NoteClip,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RestoreNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    RestoreLane {
+        lane: Lane,
+    },
+    RemoveLane {
+        id: LaneId,
+    },
+    RetargetLane {
+        id: LaneId,
+        target: Target,
+    },
+    SpliceLane {
+        id: LaneId,
+        remove: Range<usize>,
+        insert: Vec<LanePoint>,
+    },
 }
 
 impl Applied {
@@ -204,6 +399,35 @@ impl Applied {
 
     pub fn redo(&self, project: &mut Project) -> Result<()> {
         self.redo_logged(project).map(drop)
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let key = match &self.key {
+            Some(MergeKey::Param(_, key)) => key.as_str().len(),
+            _ => 0,
+        };
+        let steps = self
+            .steps
+            .iter()
+            .map(Step::approx_bytes)
+            .fold(0, usize::saturating_add);
+        std::mem::size_of::<Self>()
+            .saturating_add(steps)
+            .saturating_add(key)
+    }
+
+    pub(crate) fn classify(&self, direction: Direction, out: &mut ChangeSet) {
+        match direction {
+            Direction::Redo => self
+                .steps
+                .iter()
+                .for_each(|step| step.classify(direction, out)),
+            Direction::Undo => self
+                .steps
+                .iter()
+                .rev()
+                .for_each(|step| step.classify(direction, out)),
+        }
     }
 
     pub(crate) fn undo_logged(&self, project: &mut Project) -> Result<Reverts> {
@@ -261,7 +485,7 @@ fn replay<'a>(project: &mut Project, edits: impl Iterator<Item = &'a Edit>) -> R
 }
 
 impl Edit {
-    fn apply(&self, project: &mut Project) -> Result<Edit> {
+    pub(crate) fn apply(&self, project: &mut Project) -> Result<Edit> {
         Ok(match self {
             Self::RestoreTrack { track, position } => {
                 project.restore_track(track.clone(), *position)?;
@@ -358,19 +582,66 @@ impl Edit {
             }
             Self::SetDeviceEnabled { id, enabled } => Self::SetDeviceEnabled {
                 id: *id,
-                enabled: project.set_device_enabled(*id, *enabled)?,
+                enabled: project.set_device_enabled(*id, *enabled)?.1,
             },
             Self::SetDeviceParam { id, key, value } => Self::SetDeviceParam {
                 id: *id,
                 key: key.clone(),
-                value: project.set_device_param(*id, key.clone(), *value)?,
+                value: project.set_device_param(*id, key.clone(), *value)?.1,
             },
+            Self::NodeSlot {
+                owner,
+                id,
+                index,
+                node,
+                wires,
+            } => project.apply_node_slot(*owner, *id, *index, node.clone(), wires.clone())?,
+            Self::WireSlot {
+                owner,
+                id,
+                index,
+                wire,
+            } => project.apply_wire_slot(*owner, *id, *index, wire.clone())?,
+            Self::PanelSlot {
+                owner,
+                id,
+                index,
+                panel,
+            } => project.apply_panel_slot(*owner, *id, *index, panel.clone())?,
+            Self::SetLists { owner, lists } => project.apply_lists(*owner, lists.clone())?,
+            Self::ReplaceInstance { id, instance } => Self::ReplaceInstance {
+                id: *id,
+                instance: project.replace_instance(*id, instance.clone())?,
+            },
+            Self::RestoreNoteClip { .. }
+            | Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RestoreNotes { .. }
+            | Self::RemoveNotes { .. }
+            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            Self::RestoreLane { .. }
+            | Self::RemoveLane { .. }
+            | Self::RetargetLane { .. }
+            | Self::SpliceLane { .. } => project.apply_lane_edit(self, false)?,
         })
     }
 }
 
 fn step(forward: Edit, inverse: Edit) -> Step {
-    Step { forward, inverse }
+    Step {
+        forward,
+        inverse,
+        track: None,
+    }
+}
+
+pub(crate) fn owned_step(track: TrackId, forward: Edit, inverse: Edit) -> Step {
+    Step {
+        forward,
+        inverse,
+        track: Some(track),
+    }
 }
 
 impl Project {
@@ -381,6 +652,15 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
+            Command::DuplicateDevice {
+                id,
+                track,
+                position,
+                with_lanes,
+            } => Ok(Applied {
+                steps: self.duplicate_device(id, track, position, with_lanes)?,
+                key: None,
+            }),
             command => {
                 let key = MergeKey::of(&command);
                 Ok(Applied {
@@ -479,7 +759,8 @@ impl Project {
                 source_frames,
             } => {
                 let id = self.add_clip(track, asset, start, source_offset, source_frames)?;
-                step(
+                owned_step(
+                    track,
                     Edit::RestoreClip {
                         clip: self.clips[&id],
                     },
@@ -488,12 +769,17 @@ impl Project {
             }
             Command::RemoveClip { id } => {
                 let clip = self.remove_clip(id)?;
-                step(Edit::RemoveClip { id }, Edit::RestoreClip { clip })
+                owned_step(
+                    clip.track,
+                    Edit::RemoveClip { id },
+                    Edit::RestoreClip { clip },
+                )
             }
             Command::MoveClip { id, track, start } => {
                 let old = self.clip(id)?;
                 self.set_clip_position(id, track, start)?;
-                step(
+                owned_step(
+                    old.track,
                     Edit::MoveClip { id, track, start },
                     Edit::MoveClip {
                         id,
@@ -510,7 +796,8 @@ impl Project {
             } => {
                 let old = self.clip(id)?;
                 self.set_clip_trim(id, start, source_offset, source_frames)?;
-                step(
+                owned_step(
+                    old.track,
                     Edit::TrimClip {
                         id,
                         start,
@@ -553,7 +840,8 @@ impl Project {
             } => {
                 let id = self.add_device(track, position, kind, module_version, enabled, params)?;
                 let device = self.device(id).cloned().ok_or(Error::MissingDevice(id))?;
-                step(
+                owned_step(
+                    track,
                     Edit::RestoreDevice {
                         track,
                         position,
@@ -564,7 +852,8 @@ impl Project {
             }
             Command::RemoveDevice { id } => {
                 let (track, position, device) = self.remove_device(id)?;
-                step(
+                owned_step(
+                    track,
                     Edit::RemoveDevice { id },
                     Edit::RestoreDevice {
                         track,
@@ -579,7 +868,8 @@ impl Project {
                 position,
             } => {
                 let (old_track, old_position) = self.move_device(id, track, position)?;
-                step(
+                owned_step(
+                    old_track,
                     Edit::MoveDevice {
                         id,
                         track,
@@ -593,16 +883,23 @@ impl Project {
                 )
             }
             Command::SetDeviceEnabled { id, enabled } => {
-                let old = self.set_device_enabled(id, enabled)?;
-                step(
+                let (track, old) = self.set_device_enabled(id, enabled)?;
+                owned_step(
+                    track,
                     Edit::SetDeviceEnabled { id, enabled },
                     Edit::SetDeviceEnabled { id, enabled: old },
                 )
             }
             Command::SetDeviceParam { id, key, value } => {
                 let value = validate_param_value(value)?;
-                let old = self.set_device_param(id, key.clone(), Some(value))?;
-                step(
+                self.device(id).ok_or(Error::MissingDevice(id))?;
+                let leaf = self
+                    .resolve(&Addr { device: id, key })
+                    .ok_or(Error::InvariantViolation(InvariantViolation::ParamMissing))?;
+                let (id, key) = (leaf.device, leaf.key);
+                let (track, old) = self.set_device_param(id, key.clone(), Some(value))?;
+                owned_step(
+                    track,
                     Edit::SetDeviceParam {
                         id,
                         key: key.clone(),
@@ -615,7 +912,46 @@ impl Project {
                     },
                 )
             }
-            Command::Batch(_) => unreachable!("batches are expanded by apply"),
+            command @ (Command::AddSuiteDevice { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::SetWireAmount { .. }
+            | Command::SetSuitePorts { .. }
+            | Command::SetExposed { .. }
+            | Command::SetPresets { .. }
+            | Command::SetPanel { .. }
+            | Command::RemovePanel { .. }) => self.apply_suite_command(command)?,
+            Command::ReplaceInstance {
+                id,
+                kind,
+                module_version,
+                params,
+                inner,
+            } => {
+                let instance = Instance {
+                    kind,
+                    module_version,
+                    params,
+                    inner,
+                };
+                self.apply_replace(id, instance)?
+            }
+            command @ (Command::AddNoteClip { .. }
+            | Command::MoveNoteClip { .. }
+            | Command::ResizeNoteClip { .. }
+            | Command::RemoveNoteClip { .. }
+            | Command::AddNotes { .. }
+            | Command::RemoveNotes { .. }
+            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            command @ (Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }) => self.apply_lane_command(command)?,
+            Command::DuplicateDevice { .. } | Command::Batch(_) => {
+                unreachable!("batches and duplicates are expanded by apply")
+            }
         })
     }
 }

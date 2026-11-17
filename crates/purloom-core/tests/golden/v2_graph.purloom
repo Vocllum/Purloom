@@ -1,0 +1,274 @@
+{
+  "format": "purloom-project",
+  "version": 2,
+  "min_reader": 2,
+  "preferred_sample_rate": 48000,
+  "next_id": 16,
+  "tempo_map": {
+    "initial_milli_bpm": 120000,
+    "changes": []
+  },
+  "meter_map": [
+    {
+      "tick": 0,
+      "numerator": 4,
+      "denominator": 4
+    }
+  ],
+  "assets": [],
+  "tracks": [
+    {
+      "id": 1,
+      "name": "Lead",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": [
+        {
+          "id": 2,
+          "kind": "purloom.suite",
+          "module_version": 1,
+          "enabled": true,
+          "params": {},
+          "inner": {
+            "name": "Voice",
+            "nodes": [
+              {
+                "id": 3,
+                "kind": "osc",
+                "module_version": 1,
+                "enabled": false,
+                "params": {
+                  "tune": 0.5
+                },
+                "def": 1
+              },
+              {
+                "id": 4,
+                "kind": "purloom.suite",
+                "module_version": 1,
+                "enabled": true,
+                "params": {},
+                "def": 2,
+                "inner": {
+                  "name": "Bank",
+                  "nodes": [
+                    {
+                      "id": 5,
+                      "kind": "lowpass",
+                      "module_version": 1,
+                      "enabled": true,
+                      "params": {
+                        "cutoff": 0.5
+                      },
+                      "def": 20
+                    }
+                  ],
+                  "wires": [
+                    {
+                      "id": 6,
+                      "from": {
+                        "key": "in"
+                      },
+                      "to": {
+                        "node": 5,
+                        "key": "in"
+                      },
+                      "amount": 1.0
+                    },
+                    {
+                      "id": 7,
+                      "from": {
+                        "node": 5,
+                        "key": "out"
+                      },
+                      "to": {
+                        "key": "out"
+                      },
+                      "amount": 1.0
+                    }
+                  ],
+                  "ports": [
+                    {
+                      "key": "in",
+                      "domain": "audio",
+                      "dir": "in",
+                      "channels": 2
+                    },
+                    {
+                      "key": "out",
+                      "domain": "audio",
+                      "dir": "out",
+                      "channels": 2
+                    }
+                  ],
+                  "exposed": [
+                    {
+                      "key": "cutoff",
+                      "name": "CUTOFF",
+                      "node": 5,
+                      "target": "cutoff"
+                    }
+                  ],
+                  "panels": [],
+                  "presets": []
+                }
+              },
+              {
+                "id": 8,
+                "kind": "vca",
+                "module_version": 1,
+                "enabled": true,
+                "params": {
+                  "gain": 0.625
+                },
+                "def": 3
+              }
+            ],
+            "wires": [
+              {
+                "id": 9,
+                "from": {
+                  "node": 3,
+                  "key": "out"
+                },
+                "to": {
+                  "node": 4,
+                  "key": "in"
+                },
+                "amount": 1.0
+              },
+              {
+                "id": 10,
+                "from": {
+                  "node": 4,
+                  "key": "out"
+                },
+                "to": {
+                  "node": 8,
+                  "key": "in"
+                },
+                "amount": 1.0
+              },
+              {
+                "id": 11,
+                "from": {
+                  "node": 8,
+                  "key": "out"
+                },
+                "to": {
+                  "key": "audio_out"
+                },
+                "amount": 0.5
+              },
+              {
+                "id": 12,
+                "from": {
+                  "key": "notes"
+                },
+                "to": {
+                  "node": 3,
+                  "key": "notes"
+                },
+                "amount": 1.0
+              }
+            ],
+            "ports": [
+              {
+                "key": "audio_out",
+                "domain": "audio",
+                "dir": "out",
+                "channels": 2
+              },
+              {
+                "key": "notes",
+                "domain": "event",
+                "dir": "in",
+                "channels": 1
+              }
+            ],
+            "exposed": [
+              {
+                "key": "cutoff",
+                "name": "CUTOFF",
+                "node": 4,
+                "target": "cutoff"
+              },
+              {
+                "key": "level",
+                "name": "LEVEL",
+                "node": 8,
+                "target": "gain"
+              }
+            ],
+            "panels": [
+              {
+                "id": 13,
+                "name": "Main",
+                "schema": 1,
+                "bindings": [
+                  {
+                    "control": "knob1",
+                    "exposed": "cutoff"
+                  },
+                  {
+                    "control": "knob2",
+                    "exposed": "level"
+                  }
+                ],
+                "blob": {
+                  "layout": [
+                    [
+                      1,
+                      2
+                    ],
+                    [
+                      3
+                    ]
+                  ],
+                  "nested": {
+                    "list": [
+                      1,
+                      2.5,
+                      "x",
+                      null,
+                      true
+                    ]
+                  },
+                  "title": "Voice"
+                }
+              }
+            ],
+            "presets": [
+              {
+                "id": 14,
+                "name": "Init",
+                "values": {
+                  "cutoff": 0.25,
+                  "level": 0.5
+                }
+              }
+            ],
+            "origin": {
+              "kind": "purloom.basic-synth",
+              "version": 1
+            }
+          }
+        },
+        {
+          "id": 15,
+          "kind": "gain",
+          "module_version": 1,
+          "enabled": true,
+          "params": {
+            "level": 0.5
+          }
+        }
+      ]
+    }
+  ],
+  "clips": []
+}

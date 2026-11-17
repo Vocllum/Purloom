@@ -12,8 +12,8 @@ use common::TestDirectory;
 use full::full_project;
 use open::open_from_string;
 use purloom_core::{
-    open_project, save_atomic, save_atomic_overwriting_newer, save_to_string, Error,
-    InvariantViolation, Project,
+    open_project, required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,
+    Error, InvariantViolation, Project,
 };
 use serde_json::{json, Value};
 
@@ -83,13 +83,16 @@ fn directory_entries(path: &Path) -> Vec<OsString> {
 #[test]
 fn a_newer_file_with_a_compatible_min_reader_loads_like_its_version_one_form() {
     let expected = open_from_string(V1_FULL).unwrap();
-    for (version, min_reader) in [(2, 1), (3, 1), (17, 1), (u64::MAX, 1)] {
+    for (version, min_reader) in [(2, 1), (3, 1), (17, 1), (u64::MAX, 1), (2, 2), (9, 2)] {
         let plain = load(&future(version, min_reader)).unwrap();
         assert_eq!(plain, expected, "version {version}");
         let extended = load(&with_unknown_fields(future(version, min_reader))).unwrap();
         assert_eq!(extended, expected, "version {version} with unknown fields");
         assert_eq!(save_to_string(&extended), V1_FULL);
     }
+    let written: Value = serde_json::from_str(&save_to_string(&expected)).unwrap();
+    assert_eq!(written["version"], required_reader(&expected));
+    assert_eq!(written["min_reader"], required_reader(&expected));
 }
 
 #[test]
@@ -189,9 +192,9 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
     let mut value = future(2, 1);
     value.as_object_mut().unwrap().remove("min_reader");
     assert!(matches!(load(&value), Err(Error::InvalidJson(_))));
-    for version in [1, 2, 9] {
+    for (version, min_reader) in [(1, 0), (2, 0), (9, 0), (1, 2)] {
         assert!(matches!(
-            load(&future(version, 0)),
+            load(&future(version, min_reader)),
             Err(Error::InvariantViolation(InvariantViolation::MinReader))
         ));
     }
@@ -202,7 +205,7 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
 
 #[test]
 fn a_file_needing_a_newer_reader_is_refused_before_its_structure_is_looked_at() {
-    for (version, min_reader) in [(3, 2), (2, 2), (1, 2), (2, 9), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(4, 3), (3, 3), (1, 3), (2, 9), (u64::MAX, u64::MAX)] {
         let mut value = future(version, min_reader);
         value["assets"] = json!("not even a list any more");
         value["clips"] = Value::Null;

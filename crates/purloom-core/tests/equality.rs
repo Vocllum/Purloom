@@ -164,3 +164,19 @@ fn equality_ignores_how_the_index_was_built_and_what_it_counted() {
     grown.check_index().unwrap();
     loaded.check_index().unwrap();
 }
+
+#[test]
+fn equality_sees_a_note_clip_when_next_id_is_the_same() {
+    let add = Command::AddNoteClip {
+        track: TrackId(2),
+        start: Tick(0),
+        length: Tick(10),
+    };
+    let (mut kept, mut undone) = (build(), build());
+    kept.apply(add.clone()).unwrap();
+    let applied = undone.apply(add).unwrap();
+    applied.undo(&mut undone).unwrap();
+    assert_eq!(kept.next_id(), undone.next_id());
+    assert!(kept != undone);
+    assert!(undone != kept);
+}

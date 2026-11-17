@@ -1,0 +1,153 @@
+{
+  "format": "purloom-project",
+  "version": 2,
+  "min_reader": 2,
+  "preferred_sample_rate": 48000,
+  "next_id": 8,
+  "tempo_map": {
+    "initial_milli_bpm": 120000,
+    "changes": []
+  },
+  "meter_map": [
+    {
+      "tick": 0,
+      "numerator": 4,
+      "denominator": 4
+    }
+  ],
+  "assets": [],
+  "tracks": [
+    {
+      "id": 1,
+      "name": "Lead",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": [
+        {
+          "id": 3,
+          "kind": "purloom.suite",
+          "module_version": 1,
+          "enabled": true,
+          "params": {},
+          "inner": {
+            "name": "Filter",
+            "nodes": [
+              {
+                "id": 4,
+                "kind": "lowpass",
+                "module_version": 1,
+                "enabled": true,
+                "params": {
+                  "cutoff": 0.5
+                },
+                "def": 1
+              }
+            ],
+            "wires": [],
+            "ports": [],
+            "exposed": [
+              {
+                "key": "cutoff",
+                "name": "CUTOFF",
+                "node": 4,
+                "target": "cutoff"
+              }
+            ],
+            "panels": [],
+            "presets": []
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Bass",
+      "mix": {
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "devices": []
+    }
+  ],
+  "clips": [],
+  "lanes": [
+    {
+      "id": 5,
+      "target": {
+        "param": {
+          "device": 3,
+          "key": "cutoff"
+        }
+      },
+      "points": [
+        [
+          0,
+          0.25,
+          0
+        ],
+        [
+          480,
+          0.75,
+          0
+        ],
+        [
+          960,
+          0.5,
+          1
+        ],
+        [
+          1920,
+          0.0,
+          0
+        ]
+      ]
+    },
+    {
+      "id": 6,
+      "target": {
+        "gain": 1
+      },
+      "points": [
+        [
+          0,
+          1.0,
+          0
+        ],
+        [
+          1920,
+          0.5,
+          0
+        ]
+      ]
+    },
+    {
+      "id": 7,
+      "target": {
+        "pan": 2
+      },
+      "points": [
+        [
+          0,
+          -1.0,
+          1
+        ],
+        [
+          960,
+          0.0,
+          1
+        ],
+        [
+          1920,
+          1.0,
+          1
+        ]
+      ]
+    }
+  ]
+}
