@@ -261,17 +261,21 @@ fn the_view_reports_the_end_of_the_project_that_its_caller_gives_it() {
 }
 
 #[test]
-fn a_track_name_is_cleaned_and_cut_to_255_characters_before_it_reaches_the_view() {
+fn a_track_name_reaches_the_view_as_the_core_stored_it_and_hostile_names_never_reach_it() {
     let mut project = Project::new();
-    let given = [
+    let longest = "n".repeat(128);
+    let wide = "é".repeat(128);
+    for name in [&longest, &wide] {
+        project.add_track(name.as_str()).unwrap();
+    }
+    let hostile = [
         "a\u{202e}b\u{0}c".to_owned(),
-        "n".repeat(255),
-        "n".repeat(256),
-        "é".repeat(300),
+        "n".repeat(129),
+        "é".repeat(129),
         "t".repeat(2_000_000),
     ];
-    for name in &given {
-        project.add_track(name.as_str()).unwrap();
+    for name in &hostile {
+        assert!(project.add_track(name.as_str()).is_err());
     }
     let view = view_at(&project, &mut Doubles::new(), UNIT);
     let shown: Vec<&str> = view
@@ -279,11 +283,7 @@ fn a_track_name_is_cleaned_and_cut_to_255_characters_before_it_reaches_the_view(
         .iter()
         .map(|track| track.name.as_str())
         .collect();
-    assert_eq!(shown[..2], ["a\u{FFFD}b\u{FFFD}c", given[1].as_str()]);
-    for (name, letter) in shown[2..].iter().zip(["n", "é", "t"]) {
-        let cut = format!("{}…", letter.repeat(254));
-        assert!(*name == cut, "{} characters", name.chars().count());
-    }
+    assert_eq!(shown, [longest.as_str(), wide.as_str()]);
 }
 
 #[test]

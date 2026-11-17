@@ -61,3 +61,23 @@ pub fn window_title(folder: Option<&Path>) -> String {
         |name| format!("{TITLE} - {}", display_text(&name.to_string_lossy())),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{track_name, NAME_LIMIT};
+
+    #[test]
+    fn a_track_name_is_cleaned_and_cut_to_255_characters() {
+        assert_eq!(NAME_LIMIT, 255);
+        assert_eq!(track_name("a\u{202e}b\u{0}c"), "a\u{FFFD}b\u{FFFD}c");
+        assert_eq!(track_name(&"n".repeat(255)), "n".repeat(255));
+        for letter in ["n", "é", "t"] {
+            let cut = format!("{}…", letter.repeat(254));
+            assert_eq!(track_name(&letter.repeat(256)), cut);
+        }
+        assert_eq!(
+            track_name(&"t".repeat(2_000_000)),
+            format!("{}…", "t".repeat(254))
+        );
+    }
+}
