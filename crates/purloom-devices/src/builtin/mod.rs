@@ -22,6 +22,7 @@ pub(crate) fn defs() -> Vec<ModuleDef> {
         .into_iter()
         .flatten()
         .chain(crate::modules::defs())
+        .chain(crate::modules::wrappers::defs())
         .collect()
 }
 

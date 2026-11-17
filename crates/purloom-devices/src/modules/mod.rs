@@ -7,6 +7,7 @@ mod range;
 mod tap;
 mod vca;
 mod voice_sum;
+pub(crate) mod wrappers;
 
 use std::any::Any;
 use std::mem::size_of;
