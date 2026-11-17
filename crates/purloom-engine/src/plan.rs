@@ -316,6 +316,9 @@ impl RenderPlan {
                 Ordering::Equal => {
                     let mut state = previous.bus_state[before];
                     state.retarget(self.buses[after].target, fade_frames);
+                    if self.buses[after].lanes.is_some() && previous.buses[before].lanes.is_none() {
+                        state.fade_in(fade_frames);
+                    }
                     self.bus_state[after] = state;
                     let moved = adopt_bus(&mut self.buses[after], &mut previous.buses[before]);
                     carried = carried.saturating_add(moved);
@@ -334,6 +337,9 @@ impl RenderPlan {
         std::mem::swap(&mut self.buses[at], incoming);
         let target = self.buses[at].target;
         self.bus_state[at].retarget(target, fade_frames);
+        if self.buses[at].lanes.is_some() && incoming.lanes.is_none() {
+            self.bus_state[at].fade_in(fade_frames);
+        }
         Some(incoming.sanitized().saturating_sub(moved))
     }
 
