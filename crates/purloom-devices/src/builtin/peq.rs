@@ -1,9 +1,14 @@
 use std::f64::consts::TAU;
+use std::mem;
 
 use purloom_dsp::{sample_rate, PeakingEq};
 
+use super::effect_module::{describe, EffectModule};
 use super::Range;
-use crate::{Curve, ModuleEntry, ParameterError, ParameterSet, StereoEffect, Unit};
+use crate::{
+    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParameterError, ParameterSet,
+    StereoEffect, Unit,
+};
 
 const FREQUENCY: Range = Range {
     min: 20.0,
@@ -38,25 +43,57 @@ pub(super) fn entry() -> Result<ModuleEntry, ParameterError> {
     })
 }
 
-fn build(values: &[f32], rate: u32) -> Box<dyn StereoEffect> {
-    let frequency = FREQUENCY.pick(values, 0);
-    let q = Q.pick(values, 1);
-    let gain_db = GAIN_DB.pick(values, 2);
-    let rate = rate as f32;
-    let mut filter = PeakingEq::new();
-    filter.set(frequency, q, gain_db, rate);
-    Box::new(Peq {
-        filters: [filter; 2],
-        tail: tail_frames(frequency, q, gain_db, rate),
-    })
+pub(super) fn def() -> Option<ModuleDef> {
+    describe::<Peq>(entry().ok()?, module, 24)
 }
 
+fn build(values: &[f32], rate: u32) -> Box<dyn StereoEffect> {
+    Box::new(Peq::new(values, rate))
+}
+
+fn module(build: &Build<'_>) -> Box<dyn ModuleRuntime> {
+    let values = [
+        FREQUENCY.pick(build.values, 0),
+        Q.pick(build.values, 1),
+        GAIN_DB.pick(build.values, 2),
+    ];
+    Box::new(EffectModule::new(Peq::new(&values, build.rate), &values))
+}
+
+#[derive(Clone)]
 struct Peq {
     filters: [PeakingEq; 2],
     tail: u64,
+    rate: f32,
+}
+
+impl Peq {
+    fn new(values: &[f32], rate: u32) -> Self {
+        let mut peq = Self {
+            filters: [PeakingEq::new(); 2],
+            tail: 0,
+            rate: rate as f32,
+        };
+        peq.set_params(values);
+        peq
+    }
 }
 
 impl StereoEffect for Peq {
+    fn set_params(&mut self, actual: &[f32]) {
+        let frequency = FREQUENCY.pick(actual, 0);
+        let q = Q.pick(actual, 1);
+        let gain_db = GAIN_DB.pick(actual, 2);
+        for filter in &mut self.filters {
+            filter.set(frequency, q, gain_db, self.rate);
+        }
+        self.tail = tail_frames(frequency, q, gain_db, self.rate);
+    }
+
+    fn adopt_memory(&mut self, previous: &mut Self) {
+        mem::swap(&mut self.filters, &mut previous.filters);
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         for sample in left {
             *sample = self.filters[0].process(*sample);

@@ -1,8 +1,12 @@
+mod effect_module;
 mod gain;
 mod peq;
 
+pub use effect_module::EffectModule;
+
 use crate::{
-    Curve, ModuleEntry, ParameterDefinition, ParameterError, ParameterId, ParameterSpec, Unit,
+    Curve, ModuleDef, ModuleEntry, ParameterDefinition, ParameterError, ParameterId, ParameterSpec,
+    Unit,
 };
 
 pub(crate) fn entries() -> Vec<ModuleEntry> {
@@ -10,6 +14,10 @@ pub(crate) fn entries() -> Vec<ModuleEntry> {
         .into_iter()
         .flatten()
         .collect()
+}
+
+pub(crate) fn defs() -> Vec<ModuleDef> {
+    [gain::def(), peq::def()].into_iter().flatten().collect()
 }
 
 #[derive(Clone, Copy)]
