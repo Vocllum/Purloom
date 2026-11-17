@@ -174,10 +174,6 @@ impl BusState {
         }
     }
 
-    pub(crate) fn fade_in(&mut self, frames: u32) {
-        self.fade_from(self.value, frames);
-    }
-
     fn next_frame(&mut self) -> [f32; 2] {
         if self.remaining > 0 {
             self.remaining -= 1;
