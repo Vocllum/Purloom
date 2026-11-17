@@ -10,7 +10,12 @@ use purloom_devices::{
 
 use super::flat::{FlatEnd, FlatGraph, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES};
 use super::params::{LiveHandle, ParamBank, ParamMap, Slot};
-use super::{EVENT_CAP_GLOBAL, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_NODES, MAX_PLAN_WIRES};
+use super::regions::{infer, open_regions, Site, Wiring};
+use super::voices::{AllocLink, Region, VoiceAt};
+use super::{
+    EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
+    MAX_PLAN_WIRES,
+};
 
 pub(super) const PERIOD: usize = CONTROL_FRAMES as usize;
 const ROOT_ID: u64 = u64::MAX;
@@ -56,6 +61,7 @@ pub(super) struct Route {
     pub src: Src,
     pub conv: Conversion,
     pub amount: f32,
+    pub cross: bool,
 }
 
 pub(super) struct Link {
@@ -77,6 +83,7 @@ pub(super) struct InPort {
     pub slope: Slope,
     pub queue: Vec<Event>,
     pub due: usize,
+    pub limit: usize,
 }
 
 pub(super) struct OutPort {
@@ -94,6 +101,7 @@ pub(super) struct Node {
     pub module: Option<Box<dyn ModuleRuntime>>,
     pub audio: bool,
     pub reduce: Option<(u16, u16)>,
+    pub voice: Option<VoiceAt>,
     pub ports: Box<[PortInfo]>,
     pub inputs: Box<[InPort; MAX_MODULE_PORTS]>,
     pub outputs: Box<[OutPort; MAX_MODULE_PORTS]>,
@@ -124,27 +132,33 @@ pub struct GraphPlan {
     pub(super) notes: Box<[(u32, u16)]>,
     pub(super) links: Box<[Link]>,
     pub(super) watch: Box<[(u32, u16)]>,
+    pub(super) regions: Box<[Region]>,
+    pub(super) alloc: Box<[AllocLink]>,
+    pub(super) batch: Vec<Event>,
+    pub(super) release_due: bool,
+    pub(super) cursor: i64,
     pub(super) root_in: [[f32; PERIOD]; 2],
     pub(super) period: Period,
     pub(super) stats: GraphStats,
 }
 
 impl InPort {
-    fn new(port: Option<&PortDesc>, wired_events: bool) -> Self {
+    fn new(port: Option<&PortDesc>, wired_events: bool, limit: usize) -> Self {
         let audio = port.filter(|port| port.domain == Domain::Audio);
         let events = port.is_some_and(|port| port.domain == Domain::Event) && wired_events;
         Self {
             audio: [[0.0; PERIOD]; 2],
             channels: audio.map_or(0, |port| port.channels.min(2)),
             slope: Slope::default(),
-            queue: Vec::with_capacity(if events { EVENT_CAP_GLOBAL } else { 0 }),
+            queue: Vec::with_capacity(if events { limit + 1 } else { 0 }),
             due: 0,
+            limit,
         }
     }
 }
 
 impl OutPort {
-    fn new(port: Option<&PortDesc>) -> Self {
+    fn new(port: Option<&PortDesc>, limit: usize) -> Self {
         let audio = port.filter(|port| port.domain == Domain::Audio);
         let events = port.is_some_and(|port| port.domain == Domain::Event);
         Self {
@@ -152,7 +166,7 @@ impl OutPort {
             channels: audio.map_or(0, |port| port.channels.min(2)),
             slope: Slope::default(),
             last: 0.0,
-            events: EventBuf::new(if events { EVENT_CAP_GLOBAL } else { 0 }),
+            events: EventBuf::new(if events { limit } else { 0 }),
         }
     }
 }
@@ -165,10 +179,15 @@ impl GraphPlan {
             nodes: nodes.into_boxed_slice(),
             slots: slots.into_boxed_slice(),
             sink: sink.into_boxed_slice(),
-            sink_in: InPort::new(root_port(ROOT_AUDIO_OUT).as_ref(), false),
+            sink_in: InPort::new(root_port(ROOT_AUDIO_OUT).as_ref(), false, EVENT_CAP_GLOBAL),
             notes: Box::default(),
             links: Box::default(),
             watch: Box::default(),
+            regions: Box::default(),
+            alloc: Box::default(),
+            batch: Vec::with_capacity(EVENT_CAP_GLOBAL),
+            release_due: false,
+            cursor: 0,
             root_in: [[0.0; PERIOD]; 2],
             period: Period {
                 start: 0,
@@ -186,6 +205,7 @@ impl GraphPlan {
             src: Src::RootAudio,
             conv: Conversion::Direct,
             amount: 1.0,
+            cross: false,
         };
         let plan = Self::assemble(rate, Vec::new(), Vec::new(), vec![route]);
         Built {
@@ -200,7 +220,7 @@ impl GraphPlan {
 }
 
 #[derive(Clone, Copy)]
-enum Source {
+pub(super) enum Source {
     RootAudio,
     RootNotes,
     Node(usize, u16),
@@ -218,33 +238,27 @@ enum Loc {
     Param(usize, u16),
 }
 
-struct Edge {
-    wire: u64,
-    src: Source,
-    dst: usize,
+pub(super) struct Edge {
+    pub wire: u64,
+    pub src: Source,
+    pub dst: usize,
     target: Target,
     key: String,
-    conv: Conversion,
-    amount: f32,
+    pub conv: Conversion,
+    pub amount: f32,
+    pub audio: bool,
 }
 
-struct Proto<'r> {
-    id: u64,
-    def: &'r ModuleDef,
-    params: Vec<Param>,
+pub(super) struct Proto<'r> {
+    pub id: u64,
+    pub def: &'r ModuleDef,
+    pub params: Vec<Param>,
 }
 
 struct Resolver<'r> {
     protos: Vec<Proto<'r>>,
     index: BTreeMap<u64, usize>,
     known: BTreeSet<u64>,
-}
-
-#[derive(Default)]
-struct Wiring {
-    notes: Vec<(u32, u16)>,
-    links: Vec<Link>,
-    watch: Vec<(u32, u16)>,
 }
 
 fn root_port(key: &str) -> Option<PortDesc> {
@@ -285,10 +299,6 @@ impl<'r> Resolver<'r> {
                 diag.push(GraphDiag::UnknownModule(node.id));
                 continue;
             };
-            if def.description.caps.scope == ScopeCap::Voice {
-                diag.push(GraphDiag::RegionConflict { node: node.id });
-                continue;
-            }
             let definitions = def.description.params.definitions();
             let mut params: Vec<Param> = definitions.iter().map(|d| Param::new(d.spec())).collect();
             for (key, value) in &node.params {
@@ -410,6 +420,7 @@ fn resolve_wires(
             key: wire.to.key.clone(),
             conv,
             amount,
+            audio: from.domain == Domain::Audio && to.domain == Domain::Audio,
         });
     }
     edges
@@ -439,7 +450,16 @@ fn cap_fan_in(mut edges: Vec<Edge>, ids: &[u64], diag: &mut Vec<GraphDiag>) -> V
     kept
 }
 
-fn kahn(ids: &[u64], alive: &[bool], links: &[(usize, usize)]) -> Vec<usize> {
+fn between(edges: &[Edge]) -> Vec<(usize, usize)> {
+    (edges.iter())
+        .filter_map(|edge| match edge.src {
+            Source::Node(from, _) if edge.dst != ROOT => Some((from, edge.dst)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn kahn(ids: &[u64], alive: &[bool], links: &[(usize, usize)]) -> Vec<usize> {
     let mut indegree = vec![0usize; ids.len()];
     for &(from, to) in links {
         if alive[from] && alive[to] {
@@ -500,13 +520,18 @@ fn plan_order(
 
 fn make_node(
     proto: &Proto<'_>,
-    at: usize,
     rate: u32,
-    slot0: usize,
+    site: &Site<'_>,
     edges: &[&Edge],
-    pos: &[usize],
     wiring: &mut Wiring,
 ) -> Node {
+    let Site {
+        at,
+        slot0,
+        voice,
+        pos,
+        layout,
+    } = *site;
     let description = &proto.def.description;
     let definitions = description.params.definitions();
     let mut wired = [false; MAX_MODULE_PORTS];
@@ -549,39 +574,26 @@ fn make_node(
         rate,
         values: &actual,
         instance: proto.id,
-        voice: 0,
+        voice: voice.map_or(0, |voice| voice.voice),
     };
     let module = reduce.is_none().then(|| (proto.def.build)(&build));
     let audio = description.ports.iter().any(|p| p.domain == Domain::Audio);
+    let limit = if voice.is_some() {
+        EVENT_CAP_VOICE
+    } else {
+        EVENT_CAP_GLOBAL
+    };
     let (mut routes, mut sinks) = (Vec::new(), Vec::new());
     let mut route_spans = [(0, 0); MAX_MODULE_PORTS];
     let mut sink_spans = vec![(0, 0); actual.len()];
     for edge in edges {
-        let src = match edge.src {
-            Source::Node(node, port) => Src::Node(pos[node] as u32, port),
-            Source::RootAudio | Source::RootNotes => Src::RootAudio,
-        };
-        let route = Route {
-            src,
-            conv: edge.conv,
-            amount: edge.amount,
-        };
         let (spans, list) = match edge.target {
             Target::Param(index) => (sink_spans.get_mut(usize::from(index)), &mut sinks),
             Target::Port(port) => {
                 let events =
                     ports.get(usize::from(port)).map(|info| info.domain) == Some(Domain::Event);
                 if events {
-                    match edge.src {
-                        Source::RootNotes => wiring.notes.push((at as u32, port)),
-                        Source::Node(node, src_port) => wiring.links.push(Link {
-                            dst: at as u32,
-                            port,
-                            src: pos[node] as u32,
-                            src_port,
-                        }),
-                        Source::RootAudio => {}
-                    }
+                    site.wire_events(edge, port, wiring);
                     if audio && wiring.watch.last() != Some(&(at as u32, port)) {
                         wiring.watch.push((at as u32, port));
                     }
@@ -594,7 +606,7 @@ fn make_node(
             if span.0 == span.1 {
                 span.0 = list.len();
             }
-            list.push(route);
+            layout.routes(edge, pos, voice, list);
             span.1 = list.len();
         }
     }
@@ -605,12 +617,16 @@ fn make_node(
         module,
         audio,
         reduce,
+        voice,
         inputs: Box::new(std::array::from_fn(|i| {
             let port = description.ports.get(i).filter(|p| p.dir == Dir::In);
-            InPort::new(port, wired[i])
+            InPort::new(port, wired[i], limit)
         })),
         outputs: Box::new(std::array::from_fn(|i| {
-            OutPort::new(description.ports.get(i).filter(|p| p.dir == Dir::Out))
+            OutPort::new(
+                description.ports.get(i).filter(|p| p.dir == Dir::Out),
+                limit,
+            )
         })),
         ports,
         params: actual.iter().map(|&to| Slope { from: to, to }).collect(),
@@ -641,48 +657,56 @@ impl GraphPlan {
         let ids: Vec<u64> = resolver.protos.iter().map(|proto| proto.id).collect();
         let edges = resolve_wires(graph, &resolver, &mut diagnostics);
         let edges = cap_fan_in(edges, &ids, &mut diagnostics);
-        let between: Vec<(usize, usize)> = (edges.iter())
-            .filter_map(|edge| match edge.src {
-                Source::Node(from, _) if edge.dst != ROOT => Some((from, edge.dst)),
-                _ => None,
-            })
-            .collect();
-        let (order, alive) = plan_order(&ids, &between, &mut diagnostics);
-        let mut pos = vec![usize::MAX; ids.len()];
-        for (at, &proto) in order.iter().enumerate() {
-            pos[proto] = at;
-        }
+        let (_, alive) = plan_order(&ids, &between(&edges), &mut diagnostics);
         let edges: Vec<Edge> = (edges.into_iter())
             .filter(|edge| edge.dst == ROOT || alive[edge.dst])
             .filter(|edge| !matches!(edge.src, Source::Node(from, _) if !alive[from]))
             .collect();
-        let (mut nodes, mut slots, mut wiring) = (Vec::new(), Vec::new(), Wiring::default());
-        for (at, &index) in order.iter().enumerate() {
+        let (layout, edges) = infer(&resolver.protos, &alive, edges, &mut diagnostics);
+        let order = kahn(&ids, &alive, &between(&edges));
+        let (mut pos, mut total, mut bytes) = (vec![usize::MAX; ids.len()], 0, 0u64);
+        for &proto in &order {
+            let caps = resolver.protos[proto].def.description.caps;
+            pos[proto] = total;
+            total += layout.count(proto);
+            bytes += layout.count(proto) as u64 * u64::from(caps.state_bytes);
+        }
+        if total > MAX_PLAN_COST {
+            return Self::pass_through(rate, "cost");
+        }
+        if bytes > MAX_PLAN_BYTES {
+            return Self::pass_through(rate, "bytes");
+        }
+        let (mut nodes, mut slots) = (Vec::with_capacity(total), Vec::new());
+        let mut wiring = Wiring::default();
+        for &index in &order {
             let mine: Vec<&Edge> = edges.iter().filter(|edge| edge.dst == index).collect();
             let proto = &resolver.protos[index];
-            nodes.push(make_node(
-                proto,
-                at,
-                rate,
-                slots.len(),
-                &mine,
-                &pos,
-                &mut wiring,
-            ));
+            let region = layout.region_of(index);
+            for voice in 0..layout.count(index) {
+                let site = Site {
+                    at: nodes.len(),
+                    slot0: slots.len(),
+                    voice: region.map(|region| VoiceAt {
+                        region,
+                        voice: voice as u16,
+                    }),
+                    pos: &pos,
+                    layout: &layout,
+                };
+                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring));
+            }
             slots.extend(proto.params.iter().map(|&param| Slot::new(param)));
         }
-        let sink = (edges.iter().filter(|edge| edge.dst == ROOT))
-            .map(|edge| Route {
-                src: match edge.src {
-                    Source::Node(node, port) => Src::Node(pos[node] as u32, port),
-                    Source::RootAudio | Source::RootNotes => Src::RootAudio,
-                },
-                conv: edge.conv,
-                amount: edge.amount,
-            })
-            .collect();
+        let mut sink = Vec::new();
+        for edge in edges.iter().filter(|edge| edge.dst == ROOT) {
+            layout.routes(edge, &pos, None, &mut sink);
+        }
         let mut entries = Vec::new();
-        for (node, &index) in nodes.iter().zip(&order) {
+        for &index in &order {
+            let Some(node) = nodes.get(pos[index]) else {
+                continue;
+            };
             let definitions = resolver.protos[index].def.description.params.definitions();
             for (i, definition) in definitions.iter().enumerate().filter(|(_, d)| d.is_live()) {
                 let key = Box::<str>::from(definition.id().as_str());
@@ -716,10 +740,13 @@ impl GraphPlan {
                 _ => {}
             }
         }
+        let regions = open_regions(&resolver.protos, &layout, &order, &pos, &wiring.inputs);
         let mut plan = Self::assemble(rate, nodes, slots, sink);
         plan.notes = wiring.notes.into_boxed_slice();
         plan.links = wiring.links.into_boxed_slice();
         plan.watch = wiring.watch.into_boxed_slice();
+        plan.alloc = wiring.alloc.into_boxed_slice();
+        plan.regions = regions.into_boxed_slice();
         Built {
             live: LiveHandle {
                 map: ParamMap::new(entries),
