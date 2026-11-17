@@ -16,6 +16,10 @@ pub use compile::{
     compile, compile_with_edge_fade, flatten, place_clip, prepare_assets, CompileError, Compiled,
     Diagnostic, DiagnosticKind, Placement, Severity, Subject, EDGE_FADE_MS,
 };
+pub use compile::{
+    factory_def, plan_expand, plan_expand_report, plan_upgrade, plan_upgrade_report,
+    plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned, UpgradeError,
+};
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,

@@ -1,6 +1,7 @@
 mod builtin;
 mod effect;
 mod error;
+pub mod factory;
 pub mod modulator;
 mod module;
 mod normalized;

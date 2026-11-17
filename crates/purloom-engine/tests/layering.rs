@@ -296,6 +296,7 @@ fn only_the_control_trees_name_the_project_model_and_nothing_else_reaches_into_t
         "bus.rs",
         "mix.rs",
         "compile/mod.rs",
+        "compile/upgrade.rs",
         "export/mod.rs",
     ] {
         assert!(
