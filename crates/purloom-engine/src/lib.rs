@@ -2,6 +2,7 @@ mod bus;
 mod compile;
 mod engine;
 mod export;
+mod graph;
 mod live;
 mod midi;
 mod mix;
@@ -19,6 +20,12 @@ pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,
     ExportRate, ExportReport, ExportSettings, Tail, EXPORT_RATES,
+};
+pub use graph::{
+    BeatMap, BeatSegment, Built, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag,
+    GraphPlan, GraphStats, LaneTable, LiveHandle, ParamBank, ParamMap, PlanPoint, RunAt,
+    EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
+    MAX_PLAN_WIRES, MAX_VOICES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES, STEAL_FADE_FRAMES,
 };
 pub use live::{LiveConfig, LiveEvent};
 pub use midi::{

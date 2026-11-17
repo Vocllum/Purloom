@@ -38,6 +38,9 @@ pub enum Unit {
     Percent,
     Ratio,
     Semitones,
+    Bipolar,
+    Beats,
+    Any,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +49,7 @@ pub struct ParameterDefinition {
     name: Box<str>,
     unit: Unit,
     spec: ParameterSpec,
+    live: bool,
 }
 
 impl ParameterDefinition {
@@ -63,7 +67,18 @@ impl ParameterDefinition {
             name: name.into(),
             unit,
             spec,
+            live: true,
         })
+    }
+
+    /// Marks the parameter as not live: a change recompiles the bus instead of ramping.
+    pub fn rebuilds(mut self) -> Self {
+        self.live = false;
+        self
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live
     }
 
     pub fn id(&self) -> &ParameterId {

@@ -2,7 +2,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_SOURCES: [&str; 11] = [
+const RUNTIME_SOURCES: [&str; 17] = [
+    "graph/mod.rs",
+    "graph/flat.rs",
+    "graph/build.rs",
+    "graph/run.rs",
+    "graph/params.rs",
+    "graph/beats.rs",
     "plan.rs",
     "bus.rs",
     "processor.rs",
@@ -481,7 +487,10 @@ fn the_midi_sources_follow_the_rules_of_the_host_sources() {
     assert!(source("live.rs").contains("pub enum LiveEvent"));
 }
 
-const AUDIO_SOURCES: [&str; 10] = [
+const AUDIO_SOURCES: [&str; 13] = [
+    "graph/run.rs",
+    "graph/params.rs",
+    "graph/beats.rs",
     "processor.rs",
     "bus.rs",
     "voice.rs",
@@ -511,7 +520,8 @@ const ALLOCATING: [&str; 14] = [
     ".lock(",
 ];
 
-const CONSTRUCTION: [(&str, &str); 8] = [
+const CONSTRUCTION: [(&str, &str); 9] = [
+    ("graph/params.rs", "new"),
     ("bus.rs", "build"),
     ("host.rs", "new"),
     ("midi.rs", "new"),
