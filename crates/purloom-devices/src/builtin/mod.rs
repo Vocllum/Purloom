@@ -17,18 +17,35 @@ pub(crate) fn entries() -> Vec<ModuleEntry> {
 }
 
 pub(crate) fn defs() -> Vec<ModuleDef> {
-    [gain::def(), peq::def()].into_iter().flatten().collect()
+    [gain::def(), peq::def()]
+        .into_iter()
+        .flatten()
+        .chain(crate::modules::defs())
+        .chain(crate::modules::wrappers::defs())
+        .collect()
 }
 
 #[derive(Clone, Copy)]
-struct Range {
+pub(crate) struct Range {
     min: f32,
     max: f32,
     default: f32,
 }
 
 impl Range {
-    fn definition(
+    pub(crate) const fn new(min: f32, max: f32, default: f32) -> Self {
+        Self { min, max, default }
+    }
+
+    pub(crate) fn clamp(self, value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(self.min, self.max)
+        } else {
+            self.default
+        }
+    }
+
+    pub(crate) fn definition(
         self,
         id: &str,
         name: &str,
@@ -43,7 +60,7 @@ impl Range {
         )
     }
 
-    fn pick(self, values: &[f32], index: usize) -> f32 {
+    pub(crate) fn pick(self, values: &[f32], index: usize) -> f32 {
         match values.get(index) {
             Some(value) if value.is_finite() => value.clamp(self.min, self.max),
             _ => self.default,

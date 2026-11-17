@@ -3,6 +3,7 @@ mod effect;
 mod error;
 pub mod modulator;
 mod module;
+mod modules;
 mod normalized;
 mod param;
 mod parameter;
@@ -31,3 +32,8 @@ pub use runtime::{
 };
 pub use spec::{Curve, ParameterSpec};
 pub use wire::{check_wire, check_wire_keys, Conversion, WireError};
+
+/// Test support for engine and devices tests; nothing here is registered in `ModuleRegistry::builtin()`.
+pub mod testing {
+    pub use crate::modules::{tap_def, tap_reader, Tap, TapReader, TapSample, TAP_CAPACITY};
+}
