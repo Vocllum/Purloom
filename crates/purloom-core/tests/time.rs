@@ -130,13 +130,12 @@ fn conversions_are_monotonic_and_floor_consistent_across_changes() {
         let frame = map.frame_at(tick);
         assert!(frame >= previous, "frame_at decreased at {tick:?}");
         previous = frame;
-        let back = map.tick_at(frame);
-        assert!(back <= tick && back.0 >= tick.0 - 1, "{tick:?} -> {back:?}");
+        assert_eq!(map.tick_at(frame), tick, "{tick:?}");
     }
     for frame in (0..600_000).step_by(997) {
         let tick = map.tick_at(frame);
         assert!(map.frame_at(tick) <= frame);
-        assert!(map.frame_at(Tick(tick.0 + 1)) >= frame);
+        assert!(map.frame_at(Tick(tick.0 + 1)) > frame);
     }
 }
 
@@ -179,69 +178,6 @@ fn max_time_is_two_to_the_fifty_third_and_tempo_changes_may_sit_on_it() {
     .unwrap();
     assert_eq!(map.changes().last(), Some((Tick(MAX_TIME), base)));
     assert_eq!(map.tempo_at(Tick(MAX_TIME)), base);
-}
-
-fn oracle_frame_at(rate: u32, initial: Tempo, changes: &[(Tick, Tempo)], tick: i64) -> i128 {
-    let mut segments = vec![(0_i64, initial)];
-    segments.extend(changes.iter().map(|&(tick, tempo)| (tick.0, tempo)));
-    let mut anchor = 0_i128;
-    for (index, &(start, tempo)) in segments.iter().enumerate() {
-        let next = segments.get(index + 1).map(|segment| segment.0);
-        let frames_per_tick_numerator = 60_000_i128 * i128::from(rate);
-        let frames_per_tick_denominator = i128::from(tempo.milli_bpm()) * i128::from(PPQ);
-        match next {
-            Some(next) if tick >= next => {
-                anchor += (i128::from(next - start) * frames_per_tick_numerator)
-                    .div_euclid(frames_per_tick_denominator);
-            }
-            _ => {
-                return anchor
-                    + (i128::from(tick - start) * frames_per_tick_numerator)
-                        .div_euclid(frames_per_tick_denominator)
-            }
-        }
-    }
-    unreachable!("the last segment always matches")
-}
-
-#[test]
-fn rate_views_follow_the_segment_by_segment_definition_at_every_supported_rate() {
-    let initial = tempo(133_333);
-    let changes = [
-        (Tick(1), tempo(71_250)),
-        (Tick(7_777), tempo(999_000)),
-        (Tick(15_001), tempo(10_000)),
-        (Tick(MAX_TIME), tempo(500_000)),
-    ];
-    let tempo_map = TempoMap::new(initial, &changes).unwrap();
-    for rate in [8_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
-        let map = rate_map(&tempo_map, rate);
-        for tick in [
-            -3,
-            0,
-            1,
-            2,
-            959,
-            960,
-            7_776,
-            7_777,
-            7_778,
-            15_000,
-            15_001,
-            15_002,
-            1_000_000,
-            1 << 40,
-            MAX_TIME - 1,
-            MAX_TIME,
-        ] {
-            let expected = oracle_frame_at(rate, initial, &changes, tick);
-            assert_eq!(
-                i128::from(map.frame_at(Tick(tick))),
-                expected.min(i128::from(i64::MAX)),
-                "{rate} Hz, tick {tick}"
-            );
-        }
-    }
 }
 
 #[test]

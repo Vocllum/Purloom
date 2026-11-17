@@ -6,6 +6,12 @@ pub const PPQ: i64 = 960;
 pub const MAX_TIME: i64 = 1 << 53;
 pub const MAX_TEMPO_CHANGES: usize = 8_192;
 
+const FRACTION_BITS: u32 = 96;
+const FRACTION_MASK: u128 = (1 << FRACTION_BITS) - 1;
+const GUARD: u128 = 1 << 64;
+const HALF_BITS: u32 = 48;
+const HALF_MASK: u128 = (1 << HALF_BITS) - 1;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tick(pub i64);
 
@@ -122,6 +128,17 @@ pub struct TempoMap {
 struct TempoSegment {
     tick: i64,
     tempo: Tempo,
+    step: u128,
+}
+
+impl TempoSegment {
+    fn new(tick: i64, tempo: Tempo) -> Self {
+        Self {
+            tick,
+            tempo,
+            step: (125_u128 << FRACTION_BITS).div_ceil(2 * u128::from(tempo.0)),
+        }
+    }
 }
 
 impl Default for TempoMap {
@@ -133,7 +150,7 @@ impl Default for TempoMap {
 impl TempoMap {
     pub fn constant(tempo: Tempo) -> Self {
         Self {
-            segments: vec![TempoSegment { tick: 0, tempo }],
+            segments: vec![TempoSegment::new(0, tempo)],
         }
     }
 
@@ -144,18 +161,12 @@ impl TempoMap {
                 InvariantViolation::TempoChangeCount,
             ));
         }
-        let mut segments = vec![TempoSegment {
-            tick: 0,
-            tempo: initial,
-        }];
+        let mut segments = vec![TempoSegment::new(0, initial)];
         for &(tick, tempo) in changes {
             if tick.0 <= segments[segments.len() - 1].tick || tick.0 > MAX_TIME {
                 return Err(Error::InvariantViolation(InvariantViolation::TempoMap));
             }
-            segments.push(TempoSegment {
-                tick: tick.0,
-                tempo,
-            });
+            segments.push(TempoSegment::new(tick.0, tempo));
         }
         Ok(Self { segments })
     }
@@ -179,20 +190,20 @@ impl TempoMap {
         }
         let mut segments: Vec<RateSegment> = Vec::with_capacity(self.segments.len());
         for segment in &self.segments {
-            let frame = segments
+            let start = segments
                 .last()
-                .map_or(0, |previous| previous.frame_at(segment.tick, rate));
+                .map_or(Seconds::ZERO, |previous| previous.seconds_at(segment.tick));
             segments.push(RateSegment {
                 tick: segment.tick,
-                frame,
-                tempo: segment.tempo,
+                step: segment.step,
+                start,
             });
         }
         Ok(RateMap { rate, segments })
     }
 }
 
-/// A tempo map bound to one sample rate; `frame_at` and `tick_at` floor, `ceil_tick_at` rounds up.
+/// A tempo map bound to one sample rate; `tick_at` and `ceil_tick_at` invert `frame_at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RateMap {
     rate: u32,
@@ -202,8 +213,54 @@ pub struct RateMap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RateSegment {
     tick: i64,
-    frame: i128,
-    tempo: Tempo,
+    step: u128,
+    start: Seconds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seconds {
+    whole: i64,
+    fraction: u128,
+}
+
+impl Seconds {
+    const ZERO: Self = Self {
+        whole: 0,
+        fraction: 0,
+    };
+
+    fn of_ticks(ticks: i64, step: u128) -> Self {
+        let count = u128::from(ticks.unsigned_abs());
+        let high = count * (step >> HALF_BITS);
+        let rest = ((high & HALF_MASK) << HALF_BITS) + count * (step & HALF_MASK);
+        let whole = ((high >> HALF_BITS) + (rest >> FRACTION_BITS)) as i64;
+        let fraction = rest & FRACTION_MASK;
+        match (ticks >= 0, fraction) {
+            (true, _) => Self { whole, fraction },
+            (false, 0) => Self {
+                whole: -whole,
+                fraction,
+            },
+            (false, _) => Self {
+                whole: -whole - 1,
+                fraction: (1 << FRACTION_BITS) - fraction,
+            },
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let fraction = self.fraction + other.fraction;
+        Self {
+            whole: self.whole + other.whole + (fraction >> FRACTION_BITS) as i64,
+            fraction: fraction & FRACTION_MASK,
+        }
+    }
+
+    fn frames(self, rate: u32) -> i128 {
+        let rate = u128::from(rate);
+        i128::from(self.whole) * rate as i128
+            + ((self.fraction * rate + GUARD) >> FRACTION_BITS) as i128
+    }
 }
 
 impl RateMap {
@@ -215,17 +272,19 @@ impl RateMap {
         saturate(self.frame_at_wide(tick.0))
     }
 
+    /// The last tick whose frame is at or before `frame`.
     pub fn tick_at(&self, frame: i64) -> Tick {
-        let segment = self.segment_containing_frame(i128::from(frame));
-        Tick(saturate(segment.tick_at(
-            i128::from(frame),
-            self.rate,
-            false,
-        )))
+        if frame == i64::MAX {
+            return Tick(i64::MAX);
+        }
+        Tick(saturate(self.ceil_tick_at_wide(i128::from(frame) + 1) - 1))
     }
 
-    /// The first tick whose position is at or after `frame`.
+    /// The first tick whose frame is at or after `frame`.
     pub fn ceil_tick_at(&self, frame: i64) -> Tick {
+        if frame == i64::MIN {
+            return Tick(i64::MIN);
+        }
         Tick(saturate(self.ceil_tick_at_wide(i128::from(frame))))
     }
 
@@ -237,36 +296,43 @@ impl RateMap {
     }
 
     pub fn ceil_tick_at_wide(&self, frame: i128) -> i128 {
-        self.segment_containing_frame(frame)
-            .tick_at(frame, self.rate, true)
-    }
-
-    fn segment_containing_frame(&self, frame: i128) -> &RateSegment {
-        let next = self
+        let before = self
             .segments
-            .partition_point(|segment| segment.frame <= frame);
-        &self.segments[next.saturating_sub(1)]
+            .partition_point(|segment| segment.start.frames(self.rate) < frame);
+        let segment = &self.segments[before.saturating_sub(1)];
+        let mut low = if before == 0 {
+            i128::from(i64::MIN)
+        } else {
+            i128::from(segment.tick)
+        };
+        let mut high = self
+            .segments
+            .get(before)
+            .map_or(i128::from(i64::MAX), |next| i128::from(next.tick));
+        let reaches = |tick: i128| segment.frame_at(tick as i64, self.rate) >= frame;
+        if !reaches(high) {
+            return high + 1;
+        }
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if reaches(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
     }
 }
 
 impl RateSegment {
-    fn frame_at(&self, tick: i64, rate: u32) -> i128 {
-        let elapsed = i128::from(tick) - i128::from(self.tick);
-        let numerator = elapsed * 60_000 * i128::from(rate);
-        let denominator = i128::from(self.tempo.0) * i128::from(PPQ);
-        self.frame + numerator.div_euclid(denominator)
+    fn seconds_at(&self, tick: i64) -> Seconds {
+        self.start
+            .plus(Seconds::of_ticks(tick - self.tick, self.step))
     }
 
-    fn tick_at(&self, frame: i128, rate: u32, round_up: bool) -> i128 {
-        let elapsed = frame - self.frame;
-        let numerator = elapsed * i128::from(self.tempo.0) * i128::from(PPQ);
-        let denominator = 60_000 * i128::from(rate);
-        let elapsed_ticks = if round_up {
-            -(-numerator).div_euclid(denominator)
-        } else {
-            numerator.div_euclid(denominator)
-        };
-        i128::from(self.tick) + elapsed_ticks
+    fn frame_at(&self, tick: i64, rate: u32) -> i128 {
+        self.seconds_at(tick).frames(rate)
     }
 }
 

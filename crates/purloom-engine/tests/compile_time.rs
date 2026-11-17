@@ -1,6 +1,6 @@
 mod compile_common;
 
-use compile_common::{channel, nearest, reference_start, render, SplitMix, Studio};
+use compile_common::{channel, exact_position, nearest, render, SplitMix, Studio};
 use purloom_core::{
     AssetId, Clip, ClipId, Command, RateMap, Tempo, TempoMap, Tick, TrackId, MAX_TIME,
 };
@@ -119,7 +119,7 @@ fn clip_slices_follow_an_exact_reference_for_every_rate_pair() {
 }
 
 #[test]
-fn start_frames_floor_per_tempo_segment_like_the_tempo_map_anchors() {
+fn start_frames_follow_the_exact_position_across_tempo_changes() {
     let mut random = SplitMix(0x5EED_0002);
     let mut checked_after_changes = 0;
     for case in 0..1_500 {
@@ -131,11 +131,18 @@ fn start_frames_floor_per_tempo_segment_like_the_tempo_map_anchors() {
             ticks.extend([at - 1, at, at + 1]);
         }
         for tick in ticks {
-            let (frames, lost) = reference_start(initial, &changes, tick, rate);
+            let exact = exact_position(initial, &changes, tick, rate);
             let placed = place_clip(&tempo, &clip(tick, 0, 10), rate, u64::MAX).unwrap();
-            assert_eq!(i128::from(placed.start), frames, "case {case} tick {tick}");
+            let start = i128::from(placed.start);
             let passed = changes.iter().filter(|change| change.0 <= tick).count();
-            assert!(lost < (passed + 1) as f64);
+            assert!(
+                exact.is_below(start + 1),
+                "case {case} tick {tick} after {passed} changes: start {start} loses a whole frame of {exact:?}"
+            );
+            assert!(
+                exact.is_floor_or_guarded_next(start),
+                "case {case} tick {tick} after {passed} changes: start {start} is not the floor of {exact:?}"
+            );
             checked_after_changes += passed;
         }
     }
@@ -290,14 +297,14 @@ fn unaligned_and_tempo_changed_impulses_stay_inside_the_error_bound() {
     let mut worst = f64::MIN;
     for rate in [44_100_u32, 48_000, 96_000] {
         for (tick, changes) in cases {
-            let (frames, lost) = reference_start(120_000, changes, tick, rate);
+            let exact = exact_position(120_000, changes, tick, rate);
+            let frames = exact.floor();
             let window = frames as u64 + u64::from(rate) / 10 + 400;
             let peak = impulse_peak(rate, tick, Some(tempo_map(changes)), window) as f64;
-            let ideal = frames as f64 + lost + f64::from(rate / 10);
-            let k = changes.iter().filter(|change| change.0 <= tick).count() as f64;
+            let ideal = frames as f64 + exact.fraction() + f64::from(rate / 10);
             let error = peak - ideal;
             assert!(
-                -(k + 1.0) - 0.55 < error && error < 0.55,
+                -1.0 - 0.55 < error && error < 0.55,
                 "{rate} Hz tick {tick}: error {error}"
             );
             assert_eq!(peak, frames as f64 + f64::from(rate / 10));

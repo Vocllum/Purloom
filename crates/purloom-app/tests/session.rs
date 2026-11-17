@@ -985,10 +985,11 @@ fn positions_that_are_exactly_a_whole_number_of_ticks_come_back_exactly() {
 }
 
 #[test]
-fn a_position_one_frame_short_of_a_tick_falls_back_to_the_tick_before_it() {
+fn the_frame_of_a_tick_maps_to_that_tick_and_the_frame_before_it_to_the_tick_before() {
     let convert = tick_position(TempoMap::default());
-    assert_eq!(convert(44_100, 48_000, 2_227), 96 * 25);
-    assert_eq!(convert(44_100, 48_000, 2_228), 97 * 25);
+    for (frame, tick) in [(2_225, 96), (2_226, 96), (2_227, 97), (2_228, 97)] {
+        assert_eq!(convert(44_100, 48_000, frame), tick * 25, "frame {frame}");
+    }
 }
 
 struct StepClock(AtomicU64);

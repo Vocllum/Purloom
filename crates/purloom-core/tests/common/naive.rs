@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use purloom_core::{Command, Project};
 
 pub const MAX_TIME: i64 = 1 << 53;
-const PPQ: i128 = 960;
 const MAX_DEVICES_PER_TRACK: usize = 256;
 const MAX_PARAMS_PER_DEVICE: usize = 1_024;
 
@@ -872,42 +871,34 @@ impl Model {
     }
 
     fn frame_at(&self, rate: u32, tick: i64) -> i128 {
-        let mut frame = 0_i128;
+        let (mut whole, mut fraction) = (0_i128, 0_i128);
         for (index, &(start, milli_bpm)) in self.tempo.iter().enumerate() {
             let reach = match self.tempo.get(index + 1) {
                 Some(&(next, _)) if tick >= next => next,
                 _ => tick,
             };
-            frame += (i128::from(reach - start) * 60_000 * i128::from(rate))
-                .div_euclid(i128::from(milli_bpm) * PPQ);
+            let numerator = i128::from(reach - start) * 125 * i128::from(rate);
+            let denominator = 2 * i128::from(milli_bpm);
+            whole += numerator.div_euclid(denominator);
+            fraction += (numerator.rem_euclid(denominator) << 64) / denominator;
             if reach == tick {
                 break;
             }
         }
-        frame
+        whole + ((fraction + (1 << 32)) >> 64)
     }
 
     fn ceil_tick(&self, rate: u32, frame: i128) -> i128 {
-        let mut anchors = Vec::new();
-        let mut anchor = 0_i128;
-        for (index, &(start, milli_bpm)) in self.tempo.iter().enumerate() {
-            if index > 0 {
-                let (previous_start, previous_bpm) = self.tempo[index - 1];
-                anchor += (i128::from(start - previous_start) * 60_000 * i128::from(rate))
-                    .div_euclid(i128::from(previous_bpm) * PPQ);
+        let (mut low, mut high) = (0_i128, i128::from(MAX_TIME) + 1);
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.frame_at(rate, middle as i64) >= frame {
+                high = middle;
+            } else {
+                low = middle + 1;
             }
-            anchors.push((start, anchor, milli_bpm));
         }
-        let &(start, anchor, milli_bpm) = anchors
-            .iter()
-            .rev()
-            .find(|(_, anchor, _)| *anchor <= frame)
-            .unwrap_or(&anchors[0]);
-        let numerator = (frame - anchor) * i128::from(milli_bpm) * PPQ;
-        let denominator = 60_000 * i128::from(rate);
-        let whole = numerator.div_euclid(denominator);
-        let rounded_up = whole + i128::from(numerator.rem_euclid(denominator) != 0);
-        i128::from(start) + rounded_up
+        low
     }
 
     fn end_tick(&self, rate: u32, start: i64, source_frames: i64) -> i128 {

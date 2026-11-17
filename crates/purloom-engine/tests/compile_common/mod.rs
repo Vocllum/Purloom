@@ -365,28 +365,93 @@ pub fn nearest(position: i128, engine: u32, native: u32) -> i128 {
     }
 }
 
-pub fn segment(ticks: i64, milli: u32, rate: u32) -> (i128, f64) {
-    let numerator = i128::from(ticks) * 60_000 * i128::from(rate);
-    let denominator = i128::from(milli) * 960;
-    (
-        numerator / denominator,
-        (numerator % denominator) as f64 / denominator as f64,
+const GUARD_WINDOW_BITS: u32 = 31;
+
+#[derive(Debug)]
+pub struct ExactPosition {
+    numerator: i128,
+    denominator: i128,
+}
+
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.abs()
+}
+
+fn checked(value: Option<i128>) -> i128 {
+    value.expect("the exact position leaves i128")
+}
+
+impl ExactPosition {
+    fn reduced(numerator: i128, denominator: i128) -> Self {
+        let divisor = gcd(numerator, denominator);
+        Self {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        }
+    }
+
+    fn plus(&self, other: &Self) -> Self {
+        let shared = gcd(self.denominator, other.denominator);
+        let (left, right) = (other.denominator / shared, self.denominator / shared);
+        let scaled = checked(self.numerator.checked_mul(left));
+        let other_scaled = checked(other.numerator.checked_mul(right));
+        Self::reduced(
+            checked(scaled.checked_add(other_scaled)),
+            checked(self.denominator.checked_mul(left)),
+        )
+    }
+
+    fn within_guard_window(&self) -> bool {
+        let to_next = self.denominator - (self.numerator - self.floor() * self.denominator);
+        checked(to_next.checked_mul(1 << GUARD_WINDOW_BITS)) < self.denominator
+    }
+
+    pub fn floor(&self) -> i128 {
+        self.numerator.div_euclid(self.denominator)
+    }
+
+    pub fn fraction(&self) -> f64 {
+        (self.numerator - self.floor() * self.denominator) as f64 / self.denominator as f64
+    }
+
+    pub fn is_below(&self, frame: i128) -> bool {
+        self.numerator < checked(frame.checked_mul(self.denominator))
+    }
+
+    pub fn is_floor_or_guarded_next(&self, start: i128) -> bool {
+        let floor = self.floor();
+        start == floor || (start == floor + 1 && self.within_guard_window())
+    }
+}
+
+fn segment_frames(ticks: i64, milli: u32, rate: u32) -> ExactPosition {
+    ExactPosition::reduced(
+        i128::from(ticks) * 125 * i128::from(rate),
+        2 * i128::from(milli),
     )
 }
 
-pub fn reference_start(initial: u32, changes: &[(i64, u32)], tick: i64, rate: u32) -> (i128, f64) {
+pub fn exact_position(initial: u32, changes: &[(i64, u32)], tick: i64, rate: u32) -> ExactPosition {
     let (mut from, mut milli) = (0, initial);
-    let (mut frames, mut lost) = (0_i128, 0.0);
+    let mut total = ExactPosition::reduced(0, 1);
     for &(at, next) in changes {
         if at > tick {
             break;
         }
-        let (whole, fraction) = segment(at - from, milli, rate);
-        frames += whole;
-        lost += fraction;
-        from = at;
-        milli = next;
+        total = total.plus(&segment_frames(at - from, milli, rate));
+        (from, milli) = (at, next);
     }
-    let (whole, fraction) = segment(tick - from, milli, rate);
-    (frames + whole, lost + fraction)
+    total.plus(&segment_frames(tick - from, milli, rate))
+}
+
+pub fn reference_start(initial: u32, changes: &[(i64, u32)], tick: i64, rate: u32) -> i128 {
+    let exact = exact_position(initial, changes, tick, rate);
+    assert!(
+        !exact.within_guard_window(),
+        "tick {tick} lies within 2^-{GUARD_WINDOW_BITS} frame below the next frame: {exact:?}"
+    );
+    exact.floor()
 }
