@@ -54,6 +54,10 @@ impl HostControl {
         self.engine.set_loop(range)
     }
 
+    pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
+        self.engine.arm(bus)
+    }
+
     pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
         self.engine.swap_plan(plan)
     }

@@ -108,6 +108,10 @@ impl Engine {
         self.send(Command::Seek(frame))
     }
 
+    pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
+        self.send(Command::Arm(bus))
+    }
+
     pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {
         let range = match range {
             Some(range)

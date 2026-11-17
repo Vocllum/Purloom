@@ -368,6 +368,10 @@ impl GraphPlan {
         self.stats
     }
 
+    pub(crate) fn count_dropped(&mut self, count: u64) {
+        self.stats.dropped_events = self.stats.dropped_events.saturating_add(count);
+    }
+
     pub fn tail_frames(&self) -> u64 {
         let mut reach = [0u64; MAX_PLAN_COST];
         let mut longest = 0;

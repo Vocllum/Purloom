@@ -1,3 +1,4 @@
+mod arm;
 mod bus;
 mod compile;
 mod engine;
@@ -11,10 +12,14 @@ mod plan;
 mod processor;
 mod voice;
 
+pub use arm::LIVE_NOTE_BIT;
+#[doc(hidden)]
+pub use bus::fill_feed;
 pub use bus::ClipMap;
 pub use compile::{
-    compile, compile_with_edge_fade, flatten, place_clip, prepare_assets, CompileError, Compiled,
-    Diagnostic, DiagnosticKind, Placement, Severity, Subject, EDGE_FADE_MS,
+    compile, compile_events, compile_events_within, compile_lanes, compile_with_edge_fade,
+    compile_with_event_limit, flatten, place_clip, prepare_assets, CompileError, Compiled,
+    Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject, EDGE_FADE_MS,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
@@ -35,8 +40,8 @@ pub use midi::{
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
 pub use plan::{
-    EventTable, Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanNoteEvent, PlanTrack,
-    RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+    BusLanes, EventTable, Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanNoteEvent,
+    PlanTrack, RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
 };
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;
