@@ -1,14 +1,38 @@
 use std::collections::BTreeMap;
 
-use purloom_core::{Command, Device, DeviceId, Error, ParamKey};
+use purloom_core::{Command, Device, DeviceId, Error, ParamKey, Project};
 use purloom_devices::{ModuleMigration, ModuleRegistry, Normalized, ParameterSet, ParameterSpec};
 
-use super::{suite, Dropped, Planned, UpgradeError};
+use super::suite::KeyMap;
+use super::{lanes, suite, Dropped, Planned, UpgradeError};
 
+#[derive(Clone)]
 pub(super) struct Hop<'a> {
-    pub(super) from: u32,
     pub(super) to: u32,
     pub(super) migration: &'a ModuleMigration,
+    old: Option<&'a ParameterSet>,
+    new: Option<&'a ParameterSet>,
+}
+
+impl Hop<'_> {
+    pub(super) fn rename<'k>(&self, key: &'k str) -> Option<&'k str> {
+        if self.migration.dropped.contains(&key) {
+            return None;
+        }
+        let renamed = self.migration.renames.iter().find(|(from, _)| *from == key);
+        Some(renamed.map_or(key, |(_, to)| *to))
+    }
+
+    pub(super) fn convert(&self, key: &str, name: &str, value: f64) -> (f64, bool) {
+        let specs = self
+            .old
+            .and_then(|set| set.get(key))
+            .zip(self.new.and_then(|set| set.get(name)));
+        match specs {
+            Some((old, new)) => convert(old.spec(), new.spec(), value),
+            None => (value, false),
+        }
+    }
 }
 
 fn parameters<'a>(
@@ -46,9 +70,10 @@ pub(super) fn hops<'a>(
                 registry
                     .migration(kind, current, *version)
                     .map(|migration| Hop {
-                        from: current,
                         to: *version,
                         migration,
+                        old: parameters(registry, kind, current),
+                        new: parameters(registry, kind, *version),
                     })
             })
             .ok_or(UpgradeError::NoMigration)?;
@@ -74,34 +99,18 @@ fn convert(old: ParameterSpec, new: ParameterSpec, stored: f64) -> (f64, bool) {
 }
 
 fn apply_hop(
-    registry: &ModuleRegistry,
-    kind: &str,
     hop: &Hop<'_>,
     node: DeviceId,
     params: BTreeMap<ParamKey, f64>,
     dropped: &mut Vec<Dropped>,
 ) -> Result<BTreeMap<ParamKey, f64>, Error> {
-    let old = parameters(registry, kind, hop.from);
-    let new = parameters(registry, kind, hop.to);
     let mut migrated = BTreeMap::new();
     for (key, value) in params {
-        if hop.migration.dropped.contains(&key.as_str()) {
+        let Some(name) = hop.rename(key.as_str()) else {
             dropped.push(Dropped::Param { node, key });
             continue;
-        }
-        let name = hop
-            .migration
-            .renames
-            .iter()
-            .find(|(from, _)| *from == key.as_str())
-            .map_or(key.as_str(), |(_, to)| *to);
-        let specs = old
-            .and_then(|set| set.get(key.as_str()))
-            .zip(new.and_then(|set| set.get(name)));
-        let (value, clamped) = match specs {
-            Some((old, new)) => convert(old.spec(), new.spec(), value),
-            None => (value, false),
         };
+        let (value, clamped) = hop.convert(key.as_str(), name, value);
         let renamed = ParamKey::new(name)?;
         if clamped {
             dropped.push(Dropped::Clamped {
@@ -115,20 +124,19 @@ fn apply_hop(
 }
 
 pub(super) fn migrate(
-    registry: &ModuleRegistry,
-    kind: &str,
     path: &[Hop<'_>],
     node: DeviceId,
     mut params: BTreeMap<ParamKey, f64>,
     dropped: &mut Vec<Dropped>,
 ) -> Result<BTreeMap<ParamKey, f64>, Error> {
     for hop in path {
-        params = apply_hop(registry, kind, hop, node, params, dropped)?;
+        params = apply_hop(hop, node, params, dropped)?;
     }
     Ok(params)
 }
 
 pub(super) fn upgrade_leaf(
+    project: &Project,
     device: &Device,
     owner: Option<&Device>,
     registry: &ModuleRegistry,
@@ -144,30 +152,31 @@ pub(super) fn upgrade_leaf(
         return Err(UpgradeError::NoMigration);
     }
     let mut dropped = Vec::new();
-    let params = migrate(
-        registry,
-        kind,
-        &path,
-        device.id,
-        device.params.clone(),
-        &mut dropped,
-    )?;
+    let params = migrate(&path, device.id, device.params.clone(), &mut dropped)?;
     let upgraded = Device {
         module_version: newest,
         params,
         ..device.clone()
     };
-    if let Some(owner) = owner {
-        return suite::upgrade_node(owner, upgraded, &path, dropped);
-    }
-    Ok(Planned {
-        command: Command::ReplaceInstance {
-            id: device.id,
-            kind: upgraded.kind,
-            module_version: newest,
-            params: upgraded.params,
-            inner: None,
+    let keys = BTreeMap::from([(
+        device.id,
+        KeyMap {
+            hops: path,
+            renames: Vec::new(),
         },
-        dropped,
-    })
+    )]);
+    let planned = match owner {
+        Some(owner) => suite::upgrade_node(owner, upgraded, &keys, dropped)?,
+        None => Planned {
+            command: Command::ReplaceInstance {
+                id: device.id,
+                kind: upgraded.kind,
+                module_version: newest,
+                params: upgraded.params,
+                inner: None,
+            },
+            dropped,
+        },
+    };
+    Ok(lanes::follow(project, &keys, planned)?)
 }
