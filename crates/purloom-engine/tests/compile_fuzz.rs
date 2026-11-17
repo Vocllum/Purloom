@@ -259,7 +259,7 @@ fn expect(case: &Case) -> Expected {
                 case.rate,
                 native,
             );
-            let (start, _) = reference_start(case.initial, &case.changes, clip.start.0, case.rate);
+            let start = reference_start(case.initial, &case.changes, clip.start.0, case.rate);
             let subject = Subject::Clip(clip.id);
             if last == first {
                 diagnostics.push((subject, DiagnosticKind::ClipTooShort));

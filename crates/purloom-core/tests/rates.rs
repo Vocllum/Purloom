@@ -285,6 +285,33 @@ fn a_tempo_map_is_accepted_when_a_clip_ends_exactly_on_the_time_bound_and_reject
     ));
 }
 
+#[test]
+fn a_clip_filling_the_time_bound_exactly_is_accepted_at_every_integer_tempo_and_one_frame_more_is_not(
+) {
+    for rate in [44_100, 48_000] {
+        for bpm in 10..=999 {
+            let milli_bpm = bpm * 1_000;
+            let (mut project, asset, track) = project_with(milli_bpm, rate, 1 << 20);
+            let frame_of = |tick: i64| {
+                (i128::from(tick) * 125 * i128::from(rate)).div_euclid(2 * i128::from(milli_bpm))
+            };
+            for start in [MAX_TIME - 294, MAX_TIME - 1] {
+                let fit = i64::try_from(frame_of(MAX_TIME) - frame_of(start)).unwrap();
+                let clip = project.add_clip(track, asset, Tick(start), 0, fit).unwrap();
+                assert_eq!(
+                    project.clip_end(clip),
+                    Some(Tick(closed_form_end(rate, milli_bpm, start, fit))),
+                    "{milli_bpm} mBPM, {rate} Hz, start {start}"
+                );
+                assert!(matches!(
+                    project.add_clip(track, asset, Tick(start), 0, fit + 1),
+                    Err(Error::InvariantViolation(InvariantViolation::ClipEnd))
+                ));
+            }
+        }
+    }
+}
+
 fn random_tempo_map(random: &mut SplitMix64) -> TempoMap {
     const BPMS: [u32; 10] = [10, 30, 60, 90, 120, 128, 174, 240, 480, 999];
     let initial = Tempo::from_bpm(BPMS[random.choose(BPMS.len())]).unwrap();
@@ -445,107 +472,76 @@ fn set_tempo_map_recomputes_every_end_and_visible_clips_match_a_brute_force_scan
     );
 }
 
-fn gcd(a: i128, b: i128) -> i128 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
-}
-
-fn lcm(a: i128, b: i128) -> i128 {
-    a / gcd(a, b) * b
-}
-
-fn assert_within_anchor_bound(rate: u32, initial: u32, changes: &[(i64, u32)], tick: i64) {
-    let changes_as_tempos: Vec<_> = changes
-        .iter()
-        .map(|&(at, milli_bpm)| (Tick(at), Tempo::from_milli_bpm(milli_bpm).unwrap()))
-        .collect();
-    let tempo_map =
-        TempoMap::new(Tempo::from_milli_bpm(initial).unwrap(), &changes_as_tempos).unwrap();
-    let frame = i128::from(tempo_map.at_rate(rate).unwrap().frame_at(Tick(tick)));
-
-    let mut segments = vec![(0_i64, initial)];
-    segments.extend_from_slice(changes);
-    let touched: Vec<usize> = (0..segments.len())
-        .filter(|&index| segments[index].0 <= tick)
-        .collect();
-    let denominators: Vec<i128> = touched
-        .iter()
-        .map(|&index| 2 * i128::from(segments[index].1))
-        .collect();
-    let common = denominators.iter().fold(1, |acc, &d| lcm(acc, d));
-    let exact_scaled: i128 = touched
-        .iter()
-        .zip(&denominators)
-        .map(|(&index, &denominator)| {
-            let end = segments
-                .get(index + 1)
-                .map_or(tick, |next| next.0.min(tick));
-            i128::from(end - segments[index].0) * 125 * i128::from(rate) * (common / denominator)
-        })
-        .sum();
-    let segments_touched = i128::try_from(touched.len()).unwrap();
-    let context = format!("rate {rate}, initial {initial}, changes {changes:?}, tick {tick}");
-    assert!(
-        frame * common <= exact_scaled,
-        "ahead of the exact position: {context}"
-    );
-    assert!(
-        exact_scaled < (frame + segments_touched) * common,
-        "behind by {segments_touched} frames or more: {context}"
-    );
-}
-
 #[test]
-fn frame_at_never_runs_ahead_of_the_exact_position_and_trails_it_by_less_than_changes_plus_one_frames(
-) {
-    let mut random = SplitMix64(0x0a7c_4012_b0d5);
-    let limits = [MAX_TIME, MAX_TIME, 1_000_000_000_000, 10_000_000_000];
-    for _ in 0..1_500 {
-        let rate = [8_000, 22_050, 44_100, 48_000, 88_200, 96_000, 192_000][random.choose(7)];
-        let initial = 10_000 + (random.next() % 989_001) as u32;
-        let count = random.choose(4);
-        let limit = limits[count] as u64;
-        let mut ticks: Vec<i64> = (0..count)
-            .map(|_| 1 + (random.next() % limit) as i64)
+fn derived_ends_near_the_time_bound_match_the_exact_model_for_every_seed() {
+    for seed in 0..40 {
+        let mut random = SplitMix64(0x7e6f_0b00 + seed);
+        let mut project = Project::new();
+        let assets: Vec<AssetId> = [44_100, 48_000, 96_000]
+            .into_iter()
+            .map(|rate| {
+                project
+                    .add_asset(
+                        format!("audio/r{rate}.wav"),
+                        "a".repeat(64),
+                        2,
+                        rate,
+                        2_000_000,
+                    )
+                    .unwrap()
+            })
             .collect();
-        ticks.sort_unstable();
-        ticks.dedup();
-        let changes: Vec<(i64, u32)> = ticks
-            .iter()
-            .map(|&tick| (tick, 10_000 + (random.next() % 989_001) as u32))
-            .collect();
-        let mut queries = vec![0, 1, limits[changes.len()]];
-        for &(tick, _) in &changes {
-            queries.extend([tick - 1, tick, tick + 1]);
+        let track = project.add_track("Main").unwrap();
+        for _ in 0..24 {
+            let start = MAX_TIME - 400 + random.choose(300) as i64;
+            let frames = 100 + random.choose(1_200) as i64;
+            project
+                .add_clip(track, assets[random.choose(3)], Tick(start), 0, frames)
+                .unwrap();
         }
-        for _ in 0..4 {
-            queries.push((random.next() % limit) as i64);
-        }
-        for tick in queries {
-            assert_within_anchor_bound(rate, initial, &changes, tick);
+        for round in 0..40 {
+            let command = Command::SetTempoMap {
+                tempo_map: random_tempo_map(&mut random),
+            };
+            let expected = Model::from_project(&project).apply(&command);
+            let applied = project.apply(command).is_ok();
+            assert_eq!(applied, expected.is_some(), "seed {seed}, round {round}");
+            for placement in expected.iter().flat_map(Model::placements) {
+                assert_eq!(
+                    project.clip_end(ClipId(placement.id)),
+                    Some(Tick(placement.end)),
+                    "seed {seed}, round {round}, clip {}",
+                    placement.id
+                );
+            }
         }
     }
 }
 
 #[test]
-fn the_anchor_bound_is_reached_but_never_exceeded_by_a_crafted_map() {
-    let initial = 10_001;
-    let changes = [(1, 10_001), (2, 10_001), (3, 10_001)];
-    let tempo_map = TempoMap::new(
-        Tempo::from_milli_bpm(initial).unwrap(),
-        &changes.map(|(tick, milli_bpm)| (Tick(tick), Tempo::from_milli_bpm(milli_bpm).unwrap())),
-    )
-    .unwrap();
-    let rate_map = tempo_map.at_rate(8_000).unwrap();
-    let constant = TempoMap::constant(Tempo::from_milli_bpm(initial).unwrap())
-        .at_rate(8_000)
-        .unwrap();
-    let anchored = rate_map.frame_at(Tick(3));
-    let smooth = constant.frame_at(Tick(3));
-    assert!(anchored <= smooth);
-    assert!(smooth - anchored <= 3);
-    assert!(smooth - anchored >= 1);
+fn a_redundant_tempo_marker_does_not_move_a_derived_end() {
+    let hundred = Tempo::from_bpm(100).unwrap();
+    let marked = TempoMap::new(hundred, &[(Tick(1), hundred)]).unwrap();
+    for tempo_map in [constant(100_000), marked] {
+        let (mut project, asset, track) = project_with(100_000, 44_100, 1_000_000);
+        set_tempo(&mut project, tempo_map).unwrap();
+        for (start, frames, end) in [(0, 441, 16), (0, 442, 17), (16, 441, 32), (3, 4_410, 163)] {
+            let clip = project
+                .add_clip(track, asset, Tick(start), 0, frames)
+                .unwrap();
+            assert_eq!(project.clip_end(clip), Some(Tick(end)), "{start} {frames}");
+        }
+    }
+}
+
+#[test]
+fn a_derived_end_stays_exact_where_the_frame_of_its_start_leaves_the_i64_range() {
+    let (mut project, asset, track) = project_with(10_000, 192_000, 1 << 40);
+    let start = 8_000_000_000_000_000;
+    for ticks in [1, 2, 1_000, 1_000_000] {
+        let clip = project
+            .add_clip(track, asset, Tick(start), 0, 1_200 * ticks)
+            .unwrap();
+        assert_eq!(project.clip_end(clip), Some(Tick(start + ticks)), "{ticks}");
+    }
 }
