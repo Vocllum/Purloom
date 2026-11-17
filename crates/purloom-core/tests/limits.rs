@@ -30,7 +30,7 @@ fn every_limit_has_the_type_and_the_number_the_contract_gives() {
         MAX_LANES: usize = 16_384; MAX_POINTS_PER_LANE: usize = 65_536;
         MAX_POINTS_PER_PROJECT: usize = 4_000_000; MAX_NOTE_KEY: u8 = 127;
         MAX_NOTE_VELOCITY: u8 = 127; DEFAULT_HISTORY_ENTRIES: usize = 1_000;
-        DEFAULT_HISTORY_BYTES: usize = 67_108_864;
+        DEFAULT_HISTORY_BYTES: usize = 67_108_864; MAX_TREE_ESTIMATE_BYTES: u64 = 1_073_741_824;
     };
     for (name, actual, expected) in rows {
         assert_eq!(actual, expected, "{name}");

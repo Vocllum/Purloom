@@ -11,7 +11,7 @@ use crate::suite::{IdMode, Suite, SuiteInit, SUITE_KIND};
 use crate::suite_check::{check_blobs, validate_device_full, validate_name, validate_suite};
 use crate::suite_dto::{build_suite, prune_suite, suite_dto, SuiteDto};
 use crate::{
-    Device, DeviceId, Error, InvariantViolation, ModuleKind, ParamKey, Result,
+    tree_cost, Device, DeviceId, Error, InvariantViolation, ModuleKind, ParamKey, Result,
     MAX_NODES_PER_PROJECT, MAX_SUITE_FILE_BYTES, MAX_SUITE_RENAMES,
 };
 
@@ -209,6 +209,9 @@ pub fn load_suite_from_str(source: &str) -> Result<SuiteDef> {
             version: header.required_version(),
         });
     }
+    if header.version >= FILE_VERSION {
+        tree_cost::check_blob_trees(source)?;
+    }
     let file: SuiteFile = match header.version.cmp(&FILE_VERSION) {
         Ordering::Less => {
             return Err(Error::UnsupportedVersion {
@@ -219,6 +222,7 @@ pub fn load_suite_from_str(source: &str) -> Result<SuiteDef> {
         Ordering::Greater => match serde_json::from_str(source) {
             Ok(file) => file,
             Err(_) => {
+                tree_cost::check(source)?;
                 let mut value: Value = serde_json::from_str(source)?;
                 prune_file(&mut value);
                 serde_json::from_value(value)?

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::dto::{prune_unknown_fields, FileV1};
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
-use crate::{Error, InvariantViolation, Project, Result};
+use crate::{tree_cost, Error, InvariantViolation, Project, Result};
 
 const FORMAT: &str = "purloom-project";
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
@@ -120,6 +120,9 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
             version: header.required_version(),
         });
     }
+    if header.version >= CURRENT_VERSION {
+        tree_cost::check_blob_trees(source)?;
+    }
     let file: FileV1 = match header.version.cmp(&CURRENT_VERSION) {
         Ordering::Less if source.len() > MAX_TREE_FILE_BYTES => {
             return Err(Error::Migration {
@@ -128,6 +131,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
             });
         }
         Ordering::Less => {
+            tree_cost::check_migration(source, header.version)?;
             let value = migrate(serde_json::from_str::<Value>(source)?, header.version)?;
             serde_json::from_value(value)?
         }
@@ -136,6 +140,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
             Ok(file) => file,
             Err(error) if source.len() > MAX_TREE_FILE_BYTES => return Err(error.into()),
             Err(_) => {
+                tree_cost::check(source)?;
                 let mut value: Value = serde_json::from_str(source)?;
                 prune_unknown_fields(&mut value);
                 serde_json::from_value(value)?
@@ -191,7 +196,9 @@ pub(crate) fn refuse_newer(
 }
 
 fn is_readable_without_loss(bytes: &[u8], header: &Header) -> bool {
-    header.required_version() <= READER_VERSION && serde_json::from_slice::<FileV1>(bytes).is_ok()
+    header.required_version() <= READER_VERSION
+        && std::str::from_utf8(bytes).is_ok_and(|text| tree_cost::check_blob_trees(text).is_ok())
+        && serde_json::from_slice::<FileV1>(bytes).is_ok()
 }
 
 #[cfg(test)]
