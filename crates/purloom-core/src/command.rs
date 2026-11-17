@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use crate::changes::ChangeSet;
 use crate::model::{validate_mix, validate_param_value};
+use crate::notes::{NewNote, Note, NoteClip};
 use crate::replace::Instance;
 use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
     Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange,
-    MeterMap, ModuleKind, PanelId, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId,
-    TrackMix, WireId,
+    MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, TempoMap, Tick, Track,
+    TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +159,34 @@ pub enum Command {
         params: BTreeMap<ParamKey, f64>,
         inner: Option<Box<Suite>>,
     },
+    AddNoteClip {
+        track: TrackId,
+        start: Tick,
+        length: Tick,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    AddNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    SetNotes {
+        clip: ClipId,
+        notes: Vec<NewNote>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -178,7 +207,9 @@ enum MergeKey {
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } => Some(Self::Clip(*id)),
+            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
+                Some(Self::Clip(*id))
+            }
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
             Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
@@ -299,6 +330,32 @@ pub(crate) enum Edit {
     ReplaceInstance {
         id: DeviceId,
         instance: Instance,
+    },
+    RestoreNoteClip {
+        clip: NoteClip,
+    },
+    RemoveNoteClip {
+        id: ClipId,
+    },
+    MoveNoteClip {
+        id: ClipId,
+        start: Tick,
+    },
+    ResizeNoteClip {
+        id: ClipId,
+        length: Tick,
+    },
+    RestoreNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    RemoveNotes {
+        clip: ClipId,
+        ids: Vec<NoteId>,
+    },
+    ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
     },
 }
 
@@ -523,6 +580,13 @@ impl Edit {
                 id: *id,
                 instance: project.replace_instance(*id, instance.clone())?,
             },
+            Self::RestoreNoteClip { .. }
+            | Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RestoreNotes { .. }
+            | Self::RemoveNotes { .. }
+            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
         })
     }
 }
@@ -837,6 +901,13 @@ impl Project {
                 };
                 self.apply_replace(id, instance)?
             }
+            command @ (Command::AddNoteClip { .. }
+            | Command::MoveNoteClip { .. }
+            | Command::ResizeNoteClip { .. }
+            | Command::RemoveNoteClip { .. }
+            | Command::AddNotes { .. }
+            | Command::RemoveNotes { .. }
+            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
             Command::DuplicateDevice { .. } | Command::Batch(_) => {
                 unreachable!("batches and duplicates are expanded by apply")
             }

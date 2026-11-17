@@ -13,6 +13,7 @@ use crate::{Error, InvariantViolation, Project, Result};
 const FORMAT: &str = "purloom-project";
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PRUNED_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn check_file_len(len: u64, limit: u64) -> Result<()> {
     if len <= limit {
@@ -84,7 +85,7 @@ pub fn required_reader(project: &Project) -> u64 {
         .iter()
         .flat_map(|track| &track.devices)
         .any(|device| device.inner.is_some() || device.def != 0);
-    if needs_suite {
+    if needs_suite || !project.note_clips().is_empty() {
         2
     } else {
         1
@@ -127,6 +128,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
         Ordering::Equal => serde_json::from_str(source)?,
         Ordering::Greater => match serde_json::from_str(source) {
             Ok(file) => file,
+            Err(error) if source.len() > MAX_PRUNED_FILE_BYTES => return Err(error.into()),
             Err(_) => {
                 let mut value: Value = serde_json::from_str(source)?;
                 prune_unknown_fields(&mut value);

@@ -13,6 +13,9 @@ mod limits;
 mod migrate;
 mod model;
 mod names;
+mod notes;
+mod notes_dto;
+mod notes_ops;
 mod project_file;
 mod project_open;
 mod replace;
@@ -50,6 +53,7 @@ pub use model::{
     DEFAULT_PREFERRED_SAMPLE_RATE,
 };
 pub use names::{validate_track_name, ModuleKind, ParamKey};
+pub use notes::{NewNote, Note, NoteClip};
 pub(crate) use project_file::{load_from_str, read_project_source};
 pub use project_file::{
     required_reader, save_atomic, save_atomic_overwriting_newer, save_to_string,

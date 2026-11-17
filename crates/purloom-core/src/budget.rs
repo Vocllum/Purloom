@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::command::{Edit, Step};
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
-use crate::{Device, ModuleKind, ParamKey, Tempo, Tick, Track};
+use crate::{Device, ModuleKind, Note, NoteId, ParamKey, Tempo, Tick, Track};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
 
@@ -126,7 +126,15 @@ impl Edit {
                 Lists::Exposed(exposed) => exposed.iter().map(exposed_bytes).sum(),
                 Lists::Presets(presets) => presets.iter().map(preset_bytes).sum(),
             },
-            Self::RemoveTrack { .. }
+            Self::RestoreNoteClip { clip } => clip.notes.capacity() * size_of::<Note>(),
+            Self::RestoreNotes { notes, .. } | Self::ReplaceNotes { notes, .. } => {
+                notes.capacity() * size_of::<Note>()
+            }
+            Self::RemoveNotes { ids, .. } => ids.capacity() * size_of::<NoteId>(),
+            Self::RemoveNoteClip { .. }
+            | Self::MoveNoteClip { .. }
+            | Self::ResizeNoteClip { .. }
+            | Self::RemoveTrack { .. }
             | Self::MoveTrack { .. }
             | Self::SetTrackMix { .. }
             | Self::RemoveAsset { .. }
@@ -151,7 +159,9 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Applied, Command, Meter, MeterMap, ModuleKind, Project, TempoMap};
+    use crate::{
+        Applied, ClipId, Command, Meter, MeterMap, ModuleKind, NoteClip, Project, TempoMap, TrackId,
+    };
 
     #[test]
     fn every_command_counts_exactly_the_payload_its_edits_hold() {
@@ -198,5 +208,19 @@ mod tests {
         let slots = project.tracks()[0].devices.capacity() * size_of::<Device>();
         let removed = heap(&mut project, Command::RemoveTrack { id: track });
         assert_eq!(removed, 5 + slots + 6 + (1 + entry) + (3 + entry));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn note_edits_count_the_spare_capacity_of_the_vectors_they_hold() {
+        let (clip, rows) = (ClipId(1), || Vec::<Note>::with_capacity(1_000));
+        let (row_slots, id_slots) = (rows().capacity(), Vec::<NoteId>::with_capacity(1_000).capacity());
+        let held = NoteClip { id: clip, track: TrackId(1), start: Tick(0), length: Tick(1), notes: rows() };
+        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }];
+        for edit in &edits {
+            assert_eq!(edit.heap_bytes(), row_slots * size_of::<Note>());
+        }
+        let removal = Edit::RemoveNotes { clip, ids: Vec::with_capacity(1_000) };
+        assert_eq!(removal.heap_bytes(), id_slots * size_of::<NoteId>());
     }
 }

@@ -146,6 +146,7 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
                 source_frames: clip.length,
             })
             .collect(),
+        note_clips: Vec::new(),
     };
     Ok(serde_json::to_value(migrated)?)
 }

@@ -5,6 +5,7 @@ use crate::model::{
     check_unique_paths, validate_asset, validate_loop_range, validate_preferred_rate,
     validate_track_contents, within_cap, RateViews,
 };
+use crate::notes::{check_project_note_counts, validate_note_clips};
 use crate::suite_index::{device_entries, nested_count, Place};
 use crate::{
     validate_track_name, Error, InvariantViolation, Project, Result, MAX_ASSETS, MAX_ASSET_RATES,
@@ -41,6 +42,7 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         MAX_CLIPS,
         InvariantViolation::ClipCount,
     )?;
+    check_project_note_counts(project)?;
     let mut entries = Vec::new();
     for track in &project.tracks {
         for device in &track.devices {
@@ -53,7 +55,10 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         .map(|asset| asset.id.0)
         .chain(project.tracks.iter().map(|track| track.id.0))
         .chain(entries.iter().map(|(id, _)| *id))
-        .chain(project.clips.values().map(|clip| clip.id.0));
+        .chain(project.clips.values().map(|clip| clip.id.0))
+        .chain(project.note_clips.values().flat_map(|clip| {
+            std::iter::once(clip.id.0).chain(clip.notes.iter().map(|note| note.id.0))
+        }));
     check_ids(ids, project.next_id)?;
     if nested_count(&entries) > MAX_NODES_PER_PROJECT {
         return Err(Error::LimitExceeded("nodes per project"));
@@ -81,7 +86,7 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
             end: end.0,
         });
     }
-    Ok(())
+    validate_note_clips(project)
 }
 
 /// Checks every invariant a loaded project meets, then that the clip indexes and asset counts match the clips.
@@ -98,10 +103,11 @@ mod tests {
 
     use super::*;
     use crate::index::TrackIndex;
+    use crate::notes::{NewNote, NoteClip};
     use crate::suite_index::IdIndex;
     use crate::{
-        Asset, AssetId, Clip, ClipId, DeviceId, LoopRange, ModuleKind, ParamKey, Tick, Track,
-        TrackId, TrackMix, MAX_CLIPS, MAX_TIME,
+        Asset, AssetId, Clip, ClipId, Command, DeviceId, LoopRange, ModuleKind, NoteId, ParamKey,
+        Tick, Track, TrackId, TrackMix, MAX_CLIPS, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS, MAX_TIME,
     };
 
     fn valid() -> Project {
@@ -115,8 +121,27 @@ mod tests {
         project
             .add_device(track, 0, kind, 1, true, BTreeMap::new())
             .unwrap();
+        let clip = ClipId(project.next_id);
+        let note = |start| NewNote {
+            start: Tick(start),
+            length: Tick(10),
+            key: 60,
+            velocity: 100,
+        };
+        let add = Command::AddNoteClip {
+            track,
+            start: Tick(0),
+            length: Tick(100),
+        };
+        let notes = vec![note(0), note(20)];
+        project.apply(add).unwrap();
+        project.apply(Command::AddNotes { clip, notes }).unwrap();
         project.next_id += 1_000_000;
         project
+    }
+
+    fn first_note_clip(project: &mut Project) -> &mut NoteClip {
+        project.note_clips.values_mut().next().unwrap()
     }
 
     fn add_asset(project: &mut Project, id: u64, path: &str, sample_rate: u32) {
@@ -183,6 +208,17 @@ mod tests {
             ("clip end", |p| first_clip(p).start = Tick(MAX_TIME), "InvariantViolation(ClipEnd)"),
             ("track cap", |p| (0..MAX_TRACKS as u64).for_each(|i| p.tracks.push(Track { id: TrackId(3_000 + i), name: "t".into(), mix: TrackMix::default(), devices: Vec::new() })), "InvariantViolation(TrackCount)"),
             ("asset cap", |p| (0..MAX_ASSETS as u64).for_each(|i| add_asset(p, 10_000 + i, &format!("a/{i}.wav"), 48_000)), "InvariantViolation(AssetCount)"),
+            ("note clip id", |p| first_note_clip(p).id = ClipId(p.tracks[0].id.0), "DuplicateId"),
+            ("note id", |p| first_note_clip(p).notes[0].id = NoteId(p.tracks[0].id.0), "DuplicateId"),
+            ("note id too high", |p| { let next = p.next_id; first_note_clip(p).notes[0].id = NoteId(next); }, "IdNotBelowNextId"),
+            ("note clip track", |p| first_note_clip(p).track = TrackId(999_999), "MissingTrack"),
+            ("note clip start", |p| first_note_clip(p).start = Tick(-1), "LimitExceeded(\"clip start\")"),
+            ("note clip end", |p| first_note_clip(p).start = Tick(MAX_TIME), "LimitExceeded(\"clip end\")"),
+            ("note key", |p| first_note_clip(p).notes[0].key = 128, "LimitExceeded(\"note key\")"),
+            ("note order", |p| first_note_clip(p).notes.reverse(), "InvariantViolation(NoteOrder)"),
+            ("note clip cap", |p| (0..=MAX_NOTE_CLIPS as u64).for_each(|i| { let clip = NoteClip { id: ClipId(100_000 + i), ..first_note_clip(p).clone() }; p.note_clips.insert(clip.id, clip); }), "LimitExceeded(\"note clips\")"),
+            ("notes per clip", |p| { let note = first_note_clip(p).notes[0]; first_note_clip(p).notes = vec![note; MAX_NOTES_PER_CLIP + 1]; }, "LimitExceeded(\"notes per clip\")"),
+            ("notes per project", |p| { let note = first_note_clip(p).notes[0]; (0..21).for_each(|i| { let clip = NoteClip { id: ClipId(200_000 + i), notes: vec![note; MAX_NOTES_PER_CLIP], ..first_note_clip(p).clone() }; p.note_clips.insert(clip.id, clip); }); }, "LimitExceeded(\"notes per project\")"),
             ("clip cap", |p| { let clip = *first_clip(p); (0..MAX_CLIPS as u64).for_each(|i| { p.clips.insert(ClipId(100_000 + i), Clip { id: ClipId(100_000 + i), ..clip }); }); }, "InvariantViolation(ClipCount)"),
             ("emptied index", |p| { let track = p.tracks[0].id; p.index.insert(track, TrackIndex::default()); }, "InvariantViolation(IndexMismatch)"),
             ("reference counts", |p| p.asset_refs.clear(), "InvariantViolation(IndexMismatch)"),

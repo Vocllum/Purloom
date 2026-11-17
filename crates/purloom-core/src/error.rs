@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    AssetId, ClipId, DeviceId, PanelId, PresetId, TrackId, WireId, MAX_ASSETS, MAX_ASSET_RATES,
-    MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    AssetId, ClipId, DeviceId, NoteId, PanelId, PresetId, TrackId, WireId, MAX_ASSETS,
+    MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +51,7 @@ pub enum InvariantViolation {
     SuiteKey,
     PortChannels,
     SuiteName,
+    NoteOrder,
 }
 
 #[derive(Debug)]
@@ -70,6 +71,8 @@ pub enum Error {
     MissingWire(WireId),
     MissingPanel(PanelId),
     MissingPreset(PresetId),
+    MissingNoteClip(ClipId),
+    MissingNote(NoteId),
     LimitExceeded(&'static str),
     TrackInUse(TrackId),
     AssetInUse(AssetId),
@@ -143,6 +146,8 @@ impl fmt::Display for Error {
             Self::MissingWire(id) => write!(f, "missing wire: {}", id.0),
             Self::MissingPanel(id) => write!(f, "missing panel: {}", id.0),
             Self::MissingPreset(id) => write!(f, "missing preset: {}", id.0),
+            Self::MissingNoteClip(id) => write!(f, "missing note clip: {}", id.0),
+            Self::MissingNote(id) => write!(f, "missing note: {}", id.0),
             Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
             Self::AssetInUse(id) => write!(f, "asset is referenced by a clip: {}", id.0),

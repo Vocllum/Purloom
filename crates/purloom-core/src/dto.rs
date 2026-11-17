@@ -6,6 +6,10 @@ use serde_json::{Map, Value};
 use crate::model::{
     validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
 };
+use crate::notes_dto::{
+    build_note_clips, check_note_dto_counts, note_clip_dtos, note_ids, prune_note_clips,
+    NoteClipDto,
+};
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
 use crate::validate::{check_ids, validate_entities};
@@ -30,6 +34,8 @@ pub(crate) struct FileV1 {
     pub(crate) assets: Vec<AssetDto>,
     pub(crate) tracks: Vec<TrackDto>,
     pub(crate) clips: Vec<ClipDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) note_clips: Vec<NoteClipDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,7 +125,7 @@ pub(crate) struct ClipDto {
     pub(crate) source_frames: i64,
 }
 
-const ROOT_KEYS: [&str; 11] = [
+const ROOT_KEYS: [&str; 12] = [
     "format",
     "version",
     "min_reader",
@@ -131,6 +137,7 @@ const ROOT_KEYS: [&str; 11] = [
     "assets",
     "tracks",
     "clips",
+    "note_clips",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -217,6 +224,7 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
         }
     }
     prune_all(root.get_mut("clips"), &CLIP_KEYS);
+    prune_note_clips(root.get_mut("note_clips"));
 }
 
 impl FileV1 {
@@ -267,6 +275,7 @@ impl FileV1 {
                     source_frames: clip.source_frames,
                 })
                 .collect(),
+            note_clips: note_clip_dtos(project),
         }
     }
 
@@ -286,6 +295,7 @@ impl FileV1 {
         )?;
         within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
         check_file_limits(&self.tracks)?;
+        check_note_dto_counts(&self.note_clips)?;
         check_file_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
@@ -342,6 +352,7 @@ impl FileV1 {
                 .collect(),
             tracks,
             clips,
+            note_clips: build_note_clips(self.note_clips),
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -367,7 +378,8 @@ fn check_file_ids(file: &FileV1) -> Result<()> {
                 .iter()
                 .flat_map(|track| track.devices.iter().map(|device| device.id)),
         )
-        .chain(file.clips.iter().map(|clip| clip.id));
+        .chain(file.clips.iter().map(|clip| clip.id))
+        .chain(note_ids(&file.note_clips));
     check_ids(ids, file.next_id)
 }
 
@@ -493,10 +505,12 @@ pub(crate) fn build_device_at(dto: DeviceDto, level: usize) -> Result<Device> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes_dto::{NOTE_CLIP_KEYS, NOTE_COLUMNS};
     use crate::suite_dto::{
         BINDING_KEYS, END_KEYS, EXPOSED_KEYS, ORIGIN_KEYS, PANEL_KEYS, PORT_KEYS, PRESET_KEYS,
         SUITE_KEYS, WIRE_KEYS,
     };
+    use crate::{Command, NewNote};
 
     fn sample() -> Value {
         let mut project = Project::new();
@@ -515,6 +529,26 @@ mod tests {
                 BTreeMap::from([(ParamKey::new("level").unwrap(), 0.5)]),
             )
             .unwrap();
+        let note_clip = ClipId(project.next_id);
+        let first_note = NewNote {
+            start: Tick(0),
+            length: Tick(1),
+            key: 60,
+            velocity: 100,
+        };
+        for command in [
+            Command::AddNoteClip {
+                track,
+                start: Tick(0),
+                length: Tick(10),
+            },
+            Command::AddNotes {
+                clip: note_clip,
+                notes: vec![first_note],
+            },
+        ] {
+            project.apply(command).unwrap();
+        }
         assert_eq!(project.tempo_map.changes().count(), 1);
         project
             .set_loop_range(Some(LoopRange {
@@ -593,6 +627,9 @@ mod tests {
         expect(&value["tracks"][0], &TRACK_KEYS);
         expect(&value["tracks"][0]["mix"], &MIX_KEYS);
         expect(&value["clips"][0], &CLIP_KEYS);
+        expect(&value["note_clips"][0], &NOTE_CLIP_KEYS);
+        let row = value["note_clips"][0]["notes"][0].as_array().unwrap();
+        assert_eq!(row.len(), NOTE_COLUMNS);
     }
 
     fn suite_sample() -> Value {
@@ -696,7 +733,10 @@ mod tests {
         value["tracks"][0]["extra"] = extra.clone();
         value["tracks"][0]["mix"]["extra"] = extra.clone();
         value["tracks"][0]["devices"][0]["extra"] = extra.clone();
-        value["clips"][0]["extra"] = extra;
+        value["clips"][0]["extra"] = extra.clone();
+        value["note_clips"][0]["extra"] = extra.clone();
+        let row = value["note_clips"][0]["notes"][0].as_array_mut().unwrap();
+        row.extend([extra.clone(), extra]);
         prune_unknown_fields(&mut value);
         assert_eq!(value, original);
     }

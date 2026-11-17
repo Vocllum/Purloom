@@ -163,3 +163,24 @@ fn the_suite_data_commands_file_functions_and_types_have_the_contract_shapes() {
     let error = Error::IdNotFresh { id: 1, next_id: 2 };
     assert!(matches!(error, Error::IdNotFresh { id: 1, next_id: 2 }));
 }
+
+#[test]
+#[rustfmt::skip]
+fn the_note_entry_points_commands_and_errors_have_the_contract_shapes() {
+    let _: fn(&Project) -> &BTreeMap<ClipId, NoteClip> = Project::note_clips;
+    let _: fn(&Project, ClipId) -> Option<&NoteClip> = Project::note_clip;
+    let _: fn(&Project, ClipId, Tick, Tick) -> &[Note] = Project::notes_in;
+    let _: fn(&NoteClip) -> &[Note] = NoteClip::notes;
+    let note = NewNote { start: Tick(0), length: Tick(1), key: 60, velocity: 100 };
+    let _ = [
+        Command::AddNoteClip { track: TrackId(1), start: Tick(0), length: Tick(1) },
+        Command::MoveNoteClip { id: ClipId(1), start: Tick(0) },
+        Command::ResizeNoteClip { id: ClipId(1), length: Tick(1) },
+        Command::RemoveNoteClip { id: ClipId(1) },
+        Command::AddNotes { clip: ClipId(1), notes: vec![note] },
+        Command::RemoveNotes { clip: ClipId(1), ids: vec![NoteId(1)] },
+        Command::SetNotes { clip: ClipId(1), notes: vec![note] },
+    ];
+    let _ = [Error::MissingNoteClip(ClipId(1)), Error::MissingNote(NoteId(1))];
+    let _ = InvariantViolation::NoteOrder;
+}

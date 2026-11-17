@@ -7,9 +7,9 @@ use common::TestDirectory;
 use purloom_core::{
     Addr, Applied, Asset, AssetId, Binding, Clip, ClipId, Command as EditCommand, Dangling,
     DanglingItem, Device, DeviceId, End, Exposed, IdMap, IdMode, IndexStats, LoopRange, Meter,
-    MeterMap, ModuleKind, OpenedProject, Panel, PanelId, ParamKey, PortDir, PortDomain, Preset,
-    PresetId, Project, Suite, SuiteInit, SuitePort, SuiteRef, Target, Tempo, TempoMap, Tick, Track,
-    TrackId, TrackMix, Wire, WireId,
+    MeterMap, ModuleKind, NewNote, Note, NoteClip, NoteId, OpenedProject, Panel, PanelId, ParamKey,
+    PortDir, PortDomain, Preset, PresetId, Project, Suite, SuiteInit, SuitePort, SuiteRef, Target,
+    Tempo, TempoMap, Tick, Track, TrackId, TrackMix, Wire, WireId,
 };
 
 macro_rules! implements {
@@ -57,6 +57,10 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         TrackMix,
         Device,
         Clip,
+        Note,
+        NewNote,
+        NoteClip,
+        NoteId,
         TrackId,
         AssetId,
         ClipId,
