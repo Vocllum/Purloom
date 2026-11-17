@@ -378,7 +378,10 @@ impl Run {
     }
 
     pub fn burst(&mut self) {
-        self.uncounted(Self::scripted);
+        self.uncounted(|run| {
+            run.scripted();
+            run.quiesce();
+        });
     }
 
     fn scripted(&mut self) {
