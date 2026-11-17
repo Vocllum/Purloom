@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use purloom_core::{LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick};
 use purloom_engine::{Clock, EngineError, Preference};
 
+use super::route::{route, Routed};
 use super::source::{live_compile, live_position, lock, publish, Published, Reported};
 use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
@@ -49,6 +50,9 @@ impl LiveConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveStats {
     pub requests: u64,
+    pub bank_writes: u64,
+    pub bus_targets: u64,
+    pub escalated: u64,
     pub restarts: u64,
     pub map_rebuilds: u64,
     pub plan_version: u64,
@@ -295,7 +299,7 @@ impl PlaybackPort for LivePlayback {
         self.flush();
     }
 
-    fn project_changed(&mut self, project: &Project) {
+    fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         self.refresh();
         publish(&self.published, project);
         let before = self.time.frame_at(self.position);
@@ -307,7 +311,14 @@ impl PlaybackPort for LivePlayback {
         }
         self.restart_wanted |= self.state == PlaybackState::Failed;
         self.start_wanted_session();
-        self.edit_pending = true;
+        let routed = match self.session.as_mut() {
+            Some(session) => route(project, changes, session),
+            None => Routed::unrouted(changes),
+        };
+        self.stats.bank_writes += routed.bank_writes;
+        self.stats.bus_targets += routed.bus_targets;
+        self.stats.escalated += routed.escalated;
+        self.edit_pending |= routed.compile;
         self.send_pending_request();
         self.flush();
     }

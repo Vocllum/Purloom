@@ -1,4 +1,5 @@
 mod backend;
+mod banks;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 mod cpal_backend;
 mod listing;
@@ -6,7 +7,9 @@ mod selector;
 mod session;
 mod stream;
 
-pub use backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
+pub use backend::{driver_bits, Backend, BackendError, BackendEvent, EventSink, RunningStream};
+pub use banks::Built;
+pub(crate) use banks::SyncFn;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 pub use cpal_backend::{backend_error, caps_from_ranges, event_for, CpalBackend};
 pub use listing::{
@@ -15,7 +18,7 @@ pub use listing::{
 };
 pub use selector::{DeviceSelector, SelectorError};
 pub use session::{
-    driver_bits, tick_position, CompileFn, PositionFn, Session, SessionCounters, SessionInputs,
-    SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, REOPEN_INTERVAL_NS,
+    tick_position, CompileFn, PositionFn, Session, SessionCounters, SessionInputs, SessionState,
+    SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, REOPEN_INTERVAL_NS,
 };
 pub use stream::{lend, open_stream, Claim, Lent, Running};

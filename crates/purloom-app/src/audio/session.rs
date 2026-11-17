@@ -9,10 +9,11 @@ use std::thread::{self, JoinHandle};
 use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
-    Preference, PumpConfig, RenderPlan, Telemetry, MAX_PLAN_FRAMES,
+    Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
-use super::backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
+use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
+use super::banks::{Accepted, Banks, Built, Fixes};
 use super::selector::DeviceSelector;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
 
@@ -22,7 +23,7 @@ pub const MAX_REOPENS: u32 = 3;
 const MAX_NOTICES: usize = 32;
 
 /// Compiles the project for an engine rate; runs on the session's worker thread.
-pub type CompileFn = Box<dyn FnMut(u32) -> Result<RenderPlan, String> + Send>;
+pub type CompileFn = Box<dyn FnMut(u32) -> Result<Built, String> + Send>;
 
 /// Maps a playhead frame at one engine rate to the frame of the same musical position at another.
 pub type PositionFn = Box<dyn Fn(u32, u32, i64) -> i64>;
@@ -54,6 +55,7 @@ impl fmt::Display for SessionState {
 pub struct SessionCounters {
     pub stale_dropped: u64,
     pub swaps: u64,
+    pub refused_swaps: u64,
     pub rebuilds: u64,
     pub reopen_attempts: u64,
     pub open_failures: u64,
@@ -104,18 +106,6 @@ pub struct SessionInputs {
     pub muted: bool,
 }
 
-/// The engine bit a backend event sets in `Telemetry::report`; `RealtimeDenied` is a notice and has none.
-pub fn driver_bits(event: BackendEvent) -> Option<u32> {
-    match event {
-        BackendEvent::Lost => Some(DriverEvent::LOST),
-        BackendEvent::Rebuild => Some(DriverEvent::REBUILD),
-        BackendEvent::Rerouted => Some(DriverEvent::REROUTED),
-        BackendEvent::Xrun => Some(DriverEvent::XRUN),
-        BackendEvent::RealtimeDenied => None,
-        BackendEvent::Other => Some(DriverEvent::OTHER),
-    }
-}
-
 /// Playhead conversion through the tempo map: the old rate's `tick_at`, then the new rate's `frame_at`.
 pub fn tick_position(tempo: TempoMap) -> PositionFn {
     Box::new(
@@ -134,7 +124,7 @@ struct Request {
 struct Outcome {
     version: u64,
     rate: u32,
-    plan: Result<RenderPlan, String>,
+    built: Result<Built, String>,
 }
 
 struct Worker {
@@ -153,12 +143,12 @@ fn spawn_worker(mut compile: CompileFn) -> std::io::Result<Worker> {
                 while let Ok(newer) = requests.try_recv() {
                     request = newer;
                 }
-                let plan = catch_unwind(AssertUnwindSafe(|| compile(request.rate)))
+                let built = catch_unwind(AssertUnwindSafe(|| compile(request.rate)))
                     .unwrap_or_else(|_| Err("the compile step panicked".to_owned()));
                 let outcome = Outcome {
                     version: request.version,
                     rate: request.rate,
-                    plan,
+                    built,
                 };
                 if result_sender.send(outcome).is_err() {
                     break;
@@ -178,6 +168,7 @@ struct Host {
     telemetry: Arc<Telemetry>,
     choice: Choice,
     realtime_denied: Arc<AtomicBool>,
+    banks: Banks,
 }
 
 struct Intent {
@@ -208,7 +199,7 @@ pub struct Session {
     version: u64,
     answered: u64,
     plan_version: u64,
-    refused_swap: bool,
+    refused_swap: Option<u64>,
     intent: Intent,
     counters: SessionCounters,
     notices: Vec<String>,
@@ -247,7 +238,7 @@ impl Session {
             version: 0,
             answered: 0,
             plan_version: 0,
-            refused_swap: false,
+            refused_swap: None,
             intent: Intent {
                 rate: 0,
                 position: 0,
@@ -324,6 +315,18 @@ impl Session {
         }
     }
 
+    pub(crate) fn set_param(&mut self, bus: u64, leaf: (u64, &str), value: f32) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.banks.set(bus, leaf, value))
+    }
+
+    pub(crate) fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> bool {
+        self.host.as_mut().is_some_and(|host| {
+            host.banks.has_bus(bus) && host.control.set_bus_target(bus, target).is_ok()
+        })
+    }
+
     /// Largest absolute sample per side since the previous call; zero without a stream.
     pub fn take_peaks(&self) -> [f32; 2] {
         self.host
@@ -349,7 +352,7 @@ impl Session {
             device: self.selector.to_string(),
             muted: self.intent.muted,
             plan_version: self.plan_version,
-            compiling: self.version > self.answered,
+            compiling: self.version > self.answered || self.pending_retry().is_some(),
             snapshot,
             counters: self.counters,
             midi_ports: self
@@ -364,6 +367,9 @@ impl Session {
     /// Collects driver events and compile results, retries a failed open when it is due and scans for MIDI ports.
     pub fn tick(&mut self) {
         self.poll_host();
+        if let Some(host) = self.host.as_mut() {
+            host.banks.reap(host.control.plans_in_flight());
+        }
         self.drain_results();
         self.retry_refused_swap();
         if self.retry_at.is_some_and(|at| self.clock.now_ns() >= at) {
@@ -511,12 +517,15 @@ impl Session {
             self.counters.stale_dropped += 1;
             return;
         }
-        match outcome.plan {
+        match outcome.built {
             Err(message) => self.compile_failed(message),
-            Ok(plan) => match self.building {
-                Some(choice) => self.open_host(plan, choice, outcome.version),
-                None => self.install(plan, outcome.version),
-            },
+            Ok(built) => {
+                let accepted = Accepted::of(built);
+                match self.building {
+                    Some(choice) => self.open_host(accepted, choice, outcome.version),
+                    None => self.install(accepted, outcome.version),
+                }
+            }
         }
     }
 
@@ -529,32 +538,59 @@ impl Session {
         }
     }
 
-    fn install(&mut self, plan: RenderPlan, version: u64) {
+    fn install(&mut self, accepted: Accepted, version: u64) {
         let Some(host) = self.host.as_mut() else {
             return;
         };
+        let Accepted { plan, banks, fixes } = accepted;
         match host.control.swap_plan(plan) {
             Ok(()) => {
+                host.banks.replace(banks, host.control.plans_in_flight());
                 self.counters.swaps += 1;
                 self.plan_version = version;
+                self.send_fixes(fixes);
             }
-            Err(EngineError::PlanBacklog | EngineError::QueueFull) => self.refused_swap = true,
+            Err(EngineError::PlanBacklog | EngineError::QueueFull) => {
+                self.counters.refused_swaps += 1;
+                self.refused_swap = Some(host.telemetry.callbacks());
+            }
             Err(error) => self.note(format!("cannot swap the plan: {error}")),
         }
     }
 
+    fn send_fixes(&mut self, fixes: Fixes) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let refused = fixes
+            .into_iter()
+            .filter(|&(bus, target)| host.control.set_bus_target(bus, target).is_err())
+            .count();
+        if refused > 0 {
+            self.refused_swap = Some(host.telemetry.callbacks());
+        }
+    }
+
+    fn pending_retry(&self) -> Option<u64> {
+        self.refused_swap
+            .filter(|_| self.state != SessionState::Faulted)
+    }
+
     fn retry_refused_swap(&mut self) {
-        let caught_up = self
-            .host
-            .as_ref()
-            .is_some_and(|host| host.control.plans_in_flight() == 0);
-        if self.refused_swap && caught_up {
-            self.refused_swap = false;
+        let Some(refused_at) = self.pending_retry() else {
+            return;
+        };
+        let caught_up = self.host.as_ref().is_some_and(|host| {
+            host.control.plans_in_flight() == 0 && host.telemetry.callbacks() > refused_at
+        });
+        if caught_up {
+            self.refused_swap = None;
             self.edited();
         }
     }
 
-    fn open_host(&mut self, plan: RenderPlan, choice: Choice, version: u64) {
+    fn open_host(&mut self, accepted: Accepted, choice: Choice, version: u64) {
+        let Accepted { plan, banks, fixes } = accepted;
         self.building = None;
         let engine = EngineConfig::new(choice.rate);
         let pump_config = PumpConfig::new(choice.format, choice.channels);
@@ -587,7 +623,9 @@ impl Session {
                     telemetry,
                     choice,
                     realtime_denied,
+                    banks,
                 });
+                self.send_fixes(fixes);
                 if let Some(midi) = self.midi.as_mut() {
                     midi.bind(ports);
                 }
@@ -637,7 +675,7 @@ impl Session {
     }
 
     fn close_host(&mut self) {
-        self.refused_swap = false;
+        self.refused_swap = None;
         if let Some(midi) = self.midi.as_mut() {
             midi.close_all();
         }

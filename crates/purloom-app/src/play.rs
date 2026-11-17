@@ -223,7 +223,7 @@ fn play_compile(
             rate,
             frames: compiled.content_end.saturating_add(tail),
         });
-        Ok(compiled.plan)
+        Ok(compiled.plan.into())
     })
 }
 

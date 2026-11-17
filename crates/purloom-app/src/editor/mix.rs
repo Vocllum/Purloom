@@ -1,8 +1,9 @@
-use purloom_core::{Command, History, Project, TrackId, TrackMix, MAX_GAIN};
+use purloom_core::{ChangeSet, Command, History, Project, TrackId, TrackMix, MAX_GAIN};
 use purloom_ui::views::{ArrangementAction as Action, ControlPhase};
 
 use super::commit::BUSY;
 use super::{Applied, Editor};
+use crate::playback::stored_value;
 
 #[derive(Clone, Copy)]
 pub(super) enum Level {
@@ -34,6 +35,22 @@ impl Level {
 pub(super) struct Control {
     pub(super) track: TrackId,
     pub(super) edited: bool,
+    pub(super) changes: ChangeSet,
+}
+
+fn reverted(mut changes: ChangeSet, project: &Project) -> ChangeSet {
+    let before = changes.params.len();
+    changes
+        .params
+        .retain_mut(|(target, value)| match stored_value(project, target) {
+            Some(now) => {
+                *value = now;
+                true
+            }
+            None => false,
+        });
+    changes.global |= changes.params.len() < before;
+    changes
 }
 
 impl Editor {
@@ -71,6 +88,7 @@ impl Editor {
         match history.cancel_group(project) {
             Ok(()) => Applied {
                 changed: control.edited,
+                changes: reverted(control.changes, project),
                 ..Applied::default()
             },
             Err(error) => Applied::failed(&error),
@@ -96,6 +114,7 @@ impl Editor {
                         self.control = Some(Control {
                             track,
                             edited: false,
+                            changes: ChangeSet::default(),
                         });
                         cancelled
                     }
@@ -157,5 +176,22 @@ impl Editor {
         }
         let command = Command::SetTrackMix { id: track, mix };
         self.run(project, history, vec![command])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_core::Target;
+
+    use super::*;
+
+    #[test]
+    fn a_target_the_project_no_longer_holds_is_dropped_and_the_set_becomes_global() {
+        let changes = ChangeSet {
+            params: vec![(Target::Gain(TrackId(7)), 0.5)],
+            ..ChangeSet::default()
+        };
+        let reverted = reverted(changes, &Project::new());
+        assert!(reverted.params.is_empty() && reverted.global);
     }
 }

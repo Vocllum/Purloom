@@ -13,7 +13,9 @@ use std::thread;
 use purloom_app::{live_compile, LiveConfig, LivePlayback, PlaybackPort};
 use purloom_app::{PlaybackState, PlaybackStatus};
 use purloom_audio_io::{encode_wav, import_wav, Dither, OutputFormat};
-use purloom_core::{AssetId, ClipId, Command, History, LoopRange, Project, Tick, TrackId};
+use purloom_core::{
+    AssetId, ChangeSet, ClipId, Command, History, LoopRange, Project, Tick, TrackId,
+};
 use purloom_engine::ManualClock;
 use sim::{Log, Sim};
 
@@ -203,6 +205,19 @@ impl SimPlayback {
         self.until("no compile is pending", |status| !status.compiling)
     }
 
+    pub fn drain(&mut self) -> PlaybackStatus {
+        for _ in 0..2_000_000 {
+            self.live.poll();
+            let status = self.status();
+            if !status.compiling {
+                return status;
+            }
+            self.render(64);
+            thread::yield_now();
+        }
+        panic!("gave up waiting until nothing is owed: {:?}", self.status());
+    }
+
     pub fn settle(&mut self) -> PlaybackStatus {
         self.advance(60 * MS);
         self.idle();
@@ -212,6 +227,10 @@ impl SimPlayback {
     }
 
     pub fn commit(&mut self, project: &Project) {
-        self.live.project_changed(project);
+        let whole = ChangeSet {
+            global: true,
+            ..ChangeSet::default()
+        };
+        self.live.project_changed(project, &whole);
     }
 }

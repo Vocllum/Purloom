@@ -452,9 +452,9 @@ pub fn fake_compile(pcm: Arc<Pcm>, audible: bool) -> (CompileFn, CompileProbe) {
             panic!("the fake compile was told to panic");
         }
         if audible {
-            Ok(audible_plan(rate, &pcm))
+            Ok(audible_plan(rate, &pcm).into())
         } else {
-            Ok(RenderPlan::empty())
+            Ok(RenderPlan::empty().into())
         }
     });
     (compile, probe)

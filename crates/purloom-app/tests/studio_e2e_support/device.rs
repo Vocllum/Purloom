@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use purloom_app::studio::PlaybackFactory;
 use purloom_app::{LiveConfig, LivePlayback, PlaybackPort, PlaybackStatus};
-use purloom_core::{LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick};
 use purloom_engine::ManualClock;
 
 use crate::playback_sim::sim::{Log, Sim};
@@ -62,9 +62,9 @@ impl PlaybackPort for Port {
         self.0.live.borrow_mut().set_loop(range);
     }
 
-    fn project_changed(&mut self, project: &Project) {
+    fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         self.0.changes.set(self.0.changes.get() + 1);
-        self.0.live.borrow_mut().project_changed(project);
+        self.0.live.borrow_mut().project_changed(project, changes);
     }
 
     fn poll(&mut self) {

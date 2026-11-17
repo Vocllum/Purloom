@@ -127,18 +127,21 @@ fn a_swap_the_engine_refuses_for_backlog_is_asked_again_once_the_audio_thread_ha
         rig.until("the edit is applied", |s| s.counters.swaps == swaps);
     }
     rig.session.edited();
-    let status = rig.idle();
+    let status = rig.until("the swap is refused", |s| s.counters.refused_swaps == 1);
     assert_eq!(status.counters.swaps, 4);
     assert_eq!(status.plan_version, 5);
     for _ in 0..20 {
         rig.session.tick();
     }
-    assert_eq!(rig.session.status().counters.swaps, 4);
+    let waiting = rig.session.status();
+    assert_eq!(waiting.counters.swaps, 4);
+    assert!(waiting.compiling);
     assert_eq!(rig.probe.calls().len(), 6);
 
     rig.sim.render(480).unwrap();
     let status = rig.until("the refused edit is applied", |s| s.counters.swaps == 5);
     assert_eq!(status.plan_version, 7);
+    assert!(!status.compiling);
     for _ in 0..20 {
         rig.session.tick();
     }
@@ -156,15 +159,17 @@ fn a_refused_swap_does_not_outlive_a_rebuild() {
         rig.until("the edit is applied", |s| s.counters.swaps == swaps);
     }
     rig.session.edited();
-    rig.idle();
+    rig.until("the swap is refused", |s| s.counters.refused_swaps == 1);
     rig.sim.emit(BackendEvent::Rebuild);
     rig.session.tick();
     rig.advance(SECOND);
     rig.running();
     let compiles = rig.probe.calls().len();
+    rig.sim.render(480).unwrap();
     for _ in 0..50 {
         rig.session.tick();
     }
+    rig.idle();
     assert_eq!(rig.probe.calls().len(), compiles);
     assert_eq!(rig.session.status().counters.swaps, 4);
 }

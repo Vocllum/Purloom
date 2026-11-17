@@ -1,15 +1,17 @@
 mod live;
 mod real;
+mod route;
 mod source;
 mod time_map;
 mod transport;
 
-use purloom_core::{LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick};
 
 use crate::audio::SessionState;
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
+pub use route::stored_value;
 pub use source::{compile_published, live_compile, Published, Reported};
 pub use time_map::TimeMap;
 pub use transport::{stop_play_start, Step, Wanted};
@@ -71,7 +73,7 @@ pub trait PlaybackPort {
     fn stop(&mut self) -> Tick;
     fn seek(&mut self, tick: Tick);
     fn set_loop(&mut self, range: Option<LoopRange>);
-    fn project_changed(&mut self, project: &Project);
+    fn project_changed(&mut self, project: &Project, changes: &ChangeSet);
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
