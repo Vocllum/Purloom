@@ -9,7 +9,7 @@ use crate::live::{LiveEvent, LiveState};
 use crate::plan::{PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
-use crate::{EngineConfig, PlanBus, RenderPlan};
+use crate::{EngineConfig, RenderPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopRange {
