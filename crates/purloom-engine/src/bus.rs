@@ -132,11 +132,7 @@ impl BusState {
         }
     }
 
-    pub(crate) fn value(&self) -> [f32; 2] {
-        self.value
-    }
-
-    pub(crate) fn fade_from(&mut self, from: [f32; 2], frames: u32) {
+    fn fade_from(&mut self, from: [f32; 2], frames: u32) {
         if frames == 0 {
             *self = Self::new(self.target);
             return;
@@ -147,6 +143,13 @@ impl BusState {
             (self.target[1] - from[1]) / frames as f32,
         ];
         self.remaining = frames;
+    }
+
+    pub(crate) fn retarget(&mut self, target: [f32; 2], frames: u32) {
+        if target != self.target {
+            self.target = target;
+            self.fade_from(self.value, frames);
+        }
     }
 
     fn next_frame(&mut self) -> [f32; 2] {

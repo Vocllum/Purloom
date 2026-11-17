@@ -3,8 +3,8 @@ mod modsupport;
 
 use std::f64::consts::TAU;
 
-use modsupport::{build, def, Case, Rng, RATES};
-use purloom_devices::Rig;
+use modsupport::{build, call, def, flat, period, silent, Case, Rng, RATES};
+use purloom_devices::{Frame, PortIn, Rig, Slope};
 
 type Coefficients = ([f64; 3], [f64; 2]);
 
@@ -237,4 +237,39 @@ fn the_lowpass_keeps_the_module_contract() {
         .burst(&burst, 160)
         .stateful()
         .check();
+}
+
+#[test]
+fn adopt_keeps_the_cutoff_the_previous_instance_applied_until_the_next_tick() {
+    let lowpass = def("purloom.lowpass");
+    let input = noise(0xAD07, 32);
+    let ins = [
+        PortIn {
+            audio: [&input, &[]],
+            control: Slope::default(),
+            events: &[],
+        },
+        silent(),
+    ];
+    let swept = [flat(6_000.0), flat(3.0)];
+    let running = || {
+        let mut module = build(&lowpass, 48_000, &[1_000.0, 0.707]);
+        call(module.as_mut(), period(0), &ins, &swept);
+        module
+    };
+    let (mut previous, mut reference) = (running(), running());
+    let mut adopting = build(&lowpass, 48_000, &[200.0, 8.0]);
+    assert!(adopting.adopt(&mut *previous));
+    let inside = Frame {
+        frames: 25,
+        offset: 7,
+        tick: None,
+        grid: 7,
+        ..period(0)
+    };
+    let got = call(adopting.as_mut(), inside, &ins, &swept);
+    let want = call(reference.as_mut(), inside, &ins, &swept);
+    let bits = |out: &modsupport::Out| out.audio[1].iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got), bits(&want));
+    assert!(want.audio[1].iter().any(|&sample| sample != 0.0));
 }

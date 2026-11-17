@@ -276,7 +276,7 @@ fn reset_equals_a_fresh_build_from_the_latest_values() {
 }
 
 #[test]
-fn adopt_moves_the_filter_memory_and_keeps_the_new_parameters() {
+fn adopt_moves_the_filter_memory_and_adopting_a_silent_instance_keeps_the_new_values() {
     let (history, next, values) = (noise(400, 1), noise(300, 2), [800.0, 2.5, 10.0]);
     let both = [0, 1].map(|ch| [history[ch].clone(), next[ch].clone()].concat());
     let (mut whole_rig, mut whole) = setup(KINDS[1], &values, &values, 48_000, &both);
@@ -299,6 +299,26 @@ fn adopt_moves_the_filter_memory_and_keeps_the_new_parameters() {
     let (mut fresh_rig, mut fresh) = setup(KINDS[1], &values, &values, 48_000, &next);
     fresh_rig.run(fresh.as_mut(), 300);
     assert_eq!(out(&moved_rig), out(&fresh_rig));
+}
+
+#[test]
+fn adopt_keeps_the_values_the_previous_instance_applied_until_the_next_tick() {
+    let input = noise(32, 3);
+    let (first, latest) = ([300.0, 4.0, 9.0], [2_500.0, 0.9, -7.0]);
+    let running = || {
+        let mut module = built(KINDS[1], &first);
+        let tick = frame(32, 32, true);
+        segment(module.as_mut(), tick, &latest, [&input[0], &input[1]]);
+        module
+    };
+    let (mut previous, mut reference) = (running(), running());
+    let mut adopting = built(KINDS[1], &[90.0, 12.0, -15.0]);
+    assert!(adopting.adopt(&mut *previous));
+    let inside = |module: &mut dyn ModuleRuntime| {
+        let still = frame(32, 64, false);
+        segment(module, still, &[], [&input[0], &input[1]]).map(|channel| bits(&channel))
+    };
+    assert_eq!(inside(adopting.as_mut()), inside(reference.as_mut()));
 }
 
 #[test]
