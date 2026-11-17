@@ -45,8 +45,9 @@ pub use midi::{
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
 pub use plan::{
-    BusLanes, EventTable, Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanNoteEvent,
-    PlanTrack, RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+    BusLanes, EventTable, Instrument, LaneSlot, PlanBus, PlanClip, PlanError, PlanNote,
+    PlanNoteEvent, PlanTrack, RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES,
+    MIN_ENGINE_RATE,
 };
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;

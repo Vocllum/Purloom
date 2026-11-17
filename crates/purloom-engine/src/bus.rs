@@ -2,6 +2,7 @@ use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{Event, EventKind};
 
+use crate::arm::{stage, LIVE_NOTE_BIT};
 use crate::graph::{RunAt, EVENT_CAP_GLOBAL};
 use crate::mix::bus_target;
 use crate::plan::{
@@ -10,6 +11,7 @@ use crate::plan::{
 use crate::processor::ProcessStats;
 
 const FLUSH_BELOW: f32 = 1e-30;
+const RELEASE_SCAN: usize = EVENT_CAP_GLOBAL;
 
 /// Which clips of one bus sound at each frame, as a pure function of the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,7 +152,7 @@ impl BusState {
         self.remaining = frames;
     }
 
-    fn follow(&mut self, target: [f32; 2]) {
+    pub(crate) fn follow(&mut self, target: [f32; 2]) {
         if target == self.target {
             return;
         }
@@ -244,6 +246,12 @@ pub(crate) fn render(
     }
 }
 
+pub(crate) fn steady_target(bus: &PlanBus, timeline: i64) -> [f32; 2] {
+    bus.lanes
+        .as_ref()
+        .map_or(bus.target, |lanes| lane_target(lanes, timeline))
+}
+
 fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
     let value = |index: usize| {
         let table = lanes.tables.get(index).and_then(Option::as_ref);
@@ -293,11 +301,69 @@ fn accumulate_lanes(
 }
 
 fn window(table: &EventTable, from: i64, frames: usize) -> &[PlanNoteEvent] {
-    let until = from.saturating_add(frames as i64);
+    between(table, from, from.saturating_add(frames as i64))
+}
+
+fn between(table: &EventTable, from: i64, until: i64) -> &[PlanNoteEvent] {
     let first = table.events.partition_point(|event| event.frame < from);
     let rest = table.events.get(first..).unwrap_or_default();
     let last = first + rest.partition_point(|event| event.frame < until);
     table.events.get(first..last).unwrap_or_default()
+}
+
+// Real-time: audio thread. Binary searches plus a scan of at most RELEASE_SCAN events from the playhead; no allocation.
+fn in_progress(table: &EventTable, note: u64, position: i64, steps: &mut u64) -> bool {
+    let end = table.offs.binary_search_by_key(&note, |&(id, _)| id).ok();
+    let end = end.and_then(|at| table.offs.get(at));
+    let Some(&(_, off)) = end.filter(|&&(_, off)| off >= position) else {
+        return false;
+    };
+    let ahead = between(table, position, off.saturating_add(1));
+    let started_ahead = ahead.iter().take(RELEASE_SCAN).position(|event| {
+        *steps += 1;
+        event.kind == EventKind::NoteOn && event.note == note
+    });
+    started_ahead.is_none()
+}
+
+// Real-time: audio thread. One pass over the voice slots plus `in_progress` per sounding clip note; stages into the preallocated list and allocates nothing.
+pub(crate) fn release_unheld(bus: &mut PlanBus, position: i64, steps: &mut u64) {
+    let PlanBus {
+        graph,
+        events,
+        staged,
+        ..
+    } = bus;
+    let Some(graph) = graph.as_deref_mut() else {
+        return;
+    };
+    let mut dropped = 0;
+    for (note, key) in graph.sounding_notes() {
+        if note & LIVE_NOTE_BIT == 0 && !in_progress(events, note, position, steps) {
+            let off = Event {
+                frame: 0,
+                kind: EventKind::NoteOff,
+                note,
+                key,
+                value: 0.0,
+            };
+            dropped += u64::from(!stage(staged, off));
+        }
+    }
+    graph.count_dropped(dropped);
+}
+
+// Real-time: audio thread. Bounded by the staged events of the old bus; fills only the preallocated list of the new one and allocates nothing.
+pub(crate) fn carry_staged(new: &mut PlanBus, old: &mut PlanBus) -> u64 {
+    let mut lost = 0;
+    for event in old.staged.drain(..) {
+        if new.staged.len() < new.staged.capacity() {
+            new.staged.push(event);
+        } else {
+            lost += 1;
+        }
+    }
+    lost
 }
 
 /// Real-time: audio thread. Counts the NoteOffs of the sorted `events` up to `cap` with two binary searches per frame that holds events, not one step per event.

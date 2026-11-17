@@ -532,6 +532,22 @@ impl GraphPlan {
         }
     }
 
+    // Real-time: audio thread. Walks the voice slots and the events queued on node ports once and allocates nothing.
+    pub(crate) fn sounding_notes(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        let voices = self.regions.iter().flat_map(|region| region.voices.iter());
+        let held = voices.filter_map(|slot| match slot.state {
+            State::Held => Some((slot.note, slot.key)),
+            State::Stealing => slot.pending.map(|event| (event.note, event.key)),
+            State::Free | State::Released => None,
+        });
+        let queued = self.nodes.iter().flat_map(|node| {
+            let waiting = node.inputs.iter().flat_map(|input| input.queue.iter());
+            waiting.chain(node.outputs.iter().flat_map(|out| out.events.as_slice()))
+        });
+        let starts = queued.filter(|event| event.kind == EventKind::NoteOn);
+        held.chain(starts.map(|event| (event.note, event.key)))
+    }
+
     pub(super) fn voices_next_fade(&self) -> i64 {
         let ends = self.regions.iter().filter(|region| region.fading > 0);
         ends.map(Region::next_fade).min().unwrap_or(i64::MAX)

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_devices::{Event, EventKind, StereoEffect};
 
-use crate::bus::{BusState, ClipMap};
+use crate::bus::{carry_staged, release_unheld, steady_target, BusState, ClipMap};
 use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
@@ -82,6 +82,27 @@ pub struct BusLanes {
     pub tables: [Option<LaneTable>; 2],
     pub base: [f32; 2],
     pub audible: bool,
+}
+
+impl BusLanes {
+    pub(crate) fn has_points(&self) -> bool {
+        let mut tables = self.tables.iter().flatten();
+        tables.any(|table| !table.points.is_empty())
+    }
+}
+
+/// `Param` is a `ParamMap::slot` number of the bus's graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneSlot {
+    Param(u32),
+    Gain,
+    Pan,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Carried {
+    pub(crate) healed: u64,
+    pub(crate) staged_lost: u64,
 }
 
 /// One track's audio: clips summed, device chain or graph, then the L/R `target` multipliers.
@@ -302,9 +323,15 @@ impl RenderPlan {
         notes.max(clips).unwrap_or(0)
     }
 
-    /// Real-time: O(buses of both plans) plus the graph adopts, no allocation.
-    pub(crate) fn inherit_from(&mut self, previous: &mut RenderPlan, fade_frames: u32) -> u64 {
-        let (mut old, mut new, mut carried) = (0, 0, 0_u64);
+    /// Real-time: O(buses of both plans) plus the graph adopts and the release rule of each pair, no allocation.
+    pub(crate) fn inherit_from(
+        &mut self,
+        previous: &mut RenderPlan,
+        fade_frames: u32,
+        position: i64,
+        steps: &mut u64,
+    ) -> Carried {
+        let (mut old, mut new, mut carried) = (0, 0, Carried::default());
         while old < previous.bus_order.len() && new < self.bus_order.len() {
             let (before, after) = (
                 previous.bus_order[old] as usize,
@@ -315,10 +342,17 @@ impl RenderPlan {
                 Ordering::Greater => new += 1,
                 Ordering::Equal => {
                     let mut state = previous.bus_state[before];
-                    state.retarget(self.buses[after].target, fade_frames);
+                    let (was, is) = (&previous.buses[before], &self.buses[after]);
+                    carry_multipliers(&mut state, was, is, position, fade_frames);
                     self.bus_state[after] = state;
-                    let moved = adopt_bus(&mut self.buses[after], &mut previous.buses[before]);
-                    carried = carried.saturating_add(moved);
+                    let moved = adopt_bus(
+                        &mut self.buses[after],
+                        &mut previous.buses[before],
+                        position,
+                        steps,
+                    );
+                    carried.healed = carried.healed.saturating_add(moved.healed);
+                    carried.staged_lost = carried.staged_lost.saturating_add(moved.staged_lost);
                     old += 1;
                     new += 1;
                 }
@@ -327,14 +361,75 @@ impl RenderPlan {
         carried
     }
 
-    /// Real-time: O(log buses) plus one graph adopt, no allocation.
-    pub(crate) fn exchange_bus(&mut self, incoming: &mut PlanBus, fade_frames: u32) -> Option<u64> {
+    /// Real-time: O(log buses) plus one graph adopt and the release rule, no allocation.
+    pub(crate) fn exchange_bus(
+        &mut self,
+        incoming: &mut PlanBus,
+        fade_frames: u32,
+        position: i64,
+        steps: &mut u64,
+    ) -> Option<Carried> {
         let at = self.index_of(incoming.id)?;
-        let moved = adopt_bus(incoming, &mut self.buses[at]);
+        let carried = adopt_bus(incoming, &mut self.buses[at], position, steps);
+        let state = &mut self.bus_state[at];
+        carry_multipliers(state, &self.buses[at], incoming, position, fade_frames);
         std::mem::swap(&mut self.buses[at], incoming);
-        let target = self.buses[at].target;
-        self.bus_state[at].retarget(target, fade_frames);
-        Some(incoming.sanitized().saturating_sub(moved))
+        Some(carried)
+    }
+
+    /// Real-time: O(log buses) plus the release rule, no allocation.
+    pub(crate) fn exchange_events(
+        &mut self,
+        bus: u64,
+        incoming: &mut EventTable,
+        position: i64,
+        steps: &mut u64,
+    ) -> bool {
+        let Some(target) = self.index_of(bus).and_then(|at| self.buses.get_mut(at)) else {
+            return false;
+        };
+        std::mem::swap(&mut target.events, incoming);
+        release_unheld(target, position, steps);
+        true
+    }
+
+    /// Real-time: O(log buses), no allocation; the emptied `BusLanes` it drops owns no heap block.
+    pub(crate) fn exchange_lane(
+        &mut self,
+        bus: u64,
+        slot: LaneSlot,
+        mut table: Box<LaneTable>,
+    ) -> (Option<Box<LaneTable>>, bool) {
+        let Some(at) = self.index_of(bus) else {
+            return (Some(table), false);
+        };
+        let (Some(target), Some(state)) = (self.buses.get_mut(at), self.bus_state.get_mut(at))
+        else {
+            return (Some(table), false);
+        };
+        match slot {
+            LaneSlot::Param(index) => match target.graph.as_deref_mut() {
+                Some(graph) if graph.has_slot(index) => (graph.set_lane(index, Some(table)), true),
+                _ => (Some(table), false),
+            },
+            LaneSlot::Gain | LaneSlot::Pan => {
+                let which = usize::from(slot == LaneSlot::Pan);
+                let lanes = target.lanes.as_mut();
+                let Some(held) = lanes.and_then(|lanes| lanes.tables.get_mut(which)) else {
+                    return (Some(table), false);
+                };
+                std::mem::swap(held.get_or_insert_with(LaneTable::default), &mut *table);
+                if target
+                    .lanes
+                    .as_ref()
+                    .is_some_and(|lanes| !lanes.has_points())
+                {
+                    target.lanes = None;
+                    state.follow(target.target);
+                }
+                (Some(table), true)
+            }
+        }
     }
 
     /// Real-time: O(log buses), no allocation.
@@ -353,14 +448,35 @@ impl RenderPlan {
     }
 }
 
-fn adopt_bus(new: &mut PlanBus, old: &mut PlanBus) -> u64 {
-    match (new.graph.as_deref_mut(), old.graph.as_deref_mut()) {
+fn carry_multipliers(
+    state: &mut BusState,
+    old: &PlanBus,
+    new: &PlanBus,
+    position: i64,
+    fade_frames: u32,
+) {
+    let target = steady_target(new, position);
+    let same_lanes =
+        old.lanes.is_some() && new.lanes.is_some() && steady_target(old, position) == target;
+    if !same_lanes {
+        state.retarget(target, fade_frames);
+    }
+}
+
+fn adopt_bus(new: &mut PlanBus, old: &mut PlanBus, position: i64, steps: &mut u64) -> Carried {
+    let healed = match (new.graph.as_deref_mut(), old.graph.as_deref_mut()) {
         (Some(new), Some(old)) => {
             let healed = old.stats().sanitized;
             new.adopt(old);
             healed
         }
         _ => 0,
+    };
+    let staged_lost = carry_staged(new, old);
+    release_unheld(new, position, steps);
+    Carried {
+        healed,
+        staged_lost,
     }
 }
 
