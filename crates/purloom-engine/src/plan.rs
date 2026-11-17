@@ -3,9 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
-use purloom_devices::StereoEffect;
+use purloom_devices::{EventKind, StereoEffect};
 
 use crate::bus::{BusState, ClipMap};
+use crate::graph::{BeatMap, GraphPlan, LiveHandle};
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
 pub const MAX_OVERLAP: usize = 16;
@@ -59,12 +60,31 @@ impl PlanClip {
     }
 }
 
-/// One track's audio: clips summed, device chain, then the L/R `target` multipliers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanNoteEvent {
+    pub frame: i64,
+    pub kind: EventKind,
+    pub note: u64,
+    pub key: u8,
+    pub velocity: f32,
+}
+
+/// Note events of one bus ordered by frame, and the frame each note was released at by note id.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventTable {
+    pub events: Box<[PlanNoteEvent]>,
+    pub offs: Box<[(u64, i64)]>,
+}
+
+/// One track's audio: clips summed, device chain or graph, then the L/R `target` multipliers.
 pub struct PlanBus {
     pub id: u64,
     pub clips: Box<[PlanClip]>,
     pub map: ClipMap,
     pub chain: Vec<Box<dyn StereoEffect>>,
+    pub graph: Option<Box<GraphPlan>>,
+    pub live: Option<LiveHandle>,
+    pub events: EventTable,
     pub target: [f32; 2],
 }
 
@@ -83,8 +103,17 @@ impl PlanBus {
             clips,
             map,
             chain,
+            graph: None,
+            live: None,
+            events: EventTable::default(),
             target,
         })
+    }
+
+    pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
+        self.graph = Some(graph);
+        self.live = Some(live);
+        self
     }
 
     fn validate(&self) -> Result<(), PlanError> {
@@ -102,6 +131,7 @@ impl fmt::Debug for PlanBus {
             .field("id", &self.id)
             .field("clips", &self.clips.len())
             .field("chain", &self.chain.len())
+            .field("graph", &self.graph.is_some())
             .field("target", &self.target)
             .finish_non_exhaustive()
     }
@@ -154,6 +184,7 @@ pub struct RenderPlan {
     pub(crate) buses: Box<[PlanBus]>,
     pub(crate) bus_state: Box<[BusState]>,
     pub(crate) bus_order: Box<[u32]>,
+    pub(crate) beats: BeatMap,
     pub(crate) rate: Option<u32>,
 }
 
@@ -178,8 +209,18 @@ impl RenderPlan {
             buses: Box::new([]),
             bus_state: Box::new([]),
             bus_order: Box::new([]),
+            beats: BeatMap::new(Vec::new()),
             rate: None,
         }
+    }
+
+    pub fn with_beats(mut self, beats: BeatMap) -> Self {
+        self.beats = beats;
+        self
+    }
+
+    pub fn beats(&self) -> &BeatMap {
+        &self.beats
     }
 
     /// Replaces the buses; the plan is then compiled for `rate` and only runs at that rate.

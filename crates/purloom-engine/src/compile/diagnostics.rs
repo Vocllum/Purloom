@@ -3,6 +3,8 @@ use std::cmp::Ordering;
 use purloom_audio_io::AssetFailure;
 use purloom_core::{AssetId, ClipId, DeviceId, TrackId};
 
+use crate::graph::GraphDiag;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     Warning,
@@ -26,6 +28,10 @@ pub enum DiagnosticKind {
     OverlapDepthExceeded,
     UnknownModule,
     UnknownParam(String),
+    Graph(GraphDiag),
+    TooDeep,
+    DanglingTarget,
+    LaneConflict,
 }
 
 impl DiagnosticKind {
@@ -34,8 +40,19 @@ impl DiagnosticKind {
             Self::AssetUnavailable(_)
             | Self::ClipOutOfRange
             | Self::OverlapDepthExceeded
-            | Self::UnknownModule => Severity::Error,
-            Self::ChannelsDropped | Self::ClipTooShort | Self::UnknownParam(_) => Severity::Warning,
+            | Self::UnknownModule
+            | Self::TooDeep => Severity::Error,
+            Self::ChannelsDropped
+            | Self::ClipTooShort
+            | Self::UnknownParam(_)
+            | Self::DanglingTarget
+            | Self::LaneConflict => Severity::Warning,
+            Self::Graph(diag) => match diag {
+                GraphDiag::UnknownKey { .. }
+                | GraphDiag::UnitMismatch { .. }
+                | GraphDiag::FanIn { .. } => Severity::Warning,
+                _ => Severity::Error,
+            },
         }
     }
 
@@ -48,6 +65,10 @@ impl DiagnosticKind {
             Self::OverlapDepthExceeded => 4,
             Self::UnknownModule => 5,
             Self::UnknownParam(_) => 6,
+            Self::Graph(_) => 7,
+            Self::TooDeep => 8,
+            Self::DanglingTarget => 9,
+            Self::LaneConflict => 10,
         }
     }
 }
@@ -65,6 +86,7 @@ impl Ord for DiagnosticKind {
             .then_with(|| match (self, other) {
                 (Self::AssetUnavailable(a), Self::AssetUnavailable(b)) => failure_order(a, b),
                 (Self::UnknownParam(a), Self::UnknownParam(b)) => a.cmp(b),
+                (Self::Graph(a), Self::Graph(b)) => format!("{a:?}").cmp(&format!("{b:?}")),
                 _ => Ordering::Equal,
             })
     }

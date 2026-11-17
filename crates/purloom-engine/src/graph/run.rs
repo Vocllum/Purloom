@@ -1,0 +1,689 @@
+use std::ops::Range;
+
+use purloom_devices::modulator::Tick;
+use purloom_devices::{
+    Conversion, Dir, Domain, Event, Frame, Io, Modulation, PortIn, PortOut, Slope, MAX_MODULE_PORTS,
+};
+
+use super::build::{
+    GraphPlan, GraphStats, InPort, Node, OutPort, Period, PortInfo, Route, Src, PERIOD,
+};
+use super::params::LaneTable;
+use super::{BeatMap, EVENT_CAP_GLOBAL, MAX_FAN_IN, MAX_PLAN_NODES};
+
+const FRAME_LIMIT: i64 = 1 << 62;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunAt<'a> {
+    pub frame: i64,
+    pub timeline: i64,
+    pub playing: bool,
+    pub restart: bool,
+    pub anchor_end: i64,
+    pub beats: &'a BeatMap,
+}
+
+fn clean(samples: &mut [f32]) -> u64 {
+    let mut bad = 0;
+    for sample in samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+            bad += 1;
+        } else if sample.abs() < 1e-30 {
+            *sample = 0.0;
+        }
+    }
+    bad
+}
+
+fn ramp(slope: Slope, offset: u32, length: u32, i: usize) -> f32 {
+    let length = u64::from(length.max(1));
+    let step = (u64::from(offset) + i as u64 + 1).min(length);
+    let (from, to) = (f64::from(slope.from), f64::from(slope.to));
+    (from + (to - from) * step as f64 / length as f64) as f32
+}
+
+fn span<'a>(list: &'a [Route], bounds: Option<&(usize, usize)>) -> &'a [Route] {
+    bounds
+        .and_then(|&(start, end)| list.get(start..end))
+        .unwrap_or_default()
+}
+
+fn slope_of(before: &[Node], src: Src) -> Slope {
+    match src {
+        Src::Node(node, port) => before
+            .get(node as usize)
+            .and_then(|node| node.outputs.get(usize::from(port)))
+            .map_or_else(Slope::default, |out| out.slope),
+        Src::RootAudio => Slope::default(),
+    }
+}
+
+fn push_sorted(queue: &mut Vec<Event>, event: Event) -> bool {
+    if queue.len() >= EVENT_CAP_GLOBAL {
+        return false;
+    }
+    let at = queue.partition_point(|queued| queued.frame <= event.frame);
+    queue.insert(at, event);
+    true
+}
+
+fn add(to: &mut [f32], from: &[f32], amount: f32, frames: usize) {
+    for (sum, sample) in to.iter_mut().zip(from).take(frames) {
+        *sum += *sample * amount;
+    }
+}
+
+fn window(samples: &[f32], live: bool, frames: usize) -> &[f32] {
+    if live {
+        samples.get(..frames).unwrap_or_default()
+    } else {
+        Default::default()
+    }
+}
+
+fn window_mut(samples: &mut [f32], live: bool, frames: usize) -> &mut [f32] {
+    if live {
+        samples.get_mut(..frames).unwrap_or_default()
+    } else {
+        Default::default()
+    }
+}
+
+impl InPort {
+    fn view(&self, frames: usize) -> PortIn<'_> {
+        let [left, right] = &self.audio;
+        PortIn {
+            audio: [
+                window(left, self.channels >= 1, frames),
+                window(right, self.channels >= 2, frames),
+            ],
+            control: self.slope,
+            events: self.queue.get(..self.due).unwrap_or_default(),
+        }
+    }
+}
+
+impl OutPort {
+    fn view(&mut self, frames: usize) -> PortOut<'_> {
+        let channels = self.channels;
+        let [left, right] = &mut self.audio;
+        PortOut {
+            audio: [
+                window_mut(left, channels >= 1, frames),
+                window_mut(right, channels >= 2, frames),
+            ],
+            control: self.last,
+            events: &mut self.events,
+        }
+    }
+}
+
+fn settle(ports: &[PortInfo], outputs: &mut [OutPort], written: &[f32], frames: usize) -> u64 {
+    let mut bad = 0;
+    for (port, (info, out)) in ports.iter().zip(outputs).enumerate() {
+        match (info.dir, info.domain) {
+            (Dir::Out, Domain::Audio) => {
+                for samples in out.audio.iter_mut().take(usize::from(out.channels)) {
+                    bad += clean(samples.get_mut(..frames).unwrap_or_default());
+                }
+                let last = frames.checked_sub(1).and_then(|i| out.audio[0].get(i));
+                out.last = last.copied().unwrap_or(0.0);
+            }
+            (Dir::Out, Domain::Control) => {
+                let mut value = [written.get(port).copied().unwrap_or(0.0)];
+                bad += clean(&mut value);
+                out.last = value[0];
+            }
+            _ => {}
+        }
+    }
+    bad
+}
+
+fn invoke(node: &mut Node, frame: Frame, stats: &mut GraphStats) {
+    let Node {
+        module,
+        ports,
+        inputs,
+        outputs,
+        params,
+        ..
+    } = node;
+    let Some(module) = module.as_mut() else {
+        return;
+    };
+    let (frames, now) = (frame.frames as usize, frame.grid);
+    for input in inputs.iter_mut() {
+        input.due = input.queue.partition_point(|queued| queued.frame <= now);
+    }
+    let count = ports.len().min(MAX_MODULE_PORTS);
+    let mut written = [0.0; MAX_MODULE_PORTS];
+    {
+        let ins = inputs.each_ref().map(|port| port.view(frames));
+        let mut outs = outputs.each_mut().map(|port| port.view(frames));
+        let mut io = Io::new(frame, &ins[..count], &mut outs[..count], params);
+        module.process(&mut io);
+        for (port, value) in written.iter_mut().enumerate().take(count) {
+            *value = io.control_written(port);
+        }
+    }
+    let bad = settle(ports, &mut outputs[..], &written, frames);
+    if bad > 0 {
+        module.reset();
+        stats.sanitized += bad;
+        stats.resets += 1;
+    }
+    stats.module_calls += 1;
+    for input in inputs.iter_mut() {
+        input.queue.drain(..input.due);
+        input.due = 0;
+    }
+}
+
+struct Sources<'a> {
+    before: &'a [Node],
+    root: &'a [[f32; PERIOD]; 2],
+}
+
+struct Cut {
+    frames: usize,
+    offset: u32,
+    length: u32,
+}
+
+fn mix(input: &mut InPort, route: &Route, from: &Sources<'_>, cut: &Cut) {
+    let source = match route.src {
+        Src::RootAudio => from.root,
+        Src::Node(node, port) => {
+            let out = from.before.get(node as usize);
+            match out.and_then(|node| node.outputs.get(usize::from(port))) {
+                Some(out) => &out.audio,
+                None => return,
+            }
+        }
+    };
+    let amount = route.amount;
+    let [to_left, to_right] = &mut input.audio;
+    let [from_left, from_right] = source;
+    match route.conv {
+        Conversion::Direct => {
+            add(to_left, from_left, amount, cut.frames);
+            if input.channels > 1 {
+                add(to_right, from_right, amount, cut.frames);
+            }
+        }
+        Conversion::Duplicate => {
+            add(to_left, from_left, amount, cut.frames);
+            add(to_right, from_left, amount, cut.frames);
+        }
+        Conversion::Mean => {
+            let pairs = to_left.iter_mut().zip(from_left).zip(from_right);
+            for ((sum, left), right) in pairs.take(cut.frames) {
+                *sum += (*left + *right) * 0.5 * amount;
+            }
+        }
+        Conversion::Ramp => {
+            let slope = slope_of(from.before, route.src);
+            for (i, sum) in to_left.iter_mut().take(cut.frames).enumerate() {
+                *sum += ramp(slope, cut.offset, cut.length, i) * amount;
+            }
+        }
+        Conversion::Sample => {}
+    }
+}
+
+fn gather(
+    input: &mut InPort,
+    routes: &[Route],
+    fallback: Option<Slope>,
+    from: &Sources<'_>,
+    cut: &Cut,
+) {
+    let channels = usize::from(input.channels);
+    for (channel, samples) in input.audio.iter_mut().enumerate() {
+        let filled = samples.iter_mut().take(cut.frames).enumerate();
+        for (i, sample) in filled {
+            *sample = match fallback.filter(|_| routes.is_empty() && channel < channels) {
+                Some(slope) => ramp(slope, cut.offset, cut.length, i),
+                None => 0.0,
+            };
+        }
+    }
+    for route in routes {
+        mix(input, route, from, cut);
+    }
+}
+
+impl GraphPlan {
+    pub fn run(&mut self, at: RunAt<'_>, events: &[Event], left: &mut [f32], right: &mut [f32]) {
+        // Real-time: no allocation, locks or system calls; every index was checked when the plan was built.
+        let at = RunAt {
+            frame: at.frame.clamp(-FRAME_LIMIT, FRAME_LIMIT),
+            ..at
+        };
+        if at.restart {
+            self.period.end = at.frame;
+            self.period.jump = true;
+            self.clear_events();
+            for node in self.nodes.iter_mut() {
+                node.outputs.iter_mut().for_each(|out| out.last = 0.0);
+            }
+        }
+        let total = left.len().min(right.len());
+        let (mut done, mut frame, mut next) = (0, at.frame, 0);
+        while done < total {
+            while let Some(event) = events.get(next).filter(|event| event.frame <= frame) {
+                self.deliver(event);
+                next += 1;
+            }
+            if frame >= self.period.end || frame < self.period.start {
+                self.begin_period(&at, frame);
+            }
+            let mut end = self.period.end.min(frame + (total - done) as i64);
+            if let Some(event) = events.get(next) {
+                end = end.min(event.frame);
+            }
+            end = end.min(self.next_queued(frame));
+            let frames = (end - frame).max(1) as usize;
+            self.segment(frame, done..done + frames, left, right);
+            done += frames;
+            frame = end;
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        self.clear_events();
+    }
+
+    pub fn stats(&self) -> GraphStats {
+        self.stats
+    }
+
+    pub fn tail_frames(&self) -> u64 {
+        let mut reach = [0u64; MAX_PLAN_NODES];
+        let mut longest = 0;
+        for (at, node) in self.nodes.iter().enumerate() {
+            let sources = node.routes.iter().chain(node.sinks.iter());
+            let upstream = sources.filter_map(|route| match route.src {
+                Src::Node(from, _) => reach.get(from as usize).copied(),
+                Src::RootAudio => None,
+            });
+            let own = node
+                .module
+                .as_ref()
+                .map_or(0, |module| module.tail_frames());
+            let tail = upstream.max().unwrap_or(0).saturating_add(own);
+            if let Some(cell) = reach.get_mut(at) {
+                *cell = tail;
+            }
+            longest = longest.max(tail);
+        }
+        longest
+    }
+
+    pub fn set_lane(&mut self, slot: u32, table: Option<Box<LaneTable>>) -> Option<Box<LaneTable>> {
+        match self.slots.get_mut(slot as usize) {
+            Some(slot) => slot.swap_lane(table),
+            None => table,
+        }
+    }
+
+    pub fn adopt(&mut self, old: &mut GraphPlan) {
+        for node in self.nodes.iter_mut() {
+            let key = (node.id, node.kind, node.version);
+            let Some(previous) = (old.nodes.iter_mut()).find(|p| (p.id, p.kind, p.version) == key)
+            else {
+                continue;
+            };
+            if let Some(module) = node.module.as_mut() {
+                let moved = previous
+                    .module
+                    .as_mut()
+                    .is_some_and(|previous| module.adopt(&mut **previous));
+                if !moved {
+                    module.reset();
+                }
+            }
+            for (to, from) in node.params.iter_mut().zip(previous.params.iter()) {
+                *to = *from;
+            }
+            for (to, from) in node.inputs.iter_mut().zip(previous.inputs.iter()) {
+                to.slope = from.slope;
+                let room = to.queue.capacity() - to.queue.len();
+                to.queue
+                    .extend_from_slice(from.queue.get(..room).unwrap_or(&from.queue));
+            }
+            for (to, from) in node.outputs.iter_mut().zip(previous.outputs.iter()) {
+                to.slope = from.slope;
+                to.last = from.last;
+                from.events
+                    .as_slice()
+                    .iter()
+                    .for_each(|e| to.events.push(*e));
+            }
+            for index in 0..node.params.len() {
+                let pair = (
+                    self.slots.get_mut(node.slot0 + index),
+                    old.slots.get(previous.slot0 + index),
+                );
+                if let (Some(to), Some(from)) = pair {
+                    to.jump_to(from.current());
+                }
+            }
+        }
+        self.period = old.period;
+        self.stats = old.stats;
+        for out in old.nodes.iter().flat_map(|node| node.outputs.iter()) {
+            self.stats.dropped_events += u64::from(out.events.dropped());
+        }
+    }
+
+    fn clear_events(&mut self) {
+        for node in self.nodes.iter_mut() {
+            for input in node.inputs.iter_mut() {
+                input.queue.clear();
+                input.due = 0;
+            }
+            for out in node.outputs.iter_mut() {
+                self.stats.dropped_events += u64::from(out.events.dropped());
+                out.events.clear();
+            }
+        }
+    }
+
+    fn deliver(&mut self, event: &Event) {
+        for &(node, port) in self.notes.iter() {
+            let node = self.nodes.get_mut(node as usize);
+            let Some(input) = node.and_then(|node| node.inputs.get_mut(usize::from(port))) else {
+                continue;
+            };
+            if !push_sorted(&mut input.queue, *event) {
+                self.stats.dropped_events += 1;
+            }
+        }
+    }
+
+    fn next_queued(&self, frame: i64) -> i64 {
+        let heads = self.watch.iter().filter_map(|&(node, port)| {
+            let node = self.nodes.get(node as usize)?;
+            let queue = &node.inputs.get(usize::from(port))?.queue;
+            let head = queue.get(queue.partition_point(|queued| queued.frame <= frame));
+            head.map(|queued| queued.frame)
+        });
+        heads.min().unwrap_or(i64::MAX)
+    }
+
+    fn route_events(&mut self) {
+        for link in self.links.iter() {
+            let (before, rest) = self.nodes.split_at_mut(link.dst as usize);
+            let Some(source) = before.get(link.src as usize) else {
+                continue;
+            };
+            let from = source.outputs.get(usize::from(link.src_port));
+            let to = rest
+                .first_mut()
+                .and_then(|n| n.inputs.get_mut(usize::from(link.port)));
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            for event in from.events.as_slice() {
+                if !push_sorted(&mut to.queue, *event) {
+                    self.stats.dropped_events += 1;
+                }
+            }
+        }
+        for out in self
+            .nodes
+            .iter_mut()
+            .flat_map(|node| node.outputs.iter_mut())
+        {
+            self.stats.dropped_events += u64::from(out.events.dropped());
+            out.events.clear();
+        }
+    }
+
+    fn begin_period(&mut self, at: &RunAt<'_>, frame: i64) {
+        let to_edge = at.anchor_end.saturating_sub(frame);
+        let to_edge = if to_edge > 0 { to_edge } else { i64::MAX };
+        let len = (PERIOD as i64 - frame.rem_euclid(PERIOD as i64)).min(to_edge);
+        let end = frame + len;
+        let timeline = if at.playing {
+            at.timeline.saturating_add(end - at.frame)
+        } else {
+            at.timeline
+        };
+        let jump = self.period.jump;
+        self.period = Period {
+            start: frame,
+            end,
+            len: len as u32,
+            beats: at.beats.at(timeline),
+            jump,
+        };
+        self.route_events();
+        for out in self
+            .nodes
+            .iter_mut()
+            .flat_map(|node| node.outputs.iter_mut())
+        {
+            out.slope.from = out.slope.to;
+            out.slope.to = out.last;
+            if jump {
+                out.slope.from = out.slope.to;
+            }
+        }
+        let slots = &mut self.slots;
+        self.bank.drain(|slot, value| {
+            if let Some(slot) = slots.get_mut(slot) {
+                slot.set_target(value);
+            }
+        });
+        for slot in self.slots.iter_mut() {
+            slot.advance(timeline, self.period.len, self.rate);
+        }
+        for index in 0..self.nodes.len() {
+            self.prepare(index, jump);
+            if self.nodes.get(index).is_some_and(|node| !node.audio) {
+                self.run_control(index, jump);
+            }
+        }
+        self.period.jump = false;
+    }
+
+    fn prepare(&mut self, index: usize, jump: bool) {
+        let (before, rest) = self.nodes.split_at_mut(index);
+        let Some(node) = rest.first_mut() else {
+            return;
+        };
+        let Node {
+            ports,
+            inputs,
+            params,
+            routes,
+            route_spans,
+            sinks,
+            sink_spans,
+            slot0,
+            ..
+        } = node;
+        for (param, slope) in params.iter_mut().enumerate() {
+            let Some(slot) = self.slots.get(*slot0 + param) else {
+                continue;
+            };
+            let list = span(sinks, sink_spans.get(param));
+            let mut modulations = [Modulation {
+                source: 0.0,
+                amount: 0.0,
+            }; MAX_FAN_IN];
+            for (modulation, route) in modulations.iter_mut().zip(list) {
+                modulation.source = slope_of(before, route.src).to;
+                modulation.amount = route.amount;
+            }
+            slope.from = slope.to;
+            if slot.changed || !list.is_empty() {
+                slope.to = slot.actual(&modulations[..list.len().min(MAX_FAN_IN)]);
+            }
+            if jump {
+                slope.from = slope.to;
+            }
+        }
+        for (port, info) in ports.iter().enumerate() {
+            if info.dir != Dir::In || info.domain != Domain::Control {
+                continue;
+            }
+            let list = span(routes, route_spans.get(port));
+            let value = if list.is_empty() {
+                let fallback = info.fallback.and_then(|i| params.get(usize::from(i)));
+                fallback.copied().unwrap_or_default()
+            } else {
+                list.iter().fold(Slope::default(), |sum, route| {
+                    let source = slope_of(before, route.src);
+                    Slope {
+                        from: sum.from + source.from * route.amount,
+                        to: sum.to + source.to * route.amount,
+                    }
+                })
+            };
+            if let Some(input) = inputs.get_mut(port) {
+                input.slope = value;
+            }
+        }
+    }
+
+    fn run_control(&mut self, index: usize, jump: bool) {
+        let Period {
+            start, len, beats, ..
+        } = self.period;
+        let frame = Frame {
+            frames: len,
+            offset: 0,
+            length: len,
+            tick: Some(Tick::new(len, beats)),
+            grid: start,
+        };
+        let Some(node) = self.nodes.get_mut(index) else {
+            return;
+        };
+        invoke(node, frame, &mut self.stats);
+        for out in node.outputs.iter_mut() {
+            out.slope.to = out.last;
+            if jump {
+                out.slope.from = out.slope.to;
+            }
+        }
+    }
+
+    fn segment(&mut self, frame: i64, range: Range<usize>, left: &mut [f32], right: &mut [f32]) {
+        let cut = Cut {
+            frames: range.len(),
+            offset: (frame - self.period.start) as u32,
+            length: self.period.len,
+        };
+        if let (Some(l), Some(r)) = (left.get(range.clone()), right.get(range.clone())) {
+            for (copy, source) in self.root_in.iter_mut().zip([l, r]) {
+                copy.iter_mut()
+                    .zip(source)
+                    .for_each(|(to, from)| *to = *from);
+            }
+        }
+        let tick = (cut.offset == 0).then(|| Tick::new(self.period.len, self.period.beats));
+        for index in 0..self.nodes.len() {
+            let (before, rest) = self.nodes.split_at_mut(index);
+            let Some(node) = rest.first_mut() else {
+                continue;
+            };
+            if !node.audio {
+                continue;
+            }
+            gather_ports(
+                node,
+                &Sources {
+                    before,
+                    root: &self.root_in,
+                },
+                &cut,
+            );
+            if let Some((input, output)) = node.reduce {
+                pass(node, (input, output), cut.frames, &mut self.stats);
+            } else {
+                let frame = Frame {
+                    frames: cut.frames as u32,
+                    offset: cut.offset,
+                    length: cut.length,
+                    tick,
+                    grid: frame,
+                };
+                invoke(node, frame, &mut self.stats);
+            }
+        }
+        let from = Sources {
+            before: &self.nodes,
+            root: &self.root_in,
+        };
+        gather(&mut self.sink_in, &self.sink, None, &from, &cut);
+        for (target, source) in [left, right].into_iter().zip(self.sink_in.audio.iter()) {
+            if let Some(window) = target.get_mut(range.clone()) {
+                window
+                    .iter_mut()
+                    .zip(source)
+                    .for_each(|(to, from)| *to = *from);
+                self.stats.sanitized += clean(window);
+            }
+        }
+    }
+}
+
+fn gather_ports(node: &mut Node, from: &Sources<'_>, cut: &Cut) {
+    let Node {
+        ports,
+        inputs,
+        routes,
+        route_spans,
+        params,
+        ..
+    } = node;
+    for (index, info) in ports.iter().enumerate() {
+        if info.dir != Dir::In || info.domain != Domain::Audio {
+            continue;
+        }
+        let Some(input) = inputs.get_mut(index) else {
+            continue;
+        };
+        let fallback = info
+            .fallback
+            .and_then(|i| params.get(usize::from(i)))
+            .copied();
+        gather(
+            input,
+            span(routes, route_spans.get(index)),
+            fallback,
+            from,
+            cut,
+        );
+    }
+}
+
+fn pass(node: &mut Node, (input, output): (u16, u16), frames: usize, stats: &mut GraphStats) {
+    let Node {
+        ports,
+        inputs,
+        outputs,
+        ..
+    } = node;
+    let pair = (
+        inputs.get(usize::from(input)),
+        outputs.get_mut(usize::from(output)),
+    );
+    if let (Some(from), Some(to)) = pair {
+        let top = usize::from(from.channels.saturating_sub(1));
+        let channels = usize::from(to.channels);
+        for (channel, samples) in to.audio.iter_mut().enumerate().take(channels) {
+            if let Some(source) = from.audio.get(channel.min(top)) {
+                let copy = samples.iter_mut().zip(source).take(frames);
+                copy.for_each(|(to, from)| *to = *from);
+            }
+        }
+    }
+    stats.sanitized += settle(ports, &mut outputs[..], &[], frames);
+}

@@ -1,4 +1,5 @@
 mod common;
+mod compile_common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -6,10 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
+use compile_common::{constant_stereo, Studio, BUDGET};
 use purloom_audio_io::Pcm;
+use purloom_devices::ModuleRegistry;
 use purloom_engine::{
-    bus_target, Engine, EngineConfig, Instrument, PlanNote, PlanTrack, ProcessStats, Processor,
-    RenderPlan,
+    bus_target, compile, prepare_assets, Engine, EngineConfig, Instrument, PlanNote, PlanTrack,
+    ProcessStats, Processor, RenderPlan,
 };
 
 struct CountingAllocator;
@@ -87,6 +90,51 @@ fn processing_never_allocates_or_frees() {
     }
     assert_eq!(events, 0);
     assert!(processor.notes_started() > 72);
+    assert_eq!(engine.collect_retired(), 1);
+}
+
+fn graph_plan(gain: f64) -> RenderPlan {
+    let mut studio = Studio::new();
+    let clip = constant_stereo(0.5, 0.25, 4_000);
+    let asset = studio.float("clip.wav", &clip, 2, common::RATE);
+    let track = studio.track();
+    studio.clip(track, asset, 0, 0, 4_000);
+    studio.device(track, "purloom.gain", 1, true, &[("gain_db", gain)]);
+    studio.device(
+        track,
+        "purloom.peq",
+        1,
+        true,
+        &[("freq", 0.5), ("gain_db", 0.7)],
+    );
+    let mut store = studio.store(BUDGET);
+    prepare_assets(&studio.project, &mut store, common::RATE).unwrap();
+    let registry = ModuleRegistry::builtin();
+    let compiled = compile(&studio.project, &store, &registry, common::RATE).unwrap();
+    assert!(compiled.plan.buses()[0].graph.is_some());
+    compiled.plan
+}
+
+#[test]
+fn a_compiled_graph_bus_never_allocates_or_frees() {
+    let config = EngineConfig::new(common::RATE);
+    let (mut engine, mut processor) = Engine::new(config, graph_plan(0.6)).unwrap();
+    engine.set_loop(Some(0..3_000)).unwrap();
+    engine.play().unwrap();
+    let mut block = vec![0.0_f32; 2 * 128];
+    let mut events = 0;
+    for step in 0..300 {
+        match step {
+            80 => engine.swap_plan(graph_plan(0.3)).unwrap(),
+            140 => engine.seek(500).unwrap(),
+            200 => engine.stop().unwrap(),
+            240 => engine.play().unwrap(),
+            _ => {}
+        }
+        events += heap_events_during(|| processor.process(&mut block));
+    }
+    assert_eq!(events, 0);
+    assert!(block.iter().any(|sample| *sample != 0.0));
     assert_eq!(engine.collect_retired(), 1);
 }
 

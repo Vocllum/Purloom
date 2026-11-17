@@ -1,7 +1,11 @@
 use purloom_dsp::SILENCE_DB;
 
+use super::effect_module::{describe, EffectModule};
 use super::Range;
-use crate::{Curve, ModuleEntry, ParameterError, ParameterSet, StereoEffect, Unit};
+use crate::{
+    Build, Curve, ModuleDef, ModuleEntry, ModuleRuntime, ParameterError, ParameterSet,
+    StereoEffect, Unit,
+};
 
 const GAIN_DB: Range = Range {
     min: -120.0,
@@ -23,10 +27,17 @@ pub(super) fn entry() -> Result<ModuleEntry, ParameterError> {
     })
 }
 
+pub(super) fn def() -> Option<ModuleDef> {
+    describe::<Gain>(entry().ok()?, module, 2)
+}
+
 fn build(values: &[f32], _rate: u32) -> Box<dyn StereoEffect> {
-    Box::new(Gain {
-        gain: linear_gain(GAIN_DB.pick(values, 0)),
-    })
+    Box::new(Gain::new(values))
+}
+
+fn module(build: &Build<'_>) -> Box<dyn ModuleRuntime> {
+    let values = [GAIN_DB.pick(build.values, 0)];
+    Box::new(EffectModule::new(Gain::new(&values), &values))
 }
 
 fn linear_gain(db: f32) -> f32 {
@@ -37,11 +48,24 @@ fn linear_gain(db: f32) -> f32 {
     }
 }
 
+#[derive(Clone)]
 struct Gain {
     gain: f32,
 }
 
+impl Gain {
+    fn new(values: &[f32]) -> Self {
+        Self {
+            gain: linear_gain(GAIN_DB.pick(values, 0)),
+        }
+    }
+}
+
 impl StereoEffect for Gain {
+    fn set_params(&mut self, actual: &[f32]) {
+        *self = Self::new(actual);
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         for sample in left.iter_mut().chain(right.iter_mut()) {
             *sample *= self.gain;

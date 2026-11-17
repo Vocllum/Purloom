@@ -2,6 +2,7 @@ mod bus;
 mod compile;
 mod engine;
 mod export;
+mod graph;
 mod live;
 mod midi;
 mod mix;
@@ -12,13 +13,19 @@ mod voice;
 
 pub use bus::ClipMap;
 pub use compile::{
-    compile, compile_with_edge_fade, place_clip, prepare_assets, CompileError, Compiled,
+    compile, compile_with_edge_fade, flatten, place_clip, prepare_assets, CompileError, Compiled,
     Diagnostic, DiagnosticKind, Placement, Severity, Subject, EDGE_FADE_MS,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,
     ExportRate, ExportReport, ExportSettings, Tail, EXPORT_RATES,
+};
+pub use graph::{
+    BeatMap, BeatSegment, Built, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag,
+    GraphPlan, GraphStats, LaneTable, LiveHandle, ParamBank, ParamMap, PlanPoint, RunAt,
+    EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
+    MAX_PLAN_WIRES, MAX_VOICES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES, STEAL_FADE_FRAMES,
 };
 pub use live::{LiveConfig, LiveEvent};
 pub use midi::{
@@ -28,8 +35,8 @@ pub use midi::{
 pub use mix::{audible, bus_target, pan_gains};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
 pub use plan::{
-    Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanTrack, RenderPlan, MAX_ENGINE_RATE,
-    MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+    EventTable, Instrument, PlanBus, PlanClip, PlanError, PlanNote, PlanNoteEvent, PlanTrack,
+    RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
 };
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;
