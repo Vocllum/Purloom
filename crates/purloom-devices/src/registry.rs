@@ -166,6 +166,24 @@ impl ModuleRegistry {
             .map(|row| &row.migration)
     }
 
+    pub fn registered_versions(&self, kind: &str) -> Vec<u32> {
+        let mut versions: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| entry.version)
+            .chain(
+                self.defs
+                    .iter()
+                    .filter(|def| def.description.kind == kind)
+                    .map(|def| def.description.version),
+            )
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        versions
+    }
+
     fn is_registered(&self, kind: &str, version: u32) -> bool {
         self.get(kind, version).is_some() || self.module(kind, version).is_some()
     }
