@@ -3,10 +3,11 @@ use std::ops::Range;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::graph::LaneTable;
 use crate::live::LiveConfig;
-use crate::plan::{check_target, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
+use crate::plan::{check_target, LaneSlot, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
 use crate::processor::{Command, LoopRange, Retired};
-use crate::{PlanBus, Processor, RenderPlan};
+use crate::{EventTable, PlanBus, Processor, RenderPlan};
 
 pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
 
@@ -15,7 +16,7 @@ pub struct EngineConfig {
     pub sample_rate: u32,
     pub voices: usize,
     pub commands: usize,
-    /// Most plan and bus swaps whose replaced item `collect_retired` has not freed yet.
+    /// Most plan, bus and table swaps whose replaced item `collect_retired` has not freed yet.
     pub plans_in_flight: usize,
     pub scratch_frames: usize,
     pub live: LiveConfig,
@@ -53,7 +54,7 @@ impl fmt::Display for EngineError {
                 "sample rate must be 8000 to 384000 Hz, voices and queue sizes must be positive, scratch frames 1 to 65536, live gain finite and not negative, live pan between -1 and 1"
             }
             Self::QueueFull => "the audio thread has not drained earlier commands",
-            Self::PlanBacklog => "too many replaced plans or buses are waiting to be collected",
+            Self::PlanBacklog => "too many replaced plans, buses or tables are waiting to be collected",
             Self::PlanRate => "the plan was compiled for another sample rate than the engine's",
             Self::Seek => "the playhead must stay between frame 0 and 2^40",
             Self::LoopRange => "a loop must start at or after frame 0 and end after it starts, by frame 2^40",
@@ -135,16 +136,10 @@ impl Engine {
         self.send(Command::Loop(range))
     }
 
-    /// Fails with `PlanBacklog` until enough replaced plans and buses have been collected.
+    /// Fails with `PlanBacklog` until enough replaced plans, buses and tables have been collected.
     pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
         check_rate(&plan, self.sample_rate)?;
-        self.collect_retired();
-        if self.in_flight == self.max_in_flight {
-            return Err(EngineError::PlanBacklog);
-        }
-        self.send(Command::Swap(Box::new(plan)))?;
-        self.in_flight += 1;
-        Ok(())
+        self.send_retiring(Command::Swap(Box::new(plan)))
     }
 
     /// `rate` is the rate the bus was compiled for; fails with `PlanBacklog` like `swap_plan`.
@@ -153,13 +148,26 @@ impl Engine {
             return Err(EngineError::PlanRate);
         }
         bus.validate().map_err(|_| EngineError::BusInvalid)?;
-        self.collect_retired();
-        if self.in_flight == self.max_in_flight {
-            return Err(EngineError::PlanBacklog);
-        }
-        self.send(Command::Bus(Box::new(bus)))?;
-        self.in_flight += 1;
-        Ok(())
+        self.send_retiring(Command::Bus(Box::new(bus)))
+    }
+
+    /// Fails with `PlanBacklog` like `swap_plan`; a table for an unknown bus is counted, not an error.
+    pub fn swap_events(&mut self, bus: u64, table: EventTable) -> Result<(), EngineError> {
+        self.send_retiring(Command::Events {
+            bus,
+            table: Box::new(table),
+        })
+    }
+
+    /// `None` removes the lane; fails with `PlanBacklog` like `swap_plan`.
+    pub fn swap_lanes(
+        &mut self,
+        bus: u64,
+        slot: LaneSlot,
+        table: Option<LaneTable>,
+    ) -> Result<(), EngineError> {
+        let table = Box::new(table.unwrap_or_default());
+        self.send_retiring(Command::Lanes { bus, slot, table })
     }
 
     pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
@@ -167,13 +175,15 @@ impl Engine {
         self.send(Command::BusTarget { id: bus, target })
     }
 
-    /// Drops plans and buses the audio thread has replaced and returns how many were collected.
+    /// Drops plans, buses and tables the audio thread has replaced and returns how many were collected.
     pub fn collect_retired(&mut self) -> usize {
         let mut collected = 0;
         while let Ok(item) = self.retired.pop() {
             match item {
                 Retired::Plan(plan) => drop(plan),
                 Retired::Bus(bus) => drop(bus),
+                Retired::Events(table) => drop(table),
+                Retired::Lanes(table) => drop(table),
             }
             collected += 1;
         }
@@ -181,9 +191,19 @@ impl Engine {
         collected
     }
 
-    /// Plan and bus swaps sent whose replaced item `collect_retired` has not freed yet.
+    /// Swaps of plans, buses and tables sent whose replaced item `collect_retired` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.in_flight
+    }
+
+    fn send_retiring(&mut self, command: Command) -> Result<(), EngineError> {
+        self.collect_retired();
+        if self.in_flight == self.max_in_flight {
+            return Err(EngineError::PlanBacklog);
+        }
+        self.send(command)?;
+        self.in_flight += 1;
+        Ok(())
     }
 
     fn send(&mut self, command: Command) -> Result<(), EngineError> {

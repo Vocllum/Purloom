@@ -4,9 +4,9 @@ use rtrb::{Consumer, Producer, PushError};
 
 use crate::arm::{all_notes_off, Arm};
 use crate::bus;
-use crate::graph::{GraphPlan, GraphStats, RunAt};
+use crate::graph::{GraphPlan, GraphStats, LaneTable, RunAt};
 use crate::live::{LiveEvent, LiveState};
-use crate::plan::{PlanBus, MAX_PLAN_FRAMES};
+use crate::plan::{EventTable, LaneSlot, PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
 use crate::{EngineConfig, RenderPlan};
@@ -20,6 +20,8 @@ pub(crate) struct LoopRange {
 pub(crate) enum Retired {
     Plan(Box<RenderPlan>),
     Bus(Box<PlanBus>),
+    Events(Box<EventTable>),
+    Lanes(Option<Box<LaneTable>>),
 }
 
 pub(crate) enum Command {
@@ -30,7 +32,19 @@ pub(crate) enum Command {
     Arm(Option<u64>),
     Swap(Box<RenderPlan>),
     Bus(Box<PlanBus>),
-    BusTarget { id: u64, target: [f32; 2] },
+    BusTarget {
+        id: u64,
+        target: [f32; 2],
+    },
+    Events {
+        bus: u64,
+        table: Box<EventTable>,
+    },
+    Lanes {
+        bus: u64,
+        slot: LaneSlot,
+        table: Box<LaneTable>,
+    },
 }
 
 /// Integer counters kept on the audio thread, for tests and export reports.
@@ -42,6 +56,8 @@ pub struct ProcessStats {
     pub feed_steps: u64,
     pub feed_dropped: u64,
     pub stale_bus_swaps: u64,
+    pub staged_lost: u64,
+    pub release_steps: u64,
 }
 
 pub struct Processor {
@@ -127,10 +143,13 @@ impl Processor {
 
     /// Like `process`, applying each live event at its frame offset in `out`, in list order; offsets past the end apply after the last frame.
     pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
-        // Real-time: runs on the audio thread. No allocation, locks or frees; plans and buses are
-        // moved to the retire queue instead of dropped, and work is bounded by voices × frames plus
-        // buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus, per queued swap,
-        // the adopt of each graph pair (nodes of the new graph × nodes of the old one).
+        // Real-time: runs on the audio thread. No allocation, locks or frees; plans, buses and
+        // tables are moved to the retire queue instead of dropped, and work is bounded by
+        // voices × frames plus buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES)
+        // plus, per queued swap, the adopt of each graph pair (nodes of the new graph × nodes of
+        // the old one), the move of at most EVENT_CAP_GLOBAL staged events and the release rule
+        // (the voice slots and queued port events, each with at most EVENT_CAP_GLOBAL table
+        // events read).
         self.apply_commands();
         out.fill(0.0);
         let frames = out.len() / 2;
@@ -231,17 +250,24 @@ impl Processor {
                 Command::Loop(range) => self.looping = range,
                 Command::Arm(bus) => self.arm_bus(bus),
                 Command::Swap(mut plan) => {
-                    let carried = plan.inherit_from(&mut self.plan, self.fade_frames);
+                    let steps = &mut self.stats.release_steps;
+                    let carried =
+                        plan.inherit_from(&mut self.plan, self.fade_frames, self.position, steps);
                     let replaced = std::mem::replace(&mut self.plan, plan);
-                    let lost = healed(&replaced).saturating_sub(carried);
-                    self.stats.sanitized = self.stats.sanitized.saturating_add(lost);
+                    let lost = healed(&replaced).saturating_sub(carried.healed);
+                    self.count_lost(lost, carried.staged_lost);
                     self.rewind_cursors();
                     self.retire(Retired::Plan(replaced));
                 }
                 Command::Bus(mut bus) => {
-                    match self.plan.exchange_bus(&mut bus, self.fade_frames) {
-                        Some(lost) => {
-                            self.stats.sanitized = self.stats.sanitized.saturating_add(lost);
+                    let steps = &mut self.stats.release_steps;
+                    match self
+                        .plan
+                        .exchange_bus(&mut bus, self.fade_frames, self.position, steps)
+                    {
+                        Some(carried) => {
+                            let lost = bus.sanitized().saturating_sub(carried.healed);
+                            self.count_lost(lost, carried.staged_lost);
                         }
                         None => self.count_stale(),
                     }
@@ -251,6 +277,23 @@ impl Processor {
                     if !self.plan.retarget_bus(id, target, self.fade_frames) {
                         self.count_stale();
                     }
+                }
+                Command::Events { bus, mut table } => {
+                    let steps = &mut self.stats.release_steps;
+                    if !self
+                        .plan
+                        .exchange_events(bus, &mut table, self.position, steps)
+                    {
+                        self.count_stale();
+                    }
+                    self.retire(Retired::Events(table));
+                }
+                Command::Lanes { bus, slot, table } => {
+                    let (replaced, found) = self.plan.exchange_lane(bus, slot, table);
+                    if !found {
+                        self.count_stale();
+                    }
+                    self.retire(Retired::Lanes(replaced));
                 }
             }
         }
@@ -266,6 +309,11 @@ impl Processor {
 
     fn count_stale(&mut self) {
         self.stats.stale_bus_swaps = self.stats.stale_bus_swaps.saturating_add(1);
+    }
+
+    fn count_lost(&mut self, sanitized: u64, staged: u64) {
+        self.stats.sanitized = self.stats.sanitized.saturating_add(sanitized);
+        self.stats.staged_lost = self.stats.staged_lost.saturating_add(staged);
     }
 
     fn advance(&mut self, frames: usize) {

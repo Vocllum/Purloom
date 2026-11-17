@@ -394,6 +394,10 @@ impl GraphPlan {
         longest
     }
 
+    pub(crate) fn has_slot(&self, slot: u32) -> bool {
+        (slot as usize) < self.slots.len()
+    }
+
     pub fn set_lane(&mut self, slot: u32, table: Option<Box<LaneTable>>) -> Option<Box<LaneTable>> {
         match self.slots.get_mut(slot as usize) {
             Some(slot) => slot.swap_lane(table),

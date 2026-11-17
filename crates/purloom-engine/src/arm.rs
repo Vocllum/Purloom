@@ -120,21 +120,31 @@ fn end(wait: &mut bool, bus: &mut PlanBus, note: u64, key: u8) {
 }
 
 fn push(bus: &mut PlanBus, kind: EventKind, note: u64, key: u8, value: f32, delay: i64) {
-    let capacity = bus.staged.capacity();
-    let reserve = match kind {
+    let event = Event {
+        frame: delay,
+        kind,
+        note,
+        key,
+        value,
+    };
+    if !stage(&mut bus.staged, event) {
+        if let Some(graph) = bus.graph.as_deref_mut() {
+            graph.count_dropped(1);
+        }
+    }
+}
+
+// Real-time: audio thread. Pushes into the preallocated list and never grows it.
+pub(crate) fn stage(staged: &mut Vec<Event>, event: Event) -> bool {
+    let capacity = staged.capacity();
+    let reserve = match event.kind {
         EventKind::NoteOn => capacity / 4,
         EventKind::NoteOff => capacity / 8,
         _ => 0,
     };
-    if bus.staged.len() + reserve < capacity {
-        bus.staged.push(Event {
-            frame: delay,
-            kind,
-            note,
-            key,
-            value,
-        });
-    } else if let Some(graph) = bus.graph.as_deref_mut() {
-        graph.count_dropped(1);
+    let fits = staged.len() + reserve < capacity;
+    if fits {
+        staged.push(event);
     }
+    fits
 }

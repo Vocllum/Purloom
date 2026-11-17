@@ -10,7 +10,7 @@ pub struct PlanPoint {
     pub hold: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LaneTable {
     pub points: Box<[PlanPoint]>,
 }

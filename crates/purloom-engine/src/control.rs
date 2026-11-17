@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
-    Clock, Engine, EngineConfig, EngineError, HostError, HostState, MidiPorts, PlanBus, Pump,
-    PumpConfig, RenderPlan, Telemetry,
+    Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
+    LaneTable, MidiPorts, PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +66,19 @@ impl HostControl {
         self.engine.swap_bus(rate, bus)
     }
 
+    pub fn swap_events(&mut self, bus: u64, table: EventTable) -> Result<(), EngineError> {
+        self.engine.swap_events(bus, table)
+    }
+
+    pub fn swap_lanes(
+        &mut self,
+        bus: u64,
+        slot: LaneSlot,
+        table: Option<LaneTable>,
+    ) -> Result<(), EngineError> {
+        self.engine.swap_lanes(bus, slot, table)
+    }
+
     pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
         self.engine.set_bus_target(bus, target)
     }
@@ -75,7 +88,7 @@ impl HostControl {
         self.telemetry.set_muted(muted);
     }
 
-    /// Frees plans and buses the audio thread has replaced and takes the driver events reported since the last poll.
+    /// Frees plans, buses and tables the audio thread has replaced and takes the driver events reported since the last poll.
     pub fn poll(&mut self) -> PollReport {
         PollReport {
             collected: self.engine.collect_retired(),
@@ -88,7 +101,7 @@ impl HostControl {
         Arc::clone(&self.telemetry)
     }
 
-    /// Plan and bus swaps sent whose replaced item `poll` has not freed yet.
+    /// Plan, bus and table swaps sent whose replaced item `poll` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.engine.plans_in_flight()
     }
@@ -98,7 +111,7 @@ impl HostControl {
         self.stream = Some(Box::new(running));
     }
 
-    /// Stops the attached stream, frees the plans and buses it retired and returns how many that was.
+    /// Stops the attached stream, frees the plans, buses and tables it retired and returns how many that was.
     pub fn shutdown(self) -> usize {
         let Self {
             stream,
