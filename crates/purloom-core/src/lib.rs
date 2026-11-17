@@ -4,6 +4,7 @@ mod changes;
 mod command;
 mod diagnostics;
 mod dto;
+mod duplicate;
 mod error;
 mod history;
 mod ids;
@@ -14,9 +15,11 @@ mod model;
 mod names;
 mod project_file;
 mod project_open;
+mod replace;
 mod suite;
 mod suite_check;
 mod suite_dto;
+mod suite_file;
 mod suite_index;
 mod suite_ops;
 mod suite_swap;
@@ -38,8 +41,9 @@ pub use limits::{
     MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY,
     MAX_PANEL_BINDINGS, MAX_PANEL_BLOB_BYTES, MAX_PANEL_BLOB_DEPTH, MAX_PARAMS_PER_DEVICE,
     MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES, MAX_SAMPLE_RATE,
-    MAX_SUITE_EXPOSED, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS, MAX_SUITE_PRESETS,
-    MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS, MIN_SAMPLE_RATE,
+    MAX_SUITE_EXPOSED, MAX_SUITE_FILE_BYTES, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS,
+    MAX_SUITE_PRESETS, MAX_SUITE_RENAMES, MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS,
+    MIN_SAMPLE_RATE,
 };
 pub use model::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,
@@ -55,5 +59,6 @@ pub use suite::{
     Binding, Dangling, DanglingItem, End, Exposed, IdMap, IdMode, Panel, PortDir, PortDomain,
     Preset, Suite, SuiteInit, SuitePort, SuiteRef, Wire, SUITE_KIND,
 };
+pub use suite_file::{load_suite, load_suite_from_str, save_suite, Rename, SuiteDef};
 pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, PPQ};
 pub use validate::validate_project;

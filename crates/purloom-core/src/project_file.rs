@@ -32,30 +32,34 @@ fn read_bounded(reader: impl Read, declared_len: u64, limit: u64) -> Result<Stri
     Ok(source)
 }
 
-pub(crate) fn read_project_source(path: &Path) -> Result<String> {
+pub(crate) fn read_source(path: &Path, limit: u64) -> Result<String> {
     let file = File::open(path)?;
     let declared_len = file.metadata()?.len();
-    read_bounded(file, declared_len, MAX_PROJECT_FILE_BYTES)
+    read_bounded(file, declared_len, limit)
+}
+
+pub(crate) fn read_project_source(path: &Path) -> Result<String> {
+    read_source(path, MAX_PROJECT_FILE_BYTES)
 }
 
 #[path = "atomic_save.rs"]
 mod atomic_save;
 
 #[derive(Deserialize)]
-struct Header {
-    format: String,
-    version: u64,
+pub(crate) struct Header {
+    pub(crate) format: String,
+    pub(crate) version: u64,
     #[serde(default)]
-    min_reader: Option<u64>,
+    pub(crate) min_reader: Option<u64>,
 }
 
 impl Header {
-    fn required_version(&self) -> u64 {
+    pub(crate) fn required_version(&self) -> u64 {
         self.version.max(self.min_reader.unwrap_or(0))
     }
 }
 
-fn excerpt(text: &str) -> String {
+pub(crate) fn excerpt(text: &str) -> String {
     let mut shown: String = text
         .chars()
         .take(MAX_SHOWN_FORMAT_CHARS)
@@ -143,9 +147,25 @@ pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) 
     atomic_save::save_atomic(project, path.as_ref())
 }
 
+pub(crate) fn save_text_atomic(text: &str, path: &Path) -> Result<()> {
+    atomic_save::save_text(text, path)
+}
+
 fn refuse_newer_target(path: &Path) -> Result<()> {
+    refuse_newer(path, MAX_PROJECT_FILE_BYTES, |bytes, header| {
+        header.format == FORMAT
+            && header.required_version() > CURRENT_VERSION
+            && !is_readable_without_loss(bytes, header)
+    })
+}
+
+pub(crate) fn refuse_newer(
+    path: &Path,
+    limit: u64,
+    is_newer: impl Fn(&[u8], &Header) -> bool,
+) -> Result<()> {
     match fs::metadata(path) {
-        Ok(metadata) => check_file_len(metadata.len(), MAX_PROJECT_FILE_BYTES)?,
+        Ok(metadata) => check_file_len(metadata.len(), limit)?,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
@@ -155,15 +175,9 @@ fn refuse_newer_target(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     match serde_json::from_slice::<Header>(&bytes) {
-        Ok(header)
-            if header.format == FORMAT
-                && header.required_version() > CURRENT_VERSION
-                && !is_readable_without_loss(&bytes, &header) =>
-        {
-            Err(Error::FileIsNewer {
-                version: header.required_version(),
-            })
-        }
+        Ok(header) if is_newer(&bytes, &header) => Err(Error::FileIsNewer {
+            version: header.required_version(),
+        }),
         _ => Ok(()),
     }
 }

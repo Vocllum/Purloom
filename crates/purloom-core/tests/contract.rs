@@ -141,3 +141,25 @@ fn the_suite_commands_and_errors_have_the_contract_shapes() {
     let Dangling { owner, item } = Dangling { owner: DeviceId(1), item: DanglingItem::Exposed(key) };
     let _: (DeviceId, DanglingItem) = (owner, item);
 }
+
+#[test]
+#[rustfmt::skip]
+fn the_suite_data_commands_file_functions_and_types_have_the_contract_shapes() {
+    let _: fn(&SuiteDef, &std::path::Path) -> Result<()> = save_suite;
+    let _: fn(&std::path::Path) -> Result<SuiteDef> = load_suite;
+    let _: fn(&str) -> Result<SuiteDef> = load_suite_from_str;
+    let _: usize = MAX_SUITE_RENAMES;
+    let _: u64 = MAX_SUITE_FILE_BYTES;
+    let SuiteDef { kind, suite_version, name, suite, renames } =
+        SuiteDef { kind: String::new(), suite_version: 1, name: String::new(), suite: SuiteInit(Suite::default()), renames: Vec::new() };
+    let _: (String, u32, String, SuiteInit, Vec<Rename>) = (kind, suite_version, name, suite, renames);
+    let Rename { from_version, def, from, to } = Rename { from_version: 1, def: 2, from: String::new(), to: String::new() };
+    let _: (u32, u32, String, String) = (from_version, def, from, to);
+    let kind = ModuleKind::new(SUITE_KIND).unwrap();
+    let _ = [
+        Command::DuplicateDevice { id: DeviceId(1), track: TrackId(1), position: 0, with_lanes: true },
+        Command::ReplaceInstance { id: DeviceId(1), kind, module_version: 1, params: BTreeMap::new(), inner: Some(Box::new(Suite::default())) },
+    ];
+    let error = Error::IdNotFresh { id: 1, next_id: 2 };
+    assert!(matches!(error, Error::IdNotFresh { id: 1, next_id: 2 }));
+}

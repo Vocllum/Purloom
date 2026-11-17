@@ -588,6 +588,8 @@ impl Model {
             | Command::SetExposed { .. }
             | Command::SetPresets { .. }
             | Command::SetPanel { .. }
+            | Command::DuplicateDevice { .. }
+            | Command::ReplaceInstance { .. }
             | Command::RemovePanel { .. } => {
                 unreachable!("the suite commands are modelled in tests/suite_stream.rs")
             }
@@ -1177,6 +1179,8 @@ impl Model {
             | Command::SetExposed { .. }
             | Command::SetPresets { .. }
             | Command::SetPanel { .. }
+            | Command::DuplicateDevice { .. }
+            | Command::ReplaceInstance { .. }
             | Command::RemovePanel { .. } => return None,
         }
         Some(())

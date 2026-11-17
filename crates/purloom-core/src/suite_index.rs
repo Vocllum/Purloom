@@ -258,7 +258,7 @@ impl Project {
         }
     }
 
-    fn id_in_use(&self, id: u64) -> bool {
+    pub(crate) fn id_in_use(&self, id: u64) -> bool {
         self.clips.contains_key(&ClipId(id))
             || self.assets.contains_key(&AssetId(id))
             || self.index.contains_key(&TrackId(id))

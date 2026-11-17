@@ -129,7 +129,10 @@ impl Edit {
                     }
                 }
             }
-            Self::NodeSlot { .. } | Self::WireSlot { .. } | Self::SetLists { .. } => {
+            Self::NodeSlot { .. }
+            | Self::WireSlot { .. }
+            | Self::SetLists { .. }
+            | Self::ReplaceInstance { .. } => {
                 if self != before {
                     out.touch(track);
                 }
@@ -181,6 +184,17 @@ impl Edit {
                     .filter(|preset| old.iter().all(|known| known.id != preset.id))
                     .map(|preset| preset.id.0)
                     .collect(),
+                _ => Vec::new(),
+            },
+            Self::ReplaceInstance { instance, .. } => match before {
+                Self::ReplaceInstance { instance: old, .. } => {
+                    let known: BTreeSet<u64> = old.inner_ids().into_iter().collect();
+                    instance
+                        .inner_ids()
+                        .into_iter()
+                        .filter(|id| !known.contains(id))
+                        .collect()
+                }
                 _ => Vec::new(),
             },
             Self::NodeSlot { .. }

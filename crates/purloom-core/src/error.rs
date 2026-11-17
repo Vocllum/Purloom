@@ -61,6 +61,7 @@ pub enum Error {
     Migration { from: u64, reason: &'static str },
     DuplicateId { id: u64 },
     IdNotBelowNextId { id: u64, next_id: u64 },
+    IdNotFresh { id: u64, next_id: u64 },
     InvariantViolation(InvariantViolation),
     MissingTrack(TrackId),
     MissingAsset(AssetId),
@@ -100,6 +101,10 @@ impl fmt::Display for Error {
             Self::IdNotBelowNextId { id, next_id } => {
                 write!(f, "project id {id} is not below next_id {next_id}")
             }
+            Self::IdNotFresh { id, next_id } => write!(
+                f,
+                "project id {id} is neither owned by the replaced instance nor at or above next_id {next_id}"
+            ),
             Self::InvariantViolation(InvariantViolation::TempoChangeCount) => write!(
                 f,
                 "project invariant violated: TempoChangeCount (a tempo map holds at most {MAX_TEMPO_CHANGES} changes)"

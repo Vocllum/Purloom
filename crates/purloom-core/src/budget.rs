@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::mem::{size_of, size_of_val};
 
 use serde_json::Value;
@@ -5,19 +6,22 @@ use serde_json::Value;
 use crate::command::{Edit, Step};
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
-use crate::{Device, ParamKey, Tempo, Tick, Track};
+use crate::{Device, ModuleKind, ParamKey, Tempo, Tick, Track};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
 
 fn device_bytes(device: &Device) -> usize {
+    instance_bytes(&device.kind, &device.params, device.inner.as_deref())
+}
+
+fn instance_bytes(
+    kind: &ModuleKind,
+    params: &BTreeMap<ParamKey, f64>,
+    inner: Option<&Suite>,
+) -> usize {
     let entry = size_of::<(ParamKey, f64)>() + MAP_ENTRY_OVERHEAD;
-    let keys: usize = device
-        .params
-        .keys()
-        .map(|key| key.as_str().len() + entry)
-        .sum();
-    let inner = device.inner.as_deref().map_or(0, suite_bytes);
-    device.kind.as_str().len() + keys + inner
+    let keys: usize = params.keys().map(|key| key.as_str().len() + entry).sum();
+    kind.as_str().len() + keys + inner.map_or(0, suite_bytes)
 }
 
 fn value_bytes(value: &Value) -> usize {
@@ -111,6 +115,9 @@ impl Edit {
             }
             Self::WireSlot { wire, .. } => wire.as_ref().map_or(0, wire_bytes),
             Self::PanelSlot { panel, .. } => panel.as_ref().map_or(0, panel_bytes),
+            Self::ReplaceInstance { instance, .. } => {
+                instance_bytes(&instance.kind, &instance.params, instance.inner.as_deref())
+            }
             Self::SetLists { lists, .. } => match lists {
                 Lists::Ports(ports) => ports
                     .iter()

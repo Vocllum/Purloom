@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::changes::ChangeSet;
 use crate::model::{validate_mix, validate_param_value};
-use crate::suite::{End, Exposed, Panel, Preset, SuiteInit, SuitePort, Wire};
+use crate::replace::Instance;
+use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
     Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange,
@@ -144,6 +145,19 @@ pub enum Command {
         owner: DeviceId,
         id: PanelId,
     },
+    DuplicateDevice {
+        id: DeviceId,
+        track: TrackId,
+        position: usize,
+        with_lanes: bool,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: Option<Box<Suite>>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -281,6 +295,10 @@ pub(crate) enum Edit {
     SetLists {
         owner: DeviceId,
         lists: Lists,
+    },
+    ReplaceInstance {
+        id: DeviceId,
+        instance: Instance,
     },
 }
 
@@ -501,6 +519,10 @@ impl Edit {
                 panel,
             } => project.apply_panel_slot(*owner, *id, *index, panel.clone())?,
             Self::SetLists { owner, lists } => project.apply_lists(*owner, lists.clone())?,
+            Self::ReplaceInstance { id, instance } => Self::ReplaceInstance {
+                id: *id,
+                instance: project.replace_instance(*id, instance.clone())?,
+            },
         })
     }
 }
@@ -529,6 +551,15 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
+            Command::DuplicateDevice {
+                id,
+                track,
+                position,
+                with_lanes,
+            } => Ok(Applied {
+                steps: self.duplicate_device(id, track, position, with_lanes)?,
+                key: None,
+            }),
             command => {
                 let key = MergeKey::of(&command);
                 Ok(Applied {
@@ -791,7 +822,24 @@ impl Project {
             | Command::SetPresets { .. }
             | Command::SetPanel { .. }
             | Command::RemovePanel { .. }) => self.apply_suite_command(command)?,
-            Command::Batch(_) => unreachable!("batches are expanded by apply"),
+            Command::ReplaceInstance {
+                id,
+                kind,
+                module_version,
+                params,
+                inner,
+            } => {
+                let instance = Instance {
+                    kind,
+                    module_version,
+                    params,
+                    inner,
+                };
+                self.apply_replace(id, instance)?
+            }
+            Command::DuplicateDevice { .. } | Command::Batch(_) => {
+                unreachable!("batches and duplicates are expanded by apply")
+            }
         })
     }
 }
