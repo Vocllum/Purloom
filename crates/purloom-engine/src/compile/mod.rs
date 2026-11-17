@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
-use purloom_core::{Asset, AssetId, Project, RateMap, Track};
+use purloom_core::{Asset, AssetId, DeviceId, Project, RateMap, Track, TrackId};
 use purloom_devices::ModuleRegistry;
 
 use crate::graph::LiveHandle;
@@ -21,6 +21,7 @@ mod time;
 
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 pub use flatten::flatten;
+pub use graph::Budget;
 pub use time::{place_clip, Placement};
 
 const MAX_TAIL_SECONDS: u64 = 10;
@@ -29,6 +30,7 @@ pub const EDGE_FADE_MS: f64 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileError {
     Rate(u32),
+    UnknownTrack(TrackId),
 }
 
 impl fmt::Display for CompileError {
@@ -38,6 +40,7 @@ impl fmt::Display for CompileError {
                 f,
                 "the engine rate {rate} Hz is outside {MIN_ENGINE_RATE} to {MAX_ENGINE_RATE} Hz"
             ),
+            Self::UnknownTrack(track) => write!(f, "the project has no track {}", track.0),
         }
     }
 }
@@ -49,8 +52,23 @@ pub struct Compiled {
     pub plan: RenderPlan,
     pub diagnostics: Vec<Diagnostic>,
     pub live: BTreeMap<u64, LiveHandle>,
+    /// Budget bytes `TrackBuild::cost` reports for each bus in `live`.
+    pub costs: BTreeMap<u64, u64>,
     pub content_end: i64,
     pub tail_frames: u64,
+}
+
+#[derive(Debug)]
+pub struct TrackBuild {
+    pub bus: PlanBus,
+    pub live: Option<LiveHandle>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub end: i64,
+    pub tail: u64,
+    /// Bytes charged to the budget; 0 for a pass-through or a legacy chain.
+    pub cost: u64,
+    /// `end` and `tail` count toward the project's content end and tail only for a heard track.
+    pub heard: bool,
 }
 
 /// Loads the audio of every asset that a clip uses, none evicting another; failures stay in the store.
@@ -88,66 +106,135 @@ pub fn compile_with_edge_fade(
     rate: u32,
     edge_fade_ms: f64,
 ) -> Result<Compiled, CompileError> {
-    check_rate(rate)?;
-    let view = project
-        .tempo_map()
-        .at_rate(rate)
-        .map_err(|_| CompileError::Rate(rate))?;
-    let any_solo = project.tracks().iter().any(|track| track.mix.solo);
-    let mut sources = Sources {
-        project,
-        store,
-        rate,
-        resolved: BTreeMap::new(),
-    };
+    let mut pass = Pass::new(project, store, registry, rate, edge_fade_ms)?;
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
-    let mut live = BTreeMap::new();
-    let dangling = graph::dangling(project);
-    let mut budget = graph::Budget::new();
+    let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
+    let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
-        let placed = place_track(
-            project,
-            track,
-            &view,
-            &mut sources,
-            &mut diagnostics,
-            edge_fade_ms,
-        );
-        let effects = graph::effects(track, registry, rate, &mut budget, &mut diagnostics);
-        let owners = dangling.get(&track.id).into_iter().flatten();
-        diagnostics.extend(
-            owners.map(|&owner| {
-                Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
-            }),
-        );
-        let heard = audible(any_solo, track.mix.solo, track.mix.mute);
-        if heard {
-            content_end = content_end.max(placed.end);
-            tail = tail.max(effects.tail);
+        let built = pass.build(track, &mut budget);
+        if built.heard {
+            content_end = content_end.max(built.end);
+            tail = tail.max(built.tail);
         }
-        let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
-        let mut bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
-            .expect("every clip of the bus was checked against its audio and the timeline");
-        if let Some((plan, handle)) = effects.graph {
-            live.insert(track.id.0, handle.clone());
-            bus = bus.with_graph(plan, handle);
+        if let Some(handle) = built.live {
+            live.insert(track.id.0, handle);
+            costs.insert(track.id.0, built.cost);
         }
-        buses.push(bus);
+        diagnostics.extend(built.diagnostics);
+        buses.push(built.bus);
     }
     let plan = RenderPlan::empty()
         .with_buses(rate, buses)
         .expect("the rate was checked and every track gives one bus with its own id")
-        .with_beats(graph::beat_map(project, &view));
+        .with_beats(graph::beat_map(project, &pass.view));
     diagnostics::sort(&mut diagnostics);
     Ok(Compiled {
         plan,
         diagnostics,
         live,
+        costs,
         content_end,
         tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
     })
+}
+
+/// Compiles one track against `budget`, as `compile` does for it; the track's mute and solo state reads the whole project.
+pub fn compile_track(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    track: TrackId,
+    budget: &mut Budget,
+) -> Result<TrackBuild, CompileError> {
+    let mut pass = Pass::new(project, store, registry, rate, EDGE_FADE_MS)?;
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id == track)
+        .ok_or(CompileError::UnknownTrack(track))?;
+    Ok(pass.build(track, budget))
+}
+
+struct Pass<'a> {
+    project: &'a Project,
+    registry: &'a ModuleRegistry,
+    rate: u32,
+    edge_fade_ms: f64,
+    view: RateMap,
+    any_solo: bool,
+    dangling: BTreeMap<TrackId, BTreeSet<DeviceId>>,
+    sources: Sources<'a>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(
+        project: &'a Project,
+        store: &'a AssetStore,
+        registry: &'a ModuleRegistry,
+        rate: u32,
+        edge_fade_ms: f64,
+    ) -> Result<Self, CompileError> {
+        check_rate(rate)?;
+        let view = project
+            .tempo_map()
+            .at_rate(rate)
+            .map_err(|_| CompileError::Rate(rate))?;
+        Ok(Self {
+            project,
+            registry,
+            rate,
+            edge_fade_ms,
+            view,
+            any_solo: project.tracks().iter().any(|track| track.mix.solo),
+            dangling: graph::dangling(project),
+            sources: Sources {
+                project,
+                store,
+                rate,
+                resolved: BTreeMap::new(),
+            },
+        })
+    }
+
+    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
+        let mut diagnostics = Vec::new();
+        let placed = place_track(
+            self.project,
+            track,
+            &self.view,
+            &mut self.sources,
+            &mut diagnostics,
+            self.edge_fade_ms,
+        );
+        let effects = graph::effects(track, self.registry, self.rate, budget, &mut diagnostics);
+        let owners = self.dangling.get(&track.id).into_iter().flatten();
+        diagnostics.extend(
+            owners.map(|&owner| {
+                Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
+            }),
+        );
+        let heard = audible(self.any_solo, track.mix.solo, track.mix.mute);
+        let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
+        let bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
+            .expect("every clip of the bus was checked against its audio and the timeline");
+        let (bus, live) = match effects.graph {
+            Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
+            None => (bus, None),
+        };
+        diagnostics::sort(&mut diagnostics);
+        TrackBuild {
+            bus,
+            live,
+            diagnostics,
+            end: placed.end,
+            tail: effects.tail,
+            cost: effects.cost,
+            heard,
+        }
+    }
 }
 
 fn check_rate(rate: u32) -> Result<(), CompileError> {

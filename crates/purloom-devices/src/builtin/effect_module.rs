@@ -85,6 +85,9 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
             return false;
         };
         self.effect.adopt_memory(&mut previous.effect);
+        for (to, from) in self.actual.iter_mut().zip(previous.actual.iter()) {
+            *to = *from;
+        }
         self.effect.set_params(&self.actual);
         true
     }

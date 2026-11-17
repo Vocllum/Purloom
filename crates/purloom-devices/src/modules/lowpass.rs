@@ -126,6 +126,8 @@ impl ModuleRuntime for Lowpass {
             return false;
         };
         self.state = previous.state;
+        self.values = previous.values;
+        self.design();
         true
     }
 }

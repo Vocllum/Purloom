@@ -5,7 +5,7 @@ use rtrb::{Consumer, Producer, PushError};
 use crate::bus;
 use crate::graph::RunAt;
 use crate::live::{LiveEvent, LiveState};
-use crate::plan::MAX_PLAN_FRAMES;
+use crate::plan::{PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
 use crate::{EngineConfig, RenderPlan};
@@ -16,12 +16,19 @@ pub(crate) struct LoopRange {
     pub(crate) end: i64,
 }
 
+pub(crate) enum Retired {
+    Plan(Box<RenderPlan>),
+    Bus(Box<PlanBus>),
+}
+
 pub(crate) enum Command {
     Play,
     Stop,
     Seek(i64),
     Loop(Option<LoopRange>),
     Swap(Box<RenderPlan>),
+    Bus(Box<PlanBus>),
+    BusTarget { id: u64, target: [f32; 2] },
 }
 
 /// Integer counters kept on the audio thread, for tests and export reports.
@@ -30,12 +37,13 @@ pub struct ProcessStats {
     pub sanitized: u64,
     pub lookups: u64,
     pub max_active: u32,
+    pub stale_bus_swaps: u64,
 }
 
 pub struct Processor {
     plan: Box<RenderPlan>,
     commands: Consumer<Command>,
-    retired: Producer<Box<RenderPlan>>,
+    retired: Producer<Retired>,
     voices: Vec<Voice>,
     live: LiveState,
     scratch_left: Vec<f32>,
@@ -55,7 +63,7 @@ impl Processor {
         config: EngineConfig,
         plan: Box<RenderPlan>,
         commands: Consumer<Command>,
-        retired: Producer<Box<RenderPlan>>,
+        retired: Producer<Retired>,
     ) -> Self {
         Self {
             plan,
@@ -108,9 +116,10 @@ impl Processor {
 
     /// Like `process`, applying each live event at its frame offset in `out`, in list order; offsets past the end apply after the last frame.
     pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
-        // Real-time: runs on the audio thread. No allocation, locks or frees; plans are moved
-        // to the retire queue instead of dropped, and work is bounded by voices × frames plus
-        // buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES).
+        // Real-time: runs on the audio thread. No allocation, locks or frees; plans and buses are
+        // moved to the retire queue instead of dropped, and work is bounded by voices × frames plus
+        // buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus, per queued swap,
+        // the adopt of each graph pair (nodes of the new graph × nodes of the old one).
         self.apply_commands();
         out.fill(0.0);
         let frames = out.len() / 2;
@@ -206,18 +215,41 @@ impl Processor {
                 Command::Seek(frame) => self.apply_transport(Transport::Seek(frame)),
                 Command::Loop(range) => self.looping = range,
                 Command::Swap(mut plan) => {
-                    plan.inherit_from(&self.plan, self.fade_frames);
+                    let carried = plan.inherit_from(&mut self.plan, self.fade_frames);
                     let replaced = std::mem::replace(&mut self.plan, plan);
-                    self.stats.sanitized = self.stats.sanitized.saturating_add(healed(&replaced));
+                    let lost = healed(&replaced).saturating_sub(carried);
+                    self.stats.sanitized = self.stats.sanitized.saturating_add(lost);
                     self.rewind_cursors();
-                    if let Err(PushError::Full(replaced)) = self.retired.push(replaced) {
-                        // Real-time: never free on the audio thread. Engine admits at most as many
-                        // plans as the retire queue holds, so this branch only guards that bound.
-                        std::mem::forget(replaced);
+                    self.retire(Retired::Plan(replaced));
+                }
+                Command::Bus(mut bus) => {
+                    match self.plan.exchange_bus(&mut bus, self.fade_frames) {
+                        Some(lost) => {
+                            self.stats.sanitized = self.stats.sanitized.saturating_add(lost);
+                        }
+                        None => self.count_stale(),
+                    }
+                    self.retire(Retired::Bus(bus));
+                }
+                Command::BusTarget { id, target } => {
+                    if !self.plan.retarget_bus(id, target, self.fade_frames) {
+                        self.count_stale();
                     }
                 }
             }
         }
+    }
+
+    fn retire(&mut self, item: Retired) {
+        if let Err(PushError::Full(item)) = self.retired.push(item) {
+            // Real-time: never free on the audio thread. Engine admits at most as many retired
+            // items as the retire queue holds, so this branch only guards that bound.
+            std::mem::forget(item);
+        }
+    }
+
+    fn count_stale(&mut self) {
+        self.stats.stale_bus_swaps = self.stats.stale_bus_swaps.saturating_add(1);
     }
 
     fn advance(&mut self, frames: usize) {
@@ -348,8 +380,8 @@ impl Processor {
 }
 
 fn healed(plan: &RenderPlan) -> u64 {
-    let graphs = plan.buses.iter().filter_map(|bus| bus.graph.as_deref());
-    graphs.fold(0, |sum, graph| sum.saturating_add(graph.stats().sanitized))
+    let buses = plan.buses.iter();
+    buses.fold(0, |sum, bus| sum.saturating_add(bus.sanitized()))
 }
 
 fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {

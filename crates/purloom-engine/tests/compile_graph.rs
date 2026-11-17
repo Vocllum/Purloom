@@ -311,7 +311,7 @@ fn a_seek_drops_the_events_a_graph_still_holds() {
 }
 
 #[test]
-fn a_swapped_in_graph_starts_cold() {
+fn a_swapped_in_module_that_cannot_adopt_restarts_cold() {
     let (mut engine, mut processor) =
         Engine::new(EngineConfig::new(RATE), emit_and_hear()).unwrap();
     engine.play().unwrap();

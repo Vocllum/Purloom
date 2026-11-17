@@ -13,8 +13,9 @@ mod voice;
 
 pub use bus::ClipMap;
 pub use compile::{
-    compile, compile_with_edge_fade, flatten, place_clip, prepare_assets, CompileError, Compiled,
-    Diagnostic, DiagnosticKind, Placement, Severity, Subject, EDGE_FADE_MS,
+    compile, compile_track, compile_with_edge_fade, flatten, place_clip, prepare_assets, Budget,
+    CompileError, Compiled, Diagnostic, DiagnosticKind, Placement, Severity, Subject, TrackBuild,
+    EDGE_FADE_MS,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
