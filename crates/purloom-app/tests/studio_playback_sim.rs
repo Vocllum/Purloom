@@ -16,7 +16,7 @@ use purloom_app::studio::{Services, Studio, StudioEvent};
 use purloom_app::PlaybackPort;
 use purloom_app::{write_sample_project, AppAction as A, Applied, LiveConfig, LivePlayback};
 use purloom_app::{PlaybackState, PlaybackStatus};
-use purloom_core::{ClipId, Command, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, ClipId, Command, LoopRange, Project, Tick};
 use purloom_engine::ManualClock;
 use purloom_ui::views::{ArrangementAction as Act, ClipEdge, ControlPhase, DragPhase, LoopGrab};
 use studio_port::{attached, ctx, key, Call};
@@ -84,9 +84,9 @@ impl PlaybackPort for Shared {
         self.live.borrow_mut().set_loop(range);
     }
 
-    fn project_changed(&mut self, project: &Project) {
+    fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         self.changes.set(self.changes.get() + 1);
-        self.live.borrow_mut().project_changed(project);
+        self.live.borrow_mut().project_changed(project, changes);
     }
 
     fn poll(&mut self) {

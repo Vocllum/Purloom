@@ -17,6 +17,18 @@ fn seen(pb: &SimPlayback) -> [u64; 4] {
     [s.requests, c.swaps, c.stale_dropped, s.plan_version]
 }
 
+fn until_answered(pb: &mut SimPlayback, answers: u64) {
+    for _ in 0..2_000_000 {
+        pb.live.poll();
+        let counters = pb.live.stats().counters;
+        if counters.swaps + counters.refused_swaps >= answers {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("the commits are not all answered: {:?}", pb.status());
+}
+
 #[test]
 fn an_empty_project_runs_silently_and_the_first_commit_becomes_audible() {
     let mut scene = Scene::new("startup");
@@ -73,10 +85,11 @@ fn each_isolated_commit_gives_one_compile_and_one_swap_and_refused_swaps_coalesc
     for round in 7..=12 {
         scene.move_clip(ids, 960 * round);
         pb.commit(&scene.project);
-        pb.idle();
+        until_answered(&mut pb, round as u64);
         pb.advance(60 * MS);
     }
     assert_eq!(pb.live.stats().counters.swaps, 6 + 4);
+    assert_eq!(pb.live.stats().counters.refused_swaps, 2);
     pb.render(512);
     pb.live.poll();
     pb.idle();
@@ -102,7 +115,8 @@ fn a_burst_of_commits_asks_the_worker_once_per_throttle_interval_and_ends_as_the
         pb.advance(10 * MS);
     }
     assert!(pb.status().compiling);
-    pb.settle();
+    pb.advance(60 * MS);
+    pb.drain();
     assert_eq!(pb.live.stats().requests, 21);
     pb.live.play_from(Tick(0));
     assert_eq!(first_tick(&pb.render(60_000)), Some(960 + 99 * 10));

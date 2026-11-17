@@ -99,11 +99,12 @@ impl Editor {
         let tracks = touched.iter().copied();
         let before: BTreeSet<TrackId> = tracks.filter(|track| overlaps(project, *track)).collect();
         let first_new = ClipId(project.next_id());
-        history
-            .do_(project, command)
+        let changes = history
+            .do_changes(project, command)
             .map_err(|error| Applied::failed(&error))?;
         if let Some(control) = &mut self.control {
             control.edited = true;
+            control.changes.merge(changes.clone());
         }
         self.prune(project);
         let made = project.clips().range(first_new..).map(|(id, _)| *id);
@@ -111,6 +112,7 @@ impl Editor {
             made: made.collect(),
             applied: Applied {
                 changed: true,
+                changes,
                 message: hint(project, (&touched, &before)),
                 ..Applied::default()
             },

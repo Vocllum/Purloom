@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use purloom_engine::{Choice, DeviceCaps, Pump};
+use purloom_engine::{Choice, DeviceCaps, DriverEvent, Pump};
 
 use super::selector::DeviceSelector;
 
@@ -16,6 +16,18 @@ pub enum BackendEvent {
     Xrun,
     RealtimeDenied,
     Other,
+}
+
+/// The engine bit a backend event sets in `Telemetry::report`; `RealtimeDenied` is a notice and has none.
+pub fn driver_bits(event: BackendEvent) -> Option<u32> {
+    match event {
+        BackendEvent::Lost => Some(DriverEvent::LOST),
+        BackendEvent::Rebuild => Some(DriverEvent::REBUILD),
+        BackendEvent::Rerouted => Some(DriverEvent::REROUTED),
+        BackendEvent::Xrun => Some(DriverEvent::XRUN),
+        BackendEvent::RealtimeDenied => None,
+        BackendEvent::Other => Some(DriverEvent::OTHER),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -593,13 +593,12 @@ fn step_5_playback_on_the_simulated_device(session: &mut Session) {
         assert!(session.studio.commit(command).changed);
         device.advance(10 * MS);
     }
-    assert_eq!(device.requests(), quick.0 + 1);
+    assert_eq!(device.requests(), quick.0);
     device.advance(60 * MS);
     session.poll();
-    assert_eq!(device.requests(), quick.0 + 2);
+    assert_eq!(device.requests(), quick.0);
     session.settle();
-    assert_eq!(device.requests(), quick.0 + 2);
-    assert!(device.swaps() > quick.1);
+    assert_eq!((device.requests(), device.swaps()), quick);
     for _ in 0..3 {
         assert!(session.studio.undo().changed);
     }

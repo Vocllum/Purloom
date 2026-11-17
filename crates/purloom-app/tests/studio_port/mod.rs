@@ -7,7 +7,7 @@ use std::rc::Rc;
 use purloom_app::studio::{Services, Studio};
 use purloom_app::ViewContext;
 use purloom_app::{AppAction as A, Applied, PlaybackPort, PlaybackState, PlaybackStatus};
-use purloom_core::{ClipId, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, ClipId, LoopRange, Project, Tick};
 use purloom_ui::views::ArrangementAction as Act;
 
 use crate::editor_common as ec;
@@ -27,6 +27,7 @@ pub enum Call {
 
 pub struct Shared {
     pub calls: Vec<Call>,
+    pub reported: Vec<ChangeSet>,
     pub status: PlaybackStatus,
     pub stop_at: Tick,
     pub wants: bool,
@@ -55,6 +56,7 @@ impl Handle {
         let (wants, polled) = (false, false);
         Self(Rc::new(RefCell::new(Shared {
             calls,
+            reported: Vec::new(),
             status,
             stop_at,
             wants,
@@ -122,9 +124,11 @@ impl PlaybackPort for Recorder {
         self.0 .0.borrow_mut().calls.push(Call::Loop(range));
     }
 
-    fn project_changed(&mut self, project: &Project) {
+    fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         let snapshot = project.snapshot();
-        self.0 .0.borrow_mut().calls.push(Call::Changed(snapshot));
+        let mut shared = self.0 .0.borrow_mut();
+        shared.calls.push(Call::Changed(snapshot));
+        shared.reported.push(changes.clone());
     }
 
     fn poll(&mut self) {

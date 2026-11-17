@@ -13,7 +13,7 @@ mod trim;
 
 use std::fmt::Display;
 
-use purloom_core::{ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
+use purloom_core::{ChangeSet, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
 use purloom_gfx::Point;
 use purloom_ui::timeline::{GridMode, SnapSettings, Viewport};
 use purloom_ui::views::{
@@ -39,9 +39,10 @@ pub struct ViewContext {
     pub mac: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Applied {
     pub changed: bool,
+    pub changes: ChangeSet,
     pub message: Option<String>,
     pub deferred: Option<AppAction>,
 }
@@ -56,8 +57,11 @@ impl Applied {
     }
 
     fn merged(self, later: Self) -> Self {
+        let mut changes = self.changes;
+        changes.merge(later.changes);
         Self {
             changed: self.changed || later.changed,
+            changes,
             message: later.message.or(self.message),
             deferred: later.deferred.or(self.deferred),
         }
@@ -184,7 +188,7 @@ impl Default for Editor {
     }
 }
 
-type Run = fn(&mut History, &mut Project) -> purloom_core::Result<bool>;
+type Run = fn(&mut History, &mut Project) -> purloom_core::Result<Option<ChangeSet>>;
 
 impl Editor {
     pub fn selection(&self) -> &Selection {
@@ -352,11 +356,11 @@ impl Editor {
     }
 
     pub fn undo(&mut self, project: &mut Project, history: &mut History) -> Applied {
-        self.step(project, history, History::undo)
+        self.step(project, history, History::undo_changes)
     }
 
     pub fn redo(&mut self, project: &mut Project, history: &mut History) -> Applied {
-        self.step(project, history, History::redo)
+        self.step(project, history, History::redo_changes)
     }
 
     fn step(&mut self, project: &mut Project, history: &mut History, run: Run) -> Applied {
@@ -364,8 +368,9 @@ impl Editor {
             Applied::failed(&"finish the drag before undo or redo")
         } else {
             match run(history, project) {
-                Ok(changed) => Applied {
-                    changed,
+                Ok(changes) => Applied {
+                    changed: changes.is_some(),
+                    changes: changes.unwrap_or_default(),
                     ..Applied::default()
                 },
                 Err(error) => Applied::failed(&error),

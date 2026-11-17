@@ -263,7 +263,7 @@ impl Studio {
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
             self.lifecycle.step(Input::Edited);
-            self.audio.project_changed(&self.project);
+            self.audio.project_changed(&self.project, &applied.changes);
         }
         self.sync_loop();
         applied

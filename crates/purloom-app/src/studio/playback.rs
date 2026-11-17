@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use purloom_core::{LoopRange, Project};
+use purloom_core::{ChangeSet, LoopRange, Project};
 
 use super::{NoticeKind, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
@@ -64,11 +64,11 @@ impl Audio {
         }
     }
 
-    pub(super) fn project_changed(&mut self, project: &Project) {
+    pub(super) fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         let Some(port) = self.port.as_mut() else {
             return;
         };
-        port.project_changed(project);
+        port.project_changed(project, changes);
         if self
             .status
             .as_ref()
@@ -92,7 +92,11 @@ impl Audio {
 impl Studio {
     pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
         self.audio.attach(port);
-        self.audio.project_changed(&self.project);
+        let whole = ChangeSet {
+            global: true,
+            ..ChangeSet::default()
+        };
+        self.audio.project_changed(&self.project, &whole);
         self.sync_loop();
     }
 
