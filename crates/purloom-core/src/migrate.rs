@@ -2,7 +2,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::dto::{AssetDto, ClipDto, FileV1, MeterChangeDto, MixDto, TempoMapDto, TrackDto};
-use crate::{Error, InvariantViolation, Result, PPQ};
+use crate::model::within_cap;
+use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
 pub(crate) const READER_VERSION: u64 = 2;
@@ -92,6 +93,13 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
     {
         return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
     }
+    within_cap(tracks.len(), MAX_TRACKS, InvariantViolation::TrackCount)?;
+    within_cap(
+        file.assets.len(),
+        MAX_ASSETS,
+        InvariantViolation::AssetCount,
+    )?;
+    within_cap(file.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
     let migrated = FileV1 {
         format: file.format,
         version: 1,
@@ -149,5 +157,6 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
         note_clips: Vec::new(),
         lanes: Vec::new(),
     };
+    tree_cost::check_migration(&serde_json::to_string(&migrated)?, 0)?;
     Ok(serde_json::to_value(migrated)?)
 }

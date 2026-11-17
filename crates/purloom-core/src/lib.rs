@@ -30,6 +30,7 @@ mod suite_index;
 mod suite_ops;
 mod suite_swap;
 mod time;
+mod tree_cost;
 mod validate;
 
 pub use asset_path::{is_forbidden_character, is_reserved_device_name, path_key};
@@ -50,7 +51,7 @@ pub use limits::{
     MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES, MAX_SAMPLE_RATE,
     MAX_SUITE_EXPOSED, MAX_SUITE_FILE_BYTES, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS,
     MAX_SUITE_PRESETS, MAX_SUITE_RENAMES, MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS,
-    MIN_SAMPLE_RATE,
+    MAX_TREE_ESTIMATE_BYTES, MIN_SAMPLE_RATE,
 };
 pub use model::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,

@@ -15,6 +15,7 @@ pub const MAX_SUITE_PANELS: usize = 8;
 pub const MAX_SUITE_PRESETS: usize = 64;
 pub const MAX_SUITE_RENAMES: usize = 1_024;
 pub const MAX_SUITE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_TREE_ESTIMATE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_PANEL_BLOB_BYTES: usize = 256 * 1024;
 pub const MAX_PANEL_BLOB_DEPTH: usize = 32;
 pub const MAX_PANEL_BINDINGS: usize = 1_024;
