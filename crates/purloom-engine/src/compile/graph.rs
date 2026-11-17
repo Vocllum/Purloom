@@ -18,6 +18,7 @@ pub(super) struct Effects {
     pub chain: Vec<Box<dyn StereoEffect>>,
     pub graph: Option<(Box<GraphPlan>, LiveHandle)>,
     pub tail: u64,
+    pub cost: u64,
 }
 
 impl Effects {
@@ -26,11 +27,20 @@ impl Effects {
             chain: Vec::new(),
             graph: None,
             tail: 0,
+            cost: 0,
         }
     }
 }
 
-pub(super) struct Budget(u64);
+/// Bytes of module state that graph buses may still be charged for; a refused bus charges nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Budget(u64);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 fn node_bytes(def: &ModuleDef) -> u64 {
     let description = &def.description;
@@ -40,23 +50,23 @@ fn node_bytes(def: &ModuleDef) -> u64 {
 }
 
 impl Budget {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self(MAX_PLAN_BYTES)
     }
 
-    fn admit(&mut self, flat: &FlatGraph, registry: &ModuleRegistry) -> bool {
+    /// What is left when other graph buses have already been charged `spent` bytes.
+    pub fn remaining(spent: u64) -> Self {
+        Self(MAX_PLAN_BYTES.saturating_sub(spent))
+    }
+
+    fn admit(&mut self, flat: &FlatGraph, registry: &ModuleRegistry) -> Option<u64> {
         let defs = flat
             .nodes
             .iter()
             .filter_map(|node| registry.module(&node.kind, node.version));
         let cost: u64 = defs.map(node_bytes).sum();
-        match self.0.checked_sub(cost) {
-            Some(left) => {
-                self.0 = left;
-                true
-            }
-            None => false,
-        }
+        self.0 = self.0.checked_sub(cost)?;
+        Some(cost)
     }
 }
 
@@ -73,17 +83,18 @@ pub(super) fn effects(
             chain: built.effects,
             graph: None,
             tail: built.tail,
+            cost: 0,
         };
     }
     let flat = flatten(track, registry, diagnostics);
     if is_identity(&flat) {
         return Effects::bypass();
     }
-    if !budget.admit(&flat, registry) {
+    let Some(cost) = budget.admit(&flat, registry) else {
         let kind = DiagnosticKind::Graph(GraphDiag::TooLarge("project"));
         diagnostics.push(Diagnostic::new(Subject::Track(track.id), kind));
         return Effects::bypass();
-    }
+    };
     let built = GraphPlan::build(&flat, registry, rate);
     diagnostics.extend(
         built
@@ -96,6 +107,7 @@ pub(super) fn effects(
         chain: Vec::new(),
         graph: Some((Box::new(built.plan), built.live)),
         tail,
+        cost,
     }
 }
 

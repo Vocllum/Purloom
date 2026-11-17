@@ -4,9 +4,9 @@ use std::ops::Range;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::live::LiveConfig;
-use crate::plan::{MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
-use crate::processor::{Command, LoopRange};
-use crate::{Processor, RenderPlan};
+use crate::plan::{check_target, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
+use crate::processor::{Command, LoopRange, Retired};
+use crate::{PlanBus, Processor, RenderPlan};
 
 pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
 
@@ -15,6 +15,7 @@ pub struct EngineConfig {
     pub sample_rate: u32,
     pub voices: usize,
     pub commands: usize,
+    /// Most plan and bus swaps whose replaced item `collect_retired` has not freed yet.
     pub plans_in_flight: usize,
     pub scratch_frames: usize,
     pub live: LiveConfig,
@@ -41,6 +42,8 @@ pub enum EngineError {
     PlanRate,
     Seek,
     LoopRange,
+    BusInvalid,
+    BusTarget,
 }
 
 impl fmt::Display for EngineError {
@@ -50,10 +53,14 @@ impl fmt::Display for EngineError {
                 "sample rate must be 8000 to 384000 Hz, voices and queue sizes must be positive, scratch frames 1 to 65536, live gain finite and not negative, live pan between -1 and 1"
             }
             Self::QueueFull => "the audio thread has not drained earlier commands",
-            Self::PlanBacklog => "too many replaced plans are waiting to be collected",
+            Self::PlanBacklog => "too many replaced plans or buses are waiting to be collected",
             Self::PlanRate => "the plan was compiled for another sample rate than the engine's",
             Self::Seek => "the playhead must stay between frame 0 and 2^40",
             Self::LoopRange => "a loop must start at or after frame 0 and end after it starts, by frame 2^40",
+            Self::BusInvalid => {
+                "a bus must agree with its clips and carry finite multipliers that are not negative"
+            }
+            Self::BusTarget => "bus multipliers must be finite and not negative",
         })
     }
 }
@@ -62,7 +69,7 @@ impl std::error::Error for EngineError {}
 
 pub struct Engine {
     commands: Producer<Command>,
-    retired: Consumer<Box<RenderPlan>>,
+    retired: Consumer<Retired>,
     sample_rate: u32,
     in_flight: usize,
     max_in_flight: usize,
@@ -128,7 +135,7 @@ impl Engine {
         self.send(Command::Loop(range))
     }
 
-    /// Fails with `PlanBacklog` until enough replaced plans have been collected.
+    /// Fails with `PlanBacklog` until enough replaced plans and buses have been collected.
     pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
         check_rate(&plan, self.sample_rate)?;
         self.collect_retired();
@@ -140,16 +147,41 @@ impl Engine {
         Ok(())
     }
 
-    /// Drops plans the audio thread has replaced and returns how many were collected.
+    /// `rate` is the rate the bus was compiled for; fails with `PlanBacklog` like `swap_plan`.
+    pub fn swap_bus(&mut self, rate: u32, bus: PlanBus) -> Result<(), EngineError> {
+        if rate != self.sample_rate {
+            return Err(EngineError::PlanRate);
+        }
+        bus.validate().map_err(|_| EngineError::BusInvalid)?;
+        self.collect_retired();
+        if self.in_flight == self.max_in_flight {
+            return Err(EngineError::PlanBacklog);
+        }
+        self.send(Command::Bus(Box::new(bus)))?;
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
+        check_target(target).map_err(|_| EngineError::BusTarget)?;
+        self.send(Command::BusTarget { id: bus, target })
+    }
+
+    /// Drops plans and buses the audio thread has replaced and returns how many were collected.
     pub fn collect_retired(&mut self) -> usize {
         let mut collected = 0;
-        while self.retired.pop().is_ok() {
+        while let Ok(item) = self.retired.pop() {
+            match item {
+                Retired::Plan(plan) => drop(plan),
+                Retired::Bus(bus) => drop(bus),
+            }
             collected += 1;
         }
         self.in_flight -= collected;
         collected
     }
 
+    /// Plan and bus swaps sent whose replaced item `collect_retired` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.in_flight
     }

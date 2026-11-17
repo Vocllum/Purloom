@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
-use purloom_core::{Asset, AssetId, Project, RateMap, Target, Track};
+use purloom_core::{Asset, AssetId, DeviceId, Project, RateMap, Target, Track, TrackId};
 use purloom_devices::ModuleRegistry;
 
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
@@ -25,6 +25,7 @@ pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 use events::MAX_TABLE_EVENTS;
 pub use events::{compile_events, compile_events_within};
 pub use flatten::flatten;
+pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use time::{place_clip, Placement};
 
@@ -34,6 +35,7 @@ pub const EDGE_FADE_MS: f64 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileError {
     Rate(u32),
+    UnknownTrack(TrackId),
 }
 
 impl fmt::Display for CompileError {
@@ -43,6 +45,7 @@ impl fmt::Display for CompileError {
                 f,
                 "the engine rate {rate} Hz is outside {MIN_ENGINE_RATE} to {MAX_ENGINE_RATE} Hz"
             ),
+            Self::UnknownTrack(track) => write!(f, "the project has no track {}", track.0),
         }
     }
 }
@@ -54,8 +57,23 @@ pub struct Compiled {
     pub plan: RenderPlan,
     pub diagnostics: Vec<Diagnostic>,
     pub live: BTreeMap<u64, LiveHandle>,
+    /// Budget bytes `TrackBuild::cost` reports for each bus in `live`.
+    pub costs: BTreeMap<u64, u64>,
     pub content_end: i64,
     pub tail_frames: u64,
+}
+
+#[derive(Debug)]
+pub struct TrackBuild {
+    pub bus: PlanBus,
+    pub live: Option<LiveHandle>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub end: i64,
+    pub tail: u64,
+    /// Bytes charged to the budget; 0 for a pass-through or a legacy chain.
+    pub cost: u64,
+    /// `end` and `tail` count toward the project's content end and tail only for a heard track.
+    pub heard: bool,
 }
 
 /// Loads the audio of every asset that a clip uses, none evicting another; failures stay in the store.
@@ -122,45 +140,136 @@ fn compile_limited(
     edge_fade_ms: f64,
     event_limit: usize,
 ) -> Result<Compiled, CompileError> {
-    check_rate(rate)?;
-    let view = project
-        .tempo_map()
-        .at_rate(rate)
-        .map_err(|_| CompileError::Rate(rate))?;
-    let any_solo = project.tracks().iter().any(|track| track.mix.solo);
-    let mut sources = Sources {
-        project,
-        store,
-        rate,
-        resolved: BTreeMap::new(),
-    };
+    let mut pass = Pass::new(project, store, registry, rate, edge_fade_ms, event_limit)?;
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
-    let mut live = BTreeMap::new();
-    let dangling = graph::dangling(project);
-    let mut budget = graph::Budget::new();
-    let lane_owners = lanes::by_owner(project);
+    let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
+    let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
-        let placed = place_track(
+        let built = pass.build(track, &mut budget);
+        if built.heard {
+            content_end = content_end.max(built.end);
+            tail = tail.max(built.tail);
+        }
+        if let Some(handle) = built.live {
+            live.insert(track.id.0, handle);
+            costs.insert(track.id.0, built.cost);
+        }
+        diagnostics.extend(built.diagnostics);
+        buses.push(built.bus);
+    }
+    let plan = RenderPlan::empty()
+        .with_buses(rate, buses)
+        .expect("the rate was checked and every track gives one bus with its own id")
+        .with_beats(graph::beat_map(project, &pass.view));
+    report_dangling_lanes(project, &mut diagnostics);
+    diagnostics::sort(&mut diagnostics);
+    Ok(Compiled {
+        plan,
+        diagnostics,
+        live,
+        costs,
+        content_end,
+        tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
+    })
+}
+
+/// Compiles one track against `budget`, as `compile` does for it; the track's mute and solo state reads the whole project.
+pub fn compile_track(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    track: TrackId,
+    budget: &mut Budget,
+) -> Result<TrackBuild, CompileError> {
+    let mut pass = Pass::new(
+        project,
+        store,
+        registry,
+        rate,
+        EDGE_FADE_MS,
+        MAX_TABLE_EVENTS,
+    )?;
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id == track)
+        .ok_or(CompileError::UnknownTrack(track))?;
+    Ok(pass.build(track, budget))
+}
+
+struct Pass<'a> {
+    project: &'a Project,
+    registry: &'a ModuleRegistry,
+    rate: u32,
+    edge_fade_ms: f64,
+    view: RateMap,
+    any_solo: bool,
+    dangling: BTreeMap<TrackId, BTreeSet<DeviceId>>,
+    lane_owners: BTreeMap<TrackId, Vec<lanes::Owned<'a>>>,
+    event_limit: usize,
+    sources: Sources<'a>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(
+        project: &'a Project,
+        store: &'a AssetStore,
+        registry: &'a ModuleRegistry,
+        rate: u32,
+        edge_fade_ms: f64,
+        event_limit: usize,
+    ) -> Result<Self, CompileError> {
+        check_rate(rate)?;
+        let view = project
+            .tempo_map()
+            .at_rate(rate)
+            .map_err(|_| CompileError::Rate(rate))?;
+        Ok(Self {
             project,
-            track,
-            &view,
-            &mut sources,
-            &mut diagnostics,
+            registry,
+            rate,
             edge_fade_ms,
+            view,
+            any_solo: project.tracks().iter().any(|track| track.mix.solo),
+            dangling: graph::dangling(project),
+            lane_owners: lanes::by_owner(project),
+            event_limit,
+            sources: Sources {
+                project,
+                store,
+                rate,
+                resolved: BTreeMap::new(),
+            },
+        })
+    }
+
+    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
+        let mut diagnostics = Vec::new();
+        let placed = place_track(
+            self.project,
+            track,
+            &self.view,
+            &mut self.sources,
+            &mut diagnostics,
+            self.edge_fade_ms,
         );
-        let mut effects = graph::effects(track, registry, rate, &mut budget, &mut diagnostics);
-        let owned = lane_owners.get(&track.id).map_or(&[][..], Vec::as_slice);
-        let bus_lanes = install_lanes(&view, track, owned, &mut effects, &mut diagnostics);
-        let owners = dangling.get(&track.id).into_iter().flatten();
+        let mut effects = graph::effects(track, self.registry, self.rate, budget, &mut diagnostics);
+        let owned = self
+            .lane_owners
+            .get(&track.id)
+            .map_or(&[][..], Vec::as_slice);
+        let bus_lanes = install_lanes(&self.view, track, owned, &mut effects, &mut diagnostics);
+        let owners = self.dangling.get(&track.id).into_iter().flatten();
         diagnostics.extend(
             owners.map(|&owner| {
                 Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
             }),
         );
         let (events, cut) = if effects.graph.is_some() {
-            events::compile_events_within(project, &view, track.id, event_limit)
+            events::compile_events_within(self.project, &self.view, track.id, self.event_limit)
         } else {
             (EventTable::default(), false)
         };
@@ -168,20 +277,17 @@ fn compile_limited(
             let too_large = DiagnosticKind::Graph(GraphDiag::TooLarge("events"));
             diagnostics.push(Diagnostic::new(Subject::Track(track.id), too_large));
         }
-        let played = events.events.last();
-        let heard = audible(any_solo, track.mix.solo, track.mix.mute);
-        if heard {
-            content_end = content_end.max(placed.end);
-            content_end = content_end.max(played.map_or(0, |last| last.frame));
-            tail = tail.max(effects.tail);
-        }
+        let end = placed
+            .end
+            .max(events.events.last().map_or(0, |last| last.frame));
+        let heard = audible(self.any_solo, track.mix.solo, track.mix.mute);
         let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
-        let mut bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
+        let bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
             .expect("every clip of the bus was checked against its audio and the timeline");
-        if let Some((plan, handle)) = effects.graph {
-            live.insert(track.id.0, handle.clone());
-            bus = bus.with_graph(plan, handle);
-        }
+        let (mut bus, live) = match effects.graph {
+            Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
+            None => (bus, None),
+        };
         bus.events = events;
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {
@@ -190,21 +296,17 @@ fn compile_limited(
                 audible: heard,
             });
         }
-        buses.push(bus);
+        diagnostics::sort(&mut diagnostics);
+        TrackBuild {
+            bus,
+            live,
+            diagnostics,
+            end,
+            tail: effects.tail,
+            cost: effects.cost,
+            heard,
+        }
     }
-    let plan = RenderPlan::empty()
-        .with_buses(rate, buses)
-        .expect("the rate was checked and every track gives one bus with its own id")
-        .with_beats(graph::beat_map(project, &view));
-    report_dangling_lanes(project, &mut diagnostics);
-    diagnostics::sort(&mut diagnostics);
-    Ok(Compiled {
-        plan,
-        diagnostics,
-        live,
-        content_end,
-        tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
-    })
 }
 
 fn report_dangling_lanes(project: &Project, diagnostics: &mut Vec<Diagnostic>) {

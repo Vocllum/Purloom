@@ -17,9 +17,10 @@ pub use arm::LIVE_NOTE_BIT;
 pub use bus::fill_feed;
 pub use bus::ClipMap;
 pub use compile::{
-    compile, compile_events, compile_events_within, compile_lanes, compile_with_edge_fade,
-    compile_with_event_limit, flatten, place_clip, prepare_assets, CompileError, Compiled,
-    Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject, EDGE_FADE_MS,
+    compile, compile_events, compile_events_within, compile_lanes, compile_track,
+    compile_with_edge_fade, compile_with_event_limit, flatten, place_clip, prepare_assets, Budget,
+    CompileError, Compiled, Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject,
+    TrackBuild, EDGE_FADE_MS,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{

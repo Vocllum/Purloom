@@ -22,6 +22,7 @@ const KINDS: [&str; 8] = [
     "purloom.range",
     "purloom.voice-sum",
 ];
+const WRAPPER_KINDS: usize = 5;
 const COSTS: [u32; 8] = [2, 40, 12, 2, 6, 1, 1, 1];
 const STATEFUL: [&str; 4] = [
     "purloom.note",
@@ -171,7 +172,7 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
     let described = listing.split_once("defs: [").unwrap().1;
     assert_eq!(
         described.matches("ModuleDef {").count(),
-        KINDS.len() + legacy.len() + events.len()
+        KINDS.len() + legacy.len() + WRAPPER_KINDS + events.len()
     );
     assert!(registry.module("test.tap", 1).is_none());
 }

@@ -137,7 +137,13 @@ impl PlanBus {
         self
     }
 
-    fn validate(&self) -> Result<(), PlanError> {
+    pub(crate) fn sanitized(&self) -> u64 {
+        self.graph
+            .as_deref()
+            .map_or(0, |graph| graph.stats().sanitized)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), PlanError> {
         check_target(self.target)?;
         if ClipMap::build(&self.clips)? != self.map {
             return Err(PlanError::ClipRange);
@@ -296,9 +302,9 @@ impl RenderPlan {
         notes.max(clips).unwrap_or(0)
     }
 
-    /// Real-time: O(buses of both plans), no allocation; each bus that existed before starts a fade from its current multipliers.
-    pub(crate) fn inherit_from(&mut self, previous: &RenderPlan, fade_frames: u32) {
-        let (mut old, mut new) = (0, 0);
+    /// Real-time: O(buses of both plans) plus the graph adopts, no allocation.
+    pub(crate) fn inherit_from(&mut self, previous: &mut RenderPlan, fade_frames: u32) -> u64 {
+        let (mut old, mut new, mut carried) = (0, 0, 0_u64);
         while old < previous.bus_order.len() && new < self.bus_order.len() {
             let (before, after) = (
                 previous.bus_order[old] as usize,
@@ -308,17 +314,57 @@ impl RenderPlan {
                 Ordering::Less => old += 1,
                 Ordering::Greater => new += 1,
                 Ordering::Equal => {
-                    let from = previous.bus_state[before].value();
-                    self.bus_state[after].fade_from(from, fade_frames);
+                    let mut state = previous.bus_state[before];
+                    state.retarget(self.buses[after].target, fade_frames);
+                    self.bus_state[after] = state;
+                    let moved = adopt_bus(&mut self.buses[after], &mut previous.buses[before]);
+                    carried = carried.saturating_add(moved);
                     old += 1;
                     new += 1;
                 }
             }
         }
+        carried
+    }
+
+    /// Real-time: O(log buses) plus one graph adopt, no allocation.
+    pub(crate) fn exchange_bus(&mut self, incoming: &mut PlanBus, fade_frames: u32) -> Option<u64> {
+        let at = self.index_of(incoming.id)?;
+        let moved = adopt_bus(incoming, &mut self.buses[at]);
+        std::mem::swap(&mut self.buses[at], incoming);
+        let target = self.buses[at].target;
+        self.bus_state[at].retarget(target, fade_frames);
+        Some(incoming.sanitized().saturating_sub(moved))
+    }
+
+    /// Real-time: O(log buses), no allocation.
+    pub(crate) fn retarget_bus(&mut self, id: u64, target: [f32; 2], fade_frames: u32) -> bool {
+        let Some(at) = self.index_of(id) else {
+            return false;
+        };
+        self.bus_state[at].retarget(target, fade_frames);
+        true
+    }
+
+    fn index_of(&self, id: u64) -> Option<usize> {
+        let order = &self.bus_order;
+        let found = order.binary_search_by_key(&id, |&index| self.buses[index as usize].id);
+        found.ok().map(|at| order[at] as usize)
     }
 }
 
-fn check_target(target: [f32; 2]) -> Result<(), PlanError> {
+fn adopt_bus(new: &mut PlanBus, old: &mut PlanBus) -> u64 {
+    match (new.graph.as_deref_mut(), old.graph.as_deref_mut()) {
+        (Some(new), Some(old)) => {
+            let healed = old.stats().sanitized;
+            new.adopt(old);
+            healed
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn check_target(target: [f32; 2]) -> Result<(), PlanError> {
     if target.iter().all(|gain| gain.is_finite() && *gain >= 0.0) {
         Ok(())
     } else {

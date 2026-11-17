@@ -137,11 +137,7 @@ impl BusState {
         }
     }
 
-    pub(crate) fn value(&self) -> [f32; 2] {
-        self.value
-    }
-
-    pub(crate) fn fade_from(&mut self, from: [f32; 2], frames: u32) {
+    fn fade_from(&mut self, from: [f32; 2], frames: u32) {
         if frames == 0 {
             *self = Self::new(self.target);
             return;
@@ -154,7 +150,7 @@ impl BusState {
         self.remaining = frames;
     }
 
-    fn retarget(&mut self, target: [f32; 2]) {
+    fn follow(&mut self, target: [f32; 2]) {
         if target == self.target {
             return;
         }
@@ -168,6 +164,13 @@ impl BusState {
                     (target[1] - self.value[1]) / left,
                 ];
             }
+        }
+    }
+
+    pub(crate) fn retarget(&mut self, target: [f32; 2], frames: u32) {
+        if target != self.target {
+            self.target = target;
+            self.fade_from(self.value, frames);
         }
     }
 
@@ -275,7 +278,7 @@ fn accumulate_lanes(
         } else {
             at.timeline
         };
-        state.retarget(lane_target(lanes, timeline));
+        state.follow(lane_target(lanes, timeline));
         let end = frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
         let (Some(out), Some(left), Some(right)) = (
             out.get_mut(done * 2..end * 2),
