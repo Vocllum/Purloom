@@ -1,18 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_core::{
-    Command, Device, DeviceId, End, Error, Exposed, IdMode, InvariantViolation, ModuleKind, Panel,
-    PanelId, ParamKey, PortDir, Preset, PresetId, Project, Rename, Suite, SuiteDef, SuitePort,
-    SuiteRef, Wire, WireId,
+    Command, Device, DeviceId, End, Error, Exposed, IdMode, InvariantViolation, LanePoint,
+    ModuleKind, Panel, PanelId, ParamKey, PortDir, Preset, PresetId, Project, Rename, Suite,
+    SuiteDef, SuitePort, SuiteRef, Wire, WireId,
 };
-use purloom_devices::{ModuleMigration, ModuleRegistry};
+use purloom_devices::ModuleRegistry;
 
+use super::lanes;
 use super::migrate::{hops, migrate, Hop};
 use super::{Dropped, Fresh, Planned, UpgradeError};
 
-struct KeyMap<'a> {
-    hops: Vec<&'a ModuleMigration>,
-    renames: Vec<&'a Rename>,
+#[derive(Clone)]
+pub(super) struct KeyMap<'a> {
+    pub(super) hops: Vec<Hop<'a>>,
+    pub(super) renames: Vec<&'a Rename>,
 }
 
 impl KeyMap<'_> {
@@ -29,19 +31,39 @@ impl KeyMap<'_> {
     fn full(&self, key: &ParamKey) -> Result<Option<ParamKey>, Error> {
         let mut name = key.as_str().to_owned();
         for hop in &self.hops {
-            if hop.dropped.contains(&name.as_str()) {
+            let migration = hop.migration;
+            if migration.dropped.contains(&name.as_str()) {
                 return Ok(None);
             }
-            if let Some((_, to)) = hop
+            if let Some((_, to)) = migration
                 .renames
                 .iter()
-                .chain(&hop.port_renames)
+                .chain(&migration.port_renames)
                 .find(|(from, _)| *from == name)
             {
                 name = (*to).to_owned();
             }
         }
         ParamKey::new(self.suite(&name)).map(Some)
+    }
+
+    pub(super) fn lane(
+        &self,
+        key: &ParamKey,
+        points: &[LanePoint],
+    ) -> Result<Option<(ParamKey, Vec<LanePoint>, bool)>, Error> {
+        let (mut name, mut points, mut clamped) = (key.as_str().to_owned(), points.to_vec(), false);
+        for hop in &self.hops {
+            let Some(next) = hop.rename(&name).map(str::to_owned) else {
+                return Ok(None);
+            };
+            for point in &mut points {
+                let (value, cut) = hop.convert(&name, &next, point.value);
+                (point.value, clamped) = (value, clamped || cut);
+            }
+            name = next;
+        }
+        ParamKey::new(self.suite(&name)).map(|key| Some((key, points, clamped)))
     }
 }
 
@@ -88,7 +110,7 @@ fn keep<'a>(
     } else {
         hops(registry, kind, old.module_version, node.module_version)?
     };
-    let migrated = migrate(registry, kind, &path, old.id, old.params.clone(), dropped)?;
+    let migrated = migrate(&path, old.id, old.params.clone(), dropped)?;
     let mut renames: Vec<&Rename> = def
         .renames
         .iter()
@@ -98,7 +120,7 @@ fn keep<'a>(
         .collect();
     renames.sort_by_key(|rename| rename.from_version);
     let keys = KeyMap {
-        hops: path.iter().map(|hop| hop.migration).collect(),
+        hops: path,
         renames,
     };
     let mut params = migrated
@@ -370,14 +392,10 @@ fn ids_by_name(
 pub(super) fn upgrade_node(
     owner: &Device,
     leaf: Device,
-    path: &[Hop<'_>],
+    keys: &BTreeMap<DeviceId, KeyMap<'_>>,
     mut dropped: Vec<Dropped>,
 ) -> Result<Planned, UpgradeError> {
     let before = owner.inner.as_deref().ok_or(UpgradeError::NotASuite)?;
-    let keys = KeyMap {
-        hops: path.iter().map(|hop| hop.migration).collect(),
-        renames: Vec::new(),
-    };
     let nodes = Nodes {
         list: before
             .nodes
@@ -391,7 +409,7 @@ pub(super) fn upgrade_node(
             })
             .collect(),
         template_ids: BTreeMap::new(),
-        keys: BTreeMap::from([(leaf.id, keys)]),
+        keys: keys.clone(),
         alive: before.nodes.iter().map(|node| node.id).collect(),
         user: BTreeSet::new(),
     };
@@ -517,7 +535,7 @@ pub(super) fn upgrade(
             version: def.suite_version,
         }),
     };
-    Ok(Planned {
+    let planned = Planned {
         command: Command::ReplaceInstance {
             id: device.id,
             kind: device.kind.clone(),
@@ -526,5 +544,6 @@ pub(super) fn upgrade(
             inner: Some(Box::new(inner)),
         },
         dropped,
-    })
+    };
+    Ok(lanes::follow(project, &nodes.keys, planned)?)
 }

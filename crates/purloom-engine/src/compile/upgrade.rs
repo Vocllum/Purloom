@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 use purloom_core::{
-    load_suite_from_str, Command, Device, DeviceId, Error, History, ParamKey, Project, SuiteDef,
-    SuiteRef, WireId,
+    load_suite_from_str, Command, Device, DeviceId, Error, History, LaneId, ParamKey, Project,
+    SuiteDef, SuiteRef, Target, WireId,
 };
 use purloom_devices::factory::{Template, TEMPLATES};
 use purloom_devices::ModuleRegistry;
 
 mod expand;
+mod lanes;
 mod migrate;
 mod suite;
 
@@ -59,9 +61,25 @@ pub struct Planned {
 pub enum Dropped {
     Node(DeviceId),
     Wire(WireId),
-    Param { node: DeviceId, key: ParamKey },
-    Clamped { node: DeviceId, key: ParamKey },
+    Param {
+        node: DeviceId,
+        key: ParamKey,
+    },
+    Clamped {
+        node: DeviceId,
+        key: ParamKey,
+    },
     Exposed(ParamKey),
+    Lane {
+        lane: LaneId,
+        device: DeviceId,
+        key: ParamKey,
+    },
+    LaneClamped {
+        lane: LaneId,
+        device: DeviceId,
+        key: ParamKey,
+    },
 }
 
 pub(super) struct Fresh(u64);
@@ -78,8 +96,23 @@ impl Fresh {
     }
 }
 
-fn checked(project: &Project, planned: Planned) -> Result<Planned, UpgradeError> {
-    History::new().do_(&mut project.snapshot(), planned.command.clone())?;
+fn checked(project: &Project, mut planned: Planned) -> Result<Planned, UpgradeError> {
+    let mut after = project.snapshot();
+    History::new().do_(&mut after, planned.command.clone())?;
+    let known: BTreeSet<LaneId> = project
+        .dangling_lanes()
+        .iter()
+        .map(|lane| lane.lane)
+        .collect();
+    for lane in after.dangling_lanes() {
+        if let (false, Target::Param(addr)) = (known.contains(&lane.lane), lane.target) {
+            planned.dropped.push(Dropped::Lane {
+                lane: lane.lane,
+                device: addr.device,
+                key: addr.key,
+            });
+        }
+    }
     Ok(planned)
 }
 
@@ -164,7 +197,7 @@ pub fn plan_upgrade_with(
 ) -> Result<Planned, UpgradeError> {
     let device = device(project, id)?;
     let planned = match device.inner.as_deref() {
-        None => migrate::upgrade_leaf(device, owner_of(project, id), registry)?,
+        None => migrate::upgrade_leaf(project, device, owner_of(project, id), registry)?,
         Some(inner) => {
             let origin = inner.origin.as_ref().ok_or(UpgradeError::NoMigration)?;
             let template = newest_template(templates, origin)?;
