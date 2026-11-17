@@ -20,6 +20,7 @@ mod lanes;
 mod overlap;
 mod seam;
 mod time;
+mod upgrade;
 
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 use events::MAX_TABLE_EVENTS;
@@ -28,6 +29,10 @@ pub use flatten::flatten;
 pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use time::{place_clip, Placement};
+pub use upgrade::{
+    factory_def, plan_expand, plan_expand_report, plan_upgrade, plan_upgrade_report,
+    plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned, UpgradeError,
+};
 
 const MAX_TAIL_SECONDS: u64 = 10;
 pub const EDGE_FADE_MS: f64 = 4.0;
