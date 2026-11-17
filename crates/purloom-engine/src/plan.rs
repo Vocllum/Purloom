@@ -3,10 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
-use purloom_devices::{EventKind, StereoEffect};
+use purloom_devices::{Event, EventKind, StereoEffect};
 
 use crate::bus::{BusState, ClipMap};
-use crate::graph::{BeatMap, GraphPlan, LiveHandle};
+use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
 pub const MAX_OVERLAP: usize = 16;
@@ -76,6 +76,14 @@ pub struct EventTable {
     pub offs: Box<[(u64, i64)]>,
 }
 
+/// Gain and pan lane tables of one bus, the manual values they replace when only one of them exists, and whether the track is heard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BusLanes {
+    pub tables: [Option<LaneTable>; 2],
+    pub base: [f32; 2],
+    pub audible: bool,
+}
+
 /// One track's audio: clips summed, device chain or graph, then the L/R `target` multipliers.
 pub struct PlanBus {
     pub id: u64,
@@ -85,7 +93,10 @@ pub struct PlanBus {
     pub graph: Option<Box<GraphPlan>>,
     pub live: Option<LiveHandle>,
     pub events: EventTable,
+    pub lanes: Option<BusLanes>,
     pub target: [f32; 2],
+    pub(crate) feed: Vec<Event>,
+    pub(crate) staged: Vec<Event>,
 }
 
 impl PlanBus {
@@ -106,13 +117,23 @@ impl PlanBus {
             graph: None,
             live: None,
             events: EventTable::default(),
+            lanes: None,
             target,
+            feed: Vec::new(),
+            staged: Vec::new(),
         })
     }
 
     pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
         self.graph = Some(graph);
         self.live = Some(live);
+        self.feed = Vec::with_capacity(EVENT_CAP_GLOBAL);
+        self.staged = Vec::with_capacity(EVENT_CAP_GLOBAL);
+        self
+    }
+
+    pub(crate) fn with_lanes(mut self, lanes: BusLanes) -> Self {
+        self.lanes = Some(lanes);
         self
     }
 

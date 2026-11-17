@@ -2,8 +2,9 @@ use std::f32::consts::FRAC_PI_4;
 
 use rtrb::{Consumer, Producer, PushError};
 
+use crate::arm::{all_notes_off, Arm};
 use crate::bus;
-use crate::graph::RunAt;
+use crate::graph::{GraphPlan, GraphStats, RunAt};
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::{PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
@@ -26,6 +27,7 @@ pub(crate) enum Command {
     Stop,
     Seek(i64),
     Loop(Option<LoopRange>),
+    Arm(Option<u64>),
     Swap(Box<RenderPlan>),
     Bus(Box<PlanBus>),
     BusTarget { id: u64, target: [f32; 2] },
@@ -37,6 +39,8 @@ pub struct ProcessStats {
     pub sanitized: u64,
     pub lookups: u64,
     pub max_active: u32,
+    pub feed_steps: u64,
+    pub feed_dropped: u64,
     pub stale_bus_swaps: u64,
 }
 
@@ -46,6 +50,7 @@ pub struct Processor {
     retired: Producer<Retired>,
     voices: Vec<Voice>,
     live: LiveState,
+    arm: Arm,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
     fade_frames: u32,
@@ -73,6 +78,7 @@ impl Processor {
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
             live: LiveState::new(config.live),
+            arm: Arm::new(),
             scratch_left: vec![0.0; config.scratch_frames],
             scratch_right: vec![0.0; config.scratch_frames],
             fade_frames: config.sample_rate.saturating_add(50) / 100,
@@ -109,6 +115,11 @@ impl Processor {
         }
     }
 
+    pub fn graph_stats(&self, bus: u64) -> Option<GraphStats> {
+        let found = self.plan.buses.get(find_bus(&self.plan, bus)?)?;
+        found.graph.as_deref().map(GraphPlan::stats)
+    }
+
     /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
     pub fn process(&mut self, out: &mut [f32]) {
         self.process_with(out, &[]);
@@ -136,6 +147,9 @@ impl Processor {
             let mut limit = (frames - done).min(self.scratch_left.len());
             if let Some(&(offset, _)) = pending.first() {
                 limit = limit.min(offset - done);
+            }
+            if self.arm.take_wait() {
+                limit = 1;
             }
             let span = if self.playing {
                 self.trigger_due_notes();
@@ -190,6 +204,7 @@ impl Processor {
             Transport::Play => {
                 self.playing = true;
                 self.rewind_cursors();
+                self.release_graphs();
                 self.anchor();
             }
             Transport::Stop => {
@@ -214,6 +229,7 @@ impl Processor {
                 Command::Stop => self.apply_transport(Transport::Stop),
                 Command::Seek(frame) => self.apply_transport(Transport::Seek(frame)),
                 Command::Loop(range) => self.looping = range,
+                Command::Arm(bus) => self.arm_bus(bus),
                 Command::Swap(mut plan) => {
                     let carried = plan.inherit_from(&mut self.plan, self.fade_frames);
                     let replaced = std::mem::replace(&mut self.plan, plan);
@@ -282,6 +298,7 @@ impl Processor {
         for bus in self.plan.buses.iter_mut() {
             if let Some(graph) = bus.graph.as_deref_mut() {
                 graph.release_all();
+                all_notes_off(bus);
             }
         }
     }
@@ -320,7 +337,26 @@ impl Processor {
         })
     }
 
+    fn arm_bus(&mut self, bus: Option<u64>) {
+        if self.arm.bus() == bus {
+            return;
+        }
+        if let Some(old) = armed_bus(&mut self.plan, self.arm.bus()) {
+            self.arm.release(old);
+        }
+        self.arm.set(bus);
+        if armed_bus(&mut self.plan, bus).is_some() {
+            for voice in self.voices.iter_mut().filter(|voice| voice.key().is_some()) {
+                voice.release();
+            }
+        }
+    }
+
     fn apply_live(&mut self, event: LiveEvent) {
+        if let Some(bus) = armed_bus(&mut self.plan, self.arm.bus()) {
+            self.arm.stage(bus, event);
+            return;
+        }
         match event {
             LiveEvent::NoteOn {
                 channel,
@@ -382,6 +418,21 @@ impl Processor {
 fn healed(plan: &RenderPlan) -> u64 {
     let buses = plan.buses.iter();
     buses.fold(0, |sum, bus| sum.saturating_add(bus.sanitized()))
+}
+
+fn find_bus(plan: &RenderPlan, id: u64) -> Option<usize> {
+    let id_at = |&index: &u32| {
+        plan.buses
+            .get(index as usize)
+            .map_or(u64::MAX, |bus| bus.id)
+    };
+    let at = plan.bus_order.binary_search_by_key(&id, id_at).ok()?;
+    plan.bus_order.get(at).map(|&index| index as usize)
+}
+
+fn armed_bus(plan: &mut RenderPlan, id: Option<u64>) -> Option<&mut PlanBus> {
+    let index = find_bus(plan, id?)?;
+    plan.buses.get_mut(index).filter(|bus| bus.graph.is_some())
 }
 
 fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {

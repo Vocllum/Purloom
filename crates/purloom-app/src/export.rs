@@ -423,6 +423,10 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
         DiagnosticKind::LaneConflict => {
             "two automation lanes drive one parameter, the lower id wins".to_owned()
         }
+        DiagnosticKind::LaneNotLive => {
+            "an automation lane points at a parameter that cannot change while playing, it is not applied"
+                .to_owned()
+        }
     };
     format!("{subject}: {problem}")
 }
@@ -448,6 +452,9 @@ fn graph_problem(diag: &GraphDiag) -> String {
         GraphDiag::Cycle(nodes) => format!("nodes {nodes:?} form a cycle, skipped"),
         GraphDiag::FanIn { node, key } => {
             format!("too many wires into {key:?} of node #{node}, the first ones are kept")
+        }
+        GraphDiag::TooLarge("events") => {
+            "the track holds too many notes, the latest ones are left out".to_owned()
         }
         GraphDiag::TooLarge(reason) => {
             format!("the device graph is too large ({reason}), bypassed")
@@ -1038,5 +1045,23 @@ mod describe_tests {
         for (kind, text) in cases {
             assert_eq!(said(kind), format!("track #7: {text}"));
         }
+    }
+
+    #[test]
+    fn a_cut_note_table_is_not_called_a_bypassed_graph() {
+        let text = said(DiagnosticKind::Graph(GraphDiag::TooLarge("events")));
+        assert!(
+            text.contains("too many notes") && !text.contains("bypassed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_lane_that_is_not_live_is_described() {
+        let text = said(DiagnosticKind::LaneNotLive);
+        assert!(
+            text.starts_with("track #7: ") && text.contains("automation lane"),
+            "{text}"
+        );
     }
 }

@@ -330,7 +330,8 @@ fn severity_of(kind: &DiagnosticKind) -> Severity {
         | DiagnosticKind::ClipTooShort
         | DiagnosticKind::UnknownParam(_)
         | DiagnosticKind::DanglingTarget
-        | DiagnosticKind::LaneConflict => Severity::Warning,
+        | DiagnosticKind::LaneConflict
+        | DiagnosticKind::LaneNotLive => Severity::Warning,
         DiagnosticKind::Graph(
             GraphDiag::UnknownKey { .. } | GraphDiag::UnitMismatch { .. } | GraphDiag::FanIn { .. },
         ) => Severity::Warning,

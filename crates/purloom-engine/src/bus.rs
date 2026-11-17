@@ -1,7 +1,12 @@
 use purloom_audio_io::Pcm;
+use purloom_devices::modulator::CONTROL_FRAMES;
+use purloom_devices::{Event, EventKind};
 
-use crate::graph::RunAt;
-use crate::plan::{PlanBus, PlanClip, PlanError, MAX_OVERLAP, MAX_PLAN_FRAMES};
+use crate::graph::{RunAt, EVENT_CAP_GLOBAL};
+use crate::mix::bus_target;
+use crate::plan::{
+    BusLanes, EventTable, PlanBus, PlanClip, PlanError, PlanNoteEvent, MAX_OVERLAP, MAX_PLAN_FRAMES,
+};
 use crate::processor::ProcessStats;
 
 const FLUSH_BELOW: f32 = 1e-30;
@@ -145,6 +150,23 @@ impl BusState {
         self.remaining = frames;
     }
 
+    fn follow(&mut self, target: [f32; 2]) {
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        match self.remaining {
+            0 => self.value = target,
+            left => {
+                let left = left as f32;
+                self.step = [
+                    (target[0] - self.value[0]) / left,
+                    (target[1] - self.value[1]) / left,
+                ];
+            }
+        }
+    }
+
     pub(crate) fn retarget(&mut self, target: [f32; 2], frames: u32) {
         if target != self.target {
             self.target = target;
@@ -179,7 +201,7 @@ impl BusState {
     }
 }
 
-/// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES).
+/// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus the event feed (a binary search per frame that holds table events and at most EVENT_CAP_GLOBAL events read one by one).
 pub(crate) fn render(
     bus: &mut PlanBus,
     state: &mut BusState,
@@ -195,7 +217,19 @@ pub(crate) fn render(
         sum_clips(bus, at.timeline, left, right, stats);
     }
     match bus.graph.as_deref_mut() {
-        Some(graph) => graph.run(at, &[], left, right),
+        Some(graph) => {
+            let dropped = fill_feed(
+                &bus.events,
+                &mut bus.feed,
+                &mut bus.staged,
+                &at,
+                left.len(),
+                &mut stats.feed_steps,
+            );
+            stats.feed_dropped += dropped;
+            graph.count_dropped(dropped);
+            graph.run(at, &bus.feed, left, right);
+        }
         None => {
             for effect in &mut bus.chain {
                 effect.process(left, right);
@@ -204,7 +238,175 @@ pub(crate) fn render(
             }
         }
     }
-    state.accumulate(out, left, right);
+    match &bus.lanes {
+        Some(lanes) => accumulate_lanes(state, lanes, &at, out, left, right),
+        None => state.accumulate(out, left, right),
+    }
+}
+
+fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
+    let value = |index: usize| {
+        let table = lanes.tables.get(index).and_then(Option::as_ref);
+        let base = lanes.base.get(index).copied().unwrap_or_default();
+        table
+            .and_then(|table| table.value_at(timeline))
+            .unwrap_or(base)
+    };
+    bus_target(f64::from(value(0)), f64::from(value(1)), lanes.audible)
+}
+
+/// Real-time: audio thread. Sets the multipliers once per control period of the grid, at the timeline of the period end; no allocation.
+fn accumulate_lanes(
+    state: &mut BusState,
+    lanes: &BusLanes,
+    at: &RunAt<'_>,
+    out: &mut [f32],
+    left: &[f32],
+    right: &[f32],
+) {
+    let frames = left.len().min(right.len()).min(out.len() / 2);
+    let period = i64::from(CONTROL_FRAMES);
+    let mut done = 0;
+    while done < frames {
+        let frame = at.frame.saturating_add(done as i64);
+        let to_edge = at.anchor_end.saturating_sub(frame);
+        let to_edge = if to_edge > 0 { to_edge } else { i64::MAX };
+        let length = (period - frame.rem_euclid(period)).min(to_edge);
+        let timeline = if at.playing {
+            at.timeline
+                .saturating_add((done as i64).saturating_add(length))
+        } else {
+            at.timeline
+        };
+        state.follow(lane_target(lanes, timeline));
+        let end = frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
+        let (Some(out), Some(left), Some(right)) = (
+            out.get_mut(done * 2..end * 2),
+            left.get(done..end),
+            right.get(done..end),
+        ) else {
+            return;
+        };
+        state.accumulate(out, left, right);
+        done = end;
+    }
+}
+
+fn window(table: &EventTable, from: i64, frames: usize) -> &[PlanNoteEvent] {
+    let until = from.saturating_add(frames as i64);
+    let first = table.events.partition_point(|event| event.frame < from);
+    let rest = table.events.get(first..).unwrap_or_default();
+    let last = first + rest.partition_point(|event| event.frame < until);
+    table.events.get(first..last).unwrap_or_default()
+}
+
+/// Real-time: audio thread. Counts the NoteOffs of the sorted `events` up to `cap` with two binary searches per frame that holds events, not one step per event.
+fn ends_up_to(mut events: &[PlanNoteEvent], cap: usize, steps: &mut u64) -> usize {
+    let mut ends = 0;
+    while ends < cap {
+        let Some(head) = events.first() else { break };
+        let frame = head.frame;
+        let same = events.partition_point(|event| event.frame == frame).max(1);
+        let (group, later) = events.split_at(same);
+        ends += group.partition_point(|event| event.kind != EventKind::NoteOn);
+        events = later;
+        *steps += 1;
+    }
+    ends
+}
+
+/// Real-time: audio thread. Skips the NoteOns that follow at `frame` with one binary search and returns how many.
+fn skip_starts(clip: &mut std::slice::Iter<'_, PlanNoteEvent>, frame: i64, steps: &mut u64) -> u64 {
+    let rest = clip.as_slice();
+    let same = rest.partition_point(|event| event.frame == frame);
+    *clip = rest.get(same..).unwrap_or_default().iter();
+    *steps += 1;
+    same as u64
+}
+
+/// Real-time: audio thread. Merges the table's events of this call with the due staged live events into `feed` without allocating, keeps the staged events that wait for a later call, and returns the events that did not fit; its steps are bounded by the frames of the call and the capacity of `feed`, not by the events of the table.
+pub fn fill_feed(
+    table: &EventTable,
+    feed: &mut Vec<Event>,
+    staged: &mut Vec<Event>,
+    at: &RunAt<'_>,
+    frames: usize,
+    steps: &mut u64,
+) -> u64 {
+    feed.clear();
+    let clip = if at.playing {
+        window(table, at.timeline, frames)
+    } else {
+        &[]
+    };
+    let limit = feed.capacity().min(EVENT_CAP_GLOBAL);
+    let due = |event: &&Event| event.frame == 0;
+    let ends = ends_up_to(clip, limit, steps)
+        + staged
+            .iter()
+            .filter(due)
+            .filter(|event| event.kind != EventKind::NoteOn)
+            .count();
+    let mut starts = limit.saturating_sub(ends);
+    let mut dropped = 0;
+    let grid = |frame: i64| at.frame.saturating_add(frame.saturating_sub(at.timeline));
+    let rank = |frame: i64, kind: EventKind| (frame, kind == EventKind::NoteOn);
+    let (mut clip, mut live) = (clip.iter(), staged.iter().filter(due).peekable());
+    loop {
+        if feed.len() >= limit {
+            dropped += (clip.len() + live.count()) as u64;
+            break;
+        }
+        let from_clip = match (clip.as_slice().first(), live.peek()) {
+            (Some(c), Some(l)) => rank(grid(c.frame), c.kind) <= rank(at.frame, l.kind),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        *steps += 1;
+        let (table_frame, event) = if from_clip {
+            let Some(c) = clip.next() else { break };
+            let event = Event {
+                frame: grid(c.frame),
+                kind: c.kind,
+                note: c.note,
+                key: c.key,
+                value: c.velocity,
+            };
+            (Some(c.frame), event)
+        } else {
+            let Some(l) = live.next() else { break };
+            (
+                None,
+                Event {
+                    frame: at.frame,
+                    ..*l
+                },
+            )
+        };
+        if event.kind == EventKind::NoteOn && !take(&mut starts) {
+            dropped += 1;
+            if let Some(frame) = table_frame {
+                dropped += skip_starts(&mut clip, frame, steps);
+            }
+        } else {
+            feed.push(event);
+        }
+    }
+    staged.retain_mut(|event| match event.frame {
+        0 => false,
+        later => {
+            event.frame = later - 1;
+            true
+        }
+    });
+    dropped
+}
+
+fn take(budget: &mut usize) -> bool {
+    let left = budget.checked_sub(1);
+    *budget = left.unwrap_or(0);
+    left.is_some()
 }
 
 fn flush(samples: &mut [f32]) {

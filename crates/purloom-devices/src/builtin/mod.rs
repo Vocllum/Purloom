@@ -1,5 +1,6 @@
 mod effect_module;
 mod gain;
+mod keyfilter;
 mod peq;
 
 pub use effect_module::EffectModule;
@@ -17,7 +18,7 @@ pub(crate) fn entries() -> Vec<ModuleEntry> {
 }
 
 pub(crate) fn defs() -> Vec<ModuleDef> {
-    [gain::def(), peq::def()]
+    [gain::def(), peq::def(), keyfilter::def()]
         .into_iter()
         .flatten()
         .chain(crate::modules::defs())

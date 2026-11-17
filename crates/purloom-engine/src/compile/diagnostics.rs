@@ -32,6 +32,7 @@ pub enum DiagnosticKind {
     TooDeep,
     DanglingTarget,
     LaneConflict,
+    LaneNotLive,
 }
 
 impl DiagnosticKind {
@@ -46,7 +47,8 @@ impl DiagnosticKind {
             | Self::ClipTooShort
             | Self::UnknownParam(_)
             | Self::DanglingTarget
-            | Self::LaneConflict => Severity::Warning,
+            | Self::LaneConflict
+            | Self::LaneNotLive => Severity::Warning,
             Self::Graph(diag) => match diag {
                 GraphDiag::UnknownKey { .. }
                 | GraphDiag::UnitMismatch { .. }
@@ -69,6 +71,7 @@ impl DiagnosticKind {
             Self::TooDeep => 8,
             Self::DanglingTarget => 9,
             Self::LaneConflict => 10,
+            Self::LaneNotLive => 11,
         }
     }
 }

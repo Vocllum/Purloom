@@ -16,7 +16,7 @@ pub struct LaneTable {
 }
 
 impl LaneTable {
-    pub(super) fn value_at(&self, frame: i64) -> Option<f32> {
+    pub(crate) fn value_at(&self, frame: i64) -> Option<f32> {
         let index = self.points.partition_point(|point| point.frame <= frame);
         let value = match (index.checked_sub(1), self.points.get(index)) {
             (None, _) => self.points.first()?.value,
@@ -80,6 +80,15 @@ impl ParamBank {
 
 #[derive(Clone, Debug)]
 pub struct ParamMap(Box<[(u64, Box<str>, u32)]>);
+
+impl LiveHandle {
+    pub(crate) fn empty() -> Self {
+        Self {
+            map: ParamMap::new(Vec::new()),
+            bank: Arc::new(ParamBank::new(0)),
+        }
+    }
+}
 
 impl ParamMap {
     pub(super) fn new(mut entries: Vec<(u64, Box<str>, u32)>) -> Self {
