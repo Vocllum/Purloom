@@ -578,6 +578,19 @@ impl Model {
                 }
             }
             Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
+            Command::AddSuiteDevice { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::SetWireAmount { .. }
+            | Command::SetSuitePorts { .. }
+            | Command::SetExposed { .. }
+            | Command::SetPresets { .. }
+            | Command::SetPanel { .. }
+            | Command::RemovePanel { .. } => {
+                unreachable!("the suite commands are modelled in tests/suite_stream.rs")
+            }
         }
     }
 
@@ -1154,6 +1167,17 @@ impl Model {
                     self.apply_in_place(command)?;
                 }
             }
+            Command::AddSuiteDevice { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::SetWireAmount { .. }
+            | Command::SetSuitePorts { .. }
+            | Command::SetExposed { .. }
+            | Command::SetPresets { .. }
+            | Command::SetPanel { .. }
+            | Command::RemovePanel { .. } => return None,
         }
         Some(())
     }

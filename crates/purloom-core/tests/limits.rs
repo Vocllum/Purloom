@@ -20,7 +20,7 @@ fn every_limit_has_the_type_and_the_number_the_contract_gives() {
         MAX_TEMPO_CHANGES: usize = 8_192; MAX_TIME: i64 = 9_007_199_254_740_992;
         MAX_COMPONENT_BYTES: usize = 255; MAX_PROJECT_FILE_BYTES: u64 = 536_870_912;
         MAX_NAME_BYTES: usize = 128; MAX_SUITE_NODES: usize = 128; MAX_SUITE_WIRES: usize = 512;
-        MAX_SUITE_EXPOSED: usize = 256; MAX_SUITE_PANELS: usize = 8;
+        MAX_SUITE_EXPOSED: usize = 256; MAX_SUITE_PORTS: usize = 64; MAX_SUITE_PANELS: usize = 8;
         MAX_SUITE_PRESETS: usize = 64; MAX_PANEL_BLOB_BYTES: usize = 262_144;
         MAX_PANEL_BLOB_DEPTH: usize = 32; MAX_PANEL_BINDINGS: usize = 1_024;
         MAX_NESTING: usize = 4; MAX_LEAF_NODES_PER_DEVICE: usize = 256;

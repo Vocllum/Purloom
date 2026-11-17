@@ -1,6 +1,10 @@
 use std::mem::{size_of, size_of_val};
 
+use serde_json::Value;
+
 use crate::command::{Edit, Step};
+use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
+use crate::suite_ops::Lists;
 use crate::{Device, ParamKey, Tempo, Tick, Track};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
@@ -12,7 +16,72 @@ fn device_bytes(device: &Device) -> usize {
         .keys()
         .map(|key| key.as_str().len() + entry)
         .sum();
-    device.kind.as_str().len() + keys
+    let inner = device.inner.as_deref().map_or(0, suite_bytes);
+    device.kind.as_str().len() + keys + inner
+}
+
+fn value_bytes(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(value_bytes).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, item)| key.len() + MAP_ENTRY_OVERHEAD + value_bytes(item))
+                .sum(),
+            _ => 0,
+        }
+}
+
+fn wire_bytes(wire: &Wire) -> usize {
+    size_of::<Wire>() + wire.from.key.as_str().len() + wire.to.key.as_str().len()
+}
+
+fn panel_bytes(panel: &Panel) -> usize {
+    let bindings: usize = panel
+        .bindings
+        .iter()
+        .map(|binding| {
+            size_of_val(binding) + binding.control.len() + binding.exposed.as_str().len()
+        })
+        .sum();
+    size_of::<Panel>() + panel.name.len() + bindings + value_bytes(&panel.blob)
+}
+
+fn preset_bytes(preset: &Preset) -> usize {
+    let entry = size_of::<(ParamKey, f64)>() + MAP_ENTRY_OVERHEAD;
+    let keys: usize = preset
+        .values
+        .keys()
+        .map(|key| key.as_str().len() + entry)
+        .sum();
+    size_of::<Preset>() + preset.name.len() + keys
+}
+
+fn suite_bytes(suite: &Suite) -> usize {
+    let nodes: usize = suite
+        .nodes
+        .iter()
+        .map(|node| size_of::<Device>() + device_bytes(node))
+        .sum();
+    nodes
+        + suite.name.len()
+        + suite.wires.iter().map(wire_bytes).sum::<usize>()
+        + suite
+            .ports
+            .iter()
+            .map(|port| size_of::<SuitePort>() + port.key.as_str().len())
+            .sum::<usize>()
+        + suite.exposed.iter().map(exposed_bytes).sum::<usize>()
+        + suite.panels.iter().map(panel_bytes).sum::<usize>()
+        + suite.presets.iter().map(preset_bytes).sum::<usize>()
+}
+
+fn exposed_bytes(exposed: &Exposed) -> usize {
+    size_of::<Exposed>()
+        + exposed.key.as_str().len()
+        + exposed.name.len()
+        + exposed.target.as_str().len()
 }
 
 fn track_bytes(track: &Track) -> usize {
@@ -32,6 +101,24 @@ impl Edit {
             Self::SetMeterMap { meter_map } => size_of_val(meter_map.entries()),
             Self::RestoreDevice { device, .. } => device_bytes(device),
             Self::SetDeviceParam { key, .. } => key.as_str().len(),
+            Self::NodeSlot { node, wires, .. } => {
+                node.as_ref()
+                    .map_or(0, |node| size_of::<Device>() + device_bytes(node))
+                    + wires
+                        .iter()
+                        .map(|(_, wire)| wire_bytes(wire))
+                        .sum::<usize>()
+            }
+            Self::WireSlot { wire, .. } => wire.as_ref().map_or(0, wire_bytes),
+            Self::PanelSlot { panel, .. } => panel.as_ref().map_or(0, panel_bytes),
+            Self::SetLists { lists, .. } => match lists {
+                Lists::Ports(ports) => ports
+                    .iter()
+                    .map(|port| size_of::<SuitePort>() + port.key.as_str().len())
+                    .sum(),
+                Lists::Exposed(exposed) => exposed.iter().map(exposed_bytes).sum(),
+                Lists::Presets(presets) => presets.iter().map(preset_bytes).sum(),
+            },
             Self::RemoveTrack { .. }
             | Self::MoveTrack { .. }
             | Self::SetTrackMix { .. }

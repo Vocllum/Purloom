@@ -5,6 +5,9 @@ use std::path::Path;
 use crate::asset_path::{path_key, validate_rel_path};
 use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
+use crate::suite::Suite;
+use crate::suite_check::{check_leaf_kind, validate_device_full};
+use crate::suite_index::{device_entries, IdIndex, Place, Slot};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
 use crate::{validate_track_name, Error, InvariantViolation, ModuleKind, ParamKey, Result};
 
@@ -86,6 +89,8 @@ pub struct Device {
     pub module_version: u32,
     pub enabled: bool,
     pub params: BTreeMap<ParamKey, f64>,
+    pub def: u32,
+    pub inner: Option<Box<Suite>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +113,7 @@ pub struct Project {
     pub(crate) clips: BTreeMap<ClipId, Clip>,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
+    pub(crate) ids: IdIndex,
     pub(crate) stats: Counters,
 }
 
@@ -124,6 +130,7 @@ impl PartialEq for Project {
             clips,
             index: _,
             asset_refs: _,
+            ids: _,
             stats: _,
         } = self;
         *preferred_sample_rate == other.preferred_sample_rate
@@ -150,6 +157,7 @@ impl Default for Project {
             clips: BTreeMap::new(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
+            ids: IdIndex::default(),
             stats: Counters::default(),
         }
     }
@@ -240,6 +248,10 @@ pub(crate) fn validate_params(params: BTreeMap<ParamKey, f64>) -> Result<BTreeMa
 }
 
 pub(crate) fn validate_device(device: &Device) -> Result<()> {
+    validate_device_full(device)
+}
+
+pub(crate) fn validate_device_params(device: &Device) -> Result<()> {
     if device.params.len() > MAX_PARAMS_PER_DEVICE {
         return Err(Error::InvariantViolation(InvariantViolation::ParamCount));
     }
@@ -351,6 +363,7 @@ impl Project {
             clips: self.clips.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
+            ids: self.ids.clone(),
             stats: Counters::default(),
         }
     }
@@ -365,11 +378,6 @@ impl Project {
 
     pub fn clips(&self) -> &BTreeMap<ClipId, Clip> {
         &self.clips
-    }
-
-    pub fn device(&self, id: DeviceId) -> Option<&Device> {
-        let (track, device) = self.find_device(id)?;
-        Some(&self.tracks[track].devices[device])
     }
 
     /// The derived end tick of a clip under the current tempo map.
@@ -535,6 +543,9 @@ impl Project {
 
     #[doc(hidden)]
     pub fn check_index(&self) -> std::result::Result<(), String> {
+        if self.ids != IdIndex::from_tracks(&self.tracks) {
+            return Err("the device id index differs from the devices".to_owned());
+        }
         if self.index.len() != self.tracks.len()
             || self
                 .tracks
@@ -594,7 +605,13 @@ impl Project {
             return Err(Error::TrackInUse(id));
         }
         self.index.remove(&id);
-        Ok((self.tracks.remove(position), position))
+        let track = self.tracks.remove(position);
+        let mut entries = Vec::new();
+        for device in &track.devices {
+            device_entries(device, Place::Track(id), &mut entries);
+        }
+        self.ids.remove(&entries);
+        Ok((track, position))
     }
 
     pub(crate) fn remove_asset(&mut self, id: AssetId) -> Result<Asset> {
@@ -615,16 +632,17 @@ impl Project {
         )?;
         self.validate_restore_id(track.id.0)?;
         validate_track_contents(&track)?;
-        let mut ids = BTreeSet::from([track.id.0]);
-        for device in &track.devices {
-            self.validate_restore_id(device.id.0)?;
-            if !ids.insert(device.id.0) {
-                return Err(Error::DuplicateId { id: device.id.0 });
-            }
-        }
         if position > self.tracks.len() {
             return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
         }
+        let mut entries = Vec::new();
+        for device in &track.devices {
+            device_entries(device, Place::Track(track.id), &mut entries);
+        }
+        if entries.iter().any(|(id, _)| *id == track.id.0) {
+            return Err(Error::DuplicateId { id: track.id.0 });
+        }
+        self.index_entries(entries)?;
         self.index.insert(track.id, TrackIndex::default());
         self.tracks.insert(position, track);
         Ok(())
@@ -705,6 +723,7 @@ impl Project {
         let track_position = self.track_position(track)?;
         check_device_slot(&self.tracks[track_position].devices, position)?;
         let params = validate_params(params)?;
+        check_leaf_kind(&kind)?;
         let id = DeviceId(self.allocate_id()?);
         self.tracks[track_position].devices.insert(
             position,
@@ -714,8 +733,11 @@ impl Project {
                 module_version,
                 enabled,
                 params,
+                def: 0,
+                inner: None,
             },
         );
+        self.ids.add(vec![(id.0, Slot::Node(Place::Track(track)))]);
         Ok(id)
     }
 
@@ -729,6 +751,9 @@ impl Project {
         self.validate_restore_id(device.id.0)?;
         validate_device(&device)?;
         check_device_slot(&self.tracks[track_position].devices, position)?;
+        let mut entries = Vec::new();
+        device_entries(&device, Place::Track(track), &mut entries);
+        self.index_entries(entries)?;
         self.tracks[track_position].devices.insert(position, device);
         Ok(())
     }
@@ -736,6 +761,9 @@ impl Project {
     pub(crate) fn remove_device(&mut self, id: DeviceId) -> Result<(TrackId, usize, Device)> {
         let (track, position) = self.find_device(id).ok_or(Error::MissingDevice(id))?;
         let device = self.tracks[track].devices.remove(position);
+        let mut entries = Vec::new();
+        device_entries(&device, Place::Track(self.tracks[track].id), &mut entries);
+        self.ids.remove(&entries);
         Ok((self.tracks[track].id, position, device))
     }
 
@@ -760,6 +788,7 @@ impl Project {
         }
         let device = self.tracks[from_track].devices.remove(from_position);
         self.tracks[to_track].devices.insert(position, device);
+        self.ids.set_place(id, Place::Track(track));
         Ok((self.tracks[from_track].id, from_position))
     }
 
@@ -768,9 +797,9 @@ impl Project {
         id: DeviceId,
         enabled: bool,
     ) -> Result<(TrackId, bool)> {
-        let (track, position) = self.find_device(id).ok_or(Error::MissingDevice(id))?;
-        let old = std::mem::replace(&mut self.tracks[track].devices[position].enabled, enabled);
-        Ok((self.tracks[track].id, old))
+        let track = self.owner_track(id).ok_or(Error::MissingDevice(id))?;
+        let device = self.device_mut(id).ok_or(Error::MissingDevice(id))?;
+        Ok((track, std::mem::replace(&mut device.enabled, enabled)))
     }
 
     pub(crate) fn set_device_param(
@@ -779,9 +808,12 @@ impl Project {
         key: ParamKey,
         value: Option<f64>,
     ) -> Result<(TrackId, Option<f64>)> {
-        let (track, position) = self.find_device(id).ok_or(Error::MissingDevice(id))?;
-        let owner = self.tracks[track].id;
-        let params = &mut self.tracks[track].devices[position].params;
+        let owner = self.owner_track(id).ok_or(Error::MissingDevice(id))?;
+        let device = self.device_mut(id).ok_or(Error::MissingDevice(id))?;
+        if device.inner.is_some() {
+            return Err(Error::InvariantViolation(InvariantViolation::SuiteDevice));
+        }
+        let params = &mut device.params;
         let old = match value {
             Some(value) => {
                 let value = validate_param_value(value)?;
@@ -800,13 +832,15 @@ impl Project {
     }
 
     fn find_device(&self, id: DeviceId) -> Option<(usize, usize)> {
-        self.tracks.iter().enumerate().find_map(|(track, entry)| {
-            entry
-                .devices
-                .iter()
-                .position(|device| device.id == id)
-                .map(|device| (track, device))
-        })
+        let Place::Track(track) = self.ids.place(id)? else {
+            return None;
+        };
+        let track = self.tracks.iter().position(|entry| entry.id == track)?;
+        let device = self.tracks[track]
+            .devices
+            .iter()
+            .position(|device| device.id == id)?;
+        Some((track, device))
     }
 
     fn track_position(&self, id: TrackId) -> Result<usize> {
@@ -851,9 +885,8 @@ impl Project {
     pub(crate) fn validate_restore_id(&self, id: u64) -> Result<()> {
         if self.clips.contains_key(&ClipId(id))
             || self.assets.contains_key(&AssetId(id))
-            || self.tracks.iter().any(|track| {
-                track.id.0 == id || track.devices.iter().any(|device| device.id.0 == id)
-            })
+            || self.tracks.iter().any(|track| track.id.0 == id)
+            || self.ids.slot(id).is_some()
         {
             return Err(Error::DuplicateId { id });
         }
@@ -948,7 +981,7 @@ impl Project {
         });
     }
 
-    fn allocate_id(&mut self) -> Result<u64> {
+    pub(crate) fn allocate_id(&mut self) -> Result<u64> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Error::IdExhausted)?;
         Ok(id)

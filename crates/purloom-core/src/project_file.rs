@@ -74,8 +74,17 @@ fn excerpt(text: &str) -> String {
 }
 
 /// Oldest reader format version that can read everything the project holds.
-pub fn required_reader(_project: &Project) -> u64 {
-    1
+pub fn required_reader(project: &Project) -> u64 {
+    let needs_suite = project
+        .tracks()
+        .iter()
+        .flat_map(|track| &track.devices)
+        .any(|device| device.inner.is_some() || device.def != 0);
+    if needs_suite {
+        2
+    } else {
+        1
+    }
 }
 
 /// Serializes the project file with a trailing newline.
@@ -112,11 +121,14 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
             serde_json::from_value(value)?
         }
         Ordering::Equal => serde_json::from_str(source)?,
-        Ordering::Greater => {
-            let mut value: Value = serde_json::from_str(source)?;
-            prune_unknown_fields(&mut value);
-            serde_json::from_value(value)?
-        }
+        Ordering::Greater => match serde_json::from_str(source) {
+            Ok(file) => file,
+            Err(_) => {
+                let mut value: Value = serde_json::from_str(source)?;
+                prune_unknown_fields(&mut value);
+                serde_json::from_value(value)?
+            }
+        },
     };
     file.into_project()
 }
@@ -143,13 +155,21 @@ fn refuse_newer_target(path: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     match serde_json::from_slice::<Header>(&bytes) {
-        Ok(header) if header.format == FORMAT && header.required_version() > CURRENT_VERSION => {
+        Ok(header)
+            if header.format == FORMAT
+                && header.required_version() > CURRENT_VERSION
+                && !is_readable_without_loss(&bytes, &header) =>
+        {
             Err(Error::FileIsNewer {
                 version: header.required_version(),
             })
         }
         _ => Ok(()),
     }
+}
+
+fn is_readable_without_loss(bytes: &[u8], header: &Header) -> bool {
+    header.required_version() <= READER_VERSION && serde_json::from_slice::<FileV1>(bytes).is_ok()
 }
 
 #[cfg(test)]

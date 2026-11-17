@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::command::{Direction, Edit, Step};
+use crate::suite_index::device_ids;
+use crate::suite_ops::Lists;
 use crate::{Addr, ClipId, LaneId, Target, TrackId, TrackMix};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,7 +85,7 @@ impl Step {
         };
         edit.classify(before, self.track, out);
         if direction == Direction::Redo {
-            out.created.extend(self.forward.allocated());
+            out.created.extend(self.forward.allocated(&self.inverse));
         }
     }
 }
@@ -127,6 +129,12 @@ impl Edit {
                     }
                 }
             }
+            Self::NodeSlot { .. } | Self::WireSlot { .. } | Self::SetLists { .. } => {
+                if self != before {
+                    out.touch(track);
+                }
+            }
+            Self::PanelSlot { .. } => out.presentation |= self != before,
             Self::SetDeviceParam { id, key, value } => match (before, value) {
                 (Self::SetDeviceParam { value: old, .. }, value) if old == value => {}
                 (_, Some(value)) => out.params.push((
@@ -141,13 +149,45 @@ impl Edit {
         }
     }
 
-    pub(crate) fn allocated(&self) -> Option<u64> {
+    pub(crate) fn allocated(&self, before: &Self) -> Vec<u64> {
         match self {
-            Self::RestoreTrack { track, .. } => Some(track.id.0),
-            Self::RestoreAsset { asset } => Some(asset.id.0),
-            Self::RestoreClip { clip } => Some(clip.id.0),
-            Self::RestoreDevice { device, .. } => Some(device.id.0),
-            Self::RemoveTrack { .. }
+            Self::RestoreTrack { track, .. } => vec![track.id.0],
+            Self::RestoreAsset { asset } => vec![asset.id.0],
+            Self::RestoreClip { clip } => vec![clip.id.0],
+            Self::RestoreDevice { device, .. } => device_ids(device),
+            Self::NodeSlot {
+                node: Some(node),
+                wires,
+                ..
+            } if matches!(before, Self::NodeSlot { node: None, .. }) => device_ids(node)
+                .into_iter()
+                .chain(wires.iter().map(|(_, wire)| wire.id.0))
+                .collect(),
+            Self::WireSlot {
+                wire: Some(wire), ..
+            } if matches!(before, Self::WireSlot { wire: None, .. }) => vec![wire.id.0],
+            Self::PanelSlot {
+                panel: Some(panel), ..
+            } if matches!(before, Self::PanelSlot { panel: None, .. }) => vec![panel.id.0],
+            Self::SetLists {
+                lists: Lists::Presets(new),
+                ..
+            } => match before {
+                Self::SetLists {
+                    lists: Lists::Presets(old),
+                    ..
+                } => new
+                    .iter()
+                    .filter(|preset| old.iter().all(|known| known.id != preset.id))
+                    .map(|preset| preset.id.0)
+                    .collect(),
+                _ => Vec::new(),
+            },
+            Self::NodeSlot { .. }
+            | Self::WireSlot { .. }
+            | Self::PanelSlot { .. }
+            | Self::SetLists { .. }
+            | Self::RemoveTrack { .. }
             | Self::RenameTrack { .. }
             | Self::MoveTrack { .. }
             | Self::SetTrackMix { .. }
@@ -161,7 +201,7 @@ impl Edit {
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
-            | Self::SetDeviceParam { .. } => None,
+            | Self::SetDeviceParam { .. } => Vec::new(),
         }
     }
 }

@@ -10,6 +10,7 @@ pub use crate::time::{MAX_TEMPO_CHANGES, MAX_TIME};
 pub const MAX_SUITE_NODES: usize = 128;
 pub const MAX_SUITE_WIRES: usize = 512;
 pub const MAX_SUITE_EXPOSED: usize = 256;
+pub const MAX_SUITE_PORTS: usize = 64;
 pub const MAX_SUITE_PANELS: usize = 8;
 pub const MAX_SUITE_PRESETS: usize = 64;
 pub const MAX_PANEL_BLOB_BYTES: usize = 256 * 1024;

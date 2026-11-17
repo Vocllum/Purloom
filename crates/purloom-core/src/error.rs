@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    AssetId, ClipId, DeviceId, TrackId, MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS,
-    MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    AssetId, ClipId, DeviceId, PanelId, PresetId, TrackId, WireId, MAX_ASSETS, MAX_ASSET_RATES,
+    MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +43,14 @@ pub enum InvariantViolation {
     FileSize,
     TrackName,
     IndexMismatch,
+    NotASuite,
+    SuiteDevice,
+    WireEnd,
+    WireAmount,
+    DefDuplicate,
+    SuiteKey,
+    PortChannels,
+    SuiteName,
 }
 
 #[derive(Debug)]
@@ -58,6 +66,10 @@ pub enum Error {
     MissingAsset(AssetId),
     MissingClip(ClipId),
     MissingDevice(DeviceId),
+    MissingWire(WireId),
+    MissingPanel(PanelId),
+    MissingPreset(PresetId),
+    LimitExceeded(&'static str),
     TrackInUse(TrackId),
     AssetInUse(AssetId),
     GroupAlreadyOpen,
@@ -123,6 +135,10 @@ impl fmt::Display for Error {
             Self::MissingAsset(id) => write!(f, "missing asset: {}", id.0),
             Self::MissingClip(id) => write!(f, "missing clip: {}", id.0),
             Self::MissingDevice(id) => write!(f, "missing device: {}", id.0),
+            Self::MissingWire(id) => write!(f, "missing wire: {}", id.0),
+            Self::MissingPanel(id) => write!(f, "missing panel: {}", id.0),
+            Self::MissingPreset(id) => write!(f, "missing preset: {}", id.0),
+            Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
             Self::AssetInUse(id) => write!(f, "asset is referenced by a clip: {}", id.0),
             Self::GroupAlreadyOpen => f.write_str("history group is already open"),

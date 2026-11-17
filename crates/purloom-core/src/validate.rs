@@ -5,9 +5,10 @@ use crate::model::{
     check_unique_paths, validate_asset, validate_loop_range, validate_preferred_rate,
     validate_track_contents, within_cap, RateViews,
 };
+use crate::suite_index::{device_entries, nested_count, Place};
 use crate::{
     validate_track_name, Error, InvariantViolation, Project, Result, MAX_ASSETS, MAX_ASSET_RATES,
-    MAX_CLIPS, MAX_TRACKS,
+    MAX_CLIPS, MAX_NODES_PER_PROJECT, MAX_TRACKS,
 };
 
 pub(crate) fn check_ids(ids: impl Iterator<Item = u64>, next_id: u64) -> Result<()> {
@@ -40,19 +41,23 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         MAX_CLIPS,
         InvariantViolation::ClipCount,
     )?;
+    let mut entries = Vec::new();
+    for track in &project.tracks {
+        for device in &track.devices {
+            device_entries(device, Place::Track(track.id), &mut entries);
+        }
+    }
     let ids = project
         .assets
         .values()
         .map(|asset| asset.id.0)
         .chain(project.tracks.iter().map(|track| track.id.0))
-        .chain(
-            project
-                .tracks
-                .iter()
-                .flat_map(|track| track.devices.iter().map(|device| device.id.0)),
-        )
+        .chain(entries.iter().map(|(id, _)| *id))
         .chain(project.clips.values().map(|clip| clip.id.0));
     check_ids(ids, project.next_id)?;
+    if nested_count(&entries) > MAX_NODES_PER_PROJECT {
+        return Err(Error::LimitExceeded("nodes per project"));
+    }
     project.loop_range.map(validate_loop_range).transpose()?;
     let mut rates = BTreeSet::new();
     for asset in project.assets.values() {
@@ -93,6 +98,7 @@ mod tests {
 
     use super::*;
     use crate::index::TrackIndex;
+    use crate::suite_index::IdIndex;
     use crate::{
         Asset, AssetId, Clip, ClipId, DeviceId, LoopRange, ModuleKind, ParamKey, Tick, Track,
         TrackId, TrackMix, MAX_CLIPS, MAX_TIME,
@@ -180,6 +186,8 @@ mod tests {
             ("clip cap", |p| { let clip = *first_clip(p); (0..MAX_CLIPS as u64).for_each(|i| { p.clips.insert(ClipId(100_000 + i), Clip { id: ClipId(100_000 + i), ..clip }); }); }, "InvariantViolation(ClipCount)"),
             ("emptied index", |p| { let track = p.tracks[0].id; p.index.insert(track, TrackIndex::default()); }, "InvariantViolation(IndexMismatch)"),
             ("reference counts", |p| p.asset_refs.clear(), "InvariantViolation(IndexMismatch)"),
+            ("emptied id index", |p| p.ids = IdIndex::default(), "InvariantViolation(IndexMismatch)"),
+            ("misplaced device", |p| { let id = p.tracks[0].devices[0].id; p.ids.set_place(id, Place::Track(TrackId(999))); }, "InvariantViolation(IndexMismatch)"),
             ("unindexed clip", |p| { let clip = Clip { id: ClipId(500), ..*first_clip(p) }; p.clips.insert(clip.id, clip); }, "InvariantViolation(IndexMismatch)"),
             ("stale end", |p| { let clip = *first_clip(p); let index = p.index.get_mut(&clip.track).unwrap(); let mut placed = index.remove(clip.start.0, clip.id).0.unwrap(); placed.end += 1; index.insert(placed); }, "InvariantViolation(IndexMismatch)"),
         ];

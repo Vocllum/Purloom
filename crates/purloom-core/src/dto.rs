@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 use crate::model::{
     validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
 };
+use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
+use crate::suite_index::IdIndex;
 use crate::validate::{check_ids, validate_entities};
 use crate::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, Meter,
@@ -96,6 +98,14 @@ pub(crate) struct DeviceDto {
     pub(crate) module_version: u32,
     pub(crate) enabled: bool,
     pub(crate) params: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) def: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inner: Option<Box<SuiteDto>>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -136,7 +146,15 @@ const ASSET_KEYS: [&str; 6] = [
 ];
 const TRACK_KEYS: [&str; 4] = ["id", "name", "mix", "devices"];
 const MIX_KEYS: [&str; 4] = ["gain", "pan", "mute", "solo"];
-const DEVICE_KEYS: [&str; 5] = ["id", "kind", "module_version", "enabled", "params"];
+const DEVICE_KEYS: [&str; 7] = [
+    "id",
+    "kind",
+    "module_version",
+    "enabled",
+    "params",
+    "def",
+    "inner",
+];
 const CLIP_KEYS: [&str; 6] = [
     "id",
     "track",
@@ -146,19 +164,30 @@ const CLIP_KEYS: [&str; 6] = [
     "source_frames",
 ];
 
-fn retain_keys<'a>(value: &'a mut Value, keys: &[&str]) -> Option<&'a mut Map<String, Value>> {
+pub(crate) fn retain_keys<'a>(
+    value: &'a mut Value,
+    keys: &[&str],
+) -> Option<&'a mut Map<String, Value>> {
     let map = value.as_object_mut()?;
     map.retain(|key, _| keys.contains(&key.as_str()));
     Some(map)
 }
 
-fn items(value: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
+pub(crate) fn items(value: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
     value.and_then(Value::as_array_mut).into_iter().flatten()
 }
 
-fn prune_all(value: Option<&mut Value>, keys: &[&str]) {
+pub(crate) fn prune_all(value: Option<&mut Value>, keys: &[&str]) {
     for item in items(value) {
         retain_keys(item, keys);
+    }
+}
+
+pub(crate) fn prune_device(device: &mut Value) {
+    if let Some(map) = retain_keys(device, &DEVICE_KEYS) {
+        if let Some(inner) = map.get_mut("inner") {
+            prune_suite(inner);
+        }
     }
 }
 
@@ -182,7 +211,9 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
             if let Some(mix) = track.get_mut("mix") {
                 retain_keys(mix, &MIX_KEYS);
             }
-            prune_all(track.get_mut("devices"), &DEVICE_KEYS);
+            for device in items(track.get_mut("devices")) {
+                prune_device(device);
+            }
         }
     }
     prune_all(root.get_mut("clips"), &CLIP_KEYS);
@@ -254,6 +285,7 @@ impl FileV1 {
             InvariantViolation::AssetCount,
         )?;
         within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
+        check_file_limits(&self.tracks)?;
         check_file_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
         let meter_map = build_meter_map(&self.meter_map)?;
@@ -293,6 +325,7 @@ impl FileV1 {
                 (clip.id, clip)
             })
             .collect();
+        let ids = IdIndex::from_tracks(&tracks);
         let mut project = Project {
             preferred_sample_rate: self.preferred_sample_rate,
             next_id: self.next_id,
@@ -310,6 +343,7 @@ impl FileV1 {
             tracks,
             clips,
             asset_refs: BTreeMap::new(),
+            ids,
             stats: Default::default(),
         };
         let mut placed = Vec::with_capacity(project.clips.len());
@@ -390,21 +424,26 @@ fn track_dto(track: &Track) -> TrackDto {
             mute: track.mix.mute,
             solo: track.mix.solo,
         },
-        devices: track
-            .devices
+        devices: track.devices.iter().map(device_dto).collect(),
+    }
+}
+
+pub(crate) fn device_dto(device: &Device) -> DeviceDto {
+    DeviceDto {
+        id: device.id.0,
+        kind: device.kind.as_str().to_owned(),
+        module_version: device.module_version,
+        enabled: device.enabled,
+        params: device
+            .params
             .iter()
-            .map(|device| DeviceDto {
-                id: device.id.0,
-                kind: device.kind.as_str().to_owned(),
-                module_version: device.module_version,
-                enabled: device.enabled,
-                params: device
-                    .params
-                    .iter()
-                    .map(|(key, value)| (key.as_str().to_owned(), *value))
-                    .collect(),
-            })
+            .map(|(key, value)| (key.as_str().to_owned(), *value))
             .collect(),
+        def: device.def,
+        inner: device
+            .inner
+            .as_deref()
+            .map(|inner| Box::new(suite_dto(inner))),
     }
 }
 
@@ -421,7 +460,7 @@ fn build_track(dto: TrackDto) -> Result<Track> {
     let devices = dto
         .devices
         .into_iter()
-        .map(build_device)
+        .map(|device| build_device_at(device, 0))
         .collect::<Result<Vec<_>>>()?;
     Ok(Track {
         id: TrackId(dto.id),
@@ -431,7 +470,11 @@ fn build_track(dto: TrackDto) -> Result<Track> {
     })
 }
 
-fn build_device(dto: DeviceDto) -> Result<Device> {
+pub(crate) fn build_device_at(dto: DeviceDto, level: usize) -> Result<Device> {
+    let inner = dto
+        .inner
+        .map(|inner| build_suite(*inner, level + 1).map(Box::new))
+        .transpose()?;
     let mut params = BTreeMap::new();
     for (key, value) in dto.params {
         params.insert(ParamKey::new(key)?, validate_param_value(value)?);
@@ -442,12 +485,18 @@ fn build_device(dto: DeviceDto) -> Result<Device> {
         module_version: dto.module_version,
         enabled: dto.enabled,
         params: validate_params(params)?,
+        def: dto.def,
+        inner,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::suite_dto::{
+        BINDING_KEYS, END_KEYS, EXPOSED_KEYS, ORIGIN_KEYS, PANEL_KEYS, PORT_KEYS, PRESET_KEYS,
+        SUITE_KEYS, WIRE_KEYS,
+    };
 
     fn sample() -> Value {
         let mut project = Project::new();
@@ -543,8 +592,95 @@ mod tests {
         expect(&value["assets"][0], &ASSET_KEYS);
         expect(&value["tracks"][0], &TRACK_KEYS);
         expect(&value["tracks"][0]["mix"], &MIX_KEYS);
-        expect(&value["tracks"][0]["devices"][0], &DEVICE_KEYS);
         expect(&value["clips"][0], &CLIP_KEYS);
+    }
+
+    fn suite_sample() -> Value {
+        let device = |id: u64, kind: &str| {
+            serde_json::json!({
+                "id": id, "kind": kind, "module_version": 1, "enabled": true, "params": {}
+            })
+        };
+        let mut leaf = device(3, "gain");
+        leaf["def"] = serde_json::json!(5);
+        let mut inner_suite = device(4, "purloom.suite");
+        inner_suite["def"] = serde_json::json!(6);
+        inner_suite["inner"] = serde_json::json!({
+            "name": "inner", "nodes": [], "wires": [], "ports": [], "exposed": [],
+            "panels": [], "presets": []
+        });
+        let mut top = device(2, "purloom.suite");
+        top["inner"] = serde_json::json!({
+            "name": "S",
+            "nodes": [leaf, inner_suite],
+            "wires": [{ "id": 10, "from": { "node": 3, "key": "out" }, "to": { "key": "out" }, "amount": 0.5 }],
+            "ports": [{ "key": "out", "domain": "audio", "dir": "out", "channels": 2 }],
+            "exposed": [{ "key": "level", "name": "Level", "node": 3, "target": "gain" }],
+            "panels": [{ "id": 11, "name": "P", "schema": 1,
+                         "bindings": [{ "control": "knob", "exposed": "level" }], "blob": { "x": [1] } }],
+            "presets": [{ "id": 12, "name": "Init", "values": { "level": 0.5 } }],
+            "origin": { "kind": "purloom.basic-synth", "version": 1 }
+        });
+        serde_json::json!({
+            "format": "purloom-project", "version": 2, "min_reader": 2,
+            "preferred_sample_rate": 48_000, "next_id": 100,
+            "tempo_map": { "initial_milli_bpm": 120_000, "changes": [] },
+            "meter_map": [{ "tick": 0, "numerator": 4, "denominator": 4 }],
+            "assets": [],
+            "tracks": [{ "id": 1, "name": "T",
+                         "mix": { "gain": 1.0, "pan": 0.0, "mute": false, "solo": false },
+                         "devices": [top] }],
+            "clips": []
+        })
+    }
+
+    #[test]
+    fn known_suite_key_lists_match_the_serialized_shape_at_every_level() {
+        let file: FileV1 = serde_json::from_value(suite_sample()).unwrap();
+        let value = serde_json::to_value(&file).unwrap();
+        assert_eq!(value, suite_sample());
+        let expect = |value: &Value, known: &[&str]| {
+            assert_eq!(
+                keys(value),
+                sorted(known).iter().map(String::as_str).collect::<Vec<_>>()
+            );
+        };
+        let top = &value["tracks"][0]["devices"][0];
+        let suite = &top["inner"];
+        expect(&suite["nodes"][1], &DEVICE_KEYS);
+        expect(suite, &SUITE_KEYS);
+        expect(&suite["wires"][0], &WIRE_KEYS);
+        expect(&suite["wires"][0]["from"], &END_KEYS);
+        expect(&suite["ports"][0], &PORT_KEYS);
+        expect(&suite["exposed"][0], &EXPOSED_KEYS);
+        expect(&suite["panels"][0], &PANEL_KEYS);
+        expect(&suite["panels"][0]["bindings"][0], &BINDING_KEYS);
+        expect(&suite["presets"][0], &PRESET_KEYS);
+        expect(&suite["origin"], &ORIGIN_KEYS);
+    }
+
+    #[test]
+    fn pruning_a_newer_suite_file_keeps_opaque_blobs_and_removes_unknown_keys() {
+        let original = suite_sample();
+        let mut value = original.clone();
+        let extra = serde_json::json!("future");
+        let suite = &mut value["tracks"][0]["devices"][0]["inner"];
+        suite["extra"] = extra.clone();
+        suite["nodes"][1]["extra"] = extra.clone();
+        suite["wires"][0]["extra"] = extra.clone();
+        suite["wires"][0]["to"]["extra"] = extra.clone();
+        suite["ports"][0]["extra"] = extra.clone();
+        suite["exposed"][0]["extra"] = extra.clone();
+        suite["panels"][0]["extra"] = extra.clone();
+        suite["panels"][0]["bindings"][0]["extra"] = extra.clone();
+        suite["presets"][0]["extra"] = extra.clone();
+        suite["origin"]["extra"] = extra;
+        suite["panels"][0]["blob"]["kept"] = serde_json::json!({ "deep": [true] });
+        let mut expected = original;
+        expected["tracks"][0]["devices"][0]["inner"]["panels"][0]["blob"]["kept"] =
+            serde_json::json!({ "deep": [true] });
+        prune_unknown_fields(&mut value);
+        assert_eq!(value, expected);
     }
 
     #[test]

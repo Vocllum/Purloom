@@ -5,7 +5,7 @@ use crate::{Error, InvariantViolation, Result};
 pub const MAX_NAME_BYTES: usize = 128;
 const MAX_TRACK_NAME_SCALARS: usize = 128;
 
-fn is_direction_or_zero_width(character: char) -> bool {
+pub(crate) fn is_direction_or_zero_width(character: char) -> bool {
     matches!(
         character,
         '\u{061C}'

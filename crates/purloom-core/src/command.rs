@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use crate::changes::ChangeSet;
 use crate::model::{validate_mix, validate_param_value};
+use crate::suite::{End, Exposed, Panel, Preset, SuiteInit, SuitePort, Wire};
+use crate::suite_ops::Lists;
 use crate::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, MeterMap,
-    ModuleKind, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId, TrackMix,
+    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange,
+    MeterMap, ModuleKind, PanelId, ParamKey, Project, Result, TempoMap, Tick, Track, TrackId,
+    TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +93,57 @@ pub enum Command {
         key: ParamKey,
         value: f64,
     },
+    AddSuiteDevice {
+        track: TrackId,
+        position: usize,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: SuiteInit,
+    },
+    AddNode {
+        owner: DeviceId,
+        kind: ModuleKind,
+        module_version: u32,
+        params: BTreeMap<ParamKey, f64>,
+        inner: Option<SuiteInit>,
+    },
+    RemoveNode {
+        id: DeviceId,
+    },
+    Connect {
+        owner: DeviceId,
+        from: End,
+        to: End,
+        amount: f64,
+    },
+    Disconnect {
+        id: WireId,
+    },
+    SetWireAmount {
+        id: WireId,
+        amount: f64,
+    },
+    SetSuitePorts {
+        owner: DeviceId,
+        ports: Vec<SuitePort>,
+    },
+    SetExposed {
+        owner: DeviceId,
+        exposed: Vec<Exposed>,
+    },
+    SetPresets {
+        owner: DeviceId,
+        presets: Vec<Preset>,
+    },
+    SetPanel {
+        owner: DeviceId,
+        panel: Panel,
+    },
+    RemovePanel {
+        owner: DeviceId,
+        id: PanelId,
+    },
     Batch(Vec<Command>),
 }
 
@@ -104,6 +158,7 @@ enum MergeKey {
     Clip(ClipId),
     Mix(TrackId),
     Param(DeviceId, ParamKey),
+    Wire(WireId),
 }
 
 impl MergeKey {
@@ -112,6 +167,7 @@ impl MergeKey {
             Command::MoveClip { id, .. } => Some(Self::Clip(*id)),
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
+            Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
             _ => None,
         }
     }
@@ -202,6 +258,29 @@ pub(crate) enum Edit {
         id: DeviceId,
         key: ParamKey,
         value: Option<f64>,
+    },
+    NodeSlot {
+        owner: DeviceId,
+        id: DeviceId,
+        index: usize,
+        node: Option<Device>,
+        wires: Vec<(usize, Wire)>,
+    },
+    WireSlot {
+        owner: DeviceId,
+        id: WireId,
+        index: usize,
+        wire: Option<Wire>,
+    },
+    PanelSlot {
+        owner: DeviceId,
+        id: PanelId,
+        index: usize,
+        panel: Option<Panel>,
+    },
+    SetLists {
+        owner: DeviceId,
+        lists: Lists,
     },
 }
 
@@ -298,7 +377,7 @@ fn replay<'a>(project: &mut Project, edits: impl Iterator<Item = &'a Edit>) -> R
 }
 
 impl Edit {
-    fn apply(&self, project: &mut Project) -> Result<Edit> {
+    pub(crate) fn apply(&self, project: &mut Project) -> Result<Edit> {
         Ok(match self {
             Self::RestoreTrack { track, position } => {
                 project.restore_track(track.clone(), *position)?;
@@ -402,6 +481,26 @@ impl Edit {
                 key: key.clone(),
                 value: project.set_device_param(*id, key.clone(), *value)?.1,
             },
+            Self::NodeSlot {
+                owner,
+                id,
+                index,
+                node,
+                wires,
+            } => project.apply_node_slot(*owner, *id, *index, node.clone(), wires.clone())?,
+            Self::WireSlot {
+                owner,
+                id,
+                index,
+                wire,
+            } => project.apply_wire_slot(*owner, *id, *index, wire.clone())?,
+            Self::PanelSlot {
+                owner,
+                id,
+                index,
+                panel,
+            } => project.apply_panel_slot(*owner, *id, *index, panel.clone())?,
+            Self::SetLists { owner, lists } => project.apply_lists(*owner, lists.clone())?,
         })
     }
 }
@@ -414,7 +513,7 @@ fn step(forward: Edit, inverse: Edit) -> Step {
     }
 }
 
-fn owned_step(track: TrackId, forward: Edit, inverse: Edit) -> Step {
+pub(crate) fn owned_step(track: TrackId, forward: Edit, inverse: Edit) -> Step {
     Step {
         forward,
         inverse,
@@ -661,6 +760,11 @@ impl Project {
             }
             Command::SetDeviceParam { id, key, value } => {
                 let value = validate_param_value(value)?;
+                self.device(id).ok_or(Error::MissingDevice(id))?;
+                let leaf = self
+                    .resolve(&Addr { device: id, key })
+                    .ok_or(Error::InvariantViolation(InvariantViolation::ParamMissing))?;
+                let (id, key) = (leaf.device, leaf.key);
                 let (track, old) = self.set_device_param(id, key.clone(), Some(value))?;
                 owned_step(
                     track,
@@ -676,6 +780,17 @@ impl Project {
                     },
                 )
             }
+            command @ (Command::AddSuiteDevice { .. }
+            | Command::AddNode { .. }
+            | Command::RemoveNode { .. }
+            | Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::SetWireAmount { .. }
+            | Command::SetSuitePorts { .. }
+            | Command::SetExposed { .. }
+            | Command::SetPresets { .. }
+            | Command::SetPanel { .. }
+            | Command::RemovePanel { .. }) => self.apply_suite_command(command)?,
             Command::Batch(_) => unreachable!("batches are expanded by apply"),
         })
     }

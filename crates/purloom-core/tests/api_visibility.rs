@@ -5,9 +5,11 @@ use std::process::Command;
 
 use common::TestDirectory;
 use purloom_core::{
-    Applied, Asset, AssetId, Clip, ClipId, Command as EditCommand, Device, DeviceId, IndexStats,
-    LoopRange, Meter, MeterMap, ModuleKind, OpenedProject, ParamKey, Project, Tempo, TempoMap,
-    Tick, Track, TrackId, TrackMix,
+    Addr, Applied, Asset, AssetId, Binding, Clip, ClipId, Command as EditCommand, Dangling,
+    DanglingItem, Device, DeviceId, End, Exposed, IdMap, IdMode, IndexStats, LoopRange, Meter,
+    MeterMap, ModuleKind, OpenedProject, Panel, PanelId, ParamKey, PortDir, PortDomain, Preset,
+    PresetId, Project, Suite, SuiteInit, SuitePort, SuiteRef, Target, Tempo, TempoMap, Tick, Track,
+    TrackId, TrackMix, Wire, WireId,
 };
 
 macro_rules! implements {
@@ -68,6 +70,33 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         ParamKey,
         EditCommand,
         LoopRange,
+    );
+}
+
+#[test]
+fn suite_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
+    assert_not_serializable!(
+        Suite,
+        SuiteInit,
+        SuiteRef,
+        Wire,
+        End,
+        SuitePort,
+        PortDomain,
+        PortDir,
+        Exposed,
+        Binding,
+        Panel,
+        Preset,
+        Dangling,
+        DanglingItem,
+        IdMap,
+        IdMode,
+        Addr,
+        Target,
+        WireId,
+        PanelId,
+        PresetId,
     );
 }
 
