@@ -9,7 +9,8 @@ use super::build::{
     GraphPlan, GraphStats, InPort, Node, OutPort, Period, PortInfo, Route, Src, PERIOD,
 };
 use super::params::LaneTable;
-use super::{BeatMap, EVENT_CAP_GLOBAL, MAX_FAN_IN, MAX_PLAN_NODES};
+use super::voices::{flatten_controls, paused, slot_of, Region, State};
+use super::{BeatMap, MAX_FAN_IN, MAX_PLAN_COST, STEAL_FADE_FRAMES};
 
 const FRAME_LIMIT: i64 = 1 << 62;
 
@@ -59,8 +60,8 @@ fn slope_of(before: &[Node], src: Src) -> Slope {
     }
 }
 
-fn push_sorted(queue: &mut Vec<Event>, event: Event) -> bool {
-    if queue.len() >= EVENT_CAP_GLOBAL {
+pub(super) fn push_sorted(queue: &mut Vec<Event>, event: Event, limit: usize) -> bool {
+    if queue.len() >= limit.min(queue.capacity()) {
         return false;
     }
     let at = queue.partition_point(|queued| queued.frame <= event.frame);
@@ -68,9 +69,19 @@ fn push_sorted(queue: &mut Vec<Event>, event: Event) -> bool {
     true
 }
 
-fn add(to: &mut [f32], from: &[f32], amount: f32, frames: usize) {
-    for (sum, sample) in to.iter_mut().zip(from).take(frames) {
-        *sum += *sample * amount;
+fn add(to: &mut [f32], from: &[f32], amount: f32, gains: Option<&[f32; PERIOD]>, frames: usize) {
+    match gains {
+        None => {
+            for (sum, sample) in to.iter_mut().zip(from).take(frames) {
+                *sum += *sample * amount;
+            }
+        }
+        Some(gains) => {
+            let pairs = to.iter_mut().zip(from).zip(gains).take(frames);
+            for ((sum, sample), gain) in pairs {
+                *sum += *sample * amount * *gain;
+            }
+        }
     }
 }
 
@@ -184,43 +195,84 @@ fn invoke(node: &mut Node, frame: Frame, stats: &mut GraphStats) {
 struct Sources<'a> {
     before: &'a [Node],
     root: &'a [[f32; PERIOD]; 2],
+    regions: &'a [Region],
 }
 
 struct Cut {
     frames: usize,
     offset: u32,
     length: u32,
+    frame: i64,
+}
+
+enum Cross {
+    Skip,
+    Full,
+    Fade([f32; PERIOD]),
+}
+
+fn cross(regions: &[Region], origin: &Node, cut: &Cut) -> Cross {
+    match slot_of(regions, origin.voice) {
+        Some(slot) if slot.state == State::Free => Cross::Skip,
+        Some(slot) if slot.state == State::Stealing => {
+            let fade = i64::from(STEAL_FADE_FRAMES);
+            let mut gains = [0.0; PERIOD];
+            for (i, gain) in gains.iter_mut().enumerate().take(cut.frames) {
+                let k = cut
+                    .frame
+                    .saturating_add(i as i64)
+                    .saturating_sub(slot.since);
+                *gain = if k < 0 {
+                    1.0
+                } else if k < fade {
+                    (fade - 1 - k) as f32 / fade as f32
+                } else {
+                    0.0
+                };
+            }
+            Cross::Fade(gains)
+        }
+        _ => Cross::Full,
+    }
 }
 
 fn mix(input: &mut InPort, route: &Route, from: &Sources<'_>, cut: &Cut) {
-    let source = match route.src {
-        Src::RootAudio => from.root,
+    let (source, gains) = match route.src {
+        Src::RootAudio => (from.root, None),
         Src::Node(node, port) => {
-            let out = from.before.get(node as usize);
-            match out.and_then(|node| node.outputs.get(usize::from(port))) {
-                Some(out) => &out.audio,
-                None => return,
-            }
+            let Some(origin) = from.before.get(node as usize) else {
+                return;
+            };
+            let Some(out) = origin.outputs.get(usize::from(port)) else {
+                return;
+            };
+            let gains = match route.cross.then(|| cross(from.regions, origin, cut)) {
+                Some(Cross::Skip) => return,
+                Some(Cross::Fade(gains)) => Some(gains),
+                Some(Cross::Full) | None => None,
+            };
+            (&out.audio, gains)
         }
     };
-    let amount = route.amount;
+    let (amount, gains) = (route.amount, gains.as_ref());
     let [to_left, to_right] = &mut input.audio;
     let [from_left, from_right] = source;
     match route.conv {
         Conversion::Direct => {
-            add(to_left, from_left, amount, cut.frames);
+            add(to_left, from_left, amount, gains, cut.frames);
             if input.channels > 1 {
-                add(to_right, from_right, amount, cut.frames);
+                add(to_right, from_right, amount, gains, cut.frames);
             }
         }
         Conversion::Duplicate => {
-            add(to_left, from_left, amount, cut.frames);
-            add(to_right, from_left, amount, cut.frames);
+            add(to_left, from_left, amount, gains, cut.frames);
+            add(to_right, from_left, amount, gains, cut.frames);
         }
         Conversion::Mean => {
             let pairs = to_left.iter_mut().zip(from_left).zip(from_right);
-            for ((sum, left), right) in pairs.take(cut.frames) {
-                *sum += (*left + *right) * 0.5 * amount;
+            for (i, ((sum, left), right)) in pairs.take(cut.frames).enumerate() {
+                let gain = gains.and_then(|gains| gains.get(i)).copied().unwrap_or(1.0);
+                *sum += (*left + *right) * 0.5 * amount * gain;
             }
         }
         Conversion::Ramp => {
@@ -266,34 +318,50 @@ impl GraphPlan {
             self.period.end = at.frame;
             self.period.jump = true;
             self.clear_events();
-            for node in self.nodes.iter_mut() {
+            for node in self.nodes.iter_mut().filter(|node| node.voice.is_none()) {
                 node.outputs.iter_mut().for_each(|out| out.last = 0.0);
             }
         }
+        if at.restart || self.release_due {
+            self.voices_release(at.frame, at.restart);
+        }
+        self.begin_voices();
         let total = left.len().min(right.len());
         let (mut done, mut frame, mut next) = (0, at.frame, 0);
         while done < total {
-            while let Some(event) = events.get(next).filter(|event| event.frame <= frame) {
-                self.deliver(event);
-                next += 1;
-            }
+            self.voices_fade(frame);
+            let ahead = events.get(next..).unwrap_or_default();
+            let due = ahead
+                .iter()
+                .take_while(|event| event.frame <= frame)
+                .count();
+            let batch = ahead.get(..due).unwrap_or_default();
+            batch.iter().for_each(|event| self.deliver(event));
+            next += due;
             if frame >= self.period.end || frame < self.period.start {
                 self.begin_period(&at, frame);
             }
+            self.voices_host(batch, frame);
+            self.voices_track();
             let mut end = self.period.end.min(frame + (total - done) as i64);
             if let Some(event) = events.get(next) {
                 end = end.min(event.frame);
             }
-            end = end.min(self.next_queued(frame));
+            end = end
+                .min(self.next_queued(frame))
+                .min(self.voices_next_fade());
             let frames = (end - frame).max(1) as usize;
             self.segment(frame, done..done + frames, left, right);
+            self.voices_end_first_segment();
             done += frames;
             frame = end;
         }
+        self.cursor = frame;
     }
 
     pub fn release_all(&mut self) {
         self.clear_events();
+        self.release_due = true;
     }
 
     pub fn stats(&self) -> GraphStats {
@@ -301,7 +369,7 @@ impl GraphPlan {
     }
 
     pub fn tail_frames(&self) -> u64 {
-        let mut reach = [0u64; MAX_PLAN_NODES];
+        let mut reach = [0u64; MAX_PLAN_COST];
         let mut longest = 0;
         for (at, node) in self.nodes.iter().enumerate() {
             let sources = node.routes.iter().chain(node.sinks.iter());
@@ -330,12 +398,27 @@ impl GraphPlan {
     }
 
     pub fn adopt(&mut self, old: &mut GraphPlan) {
+        let mut cursor = 0;
         for node in self.nodes.iter_mut() {
-            let key = (node.id, node.kind, node.version);
-            let Some(previous) = (old.nodes.iter_mut()).find(|p| (p.id, p.kind, p.version) == key)
-            else {
+            let key = (
+                node.id,
+                node.kind,
+                node.version,
+                node.voice.map(|at| at.voice),
+            );
+            let same = |p: &Node| (p.id, p.kind, p.version, p.voice.map(|at| at.voice)) == key;
+            let after = old
+                .nodes
+                .get(cursor..)
+                .and_then(|rest| rest.iter().position(same));
+            let found = after.map(|at| at + cursor).or_else(|| {
+                let before = old.nodes.get(..cursor);
+                before.and_then(|head| head.iter().position(same))
+            });
+            let Some(previous) = found.and_then(|at| old.nodes.get_mut(at)) else {
                 continue;
             };
+            cursor = found.map_or(0, |at| at + 1);
             if let Some(module) = node.module.as_mut() {
                 let moved = previous
                     .module
@@ -348,19 +431,18 @@ impl GraphPlan {
             for (to, from) in node.params.iter_mut().zip(previous.params.iter()) {
                 *to = *from;
             }
-            for (to, from) in node.inputs.iter_mut().zip(previous.inputs.iter()) {
-                to.slope = from.slope;
-                let room = to.queue.capacity() - to.queue.len();
-                to.queue
-                    .extend_from_slice(from.queue.get(..room).unwrap_or(&from.queue));
-            }
             for (to, from) in node.outputs.iter_mut().zip(previous.outputs.iter()) {
                 to.slope = from.slope;
                 to.last = from.last;
-                from.events
-                    .as_slice()
-                    .iter()
-                    .for_each(|e| to.events.push(*e));
+                for event in from.events.as_slice() {
+                    to.events.push(*event);
+                }
+            }
+            for (to, from) in node.inputs.iter_mut().zip(previous.inputs.iter()) {
+                to.slope = from.slope;
+                for event in &from.queue {
+                    push_sorted(&mut to.queue, *event, to.limit + 1);
+                }
             }
             for index in 0..node.params.len() {
                 let pair = (
@@ -372,6 +454,9 @@ impl GraphPlan {
                 }
             }
         }
+        self.adopt_regions(old);
+        self.release_due = old.release_due;
+        self.cursor = old.cursor;
         self.period = old.period;
         self.stats = old.stats;
         for out in old.nodes.iter().flat_map(|node| node.outputs.iter()) {
@@ -398,7 +483,7 @@ impl GraphPlan {
             let Some(input) = node.and_then(|node| node.inputs.get_mut(usize::from(port))) else {
                 continue;
             };
-            if !push_sorted(&mut input.queue, *event) {
+            if !push_sorted(&mut input.queue, *event, input.limit) {
                 self.stats.dropped_events += 1;
             }
         }
@@ -414,7 +499,8 @@ impl GraphPlan {
         heads.min().unwrap_or(i64::MAX)
     }
 
-    fn route_events(&mut self) {
+    fn route_events(&mut self, now: i64) {
+        self.voices_routed(now);
         for link in self.links.iter() {
             let (before, rest) = self.nodes.split_at_mut(link.dst as usize);
             let Some(source) = before.get(link.src as usize) else {
@@ -428,7 +514,7 @@ impl GraphPlan {
                 continue;
             };
             for event in from.events.as_slice() {
-                if !push_sorted(&mut to.queue, *event) {
+                if !push_sorted(&mut to.queue, *event, to.limit) {
                     self.stats.dropped_events += 1;
                 }
             }
@@ -461,16 +547,19 @@ impl GraphPlan {
             beats: at.beats.at(timeline),
             jump,
         };
-        self.route_events();
-        for out in self
-            .nodes
-            .iter_mut()
-            .flat_map(|node| node.outputs.iter_mut())
-        {
-            out.slope.from = out.slope.to;
-            out.slope.to = out.last;
-            if jump {
+        self.voices_free_idle(frame);
+        self.route_events(frame);
+        let regions = &self.regions;
+        for node in self.nodes.iter_mut() {
+            if paused(regions, node.voice) {
+                continue;
+            }
+            for out in node.outputs.iter_mut() {
                 out.slope.from = out.slope.to;
+                out.slope.to = out.last;
+                if jump {
+                    out.slope.from = out.slope.to;
+                }
             }
         }
         let slots = &mut self.slots;
@@ -483,7 +572,11 @@ impl GraphPlan {
             slot.advance(timeline, self.period.len, self.rate);
         }
         for index in 0..self.nodes.len() {
-            self.prepare(index, jump);
+            let voice = self.nodes.get(index).and_then(|node| node.voice);
+            if paused(&self.regions, voice) {
+                continue;
+            }
+            self.prepare(index, jump, false);
             if self.nodes.get(index).is_some_and(|node| !node.audio) {
                 self.run_control(index, jump);
             }
@@ -491,7 +584,7 @@ impl GraphPlan {
         self.period.jump = false;
     }
 
-    fn prepare(&mut self, index: usize, jump: bool) {
+    fn prepare(&mut self, index: usize, jump: bool, force: bool) {
         let (before, rest) = self.nodes.split_at_mut(index);
         let Some(node) = rest.first_mut() else {
             return;
@@ -521,7 +614,7 @@ impl GraphPlan {
                 modulation.amount = route.amount;
             }
             slope.from = slope.to;
-            if slot.changed || !list.is_empty() {
+            if slot.changed || force || !list.is_empty() {
                 slope.to = slot.actual(&modulations[..list.len().min(MAX_FAN_IN)]);
             }
             if jump {
@@ -579,6 +672,7 @@ impl GraphPlan {
             frames: range.len(),
             offset: (frame - self.period.start) as u32,
             length: self.period.len,
+            frame,
         };
         if let (Some(l), Some(r)) = (left.get(range.clone()), right.get(range.clone())) {
             for (copy, source) in self.root_in.iter_mut().zip([l, r]) {
@@ -587,8 +681,21 @@ impl GraphPlan {
                     .for_each(|(to, from)| *to = *from);
             }
         }
-        let tick = (cut.offset == 0).then(|| Tick::new(self.period.len, self.period.beats));
+        let tick = Tick::new(self.period.len, self.period.beats);
         for index in 0..self.nodes.len() {
+            let voice = self.nodes.get(index).and_then(|node| node.voice);
+            let slot = slot_of(&self.regions, voice).copied();
+            if slot.is_some_and(|slot| slot.state == State::Free) {
+                continue;
+            }
+            let fresh = slot.is_some_and(|slot| slot.fresh);
+            if fresh {
+                self.prepare(index, true, true);
+                if self.nodes.get(index).is_some_and(|node| !node.audio) {
+                    self.run_control(index, true);
+                    continue;
+                }
+            }
             let (before, rest) = self.nodes.split_at_mut(index);
             let Some(node) = rest.first_mut() else {
                 continue;
@@ -596,11 +703,14 @@ impl GraphPlan {
             if !node.audio {
                 continue;
             }
+            let regions = &self.regions;
+            let root = &self.root_in;
             gather_ports(
                 node,
                 &Sources {
                     before,
-                    root: &self.root_in,
+                    root,
+                    regions,
                 },
                 &cut,
             );
@@ -611,15 +721,19 @@ impl GraphPlan {
                     frames: cut.frames as u32,
                     offset: cut.offset,
                     length: cut.length,
-                    tick,
+                    tick: (cut.offset == 0 || fresh).then_some(tick),
                     grid: frame,
                 };
                 invoke(node, frame, &mut self.stats);
+                if fresh {
+                    flatten_controls(node);
+                }
             }
         }
         let from = Sources {
             before: &self.nodes,
             root: &self.root_in,
+            regions: &self.regions,
         };
         gather(&mut self.sink_in, &self.sink, None, &from, &cut);
         for (target, source) in [left, right].into_iter().zip(self.sink_in.audio.iter()) {
