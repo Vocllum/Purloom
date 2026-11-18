@@ -458,10 +458,8 @@ pub fn mix_of(rig: &Rig) -> TrackMix {
     rig.scene.project.tracks()[0].mix
 }
 
-pub fn note_clip(rig: &Rig, start: i64) -> Command {
-    Command::AddNoteClip {
-        track: rig.track,
-        start: Tick(start),
-        length: Tick(960),
+pub fn structural() -> Command {
+    Command::AddTrack {
+        name: "Extra".to_owned(),
     }
 }

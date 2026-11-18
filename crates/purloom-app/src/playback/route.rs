@@ -1,35 +1,43 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use purloom_core::{Addr, ChangeSet, Device, Project, Target, Track, TrackId};
+use purloom_core::{
+    Addr, ChangeSet, ClipId, Device, DeviceId, LaneId, ParamKey, Project, Target, Track, TrackId,
+};
 use purloom_engine::{audible, bus_target, LiveHandle, PlanBus, RenderPlan};
 
 use super::source::{lock, Published};
-use crate::audio::{Session, SyncFn};
+use crate::audio::{Session, SyncFn, TableKey};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Routed {
     pub(crate) bank_writes: u64,
     pub(crate) bus_targets: u64,
     pub(crate) escalated: u64,
+    pub(crate) table_edits: u64,
+    pub(crate) table_fallbacks: u64,
     pub(crate) compile: bool,
 }
 
 impl Routed {
     pub(crate) fn unrouted(changes: &ChangeSet) -> Self {
         let escalated = changes.params.len() as u64;
+        let table_fallbacks = entries(changes);
         Self {
             escalated,
-            compile: escalated > 0 || structural(changes),
+            table_fallbacks,
+            compile: escalated > 0 || table_fallbacks > 0 || structural(changes),
             ..Self::default()
         }
     }
 }
 
 fn structural(changes: &ChangeSet) -> bool {
-    changes.global
-        || !changes.tracks.is_empty()
-        || !changes.notes.is_empty()
-        || !changes.lanes.is_empty()
+    changes.global || !changes.tracks.is_empty()
+}
+
+fn entries(changes: &ChangeSet) -> u64 {
+    (changes.notes.len() + changes.lanes.len()) as u64
 }
 
 fn find_track(project: &Project, id: TrackId) -> Option<&Track> {
@@ -92,7 +100,70 @@ fn reach(
     }
 }
 
-pub(crate) fn route(project: &Project, changes: &ChangeSet, session: &mut Session) -> Routed {
+type Models<'a> = (&'a Project, &'a Project);
+
+fn events_key(session: &Session, (project, previous): Models, clip: ClipId) -> Option<TableKey> {
+    let track = project
+        .note_clip(clip)
+        .or_else(|| previous.note_clip(clip))?
+        .track;
+    find_track(project, track)?;
+    session
+        .has_graph(track.0)
+        .then_some(TableKey::Events(track.0))
+}
+
+fn lane_key(session: &Session, project: &Project, id: LaneId) -> Option<Option<TableKey>> {
+    let Some(leaf) = project.lane_leaf(id) else {
+        return Some(None);
+    };
+    let key = match leaf {
+        Target::Param(addr) => {
+            let bus = project.owner_track(addr.device)?;
+            let slot = session.param_slot(bus.0, addr.device.0, addr.key.as_str())?;
+            TableKey::Param {
+                bus: bus.0,
+                slot,
+                device: addr.device.0,
+                key: addr.key.as_str().to_owned(),
+            }
+        }
+        Target::Gain(track) => TableKey::Gain(track.0),
+        Target::Pan(track) => TableKey::Pan(track.0),
+    };
+    let lane_bus = !matches!(key, TableKey::Param { .. });
+    let reachable = session.has_graph(key.bus()) && (!lane_bus || session.has_lanes(key.bus()));
+    reachable.then_some(Some(key))
+}
+
+fn lane_keys(session: &Session, (project, previous): Models, id: LaneId) -> Option<Vec<TableKey>> {
+    let new = lane_key(session, project, id)?;
+    let old = lane_key(session, previous, id)?;
+    Some(new.into_iter().chain(old).collect())
+}
+
+fn table_keys(
+    session: &Session,
+    models: Models,
+    changes: &ChangeSet,
+) -> Option<BTreeSet<TableKey>> {
+    let mut keys = BTreeSet::new();
+    for clip in &changes.notes {
+        keys.insert(events_key(session, models, *clip)?);
+    }
+    for lane in &changes.lanes {
+        keys.extend(lane_keys(session, models, *lane)?);
+    }
+    Some(keys)
+}
+
+pub(crate) fn route(
+    models: Models,
+    changes: &ChangeSet,
+    session: &mut Session,
+    compile_pending: bool,
+) -> Routed {
+    let (project, _) = models;
     let (mut routed, solo) = (Routed::default(), any_solo(project));
     for (target, _) in &changes.params {
         match reach((project, solo), target, session) {
@@ -101,8 +172,51 @@ pub(crate) fn route(project: &Project, changes: &ChangeSet, session: &mut Sessio
             None => routed.escalated += 1,
         }
     }
-    routed.compile = routed.escalated > 0 || structural(changes);
+    let whole = routed.escalated > 0 || structural(changes) || compile_pending;
+    if whole {
+        session.discard_tables();
+    }
+    let wanted = entries(changes);
+    let keys = (!whole && wanted > 0 && session.tables_open())
+        .then(|| table_keys(session, models, changes))
+        .flatten()
+        .filter(|keys| keys.len() <= session.swap_limit());
+    match keys {
+        Some(keys) => {
+            routed.table_edits = wanted;
+            session.want_tables(keys.into_iter().collect());
+        }
+        None => routed.table_fallbacks = wanted,
+    }
+    routed.compile = whole || routed.table_fallbacks > 0;
     routed
+}
+
+pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
+    let solo = any_solo(project);
+    let handed = |session: &mut Session, bus: u64| {
+        let track = find_track(project, TrackId(bus));
+        track.is_none_or(|track| session.set_bus_target(bus, target_of(track, solo)))
+    };
+    let recompile = session.take_recompile();
+    let refused = session
+        .take_handbacks()
+        .into_iter()
+        .filter(|bus| !handed(session, *bus))
+        .count();
+    for (bus, device, key) in session.take_landed() {
+        let Ok(name) = ParamKey::new(&key) else {
+            continue;
+        };
+        let addr = Addr {
+            device: DeviceId(device),
+            key: name,
+        };
+        if let Some((_, value)) = leaf_value(project, &addr) {
+            session.set_param(bus, (device, &key), value as f32);
+        }
+    }
+    recompile || refused > 0
 }
 
 fn write_device(device: &Device, handle: &LiveHandle) {

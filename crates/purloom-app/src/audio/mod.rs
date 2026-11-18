@@ -21,4 +21,5 @@ pub use session::{
     tick_position, CompileFn, PositionFn, Session, SessionCounters, SessionInputs, SessionState,
     SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, REOPEN_INTERVAL_NS,
 };
+pub(crate) use session::{TableConfig, TableFn, TableJob, TableKey, TableSwap};
 pub use stream::{lend, open_stream, Claim, Lent, Running};
