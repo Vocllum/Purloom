@@ -32,26 +32,60 @@ impl Accepted {
     }
 }
 
+fn points_of(bus: &PlanBus) -> Option<[bool; 2]> {
+    let lanes = bus.lanes.as_ref()?;
+    Some(
+        lanes
+            .tables
+            .each_ref()
+            .map(|table| table.as_ref().is_some_and(|table| !table.points.is_empty())),
+    )
+}
+
 pub(super) struct Banks {
     buses: BTreeSet<u64>,
     handles: BTreeMap<u64, LiveHandle>,
+    lanes: BTreeMap<u64, [bool; 2]>,
     retiring: VecDeque<(u64, BTreeMap<u64, LiveHandle>)>,
-    swaps: u64,
+    sent: u64,
 }
 
 impl Banks {
     fn new(plan: &RenderPlan) -> Self {
         let handle = |bus: &PlanBus| Some((bus.id, bus.live.clone()?));
+        let lanes = |bus: &PlanBus| Some((bus.id, points_of(bus)?));
         Self {
             buses: plan.buses().iter().map(|bus| bus.id).collect(),
             handles: plan.buses().iter().filter_map(handle).collect(),
+            lanes: plan.buses().iter().filter_map(lanes).collect(),
             retiring: VecDeque::new(),
-            swaps: 0,
+            sent: 0,
         }
     }
 
     pub(super) fn has_bus(&self, bus: u64) -> bool {
         self.buses.contains(&bus)
+    }
+
+    pub(super) fn handle(&self, bus: u64) -> Option<&LiveHandle> {
+        self.handles.get(&bus)
+    }
+
+    pub(super) fn axes(&self, bus: u64) -> [bool; 2] {
+        self.lanes.get(&bus).copied().unwrap_or_default()
+    }
+
+    pub(super) fn has_lanes(&self, bus: u64) -> bool {
+        self.axes(bus).contains(&true)
+    }
+
+    pub(super) fn set_axis(&mut self, bus: u64, axis: usize, points: bool) {
+        if let Some(axes) = self.lanes.get_mut(&bus) {
+            axes[axis] = points;
+            if !axes.contains(&true) {
+                self.lanes.remove(&bus);
+            }
+        }
     }
 
     pub(super) fn set(&self, bus: u64, (device, key): (u64, &str), value: f32) -> bool {
@@ -69,22 +103,68 @@ impl Banks {
         written
     }
 
+    pub(super) fn sent(&mut self) -> u64 {
+        self.sent += 1;
+        self.sent
+    }
+
+    pub(super) fn landed(&self, in_flight: usize) -> u64 {
+        self.sent.saturating_sub(in_flight as u64)
+    }
+
     pub(super) fn replace(&mut self, next: Self, in_flight: usize) {
-        self.swaps += 1;
+        let swap = self.sent();
         self.buses = next.buses;
+        self.lanes = next.lanes;
         let old = std::mem::replace(&mut self.handles, next.handles);
-        self.retiring.push_back((self.swaps, old));
+        self.retiring.push_back((swap, old));
         self.reap(in_flight);
     }
 
     pub(super) fn reap(&mut self, in_flight: usize) {
-        let collected = self.swaps.saturating_sub(in_flight as u64);
+        let landed = self.landed(in_flight);
         while self
             .retiring
             .front()
-            .is_some_and(|(swap, _)| *swap <= collected)
+            .is_some_and(|(swap, _)| *swap <= landed)
         {
             self.retiring.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Banks {
+        Banks {
+            buses: BTreeSet::new(),
+            handles: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            retiring: VecDeque::new(),
+            sent: 0,
+        }
+    }
+
+    #[test]
+    fn a_replaced_set_is_dropped_when_its_swap_landed_whatever_swap_follows_it() {
+        let mut banks = empty();
+        banks.replace(empty(), 1);
+        assert_eq!(banks.retiring.len(), 1);
+        banks.sent();
+        banks.reap(1);
+        assert!(banks.retiring.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_set_stays_while_a_swap_before_it_or_its_own_is_in_flight() {
+        let mut banks = empty();
+        banks.sent();
+        banks.replace(empty(), 2);
+        banks.reap(1);
+        assert_eq!(banks.retiring.len(), 1);
+        banks.reap(0);
+        assert!(banks.retiring.is_empty());
     }
 }

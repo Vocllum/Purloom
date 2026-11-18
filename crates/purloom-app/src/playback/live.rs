@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use purloom_core::{ChangeSet, LoopRange, Project, Tick};
 use purloom_engine::{Clock, EngineError, Preference};
 
-use super::route::{route, Routed};
+use super::route::{route, settle, Routed};
 use super::source::{live_compile, live_position, lock, publish, Published, Reported};
+use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
 use super::{banner, PlaybackPort, PlaybackState, PlaybackStatus};
 use crate::audio::{
     Backend, CompileFn, DeviceSelector, Session, SessionCounters, SessionInputs, SessionStatus,
+    TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
@@ -30,6 +32,7 @@ pub struct LiveConfig {
     pub media_root: PathBuf,
     pub source: Option<SourceFactory>,
     pub throttle_ns: u64,
+    pub event_limit: usize,
 }
 
 impl LiveConfig {
@@ -43,6 +46,7 @@ impl LiveConfig {
             media_root,
             source: None,
             throttle_ns: DEFAULT_THROTTLE_NS,
+            event_limit: EVENT_LIMIT,
         }
     }
 }
@@ -53,6 +57,8 @@ pub struct LiveStats {
     pub bank_writes: u64,
     pub bus_targets: u64,
     pub escalated: u64,
+    pub table_edits: u64,
+    pub table_fallbacks: u64,
     pub restarts: u64,
     pub map_rebuilds: u64,
     pub plan_version: u64,
@@ -68,6 +74,7 @@ pub struct LivePlayback {
     media_root: PathBuf,
     source: Option<SourceFactory>,
     throttle_ns: u64,
+    event_limit: usize,
     published: Published,
     reported: Reported,
     session: Option<Session>,
@@ -98,6 +105,7 @@ impl LivePlayback {
             media_root,
             source,
             throttle_ns,
+            event_limit,
         } = config;
         let mut live = Self {
             backend,
@@ -108,6 +116,7 @@ impl LivePlayback {
             media_root,
             source,
             throttle_ns,
+            event_limit,
             published: Arc::new(Mutex::new(Arc::new(project.snapshot()))),
             reported: Reported::default(),
             session: None,
@@ -150,7 +159,15 @@ impl LivePlayback {
                     Some(source) => source(published, reported),
                     None => live_compile(published, reported, self.media_root.clone()),
                 };
-                self.session = Some(Session::start(SessionInputs {
+                let tables = TableConfig {
+                    build: table_builder(
+                        Arc::clone(&self.published),
+                        Arc::clone(&self.reported),
+                        self.event_limit,
+                    ),
+                    throttle_ns: self.throttle_ns,
+                };
+                let inputs = SessionInputs {
                     backend,
                     clock: Arc::clone(&self.clock),
                     selector: self.selector.clone(),
@@ -159,7 +176,8 @@ impl LivePlayback {
                     compile,
                     position: live_position(Arc::clone(&self.published)),
                     muted: false,
-                }));
+                };
+                self.session = Some(Session::start_with(inputs, tables));
             }
             Err(message) => {
                 self.fresh.push(message.clone());
@@ -301,7 +319,7 @@ impl PlaybackPort for LivePlayback {
 
     fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
         self.refresh();
-        publish(&self.published, project);
+        let previous = publish(&self.published, project);
         let before = self.time.frame_at(self.position);
         if self.time.set_tempo(project.tempo_map()) {
             self.wanted.resend_loop();
@@ -312,12 +330,14 @@ impl PlaybackPort for LivePlayback {
         self.restart_wanted |= self.state == PlaybackState::Failed;
         self.start_wanted_session();
         let routed = match self.session.as_mut() {
-            Some(session) => route(project, changes, session),
+            Some(session) => route((project, &previous), changes, session, self.edit_pending),
             None => Routed::unrouted(changes),
         };
         self.stats.bank_writes += routed.bank_writes;
         self.stats.bus_targets += routed.bus_targets;
         self.stats.escalated += routed.escalated;
+        self.stats.table_edits += routed.table_edits;
+        self.stats.table_fallbacks += routed.table_fallbacks;
         self.edit_pending |= routed.compile;
         self.send_pending_request();
         self.flush();
@@ -326,6 +346,7 @@ impl PlaybackPort for LivePlayback {
     fn poll(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.tick();
+            self.edit_pending |= settle(&lock(&self.published), session);
         }
         self.refresh();
         self.start_wanted_session();

@@ -1,10 +1,11 @@
+mod tables;
+mod worker;
+
 use std::fmt;
 use std::ops::Range;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 use purloom_core::TempoMap;
 use purloom_engine::{
@@ -16,6 +17,9 @@ use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStrea
 use super::banks::{Accepted, Banks, Built, Fixes};
 use super::selector::DeviceSelector;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
+use tables::Tables;
+pub(crate) use tables::{TableConfig, TableFn, TableJob, TableKey, TableSwap};
+use worker::{spawn_worker, Done, Job, Outcome, Request, Worker};
 
 pub const REOPEN_INTERVAL_NS: u64 = 1_000_000_000;
 pub const MAX_RENEGOTIATIONS: u32 = 3;
@@ -62,6 +66,10 @@ pub struct SessionCounters {
     pub compile_errors: u64,
     pub driver_xruns: u64,
     pub driver_other: u64,
+    pub table_requests: u64,
+    pub table_dropped: u64,
+    pub event_swaps: u64,
+    pub lane_swaps: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,52 +124,6 @@ pub fn tick_position(tempo: TempoMap) -> PositionFn {
     )
 }
 
-struct Request {
-    version: u64,
-    rate: u32,
-}
-
-struct Outcome {
-    version: u64,
-    rate: u32,
-    built: Result<Built, String>,
-}
-
-struct Worker {
-    requests: Option<Sender<Request>>,
-    results: Receiver<Outcome>,
-    handle: Option<JoinHandle<()>>,
-}
-
-fn spawn_worker(mut compile: CompileFn) -> std::io::Result<Worker> {
-    let (request_sender, requests) = mpsc::channel::<Request>();
-    let (result_sender, results) = mpsc::channel::<Outcome>();
-    let handle = thread::Builder::new()
-        .name("purloom-compile".to_owned())
-        .spawn(move || {
-            while let Ok(mut request) = requests.recv() {
-                while let Ok(newer) = requests.try_recv() {
-                    request = newer;
-                }
-                let built = catch_unwind(AssertUnwindSafe(|| compile(request.rate)))
-                    .unwrap_or_else(|_| Err("the compile step panicked".to_owned()));
-                let outcome = Outcome {
-                    version: request.version,
-                    rate: request.rate,
-                    built,
-                };
-                if result_sender.send(outcome).is_err() {
-                    break;
-                }
-            }
-        })?;
-    Ok(Worker {
-        requests: Some(request_sender),
-        results,
-        handle: Some(handle),
-    })
-}
-
 struct Host {
     control: HostControl,
     stream: Box<dyn RunningStream>,
@@ -169,6 +131,7 @@ struct Host {
     choice: Choice,
     realtime_denied: Arc<AtomicBool>,
     banks: Banks,
+    swap_limit: usize,
 }
 
 struct Intent {
@@ -200,6 +163,7 @@ pub struct Session {
     answered: u64,
     plan_version: u64,
     refused_swap: Option<u64>,
+    tables: Tables,
     intent: Intent,
     counters: SessionCounters,
     notices: Vec<String>,
@@ -208,6 +172,14 @@ pub struct Session {
 
 impl Session {
     pub fn start(inputs: SessionInputs) -> Self {
+        Self::launch(inputs, None)
+    }
+
+    pub(crate) fn start_with(inputs: SessionInputs, tables: TableConfig) -> Self {
+        Self::launch(inputs, Some(tables))
+    }
+
+    fn launch(inputs: SessionInputs, tables: Option<TableConfig>) -> Self {
         let SessionInputs {
             backend,
             clock,
@@ -239,6 +211,7 @@ impl Session {
             answered: 0,
             plan_version: 0,
             refused_swap: None,
+            tables: Tables::new(tables.as_ref()),
             intent: Intent {
                 rate: 0,
                 position: 0,
@@ -250,7 +223,7 @@ impl Session {
             notices: Vec::new(),
             notices_total: 0,
         };
-        match spawn_worker(compile) {
+        match spawn_worker(compile, tables.map(|config| config.build)) {
             Ok(worker) => {
                 session.worker = Some(worker);
                 session.begin_attempt();
@@ -352,7 +325,9 @@ impl Session {
             device: self.selector.to_string(),
             muted: self.intent.muted,
             plan_version: self.plan_version,
-            compiling: self.version > self.answered || self.pending_retry().is_some(),
+            compiling: self.version > self.answered
+                || self.pending_retry().is_some()
+                || (self.state != SessionState::Faulted && self.tables.busy()),
             snapshot,
             counters: self.counters,
             midi_ports: self
@@ -372,6 +347,7 @@ impl Session {
         }
         self.drain_results();
         self.retry_refused_swap();
+        self.send_tables();
         if self.retry_at.is_some_and(|at| self.clock.now_ns() >= at) {
             self.begin_attempt();
         }
@@ -430,17 +406,14 @@ impl Session {
 
     fn request(&mut self, rate: u32) {
         self.version += 1;
+        self.tables.discard(&mut self.counters);
         let sent = self
             .worker
             .as_ref()
             .and_then(|worker| worker.requests.as_ref())
             .is_some_and(|requests| {
-                requests
-                    .send(Request {
-                        version: self.version,
-                        rate,
-                    })
-                    .is_ok()
+                let version = self.version;
+                requests.send(Job::Plan(Request { version, rate })).is_ok()
             });
         if !sent {
             self.fail("the compile thread has stopped".to_owned());
@@ -501,7 +474,8 @@ impl Session {
                 None => return,
             };
             match received {
-                Ok(outcome) => self.accept(outcome),
+                Ok(Done::Plan(outcome)) => self.accept(outcome),
+                Ok(Done::Tables(done)) => self.tables_done(done),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     self.fail("the compile thread has stopped".to_owned());
@@ -593,6 +567,7 @@ impl Session {
         let Accepted { plan, banks, fixes } = accepted;
         self.building = None;
         let engine = EngineConfig::new(choice.rate);
+        let swap_limit = engine.plans_in_flight;
         let pump_config = PumpConfig::new(choice.format, choice.channels);
         let (mut control, pump, ports) =
             match host_with_midi(engine, pump_config, plan, Arc::clone(&self.clock)) {
@@ -624,6 +599,7 @@ impl Session {
                     choice,
                     realtime_denied,
                     banks,
+                    swap_limit,
                 });
                 self.send_fixes(fixes);
                 if let Some(midi) = self.midi.as_mut() {
@@ -676,6 +652,7 @@ impl Session {
 
     fn close_host(&mut self) {
         self.refused_swap = None;
+        self.tables.reset();
         if let Some(midi) = self.midi.as_mut() {
             midi.close_all();
         }

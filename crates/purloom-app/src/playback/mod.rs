@@ -2,6 +2,7 @@ mod live;
 mod real;
 mod route;
 mod source;
+mod tables;
 mod time_map;
 mod transport;
 

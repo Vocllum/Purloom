@@ -8,7 +8,7 @@ use purloom_core::{
     Target, Tick, TrackId, TrackMix,
 };
 use route_support::{
-    add_gain, counts, key, mix_of, note_clip, routed, set_exposed, set_level, suite_fixture, Dice,
+    add_gain, counts, key, mix_of, routed, set_exposed, set_level, structural, suite_fixture, Dice,
     Fixture, Rig, LEVELS, SETTLED,
 };
 
@@ -98,7 +98,6 @@ fn every_other_class_still_makes_exactly_one_throttled_request_and_one_swap() {
             let (id, enabled) = (rig.device, false);
             Command::SetDeviceEnabled { id, enabled }
         }),
-        ("notes", note_clip(&rig, 0)),
         ("lanes", {
             let (target, points) = (Target::Gain(rig.track), vec![point]);
             Command::AddLane { target, points }
@@ -157,7 +156,7 @@ fn in_flight(name: &str) -> Rig {
     let mut rig = Rig::new(name, true);
     rig.play();
     rig.render(2_048);
-    rig.edit(note_clip(&rig, 0));
+    rig.edit(structural());
     rig.gate.wait_started();
     rig
 }
@@ -168,7 +167,7 @@ fn an_edit_made_while_a_compile_is_in_flight_is_audible_after_the_swap() {
     rig.play();
     rig.render(2_048);
     let stale = rig.model();
-    rig.edit(note_clip(&rig, 0));
+    rig.edit(structural());
     rig.gate.wait_started();
     rig.edit(set_level(rig.device, LEVELS[1]));
     assert_eq!(counts(rig.stats()), (1, 1, 0, 0));
@@ -274,7 +273,7 @@ fn two_swaps_in_flight_release_their_banks_once_both_are_collected() {
     rig.gate.open();
     rig.pb.idle();
     rig.pb.advance(60 * MS);
-    rig.edit(note_clip(&rig, 1_920));
+    rig.edit(structural());
     rig.gate.open();
     rig.pb.idle();
     assert_eq!(rig.stats().counters.swaps, 2);

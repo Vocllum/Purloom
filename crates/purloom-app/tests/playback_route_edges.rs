@@ -11,8 +11,8 @@ use purloom_core::{
 };
 use purloom_engine::ManualClock;
 use route_support::{
-    add_gain, bank_bits, bits, counts, equals, fixture, note_clip, offline, plan_only, set_exposed,
-    set_level, suite_fixture, Fixture, Rig, LEVELS, RATE, SETTLED,
+    add_gain, bank_bits, bits, counts, equals, fixture, offline, plan_only, set_exposed, set_level,
+    structural, suite_fixture, Fixture, Rig, LEVELS, RATE, SETTLED,
 };
 
 const COMMANDS: usize = 64;
@@ -57,7 +57,7 @@ fn two_tracks(name: &str, held: bool) -> Rig {
 fn in_flight(rig: &mut Rig) {
     rig.play();
     rig.render(2_048);
-    rig.edit(note_clip(rig, 0));
+    rig.edit(structural());
     rig.gate.wait_started();
 }
 
@@ -305,7 +305,7 @@ fn a_correction_the_full_queue_refused_is_made_by_the_next_plan() {
     let mut rig = Rig::new("edge-fix-full", true);
     rig.play();
     rig.render(2_048);
-    rig.edit(note_clip(&rig, 0));
+    rig.edit(structural());
     rig.gate.wait_started();
     for step in 0..COMMANDS - 1 {
         let command = gain(&rig, rig.track, 0.25 + 0.5 * step as f32 / COMMANDS as f32);
@@ -420,7 +420,7 @@ fn the_values_synced_into_an_accepted_plan_are_the_stored_values_slot_by_slot() 
     let mut rig = Rig::ready(Rig::from(fixture), true);
     rig.play();
     rig.render(2_048);
-    rig.edit(note_clip(&rig, 0));
+    rig.edit(structural());
     rig.gate.wait_started();
     rig.edit(set_exposed(rig.device, 0.3));
     let plain = rig.scene.project.tracks()[0].devices[1].id;

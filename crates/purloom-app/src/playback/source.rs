@@ -18,8 +18,8 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn publish(published: &Published, project: &Project) {
-    *lock(published) = Arc::new(project.snapshot());
+pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> {
+    std::mem::replace(&mut *lock(published), Arc::new(project.snapshot()))
 }
 
 /// Compiles the published project; audible problems go to `reported`, not to an error.
