@@ -28,6 +28,7 @@ const POINTS: &[&str] = &[
     "mixer-fader-0",
     "mixer-arm-synth",
     "mixer-devices-drums",
+    "mixer-devices-drums-docked",
     "launcher-cell-0-0",
     "launcher-scene-0",
     "launcher-cell-synth-1",
@@ -197,6 +198,8 @@ fn build(target: &Path) -> String {
         "mixer-arm-synth",
         window.strip_point(synth_row, "arm"),
     );
+    let drums_devices = window.strip_point(drums_row, "devices");
+    mark(&mut map, "mixer-devices-drums", drums_devices);
     window.click_page(2);
     mark(&mut map, "launcher-cell-0-0", window.launcher_cell(0, 0));
     mark(
@@ -241,9 +244,9 @@ fn build(target: &Path) -> String {
     window.set_device_mode("panel");
 
     window.click_page(1);
-    let to_devices = window.strip_point(drums_row, "devices");
-    mark(&mut map, "mixer-devices-drums", to_devices);
-    window.click(to_devices);
+    let docked = window.strip_point(drums_row, "devices");
+    mark(&mut map, "mixer-devices-drums-docked", docked);
+    window.click(docked);
     window.set_device_mode("graph");
     window.frame(&[]);
     let pad = window.graph_header("Kick");
