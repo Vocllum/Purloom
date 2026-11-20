@@ -1,13 +1,14 @@
-use purloom_gfx::{Color, Command, Point, Rect, Scene};
+use std::sync::Arc;
+
+use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
 
 use crate::layout::inset;
 use crate::theme::{
     BORDER_SUBTLE, HIGHLIGHT, PIXEL_GAP, PIXEL_OFF, PIXEL_ON, PIXEL_SIZE, RADIUS_CONTROL, SHADOW,
-    STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB, TWILL_SPACING, TWILL_WIDTH,
+    STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB, TWILL_RIB_PX, TWILL_TILE,
 };
 use crate::Ui;
 
-const MAX_TWILL_RIBS: usize = 1024;
 const MAX_DASHES_PER_SIDE: usize = 4096;
 
 const SHADOW_REACH: f32 = 1.2;
@@ -203,22 +204,32 @@ pub(crate) fn redo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32
     arrow_arc(scene, center, side, width, color, (0.8 * pi, 1.2 * pi));
 }
 
+fn twill_tile() -> Option<Arc<Mask>> {
+    let side = TWILL_TILE;
+    let coverage = (0..side * side)
+        .map(|index| {
+            let (x, y) = (index % side, index / side);
+            if (x + y) % side < TWILL_RIB_PX {
+                255
+            } else {
+                0
+            }
+        })
+        .collect();
+    Mask::new(side, side, coverage).map(Arc::new)
+}
+
 impl Ui {
     pub(crate) fn twill(&mut self, area: Rect) {
         if area.width <= 0.0 || area.height <= 0.0 {
             return;
         }
-        self.push_clip(area);
-        let ribs = ((area.width + area.height) / TWILL_SPACING).ceil() as usize + 1;
-        for rib in 0..ribs.min(MAX_TWILL_RIBS) {
-            let x = area.x - area.height + rib as f32 * TWILL_SPACING;
-            self.scene().push(Command::Line {
-                from: Point::new(x, area.bottom()),
-                to: Point::new(x + area.height, area.y),
-                width: TWILL_WIDTH,
+        if let Some(mask) = twill_tile() {
+            self.scene().push(Command::Tile {
+                rect: area,
+                mask,
                 color: TWILL_RIB,
             });
         }
-        self.pop_clip();
     }
 }

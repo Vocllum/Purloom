@@ -1,8 +1,8 @@
 use std::fmt;
 
 use tiny_skia::{
-    FillRule, GradientStop, LineCap, LinearGradient, Mask as ClipMask, Paint, Path, PathBuilder,
-    Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Mask as ClipMask, Paint, Path,
+    PathBuilder, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Stroke, Transform,
 };
 
 use crate::{Color, Command, Mask, Point, Rect, RibbonPoint, Scene};
@@ -168,6 +168,7 @@ impl Painter {
             Command::Ribbon { points, color } => self.fill(ribbon(points), &paint(*color)),
             Command::Polygon { points, color } => self.fill(polygon(points), &paint(*color)),
             Command::Mask { x, y, mask, color } => self.mask(*x, *y, mask, *color),
+            Command::Tile { rect, mask, color } => self.tile(*rect, mask, *color),
             Command::PushClip(rect) => {
                 let clip = match self.clips.last() {
                     Some(outer) => outer.intersect(*rect),
@@ -268,10 +269,8 @@ impl Painter {
         self.fill(rounded_rect(rect, radius), &paint);
     }
 
-    fn mask(&mut self, x: i32, y: i32, mask: &Mask, color: Color) {
-        let Some(mut tinted) = Pixmap::new(mask.width(), mask.height()) else {
-            return;
-        };
+    fn tinted(mask: &Mask, color: Color) -> Option<Pixmap> {
+        let mut tinted = Pixmap::new(mask.width(), mask.height())?;
         let color = skia_color(color);
         for (pixel, &coverage) in tinted.pixels_mut().iter_mut().zip(mask.coverage()) {
             let alpha = color.alpha() * f32::from(coverage) / 255.0;
@@ -285,6 +284,44 @@ impl Painter {
                 *pixel = premultiplied;
             }
         }
+        Some(tinted)
+    }
+
+    fn tile(&mut self, rect: Rect, mask: &Mask, color: Color) {
+        let scale = self.transform.sx;
+        let (left, top) = ((rect.x * scale).round(), (rect.y * scale).round());
+        let (right, bottom) = (
+            ((rect.x + rect.width) * scale).round(),
+            ((rect.y + rect.height) * scale).round(),
+        );
+        if right <= left || bottom <= top {
+            return;
+        }
+        let Some(area) = tiny_skia::Rect::from_ltrb(left, top, right, bottom) else {
+            return;
+        };
+        let Some(tinted) = Self::tinted(mask, color) else {
+            return;
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                tinted.as_ref(),
+                SpreadMode::Repeat,
+                FilterQuality::Nearest,
+                1.0,
+                Transform::from_translate(left, top),
+            ),
+            anti_alias: false,
+            ..Paint::default()
+        };
+        self.pixmap
+            .fill_rect(area, &paint, Transform::identity(), self.clip_mask.as_ref());
+    }
+
+    fn mask(&mut self, x: i32, y: i32, mask: &Mask, color: Color) {
+        let Some(tinted) = Self::tinted(mask, color) else {
+            return;
+        };
         self.pixmap.draw_pixmap(
             x,
             y,

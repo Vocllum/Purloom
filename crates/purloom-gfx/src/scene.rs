@@ -95,6 +95,11 @@ pub enum Command {
         mask: Arc<Mask>,
         color: Color,
     },
+    Tile {
+        rect: Rect,
+        mask: Arc<Mask>,
+        color: Color,
+    },
     /// Restricts later commands to the intersection of all pushed rectangles.
     PushClip(Rect),
     PopClip,

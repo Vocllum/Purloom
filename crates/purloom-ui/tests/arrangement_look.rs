@@ -91,16 +91,18 @@ fn an_empty_project_shows_the_hint_and_nothing_else_in_the_rows() {
             let shared = rect.intersect(rows);
             shared.width > 0.0 && shared.height > 0.0 && *rect != rows
         }
-        Command::Line { color, .. } => *color != TWILL_RIB,
-        Command::PushClip(clip) => *clip != rows,
+        Command::Line { .. } | Command::PushClip(_) => true,
         _ => false,
     });
     assert_eq!(extra.count(), 0);
-    let ribs = scene
+    let tiles: Vec<&Command> = scene
         .commands()
         .iter()
-        .filter(|command| matches!(command, Command::Line { color, .. } if *color == TWILL_RIB));
-    assert!(ribs.count() > 10);
+        .filter(|command| matches!(command, Command::Tile { .. }))
+        .collect();
+    assert!(
+        matches!(tiles[..], [Command::Tile { rect, color, .. }] if *rect == rows && *color == TWILL_RIB)
+    );
     let mut reference = Ui::new(TextSystem::bundled());
     reference.begin_frame(1280, 720, 0.0, &[]);
     let hint = "Drop audio files here or choose File > Import audio";
