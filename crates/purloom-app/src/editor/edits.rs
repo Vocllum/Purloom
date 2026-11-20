@@ -22,6 +22,11 @@ fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {
     for &id in tracks {
         let clips = project.clips_on_track(id);
         commands.extend(clips.map(|clip| Command::RemoveClip { id: clip.id }));
+        commands.extend(
+            project
+                .launcher_on_track(id)
+                .map(|(slot, _)| Command::ClearLauncherSlot { slot }),
+        );
         commands.push(Command::RemoveTrack { id });
     }
     commands

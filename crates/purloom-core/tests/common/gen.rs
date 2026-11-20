@@ -94,7 +94,10 @@ pub fn command_kind(command: &Command) -> usize {
         Command::SetDeviceParam { .. } => 17,
         Command::Batch(_) => 18,
         Command::SetLoopRange(_) => 19,
-        Command::AddSuiteDevice { .. }
+        Command::CopyToLauncher { .. }
+        | Command::CopyToArranger { .. }
+        | Command::ClearLauncherSlot { .. }
+        | Command::AddSuiteDevice { .. }
         | Command::AddNode { .. }
         | Command::RemoveNode { .. }
         | Command::Connect { .. }

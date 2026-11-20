@@ -11,7 +11,10 @@ use crate::suite::Suite;
 use crate::suite_check::{check_leaf_kind, validate_device_full};
 use crate::suite_index::{device_entries, IdIndex, Place, Slot};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
-use crate::{validate_track_name, Error, InvariantViolation, LaneId, ModuleKind, ParamKey, Result};
+use crate::{
+    validate_track_name, Error, InvariantViolation, LaneId, LauncherClip, LauncherSlot, ModuleKind,
+    ParamKey, Result,
+};
 
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
@@ -115,6 +118,8 @@ pub struct Project {
     pub(crate) clips: BTreeMap<ClipId, Clip>,
     pub(crate) note_clips: BTreeMap<ClipId, NoteClip>,
     pub(crate) lanes: BTreeMap<LaneId, Lane>,
+    pub(crate) launcher_slots: BTreeMap<LauncherSlot, LauncherClip>,
+    pub(crate) launcher_ids: BTreeSet<u64>,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
     pub(crate) ids: IdIndex,
@@ -134,6 +139,8 @@ impl PartialEq for Project {
             clips,
             note_clips,
             lanes,
+            launcher_slots,
+            launcher_ids: _,
             index: _,
             asset_refs: _,
             ids: _,
@@ -149,6 +156,7 @@ impl PartialEq for Project {
             && *clips == other.clips
             && *note_clips == other.note_clips
             && *lanes == other.lanes
+            && *launcher_slots == other.launcher_slots
     }
 }
 
@@ -165,6 +173,8 @@ impl Default for Project {
             clips: BTreeMap::new(),
             note_clips: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            launcher_slots: BTreeMap::new(),
+            launcher_ids: BTreeSet::new(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
             ids: IdIndex::default(),
@@ -324,6 +334,23 @@ pub(crate) fn validate_asset(asset: &Asset) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_source_range(clip: &Clip, asset: &Asset) -> Result<()> {
+    if clip.source_frames <= 0 {
+        return Err(Error::InvariantViolation(InvariantViolation::ClipLength));
+    }
+    if clip.source_offset < 0 {
+        return Err(Error::InvariantViolation(InvariantViolation::SourceOffset));
+    }
+    if clip
+        .source_offset
+        .checked_add(clip.source_frames)
+        .is_none_or(|end| end > asset.frames)
+    {
+        return Err(Error::InvariantViolation(InvariantViolation::SourceRange));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_preferred_rate(rate: u32) -> Result<()> {
     if (MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&rate) {
         Ok(())
@@ -389,6 +416,8 @@ impl Project {
             clips: self.clips.clone(),
             note_clips: self.note_clips.clone(),
             lanes: self.lanes.clone(),
+            launcher_slots: self.launcher_slots.clone(),
+            launcher_ids: self.launcher_ids.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
             ids: self.ids.clone(),
@@ -571,6 +600,15 @@ impl Project {
 
     #[doc(hidden)]
     pub fn check_index(&self) -> std::result::Result<(), String> {
+        if !self
+            .launcher_slots
+            .values()
+            .flat_map(LauncherClip::ids)
+            .collect::<BTreeSet<_>>()
+            .eq(&self.launcher_ids)
+        {
+            return Err("the launcher id index differs from the launcher clips".to_owned());
+        }
         if self.ids != IdIndex::from_tracks(&self.tracks) {
             return Err("the device id index differs from the devices".to_owned());
         }
@@ -631,6 +669,7 @@ impl Project {
         let position = self.track_position(id)?;
         if self.index.get(&id).is_some_and(|index| !index.is_empty())
             || self.note_clips.values().any(|clip| clip.track == id)
+            || self.launcher_on_track(id).next().is_some()
         {
             return Err(Error::TrackInUse(id));
         }
@@ -648,7 +687,12 @@ impl Project {
         if !self.assets.contains_key(&id) {
             return Err(Error::MissingAsset(id));
         }
-        if self.asset_refs.contains_key(&id) {
+        if self.asset_refs.contains_key(&id)
+            || self
+                .launcher_slots
+                .values()
+                .any(|clip| matches!(clip, LauncherClip::Audio(clip) if clip.asset == id))
+        {
             return Err(Error::AssetInUse(id));
         }
         Ok(self.assets.remove(&id).expect("asset existence validated"))
@@ -913,13 +957,7 @@ impl Project {
     }
 
     pub(crate) fn validate_restore_id(&self, id: u64) -> Result<()> {
-        if self.clips.contains_key(&ClipId(id))
-            || self.note_clips.contains_key(&ClipId(id))
-            || self.lanes.contains_key(&LaneId(id))
-            || self.assets.contains_key(&AssetId(id))
-            || self.tracks.iter().any(|track| track.id.0 == id)
-            || self.ids.slot(id).is_some()
-        {
+        if self.id_in_use(id) {
             return Err(Error::DuplicateId { id });
         }
         if id >= self.next_id {
@@ -942,19 +980,7 @@ impl Project {
         if !(0..=MAX_TIME).contains(&clip.start.0) {
             return Err(Error::InvariantViolation(InvariantViolation::ClipStart));
         }
-        if clip.source_frames <= 0 {
-            return Err(Error::InvariantViolation(InvariantViolation::ClipLength));
-        }
-        if clip.source_offset < 0 {
-            return Err(Error::InvariantViolation(InvariantViolation::SourceOffset));
-        }
-        if clip
-            .source_offset
-            .checked_add(clip.source_frames)
-            .is_none_or(|end| end > asset.frames)
-        {
-            return Err(Error::InvariantViolation(InvariantViolation::SourceRange));
-        }
+        validate_source_range(clip, asset)?;
         let view = views.get(&self.tempo_map, asset.sample_rate)?;
         derived_end(view, clip.start, clip.source_frames)
     }

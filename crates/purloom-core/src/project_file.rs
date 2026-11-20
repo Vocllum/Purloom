@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::dto::{prune_unknown_fields, FileV1};
+use crate::launcher_dto::LAUNCHER_READER_VERSION;
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
 use crate::{tree_cost, Error, InvariantViolation, Project, Result};
 
@@ -80,6 +81,9 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if !project.launcher_slots().is_empty() {
+        return LAUNCHER_READER_VERSION;
+    }
     let needs_suite = project
         .tracks()
         .iter()

@@ -138,6 +138,9 @@ impl Edit {
                 Lists::Exposed(exposed) => exposed.iter().map(exposed_bytes).sum(),
                 Lists::Presets(presets) => presets.iter().map(preset_bytes).sum(),
             },
+            Self::LauncherSlot { clip, .. } => {
+                clip.as_ref().map_or(0, |clip| size_of_val(clip.notes()))
+            }
             Self::RestoreNoteClip { clip } => clip.notes.capacity() * size_of::<Note>(),
             Self::RestoreNotes { notes, .. } | Self::ReplaceNotes { notes, .. } => {
                 notes.capacity() * size_of::<Note>()

@@ -32,7 +32,7 @@ impl Project {
                     return Err(Error::MissingTrack(track));
                 }
                 check_clip_span(start, length)?;
-                check_note_counts(self.note_clips.len() + 1, 0, 0)?;
+                check_note_counts(self.note_clip_count() + 1, 0, 0)?;
                 let id = ClipId(self.allocate_id()?);
                 Edit::RestoreNoteClip {
                     clip: NoteClip {
@@ -149,7 +149,7 @@ impl Project {
     }
 
     fn restore_note_clip(&mut self, clip: NoteClip, fresh: bool) -> Result<()> {
-        if self.note_clips.len() >= MAX_NOTE_CLIPS {
+        if self.note_clip_count() >= MAX_NOTE_CLIPS {
             return Err(Error::LimitExceeded("note clips"));
         }
         self.validate_restore_id(clip.id.0)?;
@@ -211,12 +211,15 @@ impl Project {
         ))
     }
 
-    fn check_new_note_ids(
+    pub(crate) fn check_new_note_ids(
         &self,
         rows: &[Note],
         replaced: Option<ClipId>,
         owner: Option<ClipId>,
     ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let mut ids: Vec<u64> = rows.iter().map(|note| note.id.0).collect();
         ids.sort_unstable();
         if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {

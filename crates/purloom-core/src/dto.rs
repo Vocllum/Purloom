@@ -6,12 +6,16 @@ use serde_json::{Map, Value};
 use crate::lanes_dto::{
     build_lanes, check_lane_dto_counts, lane_dtos, lane_ids, prune_lanes, LaneDto,
 };
+use crate::launcher_dto::{
+    build_slots, launcher_dtos, launcher_note_lengths, prune_launcher_slots, LauncherSlotDto,
+    LAUNCHER_READER_VERSION,
+};
 use crate::model::{
     validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
 };
+use crate::notes::check_note_lens;
 use crate::notes_dto::{
-    build_note_clips, check_note_dto_counts, note_clip_dtos, note_ids, prune_note_clips,
-    NoteClipDto,
+    build_note_clips, note_clip_dtos, note_dto_len, note_ids, prune_note_clips, NoteClipDto,
 };
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
@@ -41,6 +45,8 @@ pub(crate) struct FileV1 {
     pub(crate) note_clips: Vec<NoteClipDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lanes: Vec<LaneDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) launcher_slots: Vec<LauncherSlotDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,7 +136,7 @@ pub(crate) struct ClipDto {
     pub(crate) source_frames: i64,
 }
 
-const ROOT_KEYS: [&str; 13] = [
+const ROOT_KEYS: [&str; 14] = [
     "format",
     "version",
     "min_reader",
@@ -144,6 +150,7 @@ const ROOT_KEYS: [&str; 13] = [
     "clips",
     "note_clips",
     "lanes",
+    "launcher_slots",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -168,7 +175,7 @@ const DEVICE_KEYS: [&str; 7] = [
     "def",
     "inner",
 ];
-const CLIP_KEYS: [&str; 6] = [
+pub(crate) const CLIP_KEYS: [&str; 6] = [
     "id",
     "track",
     "asset",
@@ -232,6 +239,7 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
     prune_all(root.get_mut("clips"), &CLIP_KEYS);
     prune_note_clips(root.get_mut("note_clips"));
     prune_lanes(root.get_mut("lanes"));
+    prune_launcher_slots(root.get_mut("launcher_slots"));
 }
 
 impl FileV1 {
@@ -270,20 +278,10 @@ impl FileV1 {
                 })
                 .collect(),
             tracks: project.tracks.iter().map(track_dto).collect(),
-            clips: project
-                .clips
-                .values()
-                .map(|clip| ClipDto {
-                    id: clip.id.0,
-                    track: clip.track.0,
-                    asset: clip.asset.0,
-                    start: clip.start.0,
-                    source_offset: clip.source_offset,
-                    source_frames: clip.source_frames,
-                })
-                .collect(),
+            clips: project.clips.values().map(clip_dto).collect(),
             note_clips: note_clip_dtos(project),
             lanes: lane_dtos(project),
+            launcher_slots: launcher_dtos(project),
         }
     }
 
@@ -303,7 +301,15 @@ impl FileV1 {
         )?;
         within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
         check_file_limits(&self.tracks)?;
-        check_note_dto_counts(&self.note_clips)?;
+        if !self.launcher_slots.is_empty() && self.min_reader < LAUNCHER_READER_VERSION {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        check_note_lens(
+            self.note_clips
+                .iter()
+                .map(note_dto_len)
+                .chain(launcher_note_lengths(&self.launcher_slots)),
+        )?;
         check_lane_dto_counts(&self.lanes)?;
         check_file_ids(&self)?;
         let tempo_map = build_tempo_map(&self.tempo_map)?;
@@ -332,19 +338,15 @@ impl FileV1 {
         let clips = self
             .clips
             .into_iter()
-            .map(|dto| {
-                let clip = Clip {
-                    id: ClipId(dto.id),
-                    track: TrackId(dto.track),
-                    asset: AssetId(dto.asset),
-                    start: Tick(dto.start),
-                    source_offset: dto.source_offset,
-                    source_frames: dto.source_frames,
-                };
-                (clip.id, clip)
-            })
+            .map(build_clip)
+            .map(|clip| (clip.id, clip))
             .collect();
         let ids = IdIndex::from_tracks(&tracks);
+        let launcher_slots = build_slots(self.launcher_slots)?;
+        let launcher_ids = launcher_slots
+            .values()
+            .flat_map(crate::LauncherClip::ids)
+            .collect();
         let mut project = Project {
             preferred_sample_rate: self.preferred_sample_rate,
             next_id: self.next_id,
@@ -363,6 +365,8 @@ impl FileV1 {
             clips,
             note_clips: build_note_clips(self.note_clips),
             lanes: build_lanes(self.lanes)?,
+            launcher_slots,
+            launcher_ids,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -374,6 +378,28 @@ impl FileV1 {
         }
         project.rebuild_indexes(placed);
         Ok(project)
+    }
+}
+
+pub(crate) fn clip_dto(clip: &Clip) -> ClipDto {
+    ClipDto {
+        id: clip.id.0,
+        track: clip.track.0,
+        asset: clip.asset.0,
+        start: clip.start.0,
+        source_offset: clip.source_offset,
+        source_frames: clip.source_frames,
+    }
+}
+
+pub(crate) fn build_clip(dto: ClipDto) -> Clip {
+    Clip {
+        id: ClipId(dto.id),
+        track: TrackId(dto.track),
+        asset: AssetId(dto.asset),
+        start: Tick(dto.start),
+        source_offset: dto.source_offset,
+        source_frames: dto.source_frames,
     }
 }
 
@@ -651,6 +677,7 @@ mod tests {
                 sorted(known)
             );
         };
+        value["launcher_slots"] = serde_json::json!([]);
         expect(&value, &ROOT_KEYS);
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);

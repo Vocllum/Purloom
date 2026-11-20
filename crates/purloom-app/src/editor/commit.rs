@@ -29,6 +29,14 @@ fn touched_tracks(project: &Project, command: &Command, found: &mut BTreeSet<Tra
         Command::AddClip { track, .. } => {
             found.insert(*track);
         }
+        Command::CopyToArranger { slot, track, .. }
+            if matches!(
+                project.launcher_slots().get(slot),
+                Some(purloom_core::LauncherClip::Audio(_))
+            ) =>
+        {
+            found.insert(*track);
+        }
         Command::MoveClip { id, track, .. } => {
             found.insert(*track);
             found.extend(track_of(id));

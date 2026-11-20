@@ -10,8 +10,8 @@ use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wir
 use crate::suite_ops::Lists;
 use crate::{
     Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
-    LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, Target, TempoMap,
-    Tick, Track, TrackId, TrackMix, WireId,
+    LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey,
+    Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +205,18 @@ pub enum Command {
         remove: Range<usize>,
         insert: Vec<LanePoint>,
     },
+    CopyToLauncher {
+        clip: ClipId,
+        slot: LauncherSlot,
+    },
+    CopyToArranger {
+        slot: LauncherSlot,
+        track: TrackId,
+        start: Tick,
+    },
+    ClearLauncherSlot {
+        slot: LauncherSlot,
+    },
     Batch(Vec<Command>),
 }
 
@@ -251,6 +263,10 @@ pub(crate) enum Direction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Edit {
+    LauncherSlot {
+        slot: LauncherSlot,
+        clip: Option<LauncherClip>,
+    },
     RestoreTrack {
         track: Track,
         position: usize,
@@ -487,6 +503,9 @@ fn replay<'a>(project: &mut Project, edits: impl Iterator<Item = &'a Edit>) -> R
 impl Edit {
     pub(crate) fn apply(&self, project: &mut Project) -> Result<Edit> {
         Ok(match self {
+            Self::LauncherSlot { slot, clip } => {
+                project.apply_launcher_edit(*slot, clip.clone())?
+            }
             Self::RestoreTrack { track, position } => {
                 project.restore_track(track.clone(), *position)?;
                 Self::RemoveTrack { id: track.id }
@@ -652,6 +671,9 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
+            Command::CopyToArranger { slot, track, start } => {
+                self.apply(self.arranger_copy(slot, track, start)?)
+            }
             Command::DuplicateDevice {
                 id,
                 track,
@@ -692,6 +714,12 @@ impl Project {
 
     fn apply_single(&mut self, command: Command) -> Result<Step> {
         Ok(match command {
+            Command::CopyToLauncher { clip, slot } => self.copy_to_launcher(clip, slot)?,
+            Command::ClearLauncherSlot { slot } => owned_step(
+                slot.track,
+                Edit::LauncherSlot { slot, clip: None },
+                self.apply_launcher_edit(slot, None)?,
+            ),
             Command::AddTrack { name } => {
                 let id = self.add_track(name)?;
                 let position = self.tracks.len() - 1;
@@ -949,7 +977,9 @@ impl Project {
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }
             | Command::EditLane { .. }) => self.apply_lane_command(command)?,
-            Command::DuplicateDevice { .. } | Command::Batch(_) => {
+            Command::CopyToArranger { .. }
+            | Command::DuplicateDevice { .. }
+            | Command::Batch(_) => {
                 unreachable!("batches and duplicates are expanded by apply")
             }
         })

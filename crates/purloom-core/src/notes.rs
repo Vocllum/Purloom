@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    ClipId, Error, InvariantViolation, NoteId, Project, Result, Tick, TrackId, MAX_NOTES_PER_CLIP,
-    MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY, MAX_TIME,
+    ClipId, Error, InvariantViolation, LauncherClip, NoteId, Project, Result, Tick, TrackId,
+    MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY,
+    MAX_TIME,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,8 +132,20 @@ impl Project {
         clip.notes.get(low..high).unwrap_or_default()
     }
 
+    fn note_clip_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        let arranged = self.note_clips.values().map(|clip| clip.notes.len());
+        arranged.chain(self.launcher_slots.values().filter_map(|clip| match clip {
+            LauncherClip::Notes(clip) => Some(clip.notes.len()),
+            LauncherClip::Audio(_) => None,
+        }))
+    }
+
+    pub(crate) fn note_clip_count(&self) -> usize {
+        self.note_clip_lengths().count()
+    }
+
     pub(crate) fn note_count(&self) -> usize {
-        self.note_clips.values().map(|clip| clip.notes.len()).sum()
+        self.note_clip_lengths().sum()
     }
 }
 
@@ -147,7 +160,7 @@ pub(crate) fn check_note_lens(lens: impl Iterator<Item = usize>) -> Result<()> {
 }
 
 pub(crate) fn check_project_note_counts(project: &Project) -> Result<()> {
-    check_note_lens(project.note_clips.values().map(|clip| clip.notes.len()))
+    check_note_lens(project.note_clip_lengths())
 }
 
 pub(crate) fn validate_note_clips(project: &Project) -> Result<()> {

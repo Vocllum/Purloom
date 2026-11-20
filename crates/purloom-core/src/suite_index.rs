@@ -261,6 +261,7 @@ impl Project {
     pub(crate) fn id_in_use(&self, id: u64) -> bool {
         self.clips.contains_key(&ClipId(id))
             || self.note_clips.contains_key(&ClipId(id))
+            || self.launcher_ids.contains(&id)
             || self.lanes.contains_key(&LaneId(id))
             || self.assets.contains_key(&AssetId(id))
             || self.index.contains_key(&TrackId(id))
