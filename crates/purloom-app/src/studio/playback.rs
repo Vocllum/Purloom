@@ -140,7 +140,11 @@ impl Studio {
 
     fn polled(&self) -> Polled {
         let jobs = self.jobs();
-        let working = jobs.saving || jobs.opening || jobs.importing > 0 || jobs.export.is_some();
+        let working = jobs.saving
+            || jobs.opening
+            || jobs.importing > 0
+            || jobs.suite_files > 0
+            || jobs.export.is_some();
         let audio = self.audio_polled();
         Polled {
             wants_frame: audio.wants_frame || working || self.pending_waveforms() > 0,
