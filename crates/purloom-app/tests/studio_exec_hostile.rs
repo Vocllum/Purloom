@@ -21,7 +21,7 @@ fn hostile_requests_end_in_one_notice_a_consistent_document_and_a_studio_that_ta
     fs::create_dir(t("broken")).unwrap();
     fs::write(project_file(&t("broken")), "{ not json").unwrap();
     fs::create_dir(t("newer")).unwrap();
-    let future = br#"{"format":"purloom-project","version":3,"min_reader":3}"#;
+    let future = br#"{"format":"purloom-project","version":5,"min_reader":5}"#;
     fs::write(project_file(&t("newer")), future).unwrap();
     fs::create_dir(t("busy")).unwrap();
     fs::write(t("busy").join("x"), b"x").unwrap();
@@ -43,7 +43,7 @@ fn hostile_requests_end_in_one_notice_a_consistent_document_and_a_studio_that_ta
         ),
         (
             open(t("newer")),
-            "cannot open \"newer\": the project needs format version 3",
+            "cannot open \"newer\": the project needs format version 5",
         ),
         (open(PathBuf::new()), "\"\" holds no project.purloom file"),
         (open(t("junk.wav")), "cannot open \"junk.wav\": "),

@@ -239,7 +239,7 @@ fn saving_over_a_suite_file_of_this_build_works_and_a_foreign_newer_file_is_stil
 }
 
 #[test]
-fn a_file_that_needs_a_reader_above_two_is_never_overwritten_even_when_every_key_is_known() {
+fn a_file_that_needs_a_newer_reader_is_never_overwritten_even_when_every_key_is_known() {
     let directory = TestDirectory::new();
     let path = directory.path().join("project.purloom");
     let project = graph_project();
@@ -249,12 +249,12 @@ fn a_file_that_needs_a_reader_above_two_is_never_overwritten_even_when_every_key
         value["min_reader"] = json!(min_reader);
         serde_json::to_string_pretty(&value).unwrap()
     };
-    for (version, min_reader) in [(3, 3), (3, 1), (2, 3)] {
+    for (version, min_reader) in [(5, 5), (5, 1), (2, 5)] {
         let text = with_versions(version, min_reader);
         fs::write(&path, &text).unwrap();
         let refused = save_atomic(&project, &path).unwrap_err();
         assert!(
-            matches!(refused, Error::FileIsNewer { version: 3 }),
+            matches!(refused, Error::FileIsNewer { version: 5 }),
             "{version} {min_reader}: {refused:?}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
