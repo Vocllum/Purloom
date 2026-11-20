@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::lifecycle_support::{wav, Temp};
 use crate::studio_e2e_support::device::{factory, Devices, MS};
-use purloom_app::studio::Services;
+use purloom_app::studio::{PlaybackFactory, Services};
 use purloom_app::{Content, Dialog, Workbench};
 use purloom_audio_io::OutputFormat;
 use purloom_core::ClipId;
@@ -43,8 +43,13 @@ pub struct Window {
 impl Window {
     pub fn new(tag: &str) -> Self {
         let devices = Devices::default();
+        let playback = factory(48_000, &devices);
+        Self::with_playback(tag, devices, playback)
+    }
+
+    pub fn with_playback(tag: &str, devices: Devices, playback: PlaybackFactory) -> Self {
         let mut services = Services::headless();
-        services.playback = Some(factory(48_000, &devices));
+        services.playback = Some(playback);
         let mut window = Self {
             content: Content::Workbench(Box::new(Workbench::blank(services))),
             ui: Ui::new(TextSystem::bundled()),

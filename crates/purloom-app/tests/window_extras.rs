@@ -4,15 +4,20 @@ mod studio_e2e_support;
 mod window_rig;
 
 use std::fs;
+use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
 use lifecycle_support::wav;
-use purloom_app::Dialog;
+use purloom_app::studio::PlaybackFactory;
+use purloom_app::{Dialog, LiveConfig, LivePlayback, PlaybackPort};
 use purloom_audio_io::OutputFormat;
+use purloom_core::Project;
+use purloom_engine::ManualClock;
 use purloom_gfx::Point;
 use purloom_ui::{Event, Key, Modifiers};
-use studio_e2e_support::device::MS;
+use studio_e2e_support::device::{Devices, MS};
 use window_rig::{path_in, primary, Window, WATCHDOG};
 
 fn long_tone(window: &Window) -> Vec<std::path::PathBuf> {
@@ -108,4 +113,41 @@ fn a_right_click_opens_a_menu_for_what_is_under_the_pointer_and_acts_on_it() {
     let delete = Point::new(at.x + 40.0, at.y + 24.0 * 2.0 + 9.0 + 12.0);
     window.click(delete);
     assert_eq!(window.clip_ids(), vec![ids[0], ids[2]]);
+}
+
+fn failing_playback(reason: &'static str) -> PlaybackFactory {
+    Box::new(
+        move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
+            let clock = Arc::new(ManualClock::new(0));
+            let backend = Box::new(move || Err(reason.to_owned()));
+            let config = LiveConfig::new(backend, clock, folder.to_path_buf());
+            Box::new(LivePlayback::start(config, project))
+        },
+    )
+}
+
+#[test]
+fn an_audio_error_the_chip_already_shows_is_not_repeated_in_the_status_line() {
+    let reason = "the sound card was unplugged";
+    let mut window = Window::with_playback("silent", Devices::default(), failing_playback(reason));
+    window.key(Key::N, primary());
+    window.text("Quiet");
+    window.plain(Key::Enter);
+    let deadline = Instant::now() + WATCHDOG;
+    while window.wb().toast_count() == 0 {
+        window.poll();
+        window.frame(&[]);
+        assert_eq!(window.wb().status_message(), None);
+        assert!(Instant::now() < deadline, "the audio error never arrived");
+        thread::yield_now();
+    }
+    let banner = window
+        .wb()
+        .studio()
+        .audio()
+        .and_then(|status| status.banner.clone());
+    assert_eq!(banner.as_deref(), Some(reason));
+    window.wb().set_tempo("abc");
+    let shown = window.wb().status_message().expect("another message shows");
+    assert_ne!(shown, reason);
 }

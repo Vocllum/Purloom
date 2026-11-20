@@ -192,6 +192,13 @@ fn grid_label(step: i64, bar: i64) -> String {
     format!("{step} ticks")
 }
 
+fn visible_note<'a>(
+    note: Option<(&'a str, Tone)>,
+    chip: Option<&(String, Tone)>,
+) -> Option<(&'a str, Tone)> {
+    note.filter(|(text, _)| chip.is_none_or(|(shown, _)| shown.as_str() != *text))
+}
+
 fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("{count} {noun}")
@@ -296,6 +303,12 @@ impl Workbench {
 
     pub fn toast_count(&self) -> usize {
         self.feedback.toasts.len()
+    }
+
+    pub fn status_message(&self) -> Option<String> {
+        let audio = self.audio_text();
+        visible_note(self.feedback.current_note(self.now), audio.as_ref())
+            .map(|(text, _)| text.to_owned())
     }
 
     pub fn report(&self) -> Option<(&str, &[String])> {
@@ -891,7 +904,7 @@ impl Workbench {
         let jobs = self.studio.jobs();
         let busy = self.busy_text(jobs);
         let audio = self.audio_text();
-        let note = self.feedback.current_note(self.now);
+        let note = visible_note(self.feedback.current_note(self.now), audio.as_ref());
         let primary = if mac { "Cmd" } else { "Ctrl" };
         let opening = self.opening.as_deref().filter(|_| jobs.opening);
         let view = ShellView {
