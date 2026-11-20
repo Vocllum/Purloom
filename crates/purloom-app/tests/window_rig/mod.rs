@@ -154,6 +154,15 @@ impl Window {
         self.frame(&[]);
     }
 
+    pub fn click_with(&mut self, at: Point, modifiers: Modifiers) {
+        self.frame(&[Event::PointerMoved(at)]);
+        self.frame(&[
+            Event::PointerPressed { at, modifiers },
+            Event::PointerReleased { at },
+        ]);
+        self.frame(&[]);
+    }
+
     pub fn double_click(&mut self, at: Point) {
         self.frame(&[Event::PointerMoved(at)]);
         let modifiers = Modifiers::default();
@@ -344,6 +353,11 @@ impl Window {
     }
 
     pub fn click_detail_tab(&mut self, label: &str) {
+        let at = self.detail_tab_point(label);
+        self.click(at);
+    }
+
+    pub fn detail_tab_point(&mut self, label: &str) -> Point {
         let layout = self.layout();
         let band = Rect::new(
             layout.pages.x + 12.0,
@@ -351,18 +365,122 @@ impl Window {
             layout.pages.width - 24.0,
             layout.pages.height - 7.0,
         );
-        let tabs = ["Clip", "Devices"];
+        let tabs = ["Clip", "Devices", "Automation"];
         let from_right = tabs.len() - 1 - tabs.iter().position(|tab| *tab == label).unwrap();
         let rest_right = band.right() - 84.0;
         let x = rest_right - 8.0 - from_right as f32 * (88.0 + 4.0) - 44.0;
-        self.click(Point::new(x, band.center().y));
+        Point::new(x, band.center().y)
     }
 
-    pub fn select_track_row(&mut self, row: usize) {
+    pub fn page_point(&mut self, index: usize) -> Point {
+        let pages = self.layout().pages;
+        let x = pages.x + purloom_ui::theme::SPACE_3 + 92.0 * index as f32 + 46.0;
+        Point::new(x, pages.center().y)
+    }
+
+    pub fn click_page(&mut self, index: usize) {
+        let at = self.page_point(index);
+        self.click(at);
+        self.frame(&[]);
+    }
+
+    fn launcher_row(&mut self, scene: u32) -> usize {
+        self.wb()
+            .launcher_rows()
+            .iter()
+            .position(|found| *found == scene)
+            .unwrap_or_else(|| panic!("scene {scene} is not shown"))
+    }
+
+    pub fn launcher_cell(&mut self, track: usize, scene: u32) -> Point {
+        let body = purloom_ui::views::launcher_body(self.layout().page);
+        let row = self.launcher_row(scene);
+        let scroll = self.wb().launcher_scroll();
+        purloom_ui::views::launcher_cell_rect(body, track, row, scroll).center()
+    }
+
+    pub fn launcher_scene_button(&mut self, scene: u32) -> Point {
+        let body = purloom_ui::views::launcher_body(self.layout().page);
+        let row = self.launcher_row(scene);
+        let scroll = self.wb().launcher_scroll();
+        purloom_ui::views::launcher_scene_rect(body, row, scroll).center()
+    }
+
+    pub fn launcher_scroll_lines(&mut self, lines: f32) {
+        let body = purloom_ui::views::launcher_body(self.layout().page);
+        let at = body.center();
+        self.frame(&[
+            Event::PointerMoved(at),
+            Event::Wheel {
+                at,
+                dx: 0.0,
+                dy: -lines,
+                modifiers: Modifiers::default(),
+            },
+        ]);
+        self.frame(&[]);
+    }
+
+    pub fn launcher_head(&mut self, track: usize, which: &str) -> Point {
+        let body = purloom_ui::views::launcher_body(self.layout().page);
+        let scroll = self.wb().launcher_scroll();
+        let (stop, arranger) = purloom_ui::views::launcher_head_buttons(body, track, scroll);
+        match which {
+            "stop" => stop.center(),
+            "arranger" => arranger.center(),
+            other => panic!("no launcher button {other}"),
+        }
+    }
+
+    pub fn right_click(&mut self, at: Point) {
+        self.frame(&[Event::PointerMoved(at)]);
+        self.frame(&[Event::ButtonPressed {
+            button: purloom_ui::Button::Secondary,
+            at,
+            modifiers: Modifiers::default(),
+        }]);
+        self.frame(&[Event::ButtonReleased {
+            button: purloom_ui::Button::Secondary,
+            at,
+        }]);
+        self.frame(&[]);
+    }
+
+    pub fn menu_row(&mut self, anchor: Point, index: usize) {
+        self.click(Point::new(
+            anchor.x + 40.0,
+            anchor.y + 9.0 + 24.0 * index as f32 + 12.0,
+        ));
+    }
+
+    pub fn strip_point(&mut self, row: usize, which: &str) -> Point {
+        let page = self.layout().page;
+        let devices = self.wb().mixer_strips()[row].devices.len();
+        let rect = purloom_ui::views::page_strip_rect(page, row, 0.0);
+        let g = purloom_ui::views::strip_geometry(rect, devices);
+        let target = match which {
+            "name" => g.name,
+            "mute" => g.mute,
+            "solo" => g.solo,
+            "arm" => g.arm,
+            "pan" => g.pan,
+            "fader" => g.fader,
+            "devices" => g.devices,
+            other => panic!("no strip control {other}"),
+        };
+        target.center()
+    }
+
+    pub fn track_header_point(&mut self, row: usize) -> Point {
         let layout = self.layout();
         let rows = purloom_ui::views::arrangement_layout(layout.page);
         let y = rows.rows.y + row as f32 * 72.0 + 8.0;
-        self.click(Point::new(rows.headers.x + 40.0, y));
+        Point::new(rows.headers.x + 40.0, y)
+    }
+
+    pub fn select_track_row(&mut self, row: usize) {
+        let at = self.track_header_point(row);
+        self.click(at);
     }
 
     pub fn open_devices(&mut self) {
@@ -370,6 +488,32 @@ impl Window {
         self.click_detail_tab("Devices");
         assert!(self.wb().devices_open(), "the Devices tab opened");
         self.frame(&[]);
+    }
+
+    pub fn open_automation(&mut self) {
+        self.select_track_row(0);
+        self.click_detail_tab("Automation");
+        assert!(self.wb().automation_open(), "the Automation tab opened");
+        self.frame(&[]);
+    }
+
+    pub fn automation_rects(&mut self) -> purloom_ui::views::AutomationLayout {
+        let body = self.device_body();
+        purloom_ui::views::automation_layout(body)
+    }
+
+    pub fn automation_target_point(&mut self, index: usize) -> Point {
+        let list = self.automation_rects().list;
+        Point::new(
+            list.x + 60.0,
+            list.y + purloom_ui::views::AUTOMATION_ROW * (index as f32 + 0.5),
+        )
+    }
+
+    pub fn automation_point_at(&mut self, tick: i64, unit: f32) -> Point {
+        let canvas = self.automation_rects().canvas;
+        let viewport = self.wb().automation_viewport();
+        purloom_ui::views::automation_point(canvas, viewport, tick, unit)
     }
 
     fn device_body(&mut self) -> Rect {
@@ -394,7 +538,7 @@ impl Window {
         self.frame(&[]);
     }
 
-    pub fn set_device_mode(&mut self, mode: &str) {
+    pub fn device_mode_point(&mut self, mode: &str) -> Point {
         let body = self.device_body();
         let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
         let slot = match mode {
@@ -404,7 +548,12 @@ impl Window {
             other => panic!("no device mode {other}"),
         };
         let x = tools.right() - 216.0 + 72.0 * slot + 36.0;
-        self.click(Point::new(x, tools.center().y));
+        Point::new(x, tools.center().y)
+    }
+
+    pub fn set_device_mode(&mut self, mode: &str) {
+        let at = self.device_mode_point(mode);
+        self.click(at);
         self.frame(&[]);
     }
 
@@ -475,6 +624,20 @@ impl Window {
             .position(|candidate| candidate.label == port)
             .unwrap_or_else(|| panic!("no port {port} on {name}"));
         purloom_ui::views::graph_port(rect, row, output)
+    }
+
+    pub fn sample_button(&mut self, index: usize, which: &str) -> Point {
+        let rect = self.graph_rect();
+        let nodes = self.wb().graph_nodes();
+        let inspector =
+            purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0)).inspector;
+        let right = inspector.right() - purloom_ui::theme::SPACE_3;
+        let row = inspector.y + 28.0 + purloom_ui::theme::SPACE_2 + 30.0 * index as f32 + 15.0;
+        match which {
+            "clear" => Point::new(right - 24.0, row),
+            "pick" => Point::new(right - 48.0 - 4.0 - 33.0, row),
+            other => panic!("no sample button {other}"),
+        }
     }
 
     pub fn inspector_knob(&mut self, control: usize) -> Point {

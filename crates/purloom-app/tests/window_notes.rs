@@ -228,3 +228,102 @@ fn notes_written_in_the_editor_sound_in_the_export() {
         .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
     assert!(peak > 0.05, "{peak}");
 }
+
+fn right_click(window: &mut Window, at: Point) {
+    window.frame(&[purloom_ui::Event::PointerMoved(at)]);
+    window.frame(&[purloom_ui::Event::ButtonPressed {
+        button: purloom_ui::Button::Secondary,
+        at,
+        modifiers: purloom_ui::Modifiers::default(),
+    }]);
+    window.frame(&[purloom_ui::Event::ButtonReleased {
+        button: purloom_ui::Button::Secondary,
+        at,
+    }]);
+    window.frame(&[]);
+}
+
+fn synth_window(tag: &str) -> (Window, TrackId) {
+    let mut window = Window::new(tag);
+    window.create_project("Clips");
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    window.frame(&[]);
+    (window, track)
+}
+
+#[test]
+fn the_empty_area_menu_adds_a_note_clip_on_that_track_opens_it_and_undo_removes_it() {
+    let (mut window, track) = synth_window("clip-add-context");
+    let layout = window.arrangement().layout;
+    let header = window.arrangement().headers[0].1;
+    let at = Point::new(layout.rows.x + 360.0, header.center().y);
+    let steps = window.wb().studio().history().undo_len();
+    right_click(&mut window, at);
+    window.click(Point::new(at.x + 40.0, at.y + 9.0 + 12.0));
+
+    let clips: Vec<_> = window
+        .wb()
+        .project()
+        .note_clips()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    let made = &clips[0];
+    assert_eq!(made.track, track);
+    assert_eq!(made.length.0, BAR);
+    assert!(made.notes().is_empty());
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+    assert_eq!(window.wb().selected_note_clips(), vec![made.id]);
+    assert_eq!(window.wb().detail(), Some(made.id));
+    assert!(window.wb().last_frame().unwrap().notes.is_some());
+    let viewport = window.wb().view_state().viewport;
+    let expected = viewport.px_to_tick(f64::from(at.x - layout.rows.x)) as i64;
+    assert!(
+        (made.start.0 - expected).abs() <= BAR / 2,
+        "{} near {expected}",
+        made.start.0
+    );
+
+    assert!(window.wb().undo().changed);
+    assert!(window.wb().project().note_clips().is_empty());
+    assert!(window.wb().redo().changed);
+    assert_eq!(window.wb().project().note_clips().len(), 1);
+}
+
+#[test]
+fn the_add_menu_command_puts_a_note_clip_at_the_start_marker_on_the_current_track() {
+    let (mut window, track) = synth_window("clip-add-menu");
+    window.select_track_row(0);
+    let steps = window.wb().studio().history().undo_len();
+    assert!(window.wb().run_menu_item("Add", "Note clip"));
+    window.frame(&[]);
+    let clips: Vec<_> = window
+        .wb()
+        .project()
+        .note_clips()
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].track, track);
+    assert_eq!(clips[0].start.0, 0);
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+    assert_eq!(window.wb().detail(), Some(clips[0].id));
+
+    let center = window.clip_center(clips[0].id);
+    window.double_click(center);
+    assert!(window.wb().last_frame().unwrap().notes.is_some());
+}
+
+#[test]
+fn adding_a_note_clip_without_any_track_says_why() {
+    let mut window = Window::new("clip-add-none");
+    window.create_project("Empty");
+    let toasts = window.wb().toast_count();
+    assert!(window.wb().run_menu_item("Add", "Note clip"));
+    window.frame(&[]);
+    assert!(window.wb().project().note_clips().is_empty());
+    assert!(window.wb().toast_count() > toasts);
+}

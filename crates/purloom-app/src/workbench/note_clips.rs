@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use purloom_core::{ClipId, Command, NewNote, NoteClip, Project, Tick, TrackId, MAX_TIME};
+use purloom_core::{Clip, ClipId, Command, NoteClip, Project, Tick, TrackId, MAX_TIME};
 use purloom_gfx::Point;
 use purloom_ui::timeline::snap;
 use purloom_ui::views::{
@@ -79,33 +79,23 @@ fn items_of(project: &Project, ids: &BTreeSet<ClipId>) -> Vec<Item> {
         .collect()
 }
 
-fn copy_commands(project: &Project, items: &[(TrackId, i64, &NoteClip)]) -> Vec<Command> {
-    let mut next = project.next_id();
-    let mut commands = Vec::new();
-    for (track, start, source) in items {
-        commands.push(Command::AddNoteClip {
+fn copy_commands(items: &[(TrackId, i64, &NoteClip)]) -> Vec<Command> {
+    items
+        .iter()
+        .map(|(track, start, source)| Command::DuplicateNoteClip {
+            id: source.id,
             track: *track,
             start: Tick(*start),
-            length: source.length,
-        });
-        let clip = ClipId(next);
-        next += 1;
-        let notes: Vec<NewNote> = source
-            .notes()
-            .iter()
-            .map(|note| NewNote {
-                start: note.start,
-                length: note.length,
-                key: note.key,
-                velocity: note.velocity,
-            })
-            .collect();
-        next += notes.len() as u64;
-        if !notes.is_empty() {
-            commands.push(Command::AddNotes { clip, notes });
-        }
-    }
-    commands
+        })
+        .collect()
+}
+
+fn created_note_clips(project: &Project, created: &[u64]) -> BTreeSet<ClipId> {
+    created
+        .iter()
+        .map(|id| ClipId(*id))
+        .filter(|id| project.note_clip(*id).is_some())
+        .collect()
 }
 
 impl NoteClips {
@@ -351,17 +341,10 @@ impl NoteClips {
             return Applied::default();
         };
         if copy {
-            let commands = copy_commands(studio.project(), &placed);
-            let before = studio.project().next_id();
+            let commands = copy_commands(&placed);
             let applied = studio.commit(Command::Batch(commands));
             if applied.changed {
-                let made: BTreeSet<ClipId> = studio
-                    .project()
-                    .note_clips()
-                    .range(ClipId(before)..)
-                    .map(|(id, _)| *id)
-                    .collect();
-                self.selection = made;
+                self.selection = created_note_clips(studio.project(), &applied.changes.created);
             }
             return applied;
         }
@@ -436,26 +419,108 @@ impl NoteClips {
         }
     }
 
-    pub(super) fn perform(&mut self, studio: &mut Studio, action: AppAction) -> Option<Applied> {
+    pub(super) fn marquee(
+        &mut self,
+        project: &Project,
+        ticks: (f64, f64),
+        rows: (usize, usize),
+        additive: bool,
+    ) {
+        let (low, high) = (ticks.0.min(ticks.1), ticks.0.max(ticks.1));
+        let tracks = project.tracks();
+        if low.is_nan() || high.is_nan() || low >= high || tracks.is_empty() {
+            return;
+        }
+        let first = rows.0.min(rows.1);
+        let last = rows.0.max(rows.1).min(tracks.len() - 1);
+        if first > last {
+            return;
+        }
+        let found: Vec<ClipId> = tracks[first..=last]
+            .iter()
+            .flat_map(|track| project.track_note_clips(track.id))
+            .filter(|clip| {
+                (clip.start.0 as f64) < high && (clip.start.0 + clip.length.0) as f64 > low
+            })
+            .map(|clip| clip.id)
+            .collect();
+        if additive {
+            self.selection.extend(found);
+        } else {
+            self.selection = found.into_iter().collect();
+        }
+    }
+
+    pub(super) fn select_all(&mut self, project: &Project) {
+        self.selection = project.note_clips().keys().copied().collect();
+    }
+
+    pub(super) fn perform(
+        &mut self,
+        studio: &mut Studio,
+        action: AppAction,
+        ctx: &ViewContext,
+    ) -> Option<Applied> {
+        match action {
+            AppAction::SelectAll => {
+                if studio.editor().selection().tracks.is_empty() {
+                    self.select_all(studio.project());
+                } else {
+                    self.clear();
+                }
+                return None;
+            }
+            AppAction::SelectClipPrev { extend: false }
+            | AppAction::SelectClipNext { extend: false }
+            | AppAction::SelectTrackAbove
+            | AppAction::SelectTrackBelow => {
+                self.clear();
+                return None;
+            }
+            AppAction::Escape => {
+                self.gesture = None;
+                self.clear();
+                return None;
+            }
+            _ => {}
+        }
         if self.selection.is_empty() {
             return None;
         }
         let project = studio.project();
         let chosen = items_of(project, &self.selection);
+        let audio: Vec<Clip> = studio
+            .editor()
+            .selection()
+            .clips
+            .iter()
+            .filter_map(|id| project.clips().get(id).copied())
+            .collect();
         match action {
             AppAction::DeleteSelection => {
-                let removals = chosen
+                let mut removals: Vec<Command> = audio
                     .iter()
-                    .map(|item| Command::RemoveNoteClip { id: item.clip.id })
+                    .map(|clip| Command::RemoveClip { id: clip.id })
                     .collect();
+                removals.extend(
+                    chosen
+                        .iter()
+                        .map(|item| Command::RemoveNoteClip { id: item.clip.id }),
+                );
                 self.selection.clear();
                 Some(studio.commit(Command::Batch(removals)))
             }
             AppAction::DuplicateSelection => {
-                let first = chosen.iter().map(|item| item.clip.start.0).min()?;
+                let audio_end = |clip: &Clip| project.clip_end(clip.id).map(|end| end.0);
+                let first = chosen
+                    .iter()
+                    .map(|item| item.clip.start.0)
+                    .chain(audio.iter().map(|clip| clip.start.0))
+                    .min()?;
                 let last = chosen
                     .iter()
                     .map(|item| item.clip.start.0 + item.clip.length.0)
+                    .chain(audio.iter().filter_map(audio_end))
                     .max()?;
                 let span = last - first;
                 if last + span > MAX_TIME {
@@ -472,23 +537,35 @@ impl NoteClips {
                         Some((track, item.clip.start.0 + span, &item.clip))
                     })
                     .collect();
-                let commands = copy_commands(project, &placed);
-                let before = project.next_id();
+                let mut commands = copy_commands(&placed);
+                commands.extend(audio.iter().map(|clip| Command::AddClip {
+                    track: clip.track,
+                    asset: clip.asset,
+                    start: Tick(clip.start.0 + span),
+                    source_offset: clip.source_offset,
+                    source_frames: clip.source_frames,
+                }));
+                let play = studio.editor().play_start();
                 let applied = studio.commit(Command::Batch(commands));
                 if applied.changed {
-                    let made = studio
-                        .project()
-                        .note_clips()
-                        .range(ClipId(before)..)
-                        .map(|(id, _)| *id)
+                    let project = studio.project();
+                    self.selection = created_note_clips(project, &applied.changes.created);
+                    let made: Vec<u64> = applied
+                        .changes
+                        .created
+                        .iter()
+                        .copied()
+                        .filter(|id| project.clips().contains_key(&ClipId(*id)))
                         .collect();
-                    self.selection = made;
+                    let mut modifiers = Modifiers::default();
+                    for (index, clip) in made.into_iter().enumerate() {
+                        modifiers.shift = index > 0;
+                        let click = ArrangementAction::ClickClip { clip, modifiers };
+                        studio.apply(click, *ctx);
+                    }
+                    studio.set_play_start(play.0 as f64);
                 }
                 Some(applied)
-            }
-            AppAction::Escape => {
-                self.selection.clear();
-                Some(Applied::default())
             }
             _ => None,
         }

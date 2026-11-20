@@ -7,8 +7,8 @@ use crate::theme::{
     SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_MIX,
 };
 use crate::views::{
-    DeviceAction, DevicesState, DevicesView, NoteAction, NotesOutput, NotesState, NotesView,
-    WaveLook,
+    AutomationAction, AutomationState, AutomationView, DeviceAction, DevicesState, DevicesView,
+    NoteAction, NotesOutput, NotesState, NotesView, WaveLook,
 };
 use crate::{Align, Icon, Ui, WidgetId};
 
@@ -43,6 +43,7 @@ pub enum DockBody<'a> {
     Audio(AudioBody<'a>),
     Notes(NotesView<'a>),
     Devices(DevicesView<'a>),
+    Automation(AutomationView<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +61,7 @@ pub enum DockAction {
     Expand,
     Notes(NoteAction),
     Devices(DeviceAction),
+    Automation(AutomationAction),
 }
 
 fn unit(value: f32) -> f32 {
@@ -77,6 +79,7 @@ impl Ui {
         view: &DockView,
         notes: &mut NotesState,
         devices: &mut DevicesState,
+        automation: &mut AutomationState,
     ) -> (Vec<DockAction>, Option<NotesOutput>) {
         let rect = tidy(rect);
         let mut actions = Vec::new();
@@ -119,6 +122,10 @@ impl Ui {
             DockBody::Devices(chain) => {
                 let moves = self.devices_panel(below, &chain, devices);
                 actions.extend(moves.into_iter().map(DockAction::Devices));
+            }
+            DockBody::Automation(lane) => {
+                let moves = self.automation_editor(below, &lane, automation);
+                actions.extend(moves.into_iter().map(DockAction::Automation));
             }
         }
         self.pop_clip();

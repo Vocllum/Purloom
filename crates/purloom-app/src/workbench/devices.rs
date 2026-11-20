@@ -26,6 +26,7 @@ pub(super) struct Devices {
     pub(super) mode: DeviceMode,
     gesture: Option<Addr>,
     abandoned: Option<Addr>,
+    sample: Option<(DeviceId, ParamKey)>,
     selection: Selection,
     model: Option<GraphModel>,
     layout_model: Option<LayoutModel>,
@@ -96,6 +97,12 @@ fn unit_text(definition: &ParameterDefinition, normalized: f64) -> String {
         Unit::Beats => format!("{plain:.2} beats"),
         Unit::Ratio | Unit::Unitless | Unit::Any => format!("{plain:.2}"),
     }
+}
+
+pub(super) fn value_text(studio: &Studio, addr: &Addr, value: f64) -> String {
+    let leaf = studio.project().resolve(addr);
+    let definition = leaf.as_ref().and_then(|leaf| definition_of(studio, leaf));
+    definition.map_or_else(|| format!("{value:.2}"), |found| unit_text(found, value))
 }
 
 fn definition_of(studio: &Studio, leaf: &Addr) -> Option<&'static ParameterDefinition> {
@@ -201,6 +208,7 @@ impl Devices {
             mode: DeviceMode::Panel,
             gesture: None,
             abandoned: None,
+            sample: None,
             selection: Selection::default(),
             model: None,
             layout_model: None,
@@ -234,6 +242,10 @@ impl Devices {
 
     pub(super) fn holding(&self) -> bool {
         self.gesture.is_some() || self.abandoned.is_some()
+    }
+
+    pub(super) fn take_sample(&mut self) -> Option<(DeviceId, ParamKey)> {
+        self.sample.take()
     }
 
     pub(super) fn take_request(&mut self) -> Option<SuiteRequest> {
@@ -550,6 +562,22 @@ impl Devices {
                 phase,
                 value,
             } => self.param(studio, model.param(control), phase, value),
+            GraphAction::PickSample(index) => {
+                if let (Some(node), Some(slot)) = (self.selection.node, model.sample_slot(index)) {
+                    self.sample = Some((node, slot));
+                }
+                Applied::default()
+            }
+            GraphAction::ClearSample(index) => {
+                let (Some(id), Some(slot)) = (self.selection.node, model.sample_slot(index)) else {
+                    return Applied::default();
+                };
+                studio.commit(Command::SetDeviceAsset {
+                    id,
+                    slot,
+                    asset: None,
+                })
+            }
             GraphAction::Expose(control) => {
                 let (Some(node), Some(addr)) = (self.selection.node, model.param(control)) else {
                     return Applied::default();

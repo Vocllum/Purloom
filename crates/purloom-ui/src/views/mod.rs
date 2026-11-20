@@ -1,9 +1,13 @@
 mod arrangement;
+mod automation;
 mod device_chain;
 mod devices;
 mod dialogs;
 mod graph;
+mod grip;
+mod launcher;
 mod layout;
+mod mixer;
 mod notes;
 mod shell;
 mod touch;
@@ -14,6 +18,10 @@ pub use arrangement::{
     NotesLook, TrackView, WaveLook, ZOOM_STEP,
 };
 pub use arrangement::{gain_text, header_name_rect, pan_text, ControlPhase, LoopGrab};
+pub use automation::{
+    automation_layout, automation_point, AutomationAction, AutomationLayout, AutomationState,
+    AutomationView, LaneLook, PointView, TargetView, AUTOMATION_ROW,
+};
 pub use device_chain::{
     ChainAction, ChainOutput, ChannelView, ComponentView, Control, DeviceChainView, DeviceView,
     Edit, ModulatorShape, ModulatorView, ParamView, Target,
@@ -28,11 +36,19 @@ pub use dialogs::{
 };
 pub use graph::{
     graph_geometry, graph_port, GraphAction, GraphGeometry, GraphState, GraphView, Inspector,
-    InspectorControl, NodeKind, NodeView, PortView, Signal, WireInspect, WireView,
+    InspectorControl, NodeKind, NodeView, PortView, SampleSlot, Signal, WireInspect, WireView,
+};
+pub use launcher::{
+    launcher_body, launcher_cell_rect, launcher_head_buttons, launcher_scene_rect, CellState,
+    LaunchCell, LaunchTrack, LauncherAction, LauncherState, LauncherView, SceneRow,
 };
 pub use layout::{
     auto_columns, layout_geometry, LayoutAction, LayoutGeometry, LayoutState, LayoutView, SlotView,
     SpareView, ToolbarButton, KNOB_CELL_HEIGHT, KNOB_CELL_WIDTH, MAX_COLUMNS, MAX_ROWS,
+};
+pub use mixer::{
+    fader_gain, fader_unit, mixer_strip_rect, page_strip_rect, strip_geometry, MixStrip,
+    MixerAction, MixerState, MixerView, StripGeometry,
 };
 pub use notes::{
     key_name, notes_layout, NoteAction, NoteLook, NotesLayout, NotesOutput, NotesState, NotesView,

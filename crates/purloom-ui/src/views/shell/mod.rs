@@ -14,7 +14,8 @@ use crate::theme::{
     STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{
-    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, DevicesState,
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, AutomationState,
+    DevicesState, LauncherAction, LauncherState, LauncherView, MixerAction, MixerState, MixerView,
     NotesOutput, NotesState,
 };
 use crate::{Align, Ui};
@@ -34,6 +35,8 @@ const MIN_DOCK_PAGE: f32 = 120.0;
 pub enum PageView<'a> {
     Start(StartView<'a>),
     Arrangement(&'a ArrangementView),
+    Mixer(&'a MixerView<'a>),
+    Launcher(&'a LauncherView<'a>),
     Detail(&'a DockView<'a>),
 }
 
@@ -55,6 +58,9 @@ pub struct ShellState {
     pub browser: BrowserState,
     pub notes: NotesState,
     pub devices: DevicesState,
+    pub automation: AutomationState,
+    pub mixer: MixerState,
+    pub launcher: LauncherState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +73,8 @@ pub enum ShellAction {
     Pages(PagesAction),
     Browser(BrowserAction),
     Dock(DockAction),
+    Mixer(MixerAction),
+    Launcher(LauncherAction),
     Status(StatusAction),
 }
 
@@ -178,15 +186,34 @@ impl Ui {
                 );
                 page_output = Some(output);
             }
+            PageView::Mixer(mixer) => {
+                let moves = self.mixer_page(layout.page, mixer, &mut state.mixer);
+                actions.extend(moves.into_iter().map(ShellAction::Mixer));
+            }
+            PageView::Launcher(launcher) => {
+                let moves = self.launcher_page(layout.page, launcher, &mut state.launcher);
+                actions.extend(moves.into_iter().map(ShellAction::Launcher));
+            }
             PageView::Detail(detail) => {
-                let (moves, shown) =
-                    self.dock(layout.page, detail, &mut state.notes, &mut state.devices);
+                let (moves, shown) = self.dock(
+                    layout.page,
+                    detail,
+                    &mut state.notes,
+                    &mut state.devices,
+                    &mut state.automation,
+                );
                 actions.extend(moves.into_iter().map(ShellAction::Dock));
                 notes_output = shown;
             }
         }
         if let (Some(dock), false) = (&view.dock, parts.full) {
-            let (moves, shown) = self.dock(layout.dock, dock, &mut state.notes, &mut state.devices);
+            let (moves, shown) = self.dock(
+                layout.dock,
+                dock,
+                &mut state.notes,
+                &mut state.devices,
+                &mut state.automation,
+            );
             actions.extend(moves.into_iter().map(ShellAction::Dock));
             notes_output = shown;
         }

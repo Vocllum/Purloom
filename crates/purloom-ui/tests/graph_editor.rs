@@ -81,6 +81,7 @@ impl Editor {
             epoch: 1,
             inspector: Inspector {
                 title: "Lowpass".to_owned(),
+                samples: Vec::new(),
                 controls: vec![
                     InspectorControl {
                         control: ControlView {
@@ -271,6 +272,7 @@ fn a_selected_wire_shows_its_amount_and_the_slider_drags_it() {
     let mut editor = Editor::new();
     editor.inspector = Inspector {
         title: "Connection".to_owned(),
+        samples: Vec::new(),
         controls: Vec::new(),
         wire: Some(WireInspect {
             from: "Osc Output".to_owned(),

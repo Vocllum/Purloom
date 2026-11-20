@@ -7,6 +7,7 @@ use crate::studio::Studio;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     App(A),
+    AddNoteClip,
     Quit,
     ToggleFollow,
     ToggleBrowser,
@@ -50,7 +51,10 @@ const EDIT: [Row; 8] = [
     row("Move track down", Command::App(A::MoveTrackDown), false),
 ];
 
-const ADD: [Row; 1] = [row("Audio track", Command::App(A::AddAudioTrack), false)];
+const ADD: [Row; 2] = [
+    row("Audio track", Command::App(A::AddAudioTrack), false),
+    row("Note clip", Command::AddNoteClip, false),
+];
 
 const VIEW: [Row; 9] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
@@ -145,6 +149,7 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
             studio.can(action) || toggles.notes_selected
         }
         Command::App(action) => studio.can(action),
+        Command::AddNoteClip => studio.is_open(),
         Command::Quit | Command::ToggleFollow | Command::ToggleBrowser => true,
     }
 }
@@ -171,6 +176,13 @@ pub(super) fn build(studio: &Studio, toggles: Toggles, mac: bool) -> Vec<MenuTit
         .collect()
 }
 
+pub(super) fn find(menu: &str, item: &str) -> Option<Command> {
+    let (_, rows) = MENUS.iter().find(|(label, _)| *label == menu)?;
+    rows.iter()
+        .find(|row| row.label == item)
+        .map(|row| row.command)
+}
+
 pub(super) fn command_at(menu: usize, item: usize) -> Option<Command> {
     MENUS.get(menu)?.1.get(item).map(|row| row.command)
 }
@@ -179,6 +191,8 @@ pub(super) fn command_at(menu: usize, item: usize) -> Option<Command> {
 pub(super) enum Pick {
     Command(Command),
     Rename(usize),
+    NoteClipAt { track: Option<usize>, tick: i64 },
+    Slot(super::launcher::SlotPick),
 }
 
 fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> MenuItem {
@@ -221,7 +235,14 @@ pub(super) fn context_items(
             action("Move down", A::MoveTrackDown, true),
             action("Delete track", A::DeleteSelection, false),
         ],
-        ContextTarget::Empty { .. } => vec![
+        ContextTarget::Empty { track, tick } => vec![
+            (
+                item("Add note clip here", studio.is_open(), None, false),
+                Pick::NoteClipAt {
+                    track,
+                    tick: tick.round().clamp(0.0, purloom_core::MAX_TIME as f64) as i64,
+                },
+            ),
             action("Add audio track", A::AddAudioTrack, false),
             action("Import audio\u{2026}", A::ImportAudio, false),
         ],

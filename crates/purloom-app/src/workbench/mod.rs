@@ -1,3 +1,4 @@
+mod automation;
 mod browser;
 mod chooser;
 mod devices;
@@ -5,7 +6,9 @@ mod dock;
 mod export;
 mod feedback;
 mod graph;
+mod launcher;
 mod menus;
+mod mixer;
 mod names;
 mod note_clips;
 mod notes;
@@ -18,18 +21,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    AssetId, AssetStatus, ClipId, Command, History, Project, Tempo, TempoMap, Tick, TrackId,
+    AssetId, AssetStatus, ClipId, Command, DeviceId, History, Project, Tempo, TempoMap, Tick,
+    TrackId, MAX_TIME,
 };
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
 use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
-    ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
-    ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView, DockAction, DockBody,
-    DockView, ExportAction, GraphView, LayoutView, NoteAction, NotesView, PageView, PagesAction,
-    PagesView, PanelGrid, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction,
-    StartView, StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
+    ArrangementAction, ArrangementOutput, AudioBody, AudioChip, AutomationAction, AutomationView,
+    BrowserView, ConfirmButton, ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView,
+    DockAction, DockBody, DockView, ExportAction, GraphView, LaneLook, LauncherAction,
+    LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction, NotesView, PageView,
+    PagesAction, PagesView, PanelGrid, ShellAction, ShellLayout, ShellParts, ShellState, ShellView,
+    StartAction, StartView, StatusAction, StatusView, StripView, Tone, TransportAction,
+    TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -144,6 +150,7 @@ pub struct Workbench {
     rename: TextField,
     dock: Option<ClipId>,
     tab: Option<Tab>,
+    page: Page,
     devices: devices::Devices,
     last_track: Option<TrackId>,
     full: bool,
@@ -151,8 +158,11 @@ pub struct Workbench {
     note_clips: note_clips::NoteClips,
     note_editor: notes::NoteEditor,
     suite_request: Option<devices::SuiteRequest>,
+    sample_request: Option<(DeviceId, purloom_core::ParamKey)>,
     focus_dock: bool,
     notes_width: f64,
+    automation: automation::Automation,
+    automation_width: f64,
     follow: bool,
     last_dir: Option<PathBuf>,
     hovering: usize,
@@ -250,6 +260,7 @@ impl Workbench {
             rename: TextField::default(),
             dock: None,
             tab: None,
+            page: Page::default(),
             devices: devices::Devices::new(),
             last_track: None,
             full: false,
@@ -257,8 +268,11 @@ impl Workbench {
             note_clips: note_clips::NoteClips::default(),
             note_editor: notes::NoteEditor::new(),
             suite_request: None,
+            sample_request: None,
             focus_dock: false,
             notes_width: 0.0,
+            automation: automation::Automation::new(),
+            automation_width: 0.0,
             follow: true,
             last_dir: None,
             hovering: 0,
@@ -405,6 +419,128 @@ impl Workbench {
 
     pub fn devices_open(&self) -> bool {
         self.tab == Some(Tab::Devices)
+    }
+
+    pub fn mixer_strips(&self) -> Vec<MixStrip> {
+        mixer::strips(&self.studio, &self.studio.editor().selection().tracks)
+    }
+
+    pub fn mixer_open(&self) -> bool {
+        self.page == Page::Mixer
+    }
+
+    pub fn launcher_open(&self) -> bool {
+        self.page == Page::Launcher
+    }
+
+    fn launcher_action(&mut self, action: LauncherAction) {
+        let grid = launcher::Grid::build(&self.studio);
+        self.touched += 1;
+        match action {
+            LauncherAction::Menu { track, scene, at } => {
+                self.open_slot_menu(&grid, (track, scene), at);
+            }
+            other => {
+                let applied = launcher::act(&mut self.studio, &grid, other);
+                self.after(applied);
+            }
+        }
+    }
+
+    pub fn launcher_rows(&self) -> Vec<u32> {
+        let grid = launcher::Grid::build(&self.studio);
+        grid.rows.iter().map(|row| row.scene).collect()
+    }
+
+    pub fn launcher_scroll(&self) -> (f32, f32) {
+        let state = &self.shell.launcher;
+        (state.horizontal.offset, state.vertical.offset)
+    }
+
+    fn open_slot_menu(&mut self, grid: &launcher::Grid, (track, scene): (u64, u32), at: Point) {
+        let Some(slot) = grid.slot(track, scene) else {
+            return;
+        };
+        let occupied = self.studio.project().launcher_slots().contains_key(&slot);
+        let selected = self.single_selected_clip();
+        let item = |label: &str, enabled: bool| MenuItem {
+            label: label.to_owned(),
+            shortcut: None,
+            enabled,
+            checked: None,
+            separator_after: false,
+        };
+        let items = vec![
+            item("Copy selected clip here", selected.is_some()),
+            item("Copy to arranger at the start marker", occupied),
+            item("Clear slot", occupied),
+        ];
+        let picks = vec![
+            Pick::Slot(launcher::SlotPick::CopyIn(
+                slot,
+                selected.unwrap_or(ClipId(0)),
+            )),
+            Pick::Slot(launcher::SlotPick::ToArranger(slot)),
+            Pick::Slot(launcher::SlotPick::Clear(slot)),
+        ];
+        let state = MenuState {
+            open: true,
+            anchor: Rect::new(at.x, at.y, 0.0, 0.0),
+            highlighted: None,
+        };
+        self.context = Some(ContextMenu {
+            state,
+            items,
+            picks,
+        });
+    }
+
+    fn slot_pick(&mut self, pick: launcher::SlotPick) {
+        let start = self.studio.editor().play_start();
+        let applied = launcher::pick(&mut self.studio, pick, start);
+        self.touched += 1;
+        self.after(applied);
+    }
+
+    fn mixer_action(&mut self, action: MixerAction, width: f64) {
+        match action {
+            MixerAction::Arm(row) => {
+                let Some(track) = mixer::track_at(self.studio.project(), row) else {
+                    return;
+                };
+                let next = (self.studio.armed_midi_track() != Some(track)).then_some(track);
+                let applied = self.studio.arm_midi(next);
+                self.touched += 1;
+                self.after(applied);
+            }
+            MixerAction::Devices(row) => {
+                let Some(track) = mixer::track_at(self.studio.project(), row) else {
+                    return;
+                };
+                self.select_track(track, width);
+                self.tab = Some(Tab::Devices);
+                self.page = Page::Arrange;
+                self.touched += 1;
+            }
+            other => {
+                if let Some(action) = mixer::arrangement_action(other) {
+                    self.arrange(action, width);
+                }
+            }
+        }
+    }
+
+    pub fn run_menu_item(&mut self, menu: &str, item: &str) -> bool {
+        let Some(command) = menus::find(menu, item) else {
+            return false;
+        };
+        let width = self
+            .last
+            .as_ref()
+            .and_then(|frame| frame.arrangement.as_ref())
+            .map_or(800.0, |found| f64::from(found.layout.rows.width));
+        self.run_menu(command, width);
+        true
     }
 
     pub fn device_gesture_active(&self) -> bool {
@@ -597,6 +733,11 @@ impl Workbench {
             self.cache.clear();
             self.dock = None;
             self.tab = None;
+            self.page = Page::default();
+            self.shell.mixer = purloom_ui::views::MixerState::default();
+            self.shell.launcher = purloom_ui::views::LauncherState::default();
+            self.shell.automation.release();
+            self.automation.reset();
             self.devices.reset();
             self.last_track = None;
             self.full = false;
@@ -744,6 +885,19 @@ impl Workbench {
             self.note_clips.clear();
         }
         let applied = self.apply(action, ctx);
+        if let ArrangementAction::Marquee {
+            tick_from,
+            tick_to,
+            row_from,
+            row_to,
+            modifiers,
+        } = action
+        {
+            let additive = modifiers.shift || modifiers.primary_for(ctx.mac);
+            let project = self.studio.project();
+            self.note_clips
+                .marquee(project, (tick_from, tick_to), (row_from, row_to), additive);
+        }
         self.after(applied);
         if let Some((target, at)) = self.studio.take_context_menu() {
             self.open_context(target, at);
@@ -822,7 +976,7 @@ impl Workbench {
     }
 
     fn run(&mut self, action: AppAction, width: f64) {
-        if let Some(applied) = self.note_keys(action) {
+        if let Some(applied) = self.note_keys(action, width) {
             self.touched += 1;
             self.after(applied);
             return;
@@ -830,6 +984,57 @@ impl Workbench {
         let ctx = self.context(width);
         let applied = self.perform(action, ctx);
         self.after(applied);
+    }
+
+    fn add_note_clip(&mut self, track: Option<TrackId>, start: i64, width: f64) {
+        let project = self.studio.project();
+        let instrument = project
+            .tracks()
+            .iter()
+            .find(|candidate| notes::has_instrument(project, candidate.id))
+            .map(|found| found.id);
+        let first = project.tracks().first().map(|found| found.id);
+        let chosen = track
+            .or_else(|| self.current_track())
+            .or(instrument)
+            .or(first);
+        let Some(track) = chosen else {
+            self.feedback.note(
+                "Add a track before adding a note clip.",
+                Tone::Warning,
+                self.now,
+            );
+            return;
+        };
+        let env = self.note_env();
+        let at = Tick(start.clamp(0, MAX_TIME));
+        let meter = project.meter_map().meter_at(at);
+        let step = env
+            .grid
+            .effective(meter.beat().0, meter.bar().0, self.view.viewport.scale);
+        let begin = purloom_ui::timeline::snap(at.0, step, &[], env.snap, false).clamp(0, MAX_TIME);
+        let length = Tick(meter.bar().0.max(1).min(MAX_TIME - begin).max(1));
+        let applied = self.studio.commit(Command::AddNoteClip {
+            track,
+            start: Tick(begin),
+            length,
+        });
+        self.touched += 1;
+        let created = applied
+            .changes
+            .created
+            .first()
+            .copied()
+            .filter(|_| applied.changed);
+        self.after(applied);
+        let Some(id) = created.map(ClipId) else {
+            return;
+        };
+        self.select_track(track, width);
+        self.note_clips.selection = std::collections::BTreeSet::from([id]);
+        self.dock = Some(id);
+        self.tab = Some(Tab::Clip);
+        self.open_subject();
     }
 
     fn note_env(&self) -> notes::Env {
@@ -872,8 +1077,42 @@ impl Workbench {
         if let Some(request) = self.devices.take_request() {
             self.begin_suite(request);
         }
+        if let Some(target) = self.devices.take_sample() {
+            self.begin_sample(target);
+        }
         self.after(applied);
         self.after(flushed);
+    }
+
+    fn import_sample(
+        &mut self,
+        device: DeviceId,
+        slot: purloom_core::ParamKey,
+        files: Vec<PathBuf>,
+    ) {
+        let Some(file) = files.into_iter().next() else {
+            return;
+        };
+        let generation = self.studio.generation();
+        match self
+            .studio
+            .begin_device_asset_import(generation, device, slot)
+        {
+            Ok(token) => {
+                let applied = self.studio.import_device_asset(token, file);
+                self.after(applied);
+            }
+            Err(text) => self
+                .feedback
+                .note(&display_text(&text), Tone::Warning, self.now),
+        }
+    }
+
+    fn begin_sample(&mut self, target: (DeviceId, purloom_core::ParamKey)) {
+        let folder = self.studio.folder().map(Path::to_path_buf);
+        let dir = start_directory(self.last_dir.as_deref().or(folder.as_deref()));
+        self.sample_request = Some(target);
+        self.push_chooser(Purpose::ImportAudio, &dir, "");
     }
 
     fn begin_suite(&mut self, request: devices::SuiteRequest) {
@@ -899,14 +1138,24 @@ impl Workbench {
         self.push_chooser(purpose, &dir, &name);
     }
 
-    fn note_keys(&mut self, action: AppAction) -> Option<Applied> {
+    fn note_keys(&mut self, action: AppAction, width: f64) -> Option<Applied> {
+        if self.focus_dock
+            && self.tab == Some(Tab::Automation)
+            && action == AppAction::DeleteSelection
+        {
+            let track = self.current_track();
+            if let Some(applied) = self.automation.key_delete(&mut self.studio, track) {
+                return Some(applied);
+            }
+        }
         if self.focus_dock && self.dock_is_notes() {
             let env = self.note_env();
             if let Some(applied) = self.note_editor.key(&mut self.studio, action, &env) {
                 return Some(applied);
             }
         }
-        self.note_clips.perform(&mut self.studio, action)
+        let ctx = self.context(width);
+        self.note_clips.perform(&mut self.studio, action, &ctx)
     }
 
     fn notes_action(&mut self, action: NoteAction) {
@@ -928,6 +1177,10 @@ impl Workbench {
     fn run_menu(&mut self, command: Menu, width: f64) {
         match command {
             Menu::App(action) => self.run(action, width),
+            Menu::AddNoteClip => {
+                let start = self.studio.editor().play_start().0;
+                self.add_note_clip(None, start, width);
+            }
             Menu::Quit => {
                 let _ = self.request_close();
             }
@@ -1016,7 +1269,10 @@ impl Workbench {
                 self.note_editor.close();
                 self.touched += 1;
             }
+            ShellAction::Mixer(action) => self.mixer_action(action, width),
+            ShellAction::Launcher(action) => self.launcher_action(action),
             ShellAction::Dock(DockAction::Notes(action)) => self.notes_action(action),
+            ShellAction::Dock(DockAction::Automation(action)) => self.automation_action(action),
             ShellAction::Dock(DockAction::Devices(action)) => self.devices_action(action),
             ShellAction::Dock(DockAction::Expand) => {
                 self.full = !self.full;
@@ -1028,9 +1284,20 @@ impl Workbench {
 
     fn pages(&mut self, action: PagesAction) {
         match action {
-            PagesAction::Page(_) => {}
+            PagesAction::Page(index) => {
+                self.page = match index {
+                    1 => Page::Mixer,
+                    2 => Page::Launcher,
+                    _ => Page::Arrange,
+                };
+                self.touched += 1;
+            }
             PagesAction::Detail(index) => {
-                let wanted = if index == 0 { Tab::Clip } else { Tab::Devices };
+                let wanted = match index {
+                    0 => Tab::Clip,
+                    1 => Tab::Devices,
+                    _ => Tab::Automation,
+                };
                 if self.tab == Some(wanted) {
                     self.tab = None;
                     self.full = false;
@@ -1046,7 +1313,7 @@ impl Workbench {
                         self.open_subject();
                     }
                 } else if self.current_track().is_some() {
-                    self.tab = Some(Tab::Devices);
+                    self.tab = Some(wanted);
                 }
                 self.touched += 1;
             }
@@ -1129,7 +1396,7 @@ impl Workbench {
     }
 
     fn dock_height(&self) -> f32 {
-        if self.dock_is_notes() || self.tab == Some(Tab::Devices) {
+        if self.dock_is_notes() || matches!(self.tab, Some(Tab::Devices | Tab::Automation)) {
             DOCK_TALL
         } else {
             DOCK_HEIGHT
@@ -1185,6 +1452,10 @@ impl Workbench {
         if !(open && room && self.tab == Some(Tab::Devices)) {
             self.devices.abandon();
             self.shell.devices.release();
+        }
+        if !(open && room && self.tab == Some(Tab::Automation)) {
+            self.shell.automation.release();
+            self.automation.release();
         }
         let flushed = self.devices.flush(&mut self.studio);
         if flushed.changed {
@@ -1326,6 +1597,8 @@ impl Workbench {
             .filter(|id| self.studio.project().note_clip(*id).is_some())
             .and_then(|id| self.note_dock(id, &layout, full));
         let device_dock = (self.tab == Some(Tab::Devices)).then(|| self.device_dock());
+        let automation_dock =
+            (self.tab == Some(Tab::Automation)).then(|| self.automation_dock(&layout, full));
         let dock = {
             let mut waves = Waves {
                 studio: &self.studio,
@@ -1378,6 +1651,11 @@ impl Workbench {
                 active: self.tab == Some(Tab::Devices),
                 enabled: self.current_track().is_some(),
             },
+            DetailTab {
+                label: "Automation",
+                active: self.tab == Some(Tab::Automation),
+                enabled: self.current_track().is_some(),
+            },
         ];
         let selected_track = self.single_selected_track();
         let track_name = selected_track.and_then(|id| {
@@ -1420,43 +1698,86 @@ impl Workbench {
                 height: DOCK_TALL,
                 expanded: full,
             }),
-            (None, None) => device_dock.as_ref().map(|data| DockView {
-                title: &data.title,
-                color: data.color,
-                body: DockBody::Devices(DevicesView {
-                    mode: data.shown.mode,
-                    graph: data.shown.graph.as_ref().map(|model| GraphView {
-                        nodes: &model.nodes,
-                        wires: &model.wires,
-                        inspector: &model.inspector,
-                        catalogue: &model.catalogue,
-                        epoch: model.epoch,
-                    }),
-                    layout: data.shown.layout.as_ref().map(|model| LayoutView {
-                        slots: &model.slots,
-                        spare: &model.spare,
-                        has_panel: model.has_panel,
-                        columns: model.columns,
-                        editable: model.editable,
-                    }),
-                    grid: data.shown.grid.as_ref().map(|(columns, cells)| PanelGrid {
-                        columns: *columns,
-                        cells,
-                    }),
-                    can_edit: data.shown.can_edit,
+            (None, None) => device_dock
+                .as_ref()
+                .map(|data| DockView {
+                    title: &data.title,
                     color: data.color,
-                    chain: &data.shown.chain,
-                    name: &data.shown.name,
-                    enabled: data.shown.enabled,
-                    position: data.shown.position,
-                    controls: &data.shown.controls,
-                    presets: &data.shown.presets,
-                    empty: data.shown.empty.as_deref(),
+                    body: DockBody::Devices(DevicesView {
+                        mode: data.shown.mode,
+                        graph: data.shown.graph.as_ref().map(|model| GraphView {
+                            nodes: &model.nodes,
+                            wires: &model.wires,
+                            inspector: &model.inspector,
+                            catalogue: &model.catalogue,
+                            epoch: model.epoch,
+                        }),
+                        layout: data.shown.layout.as_ref().map(|model| LayoutView {
+                            slots: &model.slots,
+                            spare: &model.spare,
+                            has_panel: model.has_panel,
+                            columns: model.columns,
+                            editable: model.editable,
+                        }),
+                        grid: data.shown.grid.as_ref().map(|(columns, cells)| PanelGrid {
+                            columns: *columns,
+                            cells,
+                        }),
+                        can_edit: data.shown.can_edit,
+                        color: data.color,
+                        chain: &data.shown.chain,
+                        name: &data.shown.name,
+                        enabled: data.shown.enabled,
+                        position: data.shown.position,
+                        controls: &data.shown.controls,
+                        presets: &data.shown.presets,
+                        empty: data.shown.empty.as_deref(),
+                    }),
+                    height: DOCK_TALL,
+                    expanded: full,
+                })
+                .or_else(|| {
+                    automation_dock.as_ref().map(|data| DockView {
+                        title: &data.title,
+                        color: data.color,
+                        body: DockBody::Automation(AutomationView {
+                            targets: &data.shown.targets,
+                            lane: data.shown.lane.then_some(LaneLook {
+                                points: &data.shown.points,
+                                base_unit: data.shown.base_unit,
+                                base_text: &data.shown.base_text,
+                                top: &data.shown.top,
+                                bottom: &data.shown.bottom,
+                            }),
+                            viewport: self.automation.viewport,
+                            content_ticks: data.content,
+                            meters: &data.meters,
+                            grid_step: data.step,
+                            playhead: self.playhead(),
+                            color: data.color,
+                        }),
+                        height: DOCK_TALL,
+                        expanded: full,
+                    })
                 }),
-                height: DOCK_TALL,
-                expanded: full,
-            }),
         };
+        let strips = self.mixer_strips();
+        let mixer_view = MixerView {
+            strips: &strips,
+            master: self.studio.audio().map(|_| self.feedback.meter.levels()),
+        };
+        let grid =
+            (open && self.page == Page::Launcher).then(|| launcher::Grid::build(&self.studio));
+        let hint = self
+            .studio
+            .audio()
+            .is_none()
+            .then_some("Audio is not running, so clips cannot be launched.");
+        let launcher_view = grid.as_ref().map(|grid| LauncherView {
+            tracks: &grid.tracks,
+            rows: &grid.rows,
+            hint,
+        });
         let view = ShellView {
             strip: StripView {
                 menus: &menus,
@@ -1465,6 +1786,12 @@ impl Workbench {
             },
             page: if let (true, Some(detail)) = (full, dock_view.as_ref()) {
                 PageView::Detail(detail)
+            } else if open && self.page == Page::Mixer {
+                PageView::Mixer(&mixer_view)
+            } else if let (true, Some(launcher_view)) =
+                (open && self.page == Page::Launcher, launcher_view.as_ref())
+            {
+                PageView::Launcher(launcher_view)
             } else if open {
                 PageView::Arrangement(&arrangement)
             } else {
@@ -1488,8 +1815,12 @@ impl Workbench {
                 level_db: self.studio.audio().map(|_| self.feedback.meter.levels()),
             }),
             pages: open.then_some(PagesView {
-                pages: &["Arrange"],
-                current: 0,
+                pages: &["Arrange", "Mixer", "Launcher"],
+                current: match self.page {
+                    Page::Arrange => 0,
+                    Page::Mixer => 1,
+                    Page::Launcher => 2,
+                },
                 details: &details,
                 browser: self.browser.open,
             }),
@@ -1545,6 +1876,99 @@ impl Workbench {
             color,
             shown: self.devices.shown(&self.studio, track),
         }
+    }
+
+    fn automation_dock(&mut self, layout: &ShellLayout, full: bool) -> AutomationDock {
+        let room = if full { layout.page } else { layout.dock };
+        let canvas = purloom_ui::views::automation_layout(dock_body(room)).canvas;
+        self.automation_width = f64::from(canvas.width);
+        let track = self.current_track();
+        self.automation.sync(&self.studio, track);
+        let far = automation::Automation::far_tick(&self.studio, track);
+        let project = self.studio.project();
+        let content = automation::Automation::content(project, far);
+        self.automation.fit(content, self.automation_width);
+        let (title, color) = track
+            .and_then(|id| {
+                let found = project
+                    .tracks()
+                    .iter()
+                    .find(|candidate| candidate.id == id)?;
+                Some((
+                    format!("Automation - {}", names::track_name(&found.name)),
+                    track_color(id),
+                ))
+            })
+            .unwrap_or_else(|| ("Automation".to_owned(), purloom_ui::theme::TRACK_MASTER));
+        let meter = left_meter(project, self.automation.viewport);
+        let step = self.view.grid.effective(
+            meter.beat().0,
+            meter.bar().0,
+            self.automation.viewport.scale,
+        );
+        AutomationDock {
+            title,
+            color,
+            shown: self.automation.shown(&self.studio, track),
+            meters: meters_for_ui(project.meter_map()),
+            step,
+            content,
+        }
+    }
+
+    fn automation_env(&self) -> automation::Env {
+        automation::Env {
+            snap: self.studio.editor().snap,
+            grid: self.view.grid,
+            width: self.automation_width,
+            content: automation::Automation::content(
+                self.studio.project(),
+                automation::Automation::far_tick(&self.studio, self.current_track()),
+            ),
+        }
+    }
+
+    fn automation_action(&mut self, action: AutomationAction) {
+        let env = self.automation_env();
+        let track = self.current_track();
+        let applied = self.automation.act(&mut self.studio, track, action, &env);
+        self.touched += 1;
+        self.after(applied);
+    }
+
+    pub fn automation_pick(&mut self, index: usize) {
+        self.automation_action(AutomationAction::Target(index));
+    }
+
+    pub fn automation_content(&self) -> f64 {
+        let far = automation::Automation::far_tick(&self.studio, self.current_track());
+        automation::Automation::content(self.studio.project(), far)
+    }
+
+    pub fn automation_viewport(&self) -> purloom_ui::timeline::Viewport {
+        self.automation.viewport
+    }
+
+    pub fn automation_open(&self) -> bool {
+        self.tab == Some(Tab::Automation)
+    }
+
+    pub fn automation_points(&self) -> Vec<(i64, f32)> {
+        let shown = self.automation.shown(&self.studio, self.current_track());
+        shown
+            .points
+            .iter()
+            .map(|point| (point.tick, point.unit))
+            .collect()
+    }
+
+    pub fn automation_targets(&self) -> Vec<(String, bool, bool)> {
+        let shown = self.automation.shown(&self.studio, self.current_track());
+        shown
+            .targets
+            .iter()
+            .map(|target| (target.name.clone(), target.automated, target.selected))
+            .collect()
     }
 
     fn note_dock(&mut self, id: ClipId, layout: &ShellLayout, full: bool) -> Option<NoteDock> {
@@ -1718,6 +2142,12 @@ impl Workbench {
                 Some(Pick::Rename(row)) => {
                     self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
                 }
+                Some(Pick::Slot(slot)) => self.slot_pick(*slot),
+                Some(Pick::NoteClipAt { track, tick }) => {
+                    let row = track.and_then(|row| self.studio.project().tracks().get(row));
+                    let track = row.map(|found| found.id);
+                    self.add_note_clip(track, *tick, width);
+                }
                 None => {}
             }
             return;
@@ -1789,6 +2219,7 @@ impl Workbench {
                     None | Some(Outcome::Stay) => self.overlays.push(Overlay::Chooser(chooser)),
                     Some(Outcome::Cancel) => {
                         self.suite_request = None;
+                        self.sample_request = None;
                         self.touched += 1;
                     }
                     Some(Outcome::Done(chosen)) => {
@@ -1835,9 +2266,12 @@ impl Workbench {
                 self.request(Request::New { folder });
             }
             Chosen::OpenProject(folder) => self.open_in_background(folder),
-            Chosen::Files(files) => {
-                self.request(Request::Import { files });
-            }
+            Chosen::Files(files) => match self.sample_request.take() {
+                Some((device, slot)) => self.import_sample(device, slot, files),
+                None => {
+                    self.request(Request::Import { files });
+                }
+            },
             Chosen::Target(path) => {
                 if let Some(Overlay::Export(draft)) = self.overlays.last_mut() {
                     draft.set_path(&path);
@@ -1911,12 +2345,30 @@ impl Workbench {
 enum Tab {
     Clip,
     Devices,
+    Automation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Arrange,
+    Mixer,
+    Launcher,
 }
 
 struct DeviceDock {
     title: String,
     color: purloom_gfx::Color,
     shown: devices::Shown,
+}
+
+struct AutomationDock {
+    title: String,
+    color: purloom_gfx::Color,
+    shown: automation::Shown,
+    meters: Vec<purloom_ui::timeline::MeterEntry>,
+    step: i64,
+    content: f64,
 }
 
 struct NoteDock {

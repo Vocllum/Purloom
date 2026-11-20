@@ -22,6 +22,9 @@ const DISCONNECT: WidgetId = GRAPH.child(5);
 const AMOUNT: WidgetId = GRAPH.child(6);
 const KNOB: u64 = 1_000;
 const EXPOSE: u64 = 2_000;
+const PICK: u64 = 3_000;
+const CLEAR: u64 = 4_000;
+const SAMPLE_ROW: f32 = 30.0;
 
 const NODE_WIDTH: f32 = 150.0;
 const HEADER: f32 = 22.0;
@@ -95,9 +98,16 @@ pub struct WireInspect {
     pub amount: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleSlot {
+    pub label: String,
+    pub file: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inspector {
     pub title: String,
+    pub samples: Vec<SampleSlot>,
     pub controls: Vec<InspectorControl>,
     pub wire: Option<WireInspect>,
     pub can_remove: bool,
@@ -134,6 +144,8 @@ pub enum GraphAction {
         value: f32,
     },
     Expose(usize),
+    PickSample(usize),
+    ClearSample(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -841,6 +853,77 @@ impl Ui {
         self.label(text, &shown, TEXT_12.mono(), TEXT_PRIMARY, Align::Start);
     }
 
+    fn sample_slots(
+        &mut self,
+        body: Rect,
+        view: &GraphView,
+        actions: &mut Vec<GraphAction>,
+    ) -> Rect {
+        let samples = &view.inspector.samples;
+        if samples.is_empty() {
+            return body;
+        }
+        let height = (samples.len() as f32 * SAMPLE_ROW).min(body.height);
+        let (rows, rest) = split_top(body, height);
+        self.push_clip(rows);
+        for (index, sample) in samples.iter().enumerate() {
+            let row = Rect::new(
+                rows.x,
+                rows.y + index as f32 * SAMPLE_ROW,
+                rows.width,
+                SAMPLE_ROW,
+            );
+            let (clear, rest) = split_right(row, 48.0);
+            let (pick, rest) = split_right(
+                Rect::new(rest.x, rest.y, (rest.width - SPACE_1).max(0.0), rest.height),
+                66.0,
+            );
+            let name = sample.file.as_deref().unwrap_or("empty");
+            let ink = if sample.file.is_some() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let text = format!("{}: {}", sample.label, name);
+            self.label(rest, &text, TEXT_11, ink, Align::Start);
+            if self
+                .action_button(
+                    GRAPH.child(PICK + index as u64),
+                    inset(pick, 0.0, 2.0),
+                    "Choose...",
+                    ButtonKind::Plain,
+                    true,
+                )
+                .clicked
+            {
+                actions.push(GraphAction::PickSample(index));
+            }
+            if self
+                .action_button(
+                    GRAPH.child(CLEAR + index as u64),
+                    inset(
+                        Rect::new(
+                            clear.x + SPACE_1,
+                            clear.y,
+                            clear.width - SPACE_1,
+                            clear.height,
+                        ),
+                        0.0,
+                        2.0,
+                    ),
+                    "Clear",
+                    ButtonKind::Plain,
+                    sample.file.is_some(),
+                )
+                .clicked
+            {
+                actions.push(GraphAction::ClearSample(index));
+            }
+        }
+        self.pop_clip();
+        inset(rest, 0.0, SPACE_1)
+    }
+
     fn node_controls(
         &mut self,
         body: Rect,
@@ -848,14 +931,17 @@ impl Ui {
         state: &mut GraphState,
         actions: &mut Vec<GraphAction>,
     ) {
+        let body = self.sample_slots(body, view, actions);
         if view.inspector.controls.is_empty() {
-            self.label(
-                body,
-                "Select a module to edit its parameters",
-                TEXT_12,
-                TEXT_MUTED,
-                Align::Center,
-            );
+            if view.inspector.samples.is_empty() {
+                self.label(
+                    body,
+                    "Select a module to edit its parameters",
+                    TEXT_12,
+                    TEXT_MUTED,
+                    Align::Center,
+                );
+            }
             return;
         }
         let per_row = ((body.width / KNOB_WIDTH).floor() as usize).max(1);

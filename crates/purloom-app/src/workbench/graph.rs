@@ -8,13 +8,13 @@ use purloom_core::{
 };
 use purloom_devices::{Dir, Domain};
 use purloom_ui::views::{
-    ControlView, Inspector, InspectorControl, LayoutAction, NodeKind, NodeView, PortView, Signal,
-    SlotView, SpareView, WireInspect, WireView,
+    ControlView, Inspector, InspectorControl, LayoutAction, NodeKind, NodeView, PortView,
+    SampleSlot, Signal, SlotView, SpareView, WireInspect, WireView,
 };
 use purloom_ui::MenuItem;
 
 use super::devices::{control_view, device_name};
-use super::names::display_text;
+use super::names::{asset_name, display_text};
 use super::panel_grid::{self, Cell, Goal, Refusal, Stored};
 use crate::studio::{BrowserId, Studio};
 
@@ -47,6 +47,7 @@ pub(super) struct GraphModel {
     wire_ids: Vec<WireId>,
     choices: Vec<Option<Choice>>,
     params: Vec<Option<Addr>>,
+    sample_slots: Vec<ParamKey>,
 }
 
 #[derive(Default)]
@@ -399,6 +400,7 @@ impl GraphModel {
             wire_ids,
             choices: Vec::new(),
             params: Vec::new(),
+            sample_slots: Vec::new(),
         };
         model.inspect(studio, owner, suite, selection);
         model.catalogue(studio);
@@ -423,6 +425,7 @@ impl GraphModel {
             let amount = selection.amount.unwrap_or(shown.amount);
             self.inspector = Inspector {
                 title: "Connection".to_owned(),
+                samples: Vec::new(),
                 controls: Vec::new(),
                 wire: Some(WireInspect {
                     from: name(shown.from, true),
@@ -432,6 +435,7 @@ impl GraphModel {
                 can_remove: false,
             };
             self.params = Vec::new();
+            self.sample_slots = Vec::new();
             return;
         }
         let node = selection
@@ -440,11 +444,13 @@ impl GraphModel {
         let Some(node) = node else {
             self.inspector = Inspector {
                 title: "Select a module".to_owned(),
+                samples: Vec::new(),
                 controls: Vec::new(),
                 wire: None,
                 can_remove: false,
             };
             self.params = Vec::new();
+            self.sample_slots = Vec::new();
             return;
         };
         let mut controls = Vec::new();
@@ -459,8 +465,11 @@ impl GraphModel {
             });
             params.push(Some(addr));
         }
+        let (samples, slots) = sample_slots(studio, node);
+        self.sample_slots = slots;
         self.inspector = Inspector {
             title: device_name(node),
+            samples,
             controls,
             wire: None,
             can_remove: true,
@@ -508,6 +517,10 @@ impl GraphModel {
             Slot::Node(id) => Some(*id),
             _ => None,
         }
+    }
+
+    pub(super) fn sample_slot(&self, index: usize) -> Option<ParamKey> {
+        self.sample_slots.get(index).cloned()
     }
 
     pub(super) fn param(&self, control: usize) -> Option<Addr> {
@@ -566,6 +579,29 @@ fn unique_key(suite: &Suite, wanted: &ParamKey) -> ParamKey {
             (!taken.contains(candidate.as_str())).then_some(candidate)
         })
         .unwrap_or_else(|| wanted.clone())
+}
+
+fn sample_slots(studio: &Studio, node: &Device) -> (Vec<SampleSlot>, Vec<ParamKey>) {
+    let Some(module) = studio.graph_module(node.kind.as_str(), node.module_version) else {
+        return (Vec::new(), Vec::new());
+    };
+    module
+        .asset_slots
+        .iter()
+        .filter_map(|name| {
+            let key = ParamKey::new(*name).ok()?;
+            let file = node
+                .assets
+                .get(&key)
+                .and_then(|id| studio.project().assets().get(id))
+                .map(|asset| asset_name(&asset.rel_path));
+            let shown = SampleSlot {
+                label: display_text(name),
+                file,
+            };
+            Some((shown, key))
+        })
+        .unzip()
 }
 
 pub(super) fn expose(
