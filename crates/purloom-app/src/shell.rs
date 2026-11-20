@@ -18,9 +18,10 @@ use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, x
 use crate::shell_events::{KeyInput, Translator};
 use crate::studio::Services;
 use crate::window::WindowArgs;
-use crate::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 
 const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
+const WINDOW_WIDTH: u32 = 1_280;
+const WINDOW_HEIGHT: u32 = 720;
 const MIN_WIDTH: u32 = 640;
 const MIN_HEIGHT: u32 = 400;
 
@@ -196,7 +197,7 @@ impl ApplicationHandler<UserEvent> for Shell {
         self.title = self.content.title();
         let attributes = Window::default_attributes()
             .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT))
+            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let created = event_loop
             .create_window(attributes)

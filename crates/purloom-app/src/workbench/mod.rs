@@ -413,6 +413,11 @@ impl Workbench {
         std::mem::take(&mut self.handed)
     }
 
+    pub fn cancel_export(&mut self) {
+        self.studio.cancel_export();
+        self.touched += 1;
+    }
+
     pub fn open_in_background(&mut self, folder: PathBuf) {
         self.opening = Some(folder_name(&folder));
         self.remember(&folder);
@@ -722,7 +727,7 @@ impl Workbench {
                 self.dock = None;
                 self.touched += 1;
             }
-            ShellAction::Status(StatusAction::CancelJob) => self.studio.cancel_export(),
+            ShellAction::Status(StatusAction::CancelJob) => self.cancel_export(),
         }
     }
 
