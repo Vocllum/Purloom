@@ -345,6 +345,7 @@ impl Studio {
             Act::Ask(_) => Vec::new(),
             Act::Exit => {
                 self.stop_export();
+                self.set_midi_arm(None);
                 self.exec.exit = true;
                 self.exec.held.clear();
                 Vec::new()

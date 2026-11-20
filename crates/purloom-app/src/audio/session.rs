@@ -1,3 +1,4 @@
+mod midi_arm;
 mod tables;
 mod worker;
 
@@ -9,14 +10,15 @@ use std::sync::Arc;
 
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
-    Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
+    host_with_midi, negotiate, BusMix, Choice, Clock, DriverEvent, EngineConfig, EngineError,
+    HostControl, Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
-use super::banks::{Accepted, Banks, Built, Fixes};
+use super::banks::{Accepted, Banks, Built, MixUpdates};
 use super::selector::DeviceSelector;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
+pub use midi_arm::MidiRouting;
 use tables::Tables;
 pub(crate) use tables::{TableConfig, TableFn, TableJob, TableKey, TableSwap};
 use worker::{spawn_worker, Done, Job, Outcome, Request, Worker};
@@ -132,6 +134,8 @@ struct Host {
     realtime_denied: Arc<AtomicBool>,
     banks: Banks,
     swap_limit: usize,
+    armed: Option<u64>,
+    arm_refused_at: Option<u64>,
 }
 
 struct Intent {
@@ -150,6 +154,8 @@ pub struct Session {
     preference: Preference,
     position: PositionFn,
     midi: Option<MidiInputs>,
+    midi_fallback: bool,
+    midi_arm: Option<u64>,
     worker: Option<Worker>,
     host: Option<Host>,
     state: SessionState,
@@ -172,14 +178,14 @@ pub struct Session {
 
 impl Session {
     pub fn start(inputs: SessionInputs) -> Self {
-        Self::launch(inputs, None)
+        Self::launch(inputs, None, true)
     }
 
-    pub(crate) fn start_with(inputs: SessionInputs, tables: TableConfig) -> Self {
-        Self::launch(inputs, Some(tables))
+    pub(crate) fn start_workbench(inputs: SessionInputs, tables: TableConfig) -> Self {
+        Self::launch(inputs, Some(tables), false)
     }
 
-    fn launch(inputs: SessionInputs, tables: Option<TableConfig>) -> Self {
+    fn launch(inputs: SessionInputs, tables: Option<TableConfig>, midi_fallback: bool) -> Self {
         let SessionInputs {
             backend,
             clock,
@@ -198,6 +204,8 @@ impl Session {
             preference,
             position,
             midi,
+            midi_fallback,
+            midi_arm: None,
             worker: None,
             host: None,
             state: SessionState::Starting,
@@ -294,9 +302,9 @@ impl Session {
             .is_some_and(|host| host.banks.set(bus, leaf, value))
     }
 
-    pub(crate) fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> bool {
+    pub(crate) fn set_bus_mix(&mut self, bus: u64, mix: BusMix) -> bool {
         self.host.as_mut().is_some_and(|host| {
-            host.banks.has_bus(bus) && host.control.set_bus_target(bus, target).is_ok()
+            host.banks.has_bus(bus) && host.control.set_bus_mix(bus, mix).is_ok()
         })
     }
 
@@ -342,6 +350,7 @@ impl Session {
     /// Collects driver events and compile results, retries a failed open when it is due and scans for MIDI ports.
     pub fn tick(&mut self) {
         self.poll_host();
+        self.flush_midi_arm();
         if let Some(host) = self.host.as_mut() {
             host.banks.reap(host.control.plans_in_flight());
         }
@@ -406,7 +415,7 @@ impl Session {
 
     fn request(&mut self, rate: u32) {
         self.version += 1;
-        self.tables.discard(&mut self.counters);
+        self.invalidate_tables();
         let sent = self
             .worker
             .as_ref()
@@ -522,6 +531,7 @@ impl Session {
                 host.banks.replace(banks, host.control.plans_in_flight());
                 self.counters.swaps += 1;
                 self.plan_version = version;
+                self.flush_midi_arm();
                 self.send_fixes(fixes);
             }
             Err(EngineError::PlanBacklog | EngineError::QueueFull) => {
@@ -532,13 +542,13 @@ impl Session {
         }
     }
 
-    fn send_fixes(&mut self, fixes: Fixes) {
+    fn send_fixes(&mut self, fixes: MixUpdates) {
         let Some(host) = self.host.as_mut() else {
             return;
         };
         let refused = fixes
             .into_iter()
-            .filter(|&(bus, target)| host.control.set_bus_target(bus, target).is_err())
+            .filter(|&(bus, mix)| host.control.set_bus_mix(bus, mix).is_err())
             .count();
         if refused > 0 {
             self.refused_swap = Some(host.telemetry.callbacks());
@@ -574,6 +584,11 @@ impl Session {
                 Ok(parts) => parts,
                 Err(error) => return self.fail(error.to_string()),
             };
+        let pump = if self.midi_fallback {
+            pump
+        } else {
+            pump.without_midi_fallback()
+        };
         let telemetry = control.telemetry();
         self.restore_intent(&mut control, choice.rate);
         let reported = Arc::clone(&telemetry);
@@ -600,7 +615,10 @@ impl Session {
                     realtime_denied,
                     banks,
                     swap_limit,
+                    armed: None,
+                    arm_refused_at: None,
                 });
+                self.flush_midi_arm();
                 self.send_fixes(fixes);
                 if let Some(midi) = self.midi.as_mut() {
                     midi.bind(ports);

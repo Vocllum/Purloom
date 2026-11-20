@@ -1,3 +1,5 @@
+#[path = "studio_table_route/note_edits.rs"]
+mod note_edits;
 mod playback_sim;
 mod route_support;
 mod table_support;
@@ -81,11 +83,15 @@ impl Lab {
             synth_track(&mut scene, "A", 0.1, &[note(0, 100, 60)]),
             synth_track(&mut scene, "B", 0.1, &[note(40, 100, 64)]),
         );
+        Self::from_scene(scene, [a, b])
+    }
+
+    fn from_scene(mut scene: Scene, synths: [(TrackId, DeviceId, ClipId); 2]) -> Self {
         let empty = TrackId(scene.project.next_id());
         scene.run(Command::AddTrack {
             name: "E".to_owned(),
         });
-        let synths = [a, b].map(|(track, suite, clip)| Synth { track, suite, clip });
+        let synths = synths.map(|(track, suite, clip)| Synth { track, suite, clip });
         let project = scene.project.snapshot();
         let folder = scene.dir.clone();
         let SimPlayback {

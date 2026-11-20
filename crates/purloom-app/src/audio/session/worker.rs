@@ -44,11 +44,11 @@ fn compiled(compile: &mut CompileFn, request: &Request) -> Outcome {
 }
 
 fn tabled(build: Option<&mut TableFn>, job: TableJob) -> TableDone {
-    let (version, rate) = (job.version, job.rate);
+    let (generation, rate) = (job.generation, job.rate);
     let swaps =
         build.and_then(|build| catch_unwind(AssertUnwindSafe(|| build(job))).ok().flatten());
     TableDone {
-        version,
+        generation,
         rate,
         swaps,
     }

@@ -1,5 +1,22 @@
 use std::f64::consts::FRAC_PI_4;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BusMix {
+    pub gain: f32,
+    pub pan: f32,
+    pub audible: bool,
+}
+
+impl BusMix {
+    pub fn multipliers(self) -> [f32; 2] {
+        bus_target(f64::from(self.gain), f64::from(self.pan), self.audible)
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.gain.is_finite() && self.gain >= 0.0 && (-1.0..=1.0).contains(&self.pan)
+    }
+}
+
 /// Left and right gain of a pan position in -1..=1: the near side stays at unity, the far side follows sqrt(2) * sin((1 - |pan|) * pi / 4).
 pub fn pan_gains(pan: f64) -> [f64; 2] {
     let pan = pan.clamp(-1.0, 1.0);

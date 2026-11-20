@@ -75,7 +75,7 @@ pub struct TrackBuild {
     pub diagnostics: Vec<Diagnostic>,
     pub end: i64,
     pub tail: u64,
-    /// Bytes charged to the budget; 0 for a pass-through or a legacy chain.
+    /// Estimated graph runtime bytes charged, or 0 for a bypass or legacy chain.
     pub cost: u64,
     /// `end` and `tail` count toward the project's content end and tail only for a heard track.
     pub heard: bool,

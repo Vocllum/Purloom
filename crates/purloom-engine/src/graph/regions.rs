@@ -102,6 +102,10 @@ impl Layout {
         self.region_of(proto).map_or(1, |region| self.size(region))
     }
 
+    pub(super) fn voice_counts(&self) -> &[usize] {
+        &self.voices
+    }
+
     pub(super) fn routes(
         &self,
         edge: &Edge,

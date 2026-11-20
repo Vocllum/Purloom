@@ -166,7 +166,7 @@ impl Edit {
                     out.notes.insert(*clip);
                 }
             }
-            Self::ReplaceNotes { clip, .. } => {
+            Self::ReplaceNotes { clip, .. } | Self::UpdateNotes { clip, .. } => {
                 if self != before {
                     out.notes.insert(*clip);
                 }
@@ -259,6 +259,7 @@ impl Edit {
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }
             | Self::RemoveNotes { .. }
+            | Self::UpdateNotes { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
             | Self::SpliceLane { .. }

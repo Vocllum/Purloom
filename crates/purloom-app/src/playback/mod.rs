@@ -6,9 +6,9 @@ mod tables;
 mod time_map;
 mod transport;
 
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 
-use crate::audio::SessionState;
+use crate::audio::{MidiRouting, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
@@ -79,4 +79,8 @@ pub trait PlaybackPort {
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
     fn restart(&mut self) {}
+    fn arm_midi(&mut self, _track: Option<TrackId>) {}
+    fn midi_routing(&self) -> MidiRouting {
+        MidiRouting::Unavailable
+    }
 }

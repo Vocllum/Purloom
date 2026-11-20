@@ -317,7 +317,7 @@ mod lanes {
         let before = counts(&rig);
         rig.edit(Command::RemoveLane { id: lanes[1] });
         rig.settle();
-        assert_eq!(counts(&rig).1, before.1 + 1);
+        one_lane_swap(&rig, before);
         let before = counts(&rig);
         rig.edit(Command::RemoveLane { id: lanes[2] });
         rig.settle();

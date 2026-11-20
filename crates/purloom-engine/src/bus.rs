@@ -252,7 +252,7 @@ pub(crate) fn steady_target(bus: &PlanBus, timeline: i64) -> [f32; 2] {
         .map_or(bus.target, |lanes| lane_target(lanes, timeline))
 }
 
-fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
+pub(crate) fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
     let value = |index: usize| {
         let table = lanes.tables.get(index).and_then(Option::as_ref);
         let base = lanes.base.get(index).copied().unwrap_or_default();
@@ -261,6 +261,13 @@ fn lane_target(lanes: &BusLanes, timeline: i64) -> [f32; 2] {
             .unwrap_or(base)
     };
     bus_target(f64::from(value(0)), f64::from(value(1)), lanes.audible)
+}
+
+pub(crate) fn control_period_frames(frame: i64, anchor_end: i64) -> i64 {
+    let period = i64::from(CONTROL_FRAMES);
+    let to_edge = anchor_end.saturating_sub(frame);
+    let to_edge = if to_edge > 0 { to_edge } else { i64::MAX };
+    (period - frame.rem_euclid(period)).min(to_edge)
 }
 
 /// Real-time: audio thread. Sets the multipliers once per control period of the grid, at the timeline of the period end; no allocation.
@@ -273,13 +280,10 @@ fn accumulate_lanes(
     right: &[f32],
 ) {
     let frames = left.len().min(right.len()).min(out.len() / 2);
-    let period = i64::from(CONTROL_FRAMES);
     let mut done = 0;
     while done < frames {
         let frame = at.frame.saturating_add(done as i64);
-        let to_edge = at.anchor_end.saturating_sub(frame);
-        let to_edge = if to_edge > 0 { to_edge } else { i64::MAX };
-        let length = (period - frame.rem_euclid(period)).min(to_edge);
+        let length = control_period_frames(frame, at.anchor_end);
         let timeline = if at.playing {
             at.timeline
                 .saturating_add((done as i64).saturating_add(length))

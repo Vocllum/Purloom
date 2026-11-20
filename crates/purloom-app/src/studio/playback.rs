@@ -1,8 +1,9 @@
 use std::path::Path;
 
-use purloom_core::{ChangeSet, LoopRange, Project};
+use purloom_core::{ChangeSet, LoopRange, Project, TrackId};
 
-use super::{NoticeKind, Studio, StudioEvent};
+use super::{refused, NoticeKind, Studio, StudioEvent};
+use crate::audio::MidiRouting;
 use crate::editor::{AppAction, Applied};
 use crate::playback::{stop_play_start, PlaybackPort, PlaybackState, PlaybackStatus};
 
@@ -10,6 +11,7 @@ pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPor
 
 const NOT_ATTACHED: &str = "audio playback is not attached";
 const POLL_INTERVAL: f64 = 0.1;
+const MIDI_POLL_INTERVAL: f64 = 1.0;
 const POLL_SLACK: f64 = 1e-9;
 const NOTICES_PER_POLL: usize = 8;
 const RESTART_POLLS: u8 = 12;
@@ -31,6 +33,7 @@ pub(super) struct Audio {
     last_poll: Option<f64>,
     restart_polls: u8,
     play_requested: bool,
+    midi_changed: bool,
 }
 
 impl Audio {
@@ -87,6 +90,12 @@ impl Audio {
             self.loop_sent = Some(wanted);
         }
     }
+
+    fn arm_midi(&mut self, track: Option<TrackId>) {
+        if let Some(port) = self.port.as_mut() {
+            port.arm_midi(track);
+        }
+    }
 }
 
 impl Studio {
@@ -97,7 +106,50 @@ impl Studio {
             ..ChangeSet::default()
         };
         self.audio.project_changed(&self.project, &whole);
+        self.audio.arm_midi(self.armed_midi);
         self.sync_loop();
+    }
+
+    pub fn arm_midi(&mut self, track: Option<TrackId>) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if track.is_some_and(|id| !self.has_track(id)) {
+            return Applied {
+                message: Some("the MIDI target track no longer exists".to_owned()),
+                ..Applied::default()
+            };
+        }
+        Applied {
+            changed: self.set_midi_arm(track),
+            ..Applied::default()
+        }
+    }
+
+    pub fn armed_midi_track(&self) -> Option<TrackId> {
+        self.armed_midi
+    }
+
+    pub fn midi_routing(&self) -> MidiRouting {
+        let routing = self
+            .audio
+            .port
+            .as_ref()
+            .map_or(MidiRouting::Unavailable, |port| port.midi_routing());
+        if self.armed_midi.is_none() && routing != MidiRouting::Pending {
+            MidiRouting::Unarmed
+        } else {
+            routing
+        }
+    }
+
+    pub(super) fn set_midi_arm(&mut self, track: Option<TrackId>) -> bool {
+        if self.armed_midi == track {
+            return false;
+        }
+        self.armed_midi = track;
+        self.audio.arm_midi(track);
+        true
     }
 
     pub fn audio(&self) -> Option<&PlaybackStatus> {
@@ -157,16 +209,29 @@ impl Studio {
             status.state,
             PlaybackState::Starting | PlaybackState::Rebuilding
         );
-        let wants_frame = status.playing || status.compiling || waiting;
-        let next = self.audio.last_poll.map(|at| at + POLL_INTERVAL);
+        let routing = self.midi_routing();
+        let wants_frame = status.playing || status.compiling || waiting || self.audio.midi_changed;
+        let interval =
+            if wants_frame || self.audio.restart_polls > 0 || routing == MidiRouting::Pending {
+                Some(POLL_INTERVAL)
+            } else if routing == MidiRouting::Routed {
+                Some(MIDI_POLL_INTERVAL)
+            } else {
+                None
+            };
         Polled {
             wants_frame,
-            wake_at: next.filter(|_| wants_frame || self.audio.restart_polls > 0),
+            wake_at: self
+                .audio
+                .last_poll
+                .zip(interval)
+                .map(|(at, delay)| at + delay),
             exit: false,
         }
     }
 
     fn pull(&mut self) {
+        let before_midi = self.midi_routing();
         let Some(port) = self.audio.port.as_mut() else {
             return;
         };
@@ -185,6 +250,7 @@ impl Studio {
         }
         self.audio.restart_polls = self.audio.restart_polls.saturating_sub(1);
         self.audio.status = Some(status);
+        self.audio.midi_changed = before_midi != self.midi_routing();
     }
 
     pub(super) fn sync_loop(&mut self) {

@@ -112,7 +112,7 @@ fn a_gain_lane_edited_down_to_no_points_hands_the_bus_back_and_new_points_need_a
 }
 
 #[test]
-fn a_hand_back_that_the_full_queue_refuses_asks_for_a_whole_compile() {
+fn the_last_lane_removal_uses_one_command_and_restores_the_latest_queued_mix() {
     let mut set = lane_rig("gap-handback-full", 1, |_, track| {
         vec![(Target::Gain(track), ramp())]
     });
@@ -120,27 +120,18 @@ fn a_hand_back_that_the_full_queue_refuses_asks_for_a_whole_compile() {
     rig.play();
     rig.render(2_048);
     crowd(rig, 1);
-    let before = rig.stats();
+    let before = Tally::of(rig.stats());
     rig.edit(Command::RemoveLane { id });
-    for _ in 0..200_000 {
-        rig.pb.live.poll();
-        if rig.stats().requests > before.requests {
-            break;
-        }
-        std::thread::yield_now();
-    }
-    assert_eq!(rig.stats().requests, before.requests + 1);
-    for _ in 0..200_000 {
-        rig.pb.live.poll();
-        if !rig.pb.status().compiling {
-            break;
-        }
-        rig.render(64);
-        std::thread::yield_now();
-    }
+    until_lane_swaps(rig, before.lanes + 1);
     let at = rig.frame();
     rig.render(8_192);
+    rig.pb.idle();
     rig.equals(&rig.model(), at + 4_096);
+    let got = Tally::of(rig.stats()).since(before);
+    assert_eq!(
+        (got.requests, got.lanes, got.swaps, got.refused),
+        (0, 1, 0, 0)
+    );
 }
 
 fn crowd(rig: &mut Rig, free: usize) {
@@ -353,7 +344,7 @@ fn nudge(ids: &[LaneId], value: f64) -> Command {
 }
 
 #[test]
-fn removing_one_of_two_bus_lanes_after_a_manual_edit_is_one_whole_compile_and_ends_at_the_model() {
+fn removing_one_of_two_bus_lanes_exposes_the_edited_manual_value_with_one_table() {
     let mut set = two_bus_lanes("gap-two-bus");
     let (rig, gain) = (&mut set.rig, set.lanes[0]);
     rig.play();
@@ -370,7 +361,7 @@ fn removing_one_of_two_bus_lanes_after_a_manual_edit_is_one_whole_compile_and_en
     let got = Tally::of(rig.stats()).since(before);
     assert_eq!(
         (got.requests, got.lanes, got.swaps, got.refused),
-        (1, 0, 1, 1)
+        (0, 1, 0, 0)
     );
     let at = rig.frame();
     rig.render(8_192);
