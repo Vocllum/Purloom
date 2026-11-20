@@ -5,6 +5,8 @@ mod window_rig;
 
 use purloom_core::{open_project, Addr, DeviceId, ParamKey, TrackId};
 use purloom_gfx::Point;
+use purloom_ui::views::{DeviceAction, DeviceMode};
+use purloom_ui::Key;
 use window_rig::{note, path_in, primary, read_wav, Window};
 
 const BAR: i64 = 3_840;
@@ -227,4 +229,117 @@ fn a_preset_applies_in_one_undo_step() {
     assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
     assert!(window.wb().undo().changed);
     assert_eq!(value(&mut window, &addr), moved);
+}
+
+fn begin_knob_drag(window: &mut Window, addr: &Addr) -> (Point, f64) {
+    let before = value(window, addr);
+    let knob = window.knob_center(0);
+    window.press_at(knob);
+    window.move_to(Point::new(knob.x, knob.y + 50.0));
+    window.frame(&[]);
+    assert!(window.wb().device_gesture_active());
+    assert!(window.wb().studio().editor().busy());
+    assert!(
+        (value(window, addr) - before).abs() > 1.0e-6,
+        "the drag moved nothing"
+    );
+    (knob, before)
+}
+
+fn assert_cancelled(window: &mut Window, addr: &Addr, before: f64, steps: usize) {
+    assert!(!window.wb().device_gesture_active());
+    assert!(!window.wb().studio().editor().busy());
+    assert_eq!(
+        value(window, addr),
+        before,
+        "the cancelled drag left its value behind"
+    );
+    assert_eq!(window.wb().studio().history().undo_len(), steps);
+}
+
+fn assert_next_drag_is_one_step(window: &mut Window, addr: &Addr, steps: usize) {
+    let before = value(window, addr);
+    let knob = window.knob_center(0);
+    window.drag(knob, Point::new(knob.x, knob.y + 50.0));
+    assert!((value(window, addr) - before).abs() > 1.0e-6);
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+}
+
+#[test]
+fn a_panel_knob_drag_in_the_expanded_page_is_one_undo_step() {
+    let (mut window, _, device) = synth_window("panel-expanded");
+    window.expand_dock();
+    let addr = cutoff(device);
+    let steps = window.wb().studio().history().undo_len();
+    assert_next_drag_is_one_step(&mut window, &addr, steps);
+    assert!(!window.wb().device_gesture_active());
+}
+
+#[test]
+fn hiding_the_dock_under_a_knob_drag_cancels_the_edit_and_leaves_editing_free() {
+    let (mut window, _, device) = synth_window("panel-hidden");
+    let addr = cutoff(device);
+    let steps = window.wb().studio().history().undo_len();
+    let (knob, before) = begin_knob_drag(&mut window, &addr);
+    window.frame_in((800, 200), &[]);
+    window.frame(&[]);
+    assert_cancelled(&mut window, &addr, before, steps);
+    window.release_at(knob);
+    assert_cancelled(&mut window, &addr, before, steps);
+    assert_next_drag_is_one_step(&mut window, &addr, steps);
+}
+
+#[test]
+fn switching_the_mode_or_the_device_under_a_knob_drag_cancels_it() {
+    let (mut window, track, device) = synth_window("panel-switch");
+    window.add_synth(track);
+    window.frame(&[]);
+    let addr = cutoff(device);
+    let steps = window.wb().studio().history().undo_len();
+
+    let (knob, before) = begin_knob_drag(&mut window, &addr);
+    window
+        .wb()
+        .device_action(DeviceAction::Mode(DeviceMode::Layout));
+    window.frame(&[]);
+    assert_cancelled(&mut window, &addr, before, steps);
+    window.release_at(knob);
+    window
+        .wb()
+        .device_action(DeviceAction::Mode(DeviceMode::Panel));
+    window.frame(&[]);
+
+    let (knob, before) = begin_knob_drag(&mut window, &addr);
+    window.wb().device_action(DeviceAction::Select(0));
+    window.frame(&[]);
+    assert_cancelled(&mut window, &addr, before, steps);
+    window.release_at(knob);
+    window.wb().device_action(DeviceAction::Select(1));
+    window.frame(&[]);
+    assert_next_drag_is_one_step(&mut window, &addr, steps);
+}
+
+#[test]
+fn a_new_project_under_a_knob_drag_drops_the_old_capture() {
+    let (mut window, _, device) = synth_window("panel-project");
+    let addr = cutoff(device);
+    let (knob, _) = begin_knob_drag(&mut window, &addr);
+    window.key(Key::N, primary());
+    if window.wb().dialog() == purloom_app::Dialog::Question {
+        window.plain(Key::D);
+    }
+    assert_eq!(window.wb().dialog(), purloom_app::Dialog::Chooser);
+    window.text("Second");
+    window.plain(Key::Enter);
+    window.settle();
+    window.release_at(knob);
+    assert!(window.wb().studio().is_open());
+    assert!(!window.wb().device_gesture_active());
+    assert!(!window.wb().studio().editor().busy());
+
+    let track = window.add_track("Synth");
+    let second = window.add_synth(track);
+    window.open_devices();
+    let steps = window.wb().studio().history().undo_len();
+    assert_next_drag_is_one_step(&mut window, &cutoff(second), steps);
 }

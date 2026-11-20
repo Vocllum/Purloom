@@ -15,6 +15,7 @@ use purloom_ui::MenuItem;
 
 use super::devices::{control_view, device_name};
 use super::names::display_text;
+use super::panel_grid::{self, Cell, Goal, Refusal, Stored};
 use crate::studio::{BrowserId, Studio};
 
 const MAX_PASSES: usize = 64;
@@ -55,11 +56,25 @@ pub(super) struct Selection {
     pub(super) amount: Option<f32>,
 }
 
+#[derive(Clone)]
 pub(super) struct LayoutModel {
     pub(super) slots: Vec<SlotView>,
     pub(super) spare: Vec<SpareView>,
     pub(super) has_panel: bool,
+    pub(super) columns: u16,
+    pub(super) editable: bool,
 }
+
+pub(super) enum Layout {
+    Command(Command),
+    Refused(&'static str),
+    Nothing,
+}
+
+const NEWER_LAYOUT: &str =
+    "This panel's layout comes from a newer format, so its positions are read-only here.";
+const NO_ROOM: &str =
+    "This panel has more controls than its grid can hold, so its positions cannot be edited.";
 
 fn signal(domain: Domain) -> Signal {
     match domain {
@@ -630,25 +645,44 @@ impl LayoutModel {
                     })
                     .collect(),
                 has_panel: false,
+                columns: 0,
+                editable: false,
             });
+        };
+        let controls = panel_grid::controls(panel);
+        let (columns, placed, editable) = match panel_grid::read(panel) {
+            Stored::Grid { columns, cells } => {
+                match panel_grid::resolve(&cells, columns, &controls) {
+                    Some(placed) => (columns, Some(placed), true),
+                    None => (0, None, false),
+                }
+            }
+            Stored::Auto => (0, None, true),
+            Stored::Unknown => (0, None, false),
         };
         let slots = panel
             .bindings
             .iter()
-            .map(
-                |binding| match suite.exposed.iter().find(|e| e.key == binding.exposed) {
+            .enumerate()
+            .map(|(index, binding)| {
+                let cell = placed
+                    .as_ref()
+                    .map(|placed| (placed[index].x, placed[index].y));
+                match suite.exposed.iter().find(|e| e.key == binding.exposed) {
                     Some(exposed) => SlotView {
                         label: display_text(&exposed.name),
                         target: target_text(exposed),
                         available: available(exposed),
+                        cell,
                     },
                     None => SlotView {
                         label: display_text(&binding.control),
                         target: String::new(),
                         available: false,
+                        cell,
                     },
-                },
-            )
+                }
+            })
             .collect();
         let spare = suite
             .exposed
@@ -668,12 +702,24 @@ impl LayoutModel {
             slots,
             spare,
             has_panel: true,
+            columns,
+            editable,
         })
     }
 }
 
-pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Option<Command> {
-    let suite = owner.inner.as_deref()?;
+fn refused(refusal: Refusal) -> Layout {
+    match refusal {
+        Refusal::Newer => Layout::Refused(NEWER_LAYOUT),
+        Refusal::Full => Layout::Refused(NO_ROOM),
+        Refusal::Nothing => Layout::Nothing,
+    }
+}
+
+pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Layout {
+    let Some(suite) = owner.inner.as_deref() else {
+        return Layout::Nothing;
+    };
     let mut panel = match (suite.panels.first(), action) {
         (Some(panel), _) => panel.clone(),
         (None, LayoutAction::Create) => Panel {
@@ -683,8 +729,10 @@ pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Option<Com
             bindings: Vec::new(),
             blob: Default::default(),
         },
-        (None, _) => return None,
+        (None, _) => return Layout::Nothing,
     };
+    let stored = panel_grid::read(&panel);
+    let before = panel_grid::controls(&panel);
     match action {
         LayoutAction::Create => {
             panel.bindings = suite
@@ -696,22 +744,43 @@ pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Option<Com
                 })
                 .collect();
         }
-        LayoutAction::Move { slot, forward } => {
-            let other = if forward {
-                slot.checked_add(1)?
-            } else {
-                slot.checked_sub(1)?
-            };
-            if slot >= panel.bindings.len() || other >= panel.bindings.len() {
-                return None;
+        LayoutAction::Place {
+            slot,
+            x,
+            y,
+            columns,
+        } => {
+            if let Err(refusal) = panel_grid::relocate(&mut panel, slot, Goal::At(x, y), columns) {
+                return refused(refusal);
             }
-            panel.bindings.swap(slot, other);
+        }
+        LayoutAction::Step {
+            slot,
+            dx,
+            dy,
+            columns,
+        } => {
+            if let Err(refusal) = panel_grid::relocate(&mut panel, slot, Goal::By(dx, dy), columns)
+            {
+                return refused(refusal);
+            }
         }
         LayoutAction::Remove(slot) => {
             if slot >= panel.bindings.len() {
-                return None;
+                return Layout::Nothing;
             }
-            panel.bindings.remove(slot);
+            let removed = panel.bindings.remove(slot);
+            if let Stored::Grid { columns, cells } = &stored {
+                if let Some(resolved) = panel_grid::resolve(cells, *columns, &before) {
+                    let kept: Vec<(String, Cell)> = before
+                        .iter()
+                        .cloned()
+                        .zip(resolved)
+                        .filter(|(control, _)| *control != removed.control)
+                        .collect();
+                    panel_grid::store(&mut panel, *columns, &kept, &[removed.control]);
+                }
+            }
         }
         LayoutAction::Add(index) => {
             let spare = suite.exposed.iter().filter(|exposed| {
@@ -720,14 +789,31 @@ pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Option<Com
                     .iter()
                     .any(|binding| binding.exposed == exposed.key)
             });
-            let chosen = spare.into_iter().nth(index)?;
+            let Some(chosen) = spare.into_iter().nth(index) else {
+                return Layout::Nothing;
+            };
             panel.bindings.push(Binding {
                 control: chosen.key.as_str().to_owned(),
                 exposed: chosen.key.clone(),
             });
+            match &stored {
+                Stored::Grid { columns, cells } => {
+                    let after = panel_grid::controls(&panel);
+                    let placed = panel_grid::resolve(cells, *columns, &before).and_then(|old| {
+                        let declared = before.iter().cloned().zip(old).collect();
+                        panel_grid::resolve(&declared, *columns, &after)
+                    });
+                    let Some(all) = placed else {
+                        return Layout::Refused(NO_ROOM);
+                    };
+                    let pairs: Vec<(String, Cell)> = after.into_iter().zip(all).collect();
+                    panel_grid::store(&mut panel, *columns, &pairs, &[]);
+                }
+                Stored::Auto | Stored::Unknown => {}
+            }
         }
     }
-    Some(Command::SetPanel {
+    Layout::Command(Command::SetPanel {
         owner: owner.id,
         panel,
     })

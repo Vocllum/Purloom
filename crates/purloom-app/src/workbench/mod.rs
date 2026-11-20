@@ -9,6 +9,7 @@ mod menus;
 mod names;
 mod note_clips;
 mod notes;
+mod panel_grid;
 mod state;
 mod view;
 
@@ -27,8 +28,8 @@ use purloom_ui::views::{
     ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
     ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView, DockAction, DockBody,
     DockView, ExportAction, GraphView, LayoutView, NoteAction, NotesView, PageView, PagesAction,
-    PagesView, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView,
-    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
+    PagesView, PanelGrid, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction,
+    StartView, StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -360,6 +361,24 @@ impl Workbench {
                 None => (label, String::new(), false),
             })
             .collect()
+    }
+
+    pub fn device_cells(&self) -> Option<(u16, Vec<(u16, u16)>)> {
+        let track = self.current_track()?;
+        let project = self.studio.project();
+        let found = project
+            .tracks()
+            .iter()
+            .find(|candidate| candidate.id == track)?;
+        let index = self
+            .devices
+            .active_index(project, track)
+            .unwrap_or_default();
+        devices::panel_cells(found.devices.get(index)?)
+    }
+
+    pub fn layout_view(&self) -> Option<LayoutView<'_>> {
+        self.devices.layout_view()
     }
 
     pub fn graph_nodes(&self) -> Vec<purloom_ui::views::NodeView> {
@@ -1157,7 +1176,12 @@ impl Workbench {
     }
 
     fn guard_devices(&mut self, open: bool, layout: &purloom_ui::views::ShellLayout) {
-        let room = layout.dock.width > 0.0 && layout.dock.height > 0.0;
+        let drawn = if self.full && self.tab.is_some() {
+            layout.page
+        } else {
+            layout.dock
+        };
+        let room = drawn.width > 0.0 && drawn.height > 0.0;
         if !(open && room && self.tab == Some(Tab::Devices)) {
             self.devices.abandon();
             self.shell.devices.release();
@@ -1412,6 +1436,12 @@ impl Workbench {
                         slots: &model.slots,
                         spare: &model.spare,
                         has_panel: model.has_panel,
+                        columns: model.columns,
+                        editable: model.editable,
+                    }),
+                    grid: data.shown.grid.as_ref().map(|(columns, cells)| PanelGrid {
+                        columns: *columns,
+                        cells,
                     }),
                     can_edit: data.shown.can_edit,
                     color: data.color,

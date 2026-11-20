@@ -1,11 +1,12 @@
 use purloom_core::{Addr, Command, Device, DeviceId, ParamKey, Project, TrackId};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
 use purloom_ui::views::{
-    ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, GraphAction,
+    ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, GraphAction, LayoutView,
 };
 
-use super::graph::{self, Choice, GraphModel, LayoutModel, Selection};
+use super::graph::{self, Choice, GraphModel, Layout, LayoutModel, Selection};
 use super::names::display_text;
+use super::panel_grid::{self, Stored};
 use crate::editor::Applied;
 use crate::studio::Studio;
 
@@ -27,6 +28,21 @@ pub(super) struct Devices {
     abandoned: Option<Addr>,
     selection: Selection,
     model: Option<GraphModel>,
+    layout_model: Option<LayoutModel>,
+}
+
+pub(super) type Cells = (u16, Vec<(u16, u16)>);
+
+pub(super) fn panel_cells(device: &Device) -> Option<Cells> {
+    let panel = device.inner.as_deref()?.panels.first()?;
+    let Stored::Grid { columns, cells } = panel_grid::read(panel) else {
+        return None;
+    };
+    let placed = panel_grid::resolve(&cells, columns, &panel_grid::controls(panel))?;
+    Some((
+        columns,
+        placed.iter().map(|cell| (cell.x, cell.y)).collect(),
+    ))
 }
 
 pub(super) struct Shown {
@@ -41,6 +57,7 @@ pub(super) struct Shown {
     pub(super) can_edit: bool,
     pub(super) graph: Option<GraphModel>,
     pub(super) layout: Option<LayoutModel>,
+    pub(super) grid: Option<Cells>,
 }
 
 pub(super) fn device_name(device: &Device) -> String {
@@ -172,6 +189,7 @@ fn empty(text: &str) -> Shown {
         can_edit: false,
         graph: None,
         layout: None,
+        grid: None,
     }
 }
 
@@ -185,7 +203,19 @@ impl Devices {
             abandoned: None,
             selection: Selection::default(),
             model: None,
+            layout_model: None,
         }
+    }
+
+    pub(super) fn layout_view(&self) -> Option<LayoutView<'_>> {
+        let model = self.layout_model.as_ref()?;
+        Some(LayoutView {
+            slots: &model.slots,
+            spare: &model.spare,
+            has_panel: model.has_panel,
+            columns: model.columns,
+            editable: model.editable,
+        })
     }
 
     pub(super) fn abandon(&mut self) {
@@ -227,6 +257,7 @@ impl Devices {
         self.abandoned = None;
         self.selection = Selection::default();
         self.model = None;
+        self.layout_model = None;
     }
 
     pub(super) fn active_index(&self, project: &Project, track: TrackId) -> Option<usize> {
@@ -292,6 +323,7 @@ impl Devices {
         let layout = (self.mode == DeviceMode::Layout)
             .then(|| LayoutModel::build(studio, device))
             .flatten();
+        self.layout_model.clone_from(&layout);
         let chain = found
             .devices
             .iter()
@@ -335,6 +367,7 @@ impl Devices {
             can_edit,
             graph,
             layout,
+            grid: panel_cells(device),
         }
     }
 
@@ -440,8 +473,9 @@ impl Devices {
                 Applied::default()
             }
             DeviceAction::Layout(action) => match graph::layout_command(&owner, action) {
-                Some(command) => studio.commit(command),
-                None => Applied::default(),
+                Layout::Command(command) => studio.commit(command),
+                Layout::Refused(reason) => Applied::failed(&reason),
+                Layout::Nothing => Applied::default(),
             },
             DeviceAction::Graph(action) => self.graph_act(studio, &owner, action),
         }

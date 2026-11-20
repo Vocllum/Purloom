@@ -84,6 +84,13 @@ impl Window {
             .frame(&mut self.ui, SIZE, 1.0, self.now, events);
     }
 
+    pub fn frame_in(&mut self, size: (u32, u32), events: &[Event]) {
+        self.now += 1.0 / 60.0;
+        let _ = self
+            .content
+            .frame(&mut self.ui, size, 1.0, self.now, events);
+    }
+
     pub fn poll(&mut self) -> bool {
         self.now += 0.05;
         self.content.poll(self.now).exit
@@ -514,12 +521,16 @@ impl Window {
     pub fn knob_center(&mut self, index: usize) -> Point {
         let body = self.device_body();
         let area = Rect::new(body.x, body.y + 68.0, body.width, body.height - 68.0);
-        let per_row = ((area.width / 84.0).floor() as usize).max(1);
-        let (column, line) = (index % per_row, index / per_row);
-        Point::new(
-            area.x + column as f32 * 84.0 + 42.0,
-            area.y + line as f32 * 100.0 + 35.0,
-        )
+        let cells = self.wb().device_cells();
+        let grid = cells
+            .as_ref()
+            .map(|(columns, cells)| purloom_ui::views::PanelGrid {
+                columns: *columns,
+                cells,
+            });
+        let count = self.wb().device_controls().len();
+        let rect = purloom_ui::views::panel_control_rect(area, grid.as_ref(), count, index);
+        Point::new(rect.x + 42.0, rect.y + 35.0)
     }
 
     pub fn device_chip(&mut self, index: usize) -> Point {

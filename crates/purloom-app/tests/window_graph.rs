@@ -222,26 +222,31 @@ fn a_parameter_goes_to_the_panel_and_the_controls_are_rearranged_removed_and_add
     assert!(window.wb().graph_inspector().unwrap().controls[decay].on_panel);
 
     window.set_device_mode("layout");
+    let columns = window.wb().layout_view().unwrap().columns;
+    assert_eq!(columns, 0, "the factory row layout is still automatic");
     window
         .wb()
-        .device_action(DeviceAction::Layout(LayoutAction::Move {
+        .device_action(DeviceAction::Layout(LayoutAction::Step {
             slot: 3,
-            forward: false,
+            dx: -1,
+            dy: 0,
+            columns: 12,
         }));
     assert_eq!(
         labels(&mut window),
-        ["Cutoff", "Attack", "Decay", "Release"]
+        ["Cutoff", "Attack", "Release", "Decay"],
+        "moving a control never reorders the stable bindings"
     );
     window
         .wb()
         .device_action(DeviceAction::Layout(LayoutAction::Remove(0)));
-    assert_eq!(labels(&mut window), ["Attack", "Decay", "Release"]);
+    assert_eq!(labels(&mut window), ["Attack", "Release", "Decay"]);
     window
         .wb()
         .device_action(DeviceAction::Layout(LayoutAction::Add(0)));
     assert_eq!(
         labels(&mut window),
-        ["Attack", "Decay", "Release", "Cutoff"]
+        ["Attack", "Release", "Decay", "Cutoff"]
     );
     let addr = cutoff(device);
     assert!(window.wb().studio().device_param_value(&addr).is_some());
@@ -261,7 +266,7 @@ fn a_parameter_goes_to_the_panel_and_the_controls_are_rearranged_removed_and_add
         .panels[0]
         .clone();
     let order: Vec<&str> = panel.bindings.iter().map(|b| b.control.as_str()).collect();
-    assert_eq!(order, ["attack", "decay", "release", "cutoff"]);
+    assert_eq!(order, ["attack", "release", "decay", "cutoff"]);
 }
 
 #[test]
@@ -402,4 +407,147 @@ fn a_normal_drag_still_connects_after_a_topology_change_elsewhere() {
     let to = window.graph_port_point("Adsr", "Release", false);
     window.drag(from, to);
     assert_eq!(suite_of(&mut window, device).wires.len(), before + 1);
+}
+
+fn layout_geometry(window: &mut Window) -> purloom_ui::views::LayoutGeometry {
+    let rect = window.graph_rect();
+    let wb = window.wb();
+    let view = wb.layout_view().expect("the layout view");
+    purloom_ui::views::layout_geometry(rect, &view)
+}
+
+fn layout_cell(window: &mut Window, x: u16, y: u16) -> purloom_gfx::Point {
+    let rect = layout_geometry(window).cell(x, y);
+    purloom_gfx::Point::new(rect.center().x, rect.center().y)
+}
+
+fn grid_cell(window: &mut Window, device: DeviceId, control: &str) -> Option<(u64, u64)> {
+    let suite = suite_of(window, device);
+    let cell = &suite.panels[0].blob["grid"]["cells"][control];
+    Some((cell["x"].as_u64()?, cell["y"].as_u64()?))
+}
+
+fn drag_the_cutoff_knob(window: &mut Window, device: DeviceId) {
+    let addr = cutoff(device);
+    let before = value(window, &addr);
+    let steps = window.wb().studio().history().undo_len();
+    let knob = window.knob_center(0);
+    window.drag(knob, purloom_gfx::Point::new(knob.x, knob.y + 60.0));
+    assert!(
+        (value(window, &addr) - before).abs() > 0.05,
+        "the knob at {knob:?} did not edit cutoff"
+    );
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+    assert!(window.wb().undo().changed);
+}
+
+#[test]
+fn a_dragged_control_lands_in_its_cell_on_the_performance_panel_and_survives_undo_save_and_reopen()
+{
+    let (mut window, _, device) = graph_window("layout-grid");
+    window.set_device_mode("panel");
+    let automatic: Vec<_> = (0..3).map(|index| window.knob_center(index)).collect();
+    assert!(window.wb().device_cells().is_none());
+    let original = suite_of(&mut window, device).panels[0].clone();
+
+    window.set_device_mode("layout");
+    let geometry = layout_geometry(&mut window);
+    assert!(geometry.columns >= 3);
+    let from = layout_cell(&mut window, 0, 0);
+    let to = layout_cell(&mut window, 1, 1);
+    let steps = window.wb().studio().history().undo_len();
+    window.drag(from, to);
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+    assert_eq!(grid_cell(&mut window, device, "cutoff"), Some((1, 1)));
+    assert_eq!(grid_cell(&mut window, device, "attack"), Some((1, 0)));
+    assert_eq!(grid_cell(&mut window, device, "release"), Some((2, 0)));
+    let moved = suite_of(&mut window, device).panels[0].clone();
+    assert_eq!(moved.bindings, original.bindings, "bindings stay put");
+    assert!(
+        moved.blob["layout"] == original.blob["layout"],
+        "other blob keys survive"
+    );
+
+    window.set_device_mode("panel");
+    let (columns, cells) = window.wb().device_cells().expect("a declared grid");
+    assert!(columns >= 3);
+    assert_eq!(cells, [(1, 1), (1, 0), (2, 0)]);
+    assert_eq!(labels(&mut window), ["Cutoff", "Attack", "Release"]);
+    let now: Vec<_> = (0..3).map(|index| window.knob_center(index)).collect();
+    assert_eq!(now[0].x, automatic[1].x, "cutoff sits in the second column");
+    assert!(now[0].y > automatic[0].y + 50.0, "and one row down");
+    assert_eq!((now[1], now[2]), (automatic[1], automatic[2]));
+    drag_the_cutoff_knob(&mut window, device);
+
+    assert!(window.wb().undo().changed);
+    assert_eq!(suite_of(&mut window, device).panels[0], original);
+    assert!(window.wb().device_cells().is_none());
+    assert_eq!(window.knob_center(0), automatic[0]);
+    assert!(window.wb().redo().changed);
+    assert_eq!(grid_cell(&mut window, device, "cutoff"), Some((1, 1)));
+
+    window.key(Key::S, primary());
+    window.settle();
+    let folder = path_in(&window, "Graph");
+    let file = folder.join("project.purloom");
+    let saved = open_project(&file)
+        .expect("the saved project opens")
+        .project;
+    let panel = saved.device(device).unwrap().inner.as_ref().unwrap().panels[0].clone();
+    assert_eq!(panel, suite_of(&mut window, device).panels[0]);
+    let order: Vec<&str> = panel.bindings.iter().map(|b| b.control.as_str()).collect();
+    assert_eq!(order, ["cutoff", "attack", "release"]);
+
+    let mut reopened = Window::new("layout-grid-reopen");
+    reopened.frame(&[purloom_ui::Event::FilesDropped(vec![folder])]);
+    reopened.settle();
+    assert!(reopened.wb().studio().is_open());
+    reopened.select_track_row(0);
+    reopened.open_devices();
+    let (columns, cells) = reopened.wb().device_cells().expect("the grid came back");
+    assert!(columns >= 3);
+    assert_eq!(cells, [(1, 1), (1, 0), (2, 0)]);
+    drag_the_cutoff_knob(&mut reopened, device);
+}
+
+#[test]
+fn an_unknown_or_over_full_layout_stays_automatic_is_kept_and_refuses_edits() {
+    let (mut window, _, device) = graph_window("layout-unknown");
+    let mut panel = suite_of(&mut window, device).panels[0].clone();
+    panel.blob = r#"{"layout":"row","grid":{"v":9,"keep":[1,2,3]}}"#.parse().unwrap();
+    window.edit(Command::SetPanel {
+        owner: device,
+        panel: panel.clone(),
+    });
+    window.set_device_mode("panel");
+    assert!(
+        window.wb().device_cells().is_none(),
+        "unknown data flows automatically"
+    );
+    window.set_device_mode("layout");
+    assert!(!window.wb().layout_view().unwrap().editable);
+
+    let steps = window.wb().studio().history().undo_len();
+    let toasts = window.wb().toast_count();
+    window
+        .wb()
+        .device_action(DeviceAction::Layout(LayoutAction::Place {
+            slot: 0,
+            x: 2,
+            y: 1,
+            columns: 6,
+        }));
+    window.frame(&[]);
+    assert_eq!(window.wb().studio().history().undo_len(), steps);
+    assert!(
+        window.wb().toast_count() > toasts,
+        "the refusal is explained"
+    );
+    assert_eq!(suite_of(&mut window, device).panels[0].blob, panel.blob);
+
+    let from = layout_cell(&mut window, 0, 0);
+    let to = layout_cell(&mut window, 3, 1);
+    window.drag(from, to);
+    assert_eq!(window.wb().studio().history().undo_len(), steps);
+    assert_eq!(suite_of(&mut window, device).panels[0].blob, panel.blob);
 }

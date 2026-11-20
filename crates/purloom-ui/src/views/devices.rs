@@ -1,6 +1,9 @@
 use purloom_gfx::{Color, Command, Rect};
 
-use super::{ControlPhase, GraphAction, GraphState, GraphView, LayoutAction, LayoutView};
+use super::layout::{KNOB_CELL_HEIGHT, KNOB_CELL_WIDTH};
+use super::{
+    ControlPhase, GraphAction, GraphState, GraphView, LayoutAction, LayoutState, LayoutView,
+};
 use crate::layout::{inset, split_left, split_right, tidy};
 use crate::theme::{
     ACCENT_SELECTION, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
@@ -23,8 +26,6 @@ const PRESET: u64 = 3_000;
 const ROW: f32 = 28.0;
 const CHIP_MAX: f32 = 150.0;
 const CHIP_MIN: f32 = 64.0;
-const KNOB_WIDTH: f32 = 84.0;
-const KNOB_HEIGHT: f32 = 100.0;
 const SMALL: f32 = 26.0;
 const MODE_WIDTH: f32 = 216.0;
 
@@ -53,10 +54,17 @@ pub enum DeviceMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelGrid<'a> {
+    pub columns: u16,
+    pub cells: &'a [(u16, u16)],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DevicesView<'a> {
     pub mode: DeviceMode,
     pub graph: Option<GraphView<'a>>,
     pub layout: Option<LayoutView<'a>>,
+    pub grid: Option<PanelGrid<'a>>,
     pub can_edit: bool,
     pub color: Color,
     pub chain: &'a [ChipView],
@@ -99,17 +107,48 @@ struct Grip {
 pub struct DevicesState {
     grip: Option<Grip>,
     pub graph: GraphState,
+    pub layout: LayoutState,
 }
 
 impl DevicesState {
     pub fn release(&mut self) {
         self.grip = None;
         self.graph.release();
+        self.layout.release();
     }
 
     pub fn holding(&self) -> bool {
-        self.grip.is_some() || self.graph.holding()
+        self.grip.is_some() || self.graph.holding() || self.layout.dragging()
     }
+}
+
+pub fn panel_control_rect(
+    body: Rect,
+    grid: Option<&PanelGrid>,
+    count: usize,
+    index: usize,
+) -> Rect {
+    let fitted = grid.filter(|grid| {
+        grid.cells.len() == count
+            && grid.columns > 0
+            && f32::from(grid.columns) * KNOB_CELL_WIDTH <= body.width
+    });
+    let (column, line) = match fitted {
+        Some(grid) => {
+            let (x, y) = grid.cells[index];
+            (usize::from(x), usize::from(y))
+        }
+        None => {
+            let per_row = ((body.width / KNOB_CELL_WIDTH).floor() as usize).max(1);
+            (index % per_row, index / per_row)
+        }
+    };
+    Rect::new(
+        body.x + column as f32 * KNOB_CELL_WIDTH,
+        body.y + line as f32 * KNOB_CELL_HEIGHT,
+        KNOB_CELL_WIDTH,
+        KNOB_CELL_HEIGHT,
+    )
 }
 
 fn knob_phase(
@@ -213,7 +252,7 @@ impl Ui {
                 actions.extend(moves.into_iter().map(DeviceAction::Graph));
             }
             (DeviceMode::Layout, _, Some(layout)) => {
-                let moves = self.panel_layout(body, layout);
+                let moves = self.panel_layout(body, layout, &mut state.layout);
                 actions.extend(moves.into_iter().map(DeviceAction::Layout));
             }
             _ => self.device_controls(body, view, state, &mut actions),
@@ -410,17 +449,11 @@ impl Ui {
             );
             return;
         }
-        let per_row = ((body.width / KNOB_WIDTH).floor() as usize).max(1);
+        let count = view.controls.len();
         for (index, control) in view.controls.iter().enumerate() {
-            let (column, line) = (index % per_row, index / per_row);
-            let cell = Rect::new(
-                body.x + column as f32 * KNOB_WIDTH,
-                body.y + line as f32 * KNOB_HEIGHT,
-                KNOB_WIDTH,
-                KNOB_HEIGHT,
-            );
+            let cell = panel_control_rect(body, view.grid.as_ref(), count, index);
             if cell.y > body.bottom() {
-                break;
+                continue;
             }
             if control.available {
                 let knob = Knob {
