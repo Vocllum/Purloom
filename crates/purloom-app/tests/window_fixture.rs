@@ -46,6 +46,11 @@ const POINTS: &[&str] = &[
     "layout-cell-1-1",
     "graph-sampler",
     "sampler-project",
+    "sampler-file",
+    "sampler-clear",
+    "sampler-project-row0",
+    "sampler-project-row1",
+    "sampler-project-row2",
     "graph-sampler-expanded",
     "sampler-project-expanded",
 ];
@@ -147,6 +152,10 @@ fn facts(project: &Project) -> String {
         .unwrap();
     }
     out
+}
+
+fn project_menu_row(button: Point, row: usize) -> Point {
+    Point::new(button.x, button.y + 26.0 + 24.0 * row as f32)
 }
 
 fn kick(start: i64) -> NewNote {
@@ -259,11 +268,30 @@ fn build(target: &Path) -> String {
     mark(&mut map, "graph-sampler", pad);
     window.click(pad);
     window.frame(&[]);
-    mark(
-        &mut map,
-        "sampler-project",
-        window.sample_button(0, "project"),
+    let project = window.sample_button(0, "project");
+    mark(&mut map, "sampler-project", project);
+    mark(&mut map, "sampler-file", window.sample_button(0, "file"));
+    mark(&mut map, "sampler-clear", window.sample_button(0, "clear"));
+    for row in 0..3 {
+        let name = format!("sampler-project-row{row}");
+        mark(&mut map, &name, project_menu_row(project, row));
+    }
+    window.click(project);
+    window.click(project_menu_row(project, 1));
+    let slot = window.wb().graph_inspector().expect("an inspector").samples[0]
+        .file
+        .clone();
+    assert!(
+        slot.as_deref()
+            .is_some_and(|name| name.contains("tone-48000")),
+        "{slot:?}"
     );
+    assert!(window.wb().undo().changed);
+    window.frame(&[]);
+    let slot = window.wb().graph_inspector().expect("an inspector").samples[0]
+        .file
+        .clone();
+    assert_eq!(slot, None);
     window.expand_dock();
     mark(
         &mut map,
