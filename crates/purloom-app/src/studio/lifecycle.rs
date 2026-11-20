@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use crate::lifecycle::{
-    should_mark_saved, Choice, Done, Generation, Guard, ImportOutcome, Intent, Opened, Step,
+    should_mark_saved, Choice, Done, Generation, Guard, ImportDestination, ImportOutcome, Intent,
+    Opened, Step,
 };
 
 const NO_PROJECT: &str = "no project is open";
@@ -29,6 +30,10 @@ pub enum Input {
         request: Request,
         /// `Studio::is_dirty()` at the moment of the request.
         dirty: bool,
+    },
+    ImportTo {
+        destination: ImportDestination,
+        files: Vec<PathBuf>,
     },
     Answer(Choice),
     /// Every document change: each editor outcome with `changed`, undo, redo and an import commit.
@@ -59,9 +64,11 @@ pub enum Act {
     },
     SubmitImport {
         generation: Generation,
+        destination: ImportDestination,
         files: Vec<PathBuf>,
     },
     CommitImport {
+        destination: ImportDestination,
         outcomes: Vec<ImportOutcome>,
         folder: PathBuf,
     },
@@ -175,6 +182,7 @@ impl Lifecycle {
         }
         match input {
             Input::Request { request, dirty } => self.request(request, dirty),
+            Input::ImportTo { destination, files } => self.import(destination, files),
             Input::Answer(choice) => self.answer(choice),
             Input::Edited => {
                 self.edits = self.edits.saturating_add(1);
@@ -188,7 +196,7 @@ impl Lifecycle {
     fn request(&mut self, request: Request, dirty: bool) -> Vec<Act> {
         match request {
             Request::Save => self.save(),
-            Request::Import { files } => self.import(files),
+            Request::Import { files } => self.import(ImportDestination::Arrangement, files),
             Request::New { folder } => self.begin(Pending::New(folder), dirty),
             Request::Open { folder } => self.begin(Pending::Open(folder), dirty),
             Request::Close => self.begin(Pending::Close, dirty),
@@ -213,7 +221,7 @@ impl Lifecycle {
         }]
     }
 
-    fn import(&mut self, files: Vec<PathBuf>) -> Vec<Act> {
+    fn import(&mut self, destination: ImportDestination, files: Vec<PathBuf>) -> Vec<Act> {
         if !self.open {
             return vec![notice(NO_PROJECT)];
         }
@@ -226,6 +234,7 @@ impl Lifecycle {
         self.imports = self.imports.saturating_add(1);
         vec![Act::SubmitImport {
             generation: self.generation,
+            destination,
             files,
         }]
     }
@@ -325,6 +334,7 @@ impl Lifecycle {
             }
             Done::Imported {
                 generation,
+                destination,
                 folder,
                 outcomes,
             } => {
@@ -332,7 +342,11 @@ impl Lifecycle {
                     return Vec::new();
                 }
                 self.imports -= 1;
-                vec![Act::CommitImport { outcomes, folder }]
+                vec![Act::CommitImport {
+                    destination,
+                    outcomes,
+                    folder,
+                }]
             }
             Done::SuiteSaved { .. } | Done::SuiteLoaded { .. } => Vec::new(),
         }
@@ -416,6 +430,7 @@ mod tests {
                 lifecycle.step(import),
                 [Act::SubmitImport {
                     generation: Generation(0),
+                    destination: ImportDestination::Arrangement,
                     files: files(),
                 }]
             );

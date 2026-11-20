@@ -122,6 +122,7 @@ pub fn open_job(generation: u64, folder: &Path) -> Job {
 pub fn import_job(folder: &Path, files: &[PathBuf], project: &Project) -> Job {
     let (folder, snapshot) = (folder.to_path_buf(), project.snapshot());
     Job::Import {
+        destination: Default::default(),
         generation: Generation(7),
         folder,
         files: files.to_vec(),

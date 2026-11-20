@@ -150,6 +150,7 @@ pub fn opened(generation: u64, folder: &str, ok: bool) -> Input {
 
 pub fn imported(generation: u64, folder: &str, count: usize) -> Input {
     Input::Done(Done::Imported {
+        destination: Default::default(),
         generation: G(generation),
         folder: path(folder),
         outcomes: outcomes(count),
@@ -189,6 +190,7 @@ pub fn submit_open(generation: u64, folder: &str) -> Act {
 
 pub fn submit_import(generation: u64, count: usize) -> Act {
     Act::SubmitImport {
+        destination: Default::default(),
         generation: G(generation),
         files: files(count),
     }
@@ -196,6 +198,7 @@ pub fn submit_import(generation: u64, count: usize) -> Act {
 
 pub fn commit_import(folder: &str, count: usize) -> Act {
     Act::CommitImport {
+        destination: Default::default(),
         outcomes: outcomes(count),
         folder: path(folder),
     }

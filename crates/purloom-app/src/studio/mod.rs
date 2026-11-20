@@ -5,6 +5,7 @@ mod document;
 mod events;
 mod exec;
 mod export;
+mod imports;
 mod lifecycle;
 mod peaks;
 mod playback;
@@ -26,6 +27,7 @@ use crate::playback::real_playback;
 use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
+pub use crate::lifecycle::DeviceAssetImport;
 pub use automation::AutomationTarget;
 pub use catalog::{BrowserEntry, BrowserId};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
@@ -36,6 +38,7 @@ pub use purloom_devices::ModuleDescription;
 pub use suites::SuiteInsertTarget;
 
 use exec::Exec;
+use imports::AssetImports;
 use playback::Audio;
 
 const NO_PROJECT: &str = "no project is open";
@@ -73,6 +76,7 @@ pub struct Studio {
     audio: Audio,
     armed_midi: Option<TrackId>,
     exec: Exec,
+    asset_imports: AssetImports,
     waves: Option<PyramidWorker>,
     export: Option<ExportJob>,
     file_ahead: Option<Generation>,
@@ -103,6 +107,7 @@ impl Studio {
             audio: Audio::new(services.playback),
             armed_midi: None,
             exec: Exec::new(services.wake),
+            asset_imports: AssetImports::new(),
             waves: None,
             export: None,
             file_ahead: None,
@@ -291,6 +296,7 @@ impl Studio {
 
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
+            self.prune_selections();
             self.lifecycle.step(Input::Edited);
             if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
                 self.set_midi_arm(None);
