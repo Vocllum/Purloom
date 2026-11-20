@@ -149,12 +149,7 @@ impl Studio {
         if !self.is_open() {
             return refused();
         }
-        if !self
-            .project
-            .tracks()
-            .iter()
-            .any(|candidate| candidate.id == track)
-        {
+        if !self.has_track(track) {
             return Applied::failed(&purloom_core::Error::MissingTrack(track));
         }
         self.launcher(action)

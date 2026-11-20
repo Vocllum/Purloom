@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use purloom_app::studio::PlaybackFactory;
 use purloom_app::{
-    LaunchTiming, LauncherAction, LauncherState, LiveConfig, LivePlayback, MidiRouting, PlaybackPort,
-    PlaybackStatus,
+    LaunchTiming, LauncherAction, LauncherState, LiveConfig, LivePlayback, MidiRouting,
+    PlaybackPort, PlaybackStatus,
 };
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 use purloom_engine::ManualClock;

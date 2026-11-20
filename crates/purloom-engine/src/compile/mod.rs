@@ -103,7 +103,7 @@ fn prepare(
     launcher: bool,
 ) -> Result<(), CompileError> {
     check_rate(rate)?;
-    let used: BTreeSet<AssetId> = project.clips().values().map(|clip| clip.asset).collect();
+    let arranger_assets: BTreeSet<_> = project.clips().values().map(|clip| clip.asset).collect();
     let launcher_assets: BTreeSet<_> = if launcher {
         project
             .launcher_slots()
@@ -121,17 +121,17 @@ fn prepare(
         collect_device_assets(&track.devices, &mut device_assets);
     }
     let launcher_only = launcher_assets
-        .difference(&used)
+        .difference(&arranger_assets)
         .filter(|id| !device_assets.contains(id));
-    let ordered = used
+    let ordered = arranger_assets
         .iter()
-        .chain(device_assets.difference(&used))
+        .chain(device_assets.difference(&arranger_assets))
         .chain(launcher_only);
     let mut held = Vec::new();
     for asset in ordered.filter_map(|id| project.assets().get(id)) {
         let pcm = if device_assets.contains(&asset.id) {
             store.ensure_verified(asset, rate).or_else(|failure| {
-                if used.contains(&asset.id) || launcher_assets.contains(&asset.id) {
+                if arranger_assets.contains(&asset.id) || launcher_assets.contains(&asset.id) {
                     store.get(asset, rate)
                 } else {
                     Err(failure)
@@ -607,7 +607,12 @@ fn prepared_clip(
     source: &Source<'_>,
     edge_fade_ms: f64,
 ) -> Result<PlanClip, DiagnosticKind> {
-    let slice = time::place_clip(view, clip, source.asset.sample_rate, source.pcm.available_frames())?;
+    let slice = time::place_clip(
+        view,
+        clip,
+        source.asset.sample_rate,
+        source.pcm.available_frames(),
+    )?;
     let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
     Ok(PlanClip {
         pcm: Arc::clone(&source.pcm),

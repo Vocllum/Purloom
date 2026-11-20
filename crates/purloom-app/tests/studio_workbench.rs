@@ -856,3 +856,159 @@ fn launcher_copies_drive_live_audio_and_notes_and_reopen_in_the_same_project() {
     assert!(reopened.studio.undo().changed);
     assert_eq!(reopened.studio.project().launcher_slots(), &slots);
 }
+
+#[test]
+fn launcher_notes_trigger_project_samples_after_reopening_and_export_the_arrangement() {
+    use purloom_app::LauncherSource;
+    use purloom_core::{required_reader, LauncherSlot, PPQ};
+    use purloom_engine::drum_kit;
+
+    let mut song = new_song("studio-sampled-launcher");
+    let files = vec![
+        tone(&song.path("sample.wav"), 1_024, RATE, 9),
+        tone(&song.path("launcher.wav"), 2_048, RATE, 14),
+    ];
+    assert_eq!(
+        song.studio.request(Request::Import { files }),
+        Applied::default()
+    );
+    song.idle();
+    let project = song.studio.project();
+    let [sample_track, audio_track] = project.tracks() else {
+        panic!("expected two imported tracks");
+    };
+    let sample = *project.clips_on_track(sample_track.id).next().unwrap();
+    let audio = *project.clips_on_track(audio_track.id).next().unwrap();
+    let bar = 4 * PPQ;
+    let entry = Tick(bar + PPQ / 8);
+    edit(
+        &mut song.studio,
+        Command::MoveClip {
+            id: sample.id,
+            track: sample.track,
+            start: Tick(2 * bar),
+        },
+    );
+    let notes = track(&mut song.studio, "Sampled notes");
+    let kit = edit(
+        &mut song.studio,
+        Command::AddSuiteDevice {
+            track: notes,
+            position: 0,
+            kind: ModuleKind::new(SUITE_KIND).unwrap(),
+            module_version: 1,
+            params: Default::default(),
+            inner: drum_kit(sample.asset, sample.asset).unwrap(),
+        },
+    );
+    let rack = DeviceId(kit.changes.created[0]);
+    assert_eq!(required_reader(song.studio.project()), 3);
+    let notes_clip = edit(
+        &mut song.studio,
+        Command::AddNoteClip {
+            track: notes,
+            start: entry,
+            length: Tick(PPQ),
+        },
+    );
+    let clip = ClipId(notes_clip.changes.created[0]);
+    edit(
+        &mut song.studio,
+        Command::AddNotes {
+            clip,
+            notes: vec![NewNote {
+                key: 36,
+                velocity: 127,
+                start: Tick::ZERO,
+                length: Tick(PPQ / 8),
+            }],
+        },
+    );
+    let note_slot = LauncherSlot {
+        track: notes,
+        scene: 0,
+    };
+    let audio_slot = LauncherSlot {
+        track: audio.track,
+        scene: 1,
+    };
+    edit(
+        &mut song.studio,
+        Command::Batch(vec![
+            Command::CopyToLauncher {
+                clip,
+                slot: note_slot,
+            },
+            Command::CopyToLauncher {
+                clip: audio.id,
+                slot: audio_slot,
+            },
+            Command::RemoveClip { id: audio.id },
+        ]),
+    );
+    save(&mut song);
+    let folder = song.studio.folder().unwrap();
+    let text = std::fs::read_to_string(purloom_app::lifecycle::project_file(folder)).unwrap();
+    assert!(text.contains("\"version\": 4,\n  \"min_reader\": 4,"));
+    let mut reopened = Session::open(folder, "studio-sampled-launcher-reopened", RATE, None);
+    assert_eq!(reopened.studio.project(), song.studio.project());
+    let view = reopened.studio.project().tempo_map().at_rate(RATE).unwrap();
+    let at_bar = view.frame_at(Tick(bar)) as usize;
+    let at_note = view.frame_at(entry) as usize;
+    reopened.settle();
+
+    let device = reopened.device();
+    let source = |song: &Session| song.studio.launcher_state(notes).source;
+    assert_eq!(source(&reopened), LauncherSource::Arranger);
+    assert_eq!(reopened.studio.launch_clip(note_slot), Applied::default());
+    let launched = device.render(2_048);
+    assert_eq!(source(&reopened), LauncherSource::Clip(0));
+
+    let path = reopened.path("arrangement.wav");
+    let wav = exported(&mut reopened, path);
+    let expected = &wav[(at_note + 512) * 2..(at_note + 1_024) * 2];
+    assert!(playback_sim::silent(&wav[..at_note * 2]));
+    assert!(!playback_sim::silent(expected));
+    assert_eq!(&launched[512 * 2..1_024 * 2], expected);
+
+    assert_eq!(reopened.studio.stop_launcher(notes), Applied::default());
+    device.render(at_bar - 2_048);
+    assert!(playback_sim::silent(&device.render(512)));
+    assert_eq!(source(&reopened), LauncherSource::Stopped);
+    assert_eq!(
+        reopened.studio.return_to_arranger(notes),
+        Applied::default()
+    );
+    let until_note = at_note - at_bar - 512;
+    let resumed = device.render(until_note + 1_024);
+    assert_eq!(source(&reopened), LauncherSource::Arranger);
+    assert_eq!(&resumed[(until_note + 512) * 2..], expected);
+
+    assert_eq!(
+        reopened.studio.perform(AppAction::PlayStop, ctx()),
+        Applied::default()
+    );
+    device.render(512);
+    reopened.studio.set_play_start(0.0);
+    assert_eq!(reopened.studio.launch_clip(audio_slot), Applied::default());
+    assert!(!playback_sim::silent(&device.render(1_024)));
+    assert_eq!(
+        reopened.studio.launcher_state(audio.track).source,
+        LauncherSource::Clip(1)
+    );
+
+    let path = reopened.path("kit.purloom-suite");
+    assert_eq!(
+        reopened.studio.save_suite(rack, path.clone()),
+        Applied::default()
+    );
+    reopened.until("the suite save finishes", |studio| {
+        studio.jobs().suite_files == 0
+    });
+    assert!(reopened.events().iter().any(|event| matches!(
+        event,
+        StudioEvent::SuiteSaveFinished { source, result: Err(error), .. }
+            if *source == rack && error.contains("project asset bindings")
+    )));
+    assert!(!path.exists());
+}

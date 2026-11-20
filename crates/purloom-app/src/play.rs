@@ -213,20 +213,6 @@ fn compile_audio(
     compile(project, store, registry, rate).map_err(|error| error.to_string())
 }
 
-pub(crate) fn compile_project(
-    project: &Project,
-    store: &mut AssetStore,
-    registry: &ModuleRegistry,
-    rate: u32,
-) -> Result<(Compiled, Vec<String>), String> {
-    let compiled = compile_audio(project, store, registry, rate)?;
-    let audible = audible_errors(project, &compiled.diagnostics)
-        .into_iter()
-        .map(|diagnostic| describe(project, diagnostic))
-        .collect();
-    Ok((compiled, audible))
-}
-
 fn play_compile(
     project: Project,
     media_root: PathBuf,
