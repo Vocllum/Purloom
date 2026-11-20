@@ -1,0 +1,317 @@
+use purloom_gfx::{Color, Command, Rect};
+
+use crate::layout::{column, inset, split_left, split_right, split_top, tidy, Size};
+use crate::theme::{
+    ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
+    SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
+    TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS, TRACK_INSTRUMENTS,
+    TRACK_TEXTURE,
+};
+use crate::{Align, Axis, ButtonKind, Icon, Scroll, TextField, Ui, WidgetId};
+
+const BROWSER: WidgetId = WidgetId::new("shell.browser");
+const QUERY: WidgetId = BROWSER.child(1);
+const LIST: WidgetId = BROWSER.child(2);
+const INSERT: WidgetId = BROWSER.child(3);
+const EARLIER: WidgetId = BROWSER.child(4);
+const LATER: WidgetId = BROWSER.child(5);
+
+const ROW_HEIGHT: f32 = 44.0;
+const BAR_WIDTH: f32 = 12.0;
+const ICON_SLOT: f32 = 26.0;
+const MAX_ROWS_DRAWN: usize = 512;
+const PAGER_SIDE: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Audio,
+    Instrument,
+    Effect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserRow {
+    pub name: String,
+    pub detail: String,
+    pub kind: RowKind,
+    pub warning: Option<String>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrowserView<'a> {
+    pub rows: &'a [BrowserRow],
+    pub target: &'a str,
+    pub can_insert: bool,
+    pub earlier: bool,
+    pub later: bool,
+    pub message: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrowserState {
+    pub query: TextField,
+    pub scroll: Scroll,
+    pending_insert: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserAction {
+    Query(String),
+    Pick(usize),
+    Insert(usize),
+    Earlier,
+    Later,
+}
+
+fn kind_color(kind: RowKind) -> Color {
+    match kind {
+        RowKind::Audio => TRACK_DRUMS,
+        RowKind::Instrument => TRACK_INSTRUMENTS,
+        RowKind::Effect => TRACK_TEXTURE,
+    }
+}
+
+fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
+    let center = slot.center();
+    let color = kind_color(kind);
+    let scene = ui.scene();
+    match kind {
+        RowKind::Audio => {
+            for (index, half) in [3.0_f32, 7.0, 9.0, 5.0, 2.0].into_iter().enumerate() {
+                scene.push(Command::Rect {
+                    rect: Rect::new(
+                        center.x - 9.0 + index as f32 * 4.0,
+                        center.y - half,
+                        2.0,
+                        2.0 * half,
+                    ),
+                    radius: 1.0,
+                    color,
+                });
+            }
+        }
+        RowKind::Instrument => {
+            scene.push(Command::Rect {
+                rect: Rect::new(center.x - 9.0, center.y - 7.0, 18.0, 14.0),
+                radius: 2.0,
+                color: color.mix(TEXT_PRIMARY, 0.1),
+            });
+            for step in 0..4 {
+                scene.push(Command::Rect {
+                    rect: Rect::new(
+                        center.x - 8.0 + step as f32 * 4.5,
+                        center.y - 6.0,
+                        4.0,
+                        12.0,
+                    ),
+                    radius: 1.0,
+                    color: crate::theme::HIGHLIGHT,
+                });
+            }
+            for step in [0.0_f32, 1.0, 3.0] {
+                scene.push(Command::Rect {
+                    rect: Rect::new(center.x - 5.5 + step * 4.5, center.y - 6.0, 3.0, 7.0),
+                    radius: 1.0,
+                    color: TEXT_PRIMARY,
+                });
+            }
+        }
+        RowKind::Effect => {
+            scene.push(Command::Circle {
+                center,
+                radius: 8.0,
+                color: color.mix(TEXT_PRIMARY, 0.1),
+            });
+            scene.push(Command::Line {
+                from: center,
+                to: purloom_gfx::Point::new(center.x + 4.0, center.y - 5.0),
+                width: 2.0,
+                color: crate::theme::HIGHLIGHT,
+            });
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn browser_panel(
+        &mut self,
+        rect: Rect,
+        view: &BrowserView,
+        state: &mut BrowserState,
+    ) -> Vec<BrowserAction> {
+        let rect = tidy(rect);
+        let mut actions = Vec::new();
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return actions;
+        }
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect,
+            radius: 0.0,
+            color: SURFACE_PANEL,
+        });
+        scene.push(Command::Rect {
+            rect: Rect::new(rect.right() - 1.0, rect.y, 1.0, rect.height),
+            radius: 0.0,
+            color: BORDER_SUBTLE,
+        });
+        self.push_clip(rect);
+        let body = inset(rect, SPACE_3, SPACE_2);
+        let rows = column(
+            body,
+            &[
+                Size::Fixed(TEXT_13.line_height),
+                Size::Fixed(CONTROL_STANDARD),
+                Size::Fill(1.0),
+                Size::Fixed(TEXT_11.line_height),
+                Size::Fixed(CONTROL_STANDARD),
+            ],
+            SPACE_2,
+        );
+        self.label(
+            rows[0],
+            "Browser",
+            TEXT_13.medium(),
+            TEXT_PRIMARY,
+            Align::Start,
+        );
+        let before = state.query.edit.text().to_owned();
+        let reply = self.text_field(QUERY, rows[1], &mut state.query);
+        if state.query.edit.text().is_empty() && !reply.focused {
+            self.label(
+                inset(rows[1], SPACE_2, 0.0),
+                "Search instruments, effects, audio",
+                TEXT_12,
+                TEXT_MUTED,
+                Align::Start,
+            );
+        }
+        if state.query.edit.text() != before {
+            actions.push(BrowserAction::Query(state.query.edit.text().to_owned()));
+            state.scroll.offset = 0.0;
+        }
+        if let Some(action) = self.browser_list(rows[2], view, state) {
+            actions.push(action);
+        }
+        let note = view.message.unwrap_or(view.target);
+        let ink = if view.message.is_some() {
+            ACCENT_RECORD
+        } else {
+            TEXT_SECONDARY
+        };
+        self.label(rows[3], note, TEXT_11, ink, Align::Start);
+        let (insert, pager) = split_right(rows[4], 96.0);
+        let (earlier, rest) = split_left(pager, PAGER_SIDE);
+        let (later, _) = split_left(inset(rest, SPACE_1, 0.0), PAGER_SIDE);
+        if view.earlier && self.icon_button(EARLIER, earlier, Icon::ArrowLeft).clicked {
+            actions.push(BrowserAction::Earlier);
+        } else if !view.earlier {
+            self.icon_disabled(earlier, Icon::ArrowLeft);
+        }
+        if view.later && self.icon_button(LATER, later, Icon::ArrowRight).clicked {
+            actions.push(BrowserAction::Later);
+        } else if !view.later {
+            self.icon_disabled(later, Icon::ArrowRight);
+        }
+        let picked = view.rows.iter().position(|row| row.selected);
+        let enabled = view.can_insert && picked.is_some();
+        let reply = self.action_button(INSERT, insert, "Insert", ButtonKind::Primary, enabled);
+        if let (true, Some(index)) = (reply.clicked, picked) {
+            actions.push(BrowserAction::Insert(index));
+        }
+        self.pop_clip();
+        actions
+    }
+
+    fn browser_list(
+        &mut self,
+        area: Rect,
+        view: &BrowserView,
+        state: &mut BrowserState,
+    ) -> Option<BrowserAction> {
+        let (well, bar) = split_left(area, (area.width - BAR_WIDTH).max(0.0));
+        self.scene().push(Command::Rect {
+            rect: area,
+            radius: RADIUS_CONTROL,
+            color: SHELL_INSET,
+        });
+        let content = view.rows.len() as f32 * ROW_HEIGHT;
+        let touch = self.interact(LIST, well);
+        let mut wheel = touch.wheel;
+        state.scroll.offset = state
+            .scroll
+            .offset
+            .clamp(0.0, (content - well.height).max(0.0));
+        let first = (state.scroll.offset / ROW_HEIGHT).floor().max(0.0) as usize;
+        let shown = (well.height / ROW_HEIGHT).ceil() as usize + 1;
+        let mut action = None;
+        self.push_clip(well);
+        for index in (first..view.rows.len()).take(shown.min(MAX_ROWS_DRAWN)) {
+            let top = well.y + index as f32 * ROW_HEIGHT - state.scroll.offset;
+            let rect = Rect::new(well.x, top, well.width, ROW_HEIGHT);
+            let hit = self.interact(LIST.child(1 + index as u64), rect);
+            wheel += hit.wheel;
+            if hit.pressed && hit.double_clicked {
+                state.pending_insert = Some(index);
+            }
+            if hit.clicked {
+                action = Some(if state.pending_insert.take() == Some(index) {
+                    BrowserAction::Insert(index)
+                } else {
+                    BrowserAction::Pick(index)
+                });
+            }
+            self.browser_row(rect, &view.rows[index], hit.hovered);
+        }
+        self.pop_clip();
+        if view.rows.is_empty() {
+            self.label(well, "Nothing matches", TEXT_12, TEXT_MUTED, Align::Center);
+        }
+        if wheel != 0.0 {
+            state.scroll.offset =
+                crate::wheel_offset(content, well.height, state.scroll.offset, wheel);
+        }
+        self.scrollbar(
+            LIST.child(u64::MAX / 2),
+            bar,
+            Axis::Vertical,
+            content,
+            well.height,
+            &mut state.scroll,
+        );
+        action
+    }
+
+    fn browser_row(&mut self, rect: Rect, row: &BrowserRow, hovered: bool) {
+        let face = inset(rect, SPACE_1, 1.0);
+        if row.selected || hovered {
+            let color = if row.selected {
+                SURFACE_ACTIVE
+            } else {
+                SURFACE_HOVER
+            };
+            self.scene().push(Command::Rect {
+                rect: face,
+                radius: RADIUS_CONTROL - 1.0,
+                color,
+            });
+        }
+        if row.selected {
+            self.scene().push(Command::Rect {
+                rect: Rect::new(face.x, face.y + 5.0, 3.0, (face.height - 10.0).max(0.0)),
+                radius: 1.5,
+                color: ACCENT_SELECTION,
+            });
+        }
+        let (slot, rest) = split_left(inset(rect, SPACE_2, 0.0), ICON_SLOT);
+        glyph(self, slot, row.kind);
+        let rest = inset(rest, SPACE_1, 5.0);
+        let (title, detail) = split_top(rest, TEXT_13.line_height + 1.0);
+        self.label(title, &row.name, TEXT_13, TEXT_PRIMARY, Align::Start);
+        match &row.warning {
+            Some(warning) => self.label(detail, warning, TEXT_11, ACCENT_RECORD, Align::Start),
+            None => self.label(detail, &row.detail, TEXT_11, TEXT_SECONDARY, Align::Start),
+        }
+    }
+}

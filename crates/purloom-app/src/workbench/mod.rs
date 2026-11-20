@@ -1,3 +1,4 @@
+mod browser;
 mod chooser;
 mod dock;
 mod export;
@@ -12,15 +13,17 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    AssetId, AssetStatus, ClipId, Command, History, Project, Tempo, TempoMap, Tick,
+    AssetId, AssetStatus, ClipId, Command, History, Project, Tempo, TempoMap, Tick, TrackId,
 };
 use purloom_gfx::{Point, Rect};
+use purloom_ui::theme::DOCK_HEIGHT;
 use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
-    arrangement_layout, header_name_rect, shell_layout, ArrangementAction, ArrangementOutput,
-    AudioChip, ConfirmButton, ConfirmView, ContextTarget, DockAction, DockView, ExportAction,
-    PageView, ShellAction, ShellLayout, ShellState, ShellView, StartAction, StartView,
-    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
+    arrangement_layout, header_name_rect, shell_layout_for, ArrangementAction, ArrangementOutput,
+    AudioBody, AudioChip, BrowserView, ConfirmButton, ConfirmView, ContextTarget, DetailTab,
+    DockAction, DockBody, DockView, ExportAction, PageView, PagesAction, PagesView, ShellAction,
+    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
+    StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -132,6 +135,8 @@ pub struct Workbench {
     context: Option<ContextMenu>,
     rename: TextField,
     dock: Option<ClipId>,
+    full: bool,
+    browser: browser::Browser,
     follow: bool,
     last_dir: Option<PathBuf>,
     hovering: usize,
@@ -228,6 +233,8 @@ impl Workbench {
             context: None,
             rename: TextField::default(),
             dock: None,
+            full: false,
+            browser: browser::Browser::default(),
             follow: true,
             last_dir: None,
             hovering: 0,
@@ -309,6 +316,10 @@ impl Workbench {
         let audio = self.audio_text();
         visible_note(self.feedback.current_note(self.now), audio.as_ref())
             .map(|(text, _)| text.to_owned())
+    }
+
+    pub fn browser_entries(&self) -> &[crate::studio::BrowserEntry] {
+        self.browser.entries()
     }
 
     pub fn export_summary(&self) -> Option<&str> {
@@ -466,6 +477,7 @@ impl Workbench {
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
+            self.full = false;
             self.context = None;
             self.feedback.meter.clear();
         }
@@ -671,6 +683,10 @@ impl Workbench {
                 self.follow = !self.follow;
                 self.touched += 1;
             }
+            Menu::ToggleBrowser => {
+                self.browser.open = !self.browser.open;
+                self.touched += 1;
+            }
         }
     }
 
@@ -736,11 +752,94 @@ impl Workbench {
             }
             ShellAction::Start(StartAction::New) => self.run(AppAction::NewProject, width),
             ShellAction::Start(StartAction::Open) => self.run(AppAction::OpenProject, width),
+            ShellAction::Pages(action) => self.pages(action),
+            ShellAction::Browser(action) => self.browse(action, width),
             ShellAction::Dock(DockAction::Close) => {
                 self.dock = None;
+                self.full = false;
+                self.touched += 1;
+            }
+            ShellAction::Dock(DockAction::Expand) => {
+                self.full = !self.full;
                 self.touched += 1;
             }
             ShellAction::Status(StatusAction::CancelJob) => self.cancel_export(),
+        }
+    }
+
+    fn pages(&mut self, action: PagesAction) {
+        match action {
+            PagesAction::Page(_) => {}
+            PagesAction::Detail(_) => {
+                if self.dock.is_some() {
+                    self.dock = None;
+                    self.full = false;
+                } else {
+                    self.dock = self.single_selected_clip();
+                }
+                self.touched += 1;
+            }
+            PagesAction::Browser => {
+                self.browser.open = !self.browser.open;
+                self.touched += 1;
+            }
+        }
+    }
+
+    fn browse(&mut self, action: purloom_ui::views::BrowserAction, width: f64) {
+        let Some(index) = self.browser.act(action) else {
+            self.touched += 1;
+            return;
+        };
+        let track = self.single_selected_track();
+        let start = self.studio.editor().play_start();
+        let inserted = self.browser.insert(&mut self.studio, index, track, start);
+        self.touched += 1;
+        if let Some(created) = inserted.track {
+            self.select_track(created, width);
+        }
+        self.after(inserted.applied);
+    }
+
+    fn single_selected_track(&self) -> Option<TrackId> {
+        let tracks = &self.studio.editor().selection().tracks;
+        if tracks.len() == 1 {
+            tracks.iter().next().copied()
+        } else {
+            None
+        }
+    }
+
+    fn single_selected_clip(&self) -> Option<ClipId> {
+        let clips = &self.studio.editor().selection().clips;
+        let only = (clips.len() == 1).then(|| clips.iter().next().copied())?;
+        only.filter(|id| self.studio.project().clips().contains_key(id))
+    }
+
+    fn select_track(&mut self, track: TrackId, width: f64) {
+        let row = self
+            .studio
+            .project()
+            .tracks()
+            .iter()
+            .position(|candidate| candidate.id == track);
+        if let Some(track) = row {
+            let ctx = self.context(width);
+            let click = ArrangementAction::ClickTrack {
+                track,
+                modifiers: purloom_ui::Modifiers::default(),
+            };
+            self.apply(click, ctx);
+        }
+    }
+
+    fn shell_parts(&self, open: bool, dock: bool) -> ShellParts {
+        ShellParts {
+            transport: open,
+            pages: open,
+            browser: open && self.browser.open,
+            dock: dock.then_some(DOCK_HEIGHT),
+            full: dock && self.full,
         }
     }
 
@@ -808,7 +907,10 @@ impl Workbench {
         if dock_clip.is_none() {
             self.dock = None;
         }
-        let layout = shell_layout(area, open, dock_clip.is_some());
+        if open && self.browser.open {
+            self.browser.refresh(&self.studio);
+        }
+        let layout = shell_layout_for(area, self.shell_parts(open, dock_clip.is_some()));
         let width = f64::from(arrangement_layout(layout.page).rows.width);
         self.view.fit(self.content, width);
         self.hold_playhead(width);
@@ -859,6 +961,7 @@ impl Workbench {
             snap: self.studio.editor().snap.enabled,
             follow: self.follow,
             looping: self.studio.editor().loop_enabled(),
+            browser: self.browser.open,
         };
         let menus = menus::build(&self.studio, toggles, mac);
         let project_name = if open {
@@ -866,7 +969,8 @@ impl Workbench {
         } else {
             String::new()
         };
-        let layout = shell_layout(area, open, dock_clip.is_some());
+        let layout = shell_layout_for(area, self.shell_parts(open, dock_clip.is_some()));
+        let full = open && dock_clip.is_some() && self.full;
         let content = self.content;
         let dock = {
             let mut waves = Waves {
@@ -874,7 +978,8 @@ impl Workbench {
                 cache: &mut self.cache,
             };
             dock_clip.and_then(|clip| {
-                let wide = f64::from(layout.dock.width) - 24.0;
+                let room = if full { layout.page } else { layout.dock };
+                let wide = f64::from(room.width) - 24.0;
                 dock_data(
                     self.studio.project(),
                     self.studio.statuses(),
@@ -907,13 +1012,43 @@ impl Workbench {
         let note = visible_note(self.feedback.current_note(self.now), audio.as_ref());
         let primary = if mac { "Cmd" } else { "Ctrl" };
         let opening = self.opening.as_deref().filter(|_| jobs.opening);
+        let details = [DetailTab {
+            label: "Clip",
+            active: dock_clip.is_some(),
+            enabled: dock_clip.is_some() || self.single_selected_clip().is_some(),
+        }];
+        let selected_track = self.single_selected_track();
+        let track_name = selected_track.and_then(|id| {
+            let tracks = self.studio.project().tracks();
+            tracks
+                .iter()
+                .find(|track| track.id == id)
+                .map(|track| names::track_name(&track.name))
+        });
+        let browser_rows = self.browser.rows();
+        let browser_target = self
+            .browser
+            .target_text(selected_track.zip(track_name.as_deref()));
+        let dock_view = dock.as_ref().map(|data| DockView {
+            title: &data.title,
+            color: data.color,
+            body: DockBody::Audio(AudioBody {
+                facts: &data.facts,
+                wave: &data.wave,
+                missing: data.missing,
+            }),
+            height: DOCK_HEIGHT,
+            expanded: full,
+        });
         let view = ShellView {
             strip: StripView {
                 menus: &menus,
                 project: &project_name,
                 dirty: self.studio.is_dirty(),
             },
-            page: if open {
+            page: if let (true, Some(detail)) = (full, dock_view) {
+                PageView::Detail(detail)
+            } else if open {
                 PageView::Arrangement(&arrangement)
             } else {
                 PageView::Start(StartView {
@@ -935,13 +1070,21 @@ impl Workbench {
                 can_redo: self.studio.can(AppAction::Redo),
                 level_db: self.studio.audio().map(|_| self.feedback.meter.levels()),
             }),
-            dock: dock.as_ref().map(|data| DockView {
-                title: &data.title,
-                color: data.color,
-                facts: &data.facts,
-                wave: &data.wave,
-                missing: data.missing,
+            pages: open.then_some(PagesView {
+                pages: &["Arrange"],
+                current: 0,
+                details: &details,
+                browser: self.browser.open,
             }),
+            browser: (open && self.browser.open).then_some(BrowserView {
+                rows: &browser_rows,
+                target: &browser_target,
+                can_insert: self.browser.can_insert(selected_track),
+                earlier: self.browser.has_earlier(),
+                later: self.browser.has_later(),
+                message: None,
+            }),
+            dock: dock_view.filter(|_| !full),
             status: StatusView {
                 project: if open {
                     &project_name

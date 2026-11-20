@@ -1,33 +1,47 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use crate::layout::{column, inset, split_left, split_right, tidy, Size};
+use crate::layout::{column, inset, split_left, split_right, split_top, tidy, Size};
 use crate::paint::{pixel_loader, pixel_loader_size};
 use crate::theme::{
-    BASELINE_ALPHA, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_2, SPACE_3, SURFACE_PANEL,
-    TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_MIX,
+    BASELINE_ALPHA, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
+    SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_MIX,
 };
 use crate::views::WaveLook;
 use crate::{Align, Icon, Ui, WidgetId};
 
 const DOCK: WidgetId = WidgetId::new("shell.dock");
 const CLOSE: WidgetId = DOCK.child(1);
+const EXPAND: WidgetId = DOCK.child(2);
 const SWATCH: Rect = Rect::new(0.0, 0.0, 6.0, 16.0);
 const CLOSE_SIDE: f32 = 24.0;
 const FACT_GAP: f32 = 22.0;
 const LABEL_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DockView<'a> {
-    pub title: &'a str,
-    pub color: Color,
+pub struct AudioBody<'a> {
     pub facts: &'a [(String, String)],
     pub wave: &'a WaveLook,
     pub missing: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DockBody<'a> {
+    Audio(AudioBody<'a>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockView<'a> {
+    pub title: &'a str,
+    pub color: Color,
+    pub body: DockBody<'a>,
+    pub height: f32,
+    pub expanded: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockAction {
     Close,
+    Expand,
 }
 
 fn unit(value: f32) -> f32 {
@@ -39,10 +53,11 @@ fn unit(value: f32) -> f32 {
 }
 
 impl Ui {
-    pub(super) fn dock(&mut self, rect: Rect, view: &DockView) -> Option<DockAction> {
+    pub(super) fn dock(&mut self, rect: Rect, view: &DockView) -> Vec<DockAction> {
         let rect = tidy(rect);
+        let mut actions = Vec::new();
         if rect.width <= 0.0 || rect.height <= 0.0 {
-            return None;
+            return actions;
         }
         let scene = self.scene();
         scene.push(Command::Rect {
@@ -57,24 +72,34 @@ impl Ui {
         });
         self.push_clip(rect);
         let body = inset(rect, SPACE_3, SPACE_2);
-        let lines = column(
-            body,
-            &[
-                Size::Fixed(CLOSE_SIDE),
-                Size::Fixed(TEXT_12.line_height),
-                Size::Fill(1.0),
-            ],
-            SPACE_2,
+        let (header, below) = split_top(body, CLOSE_SIDE);
+        let below = Rect::new(
+            below.x,
+            below.y + SPACE_2,
+            below.width,
+            (below.height - SPACE_2).max(0.0),
         );
-        let action = self.dock_header(lines[0], view);
-        self.dock_facts(lines[1], view.facts);
-        self.dock_wave(lines[2], view);
+        actions.extend(self.dock_header(header, view));
+        match view.body {
+            DockBody::Audio(audio) => {
+                let lines = column(
+                    below,
+                    &[Size::Fixed(TEXT_12.line_height), Size::Fill(1.0)],
+                    SPACE_2,
+                );
+                self.dock_facts(lines[0], audio.facts);
+                self.dock_wave(lines[1], view.color, &audio);
+            }
+        }
         self.pop_clip();
-        action
+        actions
     }
 
-    fn dock_header(&mut self, line: Rect, view: &DockView) -> Option<DockAction> {
+    fn dock_header(&mut self, line: Rect, view: &DockView) -> Vec<DockAction> {
+        let mut actions = Vec::new();
         let (close, rest) = split_right(line, CLOSE_SIDE);
+        let (expand, rest) = split_right(rest, CLOSE_SIDE + SPACE_1);
+        let expand = Rect::new(expand.x, expand.y, CLOSE_SIDE, expand.height);
         let swatch = Rect::new(
             line.x,
             (line.center().y - SWATCH.height / 2.0).round(),
@@ -94,9 +119,18 @@ impl Ui {
             TEXT_PRIMARY,
             Align::Start,
         );
-        self.icon_button(CLOSE, close, Icon::Close)
-            .clicked
-            .then_some(DockAction::Close)
+        let icon = if view.expanded {
+            Icon::ArrowDown
+        } else {
+            Icon::ArrowUp
+        };
+        if self.icon_button(EXPAND, expand, icon).clicked {
+            actions.push(DockAction::Expand);
+        }
+        if self.icon_button(CLOSE, close, Icon::Close).clicked {
+            actions.push(DockAction::Close);
+        }
+        actions
     }
 
     fn dock_facts(&mut self, line: Rect, facts: &[(String, String)]) {
@@ -122,7 +156,7 @@ impl Ui {
         }
     }
 
-    fn dock_wave(&mut self, well: Rect, view: &DockView) {
+    fn dock_wave(&mut self, well: Rect, color: Color, audio: &AudioBody) {
         if well.width <= 0.0 || well.height <= 0.0 {
             return;
         }
@@ -131,9 +165,9 @@ impl Ui {
             radius: RADIUS_CONTROL,
             color: SHELL_INSET,
         });
-        let ink = view.color.mix(TEXT_PRIMARY, WAVE_MIX);
+        let ink = color.mix(TEXT_PRIMARY, WAVE_MIX);
         let mid = well.y + well.height / 2.0;
-        if view.missing {
+        if audio.missing {
             self.label(
                 well,
                 "The audio file is missing",
@@ -143,7 +177,7 @@ impl Ui {
             );
             return;
         }
-        match view.wave {
+        match audio.wave {
             WaveLook::Absent => {
                 self.label(well, "No waveform", TEXT_12, TEXT_MUTED, Align::Center);
             }

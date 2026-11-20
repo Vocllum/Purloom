@@ -133,6 +133,9 @@ pub const MENU_STRIP_HEIGHT: f32 = 30.0;
 pub const TRANSPORT_HEIGHT: f32 = 52.0;
 pub const STATUS_HEIGHT: f32 = 26.0;
 pub const DOCK_HEIGHT: f32 = 188.0;
+pub const DOCK_TALL: f32 = 320.0;
+pub const PAGES_HEIGHT: f32 = 32.0;
+pub const BROWSER_WIDTH: f32 = 272.0;
 pub const TRANSPORT_BUTTON: f32 = 36.0;
 
 pub const HOVER_SECONDS: f32 = 0.12;

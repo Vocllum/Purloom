@@ -302,6 +302,10 @@ impl Window {
         clip
     }
 
+    pub fn layout(&mut self) -> purloom_ui::views::ShellLayout {
+        self.wb().last_frame().expect("a drawn frame").layout
+    }
+
     pub fn export_through_the_file_menu(&mut self) -> Dialog {
         self.menu_item(24.0, 156.0);
         self.wb().dialog()

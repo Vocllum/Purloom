@@ -18,7 +18,9 @@ pub use dialogs::{
     ExportAction, ExportState, ExportView,
 };
 pub use shell::{
-    shell_layout, AudioChip, DockAction, DockView, MenuTitle, PageView, ShellAction, ShellLayout,
-    ShellOutput, ShellState, ShellView, StartAction, StartView, StatusAction, StatusView,
-    StripState, StripView, Tone, TransportAction, TransportState, TransportView,
+    shell_layout, shell_layout_for, AudioBody, AudioChip, BrowserAction, BrowserRow, BrowserState,
+    BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView, PagesAction,
+    PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
+    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
+    TransportState, TransportView,
 };

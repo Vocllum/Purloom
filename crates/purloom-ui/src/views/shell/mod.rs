@@ -1,4 +1,6 @@
+mod browser;
 mod dock;
+mod pages;
 mod start;
 mod status;
 mod strip;
@@ -6,15 +8,17 @@ mod transport;
 
 use purloom_gfx::{Command, Rect};
 
-use crate::layout::{split_bottom, split_top, tidy};
+use crate::layout::{split_bottom, split_left, split_top, tidy};
 use crate::theme::{
-    ACCENT_SELECTION, DOCK_HEIGHT, MENU_STRIP_HEIGHT, SPACE_3, STATUS_HEIGHT, TEXT_15,
-    TRANSPORT_HEIGHT,
+    ACCENT_SELECTION, BROWSER_WIDTH, DOCK_HEIGHT, MENU_STRIP_HEIGHT, PAGES_HEIGHT, SPACE_3,
+    STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView};
 use crate::{Align, Ui};
 
-pub use dock::{DockAction, DockView};
+pub use browser::{BrowserAction, BrowserRow, BrowserState, BrowserView, RowKind};
+pub use dock::{AudioBody, DockAction, DockBody, DockView};
+pub use pages::{DetailTab, PagesAction, PagesView};
 pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
 pub use strip::{MenuTitle, StripState, StripView};
@@ -27,12 +31,15 @@ const MIN_DOCK_PAGE: f32 = 120.0;
 pub enum PageView<'a> {
     Start(StartView<'a>),
     Arrangement(&'a ArrangementView),
+    Detail(DockView<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellView<'a> {
     pub strip: StripView<'a>,
     pub page: PageView<'a>,
+    pub pages: Option<PagesView<'a>>,
+    pub browser: Option<BrowserView<'a>>,
     pub transport: Option<TransportView<'a>>,
     pub dock: Option<DockView<'a>>,
     pub status: StatusView<'a>,
@@ -42,6 +49,7 @@ pub struct ShellView<'a> {
 pub struct ShellState {
     pub strip: StripState,
     pub transport: TransportState,
+    pub browser: BrowserState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +59,8 @@ pub enum ShellAction {
     Arrangement(ArrangementAction),
     OpenClip(u64),
     Start(StartAction),
+    Pages(PagesAction),
+    Browser(BrowserAction),
     Dock(DockAction),
     Status(StatusAction),
 }
@@ -59,9 +69,20 @@ pub enum ShellAction {
 pub struct ShellLayout {
     pub strip: Rect,
     pub transport: Rect,
+    pub pages: Rect,
+    pub browser: Rect,
     pub page: Rect,
     pub dock: Rect,
     pub status: Rect,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShellParts {
+    pub transport: bool,
+    pub pages: bool,
+    pub browser: bool,
+    pub dock: Option<f32>,
+    pub full: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,22 +93,43 @@ pub struct ShellOutput {
 }
 
 pub fn shell_layout(area: Rect, transport: bool, dock: bool) -> ShellLayout {
+    let parts = ShellParts {
+        transport,
+        dock: dock.then_some(DOCK_HEIGHT),
+        ..ShellParts::default()
+    };
+    shell_layout_for(area, parts)
+}
+
+pub fn shell_layout_for(area: Rect, parts: ShellParts) -> ShellLayout {
     let area = tidy(area);
     let (strip, rest) = split_top(area, MENU_STRIP_HEIGHT);
-    let (transport, rest) = split_top(rest, if transport { TRANSPORT_HEIGHT } else { 0.0 });
+    let (transport, rest) = split_top(
+        rest,
+        if parts.transport {
+            TRANSPORT_HEIGHT
+        } else {
+            0.0
+        },
+    );
+    let (pages, rest) = split_top(rest, if parts.pages { PAGES_HEIGHT } else { 0.0 });
     let (status, rest) = split_bottom(rest, STATUS_HEIGHT);
     let room = (rest.height - MIN_DOCK_PAGE).max(0.0);
-    let height = if dock {
-        DOCK_HEIGHT
-            .min((rest.height * DOCK_SHARE).floor())
-            .min(room)
+    let height = parts.dock.filter(|_| !parts.full).map_or(0.0, |wanted| {
+        wanted.min((rest.height * DOCK_SHARE).floor()).min(room)
+    });
+    let (dock, body) = split_bottom(rest, height);
+    let side = if parts.browser {
+        BROWSER_WIDTH.min((body.width / 2.0).floor())
     } else {
         0.0
     };
-    let (dock, page) = split_bottom(rest, height);
+    let (browser, page) = split_left(body, side);
     ShellLayout {
         strip,
         transport,
+        pages,
+        browser,
         page,
         dock,
         status,
@@ -102,7 +144,14 @@ impl Ui {
         state: &mut ShellState,
         arrangement: &mut ArrangementState,
     ) -> ShellOutput {
-        let layout = shell_layout(area, view.transport.is_some(), view.dock.is_some());
+        let parts = ShellParts {
+            transport: view.transport.is_some(),
+            pages: view.pages.is_some(),
+            browser: view.browser.is_some(),
+            dock: view.dock.as_ref().map(|dock| dock.height),
+            full: matches!(view.page, PageView::Detail(_)),
+        };
+        let layout = shell_layout_for(area, parts);
         let mut actions = Vec::new();
         let mut page_output = None;
         match view.page {
@@ -122,9 +171,25 @@ impl Ui {
                 );
                 page_output = Some(output);
             }
+            PageView::Detail(detail) => {
+                let moves = self.dock(layout.page, &detail);
+                actions.extend(moves.into_iter().map(ShellAction::Dock));
+            }
         }
-        if let Some(dock) = &view.dock {
-            actions.extend(self.dock(layout.dock, dock).map(ShellAction::Dock));
+        if let (Some(dock), false) = (&view.dock, parts.full) {
+            actions.extend(
+                self.dock(layout.dock, dock)
+                    .into_iter()
+                    .map(ShellAction::Dock),
+            );
+        }
+        if let Some(browser) = &view.browser {
+            let moves = self.browser_panel(layout.browser, browser, &mut state.browser);
+            actions.extend(moves.into_iter().map(ShellAction::Browser));
+        }
+        if let Some(pages) = &view.pages {
+            let moves = self.page_strip(layout.pages, pages);
+            actions.extend(moves.into_iter().map(ShellAction::Pages));
         }
         if let Some(transport) = &view.transport {
             let moves = self.transport_bar(layout.transport, transport, &mut state.transport);

@@ -6,9 +6,9 @@ use chrome_rig::{at, press, Rig};
 use purloom_gfx::{Command, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, MENU_STRIP_HEIGHT, STATUS_HEIGHT, TRANSPORT_HEIGHT};
 use purloom_ui::views::{
-    shell_layout, ArrangementState, AudioChip, DockAction, DockView, MenuTitle, PageView,
-    ShellAction, ShellOutput, ShellState, ShellView, StartAction, StartView, StatusAction,
-    StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
+    shell_layout, ArrangementState, AudioBody, AudioChip, DockAction, DockBody, DockView,
+    MenuTitle, PageView, ShellAction, ShellOutput, ShellState, ShellView, StartAction, StartView,
+    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
 };
 use purloom_ui::{Event, Key, MenuItem, Modifiers, Ui};
 
@@ -109,9 +109,13 @@ impl Frame {
         let dock = self.dock.as_ref().map(|(title, facts, wave)| DockView {
             title,
             color: purloom_ui::theme::TRACK_DRUMS,
-            facts,
-            wave,
-            missing: false,
+            body: DockBody::Audio(AudioBody {
+                facts,
+                wave,
+                missing: false,
+            }),
+            height: purloom_ui::theme::DOCK_HEIGHT,
+            expanded: false,
         });
         let view = ShellView {
             strip: StripView {
@@ -127,6 +131,8 @@ impl Frame {
             } else {
                 PageView::Arrangement(&self.arrangement)
             },
+            pages: None,
+            browser: None,
             transport: self.transport,
             dock,
             status: StatusView {
@@ -360,6 +366,8 @@ fn a_narrow_transport_drops_its_optional_groups_from_the_right() {
                 dirty: false,
             },
             page: PageView::Arrangement(&frame.arrangement),
+            pages: None,
+            browser: None,
             transport: frame.transport,
             dock: None,
             status: status(),
@@ -582,6 +590,8 @@ fn a_long_audio_message_gets_the_room_of_an_empty_status_line() {
                 dirty: false,
             },
             page: PageView::Arrangement(&frame.arrangement),
+            pages: None,
+            browser: None,
             transport: frame.transport,
             dock: None,
             status: StatusView {

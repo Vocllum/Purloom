@@ -9,6 +9,7 @@ pub(super) enum Command {
     App(A),
     Quit,
     ToggleFollow,
+    ToggleBrowser,
 }
 
 struct Row {
@@ -51,7 +52,7 @@ const EDIT: [Row; 8] = [
 
 const ADD: [Row; 1] = [row("Audio track", Command::App(A::AddAudioTrack), false)];
 
-const VIEW: [Row; 8] = [
+const VIEW: [Row; 9] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
     row("Zoom out", Command::App(A::ZoomOut), true),
     row("Finer grid", Command::App(A::GridFiner), false),
@@ -59,7 +60,8 @@ const VIEW: [Row; 8] = [
     row("Adaptive grid", Command::App(A::ToggleAdaptiveGrid), true),
     row("Snap to grid", Command::App(A::ToggleSnap), false),
     row("Follow playhead", Command::ToggleFollow, false),
-    row("Loop", Command::App(A::ToggleLoop), false),
+    row("Loop", Command::App(A::ToggleLoop), true),
+    row("Browser", Command::ToggleBrowser, false),
 ];
 
 const MENUS: [(&str, &[Row]); 4] = [
@@ -75,6 +77,7 @@ pub(super) struct Toggles {
     pub snap: bool,
     pub follow: bool,
     pub looping: bool,
+    pub browser: bool,
 }
 
 fn key_name(key: Key) -> String {
@@ -130,6 +133,7 @@ fn checked(command: Command, toggles: Toggles) -> Option<bool> {
         Command::App(A::ToggleSnap) => Some(toggles.snap),
         Command::App(A::ToggleLoop) => Some(toggles.looping),
         Command::ToggleFollow => Some(toggles.follow),
+        Command::ToggleBrowser => Some(toggles.browser),
         _ => None,
     }
 }
@@ -137,7 +141,7 @@ fn checked(command: Command, toggles: Toggles) -> Option<bool> {
 fn enabled(studio: &Studio, command: Command) -> bool {
     match command {
         Command::App(action) => studio.can(action),
-        Command::Quit | Command::ToggleFollow => true,
+        Command::Quit | Command::ToggleFollow | Command::ToggleBrowser => true,
     }
 }
 
