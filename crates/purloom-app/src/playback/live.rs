@@ -6,7 +6,7 @@ use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 use purloom_engine::{Clock, EngineError, Preference, MAX_PLAN_FRAMES};
 
 use super::route::{route, settle, Routed};
-use super::source::{live_compile, live_position, lock, publish, Published, Reported};
+use super::source::{live_compile, live_position, publish, Published};
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
@@ -15,8 +15,8 @@ use super::{
     PlaybackState, PlaybackStatus,
 };
 use crate::audio::{
-    Backend, CompileFn, DeviceSelector, MidiRouting, Session, SessionCounters, SessionInputs,
-    SessionStatus, TableConfig,
+    lock, Backend, CompileFn, DeviceSelector, MidiRouting, Reported, Session, SessionCounters,
+    SessionInputs, SessionStatus, TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
@@ -175,11 +175,8 @@ impl LivePlayback {
                     None => live_compile(published, reported, self.media_root.clone()),
                 };
                 let tables = TableConfig {
-                    build: table_builder(
-                        Arc::clone(&self.published),
-                        Arc::clone(&self.reported),
-                        self.event_limit,
-                    ),
+                    build: table_builder(Arc::clone(&self.published), self.event_limit),
+                    reported: Arc::clone(&self.reported),
                     throttle_ns: self.throttle_ns,
                 };
                 let inputs = SessionInputs {

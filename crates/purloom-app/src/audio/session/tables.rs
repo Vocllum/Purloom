@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use purloom_engine::{EngineError, EventTable, LaneSlot, LaneTable, LiveHandle};
 
+use super::super::diagnostics::{publish_table_cut, Reported};
 use super::worker::Job;
 use super::{Banks, Host, Session, SessionCounters, SessionState};
 
@@ -54,6 +56,7 @@ pub(crate) enum TableSwap {
     Events {
         bus: u64,
         table: EventTable,
+        diagnostic: Option<String>,
     },
     Lanes {
         key: TableKey,
@@ -80,6 +83,7 @@ pub(crate) type TableFn = Box<dyn FnMut(TableJob) -> Option<Vec<TableSwap>> + Se
 
 pub(crate) struct TableConfig {
     pub(crate) build: TableFn,
+    pub(crate) reported: Reported,
     pub(crate) throttle_ns: u64,
 }
 
@@ -92,7 +96,7 @@ struct Removal {
 
 #[derive(Default)]
 pub(super) struct Tables {
-    enabled: bool,
+    reported: Option<Reported>,
     generation: u64,
     throttle_ns: u64,
     pending: BTreeSet<TableKey>,
@@ -105,7 +109,7 @@ pub(super) struct Tables {
 impl Tables {
     pub(super) fn new(config: Option<&TableConfig>) -> Self {
         Self {
-            enabled: config.is_some(),
+            reported: config.map(|config| Arc::clone(&config.reported)),
             throttle_ns: config.map_or(0, |config| config.throttle_ns),
             ..Self::default()
         }
@@ -184,7 +188,7 @@ fn send_lane(
 
 impl Session {
     pub(crate) fn tables_open(&self) -> bool {
-        self.tables.enabled
+        self.tables.reported.is_some()
             && self.state == SessionState::Running
             && self.building.is_none()
             && self.version == self.answered
@@ -331,10 +335,17 @@ impl Session {
             return Ok(());
         };
         match swap {
-            TableSwap::Events { bus, table } => {
+            TableSwap::Events {
+                bus,
+                table,
+                diagnostic,
+            } => {
                 host.control.swap_events(bus, table)?;
                 host.banks.sent();
                 counters.event_swaps += 1;
+                if let Some((reported, line)) = tables.reported.as_ref().zip(diagnostic) {
+                    publish_table_cut(reported, line);
+                }
                 Ok(())
             }
             TableSwap::Lanes { key, table } => send_lane((host, counters, tables), key, table),

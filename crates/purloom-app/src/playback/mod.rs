@@ -9,12 +9,13 @@ mod transport;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 pub use purloom_engine::{LaunchTiming, LauncherAction, LauncherSource, LauncherState};
 
+pub use crate::audio::Reported;
 use crate::audio::{MidiRouting, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
 pub use route::stored_value;
-pub use source::{compile_published, live_compile, Published, Reported};
+pub use source::{compile_published, live_compile, Published};
 pub use time_map::TimeMap;
 pub use transport::{stop_play_start, Step, Wanted};
 

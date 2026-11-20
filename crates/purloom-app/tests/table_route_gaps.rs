@@ -11,8 +11,8 @@ use purloom_core::{
 };
 use purloom_engine::EngineConfig;
 use route_support::{
-    add_gain, differs, equals, fixture, gated, key, offline, set_level, Fixture, Gate, Rig, LEVELS,
-    RATE, SETTLED,
+    add_gain, differs, equals, fixture, gated, gated_with_lines, key, offline, set_level, Fixture,
+    Gate, Rig, LEVELS, RATE, SETTLED,
 };
 use table_support::{
     lane_rig, level, note, point, synth_track, until_lane_swaps, Bench, Lanes, Tally,
@@ -605,17 +605,12 @@ fn synth_row(name: &str, tracks: usize) -> (Bench, Vec<ClipId>) {
 fn reporting(name: &str, limit: usize) -> (Bench, Reported) {
     let mut scene = Scene::new(name);
     let first = synth_track(&mut scene, "Synth", 0.25, &[note(0, 480, 60)]);
-    let (mut inner, gate) = gated(scene.dir.clone());
+    let (mut inner, gate) = gated_with_lines(scene.dir.clone(), vec![PROBLEM.to_owned()]);
     let slot: Arc<Mutex<Option<Reported>>> = Arc::default();
     let seen = Arc::clone(&slot);
     let source: SourceFactory = Box::new(move |published, reported| {
         *seen.lock().unwrap() = Some(Arc::clone(&reported));
-        let mut compile = inner(published, Arc::clone(&reported));
-        Box::new(move |rate| {
-            let built = compile(rate)?;
-            *reported.lock().unwrap() = vec![PROBLEM.to_owned()];
-            Ok(built)
-        })
+        inner(published, reported)
     });
     let bench = assembled(scene, first, (source, gate), limit);
     let reported = slot.lock().unwrap().take().unwrap();

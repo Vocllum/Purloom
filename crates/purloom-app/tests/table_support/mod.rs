@@ -210,7 +210,7 @@ impl Bench {
         Self::held_with(name, rate, notes, 4_000_000)
     }
 
-    fn held_with(name: &str, rate: u32, notes: &[NewNote], limit: usize) -> Self {
+    pub fn held_with(name: &str, rate: u32, notes: &[NewNote], limit: usize) -> Self {
         let mut scene = Scene::new(name);
         let (track, suite, clip) = synth_track(&mut scene, "Synth", 0.25, notes);
         let (source, gate) = gated(scene.dir.clone());
