@@ -6,7 +6,8 @@ mod tables;
 mod time_map;
 mod transport;
 
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
+pub use purloom_engine::{LaunchTiming, LauncherAction, LauncherSource, LauncherState};
 
 use crate::audio::SessionState;
 
@@ -78,5 +79,11 @@ pub trait PlaybackPort {
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
+    fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
+        Err("the playback port does not support the launcher".to_owned())
+    }
+    fn launcher_state(&self, _track: TrackId) -> LauncherState {
+        LauncherState::default()
+    }
     fn restart(&mut self) {}
 }

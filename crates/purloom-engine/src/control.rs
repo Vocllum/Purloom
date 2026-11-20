@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
     Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
@@ -52,6 +53,14 @@ impl HostControl {
 
     pub fn set_loop(&mut self, range: Option<Range<i64>>) -> Result<(), EngineError> {
         self.engine.set_loop(range)
+    }
+
+    pub fn launcher(
+        &mut self,
+        action: LauncherAction,
+        timing: LaunchTiming,
+    ) -> Result<(), EngineError> {
+        self.engine.launcher(action, timing)
     }
 
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {

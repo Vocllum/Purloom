@@ -493,3 +493,59 @@ fn a_table_swapped_into_one_of_two_buses_leaves_the_other_bus_alone() {
         }
     }
 }
+
+#[test]
+fn launcher_quantization_and_plan_replacement_at_loop_wrap_do_not_touch_the_heap() {
+    use purloom_core::{LauncherSlot, Tick};
+    use purloom_engine::{compile_live, LaunchTiming, LauncherAction, LauncherSource};
+
+    let (mut piece, rate) = (piece(), 48_000);
+    let slot = LauncherSlot {
+        track: piece.track,
+        scene: 9,
+    };
+    piece.studio.run(Command::MoveNoteClip {
+        id: piece.clip,
+        start: Tick(8_000),
+    });
+    piece.studio.run(Command::CopyToLauncher {
+        clip: piece.clip,
+        slot,
+    });
+    let mut store = piece.studio.store(BUDGET);
+    let first = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(first.buses()[0].launcher_report().unwrap());
+    let (mut engine, mut processor) = Engine::new(EngineConfig::new(rate), first).unwrap();
+    engine.set_loop(Some(64..1_024)).unwrap();
+    engine.seek(900).unwrap();
+    engine.play().unwrap();
+    engine
+        .launcher(LauncherAction::Scene(9), LaunchTiming::NextBar)
+        .unwrap();
+    let mut out = [0.0; 2 * 512];
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert!(out[..124 * 2].iter().all(|sample| *sample == 0.0));
+    assert!(out[124 * 2..].iter().any(|sample| *sample != 0.0));
+    assert_eq!(report.state().source, LauncherSource::Clip(9));
+
+    let replacement = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(replacement.buses()[0].launcher_report().unwrap());
+    engine.swap_plan(replacement).unwrap();
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert_eq!(report.state().source, LauncherSource::Clip(9));
+    assert_eq!(engine.collect_retired(), 1);
+
+    piece.studio.run(Command::ClearLauncherSlot { slot });
+    let replacement = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(replacement.buses()[0].launcher_report().unwrap());
+    engine.swap_plan(replacement).unwrap();
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert_eq!(report.state().source, LauncherSource::Stopped);
+    assert_eq!(engine.collect_retired(), 1);
+}

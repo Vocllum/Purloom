@@ -4,8 +4,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use purloom_app::studio::PlaybackFactory;
-use purloom_app::{LiveConfig, LivePlayback, PlaybackPort, PlaybackStatus};
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_app::{
+    LaunchTiming, LauncherAction, LauncherState, LiveConfig, LivePlayback, PlaybackPort,
+    PlaybackStatus,
+};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 use purloom_engine::ManualClock;
 
 use crate::playback_sim::sim::{Log, Sim};
@@ -77,6 +80,14 @@ impl PlaybackPort for Port {
 
     fn take_peaks(&mut self) -> [f32; 2] {
         self.0.live.borrow_mut().take_peaks()
+    }
+
+    fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
+        self.0.live.borrow_mut().launcher(action, timing)
+    }
+
+    fn launcher_state(&self, track: TrackId) -> LauncherState {
+        self.0.live.borrow().launcher_state(track)
     }
 
     fn restart(&mut self) {

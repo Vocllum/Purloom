@@ -59,8 +59,9 @@ pub use play::{
 };
 pub use playback::{
     banner, compile_published, live_compile, stop_play_start, stored_value, BackendFactory,
-    LiveConfig, LivePlayback, LiveStats, MidiFactory, PlaybackPort, PlaybackState, PlaybackStatus,
-    Published, Reported, SourceFactory, Step, TimeMap, Wanted,
+    LaunchTiming, LauncherAction, LauncherSource, LauncherState, LiveConfig, LivePlayback,
+    LiveStats, MidiFactory, PlaybackPort, PlaybackState, PlaybackStatus, Published, Reported,
+    SourceFactory, Step, TimeMap, Wanted,
 };
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,

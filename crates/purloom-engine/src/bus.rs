@@ -4,6 +4,7 @@ use purloom_devices::{Event, EventKind};
 
 use crate::arm::{stage, LIVE_NOTE_BIT};
 use crate::graph::{RunAt, EVENT_CAP_GLOBAL};
+use crate::launcher::Content;
 use crate::mix::bus_target;
 use crate::plan::{
     BusLanes, EventTable, PlanBus, PlanClip, PlanError, PlanNoteEvent, MAX_OVERLAP, MAX_PLAN_FRAMES,
@@ -203,11 +204,17 @@ impl BusState {
     }
 }
 
+pub(crate) struct BusAt<'a> {
+    pub(crate) run: RunAt<'a>,
+    pub(crate) launcher_frame: i64,
+    pub(crate) rendered: i64,
+}
+
 /// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus the event feed (a binary search per frame that holds table events and at most EVENT_CAP_GLOBAL events read one by one).
 pub(crate) fn render(
     bus: &mut PlanBus,
     state: &mut BusState,
-    at: RunAt<'_>,
+    time: BusAt<'_>,
     out: &mut [f32],
     left: &mut [f32],
     right: &mut [f32],
@@ -215,16 +222,43 @@ pub(crate) fn render(
 ) {
     left.fill(0.0);
     right.fill(0.0);
+    let mut at = time.run;
+    let in_arranger = bus.launcher.is_arranger();
+    if let Some(frame) = bus.launcher.graph_frame(time.rendered) {
+        at.anchor_end = frame.saturating_add(at.anchor_end.saturating_sub(at.frame));
+        at.frame = frame;
+        at.restart &= in_arranger;
+    }
+    let current = bus.launcher.current();
+    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
+    let content = current.map(|clip| &clip.content);
     if at.playing {
-        sum_clips(bus, at.timeline, left, right, stats);
+        if in_arranger {
+            sum_clips(bus, at.timeline, left, right, stats);
+        } else if let Some(Content::Audio(clip)) = content {
+            add_clip(clip, local, left, right);
+        }
     }
     match bus.graph.as_deref_mut() {
         Some(graph) => {
-            let dropped = fill_feed(
-                &bus.events,
+            let (events, time) = if in_arranger {
+                (Some(&bus.events), at)
+            } else if let Some(Content::Notes(events)) = content {
+                (
+                    Some(events),
+                    RunAt {
+                        timeline: local,
+                        ..at
+                    },
+                )
+            } else {
+                (None, at)
+            };
+            let dropped = fill_feed_from(
+                events,
                 &mut bus.feed,
                 &mut bus.staged,
-                &at,
+                &time,
                 left.len(),
                 &mut stats.feed_steps,
             );
@@ -241,7 +275,7 @@ pub(crate) fn render(
         }
     }
     match &bus.lanes {
-        Some(lanes) => accumulate_lanes(state, lanes, &at, out, left, right),
+        Some(lanes) => accumulate_lanes(state, lanes, &time.run, out, left, right),
         None => state.accumulate(out, left, right),
     }
 }
@@ -327,19 +361,40 @@ fn in_progress(table: &EventTable, note: u64, position: i64, steps: &mut u64) ->
 }
 
 // Real-time: audio thread. One pass over the voice slots plus `in_progress` per sounding clip note; stages into the preallocated list and allocates nothing.
-pub(crate) fn release_unheld(bus: &mut PlanBus, position: i64, steps: &mut u64) {
-    let PlanBus {
-        graph,
-        events,
-        staged,
-        ..
-    } = bus;
+pub(crate) fn release_unheld(
+    bus: &mut PlanBus,
+    position: i64,
+    launcher_frame: i64,
+    steps: &mut u64,
+) {
+    let held = if bus.launcher.is_arranger() {
+        Some((&bus.events, position))
+    } else {
+        bus.launcher.current().and_then(|clip| match &clip.content {
+            Content::Notes(events) => Some((events, bus.launcher.position(launcher_frame, clip))),
+            Content::Audio(_) | Content::Silent => None,
+        })
+    };
+    release_matching(&mut bus.graph, &mut bus.staged, |note| {
+        !held.is_some_and(|(table, position)| in_progress(table, note, position, steps))
+    });
+}
+
+pub(crate) fn release_clip_notes(bus: &mut PlanBus) {
+    release_matching(&mut bus.graph, &mut bus.staged, |_| true);
+}
+
+fn release_matching(
+    graph: &mut Option<Box<crate::GraphPlan>>,
+    staged: &mut Vec<Event>,
+    mut release: impl FnMut(u64) -> bool,
+) {
     let Some(graph) = graph.as_deref_mut() else {
         return;
     };
     let mut dropped = 0;
     for (note, key) in graph.sounding_notes() {
-        if note & LIVE_NOTE_BIT == 0 && !in_progress(events, note, position, steps) {
+        if note & LIVE_NOTE_BIT == 0 && release(note) {
             let off = Event {
                 frame: 0,
                 kind: EventKind::NoteOff,
@@ -399,12 +454,21 @@ pub fn fill_feed(
     frames: usize,
     steps: &mut u64,
 ) -> u64 {
+    fill_feed_from(Some(table), feed, staged, at, frames, steps)
+}
+
+fn fill_feed_from(
+    table: Option<&EventTable>,
+    feed: &mut Vec<Event>,
+    staged: &mut Vec<Event>,
+    at: &RunAt<'_>,
+    frames: usize,
+    steps: &mut u64,
+) -> u64 {
     feed.clear();
-    let clip = if at.playing {
-        window(table, at.timeline, frames)
-    } else {
-        &[]
-    };
+    let clip = table
+        .filter(|_| at.playing)
+        .map_or(&[][..], |table| window(table, at.timeline, frames));
     let limit = feed.capacity().min(EVENT_CAP_GLOBAL);
     let due = |event: &&Event| event.frame == 0;
     let ends = ends_up_to(clip, limit, steps)

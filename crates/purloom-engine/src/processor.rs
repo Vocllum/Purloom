@@ -5,6 +5,7 @@ use rtrb::{Consumer, Producer, PushError};
 use crate::arm::{all_notes_off, Arm};
 use crate::bus;
 use crate::graph::{GraphPlan, GraphStats, LaneTable, RunAt};
+use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::{EventTable, LaneSlot, PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
@@ -30,6 +31,7 @@ pub(crate) enum Command {
     Seek(i64),
     Loop(Option<LoopRange>),
     Arm(Option<u64>),
+    Launcher(LauncherAction, LaunchTiming),
     Swap(Box<RenderPlan>),
     Bus(Box<PlanBus>),
     BusTarget {
@@ -74,6 +76,8 @@ pub struct Processor {
     notes_started: u64,
     position: i64,
     grid: i64,
+    launcher_frame: i64,
+    rendered: i64,
     restart: bool,
     playing: bool,
     looping: Option<LoopRange>,
@@ -102,6 +106,8 @@ impl Processor {
             notes_started: 0,
             position: 0,
             grid: 0,
+            launcher_frame: 0,
+            rendered: 0,
             restart: false,
             playing: false,
             looping: None,
@@ -170,6 +176,7 @@ impl Processor {
             if self.arm.take_wait() {
                 limit = 1;
             }
+            self.apply_launcher_boundaries();
             let span = if self.playing {
                 self.trigger_due_notes();
                 self.frames_until_next_event(limit)
@@ -184,7 +191,9 @@ impl Processor {
             sanitise(block, &mut self.stats);
             done += span;
             self.grid = self.grid.saturating_add(span as i64);
+            self.rendered = self.rendered.saturating_add(span as i64);
             if self.playing {
+                self.launcher_frame = self.launcher_frame.saturating_add(span as i64);
                 self.advance(span);
             }
         }
@@ -213,7 +222,12 @@ impl Processor {
         let left = &mut self.scratch_left[..frames];
         let right = &mut self.scratch_right[..frames];
         for (bus, state) in plan.buses.iter_mut().zip(plan.bus_state.iter_mut()) {
-            bus::render(bus, state, at, block, left, right, &mut self.stats);
+            let time = bus::BusAt {
+                run: at,
+                launcher_frame: self.launcher_frame,
+                rendered: self.rendered,
+            };
+            bus::render(bus, state, time, block, left, right, &mut self.stats);
         }
     }
 
@@ -223,19 +237,21 @@ impl Processor {
             Transport::Play => {
                 self.playing = true;
                 self.rewind_cursors();
-                self.release_graphs();
+                self.release_graphs(false);
                 self.anchor();
             }
             Transport::Stop => {
                 self.playing = false;
+                self.reset_launchers();
                 self.release_all();
-                self.release_graphs();
+                self.release_graphs(false);
             }
             Transport::Seek(frame) => {
                 self.position = frame.clamp(0, MAX_PLAN_FRAMES);
+                self.reset_launchers();
                 self.rewind_cursors();
                 self.release_all();
-                self.release_graphs();
+                self.release_graphs(false);
                 self.anchor();
             }
         }
@@ -249,10 +265,12 @@ impl Processor {
                 Command::Seek(frame) => self.apply_transport(Transport::Seek(frame)),
                 Command::Loop(range) => self.looping = range,
                 Command::Arm(bus) => self.arm_bus(bus),
+                Command::Launcher(action, timing) => self.schedule_launcher(action, timing),
                 Command::Swap(mut plan) => {
                     let steps = &mut self.stats.release_steps;
+                    let positions = (self.position, self.launcher_frame);
                     let carried =
-                        plan.inherit_from(&mut self.plan, self.fade_frames, self.position, steps);
+                        plan.inherit_from(&mut self.plan, self.fade_frames, positions, steps);
                     let replaced = std::mem::replace(&mut self.plan, plan);
                     let lost = healed(&replaced).saturating_sub(carried.healed);
                     self.count_lost(lost, carried.staged_lost);
@@ -261,10 +279,12 @@ impl Processor {
                 }
                 Command::Bus(mut bus) => {
                     let steps = &mut self.stats.release_steps;
-                    match self
-                        .plan
-                        .exchange_bus(&mut bus, self.fade_frames, self.position, steps)
-                    {
+                    match self.plan.exchange_bus(
+                        &mut bus,
+                        self.fade_frames,
+                        (self.position, self.launcher_frame),
+                        steps,
+                    ) {
                         Some(carried) => {
                             let lost = bus.sanitized().saturating_sub(carried.healed);
                             self.count_lost(lost, carried.staged_lost);
@@ -322,7 +342,7 @@ impl Processor {
             if self.position == range.end {
                 self.position = range.start;
                 self.rewind_cursors();
-                self.release_graphs();
+                self.release_graphs(true);
                 self.anchor();
             }
         }
@@ -342,8 +362,51 @@ impl Processor {
         }
     }
 
-    fn release_graphs(&mut self) {
+    fn reset_launchers(&mut self) {
         for bus in self.plan.buses.iter_mut() {
+            bus.launcher.reset(self.launcher_frame);
+        }
+    }
+
+    fn schedule_launcher(&mut self, action: LauncherAction, timing: LaunchTiming) {
+        let Some(grid) = self.plan.launcher_grid.as_ref() else {
+            return;
+        };
+        let delay = if self.playing && timing == LaunchTiming::NextBar {
+            let boundary = grid.next_bar(self.position);
+            let boundary = self
+                .looping
+                .filter(|range| self.position < range.end)
+                .map_or(boundary, |range| range.end.min(boundary));
+            boundary.saturating_sub(self.position).max(1)
+        } else {
+            0
+        };
+        let at = self.launcher_frame.saturating_add(delay);
+        for bus in self.plan.buses.iter_mut() {
+            if let Some(target) = bus.launcher.target(bus.id, action) {
+                bus.launcher.schedule(at, target);
+            }
+        }
+    }
+
+    fn apply_launcher_boundaries(&mut self) {
+        if self.plan.launcher_grid.is_none() {
+            return;
+        }
+        let clocks = (self.launcher_frame, self.rendered, self.grid);
+        for bus in self.plan.buses.iter_mut() {
+            if bus.launcher.boundary(clocks, self.playing) {
+                bus::release_clip_notes(bus);
+            }
+        }
+    }
+
+    fn release_graphs(&mut self, arranger_only: bool) {
+        for bus in self.plan.buses.iter_mut() {
+            if arranger_only && !bus.launcher.is_arranger() {
+                continue;
+            }
             if let Some(graph) = bus.graph.as_deref_mut() {
                 graph.release_all();
                 all_notes_off(bus);
@@ -459,7 +522,14 @@ impl Processor {
                 next = next.min(range.end);
             }
         }
-        (next - self.position).max(1) as usize
+        let span = (next - self.position).max(1) as usize;
+        if self.plan.launcher_grid.is_some() {
+            self.plan.buses.iter().fold(span, |limit, bus| {
+                bus.launcher.span(self.launcher_frame, limit)
+            })
+        } else {
+            span
+        }
     }
 }
 

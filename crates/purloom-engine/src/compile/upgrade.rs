@@ -152,6 +152,12 @@ pub fn factory_def(kind: &str, version: u32) -> Option<Result<SuiteDef, Error>> 
     template_def(TEMPLATES, kind, version)
 }
 
+pub fn factory_definitions() -> impl Iterator<Item = Result<SuiteDef, Error>> {
+    TEMPLATES
+        .iter()
+        .map(|template| load_suite_from_str(template.json))
+}
+
 fn newest_template<'a>(
     templates: &'a [Template],
     origin: &SuiteRef,

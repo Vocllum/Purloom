@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 use purloom_engine::{Clock, EngineError, Preference};
 
 use super::route::{route, settle, Routed};
@@ -9,7 +10,10 @@ use super::source::{live_compile, live_position, lock, publish, Published, Repor
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
-use super::{banner, PlaybackPort, PlaybackState, PlaybackStatus};
+use super::{
+    banner, LaunchTiming, LauncherAction, LauncherSource, LauncherState, PlaybackPort,
+    PlaybackState, PlaybackStatus,
+};
 use crate::audio::{
     Backend, CompileFn, DeviceSelector, Session, SessionCounters, SessionInputs, SessionStatus,
     TableConfig,
@@ -18,6 +22,7 @@ use crate::midi_inputs::MidiBackend;
 
 const DEFAULT_THROTTLE_NS: u64 = 50_000_000;
 const RESTART_INTERVAL_NS: u64 = 1_000_000_000;
+const LAUNCH_QUEUE_LIMIT: usize = 64;
 
 pub type BackendFactory = Box<dyn FnMut() -> Result<Box<dyn Backend>, String>>;
 pub type SourceFactory = Box<dyn FnMut(Published, Reported) -> CompileFn>;
@@ -80,6 +85,7 @@ pub struct LivePlayback {
     session: Option<Session>,
     time: TimeMap,
     wanted: Wanted,
+    launch_requests: VecDeque<(LauncherAction, LaunchTiming)>,
     position: Tick,
     state: PlaybackState,
     last_request: Option<u64>,
@@ -122,6 +128,7 @@ impl LivePlayback {
             session: None,
             time: TimeMap::new(project.tempo_map().clone()),
             wanted: Wanted::default(),
+            launch_requests: VecDeque::new(),
             position: Tick(0),
             state: PlaybackState::Starting,
             last_request: None,
@@ -261,6 +268,25 @@ impl LivePlayback {
         }
     }
 
+    fn flush_launcher(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if self.edit_pending || self.wanted.seeking() || session.launcher_pending() {
+            return;
+        }
+        while let Some(&(action, timing)) = self.launch_requests.front() {
+            match session.launcher(action, timing) {
+                Err(EngineError::QueueFull) => return,
+                Err(error) => self
+                    .fresh
+                    .push(format!("launcher request refused: {error}")),
+                Ok(()) => {}
+            }
+            self.launch_requests.pop_front();
+        }
+    }
+
     fn request_due(&self, now: u64) -> bool {
         self.last_request
             .is_none_or(|at| now.saturating_sub(at) >= self.throttle_ns)
@@ -302,12 +328,14 @@ impl PlaybackPort for LivePlayback {
         self.refresh();
         let at = self.position;
         self.wanted.stop();
+        self.launch_requests.clear();
         self.flush();
         at
     }
 
     fn seek(&mut self, tick: Tick) {
         self.wanted.seek(tick);
+        self.launch_requests.clear();
         self.position = clamp_tick(tick);
         self.flush();
     }
@@ -349,9 +377,19 @@ impl PlaybackPort for LivePlayback {
             self.edit_pending |= settle(&lock(&self.published), session);
         }
         self.refresh();
+        if matches!(
+            self.state,
+            PlaybackState::Failed | PlaybackState::Faulted | PlaybackState::Silent
+        ) && !self.launch_requests.is_empty()
+        {
+            self.launch_requests.clear();
+            self.fresh
+                .push("launcher requests were cleared because audio stopped".to_owned());
+        }
         self.start_wanted_session();
         self.flush();
         self.send_pending_request();
+        self.flush_launcher();
     }
 
     fn status(&mut self) -> PlaybackStatus {
@@ -365,7 +403,9 @@ impl PlaybackPort for LivePlayback {
             rate: session.as_ref().and_then(|status| status.rate),
             playing: snapshot.playing,
             position: self.position,
-            compiling: self.edit_pending || session.is_some_and(|status| status.compiling),
+            compiling: self.edit_pending
+                || !self.launch_requests.is_empty()
+                || session.is_some_and(|status| status.compiling),
             deadline_misses: snapshot.deadline_misses,
             late_callbacks: snapshot.late_callbacks,
             max_callback_ns: std::mem::take(&mut self.max_callback_ns),
@@ -378,6 +418,57 @@ impl PlaybackPort for LivePlayback {
         self.session
             .as_ref()
             .map_or([0.0; 2], |session| session.take_peaks())
+    }
+
+    fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
+        self.refresh();
+        if !matches!(
+            self.state,
+            PlaybackState::Running | PlaybackState::Starting | PlaybackState::Rebuilding
+        ) {
+            return Err("launcher audio is unavailable".to_owned());
+        }
+        if self.launch_requests.len() >= LAUNCH_QUEUE_LIMIT {
+            return Err("the pending launcher request queue is full".to_owned());
+        }
+        self.launch_requests.push_back((action, timing));
+        self.flush_launcher();
+        Ok(())
+    }
+
+    fn launcher_state(&self, track: TrackId) -> LauncherState {
+        let mut state = self
+            .session
+            .as_ref()
+            .map_or_else(LauncherState::default, |session| {
+                session.launcher_state(track.0)
+            });
+        let pending = self
+            .launch_requests
+            .iter()
+            .rev()
+            .find_map(|(action, _)| match *action {
+                LauncherAction::Clip { slot, .. } if slot.track == track => {
+                    Some(LauncherSource::Clip(slot.scene))
+                }
+                LauncherAction::Scene(scene) => {
+                    let slot = LauncherSlot { track, scene };
+                    Some(
+                        if lock(&self.published).launcher_slots().contains_key(&slot) {
+                            LauncherSource::Clip(scene)
+                        } else {
+                            LauncherSource::Stopped
+                        },
+                    )
+                }
+                LauncherAction::Stop(id) if id == track => Some(LauncherSource::Stopped),
+                LauncherAction::ReturnToArranger(id) if id == track => {
+                    Some(LauncherSource::Arranger)
+                }
+                _ => None,
+            });
+        state.queued = pending.or(state.queued);
+        state
     }
 
     fn restart(&mut self) {

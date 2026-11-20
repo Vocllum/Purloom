@@ -1,13 +1,14 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
-use purloom_core::Project;
-use purloom_engine::ModuleRegistry;
+use purloom_core::{LauncherClip, Project};
+use purloom_engine::{audible_errors, compile_live, Diagnostic, ModuleRegistry, Severity, Subject};
 
 use super::route::model_sync;
 use crate::audio::{tick_position, Built, CompileFn, PositionFn};
-use crate::play::compile_project;
+use crate::export::describe;
 
 const LISTED: usize = 7;
 
@@ -28,9 +29,35 @@ pub fn live_compile(published: Published, reported: Reported, media_root: PathBu
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
     publishing(published, reported, move |project, rate| {
         store.forget_failures();
-        let (compiled, lines) = compile_project(project, &mut store, &registry, rate)?;
+        let compiled = compile_live(project, &mut store, &registry, rate)
+            .map_err(|error| error.to_string())?;
+        let lines = live_diagnostics(project, &compiled.diagnostics);
         Ok((compiled.plan.into(), lines))
     })
+}
+
+fn live_diagnostics(project: &Project, diagnostics: &[Diagnostic]) -> Vec<String> {
+    let slots = project.launcher_slots().values();
+    let ids: BTreeSet<_> = slots.clone().map(LauncherClip::id).collect();
+    let assets: BTreeSet<_> = slots
+        .filter_map(|clip| match clip {
+            LauncherClip::Audio(clip) => Some(clip.asset),
+            LauncherClip::Notes(_) => None,
+        })
+        .collect();
+    let launcher = diagnostics.iter().filter(|diagnostic| {
+        diagnostic.severity == Severity::Error
+            && match diagnostic.subject {
+                Subject::Clip(id) => ids.contains(&id),
+                Subject::Asset(id) => assets.contains(&id),
+                _ => false,
+            }
+    });
+    audible_errors(project, diagnostics)
+        .into_iter()
+        .chain(launcher)
+        .map(|diagnostic| describe(project, diagnostic))
+        .collect()
 }
 
 /// Runs `compile` on the published project without holding its lock and reports its lines, sorted and cut to eight.

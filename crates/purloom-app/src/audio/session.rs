@@ -10,7 +10,8 @@ use std::sync::Arc;
 use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
-    Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
+    LaunchTiming, LauncherAction, LauncherState, Preference, PumpConfig, Telemetry,
+    MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -272,6 +273,32 @@ impl Session {
         }
         self.intent.looping = range;
         Ok(())
+    }
+
+    pub(crate) fn launcher_pending(&self) -> bool {
+        self.state != SessionState::Running
+            || self.version > self.answered
+            || self.pending_retry().is_some()
+    }
+
+    pub(crate) fn launcher(
+        &mut self,
+        action: LauncherAction,
+        timing: LaunchTiming,
+    ) -> Result<(), EngineError> {
+        self.host
+            .as_mut()
+            .ok_or(EngineError::QueueFull)?
+            .control
+            .launcher(action, timing)
+    }
+
+    pub(crate) fn launcher_state(&self, track: u64) -> LauncherState {
+        self.host
+            .as_ref()
+            .map_or_else(LauncherState::default, |host| {
+                host.banks.launcher_state(track)
+            })
     }
 
     pub fn set_muted(&mut self, muted: bool) {

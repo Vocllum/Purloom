@@ -7,6 +7,7 @@ use purloom_devices::{Event, EventKind, StereoEffect};
 
 use crate::bus::{carry_staged, release_unheld, steady_target, BusState, ClipMap};
 use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
+use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
 pub const MAX_OVERLAP: usize = 16;
@@ -118,6 +119,7 @@ pub struct PlanBus {
     pub target: [f32; 2],
     pub(crate) feed: Vec<Event>,
     pub(crate) staged: Vec<Event>,
+    pub(crate) launcher: Launcher,
 }
 
 impl PlanBus {
@@ -142,7 +144,12 @@ impl PlanBus {
             target,
             feed: Vec::new(),
             staged: Vec::new(),
+            launcher: Launcher::default(),
         })
+    }
+
+    pub fn launcher_report(&self) -> Option<&Arc<LauncherReport>> {
+        self.launcher.report()
     }
 
     pub fn with_graph(mut self, graph: Box<GraphPlan>, live: LiveHandle) -> Self {
@@ -233,6 +240,7 @@ pub struct RenderPlan {
     pub(crate) bus_state: Box<[BusState]>,
     pub(crate) bus_order: Box<[u32]>,
     pub(crate) beats: BeatMap,
+    pub(crate) launcher_grid: Option<LaunchGrid>,
     pub(crate) rate: Option<u32>,
 }
 
@@ -258,6 +266,7 @@ impl RenderPlan {
             bus_state: Box::new([]),
             bus_order: Box::new([]),
             beats: BeatMap::new(Vec::new()),
+            launcher_grid: None,
             rate: None,
         }
     }
@@ -328,7 +337,7 @@ impl RenderPlan {
         &mut self,
         previous: &mut RenderPlan,
         fade_frames: u32,
-        position: i64,
+        (position, launcher_frame): (i64, i64),
         steps: &mut u64,
     ) -> Carried {
         let (mut old, mut new, mut carried) = (0, 0, Carried::default());
@@ -348,7 +357,7 @@ impl RenderPlan {
                     let moved = adopt_bus(
                         &mut self.buses[after],
                         &mut previous.buses[before],
-                        position,
+                        (position, launcher_frame),
                         steps,
                     );
                     carried.healed = carried.healed.saturating_add(moved.healed);
@@ -366,11 +375,16 @@ impl RenderPlan {
         &mut self,
         incoming: &mut PlanBus,
         fade_frames: u32,
-        position: i64,
+        (position, launcher_frame): (i64, i64),
         steps: &mut u64,
     ) -> Option<Carried> {
         let at = self.index_of(incoming.id)?;
-        let carried = adopt_bus(incoming, &mut self.buses[at], position, steps);
+        let carried = adopt_bus(
+            incoming,
+            &mut self.buses[at],
+            (position, launcher_frame),
+            steps,
+        );
         let state = &mut self.bus_state[at];
         carry_multipliers(state, &self.buses[at], incoming, position, fade_frames);
         std::mem::swap(&mut self.buses[at], incoming);
@@ -389,7 +403,9 @@ impl RenderPlan {
             return false;
         };
         std::mem::swap(&mut target.events, incoming);
-        release_unheld(target, position, steps);
+        if target.launcher.is_arranger() {
+            release_unheld(target, position, 0, steps);
+        }
         true
     }
 
@@ -463,7 +479,13 @@ fn carry_multipliers(
     }
 }
 
-fn adopt_bus(new: &mut PlanBus, old: &mut PlanBus, position: i64, steps: &mut u64) -> Carried {
+fn adopt_bus(
+    new: &mut PlanBus,
+    old: &mut PlanBus,
+    (position, launcher_frame): (i64, i64),
+    steps: &mut u64,
+) -> Carried {
+    new.launcher.adopt(&old.launcher);
     let healed = match (new.graph.as_deref_mut(), old.graph.as_deref_mut()) {
         (Some(new), Some(old)) => {
             let healed = old.stats().sanitized;
@@ -473,7 +495,7 @@ fn adopt_bus(new: &mut PlanBus, old: &mut PlanBus, position: i64, steps: &mut u6
         _ => 0,
     };
     let staged_lost = carry_staged(new, old);
-    release_unheld(new, position, steps);
+    release_unheld(new, position, launcher_frame, steps);
     Carried {
         healed,
         staged_lost,

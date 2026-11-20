@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
-use purloom_engine::{LiveHandle, PlanBus, RenderPlan};
+use purloom_engine::{LauncherReport, LauncherState, LiveHandle, PlanBus, RenderPlan};
 
 pub(super) type Fixes = Vec<(u64, [f32; 2])>;
 
@@ -46,6 +47,7 @@ pub(super) struct Banks {
     buses: BTreeSet<u64>,
     handles: BTreeMap<u64, LiveHandle>,
     lanes: BTreeMap<u64, [bool; 2]>,
+    launcher: BTreeMap<u64, Arc<LauncherReport>>,
     retiring: VecDeque<(u64, BTreeMap<u64, LiveHandle>)>,
     sent: u64,
 }
@@ -58,6 +60,11 @@ impl Banks {
             buses: plan.buses().iter().map(|bus| bus.id).collect(),
             handles: plan.buses().iter().filter_map(handle).collect(),
             lanes: plan.buses().iter().filter_map(lanes).collect(),
+            launcher: plan
+                .buses()
+                .iter()
+                .filter_map(|bus| Some((bus.id, Arc::clone(bus.launcher_report()?))))
+                .collect(),
             retiring: VecDeque::new(),
             sent: 0,
         }
@@ -65,6 +72,12 @@ impl Banks {
 
     pub(super) fn has_bus(&self, bus: u64) -> bool {
         self.buses.contains(&bus)
+    }
+
+    pub(super) fn launcher_state(&self, bus: u64) -> LauncherState {
+        self.launcher
+            .get(&bus)
+            .map_or_else(LauncherState::default, |report| report.state())
     }
 
     pub(super) fn handle(&self, bus: u64) -> Option<&LiveHandle> {
@@ -116,6 +129,7 @@ impl Banks {
         let swap = self.sent();
         self.buses = next.buses;
         self.lanes = next.lanes;
+        self.launcher = next.launcher;
         let old = std::mem::replace(&mut self.handles, next.handles);
         self.retiring.push_back((swap, old));
         self.reap(in_flight);
@@ -142,6 +156,7 @@ mod tests {
             buses: BTreeSet::new(),
             handles: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            launcher: BTreeMap::new(),
             retiring: VecDeque::new(),
             sent: 0,
         }

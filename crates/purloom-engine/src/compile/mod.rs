@@ -3,12 +3,17 @@ use std::fmt;
 use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
-use purloom_core::{Asset, AssetId, DeviceId, Project, RateMap, Target, Track, TrackId};
+use purloom_core::{
+    Asset, AssetId, Clip, DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId,
+};
 use purloom_devices::ModuleRegistry;
 
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
+use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
 use crate::mix::{audible, bus_target};
-use crate::plan::{BusLanes, EventTable, PlanBus, PlanClip, MAX_ENGINE_RATE, MIN_ENGINE_RATE};
+use crate::plan::{
+    BusLanes, EventTable, PlanBus, PlanClip, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+};
 use crate::RenderPlan;
 
 mod chain;
@@ -30,8 +35,9 @@ pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use time::{place_clip, Placement};
 pub use upgrade::{
-    factory_def, plan_expand, plan_expand_report, plan_upgrade, plan_upgrade_report,
-    plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned, UpgradeError,
+    factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
+    plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
+    UpgradeError,
 };
 
 const MAX_TAIL_SECONDS: u64 = 10;
@@ -87,11 +93,33 @@ pub fn prepare_assets(
     store: &mut AssetStore,
     rate: u32,
 ) -> Result<(), CompileError> {
+    prepare(project, store, rate, false)
+}
+
+fn prepare(
+    project: &Project,
+    store: &mut AssetStore,
+    rate: u32,
+    launcher: bool,
+) -> Result<(), CompileError> {
     check_rate(rate)?;
     let used: BTreeSet<AssetId> = project.clips().values().map(|clip| clip.asset).collect();
+    let launcher_used: BTreeSet<_> = if launcher {
+        project
+            .launcher_slots()
+            .values()
+            .filter_map(|clip| match clip {
+                LauncherClip::Audio(clip) => Some(clip.asset),
+                LauncherClip::Notes(_) => None,
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let held: Vec<Arc<Pcm>> = used
-        .into_iter()
-        .filter_map(|id| project.assets().get(&id))
+        .iter()
+        .chain(launcher_used.difference(&used))
+        .filter_map(|id| project.assets().get(id))
         .filter_map(|asset| store.ensure(asset, rate).ok())
         .collect();
     drop(held);
@@ -106,6 +134,24 @@ pub fn compile(
     rate: u32,
 ) -> Result<Compiled, CompileError> {
     compile_with_edge_fade(project, store, registry, rate, EDGE_FADE_MS)
+}
+
+pub fn compile_live(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+) -> Result<Compiled, CompileError> {
+    prepare(project, store, rate, true)?;
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        EDGE_FADE_MS,
+        MAX_TABLE_EVENTS,
+        true,
+    )
 }
 
 #[doc(hidden)]
@@ -123,6 +169,7 @@ pub fn compile_with_edge_fade(
         rate,
         edge_fade_ms,
         MAX_TABLE_EVENTS,
+        false,
     )
 }
 
@@ -134,7 +181,15 @@ pub fn compile_with_event_limit(
     rate: u32,
     event_limit: usize,
 ) -> Result<Compiled, CompileError> {
-    compile_limited(project, store, registry, rate, EDGE_FADE_MS, event_limit)
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        EDGE_FADE_MS,
+        event_limit,
+        false,
+    )
 }
 
 fn compile_limited(
@@ -144,6 +199,7 @@ fn compile_limited(
     rate: u32,
     edge_fade_ms: f64,
     event_limit: usize,
+    launcher: bool,
 ) -> Result<Compiled, CompileError> {
     let mut pass = Pass::new(project, store, registry, rate, edge_fade_ms, event_limit)?;
     let mut diagnostics = Vec::new();
@@ -152,7 +208,7 @@ fn compile_limited(
     let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
-        let built = pass.build(track, &mut budget);
+        let built = pass.build(track, &mut budget, launcher);
         if built.heard {
             content_end = content_end.max(built.end);
             tail = tail.max(built.tail);
@@ -164,10 +220,16 @@ fn compile_limited(
         diagnostics.extend(built.diagnostics);
         buses.push(built.bus);
     }
-    let plan = RenderPlan::empty()
+    let mut plan = RenderPlan::empty()
         .with_buses(rate, buses)
         .expect("the rate was checked and every track gives one bus with its own id")
         .with_beats(graph::beat_map(project, &pass.view));
+    if launcher {
+        plan.launcher_grid = Some(LaunchGrid {
+            rate: pass.view,
+            meter: project.meter_map().clone(),
+        });
+    }
     report_dangling_lanes(project, &mut diagnostics);
     diagnostics::sort(&mut diagnostics);
     Ok(Compiled {
@@ -202,7 +264,7 @@ pub fn compile_track(
         .iter()
         .find(|candidate| candidate.id == track)
         .ok_or(CompileError::UnknownTrack(track))?;
-    Ok(pass.build(track, budget))
+    Ok(pass.build(track, budget, false))
 }
 
 struct Pass<'a> {
@@ -251,7 +313,7 @@ impl<'a> Pass<'a> {
         })
     }
 
-    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
+    fn build(&mut self, track: &Track, budget: &mut Budget, launcher: bool) -> TrackBuild {
         let mut diagnostics = Vec::new();
         let placed = place_track(
             self.project,
@@ -294,6 +356,9 @@ impl<'a> Pass<'a> {
             None => (bus, None),
         };
         bus.events = events;
+        if launcher {
+            bus.launcher = self.build_launcher(track.id, &mut diagnostics);
+        }
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {
                 tables: bus_lanes,
@@ -311,6 +376,56 @@ impl<'a> Pass<'a> {
             cost: effects.cost,
             heard,
         }
+    }
+
+    fn build_launcher(&mut self, track: TrackId, diagnostics: &mut Vec<Diagnostic>) -> Launcher {
+        let slots = self
+            .project
+            .launcher_on_track(track)
+            .map(|(slot, clip)| {
+                let (length, content) = match clip {
+                    LauncherClip::Audio(clip) => {
+                        let audio =
+                            self.sources
+                                .resolve(clip.asset, diagnostics)
+                                .and_then(|source| {
+                                    match prepared_clip(&self.view, clip, source, self.edge_fade_ms)
+                                    {
+                                        Ok(audio) => Some(audio),
+                                        Err(kind) => {
+                                            diagnostics.push(Diagnostic::new(
+                                                Subject::Clip(clip.id),
+                                                kind,
+                                            ));
+                                            None
+                                        }
+                                    }
+                                });
+                        audio.map_or((1, Content::Silent), |audio| {
+                            (audio.frames as i64, Content::Audio(audio))
+                        })
+                    }
+                    LauncherClip::Notes(clip) => {
+                        let length = self.view.frame_at(clip.length).clamp(1, MAX_PLAN_FRAMES);
+                        let (events, cut) =
+                            events::compile_launcher_notes(clip, &self.view, self.event_limit);
+                        if cut {
+                            let kind =
+                                DiagnosticKind::Graph(GraphDiag::TooLarge("launcher events"));
+                            diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
+                        }
+                        (length, Content::Notes(events))
+                    }
+                };
+                CompiledSlot {
+                    id: clip.id(),
+                    scene: slot.scene,
+                    length,
+                    content,
+                }
+            })
+            .collect();
+        Launcher::new(slots)
     }
 }
 
@@ -442,21 +557,15 @@ fn place_track(
             continue;
         };
         let subject = Subject::Clip(clip.id);
-        let slice = time::place_clip(
-            view,
-            clip,
-            source.asset.sample_rate,
-            available_frames(&source.pcm),
-        );
-        let slice = match slice {
-            Ok(slice) => slice,
+        let audio = match prepared_clip(view, clip, source, edge_fade_ms) {
+            Ok(audio) => audio,
             Err(kind) => {
                 diagnostics.push(Diagnostic::new(subject, kind));
                 continue;
             }
         };
-        let end = slice.start + slice.frames as i64;
-        if !layers.admit(slice.start, end) {
+        let end = audio.end();
+        if !layers.admit(audio.start, end) {
             diagnostics.push(Diagnostic::new(
                 subject,
                 DiagnosticKind::OverlapDepthExceeded,
@@ -464,15 +573,30 @@ fn place_track(
             continue;
         }
         placed.end = placed.end.max(end);
-        let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
-        placed.clips.push(PlanClip {
-            pcm: Arc::clone(&source.pcm),
-            start: slice.start,
-            pcm_start: slice.pcm_start,
-            frames: slice.frames,
-            fade_in: fade,
-            fade_out: fade,
-        });
+        placed.clips.push(audio);
     }
     placed
+}
+
+fn prepared_clip(
+    view: &RateMap,
+    clip: &Clip,
+    source: &Source<'_>,
+    edge_fade_ms: f64,
+) -> Result<PlanClip, DiagnosticKind> {
+    let slice = time::place_clip(
+        view,
+        clip,
+        source.asset.sample_rate,
+        available_frames(&source.pcm),
+    )?;
+    let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
+    Ok(PlanClip {
+        pcm: Arc::clone(&source.pcm),
+        start: slice.start,
+        pcm_start: slice.pcm_start,
+        frames: slice.frames,
+        fade_in: fade,
+        fade_out: fade,
+    })
 }

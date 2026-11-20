@@ -1,10 +1,13 @@
 use std::path::Path;
 
-use purloom_core::{ChangeSet, LoopRange, Project};
+use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, TrackId};
 
-use super::{NoticeKind, Studio, StudioEvent};
+use super::{refused, NoticeKind, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
-use crate::playback::{stop_play_start, PlaybackPort, PlaybackState, PlaybackStatus};
+use crate::playback::{
+    stop_play_start, LaunchTiming, LauncherAction, LauncherState, PlaybackPort, PlaybackState,
+    PlaybackStatus,
+};
 
 pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPort>>;
 
@@ -98,6 +101,83 @@ impl Studio {
         };
         self.audio.project_changed(&self.project, &whole);
         self.sync_loop();
+    }
+
+    pub fn launch_clip(&mut self, slot: LauncherSlot) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(clip) = self.project.launcher_slots().get(&slot) else {
+            return Applied::failed(&purloom_core::Error::MissingLauncherSlot(slot));
+        };
+        self.launcher(LauncherAction::Clip {
+            slot,
+            clip: clip.id(),
+        })
+    }
+
+    pub fn launch_scene(&mut self, scene: u32) -> Applied {
+        self.launcher(LauncherAction::Scene(scene))
+    }
+
+    pub fn stop_launcher(&mut self, track: TrackId) -> Applied {
+        self.launcher_for_track(track, LauncherAction::Stop(track))
+    }
+
+    pub fn return_to_arranger(&mut self, track: TrackId) -> Applied {
+        self.launcher_for_track(track, LauncherAction::ReturnToArranger(track))
+    }
+
+    pub fn launcher_state(&self, track: TrackId) -> LauncherState {
+        self.audio
+            .port
+            .as_ref()
+            .map_or_else(LauncherState::default, |port| port.launcher_state(track))
+    }
+
+    fn launcher_for_track(&mut self, track: TrackId, action: LauncherAction) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        if !self
+            .project
+            .tracks()
+            .iter()
+            .any(|candidate| candidate.id == track)
+        {
+            return Applied::failed(&purloom_core::Error::MissingTrack(track));
+        }
+        self.launcher(action)
+    }
+
+    fn launcher(&mut self, action: LauncherAction) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(port) = self.audio.port.as_mut() else {
+            return Applied::failed(&NOT_ATTACHED);
+        };
+        let timing = if self.audio.play_requested
+            && !matches!(action, LauncherAction::ReturnToArranger(_))
+        {
+            LaunchTiming::NextBar
+        } else {
+            LaunchTiming::Immediate
+        };
+        if let Err(error) = port.launcher(action, timing) {
+            return Applied::failed(&error);
+        }
+        if !self.audio.play_requested
+            && matches!(
+                action,
+                LauncherAction::Clip { .. } | LauncherAction::Scene(_)
+            )
+        {
+            self.audio.play_requested = true;
+            port.play_from(self.editor.play_start());
+        }
+        self.audio.restart_polls = RESTART_POLLS;
+        Applied::default()
     }
 
     pub fn audio(&self) -> Option<&PlaybackStatus> {

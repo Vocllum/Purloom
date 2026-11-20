@@ -4,6 +4,7 @@ use std::ops::Range;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::LaneTable;
+use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::LiveConfig;
 use crate::plan::{check_target, LaneSlot, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
 use crate::processor::{Command, LoopRange, Retired};
@@ -114,6 +115,14 @@ impl Engine {
             return Err(EngineError::Seek);
         }
         self.send(Command::Seek(frame))
+    }
+
+    pub fn launcher(
+        &mut self,
+        action: LauncherAction,
+        timing: LaunchTiming,
+    ) -> Result<(), EngineError> {
+        self.send(Command::Launcher(action, timing))
     }
 
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
