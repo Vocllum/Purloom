@@ -108,6 +108,7 @@ mod tests {
             kind: ModuleKind::new("osc").unwrap(),
             module_version: 1,
             enabled: true,
+            assets: Default::default(),
             params: Default::default(),
             def: 0,
             inner: None,

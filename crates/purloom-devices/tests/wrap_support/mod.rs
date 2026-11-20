@@ -72,6 +72,7 @@ pub fn build_as(
         values,
         instance: id.0,
         voice: id.1,
+        assets: &[],
     })
 }
 

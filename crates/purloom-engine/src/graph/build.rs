@@ -1,6 +1,9 @@
+mod memory;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{
     check_wire, Build, Conversion, Dir, Domain, Event, EventBuf, ModuleDef, ModuleRegistry,
@@ -10,7 +13,7 @@ use purloom_devices::{
 
 use super::flat::{FlatEnd, FlatGraph, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES};
 use super::params::{LiveHandle, ParamBank, ParamMap, Slot};
-use super::regions::{infer, open_regions, Site, Wiring};
+use super::regions::{infer, open_regions, Layout, Site, Wiring};
 use super::voices::{AllocLink, Region, VoiceAt};
 use super::{
     EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
@@ -20,6 +23,16 @@ use super::{
 pub(super) const PERIOD: usize = CONTROL_FRAMES as usize;
 const ROOT_ID: u64 = u64::MAX;
 const ROOT: usize = usize::MAX;
+
+pub(crate) type AssetBindings = BTreeMap<u64, Vec<(&'static str, Arc<Pcm>)>>;
+
+fn event_limit(voiced: bool) -> usize {
+    if voiced {
+        EVENT_CAP_VOICE
+    } else {
+        EVENT_CAP_GLOBAL
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphDiag {
@@ -524,6 +537,7 @@ fn make_node(
     site: &Site<'_>,
     edges: &[&Edge],
     wiring: &mut Wiring,
+    assets: &[(&'static str, Arc<Pcm>)],
 ) -> Node {
     let Site {
         at,
@@ -575,14 +589,11 @@ fn make_node(
         values: &actual,
         instance: proto.id,
         voice: voice.map_or(0, |voice| voice.voice),
+        assets,
     };
     let module = reduce.is_none().then(|| (proto.def.build)(&build));
     let audio = description.ports.iter().any(|p| p.domain == Domain::Audio);
-    let limit = if voice.is_some() {
-        EVENT_CAP_VOICE
-    } else {
-        EVENT_CAP_GLOBAL
-    };
+    let limit = event_limit(voice.is_some());
     let (mut routes, mut sinks) = (Vec::new(), Vec::new());
     let mut route_spans = [(0, 0); MAX_MODULE_PORTS];
     let mut sink_spans = vec![(0, 0); actual.len()];
@@ -638,13 +649,35 @@ fn make_node(
     }
 }
 
+pub(crate) struct PreparedGraph<'a> {
+    graph: &'a FlatGraph,
+    resolver: Resolver<'a>,
+    diagnostics: Vec<GraphDiag>,
+    layout: Layout,
+    edges: Vec<Edge>,
+    order: Vec<usize>,
+    pos: Vec<usize>,
+    total: usize,
+    state_bytes: u64,
+}
+
 impl GraphPlan {
     pub fn build(graph: &FlatGraph, registry: &ModuleRegistry, rate: u32) -> Built {
+        match Self::prepare_build(graph, registry) {
+            Ok(prepared) => prepared.build(rate),
+            Err(reason) => Self::pass_through(rate, reason),
+        }
+    }
+
+    pub(crate) fn prepare_build<'a>(
+        graph: &'a FlatGraph,
+        registry: &'a ModuleRegistry,
+    ) -> Result<PreparedGraph<'a>, &'static str> {
         if graph.nodes.len() > MAX_PLAN_NODES {
-            return Self::pass_through(rate, "nodes");
+            return Err("nodes");
         }
         if graph.wires.len() > MAX_PLAN_WIRES {
-            return Self::pass_through(rate, "wires");
+            return Err("wires");
         }
         let mut diagnostics = Vec::new();
         let resolver = Resolver::new(graph, registry, &mut diagnostics);
@@ -652,7 +685,7 @@ impl GraphPlan {
             .map(|proto| u64::from(proto.def.description.caps.state_bytes))
             .sum();
         if state_bytes > MAX_PLAN_BYTES {
-            return Self::pass_through(rate, "bytes");
+            return Err("bytes");
         }
         let ids: Vec<u64> = resolver.protos.iter().map(|proto| proto.id).collect();
         let edges = resolve_wires(graph, &resolver, &mut diagnostics);
@@ -664,24 +697,70 @@ impl GraphPlan {
             .collect();
         let (layout, edges) = infer(&resolver.protos, &alive, edges, &mut diagnostics);
         let order = kahn(&ids, &alive, &between(&edges));
-        let (mut pos, mut total, mut bytes) = (vec![usize::MAX; ids.len()], 0, 0u64);
+        let mut pos = vec![usize::MAX; ids.len()];
+        let (mut total, mut expanded_state_bytes) = (0, 0u64);
         for &proto in &order {
             let caps = resolver.protos[proto].def.description.caps;
+            let copies = layout.count(proto);
             pos[proto] = total;
-            total += layout.count(proto);
-            bytes += layout.count(proto) as u64 * u64::from(caps.state_bytes);
+            total += copies;
+            expanded_state_bytes += copies as u64 * u64::from(caps.state_bytes);
         }
         if total > MAX_PLAN_COST {
-            return Self::pass_through(rate, "cost");
+            return Err("cost");
         }
-        if bytes > MAX_PLAN_BYTES {
-            return Self::pass_through(rate, "bytes");
+        if expanded_state_bytes > MAX_PLAN_BYTES {
+            return Err("bytes");
         }
+        Ok(PreparedGraph {
+            graph,
+            resolver,
+            diagnostics,
+            layout,
+            edges,
+            order,
+            pos,
+            total,
+            state_bytes: expanded_state_bytes,
+        })
+    }
+}
+
+impl PreparedGraph<'_> {
+    pub(crate) fn build(self, rate: u32) -> Built {
+        self.build_with_assets(rate, &AssetBindings::new())
+    }
+
+    pub(crate) fn asset_slots(&self) -> impl Iterator<Item = (u64, &'static str)> + '_ {
+        self.order.iter().flat_map(|&index| {
+            let proto = &self.resolver.protos[index];
+            proto
+                .def
+                .description
+                .asset_slots
+                .iter()
+                .map(move |&slot| (proto.id, slot))
+        })
+    }
+
+    pub(crate) fn build_with_assets(self, rate: u32, assets: &AssetBindings) -> Built {
+        let Self {
+            graph,
+            resolver,
+            mut diagnostics,
+            layout,
+            edges,
+            order,
+            pos,
+            total,
+            ..
+        } = self;
         let (mut nodes, mut slots) = (Vec::with_capacity(total), Vec::new());
         let mut wiring = Wiring::default();
         for &index in &order {
             let mine: Vec<&Edge> = edges.iter().filter(|edge| edge.dst == index).collect();
             let proto = &resolver.protos[index];
+            let bound = assets.get(&proto.id).map_or(&[][..], Vec::as_slice);
             let region = layout.region_of(index);
             for voice in 0..layout.count(index) {
                 let site = Site {
@@ -694,7 +773,7 @@ impl GraphPlan {
                     pos: &pos,
                     layout: &layout,
                 };
-                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring));
+                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring, bound));
             }
             slots.extend(proto.params.iter().map(|&param| Slot::new(param)));
         }
@@ -741,7 +820,7 @@ impl GraphPlan {
             }
         }
         let regions = open_regions(&resolver.protos, &layout, &order, &pos, &wiring.inputs);
-        let mut plan = Self::assemble(rate, nodes, slots, sink);
+        let mut plan = GraphPlan::assemble(rate, nodes, slots, sink);
         plan.notes = wiring.notes.into_boxed_slice();
         plan.links = wiring.links.into_boxed_slice();
         plan.watch = wiring.watch.into_boxed_slice();

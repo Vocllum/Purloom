@@ -22,6 +22,7 @@ pub use module::{
     Build, Caps, DescriptionError, Dir, Domain, ModuleDef, ModuleDescription, ModuleMigration,
     PortDesc, ScopeCap,
 };
+pub use modules::{SAMPLER_KIND, SAMPLE_SLOT};
 pub use normalized::Normalized;
 pub use param::{Modulation, Param};
 pub use parameter::{ParameterDefinition, ParameterId, ParameterSet, Unit};

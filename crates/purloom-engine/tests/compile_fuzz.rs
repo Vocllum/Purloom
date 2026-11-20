@@ -322,11 +322,14 @@ fn expect(case: &Case) -> Expected {
 fn severity_of(kind: &DiagnosticKind) -> Severity {
     match kind {
         DiagnosticKind::AssetUnavailable(_)
+        | DiagnosticKind::SampleUnavailable { .. }
         | DiagnosticKind::ClipOutOfRange
         | DiagnosticKind::OverlapDepthExceeded
         | DiagnosticKind::UnknownModule
         | DiagnosticKind::TooDeep => Severity::Error,
         DiagnosticKind::ChannelsDropped
+        | DiagnosticKind::SampleChannelsDropped { .. }
+        | DiagnosticKind::UnknownAssetSlot(_)
         | DiagnosticKind::ClipTooShort
         | DiagnosticKind::UnknownParam(_)
         | DiagnosticKind::DanglingTarget

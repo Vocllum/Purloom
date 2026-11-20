@@ -607,6 +607,43 @@ fn a_cached_entry_is_served_without_touching_the_disk() {
 }
 
 #[test]
+fn verified_paths_share_valid_pcm_without_masking_a_failed_alias() {
+    let media = Media::new();
+    let samples = varied_floats(64, 9);
+    let first = media.float("first.wav", &samples, 1, RATE);
+    let second = media.float("second.wav", &samples, 1, RATE);
+    let mut store = media.store(DEFAULT_BUDGET_BYTES);
+    let original = store.ensure_verified(&first, RATE).unwrap();
+    assert!(Arc::ptr_eq(
+        &original,
+        &store.ensure_verified(&second, RATE).unwrap()
+    ));
+    fs::remove_file(media.path("first.wav")).unwrap();
+    assert_eq!(
+        store.ensure_verified(&first, RATE).unwrap_err(),
+        AssetFailure::Missing
+    );
+    assert_eq!(
+        store.get_verified(&first, RATE).unwrap_err(),
+        AssetFailure::Missing
+    );
+    assert!(Arc::ptr_eq(
+        &original,
+        &store.get_verified(&second, RATE).unwrap()
+    ));
+    let mut bad_header = second.clone();
+    bad_header.frames -= 1;
+    assert_eq!(
+        store.ensure_verified(&bad_header, RATE).unwrap_err(),
+        AssetFailure::Changed
+    );
+    assert!(Arc::ptr_eq(
+        &original,
+        &store.get_verified(&second, RATE).unwrap()
+    ));
+}
+
+#[test]
 fn get_reads_nothing_from_the_disk_and_reports_not_loaded() {
     let media = Media::new();
     let asset = media.float("lazy.wav", &varied_floats(64, 10), 1, RATE);

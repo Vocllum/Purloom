@@ -87,6 +87,7 @@ impl Project {
                     module_version,
                     enabled: true,
                     params,
+                    assets: Default::default(),
                     def: 0,
                     inner,
                 };
@@ -124,6 +125,7 @@ impl Project {
                     module_version,
                     enabled: true,
                     params,
+                    assets: Default::default(),
                     def: 0,
                     inner,
                 };
@@ -293,6 +295,9 @@ impl Project {
         node: Option<Device>,
         wires: Vec<(usize, Wire)>,
     ) -> Result<Edit> {
+        if let Some(node) = &node {
+            self.validate_device_assets(node)?;
+        }
         if let Some(inner) = node.as_ref().and_then(|node| node.inner.as_deref()) {
             check_blobs(inner)?;
         }

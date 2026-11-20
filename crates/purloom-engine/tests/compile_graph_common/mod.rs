@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use purloom_core::{
     Command, DeviceId, End, Exposed, ModuleKind, ParamKey, PortDir, PortDomain, Suite, SuiteInit,
@@ -8,9 +9,9 @@ use purloom_core::{
 };
 use purloom_devices::{
     Build, Caps, Dir, Domain, Event, EventKind, Io, ModuleDef, ModuleDescription, ModuleRegistry,
-    ModuleRuntime, ParameterId, ParameterSet, PortDesc,
+    ModuleRuntime, ParameterId, ParameterSet, PortDesc, ScopeCap,
 };
-use purloom_engine::{flatten, Diagnostic, FlatGraph};
+use purloom_engine::{flatten, Diagnostic, FlatGraph, MAX_PLAN_BYTES};
 
 use super::compile_common::Studio;
 
@@ -168,6 +169,86 @@ pub fn heavy(state_bytes: u32, events: bool) -> ModuleRegistry {
     let def = ModuleDef { description, build };
     registry.register_module(def).unwrap();
     registry
+}
+
+pub const POLY_VOICES: usize = 16;
+pub const POLY_STATE: u32 = (MAX_PLAN_BYTES / (3 * POLY_VOICES as u64)) as u32;
+pub static POLY_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn poly_budget_project() -> (Studio, [TrackId; 6], ModuleRegistry) {
+    let mut registry = registry();
+    let voice = registry
+        .module("test.voice", 1)
+        .unwrap()
+        .description
+        .clone();
+    let note = &registry.module("purloom.note", 1).unwrap().description;
+    let params = note.params.clone();
+    let voices = params
+        .get("voices")
+        .unwrap()
+        .spec()
+        .normalize(POLY_VOICES as f32)
+        .unwrap();
+    let starter = "test.poly-start";
+    let notes = voice.ports[0].clone();
+    registry
+        .register_module(ModuleDef {
+            description: ModuleDescription {
+                kind: starter,
+                params,
+                caps: Caps {
+                    scope: ScopeCap::Voice,
+                    state_bytes: 0,
+                    ..voice.caps
+                },
+                ..voice
+            },
+            build: |_| Box::new(Probe(0.0)),
+        })
+        .unwrap();
+    let base = registry
+        .module("purloom.gain", 1)
+        .unwrap()
+        .description
+        .clone();
+    let ports = base.ports.iter().cloned().chain([notes]).collect();
+    let kind = "test.poly-budget";
+    let description = ModuleDescription {
+        kind,
+        ports,
+        caps: Caps {
+            scope: ScopeCap::Either,
+            state_bytes: POLY_STATE,
+            ..base.caps
+        },
+        ..base
+    };
+    let build: Builder = |_| {
+        POLY_BUILDS.fetch_add(1, Ordering::Relaxed);
+        Box::new(Probe(0.0))
+    };
+    registry
+        .register_module(ModuleDef { description, build })
+        .unwrap();
+    let mut studio = Studio::new();
+    let tracks = std::array::from_fn(|_| studio.track());
+    for (track, count) in tracks.into_iter().zip([1, 1, 0, 4, 1, 0]) {
+        if count > 0 {
+            studio.device(
+                track,
+                starter,
+                1,
+                true,
+                &[("voices", f64::from(voices.value()))],
+            );
+        }
+        for _ in 0..count {
+            studio.device(track, kind, 1, true, &[]);
+        }
+    }
+    studio.device(tracks[5], "purloom.gain", 1, true, &[]);
+    (studio, tracks, registry)
 }
 
 pub const AUDIO_IN: (PortDomain, PortDir) = (PortDomain::Audio, PortDir::In);

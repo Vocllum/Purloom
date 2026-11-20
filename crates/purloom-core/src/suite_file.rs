@@ -139,6 +139,11 @@ fn validate_def(def: &SuiteDef) -> Result<()> {
     }
     let suite = &def.suite.0;
     validate_suite(suite, 1)?;
+    if suite.nodes.iter().any(Device::has_asset_bindings) {
+        return Err(Error::LimitExceeded(
+            "project asset bindings in a standalone suite",
+        ));
+    }
     check_blobs(suite)?;
     if count_nodes(suite) > MAX_NODES_PER_PROJECT {
         return Err(Error::LimitExceeded("nodes per project"));
@@ -158,6 +163,7 @@ fn validate_def(def: &SuiteDef) -> Result<()> {
         module_version: def.suite_version,
         enabled: true,
         params: BTreeMap::new(),
+        assets: BTreeMap::new(),
         def: 0,
         inner: Some(Box::new(inner)),
     })

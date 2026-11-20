@@ -303,7 +303,7 @@ fn check_content(echo: &Command, before: &Project, project: &Project, label: &st
     match echo {
         Command::ReplaceInstance { id, kind, module_version, params, inner } => {
             let old = before.device(*id).unwrap();
-            let expected = Device { id: *id, kind: kind.clone(), module_version: *module_version, enabled: old.enabled, params: params.clone(), def: old.def, inner: inner.clone() };
+            let expected = Device { id: *id, kind: kind.clone(), module_version: *module_version, enabled: old.enabled, params: params.clone(), assets: Default::default(), def: old.def, inner: inner.clone() };
             assert_eq!(project.device(*id), Some(&expected), "{label}");
             assert_eq!(project.owner_track(*id), before.owner_track(*id), "{label}");
         }

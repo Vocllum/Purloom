@@ -20,6 +20,15 @@ impl Pcm {
             samples,
         })
     }
+
+    pub fn available_frames(&self) -> u64 {
+        match self.channels {
+            1 | 2 => self
+                .frames
+                .min((self.samples.len() / usize::from(self.channels)) as u64),
+            _ => 0,
+        }
+    }
 }
 
 impl fmt::Debug for Pcm {

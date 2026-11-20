@@ -3,7 +3,7 @@ use std::io;
 
 use serde_json::Value;
 
-use crate::model::{validate_device_params, validate_param_value};
+use crate::model::{validate_device_params, validate_param_value, MAX_DEVICE_ASSET_SLOTS};
 use crate::names::is_direction_or_zero_width;
 use crate::suite::{PortDir, PortDomain, Suite, SUITE_KIND};
 use crate::{
@@ -53,12 +53,19 @@ fn leaf_nodes(suite: &Suite) -> usize {
 
 pub(crate) fn validate_device_at(device: &Device, level: usize) -> Result<()> {
     validate_device_params(device)?;
+    limit(
+        device.assets.len() <= MAX_DEVICE_ASSET_SLOTS,
+        "device asset slots",
+    )?;
     check(
         (device.kind.as_str() == SUITE_KIND) == device.inner.is_some(),
         InvariantViolation::SuiteDevice,
     )?;
     if let Some(inner) = &device.inner {
-        check(device.params.is_empty(), InvariantViolation::SuiteDevice)?;
+        check(
+            device.params.is_empty() && device.assets.is_empty(),
+            InvariantViolation::SuiteDevice,
+        )?;
         validate_suite(inner, level + 1)?;
         if level == 0 {
             limit(

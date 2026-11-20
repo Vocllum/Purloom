@@ -88,6 +88,7 @@ pub(super) fn expand(
             module_version: device.module_version,
             enabled: true,
             params: device.params.clone(),
+            assets: device.assets.clone(),
             def: 0,
             inner: None,
         }],
