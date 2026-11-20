@@ -1,4 +1,5 @@
 mod arrangement;
+mod audio;
 mod device_chain;
 mod devices;
 mod dialogs;
@@ -14,6 +15,7 @@ pub use arrangement::{
     NotesLook, TrackView, WaveLook, ZOOM_STEP,
 };
 pub use arrangement::{gain_text, header_name_rect, pan_text, ControlPhase, LoopGrab};
+pub use audio::{audio_layout, AudioAction, AudioLayout, AudioState, AudioView};
 pub use device_chain::{
     ChainAction, ChainOutput, ChannelView, ComponentView, Control, DeviceChainView, DeviceView,
     Edit, ModulatorShape, ModulatorView, ParamView, Target,
@@ -33,10 +35,10 @@ pub use notes::{
     KEY_COUNT, KEY_ROW,
 };
 pub use shell::{
-    dock_body, shell_layout, shell_layout_for, AudioBody, AudioChip, BrowserAction, BrowserRow,
-    BrowserState, BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView,
-    PagesAction, PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState,
-    ShellView, StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone,
-    TransportAction, TransportState, TransportView,
+    dock_body, shell_layout, shell_layout_for, AudioChip, BrowserAction, BrowserRow, BrowserState,
+    BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView, PagesAction,
+    PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
+    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
+    TransportState, TransportView,
 };
 pub use touch::{Pad, Stroke};

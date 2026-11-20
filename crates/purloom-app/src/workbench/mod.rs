@@ -1,3 +1,4 @@
+mod audio;
 mod browser;
 mod chooser;
 mod devices;
@@ -24,7 +25,7 @@ use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
 use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
-    ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
+    ArrangementAction, ArrangementOutput, AudioChip, AudioState, BrowserView, ConfirmButton,
     ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView, DockAction, DockBody,
     DockView, ExportAction, GraphView, LayoutView, NoteAction, NotesView, PageView, PagesAction,
     PagesView, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView,
@@ -38,7 +39,6 @@ pub use state::ViewState;
 pub use view::{arrangement_view, content_of, export_end, left_meter, WaveSource};
 
 use chooser::{start_directory, Chooser, Chosen, Outcome, Purpose};
-use dock::dock_data;
 use export::ExportDraft;
 use feedback::{Feedback, Report};
 use menus::{Command as Menu, Pick};
@@ -149,6 +149,7 @@ pub struct Workbench {
     browser: browser::Browser,
     note_clips: note_clips::NoteClips,
     note_editor: notes::NoteEditor,
+    audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
     focus_dock: bool,
     notes_width: f64,
@@ -255,6 +256,7 @@ impl Workbench {
             browser: browser::Browser::default(),
             note_clips: note_clips::NoteClips::default(),
             note_editor: notes::NoteEditor::new(),
+            audio: audio::AudioEditor::new(),
             suite_request: None,
             focus_dock: false,
             notes_width: 0.0,
@@ -580,8 +582,10 @@ impl Workbench {
             self.context = None;
             self.note_clips = note_clips::NoteClips::default();
             self.note_editor = notes::NoteEditor::new();
+            self.audio = audio::AudioEditor::new();
             self.shell.devices.release();
             self.shell.notes = purloom_ui::views::NotesState::default();
+            self.shell.audio = AudioState::default();
             self.feedback.meter.clear();
         }
         self.seen = seen;
@@ -799,7 +803,7 @@ impl Workbench {
     }
 
     fn run(&mut self, action: AppAction, width: f64) {
-        if let Some(applied) = self.note_keys(action) {
+        if let Some(applied) = self.audio_keys(action).or_else(|| self.note_keys(action)) {
             self.touched += 1;
             self.after(applied);
             return;
@@ -993,6 +997,7 @@ impl Workbench {
                 self.note_editor.close();
                 self.touched += 1;
             }
+            ShellAction::Dock(DockAction::Audio(action)) => self.audio_action(action),
             ShellAction::Dock(DockAction::Notes(action)) => self.notes_action(action),
             ShellAction::Dock(DockAction::Devices(action)) => self.devices_action(action),
             ShellAction::Dock(DockAction::Expand) => {
@@ -1106,7 +1111,7 @@ impl Workbench {
     }
 
     fn dock_height(&self) -> f32 {
-        if self.dock_is_notes() || self.tab == Some(Tab::Devices) {
+        if self.dock_is_notes() || self.audio_open() || self.tab == Some(Tab::Devices) {
             DOCK_TALL
         } else {
             DOCK_HEIGHT
@@ -1230,6 +1235,7 @@ impl Workbench {
         }
         let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
         self.guard_devices(open, &layout);
+        self.guard_audio(open, &layout);
         let width = f64::from(arrangement_layout(layout.page).rows.width);
         self.view.fit(self.content, width);
         self.hold_playhead(width);
@@ -1298,23 +1304,7 @@ impl Workbench {
             .filter(|id| self.studio.project().note_clip(*id).is_some())
             .and_then(|id| self.note_dock(id, &layout, full));
         let device_dock = (self.tab == Some(Tab::Devices)).then(|| self.device_dock());
-        let dock = {
-            let mut waves = Waves {
-                studio: &self.studio,
-                cache: &mut self.cache,
-            };
-            dock_clip.and_then(|clip| {
-                let room = if full { layout.page } else { layout.dock };
-                let wide = f64::from(room.width) - 24.0;
-                dock_data(
-                    self.studio.project(),
-                    self.studio.statuses(),
-                    clip,
-                    wide,
-                    &mut waves,
-                )
-            })
-        };
+        let dock = self.audio_dock(dock_clip, &layout, full);
         let mut arrangement = {
             let mut waves = Waves {
                 studio: &self.studio,
@@ -1332,6 +1322,7 @@ impl Workbench {
         self.studio.editor().overlay(&mut arrangement);
         self.note_clips.overlay(&mut arrangement);
         arrangement.playhead = self.playhead();
+        let audio_preview = self.audio_preview(&arrangement);
         let texts = self.transport_texts(&arrangement);
         let jobs = self.studio.jobs();
         let busy = self.busy_text(jobs);
@@ -1365,14 +1356,10 @@ impl Workbench {
             .target_text(selected_track.zip(track_name.as_deref()));
         let dock_view = match (&dock, &note_dock) {
             (Some(data), _) => Some(DockView {
-                title: &data.title,
-                color: data.color,
-                body: DockBody::Audio(AudioBody {
-                    facts: &data.facts,
-                    wave: &data.wave,
-                    missing: data.missing,
-                }),
-                height: DOCK_HEIGHT,
+                title: &data.data.title,
+                color: data.data.color,
+                body: DockBody::Audio(data.view(&audio_preview)),
+                height: DOCK_TALL,
                 expanded: full,
             }),
             (None, Some(data)) => Some(DockView {

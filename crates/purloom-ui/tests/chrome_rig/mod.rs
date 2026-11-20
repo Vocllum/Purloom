@@ -1,7 +1,11 @@
 #![allow(dead_code)]
 
 use purloom_gfx::{Point, Scene};
+use purloom_ui::timeline::Viewport;
+use purloom_ui::views::{AudioView, WaveLook};
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
+
+static ABSENT: WaveLook = WaveLook::Absent;
 
 pub const SIZE: (u32, u32) = (1280, 720);
 
@@ -82,4 +86,32 @@ pub fn press(key: Key) -> Event {
 
 pub fn at(x: f32, y: f32) -> Point {
     Point::new(x, y)
+}
+
+pub fn audio_view<'a>(
+    facts: &'a [(String, String)],
+    wave: &'a WaveLook,
+    missing: bool,
+) -> AudioView<'a> {
+    AudioView {
+        facts,
+        wave,
+        lead: &ABSENT,
+        tail: &ABSENT,
+        missing,
+        clip: (0, 3_840),
+        preview: None,
+        guide: None,
+        viewport: Viewport {
+            left: 0.0,
+            scale: 0.2,
+        },
+        content_ticks: 7_680.0,
+        meters: &[],
+        grid_step: 480,
+        play_start: 0,
+        playhead: None,
+        color: purloom_ui::theme::TRACK_DRUMS,
+        can_split: false,
+    }
 }

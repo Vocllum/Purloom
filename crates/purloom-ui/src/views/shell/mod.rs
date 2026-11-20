@@ -14,13 +14,13 @@ use crate::theme::{
     STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{
-    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, DevicesState,
-    NotesOutput, NotesState,
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, AudioState,
+    DevicesState, NotesOutput, NotesState,
 };
 use crate::{Align, Ui};
 
 pub use browser::{BrowserAction, BrowserRow, BrowserState, BrowserView, RowKind};
-pub use dock::{dock_body, AudioBody, DockAction, DockBody, DockView};
+pub use dock::{dock_body, DockAction, DockBody, DockView};
 pub use pages::{DetailTab, PagesAction, PagesView};
 pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
@@ -53,6 +53,7 @@ pub struct ShellState {
     pub strip: StripState,
     pub transport: TransportState,
     pub browser: BrowserState,
+    pub audio: AudioState,
     pub notes: NotesState,
     pub devices: DevicesState,
 }
@@ -179,14 +180,25 @@ impl Ui {
                 page_output = Some(output);
             }
             PageView::Detail(detail) => {
-                let (moves, shown) =
-                    self.dock(layout.page, detail, &mut state.notes, &mut state.devices);
+                let (moves, shown) = self.dock(
+                    layout.page,
+                    detail,
+                    &mut state.notes,
+                    &mut state.devices,
+                    &mut state.audio,
+                );
                 actions.extend(moves.into_iter().map(ShellAction::Dock));
                 notes_output = shown;
             }
         }
         if let (Some(dock), false) = (&view.dock, parts.full) {
-            let (moves, shown) = self.dock(layout.dock, dock, &mut state.notes, &mut state.devices);
+            let (moves, shown) = self.dock(
+                layout.dock,
+                dock,
+                &mut state.notes,
+                &mut state.devices,
+                &mut state.audio,
+            );
             actions.extend(moves.into_iter().map(ShellAction::Dock));
             notes_output = shown;
         }
