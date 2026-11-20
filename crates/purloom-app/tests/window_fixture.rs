@@ -167,6 +167,8 @@ fn build(target: &Path) -> String {
     window.add_drum_kit(drums);
     let beat = vec![kick(0), kick(960), kick(1_920), kick(2_880)];
     let beat_clip = window.add_phrase(drums, 0, BAR, beat);
+    window.set_pan(drums, -1.0);
+    window.set_pan(synth, 1.0);
     window.frame(&[]);
     let first = window.clip_ids()[0];
     let rows = window.wb().project().tracks().len();
@@ -349,11 +351,17 @@ fn the_smoke_fixture_reopens_and_hands_over_its_points_aliases_and_facts() {
         assert!(line.contains("channels=1"), "{line}");
         assert!(line.contains(&format!("sample_rate={rate}")), "{line}");
     }
-    for name in ["Synth", "Drums"] {
+    for (name, pan) in [("Synth", 1.0), ("Drums", -1.0)] {
         let line = facts
             .lines()
             .find(|line| line.starts_with("track ") && line.contains(&format!("name={name} ")))
             .unwrap_or_else(|| panic!("no track {name} in {facts}"));
-        assert!(line.contains("pan=0 "), "{line}");
+        assert!(line.contains(&format!("pan={pan} ")), "{line}");
+        let stored = saved
+            .tracks()
+            .iter()
+            .find(|track| track.name == name)
+            .unwrap();
+        assert_eq!(stored.mix.pan, pan, "{name}");
     }
 }

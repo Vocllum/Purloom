@@ -10,7 +10,9 @@ use crate::studio_e2e_support::device::{factory, Devices, MS};
 use purloom_app::studio::{PlaybackFactory, Services};
 use purloom_app::{Applied, Content, Dialog, Workbench};
 use purloom_audio_io::{OutputFormat, WavReader};
-use purloom_core::{ClipId, Command, DeviceId, ModuleKind, NewNote, Tick, TrackId, SUITE_KIND};
+use purloom_core::{
+    ClipId, Command, DeviceId, ModuleKind, NewNote, Tick, TrackId, TrackMix, SUITE_KIND,
+};
 use purloom_engine::factory_def;
 use purloom_gfx::{rasterize, Point, Rect};
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
@@ -303,6 +305,21 @@ impl Window {
             name: name.to_owned(),
         };
         TrackId(self.edit(add).changes.created[0])
+    }
+
+    pub fn set_pan(&mut self, track: TrackId, pan: f32) {
+        let mix = self
+            .wb()
+            .project()
+            .tracks()
+            .iter()
+            .find(|found| found.id == track)
+            .expect("the track")
+            .mix;
+        self.edit(Command::SetTrackMix {
+            id: track,
+            mix: TrackMix { pan, ..mix },
+        });
     }
 
     pub fn add_synth(&mut self, track: TrackId) -> DeviceId {
