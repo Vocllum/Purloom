@@ -3,9 +3,13 @@ use std::sync::OnceLock;
 use purloom_core::{Addr, Device, ParamKey, Project};
 use purloom_engine::ModuleRegistry;
 
-pub(crate) fn default_value(device: &Device, key: &ParamKey) -> Option<f64> {
+pub(crate) fn registry() -> &'static ModuleRegistry {
     static BUILTIN: OnceLock<ModuleRegistry> = OnceLock::new();
-    let registry = BUILTIN.get_or_init(ModuleRegistry::builtin);
+    BUILTIN.get_or_init(ModuleRegistry::builtin)
+}
+
+pub(crate) fn default_value(device: &Device, key: &ParamKey) -> Option<f64> {
+    let registry = registry();
     let (kind, version) = (device.kind.as_str(), device.module_version);
     let parameters = match registry.module(kind, version) {
         Some(module) => &module.description.params,

@@ -6,14 +6,15 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use purloom_app::studio::{Request, Services, Studio, StudioEvent};
-use purloom_app::{stored_value, AppAction, Applied, ExportRequest, PlaybackState};
+use purloom_app::{stored_value, AppAction, Applied, ExportRequest, ExportSummary, PlaybackState};
 use purloom_audio_io::{OutputFormat, WavReader};
 use purloom_core::{
-    Addr, ClipId, Command, DeviceId, End, Error, LanePoint, ModuleKind, NewNote, ParamKey, Shape,
-    Target, Tick, TrackId, SUITE_KIND,
+    save_atomic, Addr, ClipId, Command, DeviceId, End, Error, Exposed, LanePoint, ModuleKind,
+    NewNote, ParamKey, PortDir, PortDomain, Shape, Suite, SuiteInit, SuitePort, Target, Tick,
+    TrackId, Wire, WireId, SUITE_KIND,
 };
 use purloom_devices::{Dir, Domain, ScopeCap};
-use purloom_engine::{factory_def, ExportRate, ModuleRegistry};
+use purloom_engine::{factory_def, ExportRate, ModuleRegistry, MAX_FAN_IN};
 use purloom_ui::views::ArrangementAction;
 use purloom_ui::Modifiers;
 use studio_e2e_support::gestures::{ctx, NONE};
@@ -129,6 +130,12 @@ fn play(song: &mut Session) -> Vec<f32> {
 }
 
 fn exported(song: &mut Session, output: PathBuf) -> Vec<f32> {
+    let (samples, summary) = export_with_summary(song, output);
+    assert_eq!(summary.audible_errors, 0, "{summary:?}");
+    samples
+}
+
+fn export_with_summary(song: &mut Session, output: PathBuf) -> (Vec<f32>, ExportSummary) {
     let request = ExportRequest {
         output: output.clone(),
         engine_rate: RATE,
@@ -142,14 +149,13 @@ fn exported(song: &mut Session, output: PathBuf) -> Vec<f32> {
         studio.jobs().export.is_none()
     });
     let events = song.events();
-    let Some(StudioEvent::ExportFinished(summary)) = events.last() else {
+    let Some(StudioEvent::ExportFinished(summary)) = events.last().cloned() else {
         panic!("{events:?}");
     };
     assert_eq!(
         (summary.rate, summary.clipped, summary.sanitized),
         (RATE, 0, 0)
     );
-    assert_eq!(summary.audible_errors, 0, "{summary:?}");
     let mut reader = WavReader::new(File::open(output).unwrap()).unwrap();
     let (mut samples, mut block) = (Vec::new(), [0.0; 1024]);
     loop {
@@ -160,7 +166,7 @@ fn exported(song: &mut Session, output: PathBuf) -> Vec<f32> {
         samples.extend_from_slice(&block[..frames * 2]);
     }
     assert_eq!(samples.len() as u64, summary.frames * 2);
-    samples
+    (samples, summary)
 }
 
 fn save(song: &mut Session) {
@@ -407,6 +413,354 @@ fn graph_modules_patch_a_synth_and_keep_their_identity_through_history_and_reope
     assert_eq!(reopened.studio.history().undo_len(), 0);
     let path = reopened.path("patched-reopened.wav");
     assert!(exported(&mut reopened, path) == rendered);
+}
+
+fn pin(node: impl Into<Option<DeviceId>>, key: &str) -> End {
+    End {
+        node: node.into(),
+        key: ParamKey::new(key).unwrap(),
+    }
+}
+
+fn connect(owner: DeviceId, from: End, to: End) -> Command {
+    Command::Connect {
+        owner,
+        from,
+        to,
+        amount: 1.0,
+    }
+}
+
+fn add_suite(studio: &mut Studio, track: TrackId, inner: SuiteInit) -> DeviceId {
+    DeviceId(
+        edit(
+            studio,
+            Command::AddSuiteDevice {
+                track,
+                position: 0,
+                kind: ModuleKind::new(SUITE_KIND).unwrap(),
+                module_version: 1,
+                params: Default::default(),
+                inner,
+            },
+        )
+        .changes
+        .created[0],
+    )
+}
+
+fn add_module(studio: &mut Studio, owner: DeviceId, kind: &str) -> DeviceId {
+    let applied = studio.insert_module_node(owner, kind, 1);
+    assert!(applied.changed && applied.message.is_none(), "{applied:?}");
+    DeviceId(applied.changes.created[0])
+}
+
+#[test]
+fn connect_keeps_the_compiled_adapters_and_changes_live_audio_in_one_undo_step() {
+    let mut song = new_song("studio-connect-live");
+    let source = tone(&song.path("source.wav"), 24_000, RATE, 1);
+    assert_eq!(
+        song.studio.request(Request::Import {
+            files: vec![source]
+        }),
+        Applied::default()
+    );
+    song.idle();
+    let track = song.studio.project().tracks()[0].id;
+    let factory = factory_def("purloom.gain-effect", 1)
+        .unwrap()
+        .unwrap()
+        .suite
+        .0;
+    let mut ports = factory.ports;
+    ports.push(SuitePort {
+        key: ParamKey::new("notes").unwrap(),
+        dir: PortDir::In,
+        domain: PortDomain::Event,
+        channels: 1,
+    });
+    let owner = add_suite(
+        &mut song.studio,
+        track,
+        SuiteInit(Suite {
+            name: "Level".to_owned(),
+            ports,
+            ..Suite::default()
+        }),
+    );
+    let input = add_module(&mut song.studio, owner, "purloom.vca");
+    let attenuator = add_module(&mut song.studio, owner, "purloom.vca");
+    let math = add_module(&mut song.studio, owner, "purloom.math");
+    let gain = Addr {
+        device: owner,
+        key: ParamKey::new("level").unwrap(),
+    };
+    edit(
+        &mut song.studio,
+        Command::SetExposed {
+            owner,
+            exposed: vec![Exposed {
+                key: gain.key.clone(),
+                name: "Level".to_owned(),
+                node: attenuator,
+                target: ParamKey::new("gain").unwrap(),
+            }],
+        },
+    );
+    let mut panel = factory.panels.into_iter().next().unwrap();
+    panel.bindings[0].exposed = gain.key.clone();
+    edit(&mut song.studio, Command::SetPanel { owner, panel });
+    let leaf = song.studio.project().resolve(&gain).unwrap();
+    let wire = |from, to| connect(owner, from, to);
+    edit(
+        &mut song.studio,
+        Command::Batch(vec![
+            wire(pin(None, "audio_in"), pin(input, "in")),
+            wire(pin(input, "out"), pin(attenuator, "in")),
+            wire(pin(attenuator, "out"), pin(None, "audio_out")),
+            Command::Connect {
+                owner,
+                from: pin(input, "out"),
+                to: pin(math, "a"),
+                amount: 0.0,
+            },
+        ]),
+    );
+    song.settle();
+    let baseline = play(&mut song);
+    assert!(!playback_sim::silent(&baseline));
+
+    let patch = wire(pin(math, "out"), pin(attenuator, "gain"));
+    let depth = song.studio.history().undo_len();
+    let id = song.studio.project().next_id();
+    let applied = edit(&mut song.studio, patch.clone());
+    assert_eq!(applied.changes.created, [id]);
+    assert_eq!(applied.changes.tracks, [track].into());
+    assert_eq!(song.studio.history().undo_len(), depth + 1);
+    let wired = song.studio.project().snapshot();
+    song.settle();
+    assert!(playback_sim::silent(&play(&mut song)));
+
+    assert!(song.studio.undo().changed);
+    song.settle();
+    save(&mut song);
+    let before = song.studio.project().snapshot();
+    let edits = song.studio.edits();
+    let device = song.device();
+    let updates = device.changes.get();
+    let version = device.live.borrow().stats().plan_version;
+    let undo_bytes = song.studio.history().approx_bytes();
+    for (command, reason) in [
+        (wire(pin(input, "gone"), pin(math, "b")), "unknown port"),
+        (wire(pin(input, "out"), pin(math, "gone")), "unknown port"),
+        (wire(pin(input, "in"), pin(math, "b")), "output to an input"),
+        (wire(pin(None, "notes"), pin(math, "b")), "signal domains"),
+        (
+            wire(pin(None, "audio_in"), pin(math, "b")),
+            "channel counts",
+        ),
+        (wire(pin(attenuator, "out"), pin(input, "in")), "cycle"),
+        (wire(pin(attenuator, "out"), pin(attenuator, "in")), "cycle"),
+        (
+            Command::Batch(vec![patch, wire(pin(attenuator, "out"), pin(input, "in"))]),
+            "cycle",
+        ),
+    ] {
+        let applied = song.studio.commit(command);
+        assert!(
+            !applied.changed && applied.changes.is_empty(),
+            "{applied:?}"
+        );
+        let message = applied.message.as_deref().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert_eq!(song.studio.editor().message(), Some(message));
+        assert_eq!(song.studio.project(), &before);
+        assert_eq!(song.studio.project().next_id(), before.next_id());
+        assert_eq!(song.studio.project().resolve(&gain), Some(leaf.clone()));
+        assert!(!song.studio.is_dirty());
+        assert_eq!(song.studio.history().undo_len(), depth);
+        assert_eq!(song.studio.history().redo_len(), 1);
+        assert_eq!(song.studio.history().approx_bytes(), undo_bytes);
+        assert_eq!(song.studio.edits(), edits);
+        assert_eq!(device.changes.get(), updates);
+    }
+    song.settle();
+    assert_eq!(device.live.borrow().stats().plan_version, version);
+    assert_eq!(play(&mut song), baseline);
+    let redone = song.studio.redo();
+    assert!(redone.changed);
+    assert_eq!(redone.changes.created, [id]);
+    assert_eq!(song.studio.project(), &wired);
+    assert_eq!(song.studio.project().resolve(&gain), Some(leaf));
+    song.settle();
+    assert!(playback_sim::silent(&play(&mut song)));
+}
+
+#[test]
+fn connect_checks_routes_through_nested_ports() {
+    let mut song = new_song("studio-connect-nested");
+    let track = track(&mut song.studio, "Effects");
+    let factory = factory_def("purloom.gain-effect", 1).unwrap().unwrap();
+    let owner = add_suite(&mut song.studio, track, factory.suite.clone());
+    let suite = |studio: &Studio, node| {
+        studio
+            .project()
+            .device(node)
+            .unwrap()
+            .inner
+            .clone()
+            .unwrap()
+    };
+    let gain = suite(&song.studio, owner).nodes[0].id;
+    let add_nested = |studio: &mut Studio, inner| {
+        DeviceId(
+            edit(
+                studio,
+                Command::AddNode {
+                    owner,
+                    kind: ModuleKind::new(SUITE_KIND).unwrap(),
+                    module_version: 1,
+                    params: Default::default(),
+                    inner: Some(inner),
+                },
+            )
+            .changes
+            .created[0],
+        )
+    };
+    let nested = add_nested(&mut song.studio, factory.suite.clone());
+    let wire = |from, to| connect(owner, from, to);
+    edit(
+        &mut song.studio,
+        wire(pin(nested, "audio_out"), pin(gain, "in")),
+    );
+    for enabled in [true, false] {
+        edit(
+            &mut song.studio,
+            Command::SetDeviceEnabled { id: owner, enabled },
+        );
+        let refused = song
+            .studio
+            .commit(wire(pin(gain, "out"), pin(nested, "audio_in")));
+        assert!(!refused.changed && refused.message.unwrap().contains("cycle"));
+    }
+    edit(
+        &mut song.studio,
+        Command::SetDeviceEnabled {
+            id: owner,
+            enabled: true,
+        },
+    );
+
+    let passthrough = SuiteInit(Suite {
+        ports: factory.suite.0.ports.clone(),
+        wires: vec![Wire {
+            id: WireId(1),
+            from: pin(None, "audio_in"),
+            to: pin(None, "audio_out"),
+            amount: 1.0,
+        }],
+        ..Suite::default()
+    });
+    let nested = add_nested(&mut song.studio, passthrough);
+    let refused = song
+        .studio
+        .commit(wire(pin(nested, "audio_out"), pin(nested, "audio_in")));
+    assert!(!refused.changed && refused.message.unwrap().contains("cycle"));
+
+    let mut mistyped = factory.suite;
+    mistyped.0.ports[0].domain = PortDomain::Control;
+    mistyped.0.ports[0].channels = 1;
+    let nested = add_nested(&mut song.studio, mistyped);
+    let math = add_module(&mut song.studio, owner, "purloom.math");
+    let before = song.studio.project().snapshot();
+    let refused = song
+        .studio
+        .commit(wire(pin(math, "out"), pin(nested, "audio_in")));
+    assert!(!refused.changed && refused.message.unwrap().contains("channel counts"));
+    assert_eq!(song.studio.project(), &before);
+}
+
+#[test]
+fn connect_refuses_the_first_wire_the_compiler_would_drop_at_the_input_limit() {
+    let mut song = new_song("studio-connect-fan-in");
+    let track = track(&mut song.studio, "Effects");
+    let owner = add_suite(&mut song.studio, track, SuiteInit(Suite::default()));
+    let source = add_module(&mut song.studio, owner, "purloom.math");
+    let input = add_module(&mut song.studio, owner, "purloom.math");
+    let wire = connect(owner, pin(source, "out"), pin(input, "a"));
+    edit(
+        &mut song.studio,
+        Command::Batch(vec![wire.clone(); MAX_FAN_IN]),
+    );
+    let before = song.studio.project().snapshot();
+    let depth = song.studio.history().undo_len();
+    let applied = song.studio.commit(wire);
+    assert!(!applied.changed && applied.changes.is_empty());
+    assert!(applied.message.unwrap().contains("connection limit"));
+    assert_eq!(song.studio.project(), &before);
+    assert_eq!(song.studio.history().undo_len(), depth);
+    edit(
+        &mut song.studio,
+        connect(owner, pin(source, "out"), pin(input, "b")),
+    );
+}
+
+#[test]
+fn connect_does_not_reject_old_faults_on_the_track_or_change_open_and_export() {
+    let mut song = new_song("studio-connect-legacy");
+    let track = track(&mut song.studio, "Synth");
+    let owner = synth(&mut song.studio, track);
+    phrase(&mut song.studio, track);
+    let [first, second, spare, sink] =
+        std::array::from_fn(|_| add_module(&mut song.studio, owner, "purloom.math"));
+    let wire = |from, to| connect(owner, from, to);
+    let mut old = song.studio.project().snapshot();
+    for command in [
+        wire(pin(first, "out"), pin(second, "a")),
+        wire(pin(second, "out"), pin(first, "a")),
+        wire(pin(spare, "removed_port"), pin(sink, "a")),
+    ] {
+        old.apply(command).unwrap();
+    }
+    for _ in 0..=MAX_FAN_IN {
+        old.apply(wire(pin(spare, "out"), pin(sink, "a"))).unwrap();
+    }
+    let folder = song.studio.folder().unwrap();
+    let file = folder.join("project.purloom");
+    save_atomic(&old, &file).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let mut reopened = Session::open(folder, "studio-connect-legacy-open", RATE, None);
+    assert_eq!(reopened.studio.project(), &old);
+    assert!(!reopened.studio.is_dirty());
+    let path = reopened.path("legacy.wav");
+    let (baseline, summary) = export_with_summary(&mut reopened, path);
+    assert_phrase(&baseline);
+    assert!(summary.notes.iter().any(|text| text.contains("cycle")));
+    assert!(summary
+        .notes
+        .iter()
+        .any(|text| text.contains("removed_port")));
+    assert!(summary
+        .notes
+        .iter()
+        .any(|text| text.contains("too many wires")));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+    let refused = reopened
+        .studio
+        .commit(wire(pin(second, "out"), pin(first, "b")));
+    assert!(!refused.changed && refused.message.unwrap().contains("cycle"));
+    assert_eq!(reopened.studio.project(), &old);
+    edit(
+        &mut reopened.studio,
+        wire(pin(spare, "out"), pin(sink, "b")),
+    );
+    let path = reopened.path("edited-legacy.wav");
+    let (rendered, after) = export_with_summary(&mut reopened, path);
+    assert_eq!(rendered, baseline);
+    assert_eq!(after.notes, summary.notes);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
 }
 
 #[test]

@@ -4,12 +4,14 @@ use purloom_core::{
     AssetId, AssetStatus, Command, DeviceId, ModuleKind, PortDir, PortDomain, SuiteDef, Tick,
     TrackId, SUITE_KIND,
 };
-use purloom_devices::{ModuleDescription, ModuleRegistry};
+use purloom_devices::ModuleDescription;
 use purloom_engine::factory_definitions;
 
 use super::{refused, Studio};
 use crate::editor::Applied;
 use crate::workbench::{asset_name, display_text};
+
+pub(super) use crate::device_params::registry;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BrowserId {
@@ -24,11 +26,6 @@ pub struct BrowserEntry {
     pub name: String,
     pub detail: String,
     pub status: Option<AssetStatus>,
-}
-
-pub(super) fn registry() -> &'static ModuleRegistry {
-    static REGISTRY: OnceLock<ModuleRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(ModuleRegistry::builtin)
 }
 
 fn suites() -> &'static [SuiteDef] {

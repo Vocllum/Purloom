@@ -17,6 +17,7 @@ use crate::plan::{
 use crate::RenderPlan;
 
 mod chain;
+mod connection;
 mod diagnostics;
 mod events;
 mod flatten;
@@ -27,6 +28,7 @@ mod seam;
 mod time;
 mod upgrade;
 
+pub use connection::check_connection;
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 use events::MAX_TABLE_EVENTS;
 pub use events::{compile_events, compile_events_within};
