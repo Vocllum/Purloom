@@ -124,6 +124,76 @@ fn cross_track_moves_and_legacy_moves_share_one_grouped_inverse() {
 }
 
 #[test]
+fn a_duplicate_preserves_all_rows_and_can_be_edited_independently() {
+    let (mut w, id) = seeded();
+    w.run(resize(id.0, 400));
+    let source = w.project.note_clip(id).unwrap().clone();
+    let copy = ClipId(9);
+    w.roundtrip(
+        Command::DuplicateNoteClip {
+            id,
+            track: source.track,
+            start: Tick(960),
+        },
+        changes(&[copy.0], &[copy.0]),
+    );
+    assert_eq!(shape(&w.project, copy.0), (1, 960, 400, S0.len()));
+    let expected = S0
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, start, length, key, velocity))| {
+            (10 + index as u64, start, length, key, velocity)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows(&w.project, copy), expected);
+    assert_eq!(w.project.note_clip(id), Some(&source));
+    assert_eq!(w.project.next_id(), 16);
+
+    w.run(remove(copy.0, &[10, 11]));
+    assert_eq!(rows(&w.project, copy), expected[2..]);
+    assert_eq!(w.project.note_clip(id), Some(&source));
+}
+
+#[test]
+fn mixed_batches_report_audio_and_cross_track_note_clip_ids_in_either_order() {
+    for audio_first in [true, false] {
+        let (mut w, id) = seeded();
+        let track = w.project.add_track("Destination").unwrap();
+        let asset = w
+            .project
+            .add_asset("audio/source.wav", "a".repeat(64), 1, 48_000, 1_000)
+            .unwrap();
+        let audio = Command::AddClip {
+            track: TrackId(1),
+            asset,
+            start: Tick(480),
+            source_offset: 100,
+            source_frames: 600,
+        };
+        let notes = Command::DuplicateNoteClip {
+            id,
+            track,
+            start: Tick(960),
+        };
+        let first = w.project.next_id();
+        let (commands, audio_id, note_id) = if audio_first {
+            (vec![audio, notes], first, first + 1)
+        } else {
+            let audio_id = first + 1 + S0.len() as u64;
+            (vec![notes, audio], audio_id, first)
+        };
+        let expected = ChangeSet {
+            tracks: [TrackId(1)].into(),
+            ..changes(&[note_id], &[first, audio_id.max(note_id)])
+        };
+        w.roundtrip(Command::Batch(commands), expected);
+        assert_eq!(w.project.clips()[&ClipId(audio_id)].asset, asset);
+        assert_eq!(shape(&w.project, note_id), (track.0, 960, 1_920, S0.len()));
+        assert_eq!(rows(&w.project, id), S0);
+    }
+}
+
+#[test]
 fn editing_selected_rows_preserves_ids_and_reorders_by_start_and_id() {
     let (mut w, clip) = seeded();
     let notes = vec![

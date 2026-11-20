@@ -4,8 +4,8 @@ use crate::command::{owned_step, Edit, Step};
 use crate::model::{validate_source_range, RateViews};
 use crate::notes::{check_clip_span, check_note_counts, check_rows};
 use crate::{
-    Clip, ClipId, Command, Error, InvariantViolation, NewNote, Note, NoteClip, NoteId, Project,
-    Result, Tick, TrackId,
+    Clip, ClipId, Command, Error, InvariantViolation, NewNote, Note, NoteClip, Project, Result,
+    Tick, TrackId,
 };
 
 pub const MAX_LAUNCHER_SLOTS: usize = 16_384;
@@ -161,17 +161,12 @@ impl Project {
                 ..clip
             }));
         }
-        let mut clip = self
+        let clip = self
             .note_clip(source)
             .cloned()
             .ok_or(Error::MissingClip(source))?;
-        clip.id = ClipId(self.allocate_id()?);
-        clip.track = track;
-        clip.start = Tick::ZERO;
-        for note in &mut clip.notes {
-            note.id = NoteId(self.allocate_id()?);
-        }
-        Ok(LauncherClip::Notes(clip))
+        self.allocate_note_clip_copy(clip, track, Tick::ZERO)
+            .map(LauncherClip::Notes)
     }
 
     pub(crate) fn arranger_copy(

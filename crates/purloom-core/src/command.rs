@@ -171,6 +171,11 @@ pub enum Command {
         start: Tick,
         length: Tick,
     },
+    DuplicateNoteClip {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
+    },
     MoveNoteClip {
         id: ClipId,
         start: Tick,
@@ -1020,6 +1025,7 @@ impl Project {
                 self.apply_replace(id, instance)?
             }
             command @ (Command::AddNoteClip { .. }
+            | Command::DuplicateNoteClip { .. }
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }

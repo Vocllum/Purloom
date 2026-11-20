@@ -44,6 +44,15 @@ impl Project {
                     },
                 }
             }
+            Command::DuplicateNoteClip { id, track, start } => {
+                let source = self
+                    .note_clip(id)
+                    .cloned()
+                    .ok_or(Error::MissingNoteClip(id))?;
+                Edit::RestoreNoteClip {
+                    clip: self.allocate_note_clip_copy(source, track, start)?,
+                }
+            }
             Command::MoveNoteClip { id, start } => Edit::MoveNoteClip {
                 id,
                 track: self.note_clip(id).ok_or(Error::MissingNoteClip(id))?.track,
@@ -66,6 +75,21 @@ impl Project {
             Command::EditNotes { clip, notes } => Edit::UpdateNotes { clip, notes },
             _ => unreachable!("only note commands are planned here"),
         })
+    }
+
+    pub(crate) fn allocate_note_clip_copy(
+        &mut self,
+        mut clip: NoteClip,
+        track: TrackId,
+        start: Tick,
+    ) -> Result<NoteClip> {
+        clip.id = ClipId(self.allocate_id()?);
+        clip.track = track;
+        clip.start = start;
+        for note in &mut clip.notes {
+            note.id = NoteId(self.allocate_id()?);
+        }
+        Ok(clip)
     }
 
     fn note_clip_len(&self, clip: ClipId) -> Result<usize> {
