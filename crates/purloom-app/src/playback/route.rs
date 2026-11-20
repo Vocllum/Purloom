@@ -4,7 +4,7 @@ use std::sync::Arc;
 use purloom_core::{
     Addr, ChangeSet, ClipId, Device, DeviceId, LaneId, ParamKey, Project, Target, Track, TrackId,
 };
-use purloom_engine::{audible, bus_target, LiveHandle, PlanBus, RenderPlan};
+use purloom_engine::{audible, BusMix, LiveHandle, RenderPlan};
 
 use super::source::{lock, Published};
 use crate::audio::{Session, SyncFn, TableKey};
@@ -62,10 +62,13 @@ fn leaf_value(project: &Project, addr: &Addr) -> Option<(Addr, f64)> {
     Some((leaf, value))
 }
 
-fn target_of(track: &Track, any_solo: bool) -> [f32; 2] {
+fn mix_of(track: &Track, any_solo: bool) -> BusMix {
     let mix = track.mix;
-    let heard = audible(any_solo, mix.solo, mix.mute);
-    bus_target(f64::from(mix.gain), f64::from(mix.pan), heard)
+    BusMix {
+        gain: mix.gain,
+        pan: mix.pan,
+        audible: audible(any_solo, mix.solo, mix.mute),
+    }
 }
 
 fn any_solo(project: &Project) -> bool {
@@ -92,10 +95,8 @@ fn reach(
                 .then_some(Reached::Bank)
         }
         Target::Gain(id) | Target::Pan(id) => {
-            let multipliers = target_of(find_track(project, *id)?, solo);
-            session
-                .set_bus_target(id.0, multipliers)
-                .then_some(Reached::Bus)
+            let mix = mix_of(find_track(project, *id)?, solo);
+            session.set_bus_mix(id.0, mix).then_some(Reached::Bus)
         }
     }
 }
@@ -193,17 +194,6 @@ pub(crate) fn route(
 }
 
 pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
-    let solo = any_solo(project);
-    let handed = |session: &mut Session, bus: u64| {
-        let track = find_track(project, TrackId(bus));
-        track.is_none_or(|track| session.set_bus_target(bus, target_of(track, solo)))
-    };
-    let recompile = session.take_recompile();
-    let refused = session
-        .take_handbacks()
-        .into_iter()
-        .filter(|bus| !handed(session, *bus))
-        .count();
     for (bus, device, key) in session.take_landed() {
         let Ok(name) = ParamKey::new(&key) else {
             continue;
@@ -216,7 +206,7 @@ pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
             session.set_param(bus, (device, &key), value as f32);
         }
     }
-    recompile || refused > 0
+    session.take_recompile()
 }
 
 fn write_device(device: &Device, handle: &LiveHandle) {
@@ -243,13 +233,18 @@ pub(crate) fn model_sync(published: Published) -> SyncFn {
             }
         }
         let solo = any_solo(&project);
-        let now = |bus: &PlanBus| {
-            let track = find_track(&project, TrackId(bus.id))?;
-            Some(target_of(track, solo)).filter(|target| *target != bus.target)
-        };
         plan.buses()
             .iter()
-            .filter_map(|bus| Some((bus.id, now(bus)?)))
+            .filter_map(|bus| {
+                let mix = mix_of(find_track(&project, TrackId(bus.id))?, solo);
+                let differs = match &bus.lanes {
+                    Some(lanes) => {
+                        lanes.base != [mix.gain, mix.pan] || lanes.audible != mix.audible
+                    }
+                    None => bus.target != mix.multipliers(),
+                };
+                differs.then_some((bus.id, mix))
+            })
             .collect()
     })
 }

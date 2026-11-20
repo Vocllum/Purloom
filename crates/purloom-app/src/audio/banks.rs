@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use purloom_engine::{LiveHandle, PlanBus, RenderPlan};
+use purloom_engine::{BusMix, LiveHandle, PlanBus, RenderPlan};
 
-pub(super) type Fixes = Vec<(u64, [f32; 2])>;
+pub(super) type MixUpdates = Vec<(u64, BusMix)>;
 
-pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> Vec<(u64, [f32; 2])> + Send>;
+pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> MixUpdates + Send>;
 
 pub struct Built {
     pub plan: RenderPlan,
@@ -20,7 +20,7 @@ impl From<RenderPlan> for Built {
 pub(super) struct Accepted {
     pub(super) plan: RenderPlan,
     pub(super) banks: Banks,
-    pub(super) fixes: Fixes,
+    pub(super) fixes: MixUpdates,
 }
 
 impl Accepted {

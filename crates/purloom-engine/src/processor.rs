@@ -9,7 +9,7 @@ use crate::live::{LiveEvent, LiveState};
 use crate::plan::{EventTable, LaneSlot, PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
-use crate::{EngineConfig, RenderPlan};
+use crate::{BusMix, EngineConfig, RenderPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopRange {
@@ -35,6 +35,10 @@ pub(crate) enum Command {
     BusTarget {
         id: u64,
         target: [f32; 2],
+    },
+    BusMix {
+        id: u64,
+        mix: BusMix,
     },
     Events {
         bus: u64,
@@ -195,12 +199,7 @@ impl Processor {
 
     fn mix_buses(&mut self, block: &mut [f32]) {
         let frames = block.len() / 2;
-        let anchor_end = match self.looping {
-            Some(range) if self.playing && self.position < range.end => {
-                self.grid.saturating_add(range.end - self.position)
-            }
-            _ => i64::MAX,
-        };
+        let anchor_end = self.anchor_end();
         let plan = &mut *self.plan;
         let at = RunAt {
             frame: self.grid,
@@ -214,6 +213,15 @@ impl Processor {
         let right = &mut self.scratch_right[..frames];
         for (bus, state) in plan.buses.iter_mut().zip(plan.bus_state.iter_mut()) {
             bus::render(bus, state, at, block, left, right, &mut self.stats);
+        }
+    }
+
+    fn anchor_end(&self) -> i64 {
+        match self.looping {
+            Some(range) if self.playing && self.position < range.end => {
+                self.grid.saturating_add(range.end - self.position)
+            }
+            _ => i64::MAX,
         }
     }
 
@@ -275,6 +283,19 @@ impl Processor {
                 }
                 Command::BusTarget { id, target } => {
                     if !self.plan.retarget_bus(id, target, self.fade_frames) {
+                        self.count_stale();
+                    }
+                }
+                Command::BusMix { id, mix } => {
+                    let lane_frame = if self.playing {
+                        self.position.saturating_add(bus::control_period_frames(
+                            self.grid,
+                            self.anchor_end(),
+                        ))
+                    } else {
+                        self.position
+                    };
+                    if !self.plan.set_bus_mix(id, mix, lane_frame, self.fade_frames) {
                         self.count_stale();
                     }
                 }

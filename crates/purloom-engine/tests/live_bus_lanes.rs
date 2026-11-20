@@ -12,7 +12,7 @@ use live_lane_common::{
 use live_table_common::{play_at, Act, Cut};
 use purloom_core::{Target, TrackId};
 use purloom_engine::{
-    bus_target, compile_track, Budget, LaneSlot, ModuleRegistry, PlanBus, RenderPlan,
+    bus_target, compile_track, Budget, BusMix, LaneSlot, ModuleRegistry, PlanBus, RenderPlan,
 };
 
 fn bus_synth(gain: Option<&Ticks>, pan: Option<&Ticks>) -> (Synthetic, RenderPlan) {
@@ -120,6 +120,50 @@ fn a_lane_swapped_into_a_track_that_has_only_the_other_lane_leaves_the_manual_va
 }
 
 const FLAT: [(i64, f64, bool); 1] = [(0, 0.35, false)];
+
+#[test]
+fn a_manual_mix_edit_slews_the_exposed_axis_and_keeps_the_covered_axis_for_removal() {
+    let (synth, _) = bus_synth(None, Some(&FLAT));
+    let bus = synth.track.0;
+    let mix = BusMix {
+        gain: 0.4,
+        pan: MANUAL[1],
+        audible: true,
+    };
+    let hidden = BusMix { pan: -0.8, ..mix };
+    let set_mix =
+        |mix| -> Act<'static> { Box::new(move |engine| engine.set_bus_mix(bus, mix).unwrap()) };
+    let edit = AT + 1;
+    let fade = RATE as usize / 100;
+    let remove = edit + fade + 128;
+    let old = bus_target(f64::from(MANUAL[0]), f64::from(0.35_f32), true);
+    let new = bus_target(f64::from(mix.gain), f64::from(0.35_f32), true);
+    for cut in CUTS {
+        let acts = vec![
+            (edit, set_mix(mix)),
+            (edit + fade / 2, set_mix(hidden)),
+            (remove, swap_bus_lane(bus, LaneSlot::Pan, None)),
+        ];
+        let plan = bus_synth(None, Some(&FLAT)).1;
+        let run = play_at(RATE, plan, cut, remove + 64, acts, &[]);
+        for side in 0..2 {
+            let heard = channel(&run.out, side);
+            assert_eq!(heard[edit - 1], old[side]);
+            for (index, &sample) in heard[edit..edit + fade].iter().enumerate() {
+                let along = (index + 1) as f64 / fade as f64;
+                let wanted = f64::from(old[side]) * (1.0 - along) + f64::from(new[side]) * along;
+                assert!((f64::from(sample) - wanted).abs() < 1e-4, "{side} {index}");
+            }
+            assert!(heard[edit + fade - 1..remove]
+                .iter()
+                .all(|&v| v == new[side]));
+            assert!(heard[remove..]
+                .iter()
+                .all(|&v| v == hidden.multipliers()[side]));
+        }
+        assert_eq!(run.stats.stale_bus_swaps, 0);
+    }
+}
 
 #[test]
 fn a_bus_that_gains_a_lane_ramps_from_the_carried_multipliers_to_the_lane_over_the_fade() {

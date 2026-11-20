@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, negotiate, Choice, Clock, DriverEvent, EngineConfig, EngineError, HostControl,
-    Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
+    host_with_midi, negotiate, BusMix, Choice, Clock, DriverEvent, EngineConfig, EngineError,
+    HostControl, Preference, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
-use super::banks::{Accepted, Banks, Built, Fixes};
+use super::banks::{Accepted, Banks, Built, MixUpdates};
 use super::selector::DeviceSelector;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
 use tables::Tables;
@@ -294,9 +294,9 @@ impl Session {
             .is_some_and(|host| host.banks.set(bus, leaf, value))
     }
 
-    pub(crate) fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> bool {
+    pub(crate) fn set_bus_mix(&mut self, bus: u64, mix: BusMix) -> bool {
         self.host.as_mut().is_some_and(|host| {
-            host.banks.has_bus(bus) && host.control.set_bus_target(bus, target).is_ok()
+            host.banks.has_bus(bus) && host.control.set_bus_mix(bus, mix).is_ok()
         })
     }
 
@@ -532,13 +532,13 @@ impl Session {
         }
     }
 
-    fn send_fixes(&mut self, fixes: Fixes) {
+    fn send_fixes(&mut self, fixes: MixUpdates) {
         let Some(host) = self.host.as_mut() else {
             return;
         };
         let refused = fixes
             .into_iter()
-            .filter(|&(bus, target)| host.control.set_bus_target(bus, target).is_err())
+            .filter(|&(bus, mix)| host.control.set_bus_mix(bus, mix).is_err())
             .count();
         if refused > 0 {
             self.refused_swap = Some(host.telemetry.callbacks());
