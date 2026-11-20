@@ -37,6 +37,7 @@ pub const METER_CEILING_DB: f32 = 6.0;
 const DIAL_START: f32 = 0.75 * PI;
 const DIAL_SWEEP: f32 = 1.5 * PI;
 const GLYPH_REACH: f32 = 1.0e6;
+const TOGGLE_MARGIN: f32 = 12.0;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
 
@@ -366,8 +367,9 @@ impl Ui {
             });
         }
         let color = if on { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        let margin = TOGGLE_MARGIN.min(rect.width / 4.0);
         self.label(
-            inset(rect, 12.0, 0.0),
+            inset(rect, margin, 0.0),
             label,
             TEXT_12.medium(),
             color,
