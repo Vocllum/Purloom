@@ -103,6 +103,15 @@ fn reach(
 
 type Models<'a> = (&'a Project, &'a Project);
 
+fn note_ownership_changed((project, previous): Models, changes: &ChangeSet) -> bool {
+    changes.notes.iter().any(|id| {
+        previous
+            .note_clip(*id)
+            .zip(project.note_clip(*id))
+            .is_some_and(|(old, new)| old.track != new.track)
+    })
+}
+
 fn events_key(session: &Session, (project, previous): Models, clip: ClipId) -> Option<TableKey> {
     let track = project
         .note_clip(clip)
@@ -173,8 +182,12 @@ pub(crate) fn route(
             None => routed.escalated += 1,
         }
     }
-    let whole = routed.escalated > 0 || structural(changes) || compile_pending;
-    if whole {
+    let moved_between_tracks = note_ownership_changed(models, changes);
+    let whole =
+        moved_between_tracks || routed.escalated > 0 || structural(changes) || compile_pending;
+    if moved_between_tracks {
+        session.invalidate_tables();
+    } else if whole {
         session.discard_tables();
     }
     let wanted = entries(changes);

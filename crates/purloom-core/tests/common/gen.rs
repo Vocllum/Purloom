@@ -106,11 +106,13 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::SetPanel { .. }
         | Command::AddNoteClip { .. }
         | Command::MoveNoteClip { .. }
+        | Command::MoveNoteClipTo { .. }
         | Command::ResizeNoteClip { .. }
         | Command::RemoveNoteClip { .. }
         | Command::AddNotes { .. }
         | Command::RemoveNotes { .. }
         | Command::SetNotes { .. }
+        | Command::EditNotes { .. }
         | Command::DuplicateDevice { .. }
         | Command::ReplaceInstance { .. }
         | Command::AddLane { .. }

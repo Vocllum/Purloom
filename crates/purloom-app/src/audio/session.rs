@@ -406,7 +406,7 @@ impl Session {
 
     fn request(&mut self, rate: u32) {
         self.version += 1;
-        self.tables.discard(&mut self.counters);
+        self.invalidate_tables();
         let sent = self
             .worker
             .as_ref()

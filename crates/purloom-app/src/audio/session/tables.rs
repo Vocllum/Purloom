@@ -44,7 +44,7 @@ impl TableKey {
 }
 
 pub(crate) struct TableJob {
-    pub(crate) version: u64,
+    pub(crate) generation: u64,
     pub(crate) rate: u32,
     pub(crate) keys: Vec<TableKey>,
     pub(crate) handles: BTreeMap<u64, LiveHandle>,
@@ -71,7 +71,7 @@ impl TableSwap {
 }
 
 pub(crate) struct TableDone {
-    pub(crate) version: u64,
+    pub(crate) generation: u64,
     pub(crate) rate: u32,
     pub(crate) swaps: Option<Vec<TableSwap>>,
 }
@@ -93,6 +93,7 @@ struct Removal {
 #[derive(Default)]
 pub(super) struct Tables {
     enabled: bool,
+    generation: u64,
     throttle_ns: u64,
     pending: BTreeSet<TableKey>,
     last_send: Option<u64>,
@@ -214,6 +215,11 @@ impl Session {
         self.tables.discard(&mut self.counters);
     }
 
+    pub(crate) fn invalidate_tables(&mut self) {
+        self.tables.generation += 1;
+        self.discard_tables();
+    }
+
     pub(crate) fn want_tables(&mut self, keys: Vec<TableKey>) {
         self.tables.pending.extend(keys);
         self.send_tables();
@@ -258,7 +264,7 @@ impl Session {
             .filter_map(|key| Some((key.bus(), host.banks.handle(key.bus())?.clone())))
             .collect();
         let job = TableJob {
-            version: self.version,
+            generation: self.tables.generation,
             rate: host.choice.rate,
             keys,
             handles,
@@ -279,7 +285,7 @@ impl Session {
     pub(super) fn tables_done(&mut self, done: TableDone) {
         self.tables.outstanding = self.tables.outstanding.saturating_sub(1);
         let rate = self.host.as_ref().map(|host| host.choice.rate);
-        let current = done.version == self.version
+        let current = done.generation == self.tables.generation
             && self.state == SessionState::Running
             && rate == Some(done.rate);
         if !current {

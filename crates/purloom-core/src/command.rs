@@ -170,6 +170,11 @@ pub enum Command {
         id: ClipId,
         start: Tick,
     },
+    MoveNoteClipTo {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
+    },
     ResizeNoteClip {
         id: ClipId,
         length: Tick,
@@ -188,6 +193,10 @@ pub enum Command {
     SetNotes {
         clip: ClipId,
         notes: Vec<NewNote>,
+    },
+    EditNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
     },
     AddLane {
         target: Target,
@@ -225,9 +234,9 @@ enum MergeKey {
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
-                Some(Self::Clip(*id))
-            }
+            Command::MoveClip { id, .. }
+            | Command::MoveNoteClip { id, .. }
+            | Command::MoveNoteClipTo { id, .. } => Some(Self::Clip(*id)),
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
             Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
@@ -357,6 +366,7 @@ pub(crate) enum Edit {
     },
     MoveNoteClip {
         id: ClipId,
+        track: TrackId,
         start: Tick,
     },
     ResizeNoteClip {
@@ -372,6 +382,10 @@ pub(crate) enum Edit {
         ids: Vec<NoteId>,
     },
     ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    UpdateNotes {
         clip: ClipId,
         notes: Vec<Note>,
     },
@@ -619,7 +633,8 @@ impl Edit {
             | Self::ResizeNoteClip { .. }
             | Self::RestoreNotes { .. }
             | Self::RemoveNotes { .. }
-            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            | Self::ReplaceNotes { .. }
+            | Self::UpdateNotes { .. } => project.apply_note_edit(self, false)?,
             Self::RestoreLane { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
@@ -940,11 +955,13 @@ impl Project {
             }
             command @ (Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
-            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            | Command::SetNotes { .. }
+            | Command::EditNotes { .. }) => self.apply_note_command(command)?,
             command @ (Command::AddLane { .. }
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }

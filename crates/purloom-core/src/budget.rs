@@ -139,9 +139,9 @@ impl Edit {
                 Lists::Presets(presets) => presets.iter().map(preset_bytes).sum(),
             },
             Self::RestoreNoteClip { clip } => clip.notes.capacity() * size_of::<Note>(),
-            Self::RestoreNotes { notes, .. } | Self::ReplaceNotes { notes, .. } => {
-                notes.capacity() * size_of::<Note>()
-            }
+            Self::RestoreNotes { notes, .. }
+            | Self::ReplaceNotes { notes, .. }
+            | Self::UpdateNotes { notes, .. } => notes.capacity() * size_of::<Note>(),
             Self::RemoveNotes { ids, .. } => ids.capacity() * size_of::<NoteId>(),
             Self::RestoreLane { lane } => lane_bytes(lane),
             Self::RetargetLane { target, .. } => target_bytes(target),
@@ -232,7 +232,7 @@ mod tests {
         let (clip, rows) = (ClipId(1), || Vec::<Note>::with_capacity(1_000));
         let (row_slots, id_slots) = (rows().capacity(), Vec::<NoteId>::with_capacity(1_000).capacity());
         let held = NoteClip { id: clip, track: TrackId(1), start: Tick(0), length: Tick(1), notes: rows() };
-        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }];
+        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }, Edit::UpdateNotes { clip, notes: rows() }];
         for edit in &edits {
             assert_eq!(edit.heap_bytes(), row_slots * size_of::<Note>());
         }
