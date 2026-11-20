@@ -447,9 +447,7 @@ impl Window {
         purloom_ui::views::launcher_scene_rect(body, row, scroll).center()
     }
 
-    pub fn launcher_scroll_lines(&mut self, lines: f32) {
-        let body = purloom_ui::views::launcher_body(self.layout().page);
-        let at = body.center();
+    pub fn wheel_at(&mut self, at: Point, lines: f32) {
         self.frame(&[
             Event::PointerMoved(at),
             Event::Wheel {
@@ -460,6 +458,11 @@ impl Window {
             },
         ]);
         self.frame(&[]);
+    }
+
+    pub fn launcher_scroll_lines(&mut self, lines: f32) {
+        let body = purloom_ui::views::launcher_body(self.layout().page);
+        self.wheel_at(body.center(), lines);
     }
 
     pub fn launcher_head(&mut self, track: usize, which: &str) -> Point {

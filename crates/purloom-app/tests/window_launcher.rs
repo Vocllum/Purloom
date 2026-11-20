@@ -3,9 +3,10 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
+use purloom_app::Dialog;
 use purloom_core::{ClipId, LauncherClip, LauncherSlot, TrackId};
-use purloom_ui::Modifiers;
-use window_rig::{note, Window};
+use purloom_ui::{Key, Modifiers};
+use window_rig::{note, primary, Window};
 
 const BAR: i64 = 3_840;
 
@@ -285,6 +286,62 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
     let before = l.window.wb().studio().launcher_state(l.notes_track);
     l.window.click(empty);
     assert_eq!(l.window.wb().studio().launcher_state(l.notes_track), before);
+}
+
+fn cell_in_view(l: &mut Launch, track: TrackId) -> purloom_gfx::Point {
+    let column = l.column(track);
+    let body = purloom_ui::views::launcher_body(l.window.layout().page);
+    let scroll = l.window.wb().launcher_scroll();
+    let (stop, arranger) = purloom_ui::views::launcher_head_buttons(body, column, scroll);
+    let below_heads = stop.bottom().max(arranger.bottom()) + 8.0;
+    (0..=20_u32)
+        .map(|scene| l.window.launcher_cell(column, scene))
+        .find(|at| body.contains(*at) && at.y > below_heads)
+        .expect("a cell inside the page and below the track heads")
+}
+
+#[test]
+fn the_wheel_scrolls_the_launcher_over_its_cells_and_not_behind_a_menu_or_a_chooser() {
+    let mut l = launch("launch-wheel");
+    let clip = l.audio;
+    let track = l.audio_track;
+    for scene in 0..20_u32 {
+        copy_in(&mut l.window, clip, LauncherSlot { track, scene });
+    }
+    l.window.click_page(2);
+    let offset = |l: &mut Launch| l.window.wb().launcher_scroll().1;
+
+    let over = cell_in_view(&mut l, track);
+    l.window.wheel_at(over, 3.0);
+    let scrolled = offset(&mut l);
+    assert!(scrolled > 0.0, "a wheel over a cell scrolls the page");
+
+    let over = cell_in_view(&mut l, track);
+    l.window.right_click(over);
+    l.window.wheel_at(over, 6.0);
+    assert_eq!(offset(&mut l), scrolled, "an open slot menu owns the wheel");
+    l.window.plain(Key::Escape);
+    let over = cell_in_view(&mut l, track);
+    l.window.wheel_at(over, 3.0);
+    let after_menu = offset(&mut l);
+    assert!(
+        after_menu > scrolled,
+        "the page scrolls once the menu is gone"
+    );
+
+    l.window.key(Key::O, primary());
+    assert_eq!(l.window.wb().dialog(), Dialog::Chooser);
+    let over = cell_in_view(&mut l, track);
+    l.window.wheel_at(over, 6.0);
+    assert_eq!(offset(&mut l), after_menu, "an open chooser owns the wheel");
+    l.window.plain(Key::Escape);
+    assert_eq!(l.window.wb().dialog(), Dialog::None);
+    let over = cell_in_view(&mut l, track);
+    l.window.wheel_at(over, 3.0);
+    assert!(
+        offset(&mut l) > after_menu,
+        "the page scrolls once the chooser is gone"
+    );
 }
 
 #[test]
