@@ -566,3 +566,50 @@ fn a_double_clicked_clip_is_reported_as_an_open_request() {
         .collect();
     assert_eq!(opened, vec![0]);
 }
+
+#[test]
+fn a_long_audio_message_gets_the_room_of_an_empty_status_line() {
+    let long = "audio backend not built into this binary (enable the linux-audio feature)";
+    let leftmost = |message: Option<(&str, Tone)>| {
+        let frame = Frame::working();
+        let mut rig = Rig::new();
+        let mut state = ShellState::default();
+        let mut arranged = ArrangementState::default();
+        let view = ShellView {
+            strip: StripView {
+                menus: &frame.menus,
+                project: "Song",
+                dirty: false,
+            },
+            page: PageView::Arrangement(&frame.arrangement),
+            transport: frame.transport,
+            dock: None,
+            status: StatusView {
+                message,
+                audio: Some(AudioChip {
+                    text: long,
+                    tone: Tone::Error,
+                }),
+                ..status()
+            },
+        };
+        let area = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let (_, scene) = rig.frame(&[], |ui| ui.shell(area, &view, &mut state, &mut arranged));
+        scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Mask { x, y, color, .. }
+                    if *color == purloom_ui::theme::ACCENT_RECORD && *y > 700 =>
+                {
+                    Some(*x)
+                }
+                _ => None,
+            })
+            .min()
+            .expect("the chip text is drawn")
+    };
+    let alone = leftmost(None);
+    let beside_a_message = leftmost(Some(("Saved", Tone::Info)));
+    assert!(alone + 100 < beside_a_message, "{alone} {beside_a_message}");
+}

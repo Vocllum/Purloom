@@ -11,6 +11,7 @@ use crate::{Align, ButtonKind, Ui, WidgetId};
 const STATUS: WidgetId = WidgetId::new("shell.status");
 const CANCEL: WidgetId = STATUS.child(1);
 const CHIP_MAX: f32 = 260.0;
+const CHIP_ROOM: f32 = 0.7;
 const PROGRESS_WIDTH: f32 = 120.0;
 const CANCEL_WIDTH: f32 = 56.0;
 const CANCEL_HEIGHT: f32 = 18.0;
@@ -72,12 +73,18 @@ impl Ui {
         let mut action = None;
         let mut free = inner;
         if let Some(chip) = view.audio {
+            let roomy = view.busy.is_none() && view.message.is_none();
+            let cap = if roomy {
+                (inner.width * CHIP_ROOM).floor()
+            } else {
+                CHIP_MAX
+            };
             let width = self
                 .text()
                 .layout(chip.text, TEXT_11.mono(), None)
                 .width()
                 .ceil()
-                .min(CHIP_MAX)
+                .min(cap)
                 + 2.0;
             let (right, rest) = split_right(free, width);
             self.label(
