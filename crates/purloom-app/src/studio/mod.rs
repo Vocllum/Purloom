@@ -30,6 +30,7 @@ pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
+pub use purloom_devices::ModuleDescription;
 
 use exec::Exec;
 use playback::Audio;

@@ -9,9 +9,10 @@ use purloom_app::studio::{Request, Services, Studio, StudioEvent};
 use purloom_app::{stored_value, AppAction, Applied, ExportRequest, PlaybackState};
 use purloom_audio_io::{OutputFormat, WavReader};
 use purloom_core::{
-    Addr, ClipId, Command, DeviceId, Error, LanePoint, ModuleKind, NewNote, Shape, Target, Tick,
-    TrackId, SUITE_KIND,
+    Addr, ClipId, Command, DeviceId, End, Error, LanePoint, ModuleKind, NewNote, ParamKey, Shape,
+    Target, Tick, TrackId, SUITE_KIND,
 };
+use purloom_devices::{Dir, Domain, ScopeCap};
 use purloom_engine::{factory_def, ExportRate, ModuleRegistry};
 use purloom_ui::views::ArrangementAction;
 use purloom_ui::Modifiers;
@@ -249,6 +250,163 @@ fn the_factory_note_and_exposed_parameter_reach_playback_undo_reopen_and_export(
         .eq(changed_wav[..heard.len()].iter().map(|x| x.to_bits())));
     let path = reopened.path("reopened.wav");
     assert!(exported(&mut reopened, path) == changed_wav);
+}
+
+#[test]
+fn graph_modules_patch_a_synth_and_keep_their_identity_through_history_and_reopen() {
+    let mut song = new_song("studio-graph-modules");
+    let track = track(&mut song.studio, "Synth");
+    let owner = synth(&mut song.studio, track);
+    phrase(&mut song.studio, track);
+    let [lfo, math, gain] = [
+        (" LFO ", "purloom.lfo"),
+        ("math", "purloom.math"),
+        ("purloom.gain", "purloom.gain"),
+    ]
+    .map(|(query, kind)| {
+        let description = song
+            .studio
+            .graph_modules(query)
+            .into_iter()
+            .find(|description| (description.kind, description.version) == (kind, 1))
+            .unwrap_or_else(|| panic!("{query} did not match {kind}@1"));
+        assert_eq!(
+            song.studio
+                .graph_module(description.kind, description.version),
+            Some(description)
+        );
+        description
+    });
+    assert!(song.studio.browser_entries("purloom.lfo").is_empty());
+    assert_eq!(lfo.caps.scope, ScopeCap::Either);
+    let modulation = lfo.port("out").unwrap();
+    assert_eq!(
+        (modulation.dir, modulation.domain),
+        (Dir::Out, Domain::Control)
+    );
+    assert!(math.port("a").unwrap().fallback);
+    let input = gain.port("in").unwrap();
+    assert_eq!((input.domain, input.channels), (Domain::Audio, 2));
+    assert!(gain.params.get("gain_db").is_some());
+    assert_eq!(gain.port("gain_db").unwrap().domain, Domain::Control);
+
+    let depth = song.studio.history().undo_len();
+    let [lfo_id, math_id, gain_id] = [lfo, math, gain].map(|description| {
+        let applied = song
+            .studio
+            .insert_module_node(owner, description.kind, description.version);
+        assert!(applied.changed && applied.message.is_none(), "{applied:?}");
+        let [created] = applied.changes.created.as_slice() else {
+            panic!("expected one new node: {applied:?}");
+        };
+        let id = DeviceId(*created);
+        let node = song.studio.project().device(id).unwrap();
+        assert_eq!(
+            (node.kind.as_str(), node.module_version),
+            (description.kind, description.version)
+        );
+        assert!(node.inner.is_none() && node.params.is_empty());
+        assert_eq!(song.studio.project().owner_track(id), Some(track));
+        id
+    });
+    assert_eq!(song.studio.history().undo_len(), depth + 3);
+
+    let output = song
+        .studio
+        .project()
+        .device(owner)
+        .unwrap()
+        .inner
+        .as_ref()
+        .unwrap()
+        .wires
+        .iter()
+        .find(|wire| wire.to.node.is_none() && wire.to.key.as_str() == "audio_out")
+        .unwrap()
+        .clone();
+    let pin = |node, key| End {
+        node: Some(node),
+        key: ParamKey::new(key).unwrap(),
+    };
+    let connect = |from, to, amount| Command::Connect {
+        owner,
+        from,
+        to,
+        amount,
+    };
+    edit(
+        &mut song.studio,
+        Command::Batch(vec![
+            Command::Disconnect { id: output.id },
+            connect(output.from, pin(gain_id, "in"), 1.0),
+            connect(pin(gain_id, "out"), output.to, 1.0),
+            connect(pin(lfo_id, "out"), pin(math_id, "a"), 1.0),
+        ]),
+    );
+    let path = song.path("unmodulated.wav");
+    let unmodulated = exported(&mut song, path);
+    assert_phrase(&unmodulated);
+    edit(
+        &mut song.studio,
+        connect(pin(math_id, "out"), pin(gain_id, "gain_db"), 0.01),
+    );
+    let patched = song.studio.project().snapshot();
+    let path = song.path("patched.wav");
+    let rendered = exported(&mut song, path);
+    assert_phrase(&rendered);
+    assert!(rendered != unmodulated);
+
+    for _ in 0..3 {
+        assert!(song.studio.undo().changed);
+    }
+    assert!(song.studio.project().device(gain_id).is_none());
+    let before = song.studio.project().snapshot();
+    let undo = song.studio.history().undo_len();
+    let redo = song.studio.history().redo_len();
+    let edits = song.studio.edits();
+    for (target, kind, version, message) in [
+        (
+            owner,
+            "purloom.missing",
+            1,
+            "unknown graph module purloom.missing@1",
+        ),
+        (owner, gain.kind, 0, "unknown graph module purloom.gain@0"),
+        (gain_id, gain.kind, gain.version, "missing device"),
+        (math_id, gain.kind, gain.version, "NotASuite"),
+    ] {
+        let refused = song.studio.insert_module_node(target, kind, version);
+        assert!(
+            !refused.changed && refused.changes.is_empty(),
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.as_deref().unwrap().contains(message),
+            "{refused:?}"
+        );
+        assert_eq!(song.studio.project(), &before);
+        assert_eq!(song.studio.history().undo_len(), undo);
+        assert_eq!(song.studio.history().redo_len(), redo);
+        assert_eq!(song.studio.edits(), edits);
+    }
+
+    let restored = song.studio.redo();
+    assert!(restored.changed);
+    assert_eq!(restored.changes.created, [gain_id.0]);
+    assert!(song.studio.redo().changed);
+    assert!(song.studio.redo().changed);
+    assert_eq!(song.studio.project(), &patched);
+    save(&mut song);
+    let mut reopened = Session::open(
+        song.studio.folder().unwrap(),
+        "studio-graph-reopened",
+        RATE,
+        None,
+    );
+    assert_eq!(reopened.studio.project(), &patched);
+    assert_eq!(reopened.studio.history().undo_len(), 0);
+    let path = reopened.path("patched-reopened.wav");
+    assert!(exported(&mut reopened, path) == rendered);
 }
 
 #[test]

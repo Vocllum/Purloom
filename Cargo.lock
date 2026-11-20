@@ -1656,6 +1656,7 @@ dependencies = [
  "purloom-audio-io",
  "purloom-canvas",
  "purloom-core",
+ "purloom-devices",
  "purloom-engine",
  "purloom-gfx",
  "purloom-ui",

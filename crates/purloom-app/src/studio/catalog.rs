@@ -4,7 +4,8 @@ use purloom_core::{
     AssetId, AssetStatus, Command, DeviceId, ModuleKind, PortDir, PortDomain, SuiteDef, Tick,
     TrackId, SUITE_KIND,
 };
-use purloom_engine::{factory_definitions, ModuleRegistry};
+use purloom_devices::{ModuleDescription, ModuleRegistry};
+use purloom_engine::factory_definitions;
 
 use super::{refused, Studio};
 use crate::editor::Applied;
@@ -156,6 +157,39 @@ impl Studio {
                 module_version: def.suite_version,
                 params: Default::default(),
                 inner: Some(def.suite.clone()),
+            }),
+            Err(error) => Applied::failed(&error),
+        }
+    }
+
+    pub fn graph_modules(&self, query: &str) -> Vec<&'static ModuleDescription> {
+        let query = query.trim().to_lowercase();
+        registry()
+            .modules()
+            .iter()
+            .map(|def| &def.description)
+            .filter(|description| description.kind.to_lowercase().contains(&query))
+            .collect()
+    }
+
+    pub fn graph_module(&self, kind: &str, version: u32) -> Option<&'static ModuleDescription> {
+        registry().module(kind, version).map(|def| &def.description)
+    }
+
+    pub fn insert_module_node(&mut self, owner: DeviceId, kind: &str, version: u32) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(description) = self.graph_module(kind, version) else {
+            return Applied::failed(&format_args!("unknown graph module {kind}@{version}"));
+        };
+        match ModuleKind::new(description.kind) {
+            Ok(kind) => self.commit(Command::AddNode {
+                owner,
+                kind,
+                module_version: description.version,
+                params: Default::default(),
+                inner: None,
             }),
             Err(error) => Applied::failed(&error),
         }

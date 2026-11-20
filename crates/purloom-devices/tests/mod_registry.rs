@@ -168,12 +168,22 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
         let refused = registry.register_module(def(kind)).unwrap_err();
         assert_eq!((refused.kind, refused.version), (kind, 1));
     }
-    let listing = format!("{:?}", ModuleRegistry::builtin());
-    let described = listing.split_once("defs: [").unwrap().1;
     assert_eq!(
-        described.matches("ModuleDef {").count(),
+        registry.modules().len(),
         KINDS.len() + legacy.len() + WRAPPER_KINDS + events.len()
     );
+    for def in registry.modules() {
+        let d = &def.description;
+        assert!(std::ptr::eq(
+            registry.module(d.kind, d.version).unwrap(),
+            def
+        ));
+    }
+    let mut next = def("purloom.math");
+    next.description.version = 2;
+    registry.register_module(next).unwrap();
+    assert_eq!(registry.modules().last().unwrap().description.version, 2);
+    assert_eq!(registry.entries().len(), 2);
     assert!(registry.module("test.tap", 1).is_none());
 }
 
