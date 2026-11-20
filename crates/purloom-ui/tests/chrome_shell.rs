@@ -2,13 +2,13 @@ mod arrangement_rig;
 mod chrome_rig;
 
 use arrangement_rig::view;
-use chrome_rig::{at, press, Rig};
+use chrome_rig::{at, audio_view, press, Rig};
 use purloom_gfx::{Command, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, MENU_STRIP_HEIGHT, STATUS_HEIGHT, TRANSPORT_HEIGHT};
 use purloom_ui::views::{
-    shell_layout, ArrangementState, AudioBody, AudioChip, DockAction, DockBody, DockView,
-    MenuTitle, PageView, ShellAction, ShellOutput, ShellState, ShellView, StartAction, StartView,
-    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
+    shell_layout, ArrangementState, AudioChip, DockAction, DockBody, DockView, MenuTitle, PageView,
+    ShellAction, ShellOutput, ShellState, ShellView, StartAction, StartView, StatusAction,
+    StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
 };
 use purloom_ui::{Event, Key, MenuItem, Modifiers, Ui};
 
@@ -109,11 +109,7 @@ impl Frame {
         let dock = self.dock.as_ref().map(|(title, facts, wave)| DockView {
             title,
             color: purloom_ui::theme::TRACK_DRUMS,
-            body: DockBody::Audio(AudioBody {
-                facts,
-                wave,
-                missing: false,
-            }),
+            body: DockBody::Audio(audio_view(facts, wave, false)),
             height: purloom_ui::theme::DOCK_HEIGHT,
             expanded: false,
         });

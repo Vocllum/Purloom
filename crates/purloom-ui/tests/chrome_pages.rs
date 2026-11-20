@@ -2,13 +2,13 @@ mod arrangement_rig;
 mod chrome_rig;
 
 use arrangement_rig::view;
-use chrome_rig::{at, Rig};
+use chrome_rig::{at, audio_view, Rig};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{BROWSER_WIDTH, MENU_STRIP_HEIGHT, PAGES_HEIGHT, STATUS_HEIGHT};
 use purloom_ui::views::{
-    shell_layout_for, ArrangementState, AudioBody, BrowserAction, BrowserRow, BrowserView,
-    DetailTab, DockAction, DockBody, DockView, PageView, PagesAction, PagesView, RowKind,
-    ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StatusView, StripView, WaveLook,
+    shell_layout_for, ArrangementState, BrowserAction, BrowserRow, BrowserView, DetailTab,
+    DockAction, DockBody, DockView, PageView, PagesAction, PagesView, RowKind, ShellAction,
+    ShellLayout, ShellParts, ShellState, ShellView, StatusView, StripView, WaveLook,
 };
 use purloom_ui::Event;
 
@@ -123,11 +123,7 @@ impl Shell {
         let body = DockView {
             title: "kick.wav",
             color: purloom_ui::theme::TRACK_DRUMS,
-            body: DockBody::Audio(AudioBody {
-                facts: &facts,
-                wave: &wave,
-                missing: false,
-            }),
+            body: DockBody::Audio(audio_view(&facts, &wave, false)),
             height: setup.dock.unwrap_or(0.0),
             expanded: setup.detail,
         };

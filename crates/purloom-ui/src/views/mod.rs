@@ -1,4 +1,5 @@
 mod arrangement;
+mod audio;
 mod automation;
 mod device_chain;
 mod devices;
@@ -18,6 +19,7 @@ pub use arrangement::{
     NotesLook, TrackView, WaveLook, ZOOM_STEP,
 };
 pub use arrangement::{gain_text, header_name_rect, pan_text, ControlPhase, LoopGrab};
+pub use audio::{audio_layout, AudioAction, AudioLayout, AudioState, AudioView};
 pub use automation::{
     automation_layout, automation_point, AutomationAction, AutomationLayout, AutomationState,
     AutomationView, LaneLook, PointView, TargetView, AUTOMATION_ROW,
@@ -55,10 +57,10 @@ pub use notes::{
     KEY_COUNT, KEY_ROW,
 };
 pub use shell::{
-    dock_body, shell_layout, shell_layout_for, AudioBody, AudioChip, BrowserAction, BrowserRow,
-    BrowserState, BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView,
-    PagesAction, PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState,
-    ShellView, StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone,
-    TransportAction, TransportState, TransportView,
+    dock_body, shell_layout, shell_layout_for, AudioChip, BrowserAction, BrowserRow, BrowserState,
+    BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView, PagesAction,
+    PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
+    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
+    TransportState, TransportView,
 };
 pub use touch::{Pad, Stroke};
