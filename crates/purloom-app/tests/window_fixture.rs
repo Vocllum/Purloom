@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use lifecycle_support::Temp;
-use purloom_core::{open_project, NewNote, Tick};
+use purloom_core::{open_project, NewNote, Project, Tick};
 use purloom_gfx::Point;
 use purloom_ui::Key;
 use window_rig::{note, path_in, primary, Window, SIZE};
@@ -18,6 +18,7 @@ const BAR: i64 = 3_840;
 const POINTS: &[&str] = &[
     "clip-audio",
     "clip-notes",
+    "clip-notes-drums",
     "page-arrange",
     "page-mixer",
     "page-launcher",
@@ -30,6 +31,7 @@ const POINTS: &[&str] = &[
     "launcher-cell-0-0",
     "launcher-scene-0",
     "launcher-cell-synth-1",
+    "launcher-cell-drums-1",
     "tab-clip",
     "tab-devices",
     "tab-automation",
@@ -61,6 +63,88 @@ fn mark(map: &mut String, name: &str, at: Point) {
     writeln!(map, "{name} {} {}", at.x.round(), at.y.round()).unwrap();
 }
 
+const COMBINED: [(&str, &str); 3] = [
+    ("clip-notes", "clip-notes-drums"),
+    ("launcher-cell-synth-1", "launcher-cell-drums-1"),
+    ("header-synth", "header-drums"),
+];
+
+fn point_of<'a>(map: &'a str, name: &str) -> &'a str {
+    map.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no click point {name}"))
+}
+
+fn combined(map: &str) -> String {
+    let mut out = String::new();
+    for line in map.lines() {
+        let name = line.split(' ').next().unwrap();
+        let from = COMBINED.iter().find(|(alias, _)| *alias == name);
+        let at = from.map_or_else(|| point_of(map, name), |(_, drums)| point_of(map, drums));
+        writeln!(out, "{name} {at}").unwrap();
+    }
+    out
+}
+
+fn file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+fn facts(project: &Project) -> String {
+    let mut out = String::new();
+    writeln!(
+        out,
+        "preferred_sample_rate {}",
+        project.preferred_sample_rate()
+    )
+    .unwrap();
+    match project.loop_range() {
+        Some(range) => writeln!(out, "loop start={} end={}", range.start.0, range.end.0),
+        None => writeln!(out, "loop none"),
+    }
+    .unwrap();
+    let mut assets: Vec<_> = project.assets().values().collect();
+    assets.sort_by(|a, b| {
+        file_name(&a.rel_path)
+            .cmp(file_name(&b.rel_path))
+            .then(a.id.cmp(&b.id))
+    });
+    for (row, asset) in assets.iter().enumerate() {
+        writeln!(
+            out,
+            "asset project_menu_row={row} id={} file={} channels={} sample_rate={} frames={}",
+            asset.id.0,
+            file_name(&asset.rel_path),
+            asset.channels,
+            asset.sample_rate,
+            asset.frames
+        )
+        .unwrap();
+    }
+    for (row, track) in project.tracks().iter().enumerate() {
+        let devices: Vec<&str> = track
+            .devices
+            .iter()
+            .map(|device| {
+                device
+                    .inner
+                    .as_deref()
+                    .map_or_else(|| device.kind.as_str(), |suite| suite.name.as_str())
+            })
+            .collect();
+        writeln!(
+            out,
+            "track row={row} name={} gain={} pan={} mute={} solo={} devices={devices:?}",
+            track.name, track.mix.gain, track.mix.pan, track.mix.mute, track.mix.solo
+        )
+        .unwrap();
+    }
+    out
+}
+
 fn kick(start: i64) -> NewNote {
     NewNote {
         start: Tick(start),
@@ -81,7 +165,7 @@ fn build(target: &Path) -> String {
     let drums = window.add_track("Drums");
     window.add_drum_kit(drums);
     let beat = vec![kick(0), kick(960), kick(1_920), kick(2_880)];
-    window.add_phrase(drums, 0, BAR, beat);
+    let beat_clip = window.add_phrase(drums, 0, BAR, beat);
     window.frame(&[]);
     let first = window.clip_ids()[0];
     let rows = window.wb().project().tracks().len();
@@ -90,6 +174,7 @@ fn build(target: &Path) -> String {
     let mut map = String::new();
     mark(&mut map, "clip-audio", window.clip_center(first));
     mark(&mut map, "clip-notes", window.clip_center(notes));
+    mark(&mut map, "clip-notes-drums", window.clip_center(beat_clip));
     mark(&mut map, "page-arrange", window.page_point(0));
     mark(&mut map, "page-mixer", window.page_point(1));
     mark(&mut map, "page-launcher", window.page_point(2));
@@ -123,6 +208,11 @@ fn build(target: &Path) -> String {
         &mut map,
         "launcher-cell-synth-1",
         window.launcher_cell(synth_row, 1),
+    );
+    mark(
+        &mut map,
+        "launcher-cell-drums-1",
+        window.launcher_cell(drums_row, 1),
     );
     window.click_page(0);
 
@@ -171,6 +261,11 @@ fn build(target: &Path) -> String {
     window.settle();
     copy_tree(&path_in(&window, "Smoke"), &target.join("Smoke"));
     fs::write(target.join("click-map.txt"), &map).unwrap();
+    fs::write(target.join("click-map-combined.txt"), combined(&map)).unwrap();
+    let saved = open_project(&path_in(&window, "Smoke/project.purloom"))
+        .expect("the saved project opens")
+        .project;
+    fs::write(target.join("fixture-facts.txt"), facts(&saved)).unwrap();
     map
 }
 
@@ -182,7 +277,7 @@ fn build_the_smoke_project_and_its_click_map() {
 }
 
 #[test]
-fn the_smoke_project_reopens_with_its_factory_kit_and_every_scripted_point_is_inside_the_window() {
+fn the_smoke_fixture_reopens_and_hands_over_its_points_aliases_and_facts() {
     let out = Temp::new("smoke-out");
     let map = build(out.path());
     for name in POINTS {
@@ -226,4 +321,36 @@ fn the_smoke_project_reopens_with_its_factory_kit_and_every_scripted_point_is_in
         .filter(|leaf| !leaf.assets.is_empty())
         .count();
     assert_eq!(bound, 0);
+
+    let alias = fs::read_to_string(out.join("click-map-combined.txt")).unwrap();
+    assert_eq!(alias.lines().count(), map.lines().count());
+    for (name, drums) in COMBINED {
+        assert_eq!(point_of(&alias, name), point_of(&map, drums), "{name}");
+        assert_ne!(point_of(&map, name), point_of(&map, drums), "{name}");
+    }
+    for line in map.lines() {
+        let name = line.split(' ').next().unwrap();
+        if COMBINED.iter().all(|(aliased, _)| *aliased != name) {
+            assert!(alias.lines().any(|candidate| candidate == line), "{line}");
+        }
+    }
+
+    let facts = fs::read_to_string(out.join("fixture-facts.txt")).unwrap();
+    assert!(facts.contains("loop none"), "{facts}");
+    let assets: Vec<&str> = facts
+        .lines()
+        .filter(|line| line.starts_with("asset "))
+        .collect();
+    assert_eq!(assets.len(), 3, "{facts}");
+    for (line, rate) in assets.iter().zip(["44100", "48000", "96000"]) {
+        assert!(line.contains("channels=1"), "{line}");
+        assert!(line.contains(&format!("sample_rate={rate}")), "{line}");
+    }
+    for name in ["Synth", "Drums"] {
+        let line = facts
+            .lines()
+            .find(|line| line.starts_with("track ") && line.contains(&format!("name={name} ")))
+            .unwrap_or_else(|| panic!("no track {name} in {facts}"));
+        assert!(line.contains("pan=0 "), "{line}");
+    }
 }
