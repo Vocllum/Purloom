@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use purloom_app::Dialog;
 use purloom_audio_io::OutputFormat;
-use purloom_core::{AssetId, Command, DeviceId, ModuleKind, TrackId, SUITE_KIND};
+use purloom_core::{AssetId, Command, DeviceId, ModuleKind, ParamKey, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
 use purloom_gfx::Point;
 use purloom_ui::views::{DeviceAction, DeviceMode, GraphAction};
@@ -864,4 +864,133 @@ fn an_action_for_a_row_whose_neighbour_vanished_is_refused_until_the_inspector_r
         .wb()
         .device_action(DeviceAction::Graph(GraphAction::ClearSample(0)));
     assert_eq!(leaf_asset(&mut window, twin), None);
+}
+
+fn counts(window: &mut Window) -> (usize, usize, usize) {
+    let project = window.wb().project();
+    (
+        project.tracks().len(),
+        project.clips().len(),
+        project.assets().len(),
+    )
+}
+
+fn open_chooser_for(window: &mut Window, pad: &str) {
+    select_pad(window, pad);
+    let pick = window.sample_button(0, "file");
+    window.click(pick);
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+}
+
+fn pick_the_hit(window: &mut Window, folder: &Path) {
+    window.chooser_goto(folder);
+    pick_chooser_row(window, 0);
+    confirm_chooser(window);
+    window.settle();
+    assert_eq!(window.wb().dialog(), Dialog::None);
+}
+
+#[test]
+fn a_file_chooser_left_open_while_another_project_with_the_same_ids_opens_binds_nothing_there() {
+    let (mut window, kick, snare) = kit_window("kit-switch-chooser");
+    window.key(Key::S, primary());
+    window.settle();
+    let mut other = Window::new("kit-switch-chooser-other");
+    other.create_project("Other");
+    let track = other.add_track("Drums");
+    let other_rack = add_kit(&mut other, track);
+    other.key(Key::S, primary());
+    other.settle();
+    let target = path_in(&other, "Other");
+    let hits = path_in(&window, "hits");
+    write_hit(&hits, "late-hit.wav", 4);
+
+    open_chooser_for(&mut window, KICK);
+    let generation = window.wb().studio().generation();
+    window.wb().open_in_background(target.clone());
+    let deadline = Instant::now() + window_rig::WATCHDOG;
+    while window.wb().studio().folder() != Some(target.as_path()) {
+        window.poll();
+        assert!(Instant::now() < deadline, "the other project never opened");
+        std::thread::yield_now();
+    }
+    assert_ne!(window.wb().studio().generation(), generation);
+    window.frame(&[]);
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+    assert_eq!(sampler_in_pad(&mut window, other_rack, KICK), kick);
+    assert_eq!(sampler_in_pad(&mut window, other_rack, SNARE), snare);
+
+    let before = counts(&mut window);
+    pick_the_hit(&mut window, &hits);
+    assert_eq!(leaf_asset(&mut window, kick), None);
+    assert_eq!(leaf_asset(&mut window, snare), None);
+    assert_eq!(counts(&mut window), before);
+}
+
+#[test]
+fn a_file_chooser_whose_slot_was_rebound_while_it_was_open_refuses_the_late_pick() {
+    let (mut window, kick, _) = kit_window("kit-rebound-chooser");
+    window.import_three();
+    let hits = path_in(&window, "hits");
+    write_hit(&hits, "late-hit.wav", 6);
+    back_to_the_kit(&mut window, KICK);
+    let first = *window
+        .wb()
+        .project()
+        .assets()
+        .keys()
+        .next()
+        .expect("an imported asset");
+    let pick = window.sample_button(0, "file");
+    window.click(pick);
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+    let rebound = window.wb().commit(Command::SetDeviceAsset {
+        id: kick,
+        slot: ParamKey::new("sample").unwrap(),
+        asset: Some(first),
+    });
+    assert!(rebound.changed, "{rebound:?}");
+
+    let before = counts(&mut window);
+    pick_the_hit(&mut window, &hits);
+    assert_eq!(leaf_asset(&mut window, kick), Some(first));
+    assert_eq!(counts(&mut window), before);
+}
+
+#[test]
+fn a_file_chooser_whose_sampler_was_removed_while_it_was_open_imports_nothing() {
+    let (mut window, kick, _) = kit_window("kit-removed-chooser");
+    let hits = path_in(&window, "hits");
+    write_hit(&hits, "late-hit.wav", 7);
+    open_chooser_for(&mut window, KICK);
+    let removed = window.wb().commit(Command::RemoveNode { id: kick });
+    assert!(removed.changed, "{removed:?}");
+
+    let before = counts(&mut window);
+    pick_the_hit(&mut window, &hits);
+    assert!(window.wb().project().device(kick).is_none());
+    assert_eq!(counts(&mut window), before);
+}
+
+#[test]
+fn an_ordinary_import_after_a_cancelled_close_never_binds_the_pad_of_the_closed_chooser() {
+    let (mut window, kick, snare) = kit_window("kit-close-chooser");
+    let hits = path_in(&window, "hits");
+    write_hit(&hits, "late-hit.wav", 8);
+    assert!(window.wb().studio().is_dirty());
+    open_chooser_for(&mut window, KICK);
+    assert!(!window.content.close_requested());
+    assert_eq!(window.wb().dialog(), Dialog::Question);
+    window.plain(Key::Escape);
+    assert_eq!(window.wb().dialog(), Dialog::None);
+    assert!(window.wb().studio().is_open());
+
+    let before = counts(&mut window);
+    window.menu_item(24.0, 132.0);
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+    pick_the_hit(&mut window, &hits);
+    let after = counts(&mut window);
+    assert_eq!(after.1, before.1 + 1, "the file went to the arrangement");
+    assert_eq!(leaf_asset(&mut window, kick), None);
+    assert_eq!(leaf_asset(&mut window, snare), None);
 }

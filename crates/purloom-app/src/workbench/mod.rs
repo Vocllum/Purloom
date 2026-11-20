@@ -51,7 +51,7 @@ use feedback::{Feedback, Report};
 use menus::{Command as Menu, Pick};
 
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
-use crate::lifecycle::{Choice, Generation, Intent};
+use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
 use crate::studio::{
     FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, SuiteInsertTarget,
     EVENT_LIMIT,
@@ -159,7 +159,7 @@ pub struct Workbench {
     note_editor: notes::NoteEditor,
     audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
-    sample_request: Option<(DeviceId, purloom_core::ParamKey)>,
+    sample_request: Option<DeviceAssetImport>,
     drop_capture: bool,
     focus_dock: bool,
     notes_width: f64,
@@ -722,6 +722,7 @@ impl Workbench {
             return false;
         }
         self.overlays.clear();
+        self.sample_request = None;
         self.context = None;
         self.request(Request::Close);
         self.studio.poll(self.now).exit
@@ -1096,28 +1097,12 @@ impl Workbench {
         self.after(flushed);
     }
 
-    fn import_sample(
-        &mut self,
-        device: DeviceId,
-        slot: purloom_core::ParamKey,
-        files: Vec<PathBuf>,
-    ) {
+    fn import_sample(&mut self, token: DeviceAssetImport, files: Vec<PathBuf>) {
         let Some(file) = files.into_iter().next() else {
             return;
         };
-        let generation = self.studio.generation();
-        match self
-            .studio
-            .begin_device_asset_import(generation, device, slot)
-        {
-            Ok(token) => {
-                let applied = self.studio.import_device_asset(token, file);
-                self.after(applied);
-            }
-            Err(text) => self
-                .feedback
-                .note(display_text(&text), Tone::Warning, self.now),
-        }
+        let applied = self.studio.import_device_asset(token, file);
+        self.after(applied);
     }
 
     fn use_sample(&mut self) {
@@ -1144,9 +1129,22 @@ impl Workbench {
     }
 
     fn begin_sample(&mut self, target: (DeviceId, purloom_core::ParamKey)) {
+        let (device, slot) = target;
+        let generation = self.studio.generation();
+        let token = match self
+            .studio
+            .begin_device_asset_import(generation, device, slot)
+        {
+            Ok(token) => token,
+            Err(text) => {
+                self.feedback
+                    .note(display_text(&text), Tone::Warning, self.now);
+                return;
+            }
+        };
         let folder = self.studio.folder().map(Path::to_path_buf);
         let dir = start_directory(self.last_dir.as_deref().or(folder.as_deref()));
-        self.sample_request = Some(target);
+        self.sample_request = Some(token);
         self.push_chooser(Purpose::ImportAudio, &dir, "");
     }
 
@@ -2339,7 +2337,7 @@ impl Workbench {
             }
             Chosen::OpenProject(folder) => self.open_in_background(folder),
             Chosen::Files(files) => match self.sample_request.take() {
-                Some((device, slot)) => self.import_sample(device, slot, files),
+                Some(token) => self.import_sample(token, files),
                 None => {
                     self.request(Request::Import { files });
                 }
