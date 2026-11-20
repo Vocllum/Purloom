@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::command::{Command, Edit, Step};
 use crate::notes::{check_clip_span, check_note_counts, check_rows, NewNote, Note, NoteClip};
-use crate::{ClipId, Error, NoteId, Project, Result, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS};
+use crate::{
+    ClipId, Error, NoteId, Project, Result, Tick, TrackId, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS,
+};
 
 impl Project {
     pub(crate) fn apply_note_command(&mut self, command: Command) -> Result<Step> {
