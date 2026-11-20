@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 
 use purloom_core::{DeviceId, Project, RateMap, Track, TrackId, PPQ};
-use purloom_devices::{Domain, Event, ModuleDef, ModuleRegistry, StereoEffect};
+use purloom_devices::{Event, ModuleRegistry, StereoEffect};
 
 use super::flatten::flatten;
 use super::{chain, Diagnostic, DiagnosticKind, Subject};
@@ -11,8 +12,7 @@ use crate::graph::{
 };
 
 const ROOT_NODE: u64 = u64::MAX;
-const NODE_BYTES: u64 = 12 << 10;
-const EVENT_PORT_BYTES: u64 = (EVENT_CAP_GLOBAL * std::mem::size_of::<Event>()) as u64;
+const BUS_EVENT_BYTES: u64 = (2 * EVENT_CAP_GLOBAL * size_of::<Event>()) as u64;
 
 pub(super) struct Effects {
     pub chain: Vec<Box<dyn StereoEffect>>,
@@ -32,7 +32,7 @@ impl Effects {
     }
 }
 
-/// Bytes of module state that graph buses may still be charged for; a refused bus charges nothing.
+/// Remaining budget for estimated graph runtime storage and declared module state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Budget(u64);
 
@@ -40,13 +40,6 @@ impl Default for Budget {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn node_bytes(def: &ModuleDef) -> u64 {
-    let description = &def.description;
-    let ports = description.ports.iter();
-    let events = ports.filter(|port| port.domain == Domain::Event).count() as u64;
-    NODE_BYTES + u64::from(description.caps.state_bytes) + events * EVENT_PORT_BYTES
 }
 
 impl Budget {
@@ -59,14 +52,9 @@ impl Budget {
         Self(MAX_PLAN_BYTES.saturating_sub(spent))
     }
 
-    fn admit(&mut self, flat: &FlatGraph, registry: &ModuleRegistry) -> Option<u64> {
-        let defs = flat
-            .nodes
-            .iter()
-            .filter_map(|node| registry.module(&node.kind, node.version));
-        let cost: u64 = defs.map(node_bytes).sum();
-        self.0 = self.0.checked_sub(cost)?;
-        Some(cost)
+    fn admit(&mut self, cost: u64) -> Result<(), &'static str> {
+        self.0 = self.0.checked_sub(cost).ok_or("project")?;
+        Ok(())
     }
 }
 
@@ -90,12 +78,19 @@ pub(super) fn effects(
     if is_identity(&flat) {
         return Effects::bypass();
     }
-    let Some(cost) = budget.admit(&flat, registry) else {
-        let kind = DiagnosticKind::Graph(GraphDiag::TooLarge("project"));
-        diagnostics.push(Diagnostic::new(Subject::Track(track.id), kind));
-        return Effects::bypass();
+    let admitted = GraphPlan::prepare_build(&flat, registry).and_then(|prepared| {
+        let cost = prepared.estimated_runtime_bytes() + BUS_EVENT_BYTES;
+        budget.admit(cost)?;
+        Ok((prepared, cost))
+    });
+    let (prepared, cost) = match admitted {
+        Ok(admitted) => admitted,
+        Err(reason) => {
+            diagnostics.push(report(track.id, GraphDiag::TooLarge(reason)));
+            return Effects::bypass();
+        }
     };
-    let built = GraphPlan::build(&flat, registry, rate);
+    let built = prepared.build(rate);
     diagnostics.extend(
         built
             .diagnostics

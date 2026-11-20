@@ -1,15 +1,19 @@
 mod compile_common;
 mod compile_graph_common;
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use compile_common::{constant_stereo, samples, Studio, BUDGET};
-use compile_graph_common::{heavy, registry, Bench, AUDIO_IN, AUDIO_OUT, NOTES_IN, PORTS};
+use compile_graph_common::{
+    heavy, poly_budget_project, registry, Bench, AUDIO_IN, AUDIO_OUT, NOTES_IN, POLY_BUILDS,
+    POLY_STATE, POLY_VOICES, PORTS,
+};
 use purloom_core::{Command, DeviceId, Tempo, TempoMap, Tick};
 use purloom_devices::{Event, ModuleRegistry};
 use purloom_engine::{
-    compile_with_edge_fade, prepare_assets, Compiled, Diagnostic, DiagnosticKind, Engine,
-    EngineConfig, GraphDiag, Processor, RenderPlan, Subject, EVENT_CAP_GLOBAL, MAX_PLAN_BYTES,
+    compile, compile_with_edge_fade, prepare_assets, Compiled, Diagnostic, DiagnosticKind, Engine,
+    EngineConfig, GraphDiag, Processor, RenderPlan, Subject, EVENT_CAP_GLOBAL, EVENT_CAP_VOICE,
+    MAX_PLAN_BYTES,
 };
 
 const RATE: u32 = 48_000;
@@ -338,52 +342,97 @@ fn a_swap_keeps_the_grid_that_ran_on_through_a_stop() {
 }
 
 #[test]
-fn the_graphs_of_all_tracks_together_stay_within_the_plan_byte_limit() {
-    let third = (MAX_PLAN_BYTES / 3) as u32;
-    let mut bench = Bench::new();
-    bench.leaf(None, "test.heavy", &[]);
-    let mut tracks = vec![bench.track];
-    for kind in ["test.heavy", "test.heavy", "purloom.gain"] {
-        let track = bench.studio.track();
-        bench.studio.device(track, kind, 1, true, &[]);
-        tracks.push(track);
-    }
-    let compiled = compiled(&bench.studio, &heavy(third, false));
-    let buses = compiled.plan.buses();
-    let on_graph: Vec<bool> = buses.iter().map(|bus| bus.graph.is_some()).collect();
-    assert_eq!(on_graph, [true, true, false, true]);
-    assert!(buses[2].chain.is_empty());
-    let kind = DiagnosticKind::Graph(GraphDiag::TooLarge("project"));
-    assert_eq!(
-        compiled.diagnostics,
-        [Diagnostic::new(Subject::Track(tracks[2]), kind)]
-    );
-    let live: Vec<u64> = compiled.live.keys().copied().collect();
-    assert_eq!(live, [tracks[0].0, tracks[1].0, tracks[3].0]);
-}
-
-fn admitted_after_a_gain(state: u32, events: bool) -> bool {
-    let mut bench = Bench::new();
-    bench.leaf(None, "purloom.gain", &[]);
-    let track = bench.studio.track();
-    bench.studio.device(track, "test.heavy", 1, true, &[]);
-    let compiled = compiled(&bench.studio, &heavy(state, events));
-    compiled.plan.buses()[1].graph.is_some()
-}
-
-#[test]
-fn a_node_counts_its_ports_its_state_and_its_event_buffers_against_the_limit() {
-    let gain = registry()
+fn expanded_voices_share_the_project_budget_in_project_order() {
+    let (mut studio, tracks, registry) = poly_budget_project();
+    let [first, second, identity, oversized, third, gain] = tracks;
+    let old_event_bytes = (EVENT_CAP_GLOBAL * std::mem::size_of::<Event>()) as u64;
+    let old_node_bytes = 12 << 10;
+    let old_gain_state = registry
         .module("purloom.gain", 1)
         .unwrap()
         .description
         .caps
         .state_bytes;
-    let buffers = (EVENT_CAP_GLOBAL * std::mem::size_of::<Event>()) as u64;
-    let room = MAX_PLAN_BYTES - u64::from(gain) - 2 * 12_288;
+    let old_cost = 7 * u64::from(POLY_STATE)
+        + 11 * (old_node_bytes + old_event_bytes)
+        + old_node_bytes
+        + u64::from(old_gain_state);
+    assert!(old_cost < MAX_PLAN_BYTES);
+
+    let diagnose = |track, reason| {
+        Diagnostic::new(
+            Subject::Track(track),
+            DiagnosticKind::Graph(GraphDiag::TooLarge(reason)),
+        )
+    };
+    let store = studio.store(BUDGET);
+    let built = compile(&studio.project, &store, &registry, RATE).unwrap();
+    let buses = built.plan.buses();
+    let on_graph: Vec<bool> = buses.iter().map(|bus| bus.graph.is_some()).collect();
+    assert_eq!(on_graph, [true, true, false, false, false, true]);
+    assert!(buses[2..5]
+        .iter()
+        .all(|bus| bus.chain.is_empty() && bus.live.is_none()));
+    assert_eq!(
+        built.diagnostics,
+        [diagnose(oversized, "bytes"), diagnose(third, "project")]
+    );
+    assert_eq!(
+        built.live.keys().copied().collect::<Vec<_>>(),
+        [first.0, second.0, gain.0]
+    );
+    assert_eq!(
+        built.costs.keys().copied().collect::<Vec<_>>(),
+        [first.0, second.0, gain.0]
+    );
+    assert_eq!(buses[2].id, identity.0);
+    let voice_bytes = (EVENT_CAP_VOICE + 1) * std::mem::size_of::<Event>();
+    let expanded =
+        POLY_VOICES as u64 * (u64::from(POLY_STATE) + 2 * (old_node_bytes + voice_bytes as u64));
+    assert!(built.costs[&first.0] >= expanded);
+    assert_eq!(built.costs[&first.0], built.costs[&second.0]);
+    assert!(built.costs.values().sum::<u64>() <= MAX_PLAN_BYTES);
+    assert_eq!(POLY_BUILDS.load(Ordering::Relaxed), 2 * POLY_VOICES);
+
+    studio.run(Command::MoveTrack {
+        id: third,
+        position: 0,
+    });
+    let reordered = compile(&studio.project, &store, &registry, RATE).unwrap();
+    assert_eq!(
+        reordered.diagnostics,
+        [diagnose(second, "project"), diagnose(oversized, "bytes")]
+    );
+    assert_eq!(
+        reordered.costs,
+        [
+            (first.0, built.costs[&first.0]),
+            (third.0, built.costs[&second.0]),
+            (gain.0, built.costs[&gain.0])
+        ]
+        .into()
+    );
+}
+
+fn compiled_after_a_gain(state: u32, events: bool) -> Compiled {
+    let mut bench = Bench::new();
+    bench.leaf(None, "purloom.gain", &[]);
+    let track = bench.studio.track();
+    bench.studio.device(track, "test.heavy", 1, true, &[]);
+    compiled(&bench.studio, &heavy(state, events))
+}
+
+#[test]
+fn a_node_counts_its_ports_its_state_and_its_event_buffers_against_the_limit() {
+    let baseline = compiled_after_a_gain(0, false);
+    let buffers = ((EVENT_CAP_GLOBAL + 1) * std::mem::size_of::<Event>()) as u64;
+    let room = MAX_PLAN_BYTES - baseline.costs.values().sum::<u64>();
     for (events, fitting) in [(false, room), (true, room - buffers)] {
         let fitting = fitting as u32;
-        assert!(admitted_after_a_gain(fitting, events), "{events}");
-        assert!(!admitted_after_a_gain(fitting + 1, events), "{events}");
+        let admitted = compiled_after_a_gain(fitting, events);
+        let refused = compiled_after_a_gain(fitting + 1, events);
+        assert!(admitted.plan.buses()[1].graph.is_some(), "{events}");
+        assert_eq!(admitted.costs.values().sum::<u64>(), MAX_PLAN_BYTES);
+        assert!(refused.plan.buses()[1].graph.is_none(), "{events}");
     }
 }
