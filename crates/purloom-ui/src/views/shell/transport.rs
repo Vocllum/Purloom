@@ -24,7 +24,7 @@ const FOLLOW: WidgetId = TRANSPORT.child(11);
 const SMALL: f32 = 28.0;
 const POSITION_WIDTH: f32 = 136.0;
 const TEMPO_FIELD: f32 = 64.0;
-const TEMPO_UNIT: f32 = 34.0;
+const TEMPO_UNIT: f32 = 44.0;
 const GRID_TEXT_WIDTH: f32 = 84.0;
 const SNAP_WIDTH: f32 = 54.0;
 const FOLLOW_WIDTH: f32 = 66.0;
@@ -325,7 +325,7 @@ impl Ui {
             state.tempo_held = reply.focused;
         }
         self.label(
-            inset(unit, SPACE_2, 0.0),
+            inset(unit, SPACE_1, 0.0),
             "BPM",
             TEXT_12,
             TEXT_MUTED,

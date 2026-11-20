@@ -76,7 +76,9 @@ impl Ui {
                 .text()
                 .layout(chip.text, TEXT_11.mono(), None)
                 .width()
-                .min(CHIP_MAX);
+                .ceil()
+                .min(CHIP_MAX)
+                + 2.0;
             let (right, rest) = split_right(free, width);
             self.label(
                 right,

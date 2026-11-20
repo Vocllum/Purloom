@@ -805,7 +805,7 @@ impl Workbench {
             self.shell_action(action, width);
         }
         self.drops(events);
-        self.overlay_pass(ui, area, width);
+        self.overlay_pass(ui, layout.page, width);
         self.route_keys(ui, events, width);
         self.pump();
         let frame = FrameOutput {
@@ -1054,7 +1054,7 @@ impl Workbench {
         self.after(applied);
     }
 
-    fn overlay_pass(&mut self, ui: &mut Ui, area: Rect, width: f64) {
+    fn overlay_pass(&mut self, ui: &mut Ui, page: Rect, width: f64) {
         self.context_pass(ui, width);
         if let Some(question) = self.studio.question() {
             self.question_pass(ui, question);
@@ -1067,9 +1067,9 @@ impl Workbench {
         }
         self.had_dialog = open;
         if self.hovering > 0 && self.studio.is_open() {
-            ui.drop_hint(area, "Drop audio files to import them");
+            ui.drop_hint(page, "Drop audio files to import them");
         } else if self.hovering > 0 {
-            ui.drop_hint(area, "Create or open a project first");
+            ui.drop_hint(page, "Create or open a project first");
         }
         ui.toasts(&mut self.feedback.toasts);
     }

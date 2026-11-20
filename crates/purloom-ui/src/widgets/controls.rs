@@ -146,7 +146,10 @@ impl Ui {
             color: SHELL_INSET,
         });
         let (from, width) = match fraction {
-            Some(done) => (0.0, done.clamp(0.0, 1.0) * track.width),
+            Some(done) => {
+                let done = if done.is_nan() { 0.0 } else { done };
+                (0.0, done.clamp(0.0, 1.0) * track.width)
+            }
             None => {
                 let block = INDETERMINATE_WIDTH * track.width;
                 let phase = (seconds / INDETERMINATE_SECONDS).rem_euclid(1.0) as f32;
