@@ -183,3 +183,33 @@ fn a_panic_while_the_window_system_starts_ends_with_one_error_line_and_exit_one(
     let errors = stdout.lines().chain(stderr.lines()).filter(failed).count();
     assert_eq!(errors, 1, "{stdout}{stderr}");
 }
+
+fn stays_open_under_a_virtual_display(arguments: &[&std::ffi::OsStr]) {
+    if Command::new("xvfb-run").arg("--help").output().is_err() {
+        return;
+    }
+    let output = Command::new("timeout")
+        .args(["6", "xvfb-run", "-a", env!("CARGO_BIN_EXE_purloom")])
+        .args(arguments)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{stderr}");
+    assert!(!stderr.contains("window failed"), "{stderr}");
+}
+
+#[test]
+#[ignore = "opens a window on a virtual X display and needs xvfb-run"]
+fn the_bare_command_opens_the_start_page_and_keeps_running_under_a_virtual_display() {
+    stays_open_under_a_virtual_display(&[]);
+}
+
+#[test]
+#[ignore = "opens a window on a virtual X display and needs xvfb-run"]
+fn a_lone_project_folder_opens_the_workbench_and_keeps_running_under_a_virtual_display() {
+    let folder = std::env::temp_dir().join(format!("purloom-lone-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    write_sample_project(&folder).unwrap();
+    stays_open_under_a_virtual_display(&[folder.as_os_str()]);
+    let _ = std::fs::remove_dir_all(&folder);
+}

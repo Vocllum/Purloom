@@ -169,6 +169,13 @@ impl Grab {
 }
 
 impl Press {
+    fn opens(&self, double: bool) -> Option<u64> {
+        match self.grab {
+            Grab::Body { clip, .. } if double => Some(clip),
+            _ => None,
+        }
+    }
+
     fn start(f: &Frame, shown: &[Shown], at: Point) -> Self {
         Self {
             grab: pick(shown, at),
@@ -319,7 +326,7 @@ pub(super) fn run(
     f: &Frame,
     state: &mut ArrangementState,
     shown: Vec<Shown>,
-) -> Vec<ArrangementAction> {
+) -> (Vec<ArrangementAction>, Vec<u64>) {
     let rows = f.layout.rows;
     let touch = ui.interact(ROWS, rows);
     let menu = ui.interact_button(ROWS, rows, Button::Secondary);
@@ -327,6 +334,7 @@ pub(super) fn run(
     let marks = Marks::scan(ui.events(), rows);
     let modifiers = touch.modifiers;
     let mut out = Vec::new();
+    let mut opened = Vec::new();
     if menu.pressed {
         let at = marks.menu.or(pointer).unwrap_or_default();
         out.push(context(f, &state.shown, at));
@@ -363,13 +371,17 @@ pub(super) fn run(
                 Edge::Down(at) => open = finite(at).filter(|at| rows.contains(*at)),
                 Edge::Up(at) => {
                     if let Some(tap) = open.take().filter(|_| touch.released).and_then(begin) {
+                        opened.extend(tap.opens(touch.double_clicked));
                         tap.release(f, finite(at).or(pointer), modifiers, &mut out);
                     }
                 }
             }
         }
         if let Some(start) = open.filter(|_| touch.active) {
-            press = begin(start).map(|new| new.hold(f, pointer, modifiers, &mut out));
+            press = begin(start).map(|new| {
+                opened.extend(new.opens(touch.double_clicked));
+                new.hold(f, pointer, modifiers, &mut out)
+            });
         }
     }
     let icon = match (&press, pointer) {
@@ -384,5 +396,5 @@ pub(super) fn run(
     }
     state.press = press;
     state.shown = shown;
-    out
+    (out, opened)
 }

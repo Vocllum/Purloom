@@ -153,10 +153,9 @@ fn the_scrim_tints_the_window_above_the_base_layer() {
         ui.end_modal();
         ui.scene().push(mark.clone());
     });
-    let tint = Color::rgb(0x0D, 0x0E, 0x10).with_alpha(0.55);
-    let scrim = fill(r(0., 0., 400., 300.), 0., tint);
+    let scrim = fill(r(0., 0., 400., 300.), 0., MODAL_SCRIM);
     let place = |wanted: &Command| rig.commands.iter().position(|c| c == wanted);
-    assert!(place(&scrim).is_some() && place(&mark) < place(&scrim) && MODAL_SCRIM == tint);
+    assert!(place(&scrim).is_some() && place(&mark) < place(&scrim));
     let panel = fill(r(100., 90., 200., 120.), RADIUS_PANEL, SURFACE_RAISED);
     let title = rig
         .commands

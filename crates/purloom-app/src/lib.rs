@@ -79,8 +79,8 @@ pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 pub use workbench::{
     arrangement_view, asset_name, content_of, display_text, left_meter, open_workbench,
-    open_workbench_for_snapshot, track_color, window_title, ViewState, WaveSource, Workbench,
-    WorkbenchError,
+    open_workbench_for_snapshot, track_color, window_title, Dialog, FrameOutput, ViewState,
+    WaveSource, Workbench, WorkbenchError,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

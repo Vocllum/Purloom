@@ -247,4 +247,5 @@ pub struct ArrangementOutput {
     pub headers: Vec<(usize, Rect)>,
     pub overlaps: usize,
     pub layout: ArrangementLayout,
+    pub opened: Vec<u64>,
 }

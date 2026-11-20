@@ -1,8 +1,8 @@
-use purloom_gfx::{Color, Point, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::theme::{
     ACCENT_PLAYHEAD, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE, GRID_LINE, LOOP_EDGE,
-    LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, LOOP_PREVIEW_EDGE_PX, PLAY_START_MARK,
+    LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, LOOP_PREVIEW_EDGE_PX, PLAYHEAD_GLOW, PLAY_START_MARK,
     RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_PANEL, TEXT_10, TEXT_11, TEXT_13,
     TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
 };
@@ -30,6 +30,7 @@ pub(super) fn backgrounds(ui: &mut Ui, f: &Frame) {
 
 pub(super) fn empty_hint(ui: &mut Ui, f: &Frame) {
     if f.text {
+        ui.twill(f.area);
         ui.label(f.area, EMPTY_HINT, TEXT_13, TEXT_MUTED, Align::Center);
     }
 }
@@ -184,6 +185,22 @@ pub(super) fn markers(ui: &mut Ui, f: &Frame, empty: bool) {
         system.draw(scene, &glyph, at, PLAY_START_MARK);
     }
     if let Some(tick) = f.view.playhead {
-        vertical_line(ui, f, tick, l.ruler.y, bottom, ACCENT_PLAYHEAD);
+        let glow = f.column(f.x(tick) - 1.0);
+        if let Some(x) = glow {
+            let band = Rect::new(x, l.ruler.y, 3.0, bottom - l.ruler.y);
+            fill(ui, band.intersect(f.area_with_ruler()), PLAYHEAD_GLOW);
+        }
+        let x = vertical_line(ui, f, tick, l.ruler.y, bottom, ACCENT_PLAYHEAD);
+        if let Some(x) = x.filter(|_| f.text) {
+            let head = [
+                Point::new(x - 5.0, l.ruler.y),
+                Point::new(x + 6.0, l.ruler.y),
+                Point::new(x + 0.5, l.ruler.y + 8.0),
+            ];
+            ui.scene().push(Command::Polygon {
+                points: head.to_vec(),
+                color: ACCENT_PLAYHEAD,
+            });
+        }
     }
 }

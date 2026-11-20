@@ -314,3 +314,80 @@ fn xrgb_words_match_pixels_row_by_row() {
     image.write_xrgb(&mut words);
     assert_eq!(words, vec![0, 0, 0, 0, 0x0012_3456, 0]);
 }
+
+#[test]
+fn a_polygon_fills_its_interior_and_a_degenerate_one_draws_nothing() {
+    let triangle = vec![
+        Point::new(2.0, 2.0),
+        Point::new(18.0, 2.0),
+        Point::new(2.0, 18.0),
+    ];
+    let image = render(
+        20,
+        20,
+        vec![Command::Polygon {
+            points: triangle,
+            color: WHITE,
+        }],
+    );
+    assert_eq!(red(&image, 5, 5), 255);
+    assert_eq!(red(&image, 16, 16), 0);
+    assert_eq!(red(&image, 1, 1), 0);
+    let degenerate = |points: Vec<Point>| {
+        let command = Command::Polygon {
+            points,
+            color: WHITE,
+        };
+        render(8, 8, vec![command])
+    };
+    let line = vec![Point::new(1.0, 1.0), Point::new(6.0, 6.0)];
+    let nan = vec![
+        Point::new(1.0, 1.0),
+        Point::new(f32::NAN, 6.0),
+        Point::new(6.0, 1.0),
+    ];
+    for points in [Vec::new(), line, nan] {
+        let image = degenerate(points);
+        assert!((0..8).all(|y| (0..8).all(|x| image.pixel(x, y) == Some(BLACK_PIXEL))));
+    }
+}
+
+#[test]
+fn a_tile_repeats_its_mask_from_the_corner_of_the_rect_in_device_pixels() {
+    let mask = Arc::new(Mask::new(2, 2, vec![255, 0, 0, 255]).unwrap());
+    let tile = |scale: f32| {
+        let mut scene = Scene::with_scale(24, 24, scale, BLACK);
+        scene.push(Command::Tile {
+            rect: Rect::new(2.0, 2.0, 8.0, 6.0),
+            mask: mask.clone(),
+            color: WHITE,
+        });
+        rasterize(&scene).unwrap()
+    };
+    let flat = tile(1.0);
+    for (x, y, lit) in [
+        (2, 2, true),
+        (3, 2, false),
+        (3, 3, true),
+        (4, 2, true),
+        (9, 7, true),
+        (10, 2, false),
+        (1, 2, false),
+        (2, 8, false),
+    ] {
+        let expected = if lit { 255 } else { 0 };
+        assert_eq!(red(&flat, x, y), expected, "{x} {y}");
+    }
+    let doubled = tile(2.0);
+    for (x, y, lit) in [(4, 4, true), (5, 4, false), (6, 4, true), (5, 5, true)] {
+        let expected = if lit { 255 } else { 0 };
+        assert_eq!(red(&doubled, x, y), expected, "{x} {y}");
+    }
+    let mut empty = Scene::new(8, 8, BLACK);
+    empty.push(Command::Tile {
+        rect: Rect::new(2.0, 2.0, 0.0, 3.0),
+        mask,
+        color: WHITE,
+    });
+    assert_eq!(red(&rasterize(&empty).unwrap(), 2, 2), 0);
+}

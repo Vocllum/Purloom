@@ -1,9 +1,11 @@
 use purloom_gfx::{Command, Point, Rect};
 
+use crate::paint::{pixel_loader, pixel_loader_size, stitch};
 use crate::theme::{
     ACCENT_SELECTION, BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA,
-    HATCH_LINE, HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, TEXT_11,
-    TEXT_DISABLED, TEXT_PRIMARY, TRACK_ROW_HEIGHT, WAVE_MIX,
+    HATCH_LINE, HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, SPACE_2,
+    STITCH_LINE, TEXT_11, TEXT_DISABLED, TEXT_PRIMARY, THREAD_LIGHT, THREAD_PERIOD,
+    TRACK_ROW_HEIGHT, WAVE_MIX,
 };
 use crate::Ui;
 
@@ -72,6 +74,12 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
                 line.intersect(area),
                 color.with_alpha(BASELINE_ALPHA * color.a),
             );
+            let side = pixel_loader_size();
+            let spot = Rect::new(inner.x + SPACE_2, (mid - side / 2.0).round(), side, side);
+            if inner.width >= side + 2.0 * SPACE_2 && spot == spot.intersect(area) {
+                let seconds = ui.now();
+                pixel_loader(ui.scene(), Point::new(spot.x, spot.y), seconds);
+            }
         }
         WaveLook::Columns { first, values } => {
             let first = i64::from(*first);
@@ -110,7 +118,29 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
                 };
             }
             flush(ui, run);
+            thread_light(ui, area, (from, to, first), (mid, half), values);
         }
+    }
+}
+
+fn thread_light(
+    ui: &mut Ui,
+    area: Rect,
+    (from, to, first): (i64, i64, i64),
+    (mid, half): (f32, f32),
+    values: &[Option<(f32, f32)>],
+) {
+    let period = THREAD_PERIOD as i64;
+    let mut column = from + (period - from.rem_euclid(period)).rem_euclid(period);
+    while column < to {
+        if let Some((min, max)) = values[(column - first) as usize] {
+            let (low, high) = (unit(min).min(unit(max)), unit(min).max(unit(max)));
+            let top = (mid - high * half).round();
+            let bottom = (mid - low * half).round().max(top + 1.0);
+            let bar = Rect::new(area.x + column as f32, top, 1.0, bottom - top);
+            fill(ui, bar.intersect(area), THREAD_LIGHT);
+        }
+        column += period;
     }
 }
 
@@ -162,6 +192,9 @@ pub(super) fn draw(
         if clip.selected {
             let outline = tone(ACCENT_SELECTION, clip.dimmed);
             border(ui, rect, f.area, SELECTED_BORDER, outline);
+            if !clip.dimmed {
+                stitch(ui.scene(), rect, visible, STITCH_LINE);
+            }
         } else {
             border(ui, rect, f.area, 1.0, tone(edge, clip.dimmed));
         }

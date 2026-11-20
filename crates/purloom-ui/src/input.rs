@@ -171,3 +171,28 @@ const fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     }
     hash
 }
+
+pub fn frame_chunks(events: &[Event], limit: usize) -> (Vec<&[Event]>, &[Event]) {
+    let limit = limit.max(1);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (index, event) in events.iter().enumerate() {
+        let closes = matches!(
+            event,
+            Event::Key { pressed: true, .. }
+                | Event::PointerReleased { .. }
+                | Event::ButtonReleased { .. }
+        );
+        if closes {
+            chunks.push(&events[start..=index]);
+            start = index + 1;
+            if chunks.len() == limit {
+                return (chunks, &events[start..]);
+            }
+        }
+    }
+    if start < events.len() || chunks.is_empty() {
+        chunks.push(&events[start..]);
+    }
+    (chunks, &[])
+}

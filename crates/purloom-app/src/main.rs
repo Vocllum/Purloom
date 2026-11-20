@@ -6,6 +6,16 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [] => ExitCode::from(purloom_app::window_command(
+            &Vec::<OsString>::new(),
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )),
+        [folder] if opens_as_folder(folder) => ExitCode::from(purloom_app::window_command(
+            std::slice::from_ref(folder),
+            &mut io::stdout(),
+            &mut io::stderr(),
+        )),
         [command, rest @ ..] if command == "ui-snapshot" => ExitCode::from(
             purloom_app::snapshot_command(rest, &mut io::stdout(), &mut io::stderr()),
         ),
@@ -30,9 +40,26 @@ fn main() -> ExitCode {
     }
 }
 
+const COMMANDS: [&str; 7] = [
+    "demo",
+    "devices",
+    "export",
+    "play",
+    "sample-project",
+    "ui-snapshot",
+    "window",
+];
+
+fn opens_as_folder(argument: &OsString) -> bool {
+    let named = argument
+        .to_str()
+        .is_some_and(|text| COMMANDS.contains(&text));
+    !named && Path::new(argument).is_dir()
+}
+
 fn text_command(args: &[String]) -> ExitCode {
     match args {
-        [] => {
+        [flag] if flag == "--version" => {
             println!("Purloom Studio {}", purloom_app::VERSION);
             ExitCode::SUCCESS
         }
@@ -64,7 +91,7 @@ fn text_command(args: &[String]) -> ExitCode {
         ),
         _ => {
             eprintln!(
-                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> [--project <folder>] | export <project> <out.wav> [options] | play <project> [options] | devices | sample-project <dir> | window [<project-folder>] [--device-chain] [--frames N] [--exit]]"
+                "usage: purloom [demo <output-dir> | ui-snapshot <output-dir> [--project <folder>] | export <project> <out.wav> [options] | play <project> [options] | devices | sample-project <dir> | window [<project-folder>] [--device-chain] [--frames N] [--exit]]\nwithout arguments purloom opens the window; a project folder alone opens it too; --version prints the version"
             );
             ExitCode::from(2)
         }

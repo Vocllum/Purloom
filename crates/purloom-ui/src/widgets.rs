@@ -4,20 +4,24 @@ use std::f32::consts::PI;
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{extent, inset, split_bottom, split_top, tidy};
+use crate::paint::{loop_arrow, raised, redo_arrow, soft_shadow, undo_arrow};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, HOVER_SECONDS,
-    ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL,
-    RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SLIDER_SLOT, SLIDER_THUMB_BREADTH, SLIDER_THUMB_LENGTH,
-    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_15,
-    TEXT_PRIMARY, TEXT_SECONDARY, TRACK_INSTRUMENTS,
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, HIGHLIGHT,
+    HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK,
+    RADIUS_PANEL, RAISED_BOTTOM, RAISED_TOP, SHADOW, SHELL_INSET, SLIDER_SLOT,
+    SLIDER_THUMB_BREADTH, SLIDER_THUMB_LENGTH, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL,
+    SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_15, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TRACK_INSTRUMENTS,
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
 
+mod controls;
 mod menu;
 mod menu_bar;
 mod modal;
 mod scrollbar;
 mod toast;
+pub use controls::ButtonKind;
 pub use menu::{place_popup, MenuItem, MenuResponse, MenuState, MAX_MENU_ITEMS};
 pub(crate) use modal::Dismissal;
 mod text_field;
@@ -124,6 +128,9 @@ pub enum Icon {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    Loop,
+    Undo,
+    Redo,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -211,12 +218,12 @@ impl Ui {
                 scene.push(Command::Rect {
                     rect: inset(top, RADIUS_CONTROL, 0.0),
                     radius: 0.0,
-                    color: Color::rgb(255, 255, 255).with_alpha(0.04),
+                    color: SHADOW.with_alpha(0.16),
                 });
                 scene.push(Command::Rect {
                     rect: inset(bottom, RADIUS_CONTROL, 0.0),
                     radius: 0.0,
-                    color: Color::rgb(0, 0, 0).with_alpha(0.5),
+                    color: HIGHLIGHT.with_alpha(0.7),
                 });
             }
             Material::Base => {
@@ -234,20 +241,7 @@ impl Ui {
             }
             Material::Raised => raised(scene, rect, RAISED_TOP, RAISED_BOTTOM),
             Material::Floating => {
-                for layer in 1..=8 {
-                    let spread = 3.0 * layer as f32;
-                    let shadow = Rect::new(
-                        rect.x - spread,
-                        rect.y + 20.0 - spread,
-                        rect.width + 2.0 * spread,
-                        rect.height + 2.0 * spread,
-                    );
-                    scene.push(Command::Rect {
-                        rect: shadow,
-                        radius: RADIUS_PANEL + spread,
-                        color: Color::rgb(0, 0, 0).with_alpha(0.45 / 8.0),
-                    });
-                }
+                soft_shadow(scene, rect, RADIUS_PANEL, 14.0, 8, 0.30);
                 scene.push(Command::Rect {
                     rect,
                     radius: RADIUS_PANEL,
@@ -282,10 +276,10 @@ impl Ui {
         let rect = snapped(rect);
         let top = RAISED_TOP
             .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.03 * press);
+            .mix(SURFACE_ACTIVE, 0.7 * press);
         let bottom = RAISED_BOTTOM
             .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.03 * press);
+            .mix(SURFACE_ACTIVE, 0.7 * press);
         raised(self.scene(), rect, top, bottom);
         let content = Rect::new(rect.x, rect.y + press.round(), rect.width, rect.height);
         self.label(
@@ -299,16 +293,33 @@ impl Ui {
     }
 
     pub fn icon_button(&mut self, id: WidgetId, rect: Rect, icon: Icon) -> Response {
+        self.icon_toggle(id, rect, icon, false)
+    }
+
+    pub fn icon_toggle(&mut self, id: WidgetId, rect: Rect, icon: Icon, on: bool) -> Response {
         let rect = tidy(rect);
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let rect = snapped(rect);
-        let top = RAISED_TOP
-            .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.03 * press);
-        let bottom = RAISED_BOTTOM
-            .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.03 * press);
+        let (top, bottom, ink) = if on {
+            let lit = |color: Color| {
+                color
+                    .mix(HIGHLIGHT, 0.14 * hover)
+                    .mix(TEXT_PRIMARY, 0.2 * press)
+            };
+            (
+                lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.14)),
+                lit(ACCENT_SELECTION),
+                HIGHLIGHT,
+            )
+        } else {
+            let shade = |color: Color| {
+                color
+                    .mix(SURFACE_HOVER, hover)
+                    .mix(SURFACE_ACTIVE, 0.7 * press)
+            };
+            (shade(RAISED_TOP), shade(RAISED_BOTTOM), TEXT_PRIMARY)
+        };
         raised(self.scene(), rect, top, bottom);
         let side = ICON_SIZE.min(rect.width).min(rect.height);
         let sink = press.round().min(rect.height - side);
@@ -318,34 +329,7 @@ impl Ui {
             side,
             side,
         );
-        let center = square.center();
-        let width = ICON_STROKE.min(side);
-        let reach = (side - width) / 2.0;
-        match icon {
-            Icon::Play => self.glyph_icon(center, "\u{25B6}"),
-            Icon::ArrowUp => self.glyph_icon(center, "\u{2191}"),
-            Icon::ArrowDown => self.glyph_icon(center, "\u{2193}"),
-            Icon::ArrowLeft => self.glyph_icon(center, "\u{2190}"),
-            Icon::ArrowRight => self.glyph_icon(center, "\u{2192}"),
-            Icon::Stop => self.scene().push(Command::Rect {
-                rect: square,
-                radius: RADIUS_MARK,
-                color: TEXT_PRIMARY,
-            }),
-            Icon::Plus => {
-                let scene = self.scene();
-                scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0)));
-                scene.push(stroke(center, width, (0.0, -reach), (0.0, reach)));
-            }
-            Icon::Minus => self
-                .scene()
-                .push(stroke(center, width, (-reach, 0.0), (reach, 0.0))),
-            Icon::Close => {
-                let scene = self.scene();
-                scene.push(stroke(center, width, (-reach, -reach), (reach, reach)));
-                scene.push(stroke(center, width, (-reach, reach), (reach, -reach)));
-            }
-        }
+        self.draw_icon(icon, square, ink);
         Response::from(interaction)
     }
 
@@ -356,7 +340,7 @@ impl Ui {
         let base = if on { SURFACE_ACTIVE } else { RAISED_BOTTOM };
         let fill = base
             .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.03 * press);
+            .mix(SHELL_INSET, 0.25 * press);
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
@@ -656,14 +640,74 @@ impl Ui {
         }
     }
 
-    fn glyph_icon(&mut self, center: Point, glyph: &str) {
+    fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
+        let side = square.width;
+        let center = square.center();
+        let width = ICON_STROKE.min(side);
+        let reach = (side - width) / 2.0;
+        match icon {
+            Icon::Play => self.glyph_icon(center, "\u{25B6}", ink),
+            Icon::ArrowUp => self.glyph_icon(center, "\u{2191}", ink),
+            Icon::ArrowDown => self.glyph_icon(center, "\u{2193}", ink),
+            Icon::ArrowLeft => self.glyph_icon(center, "\u{2190}", ink),
+            Icon::ArrowRight => self.glyph_icon(center, "\u{2192}", ink),
+            Icon::Stop => self.scene().push(Command::Rect {
+                rect: square,
+                radius: RADIUS_MARK,
+                color: ink,
+            }),
+            Icon::Loop => loop_arrow(self.scene(), center, side, width, ink),
+            Icon::Undo => undo_arrow(self.scene(), center, side, width, ink),
+            Icon::Redo => redo_arrow(self.scene(), center, side, width, ink),
+            Icon::Plus => {
+                let scene = self.scene();
+                scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));
+                scene.push(stroke(center, width, (0.0, -reach), (0.0, reach), ink));
+            }
+            Icon::Minus => {
+                let line = stroke(center, width, (-reach, 0.0), (reach, 0.0), ink);
+                self.scene().push(line);
+            }
+            Icon::Close => {
+                let scene = self.scene();
+                scene.push(stroke(center, width, (-reach, -reach), (reach, reach), ink));
+                scene.push(stroke(center, width, (-reach, reach), (reach, -reach), ink));
+            }
+        }
+    }
+
+    pub fn icon_disabled(&mut self, rect: Rect, icon: Icon) {
+        let rect = snapped(tidy(rect));
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect,
+            radius: RADIUS_CONTROL,
+            color: SURFACE_PANEL,
+        });
+        scene.push(Command::Outline {
+            rect,
+            radius: RADIUS_CONTROL,
+            width: 1.0,
+            color: BORDER_SUBTLE,
+        });
+        let side = ICON_SIZE.min(rect.width).min(rect.height);
+        let square = Rect::new(
+            (rect.x + (rect.width - side) / 2.0).floor(),
+            (rect.y + (rect.height - side) / 2.0).floor(),
+            side,
+            side,
+        );
+        self.draw_icon(icon, square, TEXT_DISABLED);
+    }
+
+    fn glyph_icon(&mut self, center: Point, glyph: &str, ink: Color) {
         let (scene, system) = self.parts();
         let layout = system.layout(glyph, TEXT_15, None);
         let origin = Point::new(
             reach(center.x - layout.width() / 2.0),
             reach(center.y - layout.height() / 2.0),
         );
-        system.draw(scene, &layout, origin, TEXT_PRIMARY);
+        system.draw(scene, &layout, origin, ink);
     }
 
     fn feedback(&mut self, id: WidgetId, interaction: &Interaction) -> (f32, f32) {
@@ -676,25 +720,11 @@ impl Ui {
     }
 }
 
-fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32)) -> Command {
+fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32), color: Color) -> Command {
     Command::Line {
         from: Point::new(center.x + from.0, center.y + from.1),
         to: Point::new(center.x + to.0, center.y + to.1),
         width,
-        color: TEXT_PRIMARY,
+        color,
     }
-}
-
-fn raised(scene: &mut purloom_gfx::Scene, rect: Rect, top: Color, bottom: Color) {
-    scene.push(Command::Rect {
-        rect: Rect::new(rect.x, rect.y + 1.0, rect.width, rect.height),
-        radius: RADIUS_CONTROL,
-        color: Color::rgb(0, 0, 0).with_alpha(0.5),
-    });
-    scene.push(Command::Gradient {
-        rect,
-        radius: RADIUS_CONTROL,
-        top,
-        bottom,
-    });
 }

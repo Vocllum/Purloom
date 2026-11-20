@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use purloom_gfx::{rasterize, Rect};
+use purloom_gfx::rasterize;
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -18,9 +18,10 @@ use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, x
 use crate::shell_events::{KeyInput, Translator};
 use crate::studio::Services;
 use crate::window::WindowArgs;
-use crate::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 
 const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
+const WINDOW_WIDTH: u32 = 1_280;
+const WINDOW_HEIGHT: u32 = 720;
 const MIN_WIDTH: u32 = 640;
 const MIN_HEIGHT: u32 = 400;
 
@@ -90,6 +91,7 @@ struct Shell {
     fill: u32,
     buffer_size: (u32, u32),
     cursor: CursorIcon,
+    title: String,
     dirty: bool,
     started: Instant,
     last_input: Instant,
@@ -114,19 +116,20 @@ impl Shell {
         self.dirty
             || self.frames_left > 0
             || self.ui.needs_frame()
-            || self.content.loading()
+            || self.content.wants_frame()
             || self.last_input.elapsed() < ANIMATION_WINDOW
     }
 
     fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
         let events = std::mem::take(&mut self.events);
-        let (width, height) = geometry.logical;
-        self.ui.set_scale(geometry.scale as f32);
-        self.ui
-            .begin_frame(width, height, self.started.elapsed().as_secs_f64(), &events);
-        let area = Rect::new(0.0, 0.0, width as f32, height as f32);
-        self.content.draw(&mut self.ui, area, &events);
-        let scene = self.ui.end_frame();
+        let now = self.started.elapsed().as_secs_f64();
+        let scene = self.content.frame(
+            &mut self.ui,
+            geometry.logical,
+            geometry.scale as f32,
+            now,
+            &events,
+        );
         let calls = self.ime.step(self.ui.ime_request(), geometry.scale);
         if let Some(surface) = &self.surface {
             calls
@@ -191,9 +194,10 @@ impl ApplicationHandler<UserEvent> for Shell {
         if self.surface.is_some() {
             return;
         }
+        self.title = self.content.title();
         let attributes = Window::default_attributes()
-            .with_title(self.content.title())
-            .with_inner_size(LogicalSize::new(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT))
+            .with_title(self.title.clone())
+            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let created = event_loop
             .create_window(attributes)
@@ -234,7 +238,12 @@ impl ApplicationHandler<UserEvent> for Shell {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match &event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.content.close_requested() {
+                    event_loop.exit();
+                }
+                self.dirty = true;
+            }
             WindowEvent::RedrawRequested => match self.redraw() {
                 Ok(()) if self.exit_when_done && self.frames_left == 0 => event_loop.exit(),
                 Ok(()) => {}
@@ -260,6 +269,18 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.pull_input();
         let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        if polled.exit {
+            event_loop.exit();
+            return;
+        }
+        let title = self.content.title();
+        if title != self.title {
+            if let Some(surface) = &self.surface {
+                surface.window.set_title(&title);
+            }
+            self.title = title;
+            self.dirty = true;
+        }
         let usable = self
             .surface
             .as_ref()
@@ -301,14 +322,8 @@ pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
         Ok(event_loop) => Services::real(wake_of(event_loop)),
         Err(_) => Services::headless(),
     };
-    let mut content = open_content_with(args, services).map_err(failure)?;
+    let content = open_content_with(args, services).map_err(failure)?;
     let event_loop = looped?;
-    if let Content::Workbench(workbench) = &mut content {
-        let proxy = event_loop.create_proxy();
-        workbench.load_waveforms(move || {
-            let _ = proxy.send_event(UserEvent::Wake);
-        });
-    }
     let mut shell = Shell {
         surface: None,
         ui: Ui::new(TextSystem::with_system_fonts()),
@@ -321,6 +336,7 @@ pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
         fill: 0,
         buffer_size: (0, 0),
         cursor: CursorIcon::Default,
+        title: String::new(),
         dirty: true,
         started: Instant::now(),
         last_input: Instant::now(),

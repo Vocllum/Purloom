@@ -19,6 +19,7 @@ use purloom_gfx::Rect;
 use crate::timeline::ruler;
 use crate::{Ui, WidgetId};
 
+pub use headers::{gain_text, header_name_rect, pan_text};
 pub use layout::{arrangement_layout, ArrangementLayout};
 pub use model::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipEdge, ClipLook,
@@ -55,6 +56,7 @@ impl Ui {
             headers: Vec::new(),
             overlaps: overlaps.pairs,
             layout,
+            opened: Vec::new(),
         };
         let empty = view.tracks.is_empty();
         let marks = ruler(view.viewport, f64::from(frame.area.width), &view.meters);
@@ -69,9 +71,9 @@ impl Ui {
         if !empty {
             clips::draw(self, &frame, &overlaps, &mut output, &mut shown);
         }
-        output
-            .actions
-            .extend(gesture::run(self, &frame, state, shown));
+        let (picked, opened) = gesture::run(self, &frame, state, shown);
+        output.actions.extend(picked);
+        output.opened = opened;
         output.actions.extend(loops::run(self, &frame, state));
         if !empty {
             let marquee = state.press.as_ref().and_then(|press| press.marquee(&frame));

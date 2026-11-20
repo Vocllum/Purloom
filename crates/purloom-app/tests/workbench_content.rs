@@ -2,6 +2,7 @@ mod workbench_common;
 
 use std::fs;
 use std::sync::mpsc;
+use std::time::Instant;
 
 use purloom_app::{open_content, open_workbench, parse_window_args, sample_chain, Content};
 use purloom_app::{PyramidState, Workbench, WorkbenchError};
@@ -29,16 +30,22 @@ fn draw_once(content: &mut Content) {
 }
 
 #[test]
-fn without_a_folder_the_window_shows_the_device_chain_with_or_without_the_flag() {
-    for tokens in [&[][..], &["--device-chain"][..]] {
-        let mut content = open(tokens).ok().unwrap();
-        assert!(matches!(content, Content::DeviceChain(_)));
-        assert_eq!(
-            (content.title().as_str(), content.loading()),
-            ("Purloom Studio", false)
-        );
-        draw_once(&mut content);
-    }
+fn without_a_folder_the_window_opens_the_start_page_and_the_flag_keeps_the_device_chain() {
+    let mut content = open(&[]).ok().unwrap();
+    assert!(matches!(content, Content::Workbench(_)));
+    assert_eq!(
+        (content.title().as_str(), content.loading()),
+        ("Purloom Studio", false)
+    );
+    assert!(!workbench_of(&mut content).studio().is_open());
+    draw_once(&mut content);
+    let mut chain = open(&["--device-chain"]).ok().unwrap();
+    assert!(matches!(chain, Content::DeviceChain(_)));
+    assert_eq!(
+        (chain.title().as_str(), chain.loading()),
+        ("Purloom Studio", false)
+    );
+    draw_once(&mut chain);
 }
 
 #[test]
@@ -53,7 +60,7 @@ fn the_device_chain_applies_the_actions_of_its_frame_to_its_view() {
         Event::PointerPressed { at, modifiers },
         Event::PointerReleased { at },
     ];
-    let mut content = open(&[]).ok().unwrap();
+    let mut content = open(&["--device-chain"]).ok().unwrap();
     ui.begin_frame(1_440, 800, 0.5, &click);
     content.draw(&mut ui, area, &click);
     let _ = ui.end_frame();
@@ -63,21 +70,52 @@ fn the_device_chain_applies_the_actions_of_its_frame_to_its_view() {
     assert_ne!(view.devices[0].enabled, sample_chain().devices[0].enabled);
 }
 
+fn settle(content: &mut Content) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut now = 0.0;
+    while !workbench_of(content).studio().is_open() {
+        assert!(Instant::now() < deadline, "the project never opened");
+        now += 0.1;
+        content.poll(now);
+        std::thread::yield_now();
+    }
+}
+
 #[test]
-fn a_folder_opens_the_workbench_titled_by_it_and_loading_follows_the_waveforms() {
+fn a_folder_opens_in_the_background_and_the_title_and_loading_follow_it() {
     let scratch = Scratch::sample("content");
     let folder = scratch.path().to_string_lossy().into_owned();
     let mut content = open(&[&folder]).ok().unwrap();
     let name = scratch.path().file_name().unwrap().to_string_lossy();
+    assert_eq!(content.title(), "Purloom Studio");
+    settle(&mut content);
     assert_eq!(content.title(), format!("Purloom Studio - {name}"));
-    assert!(!content.loading());
     draw_once(&mut content);
     assert!(workbench_of(&mut content).view_state().fitted);
+    workbench_of(&mut content).wait_waveforms();
+    content.poll(10.0);
+    assert!(!content.loading());
     workbench_of(&mut content).load_waveforms(|| {});
     assert!(content.loading());
     assert_eq!(workbench_of(&mut content).pending_waveforms(), 6);
     workbench_of(&mut content).wait_waveforms();
     assert!(!content.loading());
+}
+
+#[test]
+fn a_folder_that_is_missing_or_holds_no_project_is_refused_before_the_window_exists() {
+    let scratch = Scratch::new("refused");
+    let missing = scratch.path().to_string_lossy().into_owned();
+    let error = open(&[&missing]).err().unwrap();
+    assert!(error.to_string().ends_with("no such folder"), "{error}");
+    fs::create_dir_all(scratch.path()).unwrap();
+    let error = open(&[&missing]).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .ends_with("no project.purloom in the folder"),
+        "{error}"
+    );
 }
 
 #[test]

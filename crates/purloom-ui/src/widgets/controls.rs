@@ -1,0 +1,231 @@
+use purloom_gfx::{Color, Command, Point, Rect};
+
+use super::{meter_fraction, raised, snapped, Align, Response, METER_CEILING_DB};
+use crate::layout::{inset, row, tidy, Size};
+use crate::theme::{
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, HIGHLIGHT, RADIUS_CONTROL,
+    RADIUS_MARK, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SURFACE_ACTIVE, SURFACE_HOVER,
+    SURFACE_PANEL, TEXT_12, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_INSTRUMENTS,
+};
+use crate::{TextStyle, Ui, WidgetId};
+
+const INDETERMINATE_WIDTH: f32 = 0.28;
+const INDETERMINATE_SECONDS: f64 = 1.4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Plain,
+    Primary,
+}
+
+impl Ui {
+    pub fn action_button(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        label: &str,
+        kind: ButtonKind,
+        enabled: bool,
+    ) -> Response {
+        let rect = tidy(rect);
+        if !enabled {
+            let shape = snapped(rect);
+            let scene = self.scene();
+            scene.push(Command::Rect {
+                rect: shape,
+                radius: RADIUS_CONTROL,
+                color: SURFACE_PANEL,
+            });
+            scene.push(Command::Outline {
+                rect: shape,
+                radius: RADIUS_CONTROL,
+                width: 1.0,
+                color: BORDER_SUBTLE,
+            });
+            self.label(
+                inset(shape, 10.0, 0.0),
+                label,
+                TEXT_12.medium(),
+                TEXT_DISABLED,
+                Align::Center,
+            );
+            return Response::default();
+        }
+        let interaction = self.interact(id, rect);
+        let (hover, press) = self.feedback(id, &interaction);
+        let shape = snapped(rect);
+        let (top, bottom, ink) = match kind {
+            ButtonKind::Plain => {
+                let shade = |color: Color| {
+                    color
+                        .mix(SURFACE_HOVER, hover)
+                        .mix(SURFACE_ACTIVE, 0.7 * press)
+                };
+                (shade(RAISED_TOP), shade(RAISED_BOTTOM), TEXT_PRIMARY)
+            }
+            ButtonKind::Primary => {
+                let lit = |color: Color| {
+                    color
+                        .mix(HIGHLIGHT, 0.14 * hover)
+                        .mix(TEXT_PRIMARY, 0.25 * press)
+                };
+                (
+                    lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.14)),
+                    lit(ACCENT_SELECTION),
+                    HIGHLIGHT,
+                )
+            }
+        };
+        raised(self.scene(), shape, top, bottom);
+        let content = Rect::new(shape.x, shape.y + press.round(), shape.width, shape.height);
+        self.label(
+            inset(content, 10.0, 0.0),
+            label,
+            TEXT_12.medium(),
+            ink,
+            Align::Center,
+        );
+        Response::from(interaction)
+    }
+
+    pub fn segmented(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        labels: &[&str],
+        selected: usize,
+    ) -> Option<usize> {
+        let rect = tidy(rect);
+        if labels.is_empty() {
+            return None;
+        }
+        let track = snapped(rect);
+        self.scene().push(Command::Rect {
+            rect: track,
+            radius: RADIUS_CONTROL,
+            color: SHELL_INSET,
+        });
+        let cells = row(track, &vec![Size::Fill(1.0); labels.len()], 0.0);
+        let mut chosen = None;
+        for (index, (cell, label)) in cells.iter().zip(labels).enumerate() {
+            let hit = self.interact(id.child(index as u64), *cell);
+            if hit.clicked && index != selected {
+                chosen = Some(index);
+            }
+            let shown = index == selected;
+            let face = inset(*cell, 2.0, 2.0);
+            if shown {
+                raised(self.scene(), face, RAISED_TOP, RAISED_BOTTOM);
+            } else if hit.hovered {
+                self.scene().push(Command::Rect {
+                    rect: face,
+                    radius: RADIUS_CONTROL - 1.0,
+                    color: SURFACE_HOVER.with_alpha(0.7),
+                });
+            }
+            let (style, ink) = if shown {
+                (TEXT_12.medium(), TEXT_PRIMARY)
+            } else {
+                (TEXT_12, TEXT_SECONDARY)
+            };
+            self.label(inset(*cell, 6.0, 0.0), label, style, ink, Align::Center);
+        }
+        chosen
+    }
+
+    pub fn progress_bar(&mut self, rect: Rect, fraction: Option<f32>) {
+        let track = snapped(rect);
+        if track.width <= 0.0 || track.height <= 0.0 {
+            return;
+        }
+        let seconds = self.now();
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect: track,
+            radius: RADIUS_MARK,
+            color: SHELL_INSET,
+        });
+        let (from, width) = match fraction {
+            Some(done) => {
+                let done = if done.is_nan() { 0.0 } else { done };
+                (0.0, done.clamp(0.0, 1.0) * track.width)
+            }
+            None => {
+                let block = INDETERMINATE_WIDTH * track.width;
+                let phase = (seconds / INDETERMINATE_SECONDS).rem_euclid(1.0) as f32;
+                (phase * (track.width + block) - block, block)
+            }
+        };
+        let left = from.max(0.0);
+        let right = (from + width).min(track.width);
+        if right > left {
+            scene.push(Command::Rect {
+                rect: Rect::new(track.x + left, track.y, right - left, track.height),
+                radius: RADIUS_MARK,
+                color: ACCENT_SELECTION,
+            });
+        }
+    }
+
+    pub fn hmeter(&mut self, rect: Rect, levels_db: [f32; 2]) {
+        let rect = snapped(rect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let bar = ((rect.height - 2.0) / 2.0).floor().max(1.0);
+        let scene = self.scene();
+        for (channel, level) in levels_db.into_iter().enumerate() {
+            let y = rect.y + channel as f32 * (bar + 2.0);
+            let track = Rect::new(rect.x, y, rect.width, bar);
+            scene.push(Command::Rect {
+                rect: track,
+                radius: 1.0,
+                color: SHELL_INSET,
+            });
+            let mut drawn = 0.0;
+            for (until_db, color) in [
+                (-6.0, TRACK_INSTRUMENTS),
+                (0.0, ACCENT_PLAYHEAD),
+                (METER_CEILING_DB, ACCENT_RECORD),
+            ] {
+                let reach = meter_fraction(level.min(until_db));
+                if reach > drawn {
+                    scene.push(Command::Rect {
+                        rect: Rect::new(
+                            track.x + drawn * track.width,
+                            track.y,
+                            (reach - drawn) * track.width,
+                            track.height,
+                        ),
+                        radius: 0.0,
+                        color,
+                    });
+                    drawn = reach;
+                }
+            }
+        }
+    }
+
+    pub fn paragraph(&mut self, rect: Rect, text: &str, style: TextStyle, color: Color) {
+        let rect = tidy(rect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        self.push_clip(rect);
+        let (scene, system) = self.parts();
+        let layout = system.layout(text, style, Some(rect.width));
+        system.draw(
+            scene,
+            &layout,
+            Point::new(rect.x.round(), rect.y.round()),
+            color,
+        );
+        self.pop_clip();
+    }
+
+    pub fn paragraph_height(&mut self, width: f32, text: &str, style: TextStyle) -> f32 {
+        self.text()
+            .layout(text, style, Some(width.max(1.0)))
+            .height()
+    }
+}

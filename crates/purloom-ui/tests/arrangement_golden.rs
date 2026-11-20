@@ -108,7 +108,7 @@ fn six_tracks() -> ArrangementView {
     let mut chosen = clip(2, 1, 3_600, 9_200);
     chosen.selected = true;
     data.clips = vec![
-        with_wave(clip(1, 0, 800, 6_800), 1),
+        clip(1, 0, 800, 6_800),
         chosen,
         clip(3, 2, 0, 4_400),
         ClipView {
@@ -116,7 +116,7 @@ fn six_tracks() -> ArrangementView {
             ..clip(4, 3, 5_200, 10_400)
         },
         clip(5, 4, 1_200, 12_000),
-        with_wave(clip(6, 5, 6_000, 14_800), 4),
+        clip(6, 5, 6_000, 14_800),
     ];
     data.loop_range = Some((3_840, 11_520));
     data.playhead = Some(5_800);
@@ -132,6 +132,7 @@ fn compact() -> ArrangementView {
     let mut data = six_tracks();
     data.tracks.truncate(3);
     data.clips.truncate(3);
+    data.clips[0] = with_wave(data.clips[0].clone(), 1);
     data
 }
 
@@ -162,10 +163,10 @@ fn overlap() -> ArrangementView {
 #[test]
 fn the_six_snapshots_match_their_references() {
     let shots = [
-        ("empty_project", slow(0), 800, 300, 1.0),
+        ("empty_project", slow(0), 640, 240, 1.0),
         ("six_tracks", six_tracks(), 520, 482, 1.0),
         ("small_window", compact(), 640, 400, 1.0),
-        ("scale_two", compact(), 800, 480, 2.0),
+        ("scale_two", compact(), 600, 440, 2.0),
         ("missing_asset", missing_asset(), 560, 240, 1.0),
         ("overlap", overlap(), 560, 240, 1.0),
     ];

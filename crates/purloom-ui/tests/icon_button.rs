@@ -36,7 +36,12 @@ fn show(area: Rect, icon: Icon, pressed: bool) -> (Rect, Vec<Command>) {
     let Command::Gradient { rect, .. } = &rig.commands[at] else {
         unreachable!()
     };
-    (*rect, rig.commands[at + 1..].to_vec())
+    let border = rig.commands[at..]
+        .iter()
+        .position(|command| matches!(command, Command::Outline { .. }))
+        .expect("the hairline border")
+        + at;
+    (*rect, rig.commands[border + 1..].to_vec())
 }
 
 fn line(from: (f32, f32), to: (f32, f32)) -> Command {

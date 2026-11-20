@@ -200,7 +200,7 @@ pub fn render_workbench(workbench: &mut Workbench, width: u32, height: u32, scal
     ui.set_scale(scale);
     ui.begin_frame(width, height, 0.0, &[]);
     let area = Rect::new(0.0, 0.0, width as f32, height as f32);
-    workbench.draw(&mut ui, area, &[]);
+    workbench.frame(&mut ui, area, &[]);
     ui.end_frame()
 }
 

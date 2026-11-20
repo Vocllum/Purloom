@@ -84,10 +84,19 @@ pub enum Command {
         points: Vec<RibbonPoint>,
         color: Color,
     },
+    Polygon {
+        points: Vec<Point>,
+        color: Color,
+    },
     /// Coverage mask tinted with `color`; position and size are device pixels, unaffected by scale.
     Mask {
         x: i32,
         y: i32,
+        mask: Arc<Mask>,
+        color: Color,
+    },
+    Tile {
+        rect: Rect,
         mask: Arc<Mask>,
         color: Color,
     },
