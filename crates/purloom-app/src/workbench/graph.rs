@@ -1,10 +1,10 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use purloom_core::{
     Addr, AssetId, AssetStatus, Binding, Command, Device, DeviceId, End, Exposed, Panel, ParamKey,
-    PortDir, PortDomain, Suite, WireId,
+    PortDir, PortDomain, Suite, WireId, MAX_NESTING,
 };
 use purloom_devices::{Dir, Domain};
 use purloom_ui::views::{
@@ -16,6 +16,7 @@ use purloom_ui::MenuItem;
 use super::devices::{control_view, device_name};
 use super::names::{asset_name, display_text};
 use super::panel_grid::{self, Cell, Goal, Refusal, Stored};
+use crate::lifecycle::Generation;
 use crate::studio::{BrowserId, Studio};
 
 const MAX_PASSES: usize = 64;
@@ -25,6 +26,12 @@ pub(super) enum Slot {
     Source,
     Node(DeviceId),
     Sink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SampleRef {
+    pub(super) device: DeviceId,
+    pub(super) key: ParamKey,
 }
 
 #[derive(Clone, Debug)]
@@ -47,9 +54,13 @@ pub(super) struct GraphModel {
     wire_ids: Vec<WireId>,
     choices: Vec<Option<Choice>>,
     params: Vec<Option<Addr>>,
-    sample_slots: Vec<ParamKey>,
+    sample_slots: Vec<SampleRef>,
+    sample_node: Option<DeviceId>,
+    generation: Generation,
+    session: u64,
     pub(super) assets: Vec<MenuItem>,
     asset_ids: Vec<AssetId>,
+    asset_digest: u64,
 }
 
 #[derive(Default)]
@@ -211,7 +222,12 @@ fn node_controls(studio: &Studio, outer: &Suite, device: &Device) -> Vec<(Addr, 
 }
 
 impl GraphModel {
-    pub(super) fn build(studio: &Studio, owner: &Device, selection: &Selection) -> Option<Self> {
+    pub(super) fn build(
+        studio: &Studio,
+        owner: &Device,
+        selection: &Selection,
+        session: u64,
+    ) -> Option<Self> {
         let suite = owner.inner.as_deref()?;
         let (sources, sinks) = boundary(suite);
         let mut slots = Vec::new();
@@ -403,8 +419,12 @@ impl GraphModel {
             choices: Vec::new(),
             params: Vec::new(),
             sample_slots: Vec::new(),
+            sample_node: None,
+            generation: studio.generation(),
+            session,
             assets: Vec::new(),
             asset_ids: Vec::new(),
+            asset_digest: 0,
         };
         model.assets(studio);
         model.inspect(studio, owner, suite, selection);
@@ -441,6 +461,7 @@ impl GraphModel {
             };
             self.params = Vec::new();
             self.sample_slots = Vec::new();
+            self.sample_node = None;
             return;
         }
         let node = selection
@@ -456,6 +477,7 @@ impl GraphModel {
             };
             self.params = Vec::new();
             self.sample_slots = Vec::new();
+            self.sample_node = None;
             return;
         };
         let mut controls = Vec::new();
@@ -470,8 +492,13 @@ impl GraphModel {
             });
             params.push(Some(addr));
         }
-        let (samples, slots) = sample_slots(studio, node);
-        self.sample_slots = slots;
+        let found = sample_slots(studio, node);
+        let samples = found
+            .iter()
+            .map(|slot| slot.view(studio, self.identity(owner.id, &slot.target())))
+            .collect();
+        self.sample_slots = found.iter().map(Found::target).collect();
+        self.sample_node = Some(node.id);
         self.inspector = Inspector {
             title: device_name(node),
             samples,
@@ -553,14 +580,45 @@ impl GraphModel {
             })
             .collect();
         self.asset_ids = found.into_iter().map(|(_, id, _)| id).collect();
+        let mut hasher = DefaultHasher::new();
+        self.asset_ids.hash(&mut hasher);
+        self.asset_digest = hasher.finish();
     }
 
     pub(super) fn asset_id(&self, index: usize) -> Option<AssetId> {
         self.asset_ids.get(index).copied()
     }
 
-    pub(super) fn sample_slot(&self, index: usize) -> Option<ParamKey> {
-        self.sample_slots.get(index).cloned()
+    fn identity(&self, owner: DeviceId, target: &SampleRef) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.generation.hash(&mut hasher);
+        self.session.hash(&mut hasher);
+        owner.hash(&mut hasher);
+        target.hash(&mut hasher);
+        self.asset_digest.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(super) fn live_slot(
+        &self,
+        studio: &Studio,
+        selected: Option<DeviceId>,
+        index: usize,
+    ) -> Option<SampleRef> {
+        let shown = self.sample_slots.get(index)?;
+        let node = selected.filter(|node| self.sample_node == Some(*node))?;
+        let device = studio.project().device(node)?;
+        let current = sample_slots(studio, device);
+        let unchanged = self.generation == studio.generation()
+            && current.get(index).map(Found::target).as_ref() == Some(shown);
+        unchanged.then(|| shown.clone())
+    }
+
+    pub(super) fn sole_slot(&self, selected: DeviceId) -> Option<SampleRef> {
+        match self.sample_slots.as_slice() {
+            [only] if self.sample_node == Some(selected) => Some(only.clone()),
+            _ => None,
+        }
     }
 
     pub(super) fn param(&self, control: usize) -> Option<Addr> {
@@ -621,33 +679,99 @@ fn unique_key(suite: &Suite, wanted: &ParamKey) -> ParamKey {
         .unwrap_or_else(|| wanted.clone())
 }
 
-fn sample_slots(studio: &Studio, node: &Device) -> (Vec<SampleSlot>, Vec<ParamKey>) {
-    let Some(module) = studio.graph_module(node.kind.as_str(), node.module_version) else {
-        return (Vec::new(), Vec::new());
+struct Found<'a> {
+    device: &'a Device,
+    key: ParamKey,
+    label: String,
+}
+
+impl Found<'_> {
+    fn target(&self) -> SampleRef {
+        SampleRef {
+            device: self.device.id,
+            key: self.key.clone(),
+        }
+    }
+
+    fn view(&self, studio: &Studio, identity: u64) -> SampleSlot {
+        let bound = self.device.assets.get(&self.key);
+        let file = bound
+            .and_then(|id| studio.project().assets().get(id))
+            .map(|asset| asset_name(&asset.rel_path));
+        let missing = bound.is_some_and(|id| {
+            !studio
+                .statuses()
+                .get(id)
+                .is_some_and(|status| matches!(status, AssetStatus::Ok))
+        });
+        SampleSlot {
+            label: self.label.clone(),
+            file,
+            missing,
+            identity,
+        }
+    }
+}
+
+fn gather<'a>(
+    studio: &Studio,
+    device: &'a Device,
+    path: &mut Vec<String>,
+    found: &mut Vec<Found<'a>>,
+) {
+    if let Some(suite) = device.inner.as_deref() {
+        if path.len() >= MAX_NESTING {
+            return;
+        }
+        for child in &suite.nodes {
+            let nested = child.inner.is_some();
+            if nested {
+                path.push(device_name(child));
+            }
+            gather(studio, child, path, found);
+            if nested {
+                path.pop();
+            }
+        }
+        return;
+    }
+    let Some(module) = studio.graph_module(device.kind.as_str(), device.module_version) else {
+        return;
     };
-    module
-        .asset_slots
-        .iter()
-        .filter_map(|name| {
-            let key = ParamKey::new(*name).ok()?;
-            let bound = node.assets.get(&key);
-            let file = bound
-                .and_then(|id| studio.project().assets().get(id))
-                .map(|asset| asset_name(&asset.rel_path));
-            let missing = bound.is_some_and(|id| {
-                !studio
-                    .statuses()
-                    .get(id)
-                    .is_some_and(|status| matches!(status, AssetStatus::Ok))
-            });
-            let shown = SampleSlot {
-                label: display_text(name),
-                file,
-                missing,
-            };
-            Some((shown, key))
-        })
-        .unzip()
+    for name in module.asset_slots {
+        let Ok(key) = ParamKey::new(*name) else {
+            continue;
+        };
+        let mut parts = path.clone();
+        parts.push(display_text(name));
+        found.push(Found {
+            device,
+            key,
+            label: parts.join(" / "),
+        });
+    }
+}
+
+fn number_repeats(found: &mut [Found<'_>]) {
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for slot in found.iter() {
+        *totals.entry(slot.label.clone()).or_default() += 1;
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for slot in found.iter_mut() {
+        if totals[&slot.label] > 1 {
+            let count = seen.entry(slot.label.clone()).or_default();
+            *count += 1;
+            slot.label = format!("{} {count}", slot.label);
+        }
+    }
+}
+
+fn sample_slots<'a>(studio: &Studio, node: &'a Device) -> Vec<Found<'a>> {
+    let mut found = Vec::new();
+    gather(studio, node, &mut Vec::new(), &mut found);
+    number_repeats(&mut found);
+    found
 }
 
 pub(super) fn expose(

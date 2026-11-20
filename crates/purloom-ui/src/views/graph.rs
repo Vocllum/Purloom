@@ -105,6 +105,7 @@ pub struct SampleSlot {
     pub label: String,
     pub file: Option<String>,
     pub missing: bool,
+    pub identity: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -196,6 +197,7 @@ pub struct GraphState {
     add: MenuState,
     assets: MenuState,
     asset_slot: usize,
+    asset_identity: u64,
     grip: Option<Grip>,
     amount_held: bool,
     epoch: u64,
@@ -210,6 +212,7 @@ impl GraphState {
         self.grip = None;
         self.amount_held = false;
         self.discard = false;
+        self.asset_identity = 0;
     }
 
     pub fn holding(&self) -> bool {
@@ -748,6 +751,15 @@ impl Ui {
         state: &mut GraphState,
         actions: &mut Vec<GraphAction>,
     ) {
+        let held = view
+            .inspector
+            .samples
+            .get(state.asset_slot)
+            .map(|row| row.identity);
+        if state.assets.open && held != Some(state.asset_identity) {
+            state.assets.open = false;
+            self.menu(ASSET_MENU, view.assets, &mut state.assets);
+        }
         let inner = inset(rect, SPACE_3, 0.0);
         self.scene().push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
@@ -878,6 +890,7 @@ impl Ui {
         let (rows, rest) = split_top(body, height);
         self.push_clip(rows);
         for (index, sample) in samples.iter().enumerate() {
+            let button = |base: u64| GRAPH.child(base + index as u64).child(sample.identity);
             let row = Rect::new(
                 rows.x,
                 rows.y + index as f32 * SAMPLE_ROW,
@@ -913,7 +926,7 @@ impl Ui {
             let project = cell(0.0);
             if self
                 .action_button(
-                    GRAPH.child(USE + index as u64),
+                    button(USE),
                     project,
                     "Project...",
                     ButtonKind::Plain,
@@ -924,22 +937,17 @@ impl Ui {
                 state.assets.open = true;
                 state.assets.anchor = project;
                 state.asset_slot = index;
+                state.asset_identity = sample.identity;
             }
             if self
-                .action_button(
-                    GRAPH.child(PICK + index as u64),
-                    cell(1.0),
-                    "File...",
-                    ButtonKind::Plain,
-                    true,
-                )
+                .action_button(button(PICK), cell(1.0), "File...", ButtonKind::Plain, true)
                 .clicked
             {
                 actions.push(GraphAction::PickSample(index));
             }
             if self
                 .action_button(
-                    GRAPH.child(CLEAR + index as u64),
+                    button(CLEAR),
                     cell(2.0),
                     "Clear",
                     ButtonKind::Plain,
