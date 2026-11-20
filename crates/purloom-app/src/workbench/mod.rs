@@ -27,7 +27,7 @@ use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId
 
 pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::ViewState;
-pub use view::{arrangement_view, content_of, left_meter, WaveSource};
+pub use view::{arrangement_view, content_of, export_end, left_meter, WaveSource};
 
 use chooser::{start_directory, Chooser, Chosen, Outcome, Purpose};
 use dock::dock_data;
@@ -621,24 +621,14 @@ impl Workbench {
         };
         let project = self.studio.project();
         let rate = self.studio.audio().and_then(|status| status.rate);
-        let empty = project.clips().is_empty();
+        let end = export_end(project);
         let seconds = rate.and_then(|rate| {
-            let end = self.content_end()?;
             let map = project.tempo_map().at_rate(rate).ok()?;
-            let frames = map.frame_at(end);
+            let frames = map.frame_at(end?);
             Some(frames as f64 / f64::from(rate))
         });
-        let draft = ExportDraft::new(&folder, rate, seconds, empty);
+        let draft = ExportDraft::new(&folder, rate, seconds, end.is_none());
         self.overlays.push(Overlay::Export(Box::new(draft)));
-    }
-
-    fn content_end(&self) -> Option<Tick> {
-        let project = self.studio.project();
-        project
-            .clips()
-            .keys()
-            .filter_map(|id| project.clip_end(*id))
-            .max()
     }
 
     fn open_context(&mut self, target: ContextTarget, at: Point) {

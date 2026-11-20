@@ -80,7 +80,7 @@ pub use wav::encode_wav;
 pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 pub use workbench::{
-    arrangement_view, asset_name, content_of, display_text, left_meter, open_workbench,
+    arrangement_view, asset_name, content_of, display_text, export_end, left_meter, open_workbench,
     open_workbench_for_snapshot, track_color, window_title, Dialog, FrameOutput, ViewState,
     WaveSource, Workbench, WorkbenchError,
 };

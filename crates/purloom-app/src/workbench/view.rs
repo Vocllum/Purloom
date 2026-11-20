@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use purloom_core::{AssetId, AssetStatus, Clip, Meter, Project, RateMap, Tick};
+use purloom_core::{AssetId, AssetStatus, Clip, Meter, NoteClip, Project, RateMap, Tick};
 use purloom_ui::timeline::Viewport;
 use purloom_ui::views::{ArrangementView, ClipLook, ClipView, TrackView, WaveLook};
 use purloom_ui::waveform::{clip_columns, ClipSpan, ColumnCache};
@@ -14,12 +14,34 @@ pub trait WaveSource {
     fn cache(&mut self) -> &mut ColumnCache;
 }
 
-fn project_end(project: &Project) -> Tick {
-    let ends = project
+fn note_clip_end(clip: &NoteClip) -> Tick {
+    Tick(clip.start.0.saturating_add(clip.length.0))
+}
+
+fn audio_ends(project: &Project) -> impl Iterator<Item = Tick> + '_ {
+    project
         .clips()
         .keys()
-        .filter_map(|id| project.clip_end(*id));
-    ends.max().unwrap_or(Tick::ZERO)
+        .filter_map(|id| project.clip_end(*id))
+}
+
+fn project_end(project: &Project) -> Tick {
+    let notes = project.note_clips().values().map(note_clip_end);
+    audio_ends(project).chain(notes).max().unwrap_or(Tick::ZERO)
+}
+
+pub fn export_end(project: &Project) -> Option<Tick> {
+    let sounding = |clip: &&NoteClip| {
+        clip.notes()
+            .first()
+            .is_some_and(|note| note.start < clip.length)
+    };
+    let notes = project
+        .note_clips()
+        .values()
+        .filter(sounding)
+        .map(note_clip_end);
+    audio_ends(project).chain(notes).max()
 }
 
 pub fn content_of(project: &Project) -> f64 {

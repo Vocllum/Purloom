@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use crate::lifecycle_support::{wav, Temp};
 use crate::studio_e2e_support::device::{factory, Devices, MS};
 use purloom_app::studio::{PlaybackFactory, Services};
-use purloom_app::{Content, Dialog, Workbench};
-use purloom_audio_io::OutputFormat;
-use purloom_core::ClipId;
+use purloom_app::{Applied, Content, Dialog, Workbench};
+use purloom_audio_io::{OutputFormat, WavReader};
+use purloom_core::{ClipId, Command, DeviceId, ModuleKind, NewNote, Tick, TrackId, SUITE_KIND};
+use purloom_engine::factory_def;
 use purloom_gfx::{rasterize, Point};
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 
@@ -233,4 +234,90 @@ impl Window {
 
 pub fn path_in(window: &Window, name: &str) -> PathBuf {
     window.temp.join(name)
+}
+
+pub fn note(start: i64, length: i64, key: u8) -> NewNote {
+    NewNote {
+        start: Tick(start),
+        length: Tick(length),
+        key,
+        velocity: 100,
+    }
+}
+
+pub fn read_wav(path: &std::path::Path) -> Vec<f32> {
+    let mut reader = WavReader::new(fs::File::open(path).unwrap()).unwrap();
+    let (mut samples, mut block) = (Vec::new(), [0.0_f32; 1024]);
+    loop {
+        let frames = reader.read_frames(&mut block).unwrap();
+        if frames == 0 {
+            return samples;
+        }
+        samples.extend_from_slice(&block[..frames * 2]);
+    }
+}
+
+impl Window {
+    pub fn edit(&mut self, command: Command) -> Applied {
+        let applied = self.wb().commit(command);
+        assert!(applied.changed && applied.message.is_none(), "{applied:?}");
+        self.frame(&[]);
+        applied
+    }
+
+    pub fn add_track(&mut self, name: &str) -> TrackId {
+        let add = Command::AddTrack {
+            name: name.to_owned(),
+        };
+        TrackId(self.edit(add).changes.created[0])
+    }
+
+    pub fn add_synth(&mut self, track: TrackId) -> DeviceId {
+        let def = factory_def("purloom.basic-synth", 1).unwrap().unwrap();
+        let insert = Command::AddSuiteDevice {
+            track,
+            position: 0,
+            kind: ModuleKind::new(SUITE_KIND).unwrap(),
+            module_version: def.suite_version,
+            params: Default::default(),
+            inner: def.suite,
+        };
+        DeviceId(self.edit(insert).changes.created[0])
+    }
+
+    pub fn add_phrase(
+        &mut self,
+        track: TrackId,
+        start: i64,
+        length: i64,
+        notes: Vec<NewNote>,
+    ) -> ClipId {
+        let add = Command::AddNoteClip {
+            track,
+            start: Tick(start),
+            length: Tick(length),
+        };
+        let clip = ClipId(self.edit(add).changes.created[0]);
+        self.edit(Command::AddNotes { clip, notes });
+        clip
+    }
+
+    pub fn export_through_the_file_menu(&mut self) -> Dialog {
+        self.menu_item(24.0, 156.0);
+        self.wb().dialog()
+    }
+
+    pub fn finish_export(&mut self) -> (String, Vec<String>) {
+        self.plain(Key::Enter);
+        self.settle();
+        let deadline = Instant::now() + WATCHDOG;
+        while self.wb().dialog() != Dialog::Report {
+            self.poll();
+            self.frame(&[]);
+            assert!(Instant::now() < deadline, "the export never finished");
+            thread::yield_now();
+        }
+        let (title, lines) = self.wb().report().expect("a report");
+        (title.to_owned(), lines.to_vec())
+    }
 }

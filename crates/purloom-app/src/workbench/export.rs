@@ -136,7 +136,7 @@ impl ExportDraft {
             ..
         } = self;
         let shown = if *empty {
-            Some("There is nothing to export yet. Import audio first.")
+            Some("There is nothing to export yet. Import audio or write notes first.")
         } else {
             problem.as_deref()
         };
