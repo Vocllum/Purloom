@@ -747,11 +747,34 @@ fn connect_does_not_reject_old_faults_on_the_track_or_change_open_and_export() {
         .any(|text| text.contains("too many wires")));
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
 
+    reopened.settle();
+    let device = reopened.device();
+    let plan_version = device.live.borrow().stats().plan_version;
+    let edits = reopened.studio.edits();
+    let history = reopened.studio.history();
+    let before = (
+        history.undo_len(),
+        history.redo_len(),
+        history.approx_bytes(),
+    );
     let refused = reopened
         .studio
         .commit(wire(pin(second, "out"), pin(first, "b")));
     assert!(!refused.changed && refused.message.unwrap().contains("cycle"));
     assert_eq!(reopened.studio.project(), &old);
+    assert_eq!(reopened.studio.edits(), edits);
+    let history = reopened.studio.history();
+    assert_eq!(
+        (
+            history.undo_len(),
+            history.redo_len(),
+            history.approx_bytes()
+        ),
+        before
+    );
+    reopened.settle();
+    assert_eq!(device.live.borrow().stats().plan_version, plan_version);
+    assert_phrase(&play(&mut reopened));
     edit(
         &mut reopened.studio,
         wire(pin(spare, "out"), pin(sink, "b")),
