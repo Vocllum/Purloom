@@ -6,7 +6,10 @@ use crate::theme::{
     BASELINE_ALPHA, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
     SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_MIX,
 };
-use crate::views::{NoteAction, NotesOutput, NotesState, NotesView, WaveLook};
+use crate::views::{
+    DeviceAction, DevicesState, DevicesView, NoteAction, NotesOutput, NotesState, NotesView,
+    WaveLook,
+};
 use crate::{Align, Icon, Ui, WidgetId};
 
 const DOCK: WidgetId = WidgetId::new("shell.dock");
@@ -39,6 +42,7 @@ pub struct AudioBody<'a> {
 pub enum DockBody<'a> {
     Audio(AudioBody<'a>),
     Notes(NotesView<'a>),
+    Devices(DevicesView<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +59,7 @@ pub enum DockAction {
     Close,
     Expand,
     Notes(NoteAction),
+    Devices(DeviceAction),
 }
 
 fn unit(value: f32) -> f32 {
@@ -71,6 +76,7 @@ impl Ui {
         rect: Rect,
         view: &DockView,
         notes: &mut NotesState,
+        devices: &mut DevicesState,
     ) -> (Vec<DockAction>, Option<NotesOutput>) {
         let rect = tidy(rect);
         let mut actions = Vec::new();
@@ -109,6 +115,10 @@ impl Ui {
                 let moves = std::mem::take(&mut output.actions);
                 actions.extend(moves.into_iter().map(DockAction::Notes));
                 shown = Some(output);
+            }
+            DockBody::Devices(chain) => {
+                let moves = self.devices_panel(below, &chain, devices);
+                actions.extend(moves.into_iter().map(DockAction::Devices));
             }
         }
         self.pop_clip();

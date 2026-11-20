@@ -1,5 +1,6 @@
 mod arrangement;
 mod device_chain;
+mod devices;
 mod dialogs;
 mod notes;
 mod shell;
@@ -15,6 +16,7 @@ pub use device_chain::{
     ChainAction, ChainOutput, ChannelView, ComponentView, Control, DeviceChainView, DeviceView,
     Edit, ModulatorShape, ModulatorView, ParamView, Target,
 };
+pub use devices::{ChipView, ControlView, DeviceAction, DevicesState, DevicesView};
 pub use dialogs::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
     ExportAction, ExportState, ExportView,

@@ -1,5 +1,6 @@
 mod browser;
 mod chooser;
+mod devices;
 mod dock;
 mod export;
 mod feedback;
@@ -23,10 +24,10 @@ use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
     ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
-    ConfirmView, ContextTarget, DetailTab, DockAction, DockBody, DockView, ExportAction,
-    NoteAction, NotesView, PageView, PagesAction, PagesView, ShellAction, ShellLayout, ShellParts,
-    ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripView, Tone,
-    TransportAction, TransportView,
+    ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView, DockAction, DockBody,
+    DockView, ExportAction, NoteAction, NotesView, PageView, PagesAction, PagesView, ShellAction,
+    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
+    StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -139,6 +140,9 @@ pub struct Workbench {
     context: Option<ContextMenu>,
     rename: TextField,
     dock: Option<ClipId>,
+    tab: Option<Tab>,
+    devices: devices::Devices,
+    last_track: Option<TrackId>,
     full: bool,
     browser: browser::Browser,
     note_clips: note_clips::NoteClips,
@@ -241,6 +245,9 @@ impl Workbench {
             context: None,
             rename: TextField::default(),
             dock: None,
+            tab: None,
+            devices: devices::Devices::new(),
+            last_track: None,
             full: false,
             browser: browser::Browser::default(),
             note_clips: note_clips::NoteClips::default(),
@@ -317,7 +324,42 @@ impl Workbench {
     }
 
     pub fn detail(&self) -> Option<ClipId> {
-        self.dock
+        self.dock.filter(|_| self.tab == Some(Tab::Clip))
+    }
+
+    pub fn device_controls(&self) -> Vec<(String, String, bool)> {
+        let Some(track) = self.current_track() else {
+            return Vec::new();
+        };
+        let project = self.studio.project();
+        let Some(found) = project
+            .tracks()
+            .iter()
+            .find(|candidate| candidate.id == track)
+        else {
+            return Vec::new();
+        };
+        let index = self
+            .devices
+            .active_index(project, track)
+            .unwrap_or_default();
+        let Some(device) = found.devices.get(index) else {
+            return Vec::new();
+        };
+        devices::control_addrs(&self.studio, device)
+            .into_iter()
+            .map(|(addr, label)| match addr {
+                Some(addr) => {
+                    let view = devices::control_view(&self.studio, &addr, &label);
+                    (view.label, view.display, view.available)
+                }
+                None => (label, String::new(), false),
+            })
+            .collect()
+    }
+
+    pub fn devices_open(&self) -> bool {
+        self.tab == Some(Tab::Devices)
     }
 
     pub fn toast_count(&self) -> usize {
@@ -505,6 +547,9 @@ impl Workbench {
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
+            self.tab = None;
+            self.devices.reset();
+            self.last_track = None;
             self.full = false;
             self.context = None;
             self.note_clips = note_clips::NoteClips::default();
@@ -736,8 +781,33 @@ impl Workbench {
     }
 
     fn dock_is_notes(&self) -> bool {
-        self.dock
-            .is_some_and(|id| self.studio.project().note_clip(id).is_some())
+        self.tab == Some(Tab::Clip)
+            && self
+                .dock
+                .is_some_and(|id| self.studio.project().note_clip(id).is_some())
+    }
+
+    fn current_track(&self) -> Option<TrackId> {
+        let project = self.studio.project();
+        let exists = |id: TrackId| project.tracks().iter().any(|track| track.id == id);
+        if let Some(track) = self.single_selected_track() {
+            return Some(track);
+        }
+        let clip = self
+            .single_selected_clip()
+            .or(self.dock.filter(|_| self.tab == Some(Tab::Clip)));
+        let of_clip = clip.and_then(|id| {
+            let audio = project.clips().get(&id).map(|found| found.track);
+            audio.or_else(|| project.note_clip(id).map(|found| found.track))
+        });
+        of_clip.or(self.last_track).filter(|id| exists(*id))
+    }
+
+    fn devices_action(&mut self, action: DeviceAction) {
+        let track = self.current_track();
+        let applied = self.devices.act(&mut self.studio, track, action);
+        self.touched += 1;
+        self.after(applied);
     }
 
     fn note_keys(&mut self, action: AppAction) -> Option<Applied> {
@@ -841,6 +911,7 @@ impl Workbench {
                 let project = self.studio.project();
                 if project.clips().contains_key(&id) || project.note_clip(id).is_some() {
                     self.dock = Some(id);
+                    self.tab = Some(Tab::Clip);
                     self.open_subject();
                     self.touched += 1;
                 }
@@ -851,11 +922,13 @@ impl Workbench {
             ShellAction::Browser(action) => self.browse(action, width),
             ShellAction::Dock(DockAction::Close) => {
                 self.dock = None;
+                self.tab = None;
                 self.full = false;
                 self.note_editor.close();
                 self.touched += 1;
             }
             ShellAction::Dock(DockAction::Notes(action)) => self.notes_action(action),
+            ShellAction::Dock(DockAction::Devices(action)) => self.devices_action(action),
             ShellAction::Dock(DockAction::Expand) => {
                 self.full = !self.full;
                 self.touched += 1;
@@ -867,12 +940,24 @@ impl Workbench {
     fn pages(&mut self, action: PagesAction) {
         match action {
             PagesAction::Page(_) => {}
-            PagesAction::Detail(_) => {
-                if self.dock.is_some() {
-                    self.dock = None;
+            PagesAction::Detail(index) => {
+                let wanted = if index == 0 { Tab::Clip } else { Tab::Devices };
+                if self.tab == Some(wanted) {
+                    self.tab = None;
                     self.full = false;
-                } else {
-                    self.dock = self.single_selected_clip();
+                    if wanted == Tab::Clip {
+                        self.dock = None;
+                        self.note_editor.close();
+                    }
+                } else if wanted == Tab::Clip {
+                    let clip = self.dock.or_else(|| self.single_selected_clip());
+                    if clip.is_some() {
+                        self.dock = clip;
+                        self.tab = Some(Tab::Clip);
+                        self.open_subject();
+                    }
+                } else if self.current_track().is_some() {
+                    self.tab = Some(Tab::Devices);
                 }
                 self.touched += 1;
             }
@@ -935,7 +1020,7 @@ impl Workbench {
     }
 
     fn dock_height(&self) -> f32 {
-        if self.dock_is_notes() {
+        if self.dock_is_notes() || self.tab == Some(Tab::Devices) {
             DOCK_TALL
         } else {
             DOCK_HEIGHT
@@ -957,7 +1042,7 @@ impl Workbench {
             return false;
         };
         let layout = frame.layout;
-        layout.dock.contains(at) || (self.full && self.dock.is_some() && layout.page.contains(at))
+        layout.dock.contains(at) || (self.full && self.tab.is_some() && layout.page.contains(at))
     }
 
     fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
@@ -1023,21 +1108,28 @@ impl Workbench {
         self.studio.poll_waveforms();
         self.follow();
         let open = self.studio.is_open();
-        let dock_clip = self.dock.filter(|id| {
-            let project = self.studio.project();
-            project.clips().contains_key(id) || project.note_clip(*id).is_some()
-        });
-        if dock_clip.is_none() {
+        let dock_clip = self
+            .dock
+            .filter(|_| self.tab == Some(Tab::Clip))
+            .filter(|id| {
+                let project = self.studio.project();
+                project.clips().contains_key(id) || project.note_clip(*id).is_some()
+            });
+        if self.tab == Some(Tab::Clip) && dock_clip.is_none() {
             self.dock = None;
+            self.tab = None;
             self.full = false;
             self.note_editor.close();
+        }
+        if let Some(track) = self.current_track() {
+            self.last_track = Some(track);
         }
         self.note_clips.prune(self.studio.project());
         self.note_editor.prune(self.studio.project());
         if open && self.browser.open {
             self.browser.refresh(&self.studio);
         }
-        let layout = shell_layout_for(area, self.shell_parts(open, dock_clip.is_some()));
+        let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
         let width = f64::from(arrangement_layout(layout.page).rows.width);
         self.view.fit(self.content, width);
         self.hold_playhead(width);
@@ -1099,12 +1191,13 @@ impl Workbench {
         } else {
             String::new()
         };
-        let layout = shell_layout_for(area, self.shell_parts(open, dock_clip.is_some()));
-        let full = open && dock_clip.is_some() && self.full;
+        let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
+        let full = open && self.tab.is_some() && self.full;
         let content = self.content;
         let note_dock = dock_clip
             .filter(|id| self.studio.project().note_clip(*id).is_some())
             .and_then(|id| self.note_dock(id, &layout, full));
+        let device_dock = (self.tab == Some(Tab::Devices)).then(|| self.device_dock());
         let dock = {
             let mut waves = Waves {
                 studio: &self.studio,
@@ -1146,11 +1239,18 @@ impl Workbench {
         let note = visible_note(self.feedback.current_note(self.now), audio.as_ref());
         let primary = if mac { "Cmd" } else { "Ctrl" };
         let opening = self.opening.as_deref().filter(|_| jobs.opening);
-        let details = [DetailTab {
-            label: "Clip",
-            active: dock_clip.is_some(),
-            enabled: dock_clip.is_some() || self.single_selected_clip().is_some(),
-        }];
+        let details = [
+            DetailTab {
+                label: "Clip",
+                active: self.tab == Some(Tab::Clip),
+                enabled: self.dock.is_some() || self.single_selected_clip().is_some(),
+            },
+            DetailTab {
+                label: "Devices",
+                active: self.tab == Some(Tab::Devices),
+                enabled: self.current_track().is_some(),
+            },
+        ];
         let selected_track = self.single_selected_track();
         let track_name = selected_track.and_then(|id| {
             let tracks = self.studio.project().tracks();
@@ -1192,7 +1292,22 @@ impl Workbench {
                 height: DOCK_TALL,
                 expanded: full,
             }),
-            (None, None) => None,
+            (None, None) => device_dock.as_ref().map(|data| DockView {
+                title: &data.title,
+                color: data.color,
+                body: DockBody::Devices(DevicesView {
+                    color: data.color,
+                    chain: &data.shown.chain,
+                    name: &data.shown.name,
+                    enabled: data.shown.enabled,
+                    position: data.shown.position,
+                    controls: &data.shown.controls,
+                    presets: &data.shown.presets,
+                    empty: data.shown.empty.as_deref(),
+                }),
+                height: DOCK_TALL,
+                expanded: full,
+            }),
         };
         let view = ShellView {
             strip: StripView {
@@ -1259,6 +1374,29 @@ impl Workbench {
             self.draw_rename(ui, arranged);
         }
         output
+    }
+
+    fn device_dock(&mut self) -> DeviceDock {
+        let track = self.current_track();
+        let (title, color) = track
+            .and_then(|id| {
+                let found = self
+                    .studio
+                    .project()
+                    .tracks()
+                    .iter()
+                    .find(|candidate| candidate.id == id)?;
+                Some((
+                    format!("Devices - {}", names::track_name(&found.name)),
+                    track_color(id),
+                ))
+            })
+            .unwrap_or_else(|| ("Devices".to_owned(), purloom_ui::theme::TRACK_MASTER));
+        DeviceDock {
+            title,
+            color,
+            shown: self.devices.shown(&self.studio, track),
+        }
     }
 
     fn note_dock(&mut self, id: ClipId, layout: &ShellLayout, full: bool) -> Option<NoteDock> {
@@ -1595,6 +1733,18 @@ impl Workbench {
         }
         self.overlays.push(Overlay::Export(draft));
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Clip,
+    Devices,
+}
+
+struct DeviceDock {
+    title: String,
+    color: purloom_gfx::Color,
+    shown: devices::Shown,
 }
 
 struct NoteDock {

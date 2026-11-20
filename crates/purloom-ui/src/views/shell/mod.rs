@@ -14,8 +14,8 @@ use crate::theme::{
     STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{
-    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, NotesOutput,
-    NotesState,
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, DevicesState,
+    NotesOutput, NotesState,
 };
 use crate::{Align, Ui};
 
@@ -54,6 +54,7 @@ pub struct ShellState {
     pub transport: TransportState,
     pub browser: BrowserState,
     pub notes: NotesState,
+    pub devices: DevicesState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,13 +179,14 @@ impl Ui {
                 page_output = Some(output);
             }
             PageView::Detail(detail) => {
-                let (moves, shown) = self.dock(layout.page, &detail, &mut state.notes);
+                let (moves, shown) =
+                    self.dock(layout.page, &detail, &mut state.notes, &mut state.devices);
                 actions.extend(moves.into_iter().map(ShellAction::Dock));
                 notes_output = shown;
             }
         }
         if let (Some(dock), false) = (&view.dock, parts.full) {
-            let (moves, shown) = self.dock(layout.dock, dock, &mut state.notes);
+            let (moves, shown) = self.dock(layout.dock, dock, &mut state.notes, &mut state.devices);
             actions.extend(moves.into_iter().map(ShellAction::Dock));
             notes_output = shown;
         }

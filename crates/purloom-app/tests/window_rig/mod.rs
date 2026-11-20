@@ -12,7 +12,7 @@ use purloom_app::{Applied, Content, Dialog, Workbench};
 use purloom_audio_io::{OutputFormat, WavReader};
 use purloom_core::{ClipId, Command, DeviceId, ModuleKind, NewNote, Tick, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
-use purloom_gfx::{rasterize, Point};
+use purloom_gfx::{rasterize, Point, Rect};
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 
 pub const SIZE: (u32, u32) = (1_280, 720);
@@ -333,6 +333,72 @@ impl Window {
     pub fn notes_step(&mut self) -> i64 {
         let scale = self.wb().notes_viewport().scale;
         purloom_ui::timeline::GridMode::DEFAULT.effective(960, 3_840, scale)
+    }
+
+    pub fn click_detail_tab(&mut self, label: &str) {
+        let layout = self.layout();
+        let band = Rect::new(
+            layout.pages.x + 12.0,
+            layout.pages.y + 3.0,
+            layout.pages.width - 24.0,
+            layout.pages.height - 7.0,
+        );
+        let tabs = ["Clip", "Devices"];
+        let from_right = tabs.len() - 1 - tabs.iter().position(|tab| *tab == label).unwrap();
+        let rest_right = band.right() - 84.0;
+        let x = rest_right - 8.0 - from_right as f32 * (88.0 + 4.0) - 44.0;
+        self.click(Point::new(x, band.center().y));
+    }
+
+    pub fn select_track_row(&mut self, row: usize) {
+        let layout = self.layout();
+        let rows = purloom_ui::views::arrangement_layout(layout.page);
+        let y = rows.rows.y + row as f32 * 72.0 + 8.0;
+        self.click(Point::new(rows.headers.x + 40.0, y));
+    }
+
+    pub fn open_devices(&mut self) {
+        self.select_track_row(0);
+        self.click_detail_tab("Devices");
+        assert!(self.wb().devices_open(), "the Devices tab opened");
+        self.frame(&[]);
+    }
+
+    fn device_body(&mut self) -> Rect {
+        let dock = self.layout().dock;
+        purloom_ui::views::dock_body(dock)
+    }
+
+    pub fn knob_center(&mut self, index: usize) -> Point {
+        let body = self.device_body();
+        let area = Rect::new(body.x, body.y + 68.0, body.width, body.height - 68.0);
+        let per_row = ((area.width / 84.0).floor() as usize).max(1);
+        let (column, line) = (index % per_row, index / per_row);
+        Point::new(
+            area.x + column as f32 * 84.0 + 42.0,
+            area.y + line as f32 * 100.0 + 35.0,
+        )
+    }
+
+    pub fn device_chip(&mut self, index: usize) -> Point {
+        let body = self.device_body();
+        Point::new(body.x + index as f32 * (150.0 + 4.0) + 75.0, body.y + 14.0)
+    }
+
+    pub fn device_button(&mut self, which: &str) -> Point {
+        let body = self.device_body();
+        let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
+        let first = tools.x + (tools.width * 0.28).clamp(120.0, 320.0) + 8.0;
+        let (offset, width) = match which {
+            "bypass" => (0.0, 64.0),
+            "left" => (68.0, 26.0),
+            "right" => (98.0, 26.0),
+            "duplicate" => (128.0, 84.0),
+            "remove" => (216.0, 72.0),
+            "preset" => (288.0 + 12.0 + 52.0, 48.0),
+            other => panic!("no device button {other}"),
+        };
+        Point::new(first + offset + width / 2.0, tools.center().y)
     }
 
     pub fn layout(&mut self) -> purloom_ui::views::ShellLayout {
