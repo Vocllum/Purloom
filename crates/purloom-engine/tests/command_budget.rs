@@ -1,0 +1,145 @@
+mod common;
+mod graph_common;
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use common::RATE;
+use purloom_devices::{
+    Caps, Io, ModuleDef, ModuleDescription, ModuleRuntime, ParameterSet, ScopeCap,
+};
+use purloom_engine::{
+    transport_queue, DeviceSample, Engine, EngineConfig, EngineError, GraphPlan, ManualClock,
+    ModuleRegistry, Processor, Pump, PumpConfig, RenderPlan, Transport, ROOT_AUDIO_IN,
+    ROOT_AUDIO_OUT,
+};
+
+const CUE: i64 = 700;
+const FIRST_SEEK: i64 = 1_000;
+const LAST_SEEK: i64 = FIRST_SEEK + 1;
+
+thread_local! {
+    static REFILL: RefCell<Option<(Engine, i64)>> = const { RefCell::new(None) };
+}
+
+struct Refill;
+
+impl ModuleRuntime for Refill {
+    fn process(&mut self, _io: &mut Io<'_>) {}
+
+    fn reset(&mut self) {}
+
+    fn adopt(&mut self, _previous: &mut dyn ModuleRuntime) -> bool {
+        REFILL.with_borrow_mut(|refill| {
+            let (engine, frame) = refill.as_mut().unwrap();
+            engine.seek(*frame).unwrap();
+            *frame += 1;
+        });
+        true
+    }
+}
+
+fn plan(level: f32) -> RenderPlan {
+    let kind = "test.refill";
+    let caps = Caps {
+        scope: ScopeCap::Global,
+        latency_frames: 0,
+        cost: 1,
+        state_bytes: 0,
+    };
+    let mut registry = ModuleRegistry::new();
+    registry
+        .register_module(ModuleDef {
+            description: ModuleDescription::new(
+                kind,
+                1,
+                vec![],
+                ParameterSet::new(vec![]).unwrap(),
+                caps,
+            )
+            .unwrap(),
+            build: |_| Box::new(Refill),
+        })
+        .unwrap();
+    let graph = graph_common::flat(
+        vec![graph_common::node(1, kind)],
+        vec![graph_common::wire(
+            1,
+            (None, ROOT_AUDIO_IN),
+            (None, ROOT_AUDIO_OUT),
+            1.0,
+        )],
+    );
+    let graph = GraphPlan::build(&graph, &registry, RATE).plan;
+    let mut bus = common::bus(
+        1,
+        vec![common::whole(&common::mono(&[level; 512]), CUE)],
+        [1.0; 2],
+    );
+    bus.graph = Some(Box::new(graph));
+    common::plan(vec![bus])
+}
+
+fn queued_swaps() -> (Engine, Processor) {
+    let config = EngineConfig {
+        commands: 3,
+        ..common::config()
+    };
+    let (mut engine, processor) = Engine::new(config, plan(0.0)).unwrap();
+    engine.swap_plan(plan(0.0)).unwrap();
+    engine.swap_plan(plan(0.5)).unwrap();
+    (engine, processor)
+}
+
+fn refill_during(engine: Engine, callback: impl FnOnce()) -> Engine {
+    REFILL.set(Some((engine, FIRST_SEEK)));
+    callback();
+    let (mut engine, next) = REFILL.take().unwrap();
+    assert_eq!(next, LAST_SEEK + 1);
+    engine.set_loop(None).unwrap();
+    assert_eq!(engine.seek(0), Err(EngineError::QueueFull));
+    assert_eq!(engine.collect_retired(), 2);
+    engine
+}
+
+#[test]
+fn processor_applies_only_the_entry_batch_and_leaves_refills_in_fifo_order() {
+    let (engine, mut processor) = queued_swaps();
+    let mut engine = refill_during(engine, || processor.process_with(&mut [], &[]));
+    assert_eq!(processor.position(), 0);
+    processor.process(&mut []);
+    assert_eq!(processor.position(), LAST_SEEK);
+    engine.seek(0).unwrap();
+}
+
+fn check_pump<T: DeviceSample + Default + PartialEq>(channels: u16) {
+    let (engine, processor) = queued_swaps();
+    let config = PumpConfig {
+        stage_frames: 127,
+        ..PumpConfig::new(T::FORMAT, channels)
+    };
+    let (mut sender, receiver) = transport_queue(2);
+    let mut pump = Pump::new(processor, RATE, config, Arc::new(ManualClock::new(0)))
+        .unwrap()
+        .with_transport(receiver);
+    let telemetry = pump.telemetry();
+    sender.send(Transport::Seek(CUE)).unwrap();
+    sender.send(Transport::Play).unwrap();
+
+    let mut out = vec![T::default(); 512 * usize::from(channels)];
+    let mut engine = refill_during(engine, || pump.render(&mut out));
+    assert_eq!(telemetry.position(), CUE + 512);
+    assert!(telemetry.is_playing());
+    assert_eq!(telemetry.ramped_frames(), 480);
+    assert!(out[0] != T::default());
+    pump.render(&mut out);
+    assert_eq!(telemetry.position(), LAST_SEEK + 512);
+    engine.seek(0).unwrap();
+}
+
+#[test]
+fn physical_callbacks_share_one_batch_across_ramps_and_format_staging() {
+    check_pump::<f32>(2);
+    check_pump::<f32>(1);
+    check_pump::<i16>(2);
+}

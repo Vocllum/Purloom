@@ -565,42 +565,55 @@ fn launcher_start_is_atomic_and_uses_the_plan_queued_before_its_first_frame() {
         slot,
     });
     let mut store = piece.studio.store(BUDGET);
-    let plan = compile_live(&piece.studio.project, &mut store, &registry(), rate)
-        .unwrap()
-        .plan;
-    let report = Arc::clone(plan.buses()[0].launcher_report().unwrap());
-    let (mut control, mut pump) = host_pair(
-        EngineConfig::new(rate),
-        PumpConfig::new(DeviceFormat::F32, 2),
-        RenderPlan::empty(),
-        Arc::new(ManualClock::new(0)),
-    )
-    .unwrap();
-    let telemetry = control.telemetry();
-    let scene = LauncherAction::Scene(slot.scene);
-    let cue = 100_000;
-    let mut out = [0.0_f32; 2 * 512];
-    for _ in 0..TRANSPORT_QUEUE_CAPACITY {
-        control.stop().unwrap();
-    }
-    assert_eq!(control.launch_from(cue, scene), Err(EngineError::QueueFull));
-    assert!(!control.seek_unapplied());
-    assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
-    assert_eq!(telemetry.position(), 0);
-    assert!(!telemetry.is_playing());
+    let config = EngineConfig {
+        commands: 4,
+        ..EngineConfig::new(rate)
+    };
+    for playing in [false, true] {
+        let plan = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+            .unwrap()
+            .plan;
+        let report = Arc::clone(plan.buses()[0].launcher_report().unwrap());
+        let (mut control, mut pump) = host_pair(
+            config,
+            PumpConfig::new(DeviceFormat::F32, 2),
+            RenderPlan::empty(),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        let telemetry = control.telemetry();
+        let scene = LauncherAction::Scene(slot.scene);
+        let cue = 100_000;
+        let mut out = [0.0_f32; 2 * 512];
+        for _ in 0..TRANSPORT_QUEUE_CAPACITY {
+            control.stop().unwrap();
+        }
+        assert_eq!(control.launch_from(cue, scene), Err(EngineError::QueueFull));
+        assert!(!control.seek_unapplied());
+        assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+        assert_eq!(telemetry.position(), 0);
+        assert!(!telemetry.is_playing());
 
-    control.play().unwrap();
-    pump.render(&mut out);
-    control.swap_plan(plan).unwrap();
-    control.launch_from(cue, scene).unwrap();
-    let (down, up) = out.split_at_mut(2 * 480);
-    assert_eq!(heap_events_during(|| pump.render(down)), 0);
-    assert_eq!(report.state().source, LauncherSource::Arranger);
-    assert!(control.seek_unapplied());
-    assert_eq!(heap_events_during(|| pump.render(up)), 0);
-    assert_eq!(report.state().source, LauncherSource::Clip(slot.scene));
-    assert!(!control.seek_unapplied());
-    assert!(telemetry.is_playing());
-    assert_eq!(telemetry.position(), cue + 32);
-    assert!(up.iter().any(|sample| *sample != 0.0));
+        if playing {
+            control.play().unwrap();
+            pump.render(&mut out);
+        }
+        for _ in 1..config.commands {
+            control.set_loop(None).unwrap();
+        }
+        control.swap_plan(plan).unwrap();
+        control.launch_from(cue, scene).unwrap();
+        let (down, up) = out.split_at_mut(2 * 480);
+        if playing {
+            assert_eq!(heap_events_during(|| pump.render(down)), 0);
+            assert_eq!(report.state().source, LauncherSource::Arranger);
+            assert!(control.seek_unapplied());
+        }
+        assert_eq!(heap_events_during(|| pump.render(up)), 0);
+        assert_eq!(report.state().source, LauncherSource::Clip(slot.scene));
+        assert!(!control.seek_unapplied());
+        assert!(telemetry.is_playing());
+        assert_eq!(telemetry.position(), cue + 32);
+        assert!(up.iter().any(|sample| *sample != 0.0));
+    }
 }

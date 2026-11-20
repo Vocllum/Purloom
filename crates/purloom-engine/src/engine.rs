@@ -16,6 +16,7 @@ pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
 pub struct EngineConfig {
     pub sample_rate: u32,
     pub voices: usize,
+    /// Engine queue capacity and maximum engine commands applied per callback.
     pub commands: usize,
     /// Most plan, bus and table swaps whose replaced item `collect_retired` has not freed yet.
     pub plans_in_flight: usize,

@@ -154,21 +154,19 @@ impl Processor {
         self.midi_fallback = false;
     }
 
-    /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
+    /// Overwrites `out` with interleaved stereo frames after applying the commands visible at entry.
     pub fn process(&mut self, out: &mut [f32]) {
         self.process_with(out, &[]);
     }
 
     /// Like `process`, applying each live event at its frame offset in `out`, in list order; offsets past the end apply after the last frame.
     pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
-        // Real-time: runs on the audio thread. No allocation, locks or frees; plans, buses and
-        // tables are moved to the retire queue instead of dropped, and work is bounded by
-        // voices × frames plus buses × frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES)
-        // plus, per queued swap, the adopt of each graph pair (nodes of the new graph × nodes of
-        // the old one), the move of at most EVENT_CAP_GLOBAL staged events and the release rule
-        // (the voice slots and queued port events, each with at most EVENT_CAP_GLOBAL table
-        // events read).
         self.apply_commands();
+        self.render(out, events);
+    }
+
+    pub(crate) fn render(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
+        // Real-time: no allocation, locks or frees. Each span consumes frames and each event is applied once.
         if let Some(action) = self.launcher_start.take() {
             self.schedule_launcher(action, LaunchTiming::Immediate);
         }
@@ -286,8 +284,15 @@ impl Processor {
         self.launcher_start.is_some()
     }
 
-    fn apply_commands(&mut self) {
-        while let Ok(command) = self.commands.pop() {
+    pub(crate) fn apply_commands(&mut self) {
+        // Real-time: snapshot the readable count once. Producer refills cannot extend this batch.
+        // Replaced plans, buses and tables move to the retire queue for control-thread reclamation.
+        // Each swap may adopt graph state, move up to EVENT_CAP_GLOBAL staged events and release
+        // voice slots and port events, each reading at most EVENT_CAP_GLOBAL table events.
+        for _ in 0..self.commands.slots() {
+            let Ok(command) = self.commands.pop() else {
+                break;
+            };
             match command {
                 Command::Play => self.apply_transport(Transport::Play),
                 Command::Stop => self.apply_transport(Transport::Stop),
