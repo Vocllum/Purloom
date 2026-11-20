@@ -37,6 +37,7 @@ const POINTS: &[&str] = &[
     "tab-devices",
     "tab-automation",
     "dock-expand",
+    "dock-close",
     "mode-panel",
     "mode-graph",
     "mode-layout",
@@ -45,6 +46,8 @@ const POINTS: &[&str] = &[
     "layout-cell-1-1",
     "graph-sampler",
     "sampler-project",
+    "graph-sampler-expanded",
+    "sampler-project-expanded",
 ];
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -232,6 +235,7 @@ fn build(target: &Path) -> String {
     window.click_detail_tab("Devices");
     window.frame(&[]);
     mark(&mut map, "dock-expand", window.dock_expand_point());
+    mark(&mut map, "dock-close", window.dock_close_point());
     mark(&mut map, "mode-panel", window.device_mode_point("panel"));
     mark(&mut map, "mode-graph", window.device_mode_point("graph"));
     mark(&mut map, "mode-layout", window.device_mode_point("layout"));
@@ -260,6 +264,18 @@ fn build(target: &Path) -> String {
         "sampler-project",
         window.sample_button(0, "project"),
     );
+    window.expand_dock();
+    mark(
+        &mut map,
+        "graph-sampler-expanded",
+        window.graph_header("Kick"),
+    );
+    mark(
+        &mut map,
+        "sampler-project-expanded",
+        window.sample_button(0, "project"),
+    );
+    window.expand_dock();
     window.set_device_mode("panel");
 
     window.key(Key::S, primary());

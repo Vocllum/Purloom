@@ -570,14 +570,18 @@ impl Window {
         purloom_ui::views::dock_body(room)
     }
 
-    pub fn dock_expand_point(&mut self) -> Point {
+    pub fn dock_close_point(&mut self) -> Point {
         let layout = self.layout();
         let room = if layout.dock.height > 0.0 {
             layout.dock
         } else {
             layout.page
         };
-        let close = Point::new(room.right() - 12.0 - 12.0, room.y + 8.0 + 12.0);
+        Point::new(room.right() - 12.0 - 12.0, room.y + 8.0 + 12.0)
+    }
+
+    pub fn dock_expand_point(&mut self) -> Point {
+        let close = self.dock_close_point();
         Point::new(close.x - 28.0, close.y)
     }
 
