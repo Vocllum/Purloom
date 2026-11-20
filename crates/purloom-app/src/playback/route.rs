@@ -63,6 +63,10 @@ fn leaf_value(project: &Project, addr: &Addr) -> Option<(Addr, f64)> {
     Some((leaf, value))
 }
 
+fn live_value(project: &Project, addr: &Addr) -> Option<(Addr, f64)> {
+    leaf_value(project, addr).or_else(|| device_params::resolve(project, addr))
+}
+
 fn mix_of(track: &Track, any_solo: bool) -> BusMix {
     let mix = track.mix;
     BusMix {
@@ -88,8 +92,7 @@ fn reach(
 ) -> Option<Reached> {
     match target {
         Target::Param(addr) => {
-            let (leaf, value) =
-                leaf_value(project, addr).or_else(|| device_params::resolve(project, addr))?;
+            let (leaf, value) = live_value(project, addr)?;
             let bus = project.owner_track(leaf.device)?;
             let slot = (leaf.device.0, leaf.key.as_str());
             session
@@ -217,7 +220,7 @@ pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
             device: DeviceId(device),
             key: name,
         };
-        if let Some((_, value)) = leaf_value(project, &addr) {
+        if let Some((_, value)) = live_value(project, &addr) {
             session.set_param(bus, (device, &key), value as f32);
         }
     }
