@@ -3,7 +3,7 @@ mod notes_common;
 #[path = "common/open.rs"]
 mod open;
 
-use notes_common::{add, clip_on, set};
+use notes_common::{add, changes, clip_on, set, World};
 use open::open_from_string;
 use purloom_core::*;
 use serde_json::{json, Value};
@@ -179,4 +179,57 @@ fn an_exhausted_id_allocator_refuses_note_commands_and_changes_nothing() {
         assert_eq!(format!("{error:?}"), "IdExhausted");
         assert!(project == before);
     }
+}
+
+#[test]
+fn near_exhaustion_a_mixed_batch_keeps_project_and_history_in_both_orders() {
+    let mut project = load(&golden()).unwrap();
+    let asset = project
+        .add_asset("audio/source.wav", "a".repeat(64), 1, 48_000, 1_000)
+        .unwrap();
+    let id = ClipId(3);
+    let track = TrackId(2);
+    let rows = project.note_clip(id).unwrap().notes().len() as u64;
+    let next_id = u64::MAX - (1 + rows);
+    let mut saved: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
+    saved["next_id"] = json!(next_id);
+    let mut w = World {
+        project: load(&saved).unwrap(),
+        history: History::new(),
+    };
+    w.run(Command::RenameTrack {
+        id: track,
+        name: "Renamed".into(),
+    });
+    assert!(w.history.undo(&mut w.project).unwrap());
+    w.history.mark_saved();
+
+    let duplicate = Command::DuplicateNoteClip {
+        id,
+        track,
+        start: Tick(960),
+    };
+    let audio = Command::AddClip {
+        track,
+        asset,
+        start: Tick(0),
+        source_offset: 0,
+        source_frames: 1_000,
+    };
+    for commands in [
+        vec![audio.clone(), duplicate.clone()],
+        vec![duplicate.clone(), audio],
+    ] {
+        assert_eq!(w.fails(Command::Batch(commands)), "IdExhausted");
+        assert!(!w.history.is_dirty());
+    }
+    assert!(w.history.redo(&mut w.project).unwrap());
+    assert_eq!(w.project.tracks()[1].name, "Renamed");
+
+    w.roundtrip(duplicate.clone(), changes(&[next_id], &[next_id]));
+    assert_eq!(w.project.next_id(), u64::MAX);
+    assert_eq!(w.fails(duplicate), "IdExhausted");
+    let written = save_to_string(&w.project);
+    assert_eq!(required_reader(&w.project), 2);
+    assert_eq!(open_from_string(&written).unwrap(), w.project);
 }

@@ -1,6 +1,6 @@
 use purloom_app::studio::{Request, Services, Studio};
 use purloom_app::PlaybackPort;
-use purloom_core::{Command, Note, Tick, TrackMix};
+use purloom_core::{ClipId, Command, Note, Tick, TrackMix};
 
 use super::{equals, note, synth_track, Lab, Scene};
 
@@ -152,4 +152,56 @@ fn a_studio_note_edit_updates_one_playing_table_and_leaves_other_rows_intact() {
     assert_eq!(lab.studio.project(), &before);
     assert_eq!(lab.studio.redo().changes, applied.changes);
     assert_eq!(lab.studio.project(), &after_edit);
+}
+
+#[test]
+fn duplicating_a_note_clip_swaps_the_destination_table_on_commit_undo_and_redo() {
+    let mut scene = Scene::new("studio-duplicate-note-clip");
+    let source = synth_track(&mut scene, "Source", 0.1, &[note(0, 240, 60)]);
+    let destination = synth_track(&mut scene, "Destination", 0.1, &[note(2_400, 120, 67)]);
+    let mut lab = Lab::from_scene(scene, [source, destination]);
+    lab.live.borrow_mut().play_from(Tick(0));
+    lab.render(2_048);
+
+    let before = lab.studio.project().snapshot();
+    let stats = lab.stats();
+    let applied = lab.studio.commit(Command::DuplicateNoteClip {
+        id: source.2,
+        track: destination.0,
+        start: Tick(960),
+    });
+    assert!(applied.changed);
+    let [id] = applied.changes.created.as_slice() else {
+        panic!("expected one new clip ID");
+    };
+    let copy = ClipId(*id);
+    assert_eq!(applied.changes.notes, [copy].into());
+    lab.settle();
+    let duplicated = lab.studio.project().snapshot();
+    assert_eq!(
+        lab.stats().counters.event_swaps,
+        stats.counters.event_swaps + 1
+    );
+
+    let undone = lab.studio.undo();
+    assert_eq!(undone.changes.notes, [copy].into());
+    assert!(undone.changes.created.is_empty());
+    assert!(lab.studio.project().note_clip(copy).is_none());
+    lab.settle();
+    assert_eq!(
+        lab.stats().counters.event_swaps,
+        stats.counters.event_swaps + 2
+    );
+
+    assert_eq!(lab.studio.redo().changes, applied.changes);
+    assert_eq!(lab.studio.project(), &duplicated);
+    lab.settle();
+    let after = lab.stats();
+    assert_eq!(after.counters.event_swaps, stats.counters.event_swaps + 3);
+    assert_eq!(after.requests, stats.requests);
+
+    lab.render(36_000 - lab.frame());
+    equals(&lab.heard, &lab.model(), 16_000);
+    let original = super::offline_at(&before, &lab.scene.dir, super::RATE);
+    super::route_support::differs(&lab.heard, &original, 16_000);
 }
