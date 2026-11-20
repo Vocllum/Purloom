@@ -430,10 +430,34 @@ fn input_in_the_frame_after_a_change_is_dropped_instead_of_hitting_new_geometry(
         modifiers: Modifiers::default(),
     }]);
     let released = editor.draw(&[Event::PointerReleased { at: header }]);
+    editor.draw(&[]);
     assert!(
         pressed.is_empty() && released.is_empty(),
         "{pressed:?} {released:?}"
     );
+    let node = editor.node_header(1);
+    assert_eq!(editor.tap(node), vec![GraphAction::Select(Some(1))]);
+}
+
+#[test]
+fn a_press_before_the_change_loses_its_release_and_a_later_press_works() {
+    let mut editor = Editor::new();
+    let header = editor.node_header(2);
+    editor.draw(&[Event::PointerMoved(header)]);
+    let pressed = editor.draw(&[Event::PointerPressed {
+        at: header,
+        modifiers: Modifiers::default(),
+    }]);
+    assert!(pressed.is_empty());
+    editor.nodes.remove(1);
+    editor.wires.clear();
+    editor.epoch = 2;
+    editor.draw(&[]);
+    let released = editor.draw(&[Event::PointerReleased { at: header }]);
+    editor.draw(&[]);
+    assert!(released.is_empty(), "{released:?}");
+    let node = editor.node_header(1);
+    assert_eq!(editor.tap(node), vec![GraphAction::Select(Some(1))]);
 }
 
 #[test]

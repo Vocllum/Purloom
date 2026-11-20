@@ -177,6 +177,7 @@ pub struct GraphState {
     grip: Option<Grip>,
     amount_held: bool,
     epoch: u64,
+    discard: bool,
 }
 
 impl GraphState {
@@ -186,6 +187,7 @@ impl GraphState {
         self.last = None;
         self.grip = None;
         self.amount_held = false;
+        self.discard = false;
     }
 
     pub fn holding(&self) -> bool {
@@ -429,12 +431,19 @@ impl Ui {
             state.last = None;
         }
         let strokes = state.pad.run(self, CANVAS, canvas);
+        let sequence = state.pad.origin().is_some();
+        let dropped = stale || state.discard;
+        state.discard = if stale {
+            sequence
+        } else {
+            state.discard && sequence
+        };
         let wheel = state.pad.wheel();
         if wheel.x != 0.0 || wheel.y != 0.0 {
             state.pan.x += wheel.x * crate::SCROLL_LINE_PIXELS;
             state.pan.y += wheel.y * crate::SCROLL_LINE_PIXELS;
         }
-        if !stale {
+        if !dropped {
             for stroke in strokes {
                 self.graph_stroke(stroke, state, actions);
             }

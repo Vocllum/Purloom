@@ -388,6 +388,10 @@ impl Workbench {
         self.tab == Some(Tab::Devices)
     }
 
+    pub fn device_gesture_active(&self) -> bool {
+        self.devices.holding() || self.shell.devices.holding()
+    }
+
     pub fn toast_count(&self) -> usize {
         self.feedback.toasts.len()
     }
