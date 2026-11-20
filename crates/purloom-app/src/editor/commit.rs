@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use purloom_core::{ClipId, Command, History, Project, TrackId};
 
+use super::mix::{Control, ControlTarget};
 use super::{Applied, Editor};
 use crate::workbench::display_text;
 
@@ -71,9 +72,13 @@ fn hint(
 
 impl Editor {
     fn allows(&self, command: &Command) -> bool {
-        let own_control = match (&self.control, command) {
+        let target = self.control.as_ref().map(|control| &control.target);
+        let own_control = match (target, command) {
             (None, _) => true,
-            (Some(control), Command::SetTrackMix { id, .. }) => *id == control.track,
+            (Some(ControlTarget::Track(track)), Command::SetTrackMix { id, .. }) => id == track,
+            (Some(ControlTarget::Device { leaf, .. }), Command::SetDeviceParam { id, key, .. }) => {
+                *id == leaf.device && *key == leaf.key
+            }
             _ => false,
         };
         own_control && self.gesture.is_none() && self.looping.is_none()
@@ -135,7 +140,11 @@ impl Editor {
         history: &mut History,
         command: Command,
     ) -> Applied {
-        let applied = self.run(project, history, vec![command]);
+        let applied = if self.control.as_ref().and_then(Control::device).is_some() {
+            Applied::failed(&BUSY)
+        } else {
+            self.run(project, history, vec![command])
+        };
         self.message.clone_from(&applied.message);
         applied
     }

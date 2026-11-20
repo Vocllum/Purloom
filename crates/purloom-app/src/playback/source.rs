@@ -53,7 +53,7 @@ fn publishing(
     Box::new(move |rate| {
         let project = Arc::clone(&lock(&published));
         let (mut built, mut lines) = compile(&project, rate)?;
-        built.sync = Some(model_sync(Arc::clone(&published)));
+        built.sync = Some(model_sync(Arc::clone(&published), project));
         lines.sort();
         lines.dedup();
         if lines.len() > LISTED + 1 {
