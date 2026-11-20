@@ -2,7 +2,7 @@ use purloom_gfx::{rasterize, Color, Command, Image, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_PLAYHEAD, ACCENT_SELECTION, BORDER_STRONG, GRID_BAR_LINE, GRID_LINE, LOOP_EDGE,
     LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, MISSING_FILL, PLAY_START_MARK, SURFACE_ACTIVE,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TWILL_RIB,
 };
 use purloom_ui::timeline::{ruler, RulerLevel};
 use purloom_ui::views::{ArrangementOutput, ClipLook, ClipView, TrackView, WaveLook};
@@ -91,10 +91,16 @@ fn an_empty_project_shows_the_hint_and_nothing_else_in_the_rows() {
             let shared = rect.intersect(rows);
             shared.width > 0.0 && shared.height > 0.0 && *rect != rows
         }
-        Command::Line { .. } | Command::PushClip(_) => true,
+        Command::Line { color, .. } => *color != TWILL_RIB,
+        Command::PushClip(clip) => *clip != rows,
         _ => false,
     });
     assert_eq!(extra.count(), 0);
+    let ribs = scene
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::Line { color, .. } if *color == TWILL_RIB));
+    assert!(ribs.count() > 10);
     let mut reference = Ui::new(TextSystem::bundled());
     reference.begin_frame(1280, 720, 0.0, &[]);
     let hint = "Drop audio files here or choose File > Import audio";

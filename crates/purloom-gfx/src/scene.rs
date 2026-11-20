@@ -84,6 +84,11 @@ pub enum Command {
         points: Vec<RibbonPoint>,
         color: Color,
     },
+    /// Filled polygon through `points` in order; fewer than three points draw nothing.
+    Polygon {
+        points: Vec<Point>,
+        color: Color,
+    },
     /// Coverage mask tinted with `color`; position and size are device pixels, unaffected by scale.
     Mask {
         x: i32,

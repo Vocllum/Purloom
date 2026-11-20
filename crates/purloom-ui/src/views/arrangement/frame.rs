@@ -101,6 +101,11 @@ impl<'a> Frame<'a> {
         }
     }
 
+    pub fn area_with_ruler(&self) -> Rect {
+        let top = self.layout.ruler.y;
+        Rect::new(self.area.x, top, self.area.width, self.area.bottom() - top)
+    }
+
     pub fn row_top(&self, index: usize) -> f32 {
         let offset = index as f64 * f64::from(TRACK_ROW_HEIGHT) - f64::from(self.top);
         coordinate(self.area.y + offset as f32)

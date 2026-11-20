@@ -166,6 +166,7 @@ impl Painter {
                 *color,
             ),
             Command::Ribbon { points, color } => self.fill(ribbon(points), &paint(*color)),
+            Command::Polygon { points, color } => self.fill(polygon(points), &paint(*color)),
             Command::Mask { x, y, mask, color } => self.mask(*x, *y, mask, *color),
             Command::PushClip(rect) => {
                 let clip = match self.clips.last() {
@@ -422,6 +423,23 @@ fn ribbon(points: &[RibbonPoint]) -> Option<Path> {
             ],
         );
     }
+    builder.finish()
+}
+
+fn polygon(points: &[Point]) -> Option<Path> {
+    if points.len() < 3
+        || points
+            .iter()
+            .any(|at| !at.x.is_finite() || !at.y.is_finite())
+    {
+        return None;
+    }
+    let mut builder = PathBuilder::new();
+    builder.move_to(points[0].x, points[0].y);
+    for at in &points[1..] {
+        builder.line_to(at.x, at.y);
+    }
+    builder.close();
     builder.finish()
 }
 

@@ -314,3 +314,40 @@ fn xrgb_words_match_pixels_row_by_row() {
     image.write_xrgb(&mut words);
     assert_eq!(words, vec![0, 0, 0, 0, 0x0012_3456, 0]);
 }
+
+#[test]
+fn a_polygon_fills_its_interior_and_a_degenerate_one_draws_nothing() {
+    let triangle = vec![
+        Point::new(2.0, 2.0),
+        Point::new(18.0, 2.0),
+        Point::new(2.0, 18.0),
+    ];
+    let image = render(
+        20,
+        20,
+        vec![Command::Polygon {
+            points: triangle,
+            color: WHITE,
+        }],
+    );
+    assert_eq!(red(&image, 5, 5), 255);
+    assert_eq!(red(&image, 16, 16), 0);
+    assert_eq!(red(&image, 1, 1), 0);
+    let degenerate = |points: Vec<Point>| {
+        let command = Command::Polygon {
+            points,
+            color: WHITE,
+        };
+        render(8, 8, vec![command])
+    };
+    let line = vec![Point::new(1.0, 1.0), Point::new(6.0, 6.0)];
+    let nan = vec![
+        Point::new(1.0, 1.0),
+        Point::new(f32::NAN, 6.0),
+        Point::new(6.0, 1.0),
+    ];
+    for points in [Vec::new(), line, nan] {
+        let image = degenerate(points);
+        assert!((0..8).all(|y| (0..8).all(|x| image.pixel(x, y) == Some(BLACK_PIXEL))));
+    }
+}

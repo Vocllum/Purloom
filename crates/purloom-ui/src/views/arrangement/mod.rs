@@ -19,6 +19,7 @@ use purloom_gfx::Rect;
 use crate::timeline::ruler;
 use crate::{Ui, WidgetId};
 
+pub use headers::{gain_text, pan_text};
 pub use layout::{arrangement_layout, ArrangementLayout};
 pub use model::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipEdge, ClipLook,

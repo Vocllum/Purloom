@@ -2,38 +2,42 @@ use purloom_gfx::Color;
 
 use crate::{FontRole, TextStyle, Weight};
 
-pub const SHELL_BASE: Color = Color::rgb(0x0D, 0x0E, 0x10);
-pub const SHELL_INSET: Color = Color::rgb(0x08, 0x09, 0x0A);
-pub const SURFACE_PANEL: Color = Color::rgb(0x14, 0x16, 0x19);
-pub const SURFACE_RAISED: Color = Color::rgb(0x1A, 0x1D, 0x21);
-pub const SURFACE_HOVER: Color = Color::rgb(0x22, 0x26, 0x2B);
-pub const SURFACE_ACTIVE: Color = Color::rgb(0x2A, 0x2F, 0x35);
-pub const BORDER_SUBTLE: Color = Color::rgb(0x23, 0x26, 0x2B);
-pub const BORDER_STRONG: Color = Color::rgb(0x34, 0x39, 0x41);
-pub const TEXT_PRIMARY: Color = Color::rgb(0xE8, 0xEA, 0xED);
-pub const TEXT_SECONDARY: Color = Color::rgb(0xA2, 0xA8, 0xB0);
-pub const TEXT_MUTED: Color = Color::rgb(0x8A, 0x90, 0x99);
-pub const TEXT_DISABLED: Color = Color::rgb(0x68, 0x6E, 0x77);
-pub const ACCENT_SELECTION: Color = Color::rgb(0x4D, 0xA3, 0xF5);
-pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xE0, 0xA0, 0x63);
-pub const ACCENT_RECORD: Color = Color::rgb(0xE0, 0x6C, 0x75);
-pub const RAISED_TOP: Color = Color::rgb(0x1C, 0x20, 0x24);
-pub const RAISED_BOTTOM: Color = Color::rgb(0x17, 0x1A, 0x1E);
+pub const SHELL_BASE: Color = Color::rgb(0xE4, 0xDE, 0xCC);
+pub const SHELL_INSET: Color = Color::rgb(0xD8, 0xD1, 0xBC);
+pub const SURFACE_PANEL: Color = Color::rgb(0xEE, 0xE9, 0xDA);
+pub const SURFACE_RAISED: Color = Color::rgb(0xF6, 0xF2, 0xE7);
+pub const SURFACE_HOVER: Color = Color::rgb(0xEA, 0xE4, 0xD2);
+pub const SURFACE_ACTIVE: Color = Color::rgb(0xDF, 0xD8, 0xC3);
+pub const BORDER_SUBTLE: Color = Color::rgb(0xD2, 0xCA, 0xB3);
+pub const BORDER_STRONG: Color = Color::rgb(0xB8, 0xAF, 0x98);
+pub const TEXT_PRIMARY: Color = Color::rgb(0x2C, 0x29, 0x22);
+pub const TEXT_SECONDARY: Color = Color::rgb(0x5C, 0x56, 0x47);
+pub const TEXT_MUTED: Color = Color::rgb(0x6E, 0x66, 0x56);
+pub const TEXT_DISABLED: Color = Color::rgb(0xA9, 0xA1, 0x8C);
+pub const ACCENT_SELECTION: Color = Color::rgb(0x4B, 0x6F, 0x55);
+pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xA0, 0x78, 0x24);
+pub const ACCENT_RECORD: Color = Color::rgb(0xA5, 0x47, 0x3B);
+pub const ACCENT_INFO: Color = Color::rgb(0x4D, 0x6A, 0x85);
+pub const RAISED_TOP: Color = Color::rgb(0xF9, 0xF6, 0xEC);
+pub const RAISED_BOTTOM: Color = Color::rgb(0xEF, 0xEA, 0xDC);
+pub const HIGHLIGHT: Color = Color::rgb(0xFF, 0xFC, 0xF2);
+pub const SHADOW: Color = Color::rgb(0x4A, 0x3C, 0x22);
+pub const INK: Color = TEXT_PRIMARY;
 pub const MODAL_SCRIM: Color = Color {
-    a: 0.55,
-    ..SHELL_BASE
+    a: 0.42,
+    ..TEXT_PRIMARY
 };
 pub const FIELD_SELECTION: Color = Color {
-    a: 0.35,
+    a: 0.28,
     ..ACCENT_SELECTION
 };
 
-pub const TRACK_DRUMS: Color = Color::rgb(0x7E, 0x9C, 0xB8);
-pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x8E, 0x9B, 0x88);
-pub const TRACK_GUITAR: Color = Color::rgb(0x9C, 0x8A, 0x64);
-pub const TRACK_VOCAL: Color = Color::rgb(0xA4, 0x81, 0x7D);
-pub const TRACK_TEXTURE: Color = Color::rgb(0x6F, 0x8C, 0x8F);
-pub const TRACK_MASTER: Color = Color::rgb(0xC4, 0xC8, 0xCB);
+pub const TRACK_DRUMS: Color = Color::rgb(0x5E, 0x7F, 0xA3);
+pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x7E, 0x9A, 0x62);
+pub const TRACK_GUITAR: Color = Color::rgb(0xC4, 0xA2, 0x4A);
+pub const TRACK_VOCAL: Color = Color::rgb(0xBE, 0x6F, 0x5C);
+pub const TRACK_TEXTURE: Color = Color::rgb(0x92, 0x74, 0x9B);
+pub const TRACK_MASTER: Color = Color::rgb(0x54, 0x4E, 0x42);
 
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;
@@ -86,16 +90,31 @@ const fn translucent(color: Color, alpha: f32) -> Color {
 pub const GRID_LINE: Color = translucent(BORDER_SUBTLE, 0.7);
 pub const GRID_BAR_LINE: Color = translucent(BORDER_STRONG, 0.9);
 pub const RULER_BACKGROUND: Color = SURFACE_RAISED;
-pub const LOOP_FILL: Color = translucent(ACCENT_SELECTION, 0.28);
-pub const LOOP_EDGE: Color = ACCENT_SELECTION;
-pub const LOOP_FILL_OFF: Color = translucent(TEXT_DISABLED, 0.22);
+pub const LOOP_FILL: Color = translucent(ACCENT_INFO, 0.30);
+pub const LOOP_EDGE: Color = ACCENT_INFO;
+pub const LOOP_FILL_OFF: Color = translucent(TEXT_DISABLED, 0.30);
 pub const LOOP_EDGE_OFF: Color = TEXT_DISABLED;
 pub const HATCH_LINE: Color = translucent(TEXT_PRIMARY, 0.32);
 pub const MISSING_FILL: Color = translucent(ACCENT_RECORD, 0.16);
 pub const PLAY_START_MARK: Color = TEXT_PRIMARY;
+pub const PLAYHEAD_GLOW: Color = translucent(ACCENT_PLAYHEAD, 0.16);
 pub const GUIDE_LINE: Color = translucent(ACCENT_SELECTION, 0.5);
 pub const MARQUEE_FILL: Color = translucent(ACCENT_SELECTION, 0.15);
 pub const MARQUEE_BORDER: Color = ACCENT_SELECTION;
+
+pub const STITCH_LINE: Color = translucent(HIGHLIGHT, 0.92);
+pub const STITCH_DASH: f32 = 5.0;
+pub const STITCH_GAP: f32 = 4.0;
+pub const STITCH_WIDTH: f32 = 1.5;
+pub const THREAD_LIGHT: Color = translucent(HIGHLIGHT, 0.26);
+pub const THREAD_PERIOD: f32 = 3.0;
+pub const TWILL_RIB: Color = translucent(SHADOW, 0.055);
+pub const TWILL_SPACING: f32 = 9.0;
+pub const TWILL_WIDTH: f32 = 3.0;
+pub const PIXEL_SIZE: f32 = 4.0;
+pub const PIXEL_GAP: f32 = 2.0;
+pub const PIXEL_ON: Color = ACCENT_SELECTION;
+pub const PIXEL_OFF: Color = translucent(SHADOW, 0.14);
 
 pub const MENU_ROW_HEIGHT: f32 = 24.0;
 pub const MENU_SEPARATOR_HEIGHT: f32 = 9.0;
@@ -109,6 +128,12 @@ pub const TOAST_MIN_WIDTH: f32 = 24.0;
 pub const TOAST_MAX_WIDTH: f32 = 420.0;
 pub const TOAST_EDGE: f32 = 2.0;
 pub const TOAST_BOTTOM_CLEARANCE: f32 = SPACE_4 + CONTROL_COMPACT;
+
+pub const MENU_STRIP_HEIGHT: f32 = 30.0;
+pub const TRANSPORT_HEIGHT: f32 = 52.0;
+pub const STATUS_HEIGHT: f32 = 26.0;
+pub const DOCK_HEIGHT: f32 = 188.0;
+pub const TRANSPORT_BUTTON: f32 = 36.0;
 
 pub const HOVER_SECONDS: f32 = 0.12;
 pub const PRESS_SECONDS: f32 = 0.08;
@@ -129,3 +154,4 @@ pub const TEXT_12: TextStyle = ui(12.0, 16.0);
 pub const TEXT_13: TextStyle = ui(13.0, 18.0);
 pub const TEXT_15: TextStyle = ui(15.0, 20.0);
 pub const TEXT_18: TextStyle = ui(18.0, 24.0);
+pub const TEXT_28: TextStyle = ui(28.0, 34.0);
