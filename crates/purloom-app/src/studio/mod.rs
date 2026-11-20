@@ -3,6 +3,7 @@ mod document;
 mod events;
 mod exec;
 mod export;
+mod imports;
 mod lifecycle;
 mod peaks;
 mod playback;
@@ -23,6 +24,7 @@ use crate::playback::real_playback;
 use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
+pub use crate::lifecycle::DeviceAssetImport;
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
@@ -30,6 +32,7 @@ pub use playback::{PlaybackFactory, Polled};
 pub use suites::SuiteInsertTarget;
 
 use exec::Exec;
+use imports::AssetImports;
 use playback::Audio;
 
 const NO_PROJECT: &str = "no project is open";
@@ -66,6 +69,7 @@ pub struct Studio {
     events: EventQueue,
     audio: Audio,
     exec: Exec,
+    asset_imports: AssetImports,
     waves: Option<PyramidWorker>,
     export: Option<ExportJob>,
     file_ahead: Option<Generation>,
@@ -95,6 +99,7 @@ impl Studio {
             events: EventQueue::default(),
             audio: Audio::new(services.playback),
             exec: Exec::new(services.wake),
+            asset_imports: AssetImports::new(),
             waves: None,
             export: None,
             file_ahead: None,
@@ -268,6 +273,7 @@ impl Studio {
 
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
+            self.prune_selections();
             self.lifecycle.step(Input::Edited);
             self.audio.project_changed(&self.project, &applied.changes);
         }

@@ -59,6 +59,7 @@ impl Session {
             generation,
             folder,
             outcomes,
+            ..
         } = done
         else {
             panic!("no import")

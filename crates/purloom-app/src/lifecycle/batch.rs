@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::Path;
 
 use purloom_audio_io::ImportedWav;
-use purloom_core::{path_key, AssetId, Command, Project, Tick, TrackId};
+use purloom_core::{path_key, AssetId, Command, DeviceId, ParamKey, Project, Tick, TrackId};
 
 use super::texts::{cleaned, file_label, short};
 
@@ -26,11 +26,36 @@ impl fmt::Display for BatchError {
 
 impl std::error::Error for BatchError {}
 
+pub(crate) enum ImportPlacement<'a> {
+    Arrangement(Tick),
+    ProjectAssets,
+    DeviceAsset {
+        id: DeviceId,
+        slot: &'a ParamKey,
+        previous: Option<AssetId>,
+    },
+}
+
 pub fn import_batch(
     project: &Project,
     imported: &[ImportedWav],
     start: Tick,
 ) -> Result<ImportBatch, BatchError> {
+    let batch = plan_import(project, imported, ImportPlacement::Arrangement(start));
+    if let Some(command) = &batch.command {
+        project
+            .snapshot()
+            .apply(command.clone())
+            .map_err(|error| BatchError(short(&error.to_string())))?;
+    }
+    Ok(batch)
+}
+
+pub(crate) fn plan_import(
+    project: &Project,
+    imported: &[ImportedWav],
+    placement: ImportPlacement<'_>,
+) -> ImportBatch {
     let mut next_id = project.next_id();
     let mut assets: HashMap<String, (AssetId, &str)> = project
         .assets()
@@ -42,11 +67,14 @@ pub fn import_batch(
             )
         })
         .collect();
-    let mut names: HashSet<String> = project
-        .tracks()
-        .iter()
-        .map(|track| track.name.clone())
-        .collect();
+    let mut names = match placement {
+        ImportPlacement::Arrangement(_) => project
+            .tracks()
+            .iter()
+            .map(|track| track.name.clone())
+            .collect(),
+        _ => HashSet::new(),
+    };
     let mut commands = Vec::new();
     let mut notices = Vec::new();
     for wav in imported {
@@ -68,34 +96,35 @@ pub fn import_batch(
                 id
             }
         };
-        let track = TrackId(next_id);
-        next_id = next_id.saturating_add(2);
-        commands.push(Command::AddTrack {
-            name: track_name(&wav.rel_path, &mut names),
-        });
-        commands.push(Command::AddClip {
-            track,
-            asset,
-            start,
-            source_offset: 0,
-            source_frames: wav.frames,
-        });
+        match placement {
+            ImportPlacement::Arrangement(start) => {
+                let track = TrackId(next_id);
+                next_id = next_id.saturating_add(2);
+                commands.push(Command::AddTrack {
+                    name: track_name(&wav.rel_path, &mut names),
+                });
+                commands.push(Command::AddClip {
+                    track,
+                    asset,
+                    start,
+                    source_offset: 0,
+                    source_frames: wav.frames,
+                });
+            }
+            ImportPlacement::DeviceAsset { id, slot, previous } if previous != Some(asset) => {
+                commands.push(Command::SetDeviceAsset {
+                    id,
+                    slot: slot.clone(),
+                    asset: Some(asset),
+                });
+            }
+            _ => {}
+        }
     }
-    if commands.is_empty() {
-        return Ok(ImportBatch {
-            command: None,
-            notices,
-        });
-    }
-    let command = Command::Batch(commands);
-    project
-        .snapshot()
-        .apply(command.clone())
-        .map_err(|error| BatchError(short(&error.to_string())))?;
-    Ok(ImportBatch {
-        command: Some(command),
+    ImportBatch {
+        command: (!commands.is_empty()).then_some(Command::Batch(commands)),
         notices,
-    })
+    }
 }
 
 fn track_name(rel_path: &str, used: &mut HashSet<String>) -> String {

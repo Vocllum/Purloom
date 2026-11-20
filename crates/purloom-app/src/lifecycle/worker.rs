@@ -9,8 +9,8 @@ use std::thread::{self, JoinHandle};
 
 use purloom_audio_io::{import_wav_into, Error as AudioError, ImportedWav};
 use purloom_core::{
-    load_suite, open_project, save_atomic, save_suite, AssetStatus, DeviceId, Error as CoreError,
-    Project, SuiteDef, TrackId,
+    load_suite, open_project, save_atomic, save_suite, AssetId, AssetStatus, DeviceId,
+    Error as CoreError, ModuleKind, ParamKey, Project, SuiteDef, TrackId,
 };
 
 use super::paths::{project_file, project_folder};
@@ -42,6 +42,35 @@ pub struct SuiteFile<T> {
 }
 
 #[derive(Debug)]
+pub(crate) struct AssetSelection {
+    pub generation: Generation,
+    pub device: DeviceId,
+    pub slot: ParamKey,
+    pub kind: ModuleKind,
+    pub version: u32,
+    pub previous: Option<AssetId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceAssetImport(pub(crate) Arc<AssetSelection>);
+
+impl PartialEq for DeviceAssetImport {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DeviceAssetImport {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ImportDestination {
+    #[default]
+    Arrangement,
+    ProjectAssets,
+    DeviceAsset(DeviceAssetImport),
+}
+
+#[derive(Debug)]
 pub enum Job {
     Save {
         generation: Generation,
@@ -55,6 +84,7 @@ pub enum Job {
     },
     Import {
         generation: Generation,
+        destination: ImportDestination,
         folder: PathBuf,
         files: Vec<PathBuf>,
         snapshot: Project,
@@ -93,6 +123,7 @@ pub enum Done {
     },
     Imported {
         generation: Generation,
+        destination: ImportDestination,
         folder: PathBuf,
         outcomes: Vec<ImportOutcome>,
     },
@@ -212,11 +243,13 @@ fn run(job: Job) -> Done {
         },
         Job::Import {
             generation,
+            destination,
             folder,
             files,
             snapshot,
         } => Done::Imported {
             generation,
+            destination,
             outcomes: import(&folder, files, snapshot),
             folder,
         },

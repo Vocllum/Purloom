@@ -6,7 +6,10 @@ use purloom_core::{path_key, AssetId, AssetStatus, History};
 use super::exec::Held;
 use super::{Replacement, Studio, StudioEvent};
 use crate::editor::Editor;
-use crate::lifecycle::{asset_notice_text, import_batch, BatchError, ImportBatch, ImportOutcome};
+use crate::lifecycle::{
+    asset_notice_text, import_batch, plan_import, BatchError, ImportBatch, ImportDestination,
+    ImportOutcome, ImportPlacement,
+};
 
 impl Studio {
     pub(super) fn replace(&mut self, replacement: Replacement) {
@@ -30,6 +33,7 @@ impl Studio {
             }
         };
         self.project = project;
+        self.asset_imports.clear();
         self.history = History::new();
         self.editor = Editor::default();
         self.statuses = statuses;
@@ -40,11 +44,16 @@ impl Studio {
         self.warn_batch(notices);
     }
 
-    pub(super) fn commit_import(&mut self, outcomes: Vec<ImportOutcome>) {
+    pub(super) fn commit_import(
+        &mut self,
+        destination: ImportDestination,
+        outcomes: Vec<ImportOutcome>,
+    ) {
         if self.editor.busy() {
             let generation = self.lifecycle.generation();
             self.exec.held.push(Held {
                 generation,
+                destination,
                 outcomes,
             });
             return;
@@ -57,26 +66,56 @@ impl Studio {
                 Err(text) => notices.push(text),
             }
         }
-        let batch = match import_batch(&self.project, &wavs, self.editor.play_start()) {
-            Ok(batch) => batch,
-            Err(BatchError(text)) => ImportBatch {
-                command: None,
-                notices: vec![text],
-            },
-        };
-        notices.extend(batch.notices);
-        let mut added = 0;
-        if let Some(command) = batch.command {
-            let applied = self.commit(command);
-            notices.extend(applied.message);
-            if applied.changed {
-                added = self.adopt(wavs);
+        let added = match self.import_plan(&destination, &wavs) {
+            Ok(batch) => {
+                notices.extend(batch.notices);
+                let accepted = batch.command.is_none_or(|command| {
+                    let applied = self.commit(command);
+                    notices.extend(applied.message);
+                    applied.changed
+                });
+                if accepted {
+                    self.adopt(wavs)
+                } else {
+                    0
+                }
             }
-        }
+            Err(text) => {
+                notices.push(text);
+                0
+            }
+        };
         let skipped = total - added;
         self.events
             .push(StudioEvent::ImportFinished { added, skipped });
         self.warn_batch(notices);
+    }
+
+    fn import_plan(
+        &mut self,
+        destination: &ImportDestination,
+        wavs: &[ImportedWav],
+    ) -> Result<ImportBatch, String> {
+        let placement = match destination {
+            ImportDestination::Arrangement => {
+                return import_batch(&self.project, wavs, self.editor.play_start())
+                    .map_err(|BatchError(text)| text);
+            }
+            ImportDestination::ProjectAssets => {
+                self.check_import_project(self.generation())?;
+                ImportPlacement::ProjectAssets
+            }
+            ImportDestination::DeviceAsset(selection) => {
+                self.finish_selection(selection)?;
+                let selection = &selection.0;
+                ImportPlacement::DeviceAsset {
+                    id: selection.device,
+                    slot: &selection.slot,
+                    previous: selection.previous,
+                }
+            }
+        };
+        Ok(plan_import(&self.project, wavs, placement))
     }
 
     fn adopt(&mut self, wavs: Vec<ImportedWav>) -> usize {

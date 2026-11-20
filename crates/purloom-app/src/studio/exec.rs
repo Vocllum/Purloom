@@ -10,8 +10,8 @@ use super::{Act, Input, NoticeKind, Request, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
 use crate::export_job::ExportProgress;
 use crate::lifecycle::{
-    create_project, import_error_text, project_file, Choice, Done, Generation, ImportOutcome, Job,
-    LifecycleError, ProjectWorker, SuiteFile, SuiteInsertTarget,
+    create_project, import_error_text, project_file, Choice, Done, Generation, ImportDestination,
+    ImportOutcome, Job, LifecycleError, ProjectWorker, SuiteFile, SuiteInsertTarget,
 };
 
 const WORKER_STOPPED: &str = "the project worker is not running";
@@ -55,6 +55,7 @@ pub(super) enum Flight {
     },
     Import {
         generation: Generation,
+        destination: ImportDestination,
         folder: PathBuf,
         files: Vec<PathBuf>,
     },
@@ -78,13 +79,19 @@ impl Flight {
                 Done::Opened {
                     generation: other, ..
                 },
-            )
-            | (
-                Self::Import { generation, .. },
-                Done::Imported {
-                    generation: other, ..
-                },
             ) => generation == other,
+            (
+                Self::Import {
+                    generation,
+                    destination,
+                    ..
+                },
+                Done::Imported {
+                    generation: other,
+                    destination: landed,
+                    ..
+                },
+            ) => generation == other && destination == landed,
             (Self::SuiteSave(file), Done::SuiteSaved { file: other, .. }) => file == other,
             (Self::SuiteLoad(file), Done::SuiteLoaded { file: other, .. }) => file == other,
             _ => false,
@@ -104,6 +111,7 @@ impl Flight {
             },
             Self::Import {
                 generation,
+                destination,
                 folder,
                 files,
             } => {
@@ -114,6 +122,7 @@ impl Flight {
                 });
                 Done::Imported {
                     generation,
+                    destination,
                     folder,
                     outcomes: outcomes.collect(),
                 }
@@ -132,6 +141,7 @@ impl Flight {
 
 pub(super) struct Held {
     pub(super) generation: Generation,
+    pub(super) destination: ImportDestination,
     pub(super) outcomes: Vec<ImportOutcome>,
 }
 
@@ -274,7 +284,7 @@ impl Studio {
         self.exec.held.retain(|held| held.generation == current);
         while !self.editor.busy() && !self.exec.held.is_empty() {
             let held = self.exec.held.remove(0);
-            self.commit_import(held.outcomes);
+            self.commit_import(held.destination, held.outcomes);
         }
     }
 
@@ -357,9 +367,17 @@ impl Studio {
                 generation, edits, ..
             } => self.submit_save(generation, edits),
             Act::SubmitOpen { generation, folder } => self.submit_open(generation, &folder),
-            Act::SubmitImport { generation, files } => self.submit_import(generation, files),
-            Act::CommitImport { outcomes, .. } => {
-                self.commit_import(outcomes);
+            Act::SubmitImport {
+                generation,
+                destination,
+                files,
+            } => self.submit_import(generation, destination, files),
+            Act::CommitImport {
+                destination,
+                outcomes,
+                ..
+            } => {
+                self.commit_import(destination, outcomes);
                 Vec::new()
             }
             Act::MarkSaved => {
@@ -377,6 +395,7 @@ impl Studio {
                 self.stop_export();
                 self.exec.exit = true;
                 self.exec.held.clear();
+                self.asset_imports.clear();
                 Vec::new()
             }
             Act::Notice(text) => {
@@ -417,17 +436,24 @@ impl Studio {
         self.exec.dispatch(job, Flight::Open { generation })
     }
 
-    fn submit_import(&mut self, generation: Generation, files: Vec<PathBuf>) -> Vec<Input> {
+    fn submit_import(
+        &mut self,
+        generation: Generation,
+        destination: ImportDestination,
+        files: Vec<PathBuf>,
+    ) -> Vec<Input> {
         let folder = self.folder.clone().unwrap_or_default();
         let snapshot = self.project.snapshot();
         let job = Job::Import {
             generation,
+            destination: destination.clone(),
             folder: folder.clone(),
             files: files.clone(),
             snapshot,
         };
         let flight = Flight::Import {
             generation,
+            destination,
             folder,
             files,
         };
