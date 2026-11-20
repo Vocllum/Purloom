@@ -23,7 +23,7 @@ pub use compile::{
     TrackBuild, EDGE_FADE_MS,
 };
 pub use compile::{
-    factory_def, plan_expand, plan_expand_report, plan_upgrade, plan_upgrade_report,
+    drum_kit, factory_def, plan_expand, plan_expand_report, plan_upgrade, plan_upgrade_report,
     plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned, UpgradeError,
 };
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};

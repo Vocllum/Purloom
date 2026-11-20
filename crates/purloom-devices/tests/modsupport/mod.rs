@@ -52,6 +52,7 @@ pub fn build(def: &ModuleDef, rate: u32, values: &[f32]) -> Box<dyn ModuleRuntim
         values,
         instance: 0,
         voice: 0,
+        assets: &[],
     })
 }
 

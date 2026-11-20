@@ -88,15 +88,16 @@ fn the_data_types_have_exactly_the_contracted_fields() {
         .clone();
     fields!(def.description.ports[0].clone() => PortDesc { id: ParameterId, name: Box<str>, domain: Domain, dir: Dir, unit: Unit, channels: u8, fallback: bool });
     fields!(def.description.caps => Caps { scope: ScopeCap, latency_frames: u32, cost: u32, state_bytes: u32 });
-    fields!(def.description.clone() => ModuleDescription { kind: &'static str, version: u32, ports: Box<[PortDesc]>, params: ParameterSet, caps: Caps });
+    fields!(def.description.clone() => ModuleDescription { kind: &'static str, version: u32, ports: Box<[PortDesc]>, params: ParameterSet, caps: Caps, asset_slots: &[&str], note_range: Option<[&str; 2]> });
     fields!(def => ModuleDef { description: ModuleDescription, build: fn(&Build<'_>) -> Box<dyn ModuleRuntime> });
     let build = Build {
         rate: 1,
         values: &[],
         instance: 2,
         voice: 3,
+        assets: &[],
     };
-    fields!(build => Build { rate: u32, values: &[f32], instance: u64, voice: u16 });
+    fields!(build => Build { rate: u32, values: &[f32], instance: u64, voice: u16, assets: &[(&str, std::sync::Arc<purloom_audio_io::Pcm>)] });
     let event = Event {
         frame: -1,
         kind: EventKind::Trigger,

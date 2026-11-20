@@ -4,6 +4,7 @@ mod math;
 mod note;
 mod osc;
 mod range;
+mod sampler;
 mod tap;
 mod vca;
 mod voice_sum;
@@ -17,6 +18,7 @@ use crate::{
     ParameterError, ParameterId, ParameterSet, PortDesc, ScopeCap, Unit,
 };
 
+pub use sampler::{SAMPLER_KIND, SAMPLE_SLOT};
 pub use tap::{tap_def, tap_reader, Tap, TapReader, TapSample, TAP_CAPACITY};
 
 pub(crate) fn defs() -> Vec<ModuleDef> {
@@ -29,6 +31,8 @@ pub(crate) fn defs() -> Vec<ModuleDef> {
         math::def,
         range::def,
         voice_sum::def,
+        voice_sum::stereo_def,
+        sampler::def,
     ];
     all.iter().filter_map(|def| def()).collect()
 }

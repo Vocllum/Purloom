@@ -145,21 +145,30 @@ impl Layout {
     }
 }
 
-fn voice_count(proto: &Proto<'_>) -> usize {
+fn parameter(proto: &Proto<'_>, key: &str) -> Option<f32> {
     let definitions = proto.def.description.params.definitions();
-    let found = definitions
+    let index = definitions
         .iter()
-        .position(|d| d.id().as_str() == VOICES_KEY);
-    let Some((definition, param)) = found.and_then(|i| definitions.get(i).zip(proto.params.get(i)))
-    else {
-        return DEFAULT_VOICES;
-    };
+        .position(|definition| definition.id().as_str() == key)?;
+    let (definition, param) = definitions.get(index).zip(proto.params.get(index))?;
     let value = definition.spec().denormalize(param.normalized());
-    if value.is_finite() {
-        (value.round() as i64).clamp(1, MAX_VOICES as i64) as usize
-    } else {
-        DEFAULT_VOICES
-    }
+    value.is_finite().then_some(value)
+}
+
+fn voice_count(proto: &Proto<'_>) -> usize {
+    parameter(proto, VOICES_KEY).map_or(DEFAULT_VOICES, |value| {
+        value.round().clamp(1.0, MAX_VOICES as f32) as usize
+    })
+}
+
+fn note_keys(proto: &Proto<'_>) -> [u8; 2] {
+    let Some([low, high]) = proto.def.description.note_range else {
+        return [0, u8::MAX];
+    };
+    let key = |name, default| {
+        parameter(proto, name).map_or(default, |value| value.round().clamp(0.0, 127.0) as u8)
+    };
+    [key(low, 0), key(high, 127)]
 }
 
 pub(super) fn infer(
@@ -255,6 +264,7 @@ pub(super) fn open_regions(
                 members: members.map(|&p| pos[p] as u32).collect(),
                 inputs: destinations.into_boxed_slice(),
                 root: mine.clone().any(|input| input.root),
+                note_keys: note_keys(starter),
                 pedal: false,
                 serial: 0,
                 accepted: 0,

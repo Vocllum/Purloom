@@ -122,6 +122,7 @@ pub fn node(id: u64, kind_name: &str, version: u32, params: &[(&str, f64)], def:
             .iter()
             .map(|(name, value)| (key(name), *value))
             .collect(),
+        assets: Default::default(),
         def,
         inner: None,
     }

@@ -150,6 +150,12 @@ impl<'a> Flattener<'a> {
                 params.push((key.as_str().to_owned(), value.clamp(0.0, 1.0)));
             }
         }
+        for key in device.assets.keys() {
+            if !def.description.asset_slots.contains(&key.as_str()) {
+                let kind = DiagnosticKind::UnknownAssetSlot(key.as_str().to_owned());
+                self.report(device, kind);
+            }
+        }
         self.nodes.push(FlatNode {
             id: device.id.0,
             kind: device.kind.as_str().to_owned(),

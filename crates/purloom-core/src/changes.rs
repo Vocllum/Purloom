@@ -139,6 +139,7 @@ impl Edit {
             Self::NodeSlot { .. }
             | Self::WireSlot { .. }
             | Self::SetLists { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::ReplaceInstance { .. } => {
                 if self != before {
                     out.touch(track);
@@ -276,6 +277,7 @@ impl Edit {
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::SetDeviceParam { .. } => Vec::new(),
         }
     }

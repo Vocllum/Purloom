@@ -175,6 +175,7 @@ fn renumber(
             module_version: node.module_version,
             enabled: node.enabled,
             params: node.params.clone(),
+            assets: node.assets.clone(),
             def,
             inner,
         });

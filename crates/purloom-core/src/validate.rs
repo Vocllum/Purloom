@@ -80,6 +80,10 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
     for track in &project.tracks {
         validate_track_name(&track.name)?;
         validate_track_contents(track)?;
+        track
+            .devices
+            .iter()
+            .try_for_each(|device| project.validate_device_assets(device))?;
     }
     let mut views = RateViews::default();
     for clip in project.clips.values() {

@@ -6,7 +6,7 @@ use crate::model::within_cap;
 use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
-pub(crate) const READER_VERSION: u64 = 2;
+pub(crate) const READER_VERSION: u64 = 3;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;

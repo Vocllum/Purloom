@@ -109,6 +109,8 @@ pub(crate) struct DeviceDto {
     pub(crate) module_version: u32,
     pub(crate) enabled: bool,
     pub(crate) params: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) assets: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) def: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,12 +161,13 @@ const ASSET_KEYS: [&str; 6] = [
 ];
 const TRACK_KEYS: [&str; 4] = ["id", "name", "mix", "devices"];
 const MIX_KEYS: [&str; 4] = ["gain", "pan", "mute", "solo"];
-const DEVICE_KEYS: [&str; 7] = [
+const DEVICE_KEYS: [&str; 8] = [
     "id",
     "kind",
     "module_version",
     "enabled",
     "params",
+    "assets",
     "def",
     "inner",
 ];
@@ -462,6 +465,11 @@ pub(crate) fn device_dto(device: &Device) -> DeviceDto {
             .iter()
             .map(|(key, value)| (key.as_str().to_owned(), *value))
             .collect(),
+        assets: device
+            .assets
+            .iter()
+            .map(|(slot, asset)| (slot.as_str().to_owned(), asset.0))
+            .collect(),
         def: device.def,
         inner: device
             .inner
@@ -494,6 +502,9 @@ fn build_track(dto: TrackDto) -> Result<Track> {
 }
 
 pub(crate) fn build_device_at(dto: DeviceDto, level: usize) -> Result<Device> {
+    if dto.assets.len() > crate::model::MAX_DEVICE_ASSET_SLOTS {
+        return Err(Error::LimitExceeded("device asset slots"));
+    }
     let inner = dto
         .inner
         .map(|inner| build_suite(*inner, level + 1).map(Box::new))
@@ -508,6 +519,11 @@ pub(crate) fn build_device_at(dto: DeviceDto, level: usize) -> Result<Device> {
         module_version: dto.module_version,
         enabled: dto.enabled,
         params: validate_params(params)?,
+        assets: dto
+            .assets
+            .into_iter()
+            .map(|(slot, id)| Ok((ParamKey::new(slot)?, AssetId(id))))
+            .collect::<Result<_>>()?,
         def: dto.def,
         inner,
     })
@@ -725,7 +741,9 @@ mod tests {
         };
         let top = &value["tracks"][0]["devices"][0];
         let suite = &top["inner"];
-        expect(&suite["nodes"][1], &DEVICE_KEYS);
+        let mut device = suite["nodes"][1].clone();
+        device["assets"] = serde_json::json!({"sample": 99});
+        expect(&device, &DEVICE_KEYS);
         expect(suite, &SUITE_KEYS);
         expect(&suite["wires"][0], &WIRE_KEYS);
         expect(&suite["wires"][0]["from"], &END_KEYS);

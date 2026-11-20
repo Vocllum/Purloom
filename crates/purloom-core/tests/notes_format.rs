@@ -95,10 +95,10 @@ fn a_newer_file_with_extra_columns_or_keys_loads_pruned_and_a_version_one_file_r
         let strict = open_from_string(&variant(1, 1, edit));
         assert!(matches!(strict, Err(Error::InvalidJson(_))), "{strict:?}");
     }
-    let beyond = open_from_string(&variant(3, 3, extra_columns));
+    let beyond = open_from_string(&variant(4, 4, extra_columns));
     assert!(matches!(
         beyond,
-        Err(Error::UnsupportedVersion { version: 3 })
+        Err(Error::UnsupportedVersion { version: 4 })
     ));
 }
 

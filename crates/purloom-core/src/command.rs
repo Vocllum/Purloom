@@ -97,6 +97,11 @@ pub enum Command {
         key: ParamKey,
         value: f64,
     },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
+    },
     AddSuiteDevice {
         track: TrackId,
         position: usize,
@@ -321,6 +326,11 @@ pub(crate) enum Edit {
         id: DeviceId,
         key: ParamKey,
         value: Option<f64>,
+    },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
     },
     NodeSlot {
         owner: DeviceId,
@@ -588,6 +598,11 @@ impl Edit {
                 id: *id,
                 key: key.clone(),
                 value: project.set_device_param(*id, key.clone(), *value)?.1,
+            },
+            Self::SetDeviceAsset { id, slot, asset } => Self::SetDeviceAsset {
+                id: *id,
+                slot: slot.clone(),
+                asset: project.set_device_asset(*id, slot, *asset)?.1,
             },
             Self::NodeSlot {
                 owner,
@@ -912,6 +927,22 @@ impl Project {
                     },
                 )
             }
+            Command::SetDeviceAsset { id, slot, asset } => {
+                let (track, old) = self.set_device_asset(id, &slot, asset)?;
+                owned_step(
+                    track,
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot: slot.clone(),
+                        asset,
+                    },
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot,
+                        asset: old,
+                    },
+                )
+            }
             command @ (Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
@@ -930,10 +961,17 @@ impl Project {
                 params,
                 inner,
             } => {
+                let device = self.device(id).ok_or(Error::MissingDevice(id))?;
+                let assets = if device.kind == kind {
+                    device.assets.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 let instance = Instance {
                     kind,
                     module_version,
                     params,
+                    assets,
                     inner,
                 };
                 self.apply_replace(id, instance)?

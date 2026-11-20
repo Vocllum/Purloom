@@ -80,11 +80,11 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
-    let needs_suite = project
-        .tracks()
-        .iter()
-        .flat_map(|track| &track.devices)
-        .any(|device| device.inner.is_some() || device.def != 0);
+    let mut devices = project.tracks().iter().flat_map(|track| &track.devices);
+    if devices.clone().any(crate::Device::has_asset_bindings) {
+        return 3;
+    }
+    let needs_suite = devices.any(|device| device.inner.is_some() || device.def != 0);
     if needs_suite || !project.note_clips().is_empty() || !project.lanes().is_empty() {
         2
     } else {

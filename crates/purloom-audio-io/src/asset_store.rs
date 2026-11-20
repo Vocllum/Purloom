@@ -68,6 +68,7 @@ pub struct AssetStore {
     clock: AtomicU64,
     entries: BTreeMap<PcmKey, Entry>,
     failures: BTreeMap<FailureKey, AssetFailure>,
+    verification_failures: BTreeMap<FailureKey, AssetFailure>,
 }
 
 impl fmt::Debug for AssetStore {
@@ -91,6 +92,7 @@ impl AssetStore {
             clock: AtomicU64::new(0),
             entries: BTreeMap::new(),
             failures: BTreeMap::new(),
+            verification_failures: BTreeMap::new(),
         }
     }
 
@@ -117,11 +119,36 @@ impl AssetStore {
         if let Some(pcm) = self.lookup(&pcm_key(asset, rate)) {
             return Ok(pcm);
         }
+        let record = failure_key(asset, rate);
         Err(self
-            .failures
-            .get(&failure_key(asset, rate))
+            .verification_failures
+            .get(&record)
+            .or_else(|| self.failures.get(&record))
             .cloned()
             .unwrap_or(AssetFailure::NotLoaded))
+    }
+
+    pub fn ensure_verified(&mut self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {
+        let key = pcm_key(asset, rate);
+        let result = match self.lookup(&key) {
+            Some(pcm) => checked_path(&self.media_root, asset)
+                .and_then(|path| open_checked(&path, asset))
+                .map(|_| pcm),
+            None => self.load(asset, rate).map(|pcm| self.insert(key, pcm)),
+        };
+        let record = failure_key(asset, rate);
+        match &result {
+            Ok(_) => self.verification_failures.remove(&record),
+            Err(failure) => self.verification_failures.insert(record, failure.clone()),
+        };
+        result
+    }
+
+    pub fn get_verified(&self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {
+        match self.verification_failures.get(&failure_key(asset, rate)) {
+            Some(failure) => Err(failure.clone()),
+            None => self.get(asset, rate),
+        }
     }
 
     /// Stores `pcm` untouched under `(content_hash, rate)`, ignoring the budget; for tests and sources without a file.
@@ -146,6 +173,7 @@ impl AssetStore {
 
     pub fn forget_failures(&mut self) {
         self.failures.clear();
+        self.verification_failures.clear();
     }
 
     fn tick(&self) -> u64 {
@@ -181,8 +209,7 @@ impl AssetStore {
                 budget: self.budget,
             });
         }
-        let path = resolve(&self.media_root, &asset.rel_path)?;
-        verify_hash(&path, asset)?;
+        let path = checked_path(&self.media_root, asset)?;
         decode(&path, asset, rate, self.budget)
     }
 
@@ -302,9 +329,15 @@ fn verify_hash(path: &Path, asset: &Asset) -> Result<(), AssetFailure> {
     }
 }
 
-fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, AssetFailure> {
+fn checked_path(root: &Path, asset: &Asset) -> Result<PathBuf, AssetFailure> {
+    let path = resolve(root, &asset.rel_path)?;
+    verify_hash(&path, asset)?;
+    Ok(path)
+}
+
+fn open_checked(path: &Path, asset: &Asset) -> Result<WavReader<BufReader<File>>, AssetFailure> {
     let file = File::open(path).map_err(|error| io_failure(&error))?;
-    let mut reader = WavReader::new(BufReader::new(file)).map_err(unreadable)?;
+    let reader = WavReader::new(BufReader::new(file)).map_err(unreadable)?;
     let spec = reader.spec();
     if spec.channels != asset.channels
         || spec.sample_rate != asset.sample_rate
@@ -312,7 +345,12 @@ fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, Ass
     {
         return Err(AssetFailure::Changed);
     }
+    Ok(reader)
+}
 
+fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, AssetFailure> {
+    let mut reader = open_checked(path, asset)?;
+    let spec = reader.spec();
     let kept_channels = usize::from(spec.channels.min(MAX_KEPT_CHANNELS));
     let output_samples =
         resampled_frames(spec.frames, spec.sample_rate, rate).saturating_mul(kept_channels as u64);

@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 
+use purloom_audio_io::{channels_dropped, AssetFailure};
 use purloom_core::{DeviceId, Project, RateMap, Track, TrackId, PPQ};
 use purloom_devices::{Event, ModuleRegistry, StereoEffect};
 
 use super::flatten::flatten;
-use super::{chain, Diagnostic, DiagnosticKind, Subject};
+use super::{chain, Diagnostic, DiagnosticKind, Sources, Subject};
 use crate::graph::{
-    BeatMap, BeatSegment, FlatGraph, GraphDiag, GraphPlan, LiveHandle, EVENT_CAP_GLOBAL,
-    MAX_PLAN_BYTES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
+    AssetBindings, BeatMap, BeatSegment, FlatGraph, GraphDiag, GraphPlan, LiveHandle,
+    EVENT_CAP_GLOBAL, MAX_PLAN_BYTES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
 };
 
 const ROOT_NODE: u64 = u64::MAX;
@@ -61,10 +62,11 @@ impl Budget {
 pub(super) fn effects(
     track: &Track,
     registry: &ModuleRegistry,
-    rate: u32,
+    sources: &Sources<'_>,
     budget: &mut Budget,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Effects {
+    let rate = sources.rate;
     if chain::needs_chain(track, registry) {
         let built = chain::build(track, registry, rate, diagnostics);
         return Effects {
@@ -90,7 +92,8 @@ pub(super) fn effects(
             return Effects::bypass();
         }
     };
-    let built = prepared.build(rate);
+    let assets = bind_assets(sources, prepared.asset_slots(), diagnostics);
+    let built = prepared.build_with_assets(rate, &assets);
     diagnostics.extend(
         built
             .diagnostics
@@ -104,6 +107,51 @@ pub(super) fn effects(
         tail,
         cost,
     }
+}
+
+fn bind_assets(
+    sources: &Sources<'_>,
+    slots: impl Iterator<Item = (u64, &'static str)>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> AssetBindings {
+    let mut assets = AssetBindings::new();
+    for (node, slot) in slots {
+        let id = DeviceId(node);
+        let Some(asset) = sources.project.device(id).and_then(|device| {
+            device
+                .assets
+                .iter()
+                .find(|(key, _)| key.as_str() == slot)
+                .map(|(_, &asset)| asset)
+        }) else {
+            continue;
+        };
+        let subject = Subject::Device(id);
+        let record = sources.project.assets().get(&asset);
+        let pcm = record
+            .ok_or(AssetFailure::Missing)
+            .and_then(|record| sources.store.get_verified(record, sources.rate));
+        match pcm {
+            Ok(pcm) => {
+                assets.entry(node).or_default().push((slot, pcm));
+                if record.is_some_and(channels_dropped) {
+                    diagnostics.push(Diagnostic::new(
+                        subject,
+                        DiagnosticKind::SampleChannelsDropped { slot, asset },
+                    ));
+                }
+            }
+            Err(failure) => diagnostics.push(Diagnostic::new(
+                subject,
+                DiagnosticKind::SampleUnavailable {
+                    slot,
+                    asset,
+                    failure,
+                },
+            )),
+        }
+    }
+    assets
 }
 
 fn is_identity(flat: &FlatGraph) -> bool {
