@@ -99,6 +99,10 @@ impl Automation {
         self.drag = None;
     }
 
+    pub(super) fn holding(&self) -> bool {
+        self.drag.is_some()
+    }
+
     pub(super) fn far_tick(studio: &Studio, track: Option<TrackId>) -> i64 {
         let Some(track) = track else {
             return 0;

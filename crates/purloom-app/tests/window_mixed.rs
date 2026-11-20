@@ -316,11 +316,13 @@ fn a_marquee_selects_audio_and_note_clips_together() {
 #[test]
 fn delete_acts_on_the_focused_surface_only() {
     let mut m = mixed("mixed-focus");
-    let center = m.window.clip_center(m.notes);
-    m.window.double_click(center);
+    m.click_notes(Modifiers::default());
+    m.window.click_detail_tab("Clip");
     m.window.frame(&[]);
     assert_eq!(m.window.wb().detail(), Some(m.notes));
-    m.mix_two();
+    m.click_audio(0, shift());
+    assert_eq!(m.note_selection(), vec![m.notes]);
+    assert_eq!(m.audio_selection(), BTreeSet::from([m.audio[0]]));
 
     let note_count = m
         .window
@@ -335,10 +337,12 @@ fn delete_acts_on_the_focused_surface_only() {
     assert!(!m.window.wb().selected_notes().is_empty());
     let steps = m.steps();
     m.window.plain(Key::Delete);
-    let after = snapshot(&mut m.window);
-    let clip = after.notes.get(&m.notes).expect("the clip itself stays");
-    assert_eq!(clip.notes().len(), note_count - 1);
-    assert!(after.clips.contains_key(&m.audio[0]));
+    {
+        let project = m.window.wb().project();
+        let clip = project.note_clip(m.notes).expect("the clip itself stays");
+        assert_eq!(clip.notes().len(), note_count - 1);
+        assert!(project.clips().contains_key(&m.audio[0]));
+    }
     assert_eq!(m.steps(), steps + 1);
 
     m.window.key(Key::Z, primary());
@@ -353,6 +357,16 @@ fn delete_acts_on_the_focused_surface_only() {
         note_count
     );
 
+    let (clips, notes) = counts(&mut m.window);
+    m.window.plain(Key::Delete);
+    assert_eq!(
+        counts(&mut m.window),
+        (clips, notes),
+        "a focused Dock with nothing selected leaves the clips alone"
+    );
+    m.window.click_detail_tab("Clip");
+    m.window.frame(&[]);
+    assert_eq!(m.window.wb().detail(), None);
     m.click_audio(0, Modifiers::default());
     m.click_notes(shift());
     m.window.plain(Key::Delete);

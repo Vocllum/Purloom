@@ -84,11 +84,27 @@ impl Window {
             .frame(&mut self.ui, SIZE, 1.0, self.now, events);
     }
 
+    pub fn frame_whole(&mut self, events: &[Event]) {
+        self.now += 1.0 / 60.0;
+        let area = Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32);
+        let Content::Workbench(workbench) = &mut self.content else {
+            panic!("expected the workbench");
+        };
+        self.ui.begin_frame(SIZE.0, SIZE.1, self.now, events);
+        workbench.frame(&mut self.ui, area, events);
+        self.ui.end_frame();
+    }
+
     pub fn frame_in(&mut self, size: (u32, u32), events: &[Event]) {
         self.now += 1.0 / 60.0;
         let _ = self
             .content
             .frame(&mut self.ui, size, 1.0, self.now, events);
+    }
+
+    pub fn wait(&mut self, seconds: f64) {
+        self.now += seconds;
+        self.frame(&[]);
     }
 
     pub fn poll(&mut self) -> bool {
@@ -688,6 +704,19 @@ impl Window {
         self.text(&path.to_string_lossy());
         self.plain(Key::Enter);
         self.click(Point::new(400.0, 130.0));
+    }
+
+    pub fn chooser_confirm(&mut self) {
+        let x = (SIZE.0 as f32 + 700.0) / 2.0 - 16.0 - 76.0;
+        let y = (SIZE.1 as f32 + 500.0) / 2.0 - 16.0 - 16.0;
+        self.click(Point::new(x, y));
+    }
+
+    pub fn chooser_row(&mut self, index: usize) {
+        let x = (SIZE.0 as f32 - 700.0) / 2.0 + 110.0;
+        let y =
+            (SIZE.1 as f32 - 500.0) / 2.0 + 40.0 + 28.0 + 8.0 + 28.0 * index as f32 + 14.0 + 12.0;
+        self.click(Point::new(x, y));
     }
 
     pub fn knob_center(&mut self, index: usize) -> Point {

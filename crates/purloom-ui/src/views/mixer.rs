@@ -200,7 +200,7 @@ impl Ui {
             (master, rest)
         };
         let content = view.strips.len() as f32 * (STRIP_WIDTH + SPACE_2) + SPACE_2;
-        let wheel = self.interact(MIXER, strips_area).wheel;
+        let wheel = self.wheel_over(strips_area);
         if wheel != 0.0 {
             state.scroll.offset =
                 crate::wheel_offset(content, strips_area.width, state.scroll.offset, wheel);

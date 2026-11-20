@@ -157,7 +157,7 @@ impl Ui {
         debug_assert_eq!(body, launcher_body(area));
         let content_w = SCENE_WIDTH + GAP + view.tracks.len() as f32 * (CELL_WIDTH + GAP);
         let content_h = HEAD_HEIGHT + GAP + view.rows.len() as f32 * (CELL_HEIGHT + GAP);
-        let wheel = self.interact(LAUNCHER, body).wheel;
+        let wheel = self.wheel_over(body);
         if wheel != 0.0 {
             state.vertical.offset =
                 crate::wheel_offset(content_h, body.height, state.vertical.offset, wheel);

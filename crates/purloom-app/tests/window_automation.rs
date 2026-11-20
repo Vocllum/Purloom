@@ -37,13 +37,14 @@ fn pick(window: &mut Window, name: &str) -> usize {
 }
 
 fn lane_ids(window: &mut Window, track: TrackId) -> Vec<purloom_core::LaneId> {
-    window
+    let found: std::collections::BTreeSet<_> = window
         .wb()
         .studio()
         .automation_targets(track)
         .iter()
         .flat_map(|entry| entry.lanes.clone())
-        .collect()
+        .collect();
+    found.into_iter().collect()
 }
 
 fn lane_points(window: &mut Window, track: TrackId) -> usize {
@@ -122,6 +123,7 @@ fn escape_cancels_a_point_drag_and_delete_removes_the_selected_point() {
     assert_eq!(window.wb().automation_points()[0], before);
     assert_eq!(steps(&mut window), start);
 
+    window.wait(2.0);
     window.click(at);
     window.plain(Key::Delete);
     assert_eq!(lane_points(&mut window, track), 0);
@@ -245,9 +247,12 @@ fn begin(window: &mut Window, at: Point) {
 
 #[test]
 fn a_release_after_an_undo_a_target_switch_or_a_hidden_dock_commits_nothing() {
-    let (mut window, _, at, _) = two_point_window("auto-stale-undo");
+    let (mut window, _, _, _) = two_point_window("auto-stale-undo");
+    let last = window.wb().automation_points()[2];
+    let at = window.automation_point_at(last.0, last.1);
     begin(&mut window, at);
     assert!(window.wb().undo().changed);
+    assert_eq!(window.wb().automation_points().len(), 2);
     let start = steps(&mut window);
     let points = window.wb().automation_points();
     window.release_at(Point::new(at.x + 60.0, at.y - 40.0));

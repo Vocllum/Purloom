@@ -77,6 +77,7 @@ pub struct Ui {
     active: Option<(WidgetId, Button)>,
     lost: Vec<(WidgetId, Button)>,
     loss_requested: bool,
+    cancel_requested: bool,
     hover: Option<WidgetId>,
     last_press: Option<LastPress>,
     clips: Vec<Rect>,
@@ -90,6 +91,7 @@ pub struct Ui {
     building: Vec<(WidgetId, Rect)>,
     interactions: HashMap<(WidgetId, Button), Interaction>,
     wheels: HashMap<WidgetId, Point>,
+    wheel_gate: bool,
     animations: HashMap<(WidgetId, u8), f32>,
 }
 
@@ -114,6 +116,7 @@ impl Ui {
             active: None,
             lost: Vec::new(),
             loss_requested: false,
+            cancel_requested: false,
             hover: None,
             last_press: None,
             clips: Vec::new(),
@@ -131,6 +134,7 @@ impl Ui {
             building: Vec::new(),
             interactions: HashMap::new(),
             wheels: HashMap::new(),
+            wheel_gate: true,
             animations: HashMap::new(),
         }
     }
@@ -170,11 +174,25 @@ impl Ui {
         self.frame_modifiers = self.modifiers;
         let applied = std::mem::take(&mut self.events);
         self.handoff = None;
+        let dropped = if std::mem::take(&mut self.cancel_requested) {
+            self.last_press = None;
+            self.active.take()
+        } else {
+            None
+        };
         for (index, event) in applied.iter().enumerate() {
             self.applying = index;
             self.apply(event);
         }
         self.events = applied;
+        if let Some(press) = dropped.filter(|press| {
+            !self
+                .interactions
+                .get(press)
+                .is_some_and(|entry| entry.pressed)
+        }) {
+            self.lost.push(press);
+        }
         while let Some((id, button)) = self.lost.pop() {
             self.wheels.remove(&id);
             let interaction = self.entry(id, button);
@@ -220,6 +238,23 @@ impl Ui {
     /// The events `begin_frame` applied this frame, a `Focus(false)` from `capture_lost` last.
     pub fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    pub fn gate_wheel(&mut self, open: bool) {
+        self.wheel_gate = open;
+    }
+
+    pub fn wheel_over(&self, area: Rect) -> f32 {
+        if !self.wheel_gate || self.active.is_some() {
+            return 0.0;
+        }
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Wheel { at, dy, .. } if dy.is_finite() && area.contains(*at) => Some(*dy),
+                _ => None,
+            })
+            .sum()
     }
 
     /// Takes the focus now, also for widgets drawn later in this frame, unless a later press of the frame overtook the press of `id`.
@@ -303,12 +338,17 @@ impl Ui {
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.is_dragging() || self.loss_requested
+        self.is_dragging() || self.loss_requested || self.cancel_requested
     }
 
     /// Queues `Event::Focus(false)` behind the events of the next frame.
     pub fn capture_lost(&mut self) {
         self.loss_requested = true;
+    }
+
+    /// Ends the pointer capture before the events of the next frame, unlike `capture_lost`.
+    pub fn cancel_capture(&mut self) {
+        self.cancel_requested = true;
     }
 
     /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.

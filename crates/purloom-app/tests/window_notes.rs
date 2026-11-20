@@ -321,9 +321,9 @@ fn the_add_menu_command_puts_a_note_clip_at_the_start_marker_on_the_current_trac
 fn adding_a_note_clip_without_any_track_says_why() {
     let mut window = Window::new("clip-add-none");
     window.create_project("Empty");
-    let toasts = window.wb().toast_count();
     assert!(window.wb().run_menu_item("Add", "Note clip"));
     window.frame(&[]);
     assert!(window.wb().project().note_clips().is_empty());
-    assert!(window.wb().toast_count() > toasts);
+    let said = window.wb().status_message().unwrap_or_default();
+    assert!(said.contains("Add a track"), "{said:?}");
 }

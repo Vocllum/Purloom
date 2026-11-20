@@ -58,7 +58,7 @@ impl Grid {
                 id: track.id.0,
                 name: track_name(&track.name),
                 color: track_color(track.id),
-                on_clip: matches!(state.source, LauncherSource::Clip(_)),
+                on_clip: matches!(state.source, LauncherSource::Clip(_)) || state.queued.is_some(),
             });
         }
         let mut scenes: BTreeSet<u32> = (0..MIN_SCENES).collect();

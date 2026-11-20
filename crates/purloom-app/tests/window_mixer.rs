@@ -150,13 +150,20 @@ fn selecting_a_strip_selects_the_track_everywhere() {
     assert!(window.wb().mixer_strips()[1].selected);
 }
 
-fn export_to(window: &mut Window, name: &str) -> Vec<f32> {
+fn finish(window: &mut Window) -> (String, Vec<String>) {
     assert_eq!(
         window.export_through_the_file_menu(),
         purloom_app::Dialog::Export
     );
-    let (title, _) = window.finish_export();
-    assert_eq!(title, "Export finished");
+    let report = window.finish_export();
+    window.plain(purloom_ui::Key::Escape);
+    assert_eq!(window.wb().dialog(), purloom_app::Dialog::None);
+    report
+}
+
+fn export_to(window: &mut Window, name: &str) -> Vec<f32> {
+    let (title, lines) = finish(window);
+    assert_eq!(title, "Export finished", "{lines:?}");
     let from = window_rig::path_in(window, "Heard/mixdown.wav");
     let to = window_rig::path_in(window, &format!("Heard/{name}.wav"));
     std::fs::rename(&from, &to).expect("the mixdown was written");
@@ -172,40 +179,56 @@ fn peak(samples: &[f32], channel: usize) -> f32 {
 }
 
 #[test]
-fn the_mixer_changes_what_the_exported_wav_sounds_like() {
+fn the_mixer_mute_and_pan_decide_which_track_is_in_the_exported_wav() {
     let mut window = Window::new("mixer-export");
     window.create_project("Heard");
-    let synth = window.add_track("Synth");
-    window.add_synth(synth);
-    window.add_phrase(synth, 0, BAR, vec![note(0, 1_920, 60)]);
+    for (name, key) in [("Left", 60_u8), ("Right", 67)] {
+        let track = window.add_track(name);
+        window.add_synth(track);
+        window.add_phrase(track, 0, BAR, vec![note(0, 1_920, key)]);
+    }
     window.frame(&[]);
     window.audio_ready();
     window.click_page(1);
     assert!(window.wb().mixer_open());
 
-    let open = export_to(&mut window, "open");
-    let (left, right) = (peak(&open, 0), peak(&open, 1));
-    assert!(left > 0.05 && right > 0.05, "{left} {right}");
-
-    let mute = window.strip_point(0, "mute");
-    window.click(mute);
-    assert!(tracks(&mut window)[0].mix.mute);
-    let muted = export_to(&mut window, "muted");
-    assert!(
-        peak(&muted, 0) < 1.0e-4 && peak(&muted, 1) < 1.0e-4,
-        "a muted track must export silence"
-    );
-    window.click(mute);
-    assert!(!tracks(&mut window)[0].mix.mute);
-
     let pan = window.strip_point(0, "pan");
     window.drag(pan, Point::new(pan.x - 200.0, pan.y));
+    let pan = window.strip_point(1, "pan");
+    window.drag(pan, Point::new(pan.x + 200.0, pan.y));
     assert!(tracks(&mut window)[0].mix.pan < -0.9);
-    let panned = export_to(&mut window, "panned");
-    let (left, right) = (peak(&panned, 0), peak(&panned, 1));
-    assert!(left > 0.05, "{left}");
+    assert!(tracks(&mut window)[1].mix.pan > 0.9);
+
+    let both = export_to(&mut window, "both");
+    assert!(peak(&both, 0) > 0.05 && peak(&both, 1) > 0.05);
+
+    let mute_left = window.strip_point(0, "mute");
+    window.click(mute_left);
+    assert!(tracks(&mut window)[0].mix.mute);
+    let no_left = export_to(&mut window, "no-left");
     assert!(
-        right < left * 0.05,
-        "hard left must keep the right channel quiet: {left} {right}"
+        peak(&no_left, 0) < 1.0e-4,
+        "the muted track is gone from the left"
+    );
+    assert!(peak(&no_left, 1) > 0.05, "the other track is still heard");
+    window.click(mute_left);
+    assert!(!tracks(&mut window)[0].mix.mute);
+
+    let mute_right = window.strip_point(1, "mute");
+    window.click(mute_right);
+    let no_right = export_to(&mut window, "no-right");
+    assert!(
+        peak(&no_right, 1) < 1.0e-4,
+        "the muted track is gone from the right"
+    );
+    assert!(peak(&no_right, 0) > 0.05);
+
+    window.click(mute_left);
+    let (title, lines) = finish(&mut window);
+    assert_eq!(title, "Export failed", "{lines:?}");
+    assert!(!lines.is_empty(), "the failure says why");
+    assert!(
+        !window_rig::path_in(&window, "Heard/mixdown.wav").exists(),
+        "a failed export leaves no file behind"
     );
 }

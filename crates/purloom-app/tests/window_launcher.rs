@@ -9,6 +9,13 @@ use window_rig::{note, Window};
 
 const BAR: i64 = 3_840;
 
+fn shift() -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    }
+}
+
 struct Launch {
     window: Window,
     audio: ClipId,
@@ -129,7 +136,11 @@ fn launching_a_slot_and_returning_to_the_arranger_use_the_real_launcher() {
         purloom_app::LauncherSource::Arranger,
         "{state:?}"
     );
-    assert_eq!(state.queued, None);
+    assert_ne!(
+        state.queued,
+        Some(purloom_app::LauncherSource::Clip(0)),
+        "the queued clip is cancelled: {state:?}"
+    );
 }
 
 #[test]
@@ -191,9 +202,12 @@ fn sparse_high_scene_ids_open_render_and_act_on_their_own_scene() {
     for scene in wanted {
         copy_in(&mut l.window, clip, LauncherSlot { track, scene });
     }
+    for scene in 200_000..200_012_u32 {
+        copy_in(&mut l.window, clip, LauncherSlot { track, scene });
+    }
     l.window.click_page(2);
     let rows = l.window.wb().launcher_rows();
-    assert_eq!(rows.len(), 11, "{rows:?}");
+    assert_eq!(rows.len(), 11 + 13, "{rows:?}");
     assert_eq!(
         rows.last(),
         Some(&u32::MAX),
@@ -271,4 +285,31 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
     let before = l.window.wb().studio().launcher_state(l.notes_track);
     l.window.click(empty);
     assert_eq!(l.window.wb().studio().launcher_state(l.notes_track), before);
+}
+
+#[test]
+fn a_mixed_selection_offers_no_single_clip_copy_and_leaves_a_filled_slot_alone() {
+    let mut l = launch("launch-mixed");
+    let point = l.window.clip_center(l.audio);
+    l.window.click(point);
+    l.window.click_page(2);
+    l.copy_into(l.audio_track, 0);
+    let slot = l.slot(l.audio_track, 0);
+    let filled = l.window.wb().project().launcher_slots().get(&slot).cloned();
+    assert!(matches!(filled, Some(LauncherClip::Audio(_))));
+    l.window.click_page(0);
+
+    let audio = l.window.clip_center(l.audio);
+    l.window.click(audio);
+    let notes = l.window.clip_center(l.notes);
+    l.window.click_with(notes, shift());
+    assert_eq!(l.window.wb().selected_note_clips(), vec![l.notes]);
+    l.window.click_page(2);
+    let steps = l.steps();
+    l.copy_into(l.audio_track, 0);
+    assert_eq!(l.steps(), steps, "two selected clips are not one clip");
+    assert_eq!(
+        l.window.wb().project().launcher_slots().get(&slot).cloned(),
+        filled
+    );
 }

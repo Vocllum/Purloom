@@ -160,6 +160,7 @@ pub struct Workbench {
     audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
     sample_request: Option<(DeviceId, purloom_core::ParamKey)>,
+    drop_capture: bool,
     focus_dock: bool,
     notes_width: f64,
     automation: automation::Automation,
@@ -271,6 +272,7 @@ impl Workbench {
             audio: audio::AudioEditor::new(),
             suite_request: None,
             sample_request: None,
+            drop_capture: false,
             focus_dock: false,
             notes_width: 0.0,
             automation: automation::Automation::new(),
@@ -738,8 +740,9 @@ impl Workbench {
             self.page = Page::default();
             self.shell.mixer = purloom_ui::views::MixerState::default();
             self.shell.launcher = purloom_ui::views::LauncherState::default();
-            self.shell.automation.release();
+            self.release_automation();
             self.automation.reset();
+            self.release_devices();
             self.devices.reset();
             self.last_track = None;
             self.full = false;
@@ -747,7 +750,6 @@ impl Workbench {
             self.note_clips = note_clips::NoteClips::default();
             self.note_editor = notes::NoteEditor::new();
             self.audio = audio::AudioEditor::new();
-            self.shell.devices.release();
             self.shell.notes = purloom_ui::views::NotesState::default();
             self.shell.audio = AudioState::default();
             self.feedback.meter.clear();
@@ -1078,6 +1080,9 @@ impl Workbench {
 
     fn devices_action(&mut self, action: DeviceAction) {
         let track = self.current_track();
+        if matches!(action, DeviceAction::Select(_) | DeviceAction::Mode(_)) {
+            self.release_devices();
+        }
         let applied = self.devices.act(&mut self.studio, track, action);
         let flushed = self.devices.flush(&mut self.studio);
         self.touched += 1;
@@ -1169,6 +1174,14 @@ impl Workbench {
     }
 
     fn note_keys(&mut self, action: AppAction, width: f64) -> Option<Applied> {
+        if action == AppAction::Escape {
+            let dragging = self.automation.holding() || self.shell.automation.holding();
+            self.release_devices();
+            if dragging {
+                self.release_automation();
+                return Some(Applied::default());
+            }
+        }
         if self.focus_dock
             && self.tab == Some(Tab::Automation)
             && action == AppAction::DeleteSelection
@@ -1183,6 +1196,9 @@ impl Workbench {
             if let Some(applied) = self.note_editor.key(&mut self.studio, action, &env) {
                 return Some(applied);
             }
+        }
+        if action == AppAction::DeleteSelection && self.focus_dock && self.tab.is_some() {
+            return Some(Applied::default());
         }
         let ctx = self.context(width);
         self.note_clips.perform(&mut self.studio, action, &ctx)
@@ -1406,13 +1422,24 @@ impl Workbench {
     }
 
     fn single_selected_clip(&self) -> Option<ClipId> {
-        let notes = &self.note_clips.selection;
-        if notes.len() == 1 {
-            return notes.iter().next().copied();
-        }
-        let clips = &self.studio.editor().selection().clips;
-        let only = (clips.len() == 1).then(|| clips.iter().next().copied())?;
-        only.filter(|id| self.studio.project().clips().contains_key(id))
+        let project = self.studio.project();
+        let audio = self
+            .studio
+            .editor()
+            .selection()
+            .clips
+            .iter()
+            .copied()
+            .filter(|id| project.clips().contains_key(id));
+        let notes = self
+            .note_clips
+            .selection
+            .iter()
+            .copied()
+            .filter(|id| project.note_clip(*id).is_some());
+        let mut chosen = audio.chain(notes);
+        let only = chosen.next()?;
+        chosen.next().is_none().then_some(only)
     }
 
     fn select_track(&mut self, track: TrackId, width: f64) {
@@ -1482,6 +1509,22 @@ impl Workbench {
         }
     }
 
+    fn release_devices(&mut self) {
+        if self.devices.holding() || self.shell.devices.holding() {
+            self.drop_capture = true;
+        }
+        self.devices.abandon();
+        self.shell.devices.release();
+    }
+
+    fn release_automation(&mut self) {
+        if self.automation.holding() || self.shell.automation.holding() {
+            self.drop_capture = true;
+        }
+        self.automation.release();
+        self.shell.automation.release();
+    }
+
     fn guard_devices(&mut self, open: bool, layout: &purloom_ui::views::ShellLayout) {
         let drawn = if self.full && self.tab.is_some() {
             layout.page
@@ -1490,12 +1533,10 @@ impl Workbench {
         };
         let room = drawn.width > 0.0 && drawn.height > 0.0;
         if !(open && room && self.tab == Some(Tab::Devices)) {
-            self.devices.abandon();
-            self.shell.devices.release();
+            self.release_devices();
         }
         if !(open && room && self.tab == Some(Tab::Automation)) {
-            self.shell.automation.release();
-            self.automation.release();
+            self.release_automation();
         }
         let flushed = self.devices.flush(&mut self.studio);
         if flushed.changed {
@@ -1588,6 +1629,9 @@ impl Workbench {
         self.overlay_pass(ui, layout.page, width);
         self.route_keys(ui, events, width);
         self.pump();
+        if std::mem::take(&mut self.drop_capture) {
+            ui.cancel_capture();
+        }
         let frame = FrameOutput {
             changed: self.touched != before,
             arrangement,
@@ -1873,6 +1917,9 @@ impl Workbench {
                     .map(|(text, tone)| AudioChip { text, tone: *tone }),
             },
         };
+        let covered =
+            !self.overlays.is_empty() || self.context.is_some() || self.shell.strip.open.is_some();
+        ui.gate_wheel(!covered);
         let output = ui.shell(area, &view, &mut self.shell, &mut self.view.state);
         if let Some(arranged) = &output.arrangement {
             self.draw_rename(ui, arranged);

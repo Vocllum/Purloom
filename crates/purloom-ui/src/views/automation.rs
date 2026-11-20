@@ -13,7 +13,6 @@ use crate::timeline::{ruler, MeterEntry, RulerLevel, Viewport};
 use crate::{Align, Axis, ButtonKind, CursorIcon, Scroll, Ui, WidgetId};
 
 const AUTO: WidgetId = WidgetId::new("automation");
-const LIST: WidgetId = AUTO.child(1);
 const CANVAS: WidgetId = AUTO.child(2);
 const HBAR: WidgetId = AUTO.child(3);
 const CLEAR: WidgetId = AUTO.child(4);
@@ -234,7 +233,7 @@ impl Ui {
         fill(self, list, SURFACE_PANEL);
         let (well, bar) = split_left(list, (list.width - BAR).max(0.0));
         let content = f.view.targets.len() as f32 * AUTOMATION_ROW;
-        let wheel = self.interact(LIST, well).wheel;
+        let wheel = self.wheel_over(well);
         if wheel != 0.0 {
             state.list.offset = crate::wheel_offset(content, well.height, state.list.offset, wheel);
         }

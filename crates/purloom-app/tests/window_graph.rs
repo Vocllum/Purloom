@@ -528,7 +528,6 @@ fn an_unknown_or_over_full_layout_stays_automatic_is_kept_and_refuses_edits() {
     assert!(!window.wb().layout_view().unwrap().editable);
 
     let steps = window.wb().studio().history().undo_len();
-    let toasts = window.wb().toast_count();
     window
         .wb()
         .device_action(DeviceAction::Layout(LayoutAction::Place {
@@ -539,9 +538,10 @@ fn an_unknown_or_over_full_layout_stays_automatic_is_kept_and_refuses_edits() {
         }));
     window.frame(&[]);
     assert_eq!(window.wb().studio().history().undo_len(), steps);
+    let said = window.wb().status_message().unwrap_or_default();
     assert!(
-        window.wb().toast_count() > toasts,
-        "the refusal is explained"
+        said.contains("newer format"),
+        "the refusal is explained: {said:?}"
     );
     assert_eq!(suite_of(&mut window, device).panels[0].blob, panel.blob);
 

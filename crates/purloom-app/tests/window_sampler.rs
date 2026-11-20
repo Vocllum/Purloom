@@ -65,20 +65,28 @@ fn the_inspector_of_a_sampler_node_shows_its_empty_slot() {
 fn choose_binds_a_wav_to_the_slot_and_clear_and_undo_move_it_back_and_forth() {
     let (mut window, owner, node) = sampler_window("sampler-choose");
     let files = window.write_wavs();
+    let folder = path_in(&window, "samples");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::copy(&files[0], folder.join("kick.wav")).unwrap();
     let before = window.wb().studio().history().undo_len();
 
     let pick = window.sample_button(0, "file");
     window.click(pick);
     assert_eq!(window.wb().dialog(), Dialog::Chooser);
-    window.chooser_goto(&files[0]);
-    window.plain(Key::Enter);
+    window.chooser_goto(&folder);
+    window.chooser_row(0);
+    window.chooser_confirm();
     window.settle();
     assert_eq!(window.wb().dialog(), Dialog::None);
     assert_eq!(asset_count(&mut window, owner, node), 1);
     let shown = window.wb().graph_inspector().unwrap().samples[0]
         .file
         .clone();
-    assert!(shown.is_some(), "the slot names its file");
+    assert_eq!(
+        shown.as_deref(),
+        Some("kick.wav"),
+        "the slot names its file"
+    );
     assert!(window.wb().studio().history().undo_len() > before);
 
     let clear = window.sample_button(0, "clear");

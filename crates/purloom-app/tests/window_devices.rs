@@ -232,6 +232,7 @@ fn a_preset_applies_in_one_undo_step() {
 }
 
 fn begin_knob_drag(window: &mut Window, addr: &Addr) -> (Point, f64) {
+    window.wait(2.0);
     let before = value(window, addr);
     let knob = window.knob_center(0);
     window.press_at(knob);
@@ -257,7 +258,17 @@ fn assert_cancelled(window: &mut Window, addr: &Addr, before: f64, steps: usize)
     assert_eq!(window.wb().studio().history().undo_len(), steps);
 }
 
+fn assert_untouched(window: &mut Window, originals: &[(Addr, f64)], steps: usize) {
+    for (addr, original) in originals {
+        assert_eq!(value(window, addr), *original, "{addr:?}");
+    }
+    assert_eq!(window.wb().studio().history().undo_len(), steps);
+    assert!(!window.wb().device_gesture_active());
+    assert!(!window.ui.is_dragging());
+}
+
 fn assert_next_drag_is_one_step(window: &mut Window, addr: &Addr, steps: usize) {
+    window.wait(2.0);
     let before = value(window, addr);
     let knob = window.knob_center(0);
     window.drag(knob, Point::new(knob.x, knob.y + 50.0));
@@ -291,32 +302,111 @@ fn hiding_the_dock_under_a_knob_drag_cancels_the_edit_and_leaves_editing_free() 
 
 #[test]
 fn switching_the_mode_or_the_device_under_a_knob_drag_cancels_it() {
-    let (mut window, track, device) = synth_window("panel-switch");
-    window.add_synth(track);
+    let (mut window, track, first) = synth_window("panel-switch");
+    let second = window.add_synth(track);
     window.frame(&[]);
-    let addr = cutoff(device);
+    let (under, other) = (cutoff(first), cutoff(second));
     let steps = window.wb().studio().history().undo_len();
+    let originals = [
+        (under.clone(), value(&mut window, &under)),
+        (other.clone(), value(&mut window, &other)),
+    ];
 
-    let (knob, before) = begin_knob_drag(&mut window, &addr);
+    let (knob, before) = begin_knob_drag(&mut window, &under);
     window
         .wb()
         .device_action(DeviceAction::Mode(DeviceMode::Layout));
     window.frame(&[]);
-    assert_cancelled(&mut window, &addr, before, steps);
+    assert_cancelled(&mut window, &under, before, steps);
     window.release_at(knob);
+    assert_untouched(&mut window, &originals, steps);
     window
         .wb()
         .device_action(DeviceAction::Mode(DeviceMode::Panel));
     window.frame(&[]);
 
-    let (knob, before) = begin_knob_drag(&mut window, &addr);
+    let (knob, before) = begin_knob_drag(&mut window, &under);
     window.wb().device_action(DeviceAction::Select(0));
     window.frame(&[]);
-    assert_cancelled(&mut window, &addr, before, steps);
+    assert_cancelled(&mut window, &under, before, steps);
     window.release_at(knob);
+    assert_untouched(&mut window, &originals, steps);
     window.wb().device_action(DeviceAction::Select(1));
     window.frame(&[]);
-    assert_next_drag_is_one_step(&mut window, &addr, steps);
+    assert_next_drag_is_one_step(&mut window, &under, steps);
+    assert_eq!(value(&mut window, &other), originals[1].1);
+}
+
+#[test]
+fn a_press_on_the_shared_knob_right_after_a_device_switch_is_a_fresh_one_step_drag() {
+    let (mut window, track, first) = synth_window("panel-handover");
+    let second = window.add_synth(track);
+    window.frame(&[]);
+    let (under, other) = (cutoff(first), cutoff(second));
+    let steps = window.wb().studio().history().undo_len();
+    let originals = [
+        (under.clone(), value(&mut window, &under)),
+        (other.clone(), value(&mut window, &other)),
+    ];
+    let (knob, before) = begin_knob_drag(&mut window, &under);
+    window.wb().device_action(DeviceAction::Select(0));
+    window.frame(&[]);
+    assert_cancelled(&mut window, &under, before, steps);
+
+    window.frame_whole(&[
+        purloom_ui::Event::PointerReleased { at: knob },
+        purloom_ui::Event::PointerPressed {
+            at: knob,
+            modifiers: purloom_ui::Modifiers::default(),
+        },
+    ]);
+    let down = Point::new(knob.x, knob.y + 50.0);
+    window.move_to(down);
+    window.frame(&[]);
+    assert!(window.wb().device_gesture_active());
+    window.release_at(down);
+    assert_eq!(value(&mut window, &under), originals[0].1);
+    assert!(value(&mut window, &other) < originals[1].1 - 0.1);
+    assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
+    assert!(!window.wb().device_gesture_active());
+    assert!(!window.ui.is_dragging());
+}
+
+#[test]
+fn escape_under_a_knob_drag_cancels_the_edit_and_the_rest_of_the_pointer_sequence_commits_nothing()
+{
+    let (mut window, track, first) = synth_window("panel-escape");
+    let second = window.add_synth(track);
+    window.frame(&[]);
+    let (under, other) = (cutoff(first), cutoff(second));
+    let steps = window.wb().studio().history().undo_len();
+    let originals = [
+        (under.clone(), value(&mut window, &under)),
+        (other.clone(), value(&mut window, &other)),
+    ];
+
+    let (knob, _) = begin_knob_drag(&mut window, &under);
+    window.frame_whole(&[purloom_ui::Event::Key {
+        key: Key::Escape,
+        pressed: true,
+        repeat: false,
+        modifiers: purloom_ui::Modifiers::default(),
+    }]);
+    window.frame_whole(&[purloom_ui::Event::PointerReleased { at: knob }]);
+    window.frame_whole(&[]);
+    assert_untouched(&mut window, &originals, steps);
+
+    let (knob, before) = begin_knob_drag(&mut window, &under);
+    window.plain(Key::Escape);
+    window.move_to(Point::new(knob.x, knob.y - 30.0));
+    assert_cancelled(&mut window, &under, before, steps);
+    assert!(!window.ui.is_dragging());
+    window.move_to(Point::new(knob.x, knob.y - 60.0));
+    assert_untouched(&mut window, &originals, steps);
+    window.release_at(knob);
+    assert_untouched(&mut window, &originals, steps);
+    assert_next_drag_is_one_step(&mut window, &under, steps);
+    assert_eq!(value(&mut window, &other), originals[1].1);
 }
 
 #[test]
@@ -325,12 +415,12 @@ fn a_new_project_under_a_knob_drag_drops_the_old_capture() {
     let addr = cutoff(device);
     let (knob, _) = begin_knob_drag(&mut window, &addr);
     window.key(Key::N, primary());
-    if window.wb().dialog() == purloom_app::Dialog::Question {
-        window.plain(Key::D);
-    }
     assert_eq!(window.wb().dialog(), purloom_app::Dialog::Chooser);
     window.text("Second");
     window.plain(Key::Enter);
+    if window.wb().dialog() == purloom_app::Dialog::Question {
+        window.plain(Key::D);
+    }
     window.settle();
     window.release_at(knob);
     assert!(window.wb().studio().is_open());
