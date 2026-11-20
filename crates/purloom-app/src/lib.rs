@@ -3,6 +3,7 @@ mod chain_state;
 mod compile;
 mod content;
 mod demo;
+mod device_params;
 mod editor;
 mod export;
 mod export_job;

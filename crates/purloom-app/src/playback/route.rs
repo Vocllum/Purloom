@@ -8,6 +8,7 @@ use purloom_engine::{audible, BusMix, LiveHandle, RenderPlan};
 
 use super::source::{lock, Published};
 use crate::audio::{Session, SyncFn, TableKey};
+use crate::device_params;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Routed {
@@ -62,6 +63,10 @@ fn leaf_value(project: &Project, addr: &Addr) -> Option<(Addr, f64)> {
     Some((leaf, value))
 }
 
+fn live_value(project: &Project, addr: &Addr) -> Option<(Addr, f64)> {
+    leaf_value(project, addr).or_else(|| device_params::resolve(project, addr))
+}
+
 fn mix_of(track: &Track, any_solo: bool) -> BusMix {
     let mix = track.mix;
     BusMix {
@@ -87,7 +92,7 @@ fn reach(
 ) -> Option<Reached> {
     match target {
         Target::Param(addr) => {
-            let (leaf, value) = leaf_value(project, addr)?;
+            let (leaf, value) = live_value(project, addr)?;
             let bus = project.owner_track(leaf.device)?;
             let slot = (leaf.device.0, leaf.key.as_str());
             session
@@ -215,25 +220,32 @@ pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
             device: DeviceId(device),
             key: name,
         };
-        if let Some((_, value)) = leaf_value(project, &addr) {
+        if let Some((_, value)) = live_value(project, &addr) {
             session.set_param(bus, (device, &key), value as f32);
         }
     }
     session.take_recompile()
 }
 
-fn write_device(device: &Device, handle: &LiveHandle) {
-    for (key, value) in &device.params {
+fn write_device(device: &Device, compiled: &Project, handle: &LiveHandle) {
+    let stored = device.params.iter().map(|(key, &value)| (key, value));
+    let removed = compiled
+        .device(device.id)
+        .into_iter()
+        .flat_map(|old| old.params.keys())
+        .filter(|&key| !device.params.contains_key(key))
+        .filter_map(|key| Some((key, device_params::default_value(device, key)?)));
+    for (key, value) in stored.chain(removed) {
         if let Some(slot) = handle.map.slot(device.id.0, key.as_str()) {
-            handle.bank.set(slot, *value as f32);
+            handle.bank.set(slot, value as f32);
         }
     }
     for node in device.inner.iter().flat_map(|suite| &suite.nodes) {
-        write_device(node, handle);
+        write_device(node, compiled, handle);
     }
 }
 
-pub(crate) fn model_sync(published: Published) -> SyncFn {
+pub(crate) fn model_sync(published: Published, compiled: Arc<Project>) -> SyncFn {
     Box::new(move |plan: &RenderPlan| {
         let project = Arc::clone(&lock(&published));
         for bus in plan.buses() {
@@ -242,7 +254,7 @@ pub(crate) fn model_sync(published: Published) -> SyncFn {
                 track
                     .devices
                     .iter()
-                    .for_each(|device| write_device(device, handle));
+                    .for_each(|device| write_device(device, &compiled, handle));
             }
         }
         let solo = any_solo(&project);

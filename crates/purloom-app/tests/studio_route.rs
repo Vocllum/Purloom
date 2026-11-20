@@ -1,4 +1,6 @@
 mod editor_common;
+#[path = "studio_route/params.rs"]
+mod params;
 mod playback_sim;
 mod route_support;
 mod studio_port;
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use playback_sim::sim::Sim;
 use playback_sim::{Scene, SimPlayback, MS};
 use purloom_app::studio::{Services, Studio};
-use purloom_app::{AppAction as A, Applied, LivePlayback, LiveStats, PlaybackPort};
+use purloom_app::{AppAction as A, Applied, LiveConfig, LivePlayback, LiveStats, PlaybackPort};
 use purloom_app::{PlaybackState, PlaybackStatus};
 use purloom_core::{
     ChangeSet, Command, LanePoint, LoopRange, Project, Shape, Target, Tick, TrackMix,
@@ -224,11 +226,15 @@ impl Rig {
     }
 
     fn from_scene(scene: Scene) -> Self {
+        Self::with_config(scene, |_| {})
+    }
+
+    fn with_config(scene: Scene, configure: impl FnOnce(&mut LiveConfig)) -> Self {
         let project = scene.project.snapshot();
         let folder = scene.dir.clone();
         let SimPlayback {
             live, clock, sim, ..
-        } = SimPlayback::with(RATE, &project, &scene, |_| {});
+        } = SimPlayback::with(RATE, &project, &scene, configure);
         let live = Rc::new(RefCell::new(live));
         let mut studio =
             Studio::from_project(project, BTreeMap::new(), folder, Services::headless());
