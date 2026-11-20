@@ -139,7 +139,7 @@ impl Shell {
                 dirty: false,
             },
             page: if setup.detail {
-                PageView::Detail(body)
+                PageView::Detail(&body)
             } else {
                 PageView::Arrangement(arrangement)
             },

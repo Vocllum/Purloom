@@ -1,7 +1,10 @@
 use purloom_core::{Addr, Command, Device, DeviceId, ParamKey, Project, TrackId};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
-use purloom_ui::views::{ChipView, ControlPhase, ControlView, DeviceAction};
+use purloom_ui::views::{
+    ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, GraphAction,
+};
 
+use super::graph::{self, Choice, GraphModel, LayoutModel, Selection};
 use super::names::display_text;
 use crate::editor::Applied;
 use crate::studio::Studio;
@@ -9,9 +12,21 @@ use crate::studio::Studio;
 const NO_TRACK: &str = "Select a track to see its devices";
 const NO_DEVICES: &str = "This track has no devices yet. Choose one in the browser and insert it.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SuiteRequest {
+    Save(DeviceId),
+    Nest(DeviceId),
+    Insert(TrackId, usize),
+}
+
 pub(super) struct Devices {
+    request: Option<SuiteRequest>,
     pub(super) active: Option<DeviceId>,
+    pub(super) mode: DeviceMode,
     gesture: Option<Addr>,
+    abandoned: Option<Addr>,
+    selection: Selection,
+    model: Option<GraphModel>,
 }
 
 pub(super) struct Shown {
@@ -22,6 +37,10 @@ pub(super) struct Shown {
     pub(super) controls: Vec<ControlView>,
     pub(super) presets: Vec<String>,
     pub(super) empty: Option<String>,
+    pub(super) mode: DeviceMode,
+    pub(super) can_edit: bool,
+    pub(super) graph: Option<GraphModel>,
+    pub(super) layout: Option<LayoutModel>,
 }
 
 pub(super) fn device_name(device: &Device) -> String {
@@ -149,20 +168,65 @@ fn empty(text: &str) -> Shown {
         controls: Vec::new(),
         presets: Vec::new(),
         empty: Some(text.to_owned()),
+        mode: DeviceMode::Panel,
+        can_edit: false,
+        graph: None,
+        layout: None,
     }
 }
 
 impl Devices {
     pub(super) fn new() -> Self {
         Self {
+            request: None,
             active: None,
+            mode: DeviceMode::Panel,
             gesture: None,
+            abandoned: None,
+            selection: Selection::default(),
+            model: None,
         }
+    }
+
+    pub(super) fn abandon(&mut self) {
+        if let Some(addr) = self.gesture.take() {
+            self.abandoned = Some(addr);
+        }
+        self.selection.amount = None;
+    }
+
+    pub(super) fn flush(&mut self, studio: &mut Studio) -> Applied {
+        match self.abandoned.take() {
+            Some(addr) => studio.edit_device_param(addr, ControlPhase::Cancel, 0.0),
+            None => Applied::default(),
+        }
+    }
+
+    pub(super) fn holding(&self) -> bool {
+        self.gesture.is_some() || self.abandoned.is_some()
+    }
+
+    pub(super) fn take_request(&mut self) -> Option<SuiteRequest> {
+        self.request.take()
+    }
+
+    pub(super) fn model(&self) -> Option<&GraphModel> {
+        self.model.as_ref()
+    }
+
+    pub(super) fn nodes(&self) -> Vec<purloom_ui::views::NodeView> {
+        self.model
+            .as_ref()
+            .map_or_else(Vec::new, |model| model.nodes.clone())
     }
 
     pub(super) fn reset(&mut self) {
         self.active = None;
+        self.mode = DeviceMode::Panel;
         self.gesture = None;
+        self.abandoned = None;
+        self.selection = Selection::default();
+        self.model = None;
     }
 
     pub(super) fn active_index(&self, project: &Project, track: TrackId) -> Option<usize> {
@@ -173,6 +237,7 @@ impl Devices {
 
     pub(super) fn shown(&mut self, studio: &Studio, track: Option<TrackId>) -> Shown {
         let Some(track) = track else {
+            self.abandon();
             return empty(NO_TRACK);
         };
         let project = studio.project();
@@ -181,10 +246,12 @@ impl Devices {
             .iter()
             .find(|candidate| candidate.id == track)
         else {
+            self.abandon();
             return empty(NO_TRACK);
         };
         if found.devices.is_empty() {
             self.active = None;
+            self.abandon();
             return empty(NO_DEVICES);
         }
         let index = self
@@ -192,7 +259,39 @@ impl Devices {
             .unwrap_or_default()
             .min(found.devices.len() - 1);
         let device = &found.devices[index];
+        if self.active != Some(device.id) {
+            self.selection = Selection::default();
+            self.abandon();
+        }
         self.active = Some(device.id);
+        let can_edit = device.inner.is_some();
+        if !can_edit {
+            self.mode = DeviceMode::Panel;
+        }
+        if let Some(suite) = &device.inner {
+            let node_gone = self
+                .selection
+                .node
+                .is_some_and(|id| !suite.nodes.iter().any(|node| node.id == id));
+            let wire_gone = self
+                .selection
+                .wire
+                .is_some_and(|id| !suite.wires.iter().any(|wire| wire.id == id));
+            if node_gone {
+                self.selection.node = None;
+            }
+            if wire_gone {
+                self.selection.wire = None;
+                self.selection.amount = None;
+            }
+        }
+        let graph = (self.mode == DeviceMode::Graph)
+            .then(|| GraphModel::build(studio, device, &self.selection))
+            .flatten();
+        self.model.clone_from(&graph);
+        let layout = (self.mode == DeviceMode::Layout)
+            .then(|| LayoutModel::build(studio, device))
+            .flatten();
         let chain = found
             .devices
             .iter()
@@ -232,6 +331,10 @@ impl Devices {
             controls,
             presets,
             empty: None,
+            mode: self.mode,
+            can_edit,
+            graph,
+            layout,
         }
     }
 
@@ -257,11 +360,12 @@ impl Devices {
             return Applied::default();
         };
         let id = device.id;
+        let owner = device.clone();
         match action {
             DeviceAction::Select(position) => {
                 if let Some(chosen) = found.devices.get(position) {
                     self.active = Some(chosen.id);
-                    self.gesture = None;
+                    self.abandon();
                 }
                 Applied::default()
             }
@@ -317,12 +421,136 @@ impl Devices {
                 value,
             } => {
                 let addrs = control_addrs(studio, device);
-                self.param(
-                    studio,
-                    addrs.get(control).and_then(|(a, _)| a.clone()),
-                    phase,
-                    value,
-                )
+                let addr = addrs.get(control).and_then(|(found, _)| found.clone());
+                self.param(studio, addr, phase, value)
+            }
+            DeviceAction::SaveSuite => {
+                if owner.inner.is_some() {
+                    self.request = Some(SuiteRequest::Save(id));
+                }
+                Applied::default()
+            }
+            DeviceAction::Mode(mode) => {
+                self.mode = if owner.inner.is_some() {
+                    mode
+                } else {
+                    DeviceMode::Panel
+                };
+                self.abandon();
+                Applied::default()
+            }
+            DeviceAction::Layout(action) => match graph::layout_command(&owner, action) {
+                Some(command) => studio.commit(command),
+                None => Applied::default(),
+            },
+            DeviceAction::Graph(action) => self.graph_act(studio, &owner, action),
+        }
+    }
+
+    fn graph_act(&mut self, studio: &mut Studio, owner: &Device, action: GraphAction) -> Applied {
+        let Some(model) = self.model.clone() else {
+            return Applied::default();
+        };
+        match action {
+            GraphAction::Select(index) => {
+                self.selection = Selection {
+                    node: index.and_then(|index| model.node_at(index)),
+                    ..Selection::default()
+                };
+                Applied::default()
+            }
+            GraphAction::SelectWire(index) => {
+                self.selection = Selection {
+                    wire: model.wire_id(index),
+                    ..Selection::default()
+                };
+                Applied::default()
+            }
+            GraphAction::Connect { from, to, epoch } => {
+                if epoch != model.epoch {
+                    return Applied::default();
+                }
+                match model.connect(owner.id, from, to) {
+                    Some(command) => studio.commit(command),
+                    None => Applied::default(),
+                }
+            }
+            GraphAction::Disconnect => {
+                let Some(id) = self.selection.wire.take() else {
+                    return Applied::default();
+                };
+                self.selection.amount = None;
+                studio.commit(Command::Disconnect { id })
+            }
+            GraphAction::Remove => {
+                let Some(id) = self.selection.node.take() else {
+                    return Applied::default();
+                };
+                studio.commit(Command::RemoveNode { id })
+            }
+            GraphAction::Add(index) => {
+                let applied = match model.choice(index) {
+                    Some(Choice::Module(kind, version)) => {
+                        studio.insert_module_node(owner.id, &kind, version)
+                    }
+                    Some(Choice::Suite(entry)) => {
+                        studio.insert_factory_suite_node(&entry, owner.id)
+                    }
+                    Some(Choice::File) => {
+                        self.request = Some(SuiteRequest::Nest(owner.id));
+                        return Applied::default();
+                    }
+                    None => return Applied::default(),
+                };
+                if let Some(created) = applied.changes.created.first().filter(|_| applied.changed) {
+                    self.selection = Selection {
+                        node: Some(DeviceId(*created)),
+                        ..Selection::default()
+                    };
+                }
+                applied
+            }
+            GraphAction::Amount { phase, value } => self.amount(studio, phase, value),
+            GraphAction::Param {
+                control,
+                phase,
+                value,
+            } => self.param(studio, model.param(control), phase, value),
+            GraphAction::Expose(control) => {
+                let (Some(node), Some(addr)) = (self.selection.node, model.param(control)) else {
+                    return Applied::default();
+                };
+                let label = model
+                    .inspector
+                    .controls
+                    .get(control)
+                    .map(|item| item.control.label.clone())
+                    .unwrap_or_default();
+                match graph::expose(studio, owner, node, &addr, &label) {
+                    Some(command) => studio.commit(command),
+                    None => Applied::default(),
+                }
+            }
+        }
+    }
+
+    fn amount(&mut self, studio: &mut Studio, phase: ControlPhase, value: f32) -> Applied {
+        let Some(id) = self.selection.wire else {
+            return Applied::default();
+        };
+        let value = f64::from(value).clamp(-1.0, 1.0);
+        match phase {
+            ControlPhase::Begin | ControlPhase::Update => {
+                self.selection.amount = Some(value as f32);
+                Applied::default()
+            }
+            ControlPhase::Cancel => {
+                self.selection.amount = None;
+                Applied::default()
+            }
+            ControlPhase::End | ControlPhase::Instant => {
+                self.selection.amount = None;
+                studio.commit(Command::SetWireAmount { id, amount: value })
             }
         }
     }

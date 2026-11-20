@@ -105,6 +105,7 @@ impl Window {
             let idle = !jobs.saving
                 && !jobs.opening
                 && jobs.importing == 0
+                && jobs.suite_files == 0
                 && jobs.export.is_none()
                 && wb.pending_waveforms() == 0;
             if idle {
@@ -365,8 +366,149 @@ impl Window {
     }
 
     fn device_body(&mut self) -> Rect {
-        let dock = self.layout().dock;
-        purloom_ui::views::dock_body(dock)
+        let layout = self.layout();
+        let room = if layout.dock.height > 0.0 {
+            layout.dock
+        } else {
+            layout.page
+        };
+        purloom_ui::views::dock_body(room)
+    }
+
+    pub fn expand_dock(&mut self) {
+        let layout = self.layout();
+        let room = if layout.dock.height > 0.0 {
+            layout.dock
+        } else {
+            layout.page
+        };
+        let close = Point::new(room.right() - 12.0 - 12.0, room.y + 8.0 + 12.0);
+        self.click(Point::new(close.x - 28.0, close.y));
+        self.frame(&[]);
+    }
+
+    pub fn set_device_mode(&mut self, mode: &str) {
+        let body = self.device_body();
+        let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
+        let slot = match mode {
+            "panel" => 0.0,
+            "graph" => 1.0,
+            "layout" => 2.0,
+            other => panic!("no device mode {other}"),
+        };
+        let x = tools.right() - 216.0 + 72.0 * slot + 36.0;
+        self.click(Point::new(x, tools.center().y));
+        self.frame(&[]);
+    }
+
+    pub fn graph_rect(&mut self) -> Rect {
+        let body = self.device_body();
+        Rect::new(body.x, body.y + 68.0, body.width, body.height - 80.0)
+    }
+
+    pub fn graph_node(&mut self, name: &str) -> (usize, Rect) {
+        let rect = self.graph_rect();
+        let nodes = self.wb().graph_nodes();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0));
+        let index = nodes
+            .iter()
+            .position(|node| node.name == name)
+            .unwrap_or_else(|| panic!("no graph node named {name}"));
+        (index, geometry.nodes[index])
+    }
+
+    pub fn graph_port_of(&mut self, index: usize, port: &str, output: bool) -> Point {
+        let rect = self.graph_rect();
+        let nodes = self.wb().graph_nodes();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0));
+        let ports = if output {
+            &nodes[index].outputs
+        } else {
+            &nodes[index].inputs
+        };
+        let row = ports
+            .iter()
+            .position(|candidate| candidate.label == port)
+            .unwrap_or_else(|| panic!("no port {port} on node {index}"));
+        purloom_ui::views::graph_port(geometry.nodes[index], row, output)
+    }
+
+    pub fn press_at(&mut self, at: Point) {
+        self.frame(&[Event::PointerMoved(at)]);
+        self.frame(&[Event::PointerPressed {
+            at,
+            modifiers: Modifiers::default(),
+        }]);
+    }
+
+    pub fn move_to(&mut self, at: Point) {
+        self.frame(&[Event::PointerMoved(at)]);
+    }
+
+    pub fn release_at(&mut self, at: Point) {
+        self.frame(&[Event::PointerReleased { at }]);
+        self.frame(&[]);
+    }
+
+    pub fn graph_header(&mut self, name: &str) -> Point {
+        let (_, rect) = self.graph_node(name);
+        Point::new(rect.center().x, rect.y + 11.0)
+    }
+
+    pub fn graph_port_point(&mut self, name: &str, port: &str, output: bool) -> Point {
+        let (index, rect) = self.graph_node(name);
+        let nodes = self.wb().graph_nodes();
+        let ports = if output {
+            &nodes[index].outputs
+        } else {
+            &nodes[index].inputs
+        };
+        let row = ports
+            .iter()
+            .position(|candidate| candidate.label == port)
+            .unwrap_or_else(|| panic!("no port {port} on {name}"));
+        purloom_ui::views::graph_port(rect, row, output)
+    }
+
+    pub fn inspector_knob(&mut self, control: usize) -> Point {
+        let rect = self.graph_rect();
+        let inspector = rect.right() - 272.0;
+        let body = Rect::new(
+            inspector + 12.0,
+            rect.y + 28.0 + 8.0,
+            272.0 - 24.0,
+            rect.height,
+        );
+        let per_row = ((body.width / 84.0).floor() as usize).max(1);
+        Point::new(
+            body.x + (control % per_row) as f32 * 84.0 + 42.0,
+            body.y + (control / per_row) as f32 * 122.0 + 35.0,
+        )
+    }
+
+    pub fn inspector_button(&mut self, which: &str) -> Point {
+        let rect = self.graph_rect();
+        let inner_x = rect.right() - 272.0 + 12.0;
+        let width = 272.0 - 24.0;
+        match which {
+            "add" => Point::new(inner_x + width - 42.0, rect.y + 14.0),
+            "remove" => Point::new(inner_x + width / 4.0 - 4.0, rect.bottom() - 22.0),
+            "disconnect" => Point::new(inner_x + width * 0.75 + 4.0, rect.bottom() - 22.0),
+            other => panic!("no inspector button {other}"),
+        }
+    }
+
+    pub fn browser_suite_button(&mut self) -> Point {
+        let browser = self.layout().browser;
+        Point::new(browser.right() - 12.0 - 52.0, browser.y + 8.0 + 9.0)
+    }
+
+    pub fn chooser_goto(&mut self, path: &std::path::Path) {
+        self.click(Point::new(660.0, 170.0));
+        self.key(Key::A, primary());
+        self.text(&path.to_string_lossy());
+        self.plain(Key::Enter);
+        self.click(Point::new(400.0, 130.0));
     }
 
     pub fn knob_center(&mut self, index: usize) -> Point {
@@ -388,14 +530,15 @@ impl Window {
     pub fn device_button(&mut self, which: &str) -> Point {
         let body = self.device_body();
         let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
-        let first = tools.x + (tools.width * 0.28).clamp(120.0, 320.0) + 8.0;
+        let first = tools.x + ((tools.width - 216.0) * 0.28).clamp(120.0, 320.0) + 8.0;
         let (offset, width) = match which {
             "bypass" => (0.0, 64.0),
             "left" => (68.0, 26.0),
             "right" => (98.0, 26.0),
             "duplicate" => (128.0, 84.0),
-            "remove" => (216.0, 72.0),
-            "preset" => (288.0 + 12.0 + 52.0, 48.0),
+            "save" => (216.0, 92.0),
+            "remove" => (312.0, 72.0),
+            "preset" => (388.0 + 12.0 + 52.0, 48.0),
             other => panic!("no device button {other}"),
         };
         Point::new(first + offset + width / 2.0, tools.center().y)

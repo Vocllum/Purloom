@@ -1,0 +1,734 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
+
+use purloom_core::{
+    Addr, Binding, Command, Device, DeviceId, End, Exposed, Panel, ParamKey, PortDir, PortDomain,
+    Suite, WireId,
+};
+use purloom_devices::{Dir, Domain};
+use purloom_ui::views::{
+    ControlView, Inspector, InspectorControl, LayoutAction, NodeKind, NodeView, PortView, Signal,
+    SlotView, SpareView, WireInspect, WireView,
+};
+use purloom_ui::MenuItem;
+
+use super::devices::{control_view, device_name};
+use super::names::display_text;
+use crate::studio::{BrowserId, Studio};
+
+const MAX_PASSES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Slot {
+    Source,
+    Node(DeviceId),
+    Sink,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Choice {
+    File,
+    Module(String, u32),
+    Suite(BrowserId),
+}
+
+#[derive(Clone)]
+pub(super) struct GraphModel {
+    pub(super) nodes: Vec<NodeView>,
+    pub(super) wires: Vec<WireView>,
+    pub(super) inspector: Inspector,
+    pub(super) catalogue: Vec<MenuItem>,
+    pub(super) epoch: u64,
+    slots: Vec<Slot>,
+    inputs: Vec<Vec<ParamKey>>,
+    outputs: Vec<Vec<ParamKey>>,
+    wire_ids: Vec<WireId>,
+    choices: Vec<Option<Choice>>,
+    params: Vec<Option<Addr>>,
+}
+
+#[derive(Default)]
+pub(super) struct Selection {
+    pub(super) node: Option<DeviceId>,
+    pub(super) wire: Option<WireId>,
+    pub(super) amount: Option<f32>,
+}
+
+pub(super) struct LayoutModel {
+    pub(super) slots: Vec<SlotView>,
+    pub(super) spare: Vec<SpareView>,
+    pub(super) has_panel: bool,
+}
+
+fn signal(domain: Domain) -> Signal {
+    match domain {
+        Domain::Audio => Signal::Audio,
+        Domain::Control => Signal::Control,
+        Domain::Event => Signal::Event,
+    }
+}
+
+fn suite_signal(domain: PortDomain) -> Signal {
+    match domain {
+        PortDomain::Audio => Signal::Audio,
+        PortDomain::Control => Signal::Control,
+        PortDomain::Event => Signal::Event,
+    }
+}
+
+struct Ports {
+    inputs: Vec<(ParamKey, String, Signal)>,
+    outputs: Vec<(ParamKey, String, Signal)>,
+}
+
+fn ports_of(studio: &Studio, device: &Device) -> Ports {
+    let mut found = Ports {
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    };
+    if let Some(suite) = &device.inner {
+        for port in &suite.ports {
+            let entry = (
+                port.key.clone(),
+                display_text(port.key.as_str()),
+                suite_signal(port.domain),
+            );
+            match port.dir {
+                PortDir::In => found.inputs.push(entry),
+                PortDir::Out => found.outputs.push(entry),
+            }
+        }
+        return found;
+    }
+    let Some(module) = studio.graph_module(device.kind.as_str(), device.module_version) else {
+        return found;
+    };
+    for port in module.ports.iter() {
+        let Ok(key) = ParamKey::new(port.id.as_str()) else {
+            continue;
+        };
+        let entry = (key, display_text(&port.name), signal(port.domain));
+        match port.dir {
+            Dir::In => found.inputs.push(entry),
+            Dir::Out => found.outputs.push(entry),
+        }
+    }
+    for definition in module.params.definitions() {
+        let Ok(key) = ParamKey::new(definition.id().as_str()) else {
+            continue;
+        };
+        let known = found.inputs.iter().any(|(known, _, _)| *known == key);
+        if definition.spec().is_modulatable() && !known {
+            let label = display_text(definition.name());
+            found.inputs.push((key, label, Signal::Control));
+        }
+    }
+    found
+}
+
+type Entries = Vec<(ParamKey, String, Signal)>;
+
+fn boundary(suite: &Suite) -> (Entries, Entries) {
+    let mut sources = Vec::new();
+    let mut sinks = Vec::new();
+    for port in &suite.ports {
+        let entry = (
+            port.key.clone(),
+            display_text(port.key.as_str()),
+            suite_signal(port.domain),
+        );
+        match port.dir {
+            PortDir::In => sources.push(entry),
+            PortDir::Out => sinks.push(entry),
+        }
+    }
+    (sources, sinks)
+}
+
+fn short_kind(device: &Device) -> String {
+    let kind = device.kind.as_str();
+    kind.strip_prefix("purloom.").unwrap_or(kind).to_owned()
+}
+
+fn on_panel(outer: &Suite, node: DeviceId, target: &ParamKey) -> bool {
+    outer
+        .exposed
+        .iter()
+        .any(|exposed| exposed.node == node && &exposed.target == target)
+}
+
+fn node_controls(studio: &Studio, outer: &Suite, device: &Device) -> Vec<(Addr, String, bool)> {
+    if let Some(inner) = &device.inner {
+        return inner
+            .exposed
+            .iter()
+            .map(|exposed| {
+                let addr = Addr {
+                    device: device.id,
+                    key: exposed.key.clone(),
+                };
+                let shown = on_panel(outer, device.id, &exposed.key);
+                (addr, exposed.name.clone(), shown)
+            })
+            .collect();
+    }
+    let Some(module) = studio.graph_module(device.kind.as_str(), device.module_version) else {
+        return Vec::new();
+    };
+    module
+        .params
+        .definitions()
+        .iter()
+        .filter_map(|definition| {
+            let key = ParamKey::new(definition.id().as_str()).ok()?;
+            let shown = on_panel(outer, device.id, &key);
+            let addr = Addr {
+                device: device.id,
+                key,
+            };
+            Some((addr, definition.name().to_owned(), shown))
+        })
+        .collect()
+}
+
+impl GraphModel {
+    pub(super) fn build(studio: &Studio, owner: &Device, selection: &Selection) -> Option<Self> {
+        let suite = owner.inner.as_deref()?;
+        let (sources, sinks) = boundary(suite);
+        let mut slots = Vec::new();
+        let mut views: Vec<NodeView> = Vec::new();
+        let mut ins: Vec<Vec<ParamKey>> = Vec::new();
+        let mut outs: Vec<Vec<ParamKey>> = Vec::new();
+        let port_view = |entry: &(ParamKey, String, Signal)| PortView {
+            label: entry.1.clone(),
+            signal: entry.2,
+            connected: false,
+        };
+        if !sources.is_empty() {
+            slots.push(Slot::Source);
+            ins.push(Vec::new());
+            outs.push(sources.iter().map(|entry| entry.0.clone()).collect());
+            views.push(NodeView {
+                name: "Suite inputs".to_owned(),
+                detail: String::new(),
+                kind: NodeKind::Source,
+                column: 0,
+                inputs: Vec::new(),
+                outputs: sources.iter().map(port_view).collect(),
+                selected: false,
+                enabled: true,
+            });
+        }
+        for node in &suite.nodes {
+            let ports = ports_of(studio, node);
+            slots.push(Slot::Node(node.id));
+            ins.push(ports.inputs.iter().map(|entry| entry.0.clone()).collect());
+            outs.push(ports.outputs.iter().map(|entry| entry.0.clone()).collect());
+            views.push(NodeView {
+                name: device_name(node),
+                detail: if node.inner.is_some() {
+                    "suite".to_owned()
+                } else {
+                    short_kind(node)
+                },
+                kind: if node.inner.is_some() {
+                    NodeKind::Suite
+                } else {
+                    NodeKind::Module
+                },
+                column: 0,
+                inputs: ports.inputs.iter().map(port_view).collect(),
+                outputs: ports.outputs.iter().map(port_view).collect(),
+                selected: selection.node == Some(node.id),
+                enabled: node.enabled,
+            });
+        }
+        if !sinks.is_empty() {
+            slots.push(Slot::Sink);
+            ins.push(sinks.iter().map(|entry| entry.0.clone()).collect());
+            outs.push(Vec::new());
+            views.push(NodeView {
+                name: "Suite outputs".to_owned(),
+                detail: String::new(),
+                kind: NodeKind::Sink,
+                column: 0,
+                inputs: sinks.iter().map(port_view).collect(),
+                outputs: Vec::new(),
+                selected: false,
+                enabled: true,
+            });
+        }
+        let at = |slots: &[Slot], node: Option<DeviceId>, sink: bool| -> usize {
+            match node {
+                Some(id) => slots
+                    .iter()
+                    .position(|slot| *slot == Slot::Node(id))
+                    .unwrap_or(usize::MAX),
+                None => slots
+                    .iter()
+                    .position(|slot| *slot == if sink { Slot::Sink } else { Slot::Source })
+                    .unwrap_or(usize::MAX),
+            }
+        };
+        for wire in &suite.wires {
+            let (from, to) = (
+                at(&slots, wire.from.node, false),
+                at(&slots, wire.to.node, true),
+            );
+            if let (Some(keys), Some(view)) = (outs.get_mut(from), views.get_mut(from)) {
+                if !keys.contains(&wire.from.key) {
+                    keys.push(wire.from.key.clone());
+                    view.outputs.push(PortView {
+                        label: display_text(wire.from.key.as_str()),
+                        signal: Signal::Control,
+                        connected: false,
+                    });
+                }
+            }
+            if let (Some(keys), Some(view)) = (ins.get_mut(to), views.get_mut(to)) {
+                if !keys.contains(&wire.to.key) {
+                    keys.push(wire.to.key.clone());
+                    view.inputs.push(PortView {
+                        label: display_text(wire.to.key.as_str()),
+                        signal: Signal::Control,
+                        connected: false,
+                    });
+                }
+            }
+        }
+        let index_of = |node: Option<DeviceId>, sink: bool| -> usize {
+            match node {
+                Some(id) => slots
+                    .iter()
+                    .position(|slot| *slot == Slot::Node(id))
+                    .unwrap_or(usize::MAX),
+                None => slots
+                    .iter()
+                    .position(|slot| *slot == if sink { Slot::Sink } else { Slot::Source })
+                    .unwrap_or(usize::MAX),
+            }
+        };
+        let mut wires = Vec::new();
+        let mut wire_ids = Vec::new();
+        for wire in &suite.wires {
+            let from = index_of(wire.from.node, false);
+            let to = index_of(wire.to.node, true);
+            let (Some(from_port), Some(to_port)) = (
+                outs.get(from)
+                    .and_then(|keys| keys.iter().position(|key| *key == wire.from.key)),
+                ins.get(to)
+                    .and_then(|keys| keys.iter().position(|key| *key == wire.to.key)),
+            ) else {
+                continue;
+            };
+            views[from].outputs[from_port].connected = true;
+            views[to].inputs[to_port].connected = true;
+            wires.push(WireView {
+                from: (from, from_port),
+                to: (to, to_port),
+                amount: wire.amount as f32,
+                selected: selection.wire == Some(wire.id),
+                signal: views[from].outputs[from_port].signal,
+            });
+            wire_ids.push(wire.id);
+        }
+        let count = views.len();
+        let depth = {
+            let mut depth = vec![0_usize; count];
+            for _ in 0..MAX_PASSES {
+                let mut changed = false;
+                for wire in &wires {
+                    let wanted = depth[wire.from.0] + 1;
+                    if depth[wire.to.0] < wanted && wanted <= count {
+                        depth[wire.to.0] = wanted;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            depth
+        };
+        let last = depth.iter().copied().max().unwrap_or(0);
+        for (index, view) in views.iter_mut().enumerate() {
+            view.column = match slots[index] {
+                Slot::Source => 0,
+                Slot::Sink => last.max(1),
+                Slot::Node(_) => depth[index].max(usize::from(!sources.is_empty())),
+            };
+        }
+        let epoch = {
+            let mut hasher = DefaultHasher::new();
+            studio.generation().hash(&mut hasher);
+            owner.id.hash(&mut hasher);
+            slots.hash(&mut hasher);
+            ins.hash(&mut hasher);
+            outs.hash(&mut hasher);
+            wire_ids.hash(&mut hasher);
+            for wire in &wires {
+                (wire.from, wire.to).hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let mut model = Self {
+            nodes: views,
+            wires,
+            inspector: Inspector::default(),
+            catalogue: Vec::new(),
+            epoch,
+            slots,
+            inputs: ins,
+            outputs: outs,
+            wire_ids,
+            choices: Vec::new(),
+            params: Vec::new(),
+        };
+        model.inspect(studio, owner, suite, selection);
+        model.catalogue(studio);
+        Some(model)
+    }
+
+    fn inspect(&mut self, studio: &Studio, owner: &Device, suite: &Suite, selection: &Selection) {
+        let wire = selection
+            .wire
+            .and_then(|id| self.wire_ids.iter().position(|known| *known == id));
+        if let Some(index) = wire {
+            let shown = &self.wires[index];
+            let name = |end: (usize, usize), output: bool| {
+                let node = &self.nodes[end.0];
+                let port = if output {
+                    &node.outputs[end.1]
+                } else {
+                    &node.inputs[end.1]
+                };
+                format!("{} {}", node.name, port.label)
+            };
+            let amount = selection.amount.unwrap_or(shown.amount);
+            self.inspector = Inspector {
+                title: "Connection".to_owned(),
+                controls: Vec::new(),
+                wire: Some(WireInspect {
+                    from: name(shown.from, true),
+                    to: name(shown.to, false),
+                    amount,
+                }),
+                can_remove: false,
+            };
+            self.params = Vec::new();
+            return;
+        }
+        let node = selection
+            .node
+            .and_then(|id| suite.nodes.iter().find(|candidate| candidate.id == id));
+        let Some(node) = node else {
+            self.inspector = Inspector {
+                title: "Select a module".to_owned(),
+                controls: Vec::new(),
+                wire: None,
+                can_remove: false,
+            };
+            self.params = Vec::new();
+            return;
+        };
+        let mut controls = Vec::new();
+        let mut params = Vec::new();
+        for (addr, label, shown) in
+            node_controls(studio, owner.inner.as_deref().unwrap_or(suite), node)
+        {
+            let control: ControlView = control_view(studio, &addr, &label);
+            controls.push(InspectorControl {
+                control,
+                on_panel: shown,
+            });
+            params.push(Some(addr));
+        }
+        self.inspector = Inspector {
+            title: device_name(node),
+            controls,
+            wire: None,
+            can_remove: true,
+        };
+        self.params = params;
+    }
+
+    fn catalogue(&mut self, studio: &Studio) {
+        let item = |label: &str, enabled: bool, rule: bool| MenuItem {
+            label: label.to_owned(),
+            shortcut: None,
+            enabled,
+            checked: None,
+            separator_after: rule,
+        };
+        let mut rows = vec![
+            item("From file...", true, true),
+            item("Modules", false, false),
+        ];
+        let mut choices = vec![Some(Choice::File), None];
+        for module in studio.graph_modules("") {
+            let name = module.kind.strip_prefix("purloom.").unwrap_or(module.kind);
+            rows.push(item(&format!("  {name}"), true, false));
+            choices.push(Some(Choice::Module(module.kind.to_owned(), module.version)));
+        }
+        rows.push(item("Nest a suite", false, false));
+        choices.push(None);
+        for entry in studio.browser_entries("") {
+            if matches!(entry.id, BrowserId::Asset(_)) {
+                continue;
+            }
+            rows.push(item(
+                &format!("  {}", display_text(&entry.name)),
+                true,
+                false,
+            ));
+            choices.push(Some(Choice::Suite(entry.id)));
+        }
+        self.catalogue = rows;
+        self.choices = choices;
+    }
+
+    pub(super) fn node_at(&self, index: usize) -> Option<DeviceId> {
+        match self.slots.get(index)? {
+            Slot::Node(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn param(&self, control: usize) -> Option<Addr> {
+        self.params.get(control).cloned().flatten()
+    }
+
+    pub(super) fn wire_id(&self, index: usize) -> Option<WireId> {
+        self.wire_ids.get(index).copied()
+    }
+
+    fn end(&self, index: usize, port: usize, output: bool) -> Option<End> {
+        let keys = if output {
+            self.outputs.get(index)?
+        } else {
+            self.inputs.get(index)?
+        };
+        let key = keys.get(port)?.clone();
+        let node = match self.slots.get(index)? {
+            Slot::Node(id) => Some(*id),
+            Slot::Source | Slot::Sink => None,
+        };
+        Some(End { node, key })
+    }
+
+    pub(super) fn connect(
+        &self,
+        owner: DeviceId,
+        from: (usize, usize),
+        to: (usize, usize),
+    ) -> Option<Command> {
+        Some(Command::Connect {
+            owner,
+            from: self.end(from.0, from.1, true)?,
+            to: self.end(to.0, to.1, false)?,
+            amount: 1.0,
+        })
+    }
+
+    pub(super) fn choice(&self, index: usize) -> Option<Choice> {
+        self.choices.get(index).cloned().flatten()
+    }
+}
+
+fn unique_key(suite: &Suite, wanted: &ParamKey) -> ParamKey {
+    let taken: BTreeSet<&str> = suite
+        .exposed
+        .iter()
+        .map(|exposed| exposed.key.as_str())
+        .collect();
+    if !taken.contains(wanted.as_str()) {
+        return wanted.clone();
+    }
+    (2..)
+        .find_map(|suffix| {
+            let candidate = ParamKey::new(format!("{}-{suffix}", wanted.as_str())).ok()?;
+            (!taken.contains(candidate.as_str())).then_some(candidate)
+        })
+        .unwrap_or_else(|| wanted.clone())
+}
+
+pub(super) fn expose(
+    studio: &Studio,
+    owner: &Device,
+    node: DeviceId,
+    addr: &Addr,
+    label: &str,
+) -> Option<Command> {
+    let suite = owner.inner.as_deref()?;
+    let target = studio.project().resolve(addr).map(|_| addr.key.clone())?;
+    let key = unique_key(suite, &target);
+    let mut exposed = suite.exposed.clone();
+    exposed.push(Exposed {
+        key: key.clone(),
+        name: label.to_owned(),
+        node,
+        target,
+    });
+    let binding = Binding {
+        control: key.as_str().to_owned(),
+        exposed: key,
+    };
+    let panel = match suite.panels.first() {
+        Some(panel) => {
+            let mut next = panel.clone();
+            next.bindings.push(binding);
+            next
+        }
+        None => Panel {
+            id: purloom_core::PanelId(0),
+            name: display_text(&suite.name),
+            schema: 1,
+            bindings: vec![binding],
+            blob: Default::default(),
+        },
+    };
+    Some(Command::Batch(vec![
+        Command::SetExposed {
+            owner: owner.id,
+            exposed,
+        },
+        Command::SetPanel {
+            owner: owner.id,
+            panel,
+        },
+    ]))
+}
+
+impl LayoutModel {
+    pub(super) fn build(studio: &Studio, owner: &Device) -> Option<Self> {
+        let suite = owner.inner.as_deref()?;
+        let target_text = |exposed: &Exposed| {
+            let name = suite
+                .nodes
+                .iter()
+                .find(|node| node.id == exposed.node)
+                .map_or_else(|| "missing".to_owned(), device_name);
+            format!("{name} / {}", display_text(exposed.target.as_str()))
+        };
+        let available = |exposed: &Exposed| {
+            let addr = Addr {
+                device: owner.id,
+                key: exposed.key.clone(),
+            };
+            studio.device_param_value(&addr).is_some()
+        };
+        let Some(panel) = suite.panels.first() else {
+            return Some(Self {
+                slots: Vec::new(),
+                spare: suite
+                    .exposed
+                    .iter()
+                    .map(|exposed| SpareView {
+                        label: display_text(&exposed.name),
+                        target: target_text(exposed),
+                    })
+                    .collect(),
+                has_panel: false,
+            });
+        };
+        let slots = panel
+            .bindings
+            .iter()
+            .map(
+                |binding| match suite.exposed.iter().find(|e| e.key == binding.exposed) {
+                    Some(exposed) => SlotView {
+                        label: display_text(&exposed.name),
+                        target: target_text(exposed),
+                        available: available(exposed),
+                    },
+                    None => SlotView {
+                        label: display_text(&binding.control),
+                        target: String::new(),
+                        available: false,
+                    },
+                },
+            )
+            .collect();
+        let spare = suite
+            .exposed
+            .iter()
+            .filter(|exposed| {
+                !panel
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.exposed == exposed.key)
+            })
+            .map(|exposed| SpareView {
+                label: display_text(&exposed.name),
+                target: target_text(exposed),
+            })
+            .collect();
+        Some(Self {
+            slots,
+            spare,
+            has_panel: true,
+        })
+    }
+}
+
+pub(super) fn layout_command(owner: &Device, action: LayoutAction) -> Option<Command> {
+    let suite = owner.inner.as_deref()?;
+    let mut panel = match (suite.panels.first(), action) {
+        (Some(panel), _) => panel.clone(),
+        (None, LayoutAction::Create) => Panel {
+            id: purloom_core::PanelId(0),
+            name: display_text(&suite.name),
+            schema: 1,
+            bindings: Vec::new(),
+            blob: Default::default(),
+        },
+        (None, _) => return None,
+    };
+    match action {
+        LayoutAction::Create => {
+            panel.bindings = suite
+                .exposed
+                .iter()
+                .map(|exposed| Binding {
+                    control: exposed.key.as_str().to_owned(),
+                    exposed: exposed.key.clone(),
+                })
+                .collect();
+        }
+        LayoutAction::Move { slot, forward } => {
+            let other = if forward {
+                slot.checked_add(1)?
+            } else {
+                slot.checked_sub(1)?
+            };
+            if slot >= panel.bindings.len() || other >= panel.bindings.len() {
+                return None;
+            }
+            panel.bindings.swap(slot, other);
+        }
+        LayoutAction::Remove(slot) => {
+            if slot >= panel.bindings.len() {
+                return None;
+            }
+            panel.bindings.remove(slot);
+        }
+        LayoutAction::Add(index) => {
+            let spare = suite.exposed.iter().filter(|exposed| {
+                !panel
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.exposed == exposed.key)
+            });
+            let chosen = spare.into_iter().nth(index)?;
+            panel.bindings.push(Binding {
+                control: chosen.key.as_str().to_owned(),
+                exposed: chosen.key.clone(),
+            });
+        }
+    }
+    Some(Command::SetPanel {
+        owner: owner.id,
+        panel,
+    })
+}

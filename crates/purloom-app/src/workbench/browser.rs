@@ -183,6 +183,7 @@ impl Browser {
                 self.page += usize::from(self.more);
                 None
             }
+            BrowserAction::SuiteFile => None,
         }
     }
 

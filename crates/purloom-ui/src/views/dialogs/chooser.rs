@@ -4,7 +4,7 @@ use crate::layout::{column, inset, row, split_left, split_right, Size};
 use crate::theme::{
     ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, CONTROL_STANDARD, RADIUS_CONTROL,
     SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS, TRACK_TEXTURE,
 };
 use crate::{
     Align, Axis, ButtonKind, Event, Icon, Key, Modifiers, Scroll, TextField, Ui, WidgetId,
@@ -30,6 +30,7 @@ pub enum EntryKind {
     Folder,
     Project,
     Audio,
+    Suite,
     Other,
 }
 
@@ -112,6 +113,18 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: EntryKind) {
                     color: TRACK_DRUMS,
                 });
             }
+        }
+        EntryKind::Suite => {
+            scene.push(Command::Rect {
+                rect: Rect::new(center.x - 7.0, center.y - 7.0, 11.0, 11.0),
+                radius: 2.0,
+                color: TRACK_TEXTURE.mix(TEXT_PRIMARY, 0.1),
+            });
+            scene.push(Command::Rect {
+                rect: Rect::new(center.x - 3.0, center.y - 3.0, 11.0, 11.0),
+                radius: 2.0,
+                color: TRACK_TEXTURE,
+            });
         }
         EntryKind::Other => {
             scene.push(Command::Rect {

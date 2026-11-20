@@ -348,7 +348,7 @@ impl Ui {
         );
         self.label(
             inset(l.label, 8.0, 0.0),
-            "Velocity",
+            "Vel.",
             TEXT_11,
             TEXT_MUTED,
             Align::Start,

@@ -9,6 +9,7 @@ use crate::lifecycle::PROJECT_FILE;
 
 const MAX_ENTRIES: usize = 5_000;
 const MAX_PROJECT_PROBES: usize = 512;
+pub(super) const SUITE_EXTENSION: &str = "purloom-suite";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Purpose {
@@ -16,6 +17,8 @@ pub(super) enum Purpose {
     OpenProject,
     ImportAudio,
     ExportTarget,
+    SaveSuite,
+    OpenSuite,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +27,8 @@ pub(super) enum Chosen {
     OpenProject(PathBuf),
     Files(Vec<PathBuf>),
     Target(PathBuf),
+    SuiteTarget(PathBuf),
+    SuiteFile(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +55,11 @@ pub(super) struct Chooser {
 fn is_wav(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("wav"))
+}
+
+fn is_suite(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(SUITE_EXTENSION))
 }
 
 fn size_text(bytes: u64) -> String {
@@ -125,6 +135,7 @@ impl Chooser {
 
     fn fill(&mut self, items: fs::ReadDir) {
         let wants_files = matches!(self.purpose, Purpose::ImportAudio | Purpose::ExportTarget);
+        let wants_suites = matches!(self.purpose, Purpose::SaveSuite | Purpose::OpenSuite);
         let mut rows: Vec<(bool, String, PathBuf, ChooserEntry)> = Vec::new();
         let mut probes = 0;
         for item in items.take(MAX_ENTRIES).flatten() {
@@ -151,6 +162,11 @@ impl Chooser {
                 (
                     false,
                     entry(&name, EntryKind::Audio, &size_text(meta.len())),
+                )
+            } else if wants_suites && is_suite(&path) {
+                (
+                    false,
+                    entry(&name, EntryKind::Suite, &size_text(meta.len())),
                 )
             } else {
                 continue;
@@ -186,7 +202,21 @@ impl Chooser {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
             self.go_to(parent.to_path_buf());
-            if let Some(name) = name.filter(|_| self.purpose == Purpose::ExportTarget) {
+            let names = matches!(self.purpose, Purpose::ExportTarget | Purpose::SaveSuite);
+            if self.purpose == Purpose::OpenSuite {
+                let typed = path.file_name();
+                let found = self
+                    .paths
+                    .iter()
+                    .position(|known| known.file_name() == typed);
+                if let Some(index) =
+                    found.filter(|&index| self.shown[index].kind == EntryKind::Suite)
+                {
+                    self.selected = vec![index];
+                    self.anchor = Some(index);
+                }
+            }
+            if let Some(name) = name.filter(|_| names) {
                 self.ui.name.edit.set_text(&name);
             }
         } else {
@@ -199,8 +229,9 @@ impl Chooser {
             return;
         }
         let multi = self.purpose == Purpose::ImportAudio;
-        let is_file = self.shown[index].kind == EntryKind::Audio;
-        if self.purpose == Purpose::ExportTarget && is_file {
+        let is_file = matches!(self.shown[index].kind, EntryKind::Audio | EntryKind::Suite);
+        let names = matches!(self.purpose, Purpose::ExportTarget | Purpose::SaveSuite);
+        if names && is_file {
             self.selected = vec![index];
             self.ui.name.edit.set_text(&self.shown[index].name);
         } else if multi && modifiers.primary() {
@@ -295,6 +326,33 @@ impl Chooser {
         }
     }
 
+    fn suite_target(&self) -> Result<PathBuf, String> {
+        let name = self.ui.name.edit.text().trim().to_owned();
+        if name.is_empty() {
+            return Err("Type a file name.".to_owned());
+        }
+        if name.contains(['/', '\\']) {
+            return Err("A file name cannot contain slashes".to_owned());
+        }
+        let name = if is_suite(Path::new(&name)) {
+            name
+        } else {
+            format!("{name}.{SUITE_EXTENSION}")
+        };
+        Ok(self.dir.join(name))
+    }
+
+    fn open_suite(&self) -> Result<PathBuf, String> {
+        let chosen = self
+            .selected
+            .first()
+            .filter(|&&index| self.shown.get(index).map(|e| e.kind) == Some(EntryKind::Suite));
+        match chosen {
+            Some(&index) => Ok(self.paths[index].clone()),
+            None => Err(format!("Pick a .{SUITE_EXTENSION} file.")),
+        }
+    }
+
     fn export_target(&self) -> Result<PathBuf, String> {
         let name = self.ui.name.edit.text().trim().to_owned();
         if name.is_empty() {
@@ -324,6 +382,8 @@ impl Chooser {
                 }
             }
             Purpose::ExportTarget => self.export_target().map(Chosen::Target),
+            Purpose::SaveSuite => self.suite_target().map(Chosen::SuiteTarget),
+            Purpose::OpenSuite => self.open_suite().map(Chosen::SuiteFile),
         }
     }
 
@@ -332,6 +392,13 @@ impl Chooser {
             ChooserAction::Up => self.go_up(),
             ChooserAction::Open(index) => {
                 self.open(index);
+                let suite = self.shown.get(index).map(|entry| entry.kind) == Some(EntryKind::Suite);
+                if self.purpose == Purpose::OpenSuite && suite {
+                    self.selected = vec![index];
+                    if let Ok(chosen) = self.verdict() {
+                        return Outcome::Done(chosen);
+                    }
+                }
             }
             ChooserAction::Pick { index, modifiers } => self.pick(index, modifiers),
             ChooserAction::GoTo(text) => self.type_path(&text),
@@ -378,10 +445,20 @@ impl Chooser {
                 "Pick a folder and name the WAV file.",
                 "Use this file",
             ),
+            Purpose::SaveSuite => (
+                "Save suite",
+                "The suite keeps its graph, panels and presets in one file.",
+                "Save suite",
+            ),
+            Purpose::OpenSuite => (
+                "Suite file",
+                "Pick a .purloom-suite file; a double click inserts it.",
+                "Insert suite",
+            ),
         };
         let name_label = match self.purpose {
             Purpose::NewProject => Some("Project name"),
-            Purpose::ExportTarget => Some("File name"),
+            Purpose::ExportTarget | Purpose::SaveSuite => Some("File name"),
             _ => None,
         };
         let can_go_up = self.dir.parent().is_some_and(|p| !p.as_os_str().is_empty());
@@ -414,7 +491,10 @@ impl Chooser {
             }
             Purpose::OpenProject => !self.selected.is_empty(),
             Purpose::ImportAudio => false,
-            Purpose::ExportTarget => !self.ui.name.edit.text().trim().is_empty(),
+            Purpose::ExportTarget | Purpose::SaveSuite => {
+                !self.ui.name.edit.text().trim().is_empty()
+            }
+            Purpose::OpenSuite => !self.selected.is_empty(),
         }
     }
 }

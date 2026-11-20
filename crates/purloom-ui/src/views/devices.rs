@@ -1,7 +1,7 @@
 use purloom_gfx::{Color, Command, Rect};
 
-use super::ControlPhase;
-use crate::layout::{inset, split_left, tidy};
+use super::{ControlPhase, GraphAction, GraphState, GraphView, LayoutAction, LayoutView};
+use crate::layout::{inset, split_left, split_right, tidy};
 use crate::theme::{
     ACCENT_SELECTION, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
     SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
@@ -14,6 +14,8 @@ const LEFT: WidgetId = DEVICES.child(2);
 const RIGHT: WidgetId = DEVICES.child(3);
 const DUPLICATE: WidgetId = DEVICES.child(4);
 const REMOVE: WidgetId = DEVICES.child(5);
+const MODE: WidgetId = DEVICES.child(6);
+const SAVE: WidgetId = DEVICES.child(7);
 const CHIP: u64 = 1_000;
 const KNOB: u64 = 2_000;
 const PRESET: u64 = 3_000;
@@ -24,6 +26,7 @@ const CHIP_MIN: f32 = 64.0;
 const KNOB_WIDTH: f32 = 84.0;
 const KNOB_HEIGHT: f32 = 100.0;
 const SMALL: f32 = 26.0;
+const MODE_WIDTH: f32 = 216.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChipView {
@@ -42,8 +45,19 @@ pub struct ControlView {
     pub available: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceMode {
+    Panel,
+    Graph,
+    Layout,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DevicesView<'a> {
+    pub mode: DeviceMode,
+    pub graph: Option<GraphView<'a>>,
+    pub layout: Option<LayoutView<'a>>,
+    pub can_edit: bool,
     pub color: Color,
     pub chain: &'a [ChipView],
     pub name: &'a str,
@@ -62,7 +76,11 @@ pub enum DeviceAction {
     Remove,
     MoveLeft,
     MoveRight,
+    SaveSuite,
     Preset(usize),
+    Mode(DeviceMode),
+    Graph(GraphAction),
+    Layout(LayoutAction),
     Param {
         control: usize,
         phase: ControlPhase,
@@ -80,6 +98,18 @@ struct Grip {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DevicesState {
     grip: Option<Grip>,
+    pub graph: GraphState,
+}
+
+impl DevicesState {
+    pub fn release(&mut self) {
+        self.grip = None;
+        self.graph.release();
+    }
+
+    pub fn holding(&self) -> bool {
+        self.grip.is_some() || self.graph.holding()
+    }
 }
 
 fn knob_phase(
@@ -177,7 +207,17 @@ impl Ui {
         self.device_tools(tool_row, view, &mut actions);
         let body = inset(rest, 0.0, SPACE_2);
         self.push_clip(body);
-        self.device_controls(body, view, state, &mut actions);
+        match (view.mode, view.graph.as_ref(), view.layout.as_ref()) {
+            (DeviceMode::Graph, Some(graph), _) => {
+                let moves = self.graph_editor(body, graph, &mut state.graph);
+                actions.extend(moves.into_iter().map(DeviceAction::Graph));
+            }
+            (DeviceMode::Layout, _, Some(layout)) => {
+                let moves = self.panel_layout(body, layout);
+                actions.extend(moves.into_iter().map(DeviceAction::Layout));
+            }
+            _ => self.device_controls(body, view, state, &mut actions),
+        }
         self.pop_clip();
         actions
     }
@@ -235,6 +275,26 @@ impl Ui {
     }
 
     fn device_tools(&mut self, row: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
+        let (modes, row) = if view.can_edit {
+            let (modes, row) = split_right(row, MODE_WIDTH);
+            (Some(modes), row)
+        } else {
+            (None, row)
+        };
+        if let Some(modes) = modes {
+            let labels = ["Panel", "Graph", "Layout"];
+            let selected = match view.mode {
+                DeviceMode::Panel => 0,
+                DeviceMode::Graph => 1,
+                DeviceMode::Layout => 2,
+            };
+            let chosen = self.segmented(MODE, inset(modes, 0.0, 1.0), &labels, selected);
+            actions.extend(chosen.map(|index| {
+                DeviceAction::Mode(
+                    [DeviceMode::Panel, DeviceMode::Graph, DeviceMode::Layout][index],
+                )
+            }));
+        }
         let (name, rest) = split_left(row, (row.width * 0.28).clamp(120.0, 320.0));
         self.label(
             name,
@@ -276,6 +336,13 @@ impl Ui {
             .clicked
         {
             actions.push(DeviceAction::Duplicate);
+        }
+        let save = next(92.0);
+        if self
+            .action_button(SAVE, save, "Save suite", ButtonKind::Plain, view.can_edit)
+            .clicked
+        {
+            actions.push(DeviceAction::SaveSuite);
         }
         let remove = next(72.0);
         if self

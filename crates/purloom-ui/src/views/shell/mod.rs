@@ -27,14 +27,14 @@ pub use status::{AudioChip, StatusAction, StatusView, Tone};
 pub use strip::{MenuTitle, StripState, StripView};
 pub use transport::{TransportAction, TransportState, TransportView};
 
-const DOCK_SHARE: f32 = 0.45;
+const DOCK_SHARE: f32 = 0.6;
 const MIN_DOCK_PAGE: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PageView<'a> {
     Start(StartView<'a>),
     Arrangement(&'a ArrangementView),
-    Detail(DockView<'a>),
+    Detail(&'a DockView<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,7 +180,7 @@ impl Ui {
             }
             PageView::Detail(detail) => {
                 let (moves, shown) =
-                    self.dock(layout.page, &detail, &mut state.notes, &mut state.devices);
+                    self.dock(layout.page, detail, &mut state.notes, &mut state.devices);
                 actions.extend(moves.into_iter().map(ShellAction::Dock));
                 notes_output = shown;
             }

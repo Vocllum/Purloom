@@ -2,6 +2,8 @@ mod arrangement;
 mod device_chain;
 mod devices;
 mod dialogs;
+mod graph;
+mod layout;
 mod notes;
 mod shell;
 mod touch;
@@ -16,11 +18,16 @@ pub use device_chain::{
     ChainAction, ChainOutput, ChannelView, ComponentView, Control, DeviceChainView, DeviceView,
     Edit, ModulatorShape, ModulatorView, ParamView, Target,
 };
-pub use devices::{ChipView, ControlView, DeviceAction, DevicesState, DevicesView};
+pub use devices::{ChipView, ControlView, DeviceAction, DeviceMode, DevicesState, DevicesView};
 pub use dialogs::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
     ExportAction, ExportState, ExportView,
 };
+pub use graph::{
+    graph_geometry, graph_port, GraphAction, GraphGeometry, GraphState, GraphView, Inspector,
+    InspectorControl, NodeKind, NodeView, PortView, Signal, WireInspect, WireView,
+};
+pub use layout::{LayoutAction, LayoutView, SlotView, SpareView};
 pub use notes::{
     key_name, notes_layout, NoteAction, NoteLook, NotesLayout, NotesOutput, NotesState, NotesView,
     KEY_COUNT, KEY_ROW,

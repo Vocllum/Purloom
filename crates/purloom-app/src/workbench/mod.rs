@@ -4,6 +4,7 @@ mod devices;
 mod dock;
 mod export;
 mod feedback;
+mod graph;
 mod menus;
 mod names;
 mod note_clips;
@@ -25,9 +26,9 @@ use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
     ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
     ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView, DockAction, DockBody,
-    DockView, ExportAction, NoteAction, NotesView, PageView, PagesAction, PagesView, ShellAction,
-    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
-    StatusView, StripView, Tone, TransportAction, TransportView,
+    DockView, ExportAction, GraphView, LayoutView, NoteAction, NotesView, PageView, PagesAction,
+    PagesView, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView,
+    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -45,7 +46,8 @@ use menus::{Command as Menu, Pick};
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
 use crate::lifecycle::{Choice, Generation, Intent};
 use crate::studio::{
-    FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, EVENT_LIMIT,
+    FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, SuiteInsertTarget,
+    EVENT_LIMIT,
 };
 use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
@@ -147,6 +149,7 @@ pub struct Workbench {
     browser: browser::Browser,
     note_clips: note_clips::NoteClips,
     note_editor: notes::NoteEditor,
+    suite_request: Option<devices::SuiteRequest>,
     focus_dock: bool,
     notes_width: f64,
     follow: bool,
@@ -252,6 +255,7 @@ impl Workbench {
             browser: browser::Browser::default(),
             note_clips: note_clips::NoteClips::default(),
             note_editor: notes::NoteEditor::new(),
+            suite_request: None,
             focus_dock: false,
             notes_width: 0.0,
             follow: true,
@@ -356,6 +360,28 @@ impl Workbench {
                 None => (label, String::new(), false),
             })
             .collect()
+    }
+
+    pub fn graph_nodes(&self) -> Vec<purloom_ui::views::NodeView> {
+        self.devices.nodes()
+    }
+
+    pub fn graph_inspector(&self) -> Option<purloom_ui::views::Inspector> {
+        self.devices.model().map(|model| model.inspector.clone())
+    }
+
+    pub fn graph_catalogue(&self) -> Vec<String> {
+        self.devices.model().map_or_else(Vec::new, |model| {
+            model
+                .catalogue
+                .iter()
+                .map(|item| item.label.clone())
+                .collect()
+        })
+    }
+
+    pub fn device_action(&mut self, action: DeviceAction) {
+        self.devices_action(action);
     }
 
     pub fn devices_open(&self) -> bool {
@@ -554,6 +580,8 @@ impl Workbench {
             self.context = None;
             self.note_clips = note_clips::NoteClips::default();
             self.note_editor = notes::NoteEditor::new();
+            self.shell.devices.release();
+            self.shell.notes = purloom_ui::views::NotesState::default();
             self.feedback.meter.clear();
         }
         self.seen = seen;
@@ -564,6 +592,16 @@ impl Workbench {
         let events = self.studio.take_events();
         if events.is_empty() {
             return;
+        }
+        for event in &events {
+            if let StudioEvent::SuiteInsertFinished {
+                target: SuiteInsertTarget::Track { .. },
+                result: Ok(id),
+                ..
+            } = event
+            {
+                self.devices.active = Some(*id);
+            }
         }
         self.handed.extend(events.iter().cloned());
         let surplus = self.handed.len().saturating_sub(EVENT_LIMIT);
@@ -806,8 +844,36 @@ impl Workbench {
     fn devices_action(&mut self, action: DeviceAction) {
         let track = self.current_track();
         let applied = self.devices.act(&mut self.studio, track, action);
+        let flushed = self.devices.flush(&mut self.studio);
         self.touched += 1;
+        if let Some(request) = self.devices.take_request() {
+            self.begin_suite(request);
+        }
         self.after(applied);
+        self.after(flushed);
+    }
+
+    fn begin_suite(&mut self, request: devices::SuiteRequest) {
+        let folder = self.studio.folder().map(Path::to_path_buf);
+        let dir = start_directory(self.last_dir.as_deref().or(folder.as_deref()));
+        let (purpose, name) = match request {
+            devices::SuiteRequest::Save(id) => {
+                let device = self.studio.project().device(id);
+                let title = device.map(devices::device_name).unwrap_or_default();
+                let slug: String = title
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect();
+                (
+                    Purpose::SaveSuite,
+                    format!("{slug}.{}", chooser::SUITE_EXTENSION),
+                )
+            }
+            _ => (Purpose::OpenSuite, String::new()),
+        };
+        self.suite_request = Some(request);
+        self.push_chooser(purpose, &dir, &name);
     }
 
     fn note_keys(&mut self, action: AppAction) -> Option<Applied> {
@@ -969,6 +1035,26 @@ impl Workbench {
     }
 
     fn browse(&mut self, action: purloom_ui::views::BrowserAction, width: f64) {
+        if action == purloom_ui::views::BrowserAction::SuiteFile {
+            self.touched += 1;
+            match self.single_selected_track() {
+                Some(track) => {
+                    let count = self
+                        .studio
+                        .project()
+                        .tracks()
+                        .iter()
+                        .find(|candidate| candidate.id == track)
+                        .map_or(0, |found| found.devices.len());
+                    self.begin_suite(devices::SuiteRequest::Insert(track, count));
+                }
+                None => {
+                    let text = "Select a track to put the suite on.";
+                    self.feedback.note(text, Tone::Warning, self.now);
+                }
+            }
+            return;
+        }
         let Some(index) = self.browser.act(action) else {
             self.touched += 1;
             return;
@@ -1066,6 +1152,19 @@ impl Workbench {
         }
     }
 
+    fn guard_devices(&mut self, open: bool, layout: &purloom_ui::views::ShellLayout) {
+        let room = layout.dock.width > 0.0 && layout.dock.height > 0.0;
+        if !(open && room && self.tab == Some(Tab::Devices)) {
+            self.devices.abandon();
+            self.shell.devices.release();
+        }
+        let flushed = self.devices.flush(&mut self.studio);
+        if flushed.changed {
+            self.touched += 1;
+        }
+        self.after(flushed);
+    }
+
     fn drops(&mut self, events: &[Event]) {
         for event in events {
             match event {
@@ -1130,6 +1229,7 @@ impl Workbench {
             self.browser.refresh(&self.studio);
         }
         let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
+        self.guard_devices(open, &layout);
         let width = f64::from(arrangement_layout(layout.page).rows.width);
         self.view.fit(self.content, width);
         self.hold_playhead(width);
@@ -1296,6 +1396,20 @@ impl Workbench {
                 title: &data.title,
                 color: data.color,
                 body: DockBody::Devices(DevicesView {
+                    mode: data.shown.mode,
+                    graph: data.shown.graph.as_ref().map(|model| GraphView {
+                        nodes: &model.nodes,
+                        wires: &model.wires,
+                        inspector: &model.inspector,
+                        catalogue: &model.catalogue,
+                        epoch: model.epoch,
+                    }),
+                    layout: data.shown.layout.as_ref().map(|model| LayoutView {
+                        slots: &model.slots,
+                        spare: &model.spare,
+                        has_panel: model.has_panel,
+                    }),
+                    can_edit: data.shown.can_edit,
                     color: data.color,
                     chain: &data.shown.chain,
                     name: &data.shown.name,
@@ -1315,7 +1429,7 @@ impl Workbench {
                 project: &project_name,
                 dirty: self.studio.is_dirty(),
             },
-            page: if let (true, Some(detail)) = (full, dock_view) {
+            page: if let (true, Some(detail)) = (full, dock_view.as_ref()) {
                 PageView::Detail(detail)
             } else if open {
                 PageView::Arrangement(&arrangement)
@@ -1639,7 +1753,10 @@ impl Workbench {
                 };
                 match action.map(|action| chooser.handle(action)) {
                     None | Some(Outcome::Stay) => self.overlays.push(Overlay::Chooser(chooser)),
-                    Some(Outcome::Cancel) => self.touched += 1,
+                    Some(Outcome::Cancel) => {
+                        self.suite_request = None;
+                        self.touched += 1;
+                    }
                     Some(Outcome::Done(chosen)) => {
                         self.touched += 1;
                         let dir = chooser.directory().to_path_buf();
@@ -1690,6 +1807,27 @@ impl Workbench {
             Chosen::Target(path) => {
                 if let Some(Overlay::Export(draft)) = self.overlays.last_mut() {
                     draft.set_path(&path);
+                }
+            }
+            Chosen::SuiteTarget(path) => {
+                if let Some(devices::SuiteRequest::Save(source)) = self.suite_request.take() {
+                    let applied = self.studio.save_suite(source, path);
+                    self.after(applied);
+                }
+            }
+            Chosen::SuiteFile(path) => {
+                let target = match self.suite_request.take() {
+                    Some(devices::SuiteRequest::Nest(owner)) => {
+                        Some(SuiteInsertTarget::Suite { owner })
+                    }
+                    Some(devices::SuiteRequest::Insert(track, position)) => {
+                        Some(SuiteInsertTarget::Track { track, position })
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let applied = self.studio.insert_suite(target, path);
+                    self.after(applied);
                 }
             }
         }

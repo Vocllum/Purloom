@@ -75,6 +75,13 @@ pub(super) struct Feedback {
     pub(super) meter: Meter,
 }
 
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || display_text(&path.to_string_lossy()),
+        |name| display_text(&name.to_string_lossy()),
+    )
+}
+
 fn tone_of(kind: NoticeKind) -> Tone {
     match kind {
         NoticeKind::Info => Tone::Info,
@@ -177,6 +184,20 @@ impl Feedback {
                     None => self.notice(kind, &text, now),
                 },
                 StudioEvent::Saved => self.toast("Saved", ToastKind::Info, now),
+                StudioEvent::SuiteSaveFinished { path, result, .. } => match result {
+                    Ok(()) => {
+                        let text = format!("Saved suite {}", file_label(&path));
+                        self.toast(&text, ToastKind::Info, now);
+                    }
+                    Err(text) => self.notice(NoticeKind::Error, &text, now),
+                },
+                StudioEvent::SuiteInsertFinished { path, result, .. } => match result {
+                    Ok(_) => {
+                        let text = format!("Inserted suite {}", file_label(&path));
+                        self.toast(&text, ToastKind::Info, now);
+                    }
+                    Err(text) => self.notice(NoticeKind::Error, &text, now),
+                },
                 StudioEvent::ExportFinished(summary) => reports.push(export_report(&summary)),
                 StudioEvent::ExportFailed(lines) => reports.push(Report {
                     title: "Export failed".to_owned(),

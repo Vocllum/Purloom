@@ -15,6 +15,7 @@ const LIST: WidgetId = BROWSER.child(2);
 const INSERT: WidgetId = BROWSER.child(3);
 const EARLIER: WidgetId = BROWSER.child(4);
 const LATER: WidgetId = BROWSER.child(5);
+const SUITE: WidgetId = BROWSER.child(6);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -62,6 +63,7 @@ pub enum BrowserAction {
     Insert(usize),
     Earlier,
     Later,
+    SuiteFile,
 }
 
 fn kind_color(kind: RowKind) -> Color {
@@ -169,13 +171,21 @@ impl Ui {
             ],
             SPACE_2,
         );
+        let (suite, title) = split_right(rows[0], 104.0);
         self.label(
-            rows[0],
+            title,
             "Browser",
             TEXT_13.medium(),
             TEXT_PRIMARY,
             Align::Start,
         );
+        let file = Rect::new(suite.x, suite.y - 4.0, suite.width, suite.height + 8.0);
+        if self
+            .action_button(SUITE, file, "Suite file...", ButtonKind::Plain, true)
+            .clicked
+        {
+            actions.push(BrowserAction::SuiteFile);
+        }
         let before = state.query.edit.text().to_owned();
         let reply = self.text_field(QUERY, rows[1], &mut state.query);
         if state.query.edit.text().is_empty() && !reply.focused {

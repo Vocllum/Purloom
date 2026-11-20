@@ -3,7 +3,7 @@ mod chrome_rig;
 use chrome_rig::{at, Rig};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{
-    ChipView, ControlPhase, ControlView, DeviceAction, DevicesState, DevicesView,
+    ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, DevicesState, DevicesView,
 };
 use purloom_ui::{Event, Modifiers};
 
@@ -65,6 +65,10 @@ impl Panel {
             empty,
         } = self;
         let view = DevicesView {
+            mode: DeviceMode::Panel,
+            graph: None,
+            layout: None,
+            can_edit: false,
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
             chain,
             name: "Basic Synth",
@@ -242,9 +246,9 @@ fn the_chain_chips_and_buttons_report_their_actions() {
         panel.click(center(128.0, 84.0)),
         vec![DeviceAction::Duplicate]
     );
-    assert_eq!(panel.click(center(216.0, 72.0)), vec![DeviceAction::Remove]);
+    assert_eq!(panel.click(center(312.0, 72.0)), vec![DeviceAction::Remove]);
     assert_eq!(
-        panel.click(center(288.0 + 12.0 + 52.0, 48.0)),
+        panel.click(center(388.0 + 12.0 + 52.0, 48.0)),
         vec![DeviceAction::Preset(0)]
     );
 }
@@ -294,6 +298,10 @@ fn hostile_values_and_tiny_areas_do_not_panic() {
     for (width, height) in [(1_u32, 1_u32), (40, 20), (200, 60)] {
         let mut small = Rig::sized((width, height));
         let view = DevicesView {
+            mode: DeviceMode::Panel,
+            graph: None,
+            layout: None,
+            can_edit: false,
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
             chain: &panel.chain,
             name: "n",
