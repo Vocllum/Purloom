@@ -1,12 +1,14 @@
 mod arrangement;
 mod device_chain;
 mod dialogs;
+mod notes;
 mod shell;
+mod touch;
 
 pub use arrangement::{
     arrangement_layout, ArrangementAction, ArrangementLayout, ArrangementOutput, ArrangementState,
-    ArrangementView, ClipEdge, ClipLook, ClipView, ContextTarget, DragPhase, Ghost, TrackView,
-    WaveLook, ZOOM_STEP,
+    ArrangementView, ClipEdge, ClipLook, ClipView, ContextTarget, DragPhase, Ghost, NoteMark,
+    NotesLook, TrackView, WaveLook, ZOOM_STEP,
 };
 pub use arrangement::{gain_text, header_name_rect, pan_text, ControlPhase, LoopGrab};
 pub use device_chain::{
@@ -17,10 +19,15 @@ pub use dialogs::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
     ExportAction, ExportState, ExportView,
 };
-pub use shell::{
-    shell_layout, shell_layout_for, AudioBody, AudioChip, BrowserAction, BrowserRow, BrowserState,
-    BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView, PagesAction,
-    PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
-    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
-    TransportState, TransportView,
+pub use notes::{
+    key_name, notes_layout, NoteAction, NoteLook, NotesLayout, NotesOutput, NotesState, NotesView,
+    KEY_COUNT, KEY_ROW,
 };
+pub use shell::{
+    dock_body, shell_layout, shell_layout_for, AudioBody, AudioChip, BrowserAction, BrowserRow,
+    BrowserState, BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView,
+    PagesAction, PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState,
+    ShellView, StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone,
+    TransportAction, TransportState, TransportView,
+};
+pub use touch::{Pad, Stroke};

@@ -13,11 +13,14 @@ use crate::theme::{
     ACCENT_SELECTION, BROWSER_WIDTH, DOCK_HEIGHT, MENU_STRIP_HEIGHT, PAGES_HEIGHT, SPACE_3,
     STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
-use crate::views::{ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView};
+use crate::views::{
+    ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, NotesOutput,
+    NotesState,
+};
 use crate::{Align, Ui};
 
 pub use browser::{BrowserAction, BrowserRow, BrowserState, BrowserView, RowKind};
-pub use dock::{AudioBody, DockAction, DockBody, DockView};
+pub use dock::{dock_body, AudioBody, DockAction, DockBody, DockView};
 pub use pages::{DetailTab, PagesAction, PagesView};
 pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
@@ -50,6 +53,7 @@ pub struct ShellState {
     pub strip: StripState,
     pub transport: TransportState,
     pub browser: BrowserState,
+    pub notes: NotesState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +93,7 @@ pub struct ShellParts {
 pub struct ShellOutput {
     pub actions: Vec<ShellAction>,
     pub arrangement: Option<ArrangementOutput>,
+    pub notes: Option<NotesOutput>,
     pub layout: ShellLayout,
 }
 
@@ -154,6 +159,7 @@ impl Ui {
         let layout = shell_layout_for(area, parts);
         let mut actions = Vec::new();
         let mut page_output = None;
+        let mut notes_output = None;
         match view.page {
             PageView::Start(start) => {
                 let started = self.start_page(layout.page, &start);
@@ -172,16 +178,15 @@ impl Ui {
                 page_output = Some(output);
             }
             PageView::Detail(detail) => {
-                let moves = self.dock(layout.page, &detail);
+                let (moves, shown) = self.dock(layout.page, &detail, &mut state.notes);
                 actions.extend(moves.into_iter().map(ShellAction::Dock));
+                notes_output = shown;
             }
         }
         if let (Some(dock), false) = (&view.dock, parts.full) {
-            actions.extend(
-                self.dock(layout.dock, dock)
-                    .into_iter()
-                    .map(ShellAction::Dock),
-            );
+            let (moves, shown) = self.dock(layout.dock, dock, &mut state.notes);
+            actions.extend(moves.into_iter().map(ShellAction::Dock));
+            notes_output = shown;
         }
         if let Some(browser) = &view.browser {
             let moves = self.browser_panel(layout.browser, browser, &mut state.browser);
@@ -204,6 +209,7 @@ impl Ui {
         ShellOutput {
             actions,
             arrangement: page_output,
+            notes: notes_output,
             layout,
         }
     }

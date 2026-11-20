@@ -30,10 +30,23 @@ pub enum ClipLook {
     Missing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteMark {
+    pub start: i64,
+    pub end: i64,
+    pub key: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotesLook {
+    pub marks: Vec<NoteMark>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WaveLook {
     Absent,
     Loading,
+    Notes(NotesLook),
     /// `values[k]` is the (min, max) in -1 to 1 of pixel column `first + k` counted from the viewport's left edge.
     Columns {
         first: i32,

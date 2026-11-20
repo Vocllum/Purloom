@@ -5,6 +5,8 @@ mod export;
 mod feedback;
 mod menus;
 mod names;
+mod note_clips;
+mod notes;
 mod state;
 mod view;
 
@@ -16,14 +18,15 @@ use purloom_core::{
     AssetId, AssetStatus, ClipId, Command, History, Project, Tempo, TempoMap, Tick, TrackId,
 };
 use purloom_gfx::{Point, Rect};
-use purloom_ui::theme::DOCK_HEIGHT;
+use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
 use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
-    arrangement_layout, header_name_rect, shell_layout_for, ArrangementAction, ArrangementOutput,
-    AudioBody, AudioChip, BrowserView, ConfirmButton, ConfirmView, ContextTarget, DetailTab,
-    DockAction, DockBody, DockView, ExportAction, PageView, PagesAction, PagesView, ShellAction,
-    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
-    StatusView, StripView, Tone, TransportAction, TransportView,
+    arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
+    ArrangementAction, ArrangementOutput, AudioBody, AudioChip, BrowserView, ConfirmButton,
+    ConfirmView, ContextTarget, DetailTab, DockAction, DockBody, DockView, ExportAction,
+    NoteAction, NotesView, PageView, PagesAction, PagesView, ShellAction, ShellLayout, ShellParts,
+    ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripView, Tone,
+    TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -108,6 +111,7 @@ pub enum Dialog {
 pub struct FrameOutput {
     pub changed: bool,
     pub arrangement: Option<ArrangementOutput>,
+    pub notes: Option<purloom_ui::views::NotesOutput>,
     pub layout: ShellLayout,
 }
 
@@ -137,6 +141,10 @@ pub struct Workbench {
     dock: Option<ClipId>,
     full: bool,
     browser: browser::Browser,
+    note_clips: note_clips::NoteClips,
+    note_editor: notes::NoteEditor,
+    focus_dock: bool,
+    notes_width: f64,
     follow: bool,
     last_dir: Option<PathBuf>,
     hovering: usize,
@@ -235,6 +243,10 @@ impl Workbench {
             dock: None,
             full: false,
             browser: browser::Browser::default(),
+            note_clips: note_clips::NoteClips::default(),
+            note_editor: notes::NoteEditor::new(),
+            focus_dock: false,
+            notes_width: 0.0,
             follow: true,
             last_dir: None,
             hovering: 0,
@@ -316,6 +328,22 @@ impl Workbench {
         let audio = self.audio_text();
         visible_note(self.feedback.current_note(self.now), audio.as_ref())
             .map(|(text, _)| text.to_owned())
+    }
+
+    pub fn selected_note_clips(&self) -> Vec<ClipId> {
+        self.note_clips.selection.iter().copied().collect()
+    }
+
+    pub fn selected_notes(&self) -> Vec<purloom_core::NoteId> {
+        self.note_editor.selection.iter().copied().collect()
+    }
+
+    pub fn notes_scroll(&self) -> f32 {
+        self.shell.notes.scroll.offset
+    }
+
+    pub fn notes_viewport(&self) -> purloom_ui::timeline::Viewport {
+        self.note_editor.viewport
     }
 
     pub fn browser_entries(&self) -> &[crate::studio::BrowserEntry] {
@@ -479,6 +507,8 @@ impl Workbench {
             self.dock = None;
             self.full = false;
             self.context = None;
+            self.note_clips = note_clips::NoteClips::default();
+            self.note_editor = notes::NoteEditor::new();
             self.feedback.meter.clear();
         }
         self.seen = seen;
@@ -560,6 +590,7 @@ impl Workbench {
             &mut waves,
         );
         self.studio.editor().overlay(&mut view);
+        self.note_clips.overlay(&mut view);
         view.playhead = self.playhead();
         let output = ui.arrangement(area, &view, &mut self.view.state);
         for action in &output.actions {
@@ -592,6 +623,20 @@ impl Workbench {
     fn arrange(&mut self, action: ArrangementAction, width: f64) {
         let ctx = self.context(width);
         self.view.apply(action, self.content, width);
+        if let Some(handled) = self.note_clips.handle(&mut self.studio, action, &ctx) {
+            self.touched += 1;
+            if let Some(track) = handled.track {
+                self.select_track(track, width);
+            }
+            if let Some((clip, at)) = handled.menu {
+                self.open_context(ContextTarget::Clip(clip.0), at);
+            }
+            self.after(handled.applied);
+            return;
+        }
+        if replaces_selection(&action, ctx.mac) {
+            self.note_clips.clear();
+        }
         let applied = self.apply(action, ctx);
         self.after(applied);
         if let Some((target, at)) = self.studio.take_context_menu() {
@@ -654,7 +699,10 @@ impl Workbench {
     }
 
     fn open_context(&mut self, target: ContextTarget, at: Point) {
-        let (items, picks) = menus::context_items(&self.studio, target, cfg!(target_os = "macos"));
+        let notes = matches!(target, ContextTarget::Clip(id)
+            if note_clips::NoteClips::owns(self.studio.project(), id));
+        let (items, picks) =
+            menus::context_items(&self.studio, target, cfg!(target_os = "macos"), notes);
         let state = MenuState {
             open: true,
             anchor: Rect::new(at.x, at.y, 0.0, 0.0),
@@ -668,9 +716,54 @@ impl Workbench {
     }
 
     fn run(&mut self, action: AppAction, width: f64) {
+        if let Some(applied) = self.note_keys(action) {
+            self.touched += 1;
+            self.after(applied);
+            return;
+        }
         let ctx = self.context(width);
         let applied = self.perform(action, ctx);
         self.after(applied);
+    }
+
+    fn note_env(&self) -> notes::Env {
+        notes::Env {
+            snap: self.studio.editor().snap,
+            grid: self.view.grid,
+            mac: cfg!(target_os = "macos"),
+            width: self.notes_width,
+        }
+    }
+
+    fn dock_is_notes(&self) -> bool {
+        self.dock
+            .is_some_and(|id| self.studio.project().note_clip(id).is_some())
+    }
+
+    fn note_keys(&mut self, action: AppAction) -> Option<Applied> {
+        if self.focus_dock && self.dock_is_notes() {
+            let env = self.note_env();
+            if let Some(applied) = self.note_editor.key(&mut self.studio, action, &env) {
+                return Some(applied);
+            }
+        }
+        self.note_clips.perform(&mut self.studio, action)
+    }
+
+    fn notes_action(&mut self, action: NoteAction) {
+        let env = self.note_env();
+        let applied = self.note_editor.act(&mut self.studio, action, &env);
+        self.touched += 1;
+        self.after(applied);
+    }
+
+    fn open_subject(&mut self) {
+        match self.dock {
+            Some(id) if self.studio.project().note_clip(id).is_some() => {
+                self.note_editor.open(self.studio.project(), id);
+            }
+            _ => self.note_editor.close(),
+        }
     }
 
     fn run_menu(&mut self, command: Menu, width: f64) {
@@ -745,8 +838,10 @@ impl Workbench {
             ShellAction::Arrangement(action) => self.arrange(action, width),
             ShellAction::OpenClip(clip) => {
                 let id = ClipId(clip);
-                if self.studio.project().clips().contains_key(&id) {
+                let project = self.studio.project();
+                if project.clips().contains_key(&id) || project.note_clip(id).is_some() {
                     self.dock = Some(id);
+                    self.open_subject();
                     self.touched += 1;
                 }
             }
@@ -757,8 +852,10 @@ impl Workbench {
             ShellAction::Dock(DockAction::Close) => {
                 self.dock = None;
                 self.full = false;
+                self.note_editor.close();
                 self.touched += 1;
             }
+            ShellAction::Dock(DockAction::Notes(action)) => self.notes_action(action),
             ShellAction::Dock(DockAction::Expand) => {
                 self.full = !self.full;
                 self.touched += 1;
@@ -811,6 +908,10 @@ impl Workbench {
     }
 
     fn single_selected_clip(&self) -> Option<ClipId> {
+        let notes = &self.note_clips.selection;
+        if notes.len() == 1 {
+            return notes.iter().next().copied();
+        }
         let clips = &self.studio.editor().selection().clips;
         let only = (clips.len() == 1).then(|| clips.iter().next().copied())?;
         only.filter(|id| self.studio.project().clips().contains_key(id))
@@ -833,19 +934,40 @@ impl Workbench {
         }
     }
 
+    fn dock_height(&self) -> f32 {
+        if self.dock_is_notes() {
+            DOCK_TALL
+        } else {
+            DOCK_HEIGHT
+        }
+    }
+
     fn shell_parts(&self, open: bool, dock: bool) -> ShellParts {
         ShellParts {
             transport: open,
             pages: open,
             browser: open && self.browser.open,
-            dock: dock.then_some(DOCK_HEIGHT),
+            dock: dock.then(|| self.dock_height()),
             full: dock && self.full,
         }
+    }
+
+    fn in_dock(&self, at: Point) -> bool {
+        let Some(frame) = &self.last else {
+            return false;
+        };
+        let layout = frame.layout;
+        layout.dock.contains(at) || (self.full && self.dock.is_some() && layout.page.contains(at))
     }
 
     fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
         if self.dialog() != Dialog::None || self.context.is_some() {
             return;
+        }
+        for event in events {
+            if let Event::PointerPressed { at, .. } = event {
+                self.focus_dock = self.in_dock(*at);
+            }
         }
         for (index, event) in events.iter().enumerate() {
             let blocked = !ui.keyboard_free_at(index);
@@ -901,12 +1023,17 @@ impl Workbench {
         self.studio.poll_waveforms();
         self.follow();
         let open = self.studio.is_open();
-        let dock_clip = self
-            .dock
-            .filter(|id| self.studio.project().clips().contains_key(id));
+        let dock_clip = self.dock.filter(|id| {
+            let project = self.studio.project();
+            project.clips().contains_key(id) || project.note_clip(*id).is_some()
+        });
         if dock_clip.is_none() {
             self.dock = None;
+            self.full = false;
+            self.note_editor.close();
         }
+        self.note_clips.prune(self.studio.project());
+        self.note_editor.prune(self.studio.project());
         if open && self.browser.open {
             self.browser.refresh(&self.studio);
         }
@@ -921,6 +1048,7 @@ impl Workbench {
         }
         let output = self.paint(ui, area, dock_clip, open, width);
         let arrangement = output.arrangement.clone();
+        let notes = output.notes.clone();
         for action in output.actions {
             self.shell_action(action, width);
         }
@@ -931,6 +1059,7 @@ impl Workbench {
         let frame = FrameOutput {
             changed: self.touched != before,
             arrangement,
+            notes,
             layout,
         };
         self.last = Some(frame.clone());
@@ -962,6 +1091,7 @@ impl Workbench {
             follow: self.follow,
             looping: self.studio.editor().loop_enabled(),
             browser: self.browser.open,
+            notes_selected: !self.note_clips.is_clear(),
         };
         let menus = menus::build(&self.studio, toggles, mac);
         let project_name = if open {
@@ -972,6 +1102,9 @@ impl Workbench {
         let layout = shell_layout_for(area, self.shell_parts(open, dock_clip.is_some()));
         let full = open && dock_clip.is_some() && self.full;
         let content = self.content;
+        let note_dock = dock_clip
+            .filter(|id| self.studio.project().note_clip(*id).is_some())
+            .and_then(|id| self.note_dock(id, &layout, full));
         let dock = {
             let mut waves = Waves {
                 studio: &self.studio,
@@ -1004,6 +1137,7 @@ impl Workbench {
             )
         };
         self.studio.editor().overlay(&mut arrangement);
+        self.note_clips.overlay(&mut arrangement);
         arrangement.playhead = self.playhead();
         let texts = self.transport_texts(&arrangement);
         let jobs = self.studio.jobs();
@@ -1029,17 +1163,37 @@ impl Workbench {
         let browser_target = self
             .browser
             .target_text(selected_track.zip(track_name.as_deref()));
-        let dock_view = dock.as_ref().map(|data| DockView {
-            title: &data.title,
-            color: data.color,
-            body: DockBody::Audio(AudioBody {
-                facts: &data.facts,
-                wave: &data.wave,
-                missing: data.missing,
+        let dock_view = match (&dock, &note_dock) {
+            (Some(data), _) => Some(DockView {
+                title: &data.title,
+                color: data.color,
+                body: DockBody::Audio(AudioBody {
+                    facts: &data.facts,
+                    wave: &data.wave,
+                    missing: data.missing,
+                }),
+                height: DOCK_HEIGHT,
+                expanded: full,
             }),
-            height: DOCK_HEIGHT,
-            expanded: full,
-        });
+            (None, Some(data)) => Some(DockView {
+                title: &data.title,
+                color: data.color,
+                body: DockBody::Notes(NotesView {
+                    notes: &data.looks,
+                    clip: data.clip,
+                    viewport: self.note_editor.viewport,
+                    content_ticks: data.content,
+                    meters: &data.meters,
+                    grid_step: data.step,
+                    playhead: data.playhead,
+                    color: data.color,
+                    hint: data.hint,
+                }),
+                height: DOCK_TALL,
+                expanded: full,
+            }),
+            (None, None) => None,
+        };
         let view = ShellView {
             strip: StripView {
                 menus: &menus,
@@ -1105,6 +1259,38 @@ impl Workbench {
             self.draw_rename(ui, arranged);
         }
         output
+    }
+
+    fn note_dock(&mut self, id: ClipId, layout: &ShellLayout, full: bool) -> Option<NoteDock> {
+        let room = if full { layout.page } else { layout.dock };
+        let grid = notes_layout(dock_body(room)).grid;
+        self.notes_width = f64::from(grid.width);
+        let project = self.studio.project();
+        self.note_editor.open(project, id);
+        self.note_editor.fit(project, self.notes_width);
+        if let Some(key) = self.note_editor.take_center() {
+            let offset = f32::from(127 - key) * purloom_ui::views::KEY_ROW - grid.height / 2.0;
+            self.shell.notes.scroll.offset = offset.max(0.0);
+        }
+        let env = self.note_env();
+        let project = self.studio.project();
+        let clip = project.note_clip(id)?;
+        let track = project
+            .tracks()
+            .iter()
+            .find(|found| found.id == clip.track)?;
+        let name = names::track_name(&track.name);
+        Some(NoteDock {
+            title: format!("Notes - {name}"),
+            color: track_color(track.id),
+            looks: self.note_editor.looks(clip),
+            clip: (clip.start.0, clip.start.0.saturating_add(clip.length.0)),
+            meters: meters_for_ui(project.meter_map()),
+            step: self.note_editor.step(project, &env, clip.start.0),
+            playhead: self.playhead(),
+            hint: notes::NoteEditor::hint(project, clip),
+            content: self.note_editor.content(project),
+        })
     }
 
     fn transport_texts(&self, view: &purloom_ui::views::ArrangementView) -> TransportTexts {
@@ -1411,8 +1597,31 @@ impl Workbench {
     }
 }
 
+struct NoteDock {
+    title: String,
+    color: purloom_gfx::Color,
+    looks: Vec<purloom_ui::views::NoteLook>,
+    clip: (i64, i64),
+    meters: Vec<purloom_ui::timeline::MeterEntry>,
+    step: i64,
+    playhead: Option<i64>,
+    hint: Option<&'static str>,
+    content: f64,
+}
+
 struct TransportTexts {
     position: String,
     tempo: String,
     grid: String,
+}
+
+fn replaces_selection(action: &ArrangementAction, mac: bool) -> bool {
+    let modifiers = match action {
+        ArrangementAction::ClickClip { modifiers, .. }
+        | ArrangementAction::ClickEmpty { modifiers, .. }
+        | ArrangementAction::Marquee { modifiers, .. }
+        | ArrangementAction::ClickTrack { modifiers, .. } => modifiers,
+        _ => return false,
+    };
+    !(modifiers.shift || modifiers.primary_for(mac))
 }

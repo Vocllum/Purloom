@@ -10,7 +10,7 @@ use crate::theme::{
 use crate::Ui;
 
 use super::frame::{fill, one_line, Frame};
-use super::model::{ArrangementOutput, ClipLook, ClipView, WaveLook};
+use super::model::{ArrangementOutput, ClipLook, ClipView, NotesLook, WaveLook};
 use super::overlap::{is_drawn, Overlaps};
 
 use super::gesture::Shown;
@@ -67,6 +67,7 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
     let area = f.area;
     match &clip.wave {
         WaveLook::Absent => {}
+        WaveLook::Notes(look) => note_marks(ui, f, inner, look, color),
         WaveLook::Loading => {
             let line = Rect::new(inner.x, mid.round(), inner.width, 1.0);
             fill(
@@ -120,6 +121,27 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
             flush(ui, run);
             thread_light(ui, area, (from, to, first), (mid, half), values);
         }
+    }
+}
+
+fn note_marks(ui: &mut Ui, f: &Frame, inner: Rect, look: &NotesLook, color: purloom_gfx::Color) {
+    let Some(low) = look.marks.iter().map(|mark| mark.key).min() else {
+        return;
+    };
+    let high = look.marks.iter().map(|mark| mark.key).max().unwrap_or(low);
+    let span = f32::from(high - low) + 1.0;
+    let step = inner.height / span;
+    let height = step.clamp(1.0, 4.0).floor().max(1.0);
+    let area = f.area.intersect(inner);
+    for mark in &look.marks {
+        let left = f.x(mark.start).round();
+        let right = f.x(mark.end).round().max(left + 1.0);
+        if right < area.x || left > area.right() {
+            continue;
+        }
+        let top = inner.y + (f32::from(high - mark.key) * step).floor() + (step - height) / 2.0;
+        let bar = Rect::new(left, top.round(), right - left, height);
+        fill(ui, bar.intersect(area), color);
     }
 }
 

@@ -6,7 +6,7 @@ use crate::theme::{
     BASELINE_ALPHA, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
     SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WAVE_MIX,
 };
-use crate::views::WaveLook;
+use crate::views::{NoteAction, NotesOutput, NotesState, NotesView, WaveLook};
 use crate::{Align, Icon, Ui, WidgetId};
 
 const DOCK: WidgetId = WidgetId::new("shell.dock");
@@ -16,6 +16,17 @@ const SWATCH: Rect = Rect::new(0.0, 0.0, 6.0, 16.0);
 const CLOSE_SIDE: f32 = 24.0;
 const FACT_GAP: f32 = 22.0;
 const LABEL_GAP: f32 = 6.0;
+
+pub fn dock_body(rect: Rect) -> Rect {
+    let body = inset(tidy(rect), SPACE_3, SPACE_2);
+    let (_, below) = split_top(body, CLOSE_SIDE);
+    Rect::new(
+        below.x,
+        below.y + SPACE_2,
+        below.width,
+        (below.height - SPACE_2).max(0.0),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioBody<'a> {
@@ -27,6 +38,7 @@ pub struct AudioBody<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DockBody<'a> {
     Audio(AudioBody<'a>),
+    Notes(NotesView<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,10 +50,11 @@ pub struct DockView<'a> {
     pub expanded: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DockAction {
     Close,
     Expand,
+    Notes(NoteAction),
 }
 
 fn unit(value: f32) -> f32 {
@@ -53,11 +66,17 @@ fn unit(value: f32) -> f32 {
 }
 
 impl Ui {
-    pub(super) fn dock(&mut self, rect: Rect, view: &DockView) -> Vec<DockAction> {
+    pub(super) fn dock(
+        &mut self,
+        rect: Rect,
+        view: &DockView,
+        notes: &mut NotesState,
+    ) -> (Vec<DockAction>, Option<NotesOutput>) {
         let rect = tidy(rect);
         let mut actions = Vec::new();
+        let mut shown = None;
         if rect.width <= 0.0 || rect.height <= 0.0 {
-            return actions;
+            return (actions, shown);
         }
         let scene = self.scene();
         scene.push(Command::Rect {
@@ -72,13 +91,8 @@ impl Ui {
         });
         self.push_clip(rect);
         let body = inset(rect, SPACE_3, SPACE_2);
-        let (header, below) = split_top(body, CLOSE_SIDE);
-        let below = Rect::new(
-            below.x,
-            below.y + SPACE_2,
-            below.width,
-            (below.height - SPACE_2).max(0.0),
-        );
+        let (header, _) = split_top(body, CLOSE_SIDE);
+        let below = dock_body(rect);
         actions.extend(self.dock_header(header, view));
         match view.body {
             DockBody::Audio(audio) => {
@@ -90,9 +104,15 @@ impl Ui {
                 self.dock_facts(lines[0], audio.facts);
                 self.dock_wave(lines[1], view.color, &audio);
             }
+            DockBody::Notes(editor) => {
+                let mut output = self.notes_editor(below, &editor, notes);
+                let moves = std::mem::take(&mut output.actions);
+                actions.extend(moves.into_iter().map(DockAction::Notes));
+                shown = Some(output);
+            }
         }
         self.pop_clip();
-        actions
+        (actions, shown)
     }
 
     fn dock_header(&mut self, line: Rect, view: &DockView) -> Vec<DockAction> {
@@ -178,7 +198,7 @@ impl Ui {
             return;
         }
         match audio.wave {
-            WaveLook::Absent => {
+            WaveLook::Absent | WaveLook::Notes(_) => {
                 self.label(well, "No waveform", TEXT_12, TEXT_MUTED, Align::Center);
             }
             WaveLook::Loading => {

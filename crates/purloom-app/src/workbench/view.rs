@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use purloom_core::{AssetId, AssetStatus, Clip, Meter, NoteClip, Project, RateMap, Tick};
 use purloom_ui::timeline::Viewport;
-use purloom_ui::views::{ArrangementView, ClipLook, ClipView, TrackView, WaveLook};
+use purloom_ui::views::{
+    ArrangementView, ClipLook, ClipView, NoteMark, NotesLook, TrackView, WaveLook,
+};
 use purloom_ui::waveform::{clip_columns, ClipSpan, ColumnCache};
 
 use super::names::{asset_name, track_color, track_name};
@@ -155,6 +157,25 @@ impl ClipWaves<'_> {
     }
 }
 
+fn notes_look(clip: &NoteClip) -> NotesLook {
+    let origin = clip.start.0;
+    let limit = origin.saturating_add(clip.length.0);
+    let marks = clip
+        .notes()
+        .iter()
+        .take_while(|note| note.start < clip.length)
+        .map(|note| NoteMark {
+            start: origin.saturating_add(note.start.0),
+            end: origin
+                .saturating_add(note.start.0)
+                .saturating_add(note.length.0)
+                .min(limit),
+            key: note.key,
+        })
+        .collect();
+    NotesLook { marks }
+}
+
 fn visible_ticks(viewport: Viewport, width_px: f64) -> (Tick, Tick) {
     let left = viewport.px_to_tick(-1.0).floor();
     let right = viewport.px_to_tick(width_px + 1.0).ceil();
@@ -198,6 +219,23 @@ fn clip_views(
                 selected: false,
                 look,
                 wave,
+                dimmed: false,
+            });
+        }
+        for clip in project.track_note_clips(track.id) {
+            let end = clip.start.0.saturating_add(clip.length.0);
+            if clip.start.0 > t1.0 || end < t0.0 {
+                continue;
+            }
+            views.push(ClipView {
+                id: clip.id.0,
+                track: row,
+                start: clip.start.0,
+                end,
+                name: "Notes".to_owned(),
+                selected: false,
+                look: ClipLook::Normal,
+                wave: WaveLook::Notes(notes_look(clip)),
                 dimmed: false,
             });
         }

@@ -23,7 +23,7 @@ pub use headers::{gain_text, header_name_rect, pan_text};
 pub use layout::{arrangement_layout, ArrangementLayout};
 pub use model::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, ClipEdge, ClipLook,
-    ClipView, ContextTarget, DragPhase, Ghost, TrackView, WaveLook,
+    ClipView, ContextTarget, DragPhase, Ghost, NoteMark, NotesLook, TrackView, WaveLook,
 };
 pub use model::{ControlPhase, LoopGrab};
 pub use navigate::ZOOM_STEP;

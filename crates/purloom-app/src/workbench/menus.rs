@@ -78,6 +78,7 @@ pub(super) struct Toggles {
     pub follow: bool,
     pub looping: bool,
     pub browser: bool,
+    pub notes_selected: bool,
 }
 
 fn key_name(key: Key) -> String {
@@ -138,8 +139,11 @@ fn checked(command: Command, toggles: Toggles) -> Option<bool> {
     }
 }
 
-fn enabled(studio: &Studio, command: Command) -> bool {
+fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
     match command {
+        Command::App(action @ (A::DeleteSelection | A::DuplicateSelection)) => {
+            studio.can(action) || toggles.notes_selected
+        }
         Command::App(action) => studio.can(action),
         Command::Quit | Command::ToggleFollow | Command::ToggleBrowser => true,
     }
@@ -158,7 +162,7 @@ pub(super) fn build(studio: &Studio, toggles: Toggles, mac: bool) -> Vec<MenuTit
                         Command::App(action) => shortcut_text(action, mac),
                         _ => None,
                     },
-                    enabled: enabled(studio, row.command),
+                    enabled: enabled(studio, row.command, toggles),
                     checked: checked(row.command, toggles),
                     separator_after: row.rule,
                 })
@@ -191,12 +195,21 @@ pub(super) fn context_items(
     studio: &Studio,
     target: ContextTarget,
     mac: bool,
+    note_clip: bool,
 ) -> (Vec<MenuItem>, Vec<Pick>) {
     let action = |label: &str, action: A, rule: bool| {
         let shown = item(label, studio.can(action), shortcut_text(action, mac), rule);
         (shown, Pick::Command(Command::App(action)))
     };
+    let own = |label: &str, action: A, rule: bool| {
+        let shown = item(label, true, shortcut_text(action, mac), rule);
+        (shown, Pick::Command(Command::App(action)))
+    };
     let rows = match target {
+        ContextTarget::Clip(_) if note_clip => vec![
+            own("Duplicate", A::DuplicateSelection, false),
+            own("Delete", A::DeleteSelection, false),
+        ],
         ContextTarget::Clip(_) => vec![
             action("Duplicate", A::DuplicateSelection, false),
             action("Split at start marker", A::SplitAtPlayStart, true),

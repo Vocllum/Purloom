@@ -302,6 +302,39 @@ impl Window {
         clip
     }
 
+    pub fn drag_with(&mut self, from: Point, to: Point, modifiers: Modifiers) {
+        self.frame(&[Event::PointerMoved(from)]);
+        self.frame(&[Event::PointerPressed {
+            at: from,
+            modifiers,
+        }]);
+        let middle = Point::new((from.x + to.x) / 2.0, (from.y + to.y) / 2.0);
+        self.frame(&[Event::PointerMoved(middle)]);
+        self.frame(&[Event::PointerMoved(to)]);
+        self.frame(&[Event::PointerReleased { at: to }]);
+        self.frame(&[]);
+    }
+
+    pub fn drag(&mut self, from: Point, to: Point) {
+        self.drag_with(from, to, Modifiers::default());
+    }
+
+    pub fn notes_point(&mut self, tick: i64, key: u8) -> Point {
+        let frame = self.wb().last_frame().cloned().expect("a drawn frame");
+        let grid = frame.notes.expect("the note editor is open").layout.grid;
+        let viewport = self.wb().notes_viewport();
+        let scroll = self.wb().notes_scroll();
+        let x = grid.x + viewport.tick_to_px(tick as f64);
+        let row = purloom_ui::views::KEY_ROW;
+        let y = grid.y + f32::from(127 - key) * row - scroll + row / 2.0;
+        Point::new(x, y)
+    }
+
+    pub fn notes_step(&mut self) -> i64 {
+        let scale = self.wb().notes_viewport().scale;
+        purloom_ui::timeline::GridMode::DEFAULT.effective(960, 3_840, scale)
+    }
+
     pub fn layout(&mut self) -> purloom_ui::views::ShellLayout {
         self.wb().last_frame().expect("a drawn frame").layout
     }
