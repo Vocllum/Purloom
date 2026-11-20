@@ -22,6 +22,16 @@ pub enum Subject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
     AssetUnavailable(AssetFailure),
+    SampleUnavailable {
+        slot: &'static str,
+        asset: AssetId,
+        failure: AssetFailure,
+    },
+    SampleChannelsDropped {
+        slot: &'static str,
+        asset: AssetId,
+    },
+    UnknownAssetSlot(String),
     ChannelsDropped,
     ClipTooShort,
     ClipOutOfRange,
@@ -39,11 +49,14 @@ impl DiagnosticKind {
     pub fn severity(&self) -> Severity {
         match self {
             Self::AssetUnavailable(_)
+            | Self::SampleUnavailable { .. }
             | Self::ClipOutOfRange
             | Self::OverlapDepthExceeded
             | Self::UnknownModule
             | Self::TooDeep => Severity::Error,
             Self::ChannelsDropped
+            | Self::SampleChannelsDropped { .. }
+            | Self::UnknownAssetSlot(_)
             | Self::ClipTooShort
             | Self::UnknownParam(_)
             | Self::DanglingTarget
@@ -72,6 +85,9 @@ impl DiagnosticKind {
             Self::DanglingTarget => 9,
             Self::LaneConflict => 10,
             Self::LaneNotLive => 11,
+            Self::SampleUnavailable { .. } => 12,
+            Self::SampleChannelsDropped { .. } => 13,
+            Self::UnknownAssetSlot(_) => 14,
         }
     }
 }
@@ -88,7 +104,32 @@ impl Ord for DiagnosticKind {
             .cmp(&other.rank())
             .then_with(|| match (self, other) {
                 (Self::AssetUnavailable(a), Self::AssetUnavailable(b)) => failure_order(a, b),
-                (Self::UnknownParam(a), Self::UnknownParam(b)) => a.cmp(b),
+                (
+                    Self::SampleUnavailable {
+                        slot: a,
+                        asset: id_a,
+                        failure: failure_a,
+                    },
+                    Self::SampleUnavailable {
+                        slot: b,
+                        asset: id_b,
+                        failure: failure_b,
+                    },
+                ) => (a, id_a)
+                    .cmp(&(b, id_b))
+                    .then_with(|| failure_order(failure_a, failure_b)),
+                (
+                    Self::SampleChannelsDropped {
+                        slot: a,
+                        asset: id_a,
+                    },
+                    Self::SampleChannelsDropped {
+                        slot: b,
+                        asset: id_b,
+                    },
+                ) => (a, id_a).cmp(&(b, id_b)),
+                (Self::UnknownParam(a), Self::UnknownParam(b))
+                | (Self::UnknownAssetSlot(a), Self::UnknownAssetSlot(b)) => a.cmp(b),
                 (Self::Graph(a), Self::Graph(b)) => format!("{a:?}").cmp(&format!("{b:?}")),
                 _ => Ordering::Equal,
             })

@@ -7,6 +7,7 @@ mod run;
 mod voices;
 
 pub use beats::{BeatMap, BeatSegment};
+pub(crate) use build::AssetBindings;
 pub use build::{Built, GraphDiag, GraphPlan, GraphStats};
 pub use flat::{
     FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,

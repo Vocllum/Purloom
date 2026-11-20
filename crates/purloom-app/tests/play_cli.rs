@@ -1,4 +1,5 @@
 mod sim;
+mod workbench_common;
 
 use purloom_app::{
     format_status_line, parse_play_args, run_play, BackendError, BackendEvent, DeviceSelector,
@@ -286,6 +287,118 @@ fn an_audible_compile_error_is_printed_and_nothing_is_played() {
         "notice: clip #3 on track #1: the file is missing\nplay failed\n"
     );
     assert!(sim.opens().is_empty());
+}
+
+#[test]
+fn a_missing_drum_sample_is_reported_while_the_other_pad_plays_and_exports() {
+    use purloom_app::{export_command, play_project};
+    use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader};
+    use purloom_core::{
+        hash_file, save_atomic, Command as Edit, ModuleKind, NewNote, Project, Tick, SUITE_KIND,
+    };
+
+    let folder = workbench_common::Scratch::new("sampler-play");
+    std::fs::create_dir(folder.path()).unwrap();
+    let snare_path = folder.path().join("snare.wav");
+    let audio = encode_wav(&[0.25; 128], 1, 48_000, OutputFormat::Float32, Dither::None).unwrap();
+    std::fs::write(&snare_path, audio).unwrap();
+    let mut project = Project::new();
+    let track = project.add_track("Drums").unwrap();
+    let kick = project
+        .add_asset("kick.wav", "0".repeat(64), 1, 48_000, 128)
+        .unwrap();
+    let snare = project
+        .add_asset("snare.wav", hash_file(&snare_path).unwrap(), 1, 48_000, 128)
+        .unwrap();
+    project
+        .apply(Edit::AddSuiteDevice {
+            track,
+            position: 0,
+            kind: ModuleKind::new(SUITE_KIND).unwrap(),
+            module_version: 1,
+            params: Default::default(),
+            inner: purloom_engine::drum_kit(kick, snare).unwrap(),
+        })
+        .unwrap();
+    let clip = purloom_core::ClipId(project.next_id());
+    project
+        .apply(Edit::AddNoteClip {
+            track,
+            start: Tick(0),
+            length: Tick(100),
+        })
+        .unwrap();
+    project
+        .apply(Edit::AddNotes {
+            clip,
+            notes: [(20, 36), (60, 38)]
+                .into_iter()
+                .map(|(start, key)| NewNote {
+                    start: Tick(start),
+                    length: Tick(4),
+                    key,
+                    velocity: 127,
+                })
+                .collect(),
+        })
+        .unwrap();
+    let path = folder.path().join("project.purloom");
+    save_atomic(&project, &path).unwrap();
+
+    let setup = parts(48_000, true);
+    let args = PlayArgs {
+        project: path,
+        device: DeviceSelector::Default,
+        mute: false,
+        seconds: None,
+    };
+    let (mut out, mut err, mut samples) = (Vec::new(), Vec::new(), Vec::new());
+    let deadline = std::time::Instant::now() + workbench_common::PATIENCE;
+    let result = play_project(
+        &args,
+        setup.sim.backend(),
+        None,
+        setup.clock.clone(),
+        &mut out,
+        &mut err,
+        &mut || {
+            assert!(std::time::Instant::now() < deadline);
+            if let Some(chunk) = setup.sim.render(128) {
+                setup.clock.advance(SECOND * 128 / 48_000);
+                samples.extend(chunk);
+            } else {
+                std::thread::yield_now();
+            }
+        },
+    );
+    assert_eq!(result, 0, "{}", String::from_utf8_lossy(&err));
+    let notices = String::from_utf8(err).unwrap();
+    let missing = format!(
+        "slot \"sample\", asset #{} (\"kick.wav\"): the audio file is missing",
+        kick.0
+    );
+    assert!(notices.contains(&missing), "{notices}");
+    assert!(samples.iter().any(|sample| *sample > 0.1));
+
+    let output = folder.path().join("partial.wav");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let inputs = [
+        args.project.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--allow-unavailable",
+    ];
+    assert_eq!(
+        export_command(&inputs.map(str::to_owned), &mut stdout, &mut stderr),
+        0
+    );
+    assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+    assert!(String::from_utf8_lossy(&stdout).contains(&missing));
+    let wav = std::fs::read(output).unwrap();
+    let mut reader = WavReader::new(wav.as_slice()).unwrap();
+    let mut rendered = vec![0.0; reader.spec().frames as usize * 2];
+    assert!(reader.read_frames(&mut rendered).unwrap() > 0);
+    assert!(rendered.iter().any(|sample| *sample > 0.1));
 }
 
 #[test]

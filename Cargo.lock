@@ -1691,6 +1691,7 @@ dependencies = [
 name = "purloom-devices"
 version = "0.1.0"
 dependencies = [
+ "purloom-audio-io",
  "purloom-dsp",
 ]
 

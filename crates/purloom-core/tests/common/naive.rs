@@ -577,7 +577,8 @@ impl Model {
                 }
             }
             Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
-            Command::AddSuiteDevice { .. }
+            Command::SetDeviceAsset { .. }
+            | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::Connect { .. }
@@ -1173,7 +1174,8 @@ impl Model {
                     self.apply_in_place(command)?;
                 }
             }
-            Command::AddSuiteDevice { .. }
+            Command::SetDeviceAsset { .. }
+            | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::Connect { .. }

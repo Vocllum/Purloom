@@ -82,6 +82,7 @@ impl Rig {
             values: &values,
             instance: 0,
             voice: 0,
+            assets: &[],
         })
     }
 

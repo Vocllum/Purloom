@@ -75,6 +75,7 @@ fn built(instance: u64, voice: u16) -> Box<dyn ModuleRuntime> {
         values: &[],
         instance,
         voice,
+        assets: &[],
     })
 }
 

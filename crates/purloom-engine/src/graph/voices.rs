@@ -41,6 +41,7 @@ pub(super) struct Region {
     pub members: Box<[u32]>,
     pub inputs: Box<[(u32, u16)]>,
     pub root: bool,
+    pub note_keys: [u8; 2],
     pub pedal: bool,
     pub serial: u64,
     pub accepted: u32,
@@ -344,10 +345,13 @@ impl Ctx<'_> {
     }
 
     fn group(&mut self, group: &[Event]) {
+        let [low, high] = self.region.note_keys;
+        let accepts = |key| (low..=high).contains(&key);
         let mut starts = Starts::new();
         for event in group {
             match event.kind {
-                EventKind::NoteOn => starts.add(event.note),
+                EventKind::NoteOn if accepts(event.key) => starts.add(event.note),
+                EventKind::NoteOn => {}
                 EventKind::NoteOff if starts.has(event.note) => {}
                 EventKind::NoteOff => self.note_off(*event),
                 EventKind::Sustain => self.sustain(*event),
@@ -359,7 +363,7 @@ impl Ctx<'_> {
         let mut starts = Starts::new();
         for event in group {
             match event.kind {
-                EventKind::NoteOn => {
+                EventKind::NoteOn if accepts(event.key) => {
                     starts.add(event.note);
                     self.note_on(*event);
                 }

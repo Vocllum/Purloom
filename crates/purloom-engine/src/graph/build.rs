@@ -3,6 +3,7 @@ mod memory;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{
     check_wire, Build, Conversion, Dir, Domain, Event, EventBuf, ModuleDef, ModuleRegistry,
@@ -22,6 +23,8 @@ use super::{
 pub(super) const PERIOD: usize = CONTROL_FRAMES as usize;
 const ROOT_ID: u64 = u64::MAX;
 const ROOT: usize = usize::MAX;
+
+pub(crate) type AssetBindings = BTreeMap<u64, Vec<(&'static str, Arc<Pcm>)>>;
 
 fn event_limit(voiced: bool) -> usize {
     if voiced {
@@ -538,6 +541,7 @@ fn make_node(
     site: &Site<'_>,
     edges: &[&Edge],
     wiring: &mut Wiring,
+    assets: &[(&'static str, Arc<Pcm>)],
 ) -> Node {
     let Site {
         at,
@@ -589,6 +593,7 @@ fn make_node(
         values: &actual,
         instance: proto.id,
         voice: voice.map_or(0, |voice| voice.voice),
+        assets,
     };
     let module = reduce.is_none().then(|| (proto.def.build)(&build));
     let audio = description.ports.iter().any(|p| p.domain == Domain::Audio);
@@ -727,6 +732,22 @@ impl GraphPlan {
 
 impl PreparedGraph<'_> {
     pub(crate) fn build(self, rate: u32) -> Built {
+        self.build_with_assets(rate, &AssetBindings::new())
+    }
+
+    pub(crate) fn asset_slots(&self) -> impl Iterator<Item = (u64, &'static str)> + '_ {
+        self.order.iter().flat_map(|&index| {
+            let proto = &self.resolver.protos[index];
+            proto
+                .def
+                .description
+                .asset_slots
+                .iter()
+                .map(move |&slot| (proto.id, slot))
+        })
+    }
+
+    pub(crate) fn build_with_assets(self, rate: u32, assets: &AssetBindings) -> Built {
         let Self {
             graph,
             resolver,
@@ -743,6 +764,7 @@ impl PreparedGraph<'_> {
         for &index in &order {
             let mine: Vec<&Edge> = edges.iter().filter(|edge| edge.dst == index).collect();
             let proto = &resolver.protos[index];
+            let bound = assets.get(&proto.id).map_or(&[][..], Vec::as_slice);
             let region = layout.region_of(index);
             for voice in 0..layout.count(index) {
                 let site = Site {
@@ -755,7 +777,7 @@ impl PreparedGraph<'_> {
                     pos: &pos,
                     layout: &layout,
                 };
-                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring));
+                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring, bound));
             }
             slots.extend(proto.params.iter().map(|&param| Slot::new(param)));
         }

@@ -149,6 +149,7 @@ pub fn level_suite() -> Suite {
         module_version: 1,
         enabled: true,
         params: BTreeMap::from([(key("gain_db"), LEVELS[0])]),
+        assets: Default::default(),
         def: 0,
         inner: None,
     };
