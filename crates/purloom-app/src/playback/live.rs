@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
-use purloom_engine::{Clock, EngineError, Preference};
+use purloom_engine::{Clock, EngineError, Preference, MAX_PLAN_FRAMES};
 
 use super::route::{route, settle, Routed};
 use super::source::{live_compile, live_position, lock, publish, Published, Reported};
@@ -70,6 +70,12 @@ pub struct LiveStats {
     pub counters: SessionCounters,
 }
 
+#[derive(Clone, Copy)]
+enum LaunchWhen {
+    Timed(LaunchTiming),
+    Start(Tick),
+}
+
 pub struct LivePlayback {
     backend: BackendFactory,
     clock: Arc<dyn Clock>,
@@ -85,7 +91,7 @@ pub struct LivePlayback {
     session: Option<Session>,
     time: TimeMap,
     wanted: Wanted,
-    launch_requests: VecDeque<(LauncherAction, LaunchTiming)>,
+    launch_requests: VecDeque<(LauncherAction, LaunchWhen)>,
     position: Tick,
     state: PlaybackState,
     last_request: Option<u64>,
@@ -272,11 +278,21 @@ impl LivePlayback {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if self.edit_pending || self.wanted.seeking() || session.launcher_pending() {
+        if self.edit_pending || self.wanted.next(&self.time).is_some() || session.launcher_pending()
+        {
             return;
         }
-        while let Some(&(action, timing)) = self.launch_requests.front() {
-            match session.launcher(action, timing) {
+        while let Some(&(action, when)) = self.launch_requests.front() {
+            let sent = match when {
+                LaunchWhen::Timed(timing) => session.launcher(action, timing),
+                LaunchWhen::Start(tick) => {
+                    let Some(frame) = self.time.frame_at(tick) else {
+                        return;
+                    };
+                    session.launch_from(action, frame.clamp(0, MAX_PLAN_FRAMES))
+                }
+            };
+            match sent {
                 Err(EngineError::QueueFull) => return,
                 Err(error) => self
                     .fresh
@@ -284,7 +300,28 @@ impl LivePlayback {
                 Ok(()) => {}
             }
             self.launch_requests.pop_front();
+            if let (LaunchWhen::Start(tick), Ok(())) = (when, sent) {
+                self.wanted.started();
+                self.position = tick;
+                return;
+            }
         }
+    }
+
+    fn queue_launcher(&mut self, action: LauncherAction, when: LaunchWhen) -> Result<(), String> {
+        self.refresh();
+        if !matches!(
+            self.state,
+            PlaybackState::Running | PlaybackState::Starting | PlaybackState::Rebuilding
+        ) {
+            return Err("launcher audio is unavailable".to_owned());
+        }
+        if self.launch_requests.len() >= LAUNCH_QUEUE_LIMIT {
+            return Err("the pending launcher request queue is full".to_owned());
+        }
+        self.launch_requests.push_back((action, when));
+        self.flush_launcher();
+        Ok(())
     }
 
     fn request_due(&self, now: u64) -> bool {
@@ -334,7 +371,15 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn seek(&mut self, tick: Tick) {
-        self.wanted.seek(tick);
+        if self
+            .launch_requests
+            .iter()
+            .any(|(_, when)| matches!(when, LaunchWhen::Start(_)))
+        {
+            self.wanted.play_from(tick);
+        } else {
+            self.wanted.seek(tick);
+        }
         self.launch_requests.clear();
         self.position = clamp_tick(tick);
         self.flush();
@@ -421,19 +466,11 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
-        self.refresh();
-        if !matches!(
-            self.state,
-            PlaybackState::Running | PlaybackState::Starting | PlaybackState::Rebuilding
-        ) {
-            return Err("launcher audio is unavailable".to_owned());
-        }
-        if self.launch_requests.len() >= LAUNCH_QUEUE_LIMIT {
-            return Err("the pending launcher request queue is full".to_owned());
-        }
-        self.launch_requests.push_back((action, timing));
-        self.flush_launcher();
-        Ok(())
+        self.queue_launcher(action, LaunchWhen::Timed(timing))
+    }
+
+    fn launch_from(&mut self, action: LauncherAction, tick: Tick) -> Result<(), String> {
+        self.queue_launcher(action, LaunchWhen::Start(clamp_tick(tick)))
     }
 
     fn launcher_state(&self, track: TrackId) -> LauncherState {

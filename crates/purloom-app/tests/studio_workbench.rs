@@ -408,8 +408,9 @@ fn deleting_mixed_and_note_only_tracks_removes_both_clip_kinds_in_one_undo_step(
 
 #[test]
 fn launcher_copies_drive_live_audio_and_notes_and_reopen_in_the_same_project() {
-    use purloom_app::LauncherSource;
+    use purloom_app::{LaunchTiming, LauncherAction, LauncherSource, PlaybackPort};
     use purloom_core::{required_reader, AssetStatus, LauncherClip, LauncherSlot, PPQ};
+    use purloom_engine::TRANSPORT_QUEUE_CAPACITY;
 
     let mut song = new_song("studio-launcher");
     let file = tone(&song.path("unique-launch-source.wav"), 6_400, RATE, 7);
@@ -636,8 +637,54 @@ fn launcher_copies_drive_live_audio_and_notes_and_reopen_in_the_same_project() {
         LauncherSource::Arranger
     );
     reopened.settle();
+
+    let device = reopened.device();
+    let fill_transport = || {
+        let mut live = device.live.borrow_mut();
+        for tick in 0..TRANSPORT_QUEUE_CAPACITY {
+            live.seek(Tick(tick as i64));
+        }
+    };
+    fill_transport();
+    assert!((0..256).any(|_| {
+        device
+            .live
+            .borrow_mut()
+            .launcher(
+                LauncherAction::ReturnToArranger(audio),
+                LaunchTiming::Immediate,
+            )
+            .is_err()
+    }));
+    assert!(reopened.studio.launch_scene(3).message.is_some());
+    assert!(silent(&device.render(512)));
+    reopened.poll();
+    assert!(silent(&device.render(512)));
+    reopened.poll();
+    assert!(!reopened.status().playing);
+
+    let cue = Tick(2 * PPQ);
+    reopened.studio.set_play_start(cue.0 as f64);
+    fill_transport();
     assert_eq!(reopened.studio.launch_scene(3), Applied::default());
-    assert!(!silent(&reopened.device().render(4_000)));
+    assert!(silent(&device.render(512)));
+    assert_eq!(
+        reopened.studio.launcher_state(audio).source,
+        LauncherSource::Arranger
+    );
+    assert_eq!(
+        reopened.studio.launcher_state(audio).queued,
+        Some(LauncherSource::Clip(3))
+    );
+    reopened.poll();
+    assert!(!reopened.status().playing);
+    assert!(!silent(&device.render(4_000)));
+    reopened.poll();
+    assert!(reopened.status().playing);
+    assert_eq!(
+        reopened.status().position,
+        view.tick_at(view.frame_at(cue) + 4_000)
+    );
     assert_eq!(
         reopened.studio.launcher_state(audio).source,
         LauncherSource::Clip(3)

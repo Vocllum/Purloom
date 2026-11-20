@@ -82,6 +82,9 @@ pub trait PlaybackPort {
     fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
         Err("the playback port does not support the launcher".to_owned())
     }
+    fn launch_from(&mut self, _action: LauncherAction, _tick: Tick) -> Result<(), String> {
+        Err("the playback port does not support the launcher".to_owned())
+    }
     fn launcher_state(&self, _track: TrackId) -> LauncherState {
         LauncherState::default()
     }

@@ -77,6 +77,7 @@ pub struct Processor {
     position: i64,
     grid: i64,
     launcher_frame: i64,
+    launcher_start: Option<LauncherAction>,
     rendered: i64,
     restart: bool,
     playing: bool,
@@ -107,6 +108,7 @@ impl Processor {
             position: 0,
             grid: 0,
             launcher_frame: 0,
+            launcher_start: None,
             rendered: 0,
             restart: false,
             playing: false,
@@ -157,6 +159,9 @@ impl Processor {
         // (the voice slots and queued port events, each with at most EVENT_CAP_GLOBAL table
         // events read).
         self.apply_commands();
+        if let Some(action) = self.launcher_start.take() {
+            self.schedule_launcher(action, LaunchTiming::Immediate);
+        }
         out.fill(0.0);
         let frames = out.len() / 2;
         let mut done = 0;
@@ -255,6 +260,16 @@ impl Processor {
                 self.anchor();
             }
         }
+    }
+
+    pub(crate) fn start_launcher(&mut self, frame: i64, action: LauncherAction) {
+        self.apply_transport(Transport::Seek(frame));
+        self.apply_transport(Transport::Play);
+        self.launcher_start = Some(action);
+    }
+
+    pub(crate) fn launcher_start_pending(&self) -> bool {
+        self.launcher_start.is_some()
     }
 
     fn apply_commands(&mut self) {
@@ -363,6 +378,7 @@ impl Processor {
     }
 
     fn reset_launchers(&mut self) {
+        self.launcher_start = None;
         for bus in self.plan.buses.iter_mut() {
             bus.launcher.reset(self.launcher_frame);
         }

@@ -86,6 +86,10 @@ impl PlaybackPort for Port {
         self.0.live.borrow_mut().launcher(action, timing)
     }
 
+    fn launch_from(&mut self, action: LauncherAction, tick: Tick) -> Result<(), String> {
+        self.0.live.borrow_mut().launch_from(action, tick)
+    }
+
     fn launcher_state(&self, track: TrackId) -> LauncherState {
         self.0.live.borrow().launcher_state(track)
     }

@@ -63,6 +63,13 @@ impl HostControl {
         self.engine.launcher(action, timing)
     }
 
+    pub fn launch_from(&mut self, frame: i64, action: LauncherAction) -> Result<(), EngineError> {
+        self.transport.launch_from(frame, action)?;
+        self.sent += 1;
+        self.last_seek = self.sent;
+        Ok(())
+    }
+
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
         self.engine.arm(bus)
     }

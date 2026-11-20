@@ -279,6 +279,10 @@ impl Session {
         self.state != SessionState::Running
             || self.version > self.answered
             || self.pending_retry().is_some()
+            || self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.control.seek_unapplied())
     }
 
     pub(crate) fn launcher(
@@ -291,6 +295,21 @@ impl Session {
             .ok_or(EngineError::QueueFull)?
             .control
             .launcher(action, timing)
+    }
+
+    pub(crate) fn launch_from(
+        &mut self,
+        action: LauncherAction,
+        frame: i64,
+    ) -> Result<(), EngineError> {
+        self.host
+            .as_mut()
+            .ok_or(EngineError::QueueFull)?
+            .control
+            .launch_from(frame, action)?;
+        self.intent.position = frame;
+        self.intent.playing = true;
+        Ok(())
     }
 
     pub(crate) fn launcher_state(&self, track: u64) -> LauncherState {
@@ -782,6 +801,7 @@ impl Drop for Session {
 
 fn snapshot_of(host: &Host) -> Snapshot {
     let telemetry = &host.telemetry;
+    let seek_unapplied = host.control.seek_unapplied();
     Snapshot {
         position: telemetry.position(),
         playing: telemetry.is_playing(),
@@ -793,6 +813,6 @@ fn snapshot_of(host: &Host) -> Snapshot {
         max_callback_ns: telemetry.take_max_callback_ns(),
         midi_accepted: telemetry.midi_accepted(),
         midi_dropped: telemetry.midi_dropped(),
-        seek_unapplied: host.control.seek_unapplied(),
+        seek_unapplied,
     }
 }

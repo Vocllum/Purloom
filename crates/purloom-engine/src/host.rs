@@ -360,6 +360,10 @@ impl Pump {
             telemetry
                 .position
                 .store(rendered.position, Ordering::Release);
+            telemetry.seek_pending.store(
+                self.declick.seek_pending() || self.processor.launcher_start_pending(),
+                Ordering::Release,
+            );
         }
     }
 }

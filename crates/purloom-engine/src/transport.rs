@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::launcher::LauncherAction;
 use crate::live::LiveEvent;
 use crate::midi::take_events;
 use crate::plan::MAX_PLAN_FRAMES;
@@ -17,13 +18,37 @@ pub enum Transport {
     Seek(i64),
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Transport(Transport),
+    StartLauncher { frame: i64, action: LauncherAction },
+}
+
+impl Request {
+    fn seek_frame(self) -> Option<i64> {
+        match self {
+            Self::Transport(Transport::Seek(frame)) | Self::StartLauncher { frame, .. } => {
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(self, processor: &mut Processor) {
+        match self {
+            Self::Transport(request) => processor.apply_transport(request),
+            Self::StartLauncher { frame, action } => processor.start_launcher(frame, action),
+        }
+    }
+}
+
 pub struct TransportSender {
-    queue: Producer<Transport>,
+    queue: Producer<Request>,
 }
 
 /// Audio-thread end of the transport queue; attach it with `Pump::with_transport`.
 pub struct TransportReceiver {
-    queue: Consumer<Transport>,
+    queue: Consumer<Request>,
 }
 
 /// A queue holding `capacity` requests (at least one).
@@ -38,7 +63,19 @@ pub fn transport_queue(capacity: usize) -> (TransportSender, TransportReceiver) 
 impl TransportSender {
     /// Rejects a seek outside the plan range with `Seek` and a full queue with `QueueFull`; never blocks.
     pub fn send(&mut self, request: Transport) -> Result<(), EngineError> {
-        if let Transport::Seek(frame) = request {
+        self.push(Request::Transport(request))
+    }
+
+    pub(crate) fn launch_from(
+        &mut self,
+        frame: i64,
+        action: LauncherAction,
+    ) -> Result<(), EngineError> {
+        self.push(Request::StartLauncher { frame, action })
+    }
+
+    fn push(&mut self, request: Request) -> Result<(), EngineError> {
+        if let Some(frame) = request.seek_frame() {
             if !(0..=MAX_PLAN_FRAMES).contains(&frame) {
                 return Err(EngineError::Seek);
             }
@@ -47,18 +84,25 @@ impl TransportSender {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 struct Pending {
-    seek: Option<i64>,
+    seek: Option<(i64, Option<LauncherAction>)>,
     run: Option<bool>,
 }
 
 impl Pending {
-    fn push(&mut self, request: Transport) -> bool {
+    fn push(&mut self, request: Request) -> bool {
         match request {
-            Transport::Seek(frame) => self.seek.replace(frame).is_some(),
-            Transport::Play => self.run.replace(true).is_some(),
-            Transport::Stop => self.run.replace(false).is_some(),
+            Request::Transport(Transport::Seek(frame)) => {
+                self.seek.replace((frame, None)).is_some()
+            }
+            Request::Transport(Transport::Play) => self.run.replace(true).is_some(),
+            Request::Transport(Transport::Stop) => self.run.replace(false).is_some(),
+            Request::StartLauncher { frame, action } => {
+                let seek = self.seek.replace((frame, Some(action)));
+                let run = self.run.replace(true);
+                seek.is_some() || run.is_some()
+            }
         }
     }
 
@@ -78,7 +122,11 @@ impl Pending {
     }
 
     fn apply(self, processor: &mut Processor) {
-        if let Some(frame) = self.seek {
+        if let Some((frame, launcher)) = self.seek {
+            if let Some(action) = launcher.filter(|_| self.run == Some(true)) {
+                processor.start_launcher(frame, action);
+                return;
+            }
             processor.apply_transport(Transport::Seek(frame));
         }
         match self.run {
@@ -122,6 +170,10 @@ impl Declick {
         self.queue = Some(queue);
     }
 
+    pub(crate) fn seek_pending(&self) -> bool {
+        self.pending.seek.is_some()
+    }
+
     // Real-time: audio thread. Pops at most MAX_TRANSPORT_PER_CALLBACK requests; no allocation or locks.
     pub(crate) fn drain(&mut self, processor: &mut Processor, telemetry: &Telemetry) {
         let enabled = self.enabled;
@@ -131,21 +183,23 @@ impl Declick {
         let mut batch = Pending::default();
         let mut taken = 0_u64;
         let mut merged = 0_u64;
+        let mut seeks = false;
         while taken < MAX_TRANSPORT_PER_CALLBACK as u64 {
             let Ok(request) = queue.queue.pop() else {
                 break;
             };
             taken += 1;
+            seeks |= request.seek_frame().is_some();
             if enabled {
                 merged += u64::from(batch.push(request));
             } else {
-                processor.apply_transport(request);
+                request.apply(processor);
             }
         }
         if taken == 0 {
             return;
         }
-        if enabled && batch.seek.is_some() {
+        if seeks {
             telemetry.seek_pending.store(true, Ordering::Release);
         }
         telemetry
@@ -161,9 +215,6 @@ impl Declick {
             .transport_merged
             .fetch_add(merged, Ordering::Relaxed);
         self.admit(batch, processor, telemetry);
-        telemetry
-            .seek_pending
-            .store(self.pending.seek.is_some(), Ordering::Release);
     }
 
     fn admit(&mut self, batch: Pending, processor: &mut Processor, telemetry: &Telemetry) {
@@ -194,7 +245,6 @@ impl Declick {
     fn execute(&mut self, processor: &mut Processor, telemetry: &Telemetry) {
         std::mem::take(&mut self.pending).apply(processor);
         telemetry.transport_executed.fetch_add(1, Ordering::Relaxed);
-        telemetry.seek_pending.store(false, Ordering::Release);
         self.phase = Phase::Up;
     }
 

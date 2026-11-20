@@ -42,6 +42,11 @@ impl Wanted {
         self.send_play = true;
     }
 
+    pub(crate) fn started(&mut self) {
+        self.playing = true;
+        self.send_play = false;
+    }
+
     pub fn stop(&mut self) {
         self.playing = false;
         self.send_play = true;

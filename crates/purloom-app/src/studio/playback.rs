@@ -157,25 +157,27 @@ impl Studio {
         let Some(port) = self.audio.port.as_mut() else {
             return Applied::failed(&NOT_ATTACHED);
         };
-        let timing = if self.audio.play_requested
-            && !matches!(action, LauncherAction::ReturnToArranger(_))
-        {
-            LaunchTiming::NextBar
-        } else {
-            LaunchTiming::Immediate
-        };
-        if let Err(error) = port.launcher(action, timing) {
-            return Applied::failed(&error);
-        }
-        if !self.audio.play_requested
+        let starts_transport = !self.audio.play_requested
             && matches!(
                 action,
                 LauncherAction::Clip { .. } | LauncherAction::Scene(_)
-            )
-        {
-            self.audio.play_requested = true;
-            port.play_from(self.editor.play_start());
+            );
+        let admitted = if starts_transport {
+            port.launch_from(action, self.editor.play_start())
+        } else {
+            let timing = if self.audio.play_requested
+                && !matches!(action, LauncherAction::ReturnToArranger(_))
+            {
+                LaunchTiming::NextBar
+            } else {
+                LaunchTiming::Immediate
+            };
+            port.launcher(action, timing)
+        };
+        if let Err(error) = admitted {
+            return Applied::failed(&error);
         }
+        self.audio.play_requested |= starts_transport;
         self.audio.restart_polls = RESTART_POLLS;
         Applied::default()
     }
