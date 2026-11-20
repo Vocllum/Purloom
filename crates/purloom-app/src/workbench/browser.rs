@@ -146,6 +146,13 @@ impl Browser {
         self.entries.iter().find(|entry| &entry.id == id)
     }
 
+    pub(super) fn chosen_asset(&self) -> Option<purloom_core::AssetId> {
+        match self.chosen()?.id {
+            BrowserId::Asset(id) => Some(id),
+            _ => None,
+        }
+    }
+
     pub(super) fn can_insert(&self, track: Option<TrackId>) -> bool {
         self.chosen().is_some_and(|entry| {
             track.is_some() || !matches!(entry.id, BrowserId::FactoryEffect { .. })
@@ -184,6 +191,10 @@ impl Browser {
                 None
             }
             BrowserAction::SuiteFile => None,
+            BrowserAction::UseSample(index) => {
+                self.selected = self.entries.get(index).map(|entry| entry.id.clone());
+                None
+            }
         }
     }
 

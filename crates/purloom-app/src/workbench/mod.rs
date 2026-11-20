@@ -1108,6 +1108,29 @@ impl Workbench {
         }
     }
 
+    fn use_sample(&mut self) {
+        self.touched += 1;
+        let Some(asset) = self.browser.chosen_asset() else {
+            self.feedback
+                .note("Pick a project audio file first.", Tone::Warning, self.now);
+            return;
+        };
+        let Some((id, slot)) = self.devices.sample_target() else {
+            self.feedback.note(
+                "Select a sampler module in the graph first.",
+                Tone::Warning,
+                self.now,
+            );
+            return;
+        };
+        let applied = self.studio.commit(Command::SetDeviceAsset {
+            id,
+            slot,
+            asset: Some(asset),
+        });
+        self.after(applied);
+    }
+
     fn begin_sample(&mut self, target: (DeviceId, purloom_core::ParamKey)) {
         let folder = self.studio.folder().map(Path::to_path_buf);
         let dir = start_directory(self.last_dir.as_deref().or(folder.as_deref()));
@@ -1343,6 +1366,12 @@ impl Workbench {
                     self.feedback.note(text, Tone::Warning, self.now);
                 }
             }
+            return;
+        }
+        if let purloom_ui::views::BrowserAction::UseSample(index) = action {
+            self.browser
+                .act(purloom_ui::views::BrowserAction::UseSample(index));
+            self.use_sample();
             return;
         }
         let Some(index) = self.browser.act(action) else {
@@ -1710,6 +1739,7 @@ impl Workbench {
                             wires: &model.wires,
                             inspector: &model.inspector,
                             catalogue: &model.catalogue,
+                            assets: &model.assets,
                             epoch: model.epoch,
                         }),
                         layout: data.shown.layout.as_ref().map(|model| LayoutView {
@@ -1828,6 +1858,8 @@ impl Workbench {
                 rows: &browser_rows,
                 target: &browser_target,
                 can_insert: self.browser.can_insert(selected_track),
+                can_sample: self.browser.chosen_asset().is_some()
+                    && self.devices.sample_target().is_some(),
                 earlier: self.browser.has_earlier(),
                 later: self.browser.has_later(),
                 message: None,

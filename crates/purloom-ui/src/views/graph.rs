@@ -4,10 +4,10 @@ use super::touch::{Pad, Stroke};
 use super::{ControlPhase, ControlView};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, RADIUS_CONTROL, RADIUS_PANEL, SHELL_BASE,
-    SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, SURFACE_RAISED, TEXT_10, TEXT_11,
-    TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
-    TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_MASTER, TRACK_TEXTURE, TRACK_VOCAL,
+    ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, RADIUS_CONTROL, RADIUS_PANEL,
+    SHELL_BASE, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, SURFACE_RAISED, TEXT_10,
+    TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_MASTER, TRACK_TEXTURE, TRACK_VOCAL,
 };
 use crate::{
     Align, ButtonKind, CursorIcon, Knob, MenuItem, MenuState, Response, Slider, Ui, WidgetId,
@@ -23,8 +23,10 @@ const AMOUNT: WidgetId = GRAPH.child(6);
 const KNOB: u64 = 1_000;
 const EXPOSE: u64 = 2_000;
 const PICK: u64 = 3_000;
+const USE: u64 = 5_000;
+const ASSET_MENU: WidgetId = GRAPH.child(7);
 const CLEAR: u64 = 4_000;
-const SAMPLE_ROW: f32 = 30.0;
+const SAMPLE_ROW: f32 = 54.0;
 
 const NODE_WIDTH: f32 = 150.0;
 const HEADER: f32 = 22.0;
@@ -102,6 +104,7 @@ pub struct WireInspect {
 pub struct SampleSlot {
     pub label: String,
     pub file: Option<String>,
+    pub missing: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -119,6 +122,7 @@ pub struct GraphView<'a> {
     pub wires: &'a [WireView],
     pub inspector: &'a Inspector,
     pub catalogue: &'a [MenuItem],
+    pub assets: &'a [MenuItem],
     pub epoch: u64,
 }
 
@@ -145,6 +149,10 @@ pub enum GraphAction {
     },
     Expose(usize),
     PickSample(usize),
+    UseAsset {
+        slot: usize,
+        asset: usize,
+    },
     ClearSample(usize),
 }
 
@@ -186,6 +194,8 @@ pub struct GraphState {
     rubber: Option<Point>,
     last: Option<Point>,
     add: MenuState,
+    assets: MenuState,
+    asset_slot: usize,
     grip: Option<Grip>,
     amount_held: bool,
     epoch: u64,
@@ -857,6 +867,7 @@ impl Ui {
         &mut self,
         body: Rect,
         view: &GraphView,
+        state: &mut GraphState,
         actions: &mut Vec<GraphAction>,
     ) -> Rect {
         let samples = &view.inspector.samples;
@@ -873,24 +884,52 @@ impl Ui {
                 rows.width,
                 SAMPLE_ROW,
             );
-            let (clear, rest) = split_right(row, 48.0);
-            let (pick, rest) = split_right(
-                Rect::new(rest.x, rest.y, (rest.width - SPACE_1).max(0.0), rest.height),
-                66.0,
-            );
-            let name = sample.file.as_deref().unwrap_or("empty");
-            let ink = if sample.file.is_some() {
-                TEXT_PRIMARY
-            } else {
-                TEXT_MUTED
+            let (line, buttons) = split_top(row, TEXT_11.line_height + SPACE_1);
+            let (name, ink) = match (&sample.file, sample.missing) {
+                (Some(file), true) => (format!("{file} (file missing)"), ACCENT_RECORD),
+                (Some(file), false) => (file.clone(), TEXT_PRIMARY),
+                (None, _) => ("empty".to_owned(), TEXT_MUTED),
             };
-            let text = format!("{}: {}", sample.label, name);
-            self.label(rest, &text, TEXT_11, ink, Align::Start);
+            self.label(
+                line,
+                &format!("{}: {name}", sample.label),
+                TEXT_11,
+                ink,
+                Align::Start,
+            );
+            let third = ((buttons.width - 2.0 * SPACE_1) / 3.0).floor();
+            let cell = |slot: f32| {
+                inset(
+                    Rect::new(
+                        buttons.x + slot * (third + SPACE_1),
+                        buttons.y,
+                        third,
+                        buttons.height,
+                    ),
+                    0.0,
+                    2.0,
+                )
+            };
+            let project = cell(0.0);
+            if self
+                .action_button(
+                    GRAPH.child(USE + index as u64),
+                    project,
+                    "Project...",
+                    ButtonKind::Plain,
+                    !view.assets.is_empty(),
+                )
+                .clicked
+            {
+                state.assets.open = true;
+                state.assets.anchor = project;
+                state.asset_slot = index;
+            }
             if self
                 .action_button(
                     GRAPH.child(PICK + index as u64),
-                    inset(pick, 0.0, 2.0),
-                    "Choose...",
+                    cell(1.0),
+                    "File...",
                     ButtonKind::Plain,
                     true,
                 )
@@ -901,16 +940,7 @@ impl Ui {
             if self
                 .action_button(
                     GRAPH.child(CLEAR + index as u64),
-                    inset(
-                        Rect::new(
-                            clear.x + SPACE_1,
-                            clear.y,
-                            clear.width - SPACE_1,
-                            clear.height,
-                        ),
-                        0.0,
-                        2.0,
-                    ),
+                    cell(2.0),
                     "Clear",
                     ButtonKind::Plain,
                     sample.file.is_some(),
@@ -921,6 +951,18 @@ impl Ui {
             }
         }
         self.pop_clip();
+        if state.assets.open {
+            let response = self.menu(ASSET_MENU, view.assets, &mut state.assets);
+            if let Some(asset) = response.chosen {
+                actions.push(GraphAction::UseAsset {
+                    slot: state.asset_slot,
+                    asset,
+                });
+            }
+            if response.chosen.is_some() || response.dismissed {
+                state.assets.open = false;
+            }
+        }
         inset(rest, 0.0, SPACE_1)
     }
 
@@ -931,7 +973,7 @@ impl Ui {
         state: &mut GraphState,
         actions: &mut Vec<GraphAction>,
     ) {
-        let body = self.sample_slots(body, view, actions);
+        let body = self.sample_slots(body, view, state, actions);
         if view.inspector.controls.is_empty() {
             if view.inspector.samples.is_empty() {
                 self.label(

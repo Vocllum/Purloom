@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use purloom_core::{
-    Addr, Binding, Command, Device, DeviceId, End, Exposed, Panel, ParamKey, PortDir, PortDomain,
-    Suite, WireId,
+    Addr, AssetId, AssetStatus, Binding, Command, Device, DeviceId, End, Exposed, Panel, ParamKey,
+    PortDir, PortDomain, Suite, WireId,
 };
 use purloom_devices::{Dir, Domain};
 use purloom_ui::views::{
@@ -48,6 +48,8 @@ pub(super) struct GraphModel {
     choices: Vec<Option<Choice>>,
     params: Vec<Option<Addr>>,
     sample_slots: Vec<ParamKey>,
+    pub(super) assets: Vec<MenuItem>,
+    asset_ids: Vec<AssetId>,
 }
 
 #[derive(Default)]
@@ -401,7 +403,10 @@ impl GraphModel {
             choices: Vec::new(),
             params: Vec::new(),
             sample_slots: Vec::new(),
+            assets: Vec::new(),
+            asset_ids: Vec::new(),
         };
+        model.assets(studio);
         model.inspect(studio, owner, suite, selection);
         model.catalogue(studio);
         Some(model)
@@ -519,6 +524,41 @@ impl GraphModel {
         }
     }
 
+    fn assets(&mut self, studio: &Studio) {
+        let mut found: Vec<(String, AssetId, bool)> = studio
+            .project()
+            .assets()
+            .iter()
+            .map(|(id, asset)| {
+                let present = studio
+                    .statuses()
+                    .get(id)
+                    .is_some_and(|status| matches!(status, AssetStatus::Ok));
+                (asset_name(&asset.rel_path), *id, present)
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.assets = found
+            .iter()
+            .map(|(name, _, present)| MenuItem {
+                label: if *present {
+                    name.clone()
+                } else {
+                    format!("{name} (missing)")
+                },
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                separator_after: false,
+            })
+            .collect();
+        self.asset_ids = found.into_iter().map(|(_, id, _)| id).collect();
+    }
+
+    pub(super) fn asset_id(&self, index: usize) -> Option<AssetId> {
+        self.asset_ids.get(index).copied()
+    }
+
     pub(super) fn sample_slot(&self, index: usize) -> Option<ParamKey> {
         self.sample_slots.get(index).cloned()
     }
@@ -590,14 +630,20 @@ fn sample_slots(studio: &Studio, node: &Device) -> (Vec<SampleSlot>, Vec<ParamKe
         .iter()
         .filter_map(|name| {
             let key = ParamKey::new(*name).ok()?;
-            let file = node
-                .assets
-                .get(&key)
+            let bound = node.assets.get(&key);
+            let file = bound
                 .and_then(|id| studio.project().assets().get(id))
                 .map(|asset| asset_name(&asset.rel_path));
+            let missing = bound.is_some_and(|id| {
+                !studio
+                    .statuses()
+                    .get(id)
+                    .is_some_and(|status| matches!(status, AssetStatus::Ok))
+            });
             let shown = SampleSlot {
                 label: display_text(name),
                 file,
+                missing,
             };
             Some((shown, key))
         })

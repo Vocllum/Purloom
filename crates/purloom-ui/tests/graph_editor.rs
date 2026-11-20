@@ -136,6 +136,7 @@ impl Editor {
             wires,
             inspector,
             catalogue,
+            assets: &[],
             epoch: *epoch,
         };
         let (actions, _) = rig.frame(events, |ui| ui.graph_editor(AREA, &view, state));
@@ -368,6 +369,7 @@ fn hostile_graphs_draw_without_panicking() {
             wires: &wires(),
             inspector: &editor.inspector,
             catalogue: &editor.catalogue,
+            assets: &[],
             epoch: 1,
         };
         let area = Rect::new(0.0, 0.0, width as f32, height as f32);

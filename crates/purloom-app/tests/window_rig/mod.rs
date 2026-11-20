@@ -627,17 +627,26 @@ impl Window {
     }
 
     pub fn sample_button(&mut self, index: usize, which: &str) -> Point {
+        use purloom_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_11};
         let rect = self.graph_rect();
         let nodes = self.wb().graph_nodes();
         let inspector =
             purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0)).inspector;
-        let right = inspector.right() - purloom_ui::theme::SPACE_3;
-        let row = inspector.y + 28.0 + purloom_ui::theme::SPACE_2 + 30.0 * index as f32 + 15.0;
-        match which {
-            "clear" => Point::new(right - 24.0, row),
-            "pick" => Point::new(right - 48.0 - 4.0 - 33.0, row),
+        let inner_x = inspector.x + SPACE_3;
+        let inner_width = inspector.width - 2.0 * SPACE_3;
+        let top = inspector.y + 28.0 + SPACE_2 + 54.0 * index as f32;
+        let line = TEXT_11.line_height + SPACE_1;
+        let third = ((inner_width - 2.0 * SPACE_1) / 3.0).floor();
+        let slot = match which {
+            "project" => 0.0,
+            "file" => 1.0,
+            "clear" => 2.0,
             other => panic!("no sample button {other}"),
-        }
+        };
+        Point::new(
+            inner_x + slot * (third + SPACE_1) + third / 2.0,
+            top + line + (54.0 - line) / 2.0,
+        )
     }
 
     pub fn inspector_knob(&mut self, control: usize) -> Point {

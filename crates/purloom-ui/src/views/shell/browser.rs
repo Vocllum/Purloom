@@ -16,6 +16,7 @@ const INSERT: WidgetId = BROWSER.child(3);
 const EARLIER: WidgetId = BROWSER.child(4);
 const LATER: WidgetId = BROWSER.child(5);
 const SUITE: WidgetId = BROWSER.child(6);
+const SAMPLE: WidgetId = BROWSER.child(7);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -44,6 +45,7 @@ pub struct BrowserView<'a> {
     pub rows: &'a [BrowserRow],
     pub target: &'a str,
     pub can_insert: bool,
+    pub can_sample: bool,
     pub earlier: bool,
     pub later: bool,
     pub message: Option<&'a str>,
@@ -61,6 +63,7 @@ pub enum BrowserAction {
     Query(String),
     Pick(usize),
     Insert(usize),
+    UseSample(usize),
     Earlier,
     Later,
     SuiteFile,
@@ -211,7 +214,8 @@ impl Ui {
             TEXT_SECONDARY
         };
         self.label(rows[3], note, TEXT_11, ink, Align::Start);
-        let (insert, pager) = split_right(rows[4], 96.0);
+        let (insert, rest) = split_right(rows[4], 96.0);
+        let (sample, pager) = split_right(inset(rest, SPACE_1, 0.0), 88.0);
         let (earlier, rest) = split_left(pager, PAGER_SIDE);
         let (later, _) = split_left(inset(rest, SPACE_1, 0.0), PAGER_SIDE);
         if view.earlier && self.icon_button(EARLIER, earlier, Icon::ArrowLeft).clicked {
@@ -229,6 +233,11 @@ impl Ui {
         let reply = self.action_button(INSERT, insert, "Insert", ButtonKind::Primary, enabled);
         if let (true, Some(index)) = (reply.clicked, picked) {
             actions.push(BrowserAction::Insert(index));
+        }
+        let usable = view.can_sample && picked.is_some();
+        let reply = self.action_button(SAMPLE, sample, "As sample", ButtonKind::Plain, usable);
+        if let (true, Some(index)) = (reply.clicked, picked) {
+            actions.push(BrowserAction::UseSample(index));
         }
         self.pop_clip();
         actions

@@ -244,6 +244,12 @@ impl Devices {
         self.gesture.is_some() || self.abandoned.is_some()
     }
 
+    pub(super) fn sample_target(&self) -> Option<(DeviceId, ParamKey)> {
+        let model = self.model.as_ref()?;
+        let node = self.selection.node?;
+        Some((node, model.sample_slot(0)?))
+    }
+
     pub(super) fn take_sample(&mut self) -> Option<(DeviceId, ParamKey)> {
         self.sample.take()
     }
@@ -567,6 +573,21 @@ impl Devices {
                     self.sample = Some((node, slot));
                 }
                 Applied::default()
+            }
+            GraphAction::UseAsset { slot, asset } => {
+                let target = (
+                    self.selection.node,
+                    model.sample_slot(slot),
+                    model.asset_id(asset),
+                );
+                let (Some(id), Some(slot), Some(asset)) = target else {
+                    return Applied::default();
+                };
+                studio.commit(Command::SetDeviceAsset {
+                    id,
+                    slot,
+                    asset: Some(asset),
+                })
             }
             GraphAction::ClearSample(index) => {
                 let (Some(id), Some(slot)) = (self.selection.node, model.sample_slot(index)) else {

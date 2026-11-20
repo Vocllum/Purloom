@@ -153,6 +153,7 @@ impl Shell {
                 rows: &setup.rows,
                 target: "Insert into Track 2",
                 can_insert: setup.can_insert,
+                can_sample: false,
                 earlier: setup.earlier,
                 later: setup.later,
                 message: None,
