@@ -30,17 +30,24 @@ fn project_end(project: &Project) -> Tick {
     audio_ends(project).chain(notes).max().unwrap_or(Tick::ZERO)
 }
 
+fn sounding_end(clip: &NoteClip) -> Option<Tick> {
+    let ends = clip
+        .notes()
+        .iter()
+        .take_while(|note| note.start < clip.length)
+        .map(|note| {
+            let held = note
+                .start
+                .0
+                .saturating_add(note.length.0)
+                .min(clip.length.0);
+            Tick(clip.start.0.saturating_add(held))
+        });
+    ends.max()
+}
+
 pub fn export_end(project: &Project) -> Option<Tick> {
-    let sounding = |clip: &&NoteClip| {
-        clip.notes()
-            .first()
-            .is_some_and(|note| note.start < clip.length)
-    };
-    let notes = project
-        .note_clips()
-        .values()
-        .filter(sounding)
-        .map(note_clip_end);
+    let notes = project.note_clips().values().filter_map(sounding_end);
     audio_ends(project).chain(notes).max()
 }
 

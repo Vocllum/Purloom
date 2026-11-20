@@ -311,6 +311,16 @@ impl Workbench {
             .map(|(text, _)| text.to_owned())
     }
 
+    pub fn export_summary(&self) -> Option<&str> {
+        self.overlays
+            .iter()
+            .rev()
+            .find_map(|overlay| match overlay {
+                Overlay::Export(draft) => Some(draft.summary()),
+                _ => None,
+            })
+    }
+
     pub fn report(&self) -> Option<(&str, &[String])> {
         match self.overlays.last() {
             Some(Overlay::Report(report)) => Some((&report.title, &report.lines)),

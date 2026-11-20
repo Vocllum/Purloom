@@ -94,7 +94,56 @@ fn the_export_range_takes_the_later_end_of_audio_clips_and_sounding_note_clips()
         (audio_end.0, 7_680),
         vec![note(480, 240, 62)],
     );
-    assert_eq!(export_end(&project), Some(Tick(audio_end.0 + 7_680)));
+    assert_eq!(export_end(&project), Some(Tick(audio_end.0 + 720)));
+}
+
+#[test]
+fn a_long_clip_with_one_short_note_ends_the_export_at_the_note_while_the_viewport_keeps_the_clip() {
+    let mut project = Project::new();
+    let (track, _) = track_and_asset(&mut project);
+    let bars = 64 * 3_840;
+    phrase(&mut project, track, (0, bars), vec![note(0, 480, 60)]);
+    assert_eq!(export_end(&project), Some(Tick(480)));
+    assert_eq!(content_of(&project), bars as f64);
+    phrase(
+        &mut project,
+        track,
+        (bars, bars),
+        vec![note(bars - 240, 4_000, 62)],
+    );
+    assert_eq!(export_end(&project), Some(Tick(2 * bars)));
+    phrase(
+        &mut project,
+        track,
+        (2 * bars, bars),
+        vec![note(100, 80, 64)],
+    );
+    assert_eq!(export_end(&project), Some(Tick(2 * bars + 180)));
+}
+
+#[test]
+fn the_export_dialog_and_the_file_follow_the_last_note_not_the_end_of_a_long_clip() {
+    let mut window = Window::new("long-clip-export");
+    window.create_project("Long");
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    let bars = 64 * 3_840;
+    window.add_phrase(track, 0, bars, vec![note(0, 480, 60)]);
+    window.audio_ready();
+    assert_eq!(window.export_through_the_file_menu(), Dialog::Export);
+    let summary = window
+        .wb()
+        .export_summary()
+        .expect("an export dialog")
+        .to_owned();
+    assert!(summary.contains("about 0:00 plus"), "{summary}");
+    assert!(!summary.contains("about 2:"), "{summary}");
+    let (title, _) = window.finish_export();
+    assert_eq!(title, "Export finished");
+    let samples = read_wav(&path_in(&window, "Long/mixdown.wav"));
+    let frames = samples.len() / 2;
+    assert!(frames > 48_000 / 8, "{frames}");
+    assert!(frames < 48_000 * 10, "{frames}");
 }
 
 #[test]

@@ -56,7 +56,9 @@ impl ExportDraft {
         empty: bool,
     ) -> Self {
         let engine_rate = engine_rate.unwrap_or(FALLBACK_RATE);
-        let length = seconds.map_or_else(String::new, |s| format!(", about {}", minutes(s)));
+        let length = seconds.map_or_else(String::new, |s| {
+            format!(", about {} plus any instrument or effect tail", minutes(s))
+        });
         let summary = format!(
             "Whole arrangement{length}. Current means {} Hz.",
             engine_rate
@@ -75,6 +77,10 @@ impl ExportDraft {
             summary,
             empty,
         }
+    }
+
+    pub(super) fn summary(&self) -> &str {
+        &self.summary
     }
 
     pub(super) fn set_path(&mut self, path: &Path) {
