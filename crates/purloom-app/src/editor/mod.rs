@@ -7,6 +7,7 @@ mod keymap;
 mod loops;
 mod mix;
 mod navigate;
+mod params;
 mod selection;
 mod tracks;
 mod trim;

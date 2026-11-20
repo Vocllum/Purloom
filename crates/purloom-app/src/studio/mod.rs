@@ -15,10 +15,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use purloom_core::{open_project, AssetId, AssetStatus, Command, History, Project, TrackId};
+use purloom_core::{open_project, Addr, AssetId, AssetStatus, Command, History, Project, TrackId};
 use purloom_gfx::Point;
-use purloom_ui::views::{ArrangementAction, ContextTarget};
+use purloom_ui::views::{ArrangementAction, ContextTarget, ControlPhase};
 
+use crate::device_params;
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
 use crate::export_job::ExportJob;
 use crate::lifecycle::Generation;
@@ -223,6 +224,21 @@ impl Studio {
 
     pub fn commit(&mut self, command: Command) -> Applied {
         self.edit(|editor, project, history| editor.commit(project, history, command))
+    }
+
+    /// Returns the normalized base value, including an unstored module default.
+    pub fn device_param_value(&self, addr: &Addr) -> Option<f64> {
+        if !self.is_open() {
+            return None;
+        }
+        device_params::resolve(self.project(), addr).map(|(_, value)| value)
+    }
+
+    /// Applies a normalized edit phase using the address captured at Begin.
+    pub fn edit_device_param(&mut self, addr: Addr, phase: ControlPhase, value: f64) -> Applied {
+        self.edit(|editor, project, history| {
+            editor.edit_device_param(project, history, addr, phase, value)
+        })
     }
 
     pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {

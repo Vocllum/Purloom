@@ -11,10 +11,11 @@ use purloom_app::studio::{DeviceAssetImport, Request, Services, Studio, StudioEv
 use purloom_app::{AppAction, Applied, ExportRequest, PyramidState};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, WavReader};
 use purloom_core::{
-    AssetId, AssetStatus, ClipId, Command, DeviceId, ModuleKind, NewNote, ParamKey, Tick, TrackId,
-    SUITE_KIND,
+    Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, ModuleKind, NewNote, ParamKey, Tick,
+    TrackId, SUITE_KIND,
 };
 use purloom_engine::{factory_def, ExportRate};
+use purloom_ui::views::ControlPhase;
 
 use lifecycle_support::{names, Temp};
 use studio_e2e_support::{gestures::ctx, Session};
@@ -285,6 +286,69 @@ fn project_audio_undo_reuse_and_name_collisions_use_live_asset_ids() {
     assert!(rig.studio.undo().changed);
     assert_eq!(bound(&rig.studio, pad), None);
     assert_eq!(rig.studio.project().assets().len(), 2);
+}
+
+#[test]
+fn a_pad_import_waits_for_the_parameter_gesture_and_keeps_its_own_undo_step() {
+    let temp = Temp::new("studio-pad-import-gesture");
+    let mut rig = Rig::open(&project_in(&temp, "song"));
+    let (_, _, pad) = kit(&mut rig.studio);
+    let original = rig.studio.project().device(pad).unwrap().params.clone();
+    let undo = rig.studio.history().undo_len();
+    let gain = Addr {
+        device: pad,
+        key: key("gain"),
+    };
+    let (initial, value) = (0.5, 0.25);
+    assert_eq!(rig.studio.device_param_value(&gain), Some(initial));
+    let file = wav(temp.join("hit.wav"), &HIT);
+    let choice = select(&mut rig.studio, pad);
+    assert_eq!(
+        rig.studio
+            .edit_device_param(gain.clone(), ControlPhase::Begin, initial),
+        Applied::default()
+    );
+    let preview = rig
+        .studio
+        .edit_device_param(gain.clone(), ControlPhase::Update, value);
+    assert!(preview.changed, "{preview:?}");
+    assert_eq!(
+        rig.studio.import_device_asset(choice, file),
+        Applied::default()
+    );
+    rig.delivered(1);
+    assert_eq!(rig.studio.jobs().importing, 1);
+    assert!(rig.studio.take_events().is_empty());
+    assert!(rig.studio.project().assets().is_empty());
+    assert_eq!(bound(&rig.studio, pad), None);
+
+    assert_eq!(
+        rig.studio
+            .edit_device_param(gain.clone(), ControlPhase::End, value),
+        Applied::default()
+    );
+    assert_eq!(rig.studio.history().undo_len(), undo + 1);
+    rig.idle();
+    let asset = bound(&rig.studio, pad).unwrap();
+    assert_eq!(rig.studio.history().undo_len(), undo + 2);
+    assert_eq!(
+        rig.studio.take_events(),
+        [StudioEvent::ImportFinished {
+            added: 1,
+            skipped: 0
+        }]
+    );
+
+    assert!(rig.studio.undo().changed);
+    assert!(rig.studio.project().assets().is_empty());
+    assert_eq!(bound(&rig.studio, pad), None);
+    assert_eq!(rig.studio.device_param_value(&gain), Some(value));
+    assert!(rig.studio.undo().changed);
+    assert_eq!(rig.studio.project().device(pad).unwrap().params, original);
+    assert!(rig.studio.redo().changed);
+    assert!(rig.studio.redo().changed);
+    assert_eq!(bound(&rig.studio, pad), Some(asset));
+    assert_eq!(rig.studio.device_param_value(&gain), Some(value));
 }
 
 fn unchanged_after_import(rig: &mut Rig, why: &str) {

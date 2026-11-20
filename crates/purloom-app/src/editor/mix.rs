@@ -1,8 +1,11 @@
-use purloom_core::{ChangeSet, Command, History, Project, TrackId, TrackMix, MAX_GAIN};
+use purloom_core::{
+    Addr, ChangeSet, Command, History, Project, Target, TrackId, TrackMix, MAX_GAIN,
+};
 use purloom_ui::views::{ArrangementAction as Action, ControlPhase};
 
 use super::commit::BUSY;
 use super::{Applied, Editor};
+use crate::device_params;
 use crate::playback::stored_value;
 
 #[derive(Clone, Copy)]
@@ -32,23 +35,41 @@ impl Level {
     }
 }
 
+pub(super) enum ControlTarget {
+    Track(TrackId),
+    Device { addr: Addr, leaf: Addr },
+}
+
 pub(super) struct Control {
-    pub(super) track: TrackId,
+    pub(super) target: ControlTarget,
     pub(super) edited: bool,
     pub(super) changes: ChangeSet,
 }
 
+impl Control {
+    pub(super) fn device(&self) -> Option<(&Addr, &Addr)> {
+        match &self.target {
+            ControlTarget::Device { addr, leaf } => Some((addr, leaf)),
+            ControlTarget::Track(_) => None,
+        }
+    }
+}
+
 fn reverted(mut changes: ChangeSet, project: &Project) -> ChangeSet {
     let before = changes.params.len();
-    changes
-        .params
-        .retain_mut(|(target, value)| match stored_value(project, target) {
+    changes.params.retain_mut(|(target, value)| {
+        let restored = match target {
+            Target::Param(addr) => device_params::resolve(project, addr).map(|(_, value)| value),
+            _ => stored_value(project, target),
+        };
+        match restored {
             Some(now) => {
                 *value = now;
                 true
             }
             None => false,
-        });
+        }
+    });
     changes.global |= changes.params.len() < before;
     changes
 }
@@ -77,6 +98,32 @@ impl Editor {
         self.cancel_control(project, history)
     }
 
+    pub(super) fn begin_control(
+        &mut self,
+        history: &mut History,
+        target: ControlTarget,
+    ) -> Applied {
+        match history.begin_group() {
+            Ok(()) => {
+                self.control = Some(Control {
+                    target,
+                    edited: false,
+                    changes: ChangeSet::default(),
+                });
+                Applied::default()
+            }
+            Err(error) => Applied::failed(&error),
+        }
+    }
+
+    pub(super) fn end_control(&mut self, history: &mut History, edit: Applied) -> Applied {
+        self.control = None;
+        match history.end_group() {
+            Ok(()) => edit,
+            Err(error) => edit.merged(Applied::failed(&error)),
+        }
+    }
+
     pub(super) fn cancel_control(
         &mut self,
         project: &mut Project,
@@ -102,6 +149,12 @@ impl Editor {
         (row, level): (usize, Level),
         phase: ControlPhase,
     ) -> Applied {
+        if self.control.as_ref().and_then(Control::device).is_some() {
+            return match phase {
+                ControlPhase::Begin | ControlPhase::Instant => Applied::failed(&BUSY),
+                _ => Applied::default(),
+            };
+        }
         let owner = project.tracks().get(row).map(|track| track.id);
         match phase {
             ControlPhase::Begin => {
@@ -109,17 +162,7 @@ impl Editor {
                 let Some(track) = owner else {
                     return cancelled;
                 };
-                match history.begin_group() {
-                    Ok(()) => {
-                        self.control = Some(Control {
-                            track,
-                            edited: false,
-                            changes: ChangeSet::default(),
-                        });
-                        cancelled
-                    }
-                    Err(error) => Applied::failed(&error),
-                }
+                cancelled.merged(self.begin_control(history, ControlTarget::Track(track)))
             }
             ControlPhase::Instant => match (owner, &self.control) {
                 (_, Some(_)) => Applied::failed(&BUSY),
@@ -139,9 +182,12 @@ impl Editor {
         (owner, level): (Option<TrackId>, Level),
         phase: ControlPhase,
     ) -> Applied {
-        let Some(track) = self.control.as_ref().map(|control| control.track) else {
+        let Some(ControlTarget::Track(track)) =
+            self.control.as_ref().map(|control| &control.target)
+        else {
             return Applied::default();
         };
+        let track = *track;
         let gone = !project.tracks().iter().any(|t| t.id == track);
         if gone || phase == ControlPhase::Cancel {
             return self.cancel_control(project, history);
@@ -153,11 +199,7 @@ impl Editor {
         if phase == ControlPhase::Update {
             return edit;
         }
-        self.control = None;
-        match history.end_group() {
-            Ok(()) => edit,
-            Err(error) => edit.merged(Applied::failed(&error)),
-        }
+        self.end_control(history, edit)
     }
 
     fn set_level(
@@ -181,8 +223,6 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use purloom_core::Target;
-
     use super::*;
 
     #[test]
