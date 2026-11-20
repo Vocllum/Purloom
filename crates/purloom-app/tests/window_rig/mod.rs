@@ -306,7 +306,15 @@ impl Window {
     }
 
     pub fn add_synth(&mut self, track: TrackId) -> DeviceId {
-        let def = factory_def("purloom.basic-synth", 1).unwrap().unwrap();
+        self.add_factory(track, "purloom.basic-synth")
+    }
+
+    pub fn add_drum_kit(&mut self, track: TrackId) -> DeviceId {
+        self.add_factory(track, "purloom.drum-kit")
+    }
+
+    fn add_factory(&mut self, track: TrackId, kind: &str) -> DeviceId {
+        let def = factory_def(kind, 1).unwrap().unwrap();
         let insert = Command::AddSuiteDevice {
             track,
             position: 0,
@@ -542,7 +550,7 @@ impl Window {
         purloom_ui::views::dock_body(room)
     }
 
-    pub fn expand_dock(&mut self) {
+    pub fn dock_expand_point(&mut self) -> Point {
         let layout = self.layout();
         let room = if layout.dock.height > 0.0 {
             layout.dock
@@ -550,7 +558,12 @@ impl Window {
             layout.page
         };
         let close = Point::new(room.right() - 12.0 - 12.0, room.y + 8.0 + 12.0);
-        self.click(Point::new(close.x - 28.0, close.y));
+        Point::new(close.x - 28.0, close.y)
+    }
+
+    pub fn expand_dock(&mut self) {
+        let at = self.dock_expand_point();
+        self.click(at);
         self.frame(&[]);
     }
 
