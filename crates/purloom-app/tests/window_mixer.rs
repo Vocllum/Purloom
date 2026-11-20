@@ -149,3 +149,63 @@ fn selecting_a_strip_selects_the_track_everywhere() {
     assert!(selected.contains(&rows[1].id));
     assert!(window.wb().mixer_strips()[1].selected);
 }
+
+fn export_to(window: &mut Window, name: &str) -> Vec<f32> {
+    assert_eq!(
+        window.export_through_the_file_menu(),
+        purloom_app::Dialog::Export
+    );
+    let (title, _) = window.finish_export();
+    assert_eq!(title, "Export finished");
+    let from = window_rig::path_in(window, "Heard/mixdown.wav");
+    let to = window_rig::path_in(window, &format!("Heard/{name}.wav"));
+    std::fs::rename(&from, &to).expect("the mixdown was written");
+    window_rig::read_wav(&to)
+}
+
+fn peak(samples: &[f32], channel: usize) -> f32 {
+    samples
+        .iter()
+        .skip(channel)
+        .step_by(2)
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
+#[test]
+fn the_mixer_changes_what_the_exported_wav_sounds_like() {
+    let mut window = Window::new("mixer-export");
+    window.create_project("Heard");
+    let synth = window.add_track("Synth");
+    window.add_synth(synth);
+    window.add_phrase(synth, 0, BAR, vec![note(0, 1_920, 60)]);
+    window.frame(&[]);
+    window.audio_ready();
+    window.click_page(1);
+    assert!(window.wb().mixer_open());
+
+    let open = export_to(&mut window, "open");
+    let (left, right) = (peak(&open, 0), peak(&open, 1));
+    assert!(left > 0.05 && right > 0.05, "{left} {right}");
+
+    let mute = window.strip_point(0, "mute");
+    window.click(mute);
+    assert!(tracks(&mut window)[0].mix.mute);
+    let muted = export_to(&mut window, "muted");
+    assert!(
+        peak(&muted, 0) < 1.0e-4 && peak(&muted, 1) < 1.0e-4,
+        "a muted track must export silence"
+    );
+    window.click(mute);
+    assert!(!tracks(&mut window)[0].mix.mute);
+
+    let pan = window.strip_point(0, "pan");
+    window.drag(pan, Point::new(pan.x - 200.0, pan.y));
+    assert!(tracks(&mut window)[0].mix.pan < -0.9);
+    let panned = export_to(&mut window, "panned");
+    let (left, right) = (peak(&panned, 0), peak(&panned, 1));
+    assert!(left > 0.05, "{left}");
+    assert!(
+        right < left * 0.05,
+        "hard left must keep the right channel quiet: {left} {right}"
+    );
+}

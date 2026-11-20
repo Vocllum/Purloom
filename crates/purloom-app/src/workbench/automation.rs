@@ -186,8 +186,7 @@ impl Automation {
             .map(|lane| {
                 lane.points()
                     .iter()
-                    .enumerate()
-                    .map(|(index, point)| PointView {
+                    .map(|point| PointView {
                         tick: point.tick.0,
                         unit: to_unit(target, point.value),
                         hold: point.shape == Shape::Hold,
@@ -420,10 +419,5 @@ impl Automation {
         let id = chosen.lanes.first().copied()?;
         self.point = None;
         Some(studio.remove_automation_point(id, found))
-    }
-
-    pub(super) fn lane_id(&self, studio: &Studio, track: TrackId) -> Option<LaneId> {
-        let targets = studio.automation_targets(track);
-        self.current(&targets)?.lanes.first().copied()
     }
 }

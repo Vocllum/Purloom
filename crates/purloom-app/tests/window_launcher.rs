@@ -266,7 +266,8 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
 
     l.window.launcher_scroll_lines(-80.0);
     assert_eq!(l.window.wb().launcher_scroll().1, 0.0);
-    let empty = l.window.launcher_cell(l.column(l.notes_track), 2);
+    let notes_column = l.column(l.notes_track);
+    let empty = l.window.launcher_cell(notes_column, 2);
     let before = l.window.wb().studio().launcher_state(l.notes_track);
     l.window.click(empty);
     assert_eq!(l.window.wb().studio().launcher_state(l.notes_track), before);

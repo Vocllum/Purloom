@@ -48,7 +48,7 @@ fn lane_ids(window: &mut Window, track: TrackId) -> Vec<purloom_core::LaneId> {
 
 fn lane_points(window: &mut Window, track: TrackId) -> usize {
     let ids = lane_ids(window, track);
-    let project = window.wb().project().clone();
+    let project = window.wb().project();
     ids.iter()
         .filter_map(|id| project.lane(*id))
         .map(|lane| lane.points().len())
@@ -225,7 +225,7 @@ fn a_late_lane_point_in_a_reopened_project_stays_in_range_and_editable() {
 }
 
 fn two_point_window(tag: &str) -> (Window, TrackId, Point, (i64, f32)) {
-    let (mut window, track, _) = automation_window(tag);
+    let (mut window, track) = automation_window(tag);
     pick(&mut window, "Cutoff");
     let canvas = window.automation_rects().canvas;
     window.click(Point::new(canvas.x + 120.0, canvas.center().y));

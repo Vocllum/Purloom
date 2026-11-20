@@ -162,7 +162,7 @@ pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
     let (note, rest) = split_top(rest, TEXT_10.line_height + 2.0);
     let (pan, rest) = split_top(inset(rest, 0.0, SPACE_1), SLIDER);
     let (pan_text, rest) = split_top(rest, TEXT_11.line_height);
-    let rows = devices.min(MAX_DEVICE_ROWS).max(1) as f32;
+    let rows = devices.clamp(1, MAX_DEVICE_ROWS) as f32;
     let (list, fader_area) = split_bottom(rest, rows * DEVICE_ROW + SPACE_1);
     StripGeometry {
         name,

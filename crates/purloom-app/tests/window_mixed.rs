@@ -3,7 +3,7 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_core::{ClipId, TrackId};
 use purloom_gfx::Point;
@@ -76,6 +76,33 @@ impl Mixed {
     }
 }
 
+struct Snapshot {
+    clips: BTreeMap<ClipId, purloom_core::Clip>,
+    notes: BTreeMap<ClipId, purloom_core::NoteClip>,
+    ends: BTreeMap<ClipId, i64>,
+}
+
+fn snapshot(window: &mut Window) -> Snapshot {
+    let project = window.wb().project();
+    Snapshot {
+        clips: project
+            .clips()
+            .iter()
+            .map(|(id, clip)| (*id, *clip))
+            .collect(),
+        notes: project
+            .note_clips()
+            .iter()
+            .map(|(id, clip)| (*id, clip.clone()))
+            .collect(),
+        ends: project
+            .clips()
+            .keys()
+            .filter_map(|id| project.clip_end(*id).map(|end| (*id, end.0)))
+            .collect(),
+    }
+}
+
 fn counts(window: &mut Window) -> (usize, usize) {
     let project = window.wb().project();
     (project.clips().len(), project.note_clips().len())
@@ -122,7 +149,7 @@ fn delete_removes_both_kinds_in_one_undo_step_and_undo_and_redo_bring_them_back(
     m.mix_two();
     m.click_audio(1, primary());
     let before = counts(&mut m.window);
-    let project = m.window.wb().project().clone();
+    let project = snapshot(&mut m.window);
     let steps = m.steps();
 
     m.window.plain(Key::Delete);
@@ -134,16 +161,16 @@ fn delete_removes_both_kinds_in_one_undo_step_and_undo_and_redo_bring_them_back(
     m.window.key(Key::Z, primary());
     assert_eq!(counts(&mut m.window), before);
     assert_eq!(m.steps(), steps);
-    let restored = m.window.wb().project().clone();
+    let restored = snapshot(&mut m.window);
     assert_eq!(
-        restored.clips().get(&m.audio[0]),
-        project.clips().get(&m.audio[0])
+        restored.clips.get(&m.audio[0]),
+        project.clips.get(&m.audio[0])
     );
     assert_eq!(
-        restored.clips().get(&m.audio[1]),
-        project.clips().get(&m.audio[1])
+        restored.clips.get(&m.audio[1]),
+        project.clips.get(&m.audio[1])
     );
-    assert_eq!(restored.note_clip(m.notes), project.note_clip(m.notes));
+    assert_eq!(restored.notes.get(&m.notes), project.notes.get(&m.notes));
 
     m.window.key(Key::Z, shifted());
     assert_eq!(counts(&mut m.window), (before.0 - 2, before.1 - 1));
@@ -154,10 +181,10 @@ fn delete_removes_both_kinds_in_one_undo_step_and_undo_and_redo_bring_them_back(
 fn duplicate_copies_both_kinds_one_shared_span_later_in_one_step() {
     let mut m = mixed("mixed-duplicate");
     m.mix_two();
-    let project = m.window.wb().project().clone();
-    let audio = *project.clips().get(&m.audio[0]).unwrap();
-    let audio_end = project.clip_end(audio.id).unwrap().0;
-    let source = project.note_clip(m.notes).unwrap().clone();
+    let project = snapshot(&mut m.window);
+    let audio = *project.clips.get(&m.audio[0]).unwrap();
+    let audio_end = project.ends[&audio.id];
+    let source = project.notes[&m.notes].clone();
     let first = audio.start.0.min(source.start.0);
     let last = audio_end.max(source.start.0 + source.length.0);
     let span = last - first;
@@ -168,9 +195,9 @@ fn duplicate_copies_both_kinds_one_shared_span_later_in_one_step() {
     assert_eq!(counts(&mut m.window), (before.0 + 1, before.1 + 1));
     assert_eq!(m.steps(), steps + 1);
 
-    let after = m.window.wb().project().clone();
+    let after = snapshot(&mut m.window);
     let copy = after
-        .clips()
+        .clips
         .values()
         .find(|clip| {
             clip.id != audio.id && clip.track == audio.track && clip.start.0 == audio.start.0 + span
@@ -181,7 +208,7 @@ fn duplicate_copies_both_kinds_one_shared_span_later_in_one_step() {
         (audio.asset, audio.source_offset, audio.source_frames)
     );
     let duplicate = after
-        .note_clips()
+        .notes
         .values()
         .find(|clip| clip.id != source.id && clip.start.0 == source.start.0 + span)
         .expect("the note clip copy");
@@ -308,10 +335,10 @@ fn delete_acts_on_the_focused_surface_only() {
     assert!(!m.window.wb().selected_notes().is_empty());
     let steps = m.steps();
     m.window.plain(Key::Delete);
-    let after = m.window.wb().project().clone();
-    let clip = after.note_clip(m.notes).expect("the clip itself stays");
+    let after = snapshot(&mut m.window);
+    let clip = after.notes.get(&m.notes).expect("the clip itself stays");
     assert_eq!(clip.notes().len(), note_count - 1);
-    assert!(after.clips().contains_key(&m.audio[0]));
+    assert!(after.clips.contains_key(&m.audio[0]));
     assert_eq!(m.steps(), steps + 1);
 
     m.window.key(Key::Z, primary());
@@ -338,12 +365,12 @@ fn originals_stay_independent_of_their_duplicates() {
     let mut m = mixed("mixed-independent");
     m.mix_two();
     m.window.key(Key::D, primary());
-    let project = m.window.wb().project().clone();
+    let project = snapshot(&mut m.window);
     let copies = m.note_selection();
     assert_eq!(copies.len(), 1);
     assert_ne!(copies[0], m.notes);
-    let original = project.note_clip(m.notes).unwrap();
-    let copy = project.note_clip(copies[0]).unwrap();
+    let original = &project.notes[&m.notes];
+    let copy = &project.notes[&copies[0]];
     assert_eq!(original.notes().len(), copy.notes().len());
     let ids: BTreeSet<_> = original
         .notes()
@@ -358,11 +385,8 @@ fn originals_stay_independent_of_their_duplicates() {
     );
 
     m.window.plain(Key::Delete);
-    let after = m.window.wb().project().clone();
-    assert!(after.note_clip(copies[0]).is_none());
-    assert_eq!(
-        after.note_clip(m.notes).unwrap().notes().len(),
-        original.notes().len()
-    );
-    assert!(after.clips().contains_key(&m.audio[0]));
+    let after = snapshot(&mut m.window);
+    assert!(!after.notes.contains_key(&copies[0]));
+    assert_eq!(after.notes[&m.notes].notes().len(), original.notes().len());
+    assert!(after.clips.contains_key(&m.audio[0]));
 }

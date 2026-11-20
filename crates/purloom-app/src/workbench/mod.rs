@@ -1111,7 +1111,7 @@ impl Workbench {
             }
             Err(text) => self
                 .feedback
-                .note(&display_text(&text), Tone::Warning, self.now),
+                .note(display_text(&text), Tone::Warning, self.now),
         }
     }
 
