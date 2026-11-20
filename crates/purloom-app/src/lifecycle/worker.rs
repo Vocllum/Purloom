@@ -8,12 +8,15 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use purloom_audio_io::{import_wav_into, Error as AudioError, ImportedWav};
-use purloom_core::{open_project, save_atomic, AssetStatus, Error as CoreError, Project};
+use purloom_core::{
+    load_suite, open_project, save_atomic, save_suite, AssetStatus, DeviceId, Error as CoreError,
+    Project, SuiteDef, TrackId,
+};
 
 use super::paths::{project_file, project_folder};
 use super::texts::{
-    folder_missing_text, import_error_text, not_a_file_text, open_error_text, save_error_text,
-    short, AssetNotice,
+    file_label, folder_missing_text, import_error_text, not_a_file_text, open_error_text,
+    save_error_text, short, AssetNotice,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,6 +26,19 @@ impl Generation {
     pub fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuiteInsertTarget {
+    Track { track: TrackId, position: usize },
+    Suite { owner: DeviceId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuiteFile<T> {
+    pub generation: Generation,
+    pub path: PathBuf,
+    pub target: T,
 }
 
 #[derive(Debug)]
@@ -43,6 +59,12 @@ pub enum Job {
         files: Vec<PathBuf>,
         snapshot: Project,
     },
+    SaveSuite {
+        file: SuiteFile<DeviceId>,
+        document: PathBuf,
+        def: Box<SuiteDef>,
+    },
+    LoadSuite(SuiteFile<SuiteInsertTarget>),
 }
 
 #[derive(Debug)]
@@ -74,6 +96,14 @@ pub enum Done {
         folder: PathBuf,
         outcomes: Vec<ImportOutcome>,
     },
+    SuiteSaved {
+        file: SuiteFile<DeviceId>,
+        result: Result<(), String>,
+    },
+    SuiteLoaded {
+        file: SuiteFile<SuiteInsertTarget>,
+        result: Result<Box<SuiteDef>, String>,
+    },
 }
 
 impl Done {
@@ -82,6 +112,8 @@ impl Done {
             Self::Saved { generation, .. }
             | Self::Opened { generation, .. }
             | Self::Imported { generation, .. } => *generation,
+            Self::SuiteSaved { file, .. } => file.generation,
+            Self::SuiteLoaded { file, .. } => file.generation,
         }
     }
 }
@@ -188,6 +220,18 @@ fn run(job: Job) -> Done {
             outcomes: import(&folder, files, snapshot),
             folder,
         },
+        Job::SaveSuite {
+            file,
+            document,
+            def,
+        } => Done::SuiteSaved {
+            result: run_guarded(|| save_suite_file(&def, &file.path, &document)),
+            file,
+        },
+        Job::LoadSuite(file) => Done::SuiteLoaded {
+            result: run_guarded(|| load_suite_file(&file.path).map(Box::new)),
+            file,
+        },
     }
 }
 
@@ -196,6 +240,43 @@ fn refuse_special(file: &Path) -> Result<(), String> {
         Ok(metadata) if !metadata.is_file() => Err(not_a_file_text(file)),
         _ => Ok(()),
     }
+}
+
+fn suite_error_text(path: &Path, action: &str, error: &CoreError) -> String {
+    let reason = match error {
+        CoreError::InvalidFormat { .. } => "The file is not a Purloom suite.".to_owned(),
+        CoreError::UnsupportedVersion { version } => {
+            format!("This Purloom cannot read suite file version {version}.")
+        }
+        CoreError::FileIsNewer { version } => {
+            format!("The existing suite uses file version {version}.")
+        }
+        CoreError::InvalidJson(error) => short(&format!("Invalid suite JSON ({error}).")),
+        CoreError::Io(error) => short(&error.to_string()),
+        other => short(&other.to_string()),
+    };
+    format!("Cannot {action} suite \"{}\". {reason}", file_label(path))
+}
+
+fn save_suite_file(def: &SuiteDef, path: &Path, document: &Path) -> Result<(), String> {
+    refuse_special(path)?;
+    if path == document
+        || path.canonicalize().is_ok_and(|path| {
+            document
+                .canonicalize()
+                .is_ok_and(|document| path == document)
+        })
+    {
+        return Err(
+            "Choose a separate file for the suite to preserve the project file.".to_owned(),
+        );
+    }
+    save_suite(def, path).map_err(|error| suite_error_text(path, "save", &error))
+}
+
+fn load_suite_file(path: &Path) -> Result<SuiteDef, String> {
+    refuse_special(path)?;
+    load_suite(path).map_err(|error| suite_error_text(path, "load", &error))
 }
 
 fn save(snapshot: &Project, folder: &Path) -> Result<(), String> {

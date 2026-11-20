@@ -8,6 +8,7 @@ mod export;
 mod lifecycle;
 mod peaks;
 mod playback;
+mod suites;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 pub use purloom_devices::ModuleDescription;
+pub use suites::SuiteInsertTarget;
 
 use exec::Exec;
 use playback::Audio;

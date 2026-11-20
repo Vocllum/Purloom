@@ -18,5 +18,5 @@ pub use texts::{
 };
 pub use worker::{
     run_guarded, should_mark_saved, Done, Generation, ImportOutcome, Job, Opened, ProjectWorker,
-    WorkerStopped,
+    SuiteFile, SuiteInsertTarget, WorkerStopped,
 };
