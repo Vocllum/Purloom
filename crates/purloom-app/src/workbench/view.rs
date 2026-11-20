@@ -53,6 +53,27 @@ fn track_views(project: &Project) -> Vec<TrackView> {
     project.tracks().iter().map(view).collect()
 }
 
+pub(super) fn clip_wave(
+    project: &Project,
+    source: &mut dyn WaveSource,
+    clip: &Clip,
+    viewport: Viewport,
+    width_px: f64,
+) -> WaveLook {
+    let (Some(end), Some(asset)) = (project.clip_end(clip.id), project.assets().get(&clip.asset))
+    else {
+        return WaveLook::Absent;
+    };
+    let mut waves = ClipWaves {
+        project,
+        source,
+        natives: HashMap::new(),
+        viewport,
+        width_px,
+    };
+    waves.look(clip, end, asset.sample_rate)
+}
+
 struct ClipWaves<'a> {
     project: &'a Project,
     source: &'a mut dyn WaveSource,

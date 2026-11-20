@@ -12,7 +12,6 @@ const MAX_DASHES_PER_SIDE: usize = 4096;
 
 const SHADOW_REACH: f32 = 1.2;
 
-/// Warm translucent rounded rectangles that fade outwards, lifted `lift` below `rect`.
 pub(crate) fn soft_shadow(
     scene: &mut Scene,
     rect: Rect,
@@ -38,7 +37,6 @@ pub(crate) fn soft_shadow(
     }
 }
 
-/// A paper tab: a faint shadow, a vertical gradient, a lit top edge and a hairline border.
 pub(crate) fn raised(scene: &mut Scene, rect: Rect, top: Color, bottom: Color) {
     soft_shadow(scene, rect, RADIUS_CONTROL, 1.0, 1, 0.18);
     scene.push(Command::Gradient {
@@ -70,7 +68,6 @@ fn dash(scene: &mut Scene, from: Point, to: Point, color: Color) {
     });
 }
 
-/// A running stitch just inside `rect`; dashes are cut to `visible`, caps included.
 pub(crate) fn stitch(scene: &mut Scene, rect: Rect, visible: Rect, color: Color) {
     let hem = 3.0;
     let inner = Rect::new(
@@ -127,7 +124,6 @@ pub(crate) fn stitch(scene: &mut Scene, rect: Rect, visible: Rect, color: Color)
     }
 }
 
-/// Nine small squares; a diagonal wave of the accent colour runs through them with `seconds`.
 pub(crate) fn pixel_loader(scene: &mut Scene, origin: Point, seconds: f64) {
     let cell = PIXEL_SIZE + PIXEL_GAP;
     let sweep = ((seconds * 4.0).rem_euclid(7.0)) as f32 - 0.5;
@@ -153,7 +149,6 @@ pub(crate) fn pixel_loader_size() -> f32 {
     3.0 * PIXEL_SIZE + 2.0 * PIXEL_GAP
 }
 
-/// An arc from `start` by `sweep` radians with an arrowhead at its far end.
 pub(crate) fn arrow_arc(
     scene: &mut Scene,
     center: Point,
@@ -193,26 +188,22 @@ pub(crate) fn arrow_arc(
     });
 }
 
-/// An open circle with an arrowhead at its clockwise end, the sign of a repeating range.
 pub(crate) fn loop_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let (start, sweep) = (-0.35 * std::f32::consts::PI, 1.5 * std::f32::consts::PI);
     arrow_arc(scene, center, side, width, color, (start, sweep));
 }
 
-/// A half circle that ends in a head pointing down at its left end: step back.
 pub(crate) fn undo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let pi = std::f32::consts::PI;
     arrow_arc(scene, center, side, width, color, (0.2 * pi, -1.2 * pi));
 }
 
-/// The mirror image of `undo_arrow`: step forward.
 pub(crate) fn redo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let pi = std::f32::consts::PI;
     arrow_arc(scene, center, side, width, color, (0.8 * pi, 1.2 * pi));
 }
 
 impl Ui {
-    /// Diagonal ribs like the surface of a twill weave, for empty and waiting surfaces.
     pub(crate) fn twill(&mut self, area: Rect) {
         if area.width <= 0.0 || area.height <= 0.0 {
             return;

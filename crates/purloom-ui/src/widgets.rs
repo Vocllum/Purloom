@@ -296,7 +296,6 @@ impl Ui {
         self.icon_toggle(id, rect, icon, false)
     }
 
-    /// An icon button that stays lit in the accent colour while `on`.
     pub fn icon_toggle(&mut self, id: WidgetId, rect: Rect, icon: Icon, on: bool) -> Response {
         let rect = tidy(rect);
         let interaction = self.interact(id, rect);
@@ -677,7 +676,6 @@ impl Ui {
         }
     }
 
-    /// A flat tile with a greyed icon and no hit region, for an action that is not available.
     pub fn icon_disabled(&mut self, rect: Rect, icon: Icon) {
         let rect = snapped(tidy(rect));
         let scene = self.scene();

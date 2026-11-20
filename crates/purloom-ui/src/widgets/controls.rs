@@ -15,12 +15,10 @@ const INDETERMINATE_SECONDS: f64 = 1.4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
     Plain,
-    /// The one action a dialog or page wants; filled with the accent colour.
     Primary,
 }
 
 impl Ui {
-    /// A labelled button that can be switched off; a disabled one registers no hit region.
     pub fn action_button(
         &mut self,
         id: WidgetId,
@@ -90,7 +88,6 @@ impl Ui {
         Response::from(interaction)
     }
 
-    /// Equal segments in one recessed track; returns the index a click chose, never the current one.
     pub fn segmented(
         &mut self,
         id: WidgetId,
@@ -136,7 +133,6 @@ impl Ui {
         chosen
     }
 
-    /// A bar from the left; `None` shows a block that sweeps across while the length is unknown.
     pub fn progress_bar(&mut self, rect: Rect, fraction: Option<f32>) {
         let track = snapped(rect);
         if track.width <= 0.0 || track.height <= 0.0 {
@@ -168,7 +164,6 @@ impl Ui {
         }
     }
 
-    /// Two thin stereo bars growing to the right; levels in dBFS.
     pub fn hmeter(&mut self, rect: Rect, levels_db: [f32; 2]) {
         let rect = snapped(rect);
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -208,7 +203,6 @@ impl Ui {
         }
     }
 
-    /// Wrapped text from the top of `rect`; what does not fit is cut off.
     pub fn paragraph(&mut self, rect: Rect, text: &str, style: TextStyle, color: Color) {
         let rect = tidy(rect);
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -226,7 +220,6 @@ impl Ui {
         self.pop_clip();
     }
 
-    /// The height `paragraph` needs for `text` at `width`.
     pub fn paragraph_height(&mut self, width: f32, text: &str, style: TextStyle) -> f32 {
         self.text()
             .layout(text, style, Some(width.max(1.0)))

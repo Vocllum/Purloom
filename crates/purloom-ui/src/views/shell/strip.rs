@@ -21,7 +21,6 @@ pub struct MenuTitle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StripView<'a> {
     pub menus: &'a [MenuTitle],
-    /// Shown at the right; empty while no project is open.
     pub project: &'a str,
     pub dirty: bool,
 }
@@ -33,7 +32,6 @@ pub struct StripState {
 }
 
 impl Ui {
-    /// Draws the strip and, while a menu is open, its popup; returns the title and item a click chose.
     pub(super) fn menu_strip(
         &mut self,
         rect: Rect,
@@ -74,7 +72,7 @@ impl Ui {
     }
 
     fn project_name(&mut self, rect: Rect, view: &StripView) {
-        let (_, share) = split_right(rect, (rect.width * NAME_SHARE).floor());
+        let (share, _) = split_right(rect, (rect.width * NAME_SHARE).floor());
         let area = inset(share, SPACE_4, 0.0);
         let style = TEXT_12.medium();
         let width = self

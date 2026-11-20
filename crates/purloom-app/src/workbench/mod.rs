@@ -1,3 +1,8 @@
+mod chooser;
+mod dock;
+mod export;
+mod feedback;
+mod menus;
 mod names;
 mod state;
 mod view;
@@ -6,23 +11,45 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use purloom_core::{AssetId, AssetStatus, Command, History, Project};
+use purloom_core::{
+    AssetId, AssetStatus, ClipId, Command, History, Project, Tempo, TempoMap, Tick,
+};
 use purloom_gfx::{Point, Rect};
-use purloom_ui::views::{arrangement_layout, ArrangementAction, ArrangementOutput, ContextTarget};
+use purloom_ui::timeline::position_text;
+use purloom_ui::views::{
+    arrangement_layout, header_name_rect, shell_layout, ArrangementAction, ArrangementOutput,
+    AudioChip, ConfirmButton, ConfirmView, ContextTarget, DockAction, DockView, ExportAction,
+    PageView, ShellAction, ShellLayout, ShellState, ShellView, StartAction, StartView,
+    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
+};
 use purloom_ui::waveform::ColumnCache;
-use purloom_ui::{Event, Ui};
+use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
 
 pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::ViewState;
 pub use view::{arrangement_view, content_of, left_meter, WaveSource};
 
+use chooser::{start_directory, Chooser, Chosen, Outcome, Purpose};
+use dock::dock_data;
+use export::ExportDraft;
+use feedback::{Feedback, Report};
+use menus::{Command as Menu, Pick};
+
 use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
-use crate::lifecycle::{Choice, Generation};
-use crate::studio::{Polled, Request, Services, Studio, StudioEvent};
+use crate::lifecycle::{Choice, Generation, Intent};
+use crate::studio::{
+    FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, EVENT_LIMIT,
+};
+use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
 
 const PROJECT_FILE: &str = "project.purloom";
 const COLUMN_CACHE_COLUMNS: usize = 1 << 16;
+const DIALOG: WidgetId = WidgetId::new("workbench.dialog");
+const QUESTION: WidgetId = WidgetId::new("workbench.question");
+const CONTEXT: WidgetId = WidgetId::new("workbench.context");
+const RENAME: WidgetId = WidgetId::new("workbench.rename");
+const WAITING_TITLE: &str = "Purloom Studio";
 
 #[derive(Debug)]
 pub enum WorkbenchError {
@@ -65,12 +92,56 @@ impl WaveSource for Waves<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialog {
+    None,
+    Question,
+    Chooser,
+    Export,
+    Report,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameOutput {
+    pub changed: bool,
+    pub arrangement: Option<ArrangementOutput>,
+    pub layout: ShellLayout,
+}
+
+enum Overlay {
+    Chooser(Box<Chooser>),
+    Export(Box<ExportDraft>),
+    Report(Report),
+}
+
+struct ContextMenu {
+    state: MenuState,
+    items: Vec<MenuItem>,
+    picks: Vec<Pick>,
+}
+
 pub struct Workbench {
     studio: Studio,
     content: f64,
     view: ViewState,
     cache: ColumnCache,
     seen: (Generation, u64),
+    shell: ShellState,
+    feedback: Feedback,
+    overlays: Vec<Overlay>,
+    context: Option<ContextMenu>,
+    rename: TextField,
+    dock: Option<ClipId>,
+    follow: bool,
+    last_dir: Option<PathBuf>,
+    hovering: usize,
+    opening: Option<String>,
+    touched: u64,
+    now: f64,
+    last: Option<FrameOutput>,
+    had_dialog: bool,
+    backlog: Vec<Event>,
+    handed: Vec<StudioEvent>,
 }
 
 pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
@@ -100,6 +171,42 @@ pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, Workbench
     Ok(workbench)
 }
 
+fn format_tempo(bpm: f64) -> String {
+    let text = format!("{bpm:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn grid_label(step: i64, bar: i64) -> String {
+    const WHOLE_NOTE: i64 = 3_840;
+    if bar > 0 && step >= bar && step % bar == 0 {
+        let bars = step / bar;
+        return if bars == 1 {
+            "1 bar".to_owned()
+        } else {
+            format!("{bars} bars")
+        };
+    }
+    if step > 0 && WHOLE_NOTE % step == 0 {
+        return format!("1/{}", WHOLE_NOTE / step);
+    }
+    format!("{step} ticks")
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn folder_name(folder: &Path) -> String {
+    folder.file_name().map_or_else(
+        || display_text(&folder.to_string_lossy()),
+        |name| display_text(&name.to_string_lossy()),
+    )
+}
+
 impl Workbench {
     pub fn from_studio(studio: Studio) -> Self {
         Self {
@@ -108,7 +215,27 @@ impl Workbench {
             studio,
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
+            shell: ShellState::default(),
+            feedback: Feedback::default(),
+            overlays: Vec::new(),
+            context: None,
+            rename: TextField::default(),
+            dock: None,
+            follow: true,
+            last_dir: None,
+            hovering: 0,
+            opening: None,
+            touched: 0,
+            now: 0.0,
+            last: None,
+            had_dialog: false,
+            backlog: Vec::new(),
+            handed: Vec::new(),
         }
+    }
+
+    pub fn blank(services: Services) -> Self {
+        Self::from_studio(Studio::empty(services))
     }
 
     pub fn studio(&self) -> &Studio {
@@ -131,8 +258,77 @@ impl Workbench {
         self.studio.statuses()
     }
 
+    pub fn dialog(&self) -> Dialog {
+        if self.studio.question().is_some() {
+            return Dialog::Question;
+        }
+        match self.overlays.last() {
+            None => Dialog::None,
+            Some(Overlay::Chooser(_)) => Dialog::Chooser,
+            Some(Overlay::Export(_)) => Dialog::Export,
+            Some(Overlay::Report(_)) => Dialog::Report,
+        }
+    }
+
+    pub fn take_backlog(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.backlog)
+    }
+
+    pub fn keep_backlog(&mut self, events: Vec<Event>) {
+        self.backlog = events;
+    }
+
+    pub fn last_frame(&self) -> Option<&FrameOutput> {
+        self.last.as_ref()
+    }
+
+    pub fn set_start_directory(&mut self, dir: PathBuf) {
+        self.last_dir = Some(dir);
+    }
+
+    pub fn following(&self) -> bool {
+        self.follow
+    }
+
+    pub fn detail(&self) -> Option<ClipId> {
+        self.dock
+    }
+
+    pub fn toast_count(&self) -> usize {
+        self.feedback.toasts.len()
+    }
+
+    pub fn report(&self) -> Option<(&str, &[String])> {
+        match self.overlays.last() {
+            Some(Overlay::Report(report)) => Some((&report.title, &report.lines)),
+            _ => None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        if !self.studio.is_open() {
+            return WAITING_TITLE.to_owned();
+        }
+        let base = window_title(self.studio.folder());
+        if self.studio.is_dirty() {
+            format!("{base} *")
+        } else {
+            base
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.feedback.toasts.is_empty()
+            || self.feedback.meter.moving()
+            || self.hovering > 0
+            || !self.backlog.is_empty()
+            || self.opening.is_some()
+            || self.studio.jobs().opening
+    }
+
     fn settled(&mut self, applied: Applied) -> Applied {
         self.follow();
+        self.touched += 1;
         applied
     }
 
@@ -146,6 +342,7 @@ impl Workbench {
             let meter = left_meter(self.studio.project(), self.view.viewport);
             self.view
                 .apply_key(action, meter, self.content, ctx.width_px);
+            self.touched += 1;
             return Applied::default();
         }
         let applied = self.studio.perform(action, ctx);
@@ -185,25 +382,51 @@ impl Workbench {
     }
 
     pub fn poll(&mut self, now: f64) -> Polled {
+        self.now = now;
         let polled = self.studio.poll(now);
         self.follow();
-        polled
+        self.pump();
+        Polled {
+            wants_frame: polled.wants_frame || self.animating(),
+            ..polled
+        }
     }
 
     pub fn request(&mut self, request: Request) -> Applied {
         let applied = self.studio.request(request);
         self.follow();
+        self.touched += 1;
+        self.pump();
         applied
     }
 
     pub fn answer(&mut self, choice: Choice) -> Applied {
         let applied = self.studio.answer(choice);
         self.follow();
+        self.touched += 1;
+        self.pump();
         applied
     }
 
     pub fn take_events(&mut self) -> Vec<StudioEvent> {
-        self.studio.take_events()
+        self.pump();
+        std::mem::take(&mut self.handed)
+    }
+
+    pub fn open_in_background(&mut self, folder: PathBuf) {
+        self.opening = Some(folder_name(&folder));
+        self.remember(&folder);
+        self.request(Request::Open { folder });
+    }
+
+    pub fn request_close(&mut self) -> bool {
+        if self.studio.question().is_some() {
+            return false;
+        }
+        self.overlays.clear();
+        self.context = None;
+        self.request(Request::Close);
+        self.studio.poll(self.now).exit
     }
 
     fn follow(&mut self) {
@@ -214,9 +437,25 @@ impl Workbench {
         if seen.0 != self.seen.0 {
             self.view = ViewState::default();
             self.cache.clear();
+            self.dock = None;
+            self.context = None;
+            self.feedback.meter.clear();
         }
         self.seen = seen;
         self.content = content_of(self.studio.project());
+    }
+
+    fn pump(&mut self) {
+        let events = self.studio.take_events();
+        if events.is_empty() {
+            return;
+        }
+        self.handed.extend(events.iter().cloned());
+        let surplus = self.handed.len().saturating_sub(EVENT_LIMIT);
+        self.handed.drain(..surplus);
+        for report in self.feedback.absorb(events, self.now) {
+            self.overlays.push(Overlay::Report(report));
+        }
     }
 
     pub fn folder(&self) -> &Path {
@@ -253,26 +492,20 @@ impl Workbench {
         }
     }
 
+    fn remember(&mut self, folder: &Path) {
+        if let Some(parent) = folder.parent().filter(|p| p.is_dir()) {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+    }
+
     pub fn draw(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> ArrangementOutput {
+        self.now = ui.now();
         self.studio.poll_waveforms();
         self.follow();
         let rows = arrangement_layout(area).rows;
         let width = f64::from(rows.width);
         self.view.fit(self.content, width);
-        for action in key_actions(events, ui.wants_keyboard()) {
-            self.perform(action, self.context(width));
-        }
-        if let Some(track) = self.studio.take_reveal() {
-            let row = self
-                .studio
-                .project()
-                .tracks()
-                .iter()
-                .position(|t| t.id == track);
-            if let Some(row) = row {
-                self.view.reveal_row(row, rows.height);
-            }
-        }
+        self.reveal(rows.height);
         let content = self.content;
         let mut waves = Waves {
             studio: &self.studio,
@@ -287,12 +520,738 @@ impl Workbench {
             &mut waves,
         );
         self.studio.editor().overlay(&mut view);
-        let ctx = self.context(width);
+        view.playhead = self.playhead();
         let output = ui.arrangement(area, &view, &mut self.view.state);
         for action in &output.actions {
-            self.view.apply(*action, content, width);
-            self.apply(*action, ctx);
+            self.arrange(*action, width);
+        }
+        self.route_keys(ui, events, width);
+        self.pump();
+        output
+    }
+
+    fn reveal(&mut self, rows_height: f32) {
+        if let Some(track) = self.studio.take_reveal() {
+            let row = self
+                .studio
+                .project()
+                .tracks()
+                .iter()
+                .position(|t| t.id == track);
+            if let Some(row) = row {
+                self.view.reveal_row(row, rows_height);
+            }
+        }
+    }
+
+    fn playhead(&self) -> Option<i64> {
+        let status = self.studio.audio().filter(|status| status.playing)?;
+        Some(status.position.0)
+    }
+
+    fn arrange(&mut self, action: ArrangementAction, width: f64) {
+        let ctx = self.context(width);
+        self.view.apply(action, self.content, width);
+        let applied = self.apply(action, ctx);
+        self.after(applied);
+        if let Some((target, at)) = self.studio.take_context_menu() {
+            self.open_context(target, at);
+        }
+    }
+
+    fn after(&mut self, applied: Applied) {
+        if let Some(message) = applied.message.as_deref() {
+            self.feedback
+                .note(display_text(message), Tone::Warning, self.now);
+        }
+        let Some(need) = applied.deferred.and_then(Studio::needs) else {
+            return;
+        };
+        self.begin(need);
+    }
+
+    fn begin(&mut self, need: Need) {
+        let folder = self.studio.folder().map(Path::to_path_buf);
+        let start = |last: &Option<PathBuf>, fallback: Option<&Path>| {
+            start_directory(last.as_deref().or(fallback))
+        };
+        match need {
+            Need::Folder(FolderUse::New) => {
+                let dir = start(&self.last_dir, None);
+                self.push_chooser(Purpose::NewProject, &dir, "");
+            }
+            Need::Folder(FolderUse::Open) => {
+                let dir = start(&self.last_dir, None);
+                self.push_chooser(Purpose::OpenProject, &dir, "");
+            }
+            Need::AudioFiles => {
+                let dir = start(&self.last_dir, folder.as_deref());
+                self.push_chooser(Purpose::ImportAudio, &dir, "");
+            }
+            Need::ExportTarget => self.begin_export(),
+        }
+    }
+
+    fn push_chooser(&mut self, purpose: Purpose, dir: &Path, name: &str) {
+        self.overlays
+            .push(Overlay::Chooser(Box::new(Chooser::new(purpose, dir, name))));
+    }
+
+    fn begin_export(&mut self) {
+        let Some(folder) = self.studio.folder().map(Path::to_path_buf) else {
+            return;
+        };
+        let project = self.studio.project();
+        let rate = self.studio.audio().and_then(|status| status.rate);
+        let empty = project.clips().is_empty();
+        let seconds = rate.and_then(|rate| {
+            let end = self.content_end()?;
+            let map = project.tempo_map().at_rate(rate).ok()?;
+            let frames = map.frame_at(end);
+            Some(frames as f64 / f64::from(rate))
+        });
+        let draft = ExportDraft::new(&folder, rate, seconds, empty);
+        self.overlays.push(Overlay::Export(Box::new(draft)));
+    }
+
+    fn content_end(&self) -> Option<Tick> {
+        let project = self.studio.project();
+        project
+            .clips()
+            .keys()
+            .filter_map(|id| project.clip_end(*id))
+            .max()
+    }
+
+    fn open_context(&mut self, target: ContextTarget, at: Point) {
+        let (items, picks) = menus::context_items(&self.studio, target, cfg!(target_os = "macos"));
+        let state = MenuState {
+            open: true,
+            anchor: Rect::new(at.x, at.y, 0.0, 0.0),
+            highlighted: None,
+        };
+        self.context = Some(ContextMenu {
+            state,
+            items,
+            picks,
+        });
+    }
+
+    fn run(&mut self, action: AppAction, width: f64) {
+        let ctx = self.context(width);
+        let applied = self.perform(action, ctx);
+        self.after(applied);
+    }
+
+    fn run_menu(&mut self, command: Menu, width: f64) {
+        match command {
+            Menu::App(action) => self.run(action, width),
+            Menu::Quit => {
+                let _ = self.request_close();
+            }
+            Menu::ToggleFollow => {
+                self.follow = !self.follow;
+                self.touched += 1;
+            }
+        }
+    }
+
+    fn transport(&mut self, action: TransportAction, width: f64) {
+        match action {
+            TransportAction::Undo => self.run(AppAction::Undo, width),
+            TransportAction::Redo => self.run(AppAction::Redo, width),
+            TransportAction::PlayStop => self.run(AppAction::PlayStop, width),
+            TransportAction::Stop => self.run(AppAction::StopOrHome, width),
+            TransportAction::ToggleLoop => self.run(AppAction::ToggleLoop, width),
+            TransportAction::ToggleFollow => self.run_menu(Menu::ToggleFollow, width),
+            TransportAction::ToggleSnap => self.run(AppAction::ToggleSnap, width),
+            TransportAction::GridFiner => self.run(AppAction::GridFiner, width),
+            TransportAction::GridCoarser => self.run(AppAction::GridCoarser, width),
+            TransportAction::ToggleAdaptiveGrid => {
+                self.run(AppAction::ToggleAdaptiveGrid, width);
+            }
+            TransportAction::SetTempo(text) => self.set_tempo(&text),
+        }
+    }
+
+    pub fn set_tempo(&mut self, text: &str) {
+        const BAD: &str = "Tempo must be a number from 10 to 999.";
+        let parsed = text.trim().replace(',', ".").parse::<f64>().ok();
+        let milli = parsed
+            .filter(|bpm| bpm.is_finite())
+            .map(|bpm| (bpm * 1_000.0).round());
+        let Some(tempo) = milli
+            .filter(|milli| (10_000.0..=999_000.0).contains(milli))
+            .and_then(|milli| Tempo::from_milli_bpm(milli as u32).ok())
+        else {
+            self.feedback.note(BAD, Tone::Warning, self.now);
+            return;
+        };
+        let current = self.studio.project().tempo_map();
+        if current.tempo_at(Tick(0)) == tempo {
+            return;
+        }
+        let later: Vec<(Tick, Tempo)> = current.changes().skip(1).collect();
+        let Ok(tempo_map) = TempoMap::new(tempo, &later) else {
+            self.feedback.note(BAD, Tone::Warning, self.now);
+            return;
+        };
+        let applied = self.commit(Command::SetTempoMap { tempo_map });
+        self.after(applied);
+    }
+
+    fn shell_action(&mut self, action: ShellAction, width: f64) {
+        match action {
+            ShellAction::Menu { menu, item } => {
+                if let Some(command) = menus::command_at(menu, item) {
+                    self.run_menu(command, width);
+                }
+            }
+            ShellAction::Transport(action) => self.transport(action, width),
+            ShellAction::Arrangement(action) => self.arrange(action, width),
+            ShellAction::OpenClip(clip) => {
+                let id = ClipId(clip);
+                if self.studio.project().clips().contains_key(&id) {
+                    self.dock = Some(id);
+                    self.touched += 1;
+                }
+            }
+            ShellAction::Start(StartAction::New) => self.run(AppAction::NewProject, width),
+            ShellAction::Start(StartAction::Open) => self.run(AppAction::OpenProject, width),
+            ShellAction::Dock(DockAction::Close) => {
+                self.dock = None;
+                self.touched += 1;
+            }
+            ShellAction::Status(StatusAction::CancelJob) => self.studio.cancel_export(),
+        }
+    }
+
+    fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
+        if self.dialog() != Dialog::None || self.context.is_some() {
+            return;
+        }
+        for (index, event) in events.iter().enumerate() {
+            let blocked = !ui.keyboard_free_at(index);
+            for action in key_actions(std::slice::from_ref(event), blocked) {
+                let usable = self.studio.is_open()
+                    || matches!(action, AppAction::NewProject | AppAction::OpenProject);
+                if usable {
+                    self.run(action, width);
+                }
+            }
+        }
+    }
+
+    fn drops(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::FilesHovered(paths) => self.hovering = paths.len(),
+                Event::FilesCancelled => self.hovering = 0,
+                Event::FilesDropped(paths) => {
+                    self.hovering = 0;
+                    self.drop_files(paths);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn drop_files(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.studio.is_open() {
+            self.request(Request::Import {
+                files: paths.to_vec(),
+            });
+            return;
+        }
+        match paths {
+            [folder] if folder.join(PROJECT_FILE).is_file() => {
+                self.open_in_background(folder.clone());
+            }
+            _ => {
+                self.request(Request::Import {
+                    files: paths.to_vec(),
+                });
+            }
+        }
+    }
+
+    pub fn frame(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> FrameOutput {
+        self.now = ui.now();
+        let before = self.touched;
+        self.studio.poll_waveforms();
+        self.follow();
+        let open = self.studio.is_open();
+        let dock_clip = self
+            .dock
+            .filter(|id| self.studio.project().clips().contains_key(id));
+        if dock_clip.is_none() {
+            self.dock = None;
+        }
+        let layout = shell_layout(area, open, dock_clip.is_some());
+        let width = f64::from(arrangement_layout(layout.page).rows.width);
+        self.view.fit(self.content, width);
+        self.hold_playhead(width);
+        self.reveal(arrangement_layout(layout.page).rows.height);
+        if self.studio.audio().is_some() {
+            let peaks = self.studio.take_peaks();
+            self.feedback.meter.feed(self.now, peaks);
+        }
+        let output = self.paint(ui, area, dock_clip, open, width);
+        let arrangement = output.arrangement.clone();
+        for action in output.actions {
+            self.shell_action(action, width);
+        }
+        self.drops(events);
+        self.overlay_pass(ui, area, width);
+        self.route_keys(ui, events, width);
+        self.pump();
+        let frame = FrameOutput {
+            changed: self.touched != before,
+            arrangement,
+            layout,
+        };
+        self.last = Some(frame.clone());
+        frame
+    }
+
+    fn hold_playhead(&mut self, width: f64) {
+        if !self.follow {
+            return;
+        }
+        if let Some(status) = self.studio.audio().filter(|status| status.playing) {
+            let tick = status.position.0 as f64;
+            self.view.viewport = self.view.viewport.follow(tick, width);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        dock_clip: Option<ClipId>,
+        open: bool,
+        width: f64,
+    ) -> purloom_ui::views::ShellOutput {
+        let mac = cfg!(target_os = "macos");
+        let toggles = menus::Toggles {
+            adaptive_grid: self.view.grid.adaptive,
+            snap: self.studio.editor().snap.enabled,
+            follow: self.follow,
+            looping: self.studio.editor().loop_enabled(),
+        };
+        let menus = menus::build(&self.studio, toggles, mac);
+        let project_name = if open {
+            folder_name(self.studio.folder().unwrap_or(Path::new("")))
+        } else {
+            String::new()
+        };
+        let layout = shell_layout(area, open, dock_clip.is_some());
+        let content = self.content;
+        let dock = {
+            let mut waves = Waves {
+                studio: &self.studio,
+                cache: &mut self.cache,
+            };
+            dock_clip.and_then(|clip| {
+                let wide = f64::from(layout.dock.width) - 24.0;
+                dock_data(
+                    self.studio.project(),
+                    self.studio.statuses(),
+                    clip,
+                    wide,
+                    &mut waves,
+                )
+            })
+        };
+        let mut arrangement = {
+            let mut waves = Waves {
+                studio: &self.studio,
+                cache: &mut self.cache,
+            };
+            arrangement_view(
+                self.studio.project(),
+                self.studio.statuses(),
+                &self.view,
+                content,
+                width,
+                &mut waves,
+            )
+        };
+        self.studio.editor().overlay(&mut arrangement);
+        arrangement.playhead = self.playhead();
+        let texts = self.transport_texts(&arrangement);
+        let jobs = self.studio.jobs();
+        let busy = self.busy_text(jobs);
+        let audio = self.audio_text();
+        let note = self.feedback.current_note(self.now);
+        let primary = if mac { "Cmd" } else { "Ctrl" };
+        let opening = self.opening.as_deref().filter(|_| jobs.opening);
+        let view = ShellView {
+            strip: StripView {
+                menus: &menus,
+                project: &project_name,
+                dirty: self.studio.is_dirty(),
+            },
+            page: if open {
+                PageView::Arrangement(&arrangement)
+            } else {
+                PageView::Start(StartView {
+                    opening,
+                    primary_key: primary,
+                })
+            },
+            transport: open.then(|| TransportView {
+                playing: self.studio.audio().is_some_and(|status| status.playing),
+                can_play: self.studio.can(AppAction::PlayStop),
+                looping: self.studio.editor().loop_enabled(),
+                follow: self.follow,
+                snap: self.studio.editor().snap.enabled,
+                position: &texts.position,
+                tempo: &texts.tempo,
+                grid: &texts.grid,
+                grid_auto: self.view.grid.adaptive,
+                can_undo: self.studio.can(AppAction::Undo),
+                can_redo: self.studio.can(AppAction::Redo),
+                level_db: self.studio.audio().map(|_| self.feedback.meter.levels()),
+            }),
+            dock: dock.as_ref().map(|data| DockView {
+                title: &data.title,
+                color: data.color,
+                facts: &data.facts,
+                wave: &data.wave,
+                missing: data.missing,
+            }),
+            status: StatusView {
+                project: if open {
+                    &project_name
+                } else {
+                    "No project open"
+                },
+                busy: busy.as_ref().map(|(text, _, _)| text.as_str()),
+                progress: busy.as_ref().and_then(|(_, progress, _)| *progress),
+                cancelable: busy.as_ref().is_some_and(|(_, _, cancelable)| *cancelable),
+                message: note,
+                audio: audio
+                    .as_ref()
+                    .map(|(text, tone)| AudioChip { text, tone: *tone }),
+            },
+        };
+        let output = ui.shell(area, &view, &mut self.shell, &mut self.view.state);
+        if let Some(arranged) = &output.arrangement {
+            self.draw_rename(ui, arranged);
         }
         output
     }
+
+    fn transport_texts(&self, view: &purloom_ui::views::ArrangementView) -> TransportTexts {
+        let project = self.studio.project();
+        let meters = meters_for_ui(project.meter_map());
+        let tick = self
+            .studio
+            .audio()
+            .filter(|status| status.playing)
+            .map_or_else(|| self.studio.editor().play_start().0, |s| s.position.0);
+        let beat_bar = left_meter(project, self.view.viewport);
+        let step = view.grid_step;
+        TransportTexts {
+            position: position_text(tick, &meters),
+            tempo: format_tempo(project.tempo_map().tempo_at(Tick(0)).bpm()),
+            grid: grid_label(step, beat_bar.bar().0),
+        }
+    }
+
+    fn busy_text(&self, jobs: crate::studio::Jobs) -> Option<(String, Option<Option<f32>>, bool)> {
+        if let Some(progress) = jobs.export {
+            let fraction = progress
+                .total
+                .filter(|total| *total > 0)
+                .map(|total| (progress.written as f64 / total as f64) as f32);
+            let text = match fraction {
+                Some(done) => format!("Exporting {:.0}%", done.clamp(0.0, 1.0) * 100.0),
+                None => "Exporting".to_owned(),
+            };
+            return Some((text, Some(fraction), true));
+        }
+        if jobs.opening {
+            return Some(("Opening".to_owned(), Some(None), false));
+        }
+        if jobs.saving {
+            return Some(("Saving".to_owned(), Some(None), false));
+        }
+        (jobs.importing > 0).then(|| {
+            let files = plural(jobs.importing as usize, "import");
+            (format!("Importing, {files} running"), Some(None), false)
+        })
+    }
+
+    fn audio_text(&self) -> Option<(String, Tone)> {
+        let status = self.studio.audio()?;
+        if let Some(banner) = status.banner.as_deref() {
+            return Some((display_text(banner), Tone::Error));
+        }
+        let rate = status.rate.map_or_else(String::new, |rate| {
+            format!("{} kHz", f64::from(rate) / 1000.0)
+        });
+        if status.deadline_misses > 0 {
+            let late = plural(status.deadline_misses as usize, "late callback");
+            return Some((format!("{rate}, {late}"), Tone::Warning));
+        }
+        Some((format!("Audio {rate}").trim().to_owned(), Tone::Info))
+    }
+
+    fn draw_rename(&mut self, ui: &mut Ui, output: &ArrangementOutput) {
+        let Some(track) = self.studio.editor().renaming() else {
+            self.rename = TextField::default();
+            return;
+        };
+        let row = self
+            .studio
+            .project()
+            .tracks()
+            .iter()
+            .position(|candidate| candidate.id == track);
+        let cell = row.and_then(|row| output.headers.iter().find(|(index, _)| *index == row));
+        let Some((_, cell)) = cell else {
+            return;
+        };
+        if !ui.has_focus(RENAME) && self.rename.edit.text().is_empty() {
+            let name = self
+                .studio
+                .project()
+                .tracks()
+                .get(row.unwrap_or_default())
+                .map(|track| track.name.clone())
+                .unwrap_or_default();
+            self.rename.edit.set_text(&name);
+            self.rename.edit.select_all();
+            ui.focus(RENAME);
+        }
+        let reply = ui.text_field(RENAME, header_name_rect(*cell), &mut self.rename);
+        let text = self.rename.edit.text().to_owned();
+        if reply.submitted {
+            ui.blur();
+            self.finish_rename(Some(text));
+        } else if reply.cancelled {
+            ui.blur();
+            self.finish_rename(None);
+        } else if !reply.focused && !ui.has_focus(RENAME) && !text.is_empty() {
+            self.finish_rename(Some(text));
+        }
+    }
+
+    fn finish_rename(&mut self, name: Option<String>) {
+        self.rename = TextField::default();
+        let applied = match name {
+            Some(name) => self.commit_rename(name),
+            None => {
+                self.cancel_rename();
+                Applied::default()
+            }
+        };
+        self.after(applied);
+    }
+
+    fn overlay_pass(&mut self, ui: &mut Ui, area: Rect, width: f64) {
+        self.context_pass(ui, width);
+        if let Some(question) = self.studio.question() {
+            self.question_pass(ui, question);
+        } else {
+            self.dialog_pass(ui);
+        }
+        let open = self.dialog() != Dialog::None;
+        if self.had_dialog && !open {
+            ui.blur();
+        }
+        self.had_dialog = open;
+        if self.hovering > 0 && self.studio.is_open() {
+            ui.drop_hint(area, "Drop audio files to import them");
+        } else if self.hovering > 0 {
+            ui.drop_hint(area, "Create or open a project first");
+        }
+        ui.toasts(&mut self.feedback.toasts);
+    }
+
+    fn context_pass(&mut self, ui: &mut Ui, width: f64) {
+        let Some(mut menu) = self.context.take() else {
+            return;
+        };
+        let reply = ui.menu(CONTEXT, &menu.items, &mut menu.state);
+        if let Some(chosen) = reply.chosen {
+            match menu.picks.get(chosen) {
+                Some(Pick::Command(command)) => self.run_menu(*command, width),
+                Some(Pick::Rename(row)) => {
+                    self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
+                }
+                None => {}
+            }
+            return;
+        }
+        if !reply.dismissed && menu.state.open {
+            self.context = Some(menu);
+        }
+    }
+
+    fn question_pass(&mut self, ui: &mut Ui, question: Question) {
+        let Question::SaveChanges { then } = question;
+        let (title, body) = match then {
+            Intent::New => (
+                "Save changes?",
+                "The project has changes that are not saved. Save them before you start a new project?",
+            ),
+            Intent::Open => (
+                "Save changes?",
+                "The project has changes that are not saved. Save them before you open another project?",
+            ),
+            Intent::Close => (
+                "Save changes?",
+                "The project has changes that are not saved. Save them before Purloom closes?",
+            ),
+        };
+        let buttons = [
+            ConfirmButton {
+                label: "Save",
+                kind: ButtonKind::Primary,
+            },
+            ConfirmButton {
+                label: "Don't save",
+                kind: ButtonKind::Plain,
+            },
+            ConfirmButton {
+                label: "Cancel",
+                kind: ButtonKind::Plain,
+            },
+        ];
+        let view = ConfirmView {
+            title,
+            body,
+            buttons: &buttons,
+            default: 0,
+            cancel: 2,
+        };
+        let Some(chosen) = ui.confirm(QUESTION, &view) else {
+            return;
+        };
+        let choice = match chosen {
+            0 => Choice::Save,
+            1 => Choice::Discard,
+            _ => Choice::Cancel,
+        };
+        self.answer(choice);
+    }
+
+    fn dialog_pass(&mut self, ui: &mut Ui) {
+        let Some(overlay) = self.overlays.pop() else {
+            return;
+        };
+        match overlay {
+            Overlay::Chooser(mut chooser) => {
+                let action = {
+                    let (view, state) = chooser.parts();
+                    ui.file_chooser(DIALOG, &view, state)
+                };
+                match action.map(|action| chooser.handle(action)) {
+                    None | Some(Outcome::Stay) => self.overlays.push(Overlay::Chooser(chooser)),
+                    Some(Outcome::Cancel) => self.touched += 1,
+                    Some(Outcome::Done(chosen)) => {
+                        self.touched += 1;
+                        let dir = chooser.directory().to_path_buf();
+                        self.chosen(chosen, &dir);
+                    }
+                }
+            }
+            Overlay::Export(mut draft) => {
+                let action = {
+                    let (view, state) = draft.parts();
+                    ui.export_dialog(DIALOG, &view, state)
+                };
+                self.export_action(action, draft);
+            }
+            Overlay::Report(report) => {
+                let buttons = [ConfirmButton {
+                    label: "OK",
+                    kind: ButtonKind::Primary,
+                }];
+                let body = report.lines.join("\n");
+                let view = ConfirmView {
+                    title: &report.title,
+                    body: &body,
+                    buttons: &buttons,
+                    default: 0,
+                    cancel: 0,
+                };
+                if ui.confirm(DIALOG, &view).is_some() {
+                    self.touched += 1;
+                } else {
+                    self.overlays.push(Overlay::Report(report));
+                }
+            }
+        }
+    }
+
+    fn chosen(&mut self, chosen: Chosen, dir: &Path) {
+        self.last_dir = Some(dir.to_path_buf());
+        match chosen {
+            Chosen::NewProject(folder) => {
+                self.remember(&folder);
+                self.request(Request::New { folder });
+            }
+            Chosen::OpenProject(folder) => self.open_in_background(folder),
+            Chosen::Files(files) => {
+                self.request(Request::Import { files });
+            }
+            Chosen::Target(path) => {
+                if let Some(Overlay::Export(draft)) = self.overlays.last_mut() {
+                    draft.set_path(&path);
+                }
+            }
+        }
+    }
+
+    fn export_action(&mut self, action: Option<ExportAction>, mut draft: Box<ExportDraft>) {
+        match action {
+            None => {}
+            Some(ExportAction::Rate(index)) => draft.choose_rate(index),
+            Some(ExportAction::Depth(index)) => draft.choose_depth(index),
+            Some(ExportAction::Dither(on)) => draft.set_dither(on),
+            Some(ExportAction::Browse) => {
+                let path = draft.path();
+                let dir = start_directory(path.parent().or(self.last_dir.as_deref()));
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.overlays.push(Overlay::Export(draft));
+                self.push_chooser(Purpose::ExportTarget, &dir, &name);
+                self.touched += 1;
+                return;
+            }
+            Some(ExportAction::Cancel) => {
+                self.touched += 1;
+                return;
+            }
+            Some(ExportAction::Submit) => match draft.request() {
+                Ok(request) => {
+                    let applied = self.studio.start_export(request);
+                    match applied.message {
+                        None => {
+                            self.touched += 1;
+                            return;
+                        }
+                        Some(message) => draft.problem = Some(display_text(&message)),
+                    }
+                }
+                Err(message) => draft.problem = Some(message),
+            },
+        }
+        self.overlays.push(Overlay::Export(draft));
+    }
+}
+
+struct TransportTexts {
+    position: String,
+    tempo: String,
+    grid: String,
 }

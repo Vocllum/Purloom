@@ -1,0 +1,213 @@
+use purloom_ui::views::{ContextTarget, MenuTitle};
+use purloom_ui::{Key, MenuItem};
+
+use crate::editor::{AppAction as A, BINDINGS};
+use crate::studio::Studio;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    App(A),
+    Quit,
+    ToggleFollow,
+}
+
+struct Row {
+    label: &'static str,
+    command: Command,
+    rule: bool,
+}
+
+const fn row(label: &'static str, command: Command, rule: bool) -> Row {
+    Row {
+        label,
+        command,
+        rule,
+    }
+}
+
+const FILE: [Row; 6] = [
+    row("New project\u{2026}", Command::App(A::NewProject), false),
+    row("Open project\u{2026}", Command::App(A::OpenProject), true),
+    row("Save", Command::App(A::SaveProject), true),
+    row("Import audio\u{2026}", Command::App(A::ImportAudio), false),
+    row("Export audio\u{2026}", Command::App(A::ExportAudio), true),
+    row("Quit", Command::Quit, false),
+];
+
+const EDIT: [Row; 8] = [
+    row("Undo", Command::App(A::Undo), false),
+    row("Redo", Command::App(A::Redo), true),
+    row("Select all", Command::App(A::SelectAll), false),
+    row("Duplicate", Command::App(A::DuplicateSelection), false),
+    row(
+        "Split at start marker",
+        Command::App(A::SplitAtPlayStart),
+        false,
+    ),
+    row("Delete", Command::App(A::DeleteSelection), true),
+    row("Move track up", Command::App(A::MoveTrackUp), false),
+    row("Move track down", Command::App(A::MoveTrackDown), false),
+];
+
+const ADD: [Row; 1] = [row("Audio track", Command::App(A::AddAudioTrack), false)];
+
+const VIEW: [Row; 8] = [
+    row("Zoom in", Command::App(A::ZoomIn), false),
+    row("Zoom out", Command::App(A::ZoomOut), true),
+    row("Finer grid", Command::App(A::GridFiner), false),
+    row("Coarser grid", Command::App(A::GridCoarser), false),
+    row("Adaptive grid", Command::App(A::ToggleAdaptiveGrid), true),
+    row("Snap to grid", Command::App(A::ToggleSnap), false),
+    row("Follow playhead", Command::ToggleFollow, false),
+    row("Loop", Command::App(A::ToggleLoop), false),
+];
+
+const MENUS: [(&str, &[Row]); 4] = [
+    ("File", &FILE),
+    ("Edit", &EDIT),
+    ("Add", &ADD),
+    ("View", &VIEW),
+];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Toggles {
+    pub adaptive_grid: bool,
+    pub snap: bool,
+    pub follow: bool,
+    pub looping: bool,
+}
+
+fn key_name(key: Key) -> String {
+    let named = match key {
+        Key::Left => "Left",
+        Key::Right => "Right",
+        Key::Up => "Up",
+        Key::Down => "Down",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "Page Up",
+        Key::PageDown => "Page Down",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Escape => "Esc",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Del",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Plus => "+",
+        Key::Minus => "-",
+        other => {
+            let debug = format!("{other:?}");
+            return debug.strip_prefix("Digit").unwrap_or(&debug).to_owned();
+        }
+    };
+    named.to_owned()
+}
+
+pub(super) fn shortcut_text(action: A, mac: bool) -> Option<String> {
+    let binding = BINDINGS
+        .iter()
+        .find(|binding| binding.action == action && !(binding.off_mac && mac))?;
+    let mut parts = Vec::new();
+    if binding.primary {
+        parts.push(if mac { "Cmd" } else { "Ctrl" }.to_owned());
+    }
+    if binding.alt {
+        parts.push(if mac { "Opt" } else { "Alt" }.to_owned());
+    }
+    if binding.shift == Some(true) {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(key_name(binding.key));
+    Some(parts.join("+"))
+}
+
+fn checked(command: Command, toggles: Toggles) -> Option<bool> {
+    match command {
+        Command::App(A::ToggleAdaptiveGrid) => Some(toggles.adaptive_grid),
+        Command::App(A::ToggleSnap) => Some(toggles.snap),
+        Command::App(A::ToggleLoop) => Some(toggles.looping),
+        Command::ToggleFollow => Some(toggles.follow),
+        _ => None,
+    }
+}
+
+fn enabled(studio: &Studio, command: Command) -> bool {
+    match command {
+        Command::App(action) => studio.can(action),
+        Command::Quit | Command::ToggleFollow => true,
+    }
+}
+
+pub(super) fn build(studio: &Studio, toggles: Toggles, mac: bool) -> Vec<MenuTitle> {
+    MENUS
+        .iter()
+        .map(|(label, rows)| MenuTitle {
+            label: (*label).to_owned(),
+            items: rows
+                .iter()
+                .map(|row| MenuItem {
+                    label: row.label.to_owned(),
+                    shortcut: match row.command {
+                        Command::App(action) => shortcut_text(action, mac),
+                        _ => None,
+                    },
+                    enabled: enabled(studio, row.command),
+                    checked: checked(row.command, toggles),
+                    separator_after: row.rule,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(super) fn command_at(menu: usize, item: usize) -> Option<Command> {
+    MENUS.get(menu)?.1.get(item).map(|row| row.command)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pick {
+    Command(Command),
+    Rename(usize),
+}
+
+fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> MenuItem {
+    MenuItem {
+        label: label.to_owned(),
+        shortcut,
+        enabled,
+        checked: None,
+        separator_after: rule,
+    }
+}
+
+pub(super) fn context_items(
+    studio: &Studio,
+    target: ContextTarget,
+    mac: bool,
+) -> (Vec<MenuItem>, Vec<Pick>) {
+    let action = |label: &str, action: A, rule: bool| {
+        let shown = item(label, studio.can(action), shortcut_text(action, mac), rule);
+        (shown, Pick::Command(Command::App(action)))
+    };
+    let rows = match target {
+        ContextTarget::Clip(_) => vec![
+            action("Duplicate", A::DuplicateSelection, false),
+            action("Split at start marker", A::SplitAtPlayStart, true),
+            action("Delete", A::DeleteSelection, false),
+        ],
+        ContextTarget::Track(row) => vec![
+            (item("Rename", true, None, true), Pick::Rename(row)),
+            action("Move up", A::MoveTrackUp, false),
+            action("Move down", A::MoveTrackDown, true),
+            action("Delete track", A::DeleteSelection, false),
+        ],
+        ContextTarget::Empty { .. } => vec![
+            action("Add audio track", A::AddAudioTrack, false),
+            action("Import audio\u{2026}", A::ImportAudio, false),
+        ],
+    };
+    rows.into_iter().unzip()
+}

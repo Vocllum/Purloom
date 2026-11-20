@@ -18,6 +18,12 @@ const BUTTON_WIDTH: f32 = 128.0;
 const NAME_LABEL: f32 = 84.0;
 const ICON_SLOT: f32 = 24.0;
 const MAX_ROWS_DRAWN: usize = 4096;
+const PATH: u64 = 16;
+const LIST: u64 = 17;
+const UP: u64 = 18;
+const NAME: u64 = 19;
+const CANCEL: u64 = 20;
+const CONFIRM: u64 = 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -44,8 +50,7 @@ pub struct ChooserView<'a> {
     pub confirm: &'a str,
     pub confirm_enabled: bool,
     pub problem: Option<&'a str>,
-    /// Shows a field for the name of a file that does not exist yet.
-    pub name_field: bool,
+    pub name_label: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -119,17 +124,21 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: EntryKind) {
 }
 
 impl Ui {
-    /// An in-app file chooser; the listing, the selection and the folder walk are the caller's.
     pub fn file_chooser(
         &mut self,
         id: WidgetId,
         view: &ChooserView,
         state: &mut ChooserState,
     ) -> Option<ChooserAction> {
-        let path_id = id.child(1);
-        let list_id = id.child(2);
+        let path_id = id.child(PATH);
+        let list_id = id.child(LIST);
+        let opening = self.region(path_id).is_none();
         let content = self.begin_modal(id, view.title, (WIDTH, HEIGHT));
-        let name_row = if view.name_field {
+        if opening && view.name_label.is_some() {
+            self.focus(id.child(NAME));
+            state.name.edit.select_all();
+        }
+        let name_row = if view.name_label.is_some() {
             CONTROL_STANDARD + 4.0
         } else {
             0.0
@@ -149,7 +158,7 @@ impl Ui {
         let mut action = None;
         let (up, path) = split_left(rows[0], CONTROL_STANDARD + 4.0);
         if view.can_go_up {
-            if self.icon_button(id.child(3), up, Icon::ArrowUp).clicked {
+            if self.icon_button(id.child(UP), up, Icon::ArrowUp).clicked {
                 action = Some(ChooserAction::Up);
             }
         } else {
@@ -169,10 +178,10 @@ impl Ui {
             action = Some(chosen);
         }
         self.label(rows[2], view.hint, TEXT_12, TEXT_MUTED, Align::Start);
-        if view.name_field {
+        if let Some(name) = view.name_label {
             let (label, field) = split_left(rows[3], NAME_LABEL);
-            self.label(label, "File name", TEXT_13, TEXT_SECONDARY, Align::Start);
-            let reply = self.text_field(id.child(4), field, &mut state.name);
+            self.label(label, name, TEXT_13, TEXT_SECONDARY, Align::Start);
+            let reply = self.text_field(id.child(NAME), field, &mut state.name);
             if reply.submitted && view.confirm_enabled {
                 action = Some(ChooserAction::Confirm);
             }
@@ -190,14 +199,20 @@ impl Ui {
             SPACE_3,
         );
         if self
-            .action_button(id.child(5), cells[1], "Cancel", ButtonKind::Plain, true)
+            .action_button(
+                id.child(CANCEL),
+                cells[1],
+                "Cancel",
+                ButtonKind::Plain,
+                true,
+            )
             .clicked
         {
             action = Some(ChooserAction::Cancel);
         }
         if self
             .action_button(
-                id.child(6),
+                id.child(CONFIRM),
                 cells[2],
                 view.confirm,
                 ButtonKind::Primary,
@@ -219,7 +234,7 @@ impl Ui {
     }
 
     fn wants_text_focus(&self, id: WidgetId) -> bool {
-        [id.child(1), id.child(4)]
+        [id.child(PATH), id.child(NAME)]
             .into_iter()
             .any(|field| self.has_focus(field))
     }
@@ -245,7 +260,7 @@ impl Ui {
         view: &ChooserView,
         state: &mut ChooserState,
     ) -> Option<ChooserAction> {
-        let (well, bar) = split_right(area, BAR_WIDTH);
+        let (bar, well) = split_right(area, BAR_WIDTH);
         let well = Rect::new(well.x, well.y, (well.width - SPACE_1).max(0.0), well.height);
         self.scene().push(Command::Rect {
             rect: area,
@@ -336,7 +351,7 @@ impl Ui {
         let dim = entry.kind == EntryKind::Other;
         let ink = if dim { TEXT_DISABLED } else { TEXT_PRIMARY };
         let detail_width = self.text().layout(&entry.detail, TEXT_11, None).width();
-        let (name, detail) = split_right(rest, detail_width + SPACE_2);
+        let (detail, name) = split_right(rest, detail_width + SPACE_2);
         self.label(name, &entry.name, TEXT_13, ink, Align::Start);
         self.label(detail, &entry.detail, TEXT_11, TEXT_SECONDARY, Align::End);
     }

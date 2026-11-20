@@ -42,7 +42,6 @@ pub struct AudioChip<'a> {
 pub struct StatusView<'a> {
     pub project: &'a str,
     pub busy: Option<&'a str>,
-    /// `Some(None)` is a job of unknown length.
     pub progress: Option<Option<f32>>,
     pub cancelable: bool,
     pub message: Option<(&'a str, Tone)>,
@@ -78,7 +77,7 @@ impl Ui {
                 .layout(chip.text, TEXT_11.mono(), None)
                 .width()
                 .min(CHIP_MAX);
-            let (rest, right) = split_right(free, width);
+            let (right, rest) = split_right(free, width);
             self.label(
                 right,
                 chip.text,
@@ -127,7 +126,7 @@ impl Ui {
         );
         let mut action = None;
         if view.cancelable && free.width >= CANCEL_WIDTH {
-            let (rest, right) = split_right(free, CANCEL_WIDTH);
+            let (right, rest) = split_right(free, CANCEL_WIDTH);
             let button = Rect::new(
                 right.x,
                 (right.center().y - CANCEL_HEIGHT / 2.0).round(),

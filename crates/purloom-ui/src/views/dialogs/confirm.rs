@@ -18,16 +18,12 @@ pub struct ConfirmButton<'a> {
 pub struct ConfirmView<'a> {
     pub title: &'a str,
     pub body: &'a str,
-    /// Left to right.
     pub buttons: &'a [ConfirmButton<'a>],
-    /// The button Enter presses; drawn as the primary one.
     pub default: usize,
-    /// The button Escape and a click outside the dialog press.
     pub cancel: usize,
 }
 
 impl Ui {
-    /// A modal question; returns the index of the button pressed this frame.
     pub fn confirm(&mut self, id: WidgetId, view: &ConfirmView) -> Option<usize> {
         let text_width = (WIDTH - 2.0 * SPACE_4).max(1.0);
         let body = self.paragraph_height(text_width, view.body, TEXT_13);
@@ -66,6 +62,9 @@ impl Ui {
                 }
             )
         });
+        if chosen.is_none() {
+            chosen = self.mnemonic(view);
+        }
         if chosen.is_none() && entered && !view.buttons.is_empty() {
             chosen = Some(view.default);
         }
@@ -74,5 +73,28 @@ impl Ui {
             chosen = Some(view.cancel);
         }
         chosen
+    }
+
+    fn mnemonic(&self, view: &ConfirmView) -> Option<usize> {
+        self.events().iter().find_map(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            } = event
+            else {
+                return None;
+            };
+            if modifiers.shift || modifiers.control || modifiers.alt || modifiers.meta {
+                return None;
+            }
+            let name = format!("{key:?}");
+            let letter = name.chars().next().filter(|_| name.len() == 1)?;
+            view.buttons.iter().position(|button| {
+                let first = button.label.chars().find(|c| c.is_alphabetic());
+                first.is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+            })
+        })
     }
 }

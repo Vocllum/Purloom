@@ -4,12 +4,15 @@ mod status;
 mod strip;
 mod transport;
 
-use purloom_gfx::Rect;
+use purloom_gfx::{Command, Rect};
 
 use crate::layout::{split_bottom, split_top, tidy};
-use crate::theme::{DOCK_HEIGHT, MENU_STRIP_HEIGHT, STATUS_HEIGHT, TRANSPORT_HEIGHT};
+use crate::theme::{
+    ACCENT_SELECTION, DOCK_HEIGHT, MENU_STRIP_HEIGHT, SPACE_3, STATUS_HEIGHT, TEXT_15,
+    TRANSPORT_HEIGHT,
+};
 use crate::views::{ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView};
-use crate::Ui;
+use crate::{Align, Ui};
 
 pub use dock::{DockAction, DockView};
 pub use start::{StartAction, StartView};
@@ -39,7 +42,6 @@ pub struct ShellView<'a> {
 pub struct ShellState {
     pub strip: StripState,
     pub transport: TransportState,
-    pub arrangement: ArrangementState,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +49,7 @@ pub enum ShellAction {
     Menu { menu: usize, item: usize },
     Transport(TransportAction),
     Arrangement(ArrangementAction),
+    OpenClip(u64),
     Start(StartAction),
     Dock(DockAction),
     Status(StatusAction),
@@ -68,7 +71,6 @@ pub struct ShellOutput {
     pub layout: ShellLayout,
 }
 
-/// Every region is a clamped slice of `area`, so any size, down to nothing, gives a valid layout.
 pub fn shell_layout(area: Rect, transport: bool, dock: bool) -> ShellLayout {
     let area = tidy(area);
     let (strip, rest) = split_top(area, MENU_STRIP_HEIGHT);
@@ -93,21 +95,32 @@ pub fn shell_layout(area: Rect, transport: bool, dock: bool) -> ShellLayout {
 }
 
 impl Ui {
-    /// Draws the whole window frame over `area`; dialogs and toasts are drawn by the caller afterwards.
-    pub fn shell(&mut self, area: Rect, view: &ShellView, state: &mut ShellState) -> ShellOutput {
+    pub fn shell(
+        &mut self,
+        area: Rect,
+        view: &ShellView,
+        state: &mut ShellState,
+        arrangement: &mut ArrangementState,
+    ) -> ShellOutput {
         let layout = shell_layout(area, view.transport.is_some(), view.dock.is_some());
         let mut actions = Vec::new();
-        let mut arrangement = None;
+        let mut page_output = None;
         match view.page {
             PageView::Start(start) => {
                 let started = self.start_page(layout.page, &start);
                 actions.extend(started.map(ShellAction::Start));
             }
             PageView::Arrangement(page) => {
-                let output = self.arrangement(layout.page, page, &mut state.arrangement);
+                let output = self.arrangement(layout.page, page, arrangement);
                 let picked = output.actions.iter().copied();
                 actions.extend(picked.map(ShellAction::Arrangement));
-                arrangement = Some(output);
+                actions.extend(
+                    output
+                        .opened
+                        .iter()
+                        .map(|&clip| ShellAction::OpenClip(clip)),
+                );
+                page_output = Some(output);
             }
         }
         if let Some(dock) = &view.dock {
@@ -125,8 +138,32 @@ impl Ui {
         actions.extend(chosen.map(|(menu, item)| ShellAction::Menu { menu, item }));
         ShellOutput {
             actions,
-            arrangement,
+            arrangement: page_output,
             layout,
         }
+    }
+
+    pub fn drop_hint(&mut self, area: Rect, text: &str) {
+        let area = tidy(area);
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return;
+        }
+        self.begin_overlay();
+        let frame = crate::layout::inset(area, SPACE_3, SPACE_3);
+        let scene = self.scene();
+        scene.push(Command::Rect {
+            rect: area,
+            radius: 0.0,
+            color: ACCENT_SELECTION.with_alpha(0.10),
+        });
+        crate::paint::stitch(scene, frame, area, ACCENT_SELECTION);
+        self.label(
+            area,
+            text,
+            TEXT_15.medium(),
+            ACCENT_SELECTION,
+            Align::Center,
+        );
+        self.end_overlay();
     }
 }

@@ -70,6 +70,7 @@ pub struct Ui {
     modifiers: Modifiers,
     frame_modifiers: Modifiers,
     focus: Option<WidgetId>,
+    blurred: bool,
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
     overtaken: Vec<WidgetId>,
@@ -106,6 +107,7 @@ impl Ui {
             modifiers: Modifiers::default(),
             frame_modifiers: Modifiers::default(),
             focus: None,
+            blurred: false,
             handoff: None,
             applying: 0,
             overtaken: Vec::new(),
@@ -143,6 +145,7 @@ impl Ui {
     /// `width` and `height` are logical pixels; `now` is in seconds and must not decrease.
     pub fn begin_frame(&mut self, width: u32, height: u32, now: f64, events: &[Event]) {
         self.text.begin_frame();
+        self.blurred = false;
         self.ime = None;
         let device = |logical: u32| (logical as f32 * self.scale).ceil() as u32;
         let fresh = || Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
@@ -210,7 +213,7 @@ impl Ui {
         self.size
     }
 
-    pub(crate) fn now(&self) -> f64 {
+    pub fn now(&self) -> f64 {
         self.now.unwrap_or_default()
     }
 
@@ -227,7 +230,7 @@ impl Ui {
     }
 
     pub fn blur(&mut self) {
-        self.focus = None;
+        self.blurred |= self.focus.take().is_some();
     }
 
     pub fn focused(&self) -> Option<WidgetId> {
@@ -252,6 +255,18 @@ impl Ui {
     /// True while some widget holds the keyboard focus.
     pub fn wants_keyboard(&self) -> bool {
         self.focus.is_some()
+    }
+
+    pub fn keyboard_free_at(&self, index: usize) -> bool {
+        if self.blurred {
+            return false;
+        }
+        let (cut, holder) = self.handoff.unwrap_or((0, None));
+        if index < cut {
+            holder.is_none()
+        } else {
+            self.focus.is_none()
+        }
     }
 
     /// Draws and registers hit regions above the whole frame until the matching `end_overlay`.

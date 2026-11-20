@@ -10,7 +10,7 @@ pub mod views;
 pub mod waveform;
 mod widgets;
 
-pub use input::{Button, Event, ImeEvent, Key, Modifiers, WidgetId};
+pub use input::{frame_chunks, Button, Event, ImeEvent, Key, Modifiers, WidgetId};
 pub use text::{FontRole, TextLayout, TextStats, TextStyle, TextSystem, Weight};
 pub use text_edit::{Preedit, TextEdit};
 pub use ui::{CursorIcon, ImeRequest, Interaction, Ui};

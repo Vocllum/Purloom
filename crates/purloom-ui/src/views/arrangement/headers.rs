@@ -126,7 +126,10 @@ fn cell(
     ui.label(parts.name, &text, TEXT_13.medium(), color, Align::Start);
 }
 
-/// Linear gain as decibels with one decimal, `-inf dB` for silence.
+pub fn header_name_rect(cell: Rect) -> Rect {
+    Parts::of(cell).name
+}
+
 pub fn gain_text(gain: f32) -> String {
     if gain.is_nan() || gain < 1.0e-4 {
         return "-inf dB".to_owned();
@@ -134,7 +137,6 @@ pub fn gain_text(gain: f32) -> String {
     format!("{:+.1} dB", 20.0 * gain.log10())
 }
 
-/// Pan from -1 (left) to 1 (right) as `C`, `L 30` or `R 30` in percent.
 pub fn pan_text(pan: f32) -> String {
     let percent = if pan.is_nan() {
         0

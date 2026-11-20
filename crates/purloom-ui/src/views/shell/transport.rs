@@ -41,14 +41,12 @@ pub struct TransportView<'a> {
     pub looping: bool,
     pub follow: bool,
     pub snap: bool,
-    /// Bars, beats and ticks, for example `001.01.000`.
     pub position: &'a str,
     pub tempo: &'a str,
     pub grid: &'a str,
     pub grid_auto: bool,
     pub can_undo: bool,
     pub can_redo: bool,
-    /// Peaks of the master output in dBFS; `None` when nothing measures them.
     pub level_db: Option<[f32; 2]>,
 }
 
@@ -70,7 +68,6 @@ pub enum TransportAction {
     GridFiner,
     GridCoarser,
     ToggleAdaptiveGrid,
-    /// The text of the tempo field when it was confirmed.
     SetTempo(String),
 }
 
@@ -303,21 +300,30 @@ impl Ui {
     ) {
         let field = cursor.take(TEMPO_FIELD, SMALL);
         let unit = cursor.take(TEMPO_UNIT, SMALL);
+        if state.tempo_held && !self.has_focus(TEMPO) {
+            let typed = state.tempo.edit.text().to_owned();
+            if typed != view.tempo {
+                actions.push(TransportAction::SetTempo(typed));
+            }
+            state.tempo_held = false;
+        }
         if !self.has_focus(TEMPO) && state.tempo.edit.text() != view.tempo {
             state.tempo.edit.set_text(view.tempo);
         }
         let reply = self.text_field(TEMPO, field, &mut state.tempo);
-        let text = state.tempo.edit.text().to_owned();
         if reply.submitted {
-            actions.push(TransportAction::SetTempo(text));
+            actions.push(TransportAction::SetTempo(
+                state.tempo.edit.text().to_owned(),
+            ));
             self.blur();
+            state.tempo_held = false;
         } else if reply.cancelled {
             state.tempo.edit.set_text(view.tempo);
             self.blur();
-        } else if state.tempo_held && !reply.focused && text != view.tempo {
-            actions.push(TransportAction::SetTempo(text));
+            state.tempo_held = false;
+        } else {
+            state.tempo_held = reply.focused;
         }
-        state.tempo_held = reply.focused && !reply.submitted && !reply.cancelled;
         self.label(
             inset(unit, SPACE_2, 0.0),
             "BPM",
@@ -379,7 +385,7 @@ impl Ui {
         let Some(levels) = view.level_db else {
             return;
         };
-        let (_, right) = split_right(inner, METER_WIDTH + READOUT_WIDTH);
+        let (right, _) = split_right(inner, METER_WIDTH + READOUT_WIDTH);
         let (bars, readout) = split_left(right, METER_WIDTH);
         let bars = Rect::new(
             bars.x,

@@ -20,9 +20,7 @@ const LABEL_GAP: f32 = 6.0;
 pub struct DockView<'a> {
     pub title: &'a str,
     pub color: Color,
-    /// Pairs of a label and its value, left to right.
     pub facts: &'a [(String, String)],
-    /// Columns count from the left edge of the waveform well.
     pub wave: &'a WaveLook,
     pub missing: bool,
 }
@@ -76,7 +74,7 @@ impl Ui {
     }
 
     fn dock_header(&mut self, line: Rect, view: &DockView) -> Option<DockAction> {
-        let (rest, close) = split_right(line, CLOSE_SIDE);
+        let (close, rest) = split_right(line, CLOSE_SIDE);
         let swatch = Rect::new(
             line.x,
             (line.center().y - SWATCH.height / 2.0).round(),

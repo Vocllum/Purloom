@@ -12,6 +12,13 @@ const LABEL_WIDTH: f32 = 108.0;
 const BROWSE_WIDTH: f32 = 96.0;
 const BUTTON_WIDTH: f32 = 112.0;
 const ROW: f32 = CONTROL_STANDARD + 4.0;
+const PATH: u64 = 16;
+const BROWSE: u64 = 17;
+const RATE: u64 = 18;
+const DEPTH: u64 = 19;
+const DITHER: u64 = 20;
+const CANCEL: u64 = 21;
+const EXPORT: u64 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExportView<'a> {
@@ -42,14 +49,13 @@ pub enum ExportAction {
 }
 
 impl Ui {
-    /// The export settings dialog; the text of the path field lives in `state`.
     pub fn export_dialog(
         &mut self,
         id: WidgetId,
         view: &ExportView,
         state: &mut ExportState,
     ) -> Option<ExportAction> {
-        let path_id = id.child(1);
+        let path_id = id.child(PATH);
         let opening = self.region(path_id).is_none();
         let content = self.begin_modal(id, "Export audio", (WIDTH, HEIGHT));
         if opening {
@@ -73,7 +79,7 @@ impl Ui {
         let mut action = None;
         let (label, control) = split_left(rows[0], LABEL_WIDTH);
         self.label(label, "File", TEXT_13, TEXT_SECONDARY, Align::Start);
-        let (field, browse) = split_right(control, BROWSE_WIDTH);
+        let (browse, field) = split_right(control, BROWSE_WIDTH);
         let field = Rect::new(
             field.x,
             field.y,
@@ -84,7 +90,7 @@ impl Ui {
         if reply.submitted && view.can_export {
             action = Some(ExportAction::Submit);
         }
-        let browse_id = id.child(2);
+        let browse_id = id.child(BROWSE);
         if self
             .action_button(browse_id, browse, "Choose\u{2026}", ButtonKind::Plain, true)
             .clicked
@@ -97,12 +103,12 @@ impl Ui {
         }
         let (label, control) = split_left(rows[2], LABEL_WIDTH);
         self.label(label, "Sample rate", TEXT_13, TEXT_SECONDARY, Align::Start);
-        if let Some(rate) = self.segmented(id.child(3), control, view.rates, view.rate) {
+        if let Some(rate) = self.segmented(id.child(RATE), control, view.rates, view.rate) {
             action = Some(ExportAction::Rate(rate));
         }
         let (label, control) = split_left(rows[3], LABEL_WIDTH);
         self.label(label, "Bit depth", TEXT_13, TEXT_SECONDARY, Align::Start);
-        if let Some(depth) = self.segmented(id.child(4), control, view.depths, view.depth) {
+        if let Some(depth) = self.segmented(id.child(DEPTH), control, view.depths, view.depth) {
             action = Some(ExportAction::Depth(depth));
         }
         let (label, control) = split_left(rows[4], LABEL_WIDTH);
@@ -113,7 +119,7 @@ impl Ui {
             148.0_f32.min(control.width),
             control.height,
         );
-        let dither = id.child(5);
+        let dither = id.child(DITHER);
         if view.dither_enabled {
             if self
                 .toggle(dither, toggle, "TPDF dither", view.dither)
@@ -141,14 +147,20 @@ impl Ui {
             SPACE_3,
         );
         if self
-            .action_button(id.child(6), cells[1], "Cancel", ButtonKind::Plain, true)
+            .action_button(
+                id.child(CANCEL),
+                cells[1],
+                "Cancel",
+                ButtonKind::Plain,
+                true,
+            )
             .clicked
         {
             action = Some(ExportAction::Cancel);
         }
         if self
             .action_button(
-                id.child(7),
+                id.child(EXPORT),
                 cells[2],
                 "Export",
                 ButtonKind::Primary,

@@ -1,0 +1,460 @@
+mod chrome_rig;
+
+use chrome_rig::{at, press, Rig};
+use purloom_ui::views::{
+    ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
+    ExportAction, ExportState, ExportView,
+};
+use purloom_ui::{ButtonKind, Event, Key, Modifiers, Ui, WidgetId};
+
+const ID: WidgetId = WidgetId::new("dialog");
+
+fn buttons() -> [ConfirmButton<'static>; 3] {
+    [
+        ConfirmButton {
+            label: "Save",
+            kind: ButtonKind::Primary,
+        },
+        ConfirmButton {
+            label: "Don't save",
+            kind: ButtonKind::Plain,
+        },
+        ConfirmButton {
+            label: "Cancel",
+            kind: ButtonKind::Plain,
+        },
+    ]
+}
+
+fn question<'a>(buttons: &'a [ConfirmButton<'static>]) -> ConfirmView<'a> {
+    ConfirmView {
+        title: "Save changes?",
+        body: "Save first?",
+        buttons,
+        default: 0,
+        cancel: 2,
+    }
+}
+
+fn ask(rig: &mut Rig, events: &[Event]) -> Option<usize> {
+    let buttons = buttons();
+    let view = question(&buttons);
+    rig.frame(events, |ui: &mut Ui| ui.confirm(ID, &view)).0
+}
+
+fn opened() -> Rig {
+    let mut rig = Rig::new();
+    assert_eq!(ask(&mut rig, &[]), None);
+    rig
+}
+
+#[test]
+fn a_question_answers_with_enter_escape_a_letter_or_a_click_outside() {
+    let mut rig = opened();
+    assert_eq!(ask(&mut rig, &[press(Key::Enter)]), Some(0));
+    for (key, expected) in [(Key::Escape, 2), (Key::S, 0), (Key::D, 1), (Key::C, 2)] {
+        let mut rig = opened();
+        assert_eq!(ask(&mut rig, &[press(key)]), Some(expected), "{key:?}");
+    }
+    let mut rig = opened();
+    assert_eq!(ask(&mut rig, &[press(Key::Q)]), None);
+    let shifted = Event::Key {
+        key: Key::D,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    };
+    assert_eq!(ask(&mut rig, &[shifted]), None);
+    let repeated = Event::Key {
+        key: Key::Enter,
+        pressed: true,
+        repeat: true,
+        modifiers: Modifiers::default(),
+    };
+    assert_eq!(ask(&mut rig, &[repeated]), None);
+    let outside = at(8.0, 8.0);
+    let modifiers = Modifiers::default();
+    ask(&mut rig, &[Event::PointerMoved(outside)]);
+    let tap = [
+        Event::PointerPressed {
+            at: outside,
+            modifiers,
+        },
+        Event::PointerReleased { at: outside },
+    ];
+    assert_eq!(ask(&mut rig, &tap), Some(2));
+}
+
+#[test]
+fn a_question_answers_with_a_click_on_each_button() {
+    for (x, expected) in [(558.0, 0), (678.0, 1), (798.0, 2)] {
+        let mut rig = opened();
+        let buttons = buttons();
+        let view = question(&buttons);
+        let chosen = rig.click(at(x, 397.0), |ui| ui.confirm(ID, &view));
+        assert_eq!(chosen, Some(expected), "{x}");
+    }
+}
+
+#[test]
+fn a_question_without_buttons_answers_nothing() {
+    let mut rig = Rig::new();
+    let view = ConfirmView {
+        title: "Nothing to press",
+        body: "No buttons",
+        buttons: &[],
+        default: 0,
+        cancel: 0,
+    };
+    for key in [Key::Enter, Key::Escape] {
+        let chosen = rig.frame(&[press(key)], |ui| ui.confirm(ID, &view)).0;
+        assert_eq!(chosen, None);
+    }
+}
+
+fn export_view(can_export: bool) -> ExportView<'static> {
+    ExportView {
+        rates: &[
+            "Current", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz",
+        ],
+        rate: 0,
+        depths: &["16-bit", "24-bit", "32-bit float"],
+        depth: 1,
+        dither: false,
+        dither_enabled: true,
+        problem: None,
+        summary: "Whole arrangement",
+        can_export,
+    }
+}
+
+fn export(
+    rig: &mut Rig,
+    view: &ExportView,
+    state: &mut ExportState,
+    events: &[Event],
+) -> Option<ExportAction> {
+    rig.frame(events, |ui| ui.export_dialog(ID, view, state)).0
+}
+
+fn export_click(
+    rig: &mut Rig,
+    view: &ExportView,
+    state: &mut ExportState,
+    x: f32,
+    y: f32,
+) -> Option<ExportAction> {
+    export(rig, view, state, &[Event::PointerMoved(at(x, y))]);
+    let modifiers = Modifiers::default();
+    let tap = [
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers,
+        },
+        Event::PointerReleased { at: at(x, y) },
+    ];
+    export(rig, view, state, &tap)
+}
+
+#[test]
+fn the_export_dialog_submits_with_enter_in_the_path_field_and_cancels_with_escape() {
+    let view = export_view(true);
+    let mut state = ExportState::default();
+    state.path.edit.set_text("/tmp/mixdown.wav");
+    let mut rig = Rig::new();
+    assert_eq!(export(&mut rig, &view, &mut state, &[]), None);
+    assert_eq!(
+        export(&mut rig, &view, &mut state, &[press(Key::Enter)]),
+        Some(ExportAction::Submit)
+    );
+    assert_eq!(
+        export(&mut rig, &view, &mut state, &[press(Key::Escape)]),
+        Some(ExportAction::Cancel)
+    );
+    let blocked = export_view(false);
+    let mut rig = Rig::new();
+    export(&mut rig, &blocked, &mut state, &[]);
+    assert_eq!(
+        export(&mut rig, &blocked, &mut state, &[press(Key::Enter)]),
+        None
+    );
+}
+
+#[test]
+fn the_export_dialog_reports_each_control_it_changes_and_never_the_current_choice() {
+    let view = export_view(true);
+    let mut state = ExportState::default();
+    let mut rig = Rig::new();
+    export(&mut rig, &view, &mut state, &[]);
+    let rows = [
+        (657.0, 308.0, Some(ExportAction::Rate(2))),
+        (474.0 + 12.0, 308.0, None),
+        (547.0, 348.0, Some(ExportAction::Depth(0))),
+        (548.0, 388.0, Some(ExportAction::Dither(true))),
+        (858.0, 500.0, Some(ExportAction::Submit)),
+        (734.0, 500.0, Some(ExportAction::Cancel)),
+    ];
+    for (x, y, expected) in rows {
+        let got = export_click(&mut rig, &view, &mut state, x, y);
+        assert_eq!(got, expected, "{x} {y}");
+    }
+    let off = ExportView {
+        dither_enabled: false,
+        ..view
+    };
+    assert_eq!(export_click(&mut rig, &off, &mut state, 548.0, 388.0), None);
+}
+
+fn entries(count: usize) -> Vec<ChooserEntry> {
+    (0..count)
+        .map(|index| ChooserEntry {
+            name: format!("entry {index}"),
+            kind: if index % 3 == 0 {
+                EntryKind::Folder
+            } else {
+                EntryKind::Audio
+            },
+            detail: "1.2 MB".to_owned(),
+        })
+        .collect()
+}
+
+struct Picker {
+    rig: Rig,
+    state: ChooserState,
+    entries: Vec<ChooserEntry>,
+    selected: Vec<usize>,
+    can_go_up: bool,
+    enabled: bool,
+    name_label: Option<&'static str>,
+}
+
+impl Picker {
+    fn new(count: usize) -> Self {
+        let mut picker = Self {
+            rig: Rig::new(),
+            state: ChooserState::default(),
+            entries: entries(count),
+            selected: Vec::new(),
+            can_go_up: true,
+            enabled: true,
+            name_label: None,
+        };
+        picker.state.path.edit.set_text("/music");
+        picker.frame(&[]);
+        picker
+    }
+
+    fn view(&self) -> ChooserView<'_> {
+        ChooserView {
+            title: "Open project",
+            hint: "Pick one",
+            entries: &self.entries,
+            selected: &self.selected,
+            can_go_up: self.can_go_up,
+            confirm: "Open",
+            confirm_enabled: self.enabled,
+            problem: None,
+            name_label: self.name_label,
+        }
+    }
+
+    fn frame(&mut self, events: &[Event]) -> Option<ChooserAction> {
+        let Self {
+            rig,
+            state,
+            entries,
+            selected,
+            can_go_up,
+            enabled,
+            name_label,
+        } = self;
+        let view = ChooserView {
+            title: "Open project",
+            hint: "Pick one",
+            entries,
+            selected,
+            can_go_up: *can_go_up,
+            confirm: "Open",
+            confirm_enabled: *enabled,
+            problem: None,
+            name_label: *name_label,
+        };
+        rig.frame(events, |ui| ui.file_chooser(ID, &view, state)).0
+    }
+
+    fn click(&mut self, x: f32, y: f32) -> Option<ChooserAction> {
+        self.frame(&[Event::PointerMoved(at(x, y))]);
+        let modifiers = Modifiers::default();
+        let tap = [
+            Event::PointerPressed {
+                at: at(x, y),
+                modifiers,
+            },
+            Event::PointerReleased { at: at(x, y) },
+        ];
+        self.frame(&tap)
+    }
+}
+
+fn row_center(index: usize) -> (f32, f32) {
+    (420.0, 194.0 + 28.0 * index as f32 + 14.0)
+}
+
+#[test]
+fn a_row_click_picks_and_a_second_click_in_time_opens() {
+    let mut picker = Picker::new(12);
+    let (x, y) = row_center(2);
+    let picked = picker.click(x, y);
+    assert!(
+        matches!(picked, Some(ChooserAction::Pick { index: 2, .. })),
+        "{picked:?}"
+    );
+    let again = picker.click(x, y);
+    assert_eq!(again, Some(ChooserAction::Open(2)));
+    let (x, y) = row_center(4);
+    assert!(matches!(
+        picker.click(x, y),
+        Some(ChooserAction::Pick { index: 4, .. })
+    ));
+}
+
+#[test]
+fn the_up_button_the_path_field_and_the_footer_report_their_actions() {
+    let mut picker = Picker::new(5);
+    assert_eq!(picker.click(324.0, 168.0), Some(ChooserAction::Up));
+    picker.can_go_up = false;
+    picker.frame(&[]);
+    assert_eq!(picker.click(324.0, 168.0), None);
+    assert_eq!(picker.click(746.0, 576.0), Some(ChooserAction::Cancel));
+    assert_eq!(picker.click(898.0, 576.0), Some(ChooserAction::Confirm));
+    picker.enabled = false;
+    picker.frame(&[]);
+    assert_eq!(picker.click(898.0, 576.0), None);
+    assert_eq!(picker.frame(&[press(Key::Enter)]), None);
+    picker.enabled = true;
+    picker.frame(&[]);
+    assert_eq!(
+        picker.frame(&[press(Key::Enter)]),
+        Some(ChooserAction::Confirm)
+    );
+    assert_eq!(
+        picker.frame(&[press(Key::Escape)]),
+        Some(ChooserAction::Cancel)
+    );
+}
+
+#[test]
+fn typing_a_path_and_pressing_enter_asks_to_go_there() {
+    let mut picker = Picker::new(3);
+    let modifiers = Modifiers::default();
+    let field = at(600.0, 168.0);
+    picker.frame(&[Event::PointerMoved(field)]);
+    let tap = [
+        Event::PointerPressed {
+            at: field,
+            modifiers,
+        },
+        Event::PointerReleased { at: field },
+    ];
+    picker.frame(&tap);
+    picker.frame(&tap);
+    picker.frame(&[Event::Text("/songs".to_owned())]);
+    let sent = picker.frame(&[press(Key::Enter)]);
+    assert_eq!(sent, Some(ChooserAction::GoTo("/songs".to_owned())));
+}
+
+#[test]
+fn a_name_field_takes_the_typing_first_and_enter_in_it_confirms() {
+    let mut picker = Picker::new(3);
+    picker.name_label = Some("Project name");
+    let mut rig = Picker::new(3);
+    rig.name_label = Some("Project name");
+    rig.rig = Rig::new();
+    assert_eq!(rig.frame(&[]), None);
+    rig.frame(&[Event::Text("Song".to_owned())]);
+    assert_eq!(rig.state.name.edit.text(), "Song");
+    assert_eq!(
+        rig.frame(&[press(Key::Enter)]),
+        Some(ChooserAction::Confirm)
+    );
+}
+
+#[test]
+fn the_wheel_scrolls_a_long_list_and_rows_follow_the_offset() {
+    let mut picker = Picker::new(200);
+    let wheel = Event::Wheel {
+        at: at(500.0, 300.0),
+        dx: 0.0,
+        dy: -3.0,
+        modifiers: Modifiers::default(),
+    };
+    picker.frame(&[Event::PointerMoved(at(500.0, 300.0))]);
+    picker.frame(&[wheel]);
+    assert!(picker.state.scroll.offset > 0.0);
+    let (x, y) = row_center(0);
+    let picked = picker.click(x, y);
+    let Some(ChooserAction::Pick { index, .. }) = picked else {
+        panic!("{picked:?}");
+    };
+    assert!(index > 0);
+}
+
+#[test]
+fn hostile_entries_and_sizes_draw_without_panicking() {
+    let nasty = ["", "a\u{202e}b", &"x".repeat(5000), "\n\t"];
+    let list: Vec<ChooserEntry> = nasty
+        .iter()
+        .map(|name| ChooserEntry {
+            name: (*name).to_owned(),
+            kind: EntryKind::Other,
+            detail: (*name).to_owned(),
+        })
+        .collect();
+    for size in [(0, 0), (1, 1), (320, 200), (640, 400), (3840, 2160)] {
+        let mut rig = Rig::sized(size);
+        let mut state = ChooserState::default();
+        let view = ChooserView {
+            title: "x",
+            hint: "y",
+            entries: &list,
+            selected: &[7, 99],
+            can_go_up: true,
+            confirm: "ok",
+            confirm_enabled: true,
+            problem: Some("bad"),
+            name_label: Some("name"),
+        };
+        for _ in 0..2 {
+            rig.frame(&[Event::PointerMoved(at(10.0, 10.0))], |ui| {
+                ui.file_chooser(ID, &view, &mut state)
+            });
+        }
+        let buttons = buttons();
+        let confirm = question(&buttons);
+        rig.frame(&[], |ui| ui.confirm(ID, &confirm));
+        let export = export_view(true);
+        let mut form = ExportState::default();
+        rig.frame(&[], |ui| ui.export_dialog(ID, &export, &mut form));
+    }
+}
+
+#[test]
+fn the_chooser_state_and_view_carry_what_the_caller_needs() {
+    let _ = ChooserState::default();
+    let view = ChooserView {
+        title: "t",
+        hint: "h",
+        entries: &[],
+        selected: &[],
+        can_go_up: false,
+        confirm: "c",
+        confirm_enabled: false,
+        problem: None,
+        name_label: None,
+    };
+    assert!(view.entries.is_empty());
+}

@@ -19,9 +19,7 @@ const SCREEN_MARGIN: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StartView<'a> {
-    /// The folder being opened in the background, if any.
     pub opening: Option<&'a str>,
-    /// `Ctrl` or `Cmd`, for the shortcut hint.
     pub primary_key: &'a str,
 }
 

@@ -84,7 +84,6 @@ pub enum Command {
         points: Vec<RibbonPoint>,
         color: Color,
     },
-    /// Filled polygon through `points` in order; fewer than three points draw nothing.
     Polygon {
         points: Vec<Point>,
         color: Color,

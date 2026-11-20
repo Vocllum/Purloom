@@ -104,7 +104,7 @@ fn the_picture_is_the_frame_the_window_draws_for_the_same_size() {
     let mut framed = open_workbench_for_snapshot(sample.path()).unwrap();
     let mut ui = Ui::new(TextSystem::bundled());
     ui.begin_frame(1_440, 800, 0.0, &[]);
-    framed.draw(&mut ui, Rect::new(0.0, 0.0, 1_440.0, 800.0), &[]);
+    framed.frame(&mut ui, Rect::new(0.0, 0.0, 1_440.0, 800.0), &[]);
     let expected = rasterize(&ui.end_frame()).unwrap().encode_png().unwrap();
     let picture = rasterize(&render_workbench(&mut shot, 1_440, 800, 1.0)).unwrap();
     assert!(picture.encode_png().unwrap() == expected);
