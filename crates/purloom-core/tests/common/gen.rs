@@ -109,6 +109,7 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::SetPresets { .. }
         | Command::SetPanel { .. }
         | Command::AddNoteClip { .. }
+        | Command::DuplicateNoteClip { .. }
         | Command::MoveNoteClip { .. }
         | Command::MoveNoteClipTo { .. }
         | Command::ResizeNoteClip { .. }
