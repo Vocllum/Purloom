@@ -383,6 +383,7 @@ fn v2_json(directory: &Path) -> String {
         module_version: 1,
         enabled: true,
         params: BTreeMap::from([(key("gain"), 0.5)]),
+        assets: Default::default(),
         def: 30,
         inner: None,
     });

@@ -8,6 +8,7 @@ rust-version.workspace = true
 purloom-audio-io = { path = "../purloom-audio-io" }
 purloom-canvas = { path = "../purloom-canvas" }
 purloom-core = { path = "../purloom-core" }
+purloom-devices = { path = "../purloom-devices" }
 purloom-engine = { path = "../purloom-engine" }
 purloom-gfx = { path = "../purloom-gfx" }
 purloom-ui = { path = "../purloom-ui" }

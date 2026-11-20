@@ -6,7 +6,7 @@ use instrument_common::{
     add_notes, frame_of, gate_events, hand_synth, note_clip, registry, set_tempo, sorted, table_of,
     Gate, RATE,
 };
-use purloom_core::{NoteId, Project, TrackId};
+use purloom_core::{Command, Note, NoteId, Project, Tick, TrackId};
 use purloom_devices::EventKind;
 use purloom_engine::{
     compile_events, compile_events_within, compile_with_event_limit, Diagnostic, DiagnosticKind,
@@ -235,6 +235,63 @@ fn overlapping_clips_both_play_and_other_tracks_stay_apart() {
     assert_eq!(table.offs.to_vec(), [(x.0, 24_000), (y.0, 36_000)]);
     let table = table_of(&studio.project, other, 48_000);
     assert_eq!(table.events.to_vec(), gate_events(z, (72, 10), 0, 24_000));
+}
+
+#[test]
+fn moved_clips_and_edited_rows_compile_on_the_new_track_with_the_same_ids() {
+    let mut studio = Studio::new();
+    let (source, destination) = (studio.track(), studio.track());
+    let clip = note_clip(&mut studio, source, 0, 480);
+    let source_clip = note_clip(&mut studio, source, 0, 480);
+    let destination_clip = note_clip(&mut studio, destination, 0, 480);
+    let ids = add_notes(&mut studio, clip, &[(0, 120, 60, 100), (240, 120, 62, 90)]);
+    let kept = add_notes(&mut studio, clip, &[(120, 120, 64, 80)])[0];
+    let left = add_notes(&mut studio, source_clip, &[(0, 120, 65, 80)])[0];
+    let right = add_notes(&mut studio, destination_clip, &[(0, 120, 67, 80)])[0];
+
+    studio.run(Command::MoveNoteClipTo {
+        id: clip,
+        track: destination,
+        start: Tick(960),
+    });
+    studio.run(Command::EditNotes {
+        clip,
+        notes: vec![
+            Note {
+                id: ids[0],
+                start: Tick(360),
+                length: Tick(240),
+                key: 72,
+                velocity: 127,
+            },
+            Note {
+                id: ids[1],
+                start: Tick(480),
+                length: Tick(120),
+                key: 74,
+                velocity: 64,
+            },
+        ],
+    });
+    let table = |track| table_of(&studio.project, track, RATE);
+    assert_eq!(
+        table(source).events.as_ref(),
+        &gate_events(left, (65, 80), 0, 3_000)
+    );
+    let expected = [
+        gate_events(right, (67, 80), 0, 3_000),
+        gate_events(kept, (64, 80), 27_000, 30_000),
+        gate_events(ids[0], (72, 127), 33_000, 36_000),
+    ]
+    .concat();
+    assert_eq!(table(destination).events.as_ref(), &expected);
+    assert!(studio
+        .project
+        .note_clip(clip)
+        .unwrap()
+        .notes()
+        .iter()
+        .any(|row| row.id == ids[1]));
 }
 
 #[test]

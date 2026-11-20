@@ -7,8 +7,8 @@ use std::time::Duration;
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project};
 use purloom_engine::{
-    audible_errors, compile, prepare_assets, Clock, Compiled, ModuleRegistry, MonotonicClock,
-    Preference,
+    audible_errors, compile, prepare_assets, Clock, Compiled, DiagnosticKind, ModuleRegistry,
+    MonotonicClock, Preference,
 };
 
 use crate::audio::{
@@ -125,12 +125,24 @@ pub struct PlayLimits<'a> {
 
 /// Plays until the limit is reached (exit 0) or the session cannot play any more (exit 1).
 pub fn run_play(
+    session: Session,
+    clock: &dyn Clock,
+    limits: &PlayLimits<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    pause: &mut dyn FnMut(),
+) -> u8 {
+    run_play_with_notices(session, clock, limits, out, err, pause, Vec::new)
+}
+
+fn run_play_with_notices(
     mut session: Session,
     clock: &dyn Clock,
     limits: &PlayLimits<'_>,
     out: &mut dyn Write,
     err: &mut dyn Write,
     pause: &mut dyn FnMut(),
+    mut compile_notices: impl FnMut() -> Vec<String>,
 ) -> u8 {
     let _ = session.play();
     let mut printed = 0_u64;
@@ -143,6 +155,9 @@ pub fn run_play(
             .unwrap_or(usize::MAX)
             .min(status.notices.len());
         for notice in &status.notices[status.notices.len() - fresh..] {
+            let _ = writeln!(err, "notice: {notice}");
+        }
+        for notice in compile_notices() {
             let _ = writeln!(err, "notice: {notice}");
         }
         printed = status.notices_total;
@@ -185,21 +200,17 @@ fn finished(status: &SessionStatus, elapsed_ns: u64, limits: &PlayLimits<'_>) ->
 struct Extent {
     rate: u32,
     frames: i64,
+    notices: Vec<String>,
 }
 
-pub(crate) fn compile_project(
+fn compile_audio(
     project: &Project,
     store: &mut AssetStore,
     registry: &ModuleRegistry,
     rate: u32,
-) -> Result<(Compiled, Vec<String>), String> {
+) -> Result<Compiled, String> {
     prepare_assets(project, store, rate).map_err(|error| error.to_string())?;
-    let compiled = compile(project, store, registry, rate).map_err(|error| error.to_string())?;
-    let audible = audible_errors(project, &compiled.diagnostics)
-        .into_iter()
-        .map(|diagnostic| describe(project, diagnostic))
-        .collect();
-    Ok((compiled, audible))
+    compile(project, store, registry, rate).map_err(|error| error.to_string())
 }
 
 fn play_compile(
@@ -211,9 +222,19 @@ fn play_compile(
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
     Box::new(move |rate| {
-        let (compiled, audible) = compile_project(&project, &mut store, &registry, rate)?;
-        if !audible.is_empty() {
-            return Err(audible.join("; "));
+        let compiled = compile_audio(&project, &mut store, &registry, rate)?;
+        let (mut errors, mut notices) = (Vec::new(), Vec::new());
+        for diagnostic in audible_errors(&project, &compiled.diagnostics) {
+            let message = describe(&project, diagnostic);
+            if matches!(diagnostic.kind, DiagnosticKind::SampleUnavailable { .. }) {
+                notices.push(message);
+            } else {
+                errors.push(message);
+            }
+        }
+        if !errors.is_empty() {
+            errors.extend(notices);
+            return Err(errors.join("; "));
         }
         if needs_content && compiled.content_end <= 0 {
             return Err(NOTHING_TO_PLAY.to_owned());
@@ -222,6 +243,7 @@ fn play_compile(
         *extent.lock().unwrap_or_else(PoisonError::into_inner) = Some(Extent {
             rate,
             frames: compiled.content_end.saturating_add(tail),
+            notices,
         });
         Ok(compiled.plan.into())
     })
@@ -336,5 +358,12 @@ pub fn play_project(
         seconds: args.seconds,
         end_frame: &end_frame,
     };
-    run_play(session, &*clock, &limits, out, err, pause)
+    let notices = || {
+        extent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .map_or_else(Vec::new, |known| std::mem::take(&mut known.notices))
+    };
+    run_play_with_notices(session, &*clock, &limits, out, err, pause, notices)
 }

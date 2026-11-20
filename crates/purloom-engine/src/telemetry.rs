@@ -151,14 +151,14 @@ impl Telemetry {
         self.events.swap(0, Ordering::Relaxed)
     }
 
-    /// True while a seek the audio thread has taken waits for a de-click ramp to end.
+    /// True until the callback publishes the result of a seek it has taken.
     pub fn seek_pending(&self) -> bool {
         self.seek_pending.load(Ordering::Acquire)
     }
 
     /// Transport requests the audio thread has taken from the queue.
     pub fn transport_requests(&self) -> u64 {
-        self.transport_requests.load(Ordering::Relaxed)
+        self.transport_requests.load(Ordering::Acquire)
     }
 
     /// Requests absorbed by a later request of the same kind before they could act.

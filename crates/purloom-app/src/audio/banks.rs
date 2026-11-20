@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
-use purloom_engine::{LiveHandle, PlanBus, RenderPlan};
+use purloom_engine::{BusMix, LauncherReport, LauncherState, LiveHandle, PlanBus, RenderPlan};
 
-pub(super) type Fixes = Vec<(u64, [f32; 2])>;
+pub(super) type MixUpdates = Vec<(u64, BusMix)>;
 
-pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> Vec<(u64, [f32; 2])> + Send>;
+pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> MixUpdates + Send>;
 
 pub struct Built {
     pub plan: RenderPlan,
@@ -20,7 +21,7 @@ impl From<RenderPlan> for Built {
 pub(super) struct Accepted {
     pub(super) plan: RenderPlan,
     pub(super) banks: Banks,
-    pub(super) fixes: Fixes,
+    pub(super) fixes: MixUpdates,
 }
 
 impl Accepted {
@@ -44,8 +45,10 @@ fn points_of(bus: &PlanBus) -> Option<[bool; 2]> {
 
 pub(super) struct Banks {
     buses: BTreeSet<u64>,
+    note_inputs: BTreeSet<u64>,
     handles: BTreeMap<u64, LiveHandle>,
     lanes: BTreeMap<u64, [bool; 2]>,
+    launcher: BTreeMap<u64, Arc<LauncherReport>>,
     retiring: VecDeque<(u64, BTreeMap<u64, LiveHandle>)>,
     sent: u64,
 }
@@ -56,8 +59,23 @@ impl Banks {
         let lanes = |bus: &PlanBus| Some((bus.id, points_of(bus)?));
         Self {
             buses: plan.buses().iter().map(|bus| bus.id).collect(),
+            note_inputs: plan
+                .buses()
+                .iter()
+                .filter(|bus| {
+                    bus.graph
+                        .as_ref()
+                        .is_some_and(|graph| graph.accepts_notes())
+                })
+                .map(|bus| bus.id)
+                .collect(),
             handles: plan.buses().iter().filter_map(handle).collect(),
             lanes: plan.buses().iter().filter_map(lanes).collect(),
+            launcher: plan
+                .buses()
+                .iter()
+                .filter_map(|bus| Some((bus.id, Arc::clone(bus.launcher_report()?))))
+                .collect(),
             retiring: VecDeque::new(),
             sent: 0,
         }
@@ -65,6 +83,16 @@ impl Banks {
 
     pub(super) fn has_bus(&self, bus: u64) -> bool {
         self.buses.contains(&bus)
+    }
+
+    pub(super) fn launcher_state(&self, bus: u64) -> LauncherState {
+        self.launcher
+            .get(&bus)
+            .map_or_else(LauncherState::default, |report| report.state())
+    }
+
+    pub(super) fn accepts_notes(&self, bus: u64) -> bool {
+        self.note_inputs.contains(&bus)
     }
 
     pub(super) fn handle(&self, bus: u64) -> Option<&LiveHandle> {
@@ -115,7 +143,9 @@ impl Banks {
     pub(super) fn replace(&mut self, next: Self, in_flight: usize) {
         let swap = self.sent();
         self.buses = next.buses;
+        self.note_inputs = next.note_inputs;
         self.lanes = next.lanes;
+        self.launcher = next.launcher;
         let old = std::mem::replace(&mut self.handles, next.handles);
         self.retiring.push_back((swap, old));
         self.reap(in_flight);
@@ -140,8 +170,10 @@ mod tests {
     fn empty() -> Banks {
         Banks {
             buses: BTreeSet::new(),
+            note_inputs: BTreeSet::new(),
             handles: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            launcher: BTreeMap::new(),
             retiring: VecDeque::new(),
             sent: 0,
         }

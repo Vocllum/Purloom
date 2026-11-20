@@ -91,8 +91,9 @@ fn the_suite_entry_points_have_the_contract_signatures() {
 fn the_suite_types_have_the_contract_fields() {
     let key = ParamKey::new("k").unwrap();
     let kind = ModuleKind::new(SUITE_KIND).unwrap();
-    let Device { id, kind: device_kind, module_version, enabled, params, def, inner } =
-        Device { id: DeviceId(1), kind: kind.clone(), module_version: 1, enabled: true, params: BTreeMap::new(), def: 0, inner: Some(Box::default()) };
+    let Device { id, kind: device_kind, module_version, enabled, params, assets, def, inner } =
+        Device { id: DeviceId(1), kind: kind.clone(), module_version: 1, enabled: true, params: BTreeMap::new(), assets: BTreeMap::new(), def: 0, inner: Some(Box::default()) };
+    let _: BTreeMap<ParamKey, purloom_core::AssetId> = assets;
     let _: DeviceFields = (id, device_kind, module_version, enabled, params, def, inner);
     let Suite { name, nodes, wires, ports, exposed, panels, presets, origin } = Suite::default();
     let _: SuiteFields = (name, nodes, wires, ports, exposed, panels, presets, origin);

@@ -9,8 +9,8 @@ use crate::model::{
 use crate::notes::{check_project_note_counts, validate_note_clips};
 use crate::suite_index::{device_entries, nested_count, Place};
 use crate::{
-    validate_track_name, Error, InvariantViolation, Project, Result, MAX_ASSETS, MAX_ASSET_RATES,
-    MAX_CLIPS, MAX_NODES_PER_PROJECT, MAX_TRACKS,
+    validate_track_name, Error, InvariantViolation, LauncherClip, Project, Result, MAX_ASSETS,
+    MAX_ASSET_RATES, MAX_CLIPS, MAX_LAUNCHER_SLOTS, MAX_NODES_PER_PROJECT, MAX_TRACKS,
 };
 
 pub(crate) fn check_ids(ids: impl Iterator<Item = u64>, next_id: u64) -> Result<()> {
@@ -43,6 +43,9 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         MAX_CLIPS,
         InvariantViolation::ClipCount,
     )?;
+    if project.launcher_slots().len() > MAX_LAUNCHER_SLOTS {
+        return Err(Error::LimitExceeded("launcher slots"));
+    }
     check_project_note_counts(project)?;
     check_project_lane_counts(project)?;
     let mut entries = Vec::new();
@@ -61,7 +64,13 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         .chain(project.note_clips.values().flat_map(|clip| {
             std::iter::once(clip.id.0).chain(clip.notes.iter().map(|note| note.id.0))
         }))
-        .chain(project.lanes.values().map(|lane| lane.id.0));
+        .chain(project.lanes.values().map(|lane| lane.id.0))
+        .chain(
+            project
+                .launcher_slots()
+                .values()
+                .flat_map(LauncherClip::ids),
+        );
     check_ids(ids, project.next_id)?;
     if nested_count(&entries) > MAX_NODES_PER_PROJECT {
         return Err(Error::LimitExceeded("nodes per project"));
@@ -80,6 +89,10 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
     for track in &project.tracks {
         validate_track_name(&track.name)?;
         validate_track_contents(track)?;
+        track
+            .devices
+            .iter()
+            .try_for_each(|device| project.validate_device_assets(device))?;
     }
     let mut views = RateViews::default();
     for clip in project.clips.values() {
@@ -90,6 +103,9 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
         });
     }
     validate_note_clips(project)?;
+    for (&slot, clip) in project.launcher_slots() {
+        project.validate_launcher_clip(slot, clip)?;
+    }
     validate_lanes(project)
 }
 

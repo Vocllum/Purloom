@@ -334,6 +334,7 @@ impl Lifecycle {
                 self.imports -= 1;
                 vec![Act::CommitImport { outcomes, folder }]
             }
+            Done::SuiteSaved { .. } | Done::SuiteLoaded { .. } => Vec::new(),
         }
     }
 

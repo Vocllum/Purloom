@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use crate::suite::{IdMode, Suite, SuiteInit, SUITE_KIND};
 use crate::suite_check::{check_blobs, validate_device_full, validate_name, validate_suite};
 use crate::suite_dto::{build_suite, prune_suite, suite_dto, SuiteDto};
 use crate::{
-    tree_cost, Device, DeviceId, Error, InvariantViolation, ModuleKind, ParamKey, Result,
+    tree_cost, Device, DeviceId, Error, InvariantViolation, ModuleKind, ParamKey, Project, Result,
     MAX_NODES_PER_PROJECT, MAX_SUITE_FILE_BYTES, MAX_SUITE_RENAMES,
 };
 
@@ -37,6 +37,39 @@ pub struct SuiteDef {
     pub name: String,
     pub suite: SuiteInit,
     pub renames: Vec<Rename>,
+}
+
+impl Project {
+    pub fn capture_suite(&self, source: DeviceId) -> Result<SuiteDef> {
+        let device = self.device(source).ok_or(Error::MissingDevice(source))?;
+        let mut suite = self.suite(source)?.clone();
+        prepare_user_suite(&mut suite);
+        Ok(SuiteDef {
+            kind: SUITE_KIND.to_owned(),
+            suite_version: device.module_version,
+            name: suite.name.clone(),
+            suite: SuiteInit(suite),
+            renames: Vec::new(),
+        })
+    }
+}
+
+fn prepare_user_suite(suite: &mut Suite) {
+    suite.origin = None;
+    let used: BTreeSet<_> = suite.nodes.iter().map(|node| node.def).collect();
+    let mut next = 1;
+    for node in &mut suite.nodes {
+        if node.def == 0 {
+            while used.contains(&next) {
+                next += 1;
+            }
+            node.def = next;
+            next += 1;
+        }
+        if let Some(inner) = node.inner.as_deref_mut() {
+            prepare_user_suite(inner);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +139,11 @@ fn validate_def(def: &SuiteDef) -> Result<()> {
     }
     let suite = &def.suite.0;
     validate_suite(suite, 1)?;
+    if suite.nodes.iter().any(Device::has_asset_bindings) {
+        return Err(Error::LimitExceeded(
+            "project asset bindings in a standalone suite",
+        ));
+    }
     check_blobs(suite)?;
     if count_nodes(suite) > MAX_NODES_PER_PROJECT {
         return Err(Error::LimitExceeded("nodes per project"));
@@ -125,6 +163,7 @@ fn validate_def(def: &SuiteDef) -> Result<()> {
         module_version: def.suite_version,
         enabled: true,
         params: BTreeMap::new(),
+        assets: BTreeMap::new(),
         def: 0,
         inner: Some(Box::new(inner)),
     })
@@ -254,6 +293,7 @@ pub fn save_suite(def: &SuiteDef, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Command, TrackId};
 
     fn sorted(keys: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
         let mut keys: Vec<String> = keys.into_iter().map(Into::into).collect();
@@ -282,5 +322,51 @@ mod tests {
         let value = serde_json::to_value(SuiteFile::from_def(&def)).unwrap();
         assert_eq!(keys_of(&value), sorted(FILE_KEYS));
         assert_eq!(keys_of(&value["renames"][0]), sorted(RENAME_KEYS));
+    }
+
+    #[test]
+    fn capture_assigns_definition_ids_without_narrowing_project_ids() {
+        let mut project = Project {
+            next_id: u64::from(u32::MAX) + 1,
+            ..Project::new()
+        };
+        let track = TrackId(project.next_id());
+        project
+            .apply(Command::AddTrack {
+                name: "Keys".to_owned(),
+            })
+            .unwrap();
+        let owner = DeviceId(project.next_id());
+        let suite_kind = ModuleKind::new(SUITE_KIND).unwrap();
+        let leaf_kind = ModuleKind::new("purloom.vca").unwrap();
+        project
+            .apply(Command::AddSuiteDevice {
+                track,
+                position: 0,
+                kind: suite_kind,
+                module_version: 1,
+                params: BTreeMap::new(),
+                inner: SuiteInit(Suite::default()),
+            })
+            .unwrap();
+        let leaf_command = Command::AddNode {
+            owner,
+            kind: leaf_kind,
+            module_version: 1,
+            params: BTreeMap::new(),
+            inner: None,
+        };
+        let existing = DeviceId(project.next_id());
+        project.apply(leaf_command.clone()).unwrap();
+        project.device_mut(existing).unwrap().def = 1;
+        let leaf = DeviceId(project.next_id());
+        project.apply(leaf_command).unwrap();
+        assert_eq!(project.device(leaf).unwrap().def, 0);
+        let captured = project.capture_suite(owner).unwrap();
+        assert_eq!(captured.suite.0.nodes[0].def, 1);
+        assert_eq!(captured.suite.0.nodes[1].def, 2);
+        assert_eq!(captured.suite.0.nodes[1].id, leaf);
+        validate_def(&captured).unwrap();
+        assert_eq!(project.device(leaf).unwrap().def, 0);
     }
 }

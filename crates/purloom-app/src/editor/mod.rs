@@ -48,7 +48,7 @@ pub struct Applied {
 }
 
 impl Applied {
-    fn failed(error: &dyn Display) -> Self {
+    pub(crate) fn failed(error: &dyn Display) -> Self {
         let message = Some(display_text(&error.to_string()));
         Self {
             message,

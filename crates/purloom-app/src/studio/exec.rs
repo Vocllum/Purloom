@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use purloom_audio_io::Error as AudioError;
-use purloom_core::Project;
+use purloom_core::{DeviceId, Project};
 
 use super::{Act, Input, NoticeKind, Request, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
 use crate::export_job::ExportProgress;
 use crate::lifecycle::{
     create_project, import_error_text, project_file, Choice, Done, Generation, ImportOutcome, Job,
-    LifecycleError, ProjectWorker,
+    LifecycleError, ProjectWorker, SuiteFile, SuiteInsertTarget,
 };
 
 const WORKER_STOPPED: &str = "the project worker is not running";
@@ -40,11 +40,12 @@ pub struct Jobs {
     pub saving: bool,
     pub opening: bool,
     pub importing: u32,
+    pub suite_files: usize,
     pub asking: bool,
     pub export: Option<ExportProgress>,
 }
 
-enum Flight {
+pub(super) enum Flight {
     Save {
         generation: Generation,
         edits: u64,
@@ -57,6 +58,8 @@ enum Flight {
         folder: PathBuf,
         files: Vec<PathBuf>,
     },
+    SuiteSave(SuiteFile<DeviceId>),
+    SuiteLoad(SuiteFile<SuiteInsertTarget>),
 }
 
 impl Flight {
@@ -82,6 +85,8 @@ impl Flight {
                     generation: other, ..
                 },
             ) => generation == other,
+            (Self::SuiteSave(file), Done::SuiteSaved { file: other, .. }) => file == other,
+            (Self::SuiteLoad(file), Done::SuiteLoaded { file: other, .. }) => file == other,
             _ => false,
         }
     }
@@ -113,6 +118,14 @@ impl Flight {
                     outcomes: outcomes.collect(),
                 }
             }
+            Self::SuiteSave(file) => Done::SuiteSaved {
+                file,
+                result: Err(WORKER_STOPPED.to_owned()),
+            },
+            Self::SuiteLoad(file) => Done::SuiteLoaded {
+                file,
+                result: Err(WORKER_STOPPED.to_owned()),
+            },
         }
     }
 }
@@ -145,7 +158,7 @@ impl Exec {
         }
     }
 
-    fn dispatch(&mut self, job: Job, flight: Flight) -> Vec<Input> {
+    pub(super) fn dispatch(&mut self, job: Job, flight: Flight) -> Vec<Input> {
         let dead = self
             .worker
             .as_ref()
@@ -226,6 +239,10 @@ impl Studio {
                 .iter()
                 .any(|flight| matches!(flight, Flight::Open { .. })),
             importing: u32::try_from(importing).unwrap_or(u32::MAX),
+            suite_files: flights
+                .iter()
+                .filter(|flight| matches!(flight, Flight::SuiteSave(_) | Flight::SuiteLoad(_)))
+                .count(),
             asking: self.question().is_some(),
             export: self.export_progress(),
         }
@@ -282,7 +299,7 @@ impl Studio {
         }
     }
 
-    fn feed(&mut self, input: Input) -> Applied {
+    pub(super) fn feed(&mut self, input: Input) -> Applied {
         let acts = self.step(input);
         Applied {
             message: self.execute(acts),
@@ -292,6 +309,19 @@ impl Studio {
 
     fn step(&mut self, input: Input) -> Vec<Act> {
         let input = match input {
+            Input::Done(Done::SuiteSaved { file, result }) => {
+                self.events.push(StudioEvent::SuiteSaveFinished {
+                    generation: file.generation,
+                    path: file.path,
+                    source: file.target,
+                    result,
+                });
+                return Vec::new();
+            }
+            Input::Done(Done::SuiteLoaded { file, result }) => {
+                self.finish_suite_insert(file, result);
+                return Vec::new();
+            }
             Input::Done(Done::Opened { generation, result }) => {
                 let opened = self.exec.opened_at.take_if(|(at, _)| *at == generation);
                 let moved = opened.is_some_and(|(_, edits)| edits != self.lifecycle.edits());
@@ -345,6 +375,7 @@ impl Studio {
             Act::Ask(_) => Vec::new(),
             Act::Exit => {
                 self.stop_export();
+                self.set_midi_arm(None);
                 self.exec.exit = true;
                 self.exec.held.clear();
                 Vec::new()

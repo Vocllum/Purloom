@@ -4,10 +4,11 @@ use std::ops::Range;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::LaneTable;
+use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::LiveConfig;
 use crate::plan::{check_target, LaneSlot, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
 use crate::processor::{Command, LoopRange, Retired};
-use crate::{EventTable, PlanBus, Processor, RenderPlan};
+use crate::{BusMix, EventTable, PlanBus, Processor, RenderPlan};
 
 pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
 
@@ -45,6 +46,7 @@ pub enum EngineError {
     LoopRange,
     BusInvalid,
     BusTarget,
+    BusMix,
 }
 
 impl fmt::Display for EngineError {
@@ -62,6 +64,7 @@ impl fmt::Display for EngineError {
                 "a bus must agree with its clips and carry finite multipliers that are not negative"
             }
             Self::BusTarget => "bus multipliers must be finite and not negative",
+            Self::BusMix => "bus gain must be finite and not negative and pan between -1 and 1",
         })
     }
 }
@@ -114,6 +117,14 @@ impl Engine {
             return Err(EngineError::Seek);
         }
         self.send(Command::Seek(frame))
+    }
+
+    pub fn launcher(
+        &mut self,
+        action: LauncherAction,
+        timing: LaunchTiming,
+    ) -> Result<(), EngineError> {
+        self.send(Command::Launcher(action, timing))
     }
 
     pub fn arm(&mut self, bus: Option<u64>) -> Result<(), EngineError> {
@@ -173,6 +184,13 @@ impl Engine {
     pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
         check_target(target).map_err(|_| EngineError::BusTarget)?;
         self.send(Command::BusTarget { id: bus, target })
+    }
+
+    pub fn set_bus_mix(&mut self, bus: u64, mix: BusMix) -> Result<(), EngineError> {
+        if !mix.is_valid() {
+            return Err(EngineError::BusMix);
+        }
+        self.send(Command::BusMix { id: bus, mix })
     }
 
     /// Drops plans, buses and tables the audio thread has replaced and returns how many were collected.

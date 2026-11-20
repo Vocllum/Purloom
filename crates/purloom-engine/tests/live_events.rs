@@ -493,3 +493,114 @@ fn a_table_swapped_into_one_of_two_buses_leaves_the_other_bus_alone() {
         }
     }
 }
+
+#[test]
+fn launcher_quantization_and_plan_replacement_at_loop_wrap_do_not_touch_the_heap() {
+    use purloom_core::{LauncherSlot, Tick};
+    use purloom_engine::{compile_live, LaunchTiming, LauncherAction, LauncherSource};
+
+    let (mut piece, rate) = (piece(), 48_000);
+    let slot = LauncherSlot {
+        track: piece.track,
+        scene: 9,
+    };
+    piece.studio.run(Command::MoveNoteClip {
+        id: piece.clip,
+        start: Tick(8_000),
+    });
+    piece.studio.run(Command::CopyToLauncher {
+        clip: piece.clip,
+        slot,
+    });
+    let mut store = piece.studio.store(BUDGET);
+    let first = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(first.buses()[0].launcher_report().unwrap());
+    let (mut engine, mut processor) = Engine::new(EngineConfig::new(rate), first).unwrap();
+    engine.set_loop(Some(64..1_024)).unwrap();
+    engine.seek(900).unwrap();
+    engine.play().unwrap();
+    engine
+        .launcher(LauncherAction::Scene(9), LaunchTiming::NextBar)
+        .unwrap();
+    let mut out = [0.0; 2 * 512];
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert!(out[..124 * 2].iter().all(|sample| *sample == 0.0));
+    assert!(out[124 * 2..].iter().any(|sample| *sample != 0.0));
+    assert_eq!(report.state().source, LauncherSource::Clip(9));
+
+    let replacement = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(replacement.buses()[0].launcher_report().unwrap());
+    engine.swap_plan(replacement).unwrap();
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert_eq!(report.state().source, LauncherSource::Clip(9));
+    assert_eq!(engine.collect_retired(), 1);
+
+    piece.studio.run(Command::ClearLauncherSlot { slot });
+    let replacement = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(replacement.buses()[0].launcher_report().unwrap());
+    engine.swap_plan(replacement).unwrap();
+    assert_eq!(heap_events_during(|| processor.process(&mut out)), 0);
+    assert_eq!(report.state().source, LauncherSource::Stopped);
+    assert_eq!(engine.collect_retired(), 1);
+}
+
+#[test]
+fn launcher_start_is_atomic_and_uses_the_plan_queued_before_its_first_frame() {
+    use purloom_core::LauncherSlot;
+    use purloom_engine::{compile_live, LauncherAction, LauncherSource, TRANSPORT_QUEUE_CAPACITY};
+
+    let (mut piece, rate) = (piece(), 48_000);
+    let slot = LauncherSlot {
+        track: piece.track,
+        scene: 9,
+    };
+    piece.studio.run(Command::CopyToLauncher {
+        clip: piece.clip,
+        slot,
+    });
+    let mut store = piece.studio.store(BUDGET);
+    let plan = compile_live(&piece.studio.project, &mut store, &registry(), rate)
+        .unwrap()
+        .plan;
+    let report = Arc::clone(plan.buses()[0].launcher_report().unwrap());
+    let (mut control, mut pump) = host_pair(
+        EngineConfig::new(rate),
+        PumpConfig::new(DeviceFormat::F32, 2),
+        RenderPlan::empty(),
+        Arc::new(ManualClock::new(0)),
+    )
+    .unwrap();
+    let telemetry = control.telemetry();
+    let scene = LauncherAction::Scene(slot.scene);
+    let cue = 100_000;
+    let mut out = [0.0_f32; 2 * 512];
+    for _ in 0..TRANSPORT_QUEUE_CAPACITY {
+        control.stop().unwrap();
+    }
+    assert_eq!(control.launch_from(cue, scene), Err(EngineError::QueueFull));
+    assert!(!control.seek_unapplied());
+    assert_eq!(heap_events_during(|| pump.render(&mut out)), 0);
+    assert_eq!(telemetry.position(), 0);
+    assert!(!telemetry.is_playing());
+
+    control.play().unwrap();
+    pump.render(&mut out);
+    control.swap_plan(plan).unwrap();
+    control.launch_from(cue, scene).unwrap();
+    let (down, up) = out.split_at_mut(2 * 480);
+    assert_eq!(heap_events_during(|| pump.render(down)), 0);
+    assert_eq!(report.state().source, LauncherSource::Arranger);
+    assert!(control.seek_unapplied());
+    assert_eq!(heap_events_during(|| pump.render(up)), 0);
+    assert_eq!(report.state().source, LauncherSource::Clip(slot.scene));
+    assert!(!control.seek_unapplied());
+    assert!(telemetry.is_playing());
+    assert_eq!(telemetry.position(), cue + 32);
+    assert!(up.iter().any(|sample| *sample != 0.0));
+}

@@ -80,3 +80,86 @@ fn a_batch_unions_clips_and_lists_created_ids_in_order_and_rolls_back_whole() {
     let missing = Command::Batch(vec![clip_on(1, 0, 10), add(99, &one)]);
     assert_eq!(w.fails(missing), "MissingNoteClip(ClipId(99))");
 }
+
+#[test]
+fn cross_track_moves_and_legacy_moves_share_one_grouped_inverse() {
+    let (mut w, clip) = seeded();
+    let track = w.project.add_track("Destination").unwrap();
+    let before = w.project.snapshot();
+    let move_to = Command::MoveNoteClipTo {
+        id: clip,
+        track,
+        start: Tick(120),
+    };
+    let expected = changes(&[clip.0], &[]);
+    w.roundtrip(move_to, expected.clone());
+    assert_eq!(shape(&w.project, clip.0), (track.0, 120, 1920, S0.len()));
+    assert_eq!(rows(&w.project, clip), S0);
+    w.history.undo(&mut w.project).unwrap();
+
+    w.history.begin_group().unwrap();
+    assert_eq!(
+        w.run(Command::MoveNoteClipTo {
+            id: clip,
+            track,
+            start: Tick(0),
+        }),
+        expected
+    );
+    assert_eq!(w.run(mv(clip.0, 480)), expected);
+    assert!(w.run(mv(clip.0, 480)).is_empty());
+    w.history.end_group().unwrap();
+    let after = w.project.snapshot();
+    assert_eq!(shape(&after, clip.0), (track.0, 480, 1920, S0.len()));
+    assert_eq!(
+        w.history.undo_changes(&mut w.project).unwrap(),
+        Some(expected.clone())
+    );
+    assert_eq!(w.project, before);
+    assert_eq!(
+        w.history.redo_changes(&mut w.project).unwrap(),
+        Some(expected)
+    );
+    assert_eq!(w.project, after);
+}
+
+#[test]
+fn editing_selected_rows_preserves_ids_and_reorders_by_start_and_id() {
+    let (mut w, clip) = seeded();
+    let notes = vec![
+        Note {
+            id: NoteId(7),
+            start: Tick(1_920),
+            length: Tick(20),
+            key: 80,
+            velocity: 0,
+        },
+        Note {
+            id: NoteId(5),
+            start: Tick(0),
+            length: Tick(50),
+            key: 127,
+            velocity: 127,
+        },
+    ];
+    let command = Command::EditNotes { clip, notes };
+    w.roundtrip(command.clone(), changes(&[clip.0], &[]));
+    let expected = [
+        S0[0],
+        (5, 0, 50, 127, 127),
+        S0[1],
+        S0[3],
+        S0[5],
+        (7, 1_920, 20, 80, 0),
+    ];
+    assert_eq!(rows(&w.project, clip), expected);
+    assert_eq!(w.project.next_id(), 9);
+    w.roundtrip(command, ChangeSet::default());
+    w.roundtrip(
+        Command::EditNotes {
+            clip,
+            notes: Vec::new(),
+        },
+        ChangeSet::default(),
+    );
+}

@@ -6,9 +6,10 @@ mod tables;
 mod time_map;
 mod transport;
 
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
+pub use purloom_engine::{LaunchTiming, LauncherAction, LauncherSource, LauncherState};
 
-use crate::audio::SessionState;
+use crate::audio::{MidiRouting, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
@@ -78,5 +79,18 @@ pub trait PlaybackPort {
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
+    fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
+        Err("the playback port does not support the launcher".to_owned())
+    }
+    fn launch_from(&mut self, _action: LauncherAction, _tick: Tick) -> Result<(), String> {
+        Err("the playback port does not support the launcher".to_owned())
+    }
+    fn launcher_state(&self, _track: TrackId) -> LauncherState {
+        LauncherState::default()
+    }
     fn restart(&mut self) {}
+    fn arm_midi(&mut self, _track: Option<TrackId>) {}
+    fn midi_routing(&self) -> MidiRouting {
+        MidiRouting::Unavailable
+    }
 }

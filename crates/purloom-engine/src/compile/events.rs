@@ -1,4 +1,4 @@
-use purloom_core::{Project, RateMap, Tick, TrackId};
+use purloom_core::{NoteClip, Project, RateMap, Tick, TrackId};
 use purloom_devices::EventKind;
 
 use crate::arm::LIVE_NOTE_BIT;
@@ -26,7 +26,24 @@ pub fn compile_events_within(
     track: TrackId,
     limit: usize,
 ) -> (EventTable, bool) {
-    let mut gates = gates(project, rates, track);
+    let mut gates = Vec::new();
+    for clip in project.track_note_clips(track) {
+        extend_gates(&mut gates, rates, clip);
+    }
+    event_table(gates, limit)
+}
+
+pub(super) fn compile_launcher_notes(
+    clip: &NoteClip,
+    rates: &RateMap,
+    limit: usize,
+) -> (EventTable, bool) {
+    let mut gates = Vec::with_capacity(clip.notes().len());
+    extend_gates(&mut gates, rates, clip);
+    event_table(gates, limit)
+}
+
+fn event_table(mut gates: Vec<Gate>, limit: usize) -> (EventTable, bool) {
     let cut = gates.len() > limit / 2;
     if cut {
         gates.sort_unstable_by_key(|gate| (gate.on, gate.note));
@@ -60,30 +77,26 @@ pub fn compile_events_within(
     (table, cut)
 }
 
-fn gates(project: &Project, rates: &RateMap, track: TrackId) -> Vec<Gate> {
-    let mut gates = Vec::new();
-    for clip in project.track_note_clips(track) {
-        let clip_end = clip.start.0.saturating_add(clip.length.0);
-        let inside = clip
-            .notes()
-            .iter()
-            .take_while(|note| note.start.0 < clip.length.0);
-        for note in inside.filter(|note| note.id.0 & LIVE_NOTE_BIT == 0) {
-            let start = clip.start.0.saturating_add(note.start.0);
-            let stop = start.saturating_add(note.length.0).min(clip_end);
-            let on = rates.frame_at(Tick(start));
-            if on >= MAX_PLAN_FRAMES {
-                continue;
-            }
-            let off = rates.frame_at(Tick(stop)).clamp(on + 1, MAX_PLAN_FRAMES);
-            gates.push(Gate {
-                on,
-                off,
-                note: note.id.0,
-                key: note.key,
-                velocity: f32::from(note.velocity) / 127.0,
-            });
+fn extend_gates(gates: &mut Vec<Gate>, rates: &RateMap, clip: &NoteClip) {
+    let clip_end = clip.start.0.saturating_add(clip.length.0);
+    let inside = clip
+        .notes()
+        .iter()
+        .take_while(|note| note.start.0 < clip.length.0);
+    for note in inside.filter(|note| note.id.0 & LIVE_NOTE_BIT == 0) {
+        let start = clip.start.0.saturating_add(note.start.0);
+        let stop = start.saturating_add(note.length.0).min(clip_end);
+        let on = rates.frame_at(Tick(start));
+        if on >= MAX_PLAN_FRAMES {
+            continue;
         }
+        let off = rates.frame_at(Tick(stop)).clamp(on + 1, MAX_PLAN_FRAMES);
+        gates.push(Gate {
+            on,
+            off,
+            note: note.id.0,
+            key: note.key,
+            velocity: f32::from(note.velocity) / 127.0,
+        });
     }
-    gates
 }

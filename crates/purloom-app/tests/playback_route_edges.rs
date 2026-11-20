@@ -122,6 +122,57 @@ fn a_solo_set_during_a_compile_silences_the_other_track_when_the_plan_lands() {
 }
 
 #[test]
+fn a_stale_lane_plan_receives_manual_mix_edits_on_both_sides_of_accept() {
+    let Fixture {
+        mut scene,
+        track,
+        device,
+    } = fixture("edge-lane-mix");
+    let mix = TrackMix {
+        gain: 0.0,
+        ..scene.project.tracks()[0].mix
+    };
+    scene.run(Command::SetTrackMix { id: track, mix });
+    scene.run(Command::AddLane {
+        target: Target::Gain(track),
+        points: vec![LanePoint {
+            tick: Tick(0),
+            value: 0.75,
+            shape: Shape::Hold,
+        }],
+    });
+    let mut rig = Rig::ready(
+        Rig::from(Fixture {
+            scene,
+            track,
+            device,
+        }),
+        true,
+    );
+    in_flight(&mut rig);
+    let pan = |rig: &Rig, pan| mix_command(rig, track, |mix| TrackMix { pan, ..mix });
+    rig.edit(pan(&rig, -0.5));
+    rig.gate.open();
+    rig.pb.idle();
+    assert_eq!(rig.stats().counters.swaps, 1);
+    rig.render(4_096);
+    rig.equals(&rig.model(), 2_048 + SETTLED);
+
+    rig.pb.advance(60 * MS);
+    rig.edit(structural());
+    rig.gate.wait_started();
+    rig.edit(pan(&rig, -0.25));
+    rig.gate.open();
+    rig.pb.idle();
+    assert_eq!(rig.stats().counters.swaps, 2);
+    rig.edit(pan(&rig, 0.5));
+    let at = rig.frame();
+    rig.render(4_096);
+    rig.equals(&rig.model(), at + SETTLED);
+    assert_eq!(counts(rig.stats()), (2, 0, 3, 0));
+}
+
+#[test]
 fn a_gain_edit_of_a_track_the_installed_plan_lacks_escalates_and_is_heard_after_its_plan() {
     let mut rig = Rig::new("edge-new-track", true);
     in_flight(&mut rig);

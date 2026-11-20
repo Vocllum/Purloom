@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::{
-    AssetId, ClipId, DeviceId, LaneId, NoteId, PanelId, PresetId, TrackId, WireId, MAX_ASSETS,
-    MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    AssetId, ClipId, DeviceId, LaneId, LauncherSlot, NoteId, PanelId, PresetId, TrackId, WireId,
+    MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +55,7 @@ pub enum InvariantViolation {
     LaneTick,
     LaneOrder,
     LaneShape,
+    LauncherSlot,
 }
 
 #[derive(Debug)]
@@ -75,6 +76,7 @@ pub enum Error {
     MissingPanel(PanelId),
     MissingPreset(PresetId),
     MissingNoteClip(ClipId),
+    MissingLauncherSlot(LauncherSlot),
     MissingNote(NoteId),
     MissingLane(LaneId),
     LimitExceeded(&'static str),
@@ -150,12 +152,13 @@ impl fmt::Display for Error {
             Self::MissingWire(id) => write!(f, "missing wire: {}", id.0),
             Self::MissingPanel(id) => write!(f, "missing panel: {}", id.0),
             Self::MissingPreset(id) => write!(f, "missing preset: {}", id.0),
+            Self::MissingLauncherSlot(slot) => write!(f, "empty launcher slot on track {} in scene {}", slot.track.0, slot.scene),
             Self::MissingNoteClip(id) => write!(f, "missing note clip: {}", id.0),
             Self::MissingNote(id) => write!(f, "missing note: {}", id.0),
             Self::MissingLane(id) => write!(f, "missing lane: {}", id.0),
             Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
-            Self::AssetInUse(id) => write!(f, "asset is referenced by a clip: {}", id.0),
+            Self::AssetInUse(id) => write!(f, "asset is referenced by a clip or device: {}", id.0),
             Self::GroupAlreadyOpen => f.write_str("history group is already open"),
             Self::NoOpenGroup => f.write_str("no history group is open"),
             Self::GroupOpen => f.write_str("close the history group before undo or redo"),

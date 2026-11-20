@@ -10,8 +10,8 @@ use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wir
 use crate::suite_ops::Lists;
 use crate::{
     Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
-    LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey, Project, Result, Target, TempoMap,
-    Tick, Track, TrackId, TrackMix, WireId,
+    LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey,
+    Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +97,11 @@ pub enum Command {
         key: ParamKey,
         value: f64,
     },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
+    },
     AddSuiteDevice {
         track: TrackId,
         position: usize,
@@ -170,6 +175,11 @@ pub enum Command {
         id: ClipId,
         start: Tick,
     },
+    MoveNoteClipTo {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
+    },
     ResizeNoteClip {
         id: ClipId,
         length: Tick,
@@ -189,6 +199,10 @@ pub enum Command {
         clip: ClipId,
         notes: Vec<NewNote>,
     },
+    EditNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
     AddLane {
         target: Target,
         points: Vec<LanePoint>,
@@ -204,6 +218,18 @@ pub enum Command {
         id: LaneId,
         remove: Range<usize>,
         insert: Vec<LanePoint>,
+    },
+    CopyToLauncher {
+        clip: ClipId,
+        slot: LauncherSlot,
+    },
+    CopyToArranger {
+        slot: LauncherSlot,
+        track: TrackId,
+        start: Tick,
+    },
+    ClearLauncherSlot {
+        slot: LauncherSlot,
     },
     Batch(Vec<Command>),
 }
@@ -225,9 +251,9 @@ enum MergeKey {
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
-                Some(Self::Clip(*id))
-            }
+            Command::MoveClip { id, .. }
+            | Command::MoveNoteClip { id, .. }
+            | Command::MoveNoteClipTo { id, .. } => Some(Self::Clip(*id)),
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
             Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
@@ -251,6 +277,10 @@ pub(crate) enum Direction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Edit {
+    LauncherSlot {
+        slot: LauncherSlot,
+        clip: Option<LauncherClip>,
+    },
     RestoreTrack {
         track: Track,
         position: usize,
@@ -322,6 +352,11 @@ pub(crate) enum Edit {
         key: ParamKey,
         value: Option<f64>,
     },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
+    },
     NodeSlot {
         owner: DeviceId,
         id: DeviceId,
@@ -357,6 +392,7 @@ pub(crate) enum Edit {
     },
     MoveNoteClip {
         id: ClipId,
+        track: TrackId,
         start: Tick,
     },
     ResizeNoteClip {
@@ -372,6 +408,10 @@ pub(crate) enum Edit {
         ids: Vec<NoteId>,
     },
     ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    UpdateNotes {
         clip: ClipId,
         notes: Vec<Note>,
     },
@@ -487,6 +527,9 @@ fn replay<'a>(project: &mut Project, edits: impl Iterator<Item = &'a Edit>) -> R
 impl Edit {
     pub(crate) fn apply(&self, project: &mut Project) -> Result<Edit> {
         Ok(match self {
+            Self::LauncherSlot { slot, clip } => {
+                project.apply_launcher_edit(*slot, clip.clone())?
+            }
             Self::RestoreTrack { track, position } => {
                 project.restore_track(track.clone(), *position)?;
                 Self::RemoveTrack { id: track.id }
@@ -589,6 +632,11 @@ impl Edit {
                 key: key.clone(),
                 value: project.set_device_param(*id, key.clone(), *value)?.1,
             },
+            Self::SetDeviceAsset { id, slot, asset } => Self::SetDeviceAsset {
+                id: *id,
+                slot: slot.clone(),
+                asset: project.set_device_asset(*id, slot, *asset)?.1,
+            },
             Self::NodeSlot {
                 owner,
                 id,
@@ -619,7 +667,8 @@ impl Edit {
             | Self::ResizeNoteClip { .. }
             | Self::RestoreNotes { .. }
             | Self::RemoveNotes { .. }
-            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            | Self::ReplaceNotes { .. }
+            | Self::UpdateNotes { .. } => project.apply_note_edit(self, false)?,
             Self::RestoreLane { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
@@ -652,6 +701,9 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
+            Command::CopyToArranger { slot, track, start } => {
+                self.apply(self.arranger_copy(slot, track, start)?)
+            }
             Command::DuplicateDevice {
                 id,
                 track,
@@ -692,6 +744,12 @@ impl Project {
 
     fn apply_single(&mut self, command: Command) -> Result<Step> {
         Ok(match command {
+            Command::CopyToLauncher { clip, slot } => self.copy_to_launcher(clip, slot)?,
+            Command::ClearLauncherSlot { slot } => owned_step(
+                slot.track,
+                Edit::LauncherSlot { slot, clip: None },
+                self.apply_launcher_edit(slot, None)?,
+            ),
             Command::AddTrack { name } => {
                 let id = self.add_track(name)?;
                 let position = self.tracks.len() - 1;
@@ -912,6 +970,22 @@ impl Project {
                     },
                 )
             }
+            Command::SetDeviceAsset { id, slot, asset } => {
+                let (track, old) = self.set_device_asset(id, &slot, asset)?;
+                owned_step(
+                    track,
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot: slot.clone(),
+                        asset,
+                    },
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot,
+                        asset: old,
+                    },
+                )
+            }
             command @ (Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
@@ -930,26 +1004,37 @@ impl Project {
                 params,
                 inner,
             } => {
+                let device = self.device(id).ok_or(Error::MissingDevice(id))?;
+                let assets = if device.kind == kind {
+                    device.assets.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 let instance = Instance {
                     kind,
                     module_version,
                     params,
+                    assets,
                     inner,
                 };
                 self.apply_replace(id, instance)?
             }
             command @ (Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
-            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            | Command::SetNotes { .. }
+            | Command::EditNotes { .. }) => self.apply_note_command(command)?,
             command @ (Command::AddLane { .. }
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }
             | Command::EditLane { .. }) => self.apply_lane_command(command)?,
-            Command::DuplicateDevice { .. } | Command::Batch(_) => {
+            Command::CopyToArranger { .. }
+            | Command::DuplicateDevice { .. }
+            | Command::Batch(_) => {
                 unreachable!("batches and duplicates are expanded by apply")
             }
         })

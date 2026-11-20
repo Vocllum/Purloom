@@ -6,7 +6,7 @@ use crate::model::within_cap;
 use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
-pub(crate) const READER_VERSION: u64 = 2;
+pub(crate) const READER_VERSION: u64 = 4;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;
@@ -156,6 +156,7 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
             .collect(),
         note_clips: Vec::new(),
         lanes: Vec::new(),
+        launcher_slots: Vec::new(),
     };
     tree_cost::check_migration(&serde_json::to_string(&migrated)?, 0)?;
     Ok(serde_json::to_value(migrated)?)

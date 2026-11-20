@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use purloom_core::DeviceId;
+
 use crate::export_job::ExportSummary;
+use crate::lifecycle::{Generation, SuiteInsertTarget};
 use crate::playback::PlaybackState;
 
 pub const EVENT_LIMIT: usize = 256;
@@ -16,10 +19,30 @@ pub enum NoticeKind {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum StudioEvent {
-    Notice { kind: NoticeKind, text: String },
-    Opened { folder: PathBuf },
+    Notice {
+        kind: NoticeKind,
+        text: String,
+    },
+    Opened {
+        folder: PathBuf,
+    },
     Saved,
-    ImportFinished { added: usize, skipped: usize },
+    ImportFinished {
+        added: usize,
+        skipped: usize,
+    },
+    SuiteSaveFinished {
+        generation: Generation,
+        path: PathBuf,
+        source: DeviceId,
+        result: Result<(), String>,
+    },
+    SuiteInsertFinished {
+        generation: Generation,
+        path: PathBuf,
+        target: SuiteInsertTarget,
+        result: Result<DeviceId, String>,
+    },
     ExportFinished(ExportSummary),
     ExportCancelled,
     ExportFailed(Vec<String>),

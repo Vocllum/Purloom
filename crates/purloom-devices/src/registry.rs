@@ -141,6 +141,10 @@ impl ModuleRegistry {
             .find(|def| def.description.kind == kind && def.description.version == version)
     }
 
+    pub fn modules(&self) -> &[ModuleDef] {
+        &self.defs
+    }
+
     /// A repeat of a kind, from and to is ignored: the first migration stays.
     pub fn register_migration(
         &mut self,

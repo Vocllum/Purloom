@@ -1,4 +1,6 @@
+mod automation;
 mod capabilities;
+mod catalog;
 mod document;
 mod events;
 mod exec;
@@ -6,6 +8,7 @@ mod export;
 mod lifecycle;
 mod peaks;
 mod playback;
+mod suites;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,10 +25,14 @@ use crate::playback::real_playback;
 use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
+pub use automation::AutomationTarget;
+pub use catalog::{BrowserEntry, BrowserId};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
+pub use purloom_devices::ModuleDescription;
+pub use suites::SuiteInsertTarget;
 
 use exec::Exec;
 use playback::Audio;
@@ -63,6 +70,7 @@ pub struct Studio {
     lifecycle: Lifecycle,
     events: EventQueue,
     audio: Audio,
+    armed_midi: Option<TrackId>,
     exec: Exec,
     waves: Option<PyramidWorker>,
     export: Option<ExportJob>,
@@ -92,6 +100,7 @@ impl Studio {
             lifecycle,
             events: EventQueue::default(),
             audio: Audio::new(services.playback),
+            armed_midi: None,
             exec: Exec::new(services.wake),
             waves: None,
             export: None,
@@ -211,6 +220,10 @@ impl Studio {
         self.edit(|editor, project, history| editor.commit(project, history, command))
     }
 
+    pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {
+        self.edit(|editor, project, history| editor.remove_tracks(project, history, tracks))
+    }
+
     pub fn commit_rename(&mut self, name: String) -> Applied {
         self.edit(|editor, project, history| editor.commit_rename(project, history, name))
     }
@@ -263,9 +276,16 @@ impl Studio {
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
             self.lifecycle.step(Input::Edited);
+            if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
+                self.set_midi_arm(None);
+            }
             self.audio.project_changed(&self.project, &applied.changes);
         }
         self.sync_loop();
         applied
+    }
+
+    fn has_track(&self, id: TrackId) -> bool {
+        self.project.tracks().iter().any(|track| track.id == id)
     }
 }

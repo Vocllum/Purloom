@@ -577,7 +577,11 @@ impl Model {
                 }
             }
             Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
-            Command::AddSuiteDevice { .. }
+            Command::CopyToLauncher { .. }
+            | Command::CopyToArranger { .. }
+            | Command::ClearLauncherSlot { .. }
+            | Command::SetDeviceAsset { .. }
+            | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::Connect { .. }
@@ -589,11 +593,13 @@ impl Model {
             | Command::SetPanel { .. }
             | Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
+            | Command::EditNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
             | Command::AddLane { .. }
@@ -1171,7 +1177,11 @@ impl Model {
                     self.apply_in_place(command)?;
                 }
             }
-            Command::AddSuiteDevice { .. }
+            Command::CopyToLauncher { .. }
+            | Command::CopyToArranger { .. }
+            | Command::ClearLauncherSlot { .. }
+            | Command::SetDeviceAsset { .. }
+            | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::Connect { .. }
@@ -1183,11 +1193,13 @@ impl Model {
             | Command::SetPanel { .. }
             | Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
+            | Command::EditNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
             | Command::AddLane { .. }

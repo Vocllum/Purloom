@@ -4,11 +4,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use purloom_app::studio::PlaybackFactory;
-use purloom_app::{LiveConfig, LivePlayback, PlaybackPort, PlaybackStatus};
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
+use purloom_app::{
+    LaunchTiming, LauncherAction, LauncherState, LiveConfig, LivePlayback, MidiRouting,
+    PlaybackPort, PlaybackStatus,
+};
+use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 use purloom_engine::ManualClock;
 
-use crate::playback_sim::sim::{Log, Sim};
+use crate::playback_sim::sim::{Log, Sim, SimMidi};
 
 pub const MS: u64 = 1_000_000;
 
@@ -16,6 +19,7 @@ pub const MS: u64 = 1_000_000;
 pub struct Device {
     pub live: Rc<RefCell<LivePlayback>>,
     pub sim: Sim,
+    pub midi: SimMidi,
     pub clock: Arc<ManualClock>,
     pub changes: Rc<Cell<usize>>,
 }
@@ -79,8 +83,28 @@ impl PlaybackPort for Port {
         self.0.live.borrow_mut().take_peaks()
     }
 
+    fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
+        self.0.live.borrow_mut().launcher(action, timing)
+    }
+
+    fn launch_from(&mut self, action: LauncherAction, tick: Tick) -> Result<(), String> {
+        self.0.live.borrow_mut().launch_from(action, tick)
+    }
+
+    fn launcher_state(&self, track: TrackId) -> LauncherState {
+        self.0.live.borrow().launcher_state(track)
+    }
+
     fn restart(&mut self) {
         self.0.live.borrow_mut().restart();
+    }
+
+    fn arm_midi(&mut self, track: Option<TrackId>) {
+        self.0.live.borrow_mut().arm_midi(track);
+    }
+
+    fn midi_routing(&self) -> MidiRouting {
+        self.0.live.borrow().midi_routing()
     }
 }
 
@@ -92,12 +116,16 @@ pub fn factory(rate: u32, made: &Devices) -> PlaybackFactory {
             let sim = Sim::new(Arc::clone(&clock), Log::default(), rate);
             let backend_sim = sim.clone();
             let backend = Box::new(move || Ok(backend_sim.backend()));
-            let config = LiveConfig::new(backend, clock.clone(), folder.to_path_buf());
+            let mut config = LiveConfig::new(backend, clock.clone(), folder.to_path_buf());
+            let midi = SimMidi::new(Log::default());
+            let midi_backend = midi.clone();
+            config.midi = Box::new(move || Some(midi_backend.backend()));
             let live = Rc::new(RefCell::new(LivePlayback::start(config, project)));
             let changes = Rc::new(Cell::new(0));
             let device = Device {
                 live,
                 sim,
+                midi,
                 clock,
                 changes,
             };

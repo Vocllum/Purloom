@@ -4,7 +4,7 @@ use crate::command::{Direction, Edit, Step};
 use crate::notes::Note;
 use crate::suite_index::device_ids;
 use crate::suite_ops::Lists;
-use crate::{Addr, ClipId, LaneId, NoteId, Target, TrackId, TrackMix};
+use crate::{Addr, ClipId, LaneId, LauncherClip, NoteId, Target, TrackId, TrackMix};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChangeSet {
@@ -100,6 +100,11 @@ impl Step {
 impl Edit {
     pub(crate) fn classify(&self, before: &Self, track: Option<TrackId>, out: &mut ChangeSet) {
         match self {
+            Self::LauncherSlot { slot, .. } => {
+                if self != before {
+                    out.tracks.insert(slot.track);
+                }
+            }
             Self::RestoreTrack { .. }
             | Self::RemoveTrack { .. }
             | Self::RestoreAsset { .. }
@@ -139,6 +144,7 @@ impl Edit {
             Self::NodeSlot { .. }
             | Self::WireSlot { .. }
             | Self::SetLists { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::ReplaceInstance { .. } => {
                 if self != before {
                     out.touch(track);
@@ -166,7 +172,7 @@ impl Edit {
                     out.notes.insert(*clip);
                 }
             }
-            Self::ReplaceNotes { clip, .. } => {
+            Self::ReplaceNotes { clip, .. } | Self::UpdateNotes { clip, .. } => {
                 if self != before {
                     out.notes.insert(*clip);
                 }
@@ -198,6 +204,7 @@ impl Edit {
 
     pub(crate) fn allocated(&self, before: &Self) -> Vec<u64> {
         match self {
+            Self::LauncherSlot { clip, .. } => clip.iter().flat_map(LauncherClip::ids).collect(),
             Self::RestoreTrack { track, .. } => vec![track.id.0],
             Self::RestoreAsset { asset } => vec![asset.id.0],
             Self::RestoreClip { clip } => vec![clip.id.0],
@@ -259,6 +266,7 @@ impl Edit {
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }
             | Self::RemoveNotes { .. }
+            | Self::UpdateNotes { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
             | Self::SpliceLane { .. }
@@ -276,6 +284,7 @@ impl Edit {
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::SetDeviceParam { .. } => Vec::new(),
         }
     }

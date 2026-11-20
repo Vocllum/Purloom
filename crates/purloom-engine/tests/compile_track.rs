@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use common::{assert_same_bits, bits, config_at};
 use compile_common::Studio;
-use compile_graph_common::{heavy, Bench};
+use compile_graph_common::{poly_budget_project, POLY_STATE, POLY_VOICES};
 use live_common::{legacy_registry, store, world};
 use purloom_audio_io::AssetStore;
 use purloom_core::{Project, TrackId};
@@ -145,16 +145,8 @@ fn an_unknown_track_and_a_bad_rate_are_errors() {
 
 #[test]
 fn the_budget_of_one_call_is_what_the_other_buses_left() {
-    let third = (MAX_PLAN_BYTES / 3) as u32;
-    let mut bench = Bench::new();
-    bench.leaf(None, "test.heavy", &[]);
-    let mut tracks = vec![bench.track];
-    for kind in ["test.heavy", "test.heavy", "purloom.gain"] {
-        let track = bench.studio.track();
-        bench.studio.device(track, kind, 1, true, &[]);
-        tracks.push(track);
-    }
-    let (studio, registry) = (bench.studio, heavy(third, false));
+    let (studio, tracks, registry) = poly_budget_project();
+    let [first, second, identity, oversized, third, gain] = tracks;
     let store = store(&studio, RATE);
     let build = |track: TrackId, budget: &mut Budget| {
         compile_track(&studio.project, &store, &registry, RATE, track, budget).unwrap()
@@ -162,28 +154,43 @@ fn the_budget_of_one_call_is_what_the_other_buses_left() {
     let mut shared = Budget::new();
     let each: Vec<_> = tracks.iter().map(|&t| build(t, &mut shared)).collect();
     let on_graph: Vec<bool> = each.iter().map(|build| build.bus.graph.is_some()).collect();
-    assert_eq!(on_graph, [true, true, false, true]);
-    let costs: Vec<u64> = each.iter().map(|build| build.cost).collect();
-    assert!(costs[0] > u64::from(third) && costs[0] == costs[1] && costs[3] > 0);
-    assert_eq!(costs[2], 0);
-    let kind = DiagnosticKind::Graph(GraphDiag::TooLarge("project"));
-    let refused = Diagnostic::new(Subject::Track(tracks[2]), kind);
-    assert_eq!(each[2].diagnostics, [refused.clone()]);
-    let spent = |others: &[usize]| others.iter().map(|&at| costs[at]).sum::<u64>();
-    for (track, others) in [(0, [1, 2, 3]), (1, [0, 2, 3]), (3, [0, 1, 2])] {
-        let alone = build(tracks[track], &mut Budget::remaining(spent(&others)));
-        assert!(alone.bus.graph.is_some() && alone.live.is_some(), "{track}");
-        assert_eq!(alone.cost, costs[track]);
+    assert_eq!(on_graph, [true, true, false, false, false, true]);
+    let (voice_cost, gain_cost) = (each[0].cost, each[5].cost);
+    assert!(voice_cost > POLY_VOICES as u64 * u64::from(POLY_STATE));
+    assert_eq!(each[1].cost, voice_cost);
+    assert!(gain_cost > 0);
+    let spent = 2 * voice_cost + gain_cost;
+    assert_eq!(shared, Budget::remaining(spent));
+    for (track, cost) in [(first, voice_cost), (second, voice_cost), (gain, gain_cost)] {
+        let alone = build(track, &mut Budget::remaining(spent - cost));
+        assert!(alone.bus.graph.is_some() && alone.live.is_some());
+        assert_eq!(alone.cost, cost);
     }
-    let over = build(tracks[2], &mut Budget::remaining(spent(&[0, 1, 3])));
-    assert!(over.bus.graph.is_none() && over.live.is_none() && over.cost == 0);
-    assert_eq!(over.diagnostics, [refused]);
-    let mut left = Budget::remaining(spent(&[0, 1]));
-    let before = left.clone();
-    build(tracks[2], &mut left);
-    assert_eq!(left, before);
-    assert_eq!(build(tracks[3], &mut left).cost, costs[3]);
-    assert_eq!(left, Budget::remaining(spent(&[0, 1, 3])));
+
+    let mut remaining = Budget::remaining(2 * voice_cost);
+    for (track, reason) in [
+        (identity, None),
+        (oversized, Some("bytes")),
+        (third, Some("project")),
+    ] {
+        let skipped = build(track, &mut remaining);
+        let diagnostics: Vec<_> = reason
+            .into_iter()
+            .map(|reason| {
+                Diagnostic::new(
+                    Subject::Track(track),
+                    DiagnosticKind::Graph(GraphDiag::TooLarge(reason)),
+                )
+            })
+            .collect();
+        assert_eq!(skipped.diagnostics, diagnostics);
+        assert!(skipped.bus.graph.is_none() && skipped.live.is_none());
+        assert!(skipped.bus.chain.is_empty());
+        assert_eq!(skipped.cost, 0);
+        assert_eq!(remaining, Budget::remaining(2 * voice_cost));
+    }
+    assert_eq!(build(gain, &mut remaining).cost, gain_cost);
+    assert_eq!(remaining, Budget::remaining(spent));
     assert_eq!(Budget::remaining(0), Budget::new());
     assert_eq!(
         Budget::remaining(u64::MAX),

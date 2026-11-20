@@ -31,7 +31,7 @@ pub use audio::{backend_error, caps_from_ranges, event_for, CpalBackend};
 pub use audio::{
     devices_command, driver_bits, enumerate_output_devices, format_listing, lend, open_stream,
     tick_position, write_listing, Backend, BackendError, BackendEvent, Built, Claim, CompileFn,
-    DeviceListing, DeviceReport, DeviceSelector, EventSink, Lent, PositionFn, Running,
+    DeviceListing, DeviceReport, DeviceSelector, EventSink, Lent, MidiRouting, PositionFn, Running,
     RunningStream, SelectorError, Session, SessionCounters, SessionInputs, SessionState,
     SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, NOT_BUILT_MESSAGE,
     NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
@@ -59,8 +59,9 @@ pub use play::{
 };
 pub use playback::{
     banner, compile_published, live_compile, stop_play_start, stored_value, BackendFactory,
-    LiveConfig, LivePlayback, LiveStats, MidiFactory, PlaybackPort, PlaybackState, PlaybackStatus,
-    Published, Reported, SourceFactory, Step, TimeMap, Wanted,
+    LaunchTiming, LauncherAction, LauncherSource, LauncherState, LiveConfig, LivePlayback,
+    LiveStats, MidiFactory, PlaybackPort, PlaybackState, PlaybackStatus, Published, Reported,
+    SourceFactory, Step, TimeMap, Wanted,
 };
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,
