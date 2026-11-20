@@ -11,11 +11,13 @@ mod peaks;
 mod playback;
 mod suites;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use purloom_core::{open_project, Addr, AssetId, AssetStatus, Command, History, Project, TrackId};
+use purloom_core::{
+    open_project, Addr, AssetId, AssetStatus, ClipId, Command, History, Project, TrackId,
+};
 use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget, ControlPhase};
 
@@ -204,6 +206,15 @@ impl Studio {
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
+        self.perform_with_note_clips(action, ctx, &mut BTreeSet::new())
+    }
+
+    pub(crate) fn perform_with_note_clips(
+        &mut self,
+        action: AppAction,
+        ctx: ViewContext,
+        notes: &mut BTreeSet<ClipId>,
+    ) -> Applied {
         if action == AppAction::SaveProject {
             return self.request(Request::Save);
         }
@@ -214,8 +225,9 @@ impl Studio {
                 ..Applied::default()
             };
         }
-        let applied =
-            self.edit(|editor, project, history| editor.perform(project, history, action, ctx));
+        let applied = self.edit(|editor, project, history| {
+            editor.perform_with_note_clips(project, history, action, ctx, notes)
+        });
         match applied.deferred {
             Some(AppAction::PlayStop | AppAction::StopOrHome) => self.transport(action),
             _ => applied,
@@ -224,6 +236,12 @@ impl Studio {
 
     pub fn commit(&mut self, command: Command) -> Applied {
         self.edit(|editor, project, history| editor.commit(project, history, command))
+    }
+
+    pub(crate) fn anchor_on(&mut self, clip: ClipId) {
+        if self.is_open() {
+            self.editor.anchor_on(clip);
+        }
     }
 
     /// Returns the normalized base value, including an unstored module default.

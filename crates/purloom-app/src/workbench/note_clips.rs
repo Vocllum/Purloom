@@ -176,7 +176,12 @@ impl NoteClips {
     ) -> Option<Handled> {
         match action {
             ArrangementAction::ClickClip { clip, modifiers } if self.owned(studio, clip) => {
-                Some(self.click(studio.project(), ClipId(clip), modifiers, ctx.mac))
+                let id = ClipId(clip);
+                let handled = self.click(studio.project(), id, modifiers, ctx.mac);
+                if self.selection.contains(&id) {
+                    studio.anchor_on(id);
+                }
+                Some(handled)
             }
             ArrangementAction::ClipDrag {
                 clip,
@@ -205,6 +210,7 @@ impl NoteClips {
                 let id = ClipId(clip);
                 if !self.selection.contains(&id) {
                     self.selection = BTreeSet::from([id]);
+                    studio.anchor_on(id);
                 }
                 let mut handled = Handled::quiet();
                 handled.menu = Some((id, at));
@@ -246,11 +252,12 @@ impl NoteClips {
         (anchor, phase): (ClipId, DragPhase),
         (ticks, rows, modifiers): (i64, i32, Modifiers),
     ) -> Handled {
+        if phase == DragPhase::Begin && !self.selection.contains(&anchor) {
+            self.selection = BTreeSet::from([anchor]);
+            studio.anchor_on(anchor);
+        }
         let project = studio.project();
         if phase == DragPhase::Begin {
-            if !self.selection.contains(&anchor) {
-                self.selection = BTreeSet::from([anchor]);
-            }
             let items = items_of(project, &self.selection);
             if !items.iter().any(|item| item.clip.id == anchor) {
                 return Handled::quiet();
@@ -421,11 +428,12 @@ impl NoteClips {
 
     pub(super) fn marquee(
         &mut self,
-        project: &Project,
+        studio: &mut Studio,
         ticks: (f64, f64),
         rows: (usize, usize),
         additive: bool,
     ) {
+        let project = studio.project();
         let (low, high) = (ticks.0.min(ticks.1), ticks.0.max(ticks.1));
         let tracks = project.tracks();
         if low.is_nan() || high.is_nan() || low >= high || tracks.is_empty() {
@@ -444,10 +452,14 @@ impl NoteClips {
             })
             .map(|clip| clip.id)
             .collect();
+        let lead = found.last().copied();
         if additive {
             self.selection.extend(found);
         } else {
             self.selection = found.into_iter().collect();
+        }
+        if let Some(lead) = lead {
+            studio.anchor_on(lead);
         }
     }
 
@@ -468,13 +480,6 @@ impl NoteClips {
                 } else {
                     self.clear();
                 }
-                return None;
-            }
-            AppAction::SelectClipPrev { extend: false }
-            | AppAction::SelectClipNext { extend: false }
-            | AppAction::SelectTrackAbove
-            | AppAction::SelectTrackBelow => {
-                self.clear();
                 return None;
             }
             AppAction::Escape => {
@@ -557,6 +562,9 @@ impl NoteClips {
                         .copied()
                         .filter(|id| project.clips().contains_key(&ClipId(*id)))
                         .collect();
+                    if let Some(last) = self.selection.last().copied() {
+                        studio.anchor_on(last);
+                    }
                     let mut modifiers = Modifiers::default();
                     for (index, clip) in made.into_iter().enumerate() {
                         modifiers.shift = index > 0;

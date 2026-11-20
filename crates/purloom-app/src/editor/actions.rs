@@ -1,4 +1,6 @@
-use purloom_core::{History, Project};
+use std::collections::BTreeSet;
+
+use purloom_core::{ClipId, History, Project};
 
 use super::{Applied, Editor, ViewContext};
 
@@ -74,6 +76,17 @@ impl Editor {
         action: AppAction,
         ctx: ViewContext,
     ) -> Applied {
+        self.perform_with_note_clips(project, history, action, ctx, &mut BTreeSet::new())
+    }
+
+    pub(crate) fn perform_with_note_clips(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        action: AppAction,
+        ctx: ViewContext,
+        notes: &mut BTreeSet<ClipId>,
+    ) -> Applied {
         self.prune(project);
         self.renaming = None;
         let applied = match action {
@@ -81,15 +94,19 @@ impl Editor {
             AppAction::Redo => return self.redo(project, history),
             AppAction::SelectAll => self.select_all(project),
             AppAction::Escape => self.escape(project, history),
-            AppAction::SelectClipPrev { extend } => self.step_clip(project, (false, extend)),
-            AppAction::SelectClipNext { extend } => self.step_clip(project, (true, extend)),
-            AppAction::SelectTrackAbove => self.step_track(project, true),
-            AppAction::SelectTrackBelow => self.step_track(project, false),
+            AppAction::SelectClipPrev { extend } => self.step_clip(project, notes, (false, extend)),
+            AppAction::SelectClipNext { extend } => self.step_clip(project, notes, (true, extend)),
+            AppAction::SelectTrackAbove => self.step_track(project, notes, true),
+            AppAction::SelectTrackBelow => self.step_track(project, notes, false),
             AppAction::DeleteSelection => self.delete_selection(project, history),
             AppAction::DuplicateSelection => self.duplicate_selection(project, history),
             AppAction::SplitAtPlayStart => self.split_at_play_start(project, history),
-            AppAction::NudgeLeft { fine } => self.nudge(project, history, &ctx, (false, fine)),
-            AppAction::NudgeRight { fine } => self.nudge(project, history, &ctx, (true, fine)),
+            AppAction::NudgeLeft { fine } => {
+                self.nudge(project, history, (&ctx, notes), (false, fine))
+            }
+            AppAction::NudgeRight { fine } => {
+                self.nudge(project, history, (&ctx, notes), (true, fine))
+            }
             AppAction::AddAudioTrack => self.add_audio_track(project, history),
             AppAction::MoveTrackUp => self.move_track(project, history, false),
             AppAction::MoveTrackDown => self.move_track(project, history, true),

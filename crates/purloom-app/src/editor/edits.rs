@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use purloom_core::{Clip, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
+use purloom_core::{Clip, ClipId, Command, History, NoteClip, Project, Tick, TrackId, MAX_TIME};
 
 use super::drag::Drag;
 use super::geometry::step_at;
@@ -11,6 +11,25 @@ fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
     found
         .filter_map(|id| project.clips().get(id).copied())
         .collect()
+}
+
+fn shared_room(project: &Project, clips: &[Clip], phrases: &[&NoteClip], wanted: i64) -> i64 {
+    let ids: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
+    let audio = match clips.first() {
+        Some(first) => {
+            Drag::begin(project, &ids, first.id).map_or(0, |drag| drag.limit_delta(wanted))
+        }
+        None => wanted,
+    };
+    let first = phrases.iter().map(|clip| clip.start.0).min();
+    let last = phrases
+        .iter()
+        .map(|clip| clip.start.0.saturating_add(clip.length.0))
+        .max();
+    match (first, last) {
+        (Some(first), Some(last)) => audio.clamp(-first, (MAX_TIME - last).max(-first)),
+        _ => audio,
+    }
 }
 
 fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {
@@ -161,15 +180,19 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        ctx: &ViewContext,
+        (ctx, notes): (&ViewContext, &BTreeSet<ClipId>),
         (right, fine): (bool, bool),
     ) -> Applied {
         let clips = selected_clips(self, project);
-        let edge = if right {
-            clips.iter().max_by_key(|clip| clip.start)
-        } else {
-            clips.iter().min_by_key(|clip| clip.start)
-        };
+        let phrases: Vec<&NoteClip> = notes
+            .iter()
+            .filter_map(|id| project.note_clip(*id))
+            .collect();
+        let starts = clips
+            .iter()
+            .map(|clip| clip.start.0)
+            .chain(phrases.iter().map(|clip| clip.start.0));
+        let edge = if right { starts.max() } else { starts.min() };
         let Some(edge) = edge else {
             return Applied::failed(&"select clips to move first");
         };
@@ -178,22 +201,24 @@ impl Editor {
             ctx,
             snap: self.snap,
         };
-        let step = step_at(&scene, edge.start.0).clamp(1, MAX_TIME);
+        let step = step_at(&scene, edge).clamp(1, MAX_TIME);
         let step = if fine { (step / 16).max(1) } else { step };
         let wanted = if right { step } else { -step };
-        let ids: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
-        let delta = Drag::begin(project, &ids, edge.id).map_or(0, |drag| drag.limit_delta(wanted));
+        let delta = shared_room(project, &clips, &phrases, wanted);
         if delta == 0 {
             return Applied::failed(&"the selection cannot move further");
         }
-        let commands = clips
-            .iter()
-            .map(|clip| Command::MoveClip {
-                id: clip.id,
-                track: clip.track,
-                start: Tick(clip.start.0 + delta),
-            })
-            .collect();
+        let audio = clips.iter().map(|clip| Command::MoveClip {
+            id: clip.id,
+            track: clip.track,
+            start: Tick(clip.start.0 + delta),
+        });
+        let notes = phrases.iter().map(|clip| Command::MoveNoteClipTo {
+            id: clip.id,
+            track: clip.track,
+            start: Tick(clip.start.0 + delta),
+        });
+        let commands = audio.chain(notes).collect();
         self.run(project, history, commands)
     }
 }

@@ -242,7 +242,7 @@ fn escape_select_all_and_arrow_keys_treat_both_kinds_alike() {
     assert_eq!(m.note_selection(), vec![m.notes]);
 
     m.mix_two();
-    m.window.plain(Key::Right);
+    m.window.plain(Key::Up);
     assert!(
         m.note_selection().is_empty(),
         "an arrow key replaces the whole selection"

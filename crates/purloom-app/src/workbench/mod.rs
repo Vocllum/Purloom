@@ -638,7 +638,8 @@ impl Workbench {
             self.touched += 1;
             return Applied::default();
         }
-        let applied = self.studio.perform(action, ctx);
+        let notes = &mut self.note_clips.selection;
+        let applied = self.studio.perform_with_note_clips(action, ctx, notes);
         self.settled(applied)
     }
 
@@ -901,9 +902,12 @@ impl Workbench {
         } = action
         {
             let additive = modifiers.shift || modifiers.primary_for(ctx.mac);
-            let project = self.studio.project();
-            self.note_clips
-                .marquee(project, (tick_from, tick_to), (row_from, row_to), additive);
+            self.note_clips.marquee(
+                &mut self.studio,
+                (tick_from, tick_to),
+                (row_from, row_to),
+                additive,
+            );
         }
         self.after(applied);
         if let Some((target, at)) = self.studio.take_context_menu() {
@@ -1042,6 +1046,7 @@ impl Workbench {
         };
         self.select_track(track, width);
         self.note_clips.selection = std::collections::BTreeSet::from([id]);
+        self.studio.anchor_on(id);
         self.dock = Some(id);
         self.tab = Some(Tab::Clip);
         self.open_subject();
