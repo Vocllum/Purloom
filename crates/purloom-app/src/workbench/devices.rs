@@ -27,6 +27,7 @@ pub(super) struct Devices {
     gesture: Option<Addr>,
     abandoned: Option<Addr>,
     sample: Option<(DeviceId, ParamKey)>,
+    session: u64,
     selection: Selection,
     model: Option<GraphModel>,
     layout_model: Option<LayoutModel>,
@@ -209,6 +210,7 @@ impl Devices {
             gesture: None,
             abandoned: None,
             sample: None,
+            session: 0,
             selection: Selection::default(),
             model: None,
             layout_model: None,
@@ -231,6 +233,7 @@ impl Devices {
             self.abandoned = Some(addr);
         }
         self.selection.amount = None;
+        self.session = self.session.wrapping_add(1);
     }
 
     pub(super) fn flush(&mut self, studio: &mut Studio) -> Applied {
@@ -246,8 +249,8 @@ impl Devices {
 
     pub(super) fn sample_target(&self) -> Option<(DeviceId, ParamKey)> {
         let model = self.model.as_ref()?;
-        let node = self.selection.node?;
-        Some((node, model.sample_slot(0)?))
+        let target = model.sole_slot(self.selection.node?)?;
+        Some((target.device, target.key))
     }
 
     pub(super) fn take_sample(&mut self) -> Option<(DeviceId, ParamKey)> {
@@ -335,7 +338,7 @@ impl Devices {
             }
         }
         let graph = (self.mode == DeviceMode::Graph)
-            .then(|| GraphModel::build(studio, device, &self.selection))
+            .then(|| GraphModel::build(studio, device, &self.selection, self.session))
             .flatten();
         self.model.clone_from(&graph);
         let layout = (self.mode == DeviceMode::Layout)
@@ -569,33 +572,29 @@ impl Devices {
                 value,
             } => self.param(studio, model.param(control), phase, value),
             GraphAction::PickSample(index) => {
-                if let (Some(node), Some(slot)) = (self.selection.node, model.sample_slot(index)) {
-                    self.sample = Some((node, slot));
+                if let Some(target) = model.live_slot(studio, self.selection.node, index) {
+                    self.sample = Some((target.device, target.key));
                 }
                 Applied::default()
             }
             GraphAction::UseAsset { slot, asset } => {
-                let target = (
-                    self.selection.node,
-                    model.sample_slot(slot),
-                    model.asset_id(asset),
-                );
-                let (Some(id), Some(slot), Some(asset)) = target else {
+                let target = model.live_slot(studio, self.selection.node, slot);
+                let (Some(target), Some(asset)) = (target, model.asset_id(asset)) else {
                     return Applied::default();
                 };
                 studio.commit(Command::SetDeviceAsset {
-                    id,
-                    slot,
+                    id: target.device,
+                    slot: target.key,
                     asset: Some(asset),
                 })
             }
             GraphAction::ClearSample(index) => {
-                let (Some(id), Some(slot)) = (self.selection.node, model.sample_slot(index)) else {
+                let Some(target) = model.live_slot(studio, self.selection.node, index) else {
                     return Applied::default();
                 };
                 studio.commit(Command::SetDeviceAsset {
-                    id,
-                    slot,
+                    id: target.device,
+                    slot: target.key,
                     asset: None,
                 })
             }
