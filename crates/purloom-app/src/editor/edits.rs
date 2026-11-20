@@ -14,11 +14,15 @@ fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
 }
 
 fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {
-    let mut commands = Vec::new();
-    for track in project.tracks().iter().filter(|t| tracks.contains(&t.id)) {
-        let clips = project.clips_on_track(track.id);
+    let notes = project.note_clips().values();
+    let mut commands: Vec<_> = notes
+        .filter(|clip| tracks.contains(&clip.track))
+        .map(|clip| Command::RemoveNoteClip { id: clip.id })
+        .collect();
+    for &id in tracks {
+        let clips = project.clips_on_track(id);
         commands.extend(clips.map(|clip| Command::RemoveClip { id: clip.id }));
-        commands.push(Command::RemoveTrack { id: track.id });
+        commands.push(Command::RemoveTrack { id });
     }
     commands
 }
@@ -50,6 +54,17 @@ fn halves(project: &Project, clip: &Clip, at: Tick) -> Option<[Command; 2]> {
 }
 
 impl Editor {
+    pub(crate) fn remove_tracks(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        tracks: &[TrackId],
+    ) -> Applied {
+        let tracks = tracks.iter().copied().collect();
+        let commands = removal(project, &tracks);
+        self.commit(project, history, Command::Batch(commands))
+    }
+
     pub(super) fn can_split(&self, project: &Project) -> bool {
         let clips = self.selection.clips.iter();
         let mut found = clips.filter_map(|id| project.clips().get(id));

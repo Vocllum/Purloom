@@ -211,6 +211,10 @@ impl Studio {
         self.edit(|editor, project, history| editor.commit(project, history, command))
     }
 
+    pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {
+        self.edit(|editor, project, history| editor.remove_tracks(project, history, tracks))
+    }
+
     pub fn commit_rename(&mut self, name: String) -> Applied {
         self.edit(|editor, project, history| editor.commit_rename(project, history, name))
     }
