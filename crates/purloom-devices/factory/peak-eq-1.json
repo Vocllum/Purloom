@@ -1,0 +1,22 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.peak-eq","suite_version":1,"name":"Peak EQ",
+"suite":{
+"name":"Peak EQ",
+"nodes":[{"id":1,"kind":"purloom.peq","module_version":1,"enabled":true,"params":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5},"def":1}],
+"wires":[
+{"id":2,"from":{"key":"audio_in"},"to":{"node":1,"key":"in"},"amount":1.0},
+{"id":3,"from":{"node":1,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"freq","name":"Frequency","node":1,"target":"freq"},
+{"key":"q","name":"Q","node":1,"target":"q"},
+{"key":"gain_db","name":"Gain","node":1,"target":"gain_db"}
+],
+"panels":[{"id":4,"name":"Peak EQ","schema":1,"bindings":[{"control":"freq","exposed":"freq"},{"control":"q","exposed":"q"},{"control":"gain_db","exposed":"gain_db"}],"blob":{"layout":"row"}}],
+"presets":[{"id":5,"name":"Init","values":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5}}],
+"origin":{"kind":"purloom.peak-eq","version":1}
+},
+"renames":[]
+}

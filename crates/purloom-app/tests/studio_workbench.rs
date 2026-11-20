@@ -405,3 +405,249 @@ fn deleting_mixed_and_note_only_tracks_removes_both_clip_kinds_in_one_undo_step(
     assert_eq!(song.studio.project(), &after);
     assert_eq!(song.studio.history().undo_len(), depth + 1);
 }
+
+#[test]
+fn launcher_copies_drive_live_audio_and_notes_and_reopen_in_the_same_project() {
+    use purloom_app::LauncherSource;
+    use purloom_core::{required_reader, AssetStatus, LauncherClip, LauncherSlot, PPQ};
+
+    let mut song = new_song("studio-launcher");
+    let file = tone(&song.path("unique-launch-source.wav"), 6_400, RATE, 7);
+    assert_eq!(
+        song.studio.request(Request::Import { files: vec![file] }),
+        Applied::default()
+    );
+    song.idle();
+    let audio = song.studio.project().tracks()[0].id;
+    let source = *song.studio.project().clips().keys().next().unwrap();
+    let asset = song.studio.project().clips()[&source].asset;
+    let browser = song.studio.browser_entries("UNIQUE-LAUNCH");
+    assert_eq!(browser.len(), 1);
+    assert_eq!(browser[0].status, Some(AssetStatus::Ok));
+    let added = song
+        .studio
+        .insert_browser_entry(&browser[0].id, audio, Tick(8 * PPQ));
+    assert!(added.changed && added.message.is_none());
+    edit(&mut song.studio, Command::RemoveClip { id: source });
+    let source = ClipId(added.changes.created[0]);
+    assert_eq!(song.studio.project().clips()[&source].asset, asset);
+
+    for (query, key) in [("gain-effect", "gain_db"), ("peak-eq", "freq")] {
+        let entries = song.studio.browser_entries(query);
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            entries[0].id,
+            purloom_app::studio::BrowserId::FactoryEffect { .. }
+        ));
+        let owner = if key == "gain_db" {
+            audio
+        } else {
+            track(&mut song.studio, "Peak EQ")
+        };
+        let applied = song
+            .studio
+            .insert_browser_entry(&entries[0].id, owner, Tick::ZERO);
+        assert!(applied.changed && applied.message.is_none(), "{applied:?}");
+        let device = DeviceId(applied.changes.created[0]);
+        let addr = Addr {
+            device,
+            key: purloom_core::ParamKey::new(key).unwrap(),
+        };
+        assert_ne!(song.studio.project().resolve(&addr).unwrap().device, device);
+        assert!(song
+            .studio
+            .automation_targets(owner)
+            .iter()
+            .any(|row| row.target == Target::Param(addr.clone())));
+    }
+
+    let notes = track(&mut song.studio, "Launcher notes");
+    let factory = song.studio.browser_entries("basic synth");
+    assert_eq!(factory.len(), 1);
+    let inserted = song
+        .studio
+        .insert_browser_entry(&factory[0].id, notes, Tick::ZERO);
+    assert!(
+        inserted.changed && inserted.message.is_none(),
+        "{inserted:?}"
+    );
+    let id = DeviceId(inserted.changes.created[0]);
+    let target = Target::Param(cutoff(&song.studio, id));
+    assert!(song
+        .studio
+        .automation_targets(notes)
+        .iter()
+        .any(|row| row.target == target));
+    let point = LanePoint {
+        tick: Tick(0),
+        value: 0.7,
+        shape: Shape::Hold,
+    };
+    let lane = song.studio.set_automation_point(target.clone(), point);
+    assert!(lane.changed, "{lane:?}");
+    let leaf = song
+        .studio
+        .project()
+        .resolve(match &target {
+            Target::Param(addr) => addr,
+            _ => unreachable!(),
+        })
+        .unwrap();
+    let revised = LanePoint {
+        value: 0.8,
+        ..point
+    };
+    assert!(
+        song.studio
+            .set_automation_point(Target::Param(leaf), revised)
+            .changed
+    );
+    assert_eq!(song.studio.project().lanes().len(), 1);
+    assert_eq!(
+        song.studio
+            .project()
+            .lanes()
+            .values()
+            .next()
+            .unwrap()
+            .points(),
+        &[revised]
+    );
+
+    let phrase = phrase(&mut song.studio, notes);
+    edit(
+        &mut song.studio,
+        Command::MoveNoteClip {
+            id: phrase,
+            start: Tick(16 * PPQ),
+        },
+    );
+    let audio_slot = LauncherSlot {
+        track: audio,
+        scene: 3,
+    };
+    let note_slot = LauncherSlot {
+        track: notes,
+        scene: 3,
+    };
+    let copy = Command::Batch(vec![
+        Command::CopyToLauncher {
+            clip: source,
+            slot: audio_slot,
+        },
+        Command::CopyToLauncher {
+            clip: phrase,
+            slot: note_slot,
+        },
+    ]);
+    let history = song.studio.history().undo_len();
+    edit(&mut song.studio, copy);
+    let slots = song.studio.project().launcher_slots().clone();
+    assert_ne!(slots[&audio_slot].id(), source);
+    let LauncherClip::Notes(copied) = &slots[&note_slot] else {
+        panic!("missing notes")
+    };
+    assert_ne!(
+        copied.notes()[0].id,
+        song.studio.project().note_clip(phrase).unwrap().notes()[0].id
+    );
+    assert_eq!(song.studio.history().undo_len(), history + 1);
+    assert!(song.studio.undo().changed);
+    assert!(song.studio.project().launcher_slots().is_empty());
+    assert!(song.studio.redo().changed);
+    assert_eq!(song.studio.project().launcher_slots(), &slots);
+
+    for (slot, track) in [(audio_slot, audio), (note_slot, notes)] {
+        let restored = edit(
+            &mut song.studio,
+            Command::CopyToArranger {
+                slot,
+                track,
+                start: Tick(20 * PPQ),
+            },
+        );
+        assert_ne!(restored.changes.created[0], slots[&slot].id().0);
+        assert!(song.studio.undo().changed);
+    }
+    let view = song.studio.project().tempo_map().at_rate(RATE).unwrap();
+    let bar = view.frame_at(Tick(4 * PPQ)) as usize;
+    song.settle();
+    let device = song.device();
+    let silent = playback_sim::silent;
+    assert_eq!(
+        song.studio.perform(AppAction::PlayStop, ctx()),
+        Applied::default()
+    );
+    assert!(silent(&device.render(1_000)));
+    assert_eq!(song.studio.launch_clip(audio_slot), Applied::default());
+    assert!(silent(&device.render(500)));
+    assert_eq!(
+        song.studio.launcher_state(audio).queued,
+        Some(LauncherSource::Clip(3))
+    );
+    assert!(silent(&device.render(bar - 1_500)));
+    assert_eq!(
+        song.studio.launcher_state(audio).source,
+        LauncherSource::Arranger
+    );
+    assert!(!silent(&device.render(2_000)));
+    assert_eq!(
+        song.studio.launcher_state(audio).source,
+        LauncherSource::Clip(3)
+    );
+    assert_eq!(
+        song.studio.launcher_state(notes).source,
+        LauncherSource::Arranger
+    );
+
+    assert_eq!(song.studio.stop_launcher(audio), Applied::default());
+    assert!(!silent(&device.render(bar - 2_000)));
+    assert!(silent(&device.render(800)));
+    assert_eq!(
+        song.studio.launcher_state(audio).source,
+        LauncherSource::Stopped
+    );
+    assert_eq!(song.studio.return_to_arranger(audio), Applied::default());
+    assert!(!silent(&device.render(1_000)));
+    assert_eq!(
+        song.studio.launcher_state(audio).source,
+        LauncherSource::Arranger
+    );
+
+    assert_eq!(song.studio.launch_clip(note_slot), Applied::default());
+    device.render(bar - 1_800);
+    assert!(!silent(&device.render(4_000)));
+    assert_eq!(
+        song.studio.launcher_state(notes).source,
+        LauncherSource::Clip(3)
+    );
+    let path = song.path("arranger-only.wav");
+    let wav = exported(&mut song, path);
+    assert!(silent(&wav[6 * bar..(3 * bar + 4_000) * 2]));
+    assert_eq!(song.studio.history().undo_len(), history + 1);
+
+    save(&mut song);
+    let folder = song.studio.folder().unwrap();
+    let mut reopened = Session::open(folder, "studio-launcher-reopened", RATE, None);
+    assert_eq!(reopened.studio.project(), song.studio.project());
+    assert_eq!(required_reader(reopened.studio.project()), 4);
+    assert_eq!(
+        reopened.studio.launcher_state(notes).source,
+        LauncherSource::Arranger
+    );
+    reopened.settle();
+    assert_eq!(reopened.studio.launch_scene(3), Applied::default());
+    assert!(!silent(&reopened.device().render(4_000)));
+    assert_eq!(
+        reopened.studio.launcher_state(audio).source,
+        LauncherSource::Clip(3)
+    );
+    assert_eq!(
+        reopened.studio.launcher_state(notes).source,
+        LauncherSource::Clip(3)
+    );
+    assert!(reopened.studio.remove_tracks(&[audio, notes]).changed);
+    assert!(reopened.studio.project().launcher_slots().is_empty());
+    assert!(reopened.studio.undo().changed);
+    assert_eq!(reopened.studio.project().launcher_slots(), &slots);
+}

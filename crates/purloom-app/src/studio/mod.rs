@@ -1,4 +1,6 @@
+mod automation;
 mod capabilities;
+mod catalog;
 mod document;
 mod events;
 mod exec;
@@ -22,6 +24,8 @@ use crate::playback::real_playback;
 use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
+pub use automation::AutomationTarget;
+pub use catalog::{BrowserEntry, BrowserId};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
