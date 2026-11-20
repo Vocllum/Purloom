@@ -18,10 +18,10 @@ pub use arm::LIVE_NOTE_BIT;
 pub use bus::fill_feed;
 pub use bus::ClipMap;
 pub use compile::{
-    compile, compile_events, compile_events_within, compile_lanes, compile_live, compile_track,
-    compile_with_edge_fade, compile_with_event_limit, flatten, place_clip, prepare_assets, Budget,
-    CompileError, Compiled, Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject,
-    TrackBuild, EDGE_FADE_MS,
+    check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
+    compile_track, compile_with_edge_fade, compile_with_event_limit, flatten, place_clip,
+    prepare_assets, Budget, CompileError, Compiled, Diagnostic, DiagnosticKind, LanePlan,
+    Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
 };
 pub use compile::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,

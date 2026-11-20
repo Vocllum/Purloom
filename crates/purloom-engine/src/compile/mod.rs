@@ -17,6 +17,7 @@ use crate::plan::{
 use crate::RenderPlan;
 
 mod chain;
+mod connection;
 mod diagnostics;
 mod events;
 mod flatten;
@@ -27,6 +28,7 @@ mod seam;
 mod time;
 mod upgrade;
 
+pub use connection::check_connection;
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 use events::MAX_TABLE_EVENTS;
 pub use events::{compile_events, compile_events_within};
@@ -622,4 +624,28 @@ fn prepared_clip(
         fade_in: fade,
         fade_out: fade,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_core::{Meter, MeterMap, Tempo, TempoMap, Tick, PPQ};
+
+    use super::LaunchGrid;
+
+    #[test]
+    fn quantization_uses_meter_change_boundaries_and_the_engine_rate_map() {
+        let changes = [(Tick(PPQ), Tempo::from_milli_bpm(90_000).unwrap())];
+        let tempo = TempoMap::new(Tempo::DEFAULT, &changes).unwrap();
+        let triple = Meter::new(3, 4).unwrap();
+        let meter = MeterMap::new(&[(Tick::ZERO, Meter::COMMON), (Tick(2 * PPQ), triple)]).unwrap();
+        let grid = LaunchGrid {
+            rate: tempo.at_rate(44_100).unwrap(),
+            meter,
+        };
+        let frame = |ticks| grid.rate.frame_at(Tick(ticks));
+        assert_eq!(grid.next_bar(frame(PPQ) + 9), frame(2 * PPQ));
+        assert_eq!(grid.next_bar(frame(2 * PPQ) - 1), frame(2 * PPQ));
+        assert_eq!(grid.next_bar(frame(2 * PPQ)), frame(5 * PPQ));
+        assert_eq!(grid.next_bar(frame(5 * PPQ) + 1), frame(8 * PPQ));
+    }
 }

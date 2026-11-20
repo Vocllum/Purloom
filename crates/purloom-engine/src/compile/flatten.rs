@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use purloom_core::{Device, End, PortDir, PortDomain, Suite, Track, MAX_NESTING};
+use purloom_core::{Device, DeviceId, End, PortDir, PortDomain, Suite, Track, Wire, MAX_NESTING};
 use purloom_devices::{Dir, Domain, ModuleDef, ModuleRegistry};
 
 use super::{Diagnostic, DiagnosticKind, Subject};
 use crate::graph::{
-    FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag, MAX_PLAN_NODES, MAX_PLAN_WIRES,
-    ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,
+    reaches, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag, MAX_PLAN_NODES,
+    MAX_PLAN_WIRES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,
 };
 
 const SYNTHETIC: u64 = 1 << 63;
@@ -24,6 +24,7 @@ struct Raw {
     from: Point,
     to: Point,
     amount: f64,
+    edited: bool,
 }
 
 #[derive(Default)]
@@ -71,6 +72,8 @@ struct Flattener<'a> {
     aliases: Vec<(FlatKey, FlatKey)>,
     leaves: BTreeSet<u64>,
     spare: u64,
+    connection: Option<(DeviceId, &'a Wire)>,
+    parents: Vec<DeviceId>,
 }
 
 impl<'a> Flattener<'a> {
@@ -95,6 +98,7 @@ impl<'a> Flattener<'a> {
             from,
             to,
             amount: 1.0,
+            edited: false,
         });
     }
 
@@ -112,7 +116,7 @@ impl<'a> Flattener<'a> {
             return self.leaf(device);
         };
         let iface = Iface::of_suite(inner);
-        if !device.enabled {
+        if !device.enabled && !self.parents.contains(&device.id) {
             self.bypass(device.id.0, &iface);
             return None;
         }
@@ -199,7 +203,11 @@ impl<'a> Flattener<'a> {
             present.insert(node.id.0);
             self.device(node, level);
         }
-        for wire in &suite.wires {
+        let added = self
+            .connection
+            .filter(|(id, _)| id.0 == owner)
+            .map(|(_, wire)| wire);
+        for wire in suite.wires.iter().chain(added) {
             let from = self.end(owner, &present, &wire.from);
             let to = self.end(owner, &present, &wire.to);
             if let (Some(from), Some(to)) = (from, to) {
@@ -208,6 +216,7 @@ impl<'a> Flattener<'a> {
                     from,
                     to,
                     amount: wire.amount,
+                    edited: added.is_some_and(|new| std::ptr::eq(new, wire)),
                 });
             }
         }
@@ -249,6 +258,7 @@ struct Frame<'w> {
     at: &'w Point,
     amount: f64,
     next: usize,
+    edited: bool,
 }
 
 struct Walk<'w> {
@@ -257,6 +267,7 @@ struct Walk<'w> {
     trail: BTreeSet<&'w Point>,
     stack: Vec<Frame<'w>>,
     flat: Vec<FlatWire>,
+    edited: Vec<usize>,
     steps: usize,
 }
 
@@ -274,36 +285,61 @@ impl<'w> Walk<'w> {
             trail: BTreeSet::new(),
             stack: Vec::new(),
             flat: Vec::new(),
+            edited: Vec::new(),
             steps: 0,
         }
     }
 
-    fn run(mut self) -> Option<Vec<FlatWire>> {
+    fn run(mut self) -> Result<(Vec<FlatWire>, Vec<usize>), GraphDiag> {
+        if let Some(wire) = self.wires.iter().find(|wire| wire.edited) {
+            if let (Point::Joint(from, _), Point::Joint(to, _)) = (&wire.from, &wire.to) {
+                if reaches(&wire.to, &wire.from, |at, next| {
+                    next.extend(
+                        self.out_of
+                            .get(at)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|&index| {
+                                let point = &self.wires[index].to;
+                                matches!(point, Point::Joint(..)).then_some(point)
+                            }),
+                    );
+                }) {
+                    return Err(GraphDiag::Cycle(vec![*from, *to]));
+                }
+            }
+        }
         let wires = self.wires;
         for raw in wires
             .iter()
             .filter(|raw| !matches!(raw.from, Point::Joint(..)))
         {
-            self.follow(&raw.from, raw)?;
+            self.follow(&raw.from, raw)
+                .ok_or(GraphDiag::TooLarge("wires"))?;
         }
-        Some(self.flat)
+        Ok((self.flat, self.edited))
     }
 
     fn follow(&mut self, source: &'w Point, first: &'w Raw) -> Option<()> {
         let wires = self.wires;
-        let mut hop = Some((&first.to, first.id, first.amount));
+        let mut hop = Some((first, first.amount, false));
         loop {
-            if let Some((at, id, amount)) = hop.take() {
+            if let Some((wire, amount, edited)) = hop.take() {
                 self.steps += 1;
                 if self.steps > MAX_STEPS {
                     return None;
                 }
+                let at = &wire.to;
+                let edited = edited || wire.edited;
                 if !matches!(at, Point::Joint(..)) {
                     if self.flat.len() >= MAX_PLAN_WIRES {
                         return None;
                     }
+                    if edited {
+                        self.edited.push(self.flat.len());
+                    }
                     self.flat.push(FlatWire {
-                        id,
+                        id: wire.id,
                         from: end_of(source),
                         to: end_of(at),
                         amount: amount as f32,
@@ -313,6 +349,7 @@ impl<'w> Walk<'w> {
                         at,
                         amount,
                         next: 0,
+                        edited,
                     });
                 }
             }
@@ -324,7 +361,7 @@ impl<'w> Walk<'w> {
                 Some(&index) => {
                     frame.next += 1;
                     let wire = &wires[index];
-                    hop = Some((&wire.to, wire.id, frame.amount * wire.amount));
+                    hop = Some((wire, frame.amount * wire.amount, frame.edited));
                 }
                 None => {
                     self.trail.remove(frame.at);
@@ -367,6 +404,42 @@ pub fn flatten(
     registry: &ModuleRegistry,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> FlatGraph {
+    match flatten_with(track, registry, diagnostics, None) {
+        Ok((flat, _)) => flat,
+        Err(diag) => {
+            diagnostics.push(Diagnostic::new(
+                Subject::Track(track.id),
+                DiagnosticKind::Graph(diag),
+            ));
+            pass_through()
+        }
+    }
+}
+
+fn owner_path(devices: &[Device], owner: DeviceId, path: &mut Vec<DeviceId>) -> bool {
+    for (device, inner) in devices
+        .iter()
+        .filter_map(|device| Some((device, device.inner.as_deref()?)))
+    {
+        path.push(device.id);
+        if device.id == owner || owner_path(&inner.nodes, owner, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+pub(super) fn flatten_with(
+    track: &Track,
+    registry: &ModuleRegistry,
+    diagnostics: &mut Vec<Diagnostic>,
+    connection: Option<(DeviceId, &Wire)>,
+) -> Result<(FlatGraph, Vec<usize>), GraphDiag> {
+    let mut parents = Vec::new();
+    if let Some((owner, _)) = connection {
+        owner_path(&track.devices, owner, &mut parents);
+    }
     let mut flattener = Flattener {
         registry,
         diagnostics,
@@ -375,6 +448,8 @@ pub fn flatten(
         aliases: Vec::new(),
         leaves: BTreeSet::new(),
         spare: 0,
+        connection,
+        parents,
     };
     flattener.chain(track);
     let Flattener {
@@ -383,20 +458,16 @@ pub fn flatten(
         aliases,
         ..
     } = flattener;
-    let (reason, flat) = match nodes.len() > MAX_PLAN_NODES {
-        true => ("nodes", None),
-        false => ("wires", Walk::new(&wires).run()),
-    };
-    match flat {
-        Some(wires) => FlatGraph {
+    if nodes.len() > MAX_PLAN_NODES {
+        return Err(GraphDiag::TooLarge("nodes"));
+    }
+    let (wires, edited) = Walk::new(&wires).run()?;
+    Ok((
+        FlatGraph {
             nodes,
             wires,
             aliases,
         },
-        None => {
-            let kind = DiagnosticKind::Graph(GraphDiag::TooLarge(reason));
-            diagnostics.push(Diagnostic::new(Subject::Track(track.id), kind));
-            pass_through()
-        }
-    }
+        edited,
+    ))
 }

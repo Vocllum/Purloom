@@ -1,5 +1,6 @@
 mod actions;
 mod commit;
+mod connections;
 mod drag;
 mod edits;
 mod geometry;

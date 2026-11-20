@@ -11,7 +11,7 @@ use purloom_devices::{
     MAX_MODULE_PORTS,
 };
 
-use super::flat::{FlatEnd, FlatGraph, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES};
+use super::flat::{FlatEnd, FlatGraph, FlatWire, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES};
 use super::params::{LiveHandle, ParamBank, ParamMap, Slot};
 use super::regions::{infer, open_regions, Layout, Site, Wiring};
 use super::voices::{AllocLink, Region, VoiceAt};
@@ -264,6 +264,7 @@ pub(super) struct Edge {
     pub conv: Conversion,
     pub amount: f32,
     pub audio: bool,
+    edited: bool,
 }
 
 pub(super) struct Proto<'r> {
@@ -381,71 +382,74 @@ impl<'r> Resolver<'r> {
     }
 }
 
-fn resolve_wires(
-    graph: &FlatGraph,
+fn resolve_wire(
+    wire: &FlatWire,
     resolver: &Resolver<'_>,
     diag: &mut Vec<GraphDiag>,
-) -> Vec<Edge> {
-    let mut edges = Vec::new();
-    for wire in &graph.wires {
-        let ends = (
-            resolver.locate(&wire.from, wire.id),
-            resolver.locate(&wire.to, wire.id),
-        );
-        let ((from, from_loc), (to, to_loc)) = match ends {
-            (Ok(from), Ok(to)) => (from, to),
-            (from, to) => {
-                diag.extend(from.err().flatten());
-                diag.extend(to.err().flatten());
-                continue;
-            }
-        };
-        let conv = match check_wire(&from, &to) {
-            Ok(conv) => conv,
-            Err(error) => {
-                diag.push(GraphDiag::BadWire {
-                    wire: wire.id,
-                    error,
-                });
-                continue;
-            }
-        };
-        if units_clash(from.unit, to.unit) {
-            diag.push(GraphDiag::UnitMismatch { wire: wire.id });
+    edited: bool,
+) -> Option<Edge> {
+    let ends = (
+        resolver.locate(&wire.from, wire.id),
+        resolver.locate(&wire.to, wire.id),
+    );
+    let ((from, from_loc), (to, to_loc)) = match ends {
+        (Ok(from), Ok(to)) => (from, to),
+        (from, to) => {
+            diag.extend(from.err().flatten());
+            diag.extend(to.err().flatten());
+            return None;
         }
-        let src = match from_loc {
-            Loc::Root if from.id.as_str() == ROOT_NOTES => Source::RootNotes,
-            Loc::Root => Source::RootAudio,
-            Loc::Port(node, port) => Source::Node(node, port),
-            Loc::Param(..) => continue,
-        };
-        let (dst, target) = match to_loc {
-            Loc::Root => (ROOT, Target::Port(0)),
-            Loc::Port(node, port) => (node, Target::Port(port)),
-            Loc::Param(node, index) => (node, Target::Param(index)),
-        };
-        let amount = if wire.amount.is_finite() {
-            wire.amount.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        edges.push(Edge {
-            wire: wire.id,
-            src,
-            dst,
-            target,
-            key: wire.to.key.clone(),
-            conv,
-            amount,
-            audio: from.domain == Domain::Audio && to.domain == Domain::Audio,
-        });
+    };
+    let conv = match check_wire(&from, &to) {
+        Ok(conv) => conv,
+        Err(error) => {
+            diag.push(GraphDiag::BadWire {
+                wire: wire.id,
+                error,
+            });
+            return None;
+        }
+    };
+    if units_clash(from.unit, to.unit) {
+        diag.push(GraphDiag::UnitMismatch { wire: wire.id });
     }
-    edges
+    let src = match from_loc {
+        Loc::Root if from.id.as_str() == ROOT_NOTES => Source::RootNotes,
+        Loc::Root => Source::RootAudio,
+        Loc::Port(node, port) => Source::Node(node, port),
+        Loc::Param(..) => return None,
+    };
+    let (dst, target) = match to_loc {
+        Loc::Root => (ROOT, Target::Port(0)),
+        Loc::Port(node, port) => (node, Target::Port(port)),
+        Loc::Param(node, index) => (node, Target::Param(index)),
+    };
+    let amount = if wire.amount.is_finite() {
+        wire.amount.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(Edge {
+        wire: wire.id,
+        src,
+        dst,
+        target,
+        key: wire.to.key.clone(),
+        conv,
+        amount,
+        audio: from.domain == Domain::Audio && to.domain == Domain::Audio,
+        edited,
+    })
 }
 
-fn cap_fan_in(mut edges: Vec<Edge>, ids: &[u64], diag: &mut Vec<GraphDiag>) -> Vec<Edge> {
+fn cap_fan_in(
+    mut edges: Vec<Edge>,
+    ids: &[u64],
+    diag: &mut Vec<GraphDiag>,
+) -> (Vec<Edge>, Option<GraphDiag>) {
     edges.sort_by_key(|edge| (edge.dst, edge.target, edge.wire));
     let mut kept = Vec::with_capacity(edges.len());
+    let mut rejected = None;
     let (mut group, mut count) = (None, 0);
     for edge in edges {
         if group == Some((edge.dst, edge.target)) {
@@ -454,26 +458,51 @@ fn cap_fan_in(mut edges: Vec<Edge>, ids: &[u64], diag: &mut Vec<GraphDiag>) -> V
             group = Some((edge.dst, edge.target));
             count = 1;
         }
-        if count == MAX_FAN_IN + 1 {
-            diag.push(GraphDiag::FanIn {
-                node: ids.get(edge.dst).copied().unwrap_or(ROOT_ID),
-                key: edge.key.clone(),
-            });
-        }
         if count <= MAX_FAN_IN {
             kept.push(edge);
+        } else {
+            let fan_in = || GraphDiag::FanIn {
+                node: ids.get(edge.dst).copied().unwrap_or(ROOT_ID),
+                key: edge.key.clone(),
+            };
+            if count == MAX_FAN_IN + 1 {
+                diag.push(fan_in());
+            }
+            if edge.edited && rejected.is_none() {
+                rejected = Some(fan_in());
+            }
         }
     }
-    kept
+    (kept, rejected)
+}
+
+fn dependency(edge: &Edge) -> Option<(usize, usize)> {
+    match edge.src {
+        Source::Node(from, _) if edge.dst != ROOT => Some((from, edge.dst)),
+        _ => None,
+    }
 }
 
 fn between(edges: &[Edge]) -> Vec<(usize, usize)> {
-    (edges.iter())
-        .filter_map(|edge| match edge.src {
-            Source::Node(from, _) if edge.dst != ROOT => Some((from, edge.dst)),
-            _ => None,
-        })
-        .collect()
+    edges.iter().filter_map(dependency).collect()
+}
+
+pub(crate) fn reaches<N: Copy + Ord>(
+    start: N,
+    target: N,
+    mut successors: impl FnMut(N, &mut Vec<N>),
+) -> bool {
+    let mut todo = vec![start];
+    let mut visited = BTreeSet::new();
+    while let Some(node) = todo.pop() {
+        if node == target {
+            return true;
+        }
+        if visited.insert(node) {
+            successors(node, &mut todo);
+        }
+    }
+    false
 }
 
 pub(super) fn kahn(ids: &[u64], alive: &[bool], links: &[(usize, usize)]) -> Vec<usize> {
@@ -666,6 +695,59 @@ pub(crate) struct PreparedGraph<'a> {
 }
 
 impl GraphPlan {
+    pub(crate) fn check_wires(
+        graph: &FlatGraph,
+        registry: &ModuleRegistry,
+        edited: &[usize],
+    ) -> Result<(), GraphDiag> {
+        if edited.is_empty() {
+            return Ok(());
+        }
+        let mut diagnostics = Vec::new();
+        let resolver = Resolver::new(graph, registry, &mut diagnostics);
+        let mut edges = Vec::new();
+        for (index, wire) in graph.wires.iter().enumerate() {
+            let edited = edited.binary_search(&index).is_ok();
+            diagnostics.clear();
+            let edge = resolve_wire(wire, &resolver, &mut diagnostics, edited);
+            if edited && edge.is_none() {
+                return Err(diagnostics.pop().unwrap_or(GraphDiag::BadWire {
+                    wire: wire.id,
+                    error: WireError::UnknownPort,
+                }));
+            }
+            edges.extend(edge);
+        }
+        let ids: Vec<u64> = resolver.protos.iter().map(|proto| proto.id).collect();
+        let (edges, rejected) = cap_fan_in(edges, &ids, &mut diagnostics);
+        if let Some(rejected) = rejected {
+            return Err(rejected);
+        }
+        let links = between(&edges);
+        diagnostics.clear();
+        let (_, alive) = plan_order(&ids, &links, &mut diagnostics);
+        let Some(cycle) = diagnostics.pop() else {
+            return Ok(());
+        };
+        let mut outgoing = vec![Vec::new(); ids.len()];
+        for (from, to) in links {
+            outgoing[from].push(to);
+        }
+        for (from, to) in edges
+            .iter()
+            .filter(|edge| edge.edited)
+            .filter_map(dependency)
+        {
+            if !alive[from]
+                && !alive[to]
+                && reaches(to, from, |at, todo| todo.extend(&outgoing[at]))
+            {
+                return Err(cycle);
+            }
+        }
+        Ok(())
+    }
+
     pub fn build(graph: &FlatGraph, registry: &ModuleRegistry, rate: u32) -> Built {
         match Self::prepare_build(graph, registry) {
             Ok(prepared) => prepared.build(rate),
@@ -692,8 +774,12 @@ impl GraphPlan {
             return Err("bytes");
         }
         let ids: Vec<u64> = resolver.protos.iter().map(|proto| proto.id).collect();
-        let edges = resolve_wires(graph, &resolver, &mut diagnostics);
-        let edges = cap_fan_in(edges, &ids, &mut diagnostics);
+        let edges = graph
+            .wires
+            .iter()
+            .filter_map(|wire| resolve_wire(wire, &resolver, &mut diagnostics, false))
+            .collect();
+        let (edges, _) = cap_fan_in(edges, &ids, &mut diagnostics);
         let (_, alive) = plan_order(&ids, &between(&edges), &mut diagnostics);
         let edges: Vec<Edge> = (edges.into_iter())
             .filter(|edge| edge.dst == ROOT || alive[edge.dst])

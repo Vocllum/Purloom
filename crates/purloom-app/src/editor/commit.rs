@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use purloom_core::{ClipId, Command, History, Project, TrackId};
 
+use super::connections::check_connections;
 use super::mix::{Control, ControlTarget};
 use super::{Applied, Editor};
 use crate::workbench::display_text;
@@ -107,6 +108,7 @@ impl Editor {
         if !self.allows(&command) {
             return Err(Applied::failed(&BUSY));
         }
+        check_connections(project, &command).map_err(|text| Applied::failed(&text))?;
         let mut touched = BTreeSet::new();
         touched_tracks(project, &command, &mut touched);
         let tracks = touched.iter().copied();

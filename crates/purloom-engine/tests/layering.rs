@@ -2,28 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_SOURCES: [&str; 20] = [
-    "arm.rs",
-    "graph/mod.rs",
-    "graph/flat.rs",
-    "graph/build.rs",
-    "graph/regions.rs",
-    "graph/run.rs",
-    "graph/params.rs",
-    "graph/beats.rs",
-    "graph/voices.rs",
-    "plan.rs",
-    "bus.rs",
-    "processor.rs",
-    "engine.rs",
-    "offline.rs",
-    "clock.rs",
-    "telemetry.rs",
-    "host.rs",
-    "negotiate.rs",
-    "transport.rs",
-    "control.rs",
-];
+const LAUNCHER_SOURCE: &str = "purloom-engine/src/launcher.rs";
+const LAUNCHER_CORE_IMPORT: &str =
+    "use purloom_core::{ClipId, LauncherSlot, MeterMap, RateMap, Tick, TrackId};";
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -107,8 +88,9 @@ fn check_layers(
     if !dependencies(dsp).is_empty() {
         return Err(format!("dsp depends on {:?}", dependencies(dsp)));
     }
-    if workspace_edges(devices) != names(&["purloom-dsp"]) {
-        return Err(format!("devices depends on {:?}", workspace_edges(devices)));
+    let device_dependencies = dependencies(devices);
+    if device_dependencies != names(&["purloom-audio-io", "purloom-dsp"]) {
+        return Err(format!("devices depends on {device_dependencies:?}"));
     }
     if workspace_edges(audio_io) != names(&["purloom-core"]) {
         return Err(format!(
@@ -124,6 +106,7 @@ fn check_layers(
 }
 
 fn item_is_pcm(after_path: &str) -> bool {
+    let after_path = after_path.trim_start();
     if let Some(group) = after_path.strip_prefix('{') {
         let inside = group.split('}').next().unwrap_or("");
         let items: Vec<&str> = inside
@@ -138,14 +121,28 @@ fn item_is_pcm(after_path: &str) -> bool {
         .is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
 
+fn identifiers(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|name| !name.is_empty())
+}
+
 fn check_source(name: &str, text: &str) -> Result<(), String> {
-    if text.contains("purloom_core") {
+    if text.lines().any(|line| {
+        line.contains("purloom_core") && (name != LAUNCHER_SOURCE || line != LAUNCHER_CORE_IMPORT)
+    }) {
         return Err(format!("{name} names purloom_core"));
+    }
+    if let Some(item) = identifiers(text).find(|word| matches!(*word, "fs" | "Path" | "PathBuf")) {
+        return Err(format!("{name} names a filesystem API: {item}"));
     }
     let mut rest = text;
     while let Some(index) = rest.find("purloom_audio_io") {
         let after = &rest[index + "purloom_audio_io".len()..];
-        if !after.strip_prefix("::").is_some_and(item_is_pcm) {
+        if !after
+            .trim_start()
+            .strip_prefix("::")
+            .is_some_and(item_is_pcm)
+        {
             let context: String = rest[index..].chars().take(40).collect();
             return Err(format!(
                 "{name} uses more of purloom_audio_io than Pcm: {context}"
@@ -185,7 +182,7 @@ fn the_engine_reaches_audio_io_and_devices_and_nothing_above_them() {
 const CLEAN: [&str; 5] = [
     "[package]\nname = \"purloom-core\"\n[dependencies]\nblake3 = \"1\"\nserde = { version = \"1\" }\n",
     "[package]\nname = \"purloom-dsp\"\n[dependencies]\n",
-    "[package]\nname = \"purloom-devices\"\n[dependencies]\npurloom-dsp = { path = \"../purloom-dsp\" }\n",
+    "[package]\nname = \"purloom-devices\"\n[dependencies]\npurloom-audio-io = { path = \"../purloom-audio-io\" }\npurloom-dsp = { path = \"../purloom-dsp\" }\n",
     "[package]\nname = \"purloom-audio-io\"\n[dependencies]\npurloom-core = { path = \"../purloom-core\" }\nrubato = \"=4.0.0\"\n",
     "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-core = { path = \"../c\" }\npurloom-devices.path = \"../y\"\nrtrb = \"0.3\"\n",
 ];
@@ -223,6 +220,10 @@ fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
         (1, "serde = \"1\"\n"),
         (1, "\n[build-dependencies]\ncc = \"1\"\n"),
         (2, "purloom-core = { path = \"../c\" }\n"),
+        (
+            2,
+            "audio_alias = { package = \"purloom-audio-io\", path = \"../purloom-audio-io\" }\n",
+        ),
         (3, "purloom-devices = { path = \"../d\" }\n"),
         (4, "purloom-ui = { path = \"../u\" }\n"),
         (
@@ -237,9 +238,14 @@ fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
             "manifest {index} plus {extra:?}"
         );
     }
-    let mut missing_edge = CLEAN.map(str::to_owned);
-    missing_edge[2] = "[package]\nname = \"purloom-devices\"\n[dependencies]\n".to_owned();
-    assert!(verdict(&missing_edge).is_err());
+    for dependency in ["purloom-dsp", "purloom-audio-io"] {
+        let mut missing_edge = CLEAN.map(str::to_owned);
+        missing_edge[2] = missing_edge[2].replace(
+            &format!("{dependency} = {{ path = \"../{dependency}\" }}\n"),
+            "",
+        );
+        assert!(verdict(&missing_edge).is_err(), "{dependency}");
+    }
     let mut engine_with_dsp = CLEAN.map(str::to_owned);
     engine_with_dsp[4].push_str("purloom-dsp = { path = \"../d\" }\n");
     assert!(verdict(&engine_with_dsp).is_err());
@@ -251,17 +257,6 @@ fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
     engine_without_devices[4] =
         engine_without_devices[4].replace("purloom-devices.path = \"../y\"\n", "");
     assert!(verdict(&engine_without_devices).is_err());
-}
-
-#[test]
-fn the_runtime_sources_know_neither_the_project_model_nor_more_than_pcm_of_audio_io() {
-    for file in RUNTIME_SOURCES {
-        let path = workspace().join("crates/purloom-engine/src").join(file);
-        let text =
-            fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        assert!(!text.trim().is_empty(), "{file} is empty");
-        assert_eq!(check_source(file, &text), Ok(()), "{file}");
-    }
 }
 
 fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
@@ -279,9 +274,50 @@ fn rust_files(directory: &Path, found: &mut Vec<PathBuf>) {
 
 const CONTROL_TREES: [&str; 2] = ["compile", "export"];
 
+fn engine_control_items(root: &str) -> BTreeSet<&str> {
+    let mut items = BTreeSet::from(CONTROL_TREES);
+    for tree in CONTROL_TREES {
+        let prefix = format!("pub use {tree}::");
+        for rest in root.split(&prefix).skip(1) {
+            let declaration = rest.split(';').next().unwrap_or_default();
+            items.extend(identifiers(declaration));
+        }
+    }
+    items
+}
+
+fn control_reference<'a>(text: &'a str, items: &BTreeSet<&str>) -> Option<&'a str> {
+    text.match_indices("::").find_map(|(index, _)| {
+        let base = identifiers(&text[..index]).next_back()?;
+        if !matches!(base, "crate" | "super" | "self") {
+            return None;
+        }
+        let path = text[index + 2..].trim_start();
+        if path.starts_with('{') {
+            let group = path.split(';').next().unwrap_or_default();
+            return identifiers(group).find(|item| items.contains(item));
+        }
+        identifiers(path).next().filter(|item| items.contains(item))
+    })
+}
+
+fn check_engine_runtime(
+    name: &str,
+    text: &str,
+    control_items: &BTreeSet<&str>,
+) -> Result<(), String> {
+    check_source(name, text)?;
+    if let Some(item) = control_reference(text, control_items) {
+        return Err(format!("{name} reaches into a control tree: {item}"));
+    }
+    Ok(())
+}
+
 #[test]
 fn only_the_control_trees_name_the_project_model_and_nothing_else_reaches_into_them() {
     let source = workspace().join("crates/purloom-engine/src");
+    let root = fs::read_to_string(source.join("lib.rs")).unwrap();
+    let control_items = engine_control_items(&root);
     let mut files = Vec::new();
     rust_files(&source, &mut files);
     let relative: BTreeSet<String> = files
@@ -298,6 +334,7 @@ fn only_the_control_trees_name_the_project_model_and_nothing_else_reaches_into_t
         "plan.rs",
         "bus.rs",
         "mix.rs",
+        "launcher.rs",
         "compile/mod.rs",
         "compile/upgrade.rs",
         "export/mod.rs",
@@ -308,33 +345,47 @@ fn only_the_control_trees_name_the_project_model_and_nothing_else_reaches_into_t
         );
     }
     let mut control_files_naming_core = 0;
-    for path in &files {
-        let name = path.strip_prefix(&source).unwrap();
-        let text = fs::read_to_string(path).unwrap();
-        if CONTROL_TREES.iter().any(|tree| name.starts_with(tree)) {
+    for name in relative {
+        let text = fs::read_to_string(source.join(&name)).unwrap();
+        let path = Path::new(&name);
+        if CONTROL_TREES.iter().any(|tree| path.starts_with(tree)) {
             control_files_naming_core += usize::from(text.contains("purloom_core"));
         } else {
-            assert!(
-                !text.contains("purloom_core"),
-                "{} names purloom_core",
-                name.display()
-            );
-            assert!(
-                name == Path::new("lib.rs")
-                    || !(text.contains("crate::compile") || text.contains("crate::export")),
-                "{} reaches into a control tree",
-                name.display()
-            );
+            let name = format!("purloom-engine/src/{name}");
+            assert!(!text.trim().is_empty(), "{name} is empty");
+            assert_eq!(check_engine_runtime(&name, &text, &control_items), Ok(()));
         }
-        if name.starts_with("export") {
-            assert!(
-                !text.contains("crate::compile"),
-                "{} reaches into the compile tree instead of its public items",
-                name.display()
+        if path.starts_with("export") {
+            assert_eq!(
+                control_reference(&text, &BTreeSet::from(["compile"])),
+                None,
+                "{name} reaches into the compile tree instead of its public items"
             );
         }
     }
     assert!(control_files_naming_core > 0);
+}
+
+#[test]
+fn devices_use_only_pcm_from_audio_io() {
+    let source = workspace().join("crates/purloom-devices/src");
+    let mut files = Vec::new();
+    rust_files(&source, &mut files);
+    for binding in ["module.rs", "modules/sampler.rs"] {
+        let path = source.join(binding);
+        assert!(files.contains(&path), "{binding} not scanned");
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("purloom_audio_io::Pcm"));
+    }
+    for path in files {
+        let text = fs::read_to_string(&path).unwrap();
+        let name = path.strip_prefix(&source).unwrap();
+        assert_eq!(
+            check_source(&format!("purloom-devices/src/{}", name.display()), &text),
+            Ok(())
+        );
+    }
 }
 
 #[test]
@@ -359,6 +410,8 @@ fn the_scanner_reads_real_content_and_tells_allowed_from_forbidden_references() 
         "let x: purloom_core::TrackId;",
         "use purloom_audio_io::AssetStore;",
         "use purloom_audio_io::{Pcm, WavWriter};",
+        "use purloom_audio_io :: {Pcm, WavReader};",
+        "use purloom_audio_io::{Pcm, import_wav as load};",
         "use purloom_audio_io::{};",
         "use purloom_audio_io::Pcmx;",
         "use purloom_audio_io::Pcm_;",
@@ -366,8 +419,45 @@ fn the_scanner_reads_real_content_and_tells_allowed_from_forbidden_references() 
         "use purloom_audio_io as io;",
         "use purloom_audio_io::*;",
         "use purloom_audio_io::Pcm;\nuse purloom_audio_io::resample_to_rate;",
+        "use std::{fs as disk, sync::Arc};",
+        "std::path::Path::new(file).exists();",
     ] {
         assert!(check_source("bad", bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_launcher_core_exception_covers_only_the_time_and_identity_import() {
+    let root = fs::read_to_string(workspace().join("crates/purloom-engine/src/lib.rs")).unwrap();
+    let items = engine_control_items(&root);
+    let allowed = format!("{LAUNCHER_CORE_IMPORT}\nfn query(rate: &RateMap, tick: Tick) -> i64 {{ rate.frame_at(tick) }}");
+    assert_eq!(
+        check_engine_runtime(LAUNCHER_SOURCE, &allowed, &items),
+        Ok(())
+    );
+    for name in [
+        "purloom-engine/src/processor.rs",
+        "purloom-devices/src/launcher.rs",
+    ] {
+        assert!(check_source(name, &allowed).is_err(), "{name}");
+    }
+    for bad in [
+        "use purloom_core::{ClipId, LauncherSlot, MeterMap, Project, RateMap, Tick, TrackId};",
+        "use purloom_core::{Command as Edit, History};",
+        "use purloom_core::{open_project, save_atomic};",
+        "use purloom_core as core;",
+        "let project: purloom_core::Project;",
+        "use purloom_audio_io::{Pcm, AssetStore};",
+        "use crate::compile::compile;",
+        "use crate :: {compile_live as build, RenderPlan};",
+        "super::prepare_assets(project, store);",
+        "crate::export_project(project, &mut output);",
+    ] {
+        let source = format!("{allowed}\n{bad}");
+        assert!(
+            check_engine_runtime(LAUNCHER_SOURCE, &source, &items).is_err(),
+            "{bad}"
+        );
     }
 }
 
@@ -390,15 +480,7 @@ const HOST_SOURCES: [&str; 6] = [
     "control.rs",
 ];
 
-const HOST_FORBIDDEN: [&str; 7] = [
-    "purloom_core",
-    "cpal",
-    "midir",
-    "Mutex",
-    "RwLock",
-    "mpsc",
-    "unsafe",
-];
+const HOST_FORBIDDEN: [&str; 6] = ["cpal", "midir", "Mutex", "RwLock", "mpsc", "unsafe"];
 
 const PLATFORM_AUDIO_PREFIXES: [&str; 5] = ["cpal", "midir", "windows", "coreaudio", "alsa"];
 
@@ -423,10 +505,6 @@ fn platform_audio_dependencies(manifest: &str) -> Vec<String> {
 #[test]
 fn the_host_sources_name_no_platform_audio_crate_lock_channel_or_unsafe_code() {
     for file in HOST_SOURCES {
-        assert!(
-            RUNTIME_SOURCES.contains(&file),
-            "{file} is not a runtime source"
-        );
         let path = workspace().join("crates/purloom-engine/src").join(file);
         let text =
             fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -491,7 +569,7 @@ fn the_midi_sources_follow_the_rules_of_the_host_sources() {
     assert!(source("live.rs").contains("pub enum LiveEvent"));
 }
 
-const AUDIO_SOURCES: [&str; 15] = [
+const AUDIO_SOURCES: [&str; 16] = [
     "arm.rs",
     "graph/run.rs",
     "graph/params.rs",
@@ -503,6 +581,7 @@ const AUDIO_SOURCES: [&str; 15] = [
     "live.rs",
     "plan.rs",
     "transport.rs",
+    "launcher.rs",
     "midi.rs",
     "host.rs",
     "clock.rs",
@@ -526,12 +605,13 @@ const ALLOCATING: [&str; 14] = [
     ".lock(",
 ];
 
-const CONSTRUCTION: [(&str, &str); 12] = [
+const CONSTRUCTION: [(&str, &str); 13] = [
     ("arm.rs", "new"),
     ("graph/params.rs", "empty"),
     ("graph/params.rs", "new"),
     ("bus.rs", "build"),
     ("host.rs", "new"),
+    ("launcher.rs", "new"),
     ("midi.rs", "new"),
     ("plan.rs", "empty"),
     ("plan.rs", "new"),
