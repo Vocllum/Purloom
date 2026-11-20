@@ -283,6 +283,7 @@ impl Pump {
 
     fn process_all<T: DeviceSample>(&mut self, out: &mut [T]) -> Rendered {
         self.declick.drain(&mut self.processor, &self.telemetry);
+        self.processor.apply_commands();
         let exit = if self.channels == 2 {
             match T::as_f32_mut(out) {
                 Some(samples) => self.render_direct(samples),
