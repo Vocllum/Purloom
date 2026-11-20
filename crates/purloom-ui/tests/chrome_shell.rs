@@ -67,11 +67,13 @@ fn status<'a>() -> StatusView<'a> {
     }
 }
 
+type Detail = (String, Vec<(String, String)>, WaveLook);
+
 struct Frame {
     menus: Vec<MenuTitle>,
     arrangement: purloom_ui::views::ArrangementView,
     transport: Option<TransportView<'static>>,
-    dock: Option<(String, Vec<(String, String)>, WaveLook)>,
+    dock: Option<Detail>,
     status_busy: Option<&'static str>,
     opening: Option<&'static str>,
     start: bool,

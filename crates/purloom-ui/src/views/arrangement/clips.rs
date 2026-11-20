@@ -118,7 +118,7 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
                 };
             }
             flush(ui, run);
-            thread_light(ui, area, (from, to, first), (mid, half), &values);
+            thread_light(ui, area, (from, to, first), (mid, half), values);
         }
     }
 }

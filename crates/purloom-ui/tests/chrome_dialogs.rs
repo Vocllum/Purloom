@@ -248,20 +248,6 @@ impl Picker {
         picker
     }
 
-    fn view(&self) -> ChooserView<'_> {
-        ChooserView {
-            title: "Open project",
-            hint: "Pick one",
-            entries: &self.entries,
-            selected: &self.selected,
-            can_go_up: self.can_go_up,
-            confirm: "Open",
-            confirm_enabled: self.enabled,
-            problem: None,
-            name_label: self.name_label,
-        }
-    }
-
     fn frame(&mut self, events: &[Event]) -> Option<ChooserAction> {
         let Self {
             rig,
@@ -371,14 +357,12 @@ fn typing_a_path_and_pressing_enter_asks_to_go_there() {
 fn a_name_field_takes_the_typing_first_and_enter_in_it_confirms() {
     let mut picker = Picker::new(3);
     picker.name_label = Some("Project name");
-    let mut rig = Picker::new(3);
-    rig.name_label = Some("Project name");
-    rig.rig = Rig::new();
-    assert_eq!(rig.frame(&[]), None);
-    rig.frame(&[Event::Text("Song".to_owned())]);
-    assert_eq!(rig.state.name.edit.text(), "Song");
+    picker.rig = Rig::new();
+    assert_eq!(picker.frame(&[]), None);
+    picker.frame(&[Event::Text("Song".to_owned())]);
+    assert_eq!(picker.state.name.edit.text(), "Song");
     assert_eq!(
-        rig.frame(&[press(Key::Enter)]),
+        picker.frame(&[press(Key::Enter)]),
         Some(ChooserAction::Confirm)
     );
 }
@@ -440,21 +424,4 @@ fn hostile_entries_and_sizes_draw_without_panicking() {
         let mut form = ExportState::default();
         rig.frame(&[], |ui| ui.export_dialog(ID, &export, &mut form));
     }
-}
-
-#[test]
-fn the_chooser_state_and_view_carry_what_the_caller_needs() {
-    let _ = ChooserState::default();
-    let view = ChooserView {
-        title: "t",
-        hint: "h",
-        entries: &[],
-        selected: &[],
-        can_go_up: false,
-        confirm: "c",
-        confirm_enabled: false,
-        problem: None,
-        name_label: None,
-    };
-    assert!(view.entries.is_empty());
 }

@@ -84,8 +84,10 @@ fn save(window: &mut Window, name: &str, size: (u32, u32), scale: f32) {
     fs::write(out_dir().join(name), png).unwrap();
 }
 
+type Voice = fn(f32) -> f32;
+
 fn mixed_files(window: &Window) -> Vec<PathBuf> {
-    let sounds: [(&str, u32, fn(f32) -> f32); 6] = [
+    let sounds: [(&str, u32, Voice); 6] = [
         ("kick.wav", 48_000, kick),
         ("hats.wav", 44_100, hats),
         ("bass.wav", 96_000, bass),

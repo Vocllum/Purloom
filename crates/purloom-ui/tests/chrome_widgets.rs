@@ -328,8 +328,8 @@ fn a_lit_icon_button_differs_from_a_plain_one_and_a_disabled_tile_takes_no_click
             .count();
         assert_eq!((arcs, heads), (1, 1), "{icon:?}");
     }
-    let mut draw = |ui: &mut Ui| ui.icon_disabled(rect, Icon::Play);
-    rig.idle(&mut draw);
-    rig.frame(&tap(48.0, 48.0), &mut draw);
+    let draw = |ui: &mut Ui| ui.icon_disabled(rect, Icon::Play);
+    rig.idle(draw);
+    rig.frame(&tap(48.0, 48.0), draw);
     assert_eq!(rig.ui.focused(), None);
 }
