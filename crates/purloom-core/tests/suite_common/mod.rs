@@ -30,6 +30,7 @@ pub fn leaf(id: u64, kind_name: &str, params: &[(&str, f64)]) -> Device {
             .iter()
             .map(|(name, value)| (key(name), *value))
             .collect(),
+        assets: Default::default(),
         def: 0,
         inner: None,
     }
@@ -42,6 +43,7 @@ pub fn suite_node(id: u64, inner: Suite) -> Device {
         module_version: 1,
         enabled: true,
         params: BTreeMap::new(),
+        assets: Default::default(),
         def: 0,
         inner: Some(Box::new(inner)),
     }

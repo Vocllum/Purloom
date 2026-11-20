@@ -44,7 +44,7 @@ impl TableKey {
 }
 
 pub(crate) struct TableJob {
-    pub(crate) version: u64,
+    pub(crate) generation: u64,
     pub(crate) rate: u32,
     pub(crate) keys: Vec<TableKey>,
     pub(crate) handles: BTreeMap<u64, LiveHandle>,
@@ -71,7 +71,7 @@ impl TableSwap {
 }
 
 pub(crate) struct TableDone {
-    pub(crate) version: u64,
+    pub(crate) generation: u64,
     pub(crate) rate: u32,
     pub(crate) swaps: Option<Vec<TableSwap>>,
 }
@@ -93,12 +93,12 @@ struct Removal {
 #[derive(Default)]
 pub(super) struct Tables {
     enabled: bool,
+    generation: u64,
     throttle_ns: u64,
     pending: BTreeSet<TableKey>,
     last_send: Option<u64>,
     outstanding: usize,
     removals: Vec<Removal>,
-    handbacks: Vec<u64>,
     recompile: bool,
 }
 
@@ -125,7 +125,6 @@ impl Tables {
     pub(super) fn reset(&mut self) {
         self.pending.clear();
         self.removals.clear();
-        self.handbacks.clear();
         self.recompile = false;
     }
 
@@ -135,10 +134,8 @@ impl Tables {
     }
 }
 
-fn axes_hold(held: [bool; 2], removed: [bool; 2], installed: [bool; 2]) -> bool {
-    let vacated = (0..2).any(|axis| held[axis] && removed[axis]);
-    let kept = (0..2).any(|axis| (held[axis] && !removed[axis]) || installed[axis]);
-    !kept || (held.contains(&true) && !vacated)
+fn keeps_lane_storage(held: [bool; 2], removed: [bool; 2], installed: [bool; 2]) -> bool {
+    !installed.contains(&true) || (0..2).any(|axis| held[axis] && !removed[axis])
 }
 
 fn lanes_hold(banks: &Banks, swaps: &[TableSwap]) -> bool {
@@ -153,7 +150,7 @@ fn lanes_hold(banks: &Banks, swaps: &[TableSwap]) -> bool {
     }
     edits
         .into_iter()
-        .all(|(bus, [removed, installed])| axes_hold(banks.axes(bus), removed, installed))
+        .all(|(bus, [removed, installed])| keeps_lane_storage(banks.axes(bus), removed, installed))
 }
 
 fn send_lane(
@@ -173,9 +170,6 @@ fn send_lane(
     counters.lane_swaps += 1;
     if let Some(axis) = axis {
         host.banks.set_axis(bus, axis, installs);
-        if !host.banks.has_lanes(bus) {
-            tables.handbacks.push(bus);
-        }
     }
     if let (TableKey::Param { device, key, .. }, false) = (key, installs) {
         tables.removals.push(Removal {
@@ -221,6 +215,11 @@ impl Session {
         self.tables.discard(&mut self.counters);
     }
 
+    pub(crate) fn invalidate_tables(&mut self) {
+        self.tables.generation += 1;
+        self.discard_tables();
+    }
+
     pub(crate) fn want_tables(&mut self, keys: Vec<TableKey>) {
         self.tables.pending.extend(keys);
         self.send_tables();
@@ -239,10 +238,6 @@ impl Session {
         self.tables.removals = waiting;
         let leaf = |removal: Removal| (removal.bus, removal.device, removal.key);
         done.into_iter().map(leaf).collect()
-    }
-
-    pub(crate) fn take_handbacks(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.tables.handbacks)
     }
 
     pub(crate) fn take_recompile(&mut self) -> bool {
@@ -269,7 +264,7 @@ impl Session {
             .filter_map(|key| Some((key.bus(), host.banks.handle(key.bus())?.clone())))
             .collect();
         let job = TableJob {
-            version: self.version,
+            generation: self.tables.generation,
             rate: host.choice.rate,
             keys,
             handles,
@@ -290,7 +285,7 @@ impl Session {
     pub(super) fn tables_done(&mut self, done: TableDone) {
         self.tables.outstanding = self.tables.outstanding.saturating_sub(1);
         let rate = self.host.as_ref().map(|host| host.choice.rate);
-        let current = done.version == self.version
+        let current = done.generation == self.tables.generation
             && self.state == SessionState::Running
             && rate == Some(done.rate);
         if !current {
@@ -356,15 +351,16 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::axes_hold;
+    use super::keeps_lane_storage;
 
     const T: bool = true;
     const F: bool = false;
 
     #[test]
-    fn a_vacated_axis_needs_every_lane_of_the_bus_to_go_and_an_install_needs_a_lane_to_stay() {
+    fn a_lane_install_needs_lane_storage_after_removals() {
         let cases = [
-            ([T, T], [T, F], [F, F], false),
+            ([T, T], [T, F], [F, F], true),
+            ([T, T], [T, F], [T, F], true),
             ([T, T], [T, T], [F, F], true),
             ([T, F], [T, F], [F, T], false),
             ([T, F], [F, F], [T, F], true),
@@ -375,7 +371,7 @@ mod tests {
             ([T, F], [T, F], [F, F], true),
         ];
         for (held, removed, installed, wanted) in cases {
-            let got = axes_hold(held, removed, installed);
+            let got = keeps_lane_storage(held, removed, installed);
             assert_eq!(got, wanted, "{held:?} {removed:?} {installed:?}");
         }
     }

@@ -14,7 +14,9 @@ use playback_sim::{Scene, SimPlayback, MS};
 use purloom_app::studio::{Services, Studio};
 use purloom_app::{AppAction as A, Applied, LivePlayback, LiveStats, PlaybackPort};
 use purloom_app::{PlaybackState, PlaybackStatus};
-use purloom_core::{ChangeSet, Command, LoopRange, Project, Target, Tick, TrackMix};
+use purloom_core::{
+    ChangeSet, Command, LanePoint, LoopRange, Project, Shape, Target, Tick, TrackMix,
+};
 use purloom_engine::ManualClock;
 use purloom_ui::views::{ArrangementAction as Act, ControlPhase as Phase};
 use route_support::{add_gain, bits, differs, equals, fixture, offline, Fixture, RATE, SETTLED};
@@ -218,6 +220,10 @@ struct Rig {
 impl Rig {
     fn new(name: &str) -> Self {
         let Fixture { scene, .. } = fixture(name);
+        Self::from_scene(scene)
+    }
+
+    fn from_scene(scene: Scene) -> Self {
         let project = scene.project.snapshot();
         let folder = scene.dir.clone();
         let SimPlayback {
@@ -330,6 +336,74 @@ fn a_200_step_slider_drag_makes_no_compile_ends_at_the_final_value_and_is_one_un
     rig.render(4_096);
     rig.equals(&drawn, at + SETTLED);
     assert_eq!(rig.stats().requests, start.requests);
+}
+
+#[test]
+fn gain_and_pan_drags_with_the_other_axis_automated_are_heard_and_undoable() {
+    for automate_pan in [false, true] {
+        let Fixture {
+            mut scene, track, ..
+        } = fixture("studio-mix-with-lane");
+        let (target, manual) = if automate_pan {
+            (Target::Pan(track), Target::Gain(track))
+        } else {
+            (Target::Gain(track), Target::Pan(track))
+        };
+        let points = vec![
+            LanePoint {
+                tick: Tick(0),
+                value: 0.7,
+                shape: Shape::Linear,
+            },
+            LanePoint {
+                tick: Tick(960),
+                value: 0.2,
+                shape: Shape::Linear,
+            },
+        ];
+        scene.run(Command::AddLane { target, points });
+        let mut rig = Rig::from_scene(scene);
+        rig.play();
+        rig.render(2_048);
+        let (before, original) = (rig.stats(), rig.model());
+        let drag = |rig: &mut Rig, value, phase| {
+            let action = if automate_pan {
+                slider(value, phase)
+            } else {
+                Act::SetPan {
+                    track: 0,
+                    pan: value,
+                    phase,
+                }
+            };
+            rig.studio.apply(action, ctx())
+        };
+        drag(&mut rig, 0.0, Phase::Begin);
+        assert!(drag(&mut rig, 0.35, Phase::Update).changed);
+        let applied = drag(&mut rig, 0.5, Phase::End);
+        assert_eq!(applied.changes.params, [(manual, 0.5)]);
+        assert!(!applied.changes.global);
+        assert_eq!(rig.studio.history().undo_len(), 1);
+        let changed = rig.model();
+        let at = rig.frame();
+        rig.render(4_096);
+        rig.equals(&changed, at + SETTLED);
+        differs(&rig.heard, &original, at + SETTLED);
+
+        assert!(rig.studio.undo().changed);
+        let at = rig.frame();
+        rig.render(4_096);
+        rig.equals(&original, at + SETTLED);
+        assert!(rig.studio.redo().changed);
+        let at = rig.frame();
+        rig.render(4_096);
+        rig.equals(&changed, at + SETTLED);
+        rig.live.borrow_mut().poll();
+        let after = rig.stats();
+        assert_eq!(after.bus_targets - before.bus_targets, 4);
+        assert_eq!(after.requests, before.requests);
+        assert_eq!(after.counters.swaps, before.counters.swaps);
+    }
 }
 
 #[test]

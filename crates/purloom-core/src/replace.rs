@@ -5,13 +5,14 @@ use crate::model::validate_params;
 use crate::suite::Suite;
 use crate::suite_check::{check_blobs, check_nesting, validate_device_at};
 use crate::suite_index::{suite_entries, Entries};
-use crate::{Device, DeviceId, Error, ModuleKind, ParamKey, Project, Result, TrackId};
+use crate::{AssetId, Device, DeviceId, Error, ModuleKind, ParamKey, Project, Result, TrackId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Instance {
     pub(crate) kind: ModuleKind,
     pub(crate) module_version: u32,
     pub(crate) params: BTreeMap<ParamKey, f64>,
+    pub(crate) assets: BTreeMap<ParamKey, AssetId>,
     pub(crate) inner: Option<Box<Suite>>,
 }
 
@@ -36,6 +37,7 @@ impl Instance {
             kind: std::mem::replace(&mut device.kind, self.kind),
             module_version: std::mem::replace(&mut device.module_version, self.module_version),
             params: std::mem::replace(&mut device.params, self.params),
+            assets: std::mem::replace(&mut device.assets, self.assets),
             inner: std::mem::replace(&mut device.inner, self.inner),
         }
     }
@@ -111,6 +113,10 @@ impl Project {
         let top = self.top_of(id).ok_or(Error::MissingDevice(id))?;
         if let Some(inner) = new.inner.as_deref() {
             check_blobs(inner)?;
+            inner
+                .nodes
+                .iter()
+                .try_for_each(|node| self.validate_device_assets(node))?;
         }
         let old_entries = inner_entries(
             id,

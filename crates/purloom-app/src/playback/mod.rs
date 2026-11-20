@@ -9,7 +9,7 @@ mod transport;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 pub use purloom_engine::{LaunchTiming, LauncherAction, LauncherSource, LauncherState};
 
-use crate::audio::SessionState;
+use crate::audio::{MidiRouting, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
@@ -89,4 +89,8 @@ pub trait PlaybackPort {
         LauncherState::default()
     }
     fn restart(&mut self) {}
+    fn arm_midi(&mut self, _track: Option<TrackId>) {}
+    fn midi_routing(&self) -> MidiRouting {
+        MidiRouting::Unavailable
+    }
 }

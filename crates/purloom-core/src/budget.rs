@@ -7,22 +7,32 @@ use crate::command::{Edit, Step};
 use crate::lanes::Lane;
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
-use crate::{Device, LanePoint, ModuleKind, Note, NoteId, ParamKey, Target, Tempo, Tick, Track};
+use crate::{
+    AssetId, Device, LanePoint, ModuleKind, Note, NoteId, ParamKey, Target, Tempo, Tick, Track,
+};
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
 
 fn device_bytes(device: &Device) -> usize {
-    instance_bytes(&device.kind, &device.params, device.inner.as_deref())
+    instance_bytes(
+        &device.kind,
+        &device.params,
+        &device.assets,
+        device.inner.as_deref(),
+    )
 }
 
 fn instance_bytes(
     kind: &ModuleKind,
     params: &BTreeMap<ParamKey, f64>,
+    assets: &BTreeMap<ParamKey, AssetId>,
     inner: Option<&Suite>,
 ) -> usize {
-    let entry = size_of::<(ParamKey, f64)>() + MAP_ENTRY_OVERHEAD;
-    let keys: usize = params.keys().map(|key| key.as_str().len() + entry).sum();
-    kind.as_str().len() + keys + inner.map_or(0, suite_bytes)
+    fn map_bytes<V>(map: &BTreeMap<ParamKey, V>) -> usize {
+        let entry = size_of::<(ParamKey, V)>() + MAP_ENTRY_OVERHEAD;
+        map.keys().map(|key| key.as_str().len() + entry).sum()
+    }
+    kind.as_str().len() + map_bytes(params) + map_bytes(assets) + inner.map_or(0, suite_bytes)
 }
 
 fn value_bytes(value: &Value) -> usize {
@@ -117,6 +127,7 @@ impl Edit {
             Self::SetMeterMap { meter_map } => size_of_val(meter_map.entries()),
             Self::RestoreDevice { device, .. } => device_bytes(device),
             Self::SetDeviceParam { key, .. } => key.as_str().len(),
+            Self::SetDeviceAsset { slot, .. } => slot.as_str().len(),
             Self::NodeSlot { node, wires, .. } => {
                 node.as_ref()
                     .map_or(0, |node| size_of::<Device>() + device_bytes(node))
@@ -127,9 +138,12 @@ impl Edit {
             }
             Self::WireSlot { wire, .. } => wire.as_ref().map_or(0, wire_bytes),
             Self::PanelSlot { panel, .. } => panel.as_ref().map_or(0, panel_bytes),
-            Self::ReplaceInstance { instance, .. } => {
-                instance_bytes(&instance.kind, &instance.params, instance.inner.as_deref())
-            }
+            Self::ReplaceInstance { instance, .. } => instance_bytes(
+                &instance.kind,
+                &instance.params,
+                &instance.assets,
+                instance.inner.as_deref(),
+            ),
             Self::SetLists { lists, .. } => match lists {
                 Lists::Ports(ports) => ports
                     .iter()
@@ -142,9 +156,9 @@ impl Edit {
                 clip.as_ref().map_or(0, |clip| size_of_val(clip.notes()))
             }
             Self::RestoreNoteClip { clip } => clip.notes.capacity() * size_of::<Note>(),
-            Self::RestoreNotes { notes, .. } | Self::ReplaceNotes { notes, .. } => {
-                notes.capacity() * size_of::<Note>()
-            }
+            Self::RestoreNotes { notes, .. }
+            | Self::ReplaceNotes { notes, .. }
+            | Self::UpdateNotes { notes, .. } => notes.capacity() * size_of::<Note>(),
             Self::RemoveNotes { ids, .. } => ids.capacity() * size_of::<NoteId>(),
             Self::RestoreLane { lane } => lane_bytes(lane),
             Self::RetargetLane { target, .. } => target_bytes(target),
@@ -235,7 +249,7 @@ mod tests {
         let (clip, rows) = (ClipId(1), || Vec::<Note>::with_capacity(1_000));
         let (row_slots, id_slots) = (rows().capacity(), Vec::<NoteId>::with_capacity(1_000).capacity());
         let held = NoteClip { id: clip, track: TrackId(1), start: Tick(0), length: Tick(1), notes: rows() };
-        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }];
+        let edits = [Edit::RestoreNoteClip { clip: held }, Edit::RestoreNotes { clip, notes: rows() }, Edit::ReplaceNotes { clip, notes: rows() }, Edit::UpdateNotes { clip, notes: rows() }];
         for edit in &edits {
             assert_eq!(edit.heap_bytes(), row_slots * size_of::<Note>());
         }

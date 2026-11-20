@@ -87,6 +87,87 @@ fn a_track_with_a_note_clip_cannot_be_removed_until_the_clip_is_gone() {
     assert_eq!(rows(&w.project, clip).len(), 3);
 }
 
+#[test]
+fn invalid_moves_and_note_updates_are_atomic_even_inside_a_batch() {
+    let (mut w, clip) = world();
+    let destination = w.project.add_track("Destination").unwrap();
+    let other = w.clip(destination.0, 0, 1);
+    let foreign = w.add(other, &[GOOD])[0];
+    let row = w.project.note_clip(clip).unwrap().notes()[0];
+    let row = Note {
+        start: Tick(1),
+        ..row
+    };
+    let second = w.project.note_clip(clip).unwrap().notes()[1];
+    let move_to = |track, start| Command::MoveNoteClipTo {
+        id: clip,
+        track,
+        start: Tick(start),
+    };
+    let update = |notes| Command::EditNotes { clip, notes };
+    assert_eq!(
+        w.fails(move_to(TrackId(99), 1)),
+        "MissingTrack(TrackId(99))"
+    );
+    assert_eq!(
+        w.fails(move_to(destination, MAX_TIME)),
+        "LimitExceeded(\"clip end\")"
+    );
+    assert_eq!(w.fails(update(vec![row, row])), "DuplicateId { id: 3 }");
+    assert_eq!(
+        w.fails(update(vec![
+            row,
+            Note {
+                id: foreign,
+                ..second
+            }
+        ])),
+        format!("MissingNote({foreign:?})")
+    );
+    for (invalid, field) in [
+        (
+            Note {
+                start: Tick(-1),
+                ..second
+            },
+            "start",
+        ),
+        (
+            Note {
+                length: Tick(0),
+                ..second
+            },
+            "length",
+        ),
+        (
+            Note {
+                length: Tick(i64::MAX),
+                ..second
+            },
+            "end",
+        ),
+        (Note { key: 128, ..second }, "key"),
+        (
+            Note {
+                velocity: 128,
+                ..second
+            },
+            "velocity",
+        ),
+    ] {
+        assert_eq!(
+            w.fails(update(vec![row, invalid])),
+            format!("LimitExceeded(\"note {field}\")")
+        );
+    }
+    let broken = Command::Batch(vec![
+        move_to(destination, 240),
+        update(vec![row]),
+        move_to(TrackId(99), 0),
+    ]);
+    assert_eq!(w.fails(broken), "MissingTrack(TrackId(99))");
+}
+
 fn project(commands: &[Command]) -> Project {
     let mut project = Project::new();
     let name = "t".into();

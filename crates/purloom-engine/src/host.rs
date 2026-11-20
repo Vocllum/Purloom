@@ -209,6 +209,11 @@ impl Pump {
         self
     }
 
+    pub fn without_midi_fallback(mut self) -> Self {
+        self.processor.disable_midi_fallback();
+        self
+    }
+
     pub fn telemetry(&self) -> Arc<Telemetry> {
         Arc::clone(&self.telemetry)
     }

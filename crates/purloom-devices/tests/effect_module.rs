@@ -376,6 +376,7 @@ fn a_build_with_fewer_values_than_parameters_still_follows_every_parameter() {
             values,
             instance: 0,
             voice: 0,
+            assets: &[],
         };
         let (mut short_rig, _) = setup(kind, first, latest, 48_000, &input);
         short_rig.run((def.build)(&build).as_mut(), 300);

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
-    Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
+    BusMix, Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
     LaneTable, MidiPorts, PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
 };
 
@@ -97,6 +97,10 @@ impl HostControl {
 
     pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
         self.engine.set_bus_target(bus, target)
+    }
+
+    pub fn set_bus_mix(&mut self, bus: u64, mix: BusMix) -> Result<(), EngineError> {
+        self.engine.set_bus_mix(bus, mix)
     }
 
     /// Makes the pump write exact zeros from the next callback on; the processor and the meters keep running.

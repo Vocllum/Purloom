@@ -144,6 +144,7 @@ impl Edit {
             Self::NodeSlot { .. }
             | Self::WireSlot { .. }
             | Self::SetLists { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::ReplaceInstance { .. } => {
                 if self != before {
                     out.touch(track);
@@ -171,7 +172,7 @@ impl Edit {
                     out.notes.insert(*clip);
                 }
             }
-            Self::ReplaceNotes { clip, .. } => {
+            Self::ReplaceNotes { clip, .. } | Self::UpdateNotes { clip, .. } => {
                 if self != before {
                     out.notes.insert(*clip);
                 }
@@ -265,6 +266,7 @@ impl Edit {
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }
             | Self::RemoveNotes { .. }
+            | Self::UpdateNotes { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
             | Self::SpliceLane { .. }
@@ -282,6 +284,7 @@ impl Edit {
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
+            | Self::SetDeviceAsset { .. }
             | Self::SetDeviceParam { .. } => Vec::new(),
         }
     }

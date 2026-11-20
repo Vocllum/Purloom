@@ -75,15 +75,17 @@ impl NewNote {
 }
 
 impl Note {
+    pub(crate) fn check(&self) -> Result<()> {
+        check_note_fields(self.start, self.length, self.key, self.velocity)
+    }
+
     pub(crate) fn order(&self) -> (Tick, NoteId) {
         (self.start, self.id)
     }
 }
 
 pub(crate) fn check_rows(rows: &[Note]) -> Result<()> {
-    for note in rows {
-        check_note_fields(note.start, note.length, note.key, note.velocity)?;
-    }
+    rows.iter().try_for_each(Note::check)?;
     if rows
         .windows(2)
         .any(|pair| pair[0].order() >= pair[1].order())

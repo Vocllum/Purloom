@@ -24,7 +24,7 @@ pub use compile::{
     TrackBuild, EDGE_FADE_MS,
 };
 pub use compile::{
-    factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
+    drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
     plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
     UpgradeError,
 };
@@ -45,7 +45,7 @@ pub use midi::{
     offset_in_block, parse_midi, MidiConsumers, MidiEvent, MidiParse, MidiPorts, MidiSender,
     MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
 };
-pub use mix::{audible, bus_target, pan_gains};
+pub use mix::{audible, bus_target, pan_gains, BusMix};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
 pub use plan::{
     BusLanes, EventTable, Instrument, LaneSlot, PlanBus, PlanClip, PlanError, PlanNote,

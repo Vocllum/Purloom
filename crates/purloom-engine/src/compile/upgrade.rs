@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use purloom_core::{
-    load_suite_from_str, Command, Device, DeviceId, Error, History, LaneId, ParamKey, Project,
-    SuiteDef, SuiteRef, Target, WireId,
+    load_suite_from_str, AssetId, Command, Device, DeviceId, Error, History, LaneId, ParamKey,
+    Project, SuiteDef, SuiteInit, SuiteRef, Target, WireId,
 };
-use purloom_devices::factory::{Template, TEMPLATES};
-use purloom_devices::ModuleRegistry;
+use purloom_devices::factory::{Template, DRUM_KIT_KIND, TEMPLATES};
+use purloom_devices::{ModuleRegistry, SAMPLER_KIND, SAMPLE_SLOT};
 
 mod expand;
 mod lanes;
@@ -156,6 +156,27 @@ pub fn factory_definitions() -> impl Iterator<Item = Result<SuiteDef, Error>> {
     TEMPLATES
         .iter()
         .map(|template| load_suite_from_str(template.json))
+}
+
+pub fn drum_kit(kick: AssetId, snare: AssetId) -> Result<SuiteInit, Error> {
+    let mut template = factory_def(DRUM_KIT_KIND, 1)
+        .expect("registered drum kit")?
+        .suite;
+    let slot = ParamKey::new(SAMPLE_SLOT)?;
+    for (pad, asset) in template.0.nodes.iter_mut().zip([kick, snare]) {
+        let leaf = pad
+            .inner
+            .as_mut()
+            .and_then(|inner| {
+                inner
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.kind.as_str() == SAMPLER_KIND)
+            })
+            .expect("one sampler in each factory pad");
+        leaf.assets.insert(slot.clone(), asset);
+    }
+    Ok(template)
 }
 
 fn newest_template<'a>(

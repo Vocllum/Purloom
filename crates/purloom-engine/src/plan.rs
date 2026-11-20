@@ -5,9 +5,10 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_devices::{Event, EventKind, StereoEffect};
 
-use crate::bus::{carry_staged, release_unheld, steady_target, BusState, ClipMap};
+use crate::bus::{carry_staged, lane_target, release_unheld, steady_target, BusState, ClipMap};
 use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
+use crate::mix::BusMix;
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
 pub const MAX_OVERLAP: usize = 16;
@@ -454,6 +455,34 @@ impl RenderPlan {
             return false;
         };
         self.bus_state[at].retarget(target, fade_frames);
+        true
+    }
+
+    pub(crate) fn set_bus_mix(
+        &mut self,
+        id: u64,
+        mix: BusMix,
+        lane_frame: i64,
+        fade_frames: u32,
+    ) -> bool {
+        let Some(at) = self.index_of(id) else {
+            return false;
+        };
+        let bus = &mut self.buses[at];
+        bus.target = mix.multipliers();
+        if let Some(lanes) = &mut bus.lanes {
+            if lanes.base != [mix.gain, mix.pan] || lanes.audible != mix.audible {
+                let before = lane_target(lanes, lane_frame);
+                lanes.base = [mix.gain, mix.pan];
+                lanes.audible = mix.audible;
+                let after = lane_target(lanes, lane_frame);
+                if before != after {
+                    self.bus_state[at].retarget(after, fade_frames);
+                }
+            }
+        } else {
+            self.bus_state[at].retarget(bus.target, fade_frames);
+        }
         true
     }
 

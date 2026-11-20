@@ -405,6 +405,15 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
     };
     let problem = match &diagnostic.kind {
         DiagnosticKind::AssetUnavailable(failure) => failure.to_string(),
+        DiagnosticKind::SampleUnavailable { slot, asset, failure } => {
+            let id = asset.0;
+            let path = project.assets().get(asset).map_or(String::new(), |asset| format!(" ({:?})", asset.rel_path));
+            format!("slot {slot:?}, asset #{id}{path}: {failure}")
+        }
+        DiagnosticKind::SampleChannelsDropped { slot, asset } => {
+            format!("slot {slot:?}, asset #{}: only the first two channels are used", asset.0)
+        }
+        DiagnosticKind::UnknownAssetSlot(slot) => format!("unknown asset slot {slot:?} ignored"),
         DiagnosticKind::ChannelsDropped => "only the first two channels are used".to_owned(),
         DiagnosticKind::ClipTooShort => {
             "the clip is shorter than one frame at this rate".to_owned()

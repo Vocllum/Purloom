@@ -94,8 +94,29 @@ pub struct Device {
     pub module_version: u32,
     pub enabled: bool,
     pub params: BTreeMap<ParamKey, f64>,
+    pub assets: BTreeMap<ParamKey, AssetId>,
     pub def: u32,
     pub inner: Option<Box<Suite>>,
+}
+
+pub(crate) const MAX_DEVICE_ASSET_SLOTS: usize = 16;
+
+impl Device {
+    pub(crate) fn uses_asset(&self, id: AssetId) -> bool {
+        self.assets.values().any(|&asset| asset == id)
+            || self
+                .inner
+                .as_deref()
+                .is_some_and(|suite| suite.nodes.iter().any(|node| node.uses_asset(id)))
+    }
+
+    pub(crate) fn has_asset_bindings(&self) -> bool {
+        !self.assets.is_empty()
+            || self
+                .inner
+                .as_deref()
+                .is_some_and(|suite| suite.nodes.iter().any(Device::has_asset_bindings))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -692,6 +713,11 @@ impl Project {
                 .launcher_slots
                 .values()
                 .any(|clip| matches!(clip, LauncherClip::Audio(clip) if clip.asset == id))
+            || self
+                .tracks
+                .iter()
+                .flat_map(|track| &track.devices)
+                .any(|device| device.uses_asset(id))
         {
             return Err(Error::AssetInUse(id));
         }
@@ -706,6 +732,10 @@ impl Project {
         )?;
         self.validate_restore_id(track.id.0)?;
         validate_track_contents(&track)?;
+        track
+            .devices
+            .iter()
+            .try_for_each(|device| self.validate_device_assets(device))?;
         if position > self.tracks.len() {
             return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
         }
@@ -807,6 +837,7 @@ impl Project {
                 module_version,
                 enabled,
                 params,
+                assets: BTreeMap::new(),
                 def: 0,
                 inner: None,
             },
@@ -824,6 +855,7 @@ impl Project {
         let track_position = self.track_position(track)?;
         self.validate_restore_id(device.id.0)?;
         validate_device(&device)?;
+        self.validate_device_assets(&device)?;
         check_device_slot(&self.tracks[track_position].devices, position)?;
         let mut entries = Vec::new();
         device_entries(&device, Place::Track(track), &mut entries);
@@ -903,6 +935,50 @@ impl Project {
             ),
         };
         Ok((owner, old))
+    }
+
+    pub(crate) fn validate_device_assets(&self, device: &Device) -> Result<()> {
+        for &asset in device.assets.values() {
+            if !self.assets.contains_key(&asset) {
+                return Err(Error::MissingAsset(asset));
+            }
+        }
+        if let Some(suite) = device.inner.as_deref() {
+            suite
+                .nodes
+                .iter()
+                .try_for_each(|node| self.validate_device_assets(node))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_device_asset(
+        &mut self,
+        id: DeviceId,
+        slot: &ParamKey,
+        asset: Option<AssetId>,
+    ) -> Result<(TrackId, Option<AssetId>)> {
+        let owner = self.owner_track(id).ok_or(Error::MissingDevice(id))?;
+        if let Some(asset) = asset {
+            if !self.assets.contains_key(&asset) {
+                return Err(Error::MissingAsset(asset));
+            }
+        }
+        let device = self.device_mut(id).ok_or(Error::MissingDevice(id))?;
+        if device.inner.is_some() {
+            return Err(Error::InvariantViolation(InvariantViolation::SuiteDevice));
+        }
+        let assets = &mut device.assets;
+        let previous = match asset {
+            Some(asset) => {
+                if assets.len() >= MAX_DEVICE_ASSET_SLOTS && !assets.contains_key(slot) {
+                    return Err(Error::LimitExceeded("device asset slots"));
+                }
+                assets.insert(slot.clone(), asset)
+            }
+            None => assets.remove(slot),
+        };
+        Ok((owner, previous))
     }
 
     fn find_device(&self, id: DeviceId) -> Option<(usize, usize)> {

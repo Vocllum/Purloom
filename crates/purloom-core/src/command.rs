@@ -97,6 +97,11 @@ pub enum Command {
         key: ParamKey,
         value: f64,
     },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
+    },
     AddSuiteDevice {
         track: TrackId,
         position: usize,
@@ -170,6 +175,11 @@ pub enum Command {
         id: ClipId,
         start: Tick,
     },
+    MoveNoteClipTo {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
+    },
     ResizeNoteClip {
         id: ClipId,
         length: Tick,
@@ -188,6 +198,10 @@ pub enum Command {
     SetNotes {
         clip: ClipId,
         notes: Vec<NewNote>,
+    },
+    EditNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
     },
     AddLane {
         target: Target,
@@ -237,9 +251,9 @@ enum MergeKey {
 impl MergeKey {
     fn of(command: &Command) -> Option<Self> {
         match command {
-            Command::MoveClip { id, .. } | Command::MoveNoteClip { id, .. } => {
-                Some(Self::Clip(*id))
-            }
+            Command::MoveClip { id, .. }
+            | Command::MoveNoteClip { id, .. }
+            | Command::MoveNoteClipTo { id, .. } => Some(Self::Clip(*id)),
             Command::SetTrackMix { id, .. } => Some(Self::Mix(*id)),
             Command::SetDeviceParam { id, key, .. } => Some(Self::Param(*id, key.clone())),
             Command::SetWireAmount { id, .. } => Some(Self::Wire(*id)),
@@ -338,6 +352,11 @@ pub(crate) enum Edit {
         key: ParamKey,
         value: Option<f64>,
     },
+    SetDeviceAsset {
+        id: DeviceId,
+        slot: ParamKey,
+        asset: Option<AssetId>,
+    },
     NodeSlot {
         owner: DeviceId,
         id: DeviceId,
@@ -373,6 +392,7 @@ pub(crate) enum Edit {
     },
     MoveNoteClip {
         id: ClipId,
+        track: TrackId,
         start: Tick,
     },
     ResizeNoteClip {
@@ -388,6 +408,10 @@ pub(crate) enum Edit {
         ids: Vec<NoteId>,
     },
     ReplaceNotes {
+        clip: ClipId,
+        notes: Vec<Note>,
+    },
+    UpdateNotes {
         clip: ClipId,
         notes: Vec<Note>,
     },
@@ -608,6 +632,11 @@ impl Edit {
                 key: key.clone(),
                 value: project.set_device_param(*id, key.clone(), *value)?.1,
             },
+            Self::SetDeviceAsset { id, slot, asset } => Self::SetDeviceAsset {
+                id: *id,
+                slot: slot.clone(),
+                asset: project.set_device_asset(*id, slot, *asset)?.1,
+            },
             Self::NodeSlot {
                 owner,
                 id,
@@ -638,7 +667,8 @@ impl Edit {
             | Self::ResizeNoteClip { .. }
             | Self::RestoreNotes { .. }
             | Self::RemoveNotes { .. }
-            | Self::ReplaceNotes { .. } => project.apply_note_edit(self, false)?,
+            | Self::ReplaceNotes { .. }
+            | Self::UpdateNotes { .. } => project.apply_note_edit(self, false)?,
             Self::RestoreLane { .. }
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
@@ -940,6 +970,22 @@ impl Project {
                     },
                 )
             }
+            Command::SetDeviceAsset { id, slot, asset } => {
+                let (track, old) = self.set_device_asset(id, &slot, asset)?;
+                owned_step(
+                    track,
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot: slot.clone(),
+                        asset,
+                    },
+                    Edit::SetDeviceAsset {
+                        id,
+                        slot,
+                        asset: old,
+                    },
+                )
+            }
             command @ (Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
@@ -958,21 +1004,30 @@ impl Project {
                 params,
                 inner,
             } => {
+                let device = self.device(id).ok_or(Error::MissingDevice(id))?;
+                let assets = if device.kind == kind {
+                    device.assets.clone()
+                } else {
+                    BTreeMap::new()
+                };
                 let instance = Instance {
                     kind,
                     module_version,
                     params,
+                    assets,
                     inner,
                 };
                 self.apply_replace(id, instance)?
             }
             command @ (Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
-            | Command::SetNotes { .. }) => self.apply_note_command(command)?,
+            | Command::SetNotes { .. }
+            | Command::EditNotes { .. }) => self.apply_note_command(command)?,
             command @ (Command::AddLane { .. }
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }

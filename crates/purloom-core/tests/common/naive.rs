@@ -580,6 +580,7 @@ impl Model {
             Command::CopyToLauncher { .. }
             | Command::CopyToArranger { .. }
             | Command::ClearLauncherSlot { .. }
+            | Command::SetDeviceAsset { .. }
             | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
@@ -592,11 +593,13 @@ impl Model {
             | Command::SetPanel { .. }
             | Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
+            | Command::EditNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
             | Command::AddLane { .. }
@@ -1177,6 +1180,7 @@ impl Model {
             Command::CopyToLauncher { .. }
             | Command::CopyToArranger { .. }
             | Command::ClearLauncherSlot { .. }
+            | Command::SetDeviceAsset { .. }
             | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
@@ -1189,11 +1193,13 @@ impl Model {
             | Command::SetPanel { .. }
             | Command::AddNoteClip { .. }
             | Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
+            | Command::EditNotes { .. }
             | Command::DuplicateDevice { .. }
             | Command::ReplaceInstance { .. }
             | Command::AddLane { .. }

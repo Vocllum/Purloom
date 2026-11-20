@@ -29,6 +29,7 @@ impl Studio {
                 (opened.project, statuses, opened.folder, texts)
             }
         };
+        self.set_midi_arm(None);
         self.project = project;
         self.history = History::new();
         self.editor = Editor::default();

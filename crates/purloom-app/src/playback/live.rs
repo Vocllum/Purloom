@@ -15,8 +15,8 @@ use super::{
     PlaybackState, PlaybackStatus,
 };
 use crate::audio::{
-    Backend, CompileFn, DeviceSelector, Session, SessionCounters, SessionInputs, SessionStatus,
-    TableConfig,
+    Backend, CompileFn, DeviceSelector, MidiRouting, Session, SessionCounters, SessionInputs,
+    SessionStatus, TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
@@ -89,6 +89,7 @@ pub struct LivePlayback {
     published: Published,
     reported: Reported,
     session: Option<Session>,
+    midi_arm: Option<TrackId>,
     time: TimeMap,
     wanted: Wanted,
     launch_requests: VecDeque<(LauncherAction, LaunchWhen)>,
@@ -132,6 +133,7 @@ impl LivePlayback {
             published: Arc::new(Mutex::new(Arc::new(project.snapshot()))),
             reported: Reported::default(),
             session: None,
+            midi_arm: None,
             time: TimeMap::new(project.tempo_map().clone()),
             wanted: Wanted::default(),
             launch_requests: VecDeque::new(),
@@ -190,7 +192,9 @@ impl LivePlayback {
                     position: live_position(Arc::clone(&self.published)),
                     muted: false,
                 };
-                self.session = Some(Session::start_with(inputs, tables));
+                let mut session = Session::start_workbench(inputs, tables);
+                session.arm_midi(self.midi_arm.map(|track| track.0));
+                self.session = Some(session);
             }
             Err(message) => {
                 self.fresh.push(message.clone());
@@ -511,5 +515,25 @@ impl PlaybackPort for LivePlayback {
     fn restart(&mut self) {
         self.restart_wanted = true;
         self.start_wanted_session();
+    }
+
+    fn arm_midi(&mut self, track: Option<TrackId>) {
+        self.midi_arm = track;
+        if let Some(session) = self.session.as_mut() {
+            session.arm_midi(track.map(|track| track.0));
+        }
+    }
+
+    fn midi_routing(&self) -> MidiRouting {
+        let routing = match self.session.as_ref() {
+            Some(session) => session.midi_routing(),
+            None if self.midi_arm.is_some() => MidiRouting::Unavailable,
+            None => MidiRouting::Unarmed,
+        };
+        if routing == MidiRouting::NoInstrument && self.edit_pending {
+            MidiRouting::Pending
+        } else {
+            routing
+        }
     }
 }

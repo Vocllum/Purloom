@@ -158,7 +158,7 @@ impl fmt::Display for Error {
             Self::MissingLane(id) => write!(f, "missing lane: {}", id.0),
             Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
-            Self::AssetInUse(id) => write!(f, "asset is referenced by a clip: {}", id.0),
+            Self::AssetInUse(id) => write!(f, "asset is referenced by a clip or device: {}", id.0),
             Self::GroupAlreadyOpen => f.write_str("history group is already open"),
             Self::NoOpenGroup => f.write_str("no history group is open"),
             Self::GroupOpen => f.write_str("close the history group before undo or redo"),

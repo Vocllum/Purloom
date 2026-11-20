@@ -5,6 +5,8 @@ pub struct Template {
     pub json: &'static str,
 }
 
+pub const DRUM_KIT_KIND: &str = "purloom.drum-kit";
+
 pub const TEMPLATES: &[Template] = &[
     Template {
         kind: "purloom.basic-synth",
@@ -20,5 +22,10 @@ pub const TEMPLATES: &[Template] = &[
         kind: "purloom.peak-eq",
         version: 1,
         json: include_str!("../factory/peak-eq-1.json"),
+    },
+    Template {
+        kind: DRUM_KIT_KIND,
+        version: 1,
+        json: include_str!("../factory/drum-kit-1.json"),
     },
 ];

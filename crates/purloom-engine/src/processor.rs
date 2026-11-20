@@ -10,7 +10,7 @@ use crate::live::{LiveEvent, LiveState};
 use crate::plan::{EventTable, LaneSlot, PlanBus, MAX_PLAN_FRAMES};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
-use crate::{EngineConfig, RenderPlan};
+use crate::{BusMix, EngineConfig, RenderPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopRange {
@@ -37,6 +37,10 @@ pub(crate) enum Command {
     BusTarget {
         id: u64,
         target: [f32; 2],
+    },
+    BusMix {
+        id: u64,
+        mix: BusMix,
     },
     Events {
         bus: u64,
@@ -68,6 +72,7 @@ pub struct Processor {
     retired: Producer<Retired>,
     voices: Vec<Voice>,
     live: LiveState,
+    midi_fallback: bool,
     arm: Arm,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
@@ -99,6 +104,7 @@ impl Processor {
                 .map(|_| Voice::new(config.sample_rate))
                 .collect(),
             live: LiveState::new(config.live),
+            midi_fallback: true,
             arm: Arm::new(),
             scratch_left: vec![0.0; config.scratch_frames],
             scratch_right: vec![0.0; config.scratch_frames],
@@ -142,6 +148,10 @@ impl Processor {
     pub fn graph_stats(&self, bus: u64) -> Option<GraphStats> {
         let found = self.plan.buses.get(find_bus(&self.plan, bus)?)?;
         found.graph.as_deref().map(GraphPlan::stats)
+    }
+
+    pub(crate) fn disable_midi_fallback(&mut self) {
+        self.midi_fallback = false;
     }
 
     /// Overwrites `out` with interleaved stereo frames; queued commands apply first.
@@ -209,12 +219,7 @@ impl Processor {
 
     fn mix_buses(&mut self, block: &mut [f32]) {
         let frames = block.len() / 2;
-        let anchor_end = match self.looping {
-            Some(range) if self.playing && self.position < range.end => {
-                self.grid.saturating_add(range.end - self.position)
-            }
-            _ => i64::MAX,
-        };
+        let anchor_end = self.anchor_end();
         let plan = &mut *self.plan;
         let at = RunAt {
             frame: self.grid,
@@ -233,6 +238,15 @@ impl Processor {
                 rendered: self.rendered,
             };
             bus::render(bus, state, time, block, left, right, &mut self.stats);
+        }
+    }
+
+    fn anchor_end(&self) -> i64 {
+        match self.looping {
+            Some(range) if self.playing && self.position < range.end => {
+                self.grid.saturating_add(range.end - self.position)
+            }
+            _ => i64::MAX,
         }
     }
 
@@ -310,6 +324,19 @@ impl Processor {
                 }
                 Command::BusTarget { id, target } => {
                     if !self.plan.retarget_bus(id, target, self.fade_frames) {
+                        self.count_stale();
+                    }
+                }
+                Command::BusMix { id, mix } => {
+                    let lane_frame = if self.playing {
+                        self.position.saturating_add(bus::control_period_frames(
+                            self.grid,
+                            self.anchor_end(),
+                        ))
+                    } else {
+                        self.position
+                    };
+                    if !self.plan.set_bus_mix(id, mix, lane_frame, self.fade_frames) {
                         self.count_stale();
                     }
                 }
@@ -482,6 +509,9 @@ impl Processor {
     fn apply_live(&mut self, event: LiveEvent) {
         if let Some(bus) = armed_bus(&mut self.plan, self.arm.bus()) {
             self.arm.stage(bus, event);
+            return;
+        }
+        if !self.midi_fallback {
             return;
         }
         match event {

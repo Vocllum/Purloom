@@ -1,4 +1,7 @@
 use std::fmt;
+use std::sync::Arc;
+
+use purloom_audio_io::Pcm;
 
 use crate::runtime::{ModuleRuntime, MAX_MODULE_PORTS};
 use crate::{ParameterId, ParameterSet, Unit};
@@ -59,6 +62,9 @@ pub struct ModuleDescription {
     pub ports: Box<[PortDesc]>,
     pub params: ParameterSet,
     pub caps: Caps,
+    pub asset_slots: &'static [&'static str],
+    /// Low and high parameter IDs used to admit notes to a voice region.
+    pub note_range: Option<[&'static str; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +126,8 @@ impl ModuleDescription {
             ports: ports.into_boxed_slice(),
             params,
             caps,
+            asset_slots: &[],
+            note_range: None,
         })
     }
 
@@ -147,6 +155,16 @@ pub struct Build<'a> {
     pub values: &'a [f32],
     pub instance: u64,
     pub voice: u16,
+    pub assets: &'a [(&'static str, Arc<Pcm>)],
+}
+
+impl Build<'_> {
+    pub fn asset(&self, slot: &str) -> Option<&Arc<Pcm>> {
+        self.assets
+            .iter()
+            .find(|(key, _)| *key == slot)
+            .map(|(_, pcm)| pcm)
+    }
 }
 
 #[derive(Clone, Debug)]

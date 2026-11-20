@@ -167,6 +167,17 @@ impl<'a> Io<'a> {
             .unwrap_or(&mut [])
     }
 
+    pub fn stereo_out(&mut self, port: usize) -> [&mut [f32]; 2] {
+        let frames = self.frames();
+        match self.outs.get_mut(port) {
+            Some(port) => port
+                .audio
+                .each_mut()
+                .map(|samples| samples.get_mut(..frames).unwrap_or_default()),
+            None => [&mut [], &mut []],
+        }
+    }
+
     pub fn control_in(&self, port: usize) -> Slope {
         self.ins
             .get(port)

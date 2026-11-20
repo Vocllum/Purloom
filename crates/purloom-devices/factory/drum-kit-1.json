@@ -1,0 +1,49 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.drum-kit","suite_version":1,"name":"Drum Kit",
+"suite":{
+"name":"Drum Kit",
+"nodes":[
+{"id":1,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":1,"inner":{
+"name":"Kick",
+"nodes":[
+{"id":11,"kind":"purloom.sampler","module_version":1,"enabled":true,"params":{"keytrack":0.0,"low":0.28346456692913385,"high":0.28346456692913385},"def":2},
+{"id":12,"kind":"purloom.stereo-voice-sum","module_version":1,"enabled":true,"params":{},"def":3}
+],
+"wires":[
+{"id":14,"from":{"key":"notes"},"to":{"node":11,"key":"notes"},"amount":1.0},
+{"id":15,"from":{"node":11,"key":"audio_out"},"to":{"node":12,"key":"in"},"amount":1.0},
+{"id":16,"from":{"node":12,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"gain","name":"Gain","node":11,"target":"gain"}]
+}},
+{"id":2,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":2,"inner":{
+"name":"Snare",
+"nodes":[
+{"id":21,"kind":"purloom.sampler","module_version":1,"enabled":true,"params":{"keytrack":0.0,"low":0.2992125984251969,"high":0.2992125984251969},"def":2},
+{"id":22,"kind":"purloom.stereo-voice-sum","module_version":1,"enabled":true,"params":{},"def":3}
+],
+"wires":[
+{"id":24,"from":{"key":"notes"},"to":{"node":21,"key":"notes"},"amount":1.0},
+{"id":25,"from":{"node":21,"key":"audio_out"},"to":{"node":22,"key":"in"},"amount":1.0},
+{"id":26,"from":{"node":22,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"gain","name":"Gain","node":21,"target":"gain"}]
+}}
+],
+"wires":[
+{"id":30,"from":{"key":"notes"},"to":{"node":1,"key":"notes"},"amount":1.0},
+{"id":31,"from":{"key":"notes"},"to":{"node":2,"key":"notes"},"amount":1.0},
+{"id":32,"from":{"node":1,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":33,"from":{"node":2,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"kick_gain","name":"Kick gain","node":1,"target":"gain"},{"key":"snare_gain","name":"Snare gain","node":2,"target":"gain"}],
+"panels":[{"id":34,"name":"Drum Kit","schema":1,"bindings":[{"control":"kick_gain","exposed":"kick_gain"},{"control":"snare_gain","exposed":"snare_gain"}],"blob":{"layout":"row"}}],
+"presets":[{"id":35,"name":"Init","values":{"kick_gain":0.5,"snare_gain":0.5}}],
+"origin":{"kind":"purloom.drum-kit","version":1}
+},
+"renames":[]
+}

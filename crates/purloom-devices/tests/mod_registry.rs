@@ -150,7 +150,11 @@ fn every_description_is_the_contract_table() {
 fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
     let mut registry = ModuleRegistry::builtin();
     let legacy = ["purloom.gain", "purloom.peq"];
-    let events = ["purloom.keyfilter"];
+    let additional = [
+        "purloom.keyfilter",
+        "purloom.sampler",
+        "purloom.stereo-voice-sum",
+    ];
     assert_eq!(registry.entries().len(), 2);
     for kind in legacy {
         assert!(registry.get(kind, 1).is_some() && registry.module(kind, 1).is_some());
@@ -163,14 +167,14 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
         let refused = registry.register_module(def(kind)).unwrap_err();
         assert_eq!((refused.kind, refused.version), (kind, 1));
     }
-    for kind in events {
+    for kind in additional {
         assert!(registry.get(kind, 1).is_none() && registry.module(kind, 2).is_none());
         let refused = registry.register_module(def(kind)).unwrap_err();
         assert_eq!((refused.kind, refused.version), (kind, 1));
     }
     assert_eq!(
         registry.modules().len(),
-        KINDS.len() + legacy.len() + WRAPPER_KINDS + events.len()
+        KINDS.len() + legacy.len() + WRAPPER_KINDS + additional.len()
     );
     for def in registry.modules() {
         let d = &def.description;

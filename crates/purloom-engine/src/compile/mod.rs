@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
 use purloom_core::{
-    Asset, AssetId, Clip, DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId,
+    Asset, AssetId, Clip, Device, DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId,
 };
 use purloom_devices::ModuleRegistry;
 
@@ -35,7 +35,7 @@ pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use time::{place_clip, Placement};
 pub use upgrade::{
-    factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
+    drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
     plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
     UpgradeError,
 };
@@ -81,13 +81,13 @@ pub struct TrackBuild {
     pub diagnostics: Vec<Diagnostic>,
     pub end: i64,
     pub tail: u64,
-    /// Bytes charged to the budget; 0 for a pass-through or a legacy chain.
+    /// Estimated graph runtime bytes charged, or 0 for a bypass or legacy chain.
     pub cost: u64,
     /// `end` and `tail` count toward the project's content end and tail only for a heard track.
     pub heard: bool,
 }
 
-/// Loads the audio of every asset that a clip uses, none evicting another; failures stay in the store.
+/// Prepares clip and device audio together so that loading one cannot evict another.
 pub fn prepare_assets(
     project: &Project,
     store: &mut AssetStore,
@@ -104,7 +104,7 @@ fn prepare(
 ) -> Result<(), CompileError> {
     check_rate(rate)?;
     let used: BTreeSet<AssetId> = project.clips().values().map(|clip| clip.asset).collect();
-    let launcher_used: BTreeSet<_> = if launcher {
+    let launcher_assets: BTreeSet<_> = if launcher {
         project
             .launcher_slots()
             .values()
@@ -116,14 +116,42 @@ fn prepare(
     } else {
         BTreeSet::new()
     };
-    let held: Vec<Arc<Pcm>> = used
+    let mut device_assets = BTreeSet::new();
+    for track in project.tracks() {
+        collect_device_assets(&track.devices, &mut device_assets);
+    }
+    let launcher_only = launcher_assets
+        .difference(&used)
+        .filter(|id| !device_assets.contains(id));
+    let ordered = used
         .iter()
-        .chain(launcher_used.difference(&used))
-        .filter_map(|id| project.assets().get(id))
-        .filter_map(|asset| store.ensure(asset, rate).ok())
-        .collect();
-    drop(held);
+        .chain(device_assets.difference(&used))
+        .chain(launcher_only);
+    let mut held = Vec::new();
+    for asset in ordered.filter_map(|id| project.assets().get(id)) {
+        let pcm = if device_assets.contains(&asset.id) {
+            store.ensure_verified(asset, rate).or_else(|failure| {
+                if used.contains(&asset.id) || launcher_assets.contains(&asset.id) {
+                    store.get(asset, rate)
+                } else {
+                    Err(failure)
+                }
+            })
+        } else {
+            store.ensure(asset, rate)
+        };
+        held.extend(pcm.ok());
+    }
     Ok(())
+}
+
+fn collect_device_assets(devices: &[Device], assets: &mut BTreeSet<AssetId>) {
+    for device in devices.iter().filter(|device| device.enabled) {
+        assets.extend(device.assets.values().copied());
+        if let Some(suite) = &device.inner {
+            collect_device_assets(&suite.nodes, assets);
+        }
+    }
 }
 
 /// A pure function of the project, the store's contents, the registry and the rate; reads no disk.
@@ -270,7 +298,6 @@ pub fn compile_track(
 struct Pass<'a> {
     project: &'a Project,
     registry: &'a ModuleRegistry,
-    rate: u32,
     edge_fade_ms: f64,
     view: RateMap,
     any_solo: bool,
@@ -297,7 +324,6 @@ impl<'a> Pass<'a> {
         Ok(Self {
             project,
             registry,
-            rate,
             edge_fade_ms,
             view,
             any_solo: project.tracks().iter().any(|track| track.mix.solo),
@@ -323,7 +349,13 @@ impl<'a> Pass<'a> {
             &mut diagnostics,
             self.edge_fade_ms,
         );
-        let mut effects = graph::effects(track, self.registry, self.rate, budget, &mut diagnostics);
+        let mut effects = graph::effects(
+            track,
+            self.registry,
+            &self.sources,
+            budget,
+            &mut diagnostics,
+        );
         let owned = self
             .lane_owners
             .get(&track.id)
@@ -469,15 +501,6 @@ fn check_rate(rate: u32) -> Result<(), CompileError> {
     }
 }
 
-fn available_frames(pcm: &Pcm) -> u64 {
-    match pcm.channels {
-        1 | 2 => pcm
-            .frames
-            .min((pcm.samples.len() / usize::from(pcm.channels)) as u64),
-        _ => 0,
-    }
-}
-
 struct Source<'a> {
     asset: &'a Asset,
     pcm: Arc<Pcm>,
@@ -584,12 +607,7 @@ fn prepared_clip(
     source: &Source<'_>,
     edge_fade_ms: f64,
 ) -> Result<PlanClip, DiagnosticKind> {
-    let slice = time::place_clip(
-        view,
-        clip,
-        source.asset.sample_rate,
-        available_frames(&source.pcm),
-    )?;
+    let slice = time::place_clip(view, clip, source.asset.sample_rate, source.pcm.available_frames())?;
     let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
     Ok(PlanClip {
         pcm: Arc::clone(&source.pcm),

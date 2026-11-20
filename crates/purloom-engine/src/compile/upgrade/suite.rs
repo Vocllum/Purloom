@@ -136,6 +136,7 @@ fn keep<'a>(
         module_version: node.module_version,
         enabled: old.enabled,
         params,
+        assets: old.assets.clone(),
         def: def_id,
         inner: old.inner.clone(),
     };
@@ -193,6 +194,7 @@ fn merge_nodes<'a>(
             module_version: node.module_version,
             enabled: node.enabled,
             params: node.params.clone(),
+            assets: node.assets.clone(),
             def: def_of(node)?,
             inner,
         });

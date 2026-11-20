@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use playback_sim::MS;
 use purloom_app::PlaybackPort;
-use purloom_core::Command;
+use purloom_core::{Command, Target, TrackMix};
 use table_support::{note, point, Bench, Tally};
 
 struct CountingAllocator;
@@ -88,4 +88,26 @@ fn the_audio_thread_allocates_and_frees_nothing_when_it_applies_a_table_swap() {
         bench.pb.live.poll();
     }
     assert_eq!(bench.tally().swaps, 0);
+}
+
+#[test]
+fn applying_manual_gain_with_pan_automation_adds_no_audio_thread_heap_calls() {
+    let mut bench = Bench::new("alloc-bus-mix", 48_000, &[note(0, 480, 60)]);
+    let track = bench.track;
+    bench.add_lane(Target::Pan(track), &[point(0, 0.3), point(960, 0.8)]);
+    bench.settle();
+    bench.play();
+    bench.render(2_048);
+    let before = bench.pb.live.stats();
+    let harness = heap_events_during(&bench);
+    let mix = TrackMix {
+        gain: 0.5,
+        ..bench.scene.project.tracks()[0].mix
+    };
+    bench.edit(Command::SetTrackMix { id: track, mix });
+    let after = bench.pb.live.stats();
+    assert_eq!(after.bus_targets, before.bus_targets + 1);
+    assert_eq!(after.requests, before.requests);
+    assert_eq!(harness, 1);
+    assert_eq!(heap_events_during(&bench), harness);
 }
