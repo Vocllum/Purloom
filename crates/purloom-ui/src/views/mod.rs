@@ -5,6 +5,7 @@ mod device_chain;
 mod devices;
 mod dialogs;
 mod graph;
+mod graph_move;
 mod grip;
 mod launcher;
 mod layout;

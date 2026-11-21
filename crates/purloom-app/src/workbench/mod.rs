@@ -403,6 +403,14 @@ impl Workbench {
         self.devices.nodes()
     }
 
+    pub fn graph_pan(&self) -> Point {
+        self.shell.devices.graph.pan
+    }
+
+    pub fn graph_epoch(&self) -> Option<u64> {
+        self.devices.model().map(|model| model.epoch)
+    }
+
     pub fn graph_inspector(&self) -> Option<purloom_ui::views::Inspector> {
         self.devices.model().map(|model| model.inspector.clone())
     }

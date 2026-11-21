@@ -28,6 +28,7 @@ fn node(name: &str, kind: NodeKind, column: usize, inputs: &[&str], outputs: &[&
         outputs: outputs.iter().map(|l| port(l, Signal::Audio)).collect(),
         selected: false,
         enabled: true,
+        position: None,
     }
 }
 

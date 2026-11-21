@@ -1,4 +1,4 @@
-use purloom_core::{Addr, Command, Device, DeviceId, ParamKey, Project, TrackId};
+use purloom_core::{Addr, Command, Device, DeviceId, NodePosition, ParamKey, Project, TrackId};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
 use purloom_ui::views::{
     ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, GraphAction, LayoutView,
@@ -527,6 +527,30 @@ impl Devices {
                 }
                 match model.connect(owner.id, from, to) {
                     Some(command) => studio.commit(command),
+                    None => Applied::default(),
+                }
+            }
+            GraphAction::Move {
+                node,
+                from,
+                to,
+                epoch,
+            } => {
+                let Some(id) = model.placeable(studio, owner.id, node, epoch) else {
+                    return Applied::default();
+                };
+                let stored = studio.project().node_position(owner.id, id).ok().flatten();
+                if stored.map(|at| (at.x(), at.y())) != from.map(|at| (at.x, at.y)) {
+                    return Applied::default();
+                }
+                match NodePosition::new(to.x, to.y) {
+                    Ok(position) => studio.set_node_position(owner.id, id, Some(position)),
+                    Err(error) => Applied::failed(&error),
+                }
+            }
+            GraphAction::ResetPosition { node, epoch } => {
+                match model.placeable(studio, owner.id, node, epoch) {
+                    Some(id) => studio.set_node_position(owner.id, id, None),
                     None => Applied::default(),
                 }
             }
