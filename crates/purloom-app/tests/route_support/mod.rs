@@ -256,12 +256,16 @@ pub fn plan_only(root: PathBuf) -> SourceFactory {
 }
 
 pub fn gated(root: PathBuf) -> (SourceFactory, Gate) {
+    gated_with_lines(root, Vec::new())
+}
+
+pub fn gated_with_lines(root: PathBuf, lines: Vec<String>) -> (SourceFactory, Gate) {
     let (permits, gate) = mpsc::channel::<()>();
     let (started_sender, started) = mpsc::channel::<()>();
     let handles = Handles::default();
-    let mut held = Some((gate, started_sender, Arc::clone(&handles)));
+    let mut held = Some((gate, started_sender, Arc::clone(&handles), lines));
     let source: SourceFactory = Box::new(move |published, reported| {
-        let (gate, started, handles) = held.take().expect("one session per gate");
+        let (gate, started, handles, lines) = held.take().expect("one session per gate");
         let registry = ModuleRegistry::builtin();
         let mut store = AssetStore::new(root.clone(), DEFAULT_BUDGET_BYTES);
         compile_published(published, reported, move |project, rate| {
@@ -271,7 +275,7 @@ pub fn gated(root: PathBuf) -> (SourceFactory, Gate) {
             let compiled =
                 compile(project, &store, &registry, rate).map_err(|error| error.to_string())?;
             handles.lock().unwrap().push(compiled.live);
-            Ok((compiled.plan, Vec::new()))
+            Ok((compiled.plan, lines.clone()))
         })
     });
     (

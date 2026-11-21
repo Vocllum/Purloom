@@ -471,9 +471,10 @@ fn the_dependency_parser_reads_every_table_form() {
     assert_eq!(dependencies(text), expected);
 }
 
-const HOST_SOURCES: [&str; 6] = [
+const HOST_SOURCES: [&str; 7] = [
     "clock.rs",
     "telemetry.rs",
+    "bus_peaks.rs",
     "host.rs",
     "negotiate.rs",
     "transport.rs",
@@ -569,7 +570,7 @@ fn the_midi_sources_follow_the_rules_of_the_host_sources() {
     assert!(source("live.rs").contains("pub enum LiveEvent"));
 }
 
-const AUDIO_SOURCES: [&str; 16] = [
+const AUDIO_SOURCES: [&str; 17] = [
     "arm.rs",
     "graph/run.rs",
     "graph/params.rs",
@@ -577,6 +578,7 @@ const AUDIO_SOURCES: [&str; 16] = [
     "graph/voices.rs",
     "processor.rs",
     "bus.rs",
+    "bus_peaks.rs",
     "voice.rs",
     "live.rs",
     "plan.rs",
@@ -605,11 +607,12 @@ const ALLOCATING: [&str; 14] = [
     ".lock(",
 ];
 
-const CONSTRUCTION: [(&str, &str); 13] = [
+const CONSTRUCTION: [(&str, &str); 14] = [
     ("arm.rs", "new"),
     ("graph/params.rs", "empty"),
     ("graph/params.rs", "new"),
     ("bus.rs", "build"),
+    ("bus_peaks.rs", "new"),
     ("host.rs", "new"),
     ("launcher.rs", "new"),
     ("midi.rs", "new"),

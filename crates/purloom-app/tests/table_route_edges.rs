@@ -3,7 +3,7 @@ mod route_support;
 mod table_support;
 
 use playback_sim::MS;
-use purloom_app::PlaybackPort;
+use purloom_app::{BackendEvent, PlaybackPort};
 use purloom_core::{Addr, Command};
 use route_support::{key, structural, Dice, SETTLED};
 use table_support::{equals, note, point, Bench, Tally};
@@ -299,6 +299,57 @@ fn a_table_over_the_event_limit_keeps_the_earliest_notes_and_reports_it_once() {
         .iter()
         .filter(cut)
         .all(|line| line.contains("Synth")));
+}
+
+fn discarded_table_is_quiet(name: &str, rate: Option<u32>) {
+    let mut bench = Bench::held_with(name, 48_000, &[note(0, 480, 60)], 4);
+    bench.gate.open();
+    bench.pb.running();
+    bench.gate.forget_started();
+    bench.add_notes(&[note(960, 240, 64), note(1_440, 240, 67)]);
+    assert_eq!(bench.tally().tables, 1);
+    let notices: &[&str] = if let Some(rate) = rate {
+        bench.pb.sim.set_rate(rate);
+        bench.pb.sim.emit(BackendEvent::Rerouted);
+        bench.pb.live.poll();
+        &["the device sample rate changed; reopening"]
+    } else {
+        bench.edit(structural());
+        &[]
+    };
+    bench.gate.wait_started();
+    bench.pb.live.poll();
+    let got = bench.tally();
+    assert_eq!((got.dropped, got.events), (1, 0));
+    assert_eq!(bench.pb.notices, notices);
+    bench.gate.open();
+    assert_eq!(bench.pb.running().rate, Some(rate.unwrap_or(48_000)));
+}
+
+#[test]
+fn a_discarded_table_from_an_old_generation_does_not_report_its_cut() {
+    discarded_table_is_quiet("edge-stale-generation", None);
+}
+
+#[test]
+fn a_discarded_table_from_an_old_rate_does_not_report_its_cut() {
+    discarded_table_is_quiet("edge-stale-rate", Some(44_100));
+}
+
+#[test]
+fn a_refused_event_table_does_not_report_its_cut() {
+    let mut bench = Bench::limited("edge-refused-cut", 48_000, &[note(0, 480, 60)], 4);
+    bench.fill_the_queue();
+    bench.add_notes(&[note(960, 240, 64), note(1_440, 240, 67)]);
+    bench.until_refused();
+    let counters = bench.stats().counters;
+    assert_eq!((counters.table_requests, counters.event_swaps), (1, 0));
+    assert!(bench.pb.status().compiling);
+    assert!(bench.pb.notices.is_empty(), "{:?}", bench.pb.notices);
+    bench.render(512);
+    bench.pb.idle();
+    assert_eq!(bench.stats().counters.swaps, 1);
+    assert!(bench.pb.notices.is_empty(), "{:?}", bench.pb.notices);
 }
 
 #[test]

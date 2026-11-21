@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use purloom_engine::{BusMix, LauncherReport, LauncherState, LiveHandle, PlanBus, RenderPlan};
 
+use super::diagnostics::PlanDiagnostics;
+
 pub(super) type MixUpdates = Vec<(u64, BusMix)>;
 
 pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> MixUpdates + Send>;
@@ -10,11 +12,16 @@ pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> MixUpdates + Send>;
 pub struct Built {
     pub plan: RenderPlan,
     pub sync: Option<SyncFn>,
+    pub(crate) diagnostics: Option<PlanDiagnostics>,
 }
 
 impl From<RenderPlan> for Built {
     fn from(plan: RenderPlan) -> Self {
-        Self { plan, sync: None }
+        Self {
+            plan,
+            sync: None,
+            diagnostics: None,
+        }
     }
 }
 
@@ -22,14 +29,24 @@ pub(super) struct Accepted {
     pub(super) plan: RenderPlan,
     pub(super) banks: Banks,
     pub(super) fixes: MixUpdates,
+    pub(super) diagnostics: Option<PlanDiagnostics>,
 }
 
 impl Accepted {
     pub(super) fn of(built: Built) -> Self {
-        let Built { plan, sync } = built;
+        let Built {
+            plan,
+            sync,
+            diagnostics,
+        } = built;
         let fixes = sync.map_or_else(Vec::new, |sync| sync(&plan));
         let banks = Banks::new(&plan);
-        Self { plan, banks, fixes }
+        Self {
+            plan,
+            banks,
+            fixes,
+            diagnostics,
+        }
     }
 }
 

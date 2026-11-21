@@ -3,10 +3,13 @@ mod playback_sim;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use playback_sim::sim::{fake_compile, pcm};
+use playback_sim::sim::{fake_compile, pcm, CompileProbe};
 use playback_sim::{add_clip, fail_next, first_tick, range, silent, Scene, SimPlayback, MS};
-use purloom_app::{compile_published, BackendEvent, PlaybackPort, PlaybackState as State};
-use purloom_core::{ClipId, Command, Tempo, TempoMap, Tick};
+use purloom_app::{
+    compile_published, BackendError, BackendEvent, PlaybackPort, PlaybackState as State,
+};
+use purloom_core::{ClipId, Command, Project, Tempo, TempoMap, Tick};
+use purloom_engine::EngineConfig;
 
 const RATE: u32 = 48_000;
 
@@ -264,16 +267,98 @@ fn a_missing_changed_or_unreadable_file_is_silent_and_reported_once_while_the_ot
 
 fn reporting(scene: &Scene, lines: impl IntoIterator<Item = String>) -> SimPlayback {
     let lines: Vec<String> = lines.into_iter().collect();
-    let (fake, _probe) = fake_compile(pcm(), true);
-    let mut fake = Some(fake);
-    SimPlayback::with(RATE, &scene.project, scene, |config| {
+    with_lines(scene, move |_| lines.clone()).0
+}
+
+fn with_lines(
+    scene: &Scene,
+    lines: impl Fn(&Project) -> Vec<String> + Send + 'static,
+) -> (SimPlayback, CompileProbe) {
+    let (fake, probe) = fake_compile(pcm(), true);
+    let mut source = Some((fake, lines));
+    let pb = SimPlayback::with(RATE, &scene.project, scene, |config| {
         config.source = Some(Box::new(move |published, reported| {
-            let (mut fake, lines) = (fake.take().expect("one session"), lines.clone());
-            compile_published(published, reported, move |_, rate| {
-                fake(rate).map(|plan| (plan, lines.clone()))
+            let (mut fake, lines) = source.take().expect("one session");
+            compile_published(published, reported, move |project, rate| {
+                fake(rate).map(|plan| (plan, lines(project)))
             })
         }));
-    })
+    });
+    (pb, probe)
+}
+
+#[test]
+fn a_compile_for_a_stream_that_fails_to_open_does_not_report_its_diagnostics() {
+    let scene = Scene::new("unopened-diagnostics");
+    let mut pb = reporting(&scene, ["unopened plan".to_owned()]);
+    let error = BackendError::Permission;
+    pb.sim.fail_opens(vec![error.clone()]);
+    assert_eq!(pb.idle().state, State::Failed);
+    assert_eq!(pb.live.stats().counters.open_failures, 1);
+    assert_eq!(pb.live.stats().plan_version, 0);
+    assert_eq!(pb.notices, [error.to_string()]);
+}
+
+#[test]
+fn a_compile_failure_and_a_refused_swap_keep_the_last_valid_diagnostics_until_a_swap_succeeds() {
+    let mut scene = Scene::new("last-valid-diagnostics");
+    let base = scene.project.snapshot();
+    let (mut pb, probe) = with_lines(&scene, |project| {
+        let line = if project.tracks().is_empty() {
+            "last valid plan"
+        } else {
+            "next valid plan"
+        };
+        vec![line.to_owned()]
+    });
+    pb.running();
+    scene.run(Command::AddTrack { name: "New".into() });
+    probe.fail_next("injected failure");
+    pb.commit(&scene.project);
+    assert_eq!(pb.idle().state, State::Running);
+    assert_eq!(pb.live.stats().plan_version, 1);
+    let valid = ["last valid plan", "compile failed: injected failure"];
+    assert_eq!(pb.notices, valid);
+
+    let limit = EngineConfig::new(RATE).plans_in_flight as u64;
+    for swaps in 1..=limit {
+        pb.advance(60 * MS);
+        pb.commit(&base);
+        until_answered(&mut pb, swaps);
+    }
+    pb.advance(60 * MS);
+    pb.commit(&scene.project);
+    until_answered(&mut pb, limit + 1);
+    let before = pb.live.stats();
+    assert_eq!(before.counters.refused_swaps, 1);
+    assert!(pb.status().compiling);
+    assert_eq!(pb.notices, valid);
+
+    pb.render(512);
+    pb.idle();
+    assert_eq!(pb.live.stats().counters.swaps, limit + 1);
+    assert!(pb.live.stats().plan_version > before.plan_version);
+    assert_eq!(pb.notices, [valid[0], valid[1], "next valid plan"]);
+}
+
+#[test]
+fn a_compile_that_returns_to_a_faulted_pump_does_not_report_its_diagnostics() {
+    let mut scene = Scene::new("faulted-diagnostics");
+    let (mut pb, probe) = with_lines(&scene, |project| {
+        vec![format!("tracks: {}", project.tracks().len())]
+    });
+    pb.running();
+    let release = probe.gate();
+    scene.run(Command::AddTrack { name: "New".into() });
+    pb.commit(&scene.project);
+    probe.wait_started(2);
+    pb.sim.render_wrong_sample_type();
+    release.send(()).unwrap();
+    assert_eq!(pb.idle().state, State::Faulted);
+    assert_eq!(
+        pb.notices,
+        ["tracks: 0", "the audio callback failed and stays silent"]
+    );
 }
 
 #[test]
@@ -350,14 +435,15 @@ fn a_commit_never_waits_for_a_compile_in_flight_and_the_result_it_made_stale_is_
             let (handle, free) = (Arc::clone(&published), Arc::clone(&note_free));
             let tracks = Arc::clone(&note_tracks);
             compile_published(published, reported, move |project, rate| {
+                let count = project.tracks().len();
                 free.lock().unwrap().push(handle.try_lock().is_ok());
-                tracks.lock().unwrap().push(project.tracks().len());
-                fake(rate).map(|plan| (plan, Vec::new()))
+                tracks.lock().unwrap().push(count);
+                fake(rate).map(|plan| (plan, vec![format!("tracks: {count}")]))
             })
         }));
     });
     pb.running();
-    let release = probe.gate();
+    let (release, latest) = (probe.gate(), probe.gate());
     for (round, name) in ["a", "b", "c"].into_iter().enumerate() {
         let name = name.to_owned();
         scene.run(Command::AddTrack { name });
@@ -368,11 +454,18 @@ fn a_commit_never_waits_for_a_compile_in_flight_and_the_result_it_made_stale_is_
         pb.advance(60 * MS);
     }
     release.send(()).unwrap();
+    probe.wait_started(3);
+    pb.live.poll();
+    assert_eq!(seen(&pb), [3, 0, 1, 1]);
+    pb.status();
+    assert_eq!(pb.notices, ["tracks: 0"]);
+    latest.send(()).unwrap();
     pb.idle();
     assert_eq!(*free.lock().unwrap(), [true; 3]);
     assert_eq!(*seen_tracks.lock().unwrap(), [0, 1, 3]);
     assert_eq!(seen(&pb), [3, 1, 1, 4]);
     assert_eq!(probe.calls(), [RATE; 3]);
+    assert_eq!(pb.notices, ["tracks: 0", "tracks: 3"]);
 }
 
 #[test]

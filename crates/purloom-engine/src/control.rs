@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::bus_peaks::BusPeakReader;
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
@@ -21,6 +22,7 @@ pub struct HostControl {
     transport: TransportSender,
     engine: Engine,
     telemetry: Arc<Telemetry>,
+    bus_peaks: Option<BusPeakReader>,
     sent: u64,
     last_seek: u64,
 }
@@ -75,7 +77,14 @@ impl HostControl {
     }
 
     pub fn swap_plan(&mut self, plan: RenderPlan) -> Result<(), EngineError> {
-        self.engine.swap_plan(plan)
+        let bus_peaks = plan
+            .bus_runtime
+            .peaks
+            .as_ref()
+            .map(|writer| writer.reader());
+        self.engine.swap_plan(plan)?;
+        self.bus_peaks = bus_peaks;
+        Ok(())
     }
 
     pub fn swap_bus(&mut self, rate: u32, bus: PlanBus) -> Result<(), EngineError> {
@@ -121,6 +130,18 @@ impl HostControl {
         Arc::clone(&self.telemetry)
     }
 
+    /// Latest complete callback's stereo contributions by bus ID for the selected plan.
+    pub fn bus_peaks(&self) -> Vec<(u64, [f32; 2])> {
+        if self.telemetry.state() == HostState::Faulted {
+            return Vec::new();
+        }
+        let mut peaks = Vec::new();
+        if let Some(reader) = &self.bus_peaks {
+            reader.read(|id, stereo| peaks.push((id, stereo)));
+        }
+        peaks
+    }
+
     /// Plan, bus and table swaps sent whose replaced item `poll` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.engine.plans_in_flight()
@@ -160,6 +181,11 @@ fn assemble(
     plan: RenderPlan,
     clock: Arc<dyn Clock>,
 ) -> Result<Parts, HostError> {
+    let bus_peaks = plan
+        .bus_runtime
+        .peaks
+        .as_ref()
+        .map(|writer| writer.reader());
     let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
     let pump =
@@ -169,6 +195,7 @@ fn assemble(
         transport: sender,
         engine: handle,
         telemetry: pump.telemetry(),
+        bus_peaks,
         sent: 0,
         last_seek: 0,
     };

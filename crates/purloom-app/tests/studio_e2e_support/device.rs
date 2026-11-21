@@ -83,6 +83,10 @@ impl PlaybackPort for Port {
         self.0.live.borrow_mut().take_peaks()
     }
 
+    fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+        self.0.live.borrow().track_peaks()
+    }
+
     fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
         self.0.live.borrow_mut().launcher(action, timing)
     }

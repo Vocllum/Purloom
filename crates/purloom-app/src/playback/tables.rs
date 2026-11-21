@@ -8,24 +8,19 @@ use purloom_engine::{
     LanePlan, LaneTable, Subject,
 };
 
-use super::source::{lock, Published, Reported};
-use crate::audio::{TableFn, TableJob, TableKey, TableSwap};
+use super::source::Published;
+use crate::audio::{lock, TableFn, TableJob, TableKey, TableSwap};
 use crate::export::describe;
 
 pub(super) const EVENT_LIMIT: usize = 4_000_000;
-const LISTED: usize = 7;
 
-fn report_cut(reported: &Reported, project: &Project, bus: u64) {
+fn cut_diagnostic(project: &Project, bus: u64) -> Option<String> {
     let kind = DiagnosticKind::Graph(GraphDiag::TooLarge("events"));
     let diagnostics = [Diagnostic::new(Subject::Track(TrackId(bus)), kind)];
-    let mut lines = lock(reported);
-    for diagnostic in audible_errors(project, &diagnostics) {
-        let line = describe(project, diagnostic);
-        if !lines.contains(&line) && lines.len() <= LISTED {
-            lines.push(line);
-            lines.sort();
-        }
-    }
+    audible_errors(project, &diagnostics)
+        .into_iter()
+        .next()
+        .map(|diagnostic| describe(project, diagnostic))
 }
 
 fn lane_of(plan: &mut LanePlan, key: &TableKey) -> Option<LaneTable> {
@@ -41,11 +36,7 @@ fn lane_of(plan: &mut LanePlan, key: &TableKey) -> Option<LaneTable> {
     (!table.points.is_empty()).then_some(table)
 }
 
-fn build(
-    (published, reported): (&Published, &Reported),
-    limit: usize,
-    job: TableJob,
-) -> Option<Vec<TableSwap>> {
+fn build(published: &Published, limit: usize, job: TableJob) -> Option<Vec<TableSwap>> {
     let project = Arc::clone(&lock(published));
     let rates = project.tempo_map().at_rate(job.rate).ok()?;
     let mut lanes: BTreeMap<u64, LanePlan> = BTreeMap::new();
@@ -54,10 +45,16 @@ fn build(
         let bus = key.bus();
         if let TableKey::Events(_) = key {
             let (table, cut) = compile_events_within(&project, &rates, TrackId(bus), limit);
-            if cut {
-                report_cut(reported, &project, bus);
-            }
-            swaps.push(TableSwap::Events { bus, table });
+            let diagnostic = if cut {
+                cut_diagnostic(&project, bus)
+            } else {
+                None
+            };
+            swaps.push(TableSwap::Events {
+                bus,
+                table,
+                diagnostic,
+            });
             continue;
         }
         let plan = match lanes.entry(bus) {
@@ -73,6 +70,6 @@ fn build(
     Some(swaps)
 }
 
-pub(super) fn table_builder(published: Published, reported: Reported, limit: usize) -> TableFn {
-    Box::new(move |job| build((&published, &reported), limit, job))
+pub(super) fn table_builder(published: Published, limit: usize) -> TableFn {
+    Box::new(move |job| build(&published, limit, job))
 }

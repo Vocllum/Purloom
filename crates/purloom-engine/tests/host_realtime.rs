@@ -209,6 +209,151 @@ fn blocks(count: usize, frames: usize) -> Vec<Callback> {
     vec![Callback::frames(frames); count]
 }
 
+#[test]
+fn bus_peaks_span_one_staged_callback_and_follow_plan_and_bus_swaps_without_heap_events() {
+    let mut first_left = [0.0; 700];
+    let mut first_right = [0.0; 700];
+    let mut second = [0.0; 700];
+    first_left[80] = -1.25;
+    first_left[485] = -1.125;
+    first_right[589] = -0.375;
+    second[601] = -0.75;
+    let with_samples = |id, samples, target| {
+        common::bus(id, vec![common::whole(&common::mono(samples), 0)], target)
+    };
+    let plan = common::plan(vec![
+        common::bus(
+            7,
+            vec![common::whole(&common::stereo(&first_left, &first_right), 0)],
+            [1.0; 2],
+        ),
+        with_samples(4, &second, [0.0, 1.0]),
+    ]);
+    let config = purloom_engine::EngineConfig {
+        scratch_frames: 11,
+        ..common::config()
+    };
+    let pump_config = PumpConfig {
+        stage_frames: 37,
+        ..PumpConfig::new(DeviceFormat::F32, 3)
+    };
+    let clock = Arc::new(ManualClock::new(0));
+    let (mut control, pump) = host_pair(config, pump_config, plan, clock.clone()).unwrap();
+    let driver = SimDriver::start(
+        pump,
+        3,
+        common::RATE,
+        9.0_f32,
+        Some(clock),
+        Some(heap_events),
+    );
+    let telemetry = control.telemetry();
+    assert!(control.bus_peaks().is_empty());
+    control.play().unwrap();
+    let first = driver.run(&[Callback::ragged(700, 1)]);
+    assert_eq!(first.heap_events, 0);
+    assert_eq!(first.output[485 * 3..485 * 3 + 3], [-1.0, 0.0, 0.0]);
+    assert_eq!(first.output[601 * 3..601 * 3 + 3], [0.0, -0.75, 0.0]);
+    assert_eq!(first.output[700 * 3], 0.0);
+    assert_eq!(telemetry.take_peaks(), [1.0, 0.75]);
+    assert_eq!(telemetry.clipped(), 1);
+    assert_eq!(telemetry.ramped_frames(), 480);
+    assert_eq!(control.bus_peaks(), [(7, [1.25, 0.375]), (4, [0.0, 0.75])]);
+    assert_eq!(control.bus_peaks(), [(7, [1.25, 0.375]), (4, [0.0, 0.75])]);
+
+    let next = common::plan(vec![
+        with_samples(4, &[0.25; 900], [0.0, 1.0]),
+        with_samples(9, &[0.125; 900], [1.0, 0.0]),
+    ]);
+    control.swap_plan(next).unwrap();
+    assert!(control.bus_peaks().is_empty());
+    assert_eq!(driver.run(&[Callback::frames(0)]).heap_events, 0);
+    assert!(control.bus_peaks().is_empty());
+    let first_new_frame = driver.run(&[Callback::frames(1)]);
+    assert_eq!(first_new_frame.heap_events, 0);
+    assert_eq!(first_new_frame.output, [0.125, 0.25, 0.0]);
+    assert_eq!(control.bus_peaks(), [(4, [0.0, 0.25]), (9, [0.125, 0.0])]);
+    assert_eq!(control.poll().collected, 1);
+
+    control
+        .swap_bus(common::RATE, with_samples(4, &[0.5; 900], [0.0, 1.0]))
+        .unwrap();
+    let replaced = driver.run(&[Callback::frames(1)]);
+    assert_eq!(replaced.heap_events, 0);
+    assert_eq!(replaced.output, [0.125, 0.5, 0.0]);
+    assert_eq!(control.bus_peaks(), [(4, [0.0, 0.5]), (9, [0.125, 0.0])]);
+    assert_eq!(control.poll().collected, 1);
+    let silent = driver.run(&blocks(4, 80));
+    assert_eq!(silent.heap_events, 0);
+    assert_eq!(control.bus_peaks(), [(4, [0.0; 2]), (9, [0.0; 2])]);
+    assert_eq!(telemetry.deadline_misses(), 0);
+}
+
+#[test]
+fn peak_readers_get_whole_callbacks_while_the_audio_thread_keeps_publishing() {
+    const CALLBACKS: usize = 1_024;
+    const FRAMES: usize = 64;
+    let samples: Vec<_> = (1..=CALLBACKS)
+        .flat_map(|index| [index as f32 / 2_048.0; FRAMES])
+        .collect();
+    let pcm = common::mono(&samples);
+    let plan = common::plan(vec![
+        common::bus(1, vec![common::whole(&pcm, 0)], [1.0, 0.5]),
+        common::bus(2, vec![common::whole(&pcm, 0)], [0.25, 0.125]),
+    ]);
+    let config = PumpConfig {
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 2)
+    };
+    let (mut control, mut pump) = host_pair(
+        common::config(),
+        config,
+        plan,
+        Arc::new(MonotonicClock::new()),
+    )
+    .unwrap();
+    control.play().unwrap();
+    let mut output = [0.0; FRAMES * 2];
+    pump.render(&mut output);
+    let publisher = thread::spawn(move || {
+        assert_eq!(
+            heap_events_during(|| {
+                for _ in 1..CALLBACKS {
+                    pump.render(&mut output);
+                }
+            }),
+            0
+        );
+    });
+    let mut last = 0.0;
+    for _ in 0..CALLBACKS * 2 {
+        let peaks = control.bus_peaks();
+        let level = peaks[0].1[0];
+        assert!(level >= last);
+        assert_eq!(
+            peaks,
+            [
+                (1, [level, level * 0.5]),
+                (2, [level * 0.25, level * 0.125])
+            ]
+        );
+        last = level;
+        thread::yield_now();
+    }
+    publisher.join().unwrap();
+    assert_eq!(
+        control.bus_peaks(),
+        [(1, [0.5, 0.25]), (2, [0.125, 0.0625])]
+    );
+    let telemetry = control.telemetry();
+    assert_eq!(telemetry.callbacks(), CALLBACKS as u64);
+    eprintln!(
+        "two buses, {FRAMES} frames: max {} ns, {} deadline misses",
+        telemetry.max_callback_ns(),
+        telemetry.deadline_misses()
+    );
+}
+
 fn walk_through_every_change<T: DeviceSample + Send + 'static>(
     config: PumpConfig,
     poison: T,

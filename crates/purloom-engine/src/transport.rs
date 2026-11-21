@@ -264,14 +264,14 @@ impl Declick {
             match self.phase {
                 Phase::Steady => {
                     let rest = take_events(events, &mut taken, done, frames - done);
-                    processor.render(&mut block[done * 2..frames * 2], rest);
+                    processor.render::<true>(&mut block[done * 2..frames * 2], rest);
                     return;
                 }
                 Phase::Down => {
                     let span = (frames - done).min(self.level as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
                     let batch = take_events(events, &mut taken, done, span);
-                    processor.render(piece, batch);
+                    processor.render::<true>(piece, batch);
                     self.fade_down(piece);
                     telemetry
                         .ramped_frames
@@ -285,7 +285,7 @@ impl Declick {
                     let span = (frames - done).min((self.ramp - self.level) as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
                     let batch = take_events(events, &mut taken, done, span);
-                    processor.render(piece, batch);
+                    processor.render::<true>(piece, batch);
                     self.fade_up(piece);
                     telemetry
                         .ramped_frames

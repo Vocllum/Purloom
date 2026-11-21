@@ -162,10 +162,27 @@ impl Processor {
     /// Like `process`, applying each live event at its frame offset in `out`, in list order; offsets past the end apply after the last frame.
     pub fn process_with(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
         self.apply_commands();
-        self.render(out, events);
+        self.render::<false>(out, events);
     }
 
-    pub(crate) fn render(&mut self, out: &mut [f32], events: &[(usize, LiveEvent)]) {
+    pub(crate) fn clear_bus_peaks(&mut self) {
+        for state in &mut self.plan.bus_runtime.state {
+            state.peaks = [0.0; 2];
+        }
+    }
+
+    pub(crate) fn publish_bus_peaks(&mut self) {
+        let runtime = &mut self.plan.bus_runtime;
+        if let Some(writer) = runtime.peaks.as_mut() {
+            writer.publish(runtime.state.iter().map(|state| state.peaks));
+        }
+    }
+
+    pub(crate) fn render<const METER: bool>(
+        &mut self,
+        out: &mut [f32],
+        events: &[(usize, LiveEvent)],
+    ) {
         // Real-time: no allocation, locks or frees. Each span consumes frames and each event is applied once.
         if let Some(action) = self.launcher_start.take() {
             self.schedule_launcher(action, LaunchTiming::Immediate);
@@ -200,7 +217,7 @@ impl Processor {
             for voice in self.voices.iter_mut().filter(|voice| voice.is_active()) {
                 voice.render(block);
             }
-            self.mix_buses(block);
+            self.mix_buses::<METER>(block);
             sanitise(block, &mut self.stats);
             done += span;
             self.grid = self.grid.saturating_add(span as i64);
@@ -215,7 +232,7 @@ impl Processor {
         }
     }
 
-    fn mix_buses(&mut self, block: &mut [f32]) {
+    fn mix_buses<const METER: bool>(&mut self, block: &mut [f32]) {
         let frames = block.len() / 2;
         let anchor_end = self.anchor_end();
         let plan = &mut *self.plan;
@@ -229,13 +246,13 @@ impl Processor {
         };
         let left = &mut self.scratch_left[..frames];
         let right = &mut self.scratch_right[..frames];
-        for (bus, state) in plan.buses.iter_mut().zip(plan.bus_state.iter_mut()) {
+        for (bus, state) in plan.buses.iter_mut().zip(plan.bus_runtime.state.iter_mut()) {
             let time = bus::BusAt {
                 run: at,
                 launcher_frame: self.launcher_frame,
                 rendered: self.rendered,
             };
-            bus::render(bus, state, time, block, left, right, &mut self.stats);
+            bus::render::<METER>(bus, state, time, block, left, right, &mut self.stats);
         }
     }
 

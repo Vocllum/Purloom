@@ -361,6 +361,15 @@ impl Session {
             .map_or([0.0; 2], |host| host.telemetry.take_peaks())
     }
 
+    pub(crate) fn bus_peaks(&self) -> Vec<(u64, [f32; 2])> {
+        if self.state != SessionState::Running {
+            return Vec::new();
+        }
+        self.host
+            .as_ref()
+            .map_or_else(Vec::new, |host| host.control.bus_peaks())
+    }
+
     pub fn status(&self) -> SessionStatus {
         let (rate, snapshot) = match self.host.as_ref() {
             Some(host) => (Some(host.choice.rate), snapshot_of(host)),
@@ -571,7 +580,12 @@ impl Session {
         let Some(host) = self.host.as_mut() else {
             return;
         };
-        let Accepted { plan, banks, fixes } = accepted;
+        let Accepted {
+            plan,
+            banks,
+            fixes,
+            diagnostics,
+        } = accepted;
         match host.control.swap_plan(plan) {
             Ok(()) => {
                 host.banks.replace(banks, host.control.plans_in_flight());
@@ -579,6 +593,11 @@ impl Session {
                 self.plan_version = version;
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
+                if let Some(diagnostics) =
+                    diagnostics.filter(|_| self.state == SessionState::Running)
+                {
+                    diagnostics.publish();
+                }
             }
             Err(EngineError::PlanBacklog | EngineError::QueueFull) => {
                 self.counters.refused_swaps += 1;
@@ -620,7 +639,12 @@ impl Session {
     }
 
     fn open_host(&mut self, accepted: Accepted, choice: Choice, version: u64) {
-        let Accepted { plan, banks, fixes } = accepted;
+        let Accepted {
+            plan,
+            banks,
+            fixes,
+            diagnostics,
+        } = accepted;
         self.building = None;
         let engine = EngineConfig::new(choice.rate);
         let swap_limit = engine.plans_in_flight;
@@ -670,6 +694,9 @@ impl Session {
                     midi.bind(ports);
                 }
                 self.collect_midi_notices();
+                if let Some(diagnostics) = diagnostics {
+                    diagnostics.publish();
+                }
             }
             Err(error) => self.open_failed(&error),
         }

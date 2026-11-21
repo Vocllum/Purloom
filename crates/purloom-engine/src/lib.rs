@@ -1,5 +1,6 @@
 mod arm;
 mod bus;
+mod bus_peaks;
 mod compile;
 mod engine;
 mod export;

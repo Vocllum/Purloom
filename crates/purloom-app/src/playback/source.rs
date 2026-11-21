@@ -1,29 +1,22 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
 use purloom_core::{LauncherClip, Project};
 use purloom_engine::{audible_errors, compile_live, Diagnostic, ModuleRegistry, Severity, Subject};
 
 use super::route::model_sync;
-use crate::audio::{tick_position, Built, CompileFn, PositionFn};
+use crate::audio::{lock, tick_position, Built, CompileFn, PlanDiagnostics, PositionFn, Reported};
 use crate::export::describe;
 
-const LISTED: usize = 7;
-
 pub type Published = Arc<Mutex<Arc<Project>>>;
-pub type Reported = Arc<Mutex<Vec<String>>>;
-
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 pub(crate) fn publish(published: &Published, project: &Project) -> Arc<Project> {
     std::mem::replace(&mut *lock(published), Arc::new(project.snapshot()))
 }
 
-/// Compiles the published project; audible problems go to `reported`, not to an error.
+/// Builds a live plan whose audible problems are reported when the session installs it.
 pub fn live_compile(published: Published, reported: Reported, media_root: PathBuf) -> CompileFn {
     let registry = ModuleRegistry::builtin();
     let mut store = AssetStore::new(media_root, DEFAULT_BUDGET_BYTES);
@@ -60,7 +53,7 @@ fn live_diagnostics(project: &Project, diagnostics: &[Diagnostic]) -> Vec<String
         .collect()
 }
 
-/// Runs `compile` on the published project without holding its lock and reports its lines, sorted and cut to eight.
+/// Runs `compile` on a snapshot and attaches up to eight sorted diagnostic lines for the session to report on install.
 pub fn compile_published<B: Into<Built>>(
     published: Published,
     reported: Reported,
@@ -79,16 +72,9 @@ fn publishing(
 ) -> CompileFn {
     Box::new(move |rate| {
         let project = Arc::clone(&lock(&published));
-        let (mut built, mut lines) = compile(&project, rate)?;
+        let (mut built, lines) = compile(&project, rate)?;
         built.sync = Some(model_sync(Arc::clone(&published), project));
-        lines.sort();
-        lines.dedup();
-        if lines.len() > LISTED + 1 {
-            let more = lines.len() - LISTED;
-            lines.truncate(LISTED);
-            lines.push(format!("{more} more problems are not listed"));
-        }
-        *lock(&reported) = lines;
+        built.diagnostics = Some(PlanDiagnostics::new(Arc::clone(&reported), lines));
         Ok(built)
     })
 }
