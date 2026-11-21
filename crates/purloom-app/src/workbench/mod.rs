@@ -58,6 +58,7 @@ use crate::studio::{
 };
 use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
+use crate::PlaybackState;
 
 const PROJECT_FILE: &str = "project.purloom";
 const COLUMN_CACHE_COLUMNS: usize = 1 << 16;
@@ -426,7 +427,11 @@ impl Workbench {
     }
 
     pub fn mixer_strips(&self) -> Vec<MixStrip> {
-        mixer::strips(&self.studio, &self.studio.editor().selection().tracks)
+        mixer::strips(
+            &self.studio,
+            &self.studio.editor().selection().tracks,
+            &self.feedback.tracks,
+        )
     }
 
     pub fn mixer_open(&self) -> bool {
@@ -613,10 +618,41 @@ impl Workbench {
     pub fn animating(&self) -> bool {
         !self.feedback.toasts.is_empty()
             || self.feedback.meter.moving()
+            || (self.mixer_visible() && self.feedback.tracks.active())
             || self.hovering > 0
             || !self.backlog.is_empty()
             || self.opening.is_some()
             || self.studio.jobs().opening
+    }
+
+    fn mixer_visible(&self) -> bool {
+        self.studio.is_open() && self.page == Page::Mixer && !(self.tab.is_some() && self.full)
+    }
+
+    fn metering(&self) -> bool {
+        self.mixer_visible()
+            && self
+                .studio
+                .audio()
+                .is_some_and(|status| status.state == PlaybackState::Running)
+    }
+
+    fn meter_wake(&mut self, now: f64) -> Option<f64> {
+        if !self.metering() {
+            self.feedback.tracks.clear();
+            return None;
+        }
+        let studio = &self.studio;
+        Some(self.feedback.tracks.watch(now, || studio.track_peaks()))
+    }
+
+    fn feed_track_meters(&mut self) {
+        if !self.mixer_visible() {
+            self.feedback.tracks.clear();
+            return;
+        }
+        let readings = self.studio.track_peaks();
+        self.feedback.tracks.feed(self.now, &readings);
     }
 
     fn settled(&mut self, applied: Applied) -> Applied {
@@ -680,8 +716,14 @@ impl Workbench {
         let polled = self.studio.poll(now);
         self.follow();
         self.pump();
+        let wake_at = self
+            .meter_wake(now)
+            .into_iter()
+            .chain(polled.wake_at)
+            .reduce(f64::min);
         Polled {
             wants_frame: polled.wants_frame || self.animating(),
+            wake_at,
             ..polled
         }
     }
@@ -1622,6 +1664,7 @@ impl Workbench {
             let peaks = self.studio.take_peaks();
             self.feedback.meter.feed(self.now, peaks);
         }
+        self.feed_track_meters();
         let output = self.paint(ui, area, dock_clip, open, width);
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();

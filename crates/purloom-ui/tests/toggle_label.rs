@@ -25,6 +25,7 @@ fn strip(name: &str, mute: bool, solo: bool, armed: bool, can_arm: bool) -> MixS
         can_arm,
         arm_note: None,
         devices: Vec::new(),
+        level_db: None,
     }
 }
 

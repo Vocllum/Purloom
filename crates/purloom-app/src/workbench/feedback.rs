@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use purloom_core::TrackId;
 use purloom_ui::views::Tone;
 use purloom_ui::{ToastKind, Toasts};
 
@@ -8,7 +11,10 @@ use crate::ExportSummary;
 const NOTE_SECONDS: f64 = 12.0;
 const METER_FLOOR_DB: f32 = -90.0;
 const METER_FALL_DB_PER_SECOND: f32 = 24.0;
+const MOVING_ABOVE_FLOOR_DB: f32 = 0.5;
 const SILENT_PEAK: f32 = 1.0e-6;
+const METER_WAKE_SECONDS: f64 = 1.0 / 30.0;
+const WAKE_SLACK: f64 = 1.0e-9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Report {
@@ -38,6 +44,20 @@ impl Default for Meter {
     }
 }
 
+fn peak_db(peak: f32) -> f32 {
+    if peak.is_finite() && peak > SILENT_PEAK {
+        20.0 * peak.log10()
+    } else {
+        METER_FLOOR_DB
+    }
+}
+
+fn lifts_a_meter(peaks: [f32; 2]) -> bool {
+    peaks
+        .iter()
+        .any(|peak| peak_db(*peak) > METER_FLOOR_DB + MOVING_ABOVE_FLOOR_DB)
+}
+
 impl Meter {
     pub(super) fn feed(&mut self, now: f64, peaks: [f32; 2]) {
         let elapsed = self
@@ -45,13 +65,8 @@ impl Meter {
             .map_or(0.0, |before| (now - before).clamp(0.0, 1.0));
         self.clock = Some(now);
         for (held, peak) in self.held.iter_mut().zip(peaks) {
-            let db = if peak.is_finite() && peak > SILENT_PEAK {
-                20.0 * peak.log10()
-            } else {
-                METER_FLOOR_DB
-            };
             let fallen = *held - METER_FALL_DB_PER_SECOND * elapsed as f32;
-            *held = db.max(fallen).max(METER_FLOOR_DB);
+            *held = peak_db(peak).max(fallen).max(METER_FLOOR_DB);
         }
     }
 
@@ -60,7 +75,54 @@ impl Meter {
     }
 
     pub(super) fn moving(&self) -> bool {
-        self.held.iter().any(|level| *level > METER_FLOOR_DB + 0.5)
+        self.held
+            .iter()
+            .any(|level| *level > METER_FLOOR_DB + MOVING_ABOVE_FLOOR_DB)
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct TrackMeters {
+    meters: BTreeMap<TrackId, Meter>,
+    probed: Option<f64>,
+    live: bool,
+}
+
+impl TrackMeters {
+    pub(super) fn feed(&mut self, now: f64, readings: &[(TrackId, [f32; 2])]) {
+        let current: BTreeMap<TrackId, [f32; 2]> = readings.iter().copied().collect();
+        self.meters.retain(|track, _| current.contains_key(track));
+        for (track, peaks) in current {
+            self.meters.entry(track).or_default().feed(now, peaks);
+        }
+    }
+
+    pub(super) fn levels(&self, track: TrackId) -> Option<[f32; 2]> {
+        self.meters.get(&track).map(Meter::levels)
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.live || self.meters.values().any(Meter::moving)
+    }
+
+    pub(super) fn watch(
+        &mut self,
+        now: f64,
+        readings: impl FnOnce() -> Vec<(TrackId, [f32; 2])>,
+    ) -> f64 {
+        let sampled = match self.probed {
+            Some(at) if now >= at && now < at + METER_WAKE_SECONDS - WAKE_SLACK => at,
+            _ => {
+                self.live = readings().iter().any(|(_, peaks)| lifts_a_meter(*peaks));
+                self.probed = Some(now);
+                now
+            }
+        };
+        sampled + METER_WAKE_SECONDS
     }
 
     pub(super) fn clear(&mut self) {
@@ -73,6 +135,7 @@ pub(super) struct Feedback {
     pub(super) toasts: Toasts,
     note: Option<Note>,
     pub(super) meter: Meter,
+    pub(super) tracks: TrackMeters,
 }
 
 fn file_label(path: &std::path::Path) -> String {
