@@ -517,8 +517,8 @@ fn moving_resetting_and_replaying_a_node_position_leave_the_running_plan_alone()
     assert!(reset.changed);
     assert_eq!(reset.changes, presentation);
     assert_eq!(rig.studio.history().undo_len(), 2);
-    let replay: [(fn(&mut Studio) -> Applied, _); 4] = [
-        (Studio::undo, point),
+    let replay = [
+        (Studio::undo as fn(&mut Studio) -> Applied, point),
         (Studio::undo, None),
         (Studio::redo, point),
         (Studio::redo, None),
