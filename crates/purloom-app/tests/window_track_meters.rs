@@ -783,6 +783,7 @@ fn without_an_audio_device_every_strip_has_no_reading_and_nothing_is_scheduled()
         devices: Devices::default(),
         now: 0.0,
         temp: Temp::new("meters-headless"),
+        scale: 1.0,
     };
     let start = window.temp.path().to_path_buf();
     window.wb().set_start_directory(start);
