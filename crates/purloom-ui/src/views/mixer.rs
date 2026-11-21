@@ -7,6 +7,7 @@ use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, SHELL_BASE, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
     TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_MASTER,
 };
+use crate::widgets::fader_track;
 use crate::{Align, Axis, Fader, Material, Modifiers, Scroll, Slider, Ui, WidgetId};
 
 const MIXER: WidgetId = WidgetId::new("mixer");
@@ -27,6 +28,7 @@ const TOGGLE: f32 = 26.0;
 const SLIDER: f32 = 24.0;
 const DEVICE_ROW: f32 = 16.0;
 const MAX_DEVICE_ROWS: usize = 3;
+const METER_WIDTH: f32 = 14.0;
 
 pub fn fader_unit(gain: f32) -> f32 {
     if gain.is_nan() {
@@ -55,6 +57,7 @@ pub struct MixStrip {
     pub can_arm: bool,
     pub arm_note: Option<String>,
     pub devices: Vec<String>,
+    pub level_db: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +141,17 @@ pub struct StripGeometry {
     pub pan_text: Rect,
     pub devices: Rect,
     pub fader: Rect,
+    pub meter: Rect,
+}
+
+fn strip_meter(fader: Rect) -> Rect {
+    let track = fader_track(fader);
+    Rect::new(
+        fader.right() - METER_WIDTH,
+        track.y,
+        METER_WIDTH,
+        track.height,
+    )
 }
 
 pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
@@ -164,6 +178,7 @@ pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
     let (pan_text, rest) = split_top(rest, TEXT_11.line_height);
     let rows = devices.clamp(1, MAX_DEVICE_ROWS) as f32;
     let (list, fader_area) = split_bottom(rest, rows * DEVICE_ROW + SPACE_1);
+    let fader = inset(fader_area, SPACE_3, 0.0);
     StripGeometry {
         name,
         mute: cell(0.0),
@@ -173,7 +188,8 @@ pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
         pan,
         pan_text,
         devices: list,
-        fader: inset(fader_area, SPACE_3, 0.0),
+        fader,
+        meter: strip_meter(fader),
     }
 }
 
@@ -361,6 +377,12 @@ impl Ui {
                 gain: fader_gain(value),
                 phase,
             });
+        }
+        if g.meter.height >= 1.0 {
+            match strip.level_db {
+                Some(levels) => self.meter(g.meter, levels),
+                None => self.meter_idle(g.meter),
+            }
         }
         self.device_list(g.devices, index, strip, actions);
     }

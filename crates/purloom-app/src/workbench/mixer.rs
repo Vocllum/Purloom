@@ -4,6 +4,7 @@ use purloom_core::{Project, TrackId};
 use purloom_ui::views::{ArrangementAction, MixStrip, MixerAction};
 
 use super::devices::device_name;
+use super::feedback::TrackMeters;
 use super::names::{track_color, track_name};
 use super::notes::has_instrument;
 use crate::studio::Studio;
@@ -19,7 +20,11 @@ fn arm_note(routing: MidiRouting) -> Option<&'static str> {
     }
 }
 
-pub(super) fn strips(studio: &Studio, selected: &BTreeSet<TrackId>) -> Vec<MixStrip> {
+pub(super) fn strips(
+    studio: &Studio,
+    selected: &BTreeSet<TrackId>,
+    meters: &TrackMeters,
+) -> Vec<MixStrip> {
     let project = studio.project();
     let armed = studio.armed_midi_track();
     let routing = studio.midi_routing();
@@ -43,6 +48,7 @@ pub(super) fn strips(studio: &Studio, selected: &BTreeSet<TrackId>) -> Vec<MixSt
                     .flatten()
                     .map(str::to_owned),
                 devices: track.devices.iter().map(device_name).collect(),
+                level_db: meters.levels(track.id),
             }
         })
         .collect()

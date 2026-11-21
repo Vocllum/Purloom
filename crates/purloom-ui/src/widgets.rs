@@ -145,6 +145,18 @@ pub fn meter_fraction(level_db: f32) -> f32 {
     ((level_db - METER_FLOOR_DB) / (METER_CEILING_DB - METER_FLOOR_DB)).clamp(0.0, 1.0)
 }
 
+pub(crate) fn fader_track(rect: Rect) -> Rect {
+    let (_, track) = split_bottom(rect, TEXT_11.line_height + 4.0);
+    inset(track, 0.0, 6.0)
+}
+
+fn meter_bars(rect: Rect) -> [Rect; 2] {
+    let rect = snapped(rect);
+    let width = ((rect.width - 2.0) / 2.0).floor().max(1.0);
+    [0.0, 1.0]
+        .map(|channel| Rect::new(rect.x + channel * (width + 2.0), rect.y, width, rect.height))
+}
+
 fn snapped(rect: Rect) -> Rect {
     let (x, y) = (rect.x.round(), rect.y.round());
     Rect::new(
@@ -479,8 +491,8 @@ impl Ui {
     pub fn fader(&mut self, id: WidgetId, rect: Rect, fader: &Fader) -> Response {
         let interaction = self.interact(id, rect);
         let (hover, _) = self.feedback(id, &interaction);
-        let (value_row, track_area) = split_bottom(rect, TEXT_11.line_height + 4.0);
-        let track_area = inset(track_area, 0.0, 6.0);
+        let (value_row, _) = split_bottom(rect, TEXT_11.line_height + 4.0);
+        let track_area = fader_track(rect);
         let mut response = Response::from(interaction);
         response.changed = adjust(
             fader.value,
@@ -606,16 +618,8 @@ impl Ui {
 
     /// Stereo peak meter; levels in dBFS.
     pub fn meter(&mut self, rect: Rect, levels_db: [f32; 2]) {
-        let rect = snapped(rect);
-        let width = ((rect.width - 2.0) / 2.0).floor().max(1.0);
         let scene = self.scene();
-        for (channel, level) in levels_db.into_iter().enumerate() {
-            let bar = Rect::new(
-                rect.x + channel as f32 * (width + 2.0),
-                rect.y,
-                width,
-                rect.height,
-            );
+        for (bar, level) in meter_bars(rect).into_iter().zip(levels_db) {
             scene.push(Command::Rect {
                 rect: bar,
                 radius: 1.0,
@@ -639,6 +643,19 @@ impl Ui {
                     drawn = top;
                 }
             }
+        }
+    }
+
+    /// Two outlined empty slots where a meter would be: there is no reading, which is not silence.
+    pub fn meter_idle(&mut self, rect: Rect) {
+        let scene = self.scene();
+        for bar in meter_bars(rect) {
+            scene.push(Command::Outline {
+                rect: bar,
+                radius: 1.0,
+                width: 1.0,
+                color: BORDER_SUBTLE,
+            });
         }
     }
 
