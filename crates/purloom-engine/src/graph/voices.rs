@@ -105,12 +105,13 @@ fn restart(node: &mut Node) {
     if let Some(module) = node.module.as_mut() {
         module.reset();
     }
-    for input in node.inputs.iter_mut() {
+    let count = node.ports.len();
+    for input in &mut node.inputs[..count] {
         input.queue.clear();
         input.due = 0;
         input.slope = Slope::default();
     }
-    for out in node.outputs.iter_mut() {
+    for out in &mut node.outputs[..count] {
         out.slope = Slope::default();
         out.last = 0.0;
         out.events.clear();
@@ -545,8 +546,13 @@ impl GraphPlan {
             State::Free | State::Released => None,
         });
         let queued = self.nodes.iter().flat_map(|node| {
-            let waiting = node.inputs.iter().flat_map(|input| input.queue.iter());
-            waiting.chain(node.outputs.iter().flat_map(|out| out.events.as_slice()))
+            let count = node.ports.len();
+            let waiting = node.inputs[..count].iter().flat_map(|input| &input.queue);
+            waiting.chain(
+                node.outputs[..count]
+                    .iter()
+                    .flat_map(|out| out.events.as_slice()),
+            )
         });
         let starts = queued.filter(|event| event.kind == EventKind::NoteOn);
         held.chain(starts.map(|event| (event.note, event.key)))
