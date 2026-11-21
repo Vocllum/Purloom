@@ -1,7 +1,7 @@
 use purloom_ui::views::{ContextTarget, MenuTitle};
-use purloom_ui::{Key, MenuItem};
+use purloom_ui::MenuItem;
 
-use crate::editor::{AppAction as A, BINDINGS};
+use crate::editor::{AppAction as A, Keymap};
 use crate::studio::Studio;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,51 +85,10 @@ pub(super) struct Toggles {
     pub notes_selected: bool,
 }
 
-fn key_name(key: Key) -> String {
-    let named = match key {
-        Key::Left => "Left",
-        Key::Right => "Right",
-        Key::Up => "Up",
-        Key::Down => "Down",
-        Key::Home => "Home",
-        Key::End => "End",
-        Key::PageUp => "Page Up",
-        Key::PageDown => "Page Down",
-        Key::Space => "Space",
-        Key::Enter => "Enter",
-        Key::Escape => "Esc",
-        Key::Tab => "Tab",
-        Key::Backspace => "Backspace",
-        Key::Delete => "Del",
-        Key::Comma => ",",
-        Key::Period => ".",
-        Key::Slash => "/",
-        Key::Plus => "+",
-        Key::Minus => "-",
-        other => {
-            let debug = format!("{other:?}");
-            return debug.strip_prefix("Digit").unwrap_or(&debug).to_owned();
-        }
-    };
-    named.to_owned()
-}
-
-pub(super) fn shortcut_text(action: A, mac: bool) -> Option<String> {
-    let binding = BINDINGS
-        .iter()
-        .find(|binding| binding.action == action && !(binding.off_mac && mac))?;
-    let mut parts = Vec::new();
-    if binding.primary {
-        parts.push(if mac { "Cmd" } else { "Ctrl" }.to_owned());
-    }
-    if binding.alt {
-        parts.push(if mac { "Opt" } else { "Alt" }.to_owned());
-    }
-    if binding.shift == Some(true) {
-        parts.push("Shift".to_owned());
-    }
-    parts.push(key_name(binding.key));
-    Some(parts.join("+"))
+pub(super) fn shortcut_text(keys: &Keymap, action: A, mac: bool) -> Option<String> {
+    keys.bindings(action, mac)
+        .next()
+        .map(|binding| binding.label(mac))
 }
 
 fn checked(command: Command, toggles: Toggles) -> Option<bool> {
@@ -154,7 +113,7 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
     }
 }
 
-pub(super) fn build(studio: &Studio, toggles: Toggles, mac: bool) -> Vec<MenuTitle> {
+pub(super) fn build(studio: &Studio, keys: &Keymap, toggles: Toggles, mac: bool) -> Vec<MenuTitle> {
     MENUS
         .iter()
         .map(|(label, rows)| MenuTitle {
@@ -164,7 +123,7 @@ pub(super) fn build(studio: &Studio, toggles: Toggles, mac: bool) -> Vec<MenuTit
                 .map(|row| MenuItem {
                     label: row.label.to_owned(),
                     shortcut: match row.command {
-                        Command::App(action) => shortcut_text(action, mac),
+                        Command::App(action) => shortcut_text(keys, action, mac),
                         _ => None,
                     },
                     enabled: enabled(studio, row.command, toggles),
@@ -207,16 +166,22 @@ fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> Men
 
 pub(super) fn context_items(
     studio: &Studio,
+    keys: &Keymap,
     target: ContextTarget,
     mac: bool,
     note_clip: bool,
 ) -> (Vec<MenuItem>, Vec<Pick>) {
     let action = |label: &str, action: A, rule: bool| {
-        let shown = item(label, studio.can(action), shortcut_text(action, mac), rule);
+        let shown = item(
+            label,
+            studio.can(action),
+            shortcut_text(keys, action, mac),
+            rule,
+        );
         (shown, Pick::Command(Command::App(action)))
     };
     let own = |label: &str, action: A, rule: bool| {
-        let shown = item(label, true, shortcut_text(action, mac), rule);
+        let shown = item(label, true, shortcut_text(keys, action, mac), rule);
         (shown, Pick::Command(Command::App(action)))
     };
     let rows = match target {

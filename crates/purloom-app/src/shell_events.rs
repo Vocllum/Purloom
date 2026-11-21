@@ -8,23 +8,13 @@ use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, Physic
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
+use crate::editor::{DIGITS, LETTERS};
+
 const PIXELS_PER_LINE: f32 = 40.0;
 const NO_SCANCODE: u32 = u32::MAX;
 const EXACT_QUOTIENT_SLACK: f64 = 1e-6;
 const FRAME: Duration = Duration::from_millis(16);
 
-const LETTERS: [Key; 26] = {
-    use Key::*;
-    [
-        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
-    ]
-};
-const DIGITS: [Key; 10] = {
-    use Key::*;
-    [
-        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
-    ]
-};
 const LETTER_CODES: [KeyCode; 26] = {
     use KeyCode::*;
     [

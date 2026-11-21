@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use crate::shell::run_window;
+use crate::{shortcut_path, Keymap};
 
 pub const WINDOW_USAGE: &str =
     "usage: purloom window [<project-folder>] [--device-chain] [--frames N] [--exit]";
@@ -86,7 +87,20 @@ pub fn window_command(
             return 2;
         }
     };
-    match run_window(&parsed) {
+    let mut keymap = Keymap::default();
+    if let Some(path) = shortcut_path().filter(|_| !parsed.device_chain) {
+        match Keymap::load(&path) {
+            Ok(loaded) => keymap = loaded,
+            Err(error) => {
+                let _ = writeln!(
+                    stderr,
+                    "Could not read shortcuts at {}: {error}. Using defaults.",
+                    path.display()
+                );
+            }
+        }
+    }
+    match run_window(&parsed, keymap) {
         Ok(frames) => {
             if parsed.frames.is_some() {
                 let _ = writeln!(stdout, "frames rendered: {frames}");

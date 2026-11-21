@@ -18,6 +18,7 @@ use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, x
 use crate::shell_events::{KeyInput, Translator};
 use crate::studio::Services;
 use crate::window::WindowArgs;
+use crate::Keymap;
 
 const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
 const WINDOW_WIDTH: u32 = 1_280;
@@ -316,13 +317,16 @@ fn wake_of(event_loop: &EventLoop<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
-pub(crate) fn run_window(args: &WindowArgs) -> Result<u32, ShellError> {
+pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, ShellError> {
     let looped = create_event_loop();
     let services = || match &looped {
         Ok(event_loop) => Services::real(wake_of(event_loop)),
         Err(_) => Services::headless(),
     };
-    let content = open_content_with(args, services).map_err(failure)?;
+    let mut content = open_content_with(args, services).map_err(failure)?;
+    if let Content::Workbench(workbench) = &mut content {
+        workbench.set_keymap(keymap);
+    }
     let event_loop = looped?;
     let mut shell = Shell {
         surface: None,

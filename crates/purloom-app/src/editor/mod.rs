@@ -28,7 +28,11 @@ use crate::workbench::display_text;
 pub use actions::AppAction;
 use drag::Drag;
 use geometry::whole;
-pub use keymap::{key_actions, resolve, resolve_for, Binding, BINDINGS};
+pub use keymap::{
+    key_actions, resolve, resolve_for, shortcut_path, Binding, Keymap, KeymapError, Shortcut,
+    ShortcutParseError, BINDINGS, SHORTCUT_COMMANDS,
+};
+pub(crate) use keymap::{DIGITS, LETTERS};
 use loops::LoopDrag;
 use mix::Control;
 pub use selection::Selection;

@@ -42,8 +42,8 @@ pub use compile::compile;
 pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use editor::{
-    key_actions, resolve, resolve_for, AppAction, Applied, Binding, Editor, Selection, ViewContext,
-    BINDINGS,
+    key_actions, resolve, resolve_for, shortcut_path, AppAction, Applied, Binding, Editor, Keymap,
+    KeymapError, Selection, Shortcut, ShortcutParseError, ViewContext, BINDINGS, SHORTCUT_COMMANDS,
 };
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest, ExportSummary};

@@ -1,6 +1,6 @@
 mod workbench_common;
 
-use purloom_app::{open_workbench, AppAction as A, Applied, ViewContext, Workbench};
+use purloom_app::{open_workbench, AppAction as A, Applied, Keymap, ViewContext, Workbench};
 use purloom_core::Command;
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::TRACK_ROW_HEIGHT;
@@ -90,6 +90,32 @@ fn keys_of_a_frame_edit_the_project_unless_a_text_field_holds_the_keyboard() {
         (wb.project().clips().len(), wb.history().undo_len()),
         (clips, 0)
     );
+}
+
+#[test]
+fn saved_shortcuts_drive_the_workbench_and_respect_text_focus() {
+    let (mut wb, mut ui, scratch) = opened("custom-keys");
+    let profile = scratch.path().join("prefs/shortcuts.json");
+    Keymap::new(vec![(A::DeleteSelection, vec!["J".parse().unwrap()])])
+        .unwrap()
+        .save(&profile)
+        .unwrap();
+    wb.set_keymap(Keymap::load(&profile).unwrap());
+    let clips = wb.project().clips().len();
+    perform(&mut wb, A::SelectClipNext { extend: false });
+    frame(&mut ui, &mut wb, &[Key::Backspace, Key::Delete]);
+    assert_eq!(wb.project().clips().len(), clips);
+    ui.focus(WidgetId::new("rename-field"));
+    frame(&mut ui, &mut wb, &[Key::J]);
+    assert_eq!(wb.project().clips().len(), clips);
+    ui.blur();
+    frame(&mut ui, &mut wb, &[Key::J]);
+    assert_eq!(wb.project().clips().len(), clips - 1);
+    assert!(perform(&mut wb, A::Undo).changed);
+    wb.set_keymap(Keymap::default());
+    perform(&mut wb, A::SelectClipNext { extend: false });
+    frame(&mut ui, &mut wb, &[Key::Delete]);
+    assert_eq!(wb.project().clips().len(), clips - 1);
 }
 
 #[test]

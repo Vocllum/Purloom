@@ -1,6 +1,66 @@
+use std::fmt;
+
 use purloom_ui::{Event, Key, Modifiers};
 
 use super::AppAction as A;
+
+mod config;
+mod shortcut;
+
+pub use config::shortcut_path;
+pub use shortcut::{Shortcut, ShortcutParseError};
+pub(crate) use shortcut::{DIGITS, LETTERS};
+
+pub const SHORTCUT_COMMANDS: &[(A, &str)] = &[
+    (A::Undo, "undo"),
+    (A::Redo, "redo"),
+    (A::SelectAll, "select_all"),
+    (A::Escape, "escape"),
+    (A::SelectClipPrev { extend: false }, "select_previous_clip"),
+    (
+        A::SelectClipPrev { extend: true },
+        "extend_selection_previous_clip",
+    ),
+    (A::SelectClipNext { extend: false }, "select_next_clip"),
+    (
+        A::SelectClipNext { extend: true },
+        "extend_selection_next_clip",
+    ),
+    (A::SelectTrackAbove, "select_track_above"),
+    (A::SelectTrackBelow, "select_track_below"),
+    (A::DeleteSelection, "delete_selection"),
+    (A::DuplicateSelection, "duplicate_selection"),
+    (A::SplitAtPlayStart, "split_at_play_start"),
+    (A::NudgeLeft { fine: false }, "nudge_left"),
+    (A::NudgeLeft { fine: true }, "nudge_left_fine"),
+    (A::NudgeRight { fine: false }, "nudge_right"),
+    (A::NudgeRight { fine: true }, "nudge_right_fine"),
+    (A::AddAudioTrack, "add_audio_track"),
+    (A::MoveTrackUp, "move_track_up"),
+    (A::MoveTrackDown, "move_track_down"),
+    (A::PlayStop, "play_stop"),
+    (A::StopOrHome, "stop_or_home"),
+    (A::ToggleLoop, "toggle_loop"),
+    (A::ZoomIn, "zoom_in"),
+    (A::ZoomOut, "zoom_out"),
+    (A::GridFiner, "grid_finer"),
+    (A::GridCoarser, "grid_coarser"),
+    (A::ToggleAdaptiveGrid, "toggle_adaptive_grid"),
+    (A::ToggleSnap, "toggle_snap"),
+    (A::NewProject, "new_project"),
+    (A::OpenProject, "open_project"),
+    (A::SaveProject, "save_project"),
+    (A::ImportAudio, "import_audio"),
+    (A::ExportAudio, "export_audio"),
+];
+
+impl A {
+    pub fn shortcut_id(self) -> Option<&'static str> {
+        SHORTCUT_COMMANDS
+            .iter()
+            .find_map(|&(action, id)| (action == self).then_some(id))
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Binding {
@@ -75,16 +135,174 @@ impl Binding {
             && modifiers.alt == self.alt
             && self.shift.is_none_or(|shift| shift == modifiers.shift)
     }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.key == other.key
+            && self.primary == other.primary
+            && self.alt == other.alt
+            && self.shift.zip(other.shift).is_none_or(|(a, b)| a == b)
+    }
+
+    pub fn label(self, mac: bool) -> String {
+        let primary = if mac { "Cmd" } else { "Ctrl" };
+        let alt = if mac { "Opt" } else { "Alt" };
+        self.chord().format(primary, alt, true)
+    }
+
+    fn chord(self) -> Shortcut {
+        Shortcut {
+            key: self.key,
+            primary: self.primary,
+            shift: self.shift == Some(true),
+            alt: self.alt,
+        }
+    }
 }
 
-pub fn resolve_for(mac: bool, key: Key, modifiers: Modifiers, text_focus: bool) -> Option<A> {
+#[derive(Debug)]
+pub enum KeymapError {
+    UnsupportedCommand(A),
+    DuplicateCommand(A),
+    UnsupportedKey(Key),
+    Conflict { first: Binding, second: Binding },
+    InvalidFile(String),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCommand(action) => write!(f, "Cannot assign shortcuts to {action:?}"),
+            Self::DuplicateCommand(action) => write!(f, "Multiple overrides for {action:?}"),
+            Self::UnsupportedKey(key) => write!(f, "Cannot assign key {key:?}"),
+            Self::Conflict { first, second } => write!(
+                f,
+                "{} overlaps an assignment for {:?} with one for {:?}",
+                second.chord(),
+                first.action,
+                second.action
+            ),
+            Self::InvalidFile(reason) => f.write_str(reason),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Keymap {
+    overrides: Vec<(A, Vec<Shortcut>)>,
+    effective: Vec<Binding>,
+}
+
+impl Keymap {
+    pub fn new(overrides: Vec<(A, Vec<Shortcut>)>) -> Result<Self, KeymapError> {
+        if overrides.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut effective: Vec<_> = BINDINGS
+            .iter()
+            .copied()
+            .filter(|binding| {
+                !overrides
+                    .iter()
+                    .any(|(action, _)| *action == binding.action)
+            })
+            .collect();
+        for (index, (action, chords)) in overrides.iter().enumerate() {
+            if action.shortcut_id().is_none() {
+                return Err(KeymapError::UnsupportedCommand(*action));
+            }
+            if overrides[..index]
+                .iter()
+                .any(|(earlier, _)| earlier == action)
+            {
+                return Err(KeymapError::DuplicateCommand(*action));
+            }
+            for &chord in chords {
+                if matches!(chord.key, Key::Other(_)) {
+                    return Err(KeymapError::UnsupportedKey(chord.key));
+                }
+                let second = Binding {
+                    key: chord.key,
+                    primary: chord.primary,
+                    shift: Some(chord.shift),
+                    alt: chord.alt,
+                    off_mac: false,
+                    action: *action,
+                };
+                if let Some(&first) = effective.iter().find(|first| first.overlaps(second)) {
+                    return Err(KeymapError::Conflict { first, second });
+                }
+                effective.push(second);
+            }
+        }
+        Ok(Self {
+            overrides,
+            effective,
+        })
+    }
+
+    pub fn overrides(&self) -> &[(A, Vec<Shortcut>)] {
+        &self.overrides
+    }
+
+    fn effective(&self) -> &[Binding] {
+        if self.overrides.is_empty() {
+            &BINDINGS
+        } else {
+            &self.effective
+        }
+    }
+
+    pub fn bindings(&self, action: A, mac: bool) -> impl Iterator<Item = Binding> + '_ {
+        self.effective()
+            .iter()
+            .copied()
+            .filter(move |binding| binding.action == action && !(binding.off_mac && mac))
+    }
+
+    pub fn resolve(
+        &self,
+        mac: bool,
+        key: Key,
+        modifiers: Modifiers,
+        text_focus: bool,
+    ) -> Option<A> {
+        resolve_in(self.effective(), mac, key, modifiers, text_focus)
+    }
+
+    pub fn action_for_event(&self, event: &Event, text_focus: bool) -> Option<A> {
+        action_for_event(self.effective(), event, text_focus)
+    }
+}
+
+fn resolve_in(
+    bindings: &[Binding],
+    mac: bool,
+    key: Key,
+    modifiers: Modifiers,
+    text_focus: bool,
+) -> Option<A> {
     if text_focus {
         return None;
     }
-    let found = BINDINGS
+    bindings
         .iter()
-        .find(|binding| binding.matches(key, mac, modifiers));
-    found.map(|binding| binding.action)
+        .find(|binding| binding.matches(key, mac, modifiers))
+        .map(|binding| binding.action)
+}
+
+pub fn resolve_for(mac: bool, key: Key, modifiers: Modifiers, text_focus: bool) -> Option<A> {
+    resolve_in(&BINDINGS, mac, key, modifiers, text_focus)
 }
 
 pub fn resolve(key: Key, modifiers: Modifiers, text_focus: bool) -> Option<A> {
@@ -92,13 +310,26 @@ pub fn resolve(key: Key, modifiers: Modifiers, text_focus: bool) -> Option<A> {
 }
 
 pub fn key_actions(events: &[Event], text_focus: bool) -> impl Iterator<Item = A> + '_ {
-    events.iter().filter_map(move |event| match event {
+    events
+        .iter()
+        .filter_map(move |event| action_for_event(&BINDINGS, event, text_focus))
+}
+
+fn action_for_event(bindings: &[Binding], event: &Event, text_focus: bool) -> Option<A> {
+    match event {
         Event::Key {
             key,
             pressed: true,
             repeat,
             modifiers,
-        } => resolve(*key, *modifiers, text_focus).filter(|action| !*repeat || action.repeats()),
+        } => resolve_in(
+            bindings,
+            cfg!(target_os = "macos"),
+            *key,
+            *modifiers,
+            text_focus,
+        )
+        .filter(|action| !*repeat || action.repeats()),
         _ => None,
-    })
+    }
 }

@@ -50,7 +50,7 @@ use export::ExportDraft;
 use feedback::{Feedback, Report};
 use menus::{Command as Menu, Pick};
 
-use crate::editor::{key_actions, AppAction, Applied, Editor, ViewContext};
+use crate::editor::{AppAction, Applied, Editor, Keymap, ViewContext};
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
 use crate::studio::{
     FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, SuiteInsertTarget,
@@ -140,6 +140,7 @@ struct ContextMenu {
 
 pub struct Workbench {
     studio: Studio,
+    keymap: Keymap,
     content: f64,
     view: ViewState,
     cache: ColumnCache,
@@ -254,6 +255,7 @@ impl Workbench {
             content: content_of(studio.project()),
             seen: (studio.generation(), studio.edits()),
             studio,
+            keymap: Keymap::default(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
             shell: ShellState::default(),
@@ -297,6 +299,22 @@ impl Workbench {
 
     pub fn studio(&self) -> &Studio {
         &self.studio
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        if let Some(menu) = &mut self.context {
+            let mac = cfg!(target_os = "macos");
+            for (item, pick) in menu.items.iter_mut().zip(&menu.picks) {
+                if let Pick::Command(Menu::App(action)) = *pick {
+                    item.shortcut = menus::shortcut_text(&self.keymap, action, mac);
+                }
+            }
+        }
     }
 
     pub fn project(&self) -> &Project {
@@ -1023,8 +1041,13 @@ impl Workbench {
     fn open_context(&mut self, target: ContextTarget, at: Point) {
         let notes = matches!(target, ContextTarget::Clip(id)
             if note_clips::NoteClips::owns(self.studio.project(), id));
-        let (items, picks) =
-            menus::context_items(&self.studio, target, cfg!(target_os = "macos"), notes);
+        let (items, picks) = menus::context_items(
+            &self.studio,
+            &self.keymap,
+            target,
+            cfg!(target_os = "macos"),
+            notes,
+        );
         let state = MenuState {
             open: true,
             anchor: Rect::new(at.x, at.y, 0.0, 0.0),
@@ -1553,7 +1576,7 @@ impl Workbench {
         }
         for (index, event) in events.iter().enumerate() {
             let blocked = !ui.keyboard_free_at(index);
-            for action in key_actions(std::slice::from_ref(event), blocked) {
+            if let Some(action) = self.keymap.action_for_event(event, blocked) {
                 let usable = self.studio.is_open()
                     || matches!(action, AppAction::NewProject | AppAction::OpenProject);
                 if usable {
@@ -1724,7 +1747,7 @@ impl Workbench {
             browser: self.browser.open,
             notes_selected: !self.note_clips.is_clear(),
         };
-        let menus = menus::build(&self.studio, toggles, mac);
+        let menus = menus::build(&self.studio, &self.keymap, toggles, mac);
         let project_name = if open {
             folder_name(self.studio.folder().unwrap_or(Path::new("")))
         } else {

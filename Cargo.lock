@@ -1660,6 +1660,8 @@ dependencies = [
  "purloom-engine",
  "purloom-gfx",
  "purloom-ui",
+ "serde",
+ "serde_json",
  "softbuffer",
  "winit",
 ]
