@@ -6,6 +6,7 @@ use purloom_audio_io::Pcm;
 use purloom_devices::{Event, EventKind, StereoEffect};
 
 use crate::bus::{carry_staged, lane_target, release_unheld, steady_target, BusState, ClipMap};
+use crate::bus_peaks::BusPeakWriter;
 use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
 use crate::mix::BusMix;
@@ -238,11 +239,17 @@ pub struct RenderPlan {
     pub(crate) tracks: Vec<PlanTrack>,
     pub(crate) cursors: Vec<usize>,
     pub(crate) buses: Box<[PlanBus]>,
-    pub(crate) bus_state: Box<[BusState]>,
+    pub(crate) bus_runtime: Box<BusRuntime>,
     pub(crate) bus_order: Box<[u32]>,
     pub(crate) beats: BeatMap,
     pub(crate) launcher_grid: Option<LaunchGrid>,
     pub(crate) rate: Option<u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BusRuntime {
+    pub(crate) state: Box<[BusState]>,
+    pub(crate) peaks: Option<BusPeakWriter>,
 }
 
 impl RenderPlan {
@@ -264,7 +271,10 @@ impl RenderPlan {
             tracks: Vec::new(),
             cursors: Vec::new(),
             buses: Box::new([]),
-            bus_state: Box::new([]),
+            bus_runtime: Box::new(BusRuntime {
+                state: Box::new([]),
+                peaks: None,
+            }),
             bus_order: Box::new([]),
             beats: BeatMap::new(Vec::new()),
             launcher_grid: None,
@@ -298,7 +308,9 @@ impl RenderPlan {
         {
             return Err(PlanError::BusIds);
         }
-        self.bus_state = buses.iter().map(|bus| BusState::new(bus.target)).collect();
+        self.bus_runtime.state = buses.iter().map(|bus| BusState::new(bus.target)).collect();
+        self.bus_runtime.peaks =
+            (!buses.is_empty()).then(|| BusPeakWriter::new(buses.iter().map(|bus| bus.id)));
         self.buses = buses.into_boxed_slice();
         self.bus_order = order.into_boxed_slice();
         self.rate = Some(rate);
@@ -351,10 +363,10 @@ impl RenderPlan {
                 Ordering::Less => old += 1,
                 Ordering::Greater => new += 1,
                 Ordering::Equal => {
-                    let mut state = previous.bus_state[before];
+                    let mut state = previous.bus_runtime.state[before];
                     let (was, is) = (&previous.buses[before], &self.buses[after]);
                     carry_multipliers(&mut state, was, is, position, fade_frames);
-                    self.bus_state[after] = state;
+                    self.bus_runtime.state[after] = state;
                     let moved = adopt_bus(
                         &mut self.buses[after],
                         &mut previous.buses[before],
@@ -386,7 +398,7 @@ impl RenderPlan {
             (position, launcher_frame),
             steps,
         );
-        let state = &mut self.bus_state[at];
+        let state = &mut self.bus_runtime.state[at];
         carry_multipliers(state, &self.buses[at], incoming, position, fade_frames);
         std::mem::swap(&mut self.buses[at], incoming);
         Some(carried)
@@ -420,7 +432,8 @@ impl RenderPlan {
         let Some(at) = self.index_of(bus) else {
             return (Some(table), false);
         };
-        let (Some(target), Some(state)) = (self.buses.get_mut(at), self.bus_state.get_mut(at))
+        let (Some(target), Some(state)) =
+            (self.buses.get_mut(at), self.bus_runtime.state.get_mut(at))
         else {
             return (Some(table), false);
         };
@@ -454,7 +467,7 @@ impl RenderPlan {
         let Some(at) = self.index_of(id) else {
             return false;
         };
-        self.bus_state[at].retarget(target, fade_frames);
+        self.bus_runtime.state[at].retarget(target, fade_frames);
         true
     }
 
@@ -477,11 +490,11 @@ impl RenderPlan {
                 lanes.audible = mix.audible;
                 let after = lane_target(lanes, lane_frame);
                 if before != after {
-                    self.bus_state[at].retarget(after, fade_frames);
+                    self.bus_runtime.state[at].retarget(after, fade_frames);
                 }
             }
         } else {
-            self.bus_state[at].retarget(bus.target, fade_frames);
+            self.bus_runtime.state[at].retarget(bus.target, fade_frames);
         }
         true
     }

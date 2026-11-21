@@ -2,6 +2,8 @@ mod lifecycle_support;
 mod playback_sim;
 mod route_support;
 mod studio_e2e_support;
+#[path = "studio_midi/track_peaks.rs"]
+mod track_peaks;
 
 use playback_sim::sim::{Log, SimMidi};
 use playback_sim::{range, silent, Scene, SimPlayback, MS, SECOND};

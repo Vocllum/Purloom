@@ -80,6 +80,9 @@ pub trait PlaybackPort {
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
+    fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+        Vec::new()
+    }
     fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
         Err("the playback port does not support the launcher".to_owned())
     }

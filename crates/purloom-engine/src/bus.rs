@@ -128,6 +128,7 @@ pub(crate) struct BusState {
     target: [f32; 2],
     step: [f32; 2],
     remaining: u32,
+    pub(crate) peaks: [f32; 2],
 }
 
 impl BusState {
@@ -137,6 +138,7 @@ impl BusState {
             target,
             step: [0.0; 2],
             remaining: 0,
+            peaks: [0.0; 2],
         }
     }
 
@@ -189,17 +191,32 @@ impl BusState {
         self.value
     }
 
-    fn accumulate(&mut self, out: &mut [f32], left: &[f32], right: &[f32]) {
+    fn accumulate<const METER: bool>(&mut self, out: &mut [f32], left: &[f32], right: &[f32]) {
         let mut frames = out.chunks_exact_mut(2).zip(left).zip(right);
+        let mut peaks = self.peaks;
         for ((out, &l), &r) in frames.by_ref().take(self.remaining as usize) {
             let [gain_left, gain_right] = self.next_frame();
-            out[0] += l * gain_left;
-            out[1] += r * gain_right;
+            add_frame::<METER>(out, [l * gain_left, r * gain_right], &mut peaks);
         }
         let [gain_left, gain_right] = self.value;
         for ((out, &l), &r) in frames {
-            out[0] += l * gain_left;
-            out[1] += r * gain_right;
+            add_frame::<METER>(out, [l * gain_left, r * gain_right], &mut peaks);
+        }
+        if METER {
+            self.peaks = peaks;
+        }
+    }
+}
+
+#[inline]
+fn add_frame<const METER: bool>(out: &mut [f32], contribution: [f32; 2], peaks: &mut [f32; 2]) {
+    out[0] += contribution[0];
+    out[1] += contribution[1];
+    if METER {
+        for (peak, sample) in peaks.iter_mut().zip(contribution) {
+            if sample.is_finite() {
+                *peak = peak.max(sample.abs());
+            }
         }
     }
 }
@@ -211,7 +228,7 @@ pub(crate) struct BusAt<'a> {
 }
 
 /// Real-time: audio thread. Mixes one bus into `out`; no allocation, locks or Arc clones, and work is bounded by frames × (MAX_OVERLAP + MAX_PLAN_NODES + MAX_PLAN_WIRES) plus the event feed (a binary search per frame that holds table events and at most EVENT_CAP_GLOBAL events read one by one).
-pub(crate) fn render(
+pub(crate) fn render<const METER: bool>(
     bus: &mut PlanBus,
     state: &mut BusState,
     time: BusAt<'_>,
@@ -275,8 +292,8 @@ pub(crate) fn render(
         }
     }
     match &bus.lanes {
-        Some(lanes) => accumulate_lanes(state, lanes, &time.run, out, left, right),
-        None => state.accumulate(out, left, right),
+        Some(lanes) => accumulate_lanes::<METER>(state, lanes, &time.run, out, left, right),
+        None => state.accumulate::<METER>(out, left, right),
     }
 }
 
@@ -305,7 +322,7 @@ pub(crate) fn control_period_frames(frame: i64, anchor_end: i64) -> i64 {
 }
 
 /// Real-time: audio thread. Sets the multipliers once per control period of the grid, at the timeline of the period end; no allocation.
-fn accumulate_lanes(
+fn accumulate_lanes<const METER: bool>(
     state: &mut BusState,
     lanes: &BusLanes,
     at: &RunAt<'_>,
@@ -333,7 +350,7 @@ fn accumulate_lanes(
         ) else {
             return;
         };
-        state.accumulate(out, left, right);
+        state.accumulate::<METER>(out, left, right);
         done = end;
     }
 }

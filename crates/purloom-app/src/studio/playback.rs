@@ -240,6 +240,20 @@ impl Studio {
             .map_or([0.0; 2], |port| port.take_peaks())
     }
 
+    /// Latest complete callback's stereo peaks where each track joins the main mix.
+    pub fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+        let Some(port) = self.audio.port.as_ref().filter(|_| self.is_open()) else {
+            return Vec::new();
+        };
+        let mut peaks = port.track_peaks();
+        if !peaks.is_empty() {
+            let mut ids: Vec<_> = self.project.tracks().iter().map(|track| track.id).collect();
+            ids.sort_unstable();
+            peaks.retain(|(track, _)| ids.binary_search(track).is_ok());
+        }
+        peaks
+    }
+
     pub fn restart_audio(&mut self) {
         if let Some(port) = self.audio.port.as_mut() {
             port.restart();

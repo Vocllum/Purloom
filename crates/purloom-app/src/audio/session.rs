@@ -361,6 +361,15 @@ impl Session {
             .map_or([0.0; 2], |host| host.telemetry.take_peaks())
     }
 
+    pub(crate) fn bus_peaks(&self) -> Vec<(u64, [f32; 2])> {
+        if self.state != SessionState::Running {
+            return Vec::new();
+        }
+        self.host
+            .as_ref()
+            .map_or_else(Vec::new, |host| host.control.bus_peaks())
+    }
+
     pub fn status(&self) -> SessionStatus {
         let (rate, snapshot) = match self.host.as_ref() {
             Some(host) => (Some(host.choice.rate), snapshot_of(host)),

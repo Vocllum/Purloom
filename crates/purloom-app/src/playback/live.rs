@@ -466,6 +466,17 @@ impl PlaybackPort for LivePlayback {
             .map_or([0.0; 2], |session| session.take_peaks())
     }
 
+    fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        session
+            .bus_peaks()
+            .into_iter()
+            .map(|(bus, peaks)| (TrackId(bus), peaks))
+            .collect()
+    }
+
     fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
         self.queue_launcher(action, LaunchWhen::Timed(timing))
     }
