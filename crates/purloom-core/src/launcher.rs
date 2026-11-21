@@ -76,6 +76,7 @@ impl Project {
                     .get(&clip.asset)
                     .ok_or(Error::MissingAsset(clip.asset))?;
                 validate_source_range(clip, asset)?;
+                clip.checked_stretch_end()?;
                 (clip.track, clip.start)
             }
             LauncherClip::Notes(clip) => {
@@ -180,12 +181,10 @@ impl Project {
             .get(&slot)
             .ok_or(Error::MissingLauncherSlot(slot))?;
         Ok(match clip {
-            LauncherClip::Audio(clip) => Command::AddClip {
+            LauncherClip::Audio(clip) => Command::DuplicateAudioClip {
+                id: clip.id,
                 track,
-                asset: clip.asset,
                 start,
-                source_offset: clip.source_offset,
-                source_frames: clip.source_frames,
             },
             LauncherClip::Notes(clip) => Command::Batch(vec![
                 Command::AddNoteClip {

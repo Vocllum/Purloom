@@ -14,11 +14,15 @@ impl Layers {
         }
     }
 
-    pub(super) fn admit(&mut self, start: i64, end: i64) -> bool {
+    pub(super) fn has_room(&mut self, start: i64) -> bool {
         while self.ends.peek().is_some_and(|ended| ended.0 <= start) {
             self.ends.pop();
         }
-        if self.ends.len() >= MAX_OVERLAP {
+        self.ends.len() < MAX_OVERLAP
+    }
+
+    pub(super) fn admit(&mut self, start: i64, end: i64) -> bool {
+        if !self.has_room(start) {
             return false;
         }
         self.ends.push(Reverse(end));

@@ -177,6 +177,23 @@ impl TempoMap {
             .map(|segment| (Tick(segment.tick), segment.tempo))
     }
 
+    pub fn changes_between(
+        &self,
+        start: Tick,
+        end: Tick,
+    ) -> impl Iterator<Item = (Tick, Tempo)> + '_ {
+        let first = self
+            .segments
+            .partition_point(|segment| segment.tick <= start.0);
+        let last = self
+            .segments
+            .partition_point(|segment| segment.tick < end.0)
+            .max(first);
+        self.segments[first..last]
+            .iter()
+            .map(|segment| (Tick(segment.tick), segment.tempo))
+    }
+
     pub fn tempo_at(&self, tick: Tick) -> Tempo {
         let next = self
             .segments

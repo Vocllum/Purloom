@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -9,11 +10,15 @@ use serde_json::Value;
 use crate::dto::{prune_unknown_fields, FileV1};
 use crate::launcher_dto::LAUNCHER_READER_VERSION;
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
-use crate::{tree_cost, Error, InvariantViolation, Project, Result, Suite};
+use crate::{
+    tree_cost, Clip, ClipId, Error, InvariantViolation, LauncherClip, LauncherSlot, Project,
+    Result, Suite,
+};
 
 const FORMAT: &str = "purloom-project";
 const SAMPLER_READER_VERSION: u64 = 3;
 pub(crate) const NODE_POSITIONS_READER_VERSION: u64 = 5;
+pub(crate) const STRETCH_READER_VERSION: u64 = 6;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -83,6 +88,9 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if has_stretch(project.clips(), project.launcher_slots()) {
+        return STRETCH_READER_VERSION;
+    }
     let mut devices = project.tracks().iter().flat_map(|track| &track.devices);
     if devices
         .clone()
@@ -103,6 +111,16 @@ pub fn required_reader(project: &Project) -> u64 {
     } else {
         1
     }
+}
+
+pub(crate) fn has_stretch(
+    clips: &BTreeMap<ClipId, Clip>,
+    launcher: &BTreeMap<LauncherSlot, LauncherClip>,
+) -> bool {
+    clips.values().any(|clip| clip.stretch_length.is_some())
+        || launcher
+            .values()
+            .any(|clip| matches!(clip, LauncherClip::Audio(clip) if clip.stretch_length.is_some()))
 }
 
 /// Serializes the project file with a trailing newline.

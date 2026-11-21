@@ -324,6 +324,7 @@ fn severity_of(kind: &DiagnosticKind) -> Severity {
         DiagnosticKind::AssetUnavailable(_)
         | DiagnosticKind::SampleUnavailable { .. }
         | DiagnosticKind::ClipOutOfRange
+        | DiagnosticKind::Stretch(_)
         | DiagnosticKind::OverlapDepthExceeded
         | DiagnosticKind::UnknownModule
         | DiagnosticKind::TooDeep => Severity::Error,

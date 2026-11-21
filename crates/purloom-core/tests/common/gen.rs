@@ -102,6 +102,10 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::AddNode { .. }
         | Command::RemoveNode { .. }
         | Command::SetNodePosition { .. }
+        | Command::DuplicateAudioClip { .. }
+        | Command::SetClipStretch { .. }
+        | Command::CropStretchedClip { .. }
+        | Command::SplitStretchedClip { .. }
         | Command::Connect { .. }
         | Command::Disconnect { .. }
         | Command::SetWireAmount { .. }

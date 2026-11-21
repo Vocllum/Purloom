@@ -28,7 +28,7 @@ fn touched_tracks(project: &Project, command: &Command, found: &mut BTreeSet<Tra
         Command::Batch(commands) => commands
             .iter()
             .for_each(|command| touched_tracks(project, command, found)),
-        Command::AddClip { track, .. } => {
+        Command::AddClip { track, .. } | Command::DuplicateAudioClip { track, .. } => {
             found.insert(*track);
         }
         Command::CopyToArranger { slot, track, .. }
@@ -43,7 +43,10 @@ fn touched_tracks(project: &Project, command: &Command, found: &mut BTreeSet<Tra
             found.insert(*track);
             found.extend(track_of(id));
         }
-        Command::TrimClip { id, .. } => found.extend(track_of(id)),
+        Command::TrimClip { id, .. }
+        | Command::SetClipStretch { id, .. }
+        | Command::CropStretchedClip { id, .. }
+        | Command::SplitStretchedClip { id, .. } => found.extend(track_of(id)),
         _ => {}
     }
 }

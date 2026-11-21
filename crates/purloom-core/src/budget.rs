@@ -178,6 +178,7 @@ impl Edit {
             | Self::RemoveClip { .. }
             | Self::MoveClip { .. }
             | Self::TrimClip { .. }
+            | Self::SetAudioRange { .. }
             | Self::SetLoopRange(_)
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }

@@ -24,6 +24,7 @@ mod notes_ops;
 mod project_file;
 mod project_open;
 mod replace;
+mod stretch;
 mod suite;
 mod suite_check;
 mod suite_dto;

@@ -177,6 +177,241 @@ fn save(song: &mut Session) {
     assert!(!song.studio.is_dirty());
 }
 
+#[test]
+fn a_saved_stretch_drives_the_arranger_launcher_and_official_wav_from_one_project() {
+    use std::f64::consts::TAU;
+    use std::fs;
+
+    use purloom_app::LauncherSource;
+    use purloom_audio_io::{encode_wav, Dither};
+    use purloom_core::{required_reader, LauncherSlot, TrackMix, PPQ};
+
+    let frames = RATE as usize;
+    let inputs: Vec<_> = (0..frames)
+        .flat_map(|n| {
+            let time = n as f64 / f64::from(RATE);
+            [
+                (0.30 * (TAU * 270.0 * time).sin()) as f32,
+                (0.18 * (TAU * 540.0 * time).cos()) as f32,
+            ]
+        })
+        .collect();
+    let mut song = new_song("studio-stretch");
+    let file = song.path("stereo-take.wav");
+    let original = encode_wav(&inputs, 2, RATE, OutputFormat::Float32, Dither::None).unwrap();
+    fs::write(&file, &original).unwrap();
+    assert_eq!(
+        song.studio.request(Request::Import {
+            files: vec![file.clone()]
+        }),
+        Applied::default()
+    );
+    song.idle();
+    let take = *song.studio.project().clips().values().next().unwrap();
+    let id = take.id;
+    let start = Tick(8 * PPQ);
+    let copied_start = Tick(12 * PPQ);
+    let length = Tick(2 * PPQ);
+    let slot = LauncherSlot {
+        track: take.track,
+        scene: 1,
+    };
+    edit(
+        &mut song.studio,
+        Command::TrimClip {
+            id,
+            start,
+            source_offset: (frames / 4) as i64,
+            source_frames: (frames / 2) as i64,
+        },
+    );
+    assert_eq!(required_reader(song.studio.project()), 1);
+    let graph_track = track(&mut song.studio, "Graph");
+    let owner = synth(&mut song.studio, graph_track);
+    edit(
+        &mut song.studio,
+        Command::SetTrackMix {
+            id: graph_track,
+            mix: TrackMix {
+                mute: true,
+                ..TrackMix::default()
+            },
+        },
+    );
+    let node = song
+        .studio
+        .project()
+        .device(owner)
+        .unwrap()
+        .inner
+        .as_ref()
+        .unwrap()
+        .nodes[0]
+        .id;
+    let position = purloom_core::NodePosition::new(92.5, 48.0).unwrap();
+    edit(
+        &mut song.studio,
+        Command::SetNodePosition {
+            owner,
+            node,
+            position: Some(position),
+        },
+    );
+    assert_eq!(required_reader(song.studio.project()), 5);
+    song.undone_and_redone("stretch", |song| {
+        song.studio.commit(Command::SetClipStretch {
+            id,
+            length: Some(length),
+        })
+    });
+    assert_eq!(song.studio.project().clip_end(id), Some(Tick(10 * PPQ)));
+    edit(&mut song.studio, Command::CopyToLauncher { clip: id, slot });
+    let launched_id = song.studio.project().launcher_slots()[&slot].id();
+    let new = edit(
+        &mut song.studio,
+        Command::CopyToArranger {
+            slot,
+            track: take.track,
+            start: copied_start,
+        },
+    );
+    let copied_id = ClipId(new.changes.created[0]);
+    for copy in [launched_id, copied_id] {
+        let clip = song.studio.project().audio_clip(copy).unwrap();
+        assert_ne!(copy, id);
+        assert_eq!(
+            (
+                clip.asset,
+                clip.source_offset,
+                clip.source_frames,
+                clip.stretch_length
+            ),
+            (
+                take.asset,
+                (frames / 4) as i64,
+                (frames / 2) as i64,
+                Some(length)
+            )
+        );
+    }
+    assert_eq!(song.studio.project().launcher_length(slot), Some(length));
+    assert_eq!(required_reader(song.studio.project()), 6);
+    save(&mut song);
+    let folder = song.studio.folder().unwrap();
+    let mut reopened = Session::open(folder, "studio-stretch-reopened", RATE, None);
+    assert_eq!(reopened.studio.project(), song.studio.project());
+    let output = reopened.path("stretched.wav");
+    let exported = exported(&mut reopened, output.clone());
+    assert_eq!(exported.len(), 7 * frames * 2);
+    let prepared = &exported[4 * frames * 2..5 * frames * 2];
+    assert_eq!(prepared, &exported[6 * frames * 2..]);
+    assert!(!playback_sim::silent(prepared));
+    assert!(playback_sim::silent(&exported[..4 * frames * 2]));
+
+    reopened.settle();
+    let device = reopened.device();
+    reopened.studio.set_play_start(0.0);
+    assert_eq!(
+        reopened.studio.perform(AppAction::PlayStop, ctx()),
+        Applied::default()
+    );
+    assert!(playback_sim::silent(&device.render(3_000)));
+    assert_eq!(reopened.studio.launch_clip(slot), Applied::default());
+    assert!(playback_sim::silent(&device.render(frames * 2 - 3_000)));
+    assert_eq!(
+        reopened.studio.launcher_state(take.track).queued,
+        Some(LauncherSource::Clip(slot.scene))
+    );
+    let loops = device.render(frames * 2);
+    assert_eq!(
+        reopened.studio.launcher_state(take.track).source,
+        LauncherSource::Clip(slot.scene)
+    );
+    assert_eq!(&loops[..frames * 2], prepared);
+    assert_eq!(&loops[frames * 2..], prepared);
+
+    let mut elapsed = frames * 2;
+    let ahead = frames / 2 + 997;
+    assert_eq!(device.render(ahead), prepared[..ahead * 2]);
+    elapsed += ahead;
+    let swaps = device.swaps();
+    edit(
+        &mut reopened.studio,
+        Command::SetClipStretch {
+            id: launched_id,
+            length: Some(Tick(PPQ)),
+        },
+    );
+    assert_eq!(
+        reopened.studio.project().launcher_slots()[&slot].id(),
+        launched_id
+    );
+    let waiting = 173;
+    assert_eq!(
+        device.render(waiting),
+        prepared[ahead * 2..(ahead + waiting) * 2]
+    );
+    elapsed += waiting;
+    device.advance(60 * studio_e2e_support::device::MS);
+    reopened.until(
+        "the stretched launcher edit is sent to the callback",
+        |_| device.swaps() > swaps,
+    );
+    let short = frames / 2;
+    let recompiled = device.render(short + 311);
+    let wrap = short - elapsed % short;
+    assert_eq!(&recompiled[wrap * 2..wrap * 2 + 2], &[0.0, 0.0]);
+    for (i, sample) in recompiled.chunks_exact(2).enumerate() {
+        let phase = (elapsed + i) % short;
+        if (192..short - 192).contains(&phase) {
+            let n = frames / 4 + phase;
+            assert_eq!(sample, &inputs[n * 2..n * 2 + 2]);
+        }
+    }
+    elapsed += recompiled.len() / 2;
+    let swaps = device.swaps();
+    assert!(reopened.studio.undo().changed);
+    assert_eq!(
+        reopened.studio.project().launcher_length(slot),
+        Some(length)
+    );
+    device.advance(60 * studio_e2e_support::device::MS);
+    reopened.until("the undo is sent to the callback", |_| {
+        device.swaps() > swaps
+    });
+    let restored = device.render(frames + 433);
+    for (i, sample) in restored.chunks_exact(2).enumerate() {
+        let j = (elapsed + i) % frames * 2;
+        assert_eq!(sample, &prepared[j..j + 2]);
+    }
+    elapsed += restored.len() / 2;
+    assert_eq!(
+        reopened.studio.launcher_state(take.track).source,
+        LauncherSource::Clip(slot.scene)
+    );
+    assert_eq!(
+        reopened.studio.return_to_arranger(take.track),
+        Applied::default()
+    );
+    let pos = 2 * frames + elapsed;
+    assert!((6 * frames..7 * frames).contains(&pos));
+    assert_eq!(device.render(7 * frames - pos), exported[pos * 2..]);
+    let rel = &reopened.studio.project().assets()[&take.asset].rel_path;
+    assert_eq!(fs::read(folder.join(rel)).unwrap(), original);
+    assert_eq!(fs::read(file).unwrap(), original);
+    if let Some(evidence) = std::env::var_os("PURLOOM_STRETCH_EVIDENCE").map(PathBuf::from) {
+        let media = evidence.join(rel);
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        fs::copy(folder.join(rel), media).unwrap();
+        fs::copy(
+            purloom_app::lifecycle::project_file(folder),
+            purloom_app::lifecycle::project_file(&evidence),
+        )
+        .unwrap();
+        fs::copy(output, evidence.join("stretched.wav")).unwrap();
+    }
+}
+
 fn assert_phrase(samples: &[f32]) {
     assert!(playback_sim::silent(&samples[..NOTE_FRAME * 2]));
     assert!(!playback_sim::silent(

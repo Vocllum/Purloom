@@ -390,7 +390,7 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
             Some(track) => format!("track {:?}", track.name),
             None => format!("track #{}", id.0),
         },
-        Subject::Clip(id) => match project.clips().get(&id) {
+        Subject::Clip(id) => match project.audio_clip(id) {
             Some(clip) => format!("clip #{} on track #{}", id.0, clip.track.0),
             None => format!("clip #{}", id.0),
         },
@@ -419,6 +419,7 @@ pub(crate) fn describe(project: &Project, diagnostic: &Diagnostic) -> String {
             "the clip is shorter than one frame at this rate".to_owned()
         }
         DiagnosticKind::ClipOutOfRange => "the clip lies outside the usable timeline".to_owned(),
+        DiagnosticKind::Stretch(failure) => failure.to_string(),
         DiagnosticKind::OverlapDepthExceeded => "too many clips overlap on the track".to_owned(),
         DiagnosticKind::UnknownModule => "unknown device module or version, bypassed".to_owned(),
         DiagnosticKind::UnknownParam(key) => format!("unknown parameter {key:?} ignored"),

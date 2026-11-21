@@ -64,9 +64,39 @@ impl Trim {
     fn outcome(&self, scene: &Scene, input: Input) -> Outcome {
         let target = whole(input.ticks);
         let at = snapped(scene, target, input.modifiers.shift, &|id| id == self.clip);
+        if self.original.stretch_length.is_some() {
+            return self.stretched_crop(at);
+        }
         match self.edge {
             ClipEdge::Start => self.moved_start(at.clamp(0, MAX_TIME)),
             ClipEdge::End => self.moved_end(at.clamp(0, MAX_TIME)),
+        }
+    }
+
+    fn stretched_crop(&self, wanted: i64) -> Outcome {
+        let clip = &self.original;
+        let first = clip.start.0;
+        let (start, end) = match self.edge {
+            ClipEdge::Start => (wanted.clamp(first, self.end - 1), self.end),
+            ClipEdge::End => (first, wanted.clamp(first + 1, self.end)),
+        };
+        let mapped = clip
+            .stretch_source_frame_at(Tick(start))
+            .zip(clip.stretch_source_frame_at(Tick(end)));
+        let (start, end, offset, frames) = match mapped {
+            Some((left, right)) if left < right => (start, end, left, right - left),
+            _ => (first, self.end, clip.source_offset, clip.source_frames),
+        };
+        let guide = match self.edge {
+            ClipEdge::Start => start,
+            ClipEdge::End => end,
+        };
+        Outcome {
+            start,
+            end,
+            offset,
+            frames,
+            guide,
         }
     }
 
@@ -124,9 +154,21 @@ impl Trim {
             start,
             offset,
             frames,
+            end,
             ..
         } = self.outcome(scene, input);
         let clip = &self.original;
+        if clip.stretch_length.is_some() {
+            return if (start, end) == (clip.start.0, self.end) {
+                Vec::new()
+            } else {
+                vec![Command::CropStretchedClip {
+                    id: clip.id,
+                    start: Tick(start),
+                    end: Tick(end),
+                }]
+            };
+        }
         if (start, offset, frames) == (clip.start.0, clip.source_offset, clip.source_frames) {
             return Vec::new();
         }

@@ -137,6 +137,8 @@ pub(crate) struct ClipDto {
     pub(crate) start: i64,
     pub(crate) source_offset: i64,
     pub(crate) source_frames: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stretch_length: Option<i64>,
 }
 
 const ROOT_KEYS: [&str; 14] = [
@@ -179,13 +181,14 @@ const DEVICE_KEYS: [&str; 8] = [
     "def",
     "inner",
 ];
-pub(crate) const CLIP_KEYS: [&str; 6] = [
+pub(crate) const CLIP_KEYS: [&str; 7] = [
     "id",
     "track",
     "asset",
     "start",
     "source_offset",
     "source_frames",
+    "stretch_length",
 ];
 
 pub(crate) fn retain_keys<'a>(
@@ -357,6 +360,11 @@ impl FileV1 {
             .collect();
         let ids = IdIndex::from_tracks(&tracks);
         let launcher_slots = build_slots(self.launcher_slots)?;
+        if self.min_reader < crate::project_file::STRETCH_READER_VERSION
+            && crate::project_file::has_stretch(&clips, &launcher_slots)
+        {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
         let launcher_ids = launcher_slots
             .values()
             .flat_map(crate::LauncherClip::ids)
@@ -403,6 +411,7 @@ pub(crate) fn clip_dto(clip: &Clip) -> ClipDto {
         start: clip.start.0,
         source_offset: clip.source_offset,
         source_frames: clip.source_frames,
+        stretch_length: clip.stretch_length.map(|length| length.0),
     }
 }
 
@@ -414,6 +423,7 @@ pub(crate) fn build_clip(dto: ClipDto) -> Clip {
         start: Tick(dto.start),
         source_offset: dto.source_offset,
         source_frames: dto.source_frames,
+        stretch_length: dto.stretch_length.map(Tick),
     }
 }
 
@@ -658,6 +668,7 @@ mod tests {
                     start: 0,
                     source_offset: 0,
                     source_frames: 1,
+                    stretch_length: None,
                 })
                 .collect();
             file
@@ -705,6 +716,7 @@ mod tests {
             );
         };
         value["launcher_slots"] = serde_json::json!([]);
+        value["clips"][0]["stretch_length"] = serde_json::json!(240);
         expect(&value, &ROOT_KEYS);
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);

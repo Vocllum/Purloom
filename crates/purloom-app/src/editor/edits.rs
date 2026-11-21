@@ -41,30 +41,37 @@ fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {
     commands
 }
 
-fn halves(project: &Project, clip: &Clip, at: Tick) -> Option<[Command; 2]> {
+fn split_commands(project: &Project, clip: &Clip, at: Tick) -> Option<Vec<Command>> {
     let end = project.clip_end(clip.id)?;
     if !(clip.start < at && at < end) {
         return None;
+    }
+    if let Some(frame) = clip.stretch_source_frame_at(at) {
+        let source_end = clip.source_offset + clip.source_frames;
+        return (clip.source_offset < frame && frame < source_end)
+            .then(|| vec![Command::SplitStretchedClip { id: clip.id, at }]);
     }
     let rate = project.assets().get(&clip.asset)?.sample_rate;
     let native = project.tempo_map().at_rate(rate).ok()?;
     let first = native.frame_at(at) - native.frame_at(clip.start);
     let rest = clip.source_frames - first;
-    (first > 0 && rest > 0).then_some([
-        Command::TrimClip {
-            id: clip.id,
-            start: clip.start,
-            source_offset: clip.source_offset,
-            source_frames: first,
-        },
-        Command::AddClip {
-            track: clip.track,
-            asset: clip.asset,
-            start: at,
-            source_offset: clip.source_offset + first,
-            source_frames: rest,
-        },
-    ])
+    (first > 0 && rest > 0).then(|| {
+        vec![
+            Command::TrimClip {
+                id: clip.id,
+                start: clip.start,
+                source_offset: clip.source_offset,
+                source_frames: first,
+            },
+            Command::AddClip {
+                track: clip.track,
+                asset: clip.asset,
+                start: at,
+                source_offset: clip.source_offset + first,
+                source_frames: rest,
+            },
+        ]
+    })
 }
 
 impl Editor {
@@ -82,7 +89,7 @@ impl Editor {
     pub(super) fn can_split(&self, project: &Project) -> bool {
         let clips = self.selection.clips.iter();
         let mut found = clips.filter_map(|id| project.clips().get(id));
-        found.any(|clip| halves(project, clip, self.play_start).is_some())
+        found.any(|clip| split_commands(project, clip, self.play_start).is_some())
     }
 
     pub(super) fn delete_selection(
@@ -124,12 +131,10 @@ impl Editor {
             return Applied::failed(&"nothing is selected to duplicate");
         };
         let shift = last - first;
-        let copy = |clip: &Clip| Command::AddClip {
+        let copy = |clip: &Clip| Command::DuplicateAudioClip {
+            id: clip.id,
             track: clip.track,
-            asset: clip.asset,
             start: Tick(clip.start.0 + shift),
-            source_offset: clip.source_offset,
-            source_frames: clip.source_frames,
         };
         let commands = clips.iter().map(copy).collect();
         match self.submit(project, history, commands) {
@@ -149,14 +154,15 @@ impl Editor {
     ) -> Applied {
         let at = self.play_start;
         let clips = selected_clips(self, project);
-        let parts: Vec<[Command; 2]> = clips
+        let commands: Vec<_> = clips
             .iter()
-            .filter_map(|clip| halves(project, clip, at))
+            .filter_map(|clip| split_commands(project, clip, at))
+            .flatten()
             .collect();
-        if parts.is_empty() {
+        if commands.is_empty() {
             return Applied::failed(&"no selected clip can be split at the play start");
         }
-        match self.submit(project, history, parts.into_iter().flatten().collect()) {
+        match self.submit(project, history, commands) {
             Ok(done) => {
                 self.anchor = done.made.last().copied().or(self.anchor);
                 self.selection.add(done.made);

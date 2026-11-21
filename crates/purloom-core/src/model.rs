@@ -60,6 +60,7 @@ pub struct Clip {
     pub start: Tick,
     pub source_offset: i64,
     pub source_frames: i64,
+    pub stretch_length: Option<Tick>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,6 +521,18 @@ impl Project {
         source_offset: i64,
         source_frames: i64,
     ) -> Result<ClipId> {
+        self.add_audio_clip(Clip {
+            id: ClipId(self.next_id),
+            track,
+            asset,
+            start,
+            source_offset,
+            source_frames,
+            stretch_length: None,
+        })
+    }
+
+    pub(crate) fn add_audio_clip(&mut self, clip: Clip) -> Result<ClipId> {
         within_cap(
             self.clips.len() + 1,
             MAX_CLIPS,
@@ -527,11 +540,7 @@ impl Project {
         )?;
         let clip = Clip {
             id: ClipId(self.next_id),
-            track,
-            asset,
-            start,
-            source_offset,
-            source_frames,
+            ..clip
         };
         let end = self.checked_end(&clip, &mut RateViews::default())?;
         self.allocate_id()?;
@@ -560,6 +569,9 @@ impl Project {
         source_frames: i64,
     ) -> Result<()> {
         let original = self.clips.get(&id).copied().ok_or(Error::MissingClip(id))?;
+        if original.stretch_length.is_some() {
+            return Err(Error::StretchedClipTrim(id));
+        }
         let updated = Clip {
             start,
             source_offset,
@@ -790,12 +802,7 @@ impl Project {
         let mut views = RateViews::default();
         let mut placed = Vec::with_capacity(self.clips.len());
         for clip in self.clips.values() {
-            let asset = self
-                .assets
-                .get(&clip.asset)
-                .ok_or(Error::MissingAsset(clip.asset))?;
-            let view = views.get(&tempo_map, asset.sample_rate)?;
-            let end = derived_end(view, clip.start, clip.source_frames)?;
+            let end = self.checked_end_with_tempo(clip, &mut views, &tempo_map)?;
             placed.push(Placed {
                 clip: *clip,
                 end: end.0,
@@ -1046,6 +1053,15 @@ impl Project {
     }
 
     pub(crate) fn checked_end(&self, clip: &Clip, views: &mut RateViews) -> Result<Tick> {
+        self.checked_end_with_tempo(clip, views, &self.tempo_map)
+    }
+
+    fn checked_end_with_tempo(
+        &self,
+        clip: &Clip,
+        views: &mut RateViews,
+        tempo: &TempoMap,
+    ) -> Result<Tick> {
         if !self.index.contains_key(&clip.track) {
             return Err(Error::MissingTrack(clip.track));
         }
@@ -1057,7 +1073,10 @@ impl Project {
             return Err(Error::InvariantViolation(InvariantViolation::ClipStart));
         }
         validate_source_range(clip, asset)?;
-        let view = views.get(&self.tempo_map, asset.sample_rate)?;
+        if let Some(end) = clip.checked_stretch_end()? {
+            return Ok(end);
+        }
+        let view = views.get(tempo, asset.sample_rate)?;
         derived_end(view, clip.start, clip.source_frames)
     }
 
@@ -1106,7 +1125,7 @@ impl Project {
         }
     }
 
-    fn replace_clip(&mut self, original: Clip, updated: Clip, end: Tick) {
+    pub(crate) fn replace_clip(&mut self, original: Clip, updated: Clip, end: Tick) {
         self.detach(&original);
         self.clips.insert(updated.id, updated);
         self.attach(Placed {
