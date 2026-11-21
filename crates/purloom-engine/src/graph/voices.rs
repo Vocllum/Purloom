@@ -105,12 +105,13 @@ fn restart(node: &mut Node) {
     if let Some(module) = node.module.as_mut() {
         module.reset();
     }
-    for input in node.inputs.iter_mut() {
+    let count = node.ports.len();
+    for input in &mut node.inputs[..count] {
         input.queue.clear();
         input.due = 0;
         input.slope = Slope::default();
     }
-    for out in node.outputs.iter_mut() {
+    for out in &mut node.outputs[..count] {
         out.slope = Slope::default();
         out.last = 0.0;
         out.events.clear();

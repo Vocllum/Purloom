@@ -1704,6 +1704,7 @@ version = "0.1.0"
 name = "purloom-engine"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "purloom-audio-io",
  "purloom-core",
  "purloom-devices",

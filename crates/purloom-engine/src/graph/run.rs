@@ -1,5 +1,7 @@
+use std::mem::ManuallyDrop;
 use std::ops::Range;
 
+use arrayvec::ArrayVec;
 use purloom_devices::modulator::Tick;
 use purloom_devices::{
     Conversion, Dir, Domain, Event, Frame, Io, Modulation, PortIn, PortOut, Slope, MAX_MODULE_PORTS,
@@ -102,7 +104,10 @@ fn window_mut(samples: &mut [f32], live: bool, frames: usize) -> &mut [f32] {
 }
 
 impl InPort {
-    fn view(&self, frames: usize) -> PortIn<'_> {
+    fn view(&mut self, frames: usize, now: i64) -> PortIn<'_> {
+        if !self.queue.is_empty() {
+            self.due = self.queue.partition_point(|queued| queued.frame <= now);
+        }
         let [left, right] = &self.audio;
         PortIn {
             audio: [
@@ -165,28 +170,28 @@ fn invoke(node: &mut Node, frame: Frame, stats: &mut GraphStats) {
         return;
     };
     let (frames, now) = (frame.frames as usize, frame.grid);
-    for input in inputs.iter_mut() {
-        input.due = input.queue.partition_point(|queued| queued.frame <= now);
-    }
-    let count = ports.len().min(MAX_MODULE_PORTS);
+    let inputs = &mut inputs[..ports.len()];
+    let outputs = &mut outputs[..ports.len()];
     let mut written = [0.0; MAX_MODULE_PORTS];
     {
-        let ins = inputs.each_ref().map(|port| port.view(frames));
-        let mut outs = outputs.each_mut().map(|port| port.view(frames));
-        let mut io = Io::new(frame, &ins[..count], &mut outs[..count], params);
+        let mut ins = ArrayVec::<_, MAX_MODULE_PORTS>::new();
+        ins.extend(inputs.iter_mut().map(|port| port.view(frames, now)));
+        let mut outs = ManuallyDrop::new(ArrayVec::<_, MAX_MODULE_PORTS>::new());
+        outs.extend(outputs.iter_mut().map(|port| port.view(frames)));
+        let mut io = Io::new(frame, &ins, &mut outs, params);
         module.process(&mut io);
-        for (port, value) in written.iter_mut().enumerate().take(count) {
+        for (port, value) in written.iter_mut().enumerate().take(ports.len()) {
             *value = io.control_written(port);
         }
     }
-    let bad = settle(ports, &mut outputs[..], &written, frames);
+    let bad = settle(ports, outputs, &written, frames);
     if bad > 0 {
         module.reset();
         stats.sanitized += bad;
         stats.resets += 1;
     }
     stats.module_calls += 1;
-    for input in inputs.iter_mut() {
+    for input in inputs.iter_mut().filter(|input| input.due != 0) {
         input.queue.drain(..input.due);
         input.due = 0;
     }
@@ -319,7 +324,9 @@ impl GraphPlan {
             self.period.jump = true;
             self.clear_events();
             for node in self.nodes.iter_mut().filter(|node| node.voice.is_none()) {
-                node.outputs.iter_mut().for_each(|out| out.last = 0.0);
+                for out in &mut node.outputs[..node.ports.len()] {
+                    out.last = 0.0;
+                }
             }
         }
         if at.restart || self.release_due {
@@ -482,11 +489,12 @@ impl GraphPlan {
 
     fn clear_events(&mut self) {
         for node in self.nodes.iter_mut() {
-            for input in node.inputs.iter_mut() {
+            let count = node.ports.len();
+            for input in &mut node.inputs[..count] {
                 input.queue.clear();
                 input.due = 0;
             }
-            for out in node.outputs.iter_mut() {
+            for out in &mut node.outputs[..count] {
                 self.stats.dropped_events += u64::from(out.events.dropped());
                 out.events.clear();
             }
@@ -538,10 +546,13 @@ impl GraphPlan {
         for out in self
             .nodes
             .iter_mut()
-            .flat_map(|node| node.outputs.iter_mut())
+            .flat_map(|node| &mut node.outputs[..node.ports.len()])
         {
-            self.stats.dropped_events += u64::from(out.events.dropped());
-            out.events.clear();
+            let dropped = out.events.dropped();
+            if dropped != 0 || !out.events.as_slice().is_empty() {
+                self.stats.dropped_events += u64::from(dropped);
+                out.events.clear();
+            }
         }
     }
 
@@ -570,7 +581,7 @@ impl GraphPlan {
             if paused(regions, node.voice) {
                 continue;
             }
-            for out in node.outputs.iter_mut() {
+            for out in &mut node.outputs[..node.ports.len()] {
                 out.slope.from = out.slope.to;
                 out.slope.to = out.last;
                 if jump {
@@ -675,7 +686,7 @@ impl GraphPlan {
             return;
         };
         invoke(node, frame, &mut self.stats);
-        for out in node.outputs.iter_mut() {
+        for out in &mut node.outputs[..node.ports.len()] {
             out.slope.to = out.last;
             if jump {
                 out.slope.from = out.slope.to;
