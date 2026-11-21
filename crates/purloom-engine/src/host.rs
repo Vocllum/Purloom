@@ -1,3 +1,4 @@
+use crate::telemetry::OutputAnchor;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -226,6 +227,10 @@ impl Pump {
 
     /// Fills `out` with interleaved device frames; a trailing partial frame is silence.
     pub fn render<T: DeviceSample>(&mut self, out: &mut [T]) {
+        self.render_with_output_delay(out, 0);
+    }
+
+    pub fn render_with_output_delay<T: DeviceSample>(&mut self, out: &mut [T], delay_ns: u64) {
         // Real-time: audio thread. No allocation, locks or frees; work is bounded by the buffer length,
         // rendered in pieces of at most `stage_frames` frames.
         let frames = out.len() / self.channels;
@@ -237,7 +242,10 @@ impl Pump {
         self.collect_midi(started, frames);
         let rendered = self.guarded(out);
         let ended = self.clock.now_ns();
-        self.publish(started, ended, frames as u64, rendered);
+        let end_ns = started.saturating_add(delay_ns).saturating_add(
+            (frames as u64).saturating_mul(1_000_000_000) / u64::from(self.sample_rate),
+        );
+        self.publish(started, ended, end_ns, frames as u64, rendered);
     }
 
     fn collect_midi(&mut self, started: u64, frames: usize) {
@@ -340,7 +348,14 @@ impl Pump {
         exit
     }
 
-    fn publish(&mut self, started: u64, ended: u64, frames: u64, rendered: Option<Rendered>) {
+    fn publish(
+        &mut self,
+        started: u64,
+        ended: u64,
+        end_ns: u64,
+        frames: u64,
+        rendered: Option<Rendered>,
+    ) {
         let telemetry = &*self.telemetry;
         telemetry.callbacks.fetch_add(1, Ordering::Relaxed);
         telemetry.frames.fetch_add(frames, Ordering::Relaxed);
@@ -368,10 +383,14 @@ impl Pump {
             telemetry
                 .position
                 .store(rendered.position, Ordering::Release);
-            telemetry.seek_pending.store(
-                self.declick.seek_pending() || self.processor.launcher_start_pending(),
-                Ordering::Release,
-            );
+            let seeking = self.declick.seek_pending() || self.processor.launcher_start_pending();
+            telemetry.seek_pending.store(seeking, Ordering::Release);
+            telemetry
+                .output_clock
+                .publish((rendered.playing && !seeking).then_some(OutputAnchor {
+                    frame: rendered.position,
+                    time_ns: end_ns,
+                }));
         }
     }
 }

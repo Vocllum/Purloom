@@ -55,19 +55,19 @@ impl<T> Claim<T> {
     }
 }
 
-/// A started driver stream; the stream field comes first so that it is dropped before the pump is freed.
-pub struct Running<S> {
+/// Drops the driver stream before freeing the lent callback state.
+pub struct Running<S, T = Pump> {
     stream: S,
-    claim: Claim<Pump>,
+    claim: Claim<T>,
 }
 
-impl<S> Running<S> {
+impl<S, T> Running<S, T> {
     pub fn stream(&self) -> &S {
         &self.stream
     }
 }
 
-impl<S: Send> RunningStream for Running<S> {
+impl<S: Send, T: Send> RunningStream for Running<S, T> {
     fn released(&self) -> bool {
         self.claim.is_parked()
     }
@@ -77,9 +77,17 @@ impl<S: Send> RunningStream for Running<S> {
 pub fn open_stream<S>(
     choice: &Choice,
     pump: Pump,
-    mut build: impl FnMut(&Choice, Lent<Pump>) -> Result<S, BackendError>,
+    build: impl FnMut(&Choice, Lent<Pump>) -> Result<S, BackendError>,
 ) -> Result<Running<S>, BackendError> {
-    let mut idle = Some(pump);
+    open_with_lent(choice, pump, build)
+}
+
+pub(super) fn open_with_lent<S, T>(
+    choice: &Choice,
+    callback: T,
+    mut build: impl FnMut(&Choice, Lent<T>) -> Result<S, BackendError>,
+) -> Result<Running<S, T>, BackendError> {
+    let mut idle = Some(callback);
     let (stream, claim) = open_with_default_fallback(
         choice,
         |attempt| {

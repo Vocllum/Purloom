@@ -470,6 +470,10 @@ impl PlaybackPort for LivePlayback {
         }
     }
 
+    fn recording_clock(&self) -> Option<super::PlaybackClock> {
+        self.session.as_ref()?.recording_clock()
+    }
+
     fn take_peaks(&mut self) -> [f32; 2] {
         self.session
             .as_ref()

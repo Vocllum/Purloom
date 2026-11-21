@@ -832,3 +832,39 @@ fn random_imports_into_one_project_follow_the_model_and_leave_no_orphans() {
         }
     }
 }
+
+#[test]
+fn recording_is_staged_until_publication_and_rolls_back_without_acceptance() {
+    use purloom_audio_io::RecordingWav;
+
+    let folder = TestDirectory::new();
+    let mut project = Project::new();
+    project
+        .add_asset("media/Recording-2.wav", "ab".repeat(32), 1, 44_100, 2)
+        .unwrap();
+    let media = folder.path().join("media");
+    fs::create_dir(&media).unwrap();
+    write(&media.join("recording.wav"), b"keep existing media");
+    let mut recording = RecordingWav::create(folder.path(), 44_100, 1).unwrap();
+    recording.write_frames(&[0.25]).unwrap();
+    recording.write_frames(&[-0.25]).unwrap();
+    assert_eq!(recording.frames(), 2);
+    let pending = recording.finish().unwrap();
+    assert!(media_files(folder.path())
+        .iter()
+        .any(|name| name.ends_with(".partial")));
+    let placed = pending.publish(&project).unwrap();
+    assert_eq!(placed.wav().rel_path, "media/Recording-3.wav");
+    assert_eq!(placed.wav().frames, 2);
+    assert_eq!(placed.wav().pyramid.frames(), 2);
+    assert_eq!(
+        media_files(folder.path()),
+        ["Recording-3.wav", "recording.wav"]
+    );
+    drop(placed);
+    assert_eq!(media_files(folder.path()), ["recording.wav"]);
+    assert_eq!(
+        fs::read(media.join("recording.wav")).unwrap(),
+        b"keep existing media"
+    );
+}

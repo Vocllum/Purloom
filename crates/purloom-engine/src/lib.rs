@@ -66,11 +66,13 @@ pub use transport::{
     TRANSPORT_QUEUE_CAPACITY,
 };
 
+mod capture;
 mod clock;
 mod host;
 mod negotiate;
 mod telemetry;
 
+pub use capture::{capture_queue, CaptureInput, CaptureReader, CaptureSpec};
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use host::{
     DeviceFormat, DeviceSample, HostError, Pump, PumpConfig, DEFAULT_STAGE_FRAMES, MAX_STAGE_FRAMES,
@@ -79,7 +81,7 @@ pub use negotiate::{
     negotiate, open_with_default_fallback, BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps,
     NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
 };
-pub use telemetry::{HostState, Telemetry};
+pub use telemetry::{HostState, OutputAnchor, Telemetry};
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,7 @@ mod imports;
 mod lifecycle;
 mod peaks;
 mod playback;
+mod recording;
 mod suites;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,10 @@ pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 pub use purloom_devices::ModuleDescription;
+pub use recording::{
+    InputChannels, InputFactory, InputRoute, RecordedClip, RecordingError, RecordingPhase,
+    RecordingStatus,
+};
 pub use suites::SuiteInsertTarget;
 
 use exec::Exec;
@@ -50,6 +55,7 @@ const NO_PROJECT: &str = "no project is open";
 pub struct Services {
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub playback: Option<PlaybackFactory>,
+    pub input: Option<InputFactory>,
 }
 
 impl Services {
@@ -57,6 +63,7 @@ impl Services {
         Self {
             wake: Arc::new(|| {}),
             playback: None,
+            input: None,
         }
     }
 
@@ -64,6 +71,11 @@ impl Services {
         Self {
             wake,
             playback: Some(Box::new(real_playback)),
+            input: if cfg!(any(windows, target_os = "macos", feature = "linux-audio")) {
+                Some(Box::new(crate::audio::real_input))
+            } else {
+                None
+            },
         }
     }
 }
@@ -78,6 +90,7 @@ pub struct Studio {
     events: EventQueue,
     audio: Audio,
     armed_midi: Option<TrackId>,
+    recorder: recording::Recorder,
     exec: Exec,
     asset_imports: AssetImports,
     waves: Option<PyramidWorker>,
@@ -109,6 +122,7 @@ impl Studio {
             events: EventQueue::default(),
             audio: Audio::new(services.playback),
             armed_midi: None,
+            recorder: recording::Recorder::new(services.input),
             exec: Exec::new(services.wake),
             asset_imports: AssetImports::new(),
             waves: None,
@@ -339,6 +353,7 @@ impl Studio {
     fn settle(&mut self, applied: Applied) -> Applied {
         if applied.changed {
             self.prune_selections();
+            self.check_recording_target();
             self.lifecycle.step(Input::Edited);
             if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
                 self.set_midi_arm(None);

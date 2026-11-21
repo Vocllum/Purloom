@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use purloom_core::DeviceId;
+use purloom_core::{DeviceId, TrackId};
+
+use super::{RecordedClip, RecordingError};
 
 use crate::export_job::ExportSummary;
 use crate::lifecycle::{Generation, SuiteInsertTarget};
@@ -47,6 +49,11 @@ pub enum StudioEvent {
     ExportCancelled,
     ExportFailed(Vec<String>),
     AudioState(PlaybackState),
+    RecordingFinished {
+        generation: Generation,
+        track: TrackId,
+        result: Result<RecordedClip, RecordingError>,
+    },
 }
 
 #[derive(Debug, Default)]

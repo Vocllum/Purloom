@@ -4,7 +4,7 @@ use purloom_audio_io::ImportedWav;
 use purloom_core::{path_key, AssetId, AssetStatus, History};
 
 use super::exec::Held;
-use super::{Replacement, Studio, StudioEvent};
+use super::{RecordingError, Replacement, Studio, StudioEvent};
 use crate::editor::Editor;
 use crate::lifecycle::{
     asset_notice_text, import_batch, plan_import, BatchError, ImportBatch, ImportDestination,
@@ -14,6 +14,7 @@ use crate::lifecycle::{
 impl Studio {
     pub(super) fn replace(&mut self, replacement: Replacement) {
         self.stop_export();
+        self.end_recording(RecordingError::TargetChanged);
         let (project, statuses, folder, notices) = match replacement {
             Replacement::Created { folder } => {
                 let project = self.exec.created.take().unwrap_or_default();
@@ -119,7 +120,7 @@ impl Studio {
         Ok(plan_import(&self.project, wavs, placement))
     }
 
-    fn adopt(&mut self, wavs: Vec<ImportedWav>) -> usize {
+    pub(super) fn adopt(&mut self, wavs: Vec<ImportedWav>) -> usize {
         let assets = self.project.assets().values();
         let ids: HashMap<String, AssetId> = assets
             .map(|asset| (path_key(&asset.rel_path), asset.id))

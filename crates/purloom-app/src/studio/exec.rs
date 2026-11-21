@@ -6,7 +6,7 @@ use std::sync::Arc;
 use purloom_audio_io::Error as AudioError;
 use purloom_core::{DeviceId, Project};
 
-use super::{Act, Input, NoticeKind, Request, Studio, StudioEvent};
+use super::{Act, Input, NoticeKind, RecordingError, Request, Studio, StudioEvent};
 use crate::editor::{AppAction, Applied};
 use crate::export_job::ExportProgress;
 use crate::lifecycle::{
@@ -311,6 +311,7 @@ impl Studio {
 
     pub(super) fn feed(&mut self, input: Input) -> Applied {
         let acts = self.step(input);
+        self.check_recording_target();
         Applied {
             message: self.execute(acts),
             ..Applied::default()
@@ -393,6 +394,7 @@ impl Studio {
             Act::Ask(_) => Vec::new(),
             Act::Exit => {
                 self.stop_export();
+                self.end_recording(RecordingError::TargetChanged);
                 self.set_midi_arm(None);
                 self.exec.exit = true;
                 self.exec.held.clear();

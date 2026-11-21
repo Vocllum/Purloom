@@ -6,9 +6,47 @@ pub enum HostState {
     Faulted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputAnchor {
+    pub frame: i64,
+    pub time_ns: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OutputClock {
+    version: AtomicU64,
+    frame: AtomicI64,
+    time_ns: AtomicU64,
+    ready: AtomicBool,
+}
+
+impl OutputClock {
+    pub(crate) fn publish(&self, anchor: Option<OutputAnchor>) {
+        let Some(anchor) = anchor else {
+            self.ready.store(false, Ordering::SeqCst);
+            return;
+        };
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.frame.store(anchor.frame, Ordering::SeqCst);
+        self.time_ns.store(anchor.time_ns, Ordering::SeqCst);
+        self.ready.store(true, Ordering::SeqCst);
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn read(&self) -> Option<OutputAnchor> {
+        let before = self.version.load(Ordering::SeqCst);
+        let ready = self.ready.load(Ordering::SeqCst);
+        let frame = self.frame.load(Ordering::SeqCst);
+        let time_ns = self.time_ns.load(Ordering::SeqCst);
+        let after = self.version.load(Ordering::SeqCst);
+        (ready && before == after && before % 2 == 0).then_some(OutputAnchor { frame, time_ns })
+    }
+}
+
 /// Counters the audio callback publishes and any thread may read; shared by `Arc`.
 #[derive(Debug, Default)]
 pub struct Telemetry {
+    pub(crate) output_clock: OutputClock,
     pub(crate) position: AtomicI64,
     pub(crate) playing: AtomicBool,
     pub(crate) callbacks: AtomicU64,
@@ -45,6 +83,12 @@ impl Telemetry {
 
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed) && !self.faulted.load(Ordering::Acquire)
+    }
+
+    pub fn output_anchor(&self) -> Option<OutputAnchor> {
+        (self.state() == HostState::Running)
+            .then(|| self.output_clock.read())
+            .flatten()
     }
 
     pub fn callbacks(&self) -> u64 {

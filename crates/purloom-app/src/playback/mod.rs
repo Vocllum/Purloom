@@ -70,6 +70,15 @@ pub fn banner(state: PlaybackState, newest_notice: Option<&str>) -> Option<Strin
     Some(newest_notice.unwrap_or(fixed).to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackClock {
+    pub now_ns: u64,
+    pub sample_rate: u32,
+    pub rebuilds: u64,
+    pub xruns: u64,
+    pub anchor: Option<purloom_engine::OutputAnchor>,
+}
+
 pub trait PlaybackPort {
     fn play_from(&mut self, tick: Tick);
     /// Returns the playhead tick at the request.
@@ -80,6 +89,9 @@ pub trait PlaybackPort {
     fn poll(&mut self);
     fn status(&mut self) -> PlaybackStatus;
     fn take_peaks(&mut self) -> [f32; 2];
+    fn recording_clock(&self) -> Option<PlaybackClock> {
+        None
+    }
     fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         Vec::new()
     }

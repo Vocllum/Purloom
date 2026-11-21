@@ -1,0 +1,578 @@
+use std::fmt;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use purloom_audio_io::PreparedRecording;
+use purloom_core::{AssetId, ClipId, Command, TempoMap, Tick, TrackId, MAX_TIME};
+use purloom_engine::OutputAnchor;
+
+use super::{Studio, StudioEvent};
+use crate::audio::{BackendError, BackendEvent, Capture, DeviceListing, InputBackend};
+use crate::lifecycle::Generation;
+use crate::PlaybackClock;
+
+const TIMEOUT_NS: u64 = 2_000_000_000;
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+pub type InputFactory = Box<dyn FnMut() -> Result<Box<dyn InputBackend>, String>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputChannels {
+    Mono(u16),
+    Stereo([u16; 2]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputRoute {
+    pub device_id: String,
+    pub channels: InputChannels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingPhase {
+    Starting,
+    Recording,
+    Stopping,
+    Finalizing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordingStatus {
+    pub phase: RecordingPhase,
+    pub generation: Generation,
+    pub track: TrackId,
+    pub start: Option<Tick>,
+    pub sample_rate: u32,
+    pub frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedClip {
+    pub clip: ClipId,
+    pub asset: AssetId,
+    pub start: Tick,
+    pub sample_rate: u32,
+    pub frames: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordingError {
+    Busy,
+    NoRecording,
+    TargetChanged,
+    LoopEnabled,
+    TransportUnavailable,
+    TransportChanged,
+    InvalidInput,
+    InputUnavailable(String),
+    InputInterrupted(BackendEvent),
+    InputStalled,
+    DroppedFrames(u64),
+    MalformedInput,
+    NoAudio,
+    Media(String),
+    Edit(String),
+    Cancelled,
+}
+
+impl RecordingError {
+    pub(crate) fn media(error: impl fmt::Display) -> Self {
+        Self::Media(error.to_string())
+    }
+
+    pub(crate) fn input(error: BackendError) -> Self {
+        let reason = match error {
+            BackendError::DeviceMissing => "the selected input device is unavailable".to_owned(),
+            BackendError::Busy => "the selected input device is busy".to_owned(),
+            BackendError::Permission => {
+                "permission for the selected input device was denied".to_owned()
+            }
+            other => other.to_string(),
+        };
+        Self::InputUnavailable(reason)
+    }
+}
+
+impl fmt::Display for RecordingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("another recording or project operation is in progress"),
+            Self::NoRecording => f.write_str("there is no active recording"),
+            Self::TargetChanged => f.write_str("the recording track or project changed"),
+            Self::LoopEnabled => f.write_str("turn off the Arranger Loop before recording audio"),
+            Self::TransportUnavailable => {
+                f.write_str("the playback clock is not ready for recording")
+            }
+            Self::TransportChanged => {
+                f.write_str("the playback clock was interrupted during recording")
+            }
+            Self::InvalidInput => {
+                f.write_str("select a usable input device and one or two distinct channels")
+            }
+            Self::InputUnavailable(reason) => write!(f, "cannot open audio input: {reason}"),
+            Self::InputInterrupted(event) => write!(f, "audio input was interrupted ({event:?})"),
+            Self::InputStalled => f.write_str("audio input stopped delivering frames"),
+            Self::DroppedFrames(frames) => write!(f, "audio input dropped {frames} frames"),
+            Self::MalformedInput => f.write_str("audio input delivered an incomplete frame"),
+            Self::NoAudio => f.write_str("the recording contains no audio"),
+            Self::Media(reason) => write!(f, "cannot write the recording: {reason}"),
+            Self::Edit(reason) => {
+                write!(f, "cannot add the recording to the arrangement: {reason}")
+            }
+            Self::Cancelled => f.write_str("recording cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for RecordingError {}
+
+struct Finalizer {
+    receive: Receiver<Result<PreparedRecording, RecordingError>>,
+    thread: JoinHandle<()>,
+}
+
+pub(super) struct Recorder {
+    factory: Option<InputFactory>,
+    backend: Option<Box<dyn InputBackend>>,
+    take: Option<Take>,
+    discarding: Option<JoinHandle<()>>,
+}
+
+struct Take {
+    status: RecordingStatus,
+    tempo: TempoMap,
+    job: Job,
+}
+
+enum Job {
+    Capture(Box<Active>),
+    Finalize(Finalizer),
+    Ready(PreparedRecording),
+}
+
+struct Active {
+    capture: Capture,
+    clock: PlaybackClock,
+    marker: Option<Tick>,
+    skip: u64,
+    stop_at: Option<u64>,
+    last_anchor: Option<OutputAnchor>,
+}
+
+impl Recorder {
+    pub(super) fn new(factory: Option<InputFactory>) -> Self {
+        Self {
+            factory,
+            backend: None,
+            take: None,
+            discarding: None,
+        }
+    }
+
+    fn backend(&mut self) -> Result<&mut Box<dyn InputBackend>, RecordingError> {
+        if self.backend.is_none() {
+            let factory = self.factory.as_mut().ok_or_else(|| {
+                RecordingError::InputUnavailable("no input backend is attached".to_owned())
+            })?;
+            self.backend = Some(factory().map_err(RecordingError::InputUnavailable)?);
+        }
+        self.backend.as_mut().ok_or(RecordingError::InvalidInput)
+    }
+
+    fn reap_cancelled(&mut self) {
+        if self
+            .discarding
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            self.discarding = None;
+        }
+    }
+}
+
+impl Studio {
+    pub fn recording_inputs(&mut self) -> DeviceListing {
+        if self.recorder.factory.is_none() {
+            return DeviceListing::NotBuilt;
+        }
+        match self.recorder.backend() {
+            Ok(backend) => backend.devices(),
+            Err(error) => DeviceListing::Unavailable(error.to_string()),
+        }
+    }
+
+    pub fn start_recording(
+        &mut self,
+        generation: Generation,
+        track: TrackId,
+        route: InputRoute,
+    ) -> Result<(), RecordingError> {
+        self.recorder.reap_cancelled();
+        if self.recorder.take.is_some()
+            || self.recorder.discarding.is_some()
+            || self.lifecycle.replacing_or_closing()
+            || self.editor.busy()
+        {
+            return Err(RecordingError::Busy);
+        }
+        if self.exec.exit
+            || !self.is_open()
+            || generation != self.generation()
+            || !self.has_track(track)
+        {
+            return Err(RecordingError::TargetChanged);
+        }
+        if self.recording_loop_enabled() {
+            return Err(RecordingError::LoopEnabled);
+        }
+        let folder = self
+            .folder
+            .as_deref()
+            .ok_or(RecordingError::TargetChanged)?;
+        let clock = self
+            .recording_clock()
+            .ok_or(RecordingError::TransportUnavailable)?;
+        let marker = if self.play_requested() {
+            if clock.anchor.is_none() {
+                return Err(RecordingError::TransportUnavailable);
+            }
+            None
+        } else {
+            if clock.anchor.is_some() {
+                return Err(RecordingError::TransportUnavailable);
+            }
+            Some(self.editor.play_start())
+        };
+        let backend = self.recorder.backend()?;
+        let capture = Capture::open(backend.as_mut(), &route, folder, clock.sample_rate)?;
+        let status = RecordingStatus {
+            phase: RecordingPhase::Starting,
+            generation,
+            track,
+            start: None,
+            sample_rate: capture.rate,
+            frames: 0,
+        };
+        let job = Job::Capture(Box::new(Active {
+            capture,
+            clock,
+            marker,
+            skip: 0,
+            stop_at: None,
+            last_anchor: None,
+        }));
+        self.recorder.take = Some(Take {
+            status,
+            tempo: self.project.tempo_map().clone(),
+            job,
+        });
+        if let Some(marker) = marker {
+            self.start_recording_transport(marker);
+        }
+        (self.exec.wake)();
+        Ok(())
+    }
+
+    pub fn recording_status(&self) -> Option<RecordingStatus> {
+        self.recorder.take.as_ref().map(|take| take.status)
+    }
+
+    pub fn stop_recording(&mut self) -> Result<(), RecordingError> {
+        let clock = self.recording_clock();
+        let take = self
+            .recorder
+            .take
+            .as_mut()
+            .ok_or(RecordingError::NoRecording)?;
+        let Job::Capture(active) = &mut take.job else {
+            return Ok(());
+        };
+        if active.stop_at.is_none() {
+            let result = (|| -> Result<(), RecordingError> {
+                let clock = clock.ok_or(RecordingError::TransportChanged)?;
+                active.check_clock(clock)?;
+                active.align(&mut take.status, &take.tempo, clock)?;
+                active.capture.stop_at(clock.now_ns);
+                active.stop_at = Some(clock.now_ns);
+                take.status.phase = RecordingPhase::Stopping;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                self.end_recording(error.clone());
+                return Err(error);
+            }
+            (self.exec.wake)();
+        }
+        Ok(())
+    }
+
+    pub fn cancel_recording(&mut self) -> bool {
+        self.end_recording(RecordingError::Cancelled)
+    }
+
+    pub(super) fn end_recording(&mut self, error: RecordingError) -> bool {
+        let Some(take) = self.recorder.take.take() else {
+            return false;
+        };
+        if let Job::Finalize(job) = take.job {
+            self.recorder.discarding = Some(job.thread);
+        }
+        self.recording_event(take.status, Err(error));
+        true
+    }
+
+    pub(super) fn check_recording_target(&mut self) {
+        if self
+            .recorder
+            .take
+            .as_ref()
+            .is_some_and(|take| !self.recording_target_matches(take))
+        {
+            self.end_recording(RecordingError::TargetChanged);
+        }
+    }
+
+    pub(super) fn interrupt_recording_clock(&mut self) {
+        if self
+            .recorder
+            .take
+            .as_ref()
+            .is_some_and(|take| matches!(take.job, Job::Capture(_)))
+        {
+            self.end_recording(RecordingError::TransportChanged);
+        }
+    }
+
+    pub(super) fn poll_recording(&mut self) {
+        self.recorder.reap_cancelled();
+        self.check_recording_target();
+        let Some(mut take) = self.recorder.take.take() else {
+            return;
+        };
+        let advanced = match take.job {
+            Job::Capture(mut active) => self
+                .advance_capture(&mut active, &mut take.status, &take.tempo)
+                .and_then(|ended| {
+                    if !ended {
+                        return Ok(Job::Capture(active));
+                    }
+                    let writer = active.capture.into_writer(&mut active.skip)?;
+                    take.status.frames = writer.frames();
+                    take.status.phase = RecordingPhase::Finalizing;
+                    finalize(writer, Arc::clone(&self.exec.wake)).map(Job::Finalize)
+                }),
+            Job::Finalize(job) => match job.receive.try_recv() {
+                Ok(Ok(media)) => Ok(Job::Ready(media)),
+                Ok(Err(error)) => Err(error),
+                Err(TryRecvError::Empty) => Ok(Job::Finalize(job)),
+                Err(TryRecvError::Disconnected) => {
+                    Err(RecordingError::media("the recording worker stopped"))
+                }
+            },
+            Job::Ready(media) => Ok(Job::Ready(media)),
+        };
+        match advanced {
+            Ok(next) => {
+                take.job = next;
+                match take.job {
+                    Job::Ready(media) if !self.editor.busy() => {
+                        let result = self.commit_recording(take.status, media);
+                        self.recording_event(take.status, result);
+                    }
+                    _ => self.recorder.take = Some(take),
+                }
+            }
+            Err(error) => self.recording_event(take.status, Err(error)),
+        }
+    }
+
+    fn advance_capture(
+        &self,
+        active: &mut Active,
+        status: &mut RecordingStatus,
+        tempo: &TempoMap,
+    ) -> Result<bool, RecordingError> {
+        let clock = self
+            .recording_clock()
+            .ok_or(RecordingError::TransportChanged)?;
+        active.check_clock(clock)?;
+        active.capture.check()?;
+        active.align(status, tempo, clock)?;
+        if active.capture.ended() {
+            if status.start.is_none() {
+                return Err(RecordingError::NoAudio);
+            }
+            return Ok(true);
+        }
+        active.check_progress(clock)?;
+        if status.start.is_some() {
+            active.capture.drain(&mut active.skip)?;
+            status.frames = active.capture.frames();
+            if active.stop_at.is_none() {
+                status.phase = RecordingPhase::Recording;
+            }
+        }
+        Ok(false)
+    }
+
+    fn recording_target_matches(&self, take: &Take) -> bool {
+        !self.exec.exit
+            && !self.lifecycle.replacing_or_closing()
+            && self.generation() == take.status.generation
+            && self.has_track(take.status.track)
+            && self.project.tempo_map() == &take.tempo
+    }
+
+    fn recording_loop_enabled(&self) -> bool {
+        self.editor.loop_enabled() && self.project.loop_range().is_some()
+    }
+
+    pub(super) fn check_recording_loop(&mut self) {
+        if self.recording_loop_enabled() {
+            self.interrupt_recording_clock();
+        }
+    }
+
+    fn commit_recording(
+        &mut self,
+        status: RecordingStatus,
+        media: PreparedRecording,
+    ) -> Result<RecordedClip, RecordingError> {
+        let start = status.start.ok_or(RecordingError::NoAudio)?;
+        let published = media
+            .publish(&self.project)
+            .map_err(RecordingError::media)?;
+        let wav = published.wav();
+        let asset = AssetId(self.project.next_id());
+        let clip = ClipId(asset.0.saturating_add(1));
+        let insert = Command::AddClip {
+            track: status.track,
+            asset,
+            start,
+            source_offset: 0,
+            source_frames: wav.frames,
+        };
+        let applied = self.commit(Command::Batch(vec![wav.add_asset(), insert]));
+        if !applied.changed {
+            return Err(RecordingError::Edit(
+                applied
+                    .message
+                    .unwrap_or_else(|| "the project rejected the take".to_owned()),
+            ));
+        }
+        self.adopt(vec![published.keep()]);
+        Ok(RecordedClip {
+            clip,
+            asset,
+            start,
+            sample_rate: status.sample_rate,
+            frames: status.frames,
+        })
+    }
+
+    fn recording_event(
+        &mut self,
+        status: RecordingStatus,
+        result: Result<RecordedClip, RecordingError>,
+    ) {
+        self.events.push(StudioEvent::RecordingFinished {
+            generation: status.generation,
+            track: status.track,
+            result,
+        });
+    }
+}
+
+impl Active {
+    fn check_clock(&self, clock: PlaybackClock) -> Result<(), RecordingError> {
+        if (clock.sample_rate, clock.rebuilds, clock.xruns)
+            != (
+                self.clock.sample_rate,
+                self.clock.rebuilds,
+                self.clock.xruns,
+            )
+        {
+            return Err(RecordingError::TransportChanged);
+        }
+        Ok(())
+    }
+
+    fn check_progress(&self, clock: PlaybackClock) -> Result<(), RecordingError> {
+        let input_ns = self
+            .stop_at
+            .unwrap_or_else(|| self.capture.last_block_ns().max(self.clock.now_ns));
+        if clock.now_ns.saturating_sub(input_ns) >= TIMEOUT_NS {
+            return Err(RecordingError::InputStalled);
+        }
+        let output_ns = self
+            .last_anchor
+            .map_or(self.clock.now_ns, |anchor| anchor.time_ns);
+        if self.stop_at.is_none() && clock.now_ns.saturating_sub(output_ns) >= TIMEOUT_NS {
+            return Err(RecordingError::TransportChanged);
+        }
+        Ok(())
+    }
+
+    fn align(
+        &mut self,
+        status: &mut RecordingStatus,
+        tempo: &TempoMap,
+        clock: PlaybackClock,
+    ) -> Result<(), RecordingError> {
+        if self.stop_at.is_none() {
+            self.last_anchor = clock.anchor.or(self.last_anchor);
+        }
+        let Some(anchor) = self.last_anchor else {
+            return Ok(());
+        };
+        if status.start.is_some() {
+            return Ok(());
+        }
+        let Some(first) = self.capture.first_sample_ns() else {
+            return Ok(());
+        };
+        let map = tempo
+            .at_rate(clock.sample_rate)
+            .map_err(|_| RecordingError::TransportChanged)?;
+        let rate = i128::from(clock.sample_rate);
+        let origin = i128::from(anchor.time_ns);
+        let marker = self.marker.map(|tick| {
+            let distance = i128::from(anchor.frame) - i128::from(map.frame_at(tick));
+            origin - distance * NANOS_PER_SECOND / rate
+        });
+        let first = i128::from(first);
+        let earliest = marker.unwrap_or(i128::from(self.clock.now_ns));
+        let native_rate = i128::from(self.capture.rate);
+        let trim =
+            ((earliest - first).max(0) * native_rate + NANOS_PER_SECOND - 1) / NANOS_PER_SECOND;
+        self.skip = u64::try_from(trim).map_err(|_| RecordingError::TransportChanged)?;
+        let actual = first + trim * NANOS_PER_SECOND / native_rate;
+        let frame =
+            i128::from(anchor.frame) + ((actual - origin) * rate).div_euclid(NANOS_PER_SECOND);
+        let frame = i64::try_from(frame).map_err(|_| RecordingError::TransportChanged)?;
+        let tick = map
+            .tick_at(frame)
+            .0
+            .clamp(self.marker.unwrap_or(Tick(0)).0, MAX_TIME);
+        status.start = Some(Tick(tick));
+        Ok(())
+    }
+}
+
+fn finalize(
+    writer: purloom_audio_io::RecordingWav,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<Finalizer, RecordingError> {
+    let (send, receive) = mpsc::sync_channel(1);
+    let thread = thread::Builder::new()
+        .name("purloom-recording".to_owned())
+        .spawn(move || {
+            let result = writer.finish().map_err(RecordingError::media);
+            let _ = send.send(result);
+            wake();
+        })
+        .map_err(RecordingError::media)?;
+    Ok(Finalizer { receive, thread })
+}

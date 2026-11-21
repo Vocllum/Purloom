@@ -12,7 +12,7 @@ use purloom_core::{
 
 use crate::{PyramidBuilder, Result, WavReader, WaveformPyramid};
 
-const MEDIA_DIR: &str = "media";
+pub(crate) const MEDIA_DIR: &str = "media";
 const MAX_EXTENSION_BYTES: usize = 16;
 
 thread_local! {
@@ -64,7 +64,14 @@ pub fn import_wav_into(
     fs::create_dir_all(&media_dir)?;
     let staged = Staged::copy_from(source, &media_dir)?;
 
-    let mut reader = WavReader::new(BufReader::new(File::open(&staged.path)?))?;
+    let mut wav = measure(&staged.path)?;
+    let name = portable_name(source);
+    (wav.rel_path, wav.existing) = place(staged, project_dir, project, &name, &wav.content_hash)?;
+    Ok(wav)
+}
+
+pub(crate) fn measure(path: &Path) -> Result<ImportedWav> {
+    let mut reader = WavReader::new(BufReader::new(File::open(path)?))?;
     let spec = reader.spec();
     let mut pyramid = PyramidBuilder::new(spec.channels);
     let frames = reader.stream(|chunk| {
@@ -72,43 +79,43 @@ pub fn import_wav_into(
         Ok(())
     })?;
     let frames = i64::try_from(frames).map_err(|_| crate::Error::Malformed("audio too long"))?;
-    let content_hash = hash_file(&staged.path)?;
-    let name = portable_name(source);
-    let (rel_path, existing) = place(staged, project_dir, project, &name, &content_hash)?;
-
     Ok(ImportedWav {
-        rel_path,
-        content_hash,
+        rel_path: String::new(),
+        content_hash: hash_file(path)?,
         channels: spec.channels,
         sample_rate: spec.sample_rate,
         frames,
         pyramid: pyramid.finish(),
-        existing,
+        existing: None,
     })
 }
 
-struct Staged {
-    path: PathBuf,
+pub(crate) struct Staged {
+    pub(crate) path: PathBuf,
 }
 
 impl Staged {
     fn copy_from(source: &Path, media_dir: &Path) -> Result<Self> {
+        let (staged, mut target) = Self::create(media_dir, "import")?;
+        io::copy(&mut File::open(source)?, &mut target)?;
+        target.sync_all()?;
+        Ok(staged)
+    }
+
+    pub(crate) fn create(media_dir: &Path, prefix: &str) -> Result<(Self, File)> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         loop {
             let path = media_dir.join(format!(
-                ".import-{}-{}.partial",
+                ".{prefix}-{}-{}.partial",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
             ));
-            let mut target = match File::create_new(&path) {
+            let target = match File::create_new(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
             };
-            let staged = Self { path };
-            io::copy(&mut File::open(source)?, &mut target)?;
-            target.sync_all()?;
-            return Ok(staged);
+            return Ok((Self { path }, target));
         }
     }
 }
@@ -181,6 +188,21 @@ fn place(
         } else {
             match link_or_copy_new(&staged.path, &media_dir.join(&candidate)) {
                 Ok(()) => return Ok((format!("{MEDIA_DIR}/{candidate}"), None)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    unreachable!("u64 candidates exhausted")
+}
+
+pub(crate) fn place_recording(staged: &Staged, media: &Path, project: &Project) -> Result<String> {
+    let names = Names::collect(media, project)?;
+    for attempt in 1u64.. {
+        let candidate = numbered("Recording.wav", attempt);
+        if names.asset(&candidate).is_none() && names.file(&candidate).is_none() {
+            match link_or_copy_new(&staged.path, &media.join(&candidate)) {
+                Ok(()) => return Ok(format!("{MEDIA_DIR}/{candidate}")),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }

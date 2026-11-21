@@ -920,3 +920,59 @@ fn a_control_thread_hammering_the_queue_and_the_event_bits_costs_the_audio_threa
     drop(driver.finish());
     drop(control);
 }
+
+#[test]
+fn capture_callback_is_heap_quiet_with_channel_selection_overflow_and_partial_stop() {
+    use purloom_engine::{capture_queue, CaptureSpec};
+
+    let spec = CaptureSpec::new(3, &[2, 0]).unwrap();
+    let (mut input, mut reader) = capture_queue(spec, 48_000, 2);
+    let samples = [1_i16, 9, 2, 3, 9, 4, 5, 9, 6];
+    assert_eq!(
+        heap_events_during(|| input.push(1_000, &samples, f32::from)),
+        0
+    );
+    assert_eq!(reader.first_sample_ns(), Some(1_000));
+    assert_eq!(reader.dropped(), 1);
+    assert_eq!(reader.pop(), Some([2.0, 1.0]));
+    assert_eq!(reader.pop(), Some([4.0, 3.0]));
+    assert_eq!(reader.pop(), None);
+    reader.stop_at(100_000);
+    assert_eq!(
+        heap_events_during(|| input.push(70_000, &samples, f32::from)),
+        0
+    );
+    assert!(reader.ended());
+    assert_eq!(reader.pop(), Some([2.0, 1.0]));
+    assert_eq!(reader.pop(), Some([4.0, 3.0]));
+    assert_eq!(reader.pop(), None);
+    assert_eq!(reader.dropped(), 1);
+}
+
+#[test]
+fn output_clock_publishes_playback_time_for_the_frame_after_the_block() {
+    use purloom_engine::OutputAnchor;
+
+    let clock = Arc::new(ManualClock::new(20_000_000));
+    let config = PumpConfig::new(DeviceFormat::F32, 2);
+    let (mut engine, mut pump) = pump_on(common::plan(Vec::new()), config, clock);
+    let telemetry = pump.telemetry();
+    let mut out = [0.0_f32; 96];
+    assert_eq!(telemetry.output_anchor(), None);
+    engine.seek(960).unwrap();
+    engine.play().unwrap();
+    assert_eq!(
+        heap_events_during(|| pump.render_with_output_delay(&mut out, 3_000_000)),
+        0
+    );
+    assert_eq!(
+        telemetry.output_anchor(),
+        Some(OutputAnchor {
+            frame: 1008,
+            time_ns: 24_000_000
+        })
+    );
+    engine.stop().unwrap();
+    pump.render(&mut out);
+    assert_eq!(telemetry.output_anchor(), None);
+}

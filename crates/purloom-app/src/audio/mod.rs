@@ -3,6 +3,7 @@ mod banks;
 #[cfg(any(windows, target_os = "macos", feature = "linux-audio"))]
 mod cpal_backend;
 mod diagnostics;
+mod input;
 mod listing;
 mod selector;
 mod session;
@@ -15,6 +16,8 @@ pub(crate) use banks::SyncFn;
 pub use cpal_backend::{backend_error, caps_from_ranges, event_for, CpalBackend};
 pub use diagnostics::Reported;
 pub(crate) use diagnostics::{lock, PlanDiagnostics};
+pub use input::InputBackend;
+pub(crate) use input::{real_input, Capture};
 pub use listing::{
     devices_command, enumerate_output_devices, format_listing, write_listing, DeviceListing,
     DeviceReport, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE,

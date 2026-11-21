@@ -370,6 +370,23 @@ impl Session {
             .map_or_else(Vec::new, |host| host.control.bus_peaks())
     }
 
+    pub(crate) fn recording_clock(&self) -> Option<crate::playback::PlaybackClock> {
+        let host = self
+            .host
+            .as_ref()
+            .filter(|_| self.state == SessionState::Running)?;
+        Some(crate::playback::PlaybackClock {
+            now_ns: self.clock.now_ns(),
+            sample_rate: host.choice.rate,
+            rebuilds: self.counters.rebuilds,
+            xruns: self.counters.driver_xruns,
+            anchor: host
+                .telemetry
+                .output_anchor()
+                .filter(|_| !host.control.seek_unapplied()),
+        })
+    }
+
     pub fn status(&self) -> SessionStatus {
         let (rate, snapshot) = match self.host.as_ref() {
             Some(host) => (Some(host.choice.rate), snapshot_of(host)),

@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, TrackId};
+use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 
 use super::{refused, NoticeKind, Studio, StudioEvent};
 use crate::audio::MidiRouting;
 use crate::editor::{AppAction, Applied};
 use crate::playback::{
-    stop_play_start, LaunchTiming, LauncherAction, LauncherState, PlaybackPort, PlaybackState,
-    PlaybackStatus,
+    stop_play_start, LaunchTiming, LauncherAction, LauncherState, PlaybackClock, PlaybackPort,
+    PlaybackState, PlaybackStatus,
 };
 
 pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPort>>;
@@ -103,6 +103,7 @@ impl Audio {
 
 impl Studio {
     pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
+        self.interrupt_recording_clock();
         self.audio.attach(port);
         let whole = ChangeSet {
             global: true,
@@ -255,6 +256,7 @@ impl Studio {
     }
 
     pub fn restart_audio(&mut self) {
+        self.interrupt_recording_clock();
         if let Some(port) = self.audio.port.as_mut() {
             port.restart();
             self.audio.restart_polls = RESTART_POLLS;
@@ -276,6 +278,7 @@ impl Studio {
                 .is_none_or(|at| now < at || now >= at + POLL_INTERVAL - POLL_SLACK);
         if due {
             self.pull();
+            self.poll_recording();
             self.audio.last_poll = Some(now);
         }
         self.polled()
@@ -289,10 +292,15 @@ impl Studio {
             || jobs.suite_files > 0
             || jobs.export.is_some();
         let audio = self.audio_polled();
+        let recording = self.recording_status().is_some();
         Polled {
-            wants_frame: audio.wants_frame || working || self.pending_waveforms() > 0,
+            wants_frame: audio.wants_frame || working || recording || self.pending_waveforms() > 0,
             exit: self.exec.exit,
-            ..audio
+            wake_at: if recording {
+                self.audio.last_poll.map(|at| at + POLL_INTERVAL)
+            } else {
+                audio.wake_at
+            },
         }
     }
 
@@ -348,7 +356,24 @@ impl Studio {
         self.audio.midi_changed = before_midi != self.midi_routing();
     }
 
+    pub(super) fn recording_clock(&self) -> Option<PlaybackClock> {
+        self.audio.port.as_ref()?.recording_clock()
+    }
+
+    pub(super) fn play_requested(&self) -> bool {
+        self.audio.play_requested
+    }
+
+    pub(super) fn start_recording_transport(&mut self, marker: Tick) {
+        if let Some(port) = self.audio.port.as_mut() {
+            port.play_from(marker);
+            self.audio.play_requested = true;
+            self.audio.restart_polls = RESTART_POLLS;
+        }
+    }
+
     pub(super) fn sync_loop(&mut self) {
+        self.check_recording_loop();
         let wanted = self
             .editor
             .loop_enabled()
@@ -359,6 +384,7 @@ impl Studio {
 
     pub(super) fn follow_marker(&mut self) {
         if self.audio.play_requested {
+            self.interrupt_recording_clock();
             let tick = self.editor.play_start();
             if let Some(port) = self.audio.port.as_mut() {
                 port.seek(tick);
@@ -368,6 +394,9 @@ impl Studio {
 
     pub(super) fn transport(&mut self, action: AppAction) -> Applied {
         self.pull();
+        if self.audio.play_requested && self.recording_status().is_some() {
+            let _ = self.stop_recording();
+        }
         let (Some(port), Some(status)) = (self.audio.port.as_mut(), self.audio.status.as_ref())
         else {
             return Applied {

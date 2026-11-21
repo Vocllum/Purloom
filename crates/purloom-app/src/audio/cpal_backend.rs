@@ -2,17 +2,19 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, ErrorKind, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
-    SupportedStreamConfigRange,
+    BufferSize, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfigRange,
 };
 use purloom_engine::{
-    BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps, DeviceFormat, DeviceSample, Pump,
+    BufferCaps, BufferChoice, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat,
+    DeviceSample, MonotonicClock, Pump,
 };
 
 use super::backend::{Backend, BackendError, BackendEvent, EventSink, RunningStream};
+use super::input::InputBackend;
 use super::listing::{DeviceListing, DeviceReport};
 use super::selector::DeviceSelector;
-use super::stream::{open_stream, Lent};
+use super::stream::{open_stream, open_with_lent, Lent};
 
 #[cfg(windows)]
 const HOST_NAME: &str = "wasapi";
@@ -66,6 +68,49 @@ impl Backend for CpalBackend {
     }
 }
 
+impl InputBackend for CpalBackend {
+    fn devices(&mut self) -> DeviceListing {
+        let devices = match self.host.input_devices() {
+            Ok(devices) => devices,
+            Err(error) => return DeviceListing::Unavailable(error.to_string()),
+        };
+        let default_id = self
+            .host
+            .default_input_device()
+            .and_then(|device| device.id().ok());
+        DeviceListing::Devices(
+            devices
+                .map(|device| {
+                    report(
+                        &device,
+                        default_id.as_ref(),
+                        device.default_input_config().ok(),
+                        caps_of_input(&device),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn probe_input(&mut self, device_id: &str) -> Result<DeviceCaps, BackendError> {
+        caps_of_input(&self.device(&DeviceSelector::Id(device_id.to_owned()))?)
+    }
+
+    fn open_input(
+        &mut self,
+        device_id: &str,
+        choice: &Choice,
+        input: CaptureInput,
+        events: EventSink,
+    ) -> Result<Box<dyn RunningStream>, BackendError> {
+        let device = self.device(&DeviceSelector::Id(device_id.to_owned()))?;
+        let running = open_with_lent(choice, input, |attempt, lent| {
+            start_input(&device, attempt, lent, &events)
+        })?;
+        Ok(Box::new(running))
+    }
+}
+
 // OS and driver quirk: cpal 0.18.2 `default_host()` panics when ALSA cannot load its configuration; `host_from_id` reports it as `HostUnavailable`.
 fn platform_host() -> Result<cpal::Host, BackendError> {
     let id: cpal::HostId = HOST_NAME
@@ -80,14 +125,7 @@ fn start(
     lent: Lent<Pump>,
     events: &EventSink,
 ) -> Result<cpal::Stream, BackendError> {
-    let config = StreamConfig {
-        channels: choice.channels,
-        sample_rate: choice.rate,
-        buffer_size: match choice.buffer {
-            BufferChoice::Default => BufferSize::Default,
-            BufferChoice::Fixed(frames) => BufferSize::Fixed(frames),
-        },
-    };
+    let config = stream_config(choice);
     let sink = Arc::clone(events);
     let on_error = move |error: cpal::Error| sink(event_for(error.kind()));
     let built = match choice.format {
@@ -101,6 +139,44 @@ fn start(
             device.build_output_stream::<i16, _, _>(config, render(lent), on_error, None)
         }
     };
+    play(built)
+}
+
+fn start_input(
+    device: &cpal::Device,
+    choice: &Choice,
+    lent: Lent<CaptureInput>,
+    events: &EventSink,
+) -> Result<cpal::Stream, BackendError> {
+    let config = stream_config(choice);
+    let sink = Arc::clone(events);
+    let on_error = move |error: cpal::Error| sink(event_for(error.kind()));
+    let built = match choice.format {
+        DeviceFormat::F32 => {
+            device.build_input_stream::<f32, _, _>(config, capture(lent), on_error, None)
+        }
+        DeviceFormat::I32 => {
+            device.build_input_stream::<i32, _, _>(config, capture(lent), on_error, None)
+        }
+        DeviceFormat::I16 => {
+            device.build_input_stream::<i16, _, _>(config, capture(lent), on_error, None)
+        }
+    };
+    play(built)
+}
+
+fn stream_config(choice: &Choice) -> StreamConfig {
+    StreamConfig {
+        channels: choice.channels,
+        sample_rate: choice.rate,
+        buffer_size: match choice.buffer {
+            BufferChoice::Default => BufferSize::Default,
+            BufferChoice::Fixed(frames) => BufferSize::Fixed(frames),
+        },
+    }
+}
+
+fn play(built: Result<cpal::Stream, cpal::Error>) -> Result<cpal::Stream, BackendError> {
     let stream = built.map_err(|error| backend_error(&error))?;
     stream.play().map_err(|error| backend_error(&error))?;
     Ok(stream)
@@ -110,10 +186,49 @@ fn render<T: DeviceSample + SizedSample + Send + 'static>(
     mut lent: Lent<Pump>,
 ) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static {
     // Real-time: audio thread. No allocation, locks or logging here; the pump does the work.
-    move |out, _| match lent.get_mut() {
-        Some(pump) => pump.render(out),
+    move |out, info| match lent.get_mut() {
+        Some(pump) => {
+            let stamp = info.timestamp();
+            pump.render_with_output_delay(out, nanos(stamp.playback - stamp.callback));
+        }
         None => out.fill(T::EQUILIBRIUM),
     }
+}
+
+fn capture<T: SizedSample + Send + 'static>(
+    mut lent: Lent<CaptureInput>,
+) -> impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static
+where
+    f32: FromSample<T>,
+{
+    let clock = MonotonicClock::new();
+    // Real-time: the timestamp uses the playback clock origin; samples go only to the bounded queue.
+    move |samples, info| {
+        let now = clock.now_ns();
+        let stamp = info.timestamp();
+        if let Some(input) = lent.get_mut() {
+            input.push(
+                now.saturating_sub(nanos(stamp.callback - stamp.capture)),
+                samples,
+                f32::from_sample,
+            );
+        }
+    }
+}
+
+fn nanos(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn caps_of_input(device: &cpal::Device) -> Result<DeviceCaps, BackendError> {
+    let ranges = device
+        .supported_input_configs()
+        .map_err(|error| backend_error(&error))?;
+    let default_rate = device
+        .default_input_config()
+        .ok()
+        .map(|config| config.sample_rate());
+    Ok(caps_from_ranges(ranges, default_rate))
 }
 
 fn caps_of(device: &cpal::Device) -> Result<DeviceCaps, BackendError> {
@@ -195,12 +310,24 @@ pub(super) fn list_output_devices() -> DeviceListing {
         .and_then(|device| device.id().ok());
     DeviceListing::Devices(
         devices
-            .map(|device| report(&device, default_id.as_ref()))
+            .map(|device| {
+                report(
+                    &device,
+                    default_id.as_ref(),
+                    device.default_output_config().ok(),
+                    caps_of(&device),
+                )
+            })
             .collect(),
     )
 }
 
-fn report(device: &cpal::Device, default_id: Option<&cpal::DeviceId>) -> DeviceReport {
+fn report(
+    device: &cpal::Device,
+    default_id: Option<&cpal::DeviceId>,
+    default_config: Option<cpal::SupportedStreamConfig>,
+    caps: Result<DeviceCaps, BackendError>,
+) -> DeviceReport {
     let id = device.id().ok();
     DeviceReport {
         id: id
@@ -208,7 +335,7 @@ fn report(device: &cpal::Device, default_id: Option<&cpal::DeviceId>) -> DeviceR
             .map_or_else(|| "(no id)".to_owned(), ToString::to_string),
         description: device.to_string(),
         is_default: id.is_some() && id.as_ref() == default_id,
-        default_config: device.default_output_config().ok().map(|config| {
+        default_config: default_config.map(|config| {
             format!(
                 "{} Hz {} ch {}",
                 config.sample_rate(),
@@ -216,6 +343,6 @@ fn report(device: &cpal::Device, default_id: Option<&cpal::DeviceId>) -> DeviceR
                 config.sample_format()
             )
         }),
-        caps: caps_of(device).map_err(|error| error.to_string()),
+        caps: caps.map_err(|error| error.to_string()),
     }
 }
