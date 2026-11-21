@@ -197,8 +197,18 @@ impl Studio {
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
-        let applied =
-            self.edit(|editor, project, history| editor.apply(project, history, action, ctx));
+        self.apply_with_note_clips(action, ctx, &mut BTreeSet::new())
+    }
+
+    pub(crate) fn apply_with_note_clips(
+        &mut self,
+        action: ArrangementAction,
+        ctx: ViewContext,
+        notes: &mut BTreeSet<ClipId>,
+    ) -> Applied {
+        let applied = self.edit(|editor, project, history| {
+            editor.apply_with_note_clips(project, history, action, ctx, notes)
+        });
         if matches!(action, ArrangementAction::SetPlayStart { .. }) {
             self.follow_marker();
         }

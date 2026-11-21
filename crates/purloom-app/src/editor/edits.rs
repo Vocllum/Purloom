@@ -14,22 +14,12 @@ fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
 }
 
 fn shared_room(project: &Project, clips: &[Clip], phrases: &[&NoteClip], wanted: i64) -> i64 {
-    let ids: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
-    let audio = match clips.first() {
-        Some(first) => {
-            Drag::begin(project, &ids, first.id).map_or(0, |drag| drag.limit_delta(wanted))
-        }
-        None => wanted,
+    let audio: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
+    let notes: BTreeSet<ClipId> = phrases.iter().map(|clip| clip.id).collect();
+    let Some(anchor) = audio.first().or(notes.first()).copied() else {
+        return wanted;
     };
-    let first = phrases.iter().map(|clip| clip.start.0).min();
-    let last = phrases
-        .iter()
-        .map(|clip| clip.start.0.saturating_add(clip.length.0))
-        .max();
-    match (first, last) {
-        (Some(first), Some(last)) => audio.clamp(-first, (MAX_TIME - last).max(-first)),
-        _ => audio,
-    }
+    Drag::begin(project, (&audio, &notes), anchor).map_or(0, |drag| drag.limit_delta(wanted))
 }
 
 fn removal(project: &Project, tracks: &BTreeSet<TrackId>) -> Vec<Command> {

@@ -28,23 +28,15 @@ struct Item {
 }
 
 #[derive(Clone, Debug)]
-enum Gesture {
-    Move {
-        items: Vec<Item>,
-        delta: i64,
-        rows: i64,
-        copy: bool,
-    },
-    Trim {
-        item: Item,
-        end: i64,
-    },
+struct Resize {
+    item: Item,
+    end: i64,
 }
 
 #[derive(Default)]
 pub(super) struct NoteClips {
     pub(super) selection: BTreeSet<ClipId>,
-    gesture: Option<Gesture>,
+    gesture: Option<Resize>,
 }
 
 pub(super) struct Handled {
@@ -105,13 +97,10 @@ impl NoteClips {
 
     pub(super) fn prune(&mut self, project: &Project) {
         self.selection.retain(|id| project.note_clip(*id).is_some());
-        let stale = match &self.gesture {
-            Some(Gesture::Move { items, .. }) => items
-                .iter()
-                .any(|item| project.note_clip(item.clip.id).is_none()),
-            Some(Gesture::Trim { item, .. }) => project.note_clip(item.clip.id).is_none(),
-            None => false,
-        };
+        let stale = self
+            .gesture
+            .as_ref()
+            .is_some_and(|resize| project.note_clip(resize.item.clip.id).is_none());
         if stale {
             self.gesture = None;
         }
@@ -131,40 +120,13 @@ impl NoteClips {
                 clip.selected = true;
             }
         }
-        match &self.gesture {
-            Some(Gesture::Move {
-                items,
-                delta,
-                rows,
-                copy,
-                ..
-            }) => {
-                let tracks = view.tracks.len() as i64;
-                for item in items {
-                    let row = (item.row as i64 + rows).clamp(0, (tracks - 1).max(0));
-                    let start = item.clip.start.0 + delta;
-                    view.ghosts.push(Ghost {
-                        track: row as usize,
-                        start,
-                        end: start + item.clip.length.0,
-                        copy: *copy,
-                    });
-                    if !copy {
-                        for clip in view.clips.iter_mut().filter(|c| c.id == item.clip.id.0) {
-                            clip.dimmed = true;
-                        }
-                    }
-                }
-            }
-            Some(Gesture::Trim { item, end }) => {
-                view.ghosts.push(Ghost {
-                    track: item.row,
-                    start: item.clip.start.0,
-                    end: *end,
-                    copy: false,
-                });
-            }
-            None => {}
+        if let Some(Resize { item, end }) = &self.gesture {
+            view.ghosts.push(Ghost {
+                track: item.row,
+                start: item.clip.start.0,
+                end: *end,
+                copy: false,
+            });
         }
     }
 
@@ -182,16 +144,6 @@ impl NoteClips {
                     studio.anchor_on(id);
                 }
                 Some(handled)
-            }
-            ArrangementAction::ClipDrag {
-                clip,
-                phase,
-                delta_ticks,
-                delta_rows,
-                modifiers,
-            } if self.owned(studio, clip) => {
-                let input = (whole(delta_ticks), delta_rows, modifiers);
-                Some(self.drag(studio, ctx, (ClipId(clip), phase), input))
             }
             ArrangementAction::Trim {
                 clip,
@@ -245,128 +197,6 @@ impl NoteClips {
         handled
     }
 
-    fn drag(
-        &mut self,
-        studio: &mut Studio,
-        ctx: &ViewContext,
-        (anchor, phase): (ClipId, DragPhase),
-        (ticks, rows, modifiers): (i64, i32, Modifiers),
-    ) -> Handled {
-        if phase == DragPhase::Begin && !self.selection.contains(&anchor) {
-            self.selection = BTreeSet::from([anchor]);
-            studio.anchor_on(anchor);
-        }
-        let project = studio.project();
-        if phase == DragPhase::Begin {
-            let items = items_of(project, &self.selection);
-            if !items.iter().any(|item| item.clip.id == anchor) {
-                return Handled::quiet();
-            }
-            self.gesture = Some(Gesture::Move {
-                items,
-                delta: 0,
-                rows: 0,
-                copy: false,
-            });
-        }
-        let Some(Gesture::Move { items, .. }) = &self.gesture else {
-            return Handled::quiet();
-        };
-        let held = items
-            .iter()
-            .find(|item| item.clip.id == anchor)
-            .map_or(0, |item| item.clip.start.0);
-        let meter = project.meter_map().meter_at(Tick(held.clamp(0, MAX_TIME)));
-        let step = ctx
-            .grid
-            .effective(meter.beat().0, meter.bar().0, ctx.viewport.scale);
-        let settings = studio.editor().snap;
-        let target = snap(held + ticks, step, &[], settings, modifiers.shift);
-        let lowest = -items
-            .iter()
-            .map(|item| item.clip.start.0)
-            .min()
-            .unwrap_or(0);
-        let latest = items
-            .iter()
-            .map(|item| item.clip.start.0 + item.clip.length.0)
-            .max()
-            .unwrap_or(0);
-        let delta = (target - held).clamp(lowest, (MAX_TIME - latest).max(lowest));
-        let top = items.iter().map(|item| item.row as i64).min().unwrap_or(0);
-        let bottom = items.iter().map(|item| item.row as i64).max().unwrap_or(0);
-        let tracks = project.tracks().len() as i64;
-        let moved_rows = i64::from(rows).clamp(-top, (tracks - 1 - bottom).max(0));
-        let copy = if ctx.mac {
-            modifiers.alt
-        } else {
-            modifiers.control
-        };
-        let items = items.clone();
-        self.gesture = Some(Gesture::Move {
-            items: items.clone(),
-            delta,
-            rows: moved_rows,
-            copy,
-        });
-        match phase {
-            DragPhase::Begin | DragPhase::Update => Handled::quiet(),
-            DragPhase::Cancel => {
-                self.gesture = None;
-                Handled::quiet()
-            }
-            DragPhase::End => {
-                self.gesture = None;
-                Handled {
-                    applied: self.finish_move(studio, &items, (delta, moved_rows, copy)),
-                    track: None,
-                    menu: None,
-                }
-            }
-        }
-    }
-
-    fn finish_move(
-        &mut self,
-        studio: &mut Studio,
-        items: &[Item],
-        (delta, rows, copy): (i64, i64, bool),
-    ) -> Applied {
-        if delta == 0 && rows == 0 && !copy {
-            return Applied::default();
-        }
-        let tracks = studio.project().tracks();
-        let placed: Option<Vec<(TrackId, i64, &NoteClip)>> = items
-            .iter()
-            .map(|item| {
-                let row = usize::try_from(item.row as i64 + rows).ok()?;
-                let track = tracks.get(row)?.id;
-                Some((track, item.clip.start.0 + delta, &item.clip))
-            })
-            .collect();
-        let Some(placed) = placed else {
-            return Applied::default();
-        };
-        if copy {
-            let commands = copy_commands(&placed);
-            let applied = studio.commit(Command::Batch(commands));
-            if applied.changed {
-                self.selection = created_note_clips(studio.project(), &applied.changes.created);
-            }
-            return applied;
-        }
-        let moves = placed
-            .iter()
-            .zip(items)
-            .map(|((track, start, _), item)| Command::MoveNoteClipTo {
-                id: item.clip.id,
-                track: *track,
-                start: Tick(*start),
-            })
-            .collect();
-        studio.commit(Command::Batch(moves))
-    }
-
     fn trim(
         &mut self,
         studio: &mut Studio,
@@ -384,9 +214,9 @@ impl NoteClips {
                 return Handled::quiet();
             };
             let end = item.clip.start.0 + item.clip.length.0;
-            self.gesture = Some(Gesture::Trim { item, end });
+            self.gesture = Some(Resize { item, end });
         }
-        let Some(Gesture::Trim { item, .. }) = &self.gesture else {
+        let Some(Resize { item, .. }) = &self.gesture else {
             return Handled::quiet();
         };
         let item = item.clone();
@@ -397,7 +227,7 @@ impl NoteClips {
             .effective(meter.beat().0, meter.bar().0, ctx.viewport.scale);
         let settings = studio.editor().snap;
         let end = snap(tick, step, &[], settings, modifiers.shift).clamp(start + 1, MAX_TIME);
-        self.gesture = Some(Gesture::Trim {
+        self.gesture = Some(Resize {
             item: item.clone(),
             end,
         });
@@ -483,8 +313,10 @@ impl NoteClips {
                 return None;
             }
             AppAction::Escape => {
-                self.gesture = None;
-                self.clear();
+                let running = self.gesture.take().is_some() || studio.editor().busy();
+                if !running {
+                    self.clear();
+                }
                 return None;
             }
             _ => {}
@@ -512,8 +344,11 @@ impl NoteClips {
                         .iter()
                         .map(|item| Command::RemoveNoteClip { id: item.clip.id }),
                 );
-                self.selection.clear();
-                Some(studio.commit(Command::Batch(removals)))
+                let applied = studio.commit(Command::Batch(removals));
+                if applied.changed {
+                    self.selection.clear();
+                }
+                Some(applied)
             }
             AppAction::DuplicateSelection => {
                 let audio_end = |clip: &Clip| project.clip_end(clip.id).map(|end| end.0);
