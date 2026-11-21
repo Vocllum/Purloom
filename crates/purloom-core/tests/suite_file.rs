@@ -107,9 +107,9 @@ fn a_missing_renames_key_means_none_and_an_old_reader_is_refused() {
     let cases = [
         (
             "min_reader above this reader",
-            2,
-            2,
-            "UnsupportedVersion { version: 2 }",
+            3,
+            3,
+            "UnsupportedVersion { version: 3 }",
         ),
         (
             "min_reader above version one",

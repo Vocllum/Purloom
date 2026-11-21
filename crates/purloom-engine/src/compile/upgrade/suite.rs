@@ -508,9 +508,22 @@ pub(super) fn upgrade(
             .collect(),
         &mut fresh,
     )?;
+    let positioned_new = def_suite
+        .node_positions
+        .iter()
+        .filter_map(|(template, position)| {
+            let id = *nodes.template_ids.get(&template.0)?;
+            (!nodes.alive.contains(&id)).then_some((id, *position))
+        });
+    let positioned_survivors = before
+        .node_positions
+        .iter()
+        .filter_map(|(id, position)| nodes.alive.contains(id).then_some((*id, *position)));
+    let node_positions = positioned_survivors.chain(positioned_new).collect();
     let inner = Suite {
         name: before.name.clone(),
         nodes: nodes.list,
+        node_positions,
         wires,
         ports: def_suite.ports.clone(),
         exposed,

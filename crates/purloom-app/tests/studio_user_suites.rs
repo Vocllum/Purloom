@@ -9,8 +9,8 @@ use purloom_app::studio::{Request, Studio, StudioEvent, SuiteInsertTarget};
 use purloom_app::{stored_value, AppAction, Applied};
 use purloom_core::{
     load_suite, validate_project, Addr, Binding, ClipId, Command, DeviceId, End, Exposed, IdMode,
-    ModuleKind, NewNote, ParamKey, PortDir, PortDomain, Suite, SuiteInit, SuitePort, Target, Tick,
-    TrackId, TrackMix, SUITE_KIND,
+    ModuleKind, NewNote, NodePosition, ParamKey, PortDir, PortDomain, Suite, SuiteInit, SuitePort,
+    Target, Tick, TrackId, TrackMix, SUITE_KIND,
 };
 use purloom_engine::factory_def;
 use studio_e2e_support::{gestures::ctx, Session};
@@ -304,6 +304,14 @@ fn edited_synth_round_trips_into_two_independent_playable_instances() {
     let original = edited_synth(&mut source.studio, original_track);
     note(&mut source.studio, original_track);
     let expected_audio = render(&mut source);
+    let node = inner(&source.studio, original).nodes[0].id;
+    let position = NodePosition::new(330.5, -96.0).unwrap();
+    assert!(
+        source
+            .studio
+            .set_node_position(original, node, Some(position))
+            .changed
+    );
     let path = source.path("edited.purloom-suite");
     let generation = source.studio.generation();
     let undo = source.studio.history().undo_len();
@@ -372,6 +380,11 @@ fn edited_synth_round_trips_into_two_independent_playable_instances() {
         );
         assert_eq!(value(&reuse.studio, device, "cutoff"), 0.83);
         assert_eq!(value(&reuse.studio, device, "level"), 0.7);
+        let child = inner(&reuse.studio, device).nodes[0].id;
+        assert_eq!(
+            reuse.studio.project().node_position(device, child).unwrap(),
+            Some(position)
+        );
     }
     connect(
         &mut reuse.studio,
@@ -458,4 +471,9 @@ fn edited_synth_round_trips_into_two_independent_playable_instances() {
     .unwrap();
     assert_eq!(reopened.project(), reuse.studio.project());
     assert_eq!(value(&reopened, wrapper, "level"), 0.3);
+    let child = inner(&reopened, nested).nodes[0].id;
+    assert_eq!(
+        reopened.project().node_position(nested, child).unwrap(),
+        Some(position)
+    );
 }

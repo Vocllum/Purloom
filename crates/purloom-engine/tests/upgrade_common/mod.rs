@@ -334,6 +334,7 @@ pub fn v2_def() -> SuiteDef {
             preset(52, "Bright", &[("cutoff", 0.9)]),
         ],
         origin: origin("test.synth", 2),
+        ..Suite::default()
     };
     let renames = vec![
         rename(1, 3, "gain", "level"),

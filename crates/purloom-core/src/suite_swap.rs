@@ -1,7 +1,7 @@
 use crate::suite::{Suite, Wire};
-use crate::{Device, DeviceId, Error, InvariantViolation, Result};
+use crate::{Device, DeviceId, Error, InvariantViolation, NodePosition, Result};
 
-pub(crate) type Removed = (usize, Device, Vec<(usize, Wire)>);
+pub(crate) type Removed = (usize, Device, Option<NodePosition>, Vec<(usize, Wire)>);
 
 fn touches(wire: &Wire, id: DeviceId) -> bool {
     wire.from.node == Some(id) || wire.to.node == Some(id)
@@ -43,6 +43,7 @@ pub(crate) fn swap_node(
     id: DeviceId,
     index: usize,
     node: Option<Device>,
+    position: Option<NodePosition>,
     wires: Vec<(usize, Wire)>,
 ) -> Result<Option<Removed>> {
     let at = suite.nodes.iter().position(|known| known.id == id);
@@ -51,17 +52,18 @@ pub(crate) fn swap_node(
         (Some(_), Some(_)) => Err(Error::DuplicateId { id: id.0 }),
         (Some(at), None) => {
             let node = suite.nodes.remove(at);
+            let position = suite.node_positions.remove(&id);
             let mut taken = Vec::new();
-            let mut position = 0;
+            let mut wire_index = 0;
             suite.wires.retain(|wire| {
                 let hit = touches(wire, id);
                 if hit {
-                    taken.push((position, wire.clone()));
+                    taken.push((wire_index, wire.clone()));
                 }
-                position += 1;
+                wire_index += 1;
                 !hit
             });
-            Ok(Some((at, node, taken)))
+            Ok(Some((at, node, position, taken)))
         }
         (None, Some(node)) => {
             let room = suite.wires.len();
@@ -75,6 +77,9 @@ pub(crate) fn swap_node(
                 ));
             }
             suite.nodes.insert(index, node);
+            if let Some(position) = position {
+                suite.node_positions.insert(id, position);
+            }
             for (at, wire) in wires {
                 suite.wires.insert(at, wire);
             }
@@ -86,10 +91,14 @@ pub(crate) fn swap_node(
 pub(crate) fn put_back_node(suite: &mut Suite, id: DeviceId, old: Option<Removed>) {
     if let Some(at) = suite.nodes.iter().position(|known| known.id == id) {
         suite.nodes.remove(at);
+        suite.node_positions.remove(&id);
         suite.wires.retain(|wire| !touches(wire, id));
     }
-    if let Some((at, node, wires)) = old {
+    if let Some((at, node, position, wires)) = old {
         suite.nodes.insert(at.min(suite.nodes.len()), node);
+        if let Some(position) = position {
+            suite.node_positions.insert(id, position);
+        }
         for (at, wire) in wires {
             suite.wires.insert(at.min(suite.wires.len()), wire);
         }
@@ -163,6 +172,7 @@ mod tests {
     fn a_node_swap_is_atomic_and_putting_the_old_node_back_undoes_it() {
         let original = Suite {
             nodes: vec![plain(1), plain(2), plain(3)],
+            node_positions: [(DeviceId(2), NodePosition::new(12.0, -9.0).unwrap())].into(),
             wires: vec![
                 wire_between(10, 1, 2),
                 wire_between(11, 3, 3),
@@ -173,16 +183,24 @@ mod tests {
         };
         for id in [1, 2, 3].map(DeviceId) {
             let mut work = original.clone();
-            let removed = swap_node(&mut work, id, 0, None, Vec::new()).unwrap();
+            let removed = swap_node(&mut work, id, 0, None, None, Vec::new()).unwrap();
             let without = work.clone();
             assert!(work.nodes.iter().all(|node| node.id != id));
+            assert_eq!(work.node_position(id), None);
             assert!(work.wires.iter().all(|wire| !touches(wire, id)));
             put_back_node(&mut work, id, removed.clone());
             assert_eq!(work, original);
 
-            let (at, node, wires) = removed.unwrap();
+            let (at, node, position, wires) = removed.unwrap();
             let mut again = original.clone();
-            let duplicate = swap_node(&mut again, id, at, Some(node.clone()), wires.clone());
+            let duplicate = swap_node(
+                &mut again,
+                id,
+                at,
+                Some(node.clone()),
+                position,
+                wires.clone(),
+            );
             assert!(matches!(duplicate, Err(Error::DuplicateId { .. })));
             assert_eq!(again, original);
 
@@ -190,12 +208,14 @@ mod tests {
             let far = vec![(99, wires[0].1.clone())];
             for (index, extra) in [(99, wires.clone()), (at, stray), (at, far)] {
                 let mut bad = without.clone();
-                assert!(swap_node(&mut bad, id, index, Some(node.clone()), extra).is_err());
+                assert!(
+                    swap_node(&mut bad, id, index, Some(node.clone()), position, extra).is_err()
+                );
                 assert_eq!(bad, without);
             }
 
             let mut inserted = without.clone();
-            let put = swap_node(&mut inserted, id, at, Some(node), wires).unwrap();
+            let put = swap_node(&mut inserted, id, at, Some(node), position, wires).unwrap();
             assert!(put.is_none());
             assert_eq!(inserted, original);
             put_back_node(&mut inserted, id, None);

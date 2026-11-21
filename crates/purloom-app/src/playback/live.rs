@@ -395,6 +395,16 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
+        if changes.presentation
+            && !changes.global
+            && !changes.transport
+            && changes.params.is_empty()
+            && changes.lanes.is_empty()
+            && changes.notes.is_empty()
+            && changes.tracks.is_empty()
+        {
+            return;
+        }
         self.refresh();
         let previous = publish(&self.published, project);
         let before = self.time.frame_at(self.position);

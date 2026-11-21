@@ -68,8 +68,8 @@ pub use project_file::{
 };
 pub use project_open::{hash_file, open_project, AssetStatus, OpenedProject};
 pub use suite::{
-    Binding, Dangling, DanglingItem, End, Exposed, IdMap, IdMode, Panel, PortDir, PortDomain,
-    Preset, Suite, SuiteInit, SuitePort, SuiteRef, Wire, SUITE_KIND,
+    Binding, Dangling, DanglingItem, End, Exposed, IdMap, IdMode, NodePosition, Panel, PortDir,
+    PortDomain, Preset, Suite, SuiteInit, SuitePort, SuiteRef, Wire, SUITE_KIND,
 };
 pub use suite_file::{load_suite, load_suite_from_str, save_suite, Rename, SuiteDef};
 pub use time::{Meter, MeterMap, RateMap, Tempo, TempoMap, Tick, PPQ};

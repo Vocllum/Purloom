@@ -36,6 +36,7 @@ fn v1() -> Suite {
         panels: vec![panel(10, "Main", &[("knob1", "cutoff")])],
         presets: vec![preset(11, "Init", &[("cutoff", 0.5)])],
         origin: origin("test.synth", 1),
+        ..Suite::default()
     }
 }
 
@@ -135,7 +136,41 @@ fn expected_after(freq: f64) -> Suite {
             preset(26, "Bright", &[("cutoff", 0.9)]),
         ],
         origin: origin("test.synth", 2),
+        ..Suite::default()
     }
+}
+
+#[test]
+fn a_template_upgrade_keeps_surviving_positions_and_rekeys_new_ones() {
+    let (mut project, mut history, owner) = edited_instance();
+    let placed = NodePosition::new(240.5, -20.0).unwrap();
+    let removed = NodePosition::new(830.0, 10.0).unwrap();
+    let fresh = NodePosition::new(610.0, 0.0).unwrap();
+    for (id, position) in [(4, placed), (6, removed)] {
+        history
+            .do_(
+                &mut project,
+                Command::SetNodePosition {
+                    owner,
+                    node: DeviceId(id),
+                    position: Some(position),
+                },
+            )
+            .unwrap();
+    }
+    let mut replacement = v2_def();
+    replacement.suite.0.node_positions = [(DeviceId(2), fresh), (DeviceId(12), fresh)].into();
+    let planned = plan_upgrade_to(&project, owner, &replacement, &registry()).unwrap();
+    history.do_(&mut project, planned.command).unwrap();
+    assert_eq!(
+        suite_of(&project, owner).node_positions,
+        [(DeviceId(4), placed), (DeviceId(21), fresh)].into()
+    );
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(
+        suite_of(&project, owner).node_positions,
+        [(DeviceId(4), placed), (DeviceId(6), removed)].into()
+    );
 }
 
 #[test]

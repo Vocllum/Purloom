@@ -67,6 +67,7 @@ type DeviceFields = (
 type SuiteFields = (
     String,
     Vec<Device>,
+    BTreeMap<DeviceId, NodePosition>,
     Vec<Wire>,
     Vec<SuitePort>,
     Vec<Exposed>,
@@ -95,8 +96,8 @@ fn the_suite_types_have_the_contract_fields() {
         Device { id: DeviceId(1), kind: kind.clone(), module_version: 1, enabled: true, params: BTreeMap::new(), assets: BTreeMap::new(), def: 0, inner: Some(Box::default()) };
     let _: BTreeMap<ParamKey, purloom_core::AssetId> = assets;
     let _: DeviceFields = (id, device_kind, module_version, enabled, params, def, inner);
-    let Suite { name, nodes, wires, ports, exposed, panels, presets, origin } = Suite::default();
-    let _: SuiteFields = (name, nodes, wires, ports, exposed, panels, presets, origin);
+    let Suite { name, nodes, node_positions, wires, ports, exposed, panels, presets, origin } = Suite::default();
+    let _: SuiteFields = (name, nodes, node_positions, wires, ports, exposed, panels, presets, origin);
     let End { node, key: end_key } = End { node: None, key: key.clone() };
     let _: (Option<DeviceId>, ParamKey) = (node, end_key);
     let Wire { id, from, to, amount } = Wire { id: WireId(1), from: End { node: None, key: key.clone() }, to: End { node: Some(DeviceId(2)), key: key.clone() }, amount: 0.5 };

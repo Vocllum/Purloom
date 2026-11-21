@@ -17,7 +17,7 @@ use purloom_app::studio::{Services, Studio};
 use purloom_app::{AppAction as A, Applied, LiveConfig, LivePlayback, LiveStats, PlaybackPort};
 use purloom_app::{PlaybackState, PlaybackStatus};
 use purloom_core::{
-    ChangeSet, Command, LanePoint, LoopRange, Project, Shape, Target, Tick, TrackMix,
+    ChangeSet, Command, LanePoint, LoopRange, NodePosition, Project, Shape, Target, Tick, TrackMix,
 };
 use purloom_engine::ManualClock;
 use purloom_ui::views::{ArrangementAction as Act, ControlPhase as Phase};
@@ -451,6 +451,117 @@ fn a_structural_commit_costs_one_request_and_a_presentation_commit_none() {
     );
     rig.settle();
     assert_eq!(rig.stats(), after);
+}
+
+#[test]
+fn moving_resetting_and_replaying_a_node_position_leave_the_running_plan_alone() {
+    let Fixture {
+        scene,
+        device: owner,
+        ..
+    } = route_support::suite_fixture("studio-node-position");
+    let node = scene
+        .project
+        .device(owner)
+        .unwrap()
+        .inner
+        .as_ref()
+        .unwrap()
+        .nodes[0]
+        .id;
+    let (mut rig, gate) = {
+        let (source, gate) = route_support::gated(scene.dir.clone());
+        gate.open();
+        gate.open();
+        (
+            Rig::with_config(scene, |config| config.source = Some(source)),
+            gate,
+        )
+    };
+    gate.forget_started();
+    rig.play();
+    rig.settle();
+    let before = rig.stats();
+    let before_render = rig.model();
+    let point = Some(NodePosition::new(300.5, -120.0).unwrap());
+    let presentation = ChangeSet {
+        presentation: true,
+        ..ChangeSet::default()
+    };
+
+    assert_eq!(
+        rig.studio.set_node_position(owner, node, None),
+        Applied::default()
+    );
+    assert_eq!(rig.studio.history().undo_len(), 0);
+    assert!(!rig.studio.is_dirty());
+    let moved = rig.studio.set_node_position(owner, node, point);
+    assert!(moved.changed);
+    assert_eq!(moved.changes, presentation);
+    assert_eq!(rig.studio.history().undo_len(), 1);
+    assert!(rig.studio.is_dirty());
+    assert_eq!(
+        rig.studio.set_node_position(owner, node, point),
+        Applied::default()
+    );
+    assert_eq!(rig.studio.history().undo_len(), 1);
+    let edits = rig.studio.edits();
+    let bad = rig.studio.set_node_position(owner, owner, point);
+    assert!(!bad.changed && bad.message.is_some());
+    assert_eq!(rig.studio.edits(), edits);
+    rig.settle();
+    assert_eq!(rig.stats(), before);
+    assert_eq!(rig.model(), before_render);
+
+    let reset = rig.studio.set_node_position(owner, node, None);
+    assert!(reset.changed);
+    assert_eq!(reset.changes, presentation);
+    assert_eq!(rig.studio.history().undo_len(), 2);
+    let replay: [(fn(&mut Studio) -> Applied, _); 4] = [
+        (Studio::undo, point),
+        (Studio::undo, None),
+        (Studio::redo, point),
+        (Studio::redo, None),
+    ];
+    for (edit, expected) in replay {
+        let applied = edit(&mut rig.studio);
+        assert!(applied.changed);
+        assert_eq!(applied.changes, presentation);
+        assert_eq!(
+            rig.studio.project().node_position(owner, node).unwrap(),
+            expected
+        );
+        rig.settle();
+        assert_eq!(rig.stats(), before);
+    }
+
+    assert!(
+        rig.studio
+            .commit(Command::SetDeviceEnabled {
+                id: node,
+                enabled: false
+            })
+            .changed
+    );
+    gate.wait_started();
+    assert!(rig.live.borrow_mut().status().compiling);
+    let pending = rig.stats();
+    assert_eq!(pending.requests, before.requests + 1);
+    assert_eq!(pending.counters.swaps, before.counters.swaps);
+    assert!(rig.studio.set_node_position(owner, node, point).changed);
+    assert!(rig.studio.undo().changed);
+    assert!(rig.studio.redo().changed);
+    assert_eq!(rig.stats(), pending);
+    assert!(rig.live.borrow_mut().status().compiling);
+    gate.open_wide();
+    rig.settle();
+    let after = rig.stats();
+    assert_eq!(after.requests, before.requests + 1);
+    assert_eq!(after.counters.swaps, before.counters.swaps + 1);
+    assert_eq!(after.plan_version, before.plan_version + 1);
+    assert_eq!(after.counters.stale_dropped, before.counters.stale_dropped);
+    assert_eq!(gate.starts(), 0);
+    assert_ne!(rig.model(), before_render);
 }
 
 #[test]

@@ -95,9 +95,7 @@ pub(super) fn expand(
         wires,
         ports,
         exposed,
-        panels: Vec::new(),
-        presets: Vec::new(),
-        origin: None,
+        ..Suite::default()
     };
     Ok(Planned {
         command: Command::ReplaceInstance {

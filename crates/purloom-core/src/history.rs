@@ -85,7 +85,18 @@ impl History {
     }
 
     pub fn do_changes(&mut self, project: &mut Project, command: Command) -> Result<ChangeSet> {
+        Ok(self.commit_changes(project, command)?.unwrap_or_default())
+    }
+
+    pub fn commit_changes(
+        &mut self,
+        project: &mut Project,
+        command: Command,
+    ) -> Result<Option<ChangeSet>> {
         let applied = project.apply(command)?;
+        if !applied.has_steps() {
+            return Ok(None);
+        }
         let mut changes = ChangeSet::default();
         applied.classify(Direction::Redo, &mut changes);
         changes.keep_last_params();
@@ -110,7 +121,7 @@ impl History {
                 bytes: 0,
             });
         }
-        Ok(changes)
+        Ok(Some(changes))
     }
 
     pub fn undo(&mut self, project: &mut Project) -> Result<bool> {

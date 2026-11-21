@@ -9,10 +9,11 @@ use serde_json::Value;
 use crate::dto::{prune_unknown_fields, FileV1};
 use crate::launcher_dto::LAUNCHER_READER_VERSION;
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
-use crate::{tree_cost, Error, InvariantViolation, Project, Result};
+use crate::{tree_cost, Error, InvariantViolation, Project, Result, Suite};
 
 const FORMAT: &str = "purloom-project";
 const SAMPLER_READER_VERSION: u64 = 3;
+pub(crate) const NODE_POSITIONS_READER_VERSION: u64 = 5;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -82,10 +83,17 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    let mut devices = project.tracks().iter().flat_map(|track| &track.devices);
+    if devices
+        .clone()
+        .filter_map(|device| device.inner.as_deref())
+        .any(Suite::has_node_positions)
+    {
+        return NODE_POSITIONS_READER_VERSION;
+    }
     if !project.launcher_slots().is_empty() {
         return LAUNCHER_READER_VERSION;
     }
-    let mut devices = project.tracks().iter().flat_map(|track| &track.devices);
     if devices.clone().any(crate::Device::has_asset_bindings) {
         return SAMPLER_READER_VERSION;
     }

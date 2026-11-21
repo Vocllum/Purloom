@@ -17,6 +17,7 @@ use crate::notes::check_note_lens;
 use crate::notes_dto::{
     build_note_clips, note_clip_dtos, note_dto_len, note_ids, prune_note_clips, NoteClipDto,
 };
+use crate::project_file::NODE_POSITIONS_READER_VERSION;
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
 use crate::validate::{check_ids, validate_entities};
@@ -305,6 +306,16 @@ impl FileV1 {
         within_cap(self.clips.len(), MAX_CLIPS, InvariantViolation::ClipCount)?;
         check_file_limits(&self.tracks)?;
         if !self.launcher_slots.is_empty() && self.min_reader < LAUNCHER_READER_VERSION {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        if self.min_reader < NODE_POSITIONS_READER_VERSION
+            && self
+                .tracks
+                .iter()
+                .flat_map(|track| &track.devices)
+                .filter_map(|device| device.inner.as_deref())
+                .any(SuiteDto::has_node_positions)
+        {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         check_note_lens(
@@ -734,6 +745,7 @@ mod tests {
         top["inner"] = serde_json::json!({
             "name": "S",
             "nodes": [leaf, inner_suite],
+            "node_positions": [{ "node": 3, "x": 20.0, "y": -10.0 }],
             "wires": [{ "id": 10, "from": { "node": 3, "key": "out" }, "to": { "key": "out" }, "amount": 0.5 }],
             "ports": [{ "key": "out", "domain": "audio", "dir": "out", "channels": 2 }],
             "exposed": [{ "key": "level", "name": "Level", "node": 3, "target": "gain" }],
@@ -743,7 +755,7 @@ mod tests {
             "origin": { "kind": "purloom.basic-synth", "version": 1 }
         });
         serde_json::json!({
-            "format": "purloom-project", "version": 2, "min_reader": 2,
+            "format": "purloom-project", "version": 5, "min_reader": 5,
             "preferred_sample_rate": 48_000, "next_id": 100,
             "tempo_map": { "initial_milli_bpm": 120_000, "changes": [] },
             "meter_map": [{ "tick": 0, "numerator": 4, "denominator": 4 }],

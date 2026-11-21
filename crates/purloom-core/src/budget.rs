@@ -8,7 +8,8 @@ use crate::lanes::Lane;
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
-    AssetId, Device, LanePoint, ModuleKind, Note, NoteId, ParamKey, Target, Tempo, Tick, Track,
+    AssetId, Device, DeviceId, LanePoint, ModuleKind, NodePosition, Note, NoteId, ParamKey, Target,
+    Tempo, Tick, Track,
 };
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
@@ -81,6 +82,7 @@ fn suite_bytes(suite: &Suite) -> usize {
         .sum();
     nodes
         + suite.name.len()
+        + suite.node_positions.len() * (size_of::<(DeviceId, NodePosition)>() + MAP_ENTRY_OVERHEAD)
         + suite.wires.iter().map(wire_bytes).sum::<usize>()
         + suite
             .ports
@@ -169,6 +171,7 @@ impl Edit {
             | Self::ResizeNoteClip { .. }
             | Self::RemoveTrack { .. }
             | Self::MoveTrack { .. }
+            | Self::SetNodePosition { .. }
             | Self::SetTrackMix { .. }
             | Self::RemoveAsset { .. }
             | Self::RestoreClip { .. }

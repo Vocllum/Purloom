@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use purloom_core::{
-    open_project, Addr, AssetId, AssetStatus, ClipId, Command, History, Project, TrackId,
+    open_project, Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, History, NodePosition,
+    Project, TrackId,
 };
 use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget, ControlPhase};
@@ -236,6 +237,19 @@ impl Studio {
 
     pub fn commit(&mut self, command: Command) -> Applied {
         self.edit(|editor, project, history| editor.commit(project, history, command))
+    }
+
+    pub fn set_node_position(
+        &mut self,
+        owner: DeviceId,
+        node: DeviceId,
+        position: Option<NodePosition>,
+    ) -> Applied {
+        self.commit(Command::SetNodePosition {
+            owner,
+            node,
+            position,
+        })
     }
 
     pub(crate) fn anchor_on(&mut self, clip: ClipId) {

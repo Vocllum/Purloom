@@ -133,6 +133,7 @@ pub fn synth() -> Suite {
             kind: kind("purloom.basic-synth"),
             version: 1,
         }),
+        ..Suite::default()
     }
 }
 
@@ -296,6 +297,7 @@ pub fn graph_init() -> Suite {
             kind: kind("purloom.basic-synth"),
             version: 1,
         }),
+        ..Suite::default()
     }
 }
 
