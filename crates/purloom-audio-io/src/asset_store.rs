@@ -4,11 +4,14 @@ use std::fs::File;
 use std::io::{self, BufReader, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use purloom_core::{hash_file, Asset};
 
-use crate::{resample_channels, resampled_frames, Error, Pcm, WavReader};
+use crate::stretch::StretchCache;
+use crate::{
+    resample_channels, resampled_frames, Error, Pcm, StretchFailure, StretchMap, WavReader,
+};
 
 pub const DEFAULT_BUDGET_BYTES: u64 = 1 << 30;
 
@@ -69,6 +72,7 @@ pub struct AssetStore {
     entries: BTreeMap<PcmKey, Entry>,
     failures: BTreeMap<FailureKey, AssetFailure>,
     verification_failures: BTreeMap<FailureKey, AssetFailure>,
+    stretches: Mutex<StretchCache>,
 }
 
 impl fmt::Debug for AssetStore {
@@ -93,7 +97,19 @@ impl AssetStore {
             entries: BTreeMap::new(),
             failures: BTreeMap::new(),
             verification_failures: BTreeMap::new(),
+            stretches: Mutex::default(),
         }
+    }
+
+    pub fn stretched_pcm(
+        &self,
+        source: &Arc<Pcm>,
+        map: &StretchMap,
+    ) -> Result<Arc<Pcm>, StretchFailure> {
+        self.stretches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_or_build(source, map)
     }
 
     pub fn ensure(&mut self, asset: &Asset, rate: u32) -> Result<Arc<Pcm>, AssetFailure> {

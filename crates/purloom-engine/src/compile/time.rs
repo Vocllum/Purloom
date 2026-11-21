@@ -31,31 +31,36 @@ pub fn place_clip(
     native_rate: u32,
     available: u64,
 ) -> Result<Placement, DiagnosticKind> {
+    let (pcm_start, frames) = source_slice(clip, view.rate(), native_rate, available)?;
+    let start = view.frame_at(clip.start);
+    if start < 0 || i128::from(start) + i128::from(frames) > i128::from(MAX_PLAN_FRAMES) {
+        return Err(DiagnosticKind::ClipOutOfRange);
+    }
+    Ok(Placement {
+        start,
+        pcm_start,
+        frames,
+    })
+}
+
+pub(super) fn source_slice(
+    clip: &Clip,
+    rate: u32,
+    native_rate: u32,
+    available: u64,
+) -> Result<(u64, u64), DiagnosticKind> {
     if native_rate == 0 {
         return Err(DiagnosticKind::ClipOutOfRange);
     }
     let offset = i128::from(clip.source_offset);
-    let first = nearest_frame(offset, view.rate(), native_rate);
-    let last = nearest_frame(
-        offset + i128::from(clip.source_frames),
-        view.rate(),
-        native_rate,
-    );
+    let first = nearest_frame(offset, rate, native_rate);
+    let last = nearest_frame(offset + i128::from(clip.source_frames), rate, native_rate);
     let frames = last - first;
     if frames <= 0 {
         return Err(DiagnosticKind::ClipTooShort);
     }
-    let start = i128::from(view.frame_at(clip.start));
-    if clip.source_offset < 0
-        || last > i128::from(available)
-        || start < 0
-        || start + frames > i128::from(MAX_PLAN_FRAMES)
-    {
+    if clip.source_offset < 0 || last > i128::from(available) {
         return Err(DiagnosticKind::ClipOutOfRange);
     }
-    Ok(Placement {
-        start: start as i64,
-        pcm_start: first as u64,
-        frames: frames as u64,
-    })
+    Ok((first as u64, frames as u64))
 }

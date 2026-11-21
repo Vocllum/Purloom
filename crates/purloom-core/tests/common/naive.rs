@@ -585,6 +585,10 @@ impl Model {
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::SetNodePosition { .. }
+            | Command::DuplicateAudioClip { .. }
+            | Command::SetClipStretch { .. }
+            | Command::CropStretchedClip { .. }
+            | Command::SplitStretchedClip { .. }
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SetWireAmount { .. }
@@ -1187,6 +1191,10 @@ impl Model {
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
             | Command::SetNodePosition { .. }
+            | Command::DuplicateAudioClip { .. }
+            | Command::SetClipStretch { .. }
+            | Command::CropStretchedClip { .. }
+            | Command::SplitStretchedClip { .. }
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SetWireAmount { .. }

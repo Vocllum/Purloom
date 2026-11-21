@@ -249,12 +249,12 @@ fn a_file_that_needs_a_newer_reader_is_never_overwritten_even_when_every_key_is_
         value["min_reader"] = json!(min_reader);
         serde_json::to_string_pretty(&value).unwrap()
     };
-    for (version, min_reader) in [(6, 6), (6, 1), (2, 6)] {
+    for (version, min_reader) in [(7, 7), (7, 1), (2, 7)] {
         let text = with_versions(version, min_reader);
         fs::write(&path, &text).unwrap();
         let refused = save_atomic(&project, &path).unwrap_err();
         assert!(
-            matches!(refused, Error::FileIsNewer { version: 6 }),
+            matches!(refused, Error::FileIsNewer { version: 7 }),
             "{version} {min_reader}: {refused:?}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);

@@ -97,6 +97,9 @@ impl Drag {
 
     fn end_of(&self, moving: &Moving, start: i64) -> Option<i64> {
         match &moving.body {
+            Body::Audio { clip, .. } if clip.stretch_length.is_some() => {
+                start.checked_add(clip.stretch_length?.0)
+            }
             Body::Audio { clip, rate } => end_at(&self.rates[rate], start, clip.source_frames),
             Body::Note { length } => start.checked_add(*length),
         }
@@ -189,12 +192,10 @@ impl Drag {
             let track = tracks.get(row_of(m, plan))?.id;
             let start = Tick(m.start + plan.delta);
             Some(match (&m.body, plan.copy) {
-                (Body::Audio { clip, .. }, true) => Command::AddClip {
+                (Body::Audio { .. }, true) => Command::DuplicateAudioClip {
+                    id: m.id,
                     track,
-                    asset: clip.asset,
                     start,
-                    source_offset: clip.source_offset,
-                    source_frames: clip.source_frames,
                 },
                 (Body::Audio { .. }, false) => Command::MoveClip {
                     id: m.id,

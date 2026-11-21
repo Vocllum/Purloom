@@ -6,6 +6,7 @@ use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value};
 use crate::notes::{NewNote, Note, NoteClip};
 use crate::replace::Instance;
+use crate::stretch::AudioRange;
 use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
@@ -64,6 +65,24 @@ pub enum Command {
         start: Tick,
         source_offset: i64,
         source_frames: i64,
+    },
+    SetClipStretch {
+        id: ClipId,
+        length: Option<Tick>,
+    },
+    CropStretchedClip {
+        id: ClipId,
+        start: Tick,
+        end: Tick,
+    },
+    SplitStretchedClip {
+        id: ClipId,
+        at: Tick,
+    },
+    DuplicateAudioClip {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
     },
     SetTempoMap {
         tempo_map: TempoMap,
@@ -287,6 +306,10 @@ pub(crate) enum Direction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Edit {
+    SetAudioRange {
+        id: ClipId,
+        range: AudioRange,
+    },
     LauncherSlot {
         slot: LauncherSlot,
         clip: Option<LauncherClip>,
@@ -608,6 +631,10 @@ impl Edit {
                     source_frames: old.source_frames,
                 }
             }
+            Self::SetAudioRange { id, range } => Self::SetAudioRange {
+                id: *id,
+                range: project.replace_audio_range(*id, *range)?,
+            },
             Self::SetTempoMap { tempo_map } => Self::SetTempoMap {
                 tempo_map: project.set_tempo_map(tempo_map.clone())?,
             },
@@ -750,6 +777,18 @@ impl Project {
                 steps: self.duplicate_device(id, track, position, with_lanes)?,
                 key: None,
             }),
+            Command::SplitStretchedClip { id, at } => Ok(Applied {
+                steps: self.split_stretched(id, at)?,
+                key: None,
+            }),
+            Command::SetClipStretch { id, length } => Ok(Applied {
+                steps: self.set_stretch(id, length)?.into_iter().collect(),
+                key: None,
+            }),
+            Command::CropStretchedClip { id, start, end } => Ok(Applied {
+                steps: self.crop_stretched(id, start, end)?.into_iter().collect(),
+                key: None,
+            }),
             Command::SetNodePosition {
                 owner,
                 node,
@@ -870,15 +909,17 @@ impl Project {
                 start,
                 source_offset,
                 source_frames,
-            } => {
-                let id = self.add_clip(track, asset, start, source_offset, source_frames)?;
-                owned_step(
-                    track,
-                    Edit::RestoreClip {
-                        clip: self.clips[&id],
-                    },
-                    Edit::RemoveClip { id },
-                )
+            } => self.insert_audio(Clip {
+                id: ClipId(self.next_id),
+                track,
+                asset,
+                start,
+                source_offset,
+                source_frames,
+                stretch_length: None,
+            })?,
+            Command::DuplicateAudioClip { id, track, start } => {
+                self.duplicate_audio(id, track, start)?
             }
             Command::RemoveClip { id } => {
                 let clip = self.remove_clip(id)?;
@@ -1090,6 +1131,9 @@ impl Project {
             | Command::EditLane { .. }) => self.apply_lane_command(command)?,
             Command::CopyToArranger { .. }
             | Command::DuplicateDevice { .. }
+            | Command::SplitStretchedClip { .. }
+            | Command::SetClipStretch { .. }
+            | Command::CropStretchedClip { .. }
             | Command::SetNodePosition { .. }
             | Command::Batch(_) => {
                 unreachable!("this command is applied directly")

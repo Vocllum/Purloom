@@ -4,6 +4,7 @@ mod import;
 mod pcm;
 mod pyramid;
 mod resample;
+mod stretch;
 mod wav;
 mod wav_writer;
 
@@ -20,5 +21,6 @@ pub use pyramid::{
     build_pyramid, Peak, PyramidBuilder, PyramidError, WaveformPyramid, LEAF_FRAMES,
 };
 pub use resample::{resample_channels, resample_to_rate, resampled_frames};
+pub use stretch::{StretchFailure, StretchMap};
 pub use wav::{SampleFormat, WavReader, WavSpec};
 pub use wav_writer::{encode_wav, Dither, OutputFormat, WavWriter, WriteReport};

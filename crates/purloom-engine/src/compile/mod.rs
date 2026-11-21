@@ -25,6 +25,7 @@ mod graph;
 mod lanes;
 mod overlap;
 mod seam;
+mod stretch;
 mod time;
 mod upgrade;
 
@@ -35,6 +36,7 @@ pub use events::{compile_events, compile_events_within};
 pub use flatten::flatten;
 pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
+use stretch::{Stretch, StretchPass};
 pub use time::{place_clip, Placement};
 pub use upgrade::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
@@ -105,14 +107,35 @@ fn prepare(
     launcher: bool,
 ) -> Result<(), CompileError> {
     check_rate(rate)?;
-    let arranger_assets: BTreeSet<_> = project.clips().values().map(|clip| clip.asset).collect();
+    let mut view = None;
+    let mut usable = |clip: &Clip| {
+        let Some(length) = clip.stretch_length else {
+            return true;
+        };
+        let Some(asset) = project.assets().get(&clip.asset) else {
+            return false;
+        };
+        let view = view.get_or_insert_with(|| {
+            project
+                .tempo_map()
+                .at_rate(rate)
+                .expect("the rate is valid")
+        });
+        Stretch::plan(project.tempo_map(), view, clip, asset, length).is_ok()
+    };
+    let arranger_assets: BTreeSet<_> = project
+        .clips()
+        .values()
+        .filter(|clip| usable(clip))
+        .map(|clip| clip.asset)
+        .collect();
     let launcher_assets: BTreeSet<_> = if launcher {
         project
             .launcher_slots()
             .values()
             .filter_map(|clip| match clip {
-                LauncherClip::Audio(clip) => Some(clip.asset),
-                LauncherClip::Notes(_) => None,
+                LauncherClip::Audio(clip) if usable(clip) => Some(clip.asset),
+                _ => None,
             })
             .collect()
     } else {
@@ -156,7 +179,7 @@ fn collect_device_assets(devices: &[Device], assets: &mut BTreeSet<AssetId>) {
     }
 }
 
-/// A pure function of the project, the store's contents, the registry and the rate; reads no disk.
+/// Compiles a render plan from prepared assets without reading disk.
 pub fn compile(
     project: &Project,
     store: &AssetStore,
@@ -238,7 +261,7 @@ fn compile_limited(
     let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
     for track in project.tracks() {
-        let built = pass.build(track, &mut budget, launcher);
+        let built = pass.build(track, &mut budget);
         if built.heard {
             content_end = content_end.max(built.end);
             tail = tail.max(built.tail);
@@ -249,6 +272,11 @@ fn compile_limited(
         }
         diagnostics.extend(built.diagnostics);
         buses.push(built.bus);
+    }
+    if launcher {
+        for (track, bus) in project.tracks().iter().zip(&mut buses) {
+            bus.launcher = pass.build_launcher(track.id, &mut diagnostics);
+        }
     }
     let mut plan = RenderPlan::empty()
         .with_buses(rate, buses)
@@ -294,7 +322,7 @@ pub fn compile_track(
         .iter()
         .find(|candidate| candidate.id == track)
         .ok_or(CompileError::UnknownTrack(track))?;
-    Ok(pass.build(track, budget, false))
+    Ok(pass.build(track, budget))
 }
 
 struct Pass<'a> {
@@ -337,11 +365,12 @@ impl<'a> Pass<'a> {
                 store,
                 rate,
                 resolved: BTreeMap::new(),
+                stretches: StretchPass::default(),
             },
         })
     }
 
-    fn build(&mut self, track: &Track, budget: &mut Budget, launcher: bool) -> TrackBuild {
+    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
         let mut diagnostics = Vec::new();
         let placed = place_track(
             self.project,
@@ -390,9 +419,6 @@ impl<'a> Pass<'a> {
             None => (bus, None),
         };
         bus.events = events;
-        if launcher {
-            bus.launcher = self.build_launcher(track.id, &mut diagnostics);
-        }
         if bus_lanes.iter().any(Option::is_some) {
             bus = bus.with_lanes(BusLanes {
                 tables: bus_lanes,
@@ -419,22 +445,12 @@ impl<'a> Pass<'a> {
             .map(|(slot, clip)| {
                 let (length, content) = match clip {
                     LauncherClip::Audio(clip) => {
-                        let audio =
-                            self.sources
-                                .resolve(clip.asset, diagnostics)
-                                .and_then(|source| {
-                                    match prepared_clip(&self.view, clip, source, self.edge_fade_ms)
-                                    {
-                                        Ok(audio) => Some(audio),
-                                        Err(kind) => {
-                                            diagnostics.push(Diagnostic::new(
-                                                Subject::Clip(clip.id),
-                                                kind,
-                                            ));
-                                            None
-                                        }
-                                    }
-                                });
+                        let audio = self.sources.plan_clip(
+                            &self.view,
+                            clip,
+                            diagnostics,
+                            self.edge_fade_ms,
+                        );
                         audio.map_or((1, Content::Silent), |audio| {
                             (audio.frames as i64, Content::Audio(audio))
                         })
@@ -513,6 +529,7 @@ struct Sources<'a> {
     store: &'a AssetStore,
     rate: u32,
     resolved: BTreeMap<AssetId, Option<Source<'a>>>,
+    stretches: StretchPass<'a>,
 }
 
 impl<'a> Sources<'a> {
@@ -522,6 +539,64 @@ impl<'a> Sources<'a> {
             .entry(id)
             .or_insert_with(|| load(project, store, rate, id, diagnostics))
             .as_ref()
+    }
+
+    fn plan_clip(
+        &mut self,
+        view: &RateMap,
+        clip: &Clip,
+        diagnostics: &mut Vec<Diagnostic>,
+        edge_fade_ms: f64,
+    ) -> Option<PlanClip> {
+        match self.clip_audio(view, clip, diagnostics) {
+            Ok(audio) => audio.map(|(pcm, slice)| {
+                let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
+                PlanClip {
+                    pcm,
+                    start: slice.start,
+                    pcm_start: slice.pcm_start,
+                    frames: slice.frames,
+                    fade_in: fade,
+                    fade_out: fade,
+                }
+            }),
+            Err(kind) => {
+                diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
+                None
+            }
+        }
+    }
+
+    fn clip_audio(
+        &mut self,
+        view: &RateMap,
+        clip: &Clip,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<Option<(Arc<Pcm>, Placement)>, DiagnosticKind> {
+        let stretch = clip
+            .stretch_length
+            .zip(self.project.assets().get(&clip.asset))
+            .map(|(length, asset)| {
+                Stretch::plan(self.project.tempo_map(), view, clip, asset, length)
+            })
+            .transpose()?;
+        let Some(source) = self.resolve(clip.asset, diagnostics) else {
+            return Ok(None);
+        };
+        let (asset, pcm) = (source.asset, Arc::clone(&source.pcm));
+        let Some(Stretch { mut slice, map }) = stretch else {
+            let slice = place_clip(view, clip, asset.sample_rate, pcm.available_frames())?;
+            return Ok(Some((pcm, slice)));
+        };
+        if map.is_identity() {
+            if slice.pcm_start + slice.frames > pcm.available_frames() {
+                return Err(purloom_audio_io::StretchFailure::InvalidPcm.into());
+            }
+            return Ok(Some((pcm, slice)));
+        }
+        let pcm = self.stretches.audio(self.store, asset, &pcm, map)?;
+        slice.pcm_start = 0;
+        Ok(Some((pcm, slice)))
     }
 }
 
@@ -578,16 +653,16 @@ fn place_track(
         end: 0,
     };
     for clip in &seam::merged_runs(project, track.id) {
-        let Some(source) = sources.resolve(clip.asset, diagnostics) else {
-            continue;
-        };
         let subject = Subject::Clip(clip.id);
-        let audio = match prepared_clip(view, clip, source, edge_fade_ms) {
-            Ok(audio) => audio,
-            Err(kind) => {
-                diagnostics.push(Diagnostic::new(subject, kind));
-                continue;
-            }
+        if clip.stretch_length.is_some() && !layers.has_room(view.frame_at(clip.start)) {
+            diagnostics.push(Diagnostic::new(
+                subject,
+                DiagnosticKind::OverlapDepthExceeded,
+            ));
+            continue;
+        }
+        let Some(audio) = sources.plan_clip(view, clip, diagnostics, edge_fade_ms) else {
+            continue;
         };
         let end = audio.end();
         if !layers.admit(audio.start, end) {
@@ -601,29 +676,6 @@ fn place_track(
         placed.clips.push(audio);
     }
     placed
-}
-
-fn prepared_clip(
-    view: &RateMap,
-    clip: &Clip,
-    source: &Source<'_>,
-    edge_fade_ms: f64,
-) -> Result<PlanClip, DiagnosticKind> {
-    let slice = time::place_clip(
-        view,
-        clip,
-        source.asset.sample_rate,
-        source.pcm.available_frames(),
-    )?;
-    let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
-    Ok(PlanClip {
-        pcm: Arc::clone(&source.pcm),
-        start: slice.start,
-        pcm_start: slice.pcm_start,
-        frames: slice.frames,
-        fade_in: fade,
-        fade_out: fade,
-    })
 }
 
 #[cfg(test)]

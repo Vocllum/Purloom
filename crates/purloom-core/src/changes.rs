@@ -128,7 +128,7 @@ impl Edit {
                 out.tracks.insert(*track);
             }
             Self::RemoveClip { .. } | Self::RemoveDevice { .. } => out.touch(track),
-            Self::TrimClip { .. } | Self::SetDeviceEnabled { .. } => {
+            Self::TrimClip { .. } | Self::SetAudioRange { .. } | Self::SetDeviceEnabled { .. } => {
                 if self != before {
                     out.touch(track);
                 }
@@ -281,6 +281,7 @@ impl Edit {
             | Self::RemoveClip { .. }
             | Self::MoveClip { .. }
             | Self::TrimClip { .. }
+            | Self::SetAudioRange { .. }
             | Self::SetTempoMap { .. }
             | Self::SetMeterMap { .. }
             | Self::SetLoopRange(_)

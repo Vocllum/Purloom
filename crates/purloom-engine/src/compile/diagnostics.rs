@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use purloom_audio_io::AssetFailure;
+use purloom_audio_io::{AssetFailure, StretchFailure};
 use purloom_core::{AssetId, ClipId, DeviceId, TrackId};
 
 use crate::graph::GraphDiag;
@@ -35,6 +35,7 @@ pub enum DiagnosticKind {
     ChannelsDropped,
     ClipTooShort,
     ClipOutOfRange,
+    Stretch(StretchFailure),
     OverlapDepthExceeded,
     UnknownModule,
     UnknownParam(String),
@@ -51,6 +52,7 @@ impl DiagnosticKind {
             Self::AssetUnavailable(_)
             | Self::SampleUnavailable { .. }
             | Self::ClipOutOfRange
+            | Self::Stretch(_)
             | Self::OverlapDepthExceeded
             | Self::UnknownModule
             | Self::TooDeep => Severity::Error,
@@ -88,6 +90,7 @@ impl DiagnosticKind {
             Self::SampleUnavailable { .. } => 12,
             Self::SampleChannelsDropped { .. } => 13,
             Self::UnknownAssetSlot(_) => 14,
+            Self::Stretch(_) => 15,
         }
     }
 }
@@ -131,6 +134,7 @@ impl Ord for DiagnosticKind {
                 (Self::UnknownParam(a), Self::UnknownParam(b))
                 | (Self::UnknownAssetSlot(a), Self::UnknownAssetSlot(b)) => a.cmp(b),
                 (Self::Graph(a), Self::Graph(b)) => format!("{a:?}").cmp(&format!("{b:?}")),
+                (Self::Stretch(a), Self::Stretch(b)) => a.cmp(b),
                 _ => Ordering::Equal,
             })
     }

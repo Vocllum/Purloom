@@ -24,6 +24,7 @@ fn clip(start: i64, offset: i64, frames: i64) -> Clip {
         start: Tick(start),
         source_offset: offset,
         source_frames: frames,
+        stretch_length: None,
     }
 }
 

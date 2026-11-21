@@ -6,7 +6,7 @@ use crate::model::within_cap;
 use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
-pub(crate) const READER_VERSION: u64 = 5;
+pub(crate) const READER_VERSION: u64 = 6;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;
@@ -152,6 +152,7 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
                 start: v0_frames_to_ticks(clip.start),
                 source_offset: clip.src_offset,
                 source_frames: clip.length,
+                stretch_length: None,
             })
             .collect(),
         note_clips: Vec::new(),

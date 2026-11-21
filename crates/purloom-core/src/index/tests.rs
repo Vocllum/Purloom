@@ -35,6 +35,7 @@ fn placed(id: u64, start: i64, end: i64) -> Placed {
             start: Tick(start),
             source_offset: 0,
             source_frames: 1,
+            stretch_length: None,
         },
         end,
     }
