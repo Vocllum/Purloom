@@ -2,8 +2,8 @@ use std::sync::{Arc, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, StreamConfig,
-    StreamInstant, SupportedBufferSize, SupportedStreamConfigRange,
+    BufferSize, ErrorKind, FromSample, InputStreamTimestamp, Sample as _, SampleFormat,
+    SizedSample, StreamConfig, StreamInstant, SupportedBufferSize, SupportedStreamConfigRange,
 };
 use purloom_engine::{
     BufferCaps, BufferChoice, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat,
@@ -217,7 +217,7 @@ where
     move |samples, info| {
         if let (Some(input), Some(clock)) = (lent.get_mut(), clock.get()) {
             input.push(
-                clock.capture_ns(info.timestamp().capture),
+                clock.capture_ns(info.timestamp()),
                 samples,
                 f32::from_sample,
             );
@@ -226,6 +226,7 @@ where
 }
 
 struct InputClock {
+    clock: MonotonicClock,
     stream_now: StreamInstant,
     monotonic_ns: u64,
 }
@@ -237,13 +238,18 @@ impl InputClock {
         let stream_now = stream.now();
         let after = clock.now_ns();
         Self {
+            clock,
             stream_now,
-            monotonic_ns: before + (after - before) / 2,
+            monotonic_ns: before + after.saturating_sub(before) / 2,
         }
     }
 
-    fn capture_ns(&self, capture: StreamInstant) -> u64 {
-        let offset = capture.as_nanos() as i128 - self.stream_now.as_nanos() as i128;
+    fn capture_ns(&self, timestamp: InputStreamTimestamp) -> u64 {
+        // ALSA's null PCM can report zero delay while snd_pcm_readi waits on a file input.
+        if cfg!(not(any(windows, target_os = "macos"))) && timestamp.capture == timestamp.callback {
+            return self.clock.now_ns();
+        }
+        let offset = timestamp.capture.as_nanos() as i128 - self.stream_now.as_nanos() as i128;
         (i128::from(self.monotonic_ns) + offset).clamp(0, i128::from(u64::MAX)) as u64
     }
 }
