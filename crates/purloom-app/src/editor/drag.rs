@@ -1,16 +1,22 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
-use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, TrackId};
+use purloom_core::{Clip, ClipId, Command, Project, RateMap, Tick, TrackId, MAX_TIME};
 use purloom_ui::views::Ghost;
 
 use super::geometry::{end_at, snapped, whole};
 use super::{Input, Preview, Scene};
 
+enum Body {
+    Audio { clip: Clip, rate: u32 },
+    Note { length: i64 },
+}
+
 struct Moving {
-    clip: Clip,
+    id: ClipId,
+    start: i64,
     row: usize,
-    rate: u32,
+    body: Body,
 }
 
 #[derive(Clone, Copy)]
@@ -35,22 +41,42 @@ fn row_of(moving: &Moving, plan: Plan) -> usize {
 impl Drag {
     pub(super) fn begin(
         project: &Project,
-        selected: &BTreeSet<ClipId>,
+        (audio, notes): (&BTreeSet<ClipId>, &BTreeSet<ClipId>),
         anchor: ClipId,
     ) -> Option<Self> {
         let tracks = project.tracks().iter().enumerate();
         let rows: HashMap<TrackId, usize> = tracks.map(|(row, track)| (track.id, row)).collect();
-        let (mut rates, mut moving) = (HashMap::new(), Vec::with_capacity(selected.len()));
-        for id in selected {
-            let clip = *project.clips().get(id)?;
-            let rate = project.assets().get(&clip.asset)?.sample_rate;
-            if let Entry::Vacant(slot) = rates.entry(rate) {
-                slot.insert(project.tempo_map().at_rate(rate).ok()?);
-            }
-            let row = *rows.get(&clip.track)?;
-            moving.push(Moving { clip, row, rate });
+        let mut ids: Vec<ClipId> = audio.iter().chain(notes).copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let (mut rates, mut moving) = (HashMap::new(), Vec::with_capacity(ids.len()));
+        for id in ids {
+            let item = if audio.contains(&id) {
+                let clip = *project.clips().get(&id)?;
+                let rate = project.assets().get(&clip.asset)?.sample_rate;
+                if let Entry::Vacant(slot) = rates.entry(rate) {
+                    slot.insert(project.tempo_map().at_rate(rate).ok()?);
+                }
+                Moving {
+                    id,
+                    start: clip.start.0,
+                    row: *rows.get(&clip.track)?,
+                    body: Body::Audio { clip, rate },
+                }
+            } else {
+                let clip = project.note_clip(id)?;
+                Moving {
+                    id,
+                    start: clip.start.0,
+                    row: *rows.get(&clip.track)?,
+                    body: Body::Note {
+                        length: clip.length.0,
+                    },
+                }
+            };
+            moving.push(item);
         }
-        let found = moving.iter().any(|m| m.clip.id == anchor);
+        let found = moving.iter().any(|m| m.id == anchor);
         found.then(|| Self {
             anchor,
             moving,
@@ -61,28 +87,33 @@ impl Drag {
     }
 
     fn anchor_start(&self) -> i64 {
-        let anchor = self.moving.iter().find(|m| m.clip.id == self.anchor);
-        anchor.map_or(0, |m| m.clip.start.0)
+        let anchor = self.moving.iter().find(|m| m.id == self.anchor);
+        anchor.map_or(0, |m| m.start)
     }
 
     fn is_moving(&self, id: ClipId) -> bool {
-        self.moving.binary_search_by_key(&id, |m| m.clip.id).is_ok()
+        self.moving.binary_search_by_key(&id, |m| m.id).is_ok()
+    }
+
+    fn end_of(&self, moving: &Moving, start: i64) -> Option<i64> {
+        match &moving.body {
+            Body::Audio { clip, rate } => end_at(&self.rates[rate], start, clip.source_frames),
+            Body::Note { length } => start.checked_add(*length),
+        }
     }
 
     fn fits(&self, moving: &Moving, start: i64) -> bool {
-        end_at(&self.rates[&moving.rate], start, moving.clip.source_frames).is_some()
+        (0..=MAX_TIME).contains(&start)
+            && self
+                .end_of(moving, start)
+                .is_some_and(|end| end <= MAX_TIME)
     }
 
     pub(super) fn limit_delta(&self, wanted: i64) -> i64 {
-        let lowest = -self
-            .moving
-            .iter()
-            .map(|m| m.clip.start.0)
-            .min()
-            .unwrap_or(0);
+        let lowest = -self.moving.iter().map(|m| m.start).min().unwrap_or(0);
         let mut delta = wanted;
         for moving in &self.moving {
-            let start = moving.clip.start.0;
+            let start = moving.start;
             if self.fits(moving, start + delta) {
                 continue;
             }
@@ -130,12 +161,11 @@ impl Drag {
     pub(super) fn show(&mut self, scene: &Scene, input: Input) {
         let plan = self.plan(scene, input);
         let ghost = |m: &Moving| {
-            let start = m.clip.start.0 + plan.delta;
-            let end = end_at(&self.rates[&m.rate], start, m.clip.source_frames);
+            let start = m.start + plan.delta;
             Ghost {
                 track: row_of(m, plan),
                 start,
-                end: end.unwrap_or(start),
+                end: self.end_of(m, start).unwrap_or(start),
                 copy: plan.copy,
             }
         };
@@ -157,24 +187,30 @@ impl Drag {
         let tracks = scene.project.tracks();
         let command = |m: &Moving| {
             let track = tracks.get(row_of(m, plan))?.id;
-            let start = Tick(m.clip.start.0 + plan.delta);
-            let clip = m.clip;
-            Some(if plan.copy {
-                let (source_offset, source_frames) = (clip.source_offset, clip.source_frames);
-                let asset = clip.asset;
-                Command::AddClip {
+            let start = Tick(m.start + plan.delta);
+            Some(match (&m.body, plan.copy) {
+                (Body::Audio { clip, .. }, true) => Command::AddClip {
                     track,
-                    asset,
+                    asset: clip.asset,
                     start,
-                    source_offset,
-                    source_frames,
-                }
-            } else {
-                Command::MoveClip {
-                    id: clip.id,
+                    source_offset: clip.source_offset,
+                    source_frames: clip.source_frames,
+                },
+                (Body::Audio { .. }, false) => Command::MoveClip {
+                    id: m.id,
                     track,
                     start,
-                }
+                },
+                (Body::Note { .. }, true) => Command::DuplicateNoteClip {
+                    id: m.id,
+                    track,
+                    start,
+                },
+                (Body::Note { .. }, false) => Command::MoveNoteClipTo {
+                    id: m.id,
+                    track,
+                    start,
+                },
             })
         };
         let commands = self.moving.iter().map(command).collect::<Option<Vec<_>>>();

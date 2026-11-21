@@ -13,6 +13,7 @@ mod selection;
 mod tracks;
 mod trim;
 
+use std::collections::BTreeSet;
 use std::fmt::Display;
 
 use purloom_core::{ChangeSet, ClipId, Command, History, Project, Tick, TrackId, MAX_TIME};
@@ -104,19 +105,26 @@ enum Gesture {
 impl Gesture {
     fn begin(
         project: &Project,
-        (selection, anchor): (&mut Selection, &mut Option<ClipId>),
+        (selection, notes, anchor): (&mut Selection, &mut BTreeSet<ClipId>, &mut Option<ClipId>),
         key: Key,
     ) -> Option<Self> {
         match key {
             Key::Move(clip) => {
-                if !project.clips().contains_key(&clip) {
+                let audio = project.clips().contains_key(&clip);
+                if !audio && project.note_clip(clip).is_none() {
                     return None;
                 }
-                if !selection.clips.contains(&clip) {
-                    selection.replace([clip]);
+                if !selection.clips.contains(&clip) && !notes.contains(&clip) {
+                    if audio {
+                        selection.replace([clip]);
+                        notes.clear();
+                    } else {
+                        selection.clips.clear();
+                        *notes = BTreeSet::from([clip]);
+                    }
                     *anchor = Some(clip);
                 }
-                Drag::begin(project, &selection.clips, clip).map(Self::Move)
+                Drag::begin(project, (&selection.clips, notes), clip).map(Self::Move)
             }
             Key::Trim(clip, edge) => Trim::begin(project, clip, edge).map(Self::Trim),
         }
@@ -264,7 +272,19 @@ impl Editor {
         action: Action,
         ctx: ViewContext,
     ) -> Applied {
+        self.apply_with_note_clips(project, history, action, ctx, &mut BTreeSet::new())
+    }
+
+    pub(crate) fn apply_with_note_clips(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        action: Action,
+        ctx: ViewContext,
+        notes: &mut BTreeSet<ClipId>,
+    ) -> Applied {
         self.prune(project);
+        notes.retain(|id| project.note_clip(*id).is_some());
         let abandoned = self.abandon(project, history, &action);
         let applied = match action {
             Action::ClickClip { .. } | Action::ClickEmpty { .. } | Action::Marquee { .. } => {
@@ -289,7 +309,7 @@ impl Editor {
                 self.gesture(
                     project,
                     history,
-                    &ctx,
+                    (&ctx, notes),
                     (Key::Move(ClipId(clip)), phase, input),
                 )
             }
@@ -309,7 +329,7 @@ impl Editor {
                 self.gesture(
                     project,
                     history,
-                    &ctx,
+                    (&ctx, notes),
                     (Key::Trim(ClipId(clip), edge), phase, input),
                 )
             }
@@ -440,11 +460,11 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        ctx: &ViewContext,
+        (ctx, notes): (&ViewContext, &mut BTreeSet<ClipId>),
         (key, phase, input): (Key, DragPhase, Input),
     ) -> Applied {
         if phase == DragPhase::Begin {
-            let held = (&mut self.selection, &mut self.anchor);
+            let held = (&mut self.selection, &mut *notes, &mut self.anchor);
             self.gesture = Gesture::begin(project, held, key);
         } else if self.gesture.as_ref().map(Gesture::key) != Some(key) {
             return Applied::default();
@@ -465,7 +485,7 @@ impl Editor {
             }
             DragPhase::End => {
                 let (commands, copies) = gesture.commands(&scene, input);
-                self.commit_gesture(project, history, commands, copies)
+                self.commit_gesture(project, history, notes, (commands, copies))
             }
             DragPhase::Cancel => Applied::default(),
         }
@@ -475,18 +495,30 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        commands: Vec<Command>,
-        copies: bool,
+        notes: &mut BTreeSet<ClipId>,
+        (commands, copies): (Vec<Command>, bool),
     ) -> Applied {
         match self.submit(project, history, commands) {
             Ok(done) => {
                 if copies && done.applied.changed {
-                    self.anchor = done.made.last().copied();
-                    self.selection.replace(done.made);
+                    self.adopt_copies(project, notes, &done.applied.changes.created);
                 }
                 done.applied
             }
             Err(refused) => refused,
         }
+    }
+
+    fn adopt_copies(&mut self, project: &Project, notes: &mut BTreeSet<ClipId>, created: &[u64]) {
+        let audio = |id: &ClipId| project.clips().contains_key(id);
+        let phrase = |id: &ClipId| project.note_clip(*id).is_some();
+        let made: Vec<ClipId> = created
+            .iter()
+            .map(|id| ClipId(*id))
+            .filter(|id| audio(id) || phrase(id))
+            .collect();
+        self.anchor = made.last().copied();
+        self.selection.replace(made.iter().copied().filter(audio));
+        *notes = made.into_iter().filter(phrase).collect();
     }
 }

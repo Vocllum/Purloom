@@ -626,7 +626,8 @@ impl Workbench {
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
-        let applied = self.studio.apply(action, ctx);
+        let notes = &mut self.note_clips.selection;
+        let applied = self.studio.apply_with_note_clips(action, ctx, notes);
         self.settled(applied)
     }
 
