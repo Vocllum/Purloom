@@ -76,6 +76,7 @@ pub struct PlaybackClock {
     pub sample_rate: u32,
     pub rebuilds: u64,
     pub xruns: u64,
+    pub start_anchor: Option<purloom_engine::OutputAnchor>,
     pub anchor: Option<purloom_engine::OutputAnchor>,
 }
 

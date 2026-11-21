@@ -15,6 +15,8 @@ pub struct OutputAnchor {
 #[derive(Debug, Default)]
 pub(crate) struct OutputClock {
     version: AtomicU64,
+    start_frame: AtomicI64,
+    start_ns: AtomicU64,
     frame: AtomicI64,
     time_ns: AtomicU64,
     ready: AtomicBool,
@@ -27,19 +29,29 @@ impl OutputClock {
             return;
         };
         self.version.fetch_add(1, Ordering::SeqCst);
+        if !self.ready.load(Ordering::SeqCst) {
+            self.start_frame.store(anchor.frame, Ordering::SeqCst);
+            self.start_ns.store(anchor.time_ns, Ordering::SeqCst);
+        }
         self.frame.store(anchor.frame, Ordering::SeqCst);
         self.time_ns.store(anchor.time_ns, Ordering::SeqCst);
         self.ready.store(true, Ordering::SeqCst);
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn read(&self) -> Option<OutputAnchor> {
+    fn read(&self) -> Option<(OutputAnchor, OutputAnchor)> {
         let before = self.version.load(Ordering::SeqCst);
         let ready = self.ready.load(Ordering::SeqCst);
-        let frame = self.frame.load(Ordering::SeqCst);
-        let time_ns = self.time_ns.load(Ordering::SeqCst);
+        let start = OutputAnchor {
+            frame: self.start_frame.load(Ordering::SeqCst),
+            time_ns: self.start_ns.load(Ordering::SeqCst),
+        };
+        let latest = OutputAnchor {
+            frame: self.frame.load(Ordering::SeqCst),
+            time_ns: self.time_ns.load(Ordering::SeqCst),
+        };
         let after = self.version.load(Ordering::SeqCst);
-        (ready && before == after && before % 2 == 0).then_some(OutputAnchor { frame, time_ns })
+        (ready && before == after && before % 2 == 0).then_some((start, latest))
     }
 }
 
@@ -86,6 +98,11 @@ impl Telemetry {
     }
 
     pub fn output_anchor(&self) -> Option<OutputAnchor> {
+        self.output_anchors().map(|(_, latest)| latest)
+    }
+
+    /// The first and latest anchors of the current uninterrupted output run.
+    pub fn output_anchors(&self) -> Option<(OutputAnchor, OutputAnchor)> {
         (self.state() == HostState::Running)
             .then(|| self.output_clock.read())
             .flatten()

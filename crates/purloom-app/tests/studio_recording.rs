@@ -314,6 +314,26 @@ fn keeps_selected_channels_native_frames_and_output_clock_placement_through_save
 }
 
 #[test]
+fn a_late_poll_and_output_callback_preserve_recording_placement_from_stop() {
+    let mut rig = Rig::new();
+    rig.start(InputChannels::Mono(0));
+    rig.clock.set(FIRST + 30 * MS);
+    rig.output.render(480).unwrap();
+    rig.input(FIRST + 5 * MS, &[0.25; 441 * 4]);
+    rig.poll();
+    let status = rig.studio.recording_status().unwrap();
+    assert_eq!(
+        (status.start, status.frames),
+        (Some(Tick(MARKER.0 + 9)), 441)
+    );
+
+    rig.studio.stop_recording().unwrap();
+    rig.input(FIRST + 30 * MS, &[0.75; 4]);
+    let take = rig.result().unwrap();
+    assert_eq!((take.start, take.frames), (Tick(MARKER.0 + 9), 441));
+}
+
+#[test]
 fn starts_while_playing_at_first_input_and_keeps_the_track_id_through_edits() {
     let mut rig = Rig::new();
     rig.studio.set_play_start(MARKER.0 as f64);

@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use purloom_audio_io::DEFAULT_BUDGET_BYTES;
+
 use super::lifecycle::BUSY;
 use super::{refused, Studio, StudioEvent};
 use crate::editor::Applied;
@@ -19,6 +21,14 @@ fn event_of(end: ExportEnd) -> StudioEvent {
 
 impl Studio {
     pub fn start_export(&mut self, request: ExportRequest) -> Applied {
+        self.start_export_with_asset_budget(request, DEFAULT_BUDGET_BYTES)
+    }
+
+    pub fn start_export_with_asset_budget(
+        &mut self,
+        request: ExportRequest,
+        asset_budget_bytes: u64,
+    ) -> Applied {
         let Some(file) = self
             .folder
             .as_deref()
@@ -28,7 +38,7 @@ impl Studio {
             return refused();
         };
         Applied {
-            message: self.launch_export(file, request).err(),
+            message: self.launch_export(file, request, asset_budget_bytes).err(),
             ..Applied::default()
         }
     }
@@ -43,7 +53,12 @@ impl Studio {
         self.export.as_ref().map(ExportJob::progress)
     }
 
-    fn launch_export(&mut self, file: PathBuf, request: ExportRequest) -> Result<(), String> {
+    fn launch_export(
+        &mut self,
+        file: PathBuf,
+        request: ExportRequest,
+        asset_budget_bytes: u64,
+    ) -> Result<(), String> {
         if self.export.is_some() {
             return Err(RUNNING.to_owned());
         }
@@ -51,7 +66,13 @@ impl Studio {
             return Err(BUSY.to_owned());
         }
         let wake = Arc::clone(&self.exec.wake);
-        let job = ExportJob::start(self.project.snapshot(), file, request, wake)?;
+        let job = ExportJob::start_with_asset_budget(
+            self.project.snapshot(),
+            file,
+            request,
+            wake,
+            asset_budget_bytes,
+        )?;
         self.export = Some(job);
         Ok(())
     }

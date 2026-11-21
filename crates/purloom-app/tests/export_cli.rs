@@ -279,6 +279,7 @@ fn options_may_come_before_between_and_after_the_paths() {
         rate: ExportRate::Hz(88_200),
         format: OutputFormat::Float32,
         dither: Some(Dither::Tpdf),
+        asset_budget_bytes: 65536,
         allow_unavailable: true,
     };
     for order in [
@@ -290,6 +291,8 @@ fn options_may_come_before_between_and_after_the_paths() {
             "--dither",
             "tpdf",
             "--allow-unavailable",
+            "--budget",
+            "65536",
             "p.purloom",
             "o.wav",
         ][..],
@@ -297,6 +300,8 @@ fn options_may_come_before_between_and_after_the_paths() {
             "p.purloom",
             "--rate",
             "88200",
+            "--budget",
+            "65536",
             "o.wav",
             "--format",
             "f32",
@@ -314,6 +319,8 @@ fn options_may_come_before_between_and_after_the_paths() {
             "f32",
             "--rate",
             "88200",
+            "--budget",
+            "65536",
         ][..],
     ] {
         assert_eq!(parsed(order).unwrap(), expected, "{order:?}");
@@ -327,6 +334,7 @@ fn options_may_come_before_between_and_after_the_paths() {
             rate: ExportRate::Current,
             format: OutputFormat::Pcm24,
             dither: None,
+            asset_budget_bytes: DEFAULT_BUDGET_BYTES,
             allow_unavailable: false,
         }
     );
@@ -359,6 +367,15 @@ fn bad_arguments_are_usage_errors_that_create_nothing() {
         (vec![project, output, "--format", "8"], "16, 24 or f32"),
         (vec![project, output, "--format"], "--format needs a value"),
         (vec![project, output, "--dither", "rpdf"], "none or tpdf"),
+        (vec![project, output, "--budget"], "--budget needs a value"),
+        (
+            vec![project, output, "--budget", "-1"],
+            "nonnegative whole number",
+        ),
+        (
+            vec![project, output, "--budget", "1", "--budget", "2"],
+            "given twice",
+        ),
         (vec![project, output, "--bogus"], "unknown option --bogus"),
     ];
     for (args, message) in cases {
@@ -424,6 +441,53 @@ fn an_unwritable_destination_fails_without_leaving_a_temporary_file() {
         ["media", "out.wav", "song.purloom", "sources"]
     );
     assert!(in_the_way.is_dir());
+}
+
+#[test]
+fn an_audible_asset_budget_failure_preserves_the_output_until_explicitly_allowed() {
+    let mut scene = Scene::new("budget");
+    let (first, _) = scene.wav("first.wav", 1, 2_400, 2, 48_000);
+    let (second, second_path) = scene.wav("second.wav", 2, 2_400, 2, 48_000);
+    let track = scene.track();
+    scene.clip(track, first, 0, 2_400);
+    scene.clip(track, second, 960, 2_400);
+    let project = scene.save();
+    let output = scene.path("out.wav");
+    fs::write(&output, b"previous mix").unwrap();
+    let args = [text(&project), text(&output), "--budget", "19200"];
+
+    let (code, stdout, stderr) = cli(&args);
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("the export asset budget is too small"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&second_path) && stderr.contains("19200"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"previous mix");
+    assert_eq!(
+        scene.names(),
+        ["media", "out.wav", "song.purloom", "sources"]
+    );
+
+    let (code, stdout, stderr) = cli(&[args.as_slice(), &["--allow-unavailable"]].concat());
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert!(
+        stdout.contains(&second_path) && stdout.contains("19200"),
+        "{stdout}"
+    );
+    let partial = fs::read(&output).unwrap();
+    assert_eq!(WavReader::new(&partial[..]).unwrap().spec().frames, 2_400);
+
+    let (code, _, stderr) = cli(&[text(&project), text(&output), "--budget", "38400"]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        scene.library_bytes(ExportSettings::default())
+    );
 }
 
 #[test]

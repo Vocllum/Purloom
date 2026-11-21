@@ -375,15 +375,17 @@ impl Session {
             .host
             .as_ref()
             .filter(|_| self.state == SessionState::Running)?;
+        let anchors = host
+            .telemetry
+            .output_anchors()
+            .filter(|_| !host.control.seek_unapplied());
         Some(crate::playback::PlaybackClock {
             now_ns: self.clock.now_ns(),
             sample_rate: host.choice.rate,
             rebuilds: self.counters.rebuilds,
             xruns: self.counters.driver_xruns,
-            anchor: host
-                .telemetry
-                .output_anchor()
-                .filter(|_| !host.control.seek_unapplied()),
+            start_anchor: anchors.map(|(start, _)| start),
+            anchor: anchors.map(|(_, latest)| latest),
         })
     }
 

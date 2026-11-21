@@ -72,6 +72,34 @@ fn an_export_runs_in_the_background_and_ends_with_one_event_equal_to_a_direct_ru
 }
 
 #[test]
+fn a_studio_export_with_a_smaller_asset_budget_keeps_the_existing_file() {
+    let mut rig = Rig::quick("budget");
+    let request = rig.request("mix.wav");
+    let output = request.output.clone();
+    fs::write(&output, b"previous mix").unwrap();
+
+    let applied = rig.studio.start_export_with_asset_budget(request, 0);
+    assert!(applied.message.is_none(), "{applied:?}");
+    let events = rig.settle();
+    let [StudioEvent::ExportFailed(lines)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!(
+        lines.iter().any(|line| line.contains("0-byte asset cache")),
+        "{lines:?}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"previous mix");
+    assert!(rig.stray().is_empty());
+
+    rig.start("mix.wav");
+    assert!(matches!(
+        rig.settle().as_slice(),
+        [StudioEvent::ExportFinished(_)]
+    ));
+    assert_ne!(fs::read(&output).unwrap(), b"previous mix");
+}
+
+#[test]
 fn a_second_start_while_one_runs_is_refused_and_leaves_the_first_alone() {
     let mut rig = Rig::new("second", Some(1));
     let first = rig.start("first.wav");

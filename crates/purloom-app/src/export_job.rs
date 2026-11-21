@@ -3,18 +3,25 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use purloom_audio_io::{Dither, OutputFormat};
+use purloom_audio_io::{Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
 use purloom_engine::{ExportRate, ExportSettings};
 
 use crate::export::{
-    absolute, begin, describe, run_export, settings_for, Failure, Gauge, Pace, PendingFile,
-    Rendered,
+    absolute, begin, describe, run_export, settings_for, ExportAssets, Failure, Gauge, Pace,
+    PendingFile, Rendered,
 };
 use crate::lifecycle::{project_folder, run_guarded};
 
-type Run =
-    fn(&Project, &Path, u32, &ExportSettings, PendingFile, Pace<'_>) -> Result<Rendered, Failure>;
+type Run = fn(
+    &Project,
+    &Path,
+    u32,
+    &ExportSettings,
+    ExportAssets,
+    PendingFile,
+    Pace<'_>,
+) -> Result<Rendered, Failure>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportRequest {
@@ -69,7 +76,24 @@ impl ExportJob {
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        Self::launch(project, project_file, request, wake, run_export)
+        Self::start_with_asset_budget(project, project_file, request, wake, DEFAULT_BUDGET_BYTES)
+    }
+
+    pub(crate) fn start_with_asset_budget(
+        project: Project,
+        project_file: PathBuf,
+        request: ExportRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        asset_budget_bytes: u64,
+    ) -> Result<Self, String> {
+        Self::launch(
+            project,
+            project_file,
+            request,
+            wake,
+            asset_budget_bytes,
+            run_export,
+        )
     }
 
     fn launch(
@@ -77,6 +101,7 @@ impl ExportJob {
         project_file: PathBuf,
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
+        asset_budget_bytes: u64,
         run: Run,
     ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
@@ -93,7 +118,15 @@ impl ExportJob {
                     gauge: &worker_gauge,
                     wake: wake.as_ref(),
                 };
-                let end = render(&project, &project_file, &request, pending, pace, run);
+                let end = render(
+                    &project,
+                    &project_file,
+                    &request,
+                    asset_budget_bytes,
+                    pending,
+                    pace,
+                    run,
+                );
                 if sender.send(end).is_ok() {
                     pace.ring();
                 }
@@ -149,18 +182,24 @@ fn render(
     project: &Project,
     project_file: &Path,
     request: &ExportRequest,
+    asset_budget_bytes: u64,
     pending: PendingFile,
     pace: Pace<'_>,
     run: Run,
 ) -> ExportEnd {
     let settings = settings_for(request.rate, request.format, request.dither);
     let media_root = project_folder(project_file);
+    let assets = ExportAssets {
+        budget_bytes: asset_budget_bytes,
+        allow_unavailable: false,
+    };
     end_of(run_guarded(|| {
         Ok(run(
             project,
             media_root,
             request.engine_rate,
             &settings,
+            assets,
             pending,
             pace,
         )
@@ -255,6 +294,7 @@ mod tests {
         _: &Path,
         _: u32,
         _: &ExportSettings,
+        _: ExportAssets,
         pending: PendingFile,
         _: Pace<'_>,
     ) -> Result<Rendered, Failure> {
@@ -267,10 +307,19 @@ mod tests {
         media_root: &Path,
         engine_rate: u32,
         settings: &ExportSettings,
+        assets: ExportAssets,
         pending: PendingFile,
         pace: Pace<'_>,
     ) -> Result<Rendered, Failure> {
-        let rendered = run_export(project, media_root, engine_rate, settings, pending, pace);
+        let rendered = run_export(
+            project,
+            media_root,
+            engine_rate,
+            settings,
+            assets,
+            pending,
+            pace,
+        );
         pace.gauge.cancel();
         rendered
     }
@@ -288,6 +337,7 @@ mod tests {
             &project,
             &file,
             &request,
+            DEFAULT_BUDGET_BYTES,
             pending,
             quiet(&gauge),
             run_export,
@@ -305,7 +355,15 @@ mod tests {
         let pending = begin(&request.output, &file, &project).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
         let gauge = Gauge::default();
-        let end = render(&project, &file, &request, pending, quiet(&gauge), exploding);
+        let end = render(
+            &project,
+            &file,
+            &request,
+            DEFAULT_BUDGET_BYTES,
+            pending,
+            quiet(&gauge),
+            exploding,
+        );
         let message = "internal error: render exploded".to_owned();
         assert_eq!(end, ExportEnd::Failed(vec![message]));
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
@@ -324,6 +382,7 @@ mod tests {
             &project,
             &file,
             &request,
+            DEFAULT_BUDGET_BYTES,
             pending,
             pace,
             cancelled_after_the_commit,
@@ -357,6 +416,7 @@ mod tests {
             file.clone(),
             request,
             Arc::clone(&wake),
+            DEFAULT_BUDGET_BYTES,
             exploding,
         )
         .unwrap();
@@ -370,7 +430,15 @@ mod tests {
         assert!(!dir.0.join("out.wav").exists());
 
         let (snapshot, request) = (project.snapshot(), request_in(&dir));
-        let mut second = ExportJob::launch(snapshot, file, request, wake, run_export).unwrap();
+        let mut second = ExportJob::launch(
+            snapshot,
+            file,
+            request,
+            wake,
+            DEFAULT_BUDGET_BYTES,
+            run_export,
+        )
+        .unwrap();
         let end = wait_for_the_end(&mut second, &wakes);
         assert!(matches!(end, ExportEnd::Finished(_)), "{end:?}");
         assert!(dir.0.join("out.wav").is_file());
@@ -385,6 +453,7 @@ mod tests {
             media_root: &Path,
             _: u32,
             _: &ExportSettings,
+            _: ExportAssets,
             _: PendingFile,
             _: Pace<'_>,
         ) -> Result<Rendered, Failure> {
@@ -395,7 +464,15 @@ mod tests {
         let dir = scratch("pinned");
         let (wake, wakes) = waking();
         let file = PathBuf::from("pinned-media-folder/song.purloom");
-        let mut job = ExportJob::launch(Project::new(), file, request_in(&dir), wake, spy).unwrap();
+        let mut job = ExportJob::launch(
+            Project::new(),
+            file,
+            request_in(&dir),
+            wake,
+            DEFAULT_BUDGET_BYTES,
+            spy,
+        )
+        .unwrap();
         let end = wait_for_the_end(&mut job, &wakes);
         assert_eq!(end, ExportEnd::Failed(vec!["spied".to_owned()]));
         let expected = std::env::current_dir().unwrap().join("pinned-media-folder");

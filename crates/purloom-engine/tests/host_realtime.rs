@@ -955,7 +955,7 @@ fn output_clock_publishes_playback_time_for_the_frame_after_the_block() {
 
     let clock = Arc::new(ManualClock::new(20_000_000));
     let config = PumpConfig::new(DeviceFormat::F32, 2);
-    let (mut engine, mut pump) = pump_on(common::plan(Vec::new()), config, clock);
+    let (mut engine, mut pump) = pump_on(common::plan(Vec::new()), config, clock.clone());
     let telemetry = pump.telemetry();
     let mut out = [0.0_f32; 96];
     assert_eq!(telemetry.output_anchor(), None);
@@ -965,14 +965,30 @@ fn output_clock_publishes_playback_time_for_the_frame_after_the_block() {
         heap_events_during(|| pump.render_with_output_delay(&mut out, 3_000_000)),
         0
     );
-    assert_eq!(
-        telemetry.output_anchor(),
-        Some(OutputAnchor {
-            frame: 1008,
-            time_ns: 24_000_000
-        })
-    );
+    let first = OutputAnchor {
+        frame: 1008,
+        time_ns: 24_000_000,
+    };
+    assert_eq!(telemetry.output_anchors(), Some((first, first)));
+    clock.set(50_000_000);
+    pump.render(&mut out);
+    let latest = OutputAnchor {
+        frame: 1056,
+        time_ns: 51_000_000,
+    };
+    assert_eq!(telemetry.output_anchors(), Some((first, latest)));
+    assert_eq!(telemetry.output_anchor(), Some(latest));
     engine.stop().unwrap();
     pump.render(&mut out);
-    assert_eq!(telemetry.output_anchor(), None);
+    assert_eq!(telemetry.output_anchors(), None);
+
+    engine.seek(1920).unwrap();
+    engine.play().unwrap();
+    clock.set(60_000_000);
+    pump.render(&mut out);
+    let restarted = OutputAnchor {
+        frame: 1968,
+        time_ns: 61_000_000,
+    };
+    assert_eq!(telemetry.output_anchors(), Some((restarted, restarted)));
 }

@@ -158,6 +158,7 @@ struct Active {
     marker: Option<Tick>,
     skip: u64,
     stop_at: Option<u64>,
+    start_anchor: Option<OutputAnchor>,
     last_anchor: Option<OutputAnchor>,
 }
 
@@ -261,6 +262,7 @@ impl Studio {
             marker,
             skip: 0,
             stop_at: None,
+            start_anchor: None,
             last_anchor: None,
         }));
         self.recorder.take = Some(Take {
@@ -523,8 +525,11 @@ impl Active {
     ) -> Result<(), RecordingError> {
         if self.stop_at.is_none() {
             self.last_anchor = clock.anchor.or(self.last_anchor);
+            if self.marker.is_some() {
+                self.start_anchor = self.start_anchor.or(clock.start_anchor);
+            }
         }
-        let Some(anchor) = self.last_anchor else {
+        let Some(anchor) = self.start_anchor.or(self.last_anchor) else {
             return Ok(());
         };
         if status.start.is_some() {

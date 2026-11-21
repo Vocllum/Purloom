@@ -40,7 +40,7 @@ impl fmt::Display for AssetFailure {
             ),
             Self::TooLarge { needed, budget } => write!(
                 formatter,
-                "the decoded audio needs {needed} bytes but the budget is {budget} bytes"
+                "cannot fit {needed} decoded audio bytes in the {budget}-byte asset cache"
             ),
             Self::NotLoaded => write!(formatter, "the audio has not been loaded"),
         }

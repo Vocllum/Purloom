@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, StreamConfig,
-    SupportedBufferSize, SupportedStreamConfigRange,
+    StreamInstant, SupportedBufferSize, SupportedStreamConfigRange,
 };
 use purloom_engine::{
     BufferCaps, BufferChoice, CapRange, CaptureInput, Choice, Clock, DeviceCaps, DeviceFormat,
@@ -139,7 +139,7 @@ fn start(
             device.build_output_stream::<i16, _, _>(config, render(lent), on_error, None)
         }
     };
-    play(built)
+    play(built.map_err(|error| backend_error(&error))?)
 }
 
 fn start_input(
@@ -151,18 +151,30 @@ fn start_input(
     let config = stream_config(choice);
     let sink = Arc::clone(events);
     let on_error = move |error: cpal::Error| sink(event_for(error.kind()));
+    let clock = Arc::new(OnceLock::new());
     let built = match choice.format {
-        DeviceFormat::F32 => {
-            device.build_input_stream::<f32, _, _>(config, capture(lent), on_error, None)
-        }
-        DeviceFormat::I32 => {
-            device.build_input_stream::<i32, _, _>(config, capture(lent), on_error, None)
-        }
-        DeviceFormat::I16 => {
-            device.build_input_stream::<i16, _, _>(config, capture(lent), on_error, None)
-        }
+        DeviceFormat::F32 => device.build_input_stream::<f32, _, _>(
+            config,
+            capture(lent, Arc::clone(&clock)),
+            on_error,
+            None,
+        ),
+        DeviceFormat::I32 => device.build_input_stream::<i32, _, _>(
+            config,
+            capture(lent, Arc::clone(&clock)),
+            on_error,
+            None,
+        ),
+        DeviceFormat::I16 => device.build_input_stream::<i16, _, _>(
+            config,
+            capture(lent, Arc::clone(&clock)),
+            on_error,
+            None,
+        ),
     };
-    play(built)
+    let stream = built.map_err(|error| backend_error(&error))?;
+    clock.get_or_init(|| InputClock::measure(&stream));
+    play(stream)
 }
 
 fn stream_config(choice: &Choice) -> StreamConfig {
@@ -176,8 +188,7 @@ fn stream_config(choice: &Choice) -> StreamConfig {
     }
 }
 
-fn play(built: Result<cpal::Stream, cpal::Error>) -> Result<cpal::Stream, BackendError> {
-    let stream = built.map_err(|error| backend_error(&error))?;
+fn play(stream: cpal::Stream) -> Result<cpal::Stream, BackendError> {
     stream.play().map_err(|error| backend_error(&error))?;
     Ok(stream)
 }
@@ -197,22 +208,43 @@ fn render<T: DeviceSample + SizedSample + Send + 'static>(
 
 fn capture<T: SizedSample + Send + 'static>(
     mut lent: Lent<CaptureInput>,
+    clock: Arc<OnceLock<InputClock>>,
 ) -> impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static
 where
     f32: FromSample<T>,
 {
-    let clock = MonotonicClock::new();
-    // Real-time: the timestamp uses the playback clock origin; samples go only to the bounded queue.
+    // Real-time: read the preinitialized clock mapping without blocking and push to the bounded queue.
     move |samples, info| {
-        let now = clock.now_ns();
-        let stamp = info.timestamp();
-        if let Some(input) = lent.get_mut() {
+        if let (Some(input), Some(clock)) = (lent.get_mut(), clock.get()) {
             input.push(
-                now.saturating_sub(nanos(stamp.callback - stamp.capture)),
+                clock.capture_ns(info.timestamp().capture),
                 samples,
                 f32::from_sample,
             );
         }
+    }
+}
+
+struct InputClock {
+    stream_now: StreamInstant,
+    monotonic_ns: u64,
+}
+
+impl InputClock {
+    fn measure(stream: &cpal::Stream) -> Self {
+        let clock = MonotonicClock::new();
+        let before = clock.now_ns();
+        let stream_now = stream.now();
+        let after = clock.now_ns();
+        Self {
+            stream_now,
+            monotonic_ns: before + (after - before) / 2,
+        }
+    }
+
+    fn capture_ns(&self, capture: StreamInstant) -> u64 {
+        let offset = capture.as_nanos() as i128 - self.stream_now.as_nanos() as i128;
+        (i128::from(self.monotonic_ns) + offset).clamp(0, i128::from(u64::MAX)) as u64
     }
 }
 

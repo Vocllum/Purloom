@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use purloom_audio_io::{AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
+use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{open_project, Project};
 use purloom_engine::{
     audible_errors, compile, export_project, prepare_assets, Diagnostic, DiagnosticKind,
@@ -15,7 +15,7 @@ use purloom_engine::{
 
 use crate::lifecycle::project_folder;
 
-pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--allow-unavailable]";
+pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--budget BYTES] [--allow-unavailable]";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportArgs {
@@ -24,6 +24,7 @@ pub struct ExportArgs {
     pub rate: ExportRate,
     pub format: OutputFormat,
     pub dither: Option<Dither>,
+    pub asset_budget_bytes: u64,
     pub allow_unavailable: bool,
 }
 
@@ -32,19 +33,21 @@ pub fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
     let mut rate = None;
     let mut format = None;
     let mut dither = None;
+    let mut budget = None;
     let mut allow_unavailable = false;
     let mut tokens = args.iter();
     while let Some(token) = tokens.next() {
         match token.as_str() {
             "--allow-unavailable" => allow_unavailable = true,
-            "--rate" | "--format" | "--dither" => {
+            "--rate" | "--format" | "--dither" | "--budget" => {
                 let value = tokens
                     .next()
                     .ok_or_else(|| format!("{token} needs a value"))?;
                 let taken = match token.as_str() {
                     "--rate" => rate.replace(parse_rate(value)?).is_some(),
                     "--format" => format.replace(parse_format(value)?).is_some(),
-                    _ => dither.replace(parse_dither(value)?).is_some(),
+                    "--dither" => dither.replace(parse_dither(value)?).is_some(),
+                    _ => budget.replace(parse_budget(value)?).is_some(),
                 };
                 if taken {
                     return Err(format!("{token} is given twice"));
@@ -63,6 +66,7 @@ pub fn parse_export_args(args: &[String]) -> Result<ExportArgs, String> {
         rate: rate.map_or(ExportRate::Current, ExportRate::Hz),
         format: format.unwrap_or(ExportSettings::default().format),
         dither,
+        asset_budget_bytes: budget.unwrap_or(DEFAULT_BUDGET_BYTES),
         allow_unavailable,
     })
 }
@@ -97,11 +101,18 @@ fn parse_dither(value: &str) -> Result<Dither, String> {
     }
 }
 
+fn parse_budget(value: &str) -> Result<u64, String> {
+    value
+        .parse()
+        .map_err(|_| format!("--budget: {value:?} is not a nonnegative whole number of bytes"))
+}
+
 #[derive(Debug)]
 pub(crate) enum Failure {
     Usage(String),
     Run(String),
     Nothing(Vec<String>),
+    AssetBudget(Vec<String>),
     Cancelled,
 }
 
@@ -111,6 +122,11 @@ impl Failure {
             Self::Usage(message) | Self::Run(message) => vec![message],
             Self::Nothing(reasons) => {
                 let mut lines = vec![ExportError::NothingToExport.to_string()];
+                lines.extend(reasons);
+                lines
+            }
+            Self::AssetBudget(reasons) => {
+                let mut lines = vec!["the export asset budget is too small".to_owned()];
                 lines.extend(reasons);
                 lines
             }
@@ -151,6 +167,13 @@ pub fn export_command(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn 
             let _ = writeln!(stderr, "export failed: {}", ExportError::NothingToExport);
             1
         }
+        Err(failure @ Failure::AssetBudget(_)) => {
+            for line in failure.into_lines() {
+                let _ = writeln!(stderr, "{line}");
+            }
+            let _ = writeln!(stderr, "increase --budget or pass --allow-unavailable");
+            1
+        }
         Err(Failure::Cancelled) => {
             let _ = writeln!(stderr, "export failed: {Cancelled}");
             1
@@ -175,7 +198,19 @@ fn export_to_file(
         wake: &|| {},
     };
     let engine_rate = project.preferred_sample_rate();
-    let rendered = run_export(&project, media_root, engine_rate, &settings, pending, pace)?;
+    let assets = ExportAssets {
+        budget_bytes: args.asset_budget_bytes,
+        allow_unavailable: args.allow_unavailable,
+    };
+    let rendered = run_export(
+        &project,
+        media_root,
+        engine_rate,
+        &settings,
+        assets,
+        pending,
+        pace,
+    )?;
     write_summary(stdout, args, &project, &rendered.report)
         .map_err(|error| Failure::Run(error.to_string()))?;
     if rendered.audible_errors > 0 && !args.allow_unavailable {
@@ -225,11 +260,18 @@ impl Pace<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExportAssets {
+    pub(crate) budget_bytes: u64,
+    pub(crate) allow_unavailable: bool,
+}
+
 pub(crate) fn run_export(
     project: &Project,
     media_root: &Path,
     engine_rate: u32,
     settings: &ExportSettings,
+    assets: ExportAssets,
     mut pending: PendingFile,
     pace: Pace<'_>,
 ) -> Result<Rendered, Failure> {
@@ -238,20 +280,40 @@ pub(crate) fn run_export(
         media_root,
         engine_rate,
         settings,
+        assets.budget_bytes,
         pending.writer(),
         pace,
     )?;
     if pace.gauge.is_cancelled() {
         return Err(Failure::Cancelled);
     }
+    let heard = audible_errors(project, &report.diagnostics);
+    if !assets.allow_unavailable {
+        let reasons: Vec<_> = heard
+            .iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.kind,
+                    DiagnosticKind::AssetUnavailable(AssetFailure::TooLarge { .. })
+                        | DiagnosticKind::SampleUnavailable {
+                            failure: AssetFailure::TooLarge { .. },
+                            ..
+                        }
+                )
+            })
+            .map(|diagnostic| describe(project, diagnostic))
+            .collect();
+        if !reasons.is_empty() {
+            return Err(Failure::AssetBudget(reasons));
+        }
+    }
     let target = pending.target.clone();
     pending
         .commit()
         .map_err(|error| Failure::Run(format!("cannot write {}: {error}", target.display())))?;
-    let audible_errors = audible_errors(project, &report.diagnostics).len();
     Ok(Rendered {
+        audible_errors: heard.len(),
         report,
-        audible_errors,
     })
 }
 
@@ -260,6 +322,7 @@ fn render_into<W: Write>(
     media_root: &Path,
     engine_rate: u32,
     settings: &ExportSettings,
+    budget_bytes: u64,
     out: W,
     pace: Pace<'_>,
 ) -> Result<ExportReport, Failure> {
@@ -267,7 +330,7 @@ fn render_into<W: Write>(
         return Err(Failure::Cancelled);
     }
     let registry = ModuleRegistry::builtin();
-    let mut store = AssetStore::new(media_root.to_path_buf(), DEFAULT_BUDGET_BYTES);
+    let mut store = AssetStore::new(media_root.to_path_buf(), budget_bytes);
     let exported = export_project(
         project,
         &mut store,
@@ -763,7 +826,15 @@ pub(crate) mod tests {
             gauge: &gauge,
             wake: &|| {},
         };
-        let failure = render_into(&project, &dir.0, 48_000, &settings, FullAfter(100), pace);
+        let failure = render_into(
+            &project,
+            &dir.0,
+            48_000,
+            &settings,
+            DEFAULT_BUDGET_BYTES,
+            FullAfter(100),
+            pace,
+        );
         assert!(
             matches!(&failure, Err(Failure::Run(text)) if text.contains("disk full")),
             "{failure:?}"
@@ -775,7 +846,15 @@ pub(crate) mod tests {
             gauge: &gauge,
             wake: &wake,
         };
-        let failure = render_into(&project, &dir.0, 48_000, &settings, Vec::new(), pace);
+        let failure = render_into(
+            &project,
+            &dir.0,
+            48_000,
+            &settings,
+            DEFAULT_BUDGET_BYTES,
+            Vec::new(),
+            pace,
+        );
         assert!(matches!(failure, Err(Failure::Cancelled)), "{failure:?}");
     }
 
