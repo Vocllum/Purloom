@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::{
-    Device, DeviceId, Error, ModuleKind, PanelId, ParamKey, PresetId, Result, WireId, MAX_NESTING,
+    Device, DeviceId, Error, InvariantViolation, ModuleKind, PanelId, ParamKey, PresetId, Result,
+    WireId, MAX_NESTING,
 };
 
 pub const SUITE_KIND: &str = "purloom.suite";
@@ -12,12 +13,55 @@ pub const SUITE_KIND: &str = "purloom.suite";
 pub struct Suite {
     pub name: String,
     pub nodes: Vec<Device>,
+    pub node_positions: BTreeMap<DeviceId, NodePosition>,
     pub wires: Vec<Wire>,
     pub ports: Vec<SuitePort>,
     pub exposed: Vec<Exposed>,
     pub panels: Vec<Panel>,
     pub presets: Vec<Preset>,
     pub origin: Option<SuiteRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NodePosition {
+    x: f32,
+    y: f32,
+}
+
+impl NodePosition {
+    pub const MAX_ABS: f32 = 1_048_576.0;
+
+    pub fn new(x: f32, y: f32) -> Result<Self> {
+        Self::from_coordinates(f64::from(x), f64::from(y))
+    }
+
+    pub fn x(self) -> f32 {
+        self.x
+    }
+
+    pub fn y(self) -> f32 {
+        self.y
+    }
+
+    pub(crate) fn from_coordinates(x: f64, y: f64) -> Result<Self> {
+        let limit = f64::from(Self::MAX_ABS);
+        let range = -limit..=limit;
+        if !range.contains(&x) || !range.contains(&y) {
+            return Err(Error::InvariantViolation(InvariantViolation::NodePosition));
+        }
+        let canonical = |value: f64| {
+            let value = value as f32;
+            if value == 0.0 {
+                0.0
+            } else {
+                value
+            }
+        };
+        Ok(Self {
+            x: canonical(x),
+            y: canonical(y),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +163,19 @@ pub enum DanglingItem {
 type Alloc<'a> = &'a mut dyn FnMut() -> Result<u64>;
 
 impl Suite {
+    pub fn node_position(&self, node: DeviceId) -> Option<NodePosition> {
+        self.node_positions.get(&node).copied()
+    }
+
+    pub(crate) fn has_node_positions(&self) -> bool {
+        !self.node_positions.is_empty()
+            || self
+                .nodes
+                .iter()
+                .filter_map(|node| node.inner.as_deref())
+                .any(Self::has_node_positions)
+    }
+
     pub fn instantiate(&self, alloc: Alloc<'_>, mode: IdMode) -> Result<(Suite, IdMap)> {
         let mut map = IdMap::default();
         let suite = renumber(self, alloc, mode, 1, &mut map)?;
@@ -155,8 +212,12 @@ fn renumber(
         return Err(Error::LimitExceeded("suite nesting"));
     }
     let mut nodes = Vec::with_capacity(suite.nodes.len());
+    let mut node_positions = BTreeMap::new();
     for node in &suite.nodes {
         let id = DeviceId(fresh(node.id.0, alloc, map)?);
+        if let Some(position) = suite.node_position(node.id) {
+            node_positions.insert(id, position);
+        }
         let def = match (mode, node.def) {
             (IdMode::Template, 0) => match u32::try_from(node.id.0) {
                 Ok(local) if local != 0 => local,
@@ -222,6 +283,7 @@ fn renumber(
     Ok(Suite {
         name: suite.name.clone(),
         nodes,
+        node_positions,
         wires,
         ports: suite.ports.clone(),
         exposed,

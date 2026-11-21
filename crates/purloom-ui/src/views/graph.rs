@@ -1,5 +1,6 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
+use super::graph_move::{limit_pan, movable, pan_range, room, stored, Carry};
 use super::touch::{Pad, Stroke};
 use super::{ControlPhase, ControlView};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
@@ -25,15 +26,16 @@ const EXPOSE: u64 = 2_000;
 const PICK: u64 = 3_000;
 const USE: u64 = 5_000;
 const ASSET_MENU: WidgetId = GRAPH.child(7);
+const RESET: WidgetId = GRAPH.child(8);
 const CLEAR: u64 = 4_000;
 const SAMPLE_ROW: f32 = 54.0;
 
-const NODE_WIDTH: f32 = 150.0;
+pub(super) const NODE_WIDTH: f32 = 150.0;
 const HEADER: f32 = 22.0;
 const PORT_ROW: f32 = 16.0;
 const PORT_RADIUS: f32 = 4.0;
 const PORT_REACH: f32 = 9.0;
-const PAD: f32 = 16.0;
+pub(super) const PAD: f32 = 16.0;
 const COLUMN_GAP: f32 = 56.0;
 const ROW_GAP: f32 = 18.0;
 const INSPECTOR_WIDTH: f32 = 272.0;
@@ -42,7 +44,7 @@ const KNOB_HEIGHT: f32 = 100.0;
 const WIRE_STEPS: usize = 20;
 const WIRE_REACH: f64 = 6.0;
 const BUTTON: f32 = 28.0;
-const PAN_LIMIT: f32 = 20_000.0;
+pub(super) const PAN_LIMIT: f32 = 20_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
@@ -76,6 +78,7 @@ pub struct NodeView {
     pub outputs: Vec<PortView>,
     pub selected: bool,
     pub enabled: bool,
+    pub position: Option<Point>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,6 +139,16 @@ pub enum GraphAction {
         to: (usize, usize),
         epoch: u64,
     },
+    Move {
+        node: usize,
+        from: Option<Point>,
+        to: Point,
+        epoch: u64,
+    },
+    ResetPosition {
+        node: usize,
+        epoch: u64,
+    },
     Disconnect,
     Remove,
     Add(usize),
@@ -168,6 +181,13 @@ struct Grip {
 enum Grab {
     Port(usize, usize),
     Canvas,
+    Node(Carry),
+}
+
+struct Surface<'a> {
+    canvas: Rect,
+    nodes: &'a [NodeView],
+    places: &'a [Point],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,6 +222,8 @@ pub struct GraphState {
     amount_held: bool,
     epoch: u64,
     discard: bool,
+    lifted: Option<(usize, Point)>,
+    landed: Option<(usize, Point)>,
 }
 
 impl GraphState {
@@ -213,6 +235,8 @@ impl GraphState {
         self.amount_held = false;
         self.discard = false;
         self.asset_identity = 0;
+        self.lifted = None;
+        self.landed = None;
     }
 
     pub fn holding(&self) -> bool {
@@ -221,6 +245,14 @@ impl GraphState {
 
     pub fn wiring(&self) -> bool {
         matches!(self.grab, Some(Grab::Port(..)))
+    }
+
+    pub fn moving(&self) -> bool {
+        matches!(self.grab, Some(Grab::Node(_)))
+    }
+
+    pub fn preview(&self) -> Option<(usize, Point)> {
+        self.lifted
     }
 }
 
@@ -245,36 +277,29 @@ fn node_height(node: &NodeView) -> f32 {
     HEADER + rows as f32 * PORT_ROW + 8.0
 }
 
-struct Layout {
-    origin: Point,
-    tops: Vec<f32>,
-}
-
-fn column_x(layout: &Layout, column: usize) -> f32 {
-    layout.origin.x + column as f32 * (NODE_WIDTH + COLUMN_GAP)
-}
-
-fn arrange(nodes: &[NodeView], origin: Point) -> Layout {
+fn arrange(nodes: &[NodeView]) -> Vec<Point> {
     let mut heights: Vec<f32> = Vec::new();
-    let mut tops = Vec::with_capacity(nodes.len());
+    let mut places = Vec::with_capacity(nodes.len());
     for node in nodes {
         if heights.len() <= node.column {
             heights.resize(node.column + 1, 0.0);
         }
-        let top = origin.y + heights[node.column];
+        let automatic = Point::new(
+            node.column as f32 * (NODE_WIDTH + COLUMN_GAP),
+            heights[node.column],
+        );
         heights[node.column] += node_height(node) + ROW_GAP;
-        tops.push(top);
+        places.push(stored(node).unwrap_or(automatic));
     }
-    Layout { origin, tops }
+    places
 }
 
-fn node_rect(layout: &Layout, nodes: &[NodeView], index: usize) -> Rect {
-    let node = &nodes[index];
+fn node_rect(origin: Point, nodes: &[NodeView], places: &[Point], index: usize) -> Rect {
     Rect::new(
-        column_x(layout, node.column),
-        layout.tops[index],
+        origin.x + places[index].x,
+        origin.y + places[index].y,
         NODE_WIDTH,
-        node_height(node),
+        node_height(&nodes[index]),
     )
 }
 
@@ -402,12 +427,12 @@ pub fn graph_geometry(rect: Rect, nodes: &[NodeView], pan: Point) -> GraphGeomet
     let rect = tidy(rect);
     let (inspector, canvas) = split_right(rect, INSPECTOR_WIDTH.min((rect.width / 2.0).floor()));
     let origin = Point::new(canvas.x + PAD + pan.x, canvas.y + PAD + pan.y);
-    let layout = arrange(nodes, origin);
+    let places = arrange(nodes);
     GraphGeometry {
         canvas,
         inspector,
         nodes: (0..nodes.len())
-            .map(|index| node_rect(&layout, nodes, index))
+            .map(|index| node_rect(origin, nodes, &places, index))
             .collect(),
     }
 }
@@ -447,13 +472,18 @@ impl Ui {
             radius: RADIUS_CONTROL,
             color: SHELL_INSET,
         });
-        let origin = Point::new(canvas.x + PAD + state.pan.x, canvas.y + PAD + state.pan.y);
-        let layout = arrange(view.nodes, origin);
+        let range = pan_range(view.nodes);
         let stale = state.epoch != view.epoch;
         if stale {
             state.grab = None;
             state.rubber = None;
             state.last = None;
+        }
+        if let Some(Grab::Node(carry)) = state.grab {
+            if !carry.holds(view.nodes) {
+                state.grab = None;
+                state.last = None;
+            }
         }
         let strokes = state.pad.run(self, CANVAS, canvas);
         let sequence = state.pad.origin().is_some();
@@ -467,15 +497,40 @@ impl Ui {
         if wheel.x != 0.0 || wheel.y != 0.0 {
             state.pan.x += wheel.x * crate::SCROLL_LINE_PIXELS;
             state.pan.y += wheel.y * crate::SCROLL_LINE_PIXELS;
+            state.pan = limit_pan(state.pan, range);
         }
+        let mut places = arrange(view.nodes);
         if !dropped {
+            let surface = Surface {
+                canvas,
+                nodes: view.nodes,
+                places: &places,
+            };
             for stroke in strokes {
-                self.graph_stroke(stroke, state, actions);
+                self.graph_stroke(stroke, state, &surface, actions);
             }
         }
         state.epoch = view.epoch;
-        state.pan.x = state.pan.x.clamp(-PAN_LIMIT, 0.0);
-        state.pan.y = state.pan.y.clamp(-PAN_LIMIT, 0.0);
+        state.pan = limit_pan(state.pan, range);
+        let origin = Point::new(canvas.x + PAD + state.pan.x, canvas.y + PAD + state.pan.y);
+        state.lifted = match state.grab {
+            Some(Grab::Node(carry)) => view.nodes.get(carry.node).map(|node| {
+                let fit = room(canvas, state.pan, node_height(node));
+                (carry.node, carry.target(state.pan, fit))
+            }),
+            _ => state.landed,
+        };
+        state.landed = None;
+        if let Some((node, at)) = state.lifted {
+            if let Some(place) = places.get_mut(node) {
+                *place = at;
+            }
+        }
+        let lifted = state.lifted.map(|(node, _)| node);
+        let order: Vec<usize> = (0..view.nodes.len())
+            .filter(|index| Some(*index) != lifted)
+            .chain(lifted)
+            .collect();
         self.push_clip(canvas);
         let mut ports = Vec::new();
         let mut nodes = Vec::new();
@@ -484,10 +539,10 @@ impl Ui {
             let (Some(from), Some(to)) = (
                 view.nodes
                     .get(wire.from.0)
-                    .map(|_| node_rect(&layout, view.nodes, wire.from.0)),
+                    .map(|_| node_rect(origin, view.nodes, &places, wire.from.0)),
                 view.nodes
                     .get(wire.to.0)
-                    .map(|_| node_rect(&layout, view.nodes, wire.to.0)),
+                    .map(|_| node_rect(origin, view.nodes, &places, wire.to.0)),
             ) else {
                 continue;
             };
@@ -498,8 +553,9 @@ impl Ui {
             self.draw_wire(&line, wire);
             wires.push(WireHit { wire: index, line });
         }
-        for (index, node) in view.nodes.iter().enumerate() {
-            let rect = node_rect(&layout, view.nodes, index);
+        for index in order {
+            let node = &view.nodes[index];
+            let rect = node_rect(origin, view.nodes, &places, index);
             self.draw_node(rect, node);
             nodes.push((index, rect));
             for (row, port) in node.inputs.iter().enumerate() {
@@ -553,7 +609,7 @@ impl Ui {
         state.ports = ports;
         state.wires = wires;
         let cursor = state.pad.dragging().then_some(match state.grab {
-            Some(Grab::Canvas) => CursorIcon::Grabbing,
+            Some(Grab::Canvas | Grab::Node(_)) => CursorIcon::Grabbing,
             _ => CursorIcon::Default,
         });
         if let Some(icon) = cursor {
@@ -565,18 +621,39 @@ impl Ui {
         &mut self,
         stroke: Stroke,
         state: &mut GraphState,
+        surface: &Surface,
         actions: &mut Vec<GraphAction>,
     ) {
+        let covered = |state: &GraphState, node: usize, at: Point| {
+            let own = state.nodes.iter().position(|(found, _)| *found == node);
+            state
+                .nodes
+                .iter()
+                .enumerate()
+                .any(|(order, (_, rect))| Some(order) > own && rect.contains(at))
+        };
         let port_at = |state: &GraphState, at: Point, output: bool| {
             state
                 .ports
                 .iter()
+                .rev()
                 .filter(|hit| hit.output == output)
                 .find(|hit| {
                     f64::from(hit.center.x - at.x).hypot(f64::from(hit.center.y - at.y))
                         <= f64::from(PORT_REACH)
+                        && !covered(state, hit.node, at)
                 })
                 .copied()
+        };
+        let header_at = |state: &GraphState, at: Point| {
+            let (index, rect) = state
+                .nodes
+                .iter()
+                .rev()
+                .find(|(_, rect)| rect.contains(at))?;
+            let node = surface.nodes.get(*index)?;
+            let header = Rect::new(rect.x, rect.y, rect.width, HEADER);
+            (movable(node) && header.contains(at)).then_some(*index)
         };
         match stroke {
             Stroke::Tap { at, .. } => {
@@ -604,11 +681,22 @@ impl Ui {
             }
             Stroke::Begin { from, at, .. } => {
                 state.last = Some(from);
-                state.grab = Some(match port_at(state, from, true) {
-                    Some(hit) => Grab::Port(hit.node, hit.port),
-                    None => Grab::Canvas,
-                });
                 state.rubber = Some(at);
+                let port = port_at(state, from, true);
+                let header = header_at(state, from).filter(|_| port.is_none());
+                state.grab = Some(match (port, header) {
+                    (Some(hit), _) => Grab::Port(hit.node, hit.port),
+                    (None, Some(index)) => {
+                        state.rubber = None;
+                        let node = &surface.nodes[index];
+                        if !node.selected {
+                            actions.push(GraphAction::Select(Some(index)));
+                        }
+                        let carry = Carry::new(index, node, surface.places[index], from, state.pan);
+                        Grab::Node(carry.to(at))
+                    }
+                    (None, None) => Grab::Canvas,
+                });
             }
             Stroke::Update { at, .. } => {
                 match state.grab {
@@ -619,19 +707,39 @@ impl Ui {
                         }
                     }
                     Some(Grab::Port(..)) => state.rubber = Some(at),
+                    Some(Grab::Node(carry)) => state.grab = Some(Grab::Node(carry.to(at))),
                     None => {}
                 }
                 state.last = Some(at);
             }
             Stroke::End { at, .. } => {
-                if let Some(Grab::Port(node, port)) = state.grab {
-                    if let Some(target) = port_at(state, at, false) {
-                        actions.push(GraphAction::Connect {
-                            from: (node, port),
-                            to: (target.node, target.port),
-                            epoch: state.epoch,
-                        });
+                match state.grab {
+                    Some(Grab::Port(node, port)) => {
+                        if let Some(target) = port_at(state, at, false) {
+                            actions.push(GraphAction::Connect {
+                                from: (node, port),
+                                to: (target.node, target.port),
+                                epoch: state.epoch,
+                            });
+                        }
                     }
+                    Some(Grab::Node(carry)) => {
+                        let carry = carry.to(at);
+                        if let Some(node) = surface.nodes.get(carry.node) {
+                            let fit = room(surface.canvas, state.pan, node_height(node));
+                            let target = carry.target(state.pan, fit);
+                            state.landed = Some((carry.node, target));
+                            if target != carry.start {
+                                actions.push(GraphAction::Move {
+                                    node: carry.node,
+                                    from: carry.stored,
+                                    to: target,
+                                    epoch: state.epoch,
+                                });
+                            }
+                        }
+                    }
+                    Some(Grab::Canvas) | None => {}
                 }
                 state.grab = None;
                 state.rubber = None;
@@ -824,17 +932,40 @@ impl Ui {
         {
             actions.push(GraphAction::Remove);
         }
-        if self
-            .action_button(
-                DISCONNECT,
-                disconnect,
-                "Disconnect",
-                ButtonKind::Plain,
-                wire_selected,
-            )
-            .clicked
-        {
-            actions.push(GraphAction::Disconnect);
+        let carried = view
+            .nodes
+            .iter()
+            .position(|node| node.selected && movable(node))
+            .filter(|_| !wire_selected);
+        match carried {
+            Some(node) => {
+                let placed = stored(&view.nodes[node]).is_some();
+                let reset = self.action_button(
+                    RESET,
+                    disconnect,
+                    "Reset position",
+                    ButtonKind::Plain,
+                    placed,
+                );
+                if reset.clicked {
+                    actions.push(GraphAction::ResetPosition {
+                        node,
+                        epoch: view.epoch,
+                    });
+                }
+            }
+            None => {
+                let button = self.action_button(
+                    DISCONNECT,
+                    disconnect,
+                    "Disconnect",
+                    ButtonKind::Plain,
+                    wire_selected,
+                );
+                if button.clicked {
+                    actions.push(GraphAction::Disconnect);
+                }
+            }
         }
     }
 

@@ -8,17 +8,27 @@ use crate::dto::{
 };
 use crate::model::validate_param_value;
 use crate::suite::{
-    Binding, End, Exposed, Panel, PortDir, PortDomain, Preset, Suite, SuitePort, SuiteRef, Wire,
+    Binding, End, Exposed, NodePosition, Panel, PortDir, PortDomain, Preset, Suite, SuitePort,
+    SuiteRef, Wire,
 };
 use crate::suite_check::{check_blob, check_counts, validate_amount};
 use crate::{
     DeviceId, Error, ModuleKind, PanelId, ParamKey, PresetId, Result, WireId, MAX_NESTING,
-    MAX_NODES_PER_PROJECT,
+    MAX_NODES_PER_PROJECT, MAX_SUITE_NODES,
 };
 
-pub(crate) const SUITE_KEYS: [&str; 8] = [
-    "name", "nodes", "wires", "ports", "exposed", "panels", "presets", "origin",
+pub(crate) const SUITE_KEYS: [&str; 9] = [
+    "name",
+    "nodes",
+    "node_positions",
+    "wires",
+    "ports",
+    "exposed",
+    "panels",
+    "presets",
+    "origin",
 ];
+const NODE_POSITION_KEYS: [&str; 3] = ["node", "x", "y"];
 pub(crate) const WIRE_KEYS: [&str; 4] = ["id", "from", "to", "amount"];
 pub(crate) const END_KEYS: [&str; 2] = ["node", "key"];
 pub(crate) const PORT_KEYS: [&str; 4] = ["key", "domain", "dir", "channels"];
@@ -35,6 +45,8 @@ pub(crate) struct SuiteDto {
     name: String,
     #[serde(default)]
     nodes: Vec<DeviceDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    node_positions: Vec<NodePositionDto>,
     #[serde(default)]
     wires: Vec<WireDto>,
     #[serde(default)]
@@ -47,6 +59,25 @@ pub(crate) struct SuiteDto {
     presets: Vec<PresetDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<OriginDto>,
+}
+
+impl SuiteDto {
+    pub(crate) fn has_node_positions(&self) -> bool {
+        !self.node_positions.is_empty()
+            || self
+                .nodes
+                .iter()
+                .filter_map(|node| node.inner.as_deref())
+                .any(Self::has_node_positions)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodePositionDto {
+    node: u64,
+    x: f64,
+    y: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,6 +201,7 @@ pub(crate) fn prune_suite(suite: &mut Value) {
     for node in items(map.get_mut("nodes")) {
         prune_device(node);
     }
+    prune_all(map.get_mut("node_positions"), &NODE_POSITION_KEYS);
     for wire in items(map.get_mut("wires")) {
         if let Some(wire) = retain_keys(wire, &WIRE_KEYS) {
             for end in ["from", "to"] {
@@ -203,6 +235,15 @@ pub(crate) fn suite_dto(suite: &Suite) -> SuiteDto {
     SuiteDto {
         name: suite.name.clone(),
         nodes: suite.nodes.iter().map(device_dto).collect(),
+        node_positions: suite
+            .node_positions
+            .iter()
+            .map(|(node, position)| NodePositionDto {
+                node: node.0,
+                x: f64::from(position.x()),
+                y: f64::from(position.y()),
+            })
+            .collect(),
         wires: suite
             .wires
             .iter()
@@ -323,6 +364,19 @@ pub(crate) fn build_suite(dto: SuiteDto, depth: usize) -> Result<Suite> {
         .into_iter()
         .map(|node| build_device_at(node, depth))
         .collect::<Result<_>>()?;
+    if dto.node_positions.len() > MAX_SUITE_NODES {
+        return Err(Error::LimitExceeded("suite node positions"));
+    }
+    let mut node_positions = BTreeMap::new();
+    for position in dto.node_positions {
+        let point = NodePosition::from_coordinates(position.x, position.y)?;
+        if node_positions
+            .insert(DeviceId(position.node), point)
+            .is_some()
+        {
+            return Err(Error::DuplicateId { id: position.node });
+        }
+    }
     let wires = dto
         .wires
         .into_iter()
@@ -410,6 +464,7 @@ pub(crate) fn build_suite(dto: SuiteDto, depth: usize) -> Result<Suite> {
     Ok(Suite {
         name: dto.name,
         nodes,
+        node_positions,
         wires,
         ports,
         exposed,

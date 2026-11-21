@@ -30,6 +30,7 @@ fn expected_synth() -> Suite {
         )],
         presets: vec![preset(11, "Init", &[("cutoff", 0.25), ("level", 0.5)])],
         origin: synth().origin,
+        ..Suite::default()
     }
 }
 

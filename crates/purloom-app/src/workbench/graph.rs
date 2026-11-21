@@ -7,6 +7,7 @@ use purloom_core::{
     PortDir, PortDomain, Suite, WireId, MAX_NESTING,
 };
 use purloom_devices::{Dir, Domain};
+use purloom_gfx::Point;
 use purloom_ui::views::{
     ControlView, Inspector, InspectorControl, LayoutAction, NodeKind, NodeView, PortView,
     SampleSlot, Signal, SlotView, SpareView, WireInspect, WireView,
@@ -56,6 +57,7 @@ pub(super) struct GraphModel {
     params: Vec<Option<Addr>>,
     sample_slots: Vec<SampleRef>,
     sample_node: Option<DeviceId>,
+    owner: DeviceId,
     generation: Generation,
     session: u64,
     pub(super) assets: Vec<MenuItem>,
@@ -252,6 +254,7 @@ impl GraphModel {
                 outputs: sources.iter().map(port_view).collect(),
                 selected: false,
                 enabled: true,
+                position: None,
             });
         }
         for node in &suite.nodes {
@@ -276,6 +279,9 @@ impl GraphModel {
                 outputs: ports.outputs.iter().map(port_view).collect(),
                 selected: selection.node == Some(node.id),
                 enabled: node.enabled,
+                position: suite
+                    .node_position(node.id)
+                    .map(|at| Point::new(at.x(), at.y())),
             });
         }
         if !sinks.is_empty() {
@@ -291,6 +297,7 @@ impl GraphModel {
                 outputs: Vec::new(),
                 selected: false,
                 enabled: true,
+                position: None,
             });
         }
         let at = |slots: &[Slot], node: Option<DeviceId>, sink: bool| -> usize {
@@ -420,6 +427,7 @@ impl GraphModel {
             params: Vec::new(),
             sample_slots: Vec::new(),
             sample_node: None,
+            owner: owner.id,
             generation: studio.generation(),
             session,
             assets: Vec::new(),
@@ -549,6 +557,18 @@ impl GraphModel {
             Slot::Node(id) => Some(*id),
             _ => None,
         }
+    }
+
+    pub(super) fn placeable(
+        &self,
+        studio: &Studio,
+        owner: DeviceId,
+        index: usize,
+        epoch: u64,
+    ) -> Option<DeviceId> {
+        let current =
+            self.owner == owner && self.epoch == epoch && self.generation == studio.generation();
+        current.then(|| self.node_at(index)).flatten()
     }
 
     fn assets(&mut self, studio: &Studio) {

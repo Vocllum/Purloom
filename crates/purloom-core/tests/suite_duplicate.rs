@@ -30,6 +30,7 @@ fn rich() -> Suite {
             module_version: 4,
             ..leaf(5, "delay", &[("time", 0.25)])
         }],
+        node_positions: [(DeviceId(5), NodePosition::new(64.0, 72.5).unwrap())].into(),
         wires: vec![wire(6, end(None, "in"), end(Some(5), "in"), 0.5)],
         ports: vec![port("in", PortDomain::Audio, PortDir::In, 1)],
         exposed: vec![exposed("time", 5, "time")],
@@ -66,6 +67,11 @@ fn rich() -> Suite {
     };
     Suite {
         name: "Rich".to_owned(),
+        node_positions: [
+            (DeviceId(1), NodePosition::new(200.0, -32.0).unwrap()),
+            (DeviceId(2), NodePosition::new(406.0, 48.0).unwrap()),
+        ]
+        .into(),
         nodes: vec![
             Device {
                 def: 40,
@@ -186,7 +192,22 @@ fn the_copy_is_independent_of_the_source() {
         value: 0.875,
     };
     history.do_(&mut project, tune).unwrap();
+    let position = NodePosition::new(330.0, 64.0).unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetNodePosition {
+                owner: copy.id,
+                node: copy_leaf,
+                position: Some(position),
+            },
+        )
+        .unwrap();
     assert_eq!(project.tracks()[0].devices[1], source);
+    assert_eq!(
+        project.node_position(copy.id, copy_leaf).unwrap(),
+        Some(position)
+    );
     assert_eq!(
         project.device(copy_leaf).unwrap().params[&key("level")],
         0.875

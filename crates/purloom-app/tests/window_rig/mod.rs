@@ -41,6 +41,7 @@ pub struct Window {
     pub devices: Devices,
     pub now: f64,
     pub temp: Temp,
+    pub scale: f32,
 }
 
 impl Window {
@@ -59,6 +60,7 @@ impl Window {
             devices,
             now: 0.0,
             temp: Temp::new(tag),
+            scale: 1.0,
         };
         let start = window.temp.path().to_path_buf();
         window.wb().set_start_directory(start);
@@ -83,7 +85,7 @@ impl Window {
         self.now += 1.0 / 60.0;
         let _ = self
             .content
-            .frame(&mut self.ui, SIZE, 1.0, self.now, events);
+            .frame(&mut self.ui, SIZE, self.scale, self.now, events);
     }
 
     pub fn frame_whole(&mut self, events: &[Event]) {
@@ -101,7 +103,7 @@ impl Window {
         self.now += 1.0 / 60.0;
         let _ = self
             .content
-            .frame(&mut self.ui, size, 1.0, self.now, events);
+            .frame(&mut self.ui, size, self.scale, self.now, events);
     }
 
     pub fn wait(&mut self, seconds: f64) {
@@ -615,10 +617,24 @@ impl Window {
         Rect::new(body.x, body.y + 68.0, body.width, body.height - 80.0)
     }
 
+    pub fn graph_canvas(&mut self) -> Rect {
+        let rect = self.graph_rect();
+        let nodes = self.wb().graph_nodes();
+        let pan = self.wb().graph_pan();
+        purloom_ui::views::graph_geometry(rect, &nodes, pan).canvas
+    }
+
+    pub fn graph_origin(&mut self) -> Point {
+        let canvas = self.graph_canvas();
+        let pan = self.wb().graph_pan();
+        Point::new(canvas.x + 16.0 + pan.x, canvas.y + 16.0 + pan.y)
+    }
+
     pub fn graph_node(&mut self, name: &str) -> (usize, Rect) {
         let rect = self.graph_rect();
         let nodes = self.wb().graph_nodes();
-        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0));
+        let pan = self.wb().graph_pan();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, pan);
         let index = nodes
             .iter()
             .position(|node| node.name == name)
@@ -626,10 +642,17 @@ impl Window {
         (index, geometry.nodes[index])
     }
 
+    pub fn graph_place(&mut self, name: &str) -> Point {
+        let (_, rect) = self.graph_node(name);
+        let origin = self.graph_origin();
+        Point::new(rect.x - origin.x, rect.y - origin.y)
+    }
+
     pub fn graph_port_of(&mut self, index: usize, port: &str, output: bool) -> Point {
         let rect = self.graph_rect();
         let nodes = self.wb().graph_nodes();
-        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0));
+        let pan = self.wb().graph_pan();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, pan);
         let ports = if output {
             &nodes[index].outputs
         } else {
@@ -726,6 +749,7 @@ impl Window {
             "add" => Point::new(inner_x + width - 42.0, rect.y + 14.0),
             "remove" => Point::new(inner_x + width / 4.0 - 4.0, rect.bottom() - 22.0),
             "disconnect" => Point::new(inner_x + width * 0.75 + 4.0, rect.bottom() - 22.0),
+            "reset" => Point::new(inner_x + width * 0.75 + 4.0, rect.bottom() - 22.0),
             other => panic!("no inspector button {other}"),
         }
     }

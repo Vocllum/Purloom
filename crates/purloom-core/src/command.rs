@@ -10,8 +10,8 @@ use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wir
 use crate::suite_ops::Lists;
 use crate::{
     Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
-    LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NoteId, PanelId, ParamKey,
-    Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
+    LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NodePosition, NoteId, PanelId,
+    ParamKey, Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +119,11 @@ pub enum Command {
     },
     RemoveNode {
         id: DeviceId,
+    },
+    SetNodePosition {
+        owner: DeviceId,
+        node: DeviceId,
+        position: Option<NodePosition>,
     },
     Connect {
         owner: DeviceId,
@@ -367,7 +372,13 @@ pub(crate) enum Edit {
         id: DeviceId,
         index: usize,
         node: Option<Device>,
+        position: Option<NodePosition>,
         wires: Vec<(usize, Wire)>,
+    },
+    SetNodePosition {
+        owner: DeviceId,
+        node: DeviceId,
+        position: Option<NodePosition>,
     },
     WireSlot {
         owner: DeviceId,
@@ -438,6 +449,10 @@ pub(crate) enum Edit {
 }
 
 impl Applied {
+    pub(crate) fn has_steps(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
     pub fn undo(&self, project: &mut Project) -> Result<()> {
         self.undo_logged(project).map(drop)
     }
@@ -647,8 +662,25 @@ impl Edit {
                 id,
                 index,
                 node,
+                position,
                 wires,
-            } => project.apply_node_slot(*owner, *id, *index, node.clone(), wires.clone())?,
+            } => project.apply_node_slot(
+                *owner,
+                *id,
+                *index,
+                node.clone(),
+                *position,
+                wires.clone(),
+            )?,
+            Self::SetNodePosition {
+                owner,
+                node,
+                position,
+            } => Self::SetNodePosition {
+                owner: *owner,
+                node: *node,
+                position: project.replace_node_position(*owner, *node, *position)?,
+            },
             Self::WireSlot {
                 owner,
                 id,
@@ -718,6 +750,24 @@ impl Project {
                 steps: self.duplicate_device(id, track, position, with_lanes)?,
                 key: None,
             }),
+            Command::SetNodePosition {
+                owner,
+                node,
+                position,
+            } => {
+                let old = self.replace_node_position(owner, node, position)?;
+                let steps = if old == position {
+                    Vec::new()
+                } else {
+                    let edit = |position| Edit::SetNodePosition {
+                        owner,
+                        node,
+                        position,
+                    };
+                    vec![step(edit(position), edit(old))]
+                };
+                Ok(Applied { steps, key: None })
+            }
             command => {
                 let key = MergeKey::of(&command);
                 Ok(Applied {
@@ -1040,8 +1090,9 @@ impl Project {
             | Command::EditLane { .. }) => self.apply_lane_command(command)?,
             Command::CopyToArranger { .. }
             | Command::DuplicateDevice { .. }
+            | Command::SetNodePosition { .. }
             | Command::Batch(_) => {
-                unreachable!("batches and duplicates are expanded by apply")
+                unreachable!("this command is applied directly")
             }
         })
     }

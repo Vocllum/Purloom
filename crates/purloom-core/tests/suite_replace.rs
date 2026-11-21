@@ -48,6 +48,7 @@ fn upgraded() -> Suite {
             kind: kind("purloom.basic-synth"),
             version: 2,
         }),
+        ..Suite::default()
     }
 }
 

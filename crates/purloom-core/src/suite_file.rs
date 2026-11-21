@@ -17,7 +17,7 @@ use crate::{
 
 const FORMAT: &str = "purloom-suite";
 const FILE_VERSION: u64 = 1;
-const READER_VERSION: u64 = 1;
+const NODE_POSITIONS_VERSION: u64 = 2;
 const FILE_KEYS: [&str; 8] = [
     "format",
     "version",
@@ -171,10 +171,15 @@ fn validate_def(def: &SuiteDef) -> Result<()> {
 
 impl SuiteFile {
     fn from_def(def: &SuiteDef) -> Self {
+        let version = if def.suite.0.has_node_positions() {
+            NODE_POSITIONS_VERSION
+        } else {
+            FILE_VERSION
+        };
         Self {
             format: FORMAT.to_owned(),
-            version: FILE_VERSION,
-            min_reader: READER_VERSION,
+            version,
+            min_reader: version,
             kind: def.kind.clone(),
             suite_version: def.suite_version,
             name: def.name.clone(),
@@ -193,7 +198,9 @@ impl SuiteFile {
     }
 
     fn into_def(self) -> Result<SuiteDef> {
-        if self.min_reader == 0 {
+        if self.min_reader == 0
+            || (self.min_reader < NODE_POSITIONS_VERSION && self.suite.has_node_positions())
+        {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         if self.renames.len() > MAX_SUITE_RENAMES {
@@ -240,10 +247,10 @@ pub fn load_suite_from_str(source: &str) -> Result<SuiteDef> {
             found: excerpt(&header.format),
         });
     }
-    if header
-        .min_reader
-        .is_some_and(|min_reader| min_reader > READER_VERSION)
-    {
+    if header.min_reader.is_some_and(|min_reader| {
+        min_reader > NODE_POSITIONS_VERSION
+            || (header.version >= FILE_VERSION && min_reader > header.version)
+    }) {
         return Err(Error::UnsupportedVersion {
             version: header.required_version(),
         });
@@ -283,11 +290,20 @@ pub fn save_suite(def: &SuiteDef, path: &Path) -> Result<()> {
     if text.len() as u64 > MAX_SUITE_FILE_BYTES {
         return Err(Error::LimitExceeded("suite file bytes"));
     }
-    refuse_newer(path, MAX_SUITE_FILE_BYTES, |_, header| {
-        header.format == FORMAT && header.required_version() > FILE_VERSION
+    refuse_newer(path, MAX_SUITE_FILE_BYTES, |bytes, header| {
+        header.format == FORMAT
+            && header.required_version() > FILE_VERSION
+            && !is_known_position_format(bytes, header)
     })
     .map_err(size_error)?;
     save_text_atomic(&text, path)
+}
+
+fn is_known_position_format(bytes: &[u8], header: &Header) -> bool {
+    header.version == NODE_POSITIONS_VERSION
+        && header.min_reader == Some(NODE_POSITIONS_VERSION)
+        && std::str::from_utf8(bytes).is_ok_and(|text| tree_cost::check_blob_trees(text).is_ok())
+        && serde_json::from_slice::<SuiteFile>(bytes).is_ok()
 }
 
 #[cfg(test)]

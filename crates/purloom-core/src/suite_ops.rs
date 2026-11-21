@@ -7,8 +7,8 @@ use crate::suite_check::{check_blob, check_blobs, validate_amount, validate_suit
 use crate::suite_index::{Place, Slot};
 use crate::suite_swap::{put_back, put_back_node, swap_node, swap_slot};
 use crate::{
-    Addr, Device, DeviceId, Error, InvariantViolation, PanelId, PresetId, Project, Result, TrackId,
-    WireId, MAX_SUITE_PRESETS,
+    Addr, Device, DeviceId, Error, InvariantViolation, NodePosition, PanelId, PresetId, Project,
+    Result, TrackId, WireId, MAX_SUITE_PRESETS,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +134,7 @@ impl Project {
                     id,
                     index,
                     node: Some(node),
+                    position: None,
                     wires: Vec::new(),
                 };
                 (edit, track)
@@ -147,6 +148,7 @@ impl Project {
                     id,
                     index: 0,
                     node: None,
+                    position: None,
                     wires: Vec::new(),
                 };
                 (edit, self.suite_track(owner)?)
@@ -287,12 +289,38 @@ impl Project {
         })
     }
 
+    pub fn node_position(&self, owner: DeviceId, node: DeviceId) -> Result<Option<NodePosition>> {
+        let suite = self.suite(owner)?;
+        if self.ids.place(node) != Some(Place::Suite(owner)) {
+            return Err(Error::MissingDevice(node));
+        }
+        Ok(suite.node_position(node))
+    }
+
+    pub(crate) fn replace_node_position(
+        &mut self,
+        owner: DeviceId,
+        node: DeviceId,
+        position: Option<NodePosition>,
+    ) -> Result<Option<NodePosition>> {
+        let old = self.node_position(owner, node)?;
+        if old != position {
+            let positions = &mut self.suite_mut(owner)?.node_positions;
+            match position {
+                Some(position) => positions.insert(node, position),
+                None => positions.remove(&node),
+            };
+        }
+        Ok(old)
+    }
+
     pub(crate) fn apply_node_slot(
         &mut self,
         owner: DeviceId,
         id: DeviceId,
         index: usize,
         node: Option<Device>,
+        position: Option<NodePosition>,
         wires: Vec<(usize, Wire)>,
     ) -> Result<Edit> {
         if let Some(node) = &node {
@@ -303,15 +331,16 @@ impl Project {
         }
         let old = self.edit_suite(
             owner,
-            |suite| swap_node(suite, id, index, node, wires),
+            |suite| swap_node(suite, id, index, node, position, wires),
             |suite, old| put_back_node(suite, id, old),
         )?;
         Ok(match old {
-            Some((index, node, wires)) => Edit::NodeSlot {
+            Some((index, node, position, wires)) => Edit::NodeSlot {
                 owner,
                 id,
                 index,
                 node: Some(node),
+                position,
                 wires,
             },
             None => Edit::NodeSlot {
@@ -319,6 +348,7 @@ impl Project {
                 id,
                 index: 0,
                 node: None,
+                position: None,
                 wires: Vec::new(),
             },
         })

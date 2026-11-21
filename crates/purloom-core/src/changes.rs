@@ -112,7 +112,9 @@ impl Edit {
             Self::MoveTrack { .. } | Self::SetTempoMap { .. } | Self::SetMeterMap { .. } => {
                 out.global |= self != before;
             }
-            Self::RenameTrack { .. } => out.presentation |= self != before,
+            Self::RenameTrack { .. } | Self::SetNodePosition { .. } => {
+                out.presentation |= self != before
+            }
             Self::SetLoopRange(_) => out.transport |= self != before,
             Self::SetTrackMix { id, mix } => {
                 if let Self::SetTrackMix { mix: old, .. } = before {
@@ -272,6 +274,7 @@ impl Edit {
             | Self::SpliceLane { .. }
             | Self::RemoveTrack { .. }
             | Self::RenameTrack { .. }
+            | Self::SetNodePosition { .. }
             | Self::MoveTrack { .. }
             | Self::SetTrackMix { .. }
             | Self::RemoveAsset { .. }

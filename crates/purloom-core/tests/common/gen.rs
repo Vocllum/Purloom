@@ -101,6 +101,7 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::AddSuiteDevice { .. }
         | Command::AddNode { .. }
         | Command::RemoveNode { .. }
+        | Command::SetNodePosition { .. }
         | Command::Connect { .. }
         | Command::Disconnect { .. }
         | Command::SetWireAmount { .. }

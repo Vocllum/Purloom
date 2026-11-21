@@ -115,8 +115,14 @@ impl Editor {
         let before: BTreeSet<TrackId> = tracks.filter(|track| overlaps(project, *track)).collect();
         let first_new = ClipId(project.next_id());
         let changes = history
-            .do_changes(project, command)
+            .commit_changes(project, command)
             .map_err(|error| Applied::failed(&error))?;
+        let Some(changes) = changes else {
+            return Ok(Done {
+                made: Vec::new(),
+                applied: Applied::default(),
+            });
+        };
         if let Some(control) = &mut self.control {
             control.edited = true;
             control.changes.merge(changes.clone());

@@ -122,7 +122,7 @@ pub(crate) fn validate_suite(suite: &Suite, depth: usize) -> Result<()> {
         validate_device_at(node, depth)?;
     }
     validate_keys(suite)?;
-    validate_wires(suite)?;
+    validate_node_references(suite)?;
     validate_panels(suite)?;
     validate_presets(suite)
 }
@@ -152,8 +152,13 @@ pub(crate) fn validate_amount(amount: f64) -> Result<f64> {
     Ok(if amount == 0.0 { 0.0 } else { amount })
 }
 
-fn validate_wires(suite: &Suite) -> Result<()> {
+fn validate_node_references(suite: &Suite) -> Result<()> {
     let nodes: BTreeSet<DeviceId> = suite.nodes.iter().map(|node| node.id).collect();
+    for &node in suite.node_positions.keys() {
+        if !nodes.contains(&node) {
+            return Err(Error::MissingDevice(node));
+        }
+    }
     let end_ok = |end: &crate::suite::End, boundary: PortDir| match end.node {
         Some(node) => nodes.contains(&node),
         None => suite

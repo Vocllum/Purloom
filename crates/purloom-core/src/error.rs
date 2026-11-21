@@ -34,6 +34,7 @@ pub enum InvariantViolation {
     ParamMissing,
     DeviceCount,
     DevicePosition,
+    NodePosition,
     ParamCount,
     EmptyBatch,
     MinReader,

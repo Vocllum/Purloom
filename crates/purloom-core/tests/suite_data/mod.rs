@@ -155,6 +155,7 @@ pub fn def() -> SuiteDef {
             panels: vec![panel(5, "Main", &[("knob", "cutoff")], json!({ "layout": [[1, 2.5], "x", null, true] }))],
             presets: vec![preset(6, "Init", &[("cutoff", 0.25)])],
             origin: Some(SuiteRef { kind: kind("purloom.basic-synth"), version: 1 }),
+            ..Suite::default()
         }),
         renames: vec![rename(7, "pitch", "tune"), rename(2, "freq", "cutoff")],
     }
@@ -198,6 +199,7 @@ pub fn renumbered(device: &Device, map: &BTreeMap<u64, u64>) -> Device {
     let node = |end: &End| End { node: end.node.map(|node| DeviceId(to(node.0))), key: end.key.clone() };
     let inner = device.inner.as_deref().map(|suite| Suite {
         nodes: suite.nodes.iter().map(|node| renumbered(node, map)).collect(),
+        node_positions: suite.node_positions.iter().map(|(id, position)| (DeviceId(to(id.0)), *position)).collect(),
         wires: suite
             .wires
             .iter()

@@ -584,6 +584,7 @@ impl Model {
             | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
+            | Command::SetNodePosition { .. }
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SetWireAmount { .. }
@@ -1185,6 +1186,7 @@ impl Model {
             | Command::AddSuiteDevice { .. }
             | Command::AddNode { .. }
             | Command::RemoveNode { .. }
+            | Command::SetNodePosition { .. }
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SetWireAmount { .. }
