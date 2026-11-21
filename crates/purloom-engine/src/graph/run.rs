@@ -439,14 +439,18 @@ impl GraphPlan {
             for (to, from) in node.params.iter_mut().zip(previous.params.iter()) {
                 *to = *from;
             }
-            for (to, from) in node.outputs.iter_mut().zip(previous.outputs.iter()) {
+            let count = node.ports.len();
+            for (to, from) in node.outputs[..count]
+                .iter_mut()
+                .zip(previous.outputs.iter())
+            {
                 to.slope = from.slope;
                 to.last = from.last;
                 for event in from.events.as_slice() {
                     to.events.push(*event);
                 }
             }
-            for (to, from) in node.inputs.iter_mut().zip(previous.inputs.iter()) {
+            for (to, from) in node.inputs[..count].iter_mut().zip(previous.inputs.iter()) {
                 to.slope = from.slope;
                 for event in &from.queue {
                     push_sorted(&mut to.queue, *event, to.limit + 1);
@@ -467,7 +471,11 @@ impl GraphPlan {
         self.cursor = old.cursor;
         self.period = old.period;
         self.stats = old.stats;
-        for out in old.nodes.iter().flat_map(|node| node.outputs.iter()) {
+        for out in old
+            .nodes
+            .iter()
+            .flat_map(|node| &node.outputs[..node.ports.len()])
+        {
             self.stats.dropped_events += u64::from(out.events.dropped());
         }
     }

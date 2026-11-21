@@ -545,8 +545,13 @@ impl GraphPlan {
             State::Free | State::Released => None,
         });
         let queued = self.nodes.iter().flat_map(|node| {
-            let waiting = node.inputs.iter().flat_map(|input| input.queue.iter());
-            waiting.chain(node.outputs.iter().flat_map(|out| out.events.as_slice()))
+            let count = node.ports.len();
+            let waiting = node.inputs[..count].iter().flat_map(|input| &input.queue);
+            waiting.chain(
+                node.outputs[..count]
+                    .iter()
+                    .flat_map(|out| out.events.as_slice()),
+            )
         });
         let starts = queued.filter(|event| event.kind == EventKind::NoteOn);
         held.chain(starts.map(|event| (event.note, event.key)))
