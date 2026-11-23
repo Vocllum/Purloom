@@ -16,7 +16,7 @@ use purloom_ui::Key;
 use record_rig::{
     broken_device, frames_of_four, three_devices, Rig, FIRST, INPUT, NATIVE_RATE, SECOND,
 };
-use window_rig::{primary, SIZE};
+use window_rig::{primary, Window, SIZE};
 
 const NO_TRACK: &str = "Select exactly one track to record into.";
 
@@ -168,6 +168,32 @@ fn a_take_from_the_transport_lands_on_the_selected_track_and_reports_itself() {
         "{note}"
     );
     assert_eq!(rig.wb().toast_count(), 1);
+}
+
+#[test]
+fn a_kept_take_is_saved_and_comes_back_when_the_project_is_opened_again() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    rig.click_record();
+    rig.finish_capture();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    assert!(rig.wb().studio().is_dirty());
+    rig.window.key(Key::S, primary());
+    rig.until(|window| !window.wb().studio().is_dirty());
+    let folder = rig.scene.dir.clone();
+    let mut reopened = Window::new("record-reopen");
+    reopened.frame(&[purloom_ui::Event::FilesDropped(vec![folder])]);
+    reopened.settle();
+    assert!(reopened.wb().studio().is_open());
+    let project = reopened.wb().project();
+    assert_eq!((project.clips().len(), project.assets().len()), (1, 1));
+    let clip = project.clips().values().next().unwrap();
+    assert_eq!(clip.track, rig.tracks[1]);
+    reopened.select_track_row(1);
+    let (title, detail) = reopened.wb().inspector_selection();
+    assert_eq!(title, "Record here");
+    assert!(detail.ends_with("1 clip"), "{detail}");
+    assert_eq!(rig.media(), ["Recording.wav"]);
 }
 
 #[test]
