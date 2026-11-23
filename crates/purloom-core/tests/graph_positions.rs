@@ -66,7 +66,8 @@ fn move_reset_and_remove_use_one_history_and_only_remove_touches_topology() {
     let node = suite_of(&project, owner).nodes[0].id;
     let mut history = History::new();
     let before = project.snapshot();
-    let here = Some(position(50.25, -80.5));
+    let point = position(50.25, -80.5);
+    let here = Some(point);
     assert_eq!(project.node_position(owner, node).unwrap(), None);
     assert_eq!(
         history
@@ -85,7 +86,7 @@ fn move_reset_and_remove_use_one_history_and_only_remove_touches_topology() {
     );
     assert_eq!(suite_of(&project, owner).node_position(node), here);
     let mut expected = suite_of(&before, owner).clone();
-    expected.node_positions.insert(node, here.unwrap());
+    expected.node_positions.insert(node, point);
     assert_eq!(suite_of(&project, owner), &expected);
     assert_eq!(project.next_id(), before.next_id());
     assert_eq!(
