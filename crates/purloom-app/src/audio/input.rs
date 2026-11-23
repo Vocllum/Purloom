@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use purloom_audio_io::RecordingWav;
+use purloom_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 use purloom_engine::{capture_queue, negotiate, CaptureReader, CaptureSpec, Preference};
 
 use super::{driver_bits, BackendEvent};
@@ -166,6 +167,24 @@ impl Capture {
     }
 }
 
+fn recordable_caps(mut caps: DeviceCaps) -> DeviceCaps {
+    caps.ranges.retain_mut(|range| {
+        range.rate_min = range.rate_min.max(MIN_SAMPLE_RATE);
+        range.rate_max = range.rate_max.min(MAX_SAMPLE_RATE);
+        range.channels > 0 && range.format.is_some() && range.rate_min <= range.rate_max
+    });
+    caps
+}
+
+pub(crate) fn recording_channels(caps: DeviceCaps) -> Result<u16, String> {
+    recordable_caps(caps)
+        .ranges
+        .iter()
+        .map(|range| range.channels)
+        .max()
+        .ok_or_else(|| "the device offers no recordable input configuration".to_owned())
+}
+
 fn input_choice(
     backend: &mut dyn InputBackend,
     route: &InputRoute,
@@ -179,9 +198,11 @@ fn input_choice(
         InputChannels::Stereo(channels) => (channels, 2),
     };
     let channels = &channels[..count];
-    let mut caps = backend
-        .probe_input(&route.device_id)
-        .map_err(RecordingError::input)?;
+    let mut caps = recordable_caps(
+        backend
+            .probe_input(&route.device_id)
+            .map_err(RecordingError::input)?,
+    );
     caps.ranges
         .retain(|range| CaptureSpec::new(range.channels, channels).is_some());
     let preference = Preference {
@@ -189,20 +210,17 @@ fn input_choice(
         ..Preference::default()
     };
     let choice = negotiate(&caps, &preference)
-        .or_else(|_| {
-            let fallback = caps
+        .or_else(|error| {
+            let rate = caps
                 .ranges
                 .iter()
-                .filter(|range| range.format.is_some())
-                .filter_map(|range| {
-                    let low = range.rate_min.max(purloom_core::MIN_SAMPLE_RATE);
-                    (low <= range.rate_max.min(purloom_core::MAX_SAMPLE_RATE)).then_some(low)
-                })
-                .min();
+                .map(|range| range.rate_min)
+                .min()
+                .ok_or(error)?;
             negotiate(
                 &caps,
                 &Preference {
-                    rate: fallback,
+                    rate: Some(rate),
                     ..preference
                 },
             )

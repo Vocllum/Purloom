@@ -40,8 +40,8 @@ pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
-    InputChannels, InputFactory, InputRoute, RecordedClip, RecordingError, RecordingPhase,
-    RecordingStatus,
+    InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
+    RecordingInputChoice, RecordingInputChoices, RecordingPhase, RecordingStatus,
 };
 pub use suites::SuiteInsertTarget;
 

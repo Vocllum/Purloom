@@ -2,7 +2,7 @@ use std::path::Path;
 
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 
-use super::{refused, NoticeKind, Studio, StudioEvent};
+use super::{refused, NoticeKind, RecordingActivity, Studio, StudioEvent};
 use crate::audio::MidiRouting;
 use crate::editor::{AppAction, Applied};
 use crate::playback::{
@@ -292,7 +292,7 @@ impl Studio {
             || jobs.suite_files > 0
             || jobs.export.is_some();
         let audio = self.audio_polled();
-        let recording = self.recording_status().is_some();
+        let recording = self.recording_activity() != RecordingActivity::Idle;
         Polled {
             wants_frame: audio.wants_frame || working || recording || self.pending_waveforms() > 0,
             exit: self.exec.exit,

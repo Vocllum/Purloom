@@ -36,11 +36,18 @@ struct Input {
     starts: usize,
     releases: usize,
     fail: Option<BackendError>,
+    caps: Option<DeviceCaps>,
 }
 
 type Device = Arc<Mutex<Input>>;
 
 struct SimInput(Device);
+
+fn input_caps() -> DeviceCaps {
+    let mut caps = caps_at(NATIVE_RATE);
+    caps.ranges[0].channels = 4;
+    caps
+}
 
 impl InputBackend for SimInput {
     fn devices(&mut self) -> DeviceListing {
@@ -51,9 +58,7 @@ impl InputBackend for SimInput {
         if id != INPUT {
             return Err(BackendError::DeviceMissing);
         }
-        let mut caps = caps_at(NATIVE_RATE);
-        caps.ranges[0].channels = 4;
-        Ok(caps)
+        Ok(lock(&self.0).caps.clone().unwrap_or_else(input_caps))
     }
 
     fn open_input(
@@ -218,6 +223,26 @@ impl Rig {
         assert_eq!(input.starts, input.releases);
         assert!(input.running.is_none());
     }
+}
+
+#[test]
+fn recording_falls_back_from_an_unwritable_device_default_rate() {
+    let mut rig = Rig::new();
+    let mut caps = input_caps();
+    caps.default_rate = Some(384_000);
+    caps.ranges.push(purloom_engine::CapRange {
+        rate_min: 384_000,
+        rate_max: 384_000,
+        ..caps.ranges[0]
+    });
+    lock(&rig.input).caps = Some(caps);
+
+    rig.start(InputChannels::Stereo([3, 1]));
+    assert_eq!(
+        rig.studio.recording_status().unwrap().sample_rate,
+        NATIVE_RATE
+    );
+    assert!(rig.studio.cancel_recording());
 }
 
 #[test]

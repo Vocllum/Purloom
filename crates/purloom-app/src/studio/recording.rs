@@ -8,7 +8,9 @@ use purloom_core::{AssetId, ClipId, Command, TempoMap, Tick, TrackId, MAX_TIME};
 use purloom_engine::OutputAnchor;
 
 use super::{Studio, StudioEvent};
-use crate::audio::{BackendError, BackendEvent, Capture, DeviceListing, InputBackend};
+use crate::audio::{
+    recording_channels, BackendError, BackendEvent, Capture, DeviceListing, InputBackend,
+};
 use crate::lifecycle::Generation;
 use crate::PlaybackClock;
 
@@ -29,6 +31,21 @@ pub struct InputRoute {
     pub channels: InputChannels,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingInputChoice {
+    pub id: String,
+    pub description: String,
+    pub is_default: bool,
+    pub channels: Result<u16, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingInputChoices {
+    NotBuilt,
+    Unavailable(String),
+    Devices(Vec<RecordingInputChoice>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingPhase {
     Starting,
@@ -45,6 +62,13 @@ pub struct RecordingStatus {
     pub start: Option<Tick>,
     pub sample_rate: u32,
     pub frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingActivity {
+    Idle,
+    Active(RecordingStatus),
+    Discarding,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +228,24 @@ impl Studio {
         }
     }
 
+    pub fn recording_input_choices(&mut self) -> RecordingInputChoices {
+        match self.recording_inputs() {
+            DeviceListing::NotBuilt => RecordingInputChoices::NotBuilt,
+            DeviceListing::Unavailable(reason) => RecordingInputChoices::Unavailable(reason),
+            DeviceListing::Devices(devices) => RecordingInputChoices::Devices(
+                devices
+                    .into_iter()
+                    .map(|device| RecordingInputChoice {
+                        id: device.id,
+                        description: device.description,
+                        is_default: device.is_default,
+                        channels: device.caps.and_then(recording_channels),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
     pub fn start_recording(
         &mut self,
         generation: Generation,
@@ -211,8 +253,7 @@ impl Studio {
         route: InputRoute,
     ) -> Result<(), RecordingError> {
         self.recorder.reap_cancelled();
-        if self.recorder.take.is_some()
-            || self.recorder.discarding.is_some()
+        if self.recording_activity() != RecordingActivity::Idle
             || self.lifecycle.replacing_or_closing()
             || self.editor.busy()
         {
@@ -279,6 +320,14 @@ impl Studio {
 
     pub fn recording_status(&self) -> Option<RecordingStatus> {
         self.recorder.take.as_ref().map(|take| take.status)
+    }
+
+    pub fn recording_activity(&self) -> RecordingActivity {
+        match self.recording_status() {
+            Some(status) => RecordingActivity::Active(status),
+            None if self.recorder.discarding.is_some() => RecordingActivity::Discarding,
+            None => RecordingActivity::Idle,
+        }
     }
 
     pub fn stop_recording(&mut self) -> Result<(), RecordingError> {
