@@ -21,7 +21,10 @@ fn hostile_requests_end_in_one_notice_a_consistent_document_and_a_studio_that_ta
     fs::create_dir(t("broken")).unwrap();
     fs::write(project_file(&t("broken")), "{ not json").unwrap();
     fs::create_dir(t("newer")).unwrap();
-    let future = br#"{"format":"purloom-project","version":6,"min_reader":6}"#;
+    let version = u64::MAX;
+    let future =
+        format!(r#"{{"format":"purloom-project","version":{version},"min_reader":{version}}}"#);
+    let newer_notice = format!("cannot open \"newer\": the project needs format version {version}");
     fs::write(project_file(&t("newer")), future).unwrap();
     fs::create_dir(t("busy")).unwrap();
     fs::write(t("busy").join("x"), b"x").unwrap();
@@ -41,10 +44,7 @@ fn hostile_requests_end_in_one_notice_a_consistent_document_and_a_studio_that_ta
             open(t("broken")),
             "cannot open \"broken\": the project file is not valid JSON (",
         ),
-        (
-            open(t("newer")),
-            "cannot open \"newer\": the project needs format version 6",
-        ),
+        (open(t("newer")), newer_notice.as_str()),
         (open(PathBuf::new()), "\"\" holds no project.purloom file"),
         (open(t("junk.wav")), "cannot open \"junk.wav\": "),
         (
