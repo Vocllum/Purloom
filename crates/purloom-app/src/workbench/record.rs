@@ -496,6 +496,7 @@ impl Workbench {
     }
 
     pub(super) fn toggle_recording(&mut self) {
+        self.touched += 1;
         match self.studio.recording_activity() {
             RecordingActivity::Idle => self.start_recording_from_inspector(),
             RecordingActivity::Active(status) => {
