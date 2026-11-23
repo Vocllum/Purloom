@@ -1,10 +1,12 @@
 mod editor_common;
+mod export_job_common;
 mod playback_sim;
 mod studio_port;
 mod workbench_common;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,16 +15,18 @@ use playback_sim::sim::{caps_at, lock, Sim};
 use playback_sim::{Scene, SimPlayback, MS};
 use purloom_app::lifecycle::{project_file, Generation};
 use purloom_app::studio::{
-    InputChannels, InputRoute, RecordedClip, RecordingError, RecordingPhase, Request, Services,
-    Studio, StudioEvent,
+    InputChannels, InputRoute, RecordedClip, RecordingActivity, RecordingError,
+    RecordingInputChoice, RecordingInputChoices, RecordingPhase, Request, Services, Studio,
+    StudioEvent,
 };
 use purloom_app::{
-    AppAction, BackendError, BackendEvent, DeviceListing, EventSink, InputBackend, PlaybackState,
-    RunningStream,
+    AppAction, BackendError, BackendEvent, DeviceListing, DeviceReport, EventSink, ExportRequest,
+    InputBackend, PlaybackState, RunningStream, Workbench,
 };
 use purloom_audio_io::{SampleFormat, WavReader, WavSpec};
 use purloom_core::{save_atomic, AssetStatus, Command, Tick, TrackId};
-use purloom_engine::{CaptureInput, Choice, DeviceCaps, ManualClock};
+use purloom_engine::{CapRange, CaptureInput, Choice, DeviceCaps, ExportRate, ManualClock};
+use purloom_ui::views::{ClipEdge, DragPhase};
 
 const INPUT: &str = "sim:capture";
 const NATIVE_RATE: u32 = 44_100;
@@ -37,6 +41,7 @@ struct Input {
     releases: usize,
     fail: Option<BackendError>,
     caps: Option<DeviceCaps>,
+    listing: Option<DeviceListing>,
 }
 
 type Device = Arc<Mutex<Input>>;
@@ -51,7 +56,10 @@ fn input_caps() -> DeviceCaps {
 
 impl InputBackend for SimInput {
     fn devices(&mut self) -> DeviceListing {
-        DeviceListing::Devices(Vec::new())
+        lock(&self.0)
+            .listing
+            .clone()
+            .unwrap_or_else(|| DeviceListing::Devices(Vec::new()))
     }
 
     fn probe_input(&mut self, id: &str) -> Result<DeviceCaps, BackendError> {
@@ -208,6 +216,11 @@ impl Rig {
         results.into_iter().next().unwrap()
     }
 
+    fn export_events(&mut self) -> Vec<StudioEvent> {
+        self.until(|studio| studio.jobs().export.is_none());
+        self.studio.take_events()
+    }
+
     fn media(&self) -> Vec<String> {
         fs::read_dir(self.scene.dir.join("media"))
             .unwrap()
@@ -226,11 +239,140 @@ impl Rig {
 }
 
 #[test]
+fn input_choices_report_availability_and_only_usable_channels() {
+    let mut headless = Studio::empty(Services::headless());
+    assert_eq!(
+        headless.recording_input_choices(),
+        RecordingInputChoices::NotBuilt
+    );
+
+    let mut rig = Rig::new();
+    assert_eq!(
+        rig.studio.recording_input_choices(),
+        RecordingInputChoices::Devices(Vec::new())
+    );
+    let unavailable = "the input host is unavailable".to_owned();
+    lock(&rig.input).listing = Some(DeviceListing::Unavailable(unavailable.clone()));
+    assert_eq!(
+        rig.studio.recording_input_choices(),
+        RecordingInputChoices::Unavailable(unavailable)
+    );
+
+    let mut caps = input_caps();
+    let usable = caps.ranges[0];
+    let too_fast = CapRange {
+        channels: 12,
+        rate_min: 384_000,
+        rate_max: 384_000,
+        ..usable
+    };
+    caps.ranges.extend([
+        too_fast,
+        CapRange {
+            channels: 8,
+            format: None,
+            ..usable
+        },
+    ]);
+    let unwritable_caps = DeviceCaps {
+        default_rate: Some(384_000),
+        ranges: vec![too_fast],
+    };
+    let report = |id: &str, description: &str, is_default, caps| DeviceReport {
+        id: id.to_owned(),
+        description: description.to_owned(),
+        is_default,
+        default_config: None,
+        caps,
+    };
+    let removed = "the input device disappeared".to_owned();
+    {
+        let mut input = lock(&rig.input);
+        input.caps = Some(caps.clone());
+        input.listing = Some(DeviceListing::Devices(vec![
+            report(INPUT, "Capture", true, Ok(caps)),
+            report("sim:removed", "Removed", false, Err(removed.clone())),
+            report("sim:too-fast", "Too fast", false, Ok(unwritable_caps)),
+        ]));
+    }
+    let RecordingInputChoices::Devices(choices) = rig.studio.recording_input_choices() else {
+        panic!("expected the refreshed input devices");
+    };
+    let [usable, missing, out_of_range] = choices.as_slice() else {
+        panic!("{choices:?}");
+    };
+    assert_eq!(
+        *usable,
+        RecordingInputChoice {
+            id: INPUT.to_owned(),
+            description: "Capture".to_owned(),
+            is_default: true,
+            channels: Ok(4),
+        }
+    );
+    assert_eq!(missing.channels, Err(removed));
+    assert!(out_of_range.channels.is_err());
+    assert_eq!(
+        rig.studio.start_recording(
+            rig.studio.generation(),
+            rig.track,
+            Rig::route(InputChannels::Mono(4)),
+        ),
+        Err(RecordingError::InvalidInput)
+    );
+    rig.start(InputChannels::Stereo([3, 1]));
+    assert!(rig.studio.cancel_recording());
+}
+
+#[test]
+fn workbench_recording_controls_forward_the_result() {
+    let rig = Rig::new();
+    let generation = rig.studio.generation();
+    let mut workbench = Workbench::from_studio(rig.studio);
+    assert_eq!(
+        workbench.recording_input_choices(),
+        RecordingInputChoices::Devices(Vec::new())
+    );
+    workbench.set_play_start(MARKER.0 as f64);
+    workbench
+        .start_recording(generation, rig.track, Rig::route(InputChannels::Mono(0)))
+        .unwrap();
+    rig.output.render(480).unwrap();
+    workbench.stop_recording().unwrap();
+    assert_eq!(
+        workbench.studio().recording_status().unwrap().phase,
+        RecordingPhase::Stopping
+    );
+    assert!(workbench.cancel_recording());
+    assert_eq!(
+        workbench.studio().recording_activity(),
+        RecordingActivity::Idle
+    );
+    workbench.poll(rig.poll_time + 0.125);
+    let results: Vec<_> = workbench
+        .take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StudioEvent::RecordingFinished {
+                generation,
+                track,
+                result,
+            } => Some((generation, track, result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [(generation, rig.track, Err(RecordingError::Cancelled))]
+    );
+}
+
+#[test]
 fn recording_falls_back_from_an_unwritable_device_default_rate() {
     let mut rig = Rig::new();
     let mut caps = input_caps();
     caps.default_rate = Some(384_000);
-    caps.ranges.push(purloom_engine::CapRange {
+    caps.ranges.push(CapRange {
         rate_min: 384_000,
         rate_max: 384_000,
         ..caps.ranges[0]
@@ -339,6 +481,131 @@ fn keeps_selected_channels_native_frames_and_output_clock_placement_through_save
 }
 
 #[test]
+fn a_trimmed_recording_reopens_and_exports_pcm24_and_a_failed_export_keeps_it() {
+    let mut rig = Rig::new();
+    let kept_frames = 2_205;
+    let input: Vec<_> = (0..2 * kept_frames)
+        .flat_map(|frame| {
+            let sample = if frame < kept_frames { 0.25 } else { -0.5 };
+            [0.75, -sample, 0.75, sample]
+        })
+        .collect();
+    rig.start(InputChannels::Stereo([3, 1]));
+    let end = FIRST + 100 * MS;
+    rig.clock.set(end);
+    rig.input(FIRST, &input);
+    rig.poll();
+    rig.studio.stop_recording().unwrap();
+    rig.input(end, &[0.0; 4]);
+    let take = rig.result().unwrap();
+    assert_eq!(
+        (take.start, take.sample_rate, take.frames),
+        (MARKER, NATIVE_RATE, 4_410)
+    );
+
+    let original = rig.studio.project().clips()[&take.clip];
+    let mut ctx = studio_port::ctx();
+    ctx.grid.adaptive = false;
+    ctx.grid.step = 96;
+    for (phase, tick, changed) in [
+        (DragPhase::Begin, MARKER.0 + 192, false),
+        (DragPhase::End, MARKER.0 + 96, true),
+    ] {
+        let action = editor_common::trim(
+            take.clip,
+            ClipEdge::End,
+            phase,
+            tick as f64,
+            editor_common::NONE,
+        );
+        let applied = rig.studio.apply(action, ctx);
+        assert_eq!((applied.changed, applied.message), (changed, None));
+    }
+    let edited = rig.studio.project().clips()[&take.clip];
+    assert_eq!(
+        (edited.start, edited.source_offset, edited.source_frames),
+        (MARKER, 0, kept_frames)
+    );
+    assert!(rig.studio.perform(AppAction::Undo, ctx).changed);
+    assert_eq!(rig.studio.project().clips()[&take.clip], original);
+    assert!(rig.studio.perform(AppAction::Redo, ctx).changed);
+    assert_eq!(rig.studio.project().clips()[&take.clip], edited);
+
+    assert!(rig.studio.request(Request::Save).message.is_none());
+    rig.until(|studio| !studio.jobs().saving);
+    assert!(rig.studio.take_events().contains(&StudioEvent::Saved));
+    assert!(!rig.studio.is_dirty());
+    assert!(rig.studio.request(Request::Close).message.is_none());
+    assert!(!rig.studio.is_open() && rig.studio.poll(rig.poll_time).exit);
+    rig.studio = Studio::open_folder(&rig.scene.dir, Services::headless()).unwrap();
+    assert_eq!(rig.studio.project().clips()[&take.clip], edited);
+    assert_eq!(
+        rig.studio.statuses().get(&take.asset),
+        Some(&AssetStatus::Ok)
+    );
+
+    let output = rig.scene.dir.join("mix.wav");
+    let request = ExportRequest {
+        engine_rate: OUTPUT_RATE,
+        rate: ExportRate::Current,
+        ..export_job_common::request(output.clone())
+    };
+    let applied = rig.studio.start_export(request.clone());
+    assert!(applied.message.is_none(), "{applied:?}");
+    let events = rig.export_events();
+    let [StudioEvent::ExportFinished(summary)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    let (leading_frames, frames) = (24_000, 26_400);
+    assert_eq!(
+        (&summary.path, summary.rate, summary.frames),
+        (&output, OUTPUT_RATE, frames as u64)
+    );
+
+    let bytes = fs::read(&output).unwrap();
+    let mut reader = WavReader::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(
+        reader.spec(),
+        WavSpec {
+            channels: 2,
+            sample_rate: OUTPUT_RATE,
+            format: SampleFormat::Int24,
+            frames: frames as u64,
+        }
+    );
+    let mut decoded = vec![0.0; frames * 2];
+    let mut read = 0;
+    while read < frames {
+        let count = reader.read_frames(&mut decoded[read * 2..]).unwrap();
+        assert!(count > 0);
+        read += count;
+    }
+    assert_eq!(reader.read_frames(&mut [0.0; 2]).unwrap(), 0);
+    assert!(decoded[..leading_frames * 2]
+        .iter()
+        .all(|&sample| sample == 0.0));
+    let middle = (leading_frames + 1_200) * 2;
+    let (left, right) = (decoded[middle], decoded[middle + 1]);
+    assert!(
+        (0.1..0.4).contains(&left) && (-0.4..-0.1).contains(&right),
+        "{left}, {right}"
+    );
+
+    let applied = rig.studio.start_export_with_asset_budget(request, 0);
+    assert!(applied.message.is_none(), "{applied:?}");
+    let events = rig.export_events();
+    let [StudioEvent::ExportFailed(lines)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    assert!(
+        lines.iter().any(|line| line.contains("0-byte asset cache")),
+        "{lines:?}"
+    );
+    assert!(fs::read(&output).unwrap() == bytes);
+    assert!(export_job_common::partials(&rig.scene.dir).is_empty());
+}
+
+#[test]
 fn a_late_poll_and_output_callback_preserve_recording_placement_from_stop() {
     let mut rig = Rig::new();
     rig.start(InputChannels::Mono(0));
@@ -428,6 +695,12 @@ fn aborts_invalid_selection_cancel_overflow_loss_and_stall_without_leaving_files
     assert_eq!(rig.result(), Err(RecordingError::DroppedFrames(7)));
     rig.assert_discarded();
     rig.start(InputChannels::Mono(1));
+    rig.input(FIRST, &[0.4; 64]);
+    rig.poll();
+    assert!(
+        matches!(rig.studio.recording_activity(), RecordingActivity::Active(status)
+        if status.phase == RecordingPhase::Recording && status.frames > 0)
+    );
     lock(&rig.input).running.as_ref().unwrap().1(BackendEvent::Lost);
     assert_eq!(
         rig.result(),
@@ -437,6 +710,74 @@ fn aborts_invalid_selection_cancel_overflow_loss_and_stall_without_leaving_files
     rig.start(InputChannels::Mono(1));
     rig.clock.advance(2_100 * MS);
     assert_eq!(rig.result(), Err(RecordingError::InputStalled));
+    rig.assert_discarded();
+}
+
+#[test]
+fn cancelling_finalization_keeps_polling_until_the_recording_is_discarded() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.studio.recording_activity(), RecordingActivity::Idle);
+    rig.start(InputChannels::Mono(0));
+    assert!(
+        matches!(rig.studio.recording_activity(), RecordingActivity::Active(status)
+        if status.phase == RecordingPhase::Starting && status.track == rig.track)
+    );
+    rig.input(FIRST, &[0.2; 64]);
+    rig.clock.set(FIRST + 10 * MS);
+    assert!(rig
+        .studio
+        .perform(AppAction::PlayStop, studio_port::ctx())
+        .message
+        .is_none());
+    rig.output.render(960).unwrap();
+    rig.input(FIRST + 10 * MS, &[0.0; 64]);
+    rig.poll();
+    assert!(!rig.studio.audio().unwrap().playing);
+    assert!(
+        matches!(rig.studio.recording_activity(), RecordingActivity::Active(status)
+        if status.phase == RecordingPhase::Finalizing)
+    );
+
+    assert!(rig.studio.cancel_recording());
+    assert_eq!(
+        rig.studio.recording_activity(),
+        RecordingActivity::Discarding
+    );
+    assert!(rig.studio.wants_frame());
+    rig.until(|studio| studio.recording_activity() == RecordingActivity::Idle);
+    assert_eq!(rig.result(), Err(RecordingError::Cancelled));
+    rig.assert_discarded();
+}
+
+#[test]
+fn closing_waits_for_finalizing_recording_to_discard_its_media() {
+    let mut rig = Rig::new();
+    rig.start(InputChannels::Mono(0));
+    rig.input(FIRST, &[0.2; 64]);
+    rig.clock.set(FIRST + 10 * MS);
+    rig.studio.stop_recording().unwrap();
+    rig.input(FIRST + 10 * MS, &[0.0; 64]);
+    rig.poll();
+    assert_eq!(
+        rig.studio.recording_status().unwrap().phase,
+        RecordingPhase::Finalizing
+    );
+
+    assert!(rig.studio.request(Request::Close).message.is_none());
+    let closing = rig.studio.poll(rig.poll_time);
+    assert_eq!(
+        rig.studio.recording_activity(),
+        RecordingActivity::Discarding
+    );
+    assert!(closing.wants_frame && closing.wake_at.is_some());
+    assert!(
+        !closing.exit,
+        "window can exit before its recording is discarded"
+    );
+
+    rig.until(|studio| studio.recording_activity() == RecordingActivity::Idle);
+    assert!(rig.studio.poll(rig.poll_time).exit);
+    assert_eq!(rig.result(), Err(RecordingError::TargetChanged));
     rig.assert_discarded();
 }
 
@@ -460,6 +801,7 @@ fn removed_track_or_replaced_project_cannot_receive_an_in_flight_take() {
         rig.studio.recording_status().unwrap().phase,
         RecordingPhase::Finalizing
     );
+    let old_generation = rig.studio.generation();
     let other = Scene::new("capture-replacement");
     save_atomic(&rig.scene.project, project_file(&other.dir)).unwrap();
     assert!(rig
@@ -469,13 +811,16 @@ fn removed_track_or_replaced_project_cannot_receive_an_in_flight_take() {
         })
         .message
         .is_none());
+    assert_eq!(
+        rig.studio.recording_activity(),
+        RecordingActivity::Discarding
+    );
+    rig.until(|studio| {
+        studio.folder() == Some(other.dir.as_path())
+            && studio.recording_activity() == RecordingActivity::Idle
+    });
+    assert_ne!(rig.studio.generation(), old_generation);
     assert_eq!(rig.result(), Err(RecordingError::TargetChanged));
-    rig.until(|studio| studio.folder() == Some(other.dir.as_path()));
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !rig.media().is_empty() {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
     rig.assert_discarded();
 }
 

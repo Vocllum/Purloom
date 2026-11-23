@@ -496,15 +496,14 @@ impl Workbench {
     }
 
     pub(super) fn toggle_recording(&mut self) {
-        self.touched += 1;
         match self.studio.recording_activity() {
-            RecordingActivity::Idle => self.start_recording(),
+            RecordingActivity::Idle => self.start_recording_from_inspector(),
             RecordingActivity::Active(status) => {
                 if matches!(
                     status.phase,
                     RecordingPhase::Starting | RecordingPhase::Recording
                 ) {
-                    let _ = self.studio.stop_recording();
+                    let _ = self.stop_recording();
                 }
             }
             RecordingActivity::Discarding => {
@@ -515,11 +514,10 @@ impl Workbench {
     }
 
     pub(super) fn discard_recording(&mut self) {
-        self.touched += 1;
-        let _ = self.studio.cancel_recording();
+        self.cancel_recording();
     }
 
-    fn start_recording(&mut self) {
+    fn start_recording_from_inspector(&mut self) {
         self.recording_failure = None;
         let Some(track) = self.single_selected_track() else {
             self.recording_refused("Select exactly one track to record into.");
@@ -536,7 +534,7 @@ impl Workbench {
             }
         };
         let generation = self.studio.generation();
-        if let Err(error) = self.studio.start_recording(generation, track, route) {
+        if let Err(error) = self.start_recording(generation, track, route) {
             let stale = matches!(
                 error,
                 RecordingError::InputUnavailable(_) | RecordingError::InvalidInput
@@ -672,10 +670,10 @@ impl Workbench {
         self.touched += 1;
         match chosen {
             0 => {
-                let _ = self.studio.stop_recording();
+                let _ = self.stop_recording();
             }
             1 => {
-                self.studio.cancel_recording();
+                self.cancel_recording();
             }
             _ => {
                 self.gate = None;
