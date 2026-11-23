@@ -53,8 +53,8 @@ use menus::{Command as Menu, Pick};
 use crate::editor::{AppAction, Applied, Editor, Keymap, ViewContext};
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
 use crate::studio::{
-    FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, SuiteInsertTarget,
-    EVENT_LIMIT,
+    FolderUse, InputRoute, Need, Polled, Question, RecordingError, RecordingInputChoices, Request,
+    Services, Studio, StudioEvent, SuiteInsertTarget, EVENT_LIMIT,
 };
 use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
@@ -736,6 +736,30 @@ impl Workbench {
 
     pub fn set_play_start(&mut self, tick: f64) {
         self.studio.set_play_start(tick);
+    }
+
+    pub fn recording_input_choices(&mut self) -> RecordingInputChoices {
+        self.studio.recording_input_choices()
+    }
+
+    pub fn start_recording(
+        &mut self,
+        generation: Generation,
+        track: TrackId,
+        route: InputRoute,
+    ) -> Result<(), RecordingError> {
+        self.touched += 1;
+        self.studio.start_recording(generation, track, route)
+    }
+
+    pub fn stop_recording(&mut self) -> Result<(), RecordingError> {
+        self.touched += 1;
+        self.studio.stop_recording()
+    }
+
+    pub fn cancel_recording(&mut self) -> bool {
+        self.touched += 1;
+        self.studio.cancel_recording()
     }
 
     pub fn poll(&mut self, now: f64) -> Polled {

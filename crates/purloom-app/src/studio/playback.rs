@@ -295,7 +295,7 @@ impl Studio {
         let recording = self.recording_activity() != RecordingActivity::Idle;
         Polled {
             wants_frame: audio.wants_frame || working || recording || self.pending_waveforms() > 0,
-            exit: self.exec.exit,
+            exit: self.exec.exit && !recording,
             wake_at: if recording {
                 self.audio.last_poll.map(|at| at + POLL_INTERVAL)
             } else {

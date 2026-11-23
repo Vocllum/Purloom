@@ -21,7 +21,7 @@ use purloom_app::studio::{
 };
 use purloom_app::{
     AppAction, BackendError, BackendEvent, DeviceListing, DeviceReport, EventSink, ExportRequest,
-    InputBackend, PlaybackState, RunningStream,
+    InputBackend, PlaybackState, RunningStream, Workbench,
 };
 use purloom_audio_io::{SampleFormat, WavReader, WavSpec};
 use purloom_core::{save_atomic, AssetStatus, Command, Tick, TrackId};
@@ -322,6 +322,49 @@ fn input_choices_report_availability_and_only_usable_channels() {
     );
     rig.start(InputChannels::Stereo([3, 1]));
     assert!(rig.studio.cancel_recording());
+}
+
+#[test]
+fn workbench_recording_controls_forward_the_result() {
+    let rig = Rig::new();
+    let generation = rig.studio.generation();
+    let mut workbench = Workbench::from_studio(rig.studio);
+    assert_eq!(
+        workbench.recording_input_choices(),
+        RecordingInputChoices::Devices(Vec::new())
+    );
+    workbench.set_play_start(MARKER.0 as f64);
+    workbench
+        .start_recording(generation, rig.track, Rig::route(InputChannels::Mono(0)))
+        .unwrap();
+    rig.output.render(480).unwrap();
+    workbench.stop_recording().unwrap();
+    assert_eq!(
+        workbench.studio().recording_status().unwrap().phase,
+        RecordingPhase::Stopping
+    );
+    assert!(workbench.cancel_recording());
+    assert_eq!(
+        workbench.studio().recording_activity(),
+        RecordingActivity::Idle
+    );
+    workbench.poll(rig.poll_time + 0.125);
+    let results: Vec<_> = workbench
+        .take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StudioEvent::RecordingFinished {
+                generation,
+                track,
+                result,
+            } => Some((generation, track, result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [(generation, rig.track, Err(RecordingError::Cancelled))]
+    );
 }
 
 #[test]
@@ -652,6 +695,12 @@ fn aborts_invalid_selection_cancel_overflow_loss_and_stall_without_leaving_files
     assert_eq!(rig.result(), Err(RecordingError::DroppedFrames(7)));
     rig.assert_discarded();
     rig.start(InputChannels::Mono(1));
+    rig.input(FIRST, &[0.4; 64]);
+    rig.poll();
+    assert!(
+        matches!(rig.studio.recording_activity(), RecordingActivity::Active(status)
+        if status.phase == RecordingPhase::Recording && status.frames > 0)
+    );
     lock(&rig.input).running.as_ref().unwrap().1(BackendEvent::Lost);
     assert_eq!(
         rig.result(),
@@ -697,6 +746,38 @@ fn cancelling_finalization_keeps_polling_until_the_recording_is_discarded() {
     assert!(rig.studio.wants_frame());
     rig.until(|studio| studio.recording_activity() == RecordingActivity::Idle);
     assert_eq!(rig.result(), Err(RecordingError::Cancelled));
+    rig.assert_discarded();
+}
+
+#[test]
+fn closing_waits_for_finalizing_recording_to_discard_its_media() {
+    let mut rig = Rig::new();
+    rig.start(InputChannels::Mono(0));
+    rig.input(FIRST, &[0.2; 64]);
+    rig.clock.set(FIRST + 10 * MS);
+    rig.studio.stop_recording().unwrap();
+    rig.input(FIRST + 10 * MS, &[0.0; 64]);
+    rig.poll();
+    assert_eq!(
+        rig.studio.recording_status().unwrap().phase,
+        RecordingPhase::Finalizing
+    );
+
+    assert!(rig.studio.request(Request::Close).message.is_none());
+    let closing = rig.studio.poll(rig.poll_time);
+    assert_eq!(
+        rig.studio.recording_activity(),
+        RecordingActivity::Discarding
+    );
+    assert!(closing.wants_frame && closing.wake_at.is_some());
+    assert!(
+        !closing.exit,
+        "window can exit before its recording is discarded"
+    );
+
+    rig.until(|studio| studio.recording_activity() == RecordingActivity::Idle);
+    assert!(rig.studio.poll(rig.poll_time).exit);
+    assert_eq!(rig.result(), Err(RecordingError::TargetChanged));
     rig.assert_discarded();
 }
 
