@@ -7,8 +7,8 @@ use purloom_gfx::{Command, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, MENU_STRIP_HEIGHT, STATUS_HEIGHT, TRANSPORT_HEIGHT};
 use purloom_ui::views::{
     shell_layout, ArrangementState, AudioChip, DockAction, DockBody, DockView, MenuTitle, PageView,
-    ShellAction, ShellOutput, ShellState, ShellView, StartAction, StartView, StatusAction,
-    StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
+    RecordPhase, RecordView, ShellAction, ShellOutput, ShellState, ShellView, StartAction,
+    StartView, StatusAction, StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
 };
 use purloom_ui::{Event, Key, MenuItem, Modifiers, Ui};
 
@@ -53,6 +53,7 @@ fn transport<'a>() -> TransportView<'a> {
         can_undo: true,
         can_redo: true,
         level_db: Some([-12.0, -9.0]),
+        record: RecordView::default(),
     }
 }
 
@@ -128,6 +129,7 @@ impl Frame {
                 PageView::Arrangement(&self.arrangement)
             },
             pages: None,
+            inspector: None,
             browser: None,
             transport: self.transport,
             dock,
@@ -312,12 +314,13 @@ fn the_transport_buttons_report_their_own_action() {
         (58.0, TransportAction::Redo),
         (108.0, TransportAction::PlayStop),
         (148.0, TransportAction::Stop),
-        (188.0, TransportAction::ToggleLoop),
-        (508.0, TransportAction::GridFiner),
-        (564.0, TransportAction::ToggleAdaptiveGrid),
-        (620.0, TransportAction::GridCoarser),
-        (679.0, TransportAction::ToggleSnap),
-        (747.0, TransportAction::ToggleFollow),
+        (188.0, TransportAction::Record),
+        (228.0, TransportAction::ToggleLoop),
+        (548.0, TransportAction::GridFiner),
+        (604.0, TransportAction::ToggleAdaptiveGrid),
+        (660.0, TransportAction::GridCoarser),
+        (719.0, TransportAction::ToggleSnap),
+        (787.0, TransportAction::ToggleFollow),
     ];
     for (x, expected) in rows {
         let actions = window.click(x, TRANSPORT_Y);
@@ -335,11 +338,11 @@ fn a_transport_without_audio_or_history_offers_no_such_actions() {
         ..transport()
     });
     let mut window = Window::new(frame);
-    for x in [26.0, 58.0, 108.0, 148.0] {
+    for x in [26.0, 58.0, 108.0, 148.0, 188.0] {
         let actions = window.click(x, TRANSPORT_Y);
         assert!(Window::transport_actions(&actions).is_empty(), "{x}");
     }
-    let looped = window.click(188.0, TRANSPORT_Y);
+    let looped = window.click(228.0, TRANSPORT_Y);
     assert_eq!(
         Window::transport_actions(&looped),
         vec![TransportAction::ToggleLoop]
@@ -363,6 +366,7 @@ fn a_narrow_transport_drops_its_optional_groups_from_the_right() {
             },
             page: PageView::Arrangement(&frame.arrangement),
             pages: None,
+            inspector: None,
             browser: None,
             transport: frame.transport,
             dock: None,
@@ -384,7 +388,7 @@ fn a_narrow_transport_drops_its_optional_groups_from_the_right() {
 #[test]
 fn the_tempo_field_confirms_with_enter_cancels_with_escape_and_commits_when_left() {
     let mut window = Window::new(Frame::working());
-    let tempo = (410.0, TRANSPORT_Y);
+    let tempo = (450.0, TRANSPORT_Y);
     let Window {
         rig,
         frame,
@@ -587,6 +591,7 @@ fn a_long_audio_message_gets_the_room_of_an_empty_status_line() {
             },
             page: PageView::Arrangement(&frame.arrangement),
             pages: None,
+            inspector: None,
             browser: None,
             transport: frame.transport,
             dock: None,
@@ -618,4 +623,66 @@ fn a_long_audio_message_gets_the_room_of_an_empty_status_line() {
     let alone = leftmost(None);
     let beside_a_message = leftmost(Some(("Saved", Tone::Info)));
     assert!(alone + 100 < beside_a_message, "{alone} {beside_a_message}");
+}
+
+fn recording(phase: RecordPhase) -> Frame {
+    Frame {
+        transport: Some(TransportView {
+            record: RecordView {
+                phase,
+                elapsed: "0:03.2",
+            },
+            ..transport()
+        }),
+        ..Frame::working()
+    }
+}
+
+const RECORD_X: f32 = 188.0;
+const DISCARD_X: f32 = 396.0;
+
+#[test]
+fn the_record_button_and_the_discard_button_report_their_own_action_for_each_phase() {
+    let mut idle = Window::new(Frame::working());
+    let record = idle.click(RECORD_X, TRANSPORT_Y);
+    assert_eq!(
+        Window::transport_actions(&record),
+        vec![TransportAction::Record]
+    );
+    let nothing = idle.click(DISCARD_X, TRANSPORT_Y);
+    assert!(Window::transport_actions(&nothing).is_empty());
+    for phase in [RecordPhase::Starting, RecordPhase::Recording] {
+        let mut window = Window::new(recording(phase));
+        let record = window.click(RECORD_X, TRANSPORT_Y);
+        let expected = vec![TransportAction::Record];
+        assert_eq!(Window::transport_actions(&record), expected, "{phase:?}");
+        let discard = window.click(DISCARD_X, TRANSPORT_Y);
+        let expected = vec![TransportAction::DiscardRecording];
+        assert_eq!(Window::transport_actions(&discard), expected, "{phase:?}");
+    }
+    for phase in [RecordPhase::Stopping, RecordPhase::Finalizing] {
+        let mut window = Window::new(recording(phase));
+        let record = window.click(RECORD_X, TRANSPORT_Y);
+        assert!(Window::transport_actions(&record).is_empty(), "{phase:?}");
+        let discard = window.click(DISCARD_X, TRANSPORT_Y);
+        let expected = vec![TransportAction::DiscardRecording];
+        assert_eq!(Window::transport_actions(&discard), expected, "{phase:?}");
+    }
+    let mut discarding = Window::new(recording(RecordPhase::Discarding));
+    for x in [RECORD_X, DISCARD_X] {
+        let actions = discarding.click(x, TRANSPORT_Y);
+        assert!(Window::transport_actions(&actions).is_empty(), "{x}");
+    }
+}
+
+#[test]
+fn a_transport_without_audio_offers_no_record() {
+    let mut frame = recording(RecordPhase::Idle);
+    frame.transport = Some(TransportView {
+        can_play: false,
+        ..transport()
+    });
+    let mut window = Window::new(frame);
+    let actions = window.click(RECORD_X, TRANSPORT_Y);
+    assert!(Window::transport_actions(&actions).is_empty());
 }

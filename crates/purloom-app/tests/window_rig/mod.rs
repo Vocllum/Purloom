@@ -68,6 +68,11 @@ impl Window {
         window
     }
 
+    pub fn hide_inspector(&mut self) {
+        assert!(self.wb().run_menu_item("View", "Inspector"));
+        self.frame(&[]);
+    }
+
     pub fn picture(&mut self, size: (u32, u32), scale: f32) -> Vec<u8> {
         self.now += 1.0 / 60.0;
         let scene = self.content.frame(&mut self.ui, size, scale, self.now, &[]);

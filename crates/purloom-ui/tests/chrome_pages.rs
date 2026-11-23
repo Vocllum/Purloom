@@ -4,15 +4,28 @@ mod chrome_rig;
 use arrangement_rig::view;
 use chrome_rig::{at, audio_view, Rig};
 use purloom_gfx::{Point, Rect};
-use purloom_ui::theme::{BROWSER_WIDTH, MENU_STRIP_HEIGHT, PAGES_HEIGHT, STATUS_HEIGHT};
+use purloom_ui::theme::{
+    BROWSER_WIDTH, INSPECTOR_WIDTH, MENU_STRIP_HEIGHT, MIN_PAGE_WIDTH, PAGES_HEIGHT, STATUS_HEIGHT,
+};
 use purloom_ui::views::{
     shell_layout_for, ArrangementState, BrowserAction, BrowserRow, BrowserView, DetailTab,
-    DockAction, DockBody, DockView, PageView, PagesAction, PagesView, RowKind, ShellAction,
-    ShellLayout, ShellParts, ShellState, ShellView, StatusView, StripView, WaveLook,
+    DockAction, DockBody, DockView, InputView, InspectorPanelAction, InspectorPanelView, PageView,
+    PagesAction, PagesView, RowKind, SelectionView, ShellAction, ShellLayout, ShellParts,
+    ShellState, ShellView, StatusView, StripView, Tone, WaveLook,
 };
-use purloom_ui::Event;
+use purloom_ui::{Event, MenuItem};
 
 const AREA: Rect = Rect::new(0.0, 0.0, 1280.0, 720.0);
+
+fn choice(label: &str) -> MenuItem {
+    MenuItem {
+        label: label.to_owned(),
+        shortcut: None,
+        enabled: true,
+        checked: None,
+        separator_after: false,
+    }
+}
 
 fn rows() -> Vec<BrowserRow> {
     let row = |name: &str, kind, selected| BrowserRow {
@@ -32,6 +45,8 @@ fn rows() -> Vec<BrowserRow> {
 struct Setup {
     pages: bool,
     page: usize,
+    inspector: bool,
+    input: bool,
     browser: bool,
     dock: Option<f32>,
     detail: bool,
@@ -46,6 +61,8 @@ impl Setup {
         Self {
             pages: true,
             page: 0,
+            inspector: true,
+            input: true,
             browser: true,
             dock: None,
             detail: false,
@@ -60,6 +77,7 @@ impl Setup {
         ShellParts {
             transport: false,
             pages: self.pages,
+            inspector: self.inspector,
             browser: self.browser,
             dock: self.dock,
             full: self.detail,
@@ -128,6 +146,23 @@ impl Shell {
             expanded: setup.detail,
         };
         let pages = ["Arrange", "Mixer", "Launcher"];
+        let devices = [choice("Studio Interface"), choice("Built-in Microphone")];
+        let channels = [choice("Stereo 1+2"), choice("Mono 1")];
+        let inspector = InspectorPanelView {
+            selection: SelectionView {
+                title: "Guitar",
+                detail: "Blue \u{b7} 2 clips",
+                swatch: Some(purloom_ui::theme::TRACK_DRUMS),
+            },
+            input: setup.input.then_some(InputView {
+                device: "Studio Interface",
+                devices: &devices,
+                channels: "Stereo 1+2",
+                channel_choices: &channels,
+            }),
+            note: "Ready.",
+            tone: Tone::Info,
+        };
         let shown = ShellView {
             strip: StripView {
                 menus: &[],
@@ -145,6 +180,7 @@ impl Shell {
                 details: &DETAILS,
                 browser: setup.browser,
             }),
+            inspector: setup.inspector.then_some(inspector),
             browser: setup.browser.then_some(BrowserView {
                 rows: &setup.rows,
                 target: "Insert into Track 2",
@@ -220,6 +256,16 @@ fn browser_of(actions: &[ShellAction]) -> Vec<BrowserAction> {
         .collect()
 }
 
+fn inspector_of(actions: &[ShellAction]) -> Vec<InspectorPanelAction> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            ShellAction::Inspector(inner) => Some(*inner),
+            _ => None,
+        })
+        .collect()
+}
+
 fn dock_of(actions: &[ShellAction]) -> Vec<DockAction> {
     actions
         .iter()
@@ -240,22 +286,54 @@ fn band(layout: &ShellLayout) -> Rect {
 }
 
 #[test]
-fn the_parts_take_their_own_bands_and_the_dock_spans_the_whole_width() {
+fn the_side_panels_run_full_height_and_the_dock_sits_under_the_page() {
     let setup = Setup {
         dock: Some(188.0),
         ..Setup::all()
     };
     let layout = setup.layout();
     assert_eq!(layout.pages.height, PAGES_HEIGHT);
+    assert_eq!(layout.inspector.width, INSPECTOR_WIDTH);
     assert_eq!(layout.browser.width, BROWSER_WIDTH);
-    assert_eq!(layout.browser.y, layout.page.y);
-    assert_eq!(layout.browser.right(), layout.page.x);
-    assert!((layout.browser.bottom() - layout.dock.y).abs() < 0.01);
+    assert_eq!(
+        (layout.inspector.x, layout.inspector.right()),
+        (0.0, layout.page.x)
+    );
+    assert_eq!(layout.browser.x, layout.page.right());
+    assert_eq!(layout.browser.right(), 1280.0);
+    for side in [layout.inspector, layout.browser] {
+        assert_eq!(side.y, layout.page.y);
+        assert!((side.bottom() - layout.status.y).abs() < 0.01);
+    }
     assert!((layout.page.bottom() - layout.dock.y).abs() < 0.01);
-    assert_eq!((layout.dock.x, layout.dock.width), (0.0, 1280.0));
+    assert_eq!(
+        (layout.dock.x, layout.dock.width),
+        (layout.page.x, layout.page.width)
+    );
     assert!((layout.dock.bottom() - layout.status.y).abs() < 0.01);
     assert!((layout.pages.y - MENU_STRIP_HEIGHT).abs() < 0.01);
     assert_eq!(layout.status.height, STATUS_HEIGHT);
+}
+
+#[test]
+fn the_inspector_gives_way_before_the_page_gets_narrower_than_its_minimum() {
+    let wide = shell_layout_for(Rect::new(0.0, 0.0, 1280.0, 720.0), Setup::all().parts());
+    assert_eq!(wide.inspector.width, INSPECTOR_WIDTH);
+    assert!(wide.page.width >= MIN_PAGE_WIDTH);
+    let with_browser = Rect::new(0.0, 0.0, 700.0, 720.0);
+    let narrow = shell_layout_for(with_browser, Setup::all().parts());
+    assert_eq!(narrow.inspector.width, 0.0);
+    assert_eq!(narrow.browser.width, BROWSER_WIDTH);
+    let alone = Setup {
+        browser: false,
+        ..Setup::all()
+    };
+    let area = Rect::new(0.0, 0.0, MIN_PAGE_WIDTH + INSPECTOR_WIDTH - 1.0, 720.0);
+    assert_eq!(shell_layout_for(area, alone.parts()).inspector.width, 0.0);
+    let area = Rect::new(0.0, 0.0, MIN_PAGE_WIDTH + INSPECTOR_WIDTH, 720.0);
+    let fits = shell_layout_for(area, alone.parts());
+    assert_eq!(fits.inspector.width, INSPECTOR_WIDTH);
+    assert_eq!(fits.page.width, MIN_PAGE_WIDTH);
 }
 
 #[test]
@@ -270,11 +348,15 @@ fn a_full_page_takes_the_dock_room_and_a_missing_part_takes_none() {
     assert!((full.page.bottom() - full.status.y).abs() < 0.01);
     let bare = Setup {
         pages: false,
+        inspector: false,
         browser: false,
         ..Setup::all()
     }
     .layout();
-    assert_eq!((bare.pages.height, bare.browser.width), (0.0, 0.0));
+    assert_eq!(
+        (bare.pages.height, bare.inspector.width, bare.browser.width),
+        (0.0, 0.0, 0.0)
+    );
 }
 
 #[test]
@@ -294,6 +376,7 @@ fn every_region_stays_inside_the_area_with_every_part_at_any_size() {
                         layout.strip,
                         layout.transport,
                         layout.pages,
+                        layout.inspector,
                         layout.browser,
                         layout.page,
                         layout.dock,
@@ -305,6 +388,9 @@ fn every_region_stays_inside_the_area_with_every_part_at_any_size() {
                         assert!(rect.right() <= width + 0.01 && rect.bottom() <= height + 0.01);
                     }
                     assert!(layout.browser.width <= (width / 2.0).floor() + 0.01);
+                    assert!(
+                        layout.inspector.width == 0.0 || layout.page.width >= MIN_PAGE_WIDTH - 0.01
+                    );
                 }
             }
         }
@@ -444,9 +530,10 @@ fn the_browser_survives_empty_lists_long_names_and_a_narrow_window() {
             selected: index == 5,
         })
         .collect();
+    let over = shell.setup.layout().browser.center();
     for _ in 0..3 {
         shell.draw(&[Event::Wheel {
-            at: at(100.0, 300.0),
+            at: over,
             dx: 0.0,
             dy: -3.0,
             modifiers: purloom_ui::Modifiers::default(),
@@ -488,4 +575,74 @@ fn the_docked_header_has_the_same_buttons() {
     let expand = at(close.x - 28.0, close.y);
     assert_eq!(dock_of(&shell.click(expand)), vec![DockAction::Expand]);
     assert_eq!(dock_of(&shell.click(close)), vec![DockAction::Close]);
+}
+
+fn inspector_geometry(layout: &ShellLayout) -> (Rect, f32) {
+    let body = Rect::new(
+        layout.inspector.x + 12.0,
+        layout.inspector.y,
+        layout.inspector.width - 24.0,
+        layout.inspector.height,
+    );
+    (body, layout.inspector.y + 36.0 + 12.0)
+}
+
+#[test]
+fn the_inspector_reports_its_close_and_refresh_buttons() {
+    let mut shell = Shell::new(Setup::all());
+    let layout = shell.setup.layout();
+    let (body, top) = inspector_geometry(&layout);
+    let close = at(body.right() - 12.0, layout.inspector.y + 18.0);
+    assert_eq!(
+        inspector_of(&shell.click(close)),
+        vec![InspectorPanelAction::Close]
+    );
+    let refresh = at(body.right() - 34.0, top + 56.0 + 16.0 + 12.0);
+    assert_eq!(
+        inspector_of(&shell.click(refresh)),
+        vec![InspectorPanelAction::Refresh]
+    );
+}
+
+#[test]
+fn an_inspector_dropdown_opens_on_a_click_and_reports_the_picked_entry_once() {
+    let mut shell = Shell::new(Setup::all());
+    let layout = shell.setup.layout();
+    let (body, top) = inspector_geometry(&layout);
+    let field_x = body.x + 68.0 + 40.0;
+    let device_row = top + 56.0 + 16.0 + 24.0 + 8.0;
+    assert!(inspector_of(&shell.click(at(field_x, device_row + 14.0))).is_empty());
+    let second = at(field_x, device_row + 28.0 + 24.0 + 12.0);
+    assert_eq!(
+        inspector_of(&shell.click(second)),
+        vec![InspectorPanelAction::Device(1)]
+    );
+    assert!(inspector_of(&shell.draw(&[])).is_empty());
+    let channel_row = device_row + 28.0 + 8.0;
+    assert!(inspector_of(&shell.click(at(field_x, channel_row + 14.0))).is_empty());
+    let first = at(field_x, channel_row + 28.0 + 12.0);
+    assert_eq!(
+        inspector_of(&shell.click(first)),
+        vec![InspectorPanelAction::Channels(0)]
+    );
+}
+
+#[test]
+fn an_inspector_without_input_controls_offers_neither_refresh_nor_choices_but_still_closes() {
+    let mut shell = Shell::new(Setup {
+        input: false,
+        ..Setup::all()
+    });
+    let layout = shell.setup.layout();
+    let (body, top) = inspector_geometry(&layout);
+    let refresh = at(body.right() - 34.0, top + 56.0 + 16.0 + 12.0);
+    let device = at(body.x + 68.0 + 40.0, top + 56.0 + 16.0 + 24.0 + 8.0 + 14.0);
+    for point in [refresh, device] {
+        assert!(inspector_of(&shell.click(point)).is_empty(), "{point:?}");
+    }
+    let close = at(body.right() - 12.0, layout.inspector.y + 18.0);
+    assert_eq!(
+        inspector_of(&shell.click(close)),
+        vec![InspectorPanelAction::Close]
+    );
 }

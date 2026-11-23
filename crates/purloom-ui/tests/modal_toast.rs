@@ -284,6 +284,25 @@ fn toasts_stack_bottom_right_above_the_status_line_with_the_newest_at_the_bottom
 }
 
 #[test]
+fn a_stack_keeps_to_the_left_of_a_given_edge_and_cuts_the_edge_to_the_window() {
+    let mut rig = Rig::new(WINDOW);
+    for (edge, right) in [
+        (300., 300.),
+        (f32::NAN, 400.),
+        (f32::INFINITY, 400.),
+        (1.0e9, 400.),
+        (f32::NEG_INFINITY, 400.),
+    ] {
+        let mut toasts = Toasts::default();
+        toasts.push("Saved", ToastKind::Info, 0.);
+        rig.frame_at(0., &[], |ui| ui.toasts_to(&mut toasts, edge));
+        let (shape, _) = bodies(&rig.commands)[0];
+        assert_eq!(shape.y, 226., "{edge}");
+        assert_eq!(shape.x, right - 16. - width_of("Saved"), "{edge}");
+    }
+}
+
+#[test]
 fn widths_follow_the_text_between_24_and_420_and_long_text_is_truncated() {
     let long = "A toast text that is far too long to fit into four hundred and twenty pixels of width, so it is cut";
     let mut system = TextSystem::bundled();

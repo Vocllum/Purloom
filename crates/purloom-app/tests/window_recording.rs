@@ -1,0 +1,447 @@
+mod lifecycle_support;
+mod playback_sim;
+mod record_rig;
+mod studio_e2e_support;
+mod window_rig;
+
+use std::path::PathBuf;
+
+use playback_sim::range;
+use playback_sim::sim::lock;
+use playback_sim::MS;
+use purloom_app::studio::{RecordingActivity, RecordingError, RecordingPhase, StudioEvent};
+use purloom_app::{BackendError, BackendEvent, DeviceListing, Dialog};
+use purloom_core::Command;
+use purloom_ui::Key;
+use record_rig::{
+    broken_device, frames_of_four, three_devices, Rig, FIRST, INPUT, NATIVE_RATE, SECOND,
+};
+use window_rig::{primary, SIZE};
+
+const NO_TRACK: &str = "Select exactly one track to record into.";
+
+fn recording_finished(
+    rig: &mut Rig,
+) -> Vec<Result<purloom_app::studio::RecordedClip, RecordingError>> {
+    rig.wb()
+        .take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            StudioEvent::RecordingFinished { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect()
+}
+
+fn start_a_take(rig: &mut Rig) {
+    rig.select(1);
+    rig.click_record();
+    assert!(matches!(rig.activity(), RecordingActivity::Active(_)));
+    rig.open_start(882);
+}
+
+fn broken_only() -> DeviceListing {
+    DeviceListing::Devices(vec![broken_device()])
+}
+
+#[test]
+fn record_without_a_selected_track_says_so_and_starts_nothing() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Recording goes to the selected track. Select exactly one track first."
+    );
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(rig.wb().status_message().as_deref(), Some(NO_TRACK));
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    assert_eq!(rig.wb().toast_count(), 1);
+    assert_eq!(lock(&rig.input).starts, 0);
+}
+
+#[test]
+fn record_without_a_usable_input_gives_the_reason_for_each_kind_of_listing() {
+    let cases: [(Option<DeviceListing>, &str); 4] = [
+        (
+            Some(DeviceListing::NotBuilt),
+            "This build has no audio input, so it cannot record.",
+        ),
+        (
+            Some(DeviceListing::Unavailable("host failed".to_owned())),
+            "Audio input is unavailable: host failed",
+        ),
+        (
+            Some(DeviceListing::Devices(Vec::new())),
+            "No audio input device was found. Connect one and press Refresh.",
+        ),
+        (
+            Some(broken_only()),
+            "No audio input can record (Broken Interface: no usable stream format).",
+        ),
+    ];
+    for (listing, reason) in cases {
+        let mut rig = Rig::new();
+        lock(&rig.input).listing = listing;
+        rig.select(1);
+        assert_eq!(rig.wb().inspector_note(), reason);
+        rig.click_record();
+        assert!(rig.idle(), "{reason}");
+        assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
+        assert_eq!(rig.wb().toast_count(), 1, "{reason}");
+        assert_eq!(lock(&rig.input).starts, 0, "{reason}");
+    }
+}
+
+#[test]
+fn a_build_without_an_input_backend_is_told_so() {
+    let mut rig = Rig::without_input();
+    rig.select(1);
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(
+        rig.wb().status_message().as_deref(),
+        Some("This build has no audio input, so it cannot record.")
+    );
+}
+
+#[test]
+fn a_take_from_the_transport_lands_on_the_selected_track_and_reports_itself() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    assert_eq!(
+        rig.wb().recording_input_text(),
+        ("Sim Interface".to_owned(), "Stereo 1+2".to_owned())
+    );
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Ready. Record adds a take to Record here from Sim Interface, Stereo 1+2."
+    );
+    rig.click_record();
+    let RecordingActivity::Active(status) = rig.activity() else {
+        panic!("a take should be running");
+    };
+    assert_eq!(status.track, rig.tracks[1]);
+    assert_eq!(status.phase, RecordingPhase::Starting);
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Starting. Waiting for the first audio for Record here."
+    );
+    rig.open_start(882);
+    let RecordingActivity::Active(status) = rig.activity() else {
+        panic!("a take should be running");
+    };
+    assert_eq!(
+        (status.phase, status.sample_rate),
+        (RecordingPhase::Recording, NATIVE_RATE)
+    );
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Recording to Record here. Stop keeps the take; Discard drops it."
+    );
+    rig.click_record();
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Saving the take to Record here. Discard still drops it."
+    );
+    rig.finish_capture();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    let finished = recording_finished(&mut rig);
+    assert_eq!(finished.len(), 1, "{finished:?}");
+    let take = finished[0].as_ref().unwrap();
+    let target = rig.tracks[1];
+    let project = rig.wb().project();
+    assert_eq!(project.clips().len(), 1);
+    let clip = project.clips().values().next().unwrap();
+    assert_eq!((clip.track, clip.id), (target, take.clip));
+    let asset = &project.assets()[&clip.asset];
+    assert_eq!((asset.channels, asset.sample_rate), (2, NATIVE_RATE));
+    assert_eq!(rig.media(), ["Recording.wav"]);
+    assert_eq!(
+        lock(&rig.input).opened,
+        [(INPUT.to_owned(), NATIVE_RATE, 4)]
+    );
+    assert!(rig.wb().studio().is_dirty());
+    let note = rig.wb().status_message().unwrap();
+    assert!(
+        note.starts_with("Recorded 0.") && note.ends_with("s on Record here"),
+        "{note}"
+    );
+    assert_eq!(rig.wb().toast_count(), 1);
+}
+
+#[test]
+fn the_inspector_choice_of_channels_decides_what_is_recorded() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    let field = rig.inspector_channels_field();
+    rig.window.click(field);
+    let row = rig.popup_row(field, 4);
+    rig.window.click(row);
+    assert_eq!(rig.wb().recording_input_text().1, "Mono 3");
+    rig.click_record();
+    rig.open_start(882);
+    rig.click_record();
+    rig.finish_capture();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    let project = rig.wb().project();
+    let clip = project.clips().values().next().unwrap();
+    assert_eq!(project.assets()[&clip.asset].channels, 1);
+}
+
+#[test]
+fn a_device_that_cannot_record_is_listed_but_cannot_be_picked_and_a_usable_one_is_recorded_from() {
+    let mut rig = Rig::new();
+    lock(&rig.input).listing = Some(three_devices());
+    rig.select(1);
+    let field = rig.inspector_device_field();
+    rig.window.click(field);
+    let broken = rig.popup_row(field, 2);
+    rig.window.click(broken);
+    assert_eq!(rig.wb().recording_input_text().0, "Sim Interface");
+    let second = rig.popup_row(field, 1);
+    rig.window.click(second);
+    assert_eq!(
+        rig.wb().recording_input_text(),
+        ("Second Interface".to_owned(), "Stereo 1+2".to_owned())
+    );
+    rig.click_record();
+    rig.open_start(882);
+    assert_eq!(lock(&rig.input).opened[0].0, SECOND);
+    rig.click_discard();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    rig.assert_nothing_kept();
+}
+
+#[test]
+fn the_inspector_names_the_selection_and_its_color_in_words() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    assert_eq!(
+        rig.wb().inspector_selection(),
+        (
+            "No track selected".to_owned(),
+            "Click a track name to select it".to_owned()
+        )
+    );
+    rig.select(1);
+    let (title, detail) = rig.wb().inspector_selection();
+    assert_eq!(title, "Record here");
+    let palette = ["Blue", "Green", "Ochre", "Terracotta", "Violet"];
+    let words: Vec<&str> = detail.split(" \u{b7} ").collect();
+    assert!(
+        palette.contains(&words[0]) && words[1] == "0 clips",
+        "{detail}"
+    );
+    let second = rig.window.track_header_point(0);
+    let shift = purloom_ui::Modifiers {
+        shift: true,
+        ..purloom_ui::Modifiers::default()
+    };
+    rig.window.click_with(second, shift);
+    assert_eq!(
+        rig.wb().inspector_selection(),
+        (
+            "2 tracks selected".to_owned(),
+            "Recording needs exactly one track".to_owned()
+        )
+    );
+    rig.click_record();
+    assert_eq!(rig.wb().status_message().as_deref(), Some(NO_TRACK));
+    assert!(rig.idle());
+}
+
+#[test]
+fn discard_drops_the_take_and_leaves_no_file_behind() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    rig.click_discard();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    rig.assert_nothing_kept();
+    let finished = recording_finished(&mut rig);
+    assert_eq!(finished, vec![Err(RecordingError::Cancelled)]);
+    assert_eq!(
+        rig.wb().status_message().as_deref(),
+        Some("Recording discarded")
+    );
+}
+
+#[test]
+fn an_input_that_cannot_open_is_explained_and_the_inputs_are_listed_again() {
+    let mut rig = Rig::new();
+    lock(&rig.input).fail = Some(BackendError::Permission);
+    rig.select(1);
+    let listed = lock(&rig.input).lists;
+    rig.click_record();
+    let reason = "Recording did not start: cannot open audio input: permission for the selected input device was denied.";
+    assert!(rig.idle());
+    assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
+    assert_eq!(rig.wb().inspector_note(), reason);
+    assert_eq!(lock(&rig.input).lists, listed + 1);
+    rig.assert_nothing_kept();
+    let refresh = rig.inspector_refresh_button();
+    rig.window.click(refresh);
+    assert!(rig.wb().inspector_note().starts_with("Ready."));
+}
+
+#[test]
+fn an_input_lost_in_the_middle_of_a_take_is_explained_and_nothing_is_kept() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    let sink = lock(&rig.input).running.as_ref().unwrap().1.clone();
+    sink(BackendEvent::Lost);
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    rig.assert_nothing_kept();
+    let reason = "Recording failed: audio input was interrupted (Lost).";
+    assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
+    assert_eq!(rig.wb().inspector_note(), reason);
+}
+
+#[test]
+fn the_arranger_loop_blocks_recording_with_its_reason() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    let command = Command::SetLoopRange(Some(range(0, 3_840)));
+    assert!(rig.wb().commit(command).changed);
+    let looping = rig.transport_point(228.0);
+    rig.window.click(looping);
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Turn off the Arranger Loop to record audio."
+    );
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(
+        rig.wb().status_message().as_deref(),
+        Some("Recording did not start: turn off the Arranger Loop before recording audio.")
+    );
+}
+
+#[test]
+fn a_new_project_waits_until_the_running_take_is_kept_or_dropped() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    rig.window.key(Key::N, primary());
+    assert_eq!(rig.wb().dialog(), Dialog::Recording);
+    rig.window.plain(Key::Escape);
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+    assert!(matches!(rig.activity(), RecordingActivity::Active(_)));
+    rig.window.key(Key::N, primary());
+    assert_eq!(rig.wb().dialog(), Dialog::Recording);
+    rig.window.plain(Key::Enter);
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+    assert!(matches!(
+        rig.activity(),
+        RecordingActivity::Active(status) if status.phase == RecordingPhase::Stopping
+    ));
+    rig.pump();
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+    assert!(!rig.idle());
+    rig.finish_capture();
+    rig.until(|window| window.wb().dialog() == Dialog::Chooser);
+    assert!(rig.idle());
+    assert_eq!(rig.wb().project().clips().len(), 1);
+}
+
+#[test]
+fn a_new_project_waits_for_the_cleanup_of_a_take_that_is_discarded_while_it_is_being_saved() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    rig.click_record();
+    rig.finish_capture();
+    rig.poll_until_phase(RecordingPhase::Finalizing);
+    rig.click_discard();
+    assert_eq!(rig.activity(), RecordingActivity::Discarding);
+    rig.window.key(Key::N, primary());
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+    assert_eq!(rig.activity(), RecordingActivity::Discarding);
+    rig.until(|window| window.wb().dialog() == Dialog::Chooser);
+    assert!(rig.idle());
+    rig.assert_nothing_kept();
+    assert_eq!(
+        recording_finished(&mut rig),
+        vec![Err(RecordingError::Cancelled)]
+    );
+}
+
+#[test]
+fn a_new_project_after_discarding_a_take_waits_for_the_cleanup_and_keeps_nothing() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    rig.window.key(Key::N, primary());
+    assert_eq!(rig.wb().dialog(), Dialog::Recording);
+    rig.window.plain(Key::D);
+    rig.until(|window| window.wb().dialog() == Dialog::Chooser);
+    assert!(rig.idle());
+    rig.assert_nothing_kept();
+}
+
+#[test]
+fn closing_the_window_waits_for_the_running_take_and_then_asks_about_the_changes() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    assert!(!rig.window.content.close_requested());
+    assert_eq!(rig.wb().dialog(), Dialog::Recording);
+    rig.window.plain(Key::Enter);
+    rig.pump();
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+    assert!(!rig.idle());
+    rig.finish_capture();
+    rig.until(|window| window.wb().dialog() == Dialog::Question);
+    assert!(rig.idle());
+    assert_eq!(rig.wb().project().clips().len(), 1);
+    rig.window.plain(Key::D);
+    assert!(rig.window.poll());
+}
+
+#[test]
+fn closing_the_window_without_a_take_is_not_held_back() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    assert!(rig.window.content.close_requested());
+    assert_eq!(rig.wb().dialog(), Dialog::None);
+}
+
+fn picture(rig: &mut Rig, name: &str, size: (u32, u32), scale: f32) {
+    let dir = std::env::var_os("PURLOOM_REVIEW_DIR").map_or_else(
+        || std::env::temp_dir().join("purloom-review"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), rig.window.picture(size, scale)).unwrap();
+}
+
+#[test]
+#[ignore = "writes review pictures to PURLOOM_REVIEW_DIR or the temp folder"]
+fn review_recording_pictures() {
+    let mut rig = Rig::new();
+    picture(&mut rig, "20-record-no-track.png", SIZE, 1.0);
+    rig.select(1);
+    picture(&mut rig, "21-record-ready.png", SIZE, 1.0);
+    rig.click_record();
+    rig.output.render(480).unwrap();
+    rig.clock.set(FIRST + 10 * MS);
+    rig.feed(FIRST - 10 * MS, &frames_of_four(100_000));
+    rig.pump();
+    rig.pump();
+    picture(&mut rig, "22-record-running.png", SIZE, 1.0);
+    picture(&mut rig, "22b-record-running-small.png", (640, 400), 1.0);
+    rig.window.key(Key::N, primary());
+    picture(&mut rig, "23-record-gate.png", SIZE, 1.0);
+    rig.window.plain(Key::Escape);
+    rig.click_record();
+    picture(&mut rig, "24-record-stopping.png", SIZE, 1.0);
+    rig.finish_capture();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    picture(&mut rig, "25-record-kept.png", SIZE, 1.0);
+    assert_eq!(rig.window.export_through_the_file_menu(), Dialog::Export);
+    picture(&mut rig, "26-export.png", SIZE, 1.0);
+    picture(&mut rig, "27-export-small.png", (640, 400), 1.0);
+    picture(&mut rig, "28-export-scale2.png", SIZE, 2.0);
+    rig.window.plain(Key::Escape);
+    let mut failing = Rig::new();
+    lock(&failing.input).fail = Some(BackendError::Permission);
+    failing.select(1);
+    failing.click_record();
+    picture(&mut failing, "29-record-failed.png", SIZE, 1.0);
+}

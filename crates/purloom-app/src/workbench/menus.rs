@@ -11,6 +11,7 @@ pub(super) enum Command {
     Quit,
     ToggleFollow,
     ToggleBrowser,
+    ToggleInspector,
 }
 
 struct Row {
@@ -56,7 +57,7 @@ const ADD: [Row; 2] = [
     row("Note clip", Command::AddNoteClip, false),
 ];
 
-const VIEW: [Row; 9] = [
+const VIEW: [Row; 10] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
     row("Zoom out", Command::App(A::ZoomOut), true),
     row("Finer grid", Command::App(A::GridFiner), false),
@@ -66,6 +67,7 @@ const VIEW: [Row; 9] = [
     row("Follow playhead", Command::ToggleFollow, false),
     row("Loop", Command::App(A::ToggleLoop), true),
     row("Browser", Command::ToggleBrowser, false),
+    row("Inspector", Command::ToggleInspector, false),
 ];
 
 const MENUS: [(&str, &[Row]); 4] = [
@@ -82,6 +84,7 @@ pub(super) struct Toggles {
     pub follow: bool,
     pub looping: bool,
     pub browser: bool,
+    pub inspector: bool,
     pub notes_selected: bool,
 }
 
@@ -98,6 +101,7 @@ fn checked(command: Command, toggles: Toggles) -> Option<bool> {
         Command::App(A::ToggleLoop) => Some(toggles.looping),
         Command::ToggleFollow => Some(toggles.follow),
         Command::ToggleBrowser => Some(toggles.browser),
+        Command::ToggleInspector => Some(toggles.inspector),
         _ => None,
     }
 }
@@ -109,7 +113,10 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
         }
         Command::App(action) => studio.can(action),
         Command::AddNoteClip => studio.is_open(),
-        Command::Quit | Command::ToggleFollow | Command::ToggleBrowser => true,
+        Command::Quit
+        | Command::ToggleFollow
+        | Command::ToggleBrowser
+        | Command::ToggleInspector => true,
     }
 }
 

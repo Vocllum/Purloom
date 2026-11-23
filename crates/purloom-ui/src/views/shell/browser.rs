@@ -157,7 +157,7 @@ impl Ui {
             color: SURFACE_PANEL,
         });
         scene.push(Command::Rect {
-            rect: Rect::new(rect.right() - 1.0, rect.y, 1.0, rect.height),
+            rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
             radius: 0.0,
             color: BORDER_SUBTLE,
         });

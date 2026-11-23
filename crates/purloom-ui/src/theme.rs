@@ -136,6 +136,8 @@ pub const DOCK_HEIGHT: f32 = 188.0;
 pub const DOCK_TALL: f32 = 360.0;
 pub const PAGES_HEIGHT: f32 = 32.0;
 pub const BROWSER_WIDTH: f32 = 272.0;
+pub const INSPECTOR_WIDTH: f32 = 272.0;
+pub const MIN_PAGE_WIDTH: f32 = 480.0;
 pub const TRANSPORT_BUTTON: f32 = 36.0;
 
 pub const HOVER_SECONDS: f32 = 0.12;

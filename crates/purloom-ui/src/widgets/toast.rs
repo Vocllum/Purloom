@@ -69,6 +69,12 @@ fn lifetime(kind: ToastKind) -> f64 {
 impl Ui {
     /// Draws the toasts at the bottom right in an overlay above what was drawn before it and drops the expired and the clicked ones.
     pub fn toasts(&mut self, toasts: &mut Toasts) {
+        let right = window_rect(self).right();
+        self.toasts_to(toasts, right);
+    }
+
+    /// Like `toasts`, with the stack's right edge at `right`, cut to the window.
+    pub fn toasts_to(&mut self, toasts: &mut Toasts, right: f32) {
         let now = self.now();
         let ticking = now.is_finite();
         if ticking {
@@ -86,6 +92,11 @@ impl Ui {
             return;
         }
         let window = window_rect(self);
+        let right = if right.is_finite() {
+            right.clamp(window.x, window.right())
+        } else {
+            window.right()
+        };
         let layouts: Vec<_> = toasts
             .items
             .iter()
@@ -100,7 +111,7 @@ impl Ui {
         for (toast, layout) in toasts.items.iter().zip(&layouts).rev() {
             let width = (layout.width() + 2.0 * SPACE_3).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
             let rect = Rect::new(
-                window.right() - SPACE_4 - width,
+                right - SPACE_4 - width,
                 bottom - TOAST_HEIGHT,
                 width,
                 TOAST_HEIGHT,

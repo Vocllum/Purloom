@@ -4,6 +4,7 @@ use purloom_audio_io::{Dither, OutputFormat};
 use purloom_engine::ExportRate;
 use purloom_ui::views::{ExportState, ExportView};
 
+use super::{folder_name, format_khz};
 use crate::ExportRequest;
 
 pub(super) const RATE_LABELS: [&str; 6] = [
@@ -45,6 +46,8 @@ pub(super) struct ExportDraft {
     pub(super) problem: Option<String>,
     engine_rate: u32,
     summary: String,
+    subtitle: String,
+    footer: String,
     empty: bool,
 }
 
@@ -54,20 +57,26 @@ impl ExportDraft {
         engine_rate: Option<u32>,
         seconds: Option<f64>,
         empty: bool,
+        tempo: &str,
     ) -> Self {
         let engine_rate = engine_rate.unwrap_or(FALLBACK_RATE);
         let length = seconds.map_or_else(String::new, |s| {
-            format!(", about {} plus any instrument or effect tail", minutes(s))
+            format!(
+                "Length: about {} plus any instrument or effect tail. ",
+                minutes(s)
+            )
         });
-        let summary = format!(
-            "Whole arrangement{length}. Current means {} Hz.",
-            engine_rate
+        let summary = format!("{length}Current means {engine_rate} Hz.");
+        let subtitle = format!(
+            "{} \u{b7} {tempo} BPM \u{b7} project at {}",
+            folder_name(folder),
+            format_khz(engine_rate)
         );
         let mut ui = ExportState::default();
         ui.path
             .edit
             .set_text(&folder.join("mixdown.wav").to_string_lossy());
-        Self {
+        let mut draft = Self {
             ui,
             rate: 0,
             depth: 1,
@@ -75,8 +84,28 @@ impl ExportDraft {
             problem: None,
             engine_rate,
             summary,
+            subtitle,
+            footer: String::new(),
             empty,
-        }
+        };
+        draft.refresh_footer();
+        draft
+    }
+
+    fn refresh_footer(&mut self) {
+        let rate = match self.rate {
+            0 => format!("{} Hz (current)", self.engine_rate),
+            index => RATE_LABELS[index].to_owned(),
+        };
+        let dither = if self.depth != 2 && self.dither {
+            " \u{b7} TPDF dither"
+        } else {
+            ""
+        };
+        self.footer = format!(
+            "WAV \u{b7} {} \u{b7} {rate}{dither}",
+            DEPTH_LABELS[self.depth]
+        );
     }
 
     pub(super) fn summary(&self) -> &str {
@@ -94,15 +123,18 @@ impl ExportDraft {
 
     pub(super) fn choose_rate(&mut self, index: usize) {
         self.rate = index.min(RATE_LABELS.len() - 1);
+        self.refresh_footer();
     }
 
     pub(super) fn choose_depth(&mut self, index: usize) {
         self.depth = index.min(DEPTH_LABELS.len() - 1);
         self.dither = self.depth == 0;
+        self.refresh_footer();
     }
 
     pub(super) fn set_dither(&mut self, on: bool) {
         self.dither = on;
+        self.refresh_footer();
     }
 
     pub(super) fn request(&self) -> Result<ExportRequest, String> {
@@ -138,6 +170,8 @@ impl ExportDraft {
             dither,
             problem,
             summary,
+            subtitle,
+            footer,
             empty,
             ..
         } = self;
@@ -147,6 +181,7 @@ impl ExportDraft {
             problem.as_deref()
         };
         let view = ExportView {
+            subtitle,
             rates: &RATE_LABELS,
             rate: *rate,
             depths: &DEPTH_LABELS,
@@ -155,6 +190,7 @@ impl ExportDraft {
             dither_enabled: *depth != 2,
             problem: shown,
             summary,
+            footer,
             can_export: !*empty,
         };
         (view, ui)

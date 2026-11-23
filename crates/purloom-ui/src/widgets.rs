@@ -122,6 +122,7 @@ pub struct Slider {
 pub enum Icon {
     Play,
     Stop,
+    Record,
     Plus,
     Minus,
     Close,
@@ -314,24 +315,31 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let rect = snapped(rect);
+        let recording = icon == Icon::Record;
+        let accent = if recording {
+            ACCENT_RECORD
+        } else {
+            ACCENT_SELECTION
+        };
         let (top, bottom, ink) = if on {
             let lit = |color: Color| {
                 color
                     .mix(HIGHLIGHT, 0.14 * hover)
                     .mix(TEXT_PRIMARY, 0.2 * press)
             };
-            (
-                lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.14)),
-                lit(ACCENT_SELECTION),
-                HIGHLIGHT,
-            )
+            (lit(accent.mix(HIGHLIGHT, 0.14)), lit(accent), HIGHLIGHT)
         } else {
             let shade = |color: Color| {
                 color
                     .mix(SURFACE_HOVER, hover)
                     .mix(SURFACE_ACTIVE, 0.7 * press)
             };
-            (shade(RAISED_TOP), shade(RAISED_BOTTOM), TEXT_PRIMARY)
+            let ink = if recording {
+                ACCENT_RECORD
+            } else {
+                TEXT_PRIMARY
+            };
+            (shade(RAISED_TOP), shade(RAISED_BOTTOM), ink)
         };
         raised(self.scene(), rect, top, bottom);
         let side = ICON_SIZE.min(rect.width).min(rect.height);
@@ -673,6 +681,11 @@ impl Ui {
             Icon::Stop => self.scene().push(Command::Rect {
                 rect: square,
                 radius: RADIUS_MARK,
+                color: ink,
+            }),
+            Icon::Record => self.scene().push(Command::Circle {
+                center,
+                radius: side / 2.0,
                 color: ink,
             }),
             Icon::Loop => loop_arrow(self.scene(), center, side, width, ink),

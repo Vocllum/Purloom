@@ -24,7 +24,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn ink(self) -> Color {
+    pub(super) fn ink(self) -> Color {
         match self {
             Self::Info => TEXT_SECONDARY,
             Self::Warning => ACCENT_PLAYHEAD,

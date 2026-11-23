@@ -6,7 +6,7 @@ use crate::theme::{
     TEXT_10, TEXT_12, TEXT_13, TEXT_18, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     TRACK_INSTRUMENTS, TRANSPORT_BUTTON,
 };
-use crate::{Align, Icon, Material, TextField, Ui, WidgetId};
+use crate::{Align, ButtonKind, Icon, Material, TextField, Ui, WidgetId};
 
 const TRANSPORT: WidgetId = WidgetId::new("shell.transport");
 const UNDO: WidgetId = TRANSPORT.child(1);
@@ -20,6 +20,8 @@ const GRID_TEXT: WidgetId = TRANSPORT.child(8);
 const GRID_COARSER: WidgetId = TRANSPORT.child(9);
 const SNAP: WidgetId = TRANSPORT.child(10);
 const FOLLOW: WidgetId = TRANSPORT.child(11);
+const RECORD: WidgetId = TRANSPORT.child(12);
+const DISCARD: WidgetId = TRANSPORT.child(13);
 
 const SMALL: f32 = 28.0;
 const POSITION_WIDTH: f32 = 136.0;
@@ -32,7 +34,42 @@ const METER_WIDTH: f32 = 132.0;
 const METER_HEIGHT: f32 = 12.0;
 const READOUT_WIDTH: f32 = 40.0;
 const GROUP_GAP: f32 = 18.0;
+const CHIP_WIDTH: f32 = 96.0;
+const DISCARD_WIDTH: f32 = 64.0;
+const CHIP_DOT_SLOT: f32 = 14.0;
+const CHIP_DOT_RADIUS: f32 = 4.0;
+const RUN_BUTTONS: f32 = 4.0;
 const SIDE_PAD: f32 = SPACE_3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordPhase {
+    #[default]
+    Idle,
+    Starting,
+    Recording,
+    Stopping,
+    Finalizing,
+    Discarding,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecordView<'a> {
+    pub phase: RecordPhase,
+    pub elapsed: &'a str,
+}
+
+impl RecordView<'_> {
+    fn chip_text(&self) -> &str {
+        match self.phase {
+            RecordPhase::Idle => "",
+            RecordPhase::Starting => "Starting\u{2026}",
+            RecordPhase::Recording => self.elapsed,
+            RecordPhase::Stopping => "Stopping\u{2026}",
+            RecordPhase::Finalizing => "Saving\u{2026}",
+            RecordPhase::Discarding => "Discarding\u{2026}",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransportView<'a> {
@@ -48,6 +85,7 @@ pub struct TransportView<'a> {
     pub can_undo: bool,
     pub can_redo: bool,
     pub level_db: Option<[f32; 2]>,
+    pub record: RecordView<'a>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,6 +100,8 @@ pub enum TransportAction {
     Redo,
     PlayStop,
     Stop,
+    Record,
+    DiscardRecording,
     ToggleLoop,
     ToggleFollow,
     ToggleSnap,
@@ -74,6 +114,7 @@ pub enum TransportAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     history: bool,
+    recording: bool,
     grid: bool,
     snap: bool,
     follow: bool,
@@ -82,7 +123,10 @@ struct Plan {
 
 impl Plan {
     fn width(self) -> f32 {
-        let mut groups = vec![3.0 * TRANSPORT_BUTTON + 2.0 * SPACE_1];
+        let mut groups = vec![RUN_BUTTONS * TRANSPORT_BUTTON + (RUN_BUTTONS - 1.0) * SPACE_1];
+        if self.recording {
+            groups.push(CHIP_WIDTH + SPACE_1 + DISCARD_WIDTH);
+        }
         groups.push(POSITION_WIDTH);
         groups.push(TEMPO_FIELD + TEMPO_UNIT);
         if self.history {
@@ -103,9 +147,10 @@ impl Plan {
         groups.iter().sum::<f32>() + GROUP_GAP * (groups.len() - 1) as f32
     }
 
-    fn fitting(room: f32) -> Self {
+    fn fitting(room: f32, recording: bool) -> Self {
         let mut plan = Self {
             history: true,
+            recording,
             grid: true,
             snap: true,
             follow: true,
@@ -179,7 +224,7 @@ impl Ui {
             color: BORDER_SUBTLE,
         });
         let inner = inset(rect, SIDE_PAD, 0.0);
-        let plan = Plan::fitting(inner.width);
+        let plan = Plan::fitting(inner.width, view.record.phase != RecordPhase::Idle);
         self.push_clip(rect);
         let mut cursor = Cursor {
             x: inner.x,
@@ -192,6 +237,10 @@ impl Ui {
         }
         self.run_buttons(&mut cursor, view, &mut actions);
         cursor.gap(GROUP_GAP);
+        if plan.recording {
+            self.recording_chip(&mut cursor, view, &mut actions);
+            cursor.gap(GROUP_GAP);
+        }
         self.position_readout(&mut cursor, view);
         cursor.gap(GROUP_GAP);
         self.tempo_field(&mut cursor, view, state, &mut actions);
@@ -256,6 +305,8 @@ impl Ui {
         cursor.gap(SPACE_1);
         let stop = cursor.take(side, side);
         cursor.gap(SPACE_1);
+        let record = cursor.take(side, side);
+        cursor.gap(SPACE_1);
         let repeat = cursor.take(side, side);
         if view.can_play {
             if self
@@ -267,15 +318,68 @@ impl Ui {
             if self.icon_button(STOP, stop, Icon::Stop).clicked {
                 actions.push(TransportAction::Stop);
             }
+            self.record_button(record, view.record.phase, actions);
         } else {
             self.icon_disabled(play, Icon::Play);
             self.icon_disabled(stop, Icon::Stop);
+            self.icon_disabled(record, Icon::Record);
         }
         if self
             .icon_toggle(LOOP, repeat, Icon::Loop, view.looping)
             .clicked
         {
             actions.push(TransportAction::ToggleLoop);
+        }
+    }
+
+    fn record_button(&mut self, at: Rect, phase: RecordPhase, actions: &mut Vec<TransportAction>) {
+        let on = match phase {
+            RecordPhase::Idle => false,
+            RecordPhase::Starting | RecordPhase::Recording => true,
+            RecordPhase::Stopping | RecordPhase::Finalizing | RecordPhase::Discarding => {
+                self.icon_disabled(at, Icon::Record);
+                return;
+            }
+        };
+        if self.icon_toggle(RECORD, at, Icon::Record, on).clicked {
+            actions.push(TransportAction::Record);
+        }
+    }
+
+    fn recording_chip(
+        &mut self,
+        cursor: &mut Cursor,
+        view: &TransportView,
+        actions: &mut Vec<TransportAction>,
+    ) {
+        let well = cursor.take(CHIP_WIDTH, TRANSPORT_BUTTON);
+        self.panel(well, Material::Recessed);
+        let (dot, text) = split_left(inset(well, SPACE_2, 0.0), CHIP_DOT_SLOT);
+        self.scene().push(Command::Circle {
+            center: dot.center(),
+            radius: CHIP_DOT_RADIUS,
+            color: ACCENT_RECORD,
+        });
+        let style = if view.record.phase == RecordPhase::Recording {
+            TEXT_13.mono().medium().tabular()
+        } else {
+            TEXT_12
+        };
+        self.label(
+            text,
+            view.record.chip_text(),
+            style,
+            TEXT_PRIMARY,
+            Align::Start,
+        );
+        cursor.gap(SPACE_1);
+        let discard = cursor.take(DISCARD_WIDTH, SMALL);
+        let enabled = view.record.phase != RecordPhase::Discarding;
+        if self
+            .action_button(DISCARD, discard, "Discard", ButtonKind::Plain, enabled)
+            .clicked
+        {
+            actions.push(TransportAction::DiscardRecording);
         }
     }
 

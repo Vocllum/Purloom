@@ -18,6 +18,7 @@ const DELTA: (f32, f32) = (60.0, 40.0);
 
 fn graph_window(tag: &str, expanded: bool) -> (Window, TrackId, DeviceId) {
     let mut window = Window::new(tag);
+    window.hide_inspector();
     window.create_project("Graph");
     let track = window.add_track("Synth");
     let device = window.add_synth(track);
@@ -313,6 +314,7 @@ fn saving_and_reopening_read_the_positions_from_the_project_and_the_suite_file()
     keep_for_the_old_reader(&file, &suite_file);
 
     let mut reopened = Window::new("positions-save-reopen");
+    reopened.hide_inspector();
     reopened.frame(&[Event::FilesDropped(vec![folder])]);
     reopened.settle();
     assert!(reopened.wb().studio().is_open());

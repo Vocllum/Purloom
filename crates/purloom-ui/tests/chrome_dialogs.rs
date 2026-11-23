@@ -1,6 +1,8 @@
 mod chrome_rig;
 
 use chrome_rig::{at, press, Rig};
+use purloom_gfx::{Command, Rect};
+use purloom_ui::theme::{RADIUS_CONTROL, RADIUS_PANEL, SURFACE_RAISED};
 use purloom_ui::views::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
     ExportAction, ExportState, ExportView,
@@ -117,6 +119,7 @@ fn a_question_without_buttons_answers_nothing() {
 
 fn export_view(can_export: bool) -> ExportView<'static> {
     ExportView {
+        subtitle: "Song \u{b7} 120 BPM \u{b7} project at 48 kHz",
         rates: &[
             "Current", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz",
         ],
@@ -127,6 +130,7 @@ fn export_view(can_export: bool) -> ExportView<'static> {
         dither_enabled: true,
         problem: None,
         summary: "Whole arrangement",
+        footer: "WAV \u{b7} 24-bit \u{b7} 48000 Hz (current)",
         can_export,
     }
 }
@@ -189,13 +193,22 @@ fn the_export_dialog_reports_each_control_it_changes_and_never_the_current_choic
     let mut state = ExportState::default();
     let mut rig = Rig::new();
     export(&mut rig, &view, &mut state, &[]);
+    let (rate_field, depth_field) = ((876.0, 291.0), (876.0, 327.0));
     let rows = [
-        (657.0, 308.0, Some(ExportAction::Rate(2))),
-        (474.0 + 12.0, 308.0, None),
-        (547.0, 348.0, Some(ExportAction::Depth(0))),
-        (548.0, 388.0, Some(ExportAction::Dither(true))),
-        (858.0, 500.0, Some(ExportAction::Submit)),
-        (734.0, 500.0, Some(ExportAction::Cancel)),
+        (rate_field.0, rate_field.1, None),
+        (
+            768.0,
+            305.0 + 24.0 * 2.0 + 12.0,
+            Some(ExportAction::Rate(2)),
+        ),
+        (rate_field.0, rate_field.1, None),
+        (768.0, 305.0 + 12.0, None),
+        (depth_field.0, depth_field.1, None),
+        (768.0, 341.0 + 12.0, Some(ExportAction::Depth(0))),
+        (822.0, 363.0, Some(ExportAction::Dither(true))),
+        (958.0, 425.0, Some(ExportAction::Browse)),
+        (956.0, 500.0, Some(ExportAction::Submit)),
+        (852.0, 500.0, Some(ExportAction::Cancel)),
     ];
     for (x, y, expected) in rows {
         let got = export_click(&mut rig, &view, &mut state, x, y);
@@ -205,7 +218,47 @@ fn the_export_dialog_reports_each_control_it_changes_and_never_the_current_choic
         dither_enabled: false,
         ..view
     };
-    assert_eq!(export_click(&mut rig, &off, &mut state, 548.0, 388.0), None);
+    assert_eq!(export_click(&mut rig, &off, &mut state, 822.0, 363.0), None);
+}
+
+#[test]
+fn the_export_dialog_keeps_every_control_inside_a_small_window() {
+    let view = export_view(true);
+    for size in [(640, 400), (700, 420), (1280, 720), (3840, 2160)] {
+        let mut state = ExportState::default();
+        let mut rig = Rig::sized(size);
+        let (_, scene) = rig.frame(&[], |ui| ui.export_dialog(ID, &view, &mut state));
+        let window = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let inside = |inner: Rect, outer: Rect| {
+            inner.x >= outer.x - 0.5
+                && inner.y >= outer.y - 0.5
+                && inner.right() <= outer.right() + 0.5
+                && inner.bottom() <= outer.bottom() + 0.5
+        };
+        let panel = scene
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                Command::Rect {
+                    rect,
+                    radius: RADIUS_PANEL,
+                    color,
+                } if *color == SURFACE_RAISED => Some(*rect),
+                _ => None,
+            })
+            .expect("the dialog panel");
+        assert!(inside(panel, window), "{size:?}: {panel:?}");
+        for command in scene.commands() {
+            if let Command::Rect {
+                rect,
+                radius: RADIUS_CONTROL,
+                ..
+            } = command
+            {
+                assert!(inside(*rect, panel), "{size:?}: {rect:?} in {panel:?}");
+            }
+        }
+    }
 }
 
 fn entries(count: usize) -> Vec<ChooserEntry> {

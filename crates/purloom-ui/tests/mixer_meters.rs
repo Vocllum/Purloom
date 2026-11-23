@@ -90,6 +90,7 @@ fn page(case: &Case) -> Rect {
     let parts = ShellParts {
         transport: true,
         pages: true,
+        inspector: false,
         browser: false,
         dock: case.dock,
         full: false,

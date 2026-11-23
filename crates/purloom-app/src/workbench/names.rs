@@ -4,12 +4,12 @@ use purloom_core::TrackId;
 use purloom_gfx::Color;
 use purloom_ui::theme::{TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_TEXTURE, TRACK_VOCAL};
 
-const PALETTE: [Color; 5] = [
-    TRACK_DRUMS,
-    TRACK_INSTRUMENTS,
-    TRACK_GUITAR,
-    TRACK_VOCAL,
-    TRACK_TEXTURE,
+const PALETTE: [(Color, &str); 5] = [
+    (TRACK_DRUMS, "Blue"),
+    (TRACK_INSTRUMENTS, "Green"),
+    (TRACK_GUITAR, "Ochre"),
+    (TRACK_VOCAL, "Terracotta"),
+    (TRACK_TEXTURE, "Violet"),
 ];
 const TITLE: &str = "Purloom Studio";
 const NAME_LIMIT: usize = purloom_core::MAX_COMPONENT_BYTES;
@@ -50,8 +50,16 @@ pub fn asset_name(rel_path: &str) -> String {
     display_text(rel_path.rsplit('/').next().unwrap_or(rel_path))
 }
 
-pub fn track_color(id: TrackId) -> Color {
+fn palette_entry(id: TrackId) -> (Color, &'static str) {
     PALETTE[(id.0 % PALETTE.len() as u64) as usize]
+}
+
+pub fn track_color(id: TrackId) -> Color {
+    palette_entry(id).0
+}
+
+pub(super) fn track_color_name(id: TrackId) -> &'static str {
+    palette_entry(id).1
 }
 
 pub fn window_title(folder: Option<&Path>) -> String {

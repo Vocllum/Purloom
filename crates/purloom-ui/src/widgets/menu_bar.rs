@@ -92,6 +92,18 @@ impl Ui {
         items: &[MenuItem],
         state: &mut MenuState,
     ) -> Option<usize> {
+        self.dropdown_button(id, rect, current, state);
+        self.menu(id.child(0), items, state).chosen
+    }
+
+    /// Only the button of `dropdown`; call `menu` with `id.child(0)` after every other widget so that the popup stays on top.
+    pub fn dropdown_button(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        current: &str,
+        state: &mut MenuState,
+    ) {
         let rect = tidy(rect);
         let hit = self.interact(id, rect);
         if hit.clicked {
@@ -118,6 +130,5 @@ impl Ui {
         let origin = Point::new(reach(arrow_x), middle(arrow.height()));
         system.draw(scene, &arrow, origin, TEXT_MUTED);
         self.pop_clip();
-        self.menu(id.child(0), items, state).chosen
     }
 }

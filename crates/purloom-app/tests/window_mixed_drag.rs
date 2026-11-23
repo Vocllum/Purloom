@@ -134,6 +134,7 @@ struct Mix {
 
 fn mix(tag: &str) -> Mix {
     let mut window = Window::new(tag);
+    window.hide_inspector();
     window.create_project("Smoke");
     window.import_three();
     let synth = window.add_track("Synth");
@@ -1090,6 +1091,7 @@ fn a_saved_and_reopened_project_keeps_the_dragged_audio_and_note_clips_with_the_
 
     let folder = path_in(&m.window, "Smoke");
     let mut again = Window::new("drag-reopen-second");
+    again.hide_inspector();
     again.wb().open_in_background(folder);
     again.settle();
     again.frame(&[]);

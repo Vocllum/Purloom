@@ -14,6 +14,7 @@ mod names;
 mod note_clips;
 mod notes;
 mod panel_grid;
+mod record;
 mod state;
 mod view;
 
@@ -34,9 +35,9 @@ use purloom_ui::views::{
     BrowserView, ConfirmButton, ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView,
     DockAction, DockBody, DockView, ExportAction, GraphView, LaneLook, LauncherAction,
     LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction, NotesView, PageView,
-    PagesAction, PagesView, PanelGrid, ShellAction, ShellLayout, ShellParts, ShellState, ShellView,
-    StartAction, StartView, StatusAction, StatusView, StripView, Tone, TransportAction,
-    TransportView,
+    PagesAction, PagesView, PanelGrid, RecordView, ShellAction, ShellLayout, ShellParts,
+    ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripView, Tone,
+    TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
@@ -53,8 +54,8 @@ use menus::{Command as Menu, Pick};
 use crate::editor::{AppAction, Applied, Editor, Keymap, ViewContext};
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
 use crate::studio::{
-    FolderUse, Need, Polled, Question, Request, Services, Studio, StudioEvent, SuiteInsertTarget,
-    EVENT_LIMIT,
+    FolderUse, Need, Polled, Question, RecordingActivity, Request, Services, Studio, StudioEvent,
+    SuiteInsertTarget, EVENT_LIMIT,
 };
 use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
@@ -116,6 +117,7 @@ pub enum Dialog {
     Chooser,
     Export,
     Report,
+    Recording,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +132,7 @@ enum Overlay {
     Chooser(Box<Chooser>),
     Export(Box<ExportDraft>),
     Report(Report),
+    Recording,
 }
 
 struct ContextMenu {
@@ -177,6 +180,10 @@ pub struct Workbench {
     had_dialog: bool,
     backlog: Vec<Event>,
     handed: Vec<StudioEvent>,
+    input: record::Input,
+    inspector_open: bool,
+    recording_failure: Option<String>,
+    gate: Option<record::Gate>,
 }
 
 pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
@@ -232,6 +239,10 @@ fn visible_note<'a>(
     chip: Option<&(String, Tone)>,
 ) -> Option<(&'a str, Tone)> {
     note.filter(|(text, _)| chip.is_none_or(|(shown, _)| shown.as_str() != *text))
+}
+
+fn format_khz(rate: u32) -> String {
+    format!("{} kHz", f64::from(rate) / 1000.0)
 }
 
 fn plural(count: usize, noun: &str) -> String {
@@ -290,6 +301,10 @@ impl Workbench {
             had_dialog: false,
             backlog: Vec::new(),
             handed: Vec::new(),
+            input: record::Input::default(),
+            inspector_open: true,
+            recording_failure: None,
+            gate: None,
         }
     }
 
@@ -342,6 +357,7 @@ impl Workbench {
             Some(Overlay::Chooser(_)) => Dialog::Chooser,
             Some(Overlay::Export(_)) => Dialog::Export,
             Some(Overlay::Report(_)) => Dialog::Report,
+            Some(Overlay::Recording) => Dialog::Recording,
         }
     }
 
@@ -740,7 +756,10 @@ impl Workbench {
 
     pub fn poll(&mut self, now: f64) -> Polled {
         self.now = now;
-        let polled = self.studio.poll(now);
+        let mut polled = self.studio.poll(now);
+        if self.advance_gate() {
+            polled = self.studio.poll(now);
+        }
         self.follow();
         self.pump();
         let wake_at = self
@@ -756,6 +775,13 @@ impl Workbench {
     }
 
     pub fn request(&mut self, request: Request) -> Applied {
+        let lifecycle = matches!(
+            request,
+            Request::New { .. } | Request::Open { .. } | Request::Close
+        );
+        if lifecycle && self.recording_blocks(record::Then::Request(request.clone())) {
+            return Applied::default();
+        }
         let applied = self.studio.request(request);
         self.follow();
         self.touched += 1;
@@ -788,7 +814,7 @@ impl Workbench {
     }
 
     pub fn request_close(&mut self) -> bool {
-        if self.studio.question().is_some() {
+        if self.studio.question().is_some() || self.recording_blocks(record::Then::Close) {
             return false;
         }
         self.overlays.clear();
@@ -824,6 +850,11 @@ impl Workbench {
             self.shell.notes = purloom_ui::views::NotesState::default();
             self.shell.audio = AudioState::default();
             self.feedback.meter.clear();
+            self.input.clear();
+            self.recording_failure = None;
+            self.gate = None;
+            self.overlays
+                .retain(|overlay| !matches!(overlay, Overlay::Recording));
         }
         self.seen = seen;
         self.content = content_of(self.studio.project());
@@ -834,6 +865,7 @@ impl Workbench {
         if events.is_empty() {
             return;
         }
+        self.recording_events(&events);
         for event in &events {
             if let StudioEvent::SuiteInsertFinished {
                 target: SuiteInsertTarget::Track { .. },
@@ -996,6 +1028,9 @@ impl Workbench {
     }
 
     fn begin(&mut self, need: Need) {
+        if matches!(need, Need::Folder(_)) && self.recording_blocks(record::Then::Need(need)) {
+            return;
+        }
         let folder = self.studio.folder().map(Path::to_path_buf);
         let start = |last: &Option<PathBuf>, fallback: Option<&Path>| {
             start_directory(last.as_deref().or(fallback))
@@ -1034,7 +1069,8 @@ impl Workbench {
             let frames = map.frame_at(end?);
             Some(frames as f64 / f64::from(rate))
         });
-        let draft = ExportDraft::new(&folder, rate, seconds, end.is_none());
+        let tempo = format_tempo(project.tempo_map().tempo_at(Tick(0)).bpm());
+        let draft = ExportDraft::new(&folder, rate, seconds, end.is_none(), &tempo);
         self.overlays.push(Overlay::Export(Box::new(draft)));
     }
 
@@ -1315,6 +1351,10 @@ impl Workbench {
                 self.browser.open = !self.browser.open;
                 self.touched += 1;
             }
+            Menu::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                self.touched += 1;
+            }
         }
     }
 
@@ -1324,6 +1364,8 @@ impl Workbench {
             TransportAction::Redo => self.run(AppAction::Redo, width),
             TransportAction::PlayStop => self.run(AppAction::PlayStop, width),
             TransportAction::Stop => self.run(AppAction::StopOrHome, width),
+            TransportAction::Record => self.toggle_recording(),
+            TransportAction::DiscardRecording => self.discard_recording(),
             TransportAction::ToggleLoop => self.run(AppAction::ToggleLoop, width),
             TransportAction::ToggleFollow => self.run_menu(Menu::ToggleFollow, width),
             TransportAction::ToggleSnap => self.run(AppAction::ToggleSnap, width),
@@ -1384,6 +1426,7 @@ impl Workbench {
             ShellAction::Start(StartAction::New) => self.run(AppAction::NewProject, width),
             ShellAction::Start(StartAction::Open) => self.run(AppAction::OpenProject, width),
             ShellAction::Pages(action) => self.pages(action),
+            ShellAction::Inspector(action) => self.inspector_action(action),
             ShellAction::Browser(action) => self.browse(action, width),
             ShellAction::Dock(DockAction::Close) => {
                 self.dock = None;
@@ -1551,6 +1594,7 @@ impl Workbench {
         ShellParts {
             transport: open,
             pages: open,
+            inspector: open && self.inspector_open,
             browser: open && self.browser.open,
             dock: dock.then(|| self.dock_height()),
             full: dock && self.full,
@@ -1739,12 +1783,21 @@ impl Workbench {
         width: f64,
     ) -> purloom_ui::views::ShellOutput {
         let mac = cfg!(target_os = "macos");
+        let inspector = self.inspector_data(open);
+        let activity = self.studio.recording_activity();
+        let record_elapsed = match activity {
+            RecordingActivity::Active(status) => {
+                record::elapsed_text(status.frames, status.sample_rate)
+            }
+            _ => String::new(),
+        };
         let toggles = menus::Toggles {
             adaptive_grid: self.view.grid.adaptive,
             snap: self.studio.editor().snap.enabled,
             follow: self.follow,
             looping: self.studio.editor().loop_enabled(),
             browser: self.browser.open,
+            inspector: self.inspector_open,
             notes_selected: !self.note_clips.is_clear(),
         };
         let menus = menus::build(&self.studio, &self.keymap, toggles, mac);
@@ -1958,6 +2011,10 @@ impl Workbench {
                 can_undo: self.studio.can(AppAction::Undo),
                 can_redo: self.studio.can(AppAction::Redo),
                 level_db: self.studio.audio().map(|_| self.feedback.meter.levels()),
+                record: RecordView {
+                    phase: record::phase_of(activity),
+                    elapsed: &record_elapsed,
+                },
             }),
             pages: open.then_some(PagesView {
                 pages: &["Arrange", "Mixer", "Launcher"],
@@ -1969,6 +2026,7 @@ impl Workbench {
                 details: &details,
                 browser: self.browser.open,
             }),
+            inspector: inspector.as_ref().map(record::InspectorData::view),
             browser: (open && self.browser.open).then_some(BrowserView {
                 rows: &browser_rows,
                 target: &browser_target,
@@ -2199,9 +2257,7 @@ impl Workbench {
         if let Some(banner) = status.banner.as_deref() {
             return Some((display_text(banner), Tone::Error));
         }
-        let rate = status.rate.map_or_else(String::new, |rate| {
-            format!("{} kHz", f64::from(rate) / 1000.0)
-        });
+        let rate = status.rate.map_or_else(String::new, format_khz);
         if status.deadline_misses > 0 {
             let late = plural(status.deadline_misses as usize, "late callback");
             return Some((format!("{rate}, {late}"), Tone::Warning));
@@ -2278,7 +2334,7 @@ impl Workbench {
         } else if self.hovering > 0 {
             ui.drop_hint(page, "Create or open a project first");
         }
-        ui.toasts(&mut self.feedback.toasts);
+        ui.toasts_to(&mut self.feedback.toasts, page.right());
     }
 
     fn context_pass(&mut self, ui: &mut Ui, width: f64) {
@@ -2386,6 +2442,7 @@ impl Workbench {
                 };
                 self.export_action(action, draft);
             }
+            Overlay::Recording => self.recording_prompt(ui),
             Overlay::Report(report) => {
                 let buttons = [ConfirmButton {
                     label: "OK",

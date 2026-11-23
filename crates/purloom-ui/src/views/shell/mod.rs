@@ -1,5 +1,6 @@
 mod browser;
 mod dock;
+mod inspector;
 mod pages;
 mod start;
 mod status;
@@ -8,10 +9,10 @@ mod transport;
 
 use purloom_gfx::{Command, Rect};
 
-use crate::layout::{split_bottom, split_left, split_top, tidy};
+use crate::layout::{split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    ACCENT_SELECTION, BROWSER_WIDTH, DOCK_HEIGHT, MENU_STRIP_HEIGHT, PAGES_HEIGHT, SPACE_3,
-    STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
+    ACCENT_SELECTION, BROWSER_WIDTH, DOCK_HEIGHT, INSPECTOR_WIDTH, MENU_STRIP_HEIGHT,
+    MIN_PAGE_WIDTH, PAGES_HEIGHT, SPACE_3, STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, AudioState,
@@ -22,11 +23,14 @@ use crate::{Align, Ui};
 
 pub use browser::{BrowserAction, BrowserRow, BrowserState, BrowserView, RowKind};
 pub use dock::{dock_body, DockAction, DockBody, DockView};
+pub use inspector::{
+    InputView, InspectorPanelAction, InspectorPanelState, InspectorPanelView, SelectionView,
+};
 pub use pages::{DetailTab, PagesAction, PagesView};
 pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
 pub use strip::{MenuTitle, StripState, StripView};
-pub use transport::{TransportAction, TransportState, TransportView};
+pub use transport::{RecordPhase, RecordView, TransportAction, TransportState, TransportView};
 
 const DOCK_SHARE: f32 = 0.6;
 const MIN_DOCK_PAGE: f32 = 120.0;
@@ -45,6 +49,7 @@ pub struct ShellView<'a> {
     pub strip: StripView<'a>,
     pub page: PageView<'a>,
     pub pages: Option<PagesView<'a>>,
+    pub inspector: Option<InspectorPanelView<'a>>,
     pub browser: Option<BrowserView<'a>>,
     pub transport: Option<TransportView<'a>>,
     pub dock: Option<DockView<'a>>,
@@ -55,6 +60,7 @@ pub struct ShellView<'a> {
 pub struct ShellState {
     pub strip: StripState,
     pub transport: TransportState,
+    pub inspector: InspectorPanelState,
     pub browser: BrowserState,
     pub audio: AudioState,
     pub notes: NotesState,
@@ -72,6 +78,7 @@ pub enum ShellAction {
     OpenClip(u64),
     Start(StartAction),
     Pages(PagesAction),
+    Inspector(InspectorPanelAction),
     Browser(BrowserAction),
     Dock(DockAction),
     Mixer(MixerAction),
@@ -84,6 +91,7 @@ pub struct ShellLayout {
     pub strip: Rect,
     pub transport: Rect,
     pub pages: Rect,
+    pub inspector: Rect,
     pub browser: Rect,
     pub page: Rect,
     pub dock: Rect,
@@ -94,6 +102,7 @@ pub struct ShellLayout {
 pub struct ShellParts {
     pub transport: bool,
     pub pages: bool,
+    pub inspector: bool,
     pub browser: bool,
     pub dock: Option<f32>,
     pub full: bool,
@@ -129,21 +138,29 @@ pub fn shell_layout_for(area: Rect, parts: ShellParts) -> ShellLayout {
     );
     let (pages, rest) = split_top(rest, if parts.pages { PAGES_HEIGHT } else { 0.0 });
     let (status, rest) = split_bottom(rest, STATUS_HEIGHT);
+    let browser_width = if parts.browser {
+        BROWSER_WIDTH.min((rest.width / 2.0).floor())
+    } else {
+        0.0
+    };
+    let spare = rest.width - browser_width - MIN_PAGE_WIDTH;
+    let inspector_width = if parts.inspector && spare >= INSPECTOR_WIDTH {
+        INSPECTOR_WIDTH
+    } else {
+        0.0
+    };
+    let (inspector, rest) = split_left(rest, inspector_width);
+    let (browser, rest) = split_right(rest, browser_width);
     let room = (rest.height - MIN_DOCK_PAGE).max(0.0);
     let height = parts.dock.filter(|_| !parts.full).map_or(0.0, |wanted| {
         wanted.min((rest.height * DOCK_SHARE).floor()).min(room)
     });
-    let (dock, body) = split_bottom(rest, height);
-    let side = if parts.browser {
-        BROWSER_WIDTH.min((body.width / 2.0).floor())
-    } else {
-        0.0
-    };
-    let (browser, page) = split_left(body, side);
+    let (dock, page) = split_bottom(rest, height);
     ShellLayout {
         strip,
         transport,
         pages,
+        inspector,
         browser,
         page,
         dock,
@@ -162,6 +179,7 @@ impl Ui {
         let parts = ShellParts {
             transport: view.transport.is_some(),
             pages: view.pages.is_some(),
+            inspector: view.inspector.is_some(),
             browser: view.browser.is_some(),
             dock: view.dock.as_ref().map(|dock| dock.height),
             full: matches!(view.page, PageView::Detail(_)),
@@ -219,6 +237,10 @@ impl Ui {
             );
             actions.extend(moves.into_iter().map(ShellAction::Dock));
             notes_output = shown;
+        }
+        if let Some(inspector) = &view.inspector {
+            let moves = self.inspector_panel(layout.inspector, inspector, &mut state.inspector);
+            actions.extend(moves.into_iter().map(ShellAction::Inspector));
         }
         if let Some(browser) = &view.browser {
             let moves = self.browser_panel(layout.browser, browser, &mut state.browser);

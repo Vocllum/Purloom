@@ -59,9 +59,10 @@ pub use notes::{
 };
 pub use shell::{
     dock_body, shell_layout, shell_layout_for, AudioChip, BrowserAction, BrowserRow, BrowserState,
-    BrowserView, DetailTab, DockAction, DockBody, DockView, MenuTitle, PageView, PagesAction,
-    PagesView, RowKind, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
-    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
-    TransportState, TransportView,
+    BrowserView, DetailTab, DockAction, DockBody, DockView, InputView, InspectorPanelAction,
+    InspectorPanelState, InspectorPanelView, MenuTitle, PageView, PagesAction, PagesView,
+    RecordPhase, RecordView, RowKind, SelectionView, ShellAction, ShellLayout, ShellOutput,
+    ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction, StatusView,
+    StripState, StripView, Tone, TransportAction, TransportState, TransportView,
 };
 pub use touch::{Pad, Stroke};
