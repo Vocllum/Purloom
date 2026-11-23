@@ -3,9 +3,10 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use super::{meter_fraction, raised, snapped, Align, Response, METER_CEILING_DB};
 use crate::layout::{inset, row, tidy, Size};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, HIGHLIGHT, RADIUS_CONTROL,
-    RADIUS_MARK, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SURFACE_ACTIVE, SURFACE_HOVER,
-    SURFACE_PANEL, TEXT_12, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_INSTRUMENTS,
+    ACCENT_PLAYHEAD, ACCENT_PRIMARY, ACCENT_RECORD, ACCENT_RUN, ACCENT_SELECTION, BORDER_SUBTLE,
+    HIGHLIGHT, RADIUS_CONTROL, RADIUS_MARK, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SURFACE_ACTIVE,
+    SURFACE_HOVER, SURFACE_PANEL, TEXT_12, TEXT_DISABLED, TEXT_ON_PRIMARY, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::{TextStyle, Ui, WidgetId};
 
@@ -16,6 +17,7 @@ const INDETERMINATE_SECONDS: f64 = 1.4;
 pub enum ButtonKind {
     Plain,
     Primary,
+    Selected,
 }
 
 impl Ui {
@@ -54,6 +56,11 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let shape = snapped(rect);
+        let lit = |color: Color| {
+            color
+                .mix(HIGHLIGHT, 0.14 * hover)
+                .mix(TEXT_PRIMARY, 0.25 * press)
+        };
         let (top, bottom, ink) = match kind {
             ButtonKind::Plain => {
                 let shade = |color: Color| {
@@ -63,18 +70,16 @@ impl Ui {
                 };
                 (shade(RAISED_TOP), shade(RAISED_BOTTOM), TEXT_PRIMARY)
             }
-            ButtonKind::Primary => {
-                let lit = |color: Color| {
-                    color
-                        .mix(HIGHLIGHT, 0.14 * hover)
-                        .mix(TEXT_PRIMARY, 0.25 * press)
-                };
-                (
-                    lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.14)),
-                    lit(ACCENT_SELECTION),
-                    HIGHLIGHT,
-                )
-            }
+            ButtonKind::Primary => (
+                lit(ACCENT_PRIMARY.mix(HIGHLIGHT, 0.10)),
+                lit(ACCENT_PRIMARY),
+                TEXT_ON_PRIMARY,
+            ),
+            ButtonKind::Selected => (
+                lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.10)),
+                lit(ACCENT_SELECTION),
+                HIGHLIGHT,
+            ),
         };
         raised(self.scene(), shape, top, bottom);
         let content = Rect::new(shape.x, shape.y + press.round(), shape.width, shape.height);
@@ -184,7 +189,7 @@ impl Ui {
             });
             let mut drawn = 0.0;
             for (until_db, color) in [
-                (-6.0, TRACK_INSTRUMENTS),
+                (-6.0, ACCENT_RUN),
                 (0.0, ACCENT_PLAYHEAD),
                 (METER_CEILING_DB, ACCENT_RECORD),
             ] {

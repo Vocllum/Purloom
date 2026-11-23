@@ -2,9 +2,9 @@ use purloom_gfx::{Command, Rect};
 
 use crate::layout::{inset, split_left, split_right, tidy};
 use crate::theme::{
-    ACCENT_RECORD, BORDER_SUBTLE, SPACE_1, SPACE_2, SPACE_3, SURFACE_HOVER, SURFACE_RAISED,
-    TEXT_10, TEXT_12, TEXT_13, TEXT_18, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TRACK_INSTRUMENTS, TRANSPORT_BUTTON,
+    ACCENT_RECORD, ACCENT_RUN, BORDER_SUBTLE, SPACE_1, SPACE_2, SPACE_3, SURFACE_HOVER,
+    SURFACE_RAISED, TEXT_10, TEXT_12, TEXT_13, TEXT_18, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TRANSPORT_BUTTON,
 };
 use crate::{Align, ButtonKind, Icon, Material, TextField, Ui, WidgetId};
 
@@ -504,10 +504,7 @@ impl Ui {
         } else if peak > 0.0 {
             (format!("{peak:+.1}"), ACCENT_RECORD)
         } else {
-            (
-                format!("{peak:.1}"),
-                TRACK_INSTRUMENTS.mix(TEXT_PRIMARY, 0.45),
-            )
+            (format!("{peak:.1}"), ACCENT_RUN.mix(TEXT_PRIMARY, 0.45))
         };
         self.label(
             inset(readout, SPACE_2, 0.0),

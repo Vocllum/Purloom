@@ -78,7 +78,7 @@ impl Ui {
         }
         let (browser, rest) = split_right(right, BROWSER_WIDTH);
         let kind = if view.browser {
-            ButtonKind::Primary
+            ButtonKind::Selected
         } else {
             ButtonKind::Plain
         };
@@ -96,7 +96,7 @@ impl Ui {
                 break;
             }
             let kind = if tab.active {
-                ButtonKind::Primary
+                ButtonKind::Selected
             } else {
                 ButtonKind::Plain
             };

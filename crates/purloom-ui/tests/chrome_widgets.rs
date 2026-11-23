@@ -2,7 +2,7 @@ mod chrome_rig;
 
 use chrome_rig::{at, press, Rig};
 use purloom_gfx::{Command, Rect};
-use purloom_ui::theme::{ACCENT_SELECTION, TEXT_13};
+use purloom_ui::theme::{ACCENT_PRIMARY, ACCENT_SELECTION, TEXT_13};
 use purloom_ui::{
     frame_chunks, ButtonKind, Event, Icon, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
 };
@@ -197,9 +197,31 @@ fn a_disabled_action_button_cannot_be_pressed_and_a_primary_one_is_lit() {
     };
     let (lit_top, plain_top) = (top(&lit).unwrap(), top(&plain).unwrap());
     assert_ne!(lit_top, plain_top);
-    assert!(lit_top.g > lit_top.r && lit_top.g > lit_top.b);
+    assert!(lit_top.r > lit_top.g && lit_top.r > lit_top.b);
     let near = |a: f32, b: f32| (a - b).abs() < 0.2;
-    assert!(near(lit_top.g, ACCENT_SELECTION.g));
+    assert!(near(lit_top.r, ACCENT_PRIMARY.r));
+}
+
+#[test]
+fn a_selected_button_takes_the_selection_colour_and_a_primary_one_the_primary_colour() {
+    let mut rig = Rig::new();
+    let rect = Rect::new(50.0, 50.0, 120.0, 32.0);
+    let mut top_of = |kind: ButtonKind| {
+        let (_, scene) = rig.frame(&[], |ui| ui.action_button(ID, rect, "Tab", kind, true));
+        scene
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                Command::Gradient { top, .. } => Some(*top),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (primary, selected) = (top_of(ButtonKind::Primary), top_of(ButtonKind::Selected));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.2;
+    assert!(near(primary.r, ACCENT_PRIMARY.r) && near(primary.g, ACCENT_PRIMARY.g));
+    assert!(near(selected.b, ACCENT_SELECTION.b) && near(selected.g, ACCENT_SELECTION.g));
+    assert!(selected.b > selected.r && primary.r > primary.b);
 }
 
 #[test]

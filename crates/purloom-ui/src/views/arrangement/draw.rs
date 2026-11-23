@@ -3,8 +3,8 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use crate::theme::{
     ACCENT_PLAYHEAD, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE, GRID_LINE, LOOP_EDGE,
     LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, LOOP_PREVIEW_EDGE_PX, PLAYHEAD_GLOW, PLAY_START_MARK,
-    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_PANEL, TEXT_10, TEXT_11, TEXT_13,
-    TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
+    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_CANVAS, SURFACE_PANEL, TEXT_10, TEXT_11,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
 };
 use crate::timeline::{RulerLevel, RulerMark};
 use crate::{Align, Ui};
@@ -18,7 +18,7 @@ const PLAY_START_GLYPH: &str = "\u{25BC}";
 
 pub(super) fn backgrounds(ui: &mut Ui, f: &Frame) {
     let l = &f.layout;
-    fill(ui, l.rows, SHELL_BASE);
+    fill(ui, l.rows, SURFACE_CANVAS);
     fill(ui, l.corner, SHELL_BASE);
     fill(ui, l.headers, SURFACE_PANEL);
     fill(ui, l.ruler, RULER_BACKGROUND);

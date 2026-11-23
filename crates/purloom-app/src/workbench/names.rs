@@ -6,9 +6,9 @@ use purloom_ui::theme::{TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_TEXT
 
 const PALETTE: [(Color, &str); 5] = [
     (TRACK_DRUMS, "Blue"),
-    (TRACK_INSTRUMENTS, "Green"),
+    (TRACK_INSTRUMENTS, "Olive"),
     (TRACK_GUITAR, "Ochre"),
-    (TRACK_VOCAL, "Terracotta"),
+    (TRACK_VOCAL, "Orange"),
     (TRACK_TEXTURE, "Violet"),
 ];
 const TITLE: &str = "Purloom Studio";

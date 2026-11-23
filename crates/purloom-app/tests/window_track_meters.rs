@@ -16,7 +16,7 @@ use purloom_app::{
 };
 use purloom_core::{ClipId, Command, DeviceId, TrackId};
 use purloom_gfx::{rasterize, Color, Image};
-use purloom_ui::theme::{ACCENT_PLAYHEAD, ACCENT_RECORD, SHELL_INSET, TRACK_INSTRUMENTS};
+use purloom_ui::theme::{ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, SHELL_INSET};
 use purloom_ui::views::{page_strip_rect, strip_geometry};
 use purloom_ui::{Key, TextSystem, Ui};
 use studio_e2e_support::device::{factory, Device, Devices, MS};
@@ -73,7 +73,7 @@ fn look(pixel: [u8; 4]) -> Look {
     let seen = [pixel[0], pixel[1], pixel[2]];
     [
         (SHELL_INSET, Look::Well),
-        (TRACK_INSTRUMENTS, Look::Green),
+        (ACCENT_RUN, Look::Green),
         (ACCENT_PLAYHEAD, Look::Amber),
         (ACCENT_RECORD, Look::Red),
     ]

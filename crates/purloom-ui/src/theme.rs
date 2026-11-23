@@ -2,26 +2,30 @@ use purloom_gfx::Color;
 
 use crate::{FontRole, TextStyle, Weight};
 
-pub const SHELL_BASE: Color = Color::rgb(0xE4, 0xDE, 0xCC);
-pub const SHELL_INSET: Color = Color::rgb(0xD8, 0xD1, 0xBC);
-pub const SURFACE_PANEL: Color = Color::rgb(0xEE, 0xE9, 0xDA);
-pub const SURFACE_RAISED: Color = Color::rgb(0xF6, 0xF2, 0xE7);
-pub const SURFACE_HOVER: Color = Color::rgb(0xEA, 0xE4, 0xD2);
-pub const SURFACE_ACTIVE: Color = Color::rgb(0xDF, 0xD8, 0xC3);
-pub const BORDER_SUBTLE: Color = Color::rgb(0xD2, 0xCA, 0xB3);
-pub const BORDER_STRONG: Color = Color::rgb(0xB8, 0xAF, 0x98);
-pub const TEXT_PRIMARY: Color = Color::rgb(0x2C, 0x29, 0x22);
-pub const TEXT_SECONDARY: Color = Color::rgb(0x5C, 0x56, 0x47);
-pub const TEXT_MUTED: Color = Color::rgb(0x6E, 0x66, 0x56);
-pub const TEXT_DISABLED: Color = Color::rgb(0xA9, 0xA1, 0x8C);
-pub const ACCENT_SELECTION: Color = Color::rgb(0x4B, 0x6F, 0x55);
-pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xA0, 0x78, 0x24);
-pub const ACCENT_RECORD: Color = Color::rgb(0xA5, 0x47, 0x3B);
+pub const SHELL_BASE: Color = Color::rgb(0xE8, 0xE5, 0xDE);
+pub const SHELL_INSET: Color = Color::rgb(0xEF, 0xEC, 0xE5);
+pub const SURFACE_PANEL: Color = Color::rgb(0xF9, 0xF7, 0xF2);
+pub const SURFACE_CANVAS: Color = Color::rgb(0xFC, 0xFB, 0xF8);
+pub const SURFACE_RAISED: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+pub const SURFACE_HOVER: Color = Color::rgb(0xF3, 0xF1, 0xEB);
+pub const SURFACE_ACTIVE: Color = Color::rgb(0xEE, 0xEB, 0xE4);
+pub const BORDER_SUBTLE: Color = Color::rgb(0xDE, 0xDA, 0xD2);
+pub const BORDER_STRONG: Color = Color::rgb(0xC6, 0xC1, 0xB7);
+pub const TEXT_PRIMARY: Color = Color::rgb(0x1D, 0x20, 0x26);
+pub const TEXT_SECONDARY: Color = Color::rgb(0x3D, 0x42, 0x4B);
+pub const TEXT_MUTED: Color = Color::rgb(0x5C, 0x61, 0x6B);
+pub const TEXT_DISABLED: Color = Color::rgb(0xA3, 0xA7, 0xAE);
+pub const ACCENT_SELECTION: Color = Color::rgb(0x2C, 0x6A, 0x82);
+pub const ACCENT_PRIMARY: Color = Color::rgb(0xA4, 0x4D, 0x37);
+pub const ACCENT_RUN: Color = Color::rgb(0x55, 0x7A, 0x3A);
+pub const TEXT_ON_PRIMARY: Color = Color::rgb(0xFD, 0xFC, 0xF9);
+pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xA0, 0x7A, 0x2A);
+pub const ACCENT_RECORD: Color = Color::rgb(0xC2, 0x44, 0x2E);
 pub const ACCENT_INFO: Color = Color::rgb(0x4D, 0x6A, 0x85);
-pub const RAISED_TOP: Color = Color::rgb(0xF9, 0xF6, 0xEC);
-pub const RAISED_BOTTOM: Color = Color::rgb(0xEF, 0xEA, 0xDC);
-pub const HIGHLIGHT: Color = Color::rgb(0xFF, 0xFC, 0xF2);
-pub const SHADOW: Color = Color::rgb(0x4A, 0x3C, 0x22);
+pub const RAISED_TOP: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+pub const RAISED_BOTTOM: Color = Color::rgb(0xF8, 0xF6, 0xF1);
+pub const HIGHLIGHT: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+pub const SHADOW: Color = Color::rgb(0x26, 0x2B, 0x35);
 pub const INK: Color = TEXT_PRIMARY;
 pub const MODAL_SCRIM: Color = Color {
     a: 0.42,
@@ -32,12 +36,12 @@ pub const FIELD_SELECTION: Color = Color {
     ..ACCENT_SELECTION
 };
 
-pub const TRACK_DRUMS: Color = Color::rgb(0x5E, 0x7F, 0xA3);
-pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x7E, 0x9A, 0x62);
-pub const TRACK_GUITAR: Color = Color::rgb(0xC4, 0xA2, 0x4A);
-pub const TRACK_VOCAL: Color = Color::rgb(0xBE, 0x6F, 0x5C);
-pub const TRACK_TEXTURE: Color = Color::rgb(0x92, 0x74, 0x9B);
-pub const TRACK_MASTER: Color = Color::rgb(0x54, 0x4E, 0x42);
+pub const TRACK_DRUMS: Color = Color::rgb(0x39, 0x7B, 0xBB);
+pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x71, 0x80, 0x1E);
+pub const TRACK_GUITAR: Color = Color::rgb(0xC4, 0x9B, 0x3D);
+pub const TRACK_VOCAL: Color = Color::rgb(0x94, 0x4E, 0x00);
+pub const TRACK_TEXTURE: Color = Color::rgb(0x73, 0x4F, 0x99);
+pub const TRACK_MASTER: Color = Color::rgb(0x4A, 0x4F, 0x58);
 
 pub const SPACE_1: f32 = 4.0;
 pub const SPACE_2: f32 = 8.0;

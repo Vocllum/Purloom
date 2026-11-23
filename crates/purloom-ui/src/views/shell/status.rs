@@ -3,8 +3,8 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use crate::layout::{inset, split_left, split_right, tidy};
 use crate::paint::{pixel_loader, pixel_loader_size};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, BORDER_SUBTLE, SPACE_2, SPACE_3, SPACE_4, SURFACE_PANEL,
-    TEXT_11, TEXT_12, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_INSTRUMENTS,
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, BORDER_SUBTLE, SPACE_2, SPACE_3, SPACE_4,
+    SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::{Align, ButtonKind, Ui, WidgetId};
 
@@ -171,7 +171,7 @@ impl Ui {
             free,
             job,
             TEXT_12,
-            TRACK_INSTRUMENTS.mix(TEXT_PRIMARY, 0.5),
+            ACCENT_RUN.mix(TEXT_PRIMARY, 0.5),
             Align::Start,
         );
         action

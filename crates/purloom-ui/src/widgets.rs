@@ -6,12 +6,11 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use crate::layout::{extent, inset, split_bottom, split_top, tidy};
 use crate::paint::{loop_arrow, raised, redo_arrow, soft_shadow, undo_arrow};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, HIGHLIGHT,
-    HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK,
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE,
+    HIGHLIGHT, HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK,
     RADIUS_PANEL, RAISED_BOTTOM, RAISED_TOP, SHADOW, SHELL_INSET, SLIDER_SLOT,
     SLIDER_THUMB_BREADTH, SLIDER_THUMB_LENGTH, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL,
     SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_15, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TRACK_INSTRUMENTS,
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
 
@@ -635,7 +634,7 @@ impl Ui {
             });
             let mut drawn = 0.0;
             for (until_db, color) in [
-                (-6.0, TRACK_INSTRUMENTS),
+                (-6.0, ACCENT_RUN),
                 (0.0, ACCENT_PLAYHEAD),
                 (METER_CEILING_DB, ACCENT_RECORD),
             ] {

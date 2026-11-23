@@ -1,8 +1,7 @@
 use purloom_gfx::{Color, Command, Rect};
 use purloom_ui::meter_fraction;
 use purloom_ui::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, BORDER_SUBTLE, DOCK_HEIGHT, DOCK_TALL, SHELL_INSET,
-    TRACK_INSTRUMENTS,
+    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, BORDER_SUBTLE, DOCK_HEIGHT, DOCK_TALL, SHELL_INSET,
 };
 use purloom_ui::views::{
     page_strip_rect, shell_layout_for, strip_geometry, MixStrip, MixerState, MixerView, ShellParts,
@@ -388,7 +387,7 @@ fn the_left_and_right_bars_rise_from_the_bottom_independently() {
                         && fill.right() <= slot.x + lit + bars + EPSILON,
                     "{levels:?}: {fill:?} is on the wrong side"
                 );
-                assert_eq!(*color, TRACK_INSTRUMENTS);
+                assert_eq!(*color, ACCENT_RUN);
                 assert!((fill.bottom() - slot.bottom()).abs() < EPSILON);
             }
             let high: f32 = found.iter().map(|(fill, _)| fill.height).sum();
@@ -408,7 +407,7 @@ fn a_level_above_full_scale_stacks_the_master_colours_up_to_the_ceiling() {
     let strips = strips(&[Some([6.0, -90.0])]);
     let found = filled(&commands(case, &strips, None, 1.0), slot);
     let colors: Vec<Color> = found.iter().map(|(_, color)| *color).collect();
-    assert_eq!(colors, [TRACK_INSTRUMENTS, ACCENT_PLAYHEAD, ACCENT_RECORD]);
+    assert_eq!(colors, [ACCENT_RUN, ACCENT_PLAYHEAD, ACCENT_RECORD]);
     let top = found
         .iter()
         .map(|(fill, _)| fill.y)

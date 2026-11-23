@@ -1,8 +1,8 @@
 use purloom_gfx::{Color, Command, Rect};
 use purloom_ui::theme::{
     ACCENT_PLAYHEAD, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE, LOOP_FILL, PLAY_START_MARK,
-    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_PANEL, TEXT_10, TEXT_11, TEXT_DISABLED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_CANVAS, SURFACE_PANEL, TEXT_10, TEXT_11,
+    TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::timeline::{ruler, Viewport};
 use purloom_ui::views::{ArrangementAction, ArrangementView, ClipLook, ClipView};
@@ -290,7 +290,7 @@ fn the_surfaces_and_the_separators_are_painted_region_by_region() {
     let (output, scene) = Harness::new(view(2, Vec::new())).draw(&[]);
     let layout = output.layout;
     let on = |color| rects(&scene, color);
-    assert!(on(SHELL_BASE).contains(&layout.rows) && on(SHELL_BASE).contains(&layout.corner));
+    assert!(on(SURFACE_CANVAS).contains(&layout.rows) && on(SHELL_BASE).contains(&layout.corner));
     assert!(on(SURFACE_PANEL).contains(&layout.headers));
     assert!(on(RULER_BACKGROUND).contains(&layout.ruler));
     assert!(on(SHELL_INSET).contains(&layout.loop_bar));
