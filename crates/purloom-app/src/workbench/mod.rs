@@ -663,7 +663,6 @@ impl Workbench {
             || (self.mixer_visible() && self.feedback.tracks.active())
             || self.hovering > 0
             || !self.backlog.is_empty()
-            || self.opening.is_some()
             || self.studio.jobs().opening
     }
 
@@ -786,6 +785,9 @@ impl Workbench {
         }
         self.follow();
         self.pump();
+        if !self.studio.jobs().opening {
+            self.opening = None;
+        }
         let wake_at = self
             .meter_wake(now)
             .into_iter()
