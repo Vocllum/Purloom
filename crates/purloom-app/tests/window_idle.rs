@@ -118,15 +118,25 @@ impl Frames {
 
     fn rests(&mut self) {
         self.asks_until_done();
+        let mut owed = 0;
         for (index, after) in REST_CHECKS.into_iter().enumerate() {
             self.t += after;
-            let polled = self.content.poll(self.t);
-            assert!(
-                !self.wanted(),
-                "a frame is wanted at rest: {}",
-                self.reasons()
-            );
+            let mut polled = self.content.poll(self.t);
+            while self.wanted() {
+                self.draw();
+                owed += 1;
+                assert!(
+                    owed <= 1,
+                    "more than one frame owed at rest: {}",
+                    self.reasons()
+                );
+                polled = self.content.poll(self.t);
+            }
             assert!(!polled.wants_frame, "Content::poll wants a frame at rest");
+            assert!(
+                polled.wake_at.is_none_or(|at| at > self.t),
+                "Content::poll has an overdue wake at rest"
+            );
             if index + 1 == REST_CHECKS.len() {
                 assert_eq!(polled.wake_at, None, "Content::poll wakes at rest");
             }
@@ -288,4 +298,35 @@ fn an_open_refused_while_another_one_runs_leaves_the_window_at_rest_once_the_fir
     });
     assert_eq!(frames.workbench().studio().folder(), Some(first.as_path()));
     frames.rests();
+}
+
+#[test]
+fn a_status_note_that_runs_out_costs_exactly_one_frame_and_the_window_rests_again() {
+    let keep = Temp::new("idle-note");
+    let broken = keep.join("Broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("project.purloom"), b"this is not a project").unwrap();
+    let mut frames = Frames::over(open_content(&command_line(&broken)).unwrap());
+    frames.until("the failed open never finished", |workbench| {
+        !workbench.studio().jobs().opening
+    });
+    frames.asks_until_done();
+
+    let polled = frames.content.poll(frames.t);
+    let deadline = polled
+        .wake_at
+        .expect("a wake is scheduled for the note to run out");
+    assert!(deadline > frames.t && !frames.wanted());
+    frames.t = deadline - 1.0e-3;
+    frames.content.poll(frames.t);
+    assert!(!frames.wanted(), "a frame is owed before the note runs out");
+    frames.t = deadline;
+    frames.content.poll(frames.t);
+    assert!(
+        frames.wanted(),
+        "no frame is owed once the note has run out"
+    );
+    frames.draw();
+    let polled = frames.content.poll(frames.t);
+    assert!(!frames.wanted() && polled.wake_at.is_none());
 }

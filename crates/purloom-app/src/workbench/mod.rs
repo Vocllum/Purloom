@@ -174,6 +174,7 @@ pub struct Workbench {
     last_dir: Option<PathBuf>,
     hovering: usize,
     opening: Option<String>,
+    noted_until: Option<f64>,
     touched: u64,
     now: f64,
     last: Option<FrameOutput>,
@@ -295,6 +296,7 @@ impl Workbench {
             last_dir: None,
             hovering: 0,
             opening: None,
+            noted_until: None,
             touched: 0,
             now: 0.0,
             last: None,
@@ -663,6 +665,7 @@ impl Workbench {
             || (self.mixer_visible() && self.feedback.tracks.active())
             || self.hovering > 0
             || !self.backlog.is_empty()
+            || self.noted_until.is_some_and(|until| self.now >= until)
             || self.studio.jobs().opening
     }
 
@@ -792,6 +795,7 @@ impl Workbench {
             .meter_wake(now)
             .into_iter()
             .chain(polled.wake_at)
+            .chain(self.noted_until.filter(|until| *until > now))
             .reduce(f64::min);
         Polled {
             wants_frame: polled.wants_frame || self.animating(),
@@ -1865,6 +1869,7 @@ impl Workbench {
         let busy = self.busy_text(jobs);
         let audio = self.audio_text();
         let note = visible_note(self.feedback.current_note(self.now), audio.as_ref());
+        self.noted_until = note.and(self.feedback.note_deadline());
         let primary = if mac { "Cmd" } else { "Ctrl" };
         let opening = self.opening.as_deref().filter(|_| jobs.opening);
         let details = [

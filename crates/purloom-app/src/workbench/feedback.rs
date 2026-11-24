@@ -219,6 +219,10 @@ impl Feedback {
             .then_some((note.text.as_str(), note.tone))
     }
 
+    pub(super) fn note_deadline(&self) -> Option<f64> {
+        self.note.as_ref().map(|note| note.born + NOTE_SECONDS)
+    }
+
     pub(super) fn toast(&mut self, text: &str, kind: ToastKind, now: f64) {
         self.toasts.push(text, kind, now);
     }
