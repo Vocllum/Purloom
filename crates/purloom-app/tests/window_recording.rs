@@ -12,9 +12,11 @@ use playback_sim::MS;
 use purloom_app::studio::{RecordingActivity, RecordingError, RecordingPhase, StudioEvent};
 use purloom_app::{BackendError, BackendEvent, DeviceListing, Dialog};
 use purloom_core::Command;
-use purloom_ui::Key;
+use purloom_gfx::Point;
+use purloom_ui::theme::{SPACE_3, TEXT_13, TOAST_MAX_WIDTH};
+use purloom_ui::{Event, Key, Modifiers};
 use record_rig::{
-    broken_device, frames_of_four, three_devices, Rig, FIRST, INPUT, NATIVE_RATE, SECOND,
+    broken_device, frames_of_four, three_devices, Rig, FIRST, INPUT, NATIVE_RATE, RECORD_X, SECOND,
 };
 use window_rig::{primary, Window, SIZE};
 
@@ -426,6 +428,192 @@ fn closing_the_window_without_a_take_is_not_held_back() {
     rig.select(1);
     assert!(rig.window.content.close_requested());
     assert_eq!(rig.wb().dialog(), Dialog::None);
+}
+
+const NO_DEVICE: &str = "No audio input device was found. Connect one and press Refresh.";
+const NARROW: (u32, u32) = (740, 500);
+const BROWSER_OPEN_SMALL: (u32, u32) = (1_000, 600);
+
+fn click_in(rig: &mut Rig, size: (u32, u32), at: Point) {
+    let modifiers = Modifiers::default();
+    rig.window.frame_in(size, &[Event::PointerMoved(at)]);
+    let press = [
+        Event::PointerPressed { at, modifiers },
+        Event::PointerReleased { at },
+    ];
+    rig.window.frame_in(size, &press);
+    rig.window.frame_in(size, &[]);
+}
+
+fn record_in(rig: &mut Rig, size: (u32, u32)) {
+    rig.window.frame_in(size, &[]);
+    let at = rig.transport_point(RECORD_X);
+    click_in(rig, size, at);
+}
+
+fn menu_toggle(rig: &mut Rig, size: (u32, u32), item: &str) {
+    assert!(rig.wb().run_menu_item("View", item));
+    rig.window.frame_in(size, &[]);
+}
+
+fn inspector_width(rig: &mut Rig) -> f32 {
+    rig.window.layout().inspector.width
+}
+
+fn refused_without_a_device(size: (u32, u32), browser: bool, inspector: bool) -> Rig {
+    let mut rig = Rig::new();
+    lock(&rig.input).listing = Some(DeviceListing::Devices(Vec::new()));
+    rig.select(1);
+    if browser {
+        menu_toggle(&mut rig, size, "Browser");
+    }
+    if !inspector {
+        menu_toggle(&mut rig, size, "Inspector");
+    }
+    record_in(&mut rig, size);
+    assert!(rig.idle());
+    assert_eq!(lock(&rig.input).starts, 0);
+    assert_eq!(rig.wb().toast_count(), 1);
+    rig
+}
+
+fn said(rig: &mut Rig) -> String {
+    let text = rig.wb().status_message().expect("a status note");
+    assert_eq!(rig.wb().inspector_note(), text);
+    let limit = TOAST_MAX_WIDTH - 2.0 * SPACE_3;
+    let width = rig.window.ui.text().layout(&text, TEXT_13, None).width();
+    assert!(
+        width <= limit,
+        "{text:?} is {width} px wide, a toast shows {limit}"
+    );
+    text
+}
+
+fn follow_up_reaches_the_refresh_button(rig: &mut Rig, size: (u32, u32)) {
+    rig.window.frame_in(size, &[]);
+    assert!(inspector_width(rig) > 0.0);
+    assert_eq!(rig.wb().inspector_note(), NO_DEVICE);
+    let listed = lock(&rig.input).lists;
+    let at = rig.inspector_refresh_button();
+    click_in(rig, size, at);
+    assert_eq!(lock(&rig.input).lists, listed + 1);
+}
+
+#[test]
+fn a_window_too_narrow_for_the_inspector_is_told_to_widen_and_widening_brings_it_back() {
+    let mut rig = refused_without_a_device(NARROW, false, true);
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    assert_eq!(
+        said(&mut rig),
+        "No audio input. Widen the window to show the Inspector."
+    );
+    rig.window.frame_in(SIZE, &[]);
+    follow_up_reaches_the_refresh_button(&mut rig, SIZE);
+}
+
+#[test]
+fn the_threshold_between_hidden_and_shown_decides_which_text_is_given() {
+    for (size, browser, shown) in [
+        ((751, 500), false, false),
+        ((752, 500), false, true),
+        ((1_023, 600), true, false),
+        ((1_024, 600), true, true),
+    ] {
+        let mut rig = refused_without_a_device(size, browser, true);
+        assert_eq!(inspector_width(&mut rig) > 0.0, shown, "{size:?}");
+        let text = said(&mut rig);
+        assert_eq!(text == NO_DEVICE, shown, "{size:?}: {text}");
+    }
+}
+
+#[test]
+fn an_open_browser_that_hides_the_inspector_is_to_be_closed_when_closing_it_helps() {
+    let mut rig = refused_without_a_device(BROWSER_OPEN_SMALL, true, true);
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    assert!(rig.window.layout().browser.width > 0.0);
+    assert_eq!(
+        said(&mut rig),
+        "No audio input. Close the Browser to show the Inspector."
+    );
+    menu_toggle(&mut rig, BROWSER_OPEN_SMALL, "Browser");
+    follow_up_reaches_the_refresh_button(&mut rig, BROWSER_OPEN_SMALL);
+}
+
+#[test]
+fn closing_the_browser_is_not_advised_when_the_window_would_still_be_too_narrow() {
+    let size = (700, 500);
+    let mut rig = refused_without_a_device(size, true, true);
+    assert_eq!(
+        said(&mut rig),
+        "No audio input. Widen the window to show the Inspector."
+    );
+    menu_toggle(&mut rig, size, "Browser");
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    follow_up_reaches_the_refresh_button(&mut rig, SIZE);
+}
+
+#[test]
+fn an_inspector_that_was_closed_on_purpose_is_to_be_opened_from_the_view_menu() {
+    let mut rig = refused_without_a_device(SIZE, false, false);
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    assert_eq!(said(&mut rig), "No audio input. Choose View > Inspector.");
+    menu_toggle(&mut rig, SIZE, "Inspector");
+    follow_up_reaches_the_refresh_button(&mut rig, SIZE);
+}
+
+#[test]
+fn a_closed_inspector_in_a_small_window_gets_both_steps_in_the_order_they_work() {
+    let mut rig = refused_without_a_device(BROWSER_OPEN_SMALL, true, false);
+    assert_eq!(
+        said(&mut rig),
+        "No audio input. Close the Browser, then choose View > Inspector."
+    );
+    menu_toggle(&mut rig, BROWSER_OPEN_SMALL, "Browser");
+    menu_toggle(&mut rig, BROWSER_OPEN_SMALL, "Inspector");
+    follow_up_reaches_the_refresh_button(&mut rig, BROWSER_OPEN_SMALL);
+
+    let mut rig = refused_without_a_device((640, 400), false, false);
+    assert_eq!(
+        said(&mut rig),
+        "No audio input. Widen the window, then choose View > Inspector."
+    );
+    rig.window.frame_in(SIZE, &[]);
+    menu_toggle(&mut rig, SIZE, "Inspector");
+    follow_up_reaches_the_refresh_button(&mut rig, SIZE);
+}
+
+#[test]
+fn a_refusal_shown_while_the_inspector_was_hidden_reads_normally_once_it_is_back() {
+    let mut rig = refused_without_a_device(NARROW, false, true);
+    assert_ne!(rig.wb().inspector_note(), NO_DEVICE);
+    rig.window.frame_in(SIZE, &[]);
+    assert_eq!(rig.wb().inspector_note(), NO_DEVICE);
+    rig.window.frame_in(NARROW, &[]);
+    assert_ne!(rig.wb().inspector_note(), NO_DEVICE);
+}
+
+#[test]
+fn a_lost_input_in_a_narrow_window_keeps_its_own_reason() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    record_in(&mut rig, NARROW);
+    assert!(matches!(rig.activity(), RecordingActivity::Active(_)));
+    rig.open_start(882);
+    rig.window.frame_in(NARROW, &[]);
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    let sink = lock(&rig.input).running.as_ref().unwrap().1.clone();
+    sink(BackendEvent::Lost);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !rig.idle() {
+        assert!(std::time::Instant::now() < deadline, "the take never ended");
+        rig.window.poll();
+        rig.window.frame_in(NARROW, &[]);
+        std::thread::yield_now();
+    }
+    rig.assert_nothing_kept();
+    let reason = "Recording failed: audio input was interrupted (Lost).";
+    assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
+    assert_eq!(rig.wb().inspector_note(), reason);
 }
 
 fn picture(rig: &mut Rig, name: &str, size: (u32, u32), scale: f32) {

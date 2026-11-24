@@ -183,7 +183,8 @@ pub struct Workbench {
     handed: Vec<StudioEvent>,
     input: record::Input,
     inspector_open: bool,
-    recording_failure: Option<String>,
+    inspector_reach: record::Reach,
+    recording_failure: Option<record::Failure>,
     gate: Option<record::Gate>,
 }
 
@@ -305,6 +306,7 @@ impl Workbench {
             handed: Vec::new(),
             input: record::Input::default(),
             inspector_open: true,
+            inspector_reach: record::Reach::default(),
             recording_failure: None,
             gate: None,
         }
@@ -1760,6 +1762,7 @@ impl Workbench {
             self.browser.refresh(&self.studio);
         }
         let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
+        self.inspector_reach = self.reach_of(area, open);
         self.guard_devices(open, &layout);
         self.guard_audio(open, &layout);
         let width = f64::from(arrangement_layout(layout.page).rows.width);

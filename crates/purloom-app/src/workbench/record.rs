@@ -1,8 +1,8 @@
 use purloom_core::{Project, Track, TrackId};
-use purloom_gfx::Color;
+use purloom_gfx::{Color, Rect};
 use purloom_ui::views::{
-    ConfirmButton, ConfirmView, InputView, InspectorPanelAction, InspectorPanelView, RecordPhase,
-    SelectionView, Tone,
+    shell_layout_for, ConfirmButton, ConfirmView, InputView, InspectorPanelAction,
+    InspectorPanelView, RecordPhase, SelectionView, ShellParts, Tone,
 };
 use purloom_ui::{ButtonKind, MenuItem, ToastKind, Ui, MAX_MENU_ITEMS};
 
@@ -49,6 +49,75 @@ fn usable(device: &&RecordingInputChoice) -> bool {
 
 fn channel_count(device: &RecordingInputChoice) -> Option<u16> {
     device.channels.as_ref().ok().copied()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reach {
+    #[default]
+    Shown,
+    Widen,
+    CloseBrowser,
+    ShowFromView,
+    CloseBrowserThenView,
+    WidenThenView,
+}
+
+impl Reach {
+    fn point(self, shown: &str, cause: &str) -> String {
+        let how = match self {
+            Self::Shown => return shown.to_owned(),
+            Self::Widen => "Widen the window to show the Inspector.",
+            Self::CloseBrowser => "Close the Browser to show the Inspector.",
+            Self::ShowFromView => "Choose View > Inspector.",
+            Self::CloseBrowserThenView => "Close the Browser, then choose View > Inspector.",
+            Self::WidenThenView => "Widen the window, then choose View > Inspector.",
+        };
+        format!("{cause} {how}")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    NotListed,
+    NotBuilt,
+    Unavailable(String),
+    NoDevice,
+    CannotRecord { device: String, reason: String },
+    ChooseInput,
+}
+
+impl Refusal {
+    pub(super) fn text(&self, reach: Reach) -> String {
+        match self {
+            Self::NotListed => reach.point(
+                "The audio inputs have not been listed yet. Press Refresh in the Inspector.",
+                "Inputs not listed yet.",
+            ),
+            Self::NotBuilt => "This build has no audio input, so it cannot record.".to_owned(),
+            Self::Unavailable(reason) => {
+                format!("Audio input is unavailable: {}", display_text(reason))
+            }
+            Self::NoDevice => reach.point(
+                "No audio input device was found. Connect one and press Refresh.",
+                "No audio input.",
+            ),
+            Self::CannotRecord { device, reason } => format!(
+                "No audio input can record ({}: {}).",
+                display_text(device),
+                display_text(reason)
+            ),
+            Self::ChooseInput => reach.point(
+                "Choose an audio input in the Inspector.",
+                "Choose an input.",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Text(String),
+    Input,
 }
 
 pub(super) struct Shown {
@@ -145,19 +214,13 @@ impl Input {
         }
     }
 
-    pub(super) fn route(&self) -> Result<InputRoute, String> {
+    pub(super) fn route(&self) -> Result<InputRoute, Refusal> {
         match &self.choices {
-            None => Err(
-                "The audio inputs have not been listed yet. Press Refresh in the Inspector."
-                    .to_owned(),
-            ),
-            Some(RecordingInputChoices::NotBuilt) => {
-                Err("This build has no audio input, so it cannot record.".to_owned())
+            None => Err(Refusal::NotListed),
+            Some(RecordingInputChoices::NotBuilt) => Err(Refusal::NotBuilt),
+            Some(RecordingInputChoices::Unavailable(reason)) => {
+                Err(Refusal::Unavailable(reason.clone()))
             }
-            Some(RecordingInputChoices::Unavailable(reason)) => Err(format!(
-                "Audio input is unavailable: {}",
-                display_text(reason)
-            )),
             Some(RecordingInputChoices::Devices(_)) => {
                 let (Some(device), Some(wiring)) = (self.chosen(), self.wiring) else {
                     return Err(self.no_usable_input());
@@ -170,17 +233,16 @@ impl Input {
         }
     }
 
-    fn no_usable_input(&self) -> String {
+    fn no_usable_input(&self) -> Refusal {
         let Some(first) = self.listed().first() else {
-            return "No audio input device was found. Connect one and press Refresh.".to_owned();
+            return Refusal::NoDevice;
         };
         match &first.channels {
-            Err(reason) => format!(
-                "No audio input can record ({}: {}).",
-                display_text(&first.description),
-                display_text(reason)
-            ),
-            Ok(_) => "Choose an audio input in the Inspector.".to_owned(),
+            Err(reason) => Refusal::CannotRecord {
+                device: first.description.clone(),
+                reason: reason.clone(),
+            },
+            Ok(_) => Refusal::ChooseInput,
         }
     }
 
@@ -435,8 +497,14 @@ impl Workbench {
             }
             RecordingActivity::Idle => {}
         }
-        if let Some(failure) = &self.recording_failure {
-            return (failure.clone(), Tone::Error);
+        match &self.recording_failure {
+            Some(Failure::Text(text)) => return (text.clone(), Tone::Error),
+            Some(Failure::Input) => {
+                if let Err(refusal) = self.input.route() {
+                    return (refusal.text(self.inspector_reach), Tone::Error);
+                }
+            }
+            None => {}
         }
         let Some(track) = track else {
             let text = "Recording goes to the selected track. Select exactly one track first.";
@@ -455,7 +523,29 @@ impl Workbench {
                     format!("Ready. Record adds a take to {target} from {device}, {wiring}.");
                 (text, Tone::Info)
             }
-            Err(reason) => (reason, Tone::Warning),
+            Err(refusal) => (refusal.text(self.inspector_reach), Tone::Warning),
+        }
+    }
+
+    pub(super) fn reach_of(&self, area: Rect, open: bool) -> Reach {
+        let parts = self.shell_parts(open, self.tab.is_some());
+        let fits = |browser: bool| {
+            let wanted = ShellParts {
+                inspector: true,
+                browser,
+                ..parts
+            };
+            shell_layout_for(area, wanted).inspector.width > 0.0
+        };
+        let shown = parts.inspector && shell_layout_for(area, parts).inspector.width > 0.0;
+        let browser_helps = parts.browser && fits(false);
+        match (self.inspector_open, shown) {
+            (true, true) => Reach::Shown,
+            (true, false) if browser_helps => Reach::CloseBrowser,
+            (true, false) => Reach::Widen,
+            (false, _) if fits(parts.browser) => Reach::ShowFromView,
+            (false, _) if browser_helps => Reach::CloseBrowserThenView,
+            (false, _) => Reach::WidenThenView,
         }
     }
 
@@ -529,8 +619,8 @@ impl Workbench {
         }
         let route = match self.input.route() {
             Ok(route) => route,
-            Err(reason) => {
-                self.recording_refused(&reason);
+            Err(refusal) => {
+                self.input_refused(&refusal);
                 return;
             }
         };
@@ -549,7 +639,17 @@ impl Workbench {
 
     fn recording_refused(&mut self, text: &str) {
         let text = display_text(text);
-        self.recording_failure = Some(text.clone());
+        self.recording_failure = Some(Failure::Text(text.clone()));
+        self.refusal_shown(text);
+    }
+
+    fn input_refused(&mut self, refusal: &Refusal) {
+        let text = display_text(&refusal.text(self.inspector_reach));
+        self.recording_failure = Some(Failure::Input);
+        self.refusal_shown(text);
+    }
+
+    fn refusal_shown(&mut self, text: String) {
         self.feedback.toast(&text, ToastKind::Error, self.now);
         self.feedback.note(text, Tone::Warning, self.now);
     }
@@ -584,7 +684,7 @@ impl Workbench {
                 }
                 Err(error) => {
                     let text = display_text(&format!("Recording failed: {error}."));
-                    self.recording_failure = Some(text.clone());
+                    self.recording_failure = Some(Failure::Text(text.clone()));
                     self.feedback.toast(&text, ToastKind::Error, self.now);
                     self.feedback.note(text, Tone::Error, self.now);
                 }
@@ -816,6 +916,7 @@ mod tests {
         assert!(Input::default()
             .route()
             .unwrap_err()
+            .text(Reach::Shown)
             .contains("not been listed"));
         let reason = |choices| {
             Input {
@@ -824,6 +925,7 @@ mod tests {
             }
             .route()
             .unwrap_err()
+            .text(Reach::Shown)
         };
         assert!(reason(RecordingInputChoices::NotBuilt).contains("no audio input"));
         assert!(reason(RecordingInputChoices::Unavailable("x".to_owned())).ends_with("x"));
@@ -832,6 +934,45 @@ mod tests {
         );
         let broken = RecordingInputChoices::Devices(vec![choice("a", true, Err("no format"))]);
         assert!(reason(broken).contains("Device a: no format"));
+    }
+
+    #[test]
+    fn a_refusal_that_needs_the_inspector_names_a_way_to_reach_it_when_it_is_not_on_screen() {
+        let hidden = [
+            Reach::Widen,
+            Reach::CloseBrowser,
+            Reach::ShowFromView,
+            Reach::CloseBrowserThenView,
+            Reach::WidenThenView,
+        ];
+        for refusal in [Refusal::NotListed, Refusal::NoDevice, Refusal::ChooseInput] {
+            let shown = refusal.text(Reach::Shown);
+            assert!(shown.contains("Inspector") || shown.contains("Refresh"));
+            for reach in hidden {
+                let text = refusal.text(reach);
+                assert!(!text.contains("Refresh"), "{text}");
+                assert!(text.contains("Inspector"), "{text}");
+                assert!(
+                    ["Widen the window", "Close the Browser", "View > Inspector"]
+                        .iter()
+                        .any(|way| text.contains(way)),
+                    "{text}"
+                );
+            }
+        }
+        let others = [
+            Refusal::NotBuilt,
+            Refusal::Unavailable("x".to_owned()),
+            Refusal::CannotRecord {
+                device: "d".to_owned(),
+                reason: "r".to_owned(),
+            },
+        ];
+        for refusal in others {
+            for reach in hidden {
+                assert_eq!(refusal.text(reach), refusal.text(Reach::Shown));
+            }
+        }
     }
 
     #[test]
