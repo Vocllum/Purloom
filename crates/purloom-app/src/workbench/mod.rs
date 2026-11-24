@@ -642,6 +642,16 @@ impl Workbench {
             })
     }
 
+    pub fn export_problem(&self) -> Option<&str> {
+        self.overlays
+            .iter()
+            .rev()
+            .find_map(|overlay| match overlay {
+                Overlay::Export(draft) => draft.problem.as_deref(),
+                _ => None,
+            })
+    }
+
     pub fn report(&self) -> Option<(&str, &[String])> {
         match self.overlays.last() {
             Some(Overlay::Report(report)) => Some((&report.title, &report.lines)),

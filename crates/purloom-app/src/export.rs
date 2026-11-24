@@ -244,8 +244,12 @@ pub(crate) fn begin(
     project: &Project,
 ) -> Result<PendingFile, Failure> {
     refuse_to_replace(output, project_file, project)?;
-    PendingFile::create(output)
-        .map_err(|error| Failure::Run(format!("cannot create {}: {error}", output.display())))
+    PendingFile::create(output).map_err(|error| {
+        Failure::Run(format!(
+            "cannot create file: {error} ({})",
+            output.display()
+        ))
+    })
 }
 
 #[derive(Clone, Copy)]
