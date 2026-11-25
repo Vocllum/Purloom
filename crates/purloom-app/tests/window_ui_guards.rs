@@ -311,3 +311,24 @@ fn choosing_new_project_from_the_file_menu_with_enter_only_opens_the_chooser() {
     assert!(window.wb().studio().is_open());
     assert!(start.join("Guarded").join("project.purloom").is_file());
 }
+
+#[test]
+fn choosing_quit_with_unsaved_changes_from_the_file_menu_with_enter_only_asks() {
+    let mut window = project_with_audio("guard-quit-enter");
+    assert!(window.wb().studio().is_dirty());
+
+    window.click(Point::new(24.0, 15.0));
+    for _ in 0..7 {
+        window.plain(Key::Down);
+    }
+    window.plain(Key::Enter);
+
+    assert_eq!(window.wb().dialog(), Dialog::Question);
+    assert!(window.wb().studio().is_dirty());
+    assert!(!window.wb().studio().jobs().saving);
+    assert!(!window.poll());
+
+    window.plain(Key::Enter);
+    window.settle();
+    assert!(!window.wb().studio().is_dirty());
+}

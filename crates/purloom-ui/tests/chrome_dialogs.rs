@@ -724,3 +724,72 @@ fn the_keystroke_that_opens_a_chooser_does_not_confirm_it_and_the_next_enter_doe
         );
     }
 }
+
+fn quit_menu_item() -> [purloom_ui::MenuItem; 1] {
+    [purloom_ui::MenuItem {
+        label: "Quit".to_owned(),
+        shortcut: None,
+        enabled: true,
+        checked: None,
+        separator_after: false,
+    }]
+}
+
+fn menu_then_ask(
+    rig: &mut Rig,
+    menu: &mut purloom_ui::MenuState,
+    events: &[Event],
+) -> (Option<usize>, Option<usize>) {
+    let items = quit_menu_item();
+    let buttons = buttons();
+    let view = question(&buttons);
+    rig.frame(events, |ui| {
+        let picked = ui.menu(ID.child(1), &items, menu).chosen;
+        let answer = (picked.is_some() || !menu.open).then(|| ui.confirm(ID, &view));
+        (picked, answer.flatten())
+    })
+    .0
+}
+
+#[test]
+fn an_enter_that_a_menu_row_just_spent_does_not_answer_the_question_it_opened() {
+    let mut rig = Rig::new();
+    let mut menu = purloom_ui::MenuState {
+        open: true,
+        anchor: Rect::new(10.0, 10.0, 0.0, 0.0),
+        highlighted: Some(0),
+    };
+    assert_eq!(menu_then_ask(&mut rig, &mut menu, &[]), (None, None));
+    assert_eq!(
+        menu_then_ask(&mut rig, &mut menu, &[press(Key::Enter)]),
+        (Some(0), None)
+    );
+    assert!(!menu.open);
+    assert_eq!(ask(&mut rig, &[]), None);
+    assert_eq!(ask(&mut rig, &[press(Key::Enter)]), Some(0));
+}
+
+#[test]
+fn a_question_opened_by_a_spent_enter_still_answers_to_a_click_on_the_next_frame() {
+    let mut rig = Rig::new();
+    let mut menu = purloom_ui::MenuState {
+        open: true,
+        anchor: Rect::new(10.0, 10.0, 0.0, 0.0),
+        highlighted: Some(0),
+    };
+    menu_then_ask(&mut rig, &mut menu, &[]);
+    assert_eq!(
+        menu_then_ask(&mut rig, &mut menu, &[press(Key::Enter)]),
+        (Some(0), None)
+    );
+    let buttons = buttons();
+    let view = question(&buttons);
+    let chosen = rig.click(at(798.0, 397.0), |ui| ui.confirm(ID, &view));
+    assert_eq!(chosen, Some(2));
+}
+
+#[test]
+fn an_enter_nobody_spent_answers_a_question_on_its_first_frame() {
+    let mut rig = Rig::new();
+    assert_eq!(ask(&mut rig, &[press(Key::Enter)]), Some(0));
+}

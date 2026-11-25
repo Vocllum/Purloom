@@ -7,6 +7,7 @@ use crate::{ButtonKind, Event, Key, Ui, WidgetId};
 const WIDTH: f32 = 460.0;
 const BUTTON_WIDTH: f32 = 112.0;
 const BUTTON_HEIGHT: f32 = 32.0;
+const BUTTON: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConfirmButton<'a> {
@@ -28,6 +29,18 @@ impl Ui {
         let text_width = (WIDTH - 2.0 * SPACE_4).max(1.0);
         let body = self.paragraph_height(text_width, view.body, TEXT_13);
         let height = MODAL_TITLE_HEIGHT + body + SPACE_4 + BUTTON_HEIGHT + 2.0 * SPACE_4;
+        let opening = self.region(id.child(BUTTON)).is_none();
+        let entered = self.events().iter().enumerate().any(|(index, event)| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            ) && (!opening || self.keyboard_free_at(index))
+        });
         let content = self.begin_modal(id, view.title, (WIDTH, height));
         let (footer, rest) = split_bottom(content, BUTTON_HEIGHT);
         self.paragraph(rest, view.body, TEXT_13, TEXT_SECONDARY);
@@ -43,7 +56,7 @@ impl Ui {
             } else {
                 button.kind
             };
-            let id = id.child(10 + index as u64);
+            let id = id.child(BUTTON + index as u64);
             if self
                 .action_button(id, cell, button.label, kind, true)
                 .clicked
@@ -51,17 +64,6 @@ impl Ui {
                 chosen = Some(index);
             }
         }
-        let entered = self.events().iter().any(|event| {
-            matches!(
-                event,
-                Event::Key {
-                    key: Key::Enter,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                }
-            )
-        });
         if chosen.is_none() {
             chosen = self.mnemonic(view);
         }
