@@ -64,7 +64,7 @@ const ADD: [Row; 2] = [
     row("Note clip", Command::AddNoteClip, false),
 ];
 
-const VIEW: [Row; 11] = [
+const VIEW: [Row; 12] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
     row("Zoom out", Command::App(A::ZoomOut), false),
     row("Zoom to fit", Command::App(A::ZoomFit), true),
