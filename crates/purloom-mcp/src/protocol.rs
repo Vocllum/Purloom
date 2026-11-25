@@ -19,6 +19,7 @@ use crate::session::Session;
 use tools::{Job, Tool, Work};
 
 const VERSION: &str = "2025-11-25";
+const MODE: &str = "R";
 const MAX_LINE: usize = 64 * 1024;
 const TIMEOUT: Error = Error("TIMEOUT", "The evidence job reached its deadline");
 
@@ -50,6 +51,13 @@ impl Roots {
             *target = Some(path);
         }
         Ok(roots)
+    }
+
+    pub(crate) fn startup_message(&self) -> String {
+        format!(
+            "purloom-mcp mode={MODE} project_root={:?} export_root={:?}",
+            self.project, self.export
+        )
     }
 
     fn names(&self) -> Value {
@@ -301,7 +309,7 @@ impl<W: Write> Server<W> {
                     .map_or(1, |session| session.revision() + 1);
                 self.revoke(CANCELLED)?;
                 self.session = Some(Session::sample(revision, self.services));
-                self.tool_reply(id, json!({"sample": "builtin", "mode": "R", "revision": revision, "roots": self.roots.names()}), None)
+                self.tool_reply(id, json!({"sample": "builtin", "mode": MODE, "revision": revision, "roots": self.roots.names()}), None)
             }
             Work::Inspect => match &self.session {
                 Some(session) => self.tool_reply(id, session.inspect(), None),

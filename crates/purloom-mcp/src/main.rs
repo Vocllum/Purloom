@@ -17,6 +17,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    eprintln!("{}", roots.startup_message());
     match protocol::serve(io::stdin(), io::stdout().lock(), roots, session::headless) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -24,11 +24,12 @@ struct Client {
 }
 
 impl Client {
-    fn new(cwd: &Path, evidence: &Path) -> Self {
+    fn new(cwd: &Path, evidence: &Path, args: &[&str]) -> Self {
         let requests = File::create(evidence.join("stdin.jsonl")).unwrap();
         let replies = File::create(evidence.join("stdout.jsonl")).unwrap();
         let stderr = File::create(evidence.join("stderr.txt")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_purloom-mcp"))
+            .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -74,6 +75,18 @@ impl Client {
         assert_eq!(reply["id"], self.id);
         assert!(reply.get("error").is_none(), "{reply}");
         reply["result"].clone()
+    }
+
+    fn initialize(&mut self) {
+        let handshake = self.request(
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "lotus-46-verifier", "version": "1"}}),
+        );
+        assert_eq!(handshake["protocolVersion"], "2025-11-25");
+        assert_eq!(handshake["serverInfo"]["name"], "purloom-mcp");
+        assert!(handshake["capabilities"]["tools"].is_object());
+        self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     }
 
     fn tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -159,16 +172,12 @@ fn child_stdio_sample_is_read_only_and_fileless() {
     fs::create_dir(&cwd).unwrap();
     let before = cwd_entries(&cwd);
     assert!(before.is_empty());
-    let mut client = Client::new(&cwd, evidence.path());
-    let handshake = client.request(
-        "initialize",
-        json!({"protocolVersion": "2025-11-25", "capabilities": {},
-        "clientInfo": {"name": "lotus-46-verifier", "version": "1"}}),
+    let mut client = Client::new(&cwd, evidence.path(), &[]);
+    client.initialize();
+    assert_eq!(
+        fs::read_to_string(evidence.path().join("stderr.txt")).unwrap(),
+        "purloom-mcp mode=R project_root=None export_root=None\n"
     );
-    assert_eq!(handshake["protocolVersion"], "2025-11-25");
-    assert_eq!(handshake["serverInfo"]["name"], "purloom-mcp");
-    assert!(handshake["capabilities"]["tools"].is_object());
-    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let listed = client.request("tools/list", json!({}));
     let tools = listed["tools"].as_array().unwrap();
     assert_eq!(
@@ -274,6 +283,48 @@ fn child_stdio_sample_is_read_only_and_fileless() {
     )
     .unwrap();
     assert_eq!(before, after);
+}
+
+#[test]
+fn configured_roots_are_canonical_on_stderr_and_aliased_on_stdout() {
+    let evidence = Directory::new("configured-roots");
+    let project = evidence.path().join("project-media");
+    let export = evidence.path().join("export-output");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&export).unwrap();
+    let mut client = Client::new(
+        evidence.path(),
+        evidence.path(),
+        &[
+            "--project-root",
+            "./project-media",
+            "--export-root",
+            "./export-output",
+        ],
+    );
+    client.initialize();
+    assert_eq!(
+        fs::read_to_string(evidence.path().join("stderr.txt")).unwrap(),
+        format!(
+            "purloom-mcp mode=R project_root=Some({:?}) export_root=Some({:?})\n",
+            project.canonicalize().unwrap(),
+            export.canonicalize().unwrap()
+        )
+    );
+    assert_eq!(
+        client.success("open_session", json!({})),
+        json!({"sample": "builtin", "mode": "R", "revision": 1, "roots": {"project": "project", "export": "export"}})
+    );
+    client.failure("open_session", json!({"path": "fixture"}), "UNAVAILABLE");
+    client.failure(
+        "render_export",
+        json!({"out": "fixture.wav"}),
+        "UNAVAILABLE",
+    );
+    client.finish(evidence.path());
+    let stdout = fs::read_to_string(evidence.path().join("stdout.jsonl")).unwrap();
+    assert!(!stdout.contains("project-media") && !stdout.contains("export-output"));
+    assert!(cwd_entries(&project).is_empty() && cwd_entries(&export).is_empty());
 }
 
 #[test]
