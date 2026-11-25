@@ -936,6 +936,7 @@ impl Workbench {
         }
         if seen.0 != self.seen.0 {
             self.drop_capture = true;
+            self.hovering = 0;
             let mut dropped_files = 0;
             self.backlog.retain(|event| match event {
                 Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
@@ -943,6 +944,7 @@ impl Workbench {
                 | Event::Ime(purloom_ui::ImeEvent::Commit(_))
                 | Event::PointerPressed { .. }
                 | Event::ButtonPressed { .. }
+                | Event::FilesHovered(_)
                 | Event::Wheel { .. } => false,
                 Event::FilesDropped(files) => {
                     dropped_files += files.len();

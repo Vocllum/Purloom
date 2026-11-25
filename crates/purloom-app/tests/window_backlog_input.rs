@@ -15,7 +15,9 @@ use purloom_app::studio::{Services, StudioEvent};
 use purloom_app::{AppAction, Content, Keymap, Workbench};
 use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
-use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY};
+use purloom_ui::theme::{
+    ACCENT_SELECTION, CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY,
+};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers};
 use window_rig::{primary, Window, SIZE, WATCHDOG};
 
@@ -402,4 +404,56 @@ fn close_receiving_an_open_completion_isolates_the_first_replacement_frame() {
     assert_eq!(window.wb().project().tracks().len(), tracks + 1);
     window.click(snap);
     assert_eq!(snap_enabled(&mut window), !snap_before);
+}
+
+fn shows_drop_hint(scene: &Scene, page: Rect) -> bool {
+    scene.commands().iter().any(|command| {
+        matches!(command, Command::Rect { rect, radius, color }
+            if *rect == page && *radius == 0.0 && *color == ACCENT_SELECTION.with_alpha(0.10))
+    })
+}
+
+#[test]
+fn replacement_clears_the_drawn_drop_hint_and_discards_backlogged_hover() {
+    for queue_hover in [false, true] {
+        let mut window = Window::new("hover-backlog-source");
+        window.create_project("A");
+        let mut replacement = Window::new("hover-backlog-replacement");
+        replacement.create_project("B");
+        let folder = replacement.wb().folder().to_path_buf();
+        let wav = window.temp.join("hovered.wav");
+        fs::write(&wav, pcm16(4_800, 48_000, 1)).unwrap();
+
+        let hovered = Event::FilesHovered(vec![wav.clone()]);
+        let dropped = Event::FilesDropped(vec![wav]);
+        let scene = draw(&mut window, &[hovered.clone()]);
+        assert!(shows_drop_hint(&scene, window.layout().page));
+        let backlog = queue_hover
+            .then(|| hovered.clone())
+            .into_iter()
+            .chain([dropped.clone()]);
+        let scene = draw(&mut window, &after_chunk_budget(backlog));
+        assert!(shows_drop_hint(&scene, window.layout().page));
+        assert_eq!(window.wb().studio().jobs().importing, 0);
+
+        open_replacement(&mut window, &folder);
+        let scene = draw(&mut window, &[]);
+        assert!(
+            !shows_drop_hint(&scene, window.layout().page),
+            "replacement drew a stale drop hint with a queued hover: {queue_hover}"
+        );
+        window.wait(20.0);
+        assert_eq!(window.wb().toast_count(), 0);
+        assert_eq!(window.wb().status_message(), None);
+        assert_eq!(media_state(&mut window), (0, 0, 0, false));
+        assert!(!window.content.wants_frame());
+
+        let scene = draw(&mut window, &[hovered]);
+        assert!(shows_drop_hint(&scene, window.layout().page));
+        assert!(window.content.wants_frame());
+        let scene = draw(&mut window, &[dropped]);
+        assert!(!shows_drop_hint(&scene, window.layout().page));
+        window.settle();
+        assert_eq!(media_state(&mut window), (1, 1, 1, true));
+    }
 }
