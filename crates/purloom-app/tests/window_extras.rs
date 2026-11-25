@@ -16,6 +16,7 @@ use purloom_audio_io::OutputFormat;
 use purloom_core::Project;
 use purloom_engine::ManualClock;
 use purloom_gfx::Point;
+#[cfg(unix)]
 use purloom_ui::theme::TEXT_12;
 use purloom_ui::{Event, Key, Modifiers};
 use studio_e2e_support::device::{Devices, MS};
@@ -73,6 +74,7 @@ impl Drop for Unlock {
     }
 }
 
+#[cfg(unix)]
 fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
