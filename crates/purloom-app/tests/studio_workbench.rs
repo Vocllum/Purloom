@@ -14,7 +14,7 @@ use purloom_core::{
     TrackId, Wire, WireId, SUITE_KIND,
 };
 use purloom_devices::{Dir, Domain, ScopeCap};
-use purloom_engine::{factory_def, ExportRate, ModuleRegistry, MAX_FAN_IN};
+use purloom_engine::{factory_def, ExportRange, ExportRate, ModuleRegistry, MAX_FAN_IN};
 use purloom_ui::views::ArrangementAction;
 use purloom_ui::Modifiers;
 use studio_e2e_support::gestures::{ctx, NONE};
@@ -142,6 +142,7 @@ fn export_with_summary(song: &mut Session, output: PathBuf) -> (Vec<f32>, Export
         rate: ExportRate::Current,
         format: OutputFormat::Float32,
         dither: None,
+        range: ExportRange::Arrangement,
     };
     song.events();
     assert_eq!(song.studio.start_export(request), Applied::default());

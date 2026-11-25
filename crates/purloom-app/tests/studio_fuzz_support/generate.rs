@@ -4,7 +4,7 @@ use purloom_app::lifecycle::Choice;
 use purloom_app::{AppAction as A, ExportRequest, ViewContext};
 use purloom_audio_io::{Dither, OutputFormat};
 use purloom_core::{AssetId, ClipId, Command, LoopRange, Project, Tick, TrackId, TrackMix};
-use purloom_engine::ExportRate;
+use purloom_engine::{ExportRange, ExportRate};
 use purloom_gfx::Point;
 use purloom_ui::timeline::{GridMode, Viewport};
 use purloom_ui::views::ArrangementAction as Act;
@@ -353,5 +353,6 @@ pub fn export_request(dice: &mut Dice, output: PathBuf) -> ExportRequest {
             OutputFormat::Float32,
         ]),
         dither: dice.chance(30).then_some(Dither::Tpdf),
+        range: ExportRange::Arrangement,
     }
 }

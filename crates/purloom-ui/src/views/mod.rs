@@ -35,7 +35,7 @@ pub use devices::{
 };
 pub use dialogs::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
-    ExportAction, ExportState, ExportView,
+    ExportAction, ExportState, ExportView, RangeChoice,
 };
 pub use graph::{
     graph_geometry, graph_port, GraphAction, GraphGeometry, GraphState, GraphView, Inspector,

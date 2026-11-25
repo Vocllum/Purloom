@@ -24,7 +24,7 @@ use purloom_audio_io::{AssetStore, OutputFormat, WavReader, DEFAULT_BUDGET_BYTES
 use purloom_core::{
     open_project, AssetStatus, Clip, ClipId, Command, Project, Tick, TrackId, TrackMix,
 };
-use purloom_engine::{export_project, ExportRate, ExportSettings, ModuleRegistry};
+use purloom_engine::{export_project, ExportRange, ExportRate, ExportSettings, ModuleRegistry};
 use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction as Act, ClipEdge, ContextTarget, DragPhase};
 use studio_e2e_support::device::MS;
@@ -839,6 +839,7 @@ fn export_request(output: PathBuf) -> ExportRequest {
         rate: ExportRate::Hz(44_100),
         format: OutputFormat::Float32,
         dither: None,
+        range: ExportRange::Arrangement,
     }
 }
 

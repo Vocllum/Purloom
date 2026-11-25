@@ -12,7 +12,9 @@ use purloom_audio_io::{
     encode_wav, import_wav, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES,
 };
 use purloom_core::{AssetId, Command, History, Project, Tick, TrackId, TrackMix};
-use purloom_engine::{export_project, ExportRate, ExportReport, ExportSettings, ModuleRegistry};
+use purloom_engine::{
+    export_project, ExportRange, ExportRate, ExportReport, ExportSettings, ModuleRegistry,
+};
 
 pub const WATCHDOG: Duration = Duration::from_secs(120);
 
@@ -121,6 +123,7 @@ impl Scene {
                 rate: request.rate,
                 format: request.format,
                 dither: request.dither,
+                range: request.range.clone(),
                 ..ExportSettings::default()
             },
             &mut bytes,
@@ -168,6 +171,7 @@ pub fn request(output: PathBuf) -> ExportRequest {
         rate: ExportRate::Hz(44_100),
         format: OutputFormat::Pcm24,
         dither: None,
+        range: ExportRange::Arrangement,
     }
 }
 

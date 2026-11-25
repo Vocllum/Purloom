@@ -7,7 +7,7 @@ use std::thread;
 use purloom_app::{export_command, ExportEnd, ExportProgress, ExportRequest};
 use purloom_audio_io::{Dither, OutputFormat};
 use purloom_core::{Command, Project, TrackMix};
-use purloom_engine::{audible_errors, ExportRate, Subject};
+use purloom_engine::{audible_errors, ExportRange, ExportRate, Subject};
 
 use export_job_common::{partials, request, three_rates, wakes_of_a_full_run, Probe, Scene};
 
@@ -111,6 +111,7 @@ fn the_command_line_and_a_job_write_the_same_bytes() {
             rate,
             format,
             dither,
+            range: ExportRange::Arrangement,
         };
         let probe = Probe::new(None);
         let mut job = scene.start(request, probe.wake()).unwrap();

@@ -8,7 +8,7 @@ use purloom_app::{
 };
 use purloom_audio_io::OutputFormat;
 use purloom_core::{open_project, save_atomic};
-use purloom_engine::ExportRate;
+use purloom_engine::{ExportRange, ExportRate};
 
 use super::run::{Op, Run, Seen, Tally};
 use crate::studio_e2e_support::{same_modulo_ids, Session, WATCHDOG};
@@ -380,6 +380,7 @@ impl Run {
                     rate: ExportRate::Hz(44_100),
                     format: OutputFormat::Pcm16,
                     dither: None,
+                    range: ExportRange::Arrangement,
                 };
                 let applied = run.step(Op::Export(request));
                 assert!(

@@ -143,6 +143,7 @@ impl Rig {
             rate: request.rate,
             format: request.format,
             dither: request.dither,
+            range: request.range.clone(),
             ..ExportSettings::default()
         };
         let mut bytes = Vec::new();

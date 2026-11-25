@@ -5,11 +5,11 @@ use std::thread::{self, JoinHandle};
 
 use purloom_audio_io::{Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
-use purloom_engine::{ExportRate, ExportSettings};
+use purloom_engine::{ExportRange, ExportRate, ExportSettings};
 
 use crate::export::{
-    absolute, begin, describe, run_export, settings_for, ExportAssets, Failure, Gauge, Pace,
-    PendingFile, Rendered,
+    absolute, begin, check_range, describe, run_export, settings_for, ExportAssets, Failure, Gauge,
+    Pace, PendingFile, Rendered,
 };
 use crate::lifecycle::{project_folder, run_guarded};
 
@@ -31,6 +31,7 @@ pub struct ExportRequest {
     pub rate: ExportRate,
     pub format: OutputFormat,
     pub dither: Option<Dither>,
+    pub range: ExportRange,
 }
 
 /// Bytes of the WAV stream handed to the file so far, and its full length once the header is known.
@@ -105,6 +106,7 @@ impl ExportJob {
         run: Run,
     ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
+        check_range(&request.range).map_err(|failure| failure.into_lines().join("\n"))?;
         let mut pending = begin(&request.output, &project_file, &project)
             .map_err(|failure| failure.into_lines().join("\n"))?;
         pending.pin();
@@ -187,7 +189,12 @@ fn render(
     pace: Pace<'_>,
     run: Run,
 ) -> ExportEnd {
-    let settings = settings_for(request.rate, request.format, request.dither);
+    let settings = settings_for(
+        request.rate,
+        request.format,
+        request.dither,
+        request.range.clone(),
+    );
     let media_root = project_folder(project_file);
     let assets = ExportAssets {
         budget_bytes: asset_budget_bytes,
@@ -260,6 +267,7 @@ mod tests {
             rate: ExportRate::Hz(44_100),
             format: OutputFormat::Pcm16,
             dither: None,
+            range: ExportRange::Arrangement,
         }
     }
 

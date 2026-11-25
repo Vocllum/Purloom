@@ -1112,7 +1112,7 @@ impl Workbench {
             Some(frames as f64 / f64::from(rate))
         });
         let tempo = format_tempo(project.tempo_map().tempo_at(Tick(0)).bpm());
-        let draft = ExportDraft::new(&folder, rate, seconds, end.is_none(), &tempo);
+        let draft = ExportDraft::new(&folder, rate, seconds, end.is_none(), &tempo, project);
         self.overlays.push(Overlay::Export(Box::new(draft)));
     }
 
@@ -2555,6 +2555,7 @@ impl Workbench {
     fn export_action(&mut self, action: Option<ExportAction>, mut draft: Box<ExportDraft>) {
         match action {
             None => {}
+            Some(ExportAction::Range(index)) => draft.choose_range(index),
             Some(ExportAction::Rate(index)) => draft.choose_rate(index),
             Some(ExportAction::Depth(index)) => draft.choose_depth(index),
             Some(ExportAction::Dither(on)) => draft.set_dither(on),
@@ -2574,7 +2575,7 @@ impl Workbench {
                 self.touched += 1;
                 return;
             }
-            Some(ExportAction::Submit) => match draft.request() {
+            Some(ExportAction::Submit) => match draft.request(self.studio.project().loop_range()) {
                 Ok(request) => {
                     let applied = self.studio.start_export(request);
                     match applied.message {
