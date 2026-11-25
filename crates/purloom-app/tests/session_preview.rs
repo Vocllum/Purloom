@@ -2,7 +2,7 @@ mod sim;
 
 use std::sync::Arc;
 
-use purloom_app::{BackendEvent, DeviceSelector, PreviewPhase, SessionState};
+use purloom_app::{BackendEvent, DeviceSelector, PreviewOutput, PreviewPhase, SessionState};
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use sim::{parts, Rig, SECOND};
@@ -21,21 +21,25 @@ fn running(rate: u32) -> Rig {
     rig
 }
 
+fn output(rig: &Rig) -> PreviewOutput {
+    rig.session.preview_output().expect("a running output")
+}
+
 #[test]
-fn the_decode_rate_is_known_only_while_the_stream_runs() {
+fn the_decode_output_is_known_only_while_the_stream_runs() {
     let mut rig = parts(44_100, false).start(DeviceSelector::Default);
     assert_eq!(
-        rig.session.preview_rate(),
+        rig.session.preview_output(),
         Err("The audio output is starting. Try again in a moment.".to_owned())
     );
     rig.running();
-    assert_eq!(rig.session.preview_rate(), Ok(44_100));
+    assert_eq!(output(&rig).rate, 44_100);
 
     rig.sim.emit(BackendEvent::Rebuild);
     rig.session.tick();
     assert_eq!(rig.session.status().state, SessionState::Rebuilding);
     assert_eq!(
-        rig.session.preview_rate(),
+        rig.session.preview_output(),
         Err("The audio output is reopening. Try again in a moment.".to_owned())
     );
 }
@@ -43,12 +47,17 @@ fn the_decode_rate_is_known_only_while_the_stream_runs() {
 #[test]
 fn a_preview_sounds_on_the_open_stream_beside_a_stopped_project_and_stop_ends_it() {
     let mut rig = running(48_000);
-    let stale_rate = rig.session.preview_start(1, 44_100, level(0.5, 4_000));
-    assert!(stale_rate.unwrap_err().contains("changed"));
+    let now = output(&rig);
+    let stale = PreviewOutput {
+        rate: 44_100,
+        ..now
+    };
+    let refused = rig.session.preview_start(1, stale, level(0.5, 4_000));
+    assert!(refused.unwrap_err().contains("changed"));
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Gone);
 
     rig.session
-        .preview_start(1, 48_000, level(0.5, 40_000))
+        .preview_start(1, now, level(0.5, 40_000))
         .unwrap();
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Queued);
     let out = rig.sim.render(1_000).unwrap();
@@ -75,8 +84,9 @@ fn a_muted_session_keeps_a_preview_silent_but_lets_it_finish() {
     let mut rig =
         parts(48_000, false).start_with(DeviceSelector::Default, TempoMap::default(), true);
     rig.running();
+    let now = output(&rig);
     rig.session
-        .preview_start(1, 48_000, level(0.5, 2_000))
+        .preview_start(1, now, level(0.5, 2_000))
         .unwrap();
     assert!(silent(&rig.sim.render(3_000).unwrap()));
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Ended);
@@ -85,8 +95,9 @@ fn a_muted_session_keeps_a_preview_silent_but_lets_it_finish() {
 #[test]
 fn a_rebuilt_stream_forgets_the_preview_and_the_recovery_never_replays_it() {
     let mut rig = running(48_000);
+    let before = output(&rig);
     rig.session
-        .preview_start(1, 48_000, level(0.5, 48_000))
+        .preview_start(1, before, level(0.5, 48_000))
         .unwrap();
     rig.sim.render(1_000).unwrap();
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Playing);
@@ -96,21 +107,43 @@ fn a_rebuilt_stream_forgets_the_preview_and_the_recovery_never_replays_it() {
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Gone);
     assert!(rig
         .session
-        .preview_start(2, 48_000, level(0.5, 4_000))
+        .preview_start(2, before, level(0.5, 4_000))
         .is_err());
 
     rig.advance(SECOND);
     rig.running();
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Gone);
     assert!(silent(&rig.sim.render(2_000).unwrap()));
-    assert_eq!(rig.session.preview_rate(), Ok(48_000));
+    let after = output(&rig);
+    assert_eq!(after.rate, 48_000);
+    assert_ne!(after.epoch, before.epoch);
+}
+
+#[test]
+fn a_reroute_to_the_same_rate_still_changes_the_output_and_refuses_the_old_one() {
+    let mut rig = running(48_000);
+    let before = output(&rig);
+    rig.sim.emit(BackendEvent::Rerouted);
+    rig.session.tick();
+    assert_eq!(rig.session.status().state, SessionState::Running);
+    let after = output(&rig);
+    assert_eq!(after.rate, before.rate);
+    assert_ne!(after.epoch, before.epoch);
+
+    let refused = rig.session.preview_start(1, before, level(0.5, 4_000));
+    assert!(refused.unwrap_err().contains("changed"));
+    assert_eq!(rig.session.preview_phase(1), PreviewPhase::Gone);
+    rig.session
+        .preview_start(1, after, level(0.5, 4_000))
+        .unwrap();
 }
 
 #[test]
 fn a_faulted_stream_refuses_previews_and_reports_none_as_playing() {
     let mut rig = running(48_000);
+    let now = output(&rig);
     rig.session
-        .preview_start(1, 48_000, level(0.5, 48_000))
+        .preview_start(1, now, level(0.5, 48_000))
         .unwrap();
     rig.sim.render(1_000).unwrap();
     rig.sim.render_wrong_sample_type();
@@ -119,9 +152,9 @@ fn a_faulted_stream_refuses_previews_and_reports_none_as_playing() {
     let refusal =
         "The audio output stopped working and stays silent. Restart the app to hear previews."
             .to_owned();
-    assert_eq!(rig.session.preview_rate(), Err(refusal.clone()));
+    assert_eq!(rig.session.preview_output(), Err(refusal.clone()));
     assert_eq!(
-        rig.session.preview_start(2, 48_000, level(0.5, 4_000)),
+        rig.session.preview_start(2, now, level(0.5, 4_000)),
         Err(refusal)
     );
     assert_eq!(rig.session.preview_phase(1), PreviewPhase::Gone);

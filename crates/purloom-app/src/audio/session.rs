@@ -125,6 +125,13 @@ pub struct SessionStatus {
     pub notices_total: u64,
 }
 
+/// The open output a preview was decoded for: its rate and a counter that moves with every reopen and reroute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewOutput {
+    pub rate: u32,
+    pub epoch: u64,
+}
+
 pub struct SessionInputs {
     pub backend: Box<dyn Backend>,
     pub clock: Arc<dyn Clock>,
@@ -189,6 +196,7 @@ pub struct Session {
     answered: u64,
     plan_version: u64,
     refused_swap: Option<u64>,
+    output_epoch: u64,
     tables: Tables,
     intent: Intent,
     counters: SessionCounters,
@@ -239,6 +247,7 @@ impl Session {
             answered: 0,
             plan_version: 0,
             refused_swap: None,
+            output_epoch: 0,
             tables: Tables::new(tables.as_ref()),
             intent: Intent {
                 rate: 0,
@@ -354,18 +363,29 @@ impl Session {
         self.intent.muted = muted;
     }
 
-    pub fn preview_rate(&self) -> Result<u32, String> {
+    pub fn preview_output(&self) -> Result<PreviewOutput, String> {
         match (self.state, self.host.as_ref()) {
-            (SessionState::Running, Some(host)) => Ok(host.choice.rate),
+            (SessionState::Running, Some(host)) => Ok(PreviewOutput {
+                rate: host.choice.rate,
+                epoch: self.output_epoch,
+            }),
             (state, _) => Err(preview_unavailable(state)),
         }
     }
 
-    /// Plays `pcm` next to the project on the open device; `rate` must still be the device's rate.
-    pub fn preview_start(&mut self, request: u64, rate: u32, pcm: Arc<Pcm>) -> Result<(), String> {
+    /// Plays `pcm` next to the project on the open device; `output` must still be the device's output.
+    pub fn preview_start(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        pcm: Arc<Pcm>,
+    ) -> Result<(), String> {
         let state = self.state;
+        let current = self.output_epoch == output.epoch;
         match self.host.as_mut() {
-            Some(host) if state == SessionState::Running && host.choice.rate == rate => {
+            Some(host)
+                if state == SessionState::Running && current && host.choice.rate == output.rate =>
+            {
                 host.control.preview_start(request, pcm).map_err(|error| {
                     match error {
                         PreviewError::Busy => {
@@ -756,6 +776,7 @@ impl Session {
                 self.retry_at = None;
                 self.plan_version = version;
                 self.state = SessionState::Running;
+                self.output_epoch += 1;
                 self.host = Some(Host {
                     control,
                     stream,
@@ -893,6 +914,7 @@ impl Session {
     }
 
     fn rerouted(&mut self) {
+        self.output_epoch += 1;
         let Some(current) = self.host.as_ref().map(|host| host.choice.rate) else {
             return;
         };

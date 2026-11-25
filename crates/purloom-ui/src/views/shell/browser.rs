@@ -41,6 +41,13 @@ pub enum PreviewMark {
     Playing,
 }
 
+/// A row's Preview button: its look, and an identity that must stay the same from press to release for the press to count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewButton {
+    pub mark: PreviewMark,
+    pub bind: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserRow {
     pub name: String,
@@ -48,7 +55,7 @@ pub struct BrowserRow {
     pub kind: RowKind,
     pub warning: Option<String>,
     pub selected: bool,
-    pub preview: Option<PreviewMark>,
+    pub preview: Option<PreviewButton>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,14 +390,15 @@ impl Ui {
             Some(warning) => self.label(detail, warning, TEXT_11, ACCENT_RECORD, Align::Start),
             None => self.label(detail, &row.detail, TEXT_11, TEXT_SECONDARY, Align::Start),
         }
-        let (mark, button) = row.preview.zip(button)?;
+        let (preview, button) = row.preview.zip(button)?;
+        let mark = preview.mark;
         let icon = if mark == PreviewMark::Idle {
             Icon::Play
         } else {
             Icon::Stop
         };
         let on = mark == PreviewMark::Playing;
-        let reply = self.icon_toggle_keeping_focus(PREVIEW.child(index as u64), button, icon, on);
+        let reply = self.icon_toggle_keeping_focus(PREVIEW.child(preview.bind), button, icon, on);
         reply.clicked.then(|| {
             if mark == PreviewMark::Idle {
                 BrowserAction::Preview(index)

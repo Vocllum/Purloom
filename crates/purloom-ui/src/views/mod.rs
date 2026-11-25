@@ -61,9 +61,9 @@ pub use shell::{
     browser_preview_rect, dock_body, shell_layout, shell_layout_for, AudioChip, BrowserAction,
     BrowserRow, BrowserState, BrowserView, DetailTab, DockAction, DockBody, DockView, InputView,
     InspectorPanelAction, InspectorPanelState, InspectorPanelView, MenuTitle, PageView,
-    PagesAction, PagesView, PreviewMark, RecordPhase, RecordView, RowKind, SelectionView,
-    ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView, StartAction,
-    StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
+    PagesAction, PagesView, PreviewButton, PreviewMark, RecordPhase, RecordView, RowKind,
+    SelectionView, ShellAction, ShellLayout, ShellOutput, ShellParts, ShellState, ShellView,
+    StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
     TransportState, TransportView,
 };
 pub use touch::{Pad, Stroke};

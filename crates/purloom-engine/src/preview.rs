@@ -18,7 +18,7 @@ impl fmt::Display for PreviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Busy => "the audio output has not handed back earlier previews yet",
-            Self::Request => "a preview request must be newer than the last one",
+            Self::Request => "a preview request must be newer than every earlier start and not older than the last stop",
         })
     }
 }
@@ -83,23 +83,27 @@ pub fn preview_channel() -> (PreviewSender, PreviewReceiver) {
 }
 
 impl PreviewSender {
-    /// Replaces whatever sounds; fails with `Busy` until enough earlier starts have been collected.
+    /// Replaces whatever sounds; `request` must exceed every earlier start and not trail a stop; `Busy` until enough starts are collected.
     pub fn start(&mut self, request: u64, pcm: Arc<Pcm>) -> Result<(), PreviewError> {
-        if request == 0 || request < self.wanted {
+        if request <= self.last_start || request < self.wanted {
             return Err(PreviewError::Request);
         }
         self.collect();
         if self.kept.len() == PREVIEW_IN_FLIGHT {
             return Err(PreviewError::Busy);
         }
-        self.kept.push((request, Arc::clone(&pcm)));
-        self.wanted = request;
-        self.last_start = request;
         self.shared.wanted.store(request, Ordering::Release);
-        if self.orders.push(Order { request, pcm }).is_err() {
-            self.kept.pop();
+        let order = Order {
+            request,
+            pcm: Arc::clone(&pcm),
+        };
+        if self.orders.push(order).is_err() {
+            self.shared.wanted.store(self.wanted, Ordering::Release);
             return Err(PreviewError::Busy);
         }
+        self.kept.push((request, pcm));
+        self.wanted = request;
+        self.last_start = request;
         Ok(())
     }
 

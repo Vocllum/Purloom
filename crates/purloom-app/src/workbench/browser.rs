@@ -1,6 +1,8 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use purloom_core::{AssetId, Command, ModuleKind, Project, Tick, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
-use purloom_ui::views::{BrowserAction, BrowserRow, PreviewMark, RowKind};
+use purloom_ui::views::{BrowserAction, BrowserRow, PreviewButton, PreviewMark, RowKind};
 
 use super::names::{display_text, track_name};
 use crate::editor::Applied;
@@ -45,14 +47,33 @@ fn warning(status: Option<&AssetStatus>) -> Option<String> {
     }
 }
 
-fn preview_mark(id: &BrowserId, preview: Option<(AssetId, PreviewState)>) -> Option<PreviewMark> {
+fn preview_bind(generation: Generation, asset: AssetId, stop: Option<u64>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (generation.0, asset.0, stop).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn preview_button(
+    id: &BrowserId,
+    preview: Option<(AssetId, PreviewState)>,
+    generation: Generation,
+    request: Option<u64>,
+) -> Option<PreviewButton> {
     let BrowserId::Asset(asset) = id else {
         return None;
     };
-    Some(match preview {
-        Some((previewed, PreviewState::Loading)) if previewed == *asset => PreviewMark::Loading,
-        Some((previewed, PreviewState::Playing)) if previewed == *asset => PreviewMark::Playing,
-        _ => PreviewMark::Idle,
+    let (mark, stop) = match preview {
+        Some((previewed, PreviewState::Loading)) if previewed == *asset => {
+            (PreviewMark::Loading, request)
+        }
+        Some((previewed, PreviewState::Playing)) if previewed == *asset => {
+            (PreviewMark::Playing, request)
+        }
+        _ => (PreviewMark::Idle, None),
+    };
+    Some(PreviewButton {
+        mark,
+        bind: preview_bind(generation, *asset, stop),
     })
 }
 
@@ -127,7 +148,12 @@ impl Browser {
         self.seen = Some(key);
     }
 
-    pub(super) fn rows(&self, preview: Option<(AssetId, PreviewState)>) -> Vec<BrowserRow> {
+    pub(super) fn rows(
+        &self,
+        preview: Option<(AssetId, PreviewState)>,
+        generation: Generation,
+        request: Option<u64>,
+    ) -> Vec<BrowserRow> {
         self.entries
             .iter()
             .map(|entry| BrowserRow {
@@ -136,7 +162,7 @@ impl Browser {
                 kind: kind(&entry.id),
                 warning: warning(entry.status.as_ref()),
                 selected: self.selected.as_ref() == Some(&entry.id),
-                preview: preview_mark(&entry.id, preview),
+                preview: preview_button(&entry.id, preview, generation, request),
             })
             .collect()
     }
@@ -237,5 +263,44 @@ impl Browser {
         let applied = studio.commit(Command::Batch(commands));
         let track = applied.changed.then_some(created);
         Inserted { applied, track }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle(id: &BrowserId, generation: Generation) -> PreviewButton {
+        preview_button(id, None, generation, None).unwrap()
+    }
+
+    fn sounding(id: &BrowserId, state: PreviewState, request: u64) -> PreviewButton {
+        let playing = Some((AssetId(1), state));
+        preview_button(id, playing, Generation(1), Some(request)).unwrap()
+    }
+
+    #[test]
+    fn a_press_is_bound_to_project_asset_action_and_request() {
+        let (a, b) = (BrowserId::Asset(AssetId(1)), BrowserId::Asset(AssetId(2)));
+        let generation = Generation(1);
+        assert_eq!(idle(&a, generation), idle(&a, generation));
+        assert_ne!(idle(&a, generation).bind, idle(&b, generation).bind);
+        assert_ne!(idle(&a, generation).bind, idle(&a, Generation(2)).bind);
+
+        let stop = sounding(&a, PreviewState::Playing, 7);
+        assert_eq!(stop.mark, PreviewMark::Playing);
+        assert_ne!(stop.bind, idle(&a, generation).bind);
+        assert_ne!(stop.bind, sounding(&a, PreviewState::Playing, 8).bind);
+        assert_eq!(stop.bind, sounding(&a, PreviewState::Loading, 7).bind);
+        assert_eq!(
+            sounding(&b, PreviewState::Playing, 7).mark,
+            PreviewMark::Idle
+        );
+
+        let factory = BrowserId::FactoryEffect {
+            kind: "purloom.gain".to_owned(),
+            version: 1,
+        };
+        assert_eq!(preview_button(&factory, None, generation, None), None);
     }
 }

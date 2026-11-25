@@ -103,6 +103,13 @@ fn decoded(session: &Session, asset: AssetId) -> Arc<Pcm> {
         .unwrap()
 }
 
+fn quiet_about_previews(events: &[StudioEvent]) -> bool {
+    let texts = notices(events);
+    texts
+        .iter()
+        .all(|text| !text.to_lowercase().contains("preview"))
+}
+
 fn silent(samples: &[f32]) -> bool {
     samples.iter().all(|sample| sample.to_bits() == 0)
 }
@@ -424,7 +431,7 @@ fn a_device_that_changed_rate_while_the_file_loads_cancels_the_preview_at_once()
     });
     session.poll();
     assert_eq!(session.studio.preview(), None);
-    assert!(notices(&session.events()).is_empty());
+    assert!(quiet_about_previews(&session.events()));
     assert!(silent(&session.device().render(2_000)));
 }
 
@@ -457,6 +464,54 @@ fn a_device_rebuild_while_the_file_loads_cancels_the_preview_and_the_late_file_n
     });
     session.poll();
     assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn a_reroute_to_the_same_rate_ends_a_sounding_preview_and_it_does_not_come_back() {
+    let mut session = song("preview-reroute-play", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    session.device().render(1_000);
+    session.events();
+
+    session.device().sim.emit(BackendEvent::Rerouted);
+    session.until("the preview ends", |studio| studio.preview().is_none());
+    assert_eq!(session.status().state, PlaybackState::Running);
+    session.device().render(1_000);
+    assert!(silent(&session.device().render(2_000)));
+    for _ in 0..5 {
+        session.poll();
+    }
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_reroute_to_the_same_rate_while_the_file_loads_cancels_the_preview_with_a_notice() {
+    let (load, gate) = gated();
+    let mut session = song("preview-reroute-load", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    session.events();
+
+    session.device().sim.emit(BackendEvent::Rerouted);
+    session.until("the preview is cancelled", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
+
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
     assert!(silent(&session.device().render(2_000)));
 }
 

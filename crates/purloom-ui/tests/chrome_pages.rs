@@ -10,9 +10,9 @@ use purloom_ui::theme::{
 use purloom_ui::views::{
     browser_preview_rect, shell_layout_for, ArrangementState, BrowserAction, BrowserRow,
     BrowserView, DetailTab, DockAction, DockBody, DockView, InputView, InspectorPanelAction,
-    InspectorPanelView, PageView, PagesAction, PagesView, PreviewMark, RowKind, SelectionView,
-    ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StatusView, StripView, Tone,
-    WaveLook,
+    InspectorPanelView, PageView, PagesAction, PagesView, PreviewButton, PreviewMark, RowKind,
+    SelectionView, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StatusView,
+    StripView, Tone, WaveLook,
 };
 use purloom_ui::{Event, MenuItem};
 
@@ -661,10 +661,41 @@ fn preview_rows() -> Vec<BrowserRow> {
     };
     vec![
         row("Basic Synth", RowKind::Instrument, None),
-        row("kick.wav", RowKind::Audio, Some(PreviewMark::Idle)),
-        row("snare.wav", RowKind::Audio, Some(PreviewMark::Loading)),
-        row("hat.wav", RowKind::Audio, Some(PreviewMark::Playing)),
+        row(
+            "kick.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Idle, 10)),
+        ),
+        row(
+            "snare.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Loading, 20)),
+        ),
+        row(
+            "hat.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Playing, 30)),
+        ),
     ]
+}
+
+fn button(mark: PreviewMark, bind: u64) -> PreviewButton {
+    PreviewButton { mark, bind }
+}
+
+fn held_until_released(
+    shell: &mut Shell,
+    at: Point,
+    meanwhile: impl FnOnce(&mut Shell),
+) -> Vec<BrowserAction> {
+    let modifiers = purloom_ui::Modifiers::default();
+    shell.draw(&[Event::PointerMoved(at)]);
+    let mut actions = shell.draw(&[Event::PointerPressed { at, modifiers }]);
+    meanwhile(shell);
+    actions.extend(shell.draw(&[]));
+    actions.extend(shell.draw(&[Event::PointerReleased { at }]));
+    actions.extend(shell.draw(&[]));
+    browser_of(&actions)
 }
 
 #[test]
@@ -702,4 +733,45 @@ fn a_preview_button_press_leaves_the_search_field_focused() {
     );
     let typed = browser_of(&shell.draw(&[Event::Text("k".to_owned())]));
     assert_eq!(typed, vec![BrowserAction::Query("k".to_owned())]);
+}
+
+#[test]
+fn a_press_still_counts_when_nothing_changed_under_the_pointer() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 1, 0.0).center();
+    let held = held_until_released(&mut shell, at, |_| {});
+    assert_eq!(held, vec![BrowserAction::Preview(1)]);
+}
+
+#[test]
+fn a_held_stop_does_nothing_when_its_sample_ends_before_the_release() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 3, 0.0).center();
+    let held = held_until_released(&mut shell, at, |shell| {
+        shell.setup.rows[3].preview = Some(button(PreviewMark::Idle, 31));
+    });
+    assert!(held.is_empty(), "{held:?}");
+}
+
+#[test]
+fn a_held_press_does_nothing_when_another_sample_takes_the_row_before_the_release() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 1, 0.0).center();
+    let held = held_until_released(&mut shell, at, |shell| {
+        shell.setup.rows[1].name = "other.wav".to_owned();
+        shell.setup.rows[1].preview = Some(button(PreviewMark::Idle, 11));
+    });
+    assert!(held.is_empty(), "{held:?}");
 }

@@ -1961,7 +1961,11 @@ impl Workbench {
                 .map(|track| names::track_name(&track.name))
         });
         self.shown_preview = self.studio.preview();
-        let browser_rows = self.browser.rows(self.shown_preview);
+        let browser_rows = self.browser.rows(
+            self.shown_preview,
+            self.studio.generation(),
+            self.studio.preview_request(),
+        );
         let browser_target = self
             .browser
             .target_text(selected_track.zip(track_name.as_deref()));

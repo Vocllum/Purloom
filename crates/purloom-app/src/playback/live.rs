@@ -16,8 +16,8 @@ use super::{
     PlaybackState, PlaybackStatus, PreviewPhase,
 };
 use crate::audio::{
-    lock, Backend, CompileFn, DeviceSelector, MidiRouting, Reported, Session, SessionCounters,
-    SessionInputs, SessionStatus, TableConfig,
+    lock, Backend, CompileFn, DeviceSelector, MidiRouting, PreviewOutput, Reported, Session,
+    SessionCounters, SessionInputs, SessionStatus, TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
@@ -561,16 +561,21 @@ impl PlaybackPort for LivePlayback {
         }
     }
 
-    fn preview_rate(&mut self) -> Result<u32, String> {
+    fn preview_output(&mut self) -> Result<PreviewOutput, String> {
         match self.session.as_ref() {
-            Some(session) => session.preview_rate(),
+            Some(session) => session.preview_output(),
             None => Err(NO_OUTPUT.to_owned()),
         }
     }
 
-    fn preview_start(&mut self, request: u64, rate: u32, pcm: Arc<Pcm>) -> Result<(), String> {
+    fn preview_start(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        pcm: Arc<Pcm>,
+    ) -> Result<(), String> {
         match self.session.as_mut() {
-            Some(session) => session.preview_start(request, rate, pcm),
+            Some(session) => session.preview_start(request, output, pcm),
             None => Err(NO_OUTPUT.to_owned()),
         }
     }

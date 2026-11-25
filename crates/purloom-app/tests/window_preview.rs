@@ -12,7 +12,7 @@ use purloom_app::BackendEvent;
 use purloom_core::{AssetId, Project, TrackId};
 use purloom_gfx::Point;
 use purloom_ui::views::browser_preview_rect;
-use purloom_ui::Key;
+use purloom_ui::{Event, Key, Modifiers};
 use std::collections::BTreeSet;
 use window_rig::{Window, WATCHDOG};
 
@@ -37,6 +37,24 @@ fn row_center(window: &mut Window, name: &str) -> Point {
     let layout = window.layout();
     let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
     Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
+}
+
+fn entry_names(window: &mut Window) -> Vec<String> {
+    let entries = window.wb().browser_entries();
+    entries.iter().map(|entry| entry.name.clone()).collect()
+}
+
+fn press(window: &mut Window, at: Point) {
+    window.frame(&[Event::PointerMoved(at)]);
+    window.frame(&[Event::PointerPressed {
+        at,
+        modifiers: Modifiers::default(),
+    }]);
+}
+
+fn release(window: &mut Window, at: Point) {
+    window.frame(&[Event::PointerReleased { at }]);
+    window.frame(&[]);
 }
 
 fn preview_button(window: &mut Window, name: &str) -> Point {
@@ -412,4 +430,54 @@ fn a_preview_does_not_outlive_the_row_that_holds_its_stop_button() {
     window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
     assert_eq!(window.layout().browser.width, 0.0, "the browser closed");
     assert_eq!(window.wb().studio().preview(), None);
+}
+
+#[test]
+fn a_held_stop_does_not_replay_the_sample_that_ended_under_the_pointer() {
+    let mut window = ready("preview-held-stop");
+    let sounding = asset_named(&mut window, "tone-48000.wav");
+    let button = preview_button(&mut window, "tone-48000.wav");
+    window.click(button);
+    until(&mut window, "the preview plays", |window| {
+        previewing(window, sounding, PreviewState::Playing)
+    });
+    window.frame(&[]);
+    let device = window.devices.last().unwrap();
+
+    press(&mut window, button);
+    device.render(100_000);
+    until(
+        &mut window,
+        "the preview ends under the pointer",
+        |window| window.wb().studio().preview().is_none(),
+    );
+    window.frame(&[]);
+    release(&mut window, button);
+    assert_eq!(window.wb().studio().preview(), None);
+    assert_eq!(window.wb().shown_preview(), None);
+}
+
+#[test]
+fn a_press_on_one_sample_does_not_preview_another_that_took_its_row() {
+    let mut window = ready("preview-held-row");
+    focus_search(&mut window);
+    window.text("tone-4");
+    window.frame(&[]);
+    window.frame(&[]);
+    let names = entry_names(&mut window);
+    assert_eq!(names.len(), 2, "{names:?}");
+    let focus = window.ui.focused();
+    assert!(focus.is_some(), "the search field has the keyboard");
+
+    let button = preview_button(&mut window, &names[0]);
+    press(&mut window, button);
+    let extra = names[1].chars().nth(6).unwrap().to_string();
+    window.text(&extra);
+    window.frame(&[]);
+    window.frame(&[]);
+    assert_eq!(entry_names(&mut window), [names[1].clone()]);
+
+    release(&mut window, button);
+    assert_eq!(window.wb().studio().preview(), None);
+    assert_eq!(window.ui.focused(), focus);
 }

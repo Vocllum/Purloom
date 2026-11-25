@@ -31,7 +31,7 @@ pub struct HostControl {
 }
 
 impl HostControl {
-    /// Starts `pcm`, rendered for this host's rate, on the preview voice next to the project; `request` must grow with every call.
+    /// Starts `pcm`, rendered for this host's rate, on the preview voice next to the project; `request` must exceed every earlier start.
     pub fn preview_start(&mut self, request: u64, pcm: Arc<Pcm>) -> Result<(), PreviewError> {
         self.preview.start(request, pcm)
     }

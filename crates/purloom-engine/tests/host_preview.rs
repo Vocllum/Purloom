@@ -6,8 +6,8 @@ use std::sync::Arc;
 use host_common::{plan_one, pump_on, render_all, Callback};
 use purloom_audio_io::Pcm;
 use purloom_engine::{
-    host_pair, DeviceFormat, HostControl, HostState, ManualClock, PreviewError, PreviewPhase, Pump,
-    PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+    host_pair, DeviceFormat, DeviceSample, HostControl, HostState, ManualClock, PreviewError,
+    PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
 };
 
 const RAMP: usize = 480;
@@ -201,10 +201,12 @@ fn requests_must_not_go_backwards_and_an_old_stop_changes_nothing() {
         Err(PreviewError::Request)
     );
     control.preview_start(3, Arc::clone(&pcm)).unwrap();
-    assert_eq!(
-        control.preview_start(2, Arc::clone(&pcm)),
-        Err(PreviewError::Request)
-    );
+    for stale in [3, 2] {
+        assert_eq!(
+            control.preview_start(stale, Arc::clone(&pcm)),
+            Err(PreviewError::Request)
+        );
+    }
     control.preview_stop(2);
     let left = common::left(&render(&mut pump, 1_000));
     assert!(left[RAMP..].iter().all(|x| *x == 0.5));
@@ -255,6 +257,60 @@ fn the_project_meters_the_clip_count_and_the_clock_do_not_see_the_preview() {
     assert_eq!(a.frames(), b.frames());
     assert_eq!(a.output_anchor(), b.output_anchor());
     assert_eq!(with.bus_peaks(), reference.bus_peaks());
+}
+
+fn staged_meters_ignore_the_preview<T: DeviceSample + PartialEq + std::fmt::Debug>(
+    format: DeviceFormat,
+    channels: u16,
+    poison: T,
+) {
+    let (mut with, mut with_pump) = rig_with(plan_one(), format, channels);
+    let (mut reference, mut reference_pump) = rig_with(plan_one(), format, channels);
+    with.play().unwrap();
+    reference.play().unwrap();
+    with.preview_start(1, level(1.0, 6_000)).unwrap();
+    let script = [Callback::frames(2_000), Callback::frames(4_000)];
+    let channels = usize::from(channels);
+    let mixed = render_all(&mut with_pump, channels, &script, poison);
+    let alone = render_all(&mut reference_pump, channels, &script, poison);
+    assert_ne!(mixed, alone, "the preview is audible");
+    let (a, b) = (with.telemetry(), reference.telemetry());
+    assert_eq!(a.clipped(), b.clipped());
+    assert_eq!(a.take_peaks(), b.take_peaks());
+    assert_eq!(a.position(), b.position());
+    assert_eq!(a.callbacks(), b.callbacks());
+    assert_eq!(a.frames(), b.frames());
+    assert_eq!(a.output_anchor(), b.output_anchor());
+    assert_eq!(with.bus_peaks(), reference.bus_peaks());
+}
+
+#[test]
+fn the_staged_paths_mix_after_the_project_meters_and_clamp_too() {
+    staged_meters_ignore_the_preview(DeviceFormat::I16, 2, 7_i16);
+    staged_meters_ignore_the_preview(DeviceFormat::I16, 1, 7_i16);
+}
+
+#[test]
+fn a_refused_start_changes_nothing_about_what_sounds_and_leaves_its_id_free() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let pcm = level(0.5, 48_000);
+    for request in 1..=PREVIEW_IN_FLIGHT as u64 {
+        control.preview_start(request, Arc::clone(&pcm)).unwrap();
+    }
+    let refused = PREVIEW_IN_FLIGHT as u64 + 1;
+    assert_eq!(
+        control.preview_start(refused, Arc::clone(&pcm)),
+        Err(PreviewError::Busy)
+    );
+    let left = common::left(&render(&mut pump, 1_000));
+    assert!(left[RAMP..].iter().all(|x| *x == 0.5));
+    assert_eq!(
+        control.preview_phase(PREVIEW_IN_FLIGHT as u64),
+        PreviewPhase::Playing
+    );
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 1);
+    control.preview_start(refused, Arc::clone(&pcm)).unwrap();
 }
 
 #[test]

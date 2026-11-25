@@ -15,7 +15,7 @@ pub use purloom_engine::{
 };
 
 pub use crate::audio::Reported;
-use crate::audio::{MidiRouting, SessionState};
+use crate::audio::{MidiRouting, PreviewOutput, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
 pub(crate) use real::real_playback;
@@ -115,11 +115,16 @@ pub trait PlaybackPort {
     fn midi_routing(&self) -> MidiRouting {
         MidiRouting::Unavailable
     }
-    fn preview_rate(&mut self) -> Result<u32, String> {
+    fn preview_output(&mut self) -> Result<PreviewOutput, String> {
         Err(PREVIEW_UNSUPPORTED.to_owned())
     }
-    /// Plays `pcm` next to the project; `request` grows with every call and `rate` must still be the device's rate.
-    fn preview_start(&mut self, _request: u64, _rate: u32, _pcm: Arc<Pcm>) -> Result<(), String> {
+    /// Plays `pcm` next to the project; `request` must exceed every earlier start and `output` must still be the device's output.
+    fn preview_start(
+        &mut self,
+        _request: u64,
+        _output: PreviewOutput,
+        _pcm: Arc<Pcm>,
+    ) -> Result<(), String> {
         Err(PREVIEW_UNSUPPORTED.to_owned())
     }
     /// Silences the preview and every start older than `request`.
