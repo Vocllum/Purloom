@@ -429,14 +429,7 @@ impl Ui {
     ) {
         let field = cursor.take(TEMPO_FIELD, SMALL);
         let unit = cursor.take(TEMPO_UNIT, SMALL);
-        if state.tempo_held && !self.has_focus(TEMPO) {
-            let typed = state.tempo.edit.text().to_owned();
-            if typed != view.tempo {
-                actions.push(TransportAction::SetTempo(typed));
-            }
-            state.tempo_held = false;
-        }
-        if !self.has_focus(TEMPO) && state.tempo.edit.text() != view.tempo {
+        if !state.tempo_held && !self.has_focus(TEMPO) && state.tempo.edit.text() != view.tempo {
             state.tempo.edit.set_text(view.tempo);
         }
         let reply = self.text_field(TEMPO, field, &mut state.tempo);
@@ -450,8 +443,14 @@ impl Ui {
             state.tempo.edit.set_text(view.tempo);
             self.blur();
             state.tempo_held = false;
-        } else {
-            state.tempo_held = reply.focused;
+        } else if reply.focused {
+            state.tempo_held = true;
+        } else if state.tempo_held {
+            state.tempo_held = false;
+            let typed = state.tempo.edit.text().to_owned();
+            if typed != view.tempo {
+                actions.push(TransportAction::SetTempo(typed));
+            }
         }
         self.label(
             inset(unit, SPACE_1, 0.0),

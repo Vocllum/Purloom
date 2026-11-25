@@ -19,6 +19,8 @@ use window_rig::{note, path_in, primary, shifted, Window};
 const BAR: i64 = 3_840;
 const TICK: i64 = 2_880;
 const SIGNATURE_X: f32 = 554.0;
+const TEMPO_X: f32 = 450.0;
+const BAD_TEMPO: &str = "Tempo must be a number from 10 to 999.";
 const BAD: &str = "Time signature needs 1 to 255 beats over 1, 2, 4, 8, 16 or 32, like 3/4.";
 const SEVERAL: &str = "This project has several time signatures and keeps them as they are.";
 const STALE: &str = "The project changed, so the time signature was not applied.";
@@ -53,6 +55,29 @@ fn signature_point(window: &mut Window) -> Point {
         transport.x + SIGNATURE_X,
         transport.y + (transport.height - 1.0) / 2.0,
     )
+}
+
+fn tempo_point(window: &mut Window) -> Point {
+    let transport = window.layout().transport;
+    Point::new(
+        transport.x + TEMPO_X,
+        transport.y + (transport.height - 1.0) / 2.0,
+    )
+}
+
+fn draft_tempo(window: &mut Window, text: &str) {
+    let at = tempo_point(window);
+    window.double_click(at);
+    window.text(text);
+}
+
+fn first_tempo_milli(window: &mut Window) -> u32 {
+    window
+        .wb()
+        .project()
+        .tempo_map()
+        .tempo_at(Tick(0))
+        .milli_bpm()
 }
 
 fn type_signature(window: &mut Window, text: &str) {
@@ -472,4 +497,47 @@ fn a_signature_edit_during_playback_keeps_the_audio_playing() {
     assert!(after.position.0 >= before.position.0);
     window.plain(Key::Space);
     assert!(!pump(&mut window));
+}
+
+#[test]
+fn the_last_digit_and_an_outside_click_in_one_redraw_commit_the_whole_tempo() {
+    let (mut window, _) = fixture("tempo-batched");
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    assert_eq!(first_tempo_milli(&mut window), 100_000);
+    draft_tempo(&mut window, "13");
+    let mut events = vec![key_down(Key::Digit0), Event::Text("0".to_owned())];
+    events.extend(click_events(status_bar()));
+    window.frame(&events);
+    assert_eq!(first_tempo_milli(&mut window), 130_000);
+    assert_ne!(window.wb().status_message().as_deref(), Some(BAD_TEMPO));
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+    window.frame(&[]);
+    window.frame(&[]);
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+
+    window.key(Key::Z, primary());
+    assert_eq!(first_tempo_milli(&mut window), 100_000);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+    assert_eq!(window.wb().history().redo_len(), 1);
+}
+
+#[test]
+fn an_illegal_tempo_completed_by_the_last_digit_in_one_redraw_is_refused() {
+    let (mut window, _) = fixture("tempo-batched-illegal");
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    draft_tempo(&mut window, "100");
+    let mut events = vec![key_down(Key::Digit0), Event::Text("0".to_owned())];
+    events.extend(click_events(status_bar()));
+    window.frame(&events);
+    assert_eq!(window.wb().status_message().as_deref(), Some(BAD_TEMPO));
+    assert_eq!(first_tempo_milli(&mut window), 100_000);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+    window.frame(&[]);
+    window.frame(&[]);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
 }

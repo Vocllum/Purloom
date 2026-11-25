@@ -485,6 +485,116 @@ fn the_tempo_field_confirms_with_enter_cancels_with_escape_and_commits_when_left
     );
 }
 
+const TEMPO_AT: (f32, f32) = (450.0, TRANSPORT_Y);
+
+fn replace_tempo(window: &mut Window, text: &str) {
+    let (x, y) = TEMPO_AT;
+    let tap = [
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: at(x, y) },
+    ];
+    window.events(&[Event::PointerMoved(at(x, y))]);
+    window.events(&tap);
+    window.events(&tap);
+    window.events(&[Event::Text(text.to_owned())]);
+}
+
+fn set_tempo(text: &str) -> TransportAction {
+    TransportAction::SetTempo(text.to_owned())
+}
+
+#[test]
+fn the_last_digit_and_an_outside_click_in_one_batch_commit_the_whole_tempo() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "13");
+    let mut batch = vec![Event::Text("0".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
+#[test]
+fn the_shell_chunks_of_a_last_key_digit_and_outside_click_commit_the_tempo_once() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "13");
+    let mut events = vec![press(Key::Digit0), Event::Text("0".to_owned())];
+    events.extend(click_events(640.0, 400.0));
+    let (chunks, rest) = frame_chunks(&events, 16);
+    assert!(rest.is_empty());
+    assert_eq!(chunks.len(), 2);
+    let mut sent = Vec::new();
+    for chunk in chunks {
+        sent.extend(window.events(chunk));
+    }
+    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
+#[test]
+fn a_digit_after_the_outside_click_is_not_taken_by_the_old_tempo() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "13");
+    let (x, y) = (640.0, 400.0);
+    let sent = window.events(&[
+        Event::PointerMoved(at(x, y)),
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::Text("0".to_owned()),
+        Event::PointerReleased { at: at(x, y) },
+    ]);
+    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("13")]);
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
+#[test]
+fn enter_then_an_outside_click_in_one_batch_commit_the_tempo_exactly_once() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "13");
+    let mut batch = vec![Event::Text("0".to_owned()), press(Key::Enter)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+}
+
+#[test]
+fn escape_then_an_outside_click_in_one_batch_write_no_tempo() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "13");
+    let mut batch = vec![Event::Text("0".to_owned()), press(Key::Escape)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        Vec::<TransportAction>::new()
+    );
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
+#[test]
+fn leaving_the_tempo_field_unchanged_sends_nothing() {
+    let mut window = Window::new(Frame::working());
+    let (x, y) = TEMPO_AT;
+    window.click(x, y);
+    assert!(window.rig.ui.focused().is_some());
+    let mut left = window.click(640.0, 400.0);
+    left.extend(window.idle());
+    assert!(Window::transport_actions(&left).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
 fn replace_signature(window: &mut Window, text: &str) {
     let (x, y) = SIGNATURE_AT;
     let tap = [
