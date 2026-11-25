@@ -3,11 +3,14 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
+use std::fs;
 use std::path::Path;
 use std::thread;
 use std::time::Instant;
 
-use purloom_core::{Addr, ParamKey};
+use lifecycle_support::pcm16;
+use purloom_app::lifecycle::project_file;
+use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers};
@@ -222,4 +225,93 @@ fn an_in_flight_knob_drag_cannot_edit_a_replacement_with_the_same_device_id() {
     assert_eq!(cutoff(&mut window, &address), replacement_cutoff);
     assert_eq!(window.wb().history().undo_len(), undo);
     assert!(!window.wb().studio().is_dirty());
+}
+
+const DROPPED_FILE_NOTE: &str =
+    "The project changed, so the dropped file was not imported. Drop it again.";
+
+fn media_state(window: &mut Window) -> (usize, usize, usize, bool) {
+    let workbench = window.wb();
+    (
+        workbench.project().assets().len(),
+        workbench.project().clips().len(),
+        workbench.history().undo_len(),
+        workbench.studio().is_dirty(),
+    )
+}
+
+#[test]
+fn an_old_file_drop_cannot_import_into_the_replacement_but_a_fresh_drop_can() {
+    let mut window = Window::new("file-backlog-source");
+    window.create_project("A");
+    let existing = window.temp.join("existing.wav");
+    let queued = window.temp.join("queued.wav");
+    fs::write(&existing, pcm16(4_800, 48_000, 1)).unwrap();
+    fs::write(&queued, pcm16(4_800, 48_000, 2)).unwrap();
+    window.frame(&[Event::FilesDropped(vec![existing])]);
+    window.settle();
+    assert_eq!(media_state(&mut window), (1, 1, 1, true));
+    window.key(Key::S, primary());
+    window.settle();
+    let source_state = media_state(&mut window);
+    assert!(!source_state.3);
+    let source_file = project_file(window.wb().folder());
+    let saved_source = open_project(&source_file).unwrap();
+    assert_eq!(saved_source.asset_statuses.len(), 1);
+    assert!(saved_source
+        .asset_statuses
+        .values()
+        .all(|status| *status == AssetStatus::Ok));
+
+    let mut replacement = Window::new("file-backlog-replacement");
+    replacement.create_project("B");
+    let folder = replacement.wb().folder().to_path_buf();
+    let replacement_state = media_state(&mut replacement);
+    assert_eq!(replacement_state, (0, 0, 0, false));
+
+    window.frame(&after_chunk_budget([Event::FilesDropped(vec![
+        queued.clone()
+    ])]));
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    assert_eq!(media_state(&mut window), source_state);
+    assert_ne!(
+        window.wb().status_message().as_deref(),
+        Some(DROPPED_FILE_NOTE)
+    );
+    open_replacement(&mut window, &folder);
+    let replacement_note = window.wb().status_message();
+    window.settle();
+    assert_eq!(
+        media_state(&mut window),
+        replacement_state,
+        "the backlogged drop must not edit the replacement"
+    );
+    assert_eq!(replacement_note.as_deref(), Some(DROPPED_FILE_NOTE));
+    assert_eq!(open_project(&source_file).unwrap(), saved_source);
+
+    window.frame(&[Event::FilesDropped(vec![queued])]);
+    window.settle();
+    assert_eq!(media_state(&mut window), (1, 1, 1, true));
+}
+
+#[test]
+fn an_empty_old_file_drop_does_not_report_a_lost_file() {
+    let mut window = Window::new("empty-file-backlog-source");
+    window.create_project("A");
+    let mut replacement = Window::new("empty-file-backlog-replacement");
+    replacement.create_project("B");
+    let folder = replacement.wb().folder().to_path_buf();
+
+    window.frame(&after_chunk_budget([Event::FilesDropped(Vec::new())]));
+    open_replacement(&mut window, &folder);
+    assert_ne!(
+        window.wb().status_message().as_deref(),
+        Some(DROPPED_FILE_NOTE)
+    );
+    window.frame(&[]);
+    assert_ne!(
+        window.wb().status_message().as_deref(),
+        Some(DROPPED_FILE_NOTE)
+    );
+    assert_eq!(media_state(&mut window), (0, 0, 0, false));
 }

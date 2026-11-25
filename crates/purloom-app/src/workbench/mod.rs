@@ -930,6 +930,7 @@ impl Workbench {
         }
         if seen.0 != self.seen.0 {
             self.drop_capture = true;
+            let mut dropped_files = 0;
             self.backlog.retain(|event| match event {
                 Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
                 Event::Text(_)
@@ -937,11 +938,22 @@ impl Workbench {
                 | Event::PointerPressed { .. }
                 | Event::ButtonPressed { .. }
                 | Event::Wheel { .. } => false,
+                Event::FilesDropped(files) => {
+                    dropped_files += files.len();
+                    false
+                }
                 Event::Key {
                     key, pressed: true, ..
                 } => matches!(key, purloom_ui::Key::Other(_)),
                 _ => true,
             });
+            if dropped_files > 0 {
+                self.feedback.note(
+                    "The project changed, so the dropped file was not imported. Drop it again.",
+                    Tone::Warning,
+                    self.now,
+                );
+            }
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
