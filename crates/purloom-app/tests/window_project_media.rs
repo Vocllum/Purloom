@@ -254,3 +254,138 @@ fn a_late_chooser_confirmation_cannot_import_into_a_replacement_project() {
     );
     assert_eq!(fs::read(&source).unwrap(), bytes);
 }
+
+fn post_dispatch_window(tag: &str) -> (Window, std::sync::mpsc::Receiver<()>) {
+    use purloom_app::studio::Services;
+    use purloom_app::{Content, Workbench};
+    use std::sync::{mpsc, Arc};
+
+    let (sender, results) = mpsc::channel();
+    let mut services = Services::headless();
+    services.wake = Arc::new(move || {
+        let _ = sender.send(());
+    });
+    let mut window = Window::new(tag);
+    window.content = Content::Workbench(Box::new(Workbench::blank(services)));
+    window.wb().load_waveforms(|| {});
+    let start = path_in(&window, "");
+    window.wb().set_start_directory(start);
+    window.create_project("Original");
+    window.wb().take_events();
+    (window, results)
+}
+
+fn dispatch_fresh_project_media(window: &mut Window) -> Vec<u8> {
+    let bytes = pcm16(480, 48_000, 24);
+    let source = write_source(window, "private/field-take.wav", &bytes);
+    assert!(media_files(window.wb().folder()).is_empty());
+    pick_audio(window, PROJECT_MEDIA_ROW, &source);
+    window.chooser_confirm();
+    assert_eq!(window.wb().dialog(), Dialog::None);
+    assert_eq!(window.wb().studio().jobs().importing, 1);
+    bytes
+}
+
+fn assert_clean_media_switch_project(window: &mut Window, folder: &Path, before: &Project) {
+    let workbench = window.wb();
+    assert_eq!(workbench.folder(), folder);
+    assert_eq!(workbench.project(), before);
+    assert!(workbench.project().assets().is_empty());
+    assert_eq!(workbench.studio().edits(), 0);
+    assert_eq!(workbench.history().undo_len(), 0);
+    assert_eq!(workbench.history().redo_len(), 0);
+    assert!(!workbench.studio().is_dirty());
+}
+
+fn assert_unadopted_project_media_copy(folder: &Path, before: &Project, bytes: &[u8]) {
+    let copy = folder.join(MEDIA_PATH);
+    assert_eq!(media_files(folder), [copy.clone()]);
+    assert!(fs::symlink_metadata(&copy).unwrap().is_file());
+    assert_eq!(fs::read(&copy).unwrap(), bytes);
+    let saved = open_project(&folder.join("project.purloom")).unwrap();
+    assert_eq!(&saved.project, before);
+    assert!(saved.project.assets().is_empty());
+}
+
+#[test]
+fn opening_another_project_after_media_dispatch_leaves_the_copy_only_in_the_original() {
+    use purloom_app::lifecycle::create_project;
+    use purloom_app::studio::StudioEvent;
+
+    let (mut window, results) = post_dispatch_window("project-media-dispatched-open");
+    let original = path_in(&window, "Original");
+    let original_before = window.wb().project().snapshot();
+    let generation = window.wb().studio().generation();
+    let replacement = path_in(&window, "Replacement");
+    let replacement_before = create_project(&replacement).unwrap();
+    let kept_bytes = pcm16(960, 44_100, 25);
+    let kept = write_source(&window, "Replacement/media/keep.wav", &kept_bytes);
+    let replacement_media = media_files(&replacement);
+    assert_eq!(replacement_media, [kept.clone()]);
+
+    let bytes = dispatch_fresh_project_media(&mut window);
+    assert_clean_media_switch_project(&mut window, &original, &original_before);
+    window.wb().open_in_background(replacement.clone());
+    assert!(window.wb().studio().jobs().opening);
+    assert_eq!(window.wb().studio().jobs().importing, 1);
+    assert_eq!(window.wb().studio().generation(), generation);
+    results
+        .recv_timeout(window_rig::WATCHDOG)
+        .expect("the original import did not return");
+    window.settle();
+
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    assert_ne!(window.wb().studio().generation(), generation);
+    assert_clean_media_switch_project(&mut window, &replacement, &replacement_before);
+    assert!(window
+        .wb()
+        .take_events()
+        .contains(&StudioEvent::ImportFinished {
+            added: 0,
+            skipped: 1,
+        }));
+    let saved = open_project(&replacement.join("project.purloom")).unwrap();
+    assert_eq!(saved.project, replacement_before);
+    assert_eq!(media_files(&replacement), replacement_media);
+    assert_eq!(fs::read(&kept).unwrap(), kept_bytes);
+    assert_unadopted_project_media_copy(&original, &original_before, &bytes);
+}
+
+#[test]
+fn creating_another_project_after_media_dispatch_leaves_the_copy_only_in_the_original() {
+    use purloom_app::studio::{Request, StudioEvent};
+
+    let (mut window, results) = post_dispatch_window("project-media-dispatched-new");
+    let original = path_in(&window, "Original");
+    let original_before = window.wb().project().snapshot();
+    let generation = window.wb().studio().generation();
+    let replacement = path_in(&window, "Replacement");
+    assert!(!replacement.exists());
+
+    let bytes = dispatch_fresh_project_media(&mut window);
+    assert_clean_media_switch_project(&mut window, &original, &original_before);
+    let created = window.wb().request(Request::New {
+        folder: replacement.clone(),
+    });
+    assert_eq!(created.message, None);
+    assert_ne!(window.wb().studio().generation(), generation);
+    let replacement_before = Project::new();
+    assert_clean_media_switch_project(&mut window, &replacement, &replacement_before);
+    assert!(media_files(&replacement).is_empty());
+    results
+        .recv_timeout(window_rig::WATCHDOG)
+        .expect("the stale original import did not return");
+    window.settle();
+
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    assert_clean_media_switch_project(&mut window, &replacement, &replacement_before);
+    assert!(!window
+        .wb()
+        .take_events()
+        .iter()
+        .any(|event| matches!(event, StudioEvent::ImportFinished { .. })));
+    let saved = open_project(&replacement.join("project.purloom")).unwrap();
+    assert_eq!(saved.project, replacement_before);
+    assert!(media_files(&replacement).is_empty());
+    assert_unadopted_project_media_copy(&original, &original_before, &bytes);
+}
