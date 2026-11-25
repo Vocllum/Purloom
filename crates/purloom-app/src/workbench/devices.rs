@@ -3,7 +3,7 @@ use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{
     device_chip_visible, dock_body, ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode,
-    GraphAction, LayoutView, ShellLayout,
+    GraphAction, LayoutView, ShellLayout, Tone,
 };
 use purloom_ui::{MenuItem, MenuState, Scroll, WidgetId};
 
@@ -754,6 +754,13 @@ impl Workbench {
         }
         self.browser.refresh(&self.studio);
         let selection = self.browser.replacement_selection(generation).cloned();
+        let label = selection
+            .as_ref()
+            .and_then(|_| self.browser.chosen())
+            .map_or_else(
+                || "Replace with Browser selection".to_owned(),
+                |entry| format!("Replace with {}", entry.name),
+            );
         let request = Replacement {
             generation,
             track,
@@ -767,7 +774,7 @@ impl Workbench {
                 highlighted: None,
             },
             items: vec![MenuItem {
-                label: "Replace with Browser selection".to_owned(),
+                label,
                 shortcut: None,
                 enabled: true,
                 checked: None,
@@ -779,10 +786,27 @@ impl Workbench {
     }
 
     pub(super) fn replace_device(&mut self, request: &Replacement, layout: ShellLayout) {
+        let old_name = self.project().device(request.device).map(device_name);
         let result = self.apply_replacement(request, layout);
         self.touched += 1;
         match result {
-            Ok(applied) => self.after(applied),
+            Ok((applied, kept_lanes)) => {
+                self.after(applied);
+                if let (Some(old_name), Some(new)) =
+                    (old_name, self.project().device(request.device))
+                {
+                    let new_name = device_name(new);
+                    let note = format!(
+                        "Replaced {old_name} with {new_name}. Hand-set values reset to factory defaults."
+                    );
+                    let note = match kept_lanes {
+                        0 => note,
+                        1 => format!("{note} Kept 1 automation lane."),
+                        count => format!("{note} Kept {count} automation lanes."),
+                    };
+                    self.feedback.note(note, Tone::Info, self.now);
+                }
+            }
             Err(lines) => {
                 let report = Report {
                     title: "Device replacement refused".to_owned(),
@@ -800,7 +824,7 @@ impl Workbench {
         &mut self,
         request: &Replacement,
         layout: ShellLayout,
-    ) -> Result<Applied, Vec<String>> {
+    ) -> Result<(Applied, usize), Vec<String>> {
         let refuse = |text: &str| Err(vec![text.to_owned()]);
         let generation = self.studio.generation();
         if request.generation != generation {

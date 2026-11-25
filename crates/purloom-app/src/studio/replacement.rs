@@ -20,7 +20,7 @@ impl Studio {
         track: TrackId,
         device: DeviceId,
         selection: &BrowserId,
-    ) -> Result<Applied, Vec<String>> {
+    ) -> Result<(Applied, usize), Vec<String>> {
         if generation != self.generation() || !self.is_open() {
             return Err(problem("The project changed. Select the device again."));
         }
@@ -40,10 +40,11 @@ impl Studio {
             .audio()
             .and_then(|status| status.rate)
             .unwrap_or_else(|| self.project().preferred_sample_rate());
-        let command = plan(self.project(), track, device, definition, rate, registry())?;
+        let (command, kept_lanes) =
+            plan(self.project(), track, device, definition, rate, registry())?;
         let applied = self.commit(command);
         if applied.changed {
-            Ok(applied)
+            Ok((applied, kept_lanes))
         } else {
             Err(problem(
                 applied
@@ -337,7 +338,7 @@ fn plan(
     definition: &SuiteDef,
     rate: u32,
     modules: &ModuleRegistry,
-) -> Result<Command, Vec<String>> {
+) -> Result<(Command, usize), Vec<String>> {
     let old = project
         .tracks()
         .iter()
@@ -441,6 +442,7 @@ fn plan(
             commands.push(retarget);
         }
     }
+    let kept_lanes = transfers.len();
     if project
         .lanes()
         .values()
@@ -471,7 +473,7 @@ fn plan(
         }
     }
     if issues.is_empty() {
-        Ok(Command::Batch(commands))
+        Ok((Command::Batch(commands), kept_lanes))
     } else {
         Err(issues)
     }
@@ -667,12 +669,11 @@ mod tests {
         }
         let undo = studio.history().undo_len();
         let generation = studio.generation();
-        assert!(
-            studio
-                .replace_browser_device(generation, track, kit, &synth())
-                .unwrap()
-                .changed
-        );
+        let (applied, kept_lanes) = studio
+            .replace_browser_device(generation, track, kit, &synth())
+            .unwrap();
+        assert!(applied.changed);
+        assert_eq!(kept_lanes, 0);
         let project = studio.project();
         let replacement = project.device(kit).unwrap().inner.as_ref().unwrap();
         assert_eq!(replacement.name, "Basic Synth");
@@ -726,10 +727,9 @@ mod tests {
         assert_eq!(before_build.costs.values().sum::<u64>(), MAX_PLAN_BYTES);
         installed(project, &before_build, transferred);
         installed(project, &before_build, peripheral);
+        let (command, _) = plan(project, track, synth_device, definition, rate, &modules).unwrap();
         let mut proposed = project.snapshot();
-        proposed
-            .apply(plan(project, track, synth_device, definition, rate, &modules).unwrap())
-            .unwrap();
+        proposed.apply(command).unwrap();
         assert_ne!(
             project.lane_leaf(transferred),
             proposed.lane_leaf(transferred)

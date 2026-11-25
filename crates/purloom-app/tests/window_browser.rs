@@ -231,6 +231,14 @@ fn device_replacement_uses_the_clicked_chip_and_preserves_nested_automation_thro
     let kick = address(target, "kick_gain");
     let snare = address(target, "snare_gain");
     let snare_leaf = window.wb().project().resolve(&snare).unwrap();
+    let factory_kick = window.wb().studio().device_param_value(&kick).unwrap();
+    let hand_set = 0.375;
+    assert_ne!(factory_kick, hand_set);
+    window.edit(Command::SetDeviceParam {
+        id: kick.device,
+        key: kick.key.clone(),
+        value: hand_set,
+    });
     let shown = automation(&mut window, kick.clone(), curve());
     let hidden = automation(&mut window, snare_leaf.clone(), curve());
     automation(&mut window, address(other_device, "kick_gain"), curve());
@@ -240,6 +248,14 @@ fn device_replacement_uses_the_clicked_chip_and_preserves_nested_automation_thro
     let undo = window.wb().history().undo_len();
     replacement_menu(&mut window, 1);
     choose_replacement(&mut window);
+    assert_eq!(
+        window.wb().status_message().as_deref(),
+        Some("Replaced Drum Kit with Drum Kit. Hand-set values reset to factory defaults. Kept 2 automation lanes.")
+    );
+    assert_eq!(
+        window.wb().studio().device_param_value(&kick),
+        Some(factory_kick)
+    );
 
     let project = window.wb().project();
     assert_eq!(project.tracks()[0].devices[1].id, target);
@@ -251,7 +267,10 @@ fn device_replacement_uses_the_clicked_chip_and_preserves_nested_automation_thro
     );
     let new_snare_leaf = project.resolve(&snare).unwrap();
     assert_ne!(new_snare_leaf, snare_leaf);
-    assert_eq!(project.lane(shown).unwrap().target, Target::Param(kick));
+    assert_eq!(
+        project.lane(shown).unwrap().target,
+        Target::Param(kick.clone())
+    );
     assert_eq!(
         project.lane(hidden).unwrap().target,
         Target::Param(new_snare_leaf)
@@ -267,9 +286,17 @@ fn device_replacement_uses_the_clicked_chip_and_preserves_nested_automation_thro
     let replaced = save_to_string(project);
     assert_eq!(window.wb().history().undo_len(), undo + 1);
     assert!(window.wb().undo().changed);
+    assert_eq!(
+        window.wb().studio().device_param_value(&kick),
+        Some(hand_set)
+    );
     assert_eq!(window.wb().project().tracks(), original.tracks());
     assert_eq!(window.wb().project().lanes(), original.lanes());
     assert!(window.wb().redo().changed);
+    assert_eq!(
+        window.wb().studio().device_param_value(&kick),
+        Some(factory_kick)
+    );
     assert_eq!(save_to_string(window.wb().project()), replaced);
 
     window.key(Key::S, primary());
@@ -294,6 +321,10 @@ fn device_replacement_with_no_automation_accepts_a_same_role_factory_and_preserv
     pick_factory(&mut window, "Drum Kit");
     replacement_menu(&mut window, 1);
     choose_replacement(&mut window);
+    assert_eq!(
+        window.wb().status_message().as_deref(),
+        Some("Replaced Basic Synth with Drum Kit. Hand-set values reset to factory defaults.")
+    );
     let devices = &window.wb().project().tracks()[0].devices;
     assert_eq!(
         devices.iter().map(|device| device.id).collect::<Vec<_>>(),
