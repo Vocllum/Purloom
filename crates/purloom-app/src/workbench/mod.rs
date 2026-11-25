@@ -154,6 +154,7 @@ pub struct Workbench {
     seen: (Generation, u64),
     shell: ShellState,
     feedback: Feedback,
+    lost_file_drop: bool,
     overlays: Vec<Overlay>,
     context: Option<ContextMenu>,
     rename: TextField,
@@ -305,6 +306,7 @@ impl Workbench {
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
             shell: ShellState::default(),
             feedback: Feedback::default(),
+            lost_file_drop: false,
             overlays: Vec::new(),
             context: None,
             rename: TextField::default(),
@@ -955,13 +957,7 @@ impl Workbench {
                 } => matches!(key, purloom_ui::Key::Other(_)),
                 _ => true,
             });
-            if dropped_files > 0 {
-                self.feedback.note(
-                    "The project changed, so the dropped file was not imported. Drop it again.",
-                    Tone::Warning,
-                    self.now,
-                );
-            }
+            self.lost_file_drop |= dropped_files > 0;
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
@@ -998,7 +994,7 @@ impl Workbench {
 
     fn pump(&mut self) {
         let events = self.studio.take_events();
-        if events.is_empty() {
+        if events.is_empty() && !self.lost_file_drop {
             return;
         }
         self.recording_events(&events);
@@ -1017,6 +1013,13 @@ impl Workbench {
         self.handed.drain(..surplus);
         for report in self.feedback.absorb(events, self.now) {
             self.overlays.push(Overlay::Report(report));
+        }
+        if std::mem::take(&mut self.lost_file_drop) {
+            self.feedback.note(
+                "The project changed, so the dropped file was not imported. Drop it again.",
+                Tone::Warning,
+                self.now,
+            );
         }
     }
 

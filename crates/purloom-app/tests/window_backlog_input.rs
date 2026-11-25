@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use lifecycle_support::pcm16;
 use purloom_app::lifecycle::project_file;
-use purloom_app::studio::{Services, StudioEvent};
+use purloom_app::studio::{NoticeKind, Services, StudioEvent};
 use purloom_app::{AppAction, Content, Keymap, Workbench};
 use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
@@ -455,5 +455,79 @@ fn replacement_clears_the_drawn_drop_hint_and_discards_backlogged_hover() {
         assert!(!shows_drop_hint(&scene, window.layout().page));
         window.settle();
         assert_eq!(media_state(&mut window), (1, 1, 1, true));
+    }
+}
+
+#[test]
+fn a_lost_drop_note_stays_visible_when_the_replacement_warns_about_missing_media() {
+    let mut replacement = Window::new("missing-media-replacement");
+    replacement.create_project("B");
+    let existing = replacement.temp.join("missing.wav");
+    fs::write(&existing, pcm16(4_800, 48_000, 1)).unwrap();
+    replacement.frame(&[Event::FilesDropped(vec![existing])]);
+    replacement.settle();
+    assert_eq!(media_state(&mut replacement), (1, 1, 1, true));
+    replacement.key(Key::S, primary());
+    replacement.settle();
+    assert!(!replacement.wb().studio().is_dirty());
+    let folder = replacement.wb().folder().to_path_buf();
+    let project_path = project_file(&folder);
+    let saved = open_project(&project_path).unwrap();
+    let (&asset_id, asset) = saved.project.assets().first_key_value().unwrap();
+    assert_eq!(saved.asset_statuses.get(&asset_id), Some(&AssetStatus::Ok));
+    fs::remove_file(folder.join(&asset.rel_path)).unwrap();
+    let missing = open_project(&project_path).unwrap();
+    assert_eq!(
+        missing.asset_statuses.get(&asset_id),
+        Some(&AssetStatus::Missing)
+    );
+
+    for via_close in [false, true] {
+        let (mut window, completed) = window_with_open_wake("missing-media-backlog-source");
+        let queued = window.temp.join("queued.wav");
+        fs::write(&queued, pcm16(4_800, 48_000, 2)).unwrap();
+        window.frame(&after_chunk_budget([Event::FilesDropped(vec![queued])]));
+        assert_eq!(window.wb().studio().jobs().importing, 0);
+        assert_eq!(window.wb().toast_count(), 0);
+
+        if via_close {
+            open_replacement_via_close(&mut window, &folder, &completed);
+        } else {
+            open_replacement(&mut window, &folder);
+        }
+        assert_eq!(window.wb().statuses(), &missing.asset_statuses);
+        assert_eq!(window.wb().toast_count(), 1 + usize::from(via_close));
+        assert_eq!(
+            window.wb().status_message().as_deref(),
+            Some(DROPPED_FILE_NOTE),
+            "the replacement warning covered the lost drop note (Close: {via_close})"
+        );
+
+        window.frame(&[]);
+        assert_eq!(
+            window.wb().status_message().as_deref(),
+            Some(DROPPED_FILE_NOTE)
+        );
+        assert_eq!(media_state(&mut window), (1, 1, 0, false));
+        let events = window.wb().take_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event, StudioEvent::Notice { kind: NoticeKind::Warning, text }
+                    if text.ends_with(": the audio file is missing"))
+                })
+                .count(),
+            1
+        );
+        window.wait(11.0);
+        assert!(!window.poll());
+        assert_eq!(
+            window.wb().status_message().as_deref(),
+            Some(DROPPED_FILE_NOTE)
+        );
+        window.wait(2.0);
+        assert_eq!(window.wb().status_message(), None);
+        assert_eq!(window.wb().toast_count(), 0);
     }
 }
