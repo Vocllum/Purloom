@@ -9,6 +9,7 @@ members = [
     "crates/purloom-gfx",
     "crates/purloom-ui",
     "crates/purloom-app",
+    "crates/purloom-mcp",
 ]
 resolver = "2"
 
