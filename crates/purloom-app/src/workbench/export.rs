@@ -129,6 +129,10 @@ impl ExportDraft {
             Err(hint) => format!("{length}Current means {engine_rate} Hz. {hint}"),
         };
         let loop_summary = match &ticks {
+            Ok(ticks) if empty => format!(
+                "{} The project has no sound yet, so the file will be silent.",
+                describe_loop(project, ticks, engine_rate)
+            ),
             Ok(ticks) => describe_loop(project, ticks, engine_rate),
             Err(hint) => (*hint).to_owned(),
         };
@@ -289,7 +293,8 @@ impl ExportDraft {
             empty,
             ..
         } = self;
-        let shown = if *empty {
+        let blocked = *empty && *range == WHOLE;
+        let shown = if blocked {
             Some("There is nothing to export yet. Import audio or write notes first.")
         } else {
             problem.as_deref()
@@ -312,7 +317,7 @@ impl ExportDraft {
             problem: shown,
             summary,
             footer,
-            can_export: !*empty,
+            can_export: !blocked,
         };
         (view, ui)
     }
@@ -435,6 +440,38 @@ mod tests {
         }
         assert_eq!(loop_ticks(None), Err(NO_LOOP));
         assert_eq!(loop_ticks(span(0, MAX_TIME)), Ok(Tick(0)..Tick(MAX_TIME)));
+    }
+
+    #[test]
+    fn a_project_without_sound_blocks_only_the_whole_arrangement_not_the_loop() {
+        let project = project_with(Some(SPAN));
+        let mut draft = ExportDraft::new(
+            Path::new("/music/Song"),
+            Some(48_000),
+            None,
+            true,
+            "120",
+            &project,
+        );
+        let (view, _) = draft.parts();
+        assert!(!view.can_export && view.problem.is_some());
+        assert!(view.ranges[LOOP].enabled);
+        draft.choose_range(LOOP);
+        let (view, _) = draft.parts();
+        assert!(view.can_export && view.problem.is_none());
+        assert!(
+            view.summary
+                .ends_with("The project has no sound yet, so the file will be silent."),
+            "{}",
+            view.summary
+        );
+        assert_eq!(
+            draft.request(span()).unwrap().range,
+            ExportRange::Ticks(Tick(SPAN.0)..Tick(SPAN.1))
+        );
+        draft.choose_range(WHOLE);
+        let (view, _) = draft.parts();
+        assert!(!view.can_export && view.problem.is_some());
     }
 
     #[test]

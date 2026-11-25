@@ -282,6 +282,109 @@ fn the_export_range_dropdown_reports_a_chosen_row_and_not_the_current_or_a_disab
     assert!(!state.range_menu.open);
 }
 
+fn open_range_popup(rig: &mut Rig, view: &ExportView, state: &mut ExportState) {
+    export(rig, view, state, &[]);
+    assert_eq!(export_click(rig, view, state, 296.0, 370.0), None);
+    assert!(state.range_menu.open);
+}
+
+fn keys(
+    rig: &mut Rig,
+    view: &ExportView,
+    state: &mut ExportState,
+    keys: &[Key],
+) -> Option<ExportAction> {
+    let mut last = None;
+    for key in keys {
+        last = export(rig, view, state, &[press(*key)]);
+        if last.is_some() {
+            break;
+        }
+    }
+    last
+}
+
+#[test]
+fn enter_in_the_open_range_popup_selects_or_does_nothing_and_never_submits_the_form() {
+    let view = export_view(true);
+    let whole = RangeChoice {
+        label: "Whole arrangement",
+        enabled: true,
+    };
+    let loop_range = RangeChoice {
+        label: "Loop range",
+        enabled: true,
+    };
+
+    let empty = ExportView {
+        ranges: &[],
+        ..view
+    };
+    let (mut rig, mut state) = (Rig::new(), ExportState::default());
+    open_range_popup(&mut rig, &empty, &mut state);
+    assert_eq!(keys(&mut rig, &empty, &mut state, &[Key::Enter]), None);
+    assert_eq!(
+        keys(&mut rig, &empty, &mut state, &[Key::Down, Key::Enter]),
+        None
+    );
+    assert!(state.range_menu.open);
+
+    let disabled = [
+        RangeChoice {
+            enabled: false,
+            ..whole
+        },
+        RangeChoice {
+            enabled: false,
+            ..loop_range
+        },
+    ];
+    let off = ExportView {
+        ranges: &disabled,
+        ..view
+    };
+    let (mut rig, mut state) = (Rig::new(), ExportState::default());
+    open_range_popup(&mut rig, &off, &mut state);
+    assert_eq!(keys(&mut rig, &off, &mut state, &[Key::Enter]), None);
+    assert_eq!(
+        keys(&mut rig, &off, &mut state, &[Key::Down, Key::Enter]),
+        None
+    );
+    assert!(state.range_menu.open);
+
+    let (mut rig, mut state) = (Rig::new(), ExportState::default());
+    open_range_popup(&mut rig, &view, &mut state);
+    assert_eq!(keys(&mut rig, &view, &mut state, &[Key::Enter]), None);
+    assert!(state.range_menu.open);
+    assert_eq!(
+        keys(&mut rig, &view, &mut state, &[Key::Down, Key::Enter]),
+        None
+    );
+    assert!(!state.range_menu.open);
+    assert_eq!(
+        keys(&mut rig, &view, &mut state, &[Key::Enter]),
+        Some(ExportAction::Submit)
+    );
+
+    let (mut rig, mut state) = (Rig::new(), ExportState::default());
+    open_range_popup(&mut rig, &view, &mut state);
+    assert_eq!(
+        keys(
+            &mut rig,
+            &view,
+            &mut state,
+            &[Key::Down, Key::Down, Key::Enter]
+        ),
+        Some(ExportAction::Range(1))
+    );
+    assert!(!state.range_menu.open);
+    let chosen = ExportView { range: 1, ..view };
+    assert_eq!(
+        keys(&mut rig, &chosen, &mut state, &[Key::Enter]),
+        Some(ExportAction::Submit)
+    );
+}
+
 #[test]
 fn the_export_dialog_keeps_every_control_inside_a_small_window() {
     let view = export_view(true);

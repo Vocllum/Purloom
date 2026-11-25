@@ -214,7 +214,8 @@ impl Ui {
                     }
                 )
             });
-        if action.is_none() && entered && view.can_export {
+        let range_open = state.range_menu.open;
+        if action.is_none() && entered && view.can_export && !range_open {
             action = Some(ExportAction::Submit);
         }
         action = self.format_popups(id, view, state).or(action);
@@ -335,7 +336,7 @@ impl Ui {
         );
         let path_id = id.child(PATH);
         let reply = self.text_field(path_id, field, &mut state.path);
-        if reply.submitted && view.can_export {
+        if reply.submitted && view.can_export && !state.range_menu.open {
             action = Some(ExportAction::Submit);
         }
         let browse = Rect::new(

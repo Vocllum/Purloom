@@ -366,6 +366,96 @@ fn a_loop_that_changed_behind_the_open_dialog_is_refused_and_the_next_dialog_off
     assert_loop_file(&file, SECOND_LOOP);
 }
 
+fn assert_not_started(window: &mut Window, folder: &Path, old: &Path) {
+    assert_eq!(window.wb().dialog(), Dialog::Export);
+    assert!(window.wb().studio().jobs().export.is_none());
+    assert_eq!(fs::read(old).unwrap(), b"older export");
+    assert!(partials(folder).is_empty());
+}
+
+#[test]
+fn enter_in_the_range_popup_never_starts_an_export_and_the_next_enter_does() {
+    let mut window = song("loop-keys");
+    draw_loop(&mut window, FIRST);
+    let folder = path_in(&window, "Loop");
+    let old = folder.join("mixdown.wav");
+    fs::write(&old, b"older export").unwrap();
+    let field = Point::new(RANGE_FIELD.0, RANGE_FIELD.1);
+
+    open_export(&mut window);
+    let whole = summary(&mut window);
+    window.click(field);
+    window.plain(Key::Enter);
+    assert_not_started(&mut window, &folder, &old);
+    window.plain(Key::Down);
+    window.plain(Key::Enter);
+    assert_not_started(&mut window, &folder, &old);
+    assert_eq!(summary(&mut window), whole);
+
+    window.click(field);
+    window.plain(Key::Down);
+    window.plain(Key::Down);
+    window.plain(Key::Enter);
+    assert_not_started(&mut window, &folder, &old);
+    assert_eq!(summary(&mut window), loop_text(FIRST));
+
+    let (title, _) = window.finish_export();
+    assert_eq!(title, "Export finished");
+    assert_loop_file(&old, FIRST);
+}
+
+#[test]
+fn a_saved_loop_over_a_cleared_arrangement_still_exports_its_length_of_silence() {
+    let mut window = song("loop-silent");
+    draw_loop(&mut window, FIRST);
+    let clip = window.clip_ids()[0];
+    let center = window.clip_center(clip);
+    window.click(center);
+    window.plain(Key::Delete);
+    assert!(window.wb().project().clips().is_empty());
+    save(&mut window);
+    let folder = path_in(&window, "Loop");
+    let old = folder.join("mixdown.wav");
+    fs::write(&old, b"older export").unwrap();
+    let before = baseline(&mut window, &folder);
+    assert_eq!(
+        before.range,
+        Some(LoopRange {
+            start: Tick(FIRST.0),
+            end: Tick(FIRST.1)
+        })
+    );
+
+    open_export(&mut window);
+    window.plain(Key::Enter);
+    assert_not_started(&mut window, &folder, &old);
+    pick_range(&mut window, 1);
+    let chosen = summary(&mut window);
+    let silent = "The project has no sound yet, so the file will be silent.";
+    assert_eq!(chosen, format!("{} {silent}", loop_text(FIRST)));
+    let (title, lines) = window.finish_export();
+    assert_eq!(title, "Export finished");
+    assert!(lines[1].starts_with("4.00 s at 48000 Hz"), "{lines:?}");
+    window.plain(Key::Enter);
+
+    let frames = (frame_of(FIRST.1) - frame_of(FIRST.0)) as u64;
+    assert_eq!(
+        header(&old),
+        (RATE, 2, SampleFormat::Int24, frames, 44 + 6 * frames)
+    );
+    assert!(fs::read(&old).unwrap()[44..].iter().all(|byte| *byte == 0));
+    assert_unchanged(&mut window, &folder, &before);
+
+    open_export(&mut window);
+    window.plain(Key::Enter);
+    assert_eq!(window.wb().dialog(), Dialog::Export);
+    assert!(window.wb().studio().jobs().export.is_none());
+    window.plain(Key::Escape);
+    assert_unchanged(&mut window, &folder, &before);
+    window.key(Key::Z, primary());
+    assert_eq!(window.wb().project().clips().len(), 1);
+}
+
 #[cfg(unix)]
 struct Unlock(std::path::PathBuf);
 
