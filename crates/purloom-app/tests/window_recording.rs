@@ -160,6 +160,25 @@ fn a_refusal_that_gave_way_does_not_come_back_when_the_selection_is_cleared_agai
 }
 
 #[test]
+fn a_refusal_that_gave_way_while_the_inspector_was_hidden_is_gone_when_it_returns() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    rig.click_record();
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    rig.window.hide_inspector();
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    rig.select(1);
+    assert_eq!(rig.wb().inspector_selection().0, "Record here");
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Inputs not listed yet. Choose View > Inspector."
+    );
+    menu_toggle(&mut rig, SIZE, "Inspector");
+    assert!(inspector_width(&mut rig) > 0.0);
+    assert_eq!(rig.wb().inspector_note(), READY_RECORD_HERE);
+}
+
+#[test]
 fn once_a_track_is_selected_a_missing_input_is_named_instead_of_ready() {
     for (listing, gap) in input_gaps() {
         let mut rig = Rig::new();
