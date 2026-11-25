@@ -40,7 +40,7 @@ use purloom_ui::views::{
     TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
-use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, TextField, Ui, WidgetId};
+use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, Ui, WidgetId};
 
 pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::ViewState;
@@ -66,6 +66,7 @@ const COLUMN_CACHE_COLUMNS: usize = 1 << 16;
 const DIALOG: WidgetId = WidgetId::new("workbench.dialog");
 const QUESTION: WidgetId = WidgetId::new("workbench.question");
 const CONTEXT: WidgetId = WidgetId::new("workbench.context");
+const DEVICE_REPORT: WidgetId = WidgetId::new("workbench.device-replacement-report");
 const RENAME: WidgetId = WidgetId::new("workbench.rename");
 const WAITING_TITLE: &str = "Purloom Studio";
 
@@ -132,6 +133,7 @@ enum Overlay {
     Chooser(Box<Chooser>),
     Export(Box<ExportDraft>),
     Report(Report),
+    ReplacementReport { report: Report, scroll: Scroll },
     Recording,
 }
 
@@ -329,8 +331,8 @@ impl Workbench {
         if let Some(menu) = &mut self.context {
             let mac = cfg!(target_os = "macos");
             for (item, pick) in menu.items.iter_mut().zip(&menu.picks) {
-                if let Pick::Command(Menu::App(action)) = *pick {
-                    item.shortcut = menus::shortcut_text(&self.keymap, action, mac);
+                if let Pick::Command(Menu::App(action)) = pick {
+                    item.shortcut = menus::shortcut_text(&self.keymap, *action, mac);
                 }
             }
         }
@@ -360,7 +362,7 @@ impl Workbench {
             None => Dialog::None,
             Some(Overlay::Chooser(_)) => Dialog::Chooser,
             Some(Overlay::Export(_)) => Dialog::Export,
-            Some(Overlay::Report(_)) => Dialog::Report,
+            Some(Overlay::Report(_) | Overlay::ReplacementReport { .. }) => Dialog::Report,
             Some(Overlay::Recording) => Dialog::Recording,
         }
     }
@@ -465,7 +467,8 @@ impl Workbench {
     }
 
     pub fn device_action(&mut self, action: DeviceAction) {
-        self.devices_action(action);
+        let layout = self.last.as_ref().map(|frame| frame.layout);
+        self.devices_action(action, layout);
     }
 
     pub fn devices_open(&self) -> bool {
@@ -654,7 +657,9 @@ impl Workbench {
 
     pub fn report(&self) -> Option<(&str, &[String])> {
         match self.overlays.last() {
-            Some(Overlay::Report(report)) => Some((&report.title, &report.lines)),
+            Some(Overlay::Report(report) | Overlay::ReplacementReport { report, .. }) => {
+                Some((&report.title, &report.lines))
+            }
             _ => None,
         }
     }
@@ -895,8 +900,12 @@ impl Workbench {
             self.input.clear();
             self.recording_failure = None;
             self.gate = None;
-            self.overlays
-                .retain(|overlay| !matches!(overlay, Overlay::Recording));
+            self.overlays.retain(|overlay| {
+                !matches!(
+                    overlay,
+                    Overlay::Recording | Overlay::ReplacementReport { .. }
+                )
+            });
         }
         self.seen = seen;
         self.content = content_of(self.studio.project());
@@ -1236,7 +1245,13 @@ impl Workbench {
         of_clip.or(self.last_track).filter(|id| exists(*id))
     }
 
-    fn devices_action(&mut self, action: DeviceAction) {
+    fn devices_action(&mut self, action: DeviceAction, layout: Option<ShellLayout>) {
+        if let DeviceAction::ChipMenu { rack, device, at } = action {
+            if let Some(layout) = layout {
+                self.open_replacement_menu(rack, DeviceId(device), at, layout);
+            }
+            return;
+        }
         let track = self.current_track();
         if matches!(action, DeviceAction::Select(_) | DeviceAction::Mode(_)) {
             self.release_devices();
@@ -1446,7 +1461,7 @@ impl Workbench {
         self.after(applied);
     }
 
-    fn shell_action(&mut self, action: ShellAction, width: f64) {
+    fn shell_action(&mut self, action: ShellAction, width: f64, layout: ShellLayout) {
         match action {
             ShellAction::Menu { menu, item } => {
                 if let Some(command) = menus::command_at(menu, item) {
@@ -1482,7 +1497,9 @@ impl Workbench {
             ShellAction::Dock(DockAction::Audio(action)) => self.audio_action(action),
             ShellAction::Dock(DockAction::Notes(action)) => self.notes_action(action),
             ShellAction::Dock(DockAction::Automation(action)) => self.automation_action(action),
-            ShellAction::Dock(DockAction::Devices(action)) => self.devices_action(action),
+            ShellAction::Dock(DockAction::Devices(action)) => {
+                self.devices_action(action, Some(layout))
+            }
             ShellAction::Dock(DockAction::Expand) => {
                 self.full = !self.full;
                 self.touched += 1;
@@ -1788,10 +1805,10 @@ impl Workbench {
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
         for action in output.actions {
-            self.shell_action(action, width);
+            self.shell_action(action, width, layout);
         }
         self.drops(events);
-        self.overlay_pass(ui, layout.page, width);
+        self.overlay_pass(ui, layout, width);
         self.route_keys(ui, events, width);
         self.pump();
         if std::mem::take(&mut self.drop_capture) {
@@ -1967,6 +1984,7 @@ impl Workbench {
                         }),
                         can_edit: data.shown.can_edit,
                         color: data.color,
+                        rack: data.rack,
                         chain: &data.shown.chain,
                         name: &data.shown.name,
                         enabled: data.shown.enabled,
@@ -2126,6 +2144,9 @@ impl Workbench {
         DeviceDock {
             title,
             color,
+            rack: track.map_or(WidgetId::new("devices.empty-rack"), |track| {
+                devices::rack_id(self.studio.generation(), track)
+            }),
             shown: self.devices.shown(&self.studio, track),
         }
     }
@@ -2361,8 +2382,9 @@ impl Workbench {
         self.after(applied);
     }
 
-    fn overlay_pass(&mut self, ui: &mut Ui, page: Rect, width: f64) {
-        self.context_pass(ui, width);
+    fn overlay_pass(&mut self, ui: &mut Ui, layout: ShellLayout, width: f64) {
+        self.context_pass(ui, width, layout);
+        let page = layout.page;
         if let Some(question) = self.studio.question() {
             self.question_pass(ui, question);
         } else {
@@ -2381,7 +2403,7 @@ impl Workbench {
         ui.toasts_to(&mut self.feedback.toasts, page.right());
     }
 
-    fn context_pass(&mut self, ui: &mut Ui, width: f64) {
+    fn context_pass(&mut self, ui: &mut Ui, width: f64, layout: ShellLayout) {
         let Some(mut menu) = self.context.take() else {
             return;
         };
@@ -2393,6 +2415,7 @@ impl Workbench {
                     self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
                 }
                 Some(Pick::Slot(slot)) => self.slot_pick(*slot),
+                Some(Pick::ReplaceDevice(request)) => self.replace_device(request, layout),
                 Some(Pick::NoteClipAt { track, tick }) => {
                     let row = track.and_then(|row| self.studio.project().tracks().get(row));
                     let track = row.map(|found| found.id);
@@ -2487,6 +2510,19 @@ impl Workbench {
                 self.export_action(action, draft);
             }
             Overlay::Recording => self.recording_prompt(ui),
+            Overlay::ReplacementReport { report, mut scroll } => {
+                if ui.device_replacement_report(
+                    DEVICE_REPORT,
+                    &report.title,
+                    &report.lines.join("\n"),
+                    &mut scroll,
+                ) {
+                    self.touched += 1;
+                } else {
+                    self.overlays
+                        .push(Overlay::ReplacementReport { report, scroll });
+                }
+            }
             Overlay::Report(report) => {
                 let buttons = [ConfirmButton {
                     label: "OK",
@@ -2610,6 +2646,7 @@ enum Page {
 struct DeviceDock {
     title: String,
     color: purloom_gfx::Color,
+    rack: WidgetId,
     shown: devices::Shown,
 }
 

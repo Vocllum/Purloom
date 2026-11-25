@@ -10,6 +10,7 @@ mod lifecycle;
 mod peaks;
 mod playback;
 mod recording;
+mod replacement;
 mod suites;
 
 use std::collections::{BTreeMap, BTreeSet};

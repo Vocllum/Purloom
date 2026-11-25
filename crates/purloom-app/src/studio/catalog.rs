@@ -41,7 +41,7 @@ fn is_effect(def: &SuiteDef) -> bool {
         .any(|port| port.dir == PortDir::In && port.domain == PortDomain::Audio)
 }
 
-fn suite(id: &BrowserId) -> Option<&'static SuiteDef> {
+pub(super) fn suite(id: &BrowserId) -> Option<&'static SuiteDef> {
     let (kind, version, effect) = match id {
         BrowserId::FactorySuite { kind, version } => (kind, version, false),
         BrowserId::FactoryEffect { kind, version } => (kind, version, true),

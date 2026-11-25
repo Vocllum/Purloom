@@ -1,14 +1,21 @@
 use purloom_core::{Addr, Command, Device, DeviceId, NodePosition, ParamKey, Project, TrackId};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
+use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{
-    ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode, GraphAction, LayoutView,
+    device_chip_visible, dock_body, ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode,
+    GraphAction, LayoutView, ShellLayout,
 };
+use purloom_ui::{MenuItem, MenuState, Scroll, WidgetId};
 
+use super::feedback::Report;
 use super::graph::{self, Choice, GraphModel, Layout, LayoutModel, Selection};
+use super::menus::Pick;
 use super::names::display_text;
 use super::panel_grid::{self, Stored};
+use super::{ContextMenu, Dialog, Overlay, Workbench};
 use crate::editor::Applied;
-use crate::studio::Studio;
+use crate::lifecycle::Generation;
+use crate::studio::{BrowserId, Studio};
 
 const NO_TRACK: &str = "Select a track to see its devices";
 const NO_DEVICES: &str = "This track has no devices yet. Choose one in the browser and insert it.";
@@ -18,6 +25,19 @@ pub(super) enum SuiteRequest {
     Save(DeviceId),
     Nest(DeviceId),
     Insert(TrackId, usize),
+}
+
+pub(super) struct Replacement {
+    pub(super) generation: Generation,
+    pub(super) track: TrackId,
+    pub(super) device: DeviceId,
+    pub(super) selection: Option<BrowserId>,
+}
+
+pub(super) fn rack_id(generation: Generation, track: TrackId) -> WidgetId {
+    WidgetId::new("devices.rack")
+        .child(generation.0)
+        .child(track.0)
 }
 
 pub(super) struct Devices {
@@ -350,6 +370,7 @@ impl Devices {
             .iter()
             .enumerate()
             .map(|(position, other)| ChipView {
+                id: other.id.0,
                 name: device_name(other),
                 enabled: other.enabled,
                 selected: position == index,
@@ -416,6 +437,7 @@ impl Devices {
         let id = device.id;
         let owner = device.clone();
         match action {
+            DeviceAction::ChipMenu { .. } => Applied::default(),
             DeviceAction::Select(position) => {
                 if let Some(chosen) = found.devices.get(position) {
                     self.active = Some(chosen.id);
@@ -689,5 +711,115 @@ impl Devices {
                 studio.edit_device_param(held, phase, value)
             }
         }
+    }
+}
+
+impl Workbench {
+    fn visible_device(&self, track: TrackId, id: DeviceId, layout: ShellLayout) -> bool {
+        if !self.studio.is_open() || !self.devices_open() || self.current_track() != Some(track) {
+            return false;
+        }
+        let area = if self.full { layout.page } else { layout.dock };
+        self.project()
+            .tracks()
+            .iter()
+            .find(|owner| owner.id == track)
+            .is_some_and(|owner| {
+                owner
+                    .devices
+                    .iter()
+                    .position(|device| device.id == id)
+                    .is_some_and(|index| {
+                        device_chip_visible(dock_body(area), owner.devices.len(), index)
+                    })
+            })
+    }
+
+    pub(super) fn open_replacement_menu(
+        &mut self,
+        rack: WidgetId,
+        device: DeviceId,
+        at: Point,
+        layout: ShellLayout,
+    ) {
+        let generation = self.studio.generation();
+        let Some(track) = self.current_track() else {
+            return;
+        };
+        if self.dialog() != Dialog::None
+            || rack != rack_id(generation, track)
+            || !self.visible_device(track, device, layout)
+        {
+            return;
+        }
+        self.browser.refresh(&self.studio);
+        let selection = self.browser.replacement_selection(generation).cloned();
+        let request = Replacement {
+            generation,
+            track,
+            device,
+            selection,
+        };
+        self.context = Some(ContextMenu {
+            state: MenuState {
+                open: true,
+                anchor: Rect::new(at.x, at.y, 0.0, 0.0),
+                highlighted: None,
+            },
+            items: vec![MenuItem {
+                label: "Replace with Browser selection".to_owned(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                separator_after: false,
+            }],
+            picks: vec![Pick::ReplaceDevice(request)],
+        });
+        self.touched += 1;
+    }
+
+    pub(super) fn replace_device(&mut self, request: &Replacement, layout: ShellLayout) {
+        let result = self.apply_replacement(request, layout);
+        self.touched += 1;
+        match result {
+            Ok(applied) => self.after(applied),
+            Err(lines) => {
+                let report = Report {
+                    title: "Device replacement refused".to_owned(),
+                    lines: lines.iter().map(|line| display_text(line)).collect(),
+                };
+                self.overlays.push(Overlay::ReplacementReport {
+                    report,
+                    scroll: Scroll::default(),
+                });
+            }
+        }
+    }
+
+    fn apply_replacement(
+        &mut self,
+        request: &Replacement,
+        layout: ShellLayout,
+    ) -> Result<Applied, Vec<String>> {
+        let refuse = |text: &str| Err(vec![text.to_owned()]);
+        let generation = self.studio.generation();
+        if request.generation != generation {
+            return refuse("The project changed. Select the device again.");
+        }
+        if !self.visible_device(request.track, request.device, layout) {
+            return refuse("The chosen device is no longer visible on this track.");
+        }
+        if self.device_gesture_active() || self.dialog() != Dialog::None {
+            return refuse("Finish the current edit before replacing a device.");
+        }
+        self.browser.refresh(&self.studio);
+        let Some(selection) = request.selection.as_ref() else {
+            return refuse("Choose a factory device in the Browser first.");
+        };
+        if self.browser.replacement_selection(generation) != Some(selection) {
+            return refuse("The Browser selection changed. Open the device menu again.");
+        }
+        self.studio
+            .replace_browser_device(generation, request.track, request.device, selection)
     }
 }

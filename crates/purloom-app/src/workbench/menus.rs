@@ -153,12 +153,12 @@ pub(super) fn command_at(menu: usize, item: usize) -> Option<Command> {
     MENUS.get(menu)?.1.get(item).map(|row| row.command)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pick {
     Command(Command),
     Rename(usize),
     NoteClipAt { track: Option<usize>, tick: i64 },
     Slot(super::launcher::SlotPick),
+    ReplaceDevice(super::devices::Replacement),
 }
 
 fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> MenuItem {

@@ -34,7 +34,8 @@ struct Panel {
 
 impl Panel {
     fn new() -> Self {
-        let chip = |name: &str, selected| ChipView {
+        let chip = |id, name: &str, selected| ChipView {
+            id,
             name: name.to_owned(),
             enabled: true,
             selected,
@@ -42,7 +43,7 @@ impl Panel {
         let mut panel = Self {
             rig: Rig::sized((900, 300)),
             state: DevicesState::default(),
-            chain: vec![chip("Basic Synth", true), chip("Peak EQ", false)],
+            chain: vec![chip(1, "Basic Synth", true), chip(2, "Peak EQ", false)],
             controls: vec![
                 control("Cutoff", 0.5),
                 control("Attack", 0.2),
@@ -78,6 +79,7 @@ impl Panel {
             }),
             can_edit: false,
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
+            rack: purloom_ui::WidgetId::new("test rack"),
             chain,
             name: "Basic Synth",
             enabled: true,
@@ -295,6 +297,7 @@ fn hostile_values_and_tiny_areas_do_not_panic() {
         .collect();
     panel.chain = (0..200)
         .map(|index| ChipView {
+            id: index,
             name: "z".repeat(200),
             enabled: index % 2 == 0,
             selected: index == 3,
@@ -313,6 +316,7 @@ fn hostile_values_and_tiny_areas_do_not_panic() {
             grid: None,
             can_edit: false,
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
+            rack: purloom_ui::WidgetId::new("test rack"),
             chain: &panel.chain,
             name: "n",
             enabled: true,
