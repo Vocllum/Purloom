@@ -248,7 +248,10 @@ impl Preview {
 
     // Real-time: audio thread. Pops at most PREVIEW_IN_FLIGHT orders and hands every dropped one back unfreed.
     pub(crate) fn begin(&mut self) {
-        while let Ok(order) = self.receiver.orders.pop() {
+        for _ in 0..PREVIEW_IN_FLIGHT {
+            let Ok(order) = self.receiver.orders.pop() else {
+                break;
+            };
             if order.request == self.wanted() {
                 if let Some(older) = self.next.replace(order) {
                     self.retire(older);

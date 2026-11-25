@@ -45,6 +45,7 @@ pub(super) struct Audio {
     restart_polls: u8,
     play_requested: bool,
     midi_changed: bool,
+    pulled: bool,
 }
 
 impl Audio {
@@ -303,6 +304,7 @@ impl Studio {
     }
 
     pub fn poll(&mut self, now: f64) -> Polled {
+        self.audio.pulled = false;
         self.drain_worker();
         self.poll_preview();
         self.poll_waveforms();
@@ -313,7 +315,7 @@ impl Studio {
                 .last_poll
                 .is_none_or(|at| now < at || now >= at + POLL_INTERVAL - POLL_SLACK);
         if due {
-            self.pull();
+            self.pull_once();
             self.check_preview();
             self.poll_recording();
             self.audio.last_poll = Some(now);
@@ -379,7 +381,14 @@ impl Studio {
         }
     }
 
+    pub(super) fn pull_once(&mut self) {
+        if !self.audio.pulled {
+            self.pull();
+        }
+    }
+
     fn pull(&mut self) {
+        self.audio.pulled = true;
         let before_midi = self.midi_routing();
         let Some(port) = self.audio.port.as_mut() else {
             return;

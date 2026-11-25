@@ -150,7 +150,7 @@ fn a_faulted_stream_refuses_previews_and_reports_none_as_playing() {
     rig.session.tick();
     assert_eq!(rig.session.status().state, SessionState::Faulted);
     let refusal =
-        "The audio output stopped working and stays silent. Restart the app to hear previews."
+        "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews."
             .to_owned();
     assert_eq!(rig.session.preview_output(), Err(refusal.clone()));
     assert_eq!(
