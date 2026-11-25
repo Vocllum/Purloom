@@ -23,8 +23,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    AssetId, AssetStatus, ClipId, Command, DeviceId, History, Project, Tempo, TempoMap, Tick,
-    TrackId, MAX_TIME,
+    AssetId, AssetStatus, ClipId, Command, DeviceId, History, Meter, MeterMap, Project, Tempo,
+    TempoMap, Tick, TrackId, MAX_TIME,
 };
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
@@ -218,6 +218,32 @@ pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, Workbench
 fn format_tempo(bpm: f64) -> String {
     let text = format!("{bpm:.3}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn single_meter(meters: &MeterMap) -> Option<Meter> {
+    match meters.entries() {
+        [(Tick(0), meter)] => Some(*meter),
+        _ => None,
+    }
+}
+
+fn signature_text(meters: &MeterMap) -> String {
+    let first = meters.meter_at(Tick::ZERO);
+    let text = format!("{}/{}", first.numerator(), first.denominator());
+    match meters.entries().len().saturating_sub(1) {
+        0 => text,
+        later => format!("{text} +{later}"),
+    }
+}
+
+fn parse_signature(text: &str) -> Option<Meter> {
+    let (beats, unit) = text.split_once('/')?;
+    let number = |part: &str| {
+        let part = part.trim();
+        let digits = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        part.parse::<u8>().ok().filter(|_| digits)
+    };
+    Meter::new(number(beats)?, number(unit)?).ok()
 }
 
 fn grid_label(step: i64, bar: i64) -> String {
@@ -1417,6 +1443,10 @@ impl Workbench {
                 self.run(AppAction::ToggleAdaptiveGrid, width);
             }
             TransportAction::SetTempo(text) => self.set_tempo(&text),
+            TransportAction::SetSignature {
+                text,
+                project_generation,
+            } => self.set_signature(&text, Generation(project_generation)),
         }
     }
 
@@ -1443,6 +1473,43 @@ impl Workbench {
             return;
         };
         let applied = self.commit(Command::SetTempoMap { tempo_map });
+        self.after(applied);
+    }
+
+    pub fn set_signature(&mut self, text: &str, generation: Generation) {
+        const BAD: &str =
+            "Time signature needs 1 to 255 beats over 1, 2, 4, 8, 16 or 32, like 3/4.";
+        const STALE: &str = "The project changed, so the time signature was not applied.";
+        const SEVERAL: &str =
+            "This project has several time signatures and keeps them as they are.";
+        if !self.studio.is_open() || generation != self.studio.generation() {
+            self.feedback.note(STALE, Tone::Warning, self.now);
+            return;
+        }
+        let Some(current) = single_meter(self.studio.project().meter_map()) else {
+            self.feedback.note(SEVERAL, Tone::Warning, self.now);
+            return;
+        };
+        let Some(wanted) = parse_signature(text) else {
+            self.feedback.note(BAD, Tone::Warning, self.now);
+            return;
+        };
+        if wanted == current {
+            return;
+        }
+        let Ok(meter_map) = MeterMap::new(&[(Tick::ZERO, wanted)]) else {
+            self.feedback.note(BAD, Tone::Warning, self.now);
+            return;
+        };
+        let applied = self.commit(Command::SetMeterMap { meter_map });
+        if applied.changed {
+            let done = format!(
+                "Time signature set to {}/{}.",
+                wanted.numerator(),
+                wanted.denominator()
+            );
+            self.feedback.note(done, Tone::Info, self.now);
+        }
         self.after(applied);
     }
 
@@ -2050,6 +2117,9 @@ impl Workbench {
                 snap: self.studio.editor().snap.enabled,
                 position: &texts.position,
                 tempo: &texts.tempo,
+                signature: &texts.signature,
+                signature_editable: texts.signature_editable,
+                project_generation: self.studio.generation().0,
                 grid: &texts.grid,
                 grid_auto: self.view.grid.adaptive,
                 can_undo: self.studio.can(AppAction::Undo),
@@ -2268,6 +2338,8 @@ impl Workbench {
         TransportTexts {
             position: position_text(tick, &meters),
             tempo: format_tempo(project.tempo_map().tempo_at(Tick(0)).bpm()),
+            signature: signature_text(project.meter_map()),
+            signature_editable: single_meter(project.meter_map()).is_some(),
             grid: grid_label(step, beat_bar.bar().0),
         }
     }
@@ -2637,6 +2709,8 @@ struct NoteDock {
 struct TransportTexts {
     position: String,
     tempo: String,
+    signature: String,
+    signature_editable: bool,
     grid: String,
 }
 
