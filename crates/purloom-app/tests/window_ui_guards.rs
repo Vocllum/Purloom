@@ -402,16 +402,13 @@ fn choose_file_row_with_enter(window: &mut Window, rows: &[MenuRow], label: &str
     choose_file_row_with(window, rows, label, &[key_press(Key::Enter)])
 }
 
-fn choose_file_row_with(
-    window: &mut Window,
-    rows: &[MenuRow],
-    label: &str,
-    chosen_by: &[Event],
-) -> String {
-    let target = rows
-        .iter()
+fn file_row(rows: &[MenuRow], label: &str) -> usize {
+    rows.iter()
         .position(|row| row.label == label)
-        .unwrap_or_else(|| panic!("the File menu has no row {label:?}"));
+        .unwrap_or_else(|| panic!("the File menu has no row {label:?}"))
+}
+
+fn open_file_menu(window: &mut Window, rows: &[MenuRow]) -> (Rect, Vec<f32>) {
     let tops = row_tops(rows);
     let before = panels(&scene_in(window, SIZE, &[]));
     window.click(Point::new(24.0, 15.0));
@@ -426,15 +423,37 @@ fn choose_file_row_with(
         "the drawn File menu is {} high, the rows in menus.rs make {height}",
         popup.height
     );
+    (popup, tops)
+}
+
+fn downs_to_row(
+    window: &mut Window,
+    popup: Rect,
+    tops: &[f32],
+    target: usize,
+    label: &str,
+) -> usize {
     let mut downs = 0;
-    while highlighted_row(&scene_in(window, SIZE, &[]), popup, &tops) != Some(target) {
+    while highlighted_row(&scene_in(window, SIZE, &[]), popup, tops) != Some(target) {
         assert!(
-            downs <= rows.len(),
+            downs <= tops.len(),
             "Down never reached {label:?}: is the row disabled, or did the highlight colour or radius change?"
         );
         window.plain(Key::Down);
         downs += 1;
     }
+    downs
+}
+
+fn choose_file_row_with(
+    window: &mut Window,
+    rows: &[MenuRow],
+    label: &str,
+    chosen_by: &[Event],
+) -> String {
+    let target = file_row(rows, label);
+    let (popup, tops) = open_file_menu(window, rows);
+    let downs = downs_to_row(window, popup, &tops, target, label);
     window.frame(chosen_by);
     format!("{downs} Down")
 }
@@ -608,6 +627,112 @@ fn a_space_that_chooses_export_audio_does_not_blank_the_path_and_a_second_space_
         if !then.is_empty() {
             window.frame(&then);
         }
+        window.plain(Key::Enter);
+        let exporting = window.wb().studio().jobs().export.is_some();
+        let problem = window.wb().export_problem().map(str::to_owned);
+        if exporting != path_kept || problem.is_some() == path_kept {
+            failures.push(format!(
+                "{name}: exporting {exporting}, problem {problem:?}, wanted the path {}",
+                if path_kept {
+                    "kept"
+                } else {
+                    "blanked by the second Space"
+                }
+            ));
+        }
+        window.settle();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const CONTENT_SOURCE: &str = include_str!("../src/content.rs");
+
+fn max_chunks() -> usize {
+    let declaration = "const MAX_CHUNKS: usize = ";
+    let at = CONTENT_SOURCE
+        .find(declaration)
+        .unwrap_or_else(|| panic!("content.rs no longer declares `{declaration}<number>;`"));
+    let rest = &CONTENT_SOURCE[at + declaration.len()..];
+    let end = rest
+        .find(';')
+        .unwrap_or_else(|| panic!("`{declaration}` in content.rs has no closing `;`"));
+    let text = rest[..end].trim();
+    text.parse()
+        .unwrap_or_else(|_| panic!("`{declaration}{text}` in content.rs is not a number"))
+}
+
+fn presses_ending_on_row(
+    window: &mut Window,
+    rows: &[MenuRow],
+    label: &str,
+    count: usize,
+) -> Vec<Event> {
+    let target = file_row(rows, label);
+    let (popup, tops) = open_file_menu(window, rows);
+    let downs = downs_to_row(window, popup, &tops, target, label);
+    window.plain(Key::Escape);
+    assert!(
+        count >= downs,
+        "{label:?} takes {downs} Down, more than the {count} presses asked for"
+    );
+    let mut presses = vec![key_press(Key::Down); count - downs];
+    presses.push(key_press(Key::Home));
+    presses.extend(vec![key_press(Key::Down); downs - 1]);
+
+    let (popup, tops) = open_file_menu(window, rows);
+    window.frame(&presses);
+    let highlighted = highlighted_row(&scene_in(window, SIZE, &[]), popup, &tops);
+    assert_eq!(
+        highlighted,
+        Some(target),
+        "{count} presses without a Space must leave the highlight on {label:?}"
+    );
+    window.plain(Key::Escape);
+    presses
+}
+
+#[test]
+fn a_space_that_chooses_export_audio_at_the_chunk_limit_does_not_blank_the_path_and_a_second_space_does(
+) {
+    let rows = file_menu_rows();
+    let export = "Export audio\u{2026}";
+    let space = key_press(Key::Space);
+    let limit = max_chunks();
+    let cases: [(&str, usize, Vec<Event>, bool); 4] = [
+        (
+            "Space is the chunk before the limit",
+            limit - 1,
+            vec![space_text()],
+            true,
+        ),
+        (
+            "Space is the last chunk that fits",
+            limit,
+            vec![space_text()],
+            true,
+        ),
+        (
+            "Space is the first chunk past the limit",
+            limit + 1,
+            vec![space_text()],
+            true,
+        ),
+        (
+            "a second real Space after the last chunk that fits",
+            limit,
+            vec![space_text(), space.clone(), space_text()],
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, position, after, path_kept) in cases {
+        let mut window = project_with_audio("guard-export-chunks");
+        let mut events = presses_ending_on_row(&mut window, &rows, export, position - 1);
+        events.push(space.clone());
+        events.extend(after);
+        open_file_menu(&mut window, &rows);
+        window.frame(&events);
+        window.frame(&[]);
         window.plain(Key::Enter);
         let exporting = window.wb().studio().jobs().export.is_some();
         let problem = window.wb().export_problem().map(str::to_owned);
