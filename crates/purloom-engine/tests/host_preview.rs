@@ -1,0 +1,383 @@
+mod common;
+mod host_common;
+
+use std::sync::Arc;
+
+use host_common::{plan_one, pump_on, render_all, Callback};
+use purloom_audio_io::Pcm;
+use purloom_engine::{
+    host_pair, DeviceFormat, DeviceSample, HostControl, HostState, ManualClock, PreviewError,
+    PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+};
+
+const RAMP: usize = 480;
+
+fn inverse() -> f32 {
+    1.0_f32 / 480.0_f32
+}
+
+fn rig_with(plan: RenderPlan, format: DeviceFormat, channels: u16) -> (HostControl, Pump) {
+    let clock = Arc::new(ManualClock::new(0));
+    host_pair(
+        common::config(),
+        PumpConfig::new(format, channels),
+        plan,
+        clock,
+    )
+    .unwrap()
+}
+
+fn rig(plan: RenderPlan) -> (HostControl, Pump) {
+    rig_with(plan, DeviceFormat::F32, 2)
+}
+
+fn level(value: f32, frames: usize) -> Arc<Pcm> {
+    common::mono(&vec![value; frames])
+}
+
+fn render(pump: &mut Pump, frames: usize) -> Vec<f32> {
+    render_all(pump, 2, &[Callback::frames(frames)], 9.0_f32)
+}
+
+fn all_zero(samples: &[f32]) -> bool {
+    samples.iter().all(|sample| sample.to_bits() == 0)
+}
+
+#[test]
+fn an_idle_preview_leaves_every_output_bit_and_every_counter_as_they_were() {
+    let config = PumpConfig {
+        declick: false,
+        ..PumpConfig::new(DeviceFormat::F32, 2)
+    };
+    let clock = Arc::new(ManualClock::new(0));
+    let (mut control, mut with_preview) =
+        host_pair(common::config(), config, plan_one(), clock.clone()).unwrap();
+    let (mut engine, mut without) = pump_on(plan_one(), config, clock);
+    control.play().unwrap();
+    engine.play().unwrap();
+    let script = [
+        Callback::frames(480),
+        Callback::ragged(129, 1),
+        Callback::frames(4_097),
+    ];
+    let a = render_all(&mut with_preview, 2, &script, 9.0_f32);
+    let b = render_all(&mut without, 2, &script, 9.0_f32);
+    common::assert_same_bits("idle preview", &b, &a);
+    let (a, b) = (control.telemetry(), without.telemetry());
+    assert_eq!(a.position(), b.position());
+    assert_eq!(a.clipped(), b.clipped());
+    assert_eq!(a.callbacks(), b.callbacks());
+    assert_eq!(a.frames(), b.frames());
+    assert_eq!(a.output_anchor(), b.output_anchor());
+    assert_eq!(a.take_peaks(), b.take_peaks());
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_known_pcm_sounds_alone_in_a_silent_project_with_ramps_at_both_ends() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 3_000)).unwrap();
+    let out = render(&mut pump, 4_000);
+    let left = common::left(&out);
+    assert_eq!(left, common::right(&out));
+    assert_eq!(left[0], 0.5 * inverse());
+    assert!(left[..RAMP].windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(left[RAMP - 1..=3_000 - RAMP].iter().all(|x| *x == 0.5));
+    assert!(left[3_000 - RAMP..3_000]
+        .windows(2)
+        .all(|pair| pair[0] > pair[1]));
+    assert_eq!(left[2_999], 0.5 * inverse());
+    assert!(all_zero(&left[3_000..]));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_stereo_pcm_keeps_its_two_sides_apart() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let frames = 2_000;
+    let pcm = common::stereo(&vec![0.25; frames], &vec![-0.5; frames]);
+    control.preview_start(1, pcm).unwrap();
+    let out = render(&mut pump, 1_000);
+    let (left, right) = (common::left(&out), common::right(&out));
+    assert!(left[RAMP..1_000].iter().all(|x| *x == 0.25));
+    assert!(right[RAMP..1_000].iter().all(|x| *x == -0.5));
+}
+
+#[test]
+fn stop_ends_the_voice_with_a_ramp_and_no_step() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 48_000)).unwrap();
+    let before = render(&mut pump, 1_000);
+    assert_eq!(common::left(&before)[999], 0.5);
+    control.preview_stop(2);
+    let out = render(&mut pump, 1_000);
+    let left = common::left(&out);
+    assert_eq!(left[0], 0.5);
+    assert!(left[..RAMP].windows(2).all(|pair| pair[0] > pair[1]));
+    let step = left
+        .windows(2)
+        .map(|p| (p[1] - p[0]).abs())
+        .fold(0.0, f32::max);
+    assert!(step <= 0.002, "{step}");
+    assert!(all_zero(&left[RAMP..]));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_newer_start_replaces_the_voice_after_its_ramp_and_hands_the_old_audio_back() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 48_000)).unwrap();
+    render(&mut pump, 1_000);
+    control.preview_start(2, level(-0.25, 48_000)).unwrap();
+    assert_eq!(control.previews_in_flight(), 2);
+    let left = common::left(&render(&mut pump, 2_000));
+    assert_eq!(left[0], 0.5);
+    assert_eq!(left[RAMP - 1], 0.5 * inverse());
+    assert_eq!(left[RAMP], -0.25 * inverse());
+    assert_eq!(left[RAMP + RAMP - 1], -0.25);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Gone);
+    assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 1);
+}
+
+#[test]
+fn a_start_overtaken_before_the_callback_never_sounds() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 48_000)).unwrap();
+    control.preview_start(2, level(0.125, 48_000)).unwrap();
+    let left = common::left(&render(&mut pump, 1_000));
+    assert!(left[RAMP..].iter().all(|x| *x == 0.125));
+    assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 1);
+}
+
+#[test]
+fn stop_clears_a_full_start_queue_without_one_sample_sounding() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let pcm = level(0.5, 48_000);
+    for request in 1..=PREVIEW_IN_FLIGHT as u64 {
+        control.preview_start(request, Arc::clone(&pcm)).unwrap();
+    }
+    let refused = PREVIEW_IN_FLIGHT as u64 + 1;
+    assert_eq!(
+        control.preview_start(refused, Arc::clone(&pcm)),
+        Err(PreviewError::Busy)
+    );
+    control.preview_stop(refused);
+    assert!(all_zero(&render(&mut pump, 1_000)));
+    assert_eq!(
+        control.preview_phase(PREVIEW_IN_FLIGHT as u64),
+        PreviewPhase::Ended
+    );
+    assert_eq!(control.previews_in_flight(), PREVIEW_IN_FLIGHT);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_start_may_reuse_the_id_of_the_stop_that_cleared_the_way() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 48_000)).unwrap();
+    render(&mut pump, 1_000);
+    control.preview_stop(2);
+    control.preview_start(2, level(0.25, 48_000)).unwrap();
+    let left = common::left(&render(&mut pump, 2_000));
+    assert_eq!(left[2 * RAMP - 1], 0.25 * 1.0);
+    assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
+}
+
+#[test]
+fn requests_must_not_go_backwards_and_an_old_stop_changes_nothing() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let pcm = level(0.5, 48_000);
+    assert_eq!(
+        control.preview_start(0, Arc::clone(&pcm)),
+        Err(PreviewError::Request)
+    );
+    control.preview_start(3, Arc::clone(&pcm)).unwrap();
+    for stale in [3, 2] {
+        assert_eq!(
+            control.preview_start(stale, Arc::clone(&pcm)),
+            Err(PreviewError::Request)
+        );
+    }
+    control.preview_stop(2);
+    let left = common::left(&render(&mut pump, 1_000));
+    assert!(left[RAMP..].iter().all(|x| *x == 0.5));
+    assert_eq!(control.preview_phase(3), PreviewPhase::Playing);
+    assert_eq!(control.preview_phase(2), PreviewPhase::Gone);
+}
+
+#[test]
+fn a_preview_sounds_next_to_a_playing_project_and_while_the_project_is_stopped() {
+    let (mut with, mut with_pump) = rig(plan_one());
+    let (mut reference, mut reference_pump) = rig(plan_one());
+    with.play().unwrap();
+    reference.play().unwrap();
+    with.preview_start(1, level(0.25, 6_000)).unwrap();
+    let mixed = render(&mut with_pump, 6_000);
+    let alone = render(&mut reference_pump, 6_000);
+    for (index, (m, a)) in mixed.iter().zip(&alone).enumerate() {
+        let frame = index / 2;
+        if (RAMP..=6_000 - RAMP).contains(&frame) {
+            assert_eq!(*m, (a + 0.25_f32).clamp(-1.0, 1.0), "sample {index}");
+        }
+    }
+    assert!(alone.iter().any(|sample| sample.abs() > 0.05));
+
+    let (mut stopped, mut stopped_pump) = rig(plan_one());
+    stopped.preview_start(1, level(0.25, 3_000)).unwrap();
+    let out = render(&mut stopped_pump, 2_000);
+    assert!(out[2 * RAMP..2 * 2_000].iter().all(|x| *x == 0.25));
+    assert!(!stopped.telemetry().is_playing());
+}
+
+#[test]
+fn the_project_meters_the_clip_count_and_the_clock_do_not_see_the_preview() {
+    let (mut with, mut with_pump) = rig(plan_one());
+    let (mut reference, mut reference_pump) = rig(plan_one());
+    with.play().unwrap();
+    reference.play().unwrap();
+    with.preview_start(1, level(1.0, 6_000)).unwrap();
+    let script = [Callback::frames(2_000), Callback::frames(4_000)];
+    let mixed = render_all(&mut with_pump, 2, &script, 9.0_f32);
+    render_all(&mut reference_pump, 2, &script, 9.0_f32);
+    assert!(mixed.iter().all(|sample| sample.abs() <= 1.0));
+    let (a, b) = (with.telemetry(), reference.telemetry());
+    assert_eq!(a.clipped(), b.clipped());
+    assert_eq!(a.take_peaks(), b.take_peaks());
+    assert_eq!(a.position(), b.position());
+    assert_eq!(a.callbacks(), b.callbacks());
+    assert_eq!(a.frames(), b.frames());
+    assert_eq!(a.output_anchor(), b.output_anchor());
+    assert_eq!(with.bus_peaks(), reference.bus_peaks());
+}
+
+fn staged_meters_ignore_the_preview<T: DeviceSample + PartialEq + std::fmt::Debug>(
+    format: DeviceFormat,
+    channels: u16,
+    poison: T,
+) {
+    let (mut with, mut with_pump) = rig_with(plan_one(), format, channels);
+    let (mut reference, mut reference_pump) = rig_with(plan_one(), format, channels);
+    with.play().unwrap();
+    reference.play().unwrap();
+    with.preview_start(1, level(1.0, 6_000)).unwrap();
+    let script = [Callback::frames(2_000), Callback::frames(4_000)];
+    let channels = usize::from(channels);
+    let mixed = render_all(&mut with_pump, channels, &script, poison);
+    let alone = render_all(&mut reference_pump, channels, &script, poison);
+    assert_ne!(mixed, alone, "the preview is audible");
+    let (a, b) = (with.telemetry(), reference.telemetry());
+    assert_eq!(a.clipped(), b.clipped());
+    assert_eq!(a.take_peaks(), b.take_peaks());
+    assert_eq!(a.position(), b.position());
+    assert_eq!(a.callbacks(), b.callbacks());
+    assert_eq!(a.frames(), b.frames());
+    assert_eq!(a.output_anchor(), b.output_anchor());
+    assert_eq!(with.bus_peaks(), reference.bus_peaks());
+}
+
+#[test]
+fn the_staged_paths_mix_after_the_project_meters_and_clamp_too() {
+    staged_meters_ignore_the_preview(DeviceFormat::I16, 2, 7_i16);
+    staged_meters_ignore_the_preview(DeviceFormat::I16, 1, 7_i16);
+}
+
+#[test]
+fn a_refused_start_changes_nothing_about_what_sounds_and_leaves_its_id_free() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let pcm = level(0.5, 48_000);
+    for request in 1..=PREVIEW_IN_FLIGHT as u64 {
+        control.preview_start(request, Arc::clone(&pcm)).unwrap();
+    }
+    let refused = PREVIEW_IN_FLIGHT as u64 + 1;
+    assert_eq!(
+        control.preview_start(refused, Arc::clone(&pcm)),
+        Err(PreviewError::Busy)
+    );
+    let left = common::left(&render(&mut pump, 1_000));
+    assert!(left[RAMP..].iter().all(|x| *x == 0.5));
+    assert_eq!(
+        control.preview_phase(PREVIEW_IN_FLIGHT as u64),
+        PreviewPhase::Playing
+    );
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 1);
+    control.preview_start(refused, Arc::clone(&pcm)).unwrap();
+}
+
+#[test]
+fn a_muted_pump_stays_exactly_silent_while_the_preview_cursor_keeps_moving() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.set_muted(true);
+    control.preview_start(1, level(0.5, 2_000)).unwrap();
+    assert!(all_zero(&render(&mut pump, 3_000)));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    control.set_muted(false);
+    control.preview_start(2, level(0.5, 2_000)).unwrap();
+    let left = common::left(&render(&mut pump, 1_000));
+    assert!(left[RAMP..].iter().all(|x| *x == 0.5));
+}
+
+#[test]
+fn a_faulted_pump_never_takes_a_start_and_stays_silent() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    pump.render(&mut [0_i16; 8]);
+    assert_eq!(control.telemetry().state(), HostState::Faulted);
+    control.preview_start(1, level(0.5, 2_000)).unwrap();
+    assert!(all_zero(&render(&mut pump, 1_000)));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Queued);
+}
+
+#[test]
+fn the_preview_passes_through_the_device_format_and_channel_boundary() {
+    let steady = RAMP..2_000;
+
+    let (mut control, mut pump) = rig_with(RenderPlan::empty(), DeviceFormat::F32, 1);
+    control.preview_start(1, level(0.25, 3_000)).unwrap();
+    let mono = render_all(&mut pump, 1, &[Callback::frames(3_000)], 9.0_f32);
+    assert!(mono[steady.clone()].iter().all(|x| *x == 0.25));
+
+    let (mut control, mut pump) = rig_with(RenderPlan::empty(), DeviceFormat::F32, 6);
+    control.preview_start(1, level(0.25, 3_000)).unwrap();
+    let six = render_all(&mut pump, 6, &[Callback::frames(3_000)], 9.0_f32);
+    for frame in six.chunks_exact(6).skip(RAMP).take(1_500) {
+        assert_eq!(frame, [0.25, 0.25, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    let (mut control, mut pump) = rig_with(RenderPlan::empty(), DeviceFormat::I32, 2);
+    control.preview_start(1, level(0.25, 3_000)).unwrap();
+    let wide = render_all(&mut pump, 2, &[Callback::frames(3_000)], 7_i32);
+    assert!(wide[2 * RAMP..2 * 2_000]
+        .iter()
+        .all(|code| *code == 536_870_912));
+
+    let (mut control, mut pump) = rig_with(RenderPlan::empty(), DeviceFormat::I16, 2);
+    control.preview_start(1, level(0.25, 3_000)).unwrap();
+    let narrow = render_all(&mut pump, 2, &[Callback::frames(3_000)], 7_i16);
+    assert!(narrow[2 * RAMP..2 * 2_000]
+        .iter()
+        .all(|code| (i32::from(*code) - 8_192).abs() <= 1));
+}
+
+#[test]
+fn non_finite_samples_in_the_audio_sound_as_silence() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let mut samples = vec![0.5_f32; 2_000];
+    samples[1_000] = f32::NAN;
+    samples[1_001] = f32::INFINITY;
+    samples[1_002] = f32::NEG_INFINITY;
+    control.preview_start(1, common::mono(&samples)).unwrap();
+    let left = common::left(&render(&mut pump, 2_000));
+    assert!(left.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+    assert_eq!(left[999], 0.5);
+    assert_eq!(left[1_000..1_003], [0.0, 0.0, 0.0]);
+    assert_eq!(left[1_003], 0.5);
+}

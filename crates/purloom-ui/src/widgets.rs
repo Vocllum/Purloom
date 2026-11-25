@@ -309,6 +309,18 @@ impl Ui {
         self.icon_toggle(id, rect, icon, false)
     }
 
+    /// Like `icon_toggle`, but pressing it neither takes nor clears the keyboard focus.
+    pub fn icon_toggle_keeping_focus(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        icon: Icon,
+        on: bool,
+    ) -> Response {
+        self.keep_focus(id);
+        self.icon_toggle(id, rect, icon, on)
+    }
+
     pub fn icon_toggle(&mut self, id: WidgetId, rect: Rect, icon: Icon, on: bool) -> Response {
         let rect = tidy(rect);
         let interaction = self.interact(id, rect);

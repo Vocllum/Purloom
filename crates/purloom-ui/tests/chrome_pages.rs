@@ -8,10 +8,11 @@ use purloom_ui::theme::{
     BROWSER_WIDTH, INSPECTOR_WIDTH, MENU_STRIP_HEIGHT, MIN_PAGE_WIDTH, PAGES_HEIGHT, STATUS_HEIGHT,
 };
 use purloom_ui::views::{
-    shell_layout_for, ArrangementState, BrowserAction, BrowserRow, BrowserView, DetailTab,
-    DockAction, DockBody, DockView, InputView, InspectorPanelAction, InspectorPanelView, PageView,
-    PagesAction, PagesView, RowKind, SelectionView, ShellAction, ShellLayout, ShellParts,
-    ShellState, ShellView, StatusView, StripView, Tone, WaveLook,
+    browser_preview_rect, shell_layout_for, ArrangementState, BrowserAction, BrowserRow,
+    BrowserView, DetailTab, DockAction, DockBody, DockView, InputView, InspectorPanelAction,
+    InspectorPanelView, PageView, PagesAction, PagesView, PreviewButton, PreviewMark, RowKind,
+    SelectionView, ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StatusView,
+    StripView, Tone, WaveLook,
 };
 use purloom_ui::{Event, MenuItem};
 
@@ -34,6 +35,7 @@ fn rows() -> Vec<BrowserRow> {
         kind,
         warning: None,
         selected,
+        preview: None,
     };
     vec![
         row("Basic Synth", RowKind::Instrument, false),
@@ -528,6 +530,7 @@ fn the_browser_survives_empty_lists_long_names_and_a_narrow_window() {
             kind: RowKind::Audio,
             warning: (index % 3 == 0).then(|| long.clone()),
             selected: index == 5,
+            preview: None,
         })
         .collect();
     let over = shell.setup.layout().browser.center();
@@ -645,4 +648,130 @@ fn an_inspector_without_input_controls_offers_neither_refresh_nor_choices_but_st
         inspector_of(&shell.click(close)),
         vec![InspectorPanelAction::Close]
     );
+}
+
+fn preview_rows() -> Vec<BrowserRow> {
+    let row = |name: &str, kind, preview| BrowserRow {
+        name: name.to_owned(),
+        detail: "Project audio".to_owned(),
+        kind,
+        warning: None,
+        selected: false,
+        preview,
+    };
+    vec![
+        row("Basic Synth", RowKind::Instrument, None),
+        row(
+            "kick.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Idle, 10)),
+        ),
+        row(
+            "snare.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Loading, 20)),
+        ),
+        row(
+            "hat.wav",
+            RowKind::Audio,
+            Some(button(PreviewMark::Playing, 30)),
+        ),
+    ]
+}
+
+fn button(mark: PreviewMark, bind: u64) -> PreviewButton {
+    PreviewButton { mark, bind }
+}
+
+fn held_until_released(
+    shell: &mut Shell,
+    at: Point,
+    meanwhile: impl FnOnce(&mut Shell),
+) -> Vec<BrowserAction> {
+    let modifiers = purloom_ui::Modifiers::default();
+    shell.draw(&[Event::PointerMoved(at)]);
+    let mut actions = shell.draw(&[Event::PointerPressed { at, modifiers }]);
+    meanwhile(shell);
+    actions.extend(shell.draw(&[]));
+    actions.extend(shell.draw(&[Event::PointerReleased { at }]));
+    actions.extend(shell.draw(&[]));
+    browser_of(&actions)
+}
+
+#[test]
+fn a_preview_button_asks_for_preview_or_stop_and_never_picks_its_row() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let mut press = |index: usize| {
+        let button = browser_preview_rect(panel, index, 0.0).center();
+        browser_of(&shell.click(button))
+    };
+    assert_eq!(press(1), vec![BrowserAction::Preview(1)]);
+    assert_eq!(press(2), vec![BrowserAction::StopPreview]);
+    assert_eq!(press(3), vec![BrowserAction::StopPreview]);
+    assert_eq!(press(0), vec![BrowserAction::Pick(0)]);
+}
+
+#[test]
+fn a_preview_button_press_leaves_the_search_field_focused() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let layout = shell.setup.layout();
+    let (body, _) = browser_geometry(&layout);
+    let field = at(body.x + 40.0, body.y + 18.0 + 8.0 + 14.0);
+    assert!(browser_of(&shell.click(field)).is_empty());
+
+    let button = browser_preview_rect(layout.browser, 1, 0.0).center();
+    assert_eq!(
+        browser_of(&shell.click(button)),
+        vec![BrowserAction::Preview(1)]
+    );
+    let typed = browser_of(&shell.draw(&[Event::Text("k".to_owned())]));
+    assert_eq!(typed, vec![BrowserAction::Query("k".to_owned())]);
+}
+
+#[test]
+fn a_press_still_counts_when_nothing_changed_under_the_pointer() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 1, 0.0).center();
+    let held = held_until_released(&mut shell, at, |_| {});
+    assert_eq!(held, vec![BrowserAction::Preview(1)]);
+}
+
+#[test]
+fn a_held_stop_does_nothing_when_its_sample_ends_before_the_release() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 3, 0.0).center();
+    let held = held_until_released(&mut shell, at, |shell| {
+        shell.setup.rows[3].preview = Some(button(PreviewMark::Idle, 31));
+    });
+    assert!(held.is_empty(), "{held:?}");
+}
+
+#[test]
+fn a_held_press_does_nothing_when_another_sample_takes_the_row_before_the_release() {
+    let mut shell = Shell::new(Setup {
+        rows: preview_rows(),
+        ..Setup::all()
+    });
+    let panel = shell.setup.layout().browser;
+    let at = browser_preview_rect(panel, 1, 0.0).center();
+    let held = held_until_released(&mut shell, at, |shell| {
+        shell.setup.rows[1].name = "other.wav".to_owned();
+        shell.setup.rows[1].preview = Some(button(PreviewMark::Idle, 11));
+    });
+    assert!(held.is_empty(), "{held:?}");
 }

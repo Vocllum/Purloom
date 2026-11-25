@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 use purloom_engine::{Clock, EngineError, Preference, MAX_PLAN_FRAMES};
 
@@ -12,17 +13,18 @@ use super::time_map::TimeMap;
 use super::transport::{clamp_tick, Step, Wanted};
 use super::{
     banner, LaunchTiming, LauncherAction, LauncherSource, LauncherState, PlaybackPort,
-    PlaybackState, PlaybackStatus,
+    PlaybackState, PlaybackStatus, PreviewPhase,
 };
 use crate::audio::{
-    lock, Backend, CompileFn, DeviceSelector, MidiRouting, Reported, Session, SessionCounters,
-    SessionInputs, SessionStatus, TableConfig,
+    lock, Backend, CompileFn, DeviceSelector, MidiRouting, PreviewOutput, Reported, Session,
+    SessionCounters, SessionInputs, SessionStatus, TableConfig,
 };
 use crate::midi_inputs::MidiBackend;
 
 const DEFAULT_THROTTLE_NS: u64 = 50_000_000;
 const RESTART_INTERVAL_NS: u64 = 1_000_000_000;
 const LAUNCH_QUEUE_LIMIT: usize = 64;
+const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
 
 pub type BackendFactory = Box<dyn FnMut() -> Result<Box<dyn Backend>, String>>;
 pub type SourceFactory = Box<dyn FnMut(Published, Reported) -> CompileFn>;
@@ -564,5 +566,36 @@ impl PlaybackPort for LivePlayback {
         } else {
             routing
         }
+    }
+
+    fn preview_output(&mut self) -> Result<PreviewOutput, String> {
+        match self.session.as_ref() {
+            Some(session) => session.preview_output(),
+            None => Err(NO_OUTPUT.to_owned()),
+        }
+    }
+
+    fn preview_start(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        pcm: Arc<Pcm>,
+    ) -> Result<(), String> {
+        match self.session.as_mut() {
+            Some(session) => session.preview_start(request, output, pcm),
+            None => Err(NO_OUTPUT.to_owned()),
+        }
+    }
+
+    fn preview_stop(&mut self, request: u64) {
+        if let Some(session) = self.session.as_mut() {
+            session.preview_stop(request);
+        }
+    }
+
+    fn preview_phase(&mut self, request: u64) -> PreviewPhase {
+        self.session
+            .as_ref()
+            .map_or(PreviewPhase::Gone, |session| session.preview_phase(request))
     }
 }

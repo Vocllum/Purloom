@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
+use crate::preview::{Preview, PreviewReceiver};
 use crate::transport::{Declick, TransportReceiver};
 use crate::{Clock, EngineError, Processor, Telemetry};
 
@@ -169,6 +170,7 @@ pub struct Pump {
     previous: Option<(u64, u64)>,
     faulted: bool,
     midi: Option<MidiIntake>,
+    preview: Option<Preview>,
 }
 
 impl Pump {
@@ -201,12 +203,19 @@ impl Pump {
             previous: None,
             faulted: false,
             midi: None,
+            preview: None,
         })
     }
 
     /// Takes the consumer ends made together with this pump's clock and telemetry by `MidiPorts::new`.
     pub fn with_midi(mut self, consumers: MidiConsumers) -> Self {
         self.midi = Some(MidiIntake::new(consumers));
+        self
+    }
+
+    /// Mixes the preview voice into the output after the project's de-click and meters.
+    pub fn with_preview(mut self, receiver: PreviewReceiver) -> Self {
+        self.preview = Some(Preview::new(receiver, self.sample_rate));
         self
     }
 
@@ -293,6 +302,9 @@ impl Pump {
         self.declick.drain(&mut self.processor, &self.telemetry);
         self.processor.apply_commands();
         self.processor.clear_bus_peaks();
+        if let Some(preview) = self.preview.as_mut() {
+            preview.begin();
+        }
         let exit = if self.channels == 2 {
             match T::as_f32_mut(out) {
                 Some(samples) => self.render_direct(samples),
@@ -318,7 +330,11 @@ impl Pump {
         let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
         self.declick
             .process(&mut self.processor, body, events, &self.telemetry);
-        clamp_stereo(body)
+        let exit = clamp_stereo(body);
+        if let Some(preview) = self.preview.as_mut() {
+            preview.mix(body);
+        }
+        exit
     }
 
     fn render_staged<T: DeviceSample>(&mut self, out: &mut [T]) -> Exit {
@@ -337,6 +353,9 @@ impl Pump {
             self.declick
                 .process(&mut self.processor, stage, batch, &self.telemetry);
             exit.merge(clamp_stereo(stage));
+            if let Some(preview) = self.preview.as_mut() {
+                preview.mix(stage);
+            }
             convert(
                 stage,
                 &mut body[done * channels..(done + piece) * channels],

@@ -21,7 +21,10 @@ use crate::views::{
 };
 use crate::{Align, Ui};
 
-pub use browser::{BrowserAction, BrowserRow, BrowserState, BrowserView, RowKind};
+pub use browser::{
+    browser_preview_rect, BrowserAction, BrowserRow, BrowserState, BrowserView, PreviewButton,
+    PreviewMark, RowKind,
+};
 pub use dock::{dock_body, DockAction, DockBody, DockView};
 pub use inspector::{
     InputView, InspectorPanelAction, InspectorPanelState, InspectorPanelView, SelectionView,

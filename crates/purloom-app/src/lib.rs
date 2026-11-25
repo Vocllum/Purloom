@@ -33,9 +33,9 @@ pub use audio::{
     devices_command, driver_bits, enumerate_output_devices, format_listing, lend, open_stream,
     tick_position, write_listing, Backend, BackendError, BackendEvent, Built, Claim, CompileFn,
     DeviceListing, DeviceReport, DeviceSelector, EventSink, InputBackend, Lent, MidiRouting,
-    PositionFn, Running, RunningStream, SelectorError, Session, SessionCounters, SessionInputs,
-    SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS, NOT_BUILT_MESSAGE,
-    NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
+    PositionFn, PreviewOutput, Running, RunningStream, SelectorError, Session, SessionCounters,
+    SessionInputs, SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS,
+    NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
 };
 pub use chain_state::apply_chain_action;
 pub use compile::compile;
@@ -61,8 +61,8 @@ pub use play::{
 pub use playback::{
     banner, compile_published, live_compile, stop_play_start, stored_value, BackendFactory,
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, LiveConfig, LivePlayback,
-    LiveStats, MidiFactory, PlaybackClock, PlaybackPort, PlaybackState, PlaybackStatus, Published,
-    Reported, SourceFactory, Step, TimeMap, Wanted,
+    LiveStats, MidiFactory, PlaybackClock, PlaybackPort, PlaybackState, PlaybackStatus,
+    PreviewPhase, Published, Reported, SourceFactory, Step, TimeMap, Wanted,
 };
 pub use sample::{
     sample_project_command, write_sample_project, SampleError, SampleReport, SAMPLE_PROJECT_USAGE,

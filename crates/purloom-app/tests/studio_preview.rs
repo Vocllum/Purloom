@@ -1,0 +1,735 @@
+mod lifecycle_support;
+mod playback_sim;
+mod studio_e2e_support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use lifecycle_support::Temp;
+use purloom_app::lifecycle::{create_project, Choice, Generation};
+use purloom_app::studio::{
+    PreviewLoad, PreviewRead, PreviewState, Request, Services, Studio, StudioEvent,
+};
+use purloom_app::{Applied, BackendEvent, ExportRequest, PlaybackState};
+use purloom_audio_io::{AssetStore, OutputFormat, Pcm, DEFAULT_BUDGET_BYTES};
+use purloom_core::{AssetId, Command, Project, Tick, TrackId};
+use purloom_engine::ExportRate;
+use studio_e2e_support::device::{factory, Devices, MS};
+use studio_e2e_support::{notices, tone, Session};
+
+const RATE: u32 = 48_000;
+const RAMP: usize = 480;
+const SECOND: u64 = 1_000 * MS;
+const OUTPUT_CHANGED: &str =
+    "The audio output changed while the file was loading. Press Preview to try again.";
+const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
+
+fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
+    let temp = Temp::new(name);
+    let devices = Devices::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&wakes);
+    let mut services = Services::headless();
+    services.wake = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    if attached {
+        services.playback = Some(factory(RATE, &devices));
+    }
+    services.preview = load;
+    Session {
+        studio: Studio::empty(services),
+        devices,
+        wakes,
+        temp,
+        now: 0.0,
+        trail: Vec::new(),
+    }
+}
+
+fn song_in(mut session: Session, files: &[(&str, usize)]) -> Session {
+    let folder = session.path("song");
+    let created = session.studio.request(Request::New { folder });
+    assert_eq!(created, Applied::default());
+    let incoming = session.path("incoming");
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .enumerate()
+        .map(|(seed, (file, frames))| tone(&incoming.join(file), *frames, RATE, seed as u64 + 1))
+        .collect();
+    let generation = session.studio.generation();
+    let imported = session.studio.import_project_audio(generation, paths);
+    assert_eq!(imported, Applied::default());
+    session.idle();
+    if session.devices.count() > 0 {
+        session.settle();
+    }
+    session.events();
+    session
+}
+
+fn song(name: &str, load: Option<PreviewLoad>, files: &[(&str, usize)]) -> Session {
+    song_in(session(name, load, true), files)
+}
+
+fn asset(session: &Session, name: &str) -> AssetId {
+    let assets = session.studio.project().assets();
+    let found = assets.values().find(|asset| asset.rel_path.ends_with(name));
+    found.map(|asset| asset.id).expect("an imported asset")
+}
+
+fn play(session: &mut Session, asset: AssetId) {
+    assert_eq!(session.studio.preview_asset(asset), Applied::default());
+    session.until("the preview plays", |studio| {
+        studio.preview() == Some((asset, PreviewState::Playing))
+    });
+}
+
+fn decoded(session: &Session, asset: AssetId) -> Arc<Pcm> {
+    let folder = session.studio.folder().unwrap().to_path_buf();
+    let record = session
+        .studio
+        .project()
+        .assets()
+        .get(&asset)
+        .unwrap()
+        .clone();
+    AssetStore::new(folder, DEFAULT_BUDGET_BYTES)
+        .ensure(&record, RATE)
+        .unwrap()
+}
+
+fn quiet_about_previews(events: &[StudioEvent]) -> bool {
+    let texts = notices(events);
+    texts
+        .iter()
+        .all(|text| !text.to_lowercase().contains("preview"))
+}
+
+fn silent(samples: &[f32]) -> bool {
+    samples.iter().all(|sample| sample.to_bits() == 0)
+}
+
+fn tree(root: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                found.push((entry.path(), meta.len(), meta.modified().unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+struct Before {
+    project: Project,
+    undo: usize,
+    dirty: bool,
+    edits: u64,
+    generation: Generation,
+    files: Vec<(PathBuf, u64, SystemTime)>,
+}
+
+impl Before {
+    fn of(session: &Session) -> Self {
+        let studio = &session.studio;
+        Self {
+            project: studio.project().snapshot(),
+            undo: studio.history().undo_len(),
+            dirty: studio.is_dirty(),
+            edits: studio.edits(),
+            generation: studio.generation(),
+            files: tree(studio.folder().unwrap()),
+        }
+    }
+
+    fn assert_unchanged(&self, session: &Session) {
+        let studio = &session.studio;
+        assert_eq!(&self.project, studio.project());
+        assert_eq!(self.undo, studio.history().undo_len());
+        assert_eq!(self.dirty, studio.is_dirty());
+        assert_eq!(self.edits, studio.edits());
+        assert_eq!(self.generation, studio.generation());
+        assert_eq!(self.files, tree(studio.folder().unwrap()));
+    }
+}
+
+struct Gate {
+    release: mpsc::Sender<()>,
+    log: Arc<Mutex<Vec<AssetId>>>,
+}
+
+impl Gate {
+    fn seen(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+
+    fn open(&self) {
+        self.release.send(()).unwrap();
+    }
+}
+
+fn gated() -> (PreviewLoad, Gate) {
+    let (release, shut) = mpsc::channel::<()>();
+    let log: Arc<Mutex<Vec<AssetId>>> = Arc::default();
+    let seen = Arc::clone(&log);
+    let load: PreviewLoad = Box::new(move |read: &PreviewRead| {
+        seen.lock().unwrap().push(read.asset.id);
+        shut.recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "the test gate stayed shut".to_owned())?;
+        Ok(Arc::new(
+            Pcm::new(1, vec![0.5_f32; 20_000].into_boxed_slice()).unwrap(),
+        ))
+    });
+    (load, Gate { release, log })
+}
+
+#[test]
+fn a_project_sample_previews_through_the_open_device_and_changes_nothing() {
+    let mut session = song("preview-plain", None, &[("kick.wav", 96_000)]);
+    let kick = asset(&session, "kick.wav");
+    let before = Before::of(&session);
+
+    assert_eq!(session.studio.preview(), None);
+    assert_eq!(session.studio.preview_asset(kick), Applied::default());
+    assert_eq!(
+        session.studio.preview(),
+        Some((kick, PreviewState::Loading))
+    );
+    session.until("the preview plays", |studio| {
+        studio.preview() == Some((kick, PreviewState::Playing))
+    });
+    let wanted = decoded(&session, kick);
+    let out = session.device().render(4_800);
+    for frame in RAMP..4_800 {
+        assert_eq!(out[2 * frame], wanted.samples[frame], "left {frame}");
+        assert_eq!(out[2 * frame + 1], wanted.samples[frame], "right {frame}");
+    }
+    assert!(out[..2 * RAMP].iter().any(|sample| *sample != 0.0));
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    let fade = session.device().render(2_000);
+    assert_eq!(fade[0], wanted.samples[4_800]);
+    assert!(silent(&fade[2 * RAMP..]));
+
+    before.assert_unchanged(&session);
+    assert!(notices(&session.events()).is_empty());
+}
+
+#[test]
+fn a_second_preview_replaces_the_first_after_a_ramp() {
+    let mut session = song(
+        "preview-replace",
+        None,
+        &[("one.wav", 96_000), ("two.wav", 96_000)],
+    );
+    let (one, two) = (asset(&session, "one.wav"), asset(&session, "two.wav"));
+    play(&mut session, one);
+    let first = decoded(&session, one);
+    let second = decoded(&session, two);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * 1_999], first.samples[1_999]);
+
+    play(&mut session, two);
+    let out = session.device().render(4_800);
+    assert_eq!(out[0], first.samples[2_000]);
+    for frame in 2 * RAMP..4_800 {
+        assert_eq!(out[2 * frame], second.samples[frame - RAMP], "left {frame}");
+    }
+}
+
+#[test]
+fn stop_while_the_file_is_still_loading_drops_the_late_result_and_nothing_sounds() {
+    let (load, gate) = gated();
+    let mut session = song("preview-stop-loading", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+    assert!(notices(&session.events()).is_empty());
+}
+
+#[test]
+fn of_three_quick_requests_the_reader_takes_the_first_and_the_newest_only() {
+    let (load, gate) = gated();
+    let mut session = song(
+        "preview-coalesce",
+        Some(load),
+        &[("a.wav", 4_800), ("b.wav", 4_800), ("c.wav", 4_800)],
+    );
+    let (a, b, c) = (
+        asset(&session, "a.wav"),
+        asset(&session, "b.wav"),
+        asset(&session, "c.wav"),
+    );
+    assert_eq!(session.studio.preview_asset(a), Applied::default());
+    session.until("the reader holds a", |_| gate.seen() == 1);
+    assert_eq!(session.studio.preview_asset(b), Applied::default());
+    assert_eq!(session.studio.preview_asset(c), Applied::default());
+    assert_eq!(session.studio.preview(), Some((c, PreviewState::Loading)));
+
+    gate.open();
+    session.until("the reader moves on to c", |_| gate.seen() == 2);
+    assert_eq!(session.studio.preview(), Some((c, PreviewState::Loading)));
+    gate.open();
+    session.until("c plays", |studio| {
+        studio.preview() == Some((c, PreviewState::Playing))
+    });
+    assert_eq!(*gate.log.lock().unwrap(), [a, c]);
+}
+
+#[test]
+fn a_preview_that_ends_by_itself_leaves_the_studio_at_rest() {
+    let mut session = song("preview-eof", None, &[("blip.wav", 4_800)]);
+    let blip = asset(&session, "blip.wav");
+    for _ in 0..30 {
+        session.poll();
+    }
+    let idle = session.poll();
+    assert!(!idle.wants_frame && idle.wake_at.is_none());
+
+    play(&mut session, blip);
+    let during = session.poll();
+    assert!(during.wake_at.is_some() && !during.wants_frame);
+    session.device().render(6_000);
+    session.until("the preview ends", |studio| studio.preview().is_none());
+    assert!(notices(&session.events()).is_empty());
+    let after = session.poll();
+    assert_eq!(
+        (after.wants_frame, after.wake_at),
+        (idle.wants_frame, idle.wake_at)
+    );
+}
+
+#[test]
+fn a_cancelled_open_keeps_the_preview_but_a_real_one_ends_it() {
+    let mut session = song("preview-open", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    let other = session.path("other");
+    create_project(&other).unwrap();
+    session.studio.commit(Command::AddTrack {
+        name: "Dirty".to_owned(),
+    });
+    play(&mut session, long);
+    let generation = session.studio.generation();
+
+    session.studio.request(Request::Open {
+        folder: other.clone(),
+    });
+    assert!(session.studio.question().is_some());
+    session.studio.answer(Choice::Cancel);
+    assert_eq!(session.studio.question(), None);
+    assert_eq!(session.studio.generation(), generation);
+    assert_eq!(
+        session.studio.preview(),
+        Some((long, PreviewState::Playing))
+    );
+    assert!(session
+        .device()
+        .render(1_000)
+        .iter()
+        .any(|sample| *sample != 0.0));
+
+    session.studio.request(Request::Open { folder: other });
+    session.studio.answer(Choice::Discard);
+    session.until("the other project opens", |studio| {
+        studio.generation() != generation
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert_eq!(session.devices.count(), 2);
+    session.settle();
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn an_accepted_exit_ends_the_preview() {
+    let mut session = song("preview-exit", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    session.studio.commit(Command::AddTrack {
+        name: "Dirty".to_owned(),
+    });
+    play(&mut session, long);
+    session.studio.request(Request::Close);
+    assert!(session.studio.question().is_some());
+    assert_eq!(
+        session.studio.preview(),
+        Some((long, PreviewState::Playing))
+    );
+    session.studio.answer(Choice::Discard);
+    assert_eq!(session.studio.preview(), None);
+    session.until_exit();
+}
+
+#[test]
+fn a_rebuilt_device_session_ends_the_preview_and_the_recovery_never_replays_it() {
+    let mut session = song("preview-rebuild", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    session.device().render(1_000);
+
+    session.device().sim.emit(BackendEvent::Rebuild);
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    session.device().advance(SECOND);
+    session.until_audio("the stream reopens", |status| {
+        status.state == PlaybackState::Running && !status.compiling
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+    assert_eq!(session.status().rate, Some(RATE));
+}
+
+#[test]
+fn a_device_that_changed_rate_while_the_file_loads_cancels_the_preview_at_once() {
+    let (load, gate) = gated();
+    let mut session = song("preview-rate", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    session.events();
+
+    let device = session.device();
+    device.sim.set_rate(44_100);
+    device.sim.emit(BackendEvent::Rerouted);
+    session.until("the preview is cancelled", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
+
+    session.until_audio("the stream reopens at the new rate", |status| {
+        status.state == PlaybackState::Running && status.rate == Some(44_100) && !status.compiling
+    });
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn a_device_rebuild_while_the_file_loads_cancels_the_preview_and_the_late_file_never_plays() {
+    let (load, gate) = gated();
+    let mut session = song("preview-rebuild-load", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    session.events();
+
+    let device = session.device();
+    device.sim.emit(BackendEvent::Rebuild);
+    session.until("the preview is cancelled", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
+
+    device.advance(SECOND);
+    session.until_audio("the stream reopens", |status| {
+        status.state == PlaybackState::Running && !status.compiling
+    });
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn a_reroute_to_the_same_rate_ends_a_sounding_preview_and_it_does_not_come_back() {
+    let mut session = song("preview-reroute-play", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    session.device().render(1_000);
+    session.events();
+
+    session.device().sim.emit(BackendEvent::Rerouted);
+    session.until("the preview ends", |studio| studio.preview().is_none());
+    assert_eq!(session.status().state, PlaybackState::Running);
+    session.device().render(1_000);
+    assert!(silent(&session.device().render(2_000)));
+    for _ in 0..5 {
+        session.poll();
+    }
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_reroute_to_the_same_rate_while_the_file_loads_cancels_the_preview_with_a_notice() {
+    let (load, gate) = gated();
+    let mut session = song("preview-reroute-load", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    session.events();
+
+    session.device().sim.emit(BackendEvent::Rerouted);
+    session.until("the preview is cancelled", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
+
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn restarting_the_audio_output_returns_the_preview_to_idle_and_never_replays_it() {
+    let mut session = song("preview-restart", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    session.studio.restart_audio();
+    assert_eq!(session.studio.preview(), None);
+
+    let device = session.device();
+    device.advance(SECOND);
+    session.until("the output reopens", |_| device.sim.opens().len() == 2);
+    session.until_audio("the new stream runs", |status| {
+        status.state == PlaybackState::Running && !status.compiling
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn the_project_changing_while_the_file_loads_drops_the_late_result_quietly() {
+    let (load, gate) = gated();
+    let mut session = song("preview-undo", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    assert!(session.studio.undo().changed);
+    assert!(session.studio.project().assets().is_empty());
+    gate.open();
+    session.until("the late result is refused", |studio| {
+        studio.preview().is_none()
+    });
+    assert!(notices(&session.events()).is_empty());
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn a_preview_says_why_it_cannot_start() {
+    let mut loose = song_in(
+        session("preview-unattached", None, false),
+        &[("a.wav", 4_800)],
+    );
+    let a = asset(&loose, "a.wav");
+    assert_eq!(loose.studio.preview_asset(a), Applied::default());
+    assert_eq!(loose.studio.preview(), None);
+    let events = loose.events();
+    assert_eq!(notices(&events), [NO_OUTPUT], "{events:?}");
+
+    let mut session = song("preview-refusals", None, &[("a.wav", 4_800)]);
+    let a = asset(&session, "a.wav");
+    assert_eq!(
+        session.studio.preview_asset(AssetId(9_999)),
+        Applied::default()
+    );
+    let events = session.events();
+    assert_eq!(
+        notices(&events),
+        ["That audio file is no longer in the project."],
+        "{events:?}"
+    );
+
+    session.device().sim.render_wrong_sample_type();
+    session.until_audio("the stream faults", |status| {
+        status.state == PlaybackState::Faulted
+    });
+    session.events();
+    assert_eq!(session.studio.preview_asset(a), Applied::default());
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    assert_eq!(
+        notices(&events),
+        ["The audio output stopped working and stays silent. Restart the app to hear previews."],
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_missing_or_changed_file_is_reported_by_name_and_nothing_sounds() {
+    let mut session = song(
+        "preview-files",
+        None,
+        &[("gone.wav", 4_800), ("edited.wav", 4_800)],
+    );
+    let (gone, edited) = (asset(&session, "gone.wav"), asset(&session, "edited.wav"));
+    let folder = session.studio.folder().unwrap().to_path_buf();
+    let path_of = |session: &Session, id: AssetId| {
+        let record = session.studio.project().assets().get(&id).unwrap();
+        folder.join(&record.rel_path)
+    };
+    fs::remove_file(path_of(&session, gone)).unwrap();
+    fs::write(
+        path_of(&session, edited),
+        b"not the audio that was imported",
+    )
+    .unwrap();
+
+    assert_eq!(session.studio.preview_asset(gone), Applied::default());
+    session.until("the missing file fails", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(session.studio.preview_asset(edited), Applied::default());
+    session.until("the changed file fails", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    let texts = notices(&events);
+    assert!(
+        texts.contains(
+            &"Cannot preview gone.wav: the audio file is missing. Import it again to hear it."
+        ),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(
+            &"Cannot preview edited.wav: the audio file has changed since it was imported. Import it again to hear the new version."
+        ),
+        "{texts:?}"
+    );
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
+fn a_preview_never_dirties_the_project_and_closing_does_not_ask_to_save() {
+    let mut session = song(
+        "preview-clean",
+        None,
+        &[("blip.wav", 4_800), ("long.wav", 96_000)],
+    );
+    assert_eq!(session.studio.request(Request::Save), Applied::default());
+    session.until("the save lands", |studio| {
+        !studio.jobs().saving && !studio.is_dirty()
+    });
+    session.events();
+    let (blip, long) = (asset(&session, "blip.wav"), asset(&session, "long.wav"));
+    let before = Before::of(&session);
+
+    assert_eq!(session.studio.preview_asset(blip), Applied::default());
+    assert!(!session.studio.is_dirty());
+    session.until("blip plays", |studio| {
+        studio.preview() == Some((blip, PreviewState::Playing))
+    });
+    assert!(!session.studio.is_dirty());
+    session.device().render(6_000);
+    session.until("blip ends", |studio| studio.preview().is_none());
+    assert!(!session.studio.is_dirty());
+    play(&mut session, long);
+    session.studio.stop_preview();
+    assert!(!session.studio.is_dirty());
+    play(&mut session, long);
+    before.assert_unchanged(&session);
+
+    assert_eq!(session.studio.request(Request::Close), Applied::default());
+    assert_eq!(session.studio.question(), None);
+    assert_eq!(session.studio.preview(), None);
+    session.until_exit();
+    assert!(notices(&session.events()).is_empty());
+}
+
+fn export_request(output: PathBuf) -> ExportRequest {
+    ExportRequest {
+        output,
+        engine_rate: RATE,
+        rate: ExportRate::Hz(44_100),
+        format: OutputFormat::Pcm24,
+        dither: None,
+    }
+}
+
+fn export(session: &mut Session, name: &str) -> Vec<u8> {
+    let output = session.path(name);
+    let applied = session.studio.start_export(export_request(output.clone()));
+    assert_eq!(applied, Applied::default());
+    session.until("the export ends", |studio| {
+        studio.export_progress().is_none()
+    });
+    let events = session.events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StudioEvent::ExportFinished(_))),
+        "{events:?}"
+    );
+    fs::read(output).unwrap()
+}
+
+#[test]
+fn an_offline_export_is_the_same_with_and_without_a_preview_sounding() {
+    let mut session = song(
+        "preview-export",
+        None,
+        &[("loop.wav", 24_000), ("probe.wav", 96_000)],
+    );
+    let (looped, probe) = (asset(&session, "loop.wav"), asset(&session, "probe.wav"));
+    let track = Command::AddTrack {
+        name: "Loop".to_owned(),
+    };
+    let track = TrackId(session.studio.commit(track).changes.created[0]);
+    let clip = Command::AddClip {
+        track,
+        asset: looped,
+        start: Tick(0),
+        source_offset: 0,
+        source_frames: 24_000,
+    };
+    assert!(session.studio.commit(clip).changed);
+    session.settle();
+    session.events();
+
+    let quiet = export(&mut session, "quiet.wav");
+    play(&mut session, probe);
+    session.device().render(2_000);
+    let sounding = export(&mut session, "sounding.wav");
+    assert!(!quiet.is_empty());
+    assert!(quiet == sounding);
+    assert_eq!(
+        session.studio.preview(),
+        Some((probe, PreviewState::Playing))
+    );
+}

@@ -14,6 +14,7 @@ use crate::lifecycle::{
 impl Studio {
     pub(super) fn replace(&mut self, replacement: Replacement) {
         self.stop_export();
+        self.stop_preview();
         self.end_recording(RecordingError::TargetChanged);
         let (project, statuses, folder, notices) = match replacement {
             Replacement::Created { folder } => {

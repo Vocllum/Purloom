@@ -59,6 +59,10 @@ impl Audio {
         self.port.is_some()
     }
 
+    pub(super) fn port(&mut self) -> Option<&mut Box<dyn PlaybackPort>> {
+        self.port.as_mut()
+    }
+
     fn attach(&mut self, port: Box<dyn PlaybackPort>) {
         *self = Self {
             port: Some(port),
@@ -286,6 +290,7 @@ impl Studio {
             Some(RestartBlock::Detached) => return Applied::failed(&NOT_ATTACHED),
             None => {}
         }
+        self.stop_preview();
         if let Some(port) = self.audio.port.as_mut() {
             port.restart();
             self.audio.restart_polls = RESTART_POLLS;
@@ -299,6 +304,7 @@ impl Studio {
 
     pub fn poll(&mut self, now: f64) -> Polled {
         self.drain_worker();
+        self.poll_preview();
         self.poll_waveforms();
         self.poll_export();
         let due = now.is_finite()
@@ -308,6 +314,7 @@ impl Studio {
                 .is_none_or(|at| now < at || now >= at + POLL_INTERVAL - POLL_SLACK);
         if due {
             self.pull();
+            self.check_preview();
             self.poll_recording();
             self.audio.last_poll = Some(now);
         }
@@ -353,6 +360,7 @@ impl Studio {
             || self.audio.restart_polls > 0
             || restarting
             || routing == MidiRouting::Pending
+            || self.previewing()
         {
             Some(POLL_INTERVAL)
         } else if routing == MidiRouting::Routed {
