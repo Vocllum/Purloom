@@ -313,6 +313,24 @@ impl Automation {
                 self.point = None;
                 studio.remove_automation_point(id, found.tick)
             }
+            AutomationAction::ToggleHold { point, origin } => {
+                let id = chosen.lanes.first().copied();
+                let found = points
+                    .get(point)
+                    .filter(|found| found.tick.0 == origin && self.point == Some(origin));
+                let (Some(id), Some(found)) = (id, found) else {
+                    return Applied::default();
+                };
+                let shape = match found.shape {
+                    Shape::Linear => Shape::Hold,
+                    Shape::Hold => Shape::Linear,
+                };
+                studio.commit(Command::EditLane {
+                    id,
+                    remove: point..point + 1,
+                    insert: vec![LanePoint { shape, ..*found }],
+                })
+            }
             AutomationAction::Clear => {
                 let Some(id) = chosen.lanes.first().copied() else {
                     return Applied::default();
@@ -423,5 +441,120 @@ impl Automation {
         let id = chosen.lanes.first().copied()?;
         self.point = None;
         Some(studio.remove_automation_point(id, found))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use purloom_ui::timeline::{GridMode, SnapSettings};
+
+    use super::*;
+    use crate::studio::Services;
+
+    const ENV: Env = Env {
+        snap: SnapSettings {
+            enabled: false,
+            to_edges: false,
+        },
+        grid: GridMode::DEFAULT,
+        width: 800.0,
+        content: 20_000.0,
+    };
+
+    fn song(ticks: &[i64]) -> (Studio, Automation, TrackId, LaneId) {
+        let services = Services::headless();
+        let project = Project::new();
+        let mut studio =
+            Studio::from_project(project, BTreeMap::new(), PathBuf::from("hold"), services);
+        let add = Command::AddTrack {
+            name: "Track".to_owned(),
+        };
+        let track = TrackId(studio.commit(add).changes.created[0]);
+        let points = ticks
+            .iter()
+            .map(|tick| LanePoint {
+                tick: Tick(*tick),
+                value: 1.0,
+                shape: Shape::Linear,
+            })
+            .collect();
+        let target = Target::Gain(track);
+        assert!(studio.commit(Command::AddLane { target, points }).changed);
+        let lane = *studio.project().lanes().keys().next().expect("a lane");
+        let mut automation = Automation::new();
+        let row = studio
+            .automation_targets(track)
+            .iter()
+            .position(|entry| entry.target == Target::Gain(track))
+            .expect("a volume row");
+        automation.act(
+            &mut studio,
+            Some(track),
+            AutomationAction::Target(row),
+            &ENV,
+        );
+        (studio, automation, track, lane)
+    }
+
+    fn shapes(studio: &Studio, lane: LaneId) -> Vec<Shape> {
+        let found = studio.project().lane(lane).expect("the lane");
+        found.points().iter().map(|point| point.shape).collect()
+    }
+
+    fn toggle(
+        (studio, automation, track): (&mut Studio, &mut Automation, TrackId),
+        point: usize,
+        origin: i64,
+    ) -> Applied {
+        let action = AutomationAction::ToggleHold { point, origin };
+        automation.act(studio, Some(track), action, &ENV)
+    }
+
+    #[test]
+    fn toggling_the_selected_point_flips_its_shape_both_ways_and_keeps_it_selected() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200, 300]);
+        automation.point = Some(200);
+        let applied = toggle((&mut studio, &mut automation, track), 1, 200);
+        assert!(applied.changed, "{applied:?}");
+        assert_eq!(
+            shapes(&studio, lane),
+            [Shape::Linear, Shape::Hold, Shape::Linear]
+        );
+        assert_eq!(automation.point, Some(200));
+        assert!(toggle((&mut studio, &mut automation, track), 1, 200).changed);
+        assert_eq!(shapes(&studio, lane), [Shape::Linear; 3]);
+    }
+
+    #[test]
+    fn an_index_that_names_another_point_or_none_turns_nothing() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200, 300]);
+        automation.point = Some(200);
+        let steps = studio.history().undo_len();
+        for (point, origin) in [
+            (2, 200),
+            (0, 200),
+            (1, 300),
+            (3, 200),
+            (usize::MAX - 1, 200),
+        ] {
+            let applied = toggle((&mut studio, &mut automation, track), point, origin);
+            assert_eq!(applied, Applied::default(), "{point} {origin}");
+        }
+        assert_eq!(shapes(&studio, lane), [Shape::Linear; 3]);
+        assert_eq!(studio.history().undo_len(), steps);
+    }
+
+    #[test]
+    fn a_point_that_is_not_the_selected_one_turns_nothing() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200, 300]);
+        for selected in [None, Some(100), Some(300)] {
+            automation.point = selected;
+            let applied = toggle((&mut studio, &mut automation, track), 1, 200);
+            assert_eq!(applied, Applied::default(), "{selected:?}");
+        }
+        assert_eq!(shapes(&studio, lane), [Shape::Linear; 3]);
     }
 }

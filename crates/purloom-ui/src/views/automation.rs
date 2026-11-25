@@ -17,12 +17,15 @@ const CANVAS: WidgetId = AUTO.child(2);
 const HBAR: WidgetId = AUTO.child(3);
 const CLEAR: WidgetId = AUTO.child(4);
 const LIST_BAR: WidgetId = AUTO.child(5);
+const HOLD: WidgetId = AUTO.child(6);
 const TARGET: u64 = 1_000;
 
 const LIST_WIDTH: f32 = 224.0;
 pub const AUTOMATION_ROW: f32 = 26.0;
 const RULER_HEIGHT: f32 = 22.0;
 const BAR: f32 = 12.0;
+const HOLD_WIDTH: f32 = 64.0;
+const HOLD_MIN_WIDTH: f32 = 52.0;
 const POINT_RADIUS: f32 = 5.0;
 const PICK_RADIUS: f32 = 10.0;
 const MARGIN: f32 = 12.0;
@@ -85,6 +88,10 @@ pub enum AutomationAction {
         point: usize,
         origin: i64,
     },
+    ToggleHold {
+        point: usize,
+        origin: i64,
+    },
     Clear,
     Zoom {
         anchor_px: f32,
@@ -101,6 +108,7 @@ pub struct AutomationLayout {
     pub ruler: Rect,
     pub canvas: Rect,
     pub hbar: Rect,
+    pub hold: Rect,
     pub clear: Rect,
 }
 
@@ -143,11 +151,25 @@ pub fn automation_layout(rect: Rect) -> AutomationLayout {
         92.0_f32.min(ruler_row.width),
         RULER_HEIGHT,
     );
+    let hold_right = (clear.x - SPACE_1).max(ruler_row.x);
+    let room = hold_right - ruler_row.x;
+    let hold_width = if room < HOLD_MIN_WIDTH {
+        0.0
+    } else {
+        room.min(HOLD_WIDTH)
+    };
+    let hold = Rect::new(
+        hold_right - hold_width,
+        ruler_row.y,
+        hold_width,
+        RULER_HEIGHT,
+    );
     AutomationLayout {
         list,
         ruler: ruler_row,
         canvas,
         hbar: bar_row,
+        hold,
         clear,
     }
 }
@@ -521,6 +543,27 @@ impl Ui {
             actions.push(AutomationAction::ScrollTimeline {
                 left_ticks: f64::from(offset) / scale,
             });
+        }
+        let chosen = f
+            .view
+            .lane
+            .filter(|_| state.grab.is_none())
+            .and_then(|lane| {
+                let index = lane.points.iter().position(|point| point.selected)?;
+                let point = &lane.points[index];
+                (index + 1 < lane.points.len()).then_some((index, point.tick, point.hold))
+            });
+        if l.hold.width > 0.0 {
+            let toggled = match chosen {
+                Some((_, _, on)) => self.toggle(HOLD, l.hold, "Hold", on).clicked,
+                None => {
+                    self.action_button(HOLD, l.hold, "Hold", ButtonKind::Plain, false)
+                        .clicked
+                }
+            };
+            if let Some((point, origin, _)) = chosen.filter(|_| toggled) {
+                actions.push(AutomationAction::ToggleHold { point, origin });
+            }
         }
         let clear_enabled = f.view.lane.is_some_and(|lane| !lane.points.is_empty());
         if self
