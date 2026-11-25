@@ -24,8 +24,10 @@ use purloom_app::{
 };
 use purloom_core::{save_atomic, ChangeSet, LoopRange, Project, Tick};
 use purloom_engine::{Clock, ManualClock};
-use purloom_gfx::Point;
-use purloom_ui::theme::{MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, SPACE_3, TEXT_13};
+use purloom_gfx::{Command as Draw, Point, Rect, Scene as DrawScene};
+use purloom_ui::theme::{
+    MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, RADIUS_PANEL, SPACE_3, SURFACE_RAISED, TEXT_13,
+};
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 use record_rig::Rig;
 use studio_e2e_support::device::Devices;
@@ -34,7 +36,6 @@ use window_rig::{path_in, primary, Window, SIZE, WATCHDOG};
 const RATE: u32 = 48_000;
 const REASON: &str = "the sound card was unplugged";
 const NOT_RESTARTED: &str = "not restarted";
-const RESTART_TOP: f32 = 10.0 * MENU_ROW_HEIGHT + 4.0 * MENU_SEPARATOR_HEIGHT;
 
 type Calls = Rc<RefCell<Vec<&'static str>>>;
 
@@ -218,25 +219,96 @@ fn dead_window(tag: &str, how: Dead) -> (Window, Output) {
     (window, out)
 }
 
-fn view_menu(window: &mut Window) -> (Point, Point) {
+fn view_menu_title(window: &mut Window) -> Point {
     let strip = window.layout().strip;
     let mut left = strip.x;
     for title in ["File", "Edit", "Add"] {
         left += window.ui.text().layout(title, TEXT_13, None).width() + 2.0 * SPACE_3;
     }
     let cell = window.ui.text().layout("View", TEXT_13, None).width() + 2.0 * SPACE_3;
-    let title = Point::new(left + cell / 2.0, strip.y + strip.height / 2.0);
-    let row = Point::new(
-        title.x,
-        strip.bottom() + RESTART_TOP + MENU_ROW_HEIGHT / 2.0,
+    Point::new(left + cell / 2.0, strip.y + strip.height / 2.0)
+}
+
+fn view_menu_rows() -> impl Iterator<Item = (&'static str, bool)> {
+    let source = include_str!("../src/workbench/menus.rs");
+    let (_, block) = source
+        .split_once("const VIEW:")
+        .expect("const VIEW in menus.rs");
+    let (block, _) = block.split_once("];").expect("the end of const VIEW");
+    block.split("row(").skip(1).map(|text| {
+        let (_, text) = text.split_once('"').expect("a View menu row label");
+        let (label, tail) = text
+            .split_once('"')
+            .expect("the end of a View menu row label");
+        let tail = tail.trim_end_matches(|c: char| c == ',' || c == ')' || c.is_whitespace());
+        let rule = match tail.rsplit(|c: char| !c.is_alphabetic()).next() {
+            Some("true") => true,
+            Some("false") => false,
+            other => panic!("View menu row {label:?} has an invalid separator flag: {other:?}"),
+        };
+        (label, rule)
+    })
+}
+
+fn panels(scene: &DrawScene) -> impl Iterator<Item = Rect> + '_ {
+    scene.commands().iter().filter_map(|command| match command {
+        Draw::Rect {
+            rect,
+            radius,
+            color,
+        } if *color == SURFACE_RAISED && *radius == RADIUS_PANEL => Some(*rect),
+        _ => None,
+    })
+}
+
+fn restart_row(before: &DrawScene, opened: &DrawScene) -> Point {
+    let rows: Vec<_> = view_menu_rows().collect();
+    let restart = rows
+        .iter()
+        .position(|(label, _)| *label == "Restart Audio Output")
+        .expect("const VIEW in menus.rs must contain a Restart Audio Output row");
+    let height_before = |count: usize| {
+        let separators = rows[..count].iter().filter(|(_, rule)| *rule).count();
+        count as f32 * MENU_ROW_HEIGHT + separators as f32 * MENU_SEPARATOR_HEIGHT
+    };
+    let height = height_before(rows.len() - 1) + MENU_ROW_HEIGHT;
+    let before: Vec<_> = panels(before).collect();
+    let popup = panels(opened)
+        .find(|rect| !before.contains(rect))
+        .expect("the opened View menu must draw a new popup panel");
+    assert_eq!(
+        popup.height, height,
+        "drawn View menu height differs from const VIEW in menus.rs"
     );
-    (title, row)
+    Point::new(
+        popup.center().x,
+        popup.y + height_before(restart) + MENU_ROW_HEIGHT / 2.0,
+    )
+}
+
+fn click_events(at: Point) -> [Event; 2] {
+    [
+        Event::PointerPressed {
+            at,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at },
+    ]
+}
+
+fn scene_in(window: &mut Window, events: &[Event]) -> DrawScene {
+    window.now += FRAME;
+    window
+        .content
+        .frame(&mut window.ui, SIZE, window.scale, window.now, events)
 }
 
 fn open_view(window: &mut Window) -> Point {
-    let (title, row) = view_menu(window);
-    window.click(title);
-    row
+    let title = view_menu_title(window);
+    let before = scene_in(window, &[Event::PointerMoved(title)]);
+    let _ = scene_in(window, &click_events(title));
+    let opened = scene_in(window, &[]);
+    restart_row(&before, &opened)
 }
 
 fn click_restart(window: &mut Window) {
@@ -536,6 +608,7 @@ struct EventLoop {
     turns: usize,
     polls: Vec<Polled>,
     frames: Vec<Drawn>,
+    last_scene: Option<DrawScene>,
 }
 
 impl EventLoop {
@@ -555,6 +628,7 @@ impl EventLoop {
             turns: 0,
             polls: Vec::new(),
             frames: Vec::new(),
+            last_scene: None,
         }
     }
 
@@ -578,9 +652,11 @@ impl EventLoop {
         }
         let shown = chip(window);
         let events = std::mem::take(&mut self.queued);
-        let _ = window
-            .content
-            .frame(&mut window.ui, SIZE, 1.0, self.t, &events);
+        self.last_scene = Some(
+            window
+                .content
+                .frame(&mut window.ui, SIZE, 1.0, self.t, &events),
+        );
         window.now = self.t;
         self.dirty = false;
         self.frames.push(Drawn {
@@ -646,15 +722,13 @@ impl EventLoop {
         self.t = self.t.max(end);
     }
 
-    fn click(&mut self, window: &mut Window, at: Point) {
+    fn move_pointer(&mut self, window: &mut Window, at: Point) {
         self.input(window, vec![Event::PointerMoved(at)]);
         self.t += FRAME;
-        let modifiers = Modifiers::default();
-        let press = vec![
-            Event::PointerPressed { at, modifiers },
-            Event::PointerReleased { at },
-        ];
-        self.input(window, press);
+    }
+
+    fn press_pointer(&mut self, window: &mut Window, at: Point) {
+        self.input(window, click_events(at).into());
         self.t += FRAME;
     }
 
@@ -669,9 +743,14 @@ impl EventLoop {
     }
 
     fn restart_from_the_view_menu(&mut self, window: &mut Window) {
-        let (title, row) = view_menu(window);
-        self.click(window, title);
-        self.click(window, row);
+        let title = view_menu_title(window);
+        self.move_pointer(window, title);
+        let before = self.last_scene.take().expect("a frame before opening View");
+        self.press_pointer(window, title);
+        let opened = self.last_scene.as_ref().expect("a frame with View open");
+        let row = restart_row(&before, opened);
+        self.move_pointer(window, row);
+        self.press_pointer(window, row);
     }
 }
 
