@@ -175,6 +175,7 @@ pub struct Workbench {
     hovering: usize,
     opening: Option<String>,
     noted_until: Option<f64>,
+    shown_chip: Option<(String, Tone)>,
     touched: u64,
     now: f64,
     last: Option<FrameOutput>,
@@ -298,6 +299,7 @@ impl Workbench {
             hovering: 0,
             opening: None,
             noted_until: None,
+            shown_chip: None,
             touched: 0,
             now: 0.0,
             last: None,
@@ -678,7 +680,15 @@ impl Workbench {
             || self.hovering > 0
             || !self.backlog.is_empty()
             || self.noted_until.is_some_and(|until| self.now >= until)
+            || self.chip_owed()
             || self.studio.jobs().opening
+    }
+
+    fn chip_owed(&self) -> bool {
+        match (&self.shown_chip, self.audio_text()) {
+            (Some(shown), Some(now)) => *shown != now,
+            _ => false,
+        }
     }
 
     fn mixer_visible(&self) -> bool {
@@ -1790,7 +1800,6 @@ impl Workbench {
         }
         self.feed_track_meters();
         let output = self.paint(ui, area, dock_clip, open, width);
-        self.studio.audio_seen();
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
         for action in output.actions {
@@ -2107,6 +2116,7 @@ impl Workbench {
             !self.overlays.is_empty() || self.context.is_some() || self.shell.strip.open.is_some();
         ui.gate_wheel(!covered);
         let output = ui.shell(area, &view, &mut self.shell, &mut self.view.state);
+        self.shown_chip.clone_from(&audio);
         if let Some(arranged) = &output.arrangement {
             self.draw_rename(ui, arranged);
         }

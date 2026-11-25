@@ -528,6 +528,7 @@ struct EventLoop {
     origin: f64,
     clock: Option<(Arc<ManualClock>, u64)>,
     next_frame: Instant,
+    usable: bool,
     last_input: Option<f64>,
     dirty: bool,
     queued: Vec<Event>,
@@ -546,6 +547,7 @@ impl EventLoop {
             origin: window.now,
             clock: None,
             next_frame: started,
+            usable: true,
             last_input: None,
             dirty: false,
             queued: Vec::new(),
@@ -601,7 +603,7 @@ impl EventLoop {
         let wanted = self.wanted(window);
         let at = self.started + Duration::from_secs_f64(self.t);
         let polling = poll_instant(self.started, polled.wake_at);
-        let pacing = pace(at, self.next_frame, wanted, true, polling);
+        let pacing = pace(at, self.next_frame, wanted, self.usable, polling);
         self.next_frame = pacing.next_frame;
         if pacing.redraw {
             self.redraw(window);
@@ -609,6 +611,12 @@ impl EventLoop {
         self.wake = pacing
             .wake_at
             .map(|wake| wake.saturating_duration_since(self.started).as_secs_f64());
+    }
+
+    fn expose(&mut self, window: &mut Window) {
+        self.usable = true;
+        self.redraw(window);
+        self.turn(window);
     }
 
     fn input(&mut self, window: &mut Window, events: Vec<Event>) {
@@ -733,10 +741,12 @@ fn a_restart_queued_inside_the_second_is_sent_when_it_falls_due_by_the_event_loo
     rig.assert_nothing_kept();
 }
 
-struct Scripted {
+struct Script {
     status: PlaybackStatus,
     starting: u32,
 }
+
+struct Scripted(Rc<RefCell<Script>>);
 
 impl PlaybackPort for Scripted {
     fn play_from(&mut self, _tick: Tick) {}
@@ -752,17 +762,18 @@ impl PlaybackPort for Scripted {
     fn project_changed(&mut self, _project: &Project, _changes: &ChangeSet) {}
 
     fn poll(&mut self) {
-        if self.starting > 0 {
-            self.starting -= 1;
-            if self.starting == 0 {
-                self.status.state = PlaybackState::Running;
-                self.status.rate = Some(RATE);
+        let mut script = self.0.borrow_mut();
+        if script.starting > 0 {
+            script.starting -= 1;
+            if script.starting == 0 {
+                script.status.state = PlaybackState::Running;
+                script.status.rate = Some(RATE);
             }
         }
     }
 
     fn status(&mut self) -> PlaybackStatus {
-        self.status.clone()
+        self.0.borrow().status.clone()
     }
 
     fn take_peaks(&mut self) -> [f32; 2] {
@@ -770,13 +781,14 @@ impl PlaybackPort for Scripted {
     }
 
     fn restart(&mut self) {
-        self.status.state = PlaybackState::Starting;
-        self.status.rate = None;
-        self.starting = 6;
+        let mut script = self.0.borrow_mut();
+        script.status.state = PlaybackState::Starting;
+        script.status.rate = None;
+        script.starting = 6;
     }
 }
 
-fn scripted_window() -> (Window, Scene) {
+fn scripted_window() -> (Window, Scene, Rc<RefCell<Script>>) {
     let scene = Scene::new("restart-script");
     save_atomic(&scene.project, project_file(&scene.dir)).unwrap();
     let mut studio = Studio::open_folder(&scene.dir, Services::headless()).unwrap();
@@ -792,10 +804,11 @@ fn scripted_window() -> (Window, Scene) {
         notices: Vec::new(),
         banner: None,
     };
-    studio.attach_playback(Box::new(Scripted {
+    let script = Rc::new(RefCell::new(Script {
         status,
         starting: 0,
     }));
+    studio.attach_playback(Box::new(Scripted(Rc::clone(&script))));
     let window = Window {
         content: Content::Workbench(Box::new(Workbench::from_studio(studio))),
         ui: Ui::new(TextSystem::bundled()),
@@ -804,12 +817,12 @@ fn scripted_window() -> (Window, Scene) {
         temp: Temp::new("restart-script"),
         scale: 1.0,
     };
-    (window, scene)
+    (window, scene, script)
 }
 
 #[test]
 fn the_last_change_of_the_audio_chip_after_two_adjacent_restarts_is_drawn_without_another_event() {
-    let (mut window, _scene) = scripted_window();
+    let (mut window, _scene, _script) = scripted_window();
     window.frame(&[]);
     window.poll();
     window.frame(&[]);
@@ -848,4 +861,77 @@ fn the_last_change_of_the_audio_chip_after_two_adjacent_restarts_is_drawn_withou
         .collect();
     assert_eq!(after.len(), 1, "one frame for one change");
     assert_eq!(after[0].chip.as_ref(), Some(&finale));
+}
+
+#[test]
+fn a_chip_change_nothing_could_draw_is_kept_across_equal_polls_and_drawn_once_when_the_window_can_draw_again(
+) {
+    let (mut window, _scene, _script) = scripted_window();
+    window.frame(&[]);
+    window.poll();
+    window.frame(&[]);
+    let mut lp = EventLoop::new(&window);
+    lp.turn(&mut window);
+    lp.run_until(&mut window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the window starts at rest");
+    let finale: Chip = (PlaybackState::Running, Some(RATE), None);
+    let restart_at = lp.t;
+
+    lp.restart_from_the_view_menu(&mut window);
+    lp.sleep(&mut window, 0.3);
+    assert!(
+        lp.frames.iter().any(|frame| frame
+            .chip
+            .as_ref()
+            .is_some_and(|chip| chip.0 == PlaybackState::Starting)),
+        "the chip without a rate was drawn"
+    );
+    lp.usable = false;
+    let (drawn, turns) = (lp.frames.len(), lp.turns);
+    lp.run_until(&mut window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the loop rests while the window cannot draw");
+    assert_eq!(lp.frames.len(), drawn, "nothing is drawn while it cannot");
+    assert!(
+        lp.turns - turns <= 40,
+        "the loop turned {} times",
+        lp.turns - turns
+    );
+    assert_eq!(chip(&mut window).as_ref(), Some(&finale));
+    let equal = lp
+        .polls
+        .iter()
+        .filter(|poll| poll.at > restart_at && poll.chip.as_ref() == Some(&finale))
+        .count();
+    assert!(equal >= 2, "{equal} polls read the new value");
+    assert!(window.content.wants_frame(), "the change is still owed");
+
+    let before = lp.frames.len();
+    lp.expose(&mut window);
+    lp.run_until(&mut window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the window rests once it has drawn");
+    let after: Vec<&Drawn> = lp.frames[before..].iter().collect();
+    assert_eq!(after.len(), 1, "one frame once it can draw");
+    assert_eq!(after[0].chip.as_ref(), Some(&finale));
+    assert!(!window.content.wants_frame());
+}
+
+#[test]
+fn the_first_status_and_a_change_that_leaves_the_chip_text_alone_owe_no_frame() {
+    let (mut window, _scene, script) = scripted_window();
+    let first = window.content.poll(0.0);
+    assert_eq!((first.wants_frame, first.wake_at), (false, None));
+    window.frame(&[]);
+    assert!(!window.content.wants_frame());
+
+    script.borrow_mut().status.state = PlaybackState::Silent;
+    let silent = window.content.poll(0.5);
+    assert_eq!((silent.wants_frame, silent.wake_at), (false, None));
+    assert!(!window.content.wants_frame());
+
+    script.borrow_mut().status.rate = Some(96_000);
+    assert!(window.content.poll(1.0).wants_frame);
+    window.frame(&[]);
+    assert!(!window.content.wants_frame());
+    let later = window.content.poll(1.5);
+    assert_eq!((later.wants_frame, later.wake_at), (false, None));
 }

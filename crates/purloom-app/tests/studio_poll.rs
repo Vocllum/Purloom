@@ -179,7 +179,7 @@ fn a_restart_that_waits_for_its_limit_keeps_its_wake_up_after_the_twelve_polls_a
 }
 
 #[test]
-fn what_the_chip_shows_changing_between_two_polls_owes_one_frame_and_nothing_else_does() {
+fn the_studio_keeps_no_frame_owed_for_a_change_that_only_the_chip_shows() {
     let owed = |studio: &mut purloom_app::studio::Studio, now: f64| {
         let polled = studio.poll(now);
         (polled.wants_frame, polled.wake_at)
@@ -187,25 +187,22 @@ fn what_the_chip_shows_changing_between_two_polls_owes_one_frame_and_nothing_els
     let (mut studio, handle) = attached();
     assert_eq!(owed(&mut studio, 0.0), (false, None));
     handle.edit(|status| status.rate = Some(96_000));
-    assert_eq!(owed(&mut studio, 1.0), (true, Some(1.0 + 0.1)));
-    assert_eq!(owed(&mut studio, 2.0), (false, None));
+    assert_eq!(owed(&mut studio, 1.0), (false, None));
     handle.edit(|status| status.banner = Some("lost".to_owned()));
-    assert_eq!(owed(&mut studio, 3.0), (true, Some(3.0 + 0.1)));
-    assert_eq!(owed(&mut studio, 4.0), (false, None));
-    handle.state(S::Silent);
-    assert_eq!(owed(&mut studio, 5.0), (false, None));
+    assert_eq!(owed(&mut studio, 2.0), (false, None));
     handle.edit(|status| {
         status.state = S::Starting;
         status.rate = None;
         status.banner = None;
     });
-    assert_eq!(owed(&mut studio, 6.0), (true, Some(6.0 + 0.1)));
+    assert_eq!(owed(&mut studio, 3.0), (true, Some(3.0 + 0.1)));
     handle.edit(|status| {
         status.state = S::Running;
         status.rate = Some(48_000);
     });
-    assert_eq!(owed(&mut studio, 7.0), (true, Some(7.0 + 0.1)));
-    assert_eq!(owed(&mut studio, 8.0), (false, None));
+    assert_eq!(owed(&mut studio, 4.0), (false, None));
+    assert_eq!(owed(&mut studio, 5.0), (false, None));
+    assert!(!studio.wants_frame());
 }
 
 #[test]
