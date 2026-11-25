@@ -41,7 +41,7 @@ fn preview_unavailable(state: SessionState) -> String {
         SessionState::Rebuilding => "The audio output is reopening. Try again in a moment.",
         SessionState::Silent => "No audio output is available. Check your audio device.",
         SessionState::Faulted => {
-            "The audio output stopped working and stays silent. Restart the app to hear previews."
+            "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews."
         }
         SessionState::Failed => "The audio output could not be opened. Check your audio device.",
     }

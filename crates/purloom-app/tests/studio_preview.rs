@@ -365,6 +365,69 @@ fn a_cancelled_open_keeps_the_preview_but_a_real_one_ends_it() {
 }
 
 #[test]
+fn replacing_the_project_stops_the_sounding_preview_on_the_old_output() {
+    let mut session = song("preview-replace-stop", None, &[("long.wav", 96_000)]);
+    let long = asset(&session, "long.wav");
+    let other = session.path("other");
+    create_project(&other).unwrap();
+    session.studio.commit(Command::AddTrack {
+        name: "Dirty".to_owned(),
+    });
+    play(&mut session, long);
+    let old = session.device();
+    assert!(old.render(1_000).iter().any(|sample| *sample != 0.0));
+    let generation = session.studio.generation();
+
+    session.studio.request(Request::Open { folder: other });
+    session.studio.answer(Choice::Discard);
+    session.until("the other project opens", |studio| {
+        studio.generation() != generation
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert_eq!(session.devices.count(), 2);
+    old.render(1_000);
+    assert!(silent(&old.render(2_000)));
+}
+
+#[test]
+fn replacing_the_project_while_the_file_loads_drops_the_late_result_without_a_notice() {
+    let (load, gate) = gated();
+    let mut session = song("preview-replace-load", Some(load), &[("slow.wav", 4_800)]);
+    let slow = asset(&session, "slow.wav");
+    let other = session.path("other");
+    create_project(&other).unwrap();
+    session.studio.commit(Command::AddTrack {
+        name: "Dirty".to_owned(),
+    });
+    assert_eq!(session.studio.preview_asset(slow), Applied::default());
+    session.until("the reader holds the file", |_| gate.seen() == 1);
+    let old = session.device();
+    let generation = session.studio.generation();
+    session.events();
+
+    session.studio.request(Request::Open { folder: other });
+    session.studio.answer(Choice::Discard);
+    session.until("the other project opens", |studio| {
+        studio.generation() != generation
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+
+    let wakes = Arc::clone(&session.wakes);
+    let counted = wakes.load(Ordering::SeqCst);
+    gate.open();
+    session.until("the late result is taken", |_| {
+        wakes.load(Ordering::SeqCst) > counted
+    });
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+    assert!(silent(&old.render(2_000)));
+    session.settle();
+    assert!(silent(&session.device().render(2_000)));
+}
+
+#[test]
 fn an_accepted_exit_ends_the_preview() {
     let mut session = song("preview-exit", None, &[("long.wav", 96_000)]);
     let long = asset(&session, "long.wav");
@@ -585,7 +648,7 @@ fn a_preview_says_why_it_cannot_start() {
     let events = session.events();
     assert_eq!(
         notices(&events),
-        ["The audio output stopped working and stays silent. Restart the app to hear previews."],
+        ["The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews."],
         "{events:?}"
     );
 }
