@@ -812,10 +812,12 @@ mod ready_together {
     use super::*;
 
     type Starts = Rc<RefCell<Vec<u64>>>;
+    type Hook = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
 
     struct Recording {
         inner: Box<dyn PlaybackPort>,
         starts: Starts,
+        after_status: Hook,
     }
 
     impl PlaybackPort for Recording {
@@ -844,7 +846,11 @@ mod ready_together {
         }
 
         fn status(&mut self) -> PlaybackStatus {
-            self.inner.status()
+            let status = self.inner.status();
+            if let Some(action) = self.after_status.borrow_mut().take() {
+                action();
+            }
+            status
         }
 
         fn take_peaks(&mut self) -> [f32; 2] {
@@ -907,7 +913,14 @@ mod ready_together {
     }
 
     fn recorded(name: &str, load: PreviewLoad) -> (Session, Starts) {
+        let (session, starts, _) = recorded_hooked(name, load);
+        (session, starts)
+    }
+
+    fn recorded_hooked(name: &str, load: PreviewLoad) -> (Session, Starts, Hook) {
         let starts: Starts = Rc::default();
+        let hook: Hook = Rc::default();
+        let armed = Rc::clone(&hook);
         let devices = Devices::default();
         let wakes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&wakes);
@@ -922,6 +935,7 @@ mod ready_together {
                 Box::new(Recording {
                     inner: inner(folder, project),
                     starts: Rc::clone(&seen),
+                    after_status: Rc::clone(&armed),
                 })
             },
         ));
@@ -934,7 +948,7 @@ mod ready_together {
             now: 0.0,
             trail: Vec::new(),
         };
-        (song_in(session, &[("slow.wav", 4_800)]), starts)
+        (song_in(session, &[("slow.wav", 4_800)]), starts, hook)
     }
 
     fn the_read_is_ready(session: &Session, gate: &Gate) {
@@ -991,5 +1005,81 @@ mod ready_together {
             .render(2_000)
             .iter()
             .any(|sample| *sample != 0.0));
+    }
+
+    fn a_device_event_right_after_the_pull_still_rebuilds_without_outside_input(
+        event: BackendEvent,
+    ) {
+        let (load, gate) = gated();
+        let (mut session, starts, hook) = recorded_hooked("preview-after-pull", load);
+        let slow = asset(&session, "slow.wav");
+        assert_eq!(session.studio.preview_asset(slow), Applied::default());
+        session.until("the reader holds the file", |_| gate.seen() == 1);
+        the_read_is_ready(&session, &gate);
+        session.poll();
+        assert_eq!(
+            session.studio.preview(),
+            Some((slow, PreviewState::Playing))
+        );
+        for _ in 0..3 {
+            session.poll();
+        }
+        session.events();
+        assert_eq!(starts.borrow().len(), 1);
+        let device = session.device();
+
+        let sim = device.sim.clone();
+        *hook.borrow_mut() = Some(Box::new(move || sim.emit(event)));
+        let mut polled = session.poll();
+        assert!(
+            polled.wants_frame || polled.wake_at.is_some(),
+            "the poll that met the event leaves the window idle: {polled:?}"
+        );
+        for _ in 0..20 {
+            if session.studio.preview().is_none() {
+                break;
+            }
+            polled = session.poll();
+        }
+        assert_eq!(session.studio.preview(), None);
+        assert_eq!(session.status().state, PlaybackState::Rebuilding);
+        assert!(polled.wants_frame, "{polled:?}");
+
+        device.advance(SECOND);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let polled = session.poll();
+            let back = device.sim.opens().len() == 2
+                && session.studio.audio().is_some_and(|status| {
+                    status.state == PlaybackState::Running && !status.compiling
+                });
+            if back {
+                break;
+            }
+            assert!(
+                polled.wants_frame || polled.wake_at.is_some(),
+                "the rebuild waits for outside input: {polled:?}"
+            );
+            assert!(Instant::now() < deadline, "the output never came back");
+            thread::yield_now();
+        }
+        assert_eq!(session.studio.preview(), None);
+        assert_eq!(starts.borrow().len(), 1);
+        assert!(silent(&device.render(2_000)));
+        assert!(quiet_about_previews(&session.events()));
+    }
+
+    #[test]
+    fn a_rebuild_right_after_the_pull_is_published_and_woken_for() {
+        a_device_event_right_after_the_pull_still_rebuilds_without_outside_input(
+            BackendEvent::Rebuild,
+        );
+    }
+
+    #[test]
+    fn a_lost_default_device_right_after_the_pull_is_published_and_woken_for() {
+        a_device_event_right_after_the_pull_still_rebuilds_without_outside_input(
+            BackendEvent::Lost,
+        );
     }
 }

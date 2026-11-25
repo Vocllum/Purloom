@@ -429,6 +429,7 @@ impl Studio {
             self.preview.current = None;
             return;
         }
+        self.pull_once();
         let sent = match self.audio.port() {
             Some(port) => match port.preview_output() {
                 Ok(now) if now == output => port.preview_start(request, output, pcm),
