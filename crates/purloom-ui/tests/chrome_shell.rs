@@ -10,9 +10,11 @@ use purloom_ui::views::{
     RecordPhase, RecordView, ShellAction, ShellOutput, ShellState, ShellView, StartAction,
     StartView, StatusAction, StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
 };
-use purloom_ui::{Event, Key, MenuItem, Modifiers, Ui};
+use purloom_ui::{frame_chunks, Event, Key, MenuItem, Modifiers, Ui};
 
 const TRANSPORT_Y: f32 = MENU_STRIP_HEIGHT + 26.0;
+const SIGNATURE_AT: (f32, f32) = (554.0, TRANSPORT_Y);
+const GENERATION: u64 = 7;
 
 fn item(label: &str) -> MenuItem {
     MenuItem {
@@ -48,6 +50,9 @@ fn transport<'a>() -> TransportView<'a> {
         snap: true,
         position: "1.1.1",
         tempo: "120",
+        signature: "4/4",
+        signature_editable: true,
+        project_generation: GENERATION,
         grid: "1/16",
         grid_auto: true,
         can_undo: true,
@@ -78,11 +83,13 @@ struct Frame {
     status_busy: Option<&'static str>,
     opening: Option<&'static str>,
     start: bool,
+    width: f32,
 }
 
 impl Frame {
     fn working() -> Self {
         Self {
+            width: 1280.0,
             menus: menus(),
             arrangement: view(3, Vec::new()),
             transport: Some(transport()),
@@ -145,7 +152,7 @@ impl Frame {
                 ..status()
             },
         };
-        let area = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        let area = Rect::new(0.0, 0.0, self.width, 720.0);
         ui.shell(area, &view, state, arranged)
     }
 }
@@ -316,11 +323,11 @@ fn the_transport_buttons_report_their_own_action() {
         (148.0, TransportAction::Stop),
         (188.0, TransportAction::Record),
         (228.0, TransportAction::ToggleLoop),
-        (548.0, TransportAction::GridFiner),
-        (604.0, TransportAction::ToggleAdaptiveGrid),
-        (660.0, TransportAction::GridCoarser),
-        (719.0, TransportAction::ToggleSnap),
-        (787.0, TransportAction::ToggleFollow),
+        (614.0, TransportAction::GridFiner),
+        (670.0, TransportAction::ToggleAdaptiveGrid),
+        (726.0, TransportAction::GridCoarser),
+        (785.0, TransportAction::ToggleSnap),
+        (853.0, TransportAction::ToggleFollow),
     ];
     for (x, expected) in rows {
         let actions = window.click(x, TRANSPORT_Y);
@@ -383,6 +390,32 @@ fn a_narrow_transport_drops_its_optional_groups_from_the_right() {
         seen.push((width as u32, hmeter));
     }
     assert!(seen[0].1 < seen[3].1, "{seen:?}");
+}
+
+fn level_meter_bars(frame: &Frame) -> usize {
+    let mut rig = Rig::new();
+    let mut state = ShellState::default();
+    let mut arranged = ArrangementState::default();
+    let (_, scene) = rig.frame(&[], |ui| frame.draw(ui, &mut state, &mut arranged));
+    scene
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::Rect { rect, .. } if rect.height > 4.0 && rect.height < 7.0 && rect.y > 40.0 && rect.y < 80.0))
+        .count()
+}
+
+#[test]
+fn the_default_width_keeps_the_level_meter_beside_the_signature_even_while_recording() {
+    let idle = level_meter_bars(&Frame::working());
+    let recording_bars = level_meter_bars(&recording(RecordPhase::Recording));
+    let mut narrower = recording(RecordPhase::Recording);
+    narrower.width = 1255.0;
+    let narrower_bars = level_meter_bars(&narrower);
+    assert!(recording_bars >= idle, "{recording_bars} {idle}");
+    assert!(
+        narrower_bars < recording_bars,
+        "{narrower_bars} {recording_bars}"
+    );
 }
 
 #[test]
@@ -450,6 +483,267 @@ fn the_tempo_field_confirms_with_enter_cancels_with_escape_and_commits_when_left
         Window::transport_actions(&left),
         vec![TransportAction::SetTempo("95".to_owned())]
     );
+}
+
+fn replace_signature(window: &mut Window, text: &str) {
+    let (x, y) = SIGNATURE_AT;
+    let tap = [
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: at(x, y) },
+    ];
+    window.events(&[Event::PointerMoved(at(x, y))]);
+    window.events(&tap);
+    window.events(&tap);
+    window.events(&[Event::Text(text.to_owned())]);
+}
+
+fn set_signature(text: &str, project_generation: u64) -> TransportAction {
+    TransportAction::SetSignature {
+        text: text.to_owned(),
+        project_generation,
+    }
+}
+
+#[test]
+fn the_signature_field_confirms_with_enter_cancels_with_escape_and_commits_when_left() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/4");
+    let sent = window.key(Key::Enter);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/4", GENERATION)]
+    );
+    assert!(window.rig.ui.focused().is_none());
+
+    replace_signature(&mut window, "6/8");
+    let sent = window.key(Key::Escape);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+    assert!(window.rig.ui.focused().is_none());
+
+    replace_signature(&mut window, "7/8");
+    let mut left = window.click(640.0, 400.0);
+    left.extend(window.idle());
+    assert_eq!(
+        Window::transport_actions(&left),
+        vec![set_signature("7/8", GENERATION)]
+    );
+}
+
+fn click_events(x: f32, y: f32) -> [Event; 3] {
+    [
+        Event::PointerMoved(at(x, y)),
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: at(x, y) },
+    ]
+}
+
+#[test]
+fn the_last_character_and_an_outside_click_in_one_batch_commit_the_whole_draft() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn the_shell_chunks_of_a_last_key_character_and_outside_click_commit_once() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut events = vec![press(Key::Digit6), Event::Text("6".to_owned())];
+    events.extend(click_events(640.0, 400.0));
+    let (chunks, rest) = frame_chunks(&events, 16);
+    assert!(rest.is_empty());
+    assert_eq!(chunks.len(), 2);
+    let mut sent = Vec::new();
+    for chunk in chunks {
+        sent.extend(window.events(chunk));
+    }
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+}
+
+#[test]
+fn a_character_after_the_outside_click_is_not_taken_by_the_old_signature() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let (x, y) = (640.0, 400.0);
+    let sent = window.events(&[
+        Event::PointerMoved(at(x, y)),
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::Text("6".to_owned()),
+        Event::PointerReleased { at: at(x, y) },
+    ]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/1", GENERATION)]
+    );
+    assert_eq!(window.state.transport.signature.edit.text(), "3/1");
+}
+
+#[test]
+fn enter_then_an_outside_click_in_one_batch_commit_exactly_once() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned()), press(Key::Enter)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+}
+
+#[test]
+fn escape_then_an_outside_click_in_one_batch_write_nothing() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned()), press(Key::Escape)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn a_batched_draft_for_another_project_is_dropped_instead_of_sent() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 1,
+        ..transport()
+    });
+    let mut batch = vec![Event::Text("6".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn leaving_the_signature_field_unchanged_sends_nothing() {
+    let mut window = Window::new(Frame::working());
+    let (x, y) = SIGNATURE_AT;
+    window.click(x, y);
+    assert!(window.rig.ui.focused().is_some());
+    let mut left = window.click(640.0, 400.0);
+    left.extend(window.idle());
+    assert!(Window::transport_actions(&left).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn a_signature_typed_for_another_project_is_dropped_instead_of_sent() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/4");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 1,
+        ..transport()
+    });
+    let sent = window.key(Key::Enter);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+
+    replace_signature(&mut window, "5/4");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 2,
+        ..transport()
+    });
+    let mut left = window.click(640.0, 400.0);
+    left.extend(window.idle());
+    assert!(Window::transport_actions(&left).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn a_new_signature_session_after_a_project_change_carries_the_new_generation() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/4");
+    let sent = window.key(Key::Enter);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/4", GENERATION)]
+    );
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 1,
+        ..transport()
+    });
+    window.idle();
+    replace_signature(&mut window, "2/4");
+    let sent = window.key(Key::Enter);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("2/4", GENERATION + 1)]
+    );
+}
+
+#[test]
+fn a_read_only_signature_takes_no_focus_and_sends_nothing() {
+    let mut frame = Frame::working();
+    frame.transport = Some(TransportView {
+        signature: "4/4 +2",
+        signature_editable: false,
+        ..transport()
+    });
+    let mut window = Window::new(frame);
+    replace_signature(&mut window, "3/4");
+    assert!(window.rig.ui.focused().is_none());
+    let sent = window.key(Key::Enter);
+    assert!(Window::transport_actions(&sent).is_empty());
+    let mut left = window.click(640.0, 400.0);
+    left.extend(window.idle());
+    assert!(Window::transport_actions(&left).is_empty());
+}
+
+#[test]
+fn a_signature_that_becomes_read_only_gives_back_its_focus() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/4");
+    assert!(window.rig.ui.focused().is_some());
+    window.frame.transport = Some(TransportView {
+        signature: "4/4 +1",
+        signature_editable: false,
+        ..transport()
+    });
+    let sent = window.idle();
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(window.rig.ui.focused().is_none());
+}
+
+#[test]
+fn a_transport_too_narrow_for_the_signature_drops_it_and_its_focus() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/4");
+    assert!(window.rig.ui.focused().is_some());
+    window.frame.width = 480.0;
+    let sent = window.idle();
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(window.rig.ui.focused().is_none());
 }
 
 #[test]

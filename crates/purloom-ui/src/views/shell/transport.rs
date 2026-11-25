@@ -22,11 +22,13 @@ const SNAP: WidgetId = TRANSPORT.child(10);
 const FOLLOW: WidgetId = TRANSPORT.child(11);
 const RECORD: WidgetId = TRANSPORT.child(12);
 const DISCARD: WidgetId = TRANSPORT.child(13);
+const SIGNATURE: WidgetId = TRANSPORT.child(14);
 
 const SMALL: f32 = 28.0;
 const POSITION_WIDTH: f32 = 136.0;
 const TEMPO_FIELD: f32 = 64.0;
-const TEMPO_UNIT: f32 = 44.0;
+const TEMPO_UNIT: f32 = 40.0;
+const SIGNATURE_FIELD: f32 = 56.0;
 const GRID_TEXT_WIDTH: f32 = 84.0;
 const SNAP_WIDTH: f32 = 54.0;
 const FOLLOW_WIDTH: f32 = 66.0;
@@ -80,6 +82,9 @@ pub struct TransportView<'a> {
     pub snap: bool,
     pub position: &'a str,
     pub tempo: &'a str,
+    pub signature: &'a str,
+    pub signature_editable: bool,
+    pub project_generation: u64,
     pub grid: &'a str,
     pub grid_auto: bool,
     pub can_undo: bool,
@@ -92,6 +97,8 @@ pub struct TransportView<'a> {
 pub struct TransportState {
     pub tempo: TextField,
     tempo_held: bool,
+    pub signature: TextField,
+    signature_held: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +116,10 @@ pub enum TransportAction {
     GridCoarser,
     ToggleAdaptiveGrid,
     SetTempo(String),
+    SetSignature {
+        text: String,
+        project_generation: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +130,7 @@ struct Plan {
     snap: bool,
     follow: bool,
     meter: bool,
+    signature: bool,
 }
 
 impl Plan {
@@ -128,7 +140,12 @@ impl Plan {
             groups.push(CHIP_WIDTH + SPACE_1 + DISCARD_WIDTH);
         }
         groups.push(POSITION_WIDTH);
-        groups.push(TEMPO_FIELD + TEMPO_UNIT);
+        let signature = if self.signature {
+            SPACE_1 + SIGNATURE_FIELD
+        } else {
+            0.0
+        };
+        groups.push(TEMPO_FIELD + TEMPO_UNIT + signature);
         if self.history {
             groups.push(2.0 * SMALL + SPACE_1);
         }
@@ -155,13 +172,15 @@ impl Plan {
             snap: true,
             follow: true,
             meter: true,
+            signature: true,
         };
-        let drops: [fn(&mut Self); 5] = [
+        let drops: [fn(&mut Self); 6] = [
             |plan| plan.meter = false,
             |plan| plan.follow = false,
             |plan| plan.snap = false,
             |plan| plan.grid = false,
             |plan| plan.history = false,
+            |plan| plan.signature = false,
         ];
         for drop in drops {
             if plan.width() <= room {
@@ -244,6 +263,12 @@ impl Ui {
         self.position_readout(&mut cursor, view);
         cursor.gap(GROUP_GAP);
         self.tempo_field(&mut cursor, view, state, &mut actions);
+        if plan.signature {
+            cursor.gap(SPACE_1);
+            self.signature_field(&mut cursor, view, state, &mut actions);
+        } else {
+            self.release_signature(state);
+        }
         if plan.grid {
             cursor.gap(GROUP_GAP);
             self.grid_group(&mut cursor, view, &mut actions);
@@ -435,6 +460,67 @@ impl Ui {
             TEXT_MUTED,
             Align::Start,
         );
+    }
+
+    fn signature_field(
+        &mut self,
+        cursor: &mut Cursor,
+        view: &TransportView,
+        state: &mut TransportState,
+        actions: &mut Vec<TransportAction>,
+    ) {
+        let field = cursor.take(SIGNATURE_FIELD, SMALL);
+        if !view.signature_editable {
+            self.release_signature(state);
+            self.label(
+                inset(field, SPACE_2, 0.0),
+                view.signature,
+                TEXT_13,
+                TEXT_SECONDARY,
+                Align::Start,
+            );
+            return;
+        }
+        let generation = view.project_generation;
+        if state.signature_held.is_some_and(|held| held != generation) {
+            self.release_signature(state);
+        }
+        if state.signature_held.is_none()
+            && !self.has_focus(SIGNATURE)
+            && state.signature.edit.text() != view.signature
+        {
+            state.signature.edit.set_text(view.signature);
+        }
+        let reply = self.text_field(SIGNATURE, field, &mut state.signature);
+        if reply.submitted {
+            actions.push(TransportAction::SetSignature {
+                text: state.signature.edit.text().to_owned(),
+                project_generation: state.signature_held.unwrap_or(generation),
+            });
+            self.blur();
+            state.signature_held = None;
+        } else if reply.cancelled {
+            state.signature.edit.set_text(view.signature);
+            self.blur();
+            state.signature_held = None;
+        } else if reply.focused {
+            state.signature_held = state.signature_held.or(Some(generation));
+        } else if let Some(held) = state.signature_held.take() {
+            let typed = state.signature.edit.text().to_owned();
+            if typed != view.signature {
+                actions.push(TransportAction::SetSignature {
+                    text: typed,
+                    project_generation: held,
+                });
+            }
+        }
+    }
+
+    fn release_signature(&mut self, state: &mut TransportState) {
+        state.signature_held = None;
+        if self.has_focus(SIGNATURE) {
+            self.blur();
+        }
     }
 
     fn grid_group(
