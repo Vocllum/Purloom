@@ -709,12 +709,15 @@ fn a_restart_queued_inside_the_second_is_sent_when_it_falls_due_by_the_event_loo
         .polls
         .iter()
         .find(|poll| poll.at > quiet_from && poll.wants)
-        .map_or(f64::MAX, |poll| poll.at);
+        .expect("the poll that sent the restart");
+    let waited = lp
+        .polls
+        .iter()
+        .filter(|poll| poll.at > quiet_from && poll.at < sent.at)
+        .count();
     assert!(
-        lp.frames
-            .iter()
-            .all(|frame| frame.at <= quiet_from + 0.02 || frame.at >= sent),
-        "waiting for the restart redrew the window"
+        (1..=12).contains(&waited),
+        "{waited} wake-ups waited for the restart"
     );
     let status = rig.wb().studio().audio().cloned().expect("a status");
     assert_eq!(
