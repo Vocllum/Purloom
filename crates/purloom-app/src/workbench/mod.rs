@@ -1865,6 +1865,10 @@ impl Workbench {
     }
 
     fn drops(&mut self, events: &[Event]) {
+        if self.dialog() != Dialog::None {
+            self.hovering = 0;
+            return;
+        }
         for event in events {
             match event {
                 Event::FilesHovered(paths) => self.hovering = paths.len(),
