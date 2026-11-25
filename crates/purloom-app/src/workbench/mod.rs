@@ -607,6 +607,9 @@ impl Workbench {
                 let Some(track) = mixer::track_at(self.studio.project(), row) else {
                     return;
                 };
+                if self.single_selected_track() != Some(track) {
+                    self.note_clips.clear();
+                }
                 self.select_track(track, width);
                 self.tab = Some(Tab::Devices);
                 self.page = Page::Arrange;
@@ -1711,6 +1714,7 @@ impl Workbench {
         let inserted = self.browser.insert(&mut self.studio, index, track, start);
         self.touched += 1;
         if let Some(created) = inserted.track {
+            self.note_clips.clear();
             self.select_track(created, width);
         }
         self.after(inserted.applied);

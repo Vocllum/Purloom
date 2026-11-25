@@ -107,7 +107,13 @@ impl Editor {
             AppAction::NudgeRight { fine } => {
                 self.nudge(project, history, (&ctx, notes), (true, fine))
             }
-            AppAction::AddAudioTrack => self.add_audio_track(project, history),
+            AppAction::AddAudioTrack => {
+                let applied = self.add_audio_track(project, history);
+                if applied.changed {
+                    notes.clear();
+                }
+                applied
+            }
             AppAction::MoveTrackUp => self.move_track(project, history, false),
             AppAction::MoveTrackDown => self.move_track(project, history, true),
             AppAction::ToggleLoop => {
