@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use purloom_audio_io::AssetStore;
 use purloom_core::{
-    Addr, Command, Device, DeviceId, Error, IdMode, Lane, ModuleKind, ParamKey, PortDir,
+    Addr, Command, Device, DeviceId, Error, IdMode, Lane, LaneId, ModuleKind, ParamKey, PortDir,
     PortDomain, Project, Suite, SuiteDef, Target, TrackId, SUITE_KIND,
 };
-use purloom_devices::{Dir, Domain, ParameterDefinition};
+use purloom_devices::{Dir, Domain, ModuleRegistry, ParameterDefinition};
 use purloom_engine::{compile, ParamMap, ROOT_AUDIO_OUT, ROOT_NOTES};
 
 use super::catalog::{registry, suite};
@@ -40,7 +40,7 @@ impl Studio {
             .audio()
             .and_then(|status| status.rate)
             .unwrap_or_else(|| self.project().preferred_sample_rate());
-        let command = plan(self.project(), track, device, definition, rate)?;
+        let command = plan(self.project(), track, device, definition, rate, registry())?;
         let applied = self.commit(command);
         if applied.changed {
             Ok(applied)
@@ -223,46 +223,110 @@ fn lane_problem(project: &Project, lane: &Lane, addr: &Addr, reason: &str) -> St
 }
 
 struct Slots {
-    map: Option<ParamMap>,
-    counts: BTreeMap<u32, usize>,
+    live: BTreeMap<TrackId, ParamMap>,
+    occupied: BTreeMap<(TrackId, u32), Vec<LaneId>>,
 }
 
 impl Slots {
-    fn compile(project: &Project, track: TrackId, rate: u32) -> Result<Self, Vec<String>> {
+    fn compile(
+        project: &Project,
+        rate: u32,
+        modules: &ModuleRegistry,
+    ) -> Result<Self, Vec<String>> {
         let store = AssetStore::new(Default::default(), 0);
-        let mut compiled = compile(project, &store, registry(), rate)
-            .map_err(|error| problem(&error.to_string()))?;
-        let map = compiled.live.remove(&track.0).map(|live| live.map);
-        let mut counts = BTreeMap::new();
-        if let Some(map) = &map {
-            for lane in project.lanes().values() {
-                if let Some(Target::Param(leaf)) = project.lane_leaf(lane.id) {
-                    if let Some(slot) = map.slot(leaf.device.0, leaf.key.as_str()) {
-                        *counts.entry(slot).or_default() += 1;
-                    }
+        let handles = compile(project, &store, modules, rate)
+            .map_err(|error| problem(&error.to_string()))?
+            .live;
+        let live = handles
+            .into_iter()
+            .map(|(id, handle)| (TrackId(id), handle.map))
+            .collect();
+        let mut slots = Self {
+            live,
+            occupied: BTreeMap::new(),
+        };
+        for &id in project.lanes().keys() {
+            if let Some(Target::Param(leaf)) = project.lane_leaf(id) {
+                if let Some(slot) = slots.param_slot(project, &leaf) {
+                    slots.occupied.entry(slot).or_default().push(id);
                 }
             }
         }
-        Ok(Self { map, counts })
+        Ok(slots)
     }
 
-    fn check(&self, project: &Project, addr: &Addr) -> Result<(), &'static str> {
+    fn param_slot(&self, project: &Project, addr: &Addr) -> Option<(TrackId, u32)> {
+        let track = project.owner_track(addr.device)?;
+        let map = self.live.get(&track)?;
+        Some((track, map.slot(addr.device.0, addr.key.as_str())?))
+    }
+
+    fn claimants(&self, slot: (TrackId, u32)) -> &[LaneId] {
+        self.occupied
+            .get(&slot)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn check_transfer(
+        &self,
+        project: &Project,
+        id: LaneId,
+        addr: &Addr,
+    ) -> Result<(), &'static str> {
         let leaf = project
             .resolve(addr)
             .ok_or("the control no longer has a parameter target")?;
         let slot = self
-            .map
-            .as_ref()
-            .and_then(|map| {
-                map.slot(leaf.device.0, leaf.key.as_str())
-                    .filter(|&slot| map.slot(addr.device.0, addr.key.as_str()) == Some(slot))
-            })
+            .param_slot(project, &leaf)
+            .filter(|&slot| self.param_slot(project, addr) == Some(slot))
             .ok_or("the control has no matching live automation slot")?;
-        if self.counts.get(&slot) == Some(&1) {
+        if self.claimants(slot) == [id] {
             Ok(())
         } else {
             Err("another automation lane also targets this parameter")
         }
+    }
+
+    fn check_unaffected(
+        &self,
+        proposed: &Self,
+        (before, after): (&Project, &Project),
+        lane: &Lane,
+    ) -> Result<(), &'static str> {
+        let Some(Target::Param(leaf)) = before.lane_leaf(lane.id) else {
+            return Ok(());
+        };
+        let Some(slot @ (track, _)) = self.param_slot(before, &leaf) else {
+            return Ok(());
+        };
+        let original = self.claimants(slot);
+        if original.first() != Some(&lane.id) {
+            return Ok(());
+        }
+
+        if after.lane(lane.id) != Some(lane)
+            || after.lane_leaf(lane.id) != Some(Target::Param(leaf.clone()))
+            || after.owner_track(leaf.device) != Some(track)
+        {
+            return Err("the replacement would change this lane or its parameter target");
+        }
+        let new_slot = proposed.param_slot(after, &leaf).ok_or_else(|| {
+            if proposed.live.contains_key(&track) {
+                "the replacement would remove this parameter's live automation slot"
+            } else {
+                "the replacement would bypass the track's device graph and remove this lane's live slot"
+            }
+        })?;
+        let current = proposed.claimants(new_slot);
+        if current.first() != Some(&lane.id)
+            || current.iter().any(|id| original.binary_search(id).is_err())
+        {
+            return Err(
+                "the replacement would create an automation slot conflict for this parameter",
+            );
+        }
+        Ok(())
     }
 }
 
@@ -272,6 +336,7 @@ fn plan(
     device: DeviceId,
     definition: &SuiteDef,
     rate: u32,
+    modules: &ModuleRegistry,
 ) -> Result<Command, Vec<String>> {
     let old = project
         .tracks()
@@ -364,25 +429,42 @@ fn plan(
         }
     }
 
-    if !transfers.is_empty() {
-        for (lane, addr, destination) in &transfers {
-            if *addr != destination {
-                let retarget = Command::RetargetLane {
-                    id: lane.id,
-                    target: Target::Param(destination.clone()),
-                };
-                after
-                    .apply(retarget.clone())
-                    .map_err(|error| problem(&error.to_string()))?;
-                commands.push(retarget);
-            }
+    for (lane, addr, destination) in &transfers {
+        if *addr != destination {
+            let retarget = Command::RetargetLane {
+                id: lane.id,
+                target: Target::Param(destination.clone()),
+            };
+            after
+                .apply(retarget.clone())
+                .map_err(|error| problem(&error.to_string()))?;
+            commands.push(retarget);
         }
-        let before_slots = Slots::compile(project, track, rate)?;
-        let after_slots = Slots::compile(&after, track, rate)?;
+    }
+    if project
+        .lanes()
+        .values()
+        .any(|lane| matches!(lane.target, Target::Param(_)))
+    {
+        let before_slots = Slots::compile(project, rate, modules)?;
+        let after_slots = Slots::compile(&after, rate, modules)?;
         for (lane, addr, destination) in transfers {
             if let Err(reason) = before_slots
-                .check(project, addr)
-                .and_then(|()| after_slots.check(&after, &destination))
+                .check_transfer(project, lane.id, addr)
+                .and_then(|()| after_slots.check_transfer(&after, lane.id, &destination))
+            {
+                issues.push(lane_problem(project, lane, addr, reason));
+            }
+        }
+        for lane in project.lanes().values() {
+            let Target::Param(addr) = &lane.target else {
+                continue;
+            };
+            if mapped.contains_key(&addr.device) {
+                continue;
+            }
+            if let Err(reason) =
+                before_slots.check_unaffected(&after_slots, (project, &after), lane)
             {
                 issues.push(lane_problem(project, lane, addr, reason));
             }
@@ -397,7 +479,10 @@ fn plan(
 
 #[cfg(test)]
 mod tests {
-    use purloom_core::{save_to_string, Tick};
+    use purloom_core::{save_to_string, validate_project, LanePoint, Shape, Tick};
+    use purloom_engine::{
+        compile_lanes, Compiled, DiagnosticKind, GraphDiag, Subject, MAX_PLAN_BYTES,
+    };
     use purloom_ui::views::ControlPhase;
 
     use super::*;
@@ -410,7 +495,7 @@ mod tests {
         }
     }
 
-    fn studio() -> (Studio, TrackId, TrackId, DeviceId) {
+    fn with_instrument(instrument: &BrowserId) -> (Studio, TrackId, TrackId, DeviceId) {
         let mut project = Project::new();
         let track = project.add_track("Keys").unwrap();
         let other = project.add_track("Other").unwrap();
@@ -420,9 +505,98 @@ mod tests {
             Default::default(),
             Services::headless(),
         );
-        let applied = studio.insert_browser_entry(&synth(), track, Tick::ZERO);
+        let applied = studio.insert_browser_entry(instrument, track, Tick::ZERO);
         assert!(applied.changed);
         (studio, track, other, DeviceId(applied.changes.created[0]))
+    }
+
+    fn studio() -> (Studio, TrackId, TrackId, DeviceId) {
+        with_instrument(&synth())
+    }
+
+    fn add_devices(
+        studio: &mut Studio,
+        track: TrackId,
+        kind: &str,
+        positions: std::ops::Range<usize>,
+    ) -> DeviceId {
+        let kind = ModuleKind::new(kind).unwrap();
+        let commands = positions
+            .map(|position| Command::AddDevice {
+                track,
+                position,
+                kind: kind.clone(),
+                module_version: 1,
+                enabled: true,
+                params: Default::default(),
+            })
+            .collect();
+        let applied = studio.commit(Command::Batch(commands));
+        assert!(applied.changed, "{applied:?}");
+        DeviceId(applied.changes.created[0])
+    }
+
+    fn address(device: DeviceId, key: &str) -> Addr {
+        Addr {
+            device,
+            key: ParamKey::new(key).unwrap(),
+        }
+    }
+
+    fn add_lane(studio: &mut Studio, addr: Addr, value: f64) -> LaneId {
+        let applied = studio.commit(Command::AddLane {
+            target: Target::Param(addr),
+            points: vec![LanePoint {
+                tick: Tick::ZERO,
+                value,
+                shape: Shape::Hold,
+            }],
+        });
+        assert!(applied.changed, "{applied:?}");
+        LaneId(applied.changes.created[0])
+    }
+
+    fn compiled(project: &Project, modules: &ModuleRegistry) -> Compiled {
+        let store = AssetStore::new(Default::default(), 0);
+        compile(project, &store, modules, project.preferred_sample_rate()).unwrap()
+    }
+
+    fn installed(project: &Project, compiled: &Compiled, id: LaneId) -> u32 {
+        let Some(Target::Param(leaf)) = project.lane_leaf(id) else {
+            panic!("missing leaf for {id:?}")
+        };
+        let owner = project.owner_track(leaf.device).unwrap();
+        let live = &compiled.live[&owner.0];
+        let slot = live.map.slot(leaf.device.0, leaf.key.as_str()).unwrap();
+        let rates = project
+            .tempo_map()
+            .at_rate(project.preferred_sample_rate())
+            .unwrap();
+        let lanes = compile_lanes(project, &rates, owner, live);
+        let (_, table) = lanes
+            .params
+            .iter()
+            .find(|(number, _)| *number == slot)
+            .unwrap();
+        assert_eq!(table.points.len(), 1);
+        assert_eq!(
+            table.points[0].value,
+            project.lane(id).unwrap().points()[0].value as f32
+        );
+        slot
+    }
+
+    fn kit_with_gains(gains: usize) -> (Studio, TrackId, DeviceId, LaneId, LaneId) {
+        let kit = BrowserId::FactorySuite {
+            kind: "purloom.drum-kit".to_owned(),
+            version: 1,
+        };
+        let (mut studio, track, other, target) = with_instrument(&kit);
+        let gain = add_devices(&mut studio, track, "purloom.gain", 1..gains + 1);
+        let other_gain = add_devices(&mut studio, other, "purloom.gain", 0..1);
+        let on_rack = add_lane(&mut studio, address(gain, "gain_db"), 0.25);
+        let off_rack = add_lane(&mut studio, address(other_gain, "gain_db"), 0.5);
+        (studio, track, target, on_rack, off_rack)
     }
 
     fn state(studio: &Studio) -> (String, usize, usize, u64, bool) {
@@ -433,6 +607,159 @@ mod tests {
             studio.edits(),
             studio.is_dirty(),
         )
+    }
+
+    #[test]
+    fn device_replacement_refuses_to_bypass_a_rack_with_existing_live_automation() {
+        let (mut studio, track, kit, on_rack, off_rack) = kit_with_gains(252);
+        let generation = studio.generation();
+        assert!(
+            studio
+                .commit(Command::SetDeviceEnabled {
+                    id: kit,
+                    enabled: false
+                })
+                .changed
+        );
+        assert!(studio.undo().changed);
+        let before = state(&studio);
+        assert_eq!(before.2, 1);
+        let project = studio.project();
+        let original_lanes = project.lanes().clone();
+        let before_build = compiled(project, registry());
+        let slots = [on_rack, off_rack].map(|id| installed(project, &before_build, id));
+        let issues = studio
+            .replace_browser_device(generation, track, kit, &synth())
+            .unwrap_err();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            issues[0].contains(&format!("lane {})", on_rack.0)),
+            "{issues:?}"
+        );
+        assert!(issues[0].contains("bypass"), "{issues:?}");
+        assert_eq!(state(&studio), before);
+        let project = studio.project();
+        assert_eq!(project.lanes(), &original_lanes);
+        validate_project(project).unwrap();
+        let after_build = compiled(project, registry());
+        assert_eq!(
+            [on_rack, off_rack].map(|id| installed(project, &after_build, id)),
+            slots
+        );
+    }
+
+    #[test]
+    fn device_replacement_with_room_keeps_live_lanes_and_existing_conflict_precedence() {
+        let (mut studio, track, kit, on_rack, off_rack) = kit_with_gains(247);
+        let Target::Param(gain) = studio.project().lane(on_rack).unwrap().target.clone() else {
+            unreachable!()
+        };
+        add_lane(&mut studio, gain, 0.75);
+        let project = studio.project();
+        let original_lanes = project.lanes().clone();
+        let before_build = compiled(project, registry());
+        assert!(before_build
+            .diagnostics
+            .iter()
+            .any(|diag| diag.kind == DiagnosticKind::LaneConflict));
+        for id in [on_rack, off_rack] {
+            installed(project, &before_build, id);
+        }
+        let undo = studio.history().undo_len();
+        let generation = studio.generation();
+        assert!(
+            studio
+                .replace_browser_device(generation, track, kit, &synth())
+                .unwrap()
+                .changed
+        );
+        let project = studio.project();
+        let replacement = project.device(kit).unwrap().inner.as_ref().unwrap();
+        assert_eq!(replacement.name, "Basic Synth");
+        assert_eq!(project.lanes(), &original_lanes);
+        assert_eq!(studio.history().undo_len(), undo + 1);
+        let after_build = compiled(project, registry());
+        for id in [on_rack, off_rack] {
+            installed(project, &after_build, id);
+        }
+    }
+
+    #[test]
+    fn device_replacement_checks_other_tracks_even_when_the_transfer_fits() {
+        let (mut studio, track, other, synth_device) = studio();
+        let original = studio
+            .project()
+            .device(synth_device)
+            .unwrap()
+            .inner
+            .as_ref()
+            .unwrap();
+        let lfo = original
+            .nodes
+            .iter()
+            .find(|node| node.kind.as_str() == "purloom.lfo")
+            .unwrap()
+            .id;
+        assert!(studio.commit(Command::RemoveNode { id: lfo }).changed);
+        let cutoff = studio
+            .project()
+            .resolve(&address(synth_device, "cutoff"))
+            .unwrap();
+        let transferred = add_lane(&mut studio, cutoff, 0.25);
+        let padding = add_devices(&mut studio, other, "test.replacement-budget", 0..1);
+        let peripheral = add_lane(&mut studio, address(padding, "gain_db"), 0.5);
+        let project = studio.project();
+        let definition = suite(&synth()).unwrap();
+        let rate = project.preferred_sample_rate();
+
+        let mut module = registry().module("purloom.gain", 1).unwrap().clone();
+        module.description.kind = "test.replacement-budget";
+        module.description.caps.state_bytes = 0;
+        let mut modules = registry().clone();
+        modules.register_module(module.clone()).unwrap();
+        let baseline = compiled(project, &modules).costs.values().sum::<u64>();
+        module.description.caps.state_bytes = u32::try_from(MAX_PLAN_BYTES - baseline).unwrap();
+        let mut capped = registry().clone();
+        capped.register_module(module).unwrap();
+
+        let before_build = compiled(project, &capped);
+        assert_eq!(before_build.costs.values().sum::<u64>(), MAX_PLAN_BYTES);
+        installed(project, &before_build, transferred);
+        installed(project, &before_build, peripheral);
+        let mut proposed = project.snapshot();
+        proposed
+            .apply(plan(project, track, synth_device, definition, rate, &modules).unwrap())
+            .unwrap();
+        assert_ne!(
+            project.lane_leaf(transferred),
+            proposed.lane_leaf(transferred)
+        );
+        let proposal_build = compiled(&proposed, &capped);
+        installed(&proposed, &proposal_build, transferred);
+        assert!(!proposal_build.live.contains_key(&other.0));
+        assert!(proposal_build
+            .diagnostics
+            .iter()
+            .any(|diag| diag.subject == Subject::Track(other)
+                && diag.kind == DiagnosticKind::Graph(GraphDiag::TooLarge("project"))));
+
+        let before = state(&studio);
+        let issues = plan(
+            studio.project(),
+            track,
+            synth_device,
+            definition,
+            rate,
+            &capped,
+        )
+        .unwrap_err();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(
+            issues[0].contains(&format!("lane {})", peripheral.0)),
+            "{issues:?}"
+        );
+        assert!(issues[0].contains("bypass"), "{issues:?}");
+        assert_eq!(state(&studio), before);
     }
 
     #[test]
