@@ -269,6 +269,57 @@ fn dragging_a_stepped_point_keeps_it_stepped() {
 }
 
 #[test]
+fn a_point_added_on_the_canvas_after_a_step_is_a_ramp_and_leaves_the_step_unchanged() {
+    for (name, after_last) in [
+        ("between the step and the next point", false),
+        ("after the last point", true),
+    ] {
+        let (mut window, _, lane) = three_points("hold-add");
+        select(&mut window, 1);
+        press_hold(&mut window);
+        let before = points_of(&mut window, lane);
+        assert_eq!(shapes(&mut window, lane), STEPPED, "{name}");
+        let start = steps(&mut window);
+
+        let shown = window.wb().automation_points();
+        let step_at = window.automation_point_at(shown[1].0, shown[1].1);
+        let next_at = window.automation_point_at(shown[2].0, shown[2].1);
+        let canvas = window.automation_rects().canvas;
+        let x = if after_last {
+            (next_at.x + canvas.right()) / 2.0
+        } else {
+            (step_at.x + next_at.x) / 2.0
+        };
+        let click = Point::new(x, canvas.center().y);
+        assert!(
+            (click.x - step_at.x).abs() >= 40.0 && (click.x - next_at.x).abs() >= 40.0,
+            "{name}: {click:?} is well clear of the points at {step_at:?} and {next_at:?}"
+        );
+        window.click(click);
+
+        let after = points_of(&mut window, lane);
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "{name}: a point was added, not selected"
+        );
+        let added = after[if after_last { 3 } else { 2 }];
+        assert!(!before.contains(&added), "{name}: {after:?}");
+        assert_eq!(
+            added.shape,
+            Shape::Linear,
+            "{name}: the new point is a ramp"
+        );
+        assert_eq!(before[1].shape, Shape::Hold, "{name}");
+        assert!(
+            before.iter().all(|point| after.contains(point)),
+            "{name}: the stepped point and its neighbours keep their tick, value and shape: {after:?}"
+        );
+        assert_eq!(steps(&mut window), start + 1, "{name}");
+    }
+}
+
+#[test]
 fn the_button_does_nothing_without_a_lane_a_selected_point_or_when_the_last_point_is_selected() {
     let (mut window, track) = automation_window("hold-disabled");
     pick(&mut window, "Cutoff");

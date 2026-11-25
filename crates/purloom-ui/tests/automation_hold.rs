@@ -172,6 +172,7 @@ fn hold_never_overlaps_clear_lane_and_keeps_room_for_its_label_at_every_dock_wid
         assert!(l.hold.right() <= l.clear.x.max(l.ruler.x), "{width}");
         assert_eq!(l.hold.intersect(l.clear).width, 0.0, "{width}");
         assert_eq!((l.hold.y, l.hold.height), (l.clear.y, l.clear.height));
+        assert!(l.hold.bottom() <= l.canvas.y, "{width}: {l:?}");
         assert_eq!(l.hold.width > 0.0, l.ruler.width >= 148.0, "{width}");
         if l.hold.width > 0.0 {
             shown += 1;
