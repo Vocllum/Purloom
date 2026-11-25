@@ -926,10 +926,8 @@ impl Workbench {
         }
         if seen.0 != self.seen.0 {
             self.backlog.retain(|event| match event {
-                Event::Text(_)
-                | Event::Ime(
-                    purloom_ui::ImeEvent::Preedit { .. } | purloom_ui::ImeEvent::Commit(_),
-                ) => false,
+                Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
+                Event::Text(_) | Event::Ime(purloom_ui::ImeEvent::Commit(_)) => false,
                 Event::Key {
                     key, pressed: true, ..
                 } => matches!(key, purloom_ui::Key::Other(_)),
