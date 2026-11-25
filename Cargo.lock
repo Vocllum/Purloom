@@ -1721,6 +1721,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "purloom-mcp"
+version = "0.1.0"
+dependencies = [
+ "purloom-app",
+ "purloom-audio-io",
+ "purloom-core",
+ "purloom-devices",
+ "purloom-engine",
+ "purloom-gfx",
+ "serde_json",
+]
+
+[[package]]
 name = "purloom-ui"
 version = "0.1.0"
 dependencies = [
