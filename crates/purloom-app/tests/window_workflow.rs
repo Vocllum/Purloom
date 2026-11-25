@@ -195,7 +195,8 @@ fn the_tempo_field_commits_a_typed_number_and_refuses_a_bad_one() {
     let mut window = Window::new("tempo");
     window.create_project("Tempo");
     window.import_three();
-    window.wb().set_tempo("90");
+    let generation = window.wb().studio().generation();
+    window.wb().set_tempo("90", generation);
     let tempo = window
         .wb()
         .project()
@@ -203,9 +204,9 @@ fn the_tempo_field_commits_a_typed_number_and_refuses_a_bad_one() {
         .tempo_at(purloom_core::Tick(0));
     assert_eq!(tempo.milli_bpm(), 90_000);
     assert_eq!(window.wb().history().undo_len(), 2);
-    window.wb().set_tempo("9");
-    window.wb().set_tempo("abc");
-    window.wb().set_tempo("1000");
+    window.wb().set_tempo("9", generation);
+    window.wb().set_tempo("abc", generation);
+    window.wb().set_tempo("1000", generation);
     let tempo = window
         .wb()
         .project()

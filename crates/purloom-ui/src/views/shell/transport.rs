@@ -96,7 +96,7 @@ pub struct TransportView<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TransportState {
     pub tempo: TextField,
-    tempo_held: bool,
+    tempo_held: Option<u64>,
     pub signature: TextField,
     signature_held: Option<u64>,
 }
@@ -115,7 +115,10 @@ pub enum TransportAction {
     GridFiner,
     GridCoarser,
     ToggleAdaptiveGrid,
-    SetTempo(String),
+    SetTempo {
+        text: String,
+        project_generation: u64,
+    },
     SetSignature {
         text: String,
         project_generation: u64,
@@ -429,27 +432,37 @@ impl Ui {
     ) {
         let field = cursor.take(TEMPO_FIELD, SMALL);
         let unit = cursor.take(TEMPO_UNIT, SMALL);
-        if !state.tempo_held && !self.has_focus(TEMPO) && state.tempo.edit.text() != view.tempo {
+        let generation = view.project_generation;
+        if state.tempo_held.is_some_and(|held| held != generation) {
+            self.release_tempo(state);
+        }
+        if state.tempo_held.is_none()
+            && !self.has_focus(TEMPO)
+            && state.tempo.edit.text() != view.tempo
+        {
             state.tempo.edit.set_text(view.tempo);
         }
         let reply = self.text_field(TEMPO, field, &mut state.tempo);
         if reply.submitted {
-            actions.push(TransportAction::SetTempo(
-                state.tempo.edit.text().to_owned(),
-            ));
+            actions.push(TransportAction::SetTempo {
+                text: state.tempo.edit.text().to_owned(),
+                project_generation: state.tempo_held.unwrap_or(generation),
+            });
             self.blur();
-            state.tempo_held = false;
+            state.tempo_held = None;
         } else if reply.cancelled {
             state.tempo.edit.set_text(view.tempo);
             self.blur();
-            state.tempo_held = false;
+            state.tempo_held = None;
         } else if reply.focused {
-            state.tempo_held = true;
-        } else if state.tempo_held {
-            state.tempo_held = false;
+            state.tempo_held = state.tempo_held.or(Some(generation));
+        } else if let Some(held) = state.tempo_held.take() {
             let typed = state.tempo.edit.text().to_owned();
             if typed != view.tempo {
-                actions.push(TransportAction::SetTempo(typed));
+                actions.push(TransportAction::SetTempo {
+                    text: typed,
+                    project_generation: held,
+                });
             }
         }
         self.label(
@@ -459,6 +472,13 @@ impl Ui {
             TEXT_MUTED,
             Align::Start,
         );
+    }
+
+    fn release_tempo(&mut self, state: &mut TransportState) {
+        state.tempo_held = None;
+        if self.has_focus(TEMPO) {
+            self.blur();
+        }
     }
 
     fn signature_field(

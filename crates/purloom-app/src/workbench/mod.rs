@@ -1496,7 +1496,10 @@ impl Workbench {
             TransportAction::ToggleAdaptiveGrid => {
                 self.run(AppAction::ToggleAdaptiveGrid, width);
             }
-            TransportAction::SetTempo(text) => self.set_tempo(&text),
+            TransportAction::SetTempo {
+                text,
+                project_generation,
+            } => self.set_tempo(&text, Generation(project_generation)),
             TransportAction::SetSignature {
                 text,
                 project_generation,
@@ -1504,8 +1507,13 @@ impl Workbench {
         }
     }
 
-    pub fn set_tempo(&mut self, text: &str) {
+    pub fn set_tempo(&mut self, text: &str, generation: Generation) {
         const BAD: &str = "Tempo must be a number from 10 to 999.";
+        const STALE: &str = "The project changed, so the tempo was not applied.";
+        if !self.studio.is_open() || generation != self.studio.generation() {
+            self.feedback.note(STALE, Tone::Warning, self.now);
+            return;
+        }
         let parsed = text.trim().replace(',', ".").parse::<f64>().ok();
         let milli = parsed
             .filter(|bpm| bpm.is_finite())

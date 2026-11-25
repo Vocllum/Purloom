@@ -21,6 +21,7 @@ const TICK: i64 = 2_880;
 const SIGNATURE_X: f32 = 554.0;
 const TEMPO_X: f32 = 450.0;
 const BAD_TEMPO: &str = "Tempo must be a number from 10 to 999.";
+const STALE_TEMPO: &str = "The project changed, so the tempo was not applied.";
 const BAD: &str = "Time signature needs 1 to 255 beats over 1, 2, 4, 8, 16 or 32, like 3/4.";
 const SEVERAL: &str = "This project has several time signatures and keeps them as they are.";
 const STALE: &str = "The project changed, so the time signature was not applied.";
@@ -538,6 +539,64 @@ fn an_illegal_tempo_completed_by_the_last_digit_in_one_redraw_is_refused() {
     assert_eq!(window.wb().history().undo_len(), depth);
     window.frame(&[]);
     window.frame(&[]);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+}
+
+fn replace_the_project_while_a_tempo_draft_is_held(window: &mut Window, other_tag: &str) {
+    let mut other = Window::new(other_tag);
+    other.create_project("Other");
+    other.key(Key::S, primary());
+    other.settle();
+    let target = path_in(&other, "Other");
+    window.key(Key::S, primary());
+    window.settle();
+    window.key(Key::O, primary());
+    window.chooser_goto(&target);
+    window.chooser_confirm();
+    draft_tempo(window, "95");
+    window.settle();
+}
+
+#[test]
+fn a_tempo_typed_for_a_replaced_project_is_dropped_when_leaving_the_field() {
+    let (mut window, _) = fixture("tempo-replaced-leave");
+    let old = window.wb().studio().generation();
+    replace_the_project_while_a_tempo_draft_is_held(&mut window, "tempo-replaced-leave-other");
+    assert_ne!(window.wb().studio().generation(), old);
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    assert_eq!(first_tempo_milli(&mut window), 120_000);
+    window.click(status_bar());
+    window.frame(&[]);
+    assert_eq!(first_tempo_milli(&mut window), 120_000);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+}
+
+#[test]
+fn a_tempo_typed_for_a_replaced_project_is_not_applied_on_enter_and_a_stale_one_is_refused() {
+    let (mut window, _) = fixture("tempo-replaced-enter");
+    let old = window.wb().studio().generation();
+    replace_the_project_while_a_tempo_draft_is_held(&mut window, "tempo-replaced-enter-other");
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    window.plain(Key::Enter);
+    assert_eq!(first_tempo_milli(&mut window), 120_000);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+
+    window.wb().set_tempo("95", old);
+    assert_eq!(window.wb().status_message().as_deref(), Some(STALE_TEMPO));
+    assert_eq!(first_tempo_milli(&mut window), 120_000);
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+
+    let now = window.wb().studio().generation();
+    window.wb().set_tempo("95", now);
+    assert_eq!(first_tempo_milli(&mut window), 95_000);
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+    window.key(Key::Z, primary());
     assert!(window.wb().project() == &before);
     assert_eq!(window.wb().history().undo_len(), depth);
 }

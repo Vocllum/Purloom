@@ -245,7 +245,8 @@ fn an_audio_error_the_chip_already_shows_is_not_repeated_in_the_status_line() {
         .audio()
         .and_then(|status| status.banner.clone());
     assert_eq!(banner.as_deref(), Some(reason));
-    window.wb().set_tempo("abc");
+    let generation = window.wb().studio().generation();
+    window.wb().set_tempo("abc", generation);
     let shown = window.wb().status_message().expect("another message shows");
     assert_ne!(shown, reason);
 }

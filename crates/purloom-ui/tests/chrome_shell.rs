@@ -450,7 +450,7 @@ fn the_tempo_field_confirms_with_enter_cancels_with_escape_and_commits_when_left
         .actions;
     assert_eq!(
         Window::transport_actions(&sent),
-        vec![TransportAction::SetTempo("130".to_owned())]
+        vec![set_tempo("130", GENERATION)]
     );
 
     rig.frame(&tap, |ui| draw(ui, state, arranged, frame));
@@ -481,7 +481,7 @@ fn the_tempo_field_confirms_with_enter_cancels_with_escape_and_commits_when_left
     left.extend(rig.idle(|ui| draw(ui, state, arranged, frame)).actions);
     assert_eq!(
         Window::transport_actions(&left),
-        vec![TransportAction::SetTempo("95".to_owned())]
+        vec![set_tempo("95", GENERATION)]
     );
 }
 
@@ -502,8 +502,11 @@ fn replace_tempo(window: &mut Window, text: &str) {
     window.events(&[Event::Text(text.to_owned())]);
 }
 
-fn set_tempo(text: &str) -> TransportAction {
-    TransportAction::SetTempo(text.to_owned())
+fn set_tempo(text: &str, project_generation: u64) -> TransportAction {
+    TransportAction::SetTempo {
+        text: text.to_owned(),
+        project_generation,
+    }
 }
 
 #[test]
@@ -513,7 +516,10 @@ fn the_last_digit_and_an_outside_click_in_one_batch_commit_the_whole_tempo() {
     let mut batch = vec![Event::Text("0".to_owned())];
     batch.extend(click_events(640.0, 400.0));
     let sent = window.events(&batch);
-    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_tempo("130", GENERATION)]
+    );
     assert!(window.rig.ui.focused().is_none());
     assert!(Window::transport_actions(&window.idle()).is_empty());
     assert_eq!(window.state.transport.tempo.edit.text(), "120");
@@ -532,7 +538,10 @@ fn the_shell_chunks_of_a_last_key_digit_and_outside_click_commit_the_tempo_once(
     for chunk in chunks {
         sent.extend(window.events(chunk));
     }
-    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_tempo("130", GENERATION)]
+    );
     assert!(window.rig.ui.focused().is_none());
     assert!(Window::transport_actions(&window.idle()).is_empty());
     assert_eq!(window.state.transport.tempo.edit.text(), "120");
@@ -552,7 +561,10 @@ fn a_digit_after_the_outside_click_is_not_taken_by_the_old_tempo() {
         Event::Text("0".to_owned()),
         Event::PointerReleased { at: at(x, y) },
     ]);
-    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("13")]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_tempo("13", GENERATION)]
+    );
     assert!(Window::transport_actions(&window.idle()).is_empty());
     assert_eq!(window.state.transport.tempo.edit.text(), "120");
 }
@@ -564,7 +576,10 @@ fn enter_then_an_outside_click_in_one_batch_commit_the_tempo_exactly_once() {
     let mut batch = vec![Event::Text("0".to_owned()), press(Key::Enter)];
     batch.extend(click_events(640.0, 400.0));
     let sent = window.events(&batch);
-    assert_eq!(Window::transport_actions(&sent), vec![set_tempo("130")]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_tempo("130", GENERATION)]
+    );
     assert!(Window::transport_actions(&window.idle()).is_empty());
 }
 
@@ -593,6 +608,42 @@ fn leaving_the_tempo_field_unchanged_sends_nothing() {
     left.extend(window.idle());
     assert!(Window::transport_actions(&left).is_empty());
     assert_eq!(window.state.transport.tempo.edit.text(), "120");
+}
+
+#[test]
+fn a_tempo_typed_for_another_project_is_dropped_instead_of_sent() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "95");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 1,
+        tempo: "140",
+        ..transport()
+    });
+    let sent = window.key(Key::Enter);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "140");
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+
+    replace_tempo(&mut window, "95");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 2,
+        tempo: "150",
+        ..transport()
+    });
+    let mut batch = vec![Event::Text("0".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let mut left = window.events(&batch);
+    left.extend(window.idle());
+    assert!(Window::transport_actions(&left).is_empty());
+    assert_eq!(window.state.transport.tempo.edit.text(), "150");
+
+    replace_tempo(&mut window, "160");
+    let sent = window.key(Key::Enter);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_tempo("160", GENERATION + 2)]
+    );
 }
 
 fn replace_signature(window: &mut Window, text: &str) {
