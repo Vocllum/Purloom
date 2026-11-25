@@ -30,8 +30,8 @@ pub use device_chain::{
     Edit, ModulatorShape, ModulatorView, ParamView, Target,
 };
 pub use devices::{
-    panel_control_rect, ChipView, ControlView, DeviceAction, DeviceMode, DevicesState, DevicesView,
-    PanelGrid,
+    device_chip_visible, panel_control_rect, ChipView, ControlView, DeviceAction, DeviceMode,
+    DevicesState, DevicesView, PanelGrid,
 };
 pub use dialogs::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,

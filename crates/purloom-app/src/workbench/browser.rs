@@ -18,6 +18,7 @@ pub(super) struct Browser {
     query: String,
     page: usize,
     selected: Option<BrowserId>,
+    selected_in: Option<Generation>,
     entries: Vec<BrowserEntry>,
     more: bool,
     seen: Option<(Generation, u64, String, usize)>,
@@ -146,6 +147,21 @@ impl Browser {
         self.entries.iter().find(|entry| &entry.id == id)
     }
 
+    pub(super) fn replacement_selection(&self, generation: Generation) -> Option<&BrowserId> {
+        if !self.open || self.selected_in != Some(generation) {
+            return None;
+        }
+        match &self.chosen()?.id {
+            BrowserId::Asset(_) => None,
+            id => Some(id),
+        }
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = self.entries.get(index).map(|entry| entry.id.clone());
+        self.selected_in = self.seen.as_ref().map(|key| key.0);
+    }
+
     pub(super) fn chosen_asset(&self) -> Option<purloom_core::AssetId> {
         match self.chosen()?.id {
             BrowserId::Asset(id) => Some(id),
@@ -175,11 +191,11 @@ impl Browser {
                 None
             }
             BrowserAction::Pick(index) => {
-                self.selected = self.entries.get(index).map(|entry| entry.id.clone());
+                self.select(index);
                 None
             }
             BrowserAction::Insert(index) => {
-                self.selected = self.entries.get(index).map(|entry| entry.id.clone());
+                self.select(index);
                 self.selected.as_ref().map(|_| index)
             }
             BrowserAction::Earlier => {
@@ -192,7 +208,7 @@ impl Browser {
             }
             BrowserAction::SuiteFile => None,
             BrowserAction::UseSample(index) => {
-                self.selected = self.entries.get(index).map(|entry| entry.id.clone());
+                self.select(index);
                 None
             }
         }

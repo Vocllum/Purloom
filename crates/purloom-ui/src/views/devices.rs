@@ -1,15 +1,19 @@
-use purloom_gfx::{Color, Command, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::layout::{KNOB_CELL_HEIGHT, KNOB_CELL_WIDTH};
 use super::{
     ControlPhase, GraphAction, GraphState, GraphView, LayoutAction, LayoutState, LayoutView,
 };
-use crate::layout::{inset, split_left, split_right, tidy};
+use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
     ACCENT_SELECTION, BORDER_SUBTLE, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3,
     SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
-use crate::{Align, ButtonKind, Icon, Knob, Response, Ui, WidgetId};
+use crate::{
+    wheel_offset, Align, Axis, Button, ButtonKind, Event, Icon, Key, Knob, Response, Scroll, Ui,
+    WidgetId,
+};
 
 const DEVICES: WidgetId = WidgetId::new("devices");
 const BYPASS: WidgetId = DEVICES.child(1);
@@ -19,7 +23,6 @@ const DUPLICATE: WidgetId = DEVICES.child(4);
 const REMOVE: WidgetId = DEVICES.child(5);
 const MODE: WidgetId = DEVICES.child(6);
 const SAVE: WidgetId = DEVICES.child(7);
-const CHIP: u64 = 1_000;
 const KNOB: u64 = 2_000;
 const PRESET: u64 = 3_000;
 
@@ -31,6 +34,7 @@ const MODE_WIDTH: f32 = 216.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChipView {
+    pub id: u64,
     pub name: String,
     pub enabled: bool,
     pub selected: bool,
@@ -67,6 +71,7 @@ pub struct DevicesView<'a> {
     pub grid: Option<PanelGrid<'a>>,
     pub can_edit: bool,
     pub color: Color,
+    pub rack: WidgetId,
     pub chain: &'a [ChipView],
     pub name: &'a str,
     pub enabled: bool,
@@ -79,6 +84,11 @@ pub struct DevicesView<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DeviceAction {
     Select(usize),
+    ChipMenu {
+        rack: WidgetId,
+        device: u64,
+        at: Point,
+    },
     Bypass,
     Duplicate,
     Remove,
@@ -94,6 +104,23 @@ pub enum DeviceAction {
         phase: ControlPhase,
         value: f32,
     },
+}
+
+fn chip_rect(row: Rect, count: usize, index: usize) -> Rect {
+    let count = count.max(1) as f32;
+    let width = ((row.width - SPACE_1 * (count - 1.0)) / count).clamp(CHIP_MIN, CHIP_MAX);
+    Rect::new(
+        row.x + index as f32 * (width + SPACE_1),
+        row.y,
+        width,
+        row.height,
+    )
+}
+
+pub fn device_chip_visible(body: Rect, count: usize, index: usize) -> bool {
+    let row = split_top(tidy(body), ROW).0;
+    let visible = chip_rect(row, count, index).intersect(row);
+    visible.width > 0.0 && visible.height > 0.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -262,14 +289,18 @@ impl Ui {
     }
 
     fn device_chain_row(&mut self, row: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
-        let count = view.chain.len().max(1) as f32;
-        let width = ((row.width - SPACE_1 * (count - 1.0)) / count).clamp(CHIP_MIN, CHIP_MAX);
-        let mut x = row.x;
         self.push_clip(row);
         for (index, chip) in view.chain.iter().enumerate() {
-            let cell = Rect::new(x, row.y, width, row.height);
-            x += width + SPACE_1;
-            let hit = self.interact(DEVICES.child(CHIP + index as u64), cell);
+            let cell = chip_rect(row, view.chain.len(), index);
+            let id = view.rack.child(chip.id);
+            let hit = self.interact(id, cell);
+            if self.interact_button(id, cell, Button::Secondary).pressed {
+                actions.push(DeviceAction::ChipMenu {
+                    rack: view.rack,
+                    device: chip.id,
+                    at: Point::new(cell.x, cell.bottom()),
+                });
+            }
             let face = if chip.selected {
                 SURFACE_RAISED
             } else if hit.hovered {
@@ -311,6 +342,57 @@ impl Ui {
             }
         }
         self.pop_clip();
+    }
+
+    pub fn device_replacement_report(
+        &mut self,
+        id: WidgetId,
+        title: &str,
+        text: &str,
+        scroll: &mut Scroll,
+    ) -> bool {
+        let entered = self.has_focus(id)
+            && self.events().iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+        let content = self.begin_modal(id, title, (560.0, 420.0));
+        let (footer, body) = split_bottom(content, 36.0);
+        let (bar, body) = split_right(body, 12.0);
+        let viewport = inset(body, 0.0, SPACE_2);
+        let extent = self.paragraph_height(viewport.width, text, TEXT_13);
+        self.gate_wheel(true);
+        let wheel = self.wheel_over(viewport);
+        scroll.offset = wheel_offset(extent, viewport.height, scroll.offset, wheel);
+        self.scrollbar(
+            id.child(2),
+            bar,
+            Axis::Vertical,
+            extent,
+            viewport.height,
+            scroll,
+        );
+        self.push_clip(viewport);
+        let text_rect = Rect::new(
+            viewport.x,
+            viewport.y - scroll.offset,
+            viewport.width,
+            extent,
+        );
+        self.paragraph(text_rect, text, TEXT_13, TEXT_SECONDARY);
+        self.pop_clip();
+        let button = split_right(footer, 100.0).0;
+        let clicked = self
+            .action_button(id.child(3), button, "OK", ButtonKind::Primary, true)
+            .clicked;
+        self.end_modal() || clicked || entered
     }
 
     fn device_tools(&mut self, row: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
