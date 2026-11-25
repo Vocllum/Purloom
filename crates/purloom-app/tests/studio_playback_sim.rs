@@ -104,6 +104,10 @@ impl PlaybackPort for Shared {
     fn restart(&mut self) {
         self.live.borrow_mut().restart();
     }
+
+    fn restart_pending(&self) -> bool {
+        self.live.borrow().restart_pending()
+    }
 }
 
 struct Rig {

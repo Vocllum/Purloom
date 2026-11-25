@@ -156,6 +156,56 @@ fn a_restart_keeps_the_wake_up_alive_until_twelve_polls_were_made_while_the_port
 }
 
 #[test]
+fn a_restart_that_waits_for_its_limit_keeps_its_wake_up_after_the_twelve_polls_are_spent() {
+    let (mut studio, handle) = attached();
+    studio.poll(0.0);
+    handle.pending(true);
+    studio.restart_audio();
+    for _ in 0..20 {
+        key(&mut studio, A::StopOrHome);
+    }
+    handle.take();
+    let polled = studio.poll(1.0);
+    assert_eq!(
+        (polled.wants_frame, polled.wake_at),
+        (false, Some(1.0 + 0.1))
+    );
+    assert_eq!(studio.poll(1.1).wake_at, Some(1.1 + 0.1));
+    assert_eq!(handle.polls(), 2);
+    handle.pending(false);
+    let polled = studio.poll(1.2);
+    assert_eq!((polled.wants_frame, polled.wake_at), (false, None));
+    assert!(!studio.wants_frame());
+}
+
+#[test]
+fn the_studio_keeps_no_frame_owed_for_a_change_that_only_the_chip_shows() {
+    let owed = |studio: &mut purloom_app::studio::Studio, now: f64| {
+        let polled = studio.poll(now);
+        (polled.wants_frame, polled.wake_at)
+    };
+    let (mut studio, handle) = attached();
+    assert_eq!(owed(&mut studio, 0.0), (false, None));
+    handle.edit(|status| status.rate = Some(96_000));
+    assert_eq!(owed(&mut studio, 1.0), (false, None));
+    handle.edit(|status| status.banner = Some("lost".to_owned()));
+    assert_eq!(owed(&mut studio, 2.0), (false, None));
+    handle.edit(|status| {
+        status.state = S::Starting;
+        status.rate = None;
+        status.banner = None;
+    });
+    assert_eq!(owed(&mut studio, 3.0), (true, Some(3.0 + 0.1)));
+    handle.edit(|status| {
+        status.state = S::Running;
+        status.rate = Some(48_000);
+    });
+    assert_eq!(owed(&mut studio, 4.0), (false, None));
+    assert_eq!(owed(&mut studio, 5.0), (false, None));
+    assert!(!studio.wants_frame());
+}
+
+#[test]
 fn a_commit_arms_the_restart_wake_up_only_while_the_cached_state_is_failed() {
     let (mut studio, handle) = attached();
     studio.poll(0.0);

@@ -471,6 +471,9 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn recording_clock(&self) -> Option<super::PlaybackClock> {
+        if self.restart_wanted {
+            return None;
+        }
         self.session.as_ref()?.recording_clock()
     }
 
@@ -537,6 +540,10 @@ impl PlaybackPort for LivePlayback {
     fn restart(&mut self) {
         self.restart_wanted = true;
         self.start_wanted_session();
+    }
+
+    fn restart_pending(&self) -> bool {
+        self.restart_wanted
     }
 
     fn arm_midi(&mut self, track: Option<TrackId>) {

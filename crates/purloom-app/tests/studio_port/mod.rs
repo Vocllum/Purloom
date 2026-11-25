@@ -32,6 +32,7 @@ pub struct Shared {
     pub stop_at: Tick,
     pub wants: bool,
     pub polled: bool,
+    pub pending: bool,
 }
 
 #[derive(Clone)]
@@ -53,7 +54,7 @@ impl Handle {
         };
         let stop_at = Tick(0);
         let calls = Vec::new();
-        let (wants, polled) = (false, false);
+        let (wants, polled, pending) = (false, false, false);
         Self(Rc::new(RefCell::new(Shared {
             calls,
             reported: Vec::new(),
@@ -61,6 +62,7 @@ impl Handle {
             stop_at,
             wants,
             polled,
+            pending,
         })))
     }
 
@@ -89,6 +91,10 @@ impl Handle {
 
     pub fn state(&self, state: PlaybackState) {
         self.edit(|status| status.state = state);
+    }
+
+    pub fn pending(&self, waits: bool) {
+        self.0.borrow_mut().pending = waits;
     }
 }
 
@@ -154,6 +160,10 @@ impl PlaybackPort for Recorder {
 
     fn restart(&mut self) {
         self.0 .0.borrow_mut().calls.push(Call::Restart);
+    }
+
+    fn restart_pending(&self) -> bool {
+        self.0 .0.borrow().pending
     }
 }
 

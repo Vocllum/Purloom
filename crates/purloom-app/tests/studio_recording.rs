@@ -749,6 +749,48 @@ fn cancelling_finalization_keeps_polling_until_the_recording_is_discarded() {
     rig.assert_discarded();
 }
 
+fn phase_of(rig: &Rig) -> Option<RecordingPhase> {
+    rig.studio.recording_status().map(|status| status.phase)
+}
+
+fn refused_during_the_take(rig: &mut Rig, phase: RecordingPhase) {
+    assert_eq!(phase_of(rig), Some(phase));
+    assert!(!rig.studio.can_restart_audio(), "{phase:?}");
+    let answer = rig.studio.restart_audio();
+    assert!(!answer.changed, "{phase:?}");
+    let said = answer.message.expect("the refusal names the take");
+    assert!(said.contains("not restarted"), "{said}");
+    assert_eq!(phase_of(rig), Some(phase));
+}
+
+#[test]
+fn restarting_the_audio_is_refused_at_every_stage_of_a_take_and_leaves_the_take_alone() {
+    let mut rig = Rig::new();
+    assert!(rig.studio.can_restart_audio());
+    rig.start(InputChannels::Mono(0));
+    let opened = rig.output.opens().len();
+    refused_during_the_take(&mut rig, RecordingPhase::Starting);
+    rig.input(FIRST, &[0.2; 64]);
+    rig.clock.set(FIRST + 10 * MS);
+    rig.studio.stop_recording().unwrap();
+    refused_during_the_take(&mut rig, RecordingPhase::Stopping);
+    rig.input(FIRST + 10 * MS, &[0.0; 64]);
+    rig.poll();
+    refused_during_the_take(&mut rig, RecordingPhase::Finalizing);
+    assert!(rig.studio.cancel_recording());
+    assert_eq!(
+        rig.studio.recording_activity(),
+        RecordingActivity::Discarding
+    );
+    assert!(!rig.studio.can_restart_audio());
+    assert!(rig.studio.restart_audio().message.is_some());
+    rig.until(|studio| studio.recording_activity() == RecordingActivity::Idle);
+    assert!(rig.studio.can_restart_audio());
+    assert_eq!(rig.result(), Err(RecordingError::Cancelled));
+    rig.assert_discarded();
+    assert_eq!(rig.output.opens().len(), opened);
+}
+
 #[test]
 fn closing_waits_for_finalizing_recording_to_discard_its_media() {
     let mut rig = Rig::new();
