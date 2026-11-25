@@ -103,6 +103,10 @@ impl PlaybackPort for Port {
         self.0.live.borrow_mut().restart();
     }
 
+    fn restart_pending(&self) -> bool {
+        self.0.live.borrow().restart_pending()
+    }
+
     fn arm_midi(&mut self, track: Option<TrackId>) {
         self.0.live.borrow_mut().arm_midi(track);
     }

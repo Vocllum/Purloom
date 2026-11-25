@@ -194,14 +194,18 @@ fn a_restart_that_waits_for_its_second_withholds_the_recording_clock_until_the_n
     let mut pb = SimPlayback::new(RATE, &scene);
     pb.running();
     assert!(pb.live.recording_clock().is_some());
+    assert!(!pb.live.restart_pending());
     pb.live.restart();
     assert_eq!(pb.live.stats().restarts, 0);
+    assert!(pb.live.restart_pending());
     assert!(pb.live.recording_clock().is_none());
     pb.advance(SECOND);
     pb.live.poll();
     assert_eq!(pb.live.stats().restarts, 1);
+    assert!(!pb.live.restart_pending());
     pb.running();
     assert!(pb.live.recording_clock().is_some());
+    assert!(!pb.live.restart_pending());
 }
 
 #[test]

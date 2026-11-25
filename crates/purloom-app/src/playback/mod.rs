@@ -106,6 +106,10 @@ pub trait PlaybackPort {
         LauncherState::default()
     }
     fn restart(&mut self) {}
+    /// True from a `restart` that waits for its limit until the new session is started.
+    fn restart_pending(&self) -> bool {
+        false
+    }
     fn arm_midi(&mut self, _track: Option<TrackId>) {}
     fn midi_routing(&self) -> MidiRouting {
         MidiRouting::Unavailable

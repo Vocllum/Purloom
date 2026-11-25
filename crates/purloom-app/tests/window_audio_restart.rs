@@ -9,23 +9,27 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use lifecycle_support::Temp;
 use playback_sim::sim::{lock, Log, Sim};
-use playback_sim::{MS, SECOND};
-use purloom_app::studio::{PlaybackFactory, RecordingActivity, RecordingPhase, StudioEvent};
-use purloom_app::{
-    AppAction, BackendEvent, DeviceSelector, Dialog, LiveConfig, LivePlayback, PlaybackPort,
-    PlaybackState, PlaybackStatus,
+use playback_sim::{Scene, MS, SECOND};
+use purloom_app::lifecycle::project_file;
+use purloom_app::studio::{
+    PlaybackFactory, RecordingActivity, RecordingPhase, Services, Studio, StudioEvent,
 };
-use purloom_core::{ChangeSet, LoopRange, Project, Tick};
-use purloom_engine::ManualClock;
+use purloom_app::{
+    pace, poll_instant, AppAction, BackendEvent, Content, DeviceSelector, Dialog, LiveConfig,
+    LivePlayback, PlaybackPort, PlaybackState, PlaybackStatus, Workbench,
+};
+use purloom_core::{save_atomic, ChangeSet, LoopRange, Project, Tick};
+use purloom_engine::{Clock, ManualClock};
 use purloom_gfx::Point;
 use purloom_ui::theme::{MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, SPACE_3, TEXT_13};
-use purloom_ui::Key;
+use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 use record_rig::Rig;
 use studio_e2e_support::device::Devices;
-use window_rig::{path_in, primary, Window, WATCHDOG};
+use window_rig::{path_in, primary, Window, SIZE, WATCHDOG};
 
 const RATE: u32 = 48_000;
 const REASON: &str = "the sound card was unplugged";
@@ -87,6 +91,10 @@ impl PlaybackPort for Logged {
     fn restart(&mut self) {
         self.note("restart");
         self.live.borrow_mut().restart();
+    }
+
+    fn restart_pending(&self) -> bool {
+        self.live.borrow().restart_pending()
     }
 }
 
@@ -210,7 +218,7 @@ fn dead_window(tag: &str, how: Dead) -> (Window, Output) {
     (window, out)
 }
 
-fn open_view(window: &mut Window) -> Point {
+fn view_menu(window: &mut Window) -> (Point, Point) {
     let strip = window.layout().strip;
     let mut left = strip.x;
     for title in ["File", "Edit", "Add"] {
@@ -218,11 +226,17 @@ fn open_view(window: &mut Window) -> Point {
     }
     let cell = window.ui.text().layout("View", TEXT_13, None).width() + 2.0 * SPACE_3;
     let title = Point::new(left + cell / 2.0, strip.y + strip.height / 2.0);
-    window.click(title);
-    Point::new(
+    let row = Point::new(
         title.x,
         strip.bottom() + RESTART_TOP + MENU_ROW_HEIGHT / 2.0,
-    )
+    );
+    (title, row)
+}
+
+fn open_view(window: &mut Window) -> Point {
+    let (title, row) = view_menu(window);
+    window.click(title);
+    row
 }
 
 fn click_restart(window: &mut Window) {
@@ -481,4 +495,354 @@ fn a_restart_still_waiting_for_its_second_keeps_a_new_take_from_starting_until_i
     rig.click_discard();
     rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
     rig.assert_nothing_kept();
+}
+
+const FRAME: f64 = 1.0 / 60.0;
+const ANIMATION_WINDOW: f64 = 0.3;
+const TURN_LIMIT: usize = 400_000;
+
+type Chip = (PlaybackState, Option<u32>, Option<String>);
+
+struct Drawn {
+    at: f64,
+    chip: Option<Chip>,
+}
+
+struct Polled {
+    at: f64,
+    wants: bool,
+    chip: Option<Chip>,
+}
+
+fn chip(window: &mut Window) -> Option<Chip> {
+    window
+        .wb()
+        .studio()
+        .audio()
+        .map(|status| (status.state, status.rate, status.banner.clone()))
+}
+
+struct EventLoop {
+    started: Instant,
+    t: f64,
+    origin: f64,
+    clock: Option<(Arc<ManualClock>, u64)>,
+    next_frame: Instant,
+    last_input: Option<f64>,
+    dirty: bool,
+    queued: Vec<Event>,
+    wake: Option<f64>,
+    turns: usize,
+    polls: Vec<Polled>,
+    frames: Vec<Drawn>,
+}
+
+impl EventLoop {
+    fn new(window: &Window) -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            t: window.now,
+            origin: window.now,
+            clock: None,
+            next_frame: started,
+            last_input: None,
+            dirty: false,
+            queued: Vec::new(),
+            wake: None,
+            turns: 0,
+            polls: Vec::new(),
+            frames: Vec::new(),
+        }
+    }
+
+    fn follow(&mut self, clock: &Arc<ManualClock>) {
+        self.origin = self.t;
+        self.clock = Some((Arc::clone(clock), clock.now_ns()));
+    }
+
+    fn wanted(&self, window: &Window) -> bool {
+        self.dirty
+            || window.ui.needs_frame()
+            || window.content.wants_frame()
+            || self
+                .last_input
+                .is_some_and(|at| self.t - at < ANIMATION_WINDOW)
+    }
+
+    fn redraw(&mut self, window: &mut Window) {
+        if !self.wanted(window) {
+            return;
+        }
+        let shown = chip(window);
+        let events = std::mem::take(&mut self.queued);
+        let _ = window
+            .content
+            .frame(&mut window.ui, SIZE, 1.0, self.t, &events);
+        window.now = self.t;
+        self.dirty = false;
+        self.frames.push(Drawn {
+            at: self.t,
+            chip: shown,
+        });
+    }
+
+    fn turn(&mut self, window: &mut Window) {
+        if let Some((clock, base)) = &self.clock {
+            clock.set(base + ((self.t - self.origin) * 1.0e9) as u64);
+        }
+        let polled = window.content.poll(self.t);
+        let seen = chip(window);
+        self.polls.push(Polled {
+            at: self.t,
+            wants: polled.wants_frame,
+            chip: seen,
+        });
+        let wanted = self.wanted(window);
+        let at = self.started + Duration::from_secs_f64(self.t);
+        let polling = poll_instant(self.started, polled.wake_at);
+        let pacing = pace(at, self.next_frame, wanted, true, polling);
+        self.next_frame = pacing.next_frame;
+        if pacing.redraw {
+            self.redraw(window);
+        }
+        self.wake = pacing
+            .wake_at
+            .map(|wake| wake.saturating_duration_since(self.started).as_secs_f64());
+    }
+
+    fn input(&mut self, window: &mut Window, events: Vec<Event>) {
+        self.queued.extend(events);
+        self.dirty = true;
+        self.last_input = Some(self.t);
+        self.turn(window);
+    }
+
+    fn run_until(&mut self, window: &mut Window, end: f64) {
+        let deadline = Instant::now() + WATCHDOG;
+        while let Some(wake) = self.wake.filter(|wake| *wake <= end) {
+            self.t = wake.max(self.t);
+            self.turns += 1;
+            assert!(
+                self.turns < TURN_LIMIT && Instant::now() < deadline,
+                "the loop never came to rest"
+            );
+            self.turn(window);
+            thread::yield_now();
+        }
+    }
+
+    fn sleep(&mut self, window: &mut Window, seconds: f64) {
+        let end = self.t + seconds;
+        self.run_until(window, end);
+        self.t = self.t.max(end);
+    }
+
+    fn click(&mut self, window: &mut Window, at: Point) {
+        self.input(window, vec![Event::PointerMoved(at)]);
+        self.t += FRAME;
+        let modifiers = Modifiers::default();
+        let press = vec![
+            Event::PointerPressed { at, modifiers },
+            Event::PointerReleased { at },
+        ];
+        self.input(window, press);
+        self.t += FRAME;
+    }
+
+    fn key(&mut self, window: &mut Window, key: Key) {
+        let press = Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        };
+        self.input(window, vec![press]);
+    }
+
+    fn restart_from_the_view_menu(&mut self, window: &mut Window) {
+        let (title, row) = view_menu(window);
+        self.click(window, title);
+        self.click(window, row);
+    }
+}
+
+#[test]
+fn a_restart_queued_inside_the_second_is_sent_when_it_falls_due_by_the_event_loop_alone() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    rig.until(|window| {
+        let audio = window.wb().studio().audio();
+        audio.is_some_and(|s| s.state == PlaybackState::Running && !s.compiling)
+            && !window.content.wants_frame()
+    });
+    let output = rig.output.clone();
+    let opens = output.opens().len();
+    let mut lp = EventLoop::new(&rig.window);
+    lp.turn(&mut rig.window);
+    lp.run_until(&mut rig.window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the window starts at rest");
+
+    lp.follow(&rig.clock);
+    lp.restart_from_the_view_menu(&mut rig.window);
+    assert_eq!(
+        output.opens().len(),
+        opens,
+        "the restart waits for its second"
+    );
+    for _ in 0..14 {
+        lp.sleep(&mut rig.window, 0.015);
+        lp.key(&mut rig.window, Key::Home);
+    }
+    let quiet_from = lp.last_input.expect("an input") + ANIMATION_WINDOW;
+    lp.sleep(&mut rig.window, quiet_from + 0.05 - lp.t);
+    assert!(
+        lp.wake.is_some(),
+        "no wake-up is left for the restart that waits"
+    );
+    assert_eq!(output.opens().len(), opens, "it is not due yet");
+
+    lp.run_until(&mut rig.window, lp.t + 600.0);
+    assert_eq!(lp.wake, None, "the loop comes to rest again");
+    assert_eq!(output.opens().len(), opens + 1, "sent once, when due");
+    let sent = lp
+        .polls
+        .iter()
+        .find(|poll| poll.at > quiet_from && poll.wants)
+        .map_or(f64::MAX, |poll| poll.at);
+    assert!(
+        lp.frames
+            .iter()
+            .all(|frame| frame.at <= quiet_from + 0.02 || frame.at >= sent),
+        "waiting for the restart redrew the window"
+    );
+    let status = rig.wb().studio().audio().cloned().expect("a status");
+    assert_eq!(
+        (status.state, status.compiling, status.banner),
+        (PlaybackState::Running, false, None)
+    );
+
+    rig.window.now = lp.t;
+    rig.click_record();
+    assert!(matches!(rig.activity(), RecordingActivity::Active(_)));
+    rig.click_discard();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    rig.assert_nothing_kept();
+}
+
+struct Scripted {
+    status: PlaybackStatus,
+    starting: u32,
+}
+
+impl PlaybackPort for Scripted {
+    fn play_from(&mut self, _tick: Tick) {}
+
+    fn stop(&mut self) -> Tick {
+        Tick(0)
+    }
+
+    fn seek(&mut self, _tick: Tick) {}
+
+    fn set_loop(&mut self, _range: Option<LoopRange>) {}
+
+    fn project_changed(&mut self, _project: &Project, _changes: &ChangeSet) {}
+
+    fn poll(&mut self) {
+        if self.starting > 0 {
+            self.starting -= 1;
+            if self.starting == 0 {
+                self.status.state = PlaybackState::Running;
+                self.status.rate = Some(RATE);
+            }
+        }
+    }
+
+    fn status(&mut self) -> PlaybackStatus {
+        self.status.clone()
+    }
+
+    fn take_peaks(&mut self) -> [f32; 2] {
+        [0.0; 2]
+    }
+
+    fn restart(&mut self) {
+        self.status.state = PlaybackState::Starting;
+        self.status.rate = None;
+        self.starting = 6;
+    }
+}
+
+fn scripted_window() -> (Window, Scene) {
+    let scene = Scene::new("restart-script");
+    save_atomic(&scene.project, project_file(&scene.dir)).unwrap();
+    let mut studio = Studio::open_folder(&scene.dir, Services::headless()).unwrap();
+    let status = PlaybackStatus {
+        state: PlaybackState::Running,
+        rate: Some(RATE),
+        playing: false,
+        position: Tick(0),
+        compiling: false,
+        deadline_misses: 0,
+        late_callbacks: 0,
+        max_callback_ns: 0,
+        notices: Vec::new(),
+        banner: None,
+    };
+    studio.attach_playback(Box::new(Scripted {
+        status,
+        starting: 0,
+    }));
+    let window = Window {
+        content: Content::Workbench(Box::new(Workbench::from_studio(studio))),
+        ui: Ui::new(TextSystem::bundled()),
+        devices: Devices::default(),
+        now: 0.0,
+        temp: Temp::new("restart-script"),
+        scale: 1.0,
+    };
+    (window, scene)
+}
+
+#[test]
+fn the_last_change_of_the_audio_chip_after_two_adjacent_restarts_is_drawn_without_another_event() {
+    let (mut window, _scene) = scripted_window();
+    window.frame(&[]);
+    window.poll();
+    window.frame(&[]);
+    let mut lp = EventLoop::new(&window);
+    lp.turn(&mut window);
+    lp.run_until(&mut window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the window starts at rest");
+    let finale: Chip = (PlaybackState::Running, Some(RATE), None);
+    assert_eq!(chip(&mut window).as_ref(), Some(&finale));
+
+    lp.restart_from_the_view_menu(&mut window);
+    lp.sleep(&mut window, 0.1);
+    lp.restart_from_the_view_menu(&mut window);
+    lp.run_until(&mut window, lp.t + 60.0);
+    assert_eq!(lp.wake, None, "the window comes to rest");
+    assert_eq!(chip(&mut window).as_ref(), Some(&finale));
+    assert_eq!(window.wb().toast_count(), 0);
+
+    let polls = &lp.polls;
+    let changed = (1..polls.len())
+        .rev()
+        .find(|&at| {
+            polls[at].chip.as_ref() == Some(&finale) && polls[at - 1].chip.as_ref() != Some(&finale)
+        })
+        .expect("the poll that saw the output run again");
+    let quiet_from = lp.last_input.expect("an input") + ANIMATION_WINDOW;
+    assert!(
+        polls[changed].at > quiet_from,
+        "the change came inside the input's own frames"
+    );
+    assert!(polls[changed].wants, "the change asked for no frame");
+    let after: Vec<&Drawn> = lp
+        .frames
+        .iter()
+        .filter(|frame| frame.at >= polls[changed].at)
+        .collect();
+    assert_eq!(after.len(), 1, "one frame for one change");
+    assert_eq!(after[0].chip.as_ref(), Some(&finale));
 }

@@ -542,6 +542,10 @@ impl PlaybackPort for LivePlayback {
         self.start_wanted_session();
     }
 
+    fn restart_pending(&self) -> bool {
+        self.restart_wanted
+    }
+
     fn arm_midi(&mut self, track: Option<TrackId>) {
         self.midi_arm = track;
         if let Some(session) = self.session.as_mut() {

@@ -45,6 +45,7 @@ pub(super) struct Audio {
     restart_polls: u8,
     play_requested: bool,
     midi_changed: bool,
+    chip_unseen: bool,
 }
 
 impl Audio {
@@ -343,15 +344,27 @@ impl Studio {
             PlaybackState::Starting | PlaybackState::Rebuilding
         );
         let routing = self.midi_routing();
-        let wants_frame = status.playing || status.compiling || waiting || self.audio.midi_changed;
-        let interval =
-            if wants_frame || self.audio.restart_polls > 0 || routing == MidiRouting::Pending {
-                Some(POLL_INTERVAL)
-            } else if routing == MidiRouting::Routed {
-                Some(MIDI_POLL_INTERVAL)
-            } else {
-                None
-            };
+        let restarting = self
+            .audio
+            .port
+            .as_ref()
+            .is_some_and(|port| port.restart_pending());
+        let wants_frame = status.playing
+            || status.compiling
+            || waiting
+            || self.audio.midi_changed
+            || self.audio.chip_unseen;
+        let interval = if wants_frame
+            || self.audio.restart_polls > 0
+            || restarting
+            || routing == MidiRouting::Pending
+        {
+            Some(POLL_INTERVAL)
+        } else if routing == MidiRouting::Routed {
+            Some(MIDI_POLL_INTERVAL)
+        } else {
+            None
+        };
         Polled {
             wants_frame,
             wake_at: self
@@ -382,8 +395,16 @@ impl Studio {
             self.events.push(StudioEvent::Notice { kind, text });
         }
         self.audio.restart_polls = self.audio.restart_polls.saturating_sub(1);
+        self.audio.chip_unseen = self.audio.status.as_ref().is_some_and(|known| {
+            (&known.banner, known.rate, known.deadline_misses)
+                != (&status.banner, status.rate, status.deadline_misses)
+        });
         self.audio.status = Some(status);
         self.audio.midi_changed = before_midi != self.midi_routing();
+    }
+
+    pub(crate) fn audio_seen(&mut self) {
+        self.audio.chip_unseen = false;
     }
 
     pub(super) fn recording_clock(&self) -> Option<PlaybackClock> {

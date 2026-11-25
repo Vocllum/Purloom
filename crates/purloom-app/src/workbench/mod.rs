@@ -1790,6 +1790,7 @@ impl Workbench {
         }
         self.feed_track_meters();
         let output = self.paint(ui, area, dock_clip, open, width);
+        self.studio.audio_seen();
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
         for action in output.actions {
