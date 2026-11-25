@@ -29,7 +29,13 @@ impl Default for ViewState {
 
 impl ViewState {
     pub fn fit(&mut self, content_ticks: f64, timeline_width: f64) {
-        if !self.fitted && timeline_width > 0.0 {
+        if !self.fitted {
+            self.fit_viewport(content_ticks, timeline_width);
+        }
+    }
+
+    fn fit_viewport(&mut self, content_ticks: f64, timeline_width: f64) {
+        if timeline_width > 0.0 {
             self.viewport = Viewport {
                 left: 0.0,
                 scale: fit_scale(content_ticks, timeline_width),
@@ -70,6 +76,7 @@ impl ViewState {
         match action {
             AppAction::ZoomIn => self.zoom_middle(ZOOM_STEP, content_ticks, timeline_width),
             AppAction::ZoomOut => self.zoom_middle(1.0 / ZOOM_STEP, content_ticks, timeline_width),
+            AppAction::ZoomFit => self.fit_viewport(content_ticks, timeline_width),
             AppAction::GridFiner => self.grid = self.grid.finer(beat, bar, scale),
             AppAction::GridCoarser => self.grid = self.grid.coarser(beat, bar, scale),
             AppAction::ToggleAdaptiveGrid => self.grid = self.grid.toggled(beat, bar, scale),

@@ -66,7 +66,8 @@ const ADD: [Row; 2] = [
 
 const VIEW: [Row; 11] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
-    row("Zoom out", Command::App(A::ZoomOut), true),
+    row("Zoom out", Command::App(A::ZoomOut), false),
+    row("Zoom to fit", Command::App(A::ZoomFit), true),
     row("Finer grid", Command::App(A::GridFiner), false),
     row("Coarser grid", Command::App(A::GridCoarser), false),
     row("Adaptive grid", Command::App(A::ToggleAdaptiveGrid), true),

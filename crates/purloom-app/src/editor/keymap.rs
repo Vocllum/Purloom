@@ -43,6 +43,7 @@ pub const SHORTCUT_COMMANDS: &[(A, &str)] = &[
     (A::ToggleLoop, "toggle_loop"),
     (A::ZoomIn, "zoom_in"),
     (A::ZoomOut, "zoom_out"),
+    (A::ZoomFit, "zoom_fit"),
     (A::GridFiner, "grid_finer"),
     (A::GridCoarser, "grid_coarser"),
     (A::ToggleAdaptiveGrid, "toggle_adaptive_grid"),

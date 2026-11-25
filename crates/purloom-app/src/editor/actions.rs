@@ -27,6 +27,7 @@ pub enum AppAction {
     ToggleLoop,
     ZoomIn,
     ZoomOut,
+    ZoomFit,
     GridFiner,
     GridCoarser,
     ToggleAdaptiveGrid,
@@ -44,6 +45,7 @@ impl AppAction {
             self,
             Self::ZoomIn
                 | Self::ZoomOut
+                | Self::ZoomFit
                 | Self::GridFiner
                 | Self::GridCoarser
                 | Self::ToggleAdaptiveGrid
@@ -170,6 +172,7 @@ impl Editor {
             | AppAction::ExportAudio
             | AppAction::ZoomIn
             | AppAction::ZoomOut
+            | AppAction::ZoomFit
             | AppAction::GridFiner
             | AppAction::GridCoarser
             | AppAction::ToggleAdaptiveGrid => false,
