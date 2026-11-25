@@ -7,6 +7,7 @@ use crate::studio::Studio;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
     App(A),
+    AddProjectMedia,
     AddNoteClip,
     Quit,
     ToggleFollow,
@@ -29,12 +30,17 @@ const fn row(label: &'static str, command: Command, rule: bool) -> Row {
     }
 }
 
-const FILE: [Row; 6] = [
+const FILE: [Row; 7] = [
     row("New project\u{2026}", Command::App(A::NewProject), false),
     row("Open project\u{2026}", Command::App(A::OpenProject), true),
     row("Save", Command::App(A::SaveProject), true),
     row("Import audio\u{2026}", Command::App(A::ImportAudio), false),
-    row("Export audio\u{2026}", Command::App(A::ExportAudio), true),
+    row("Export audio\u{2026}", Command::App(A::ExportAudio), false),
+    row(
+        "Add Audio to Project Media\u{2026}",
+        Command::AddProjectMedia,
+        true,
+    ),
     row("Quit", Command::Quit, false),
 ];
 
@@ -108,8 +114,18 @@ fn checked(command: Command, toggles: Toggles) -> Option<bool> {
     }
 }
 
+pub(super) fn project_media_blocked(studio: &Studio) -> Option<&'static str> {
+    if !studio.can(A::ImportAudio) {
+        return Some("Open a project before adding audio to project media.");
+    }
+    let jobs = studio.jobs();
+    (jobs.opening || jobs.saving || jobs.asking)
+        .then_some("Another project operation is in progress.")
+}
+
 fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
     match command {
+        Command::AddProjectMedia => project_media_blocked(studio).is_none(),
         Command::App(action @ (A::DeleteSelection | A::DuplicateSelection)) => {
             studio.can(action) || toggles.notes_selected
         }

@@ -1109,6 +1109,17 @@ impl Workbench {
             .push(Overlay::Chooser(Box::new(Chooser::new(purpose, dir, name))));
     }
 
+    fn begin_project_media(&mut self) {
+        self.touched += 1;
+        if let Some(message) = menus::project_media_blocked(&self.studio) {
+            self.feedback.note(message, Tone::Warning, self.now);
+            return;
+        }
+        let generation = self.studio.generation();
+        let dir = start_directory(self.last_dir.as_deref().or(self.studio.folder()));
+        self.push_chooser(Purpose::ProjectMedia(generation), &dir, "");
+    }
+
     fn begin_export(&mut self) {
         let Some(folder) = self.studio.folder().map(Path::to_path_buf) else {
             return;
@@ -1387,6 +1398,7 @@ impl Workbench {
 
     fn run_menu(&mut self, command: Menu, width: f64) {
         match command {
+            Menu::AddProjectMedia => self.begin_project_media(),
             Menu::App(action) => self.run(action, width),
             Menu::AddNoteClip => {
                 let start = self.studio.editor().play_start().0;
@@ -2483,9 +2495,17 @@ impl Workbench {
                 };
                 match action.map(|action| chooser.handle(action)) {
                     None | Some(Outcome::Stay) => self.overlays.push(Overlay::Chooser(chooser)),
-                    Some(Outcome::Cancel) => {
-                        self.suite_request = None;
-                        self.sample_request = None;
+                    Some(Outcome::Cancel(purpose)) => {
+                        if matches!(purpose, Purpose::ProjectMedia(_)) {
+                            self.feedback.note(
+                                "Project media import cancelled.",
+                                Tone::Info,
+                                self.now,
+                            );
+                        } else {
+                            self.suite_request = None;
+                            self.sample_request = None;
+                        }
                         self.touched += 1;
                     }
                     Some(Outcome::Done(chosen)) => {
@@ -2539,6 +2559,10 @@ impl Workbench {
                     self.request(Request::Import { files });
                 }
             },
+            Chosen::ProjectMedia { generation, files } => {
+                let applied = self.studio.import_project_audio(generation, files);
+                self.after(applied);
+            }
             Chosen::Target(path) => {
                 if let Some(Overlay::Export(draft)) = self.overlays.last_mut() {
                     draft.set_path(&path);
