@@ -160,11 +160,12 @@ impl NoteClips {
                 at,
             } if self.owned(studio, clip) => {
                 let id = ClipId(clip);
+                let mut handled = Handled::quiet();
                 if !self.selection.contains(&id) {
                     self.selection = BTreeSet::from([id]);
                     studio.anchor_on(id);
+                    handled.track = studio.project().note_clip(id).map(|found| found.track);
                 }
-                let mut handled = Handled::quiet();
                 handled.menu = Some((id, at));
                 Some(handled)
             }

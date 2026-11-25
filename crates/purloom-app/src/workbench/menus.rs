@@ -156,9 +156,20 @@ pub(super) fn command_at(menu: usize, item: usize) -> Option<Command> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pick {
     Command(Command),
+    DeleteTracks,
     Rename(usize),
     NoteClipAt { track: Option<usize>, tick: i64 },
     Slot(super::launcher::SlotPick),
+}
+
+impl Pick {
+    pub(super) fn action(self) -> Option<A> {
+        match self {
+            Pick::Command(Command::App(action)) => Some(action),
+            Pick::DeleteTracks => Some(A::DeleteSelection),
+            _ => None,
+        }
+    }
 }
 
 fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> MenuItem {
@@ -205,7 +216,15 @@ pub(super) fn context_items(
             (item("Rename", true, None, true), Pick::Rename(row)),
             action("Move up", A::MoveTrackUp, false),
             action("Move down", A::MoveTrackDown, true),
-            action("Delete track", A::DeleteSelection, false),
+            (
+                item(
+                    "Delete track",
+                    studio.can(A::DeleteSelection),
+                    shortcut_text(keys, A::DeleteSelection, mac),
+                    false,
+                ),
+                Pick::DeleteTracks,
+            ),
         ],
         ContextTarget::Empty { track, tick } => vec![
             (
