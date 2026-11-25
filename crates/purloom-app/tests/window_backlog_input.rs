@@ -5,11 +5,14 @@ mod window_rig;
 
 use std::fs;
 use std::path::Path;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
 
 use lifecycle_support::pcm16;
 use purloom_app::lifecycle::project_file;
+use purloom_app::studio::{Services, StudioEvent};
+use purloom_app::{AppAction, Content, Keymap, Workbench};
 use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY};
@@ -314,4 +317,89 @@ fn an_empty_old_file_drop_does_not_report_a_lost_file() {
         Some(DROPPED_FILE_NOTE)
     );
     assert_eq!(media_state(&mut window), (0, 0, 0, false));
+}
+
+fn window_with_open_wake(tag: &str) -> (Window, mpsc::Receiver<()>) {
+    let (sender, completed) = mpsc::channel();
+    let mut services = Services::headless();
+    services.wake = Arc::new(move || {
+        let _ = sender.send(());
+    });
+    let mut window = Window::new(tag);
+    window.content = Content::Workbench(Box::new(Workbench::blank(services)));
+    let start = window.temp.path().to_path_buf();
+    window.wb().set_start_directory(start);
+    window.create_project("A");
+    assert_eq!(completed.try_recv(), Err(mpsc::TryRecvError::Empty));
+    window.wb().take_events();
+    (window, completed)
+}
+
+fn open_replacement_via_close(window: &mut Window, folder: &Path, completed: &mpsc::Receiver<()>) {
+    let old = window.wb().studio().generation();
+    let old_folder = window.wb().folder().to_path_buf();
+    window.wb().open_in_background(folder.to_path_buf());
+    assert!(window.wb().studio().jobs().opening);
+    completed.recv_timeout(WATCHDOG).expect("open worker wake");
+    assert_eq!(window.wb().studio().generation(), old);
+    assert_eq!(window.wb().folder(), old_folder);
+    assert!(!window.content.close_requested());
+    assert!(!window.wb().studio().jobs().opening);
+    assert_ne!(window.wb().studio().generation(), old);
+    assert_eq!(window.wb().folder(), folder);
+}
+
+#[test]
+fn close_receiving_an_open_completion_isolates_the_first_replacement_frame() {
+    let (mut window, completed) = window_with_open_wake("close-backlog-source");
+    let mut replacement = Window::new("close-backlog-replacement");
+    replacement.create_project("B");
+    let folder = replacement.wb().folder().to_path_buf();
+    let tracks = replacement.wb().project().tracks().len();
+    let media = media_state(&mut replacement);
+    let snap_before = snap_enabled(&mut replacement);
+    let snap = snap_center(&mut window);
+    let queued = window.temp.join("queued.wav");
+    fs::write(&queued, pcm16(4_800, 48_000, 1)).unwrap();
+    let keymap = Keymap::new(vec![(AppAction::AddAudioTrack, vec!["T".parse().unwrap()])]).unwrap();
+    window.wb().set_keymap(keymap);
+
+    window.frame(&[Event::PointerMoved(snap), press(snap)]);
+    assert!(window.ui.is_dragging());
+    let source_tracks = window.wb().project().tracks().len();
+    window.frame(&after_chunk_budget([
+        Event::Key {
+            key: Key::T,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased {
+            at: Point::new(-1.0, -1.0),
+        },
+        Event::PointerMoved(snap),
+        press(snap),
+        Event::PointerReleased { at: snap },
+        Event::FilesDropped(vec![queued]),
+    ]));
+    assert_eq!(window.wb().project().tracks().len(), source_tracks);
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    assert!(window.ui.is_dragging());
+
+    open_replacement_via_close(&mut window, &folder, &completed);
+    window.frame(&[]);
+    assert_eq!(window.wb().project().tracks().len(), tracks);
+    assert_eq!(snap_enabled(&mut window), snap_before);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    assert_eq!(media_state(&mut window), media);
+    assert!(window.wb().take_events().iter().any(|event| {
+        matches!(event, StudioEvent::Notice { text, .. }
+            if text == "another project operation is in progress")
+    }));
+
+    window.plain(Key::T);
+    assert_eq!(window.wb().project().tracks().len(), tracks + 1);
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), !snap_before);
 }

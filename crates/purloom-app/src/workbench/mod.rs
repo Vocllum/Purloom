@@ -855,11 +855,7 @@ impl Workbench {
         if self.advance_gate() {
             polled = self.studio.poll(now);
         }
-        self.follow();
-        self.pump();
-        if !self.studio.jobs().opening {
-            self.opening = None;
-        }
+        self.sync_after_poll();
         let wake_at = self
             .meter_wake(now)
             .into_iter()
@@ -870,6 +866,14 @@ impl Workbench {
             wants_frame: polled.wants_frame || self.animating(),
             wake_at,
             ..polled
+        }
+    }
+
+    fn sync_after_poll(&mut self) {
+        self.follow();
+        self.pump();
+        if !self.studio.jobs().opening {
+            self.opening = None;
         }
     }
 
@@ -920,7 +924,9 @@ impl Workbench {
         self.sample_request = None;
         self.context = None;
         self.request(Request::Close);
-        self.studio.poll(self.now).exit
+        let exit = self.studio.poll(self.now).exit;
+        self.sync_after_poll();
+        exit
     }
 
     fn follow(&mut self) {
