@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
-use purloom_core::{open_project, Project};
+use purloom_core::{open_project, Project, MAX_TIME};
 use purloom_engine::{
     audible_errors, compile, export_project, prepare_assets, Diagnostic, DiagnosticKind,
-    ExportError, ExportRate, ExportReport, ExportSettings, GraphDiag, ModuleRegistry, Severity,
-    Subject, EXPORT_RATES,
+    ExportError, ExportRange, ExportRate, ExportReport, ExportSettings, GraphDiag, ModuleRegistry,
+    Severity, Subject, EXPORT_RATES,
 };
 
 use crate::lifecycle::project_folder;
@@ -191,7 +191,12 @@ fn export_to_file(
     })?;
     let project = opened.project;
     let pending = begin(&args.output, &args.project, &project)?;
-    let settings = settings_for(args.rate, args.format, args.dither);
+    let settings = settings_for(
+        args.rate,
+        args.format,
+        args.dither,
+        ExportRange::Arrangement,
+    );
     let media_root = project_folder(&args.project);
     let pace = Pace {
         gauge: &Gauge::default(),
@@ -229,12 +234,27 @@ pub(crate) fn settings_for(
     rate: ExportRate,
     format: OutputFormat,
     dither: Option<Dither>,
+    range: ExportRange,
 ) -> ExportSettings {
     ExportSettings {
         rate,
         format,
         dither,
+        range,
         ..ExportSettings::default()
+    }
+}
+
+pub(crate) fn check_range(range: &ExportRange) -> Result<(), Failure> {
+    match range {
+        ExportRange::Ticks(ticks)
+            if ticks.start.0 < 0 || ticks.end <= ticks.start || ticks.end.0 > MAX_TIME =>
+        {
+            Err(Failure::Usage(
+                "the export range must start at tick 0 or later and end after it".to_owned(),
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -817,13 +837,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_forward_tick_pair_inside_the_timeline_is_a_range_and_the_arrangement_always_is() {
+        let ticks = |start: i64, end: i64| ExportRange::Ticks(Tick(start)..Tick(end));
+        assert!(check_range(&ExportRange::Arrangement).is_ok());
+        assert!(check_range(&ticks(0, 1)).is_ok());
+        assert!(check_range(&ticks(960, MAX_TIME)).is_ok());
+        for (start, end) in [
+            (960, 960),
+            (1_920, 960),
+            (-1, 960),
+            (-960, -1),
+            (0, MAX_TIME + 1),
+            (MAX_TIME, MAX_TIME),
+            (i64::MIN, i64::MAX),
+        ] {
+            let refused = check_range(&ticks(start, end)).expect_err("a refused range");
+            assert!(
+                refused.into_lines()[0].contains("export range"),
+                "{start}..{end}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_writers_own_refusal_is_a_cancel_and_any_other_write_error_is_a_failure() {
         let path =
             std::env::temp_dir().join(format!("purloom-export-render-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let dir = Dir(path);
         let project = audible_project(&dir.0);
-        let settings = settings_for(ExportRate::Hz(48_000), OutputFormat::Pcm24, None);
+        let settings = settings_for(
+            ExportRate::Hz(48_000),
+            OutputFormat::Pcm24,
+            None,
+            ExportRange::Arrangement,
+        );
 
         let gauge = Gauge::default();
         let pace = Pace {

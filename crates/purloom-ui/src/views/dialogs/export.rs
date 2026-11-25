@@ -17,6 +17,7 @@ const BROWSE_WIDTH: f32 = 92.0;
 const BUTTON_WIDTH: f32 = 96.0;
 const SECTION: f32 = 14.0;
 const VALUE_WIDTH: f32 = 148.0;
+const RANGE_WIDTH: f32 = 188.0;
 const PATH: u64 = 16;
 const BROWSE: u64 = 17;
 const RATE: u64 = 18;
@@ -24,12 +25,21 @@ const DEPTH: u64 = 19;
 const DITHER: u64 = 20;
 const CANCEL: u64 = 21;
 const EXPORT: u64 = 22;
+const RANGE: u64 = 23;
 const SAFETY_NOTE: &str =
     "Renders offline to a temporary file. An existing file is never touched if the export fails.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeChoice<'a> {
+    pub label: &'a str,
+    pub enabled: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExportView<'a> {
     pub subtitle: &'a str,
+    pub ranges: &'a [RangeChoice<'a>],
+    pub range: usize,
     pub rates: &'a [&'a str],
     pub rate: usize,
     pub depths: &'a [&'a str],
@@ -45,6 +55,7 @@ pub struct ExportView<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportState {
     pub path: TextField,
+    pub range_menu: MenuState,
     pub rate_menu: MenuState,
     pub depth_menu: MenuState,
 }
@@ -52,6 +63,7 @@ pub struct ExportState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportAction {
     Browse,
+    Range(usize),
     Rate(usize),
     Depth(usize),
     Dither(bool),
@@ -68,6 +80,20 @@ fn choices(labels: &[&str], selected: usize) -> Vec<MenuItem> {
             shortcut: None,
             enabled: true,
             checked: Some(index == selected),
+            separator_after: false,
+        })
+        .collect()
+}
+
+fn range_choices(view: &ExportView) -> Vec<MenuItem> {
+    view.ranges
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| MenuItem {
+            label: choice.label.to_owned(),
+            shortcut: None,
+            enabled: choice.enabled,
+            checked: Some(index == view.range),
             separator_after: false,
         })
         .collect()
@@ -121,7 +147,7 @@ impl Ui {
             &[Size::Fill(1.0), Size::Fixed(COLUMN_GAP), Size::Fill(1.0)],
             0.0,
         );
-        self.source_column(columns[0], view);
+        self.source_column(id, columns[0], view, state);
         if let Some(chosen) = self.format_column(id, columns[2], view, state) {
             action = Some(chosen);
         }
@@ -205,17 +231,28 @@ impl Ui {
         view: &ExportView,
         state: &mut ExportState,
     ) -> Option<ExportAction> {
+        let ranges = range_choices(view);
+        let range = self.menu(id.child(RANGE).child(0), &ranges, &mut state.range_menu);
         let rates = choices(view.rates, view.rate);
         let rate = self.menu(id.child(RATE).child(0), &rates, &mut state.rate_menu);
         let depths = choices(view.depths, view.depth);
         let depth = self.menu(id.child(DEPTH).child(0), &depths, &mut state.depth_menu);
+        let range = range.chosen.filter(|index| *index != view.range);
         let rate = rate.chosen.filter(|index| *index != view.rate);
         let depth = depth.chosen.filter(|index| *index != view.depth);
-        rate.map(ExportAction::Rate)
+        range
+            .map(ExportAction::Range)
+            .or_else(|| rate.map(ExportAction::Rate))
             .or_else(|| depth.map(ExportAction::Depth))
     }
 
-    fn source_column(&mut self, area: Rect, view: &ExportView) {
+    fn source_column(
+        &mut self,
+        id: WidgetId,
+        area: Rect,
+        view: &ExportView,
+        state: &mut ExportState,
+    ) {
         let mut column = Column { area, y: area.y };
         self.section_label(column.take(SECTION), "SOURCE");
         column.gap(SPACE_2);
@@ -230,7 +267,14 @@ impl Ui {
         column.gap(SPACE_4 + SPACE_2);
         self.section_label(column.take(SECTION), "RANGE");
         column.gap(SPACE_2);
-        self.value_line(column.take(TEXT_13.line_height), "Whole arrangement");
+        let field = column.take(CONTROL_STANDARD);
+        let field = Rect::new(field.x, field.y, field.width.min(RANGE_WIDTH), field.height);
+        let current = view
+            .ranges
+            .get(view.range)
+            .map_or("", |choice| choice.label);
+        self.dropdown_button(id.child(RANGE), field, current, &mut state.range_menu);
+        column.gap(SPACE_2);
         let rest = Rect::new(
             area.x,
             column.y,

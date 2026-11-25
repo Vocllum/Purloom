@@ -14,7 +14,7 @@ use purloom_core::{
     Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, ModuleKind, NewNote, ParamKey, Tick,
     TrackId, SUITE_KIND,
 };
-use purloom_engine::{factory_def, ExportRate};
+use purloom_engine::{factory_def, ExportRange, ExportRate};
 use purloom_ui::views::ControlPhase;
 
 use lifecycle_support::{names, Temp};
@@ -202,6 +202,7 @@ fn an_external_wav_on_a_real_kit_pad_is_playable_exportable_and_persistent() {
         rate: ExportRate::Current,
         format: OutputFormat::Float32,
         dither: None,
+        range: ExportRange::Arrangement,
     };
     assert_eq!(song.studio.start_export(request), Applied::default());
     song.until("the pad is exported", |studio| {

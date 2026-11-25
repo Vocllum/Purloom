@@ -5,7 +5,7 @@ use purloom_gfx::{Command, Rect};
 use purloom_ui::theme::{RADIUS_CONTROL, RADIUS_PANEL, SURFACE_RAISED};
 use purloom_ui::views::{
     ChooserAction, ChooserEntry, ChooserState, ChooserView, ConfirmButton, ConfirmView, EntryKind,
-    ExportAction, ExportState, ExportView,
+    ExportAction, ExportState, ExportView, RangeChoice,
 };
 use purloom_ui::{ButtonKind, Event, Key, Modifiers, Ui, WidgetId};
 
@@ -120,6 +120,17 @@ fn a_question_without_buttons_answers_nothing() {
 fn export_view(can_export: bool) -> ExportView<'static> {
     ExportView {
         subtitle: "Song \u{b7} 120 BPM \u{b7} project at 48 kHz",
+        ranges: &[
+            RangeChoice {
+                label: "Whole arrangement",
+                enabled: true,
+            },
+            RangeChoice {
+                label: "Loop range",
+                enabled: true,
+            },
+        ],
+        range: 0,
         rates: &[
             "Current", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz",
         ],
@@ -219,6 +230,56 @@ fn the_export_dialog_reports_each_control_it_changes_and_never_the_current_choic
         ..view
     };
     assert_eq!(export_click(&mut rig, &off, &mut state, 822.0, 363.0), None);
+}
+
+#[test]
+fn the_export_range_dropdown_reports_a_chosen_row_and_not_the_current_or_a_disabled_one() {
+    let view = export_view(true);
+    let (field, row) = ((296.0, 370.0), |index: f32| 384.0 + 24.0 * index + 12.0);
+    let mut state = ExportState::default();
+    let mut rig = Rig::new();
+    export(&mut rig, &view, &mut state, &[]);
+    let steps = [
+        (field.0, field.1, None),
+        (300.0, row(0.0), None),
+        (field.0, field.1, None),
+        (300.0, row(1.0), Some(ExportAction::Range(1))),
+    ];
+    for (x, y, expected) in steps {
+        let got = export_click(&mut rig, &view, &mut state, x, y);
+        assert_eq!(got, expected, "{x} {y}");
+    }
+    let unavailable = ExportView {
+        ranges: &[
+            RangeChoice {
+                label: "Whole arrangement",
+                enabled: true,
+            },
+            RangeChoice {
+                label: "Loop range",
+                enabled: false,
+            },
+        ],
+        ..view
+    };
+    let mut state = ExportState::default();
+    let mut rig = Rig::new();
+    export(&mut rig, &unavailable, &mut state, &[]);
+    assert_eq!(
+        export_click(&mut rig, &unavailable, &mut state, field.0, field.1),
+        None
+    );
+    assert!(state.range_menu.open);
+    assert_eq!(
+        export_click(&mut rig, &unavailable, &mut state, 300.0, row(1.0)),
+        None
+    );
+    assert!(state.range_menu.open);
+    assert_eq!(
+        export_click(&mut rig, &unavailable, &mut state, 300.0, row(0.0)),
+        None
+    );
+    assert!(!state.range_menu.open);
 }
 
 #[test]
