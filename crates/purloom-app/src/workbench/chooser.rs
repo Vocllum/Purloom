@@ -5,7 +5,7 @@ use purloom_ui::views::{ChooserAction, ChooserEntry, ChooserState, ChooserView, 
 use purloom_ui::Modifiers;
 
 use super::names::display_text;
-use crate::lifecycle::PROJECT_FILE;
+use crate::lifecycle::{Generation, PROJECT_FILE};
 
 const MAX_ENTRIES: usize = 5_000;
 const MAX_PROJECT_PROBES: usize = 512;
@@ -16,9 +16,16 @@ pub(super) enum Purpose {
     NewProject,
     OpenProject,
     ImportAudio,
+    ProjectMedia(Generation),
     ExportTarget,
     SaveSuite,
     OpenSuite,
+}
+
+impl Purpose {
+    fn imports_audio(self) -> bool {
+        matches!(self, Self::ImportAudio | Self::ProjectMedia(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +33,10 @@ pub(super) enum Chosen {
     NewProject(PathBuf),
     OpenProject(PathBuf),
     Files(Vec<PathBuf>),
+    ProjectMedia {
+        generation: Generation,
+        files: Vec<PathBuf>,
+    },
     Target(PathBuf),
     SuiteTarget(PathBuf),
     SuiteFile(PathBuf),
@@ -34,7 +45,7 @@ pub(super) enum Chosen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     Stay,
-    Cancel,
+    Cancel(Purpose),
     Done(Chosen),
 }
 
@@ -134,7 +145,7 @@ impl Chooser {
     }
 
     fn fill(&mut self, items: fs::ReadDir) {
-        let wants_files = matches!(self.purpose, Purpose::ImportAudio | Purpose::ExportTarget);
+        let wants_files = self.purpose.imports_audio() || self.purpose == Purpose::ExportTarget;
         let wants_suites = matches!(self.purpose, Purpose::SaveSuite | Purpose::OpenSuite);
         let mut rows: Vec<(bool, String, PathBuf, ChooserEntry)> = Vec::new();
         let mut probes = 0;
@@ -228,7 +239,7 @@ impl Chooser {
         if index >= self.shown.len() {
             return;
         }
-        let multi = self.purpose == Purpose::ImportAudio;
+        let multi = self.purpose.imports_audio();
         let is_file = matches!(self.shown[index].kind, EntryKind::Audio | EntryKind::Suite);
         let names = matches!(self.purpose, Purpose::ExportTarget | Purpose::SaveSuite);
         if names && is_file {
@@ -272,15 +283,18 @@ impl Chooser {
         folder.then(|| self.paths[index].as_path())
     }
 
-    fn selected_files(&self) -> Vec<PathBuf> {
+    fn selected_files(&self) -> Result<Vec<PathBuf>, String> {
         let audio =
             |&&index: &&usize| self.shown.get(index).map(|e| e.kind) == Some(EntryKind::Audio);
         let mut picked: Vec<usize> = self.selected.iter().filter(audio).copied().collect();
         picked.sort_unstable();
-        picked
+        if picked.is_empty() {
+            return Err(String::new());
+        }
+        Ok(picked
             .into_iter()
             .map(|index| self.paths[index].clone())
-            .collect()
+            .collect())
     }
 
     fn new_target(&self) -> Result<PathBuf, String> {
@@ -373,14 +387,10 @@ impl Chooser {
         match self.purpose {
             Purpose::NewProject => self.new_target().map(Chosen::NewProject),
             Purpose::OpenProject => self.open_target().map(Chosen::OpenProject),
-            Purpose::ImportAudio => {
-                let files = self.selected_files();
-                if files.is_empty() {
-                    Err(String::new())
-                } else {
-                    Ok(Chosen::Files(files))
-                }
-            }
+            Purpose::ImportAudio => self.selected_files().map(Chosen::Files),
+            Purpose::ProjectMedia(generation) => self
+                .selected_files()
+                .map(|files| Chosen::ProjectMedia { generation, files }),
             Purpose::ExportTarget => self.export_target().map(Chosen::Target),
             Purpose::SaveSuite => self.suite_target().map(Chosen::SuiteTarget),
             Purpose::OpenSuite => self.open_suite().map(Chosen::SuiteFile),
@@ -402,7 +412,7 @@ impl Chooser {
             }
             ChooserAction::Pick { index, modifiers } => self.pick(index, modifiers),
             ChooserAction::GoTo(text) => self.type_path(&text),
-            ChooserAction::Cancel => return Outcome::Cancel,
+            ChooserAction::Cancel => return Outcome::Cancel(self.purpose),
             ChooserAction::Confirm => {
                 if let Ok(chosen) = self.verdict() {
                     return Outcome::Done(chosen);
@@ -439,6 +449,11 @@ impl Chooser {
                 "Import audio",
                 "Only WAV files can be imported. Ctrl or Shift click picks several.",
                 "Import",
+            ),
+            Purpose::ProjectMedia(_) => (
+                "Add Audio to Project Media",
+                "Choose WAV files to copy into the project.",
+                "Add to Project Media",
             ),
             Purpose::ExportTarget => (
                 "Export to",
@@ -490,7 +505,7 @@ impl Chooser {
                 !self.ui.name.edit.text().trim().is_empty() || !self.selected.is_empty()
             }
             Purpose::OpenProject => !self.selected.is_empty(),
-            Purpose::ImportAudio => false,
+            Purpose::ImportAudio | Purpose::ProjectMedia(_) => false,
             Purpose::ExportTarget | Purpose::SaveSuite => {
                 !self.ui.name.edit.text().trim().is_empty()
             }
