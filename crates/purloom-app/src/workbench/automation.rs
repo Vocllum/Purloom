@@ -317,7 +317,8 @@ impl Automation {
                 let id = chosen.lanes.first().copied();
                 let found = points
                     .get(point)
-                    .filter(|found| found.tick.0 == origin && self.point == Some(origin));
+                    .filter(|found| found.tick.0 == origin && self.point == Some(origin))
+                    .filter(|_| point + 1 < points.len());
                 let (Some(id), Some(found)) = (id, found) else {
                     return Applied::default();
                 };
@@ -545,6 +546,53 @@ mod tests {
         }
         assert_eq!(shapes(&studio, lane), [Shape::Linear; 3]);
         assert_eq!(studio.history().undo_len(), steps);
+    }
+
+    #[test]
+    fn toggling_the_last_point_turns_nothing_because_no_segment_follows_it() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200, 300]);
+        automation.point = Some(300);
+        let steps = studio.history().undo_len();
+        let applied = toggle((&mut studio, &mut automation, track), 2, 300);
+        assert_eq!(applied, Applied::default());
+        assert_eq!(shapes(&studio, lane), [Shape::Linear; 3]);
+        assert_eq!(studio.history().undo_len(), steps);
+    }
+
+    #[test]
+    fn a_last_point_that_is_already_a_step_is_left_alone() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200, 300]);
+        let last = LanePoint {
+            tick: Tick(300),
+            value: 1.0,
+            shape: Shape::Hold,
+        };
+        let edit = Command::EditLane {
+            id: lane,
+            remove: 2..3,
+            insert: vec![last],
+        };
+        assert!(studio.commit(edit).changed);
+        automation.point = Some(300);
+        let steps = studio.history().undo_len();
+        let applied = toggle((&mut studio, &mut automation, track), 2, 300);
+        assert_eq!(applied, Applied::default());
+        assert_eq!(
+            shapes(&studio, lane),
+            [Shape::Linear, Shape::Linear, Shape::Hold]
+        );
+        assert_eq!(studio.history().undo_len(), steps);
+    }
+
+    #[test]
+    fn the_first_of_two_points_turns_because_a_segment_follows_it() {
+        let (mut studio, mut automation, track, lane) = song(&[100, 200]);
+        automation.point = Some(100);
+        let steps = studio.history().undo_len();
+        let applied = toggle((&mut studio, &mut automation, track), 0, 100);
+        assert!(applied.changed, "{applied:?}");
+        assert_eq!(shapes(&studio, lane), [Shape::Hold, Shape::Linear]);
+        assert_eq!(studio.history().undo_len(), steps + 1);
     }
 
     #[test]
