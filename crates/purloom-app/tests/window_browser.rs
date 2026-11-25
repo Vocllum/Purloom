@@ -489,3 +489,110 @@ fn device_replacement_leaves_browser_insert_and_presets_on_their_existing_paths(
     assert_eq!(window.wb().project().resolve(&cutoff), Some(leaf));
     assert_eq!(window.wb().project().next_id(), next_id);
 }
+
+fn window_with_replacement_collision(tag: &str) -> Window {
+    let mut window = Window::new(tag);
+    window.create_project("Replacement");
+    let track = window.add_track("Instruments");
+    let target = window.add_synth(track);
+    let cutoff = address(target, "cutoff");
+    let cutoff_leaf = window.wb().project().resolve(&cutoff).unwrap();
+    automation(&mut window, cutoff, curve());
+    automation(&mut window, cutoff_leaf, Vec::new());
+    window.open_devices();
+    pick_factory(&mut window, "Basic Synth");
+    window
+}
+
+#[test]
+fn device_replacement_report_ignores_enter_with_title_press_then_accepts_fresh_enter() {
+    use purloom_gfx::Command as Draw;
+    use purloom_ui::theme::{MODAL_SCRIM, MODAL_TITLE_HEIGHT, RADIUS_PANEL, SURFACE_RAISED};
+    use purloom_ui::{Event, Modifiers};
+
+    let mut window = window_with_replacement_collision("replacement-title-press-enter");
+    replacement_menu(&mut window, 0);
+    choose_replacement(&mut window);
+    assert_eq!(
+        window.wb().report().map(|(title, _)| title),
+        Some("Device replacement refused")
+    );
+
+    let enter_up = Event::Key {
+        key: Key::Enter,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    };
+    window.now += 1.0 / 60.0;
+    let scene = window.content.frame(
+        &mut window.ui,
+        window_rig::SIZE,
+        window.scale,
+        window.now,
+        &[enter_up.clone()],
+    );
+    let panel = scene
+        .commands()
+        .iter()
+        .skip_while(|command| !matches!(command, Draw::Rect { color, .. } if *color == MODAL_SCRIM))
+        .find_map(|command| match command {
+            Draw::Rect {
+                rect,
+                radius,
+                color,
+            } if *radius == RADIUS_PANEL && *color == SURFACE_RAISED => Some(*rect),
+            _ => None,
+        })
+        .expect("the replacement report was drawn");
+    let at = Point::new(panel.center().x, panel.y + MODAL_TITLE_HEIGHT / 2.0);
+
+    window.frame(&[
+        Event::PointerPressed {
+            at,
+            modifiers: Modifiers::default(),
+        },
+        Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        },
+    ]);
+    assert_eq!(
+        window.wb().report().map(|(title, _)| title),
+        Some("Device replacement refused"),
+        "Enter in the title press event block must not dismiss the report"
+    );
+
+    window.frame(&[enter_up, Event::PointerReleased { at }]);
+    assert!(
+        window.wb().report().is_some(),
+        "release keeps the report open"
+    );
+    window.plain(Key::Enter);
+    assert!(
+        window.wb().report().is_none(),
+        "a fresh Enter closes the report"
+    );
+}
+
+#[test]
+fn replacement_menu_enter_only_opens_the_refusal_report_without_replacing_the_device() {
+    let mut window = window_with_replacement_collision("replacement-menu-enter-opens-report");
+    let before = edit_state(&mut window);
+    replacement_menu(&mut window, 0);
+    choose_replacement(&mut window);
+    assert_eq!(
+        window.wb().report().map(|(title, _)| title),
+        Some("Device replacement refused")
+    );
+
+    window.frame(&[]);
+    assert_eq!(
+        window.wb().report().map(|(title, _)| title),
+        Some("Device replacement refused"),
+        "the menu Enter must not dismiss the report on the next draw"
+    );
+    assert_eq!(edit_state(&mut window), before);
+}
