@@ -332,3 +332,229 @@ fn choosing_quit_with_unsaved_changes_from_the_file_menu_with_enter_only_asks() 
     window.settle();
     assert!(!window.wb().studio().is_dirty());
 }
+
+use std::path::PathBuf;
+
+use purloom_ui::theme::{MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, RADIUS_CONTROL, SURFACE_ACTIVE};
+
+const MENUS_SOURCE: &str = include_str!("../src/workbench/menus.rs");
+const NO_DIALOG: &[&str] = &["Save"];
+
+struct MenuRow {
+    label: String,
+    rule: bool,
+}
+
+fn file_menu_rows() -> Vec<MenuRow> {
+    let from = MENUS_SOURCE.find("const FILE:").expect("the File rows");
+    let block = &MENUS_SOURCE[from..];
+    let block = &block[..block.find("];").expect("the end of the File rows")];
+    let mut starts: Vec<usize> = block.match_indices("row(").map(|(at, _)| at).collect();
+    starts.push(block.len());
+    starts
+        .windows(2)
+        .map(|pair| {
+            let text = &block[pair[0] + 4..pair[1]];
+            let open = text.find('"').expect("a row label");
+            let close = open + 1 + text[open + 1..].find('"').expect("a row label end");
+            let tail = text.trim_end_matches(|c: char| c == ',' || c == ')' || c.is_whitespace());
+            let rule = match tail.rsplit(|c: char| !c.is_alphabetic()).next() {
+                Some("true") => true,
+                Some("false") => false,
+                other => panic!("a row separator flag, got {other:?}"),
+            };
+            MenuRow {
+                label: text[open + 1..close].replace("\\u{2026}", "\u{2026}"),
+                rule,
+            }
+        })
+        .collect()
+}
+
+fn row_tops(rows: &[MenuRow]) -> Vec<f32> {
+    let mut y = 0.0;
+    rows.iter()
+        .map(|row| {
+            let top = y;
+            y += MENU_ROW_HEIGHT;
+            if row.rule {
+                y += MENU_SEPARATOR_HEIGHT;
+            }
+            top
+        })
+        .collect()
+}
+
+fn highlighted_row(scene: &Scene, popup: Rect, tops: &[f32]) -> Option<usize> {
+    scene.commands().iter().find_map(|command| match command {
+        Draw::Rect {
+            rect,
+            radius,
+            color,
+        } if *color == SURFACE_ACTIVE
+            && *radius == RADIUS_CONTROL
+            && rect.y >= popup.y
+            && rect.bottom() <= popup.bottom() =>
+        {
+            tops.iter()
+                .position(|top| (popup.y + top - rect.y).abs() < 0.5)
+        }
+        _ => None,
+    })
+}
+
+fn choose_file_row_with_enter(window: &mut Window, rows: &[MenuRow], label: &str) -> String {
+    let target = rows
+        .iter()
+        .position(|row| row.label == label)
+        .unwrap_or_else(|| panic!("the File menu has no row {label:?}"));
+    let tops = row_tops(rows);
+    let before = panels(&scene_in(window, SIZE, &[]));
+    window.click(Point::new(24.0, 15.0));
+    let opened = panels(&scene_in(window, SIZE, &[]));
+    let popup = opened
+        .into_iter()
+        .find(|rect| !before.contains(rect))
+        .expect("the File menu opened");
+    let height = tops[rows.len() - 1] + MENU_ROW_HEIGHT;
+    assert!(
+        (popup.height - height).abs() < 1.0,
+        "the drawn File menu is {} high, the rows in menus.rs make {height}",
+        popup.height
+    );
+    let mut downs = 0;
+    while highlighted_row(&scene_in(window, SIZE, &[]), popup, &tops) != Some(target) {
+        assert!(
+            downs <= rows.len(),
+            "Down never reached {label:?}: is the row disabled?"
+        );
+        window.plain(Key::Down);
+        downs += 1;
+    }
+    window.plain(Key::Enter);
+    format!("{downs} Down")
+}
+
+#[derive(Debug, PartialEq)]
+struct Effects {
+    open: bool,
+    dirty: bool,
+    folder: Option<PathBuf>,
+    clips: usize,
+    undo: usize,
+    exporting: bool,
+    saving: bool,
+    importing: u32,
+    opening: bool,
+}
+
+fn effects(window: &mut Window) -> Effects {
+    let wb = window.wb();
+    let (clips, undo) = (wb.project().clips().len(), wb.history().undo_len());
+    let studio = wb.studio();
+    let jobs = studio.jobs();
+    Effects {
+        open: studio.is_open(),
+        dirty: studio.is_dirty(),
+        folder: studio.folder().map(|folder| folder.to_path_buf()),
+        clips,
+        undo,
+        exporting: jobs.export.is_some(),
+        saving: jobs.saving,
+        importing: jobs.importing,
+        opening: jobs.opening,
+    }
+}
+
+struct DialogRow {
+    label: &'static str,
+    dialog: Dialog,
+    project: bool,
+}
+
+#[test]
+fn every_file_menu_row_that_opens_a_dialog_only_opens_it_when_chosen_with_enter() {
+    let rows = file_menu_rows();
+    let table = [
+        DialogRow {
+            label: "New project\u{2026}",
+            dialog: Dialog::Chooser,
+            project: false,
+        },
+        DialogRow {
+            label: "Open project\u{2026}",
+            dialog: Dialog::Chooser,
+            project: false,
+        },
+        DialogRow {
+            label: "Import audio\u{2026}",
+            dialog: Dialog::Chooser,
+            project: true,
+        },
+        DialogRow {
+            label: "Export audio\u{2026}",
+            dialog: Dialog::Export,
+            project: true,
+        },
+        DialogRow {
+            label: "Add Audio to Project Media\u{2026}",
+            dialog: Dialog::Chooser,
+            project: true,
+        },
+        DialogRow {
+            label: "Quit",
+            dialog: Dialog::Question,
+            project: true,
+        },
+    ];
+    for row in &rows {
+        assert!(
+            table.iter().any(|case| case.label == row.label)
+                || NO_DIALOG.contains(&row.label.as_str()),
+            "the File menu has a row the table does not know: {:?}",
+            row.label
+        );
+    }
+    let mut failures = Vec::new();
+    for case in &table {
+        let mut window = if case.project {
+            project_with_audio("guard-file-rows")
+        } else {
+            Window::new("guard-file-rows")
+        };
+        let start = window.temp.path().to_path_buf();
+        let older = path_in(&window, "Guard/mixdown.wav");
+        if case.project {
+            fs::write(&older, OLDER).unwrap();
+        }
+        let first = effects(&mut window);
+        let how = choose_file_row_with_enter(&mut window, &rows, case.label);
+        let dialog = window.wb().dialog();
+        let after = effects(&mut window);
+        let exited = window.poll();
+        let mut wrong = Vec::new();
+        if dialog != case.dialog {
+            wrong.push(format!("dialog is {dialog:?}, wanted {:?}", case.dialog));
+        }
+        if after != first {
+            wrong.push(format!("state changed: {first:?} -> {after:?}"));
+        }
+        if exited {
+            wrong.push("the window asked to exit".to_owned());
+        }
+        if !case.project && start.join("project.purloom").exists() {
+            wrong.push("a project file was written into the start directory".to_owned());
+        }
+        if case.project && fs::read(&older).unwrap() != OLDER {
+            wrong.push("mixdown.wav changed".to_owned());
+        }
+        if !wrong.is_empty() {
+            failures.push(format!("{:?} ({how}): {}", case.label, wrong.join("; ")));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "rows that acted on the Enter that chose them:\n{}",
+        failures.join("\n")
+    );
+}
