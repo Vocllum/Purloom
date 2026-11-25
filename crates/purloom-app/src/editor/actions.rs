@@ -139,7 +139,9 @@ impl Editor {
         match action {
             AppAction::Undo => idle && history.undo_len() > 0,
             AppAction::Redo => idle && history.redo_len() > 0,
-            AppAction::SelectAll => tracks || !project.clips().is_empty(),
+            AppAction::SelectAll => {
+                tracks || !project.clips().is_empty() || !project.note_clips().is_empty()
+            }
             AppAction::Escape => !idle || tracks || !self.selection.clips.is_empty(),
             AppAction::SelectClipPrev { .. }
             | AppAction::SelectClipNext { .. }
