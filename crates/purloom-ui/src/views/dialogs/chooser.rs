@@ -195,7 +195,7 @@ impl Ui {
             let (label, field) = split_left(rows[3], NAME_LABEL);
             self.label(label, name, TEXT_13, TEXT_SECONDARY, Align::Start);
             let reply = self.text_field(id.child(NAME), field, &mut state.name);
-            if reply.submitted && view.confirm_enabled {
+            if reply.submitted && view.confirm_enabled && !opening {
                 action = Some(ChooserAction::Confirm);
             }
         }
@@ -235,7 +235,7 @@ impl Ui {
         {
             action = Some(ChooserAction::Confirm);
         }
-        let entered = !self.wants_text_focus(id) && self.enter_pressed();
+        let entered = !opening && !self.wants_text_focus(id) && self.enter_pressed();
         if action.is_none() && entered && view.confirm_enabled {
             action = Some(ChooserAction::Confirm);
         }

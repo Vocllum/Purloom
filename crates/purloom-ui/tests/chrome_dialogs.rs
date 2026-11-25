@@ -698,3 +698,29 @@ fn hostile_entries_and_sizes_draw_without_panicking() {
         rig.frame(&[], |ui| ui.export_dialog(ID, &export, &mut form));
     }
 }
+
+fn fresh_picker(name_label: Option<&'static str>) -> Picker {
+    let mut picker = Picker::new(3);
+    picker.name_label = name_label;
+    picker.rig = Rig::new();
+    picker
+}
+
+#[test]
+fn the_keystroke_that_opens_a_chooser_does_not_confirm_it_and_the_next_enter_does() {
+    for name_label in [Some("Project name"), None] {
+        let mut picker = fresh_picker(name_label);
+        picker.state.name.edit.set_text("Song");
+        assert_eq!(
+            picker.frame(&[press(Key::Enter)]),
+            None,
+            "{name_label:?} opening"
+        );
+        assert_eq!(picker.frame(&[]), None);
+        assert_eq!(
+            picker.frame(&[press(Key::Enter)]),
+            Some(ChooserAction::Confirm),
+            "{name_label:?} after opening"
+        );
+    }
+}

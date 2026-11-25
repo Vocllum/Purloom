@@ -291,3 +291,23 @@ fn clicking_the_replace_menu_item_twice_replaces_once_and_presses_no_tool_button
         assert_eq!(devices_of(&mut window, rack), devices, "{fraction}");
     }
 }
+
+#[test]
+fn choosing_new_project_from_the_file_menu_with_enter_only_opens_the_chooser() {
+    let mut window = Window::new("guard-new-project");
+    let start = window.temp.path().to_path_buf();
+
+    window.click(Point::new(24.0, 15.0));
+    window.plain(Key::Down);
+    window.plain(Key::Enter);
+
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+    assert!(!window.wb().studio().is_open());
+    assert!(!start.join("project.purloom").exists());
+
+    window.text("Guarded");
+    window.plain(Key::Enter);
+    window.settle();
+    assert!(window.wb().studio().is_open());
+    assert!(start.join("Guarded").join("project.purloom").is_file());
+}
