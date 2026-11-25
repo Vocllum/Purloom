@@ -114,10 +114,13 @@ impl Refusal {
     }
 }
 
+const NO_TARGET: &str = "Select exactly one track to record into.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     Text(String),
     Input,
+    Target,
 }
 
 pub(super) struct Shown {
@@ -441,6 +444,7 @@ fn selection_texts(
 
 impl Workbench {
     pub(super) fn inspector_data(&mut self, open: bool) -> Option<InspectorData> {
+        self.settle_target_refusal();
         if !(open && self.inspector_open) {
             return None;
         }
@@ -473,6 +477,13 @@ impl Workbench {
         (title, detail)
     }
 
+    fn settle_target_refusal(&mut self) {
+        if self.recording_failure == Some(Failure::Target) && self.single_selected_track().is_some()
+        {
+            self.recording_failure = None;
+        }
+    }
+
     fn recording_note(&self, track: Option<&Track>) -> (String, Tone) {
         match self.studio.recording_activity() {
             RecordingActivity::Active(status) => {
@@ -499,6 +510,7 @@ impl Workbench {
         }
         match &self.recording_failure {
             Some(Failure::Text(text)) => return (text.clone(), Tone::Error),
+            Some(Failure::Target) => return (NO_TARGET.to_owned(), Tone::Error),
             Some(Failure::Input) => {
                 if let Err(refusal) = self.input.route() {
                     return (refusal.text(self.inspector_reach), Tone::Error);
@@ -611,7 +623,8 @@ impl Workbench {
     fn start_recording_from_inspector(&mut self) {
         self.recording_failure = None;
         let Some(track) = self.single_selected_track() else {
-            self.recording_refused("Select exactly one track to record into.");
+            self.recording_failure = Some(Failure::Target);
+            self.refusal_shown(NO_TARGET.to_owned());
             return;
         };
         if !self.input.loaded() {
