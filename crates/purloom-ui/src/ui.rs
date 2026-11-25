@@ -71,6 +71,7 @@ pub struct Ui {
     frame_modifiers: Modifiers,
     focus: Option<WidgetId>,
     blurred: bool,
+    space_spent: bool,
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
     overtaken: Vec<WidgetId>,
@@ -112,6 +113,7 @@ impl Ui {
             frame_modifiers: Modifiers::default(),
             focus: None,
             blurred: false,
+            space_spent: false,
             handoff: None,
             applying: 0,
             overtaken: Vec::new(),
@@ -175,7 +177,13 @@ impl Ui {
         self.cursor = CursorIcon::Default;
         let requested = std::mem::take(&mut self.loss_requested).then_some(Event::Focus(false));
         self.events.clear();
-        self.events.extend(events.iter().cloned().chain(requested));
+        let skip = usize::from(
+            !events.is_empty()
+                && std::mem::take(&mut self.space_spent)
+                && matches!(events.first(), Some(Event::Text(text)) if text == " "),
+        );
+        self.events
+            .extend(events.iter().skip(skip).cloned().chain(requested));
         self.frame_modifiers = self.modifiers;
         let applied = std::mem::take(&mut self.events);
         self.handoff = None;
@@ -402,6 +410,10 @@ impl Ui {
 
     pub(crate) fn modifiers_at_frame_start(&self) -> Modifiers {
         self.frame_modifiers
+    }
+
+    pub(crate) fn spend_space(&mut self) {
+        self.space_spent = true;
     }
 
     pub(crate) fn request_ime(&mut self, request: ImeRequest) {

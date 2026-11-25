@@ -403,7 +403,25 @@ fn highlighted_row(scene: &Scene, popup: Rect, tops: &[f32]) -> Option<usize> {
     })
 }
 
+fn key_press(key: Key) -> Event {
+    Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }
+}
+
 fn choose_file_row_with_enter(window: &mut Window, rows: &[MenuRow], label: &str) -> String {
+    choose_file_row_with(window, rows, label, &[key_press(Key::Enter)])
+}
+
+fn choose_file_row_with(
+    window: &mut Window,
+    rows: &[MenuRow],
+    label: &str,
+    chosen_by: &[Event],
+) -> String {
     let target = rows
         .iter()
         .position(|row| row.label == label)
@@ -431,7 +449,7 @@ fn choose_file_row_with_enter(window: &mut Window, rows: &[MenuRow], label: &str
         window.plain(Key::Down);
         downs += 1;
     }
-    window.plain(Key::Enter);
+    window.frame(chosen_by);
     format!("{downs} Down")
 }
 
@@ -557,4 +575,110 @@ fn every_file_menu_row_that_opens_a_dialog_only_opens_it_when_chosen_with_enter(
         "rows that acted on the Enter that chose them:\n{}",
         failures.join("\n")
     );
+}
+
+fn space_text() -> Event {
+    Event::Text(" ".to_owned())
+}
+
+#[test]
+fn a_space_that_chooses_export_audio_does_not_blank_the_path_and_a_second_space_does() {
+    let rows = file_menu_rows();
+    let export = "Export audio\u{2026}";
+    let space = key_press(Key::Space);
+    let cases: [(&str, Vec<Event>, Vec<Event>, bool); 3] = [
+        (
+            "Text in its own frame",
+            vec![space.clone()],
+            vec![space_text()],
+            true,
+        ),
+        (
+            "Key and Text in one batch",
+            vec![space.clone(), space_text()],
+            vec![],
+            true,
+        ),
+        (
+            "a second real Space",
+            vec![space.clone(), space_text(), space.clone(), space_text()],
+            vec![],
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, chosen_by, then, path_kept) in cases {
+        let mut window = project_with_audio("guard-export-space");
+        choose_file_row_with(&mut window, &rows, export, &chosen_by);
+        if !then.is_empty() {
+            window.frame(&then);
+        }
+        window.plain(Key::Enter);
+        let exporting = window.wb().studio().jobs().export.is_some();
+        let problem = window.wb().export_problem().map(str::to_owned);
+        if exporting != path_kept || problem.is_some() == path_kept {
+            failures.push(format!(
+                "{name}: exporting {exporting}, problem {problem:?}, wanted the path {}",
+                if path_kept {
+                    "kept"
+                } else {
+                    "blanked by the second Space"
+                }
+            ));
+        }
+        window.settle();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_space_that_chooses_rename_does_not_blank_the_name_and_a_second_space_does() {
+    let space = key_press(Key::Space);
+    let cases: [(&str, Vec<Event>, bool); 3] = [
+        ("Text in its own frame", vec![], true),
+        ("Key and Text in one batch", vec![space_text()], true),
+        (
+            "a second real Space",
+            vec![space_text(), space.clone(), space_text()],
+            false,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, after, name_kept) in cases {
+        let mut window = Window::new("guard-rename-space");
+        window.create_project("Guard");
+        window.add_track("Drums");
+        let undo = window.wb().history().undo_len();
+        let at = window.track_header_point(0);
+        window.right_click(at);
+        window.plain(Key::Down);
+        let mut batch = vec![space.clone()];
+        batch.extend(after.iter().cloned());
+        window.frame(&batch);
+        assert!(window.wb().studio().editor().renaming().is_some(), "{name}");
+        if after.is_empty() {
+            window.text(" ");
+        }
+        window.plain(Key::Enter);
+        let renaming = window.wb().studio().editor().renaming().is_some();
+        let names: Vec<String> = window
+            .wb()
+            .project()
+            .tracks()
+            .iter()
+            .map(|track| track.name.clone())
+            .collect();
+        let unchanged = names == ["Drums"] && window.wb().history().undo_len() == undo;
+        if renaming == name_kept || !unchanged {
+            failures.push(format!(
+                "{name}: still renaming {renaming}, names {names:?}, wanted the commit {}",
+                if name_kept {
+                    "accepted"
+                } else {
+                    "refused because the second Space blanked it"
+                }
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

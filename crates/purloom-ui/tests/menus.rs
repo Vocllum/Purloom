@@ -455,3 +455,116 @@ fn a_dropdown_toggles_on_click_and_returns_the_choice_once() {
     empty.dropdown("Down Enter Escape");
     assert!(!empty.state.open);
 }
+
+const FIELD: WidgetId = WidgetId::new("field");
+const FIELD_RECT: Rect = Rect::new(10.0, 200.0, 160.0, 28.0);
+
+struct Opener {
+    rig: Rig,
+    state: MenuState,
+    items: Vec<MenuItem>,
+    field: purloom_ui::TextField,
+    opened: bool,
+}
+
+impl Opener {
+    fn new() -> Self {
+        let mut opener = Self {
+            rig: Rig::new((400, 300)),
+            state: MenuState {
+                open: true,
+                anchor: ANCHOR,
+                highlighted: Some(0),
+            },
+            items: menu_items(&STANDARD),
+            field: purloom_ui::TextField::new("/music/mixdown.wav"),
+            opened: false,
+        };
+        opener.frame(&[]);
+        opener
+    }
+
+    fn frame(&mut self, events: &[purloom_ui::Event]) -> Option<usize> {
+        let Self {
+            rig,
+            state,
+            items,
+            field,
+            opened,
+        } = self;
+        rig.frame(events, |ui| {
+            let chosen = ui.menu(MENU, items, state).chosen;
+            if chosen.is_some() {
+                *opened = true;
+                ui.focus(FIELD);
+                field.edit.select_all();
+            }
+            if *opened {
+                ui.text_field(FIELD, FIELD_RECT, field);
+            }
+            chosen
+        })
+    }
+
+    fn text(&self) -> &str {
+        self.field.edit.text()
+    }
+}
+
+fn press(key: purloom_ui::Key) -> purloom_ui::Event {
+    purloom_ui::Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers: purloom_ui::Modifiers::default(),
+    }
+}
+
+fn typed(text: &str) -> purloom_ui::Event {
+    purloom_ui::Event::Text(text.to_owned())
+}
+
+#[test]
+fn the_space_that_chooses_a_row_does_not_type_into_the_field_the_row_opens() {
+    let mut opener = Opener::new();
+    assert_eq!(opener.frame(&[press(purloom_ui::Key::Space)]), Some(0));
+    opener.frame(&[typed(" ")]);
+    assert_eq!(opener.text(), "/music/mixdown.wav");
+}
+
+#[test]
+fn the_dropped_space_text_may_arrive_after_empty_frames() {
+    let mut opener = Opener::new();
+    assert_eq!(opener.frame(&[press(purloom_ui::Key::Space)]), Some(0));
+    opener.frame(&[]);
+    opener.frame(&[]);
+    opener.frame(&[typed(" ")]);
+    assert_eq!(opener.text(), "/music/mixdown.wav");
+}
+
+#[test]
+fn only_the_first_text_after_the_choosing_space_is_dropped_so_a_second_real_space_types() {
+    let mut opener = Opener::new();
+    assert_eq!(opener.frame(&[press(purloom_ui::Key::Space)]), Some(0));
+    opener.frame(&[typed(" "), press(purloom_ui::Key::Space)]);
+    assert_eq!(opener.text(), "/music/mixdown.wav");
+    opener.frame(&[typed(" ")]);
+    assert_eq!(opener.text(), " ");
+}
+
+#[test]
+fn an_enter_that_chooses_a_row_never_swallows_a_space_typed_afterwards() {
+    let mut opener = Opener::new();
+    assert_eq!(opener.frame(&[press(purloom_ui::Key::Enter)]), Some(0));
+    opener.frame(&[typed(" ")]);
+    assert_eq!(opener.text(), " ");
+}
+
+#[test]
+fn a_space_text_after_some_other_event_is_not_swallowed() {
+    let mut opener = Opener::new();
+    assert_eq!(opener.frame(&[press(purloom_ui::Key::Space)]), Some(0));
+    opener.frame(&[purloom_ui::Event::PointerMoved(Point::new(300.0, 250.0))]);
+    opener.frame(&[typed(" ")]);
+    assert_eq!(opener.text(), " ");
+}

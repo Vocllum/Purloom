@@ -169,6 +169,7 @@ impl Ui {
         {
             highlighted = hovered.or(highlighted);
         }
+        let mut by_space = false;
         for event in self.events() {
             if response != MenuResponse::default() {
                 break;
@@ -186,10 +187,17 @@ impl Ui {
                 Key::Down | Key::Up => highlighted = step(items, popup.shown, highlighted, key),
                 _ if repeat => {}
                 Key::Home | Key::End => highlighted = step(items, popup.shown, highlighted, key),
-                Key::Enter | Key::Space => response.chosen = highlighted,
+                Key::Enter => response.chosen = highlighted,
+                Key::Space => {
+                    response.chosen = highlighted;
+                    by_space = highlighted.is_some();
+                }
                 Key::Escape => response.dismissed = true,
                 _ => {}
             }
+        }
+        if by_space {
+            self.spend_space();
         }
         if response.dismissed && !outside {
             for modal in &mut self.modals {
