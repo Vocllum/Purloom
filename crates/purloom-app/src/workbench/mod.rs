@@ -2,6 +2,7 @@ mod audio;
 mod automation;
 mod browser;
 mod chooser;
+mod context_selection;
 mod devices;
 mod dock;
 mod export;
@@ -359,8 +360,8 @@ impl Workbench {
         if let Some(menu) = &mut self.context {
             let mac = cfg!(target_os = "macos");
             for (item, pick) in menu.items.iter_mut().zip(&menu.picks) {
-                if let Pick::Command(Menu::App(action)) = pick {
-                    item.shortcut = menus::shortcut_text(&self.keymap, *action, mac);
+                if let Some(action) = pick.action() {
+                    item.shortcut = menus::shortcut_text(&self.keymap, action, mac);
                 }
             }
         }
@@ -1077,7 +1078,7 @@ impl Workbench {
             self.after(handled.applied);
             return;
         }
-        if replaces_selection(&action, ctx.mac) {
+        if replaces_selection(&action, ctx.mac) || self.context_replaces_note_selection(&action) {
             self.note_clips.clear();
         }
         let applied = self.apply(action, ctx);
@@ -2510,10 +2511,11 @@ impl Workbench {
         let reply = ui.menu(CONTEXT, &menu.items, &mut menu.state);
         if let Some(chosen) = reply.chosen {
             match menu.picks.get(chosen) {
-                Some(Pick::Command(command)) => self.run_menu(*command, width),
+                Some(Pick::Command(command)) => self.run_context_command(*command, width),
                 Some(Pick::Rename(row)) => {
                     self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
                 }
+                Some(Pick::DeleteTracks) => self.delete_menu_tracks(width),
                 Some(Pick::Slot(slot)) => self.slot_pick(*slot),
                 Some(Pick::ReplaceDevice(request)) => self.replace_device(request, layout),
                 Some(Pick::NoteClipAt { track, tick }) => {

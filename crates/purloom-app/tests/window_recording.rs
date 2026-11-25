@@ -21,6 +21,12 @@ use record_rig::{
 use window_rig::{primary, Window, SIZE};
 
 const NO_TRACK: &str = "Select exactly one track to record into.";
+const GUIDANCE: &str = "Recording goes to the selected track. Select exactly one track first.";
+const READY_RECORD_HERE: &str =
+    "Ready. Record adds a take to Record here from Sim Interface, Stereo 1+2.";
+const READY_GUIDE: &str = "Ready. Record adds a take to Guide from Sim Interface, Stereo 1+2.";
+const LOST: &str = "Recording failed: audio input was interrupted (Lost).";
+const DENIED: &str = "Recording did not start: cannot open audio input: permission for the selected input device was denied.";
 
 fn recording_finished(
     rig: &mut Rig,
@@ -62,29 +68,200 @@ fn record_without_a_selected_track_says_so_and_starts_nothing() {
     assert_eq!(lock(&rig.input).starts, 0);
 }
 
+fn shift_click_row(rig: &mut Rig, row: usize) {
+    let at = rig.window.track_header_point(row);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    rig.window.click_with(at, shift);
+}
+
+fn clear_selection(rig: &mut Rig) {
+    rig.window.plain(Key::Escape);
+    assert_eq!(rig.wb().inspector_selection().0, "No track selected");
+}
+
+fn click_tracks_around(rig: &mut Rig, note: &str) {
+    rig.select(0);
+    assert_eq!(rig.wb().inspector_selection().0, "Guide");
+    assert_eq!(rig.wb().inspector_note(), note);
+    rig.select(1);
+    assert_eq!(rig.wb().inspector_selection().0, "Record here");
+    assert_eq!(rig.wb().inspector_note(), note);
+    shift_click_row(rig, 0);
+    assert_eq!(rig.wb().inspector_selection().0, "2 tracks selected");
+    assert_eq!(rig.wb().inspector_note(), note);
+    clear_selection(rig);
+    assert_eq!(rig.wb().inspector_note(), note);
+}
+
 #[test]
-fn record_without_a_usable_input_gives_the_reason_for_each_kind_of_listing() {
-    let cases: [(Option<DeviceListing>, &str); 4] = [
+fn a_refusal_for_a_missing_target_gives_way_to_the_selected_track_and_recording_then_works() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    assert_eq!(rig.wb().status_message().as_deref(), Some(NO_TRACK));
+    assert_eq!(lock(&rig.input).starts, 0);
+    rig.select(1);
+    assert_eq!(rig.wb().inspector_selection().0, "Record here");
+    assert_eq!(rig.wb().inspector_note(), READY_RECORD_HERE);
+    assert_eq!(rig.wb().status_message().as_deref(), Some(NO_TRACK));
+    assert_eq!(rig.wb().toast_count(), 1);
+    rig.click_record();
+    let RecordingActivity::Active(status) = rig.activity() else {
+        panic!("a take should be running");
+    };
+    assert_eq!(status.track, rig.tracks[1]);
+    rig.open_start(882);
+    rig.click_record();
+    rig.finish_capture();
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    let target = rig.tracks[1];
+    let project = rig.wb().project();
+    assert_eq!(project.clips().len(), 1);
+    assert_eq!(project.clips().values().next().unwrap().track, target);
+}
+
+#[test]
+fn a_refusal_for_two_selected_tracks_stays_while_there_is_no_single_target() {
+    let mut rig = Rig::new();
+    rig.select(1);
+    shift_click_row(&mut rig, 0);
+    assert_eq!(rig.wb().inspector_selection().0, "2 tracks selected");
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    clear_selection(&mut rig);
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    shift_click_row(&mut rig, 0);
+    assert_eq!(rig.wb().inspector_selection().0, "2 tracks selected");
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    rig.select(0);
+    assert_eq!(rig.wb().inspector_note(), READY_GUIDE);
+    assert_eq!(lock(&rig.input).starts, 0);
+}
+
+#[test]
+fn a_refusal_that_gave_way_does_not_come_back_when_the_selection_is_cleared_again() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    rig.click_record();
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    rig.select(1);
+    assert_eq!(rig.wb().inspector_note(), READY_RECORD_HERE);
+    clear_selection(&mut rig);
+    assert_eq!(rig.wb().inspector_note(), GUIDANCE);
+    shift_click_row(&mut rig, 0);
+    assert_eq!(rig.wb().inspector_selection().0, "2 tracks selected");
+    assert_eq!(rig.wb().inspector_note(), GUIDANCE);
+}
+
+#[test]
+fn a_refusal_that_gave_way_while_the_inspector_was_hidden_is_gone_when_it_returns() {
+    let mut rig = Rig::new();
+    rig.window.frame(&[]);
+    rig.click_record();
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    rig.window.hide_inspector();
+    assert_eq!(inspector_width(&mut rig), 0.0);
+    rig.select(1);
+    assert_eq!(rig.wb().inspector_selection().0, "Record here");
+    assert_eq!(
+        rig.wb().inspector_note(),
+        "Inputs not listed yet. Choose View > Inspector."
+    );
+    menu_toggle(&mut rig, SIZE, "Inspector");
+    assert!(inspector_width(&mut rig) > 0.0);
+    assert_eq!(rig.wb().inspector_note(), READY_RECORD_HERE);
+}
+
+#[test]
+fn once_a_track_is_selected_a_missing_input_is_named_instead_of_ready() {
+    for (listing, gap) in input_gaps() {
+        let mut rig = Rig::new();
+        lock(&rig.input).listing = Some(listing);
+        rig.window.frame(&[]);
+        rig.click_record();
+        assert_eq!(rig.wb().inspector_note(), NO_TRACK, "{gap}");
+        rig.select(1);
+        assert_eq!(rig.wb().inspector_selection().0, "Record here", "{gap}");
+        assert_eq!(rig.wb().inspector_note(), gap);
+        rig.click_record();
+        assert!(rig.idle(), "{gap}");
+        assert_eq!(rig.wb().status_message().as_deref(), Some(gap));
+        assert_eq!(lock(&rig.input).starts, 0, "{gap}");
+    }
+}
+
+#[test]
+fn a_lost_input_keeps_its_reason_while_tracks_are_clicked_and_cleared() {
+    let mut rig = Rig::new();
+    start_a_take(&mut rig);
+    let sink = lock(&rig.input).running.as_ref().unwrap().1.clone();
+    sink(BackendEvent::Lost);
+    rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
+    rig.assert_nothing_kept();
+    assert_eq!(rig.wb().inspector_note(), LOST);
+    click_tracks_around(&mut rig, LOST);
+    assert_eq!(rig.wb().status_message().as_deref(), Some(LOST));
+}
+
+#[test]
+fn an_input_that_cannot_open_keeps_its_reason_while_tracks_are_clicked_and_cleared() {
+    let mut rig = Rig::new();
+    lock(&rig.input).fail = Some(BackendError::Permission);
+    rig.select(1);
+    rig.click_record();
+    assert!(rig.idle());
+    assert_eq!(rig.wb().inspector_note(), DENIED);
+    click_tracks_around(&mut rig, DENIED);
+    assert_eq!(rig.wb().status_message().as_deref(), Some(DENIED));
+    rig.assert_nothing_kept();
+}
+
+#[test]
+fn a_refusal_does_not_follow_the_user_into_another_project() {
+    let mut rig = Rig::new();
+    let start = rig.window.temp.path().to_path_buf();
+    rig.wb().set_start_directory(start);
+    rig.window.frame(&[]);
+    rig.click_record();
+    assert_eq!(rig.wb().inspector_note(), NO_TRACK);
+    rig.window.create_project("Fresh");
+    rig.window.frame(&[]);
+    assert_eq!(rig.wb().inspector_selection().0, "No track selected");
+    assert_eq!(rig.wb().inspector_note(), GUIDANCE);
+}
+
+fn input_gaps() -> [(DeviceListing, &'static str); 4] {
+    [
         (
-            Some(DeviceListing::NotBuilt),
+            DeviceListing::NotBuilt,
             "This build has no audio input, so it cannot record.",
         ),
         (
-            Some(DeviceListing::Unavailable("host failed".to_owned())),
+            DeviceListing::Unavailable("host failed".to_owned()),
             "Audio input is unavailable: host failed",
         ),
         (
-            Some(DeviceListing::Devices(Vec::new())),
+            DeviceListing::Devices(Vec::new()),
             "No audio input device was found. Connect one and press Refresh.",
         ),
         (
-            Some(broken_only()),
+            broken_only(),
             "No audio input can record (Broken Interface: no usable stream format).",
         ),
-    ];
-    for (listing, reason) in cases {
+    ]
+}
+
+#[test]
+fn record_without_a_usable_input_gives_the_reason_for_each_kind_of_listing() {
+    for (listing, reason) in input_gaps() {
         let mut rig = Rig::new();
-        lock(&rig.input).listing = listing;
+        lock(&rig.input).listing = Some(listing);
         rig.select(1);
         assert_eq!(rig.wb().inspector_note(), reason);
         rig.click_record();
@@ -301,7 +478,7 @@ fn an_input_that_cannot_open_is_explained_and_the_inputs_are_listed_again() {
     rig.select(1);
     let listed = lock(&rig.input).lists;
     rig.click_record();
-    let reason = "Recording did not start: cannot open audio input: permission for the selected input device was denied.";
+    let reason = DENIED;
     assert!(rig.idle());
     assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
     assert_eq!(rig.wb().inspector_note(), reason);
@@ -320,7 +497,7 @@ fn an_input_lost_in_the_middle_of_a_take_is_explained_and_nothing_is_kept() {
     sink(BackendEvent::Lost);
     rig.until(|window| window.wb().studio().recording_activity() == RecordingActivity::Idle);
     rig.assert_nothing_kept();
-    let reason = "Recording failed: audio input was interrupted (Lost).";
+    let reason = LOST;
     assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
     assert_eq!(rig.wb().inspector_note(), reason);
 }
@@ -611,7 +788,7 @@ fn a_lost_input_in_a_narrow_window_keeps_its_own_reason() {
         std::thread::yield_now();
     }
     rig.assert_nothing_kept();
-    let reason = "Recording failed: audio input was interrupted (Lost).";
+    let reason = LOST;
     assert_eq!(rig.wb().status_message().as_deref(), Some(reason));
     assert_eq!(rig.wb().inspector_note(), reason);
 }
