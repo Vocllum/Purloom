@@ -6,8 +6,9 @@ use std::sync::Arc;
 use purloom_app::studio::PlaybackFactory;
 use purloom_app::{
     LaunchTiming, LauncherAction, LauncherState, LiveConfig, LivePlayback, MidiRouting,
-    PlaybackPort, PlaybackStatus,
+    PlaybackPort, PlaybackStatus, PreviewPhase,
 };
+use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
 use purloom_engine::ManualClock;
 
@@ -109,6 +110,22 @@ impl PlaybackPort for Port {
 
     fn midi_routing(&self) -> MidiRouting {
         self.0.live.borrow().midi_routing()
+    }
+
+    fn preview_rate(&mut self) -> Result<u32, String> {
+        self.0.live.borrow_mut().preview_rate()
+    }
+
+    fn preview_start(&mut self, request: u64, rate: u32, pcm: Arc<Pcm>) -> Result<(), String> {
+        self.0.live.borrow_mut().preview_start(request, rate, pcm)
+    }
+
+    fn preview_stop(&mut self, request: u64) {
+        self.0.live.borrow_mut().preview_stop(request);
+    }
+
+    fn preview_phase(&mut self, request: u64) -> PreviewPhase {
+        self.0.live.borrow_mut().preview_phase(request)
     }
 }
 

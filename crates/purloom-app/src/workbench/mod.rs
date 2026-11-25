@@ -54,8 +54,9 @@ use menus::{Command as Menu, Pick};
 use crate::editor::{AppAction, Applied, Editor, Keymap, ViewContext};
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
 use crate::studio::{
-    FolderUse, InputRoute, Need, Polled, Question, RecordingActivity, RecordingError,
-    RecordingInputChoices, Request, Services, Studio, StudioEvent, SuiteInsertTarget, EVENT_LIMIT,
+    BrowserId, FolderUse, InputRoute, Need, Polled, PreviewState, Question, RecordingActivity,
+    RecordingError, RecordingInputChoices, Request, Services, Studio, StudioEvent,
+    SuiteInsertTarget, EVENT_LIMIT,
 };
 use crate::timeline_map::meters_for_ui;
 use crate::waveforms::PyramidState;
@@ -175,6 +176,7 @@ pub struct Workbench {
     hovering: usize,
     opening: Option<String>,
     noted_until: Option<f64>,
+    shown_preview: Option<(AssetId, PreviewState)>,
     touched: u64,
     now: f64,
     last: Option<FrameOutput>,
@@ -298,6 +300,7 @@ impl Workbench {
             hovering: 0,
             opening: None,
             noted_until: None,
+            shown_preview: None,
             touched: 0,
             now: 0.0,
             last: None,
@@ -632,6 +635,10 @@ impl Workbench {
         self.browser.entries()
     }
 
+    pub fn shown_preview(&self) -> Option<(AssetId, PreviewState)> {
+        self.shown_preview
+    }
+
     pub fn export_summary(&self) -> Option<&str> {
         self.overlays
             .iter()
@@ -679,6 +686,7 @@ impl Workbench {
             || !self.backlog.is_empty()
             || self.noted_until.is_some_and(|until| self.now >= until)
             || self.studio.jobs().opening
+            || self.studio.preview() != self.shown_preview
     }
 
     fn mixer_visible(&self) -> bool {
@@ -1560,6 +1568,28 @@ impl Workbench {
             self.use_sample();
             return;
         }
+        if let purloom_ui::views::BrowserAction::Preview(index) = action {
+            self.touched += 1;
+            let entry = self
+                .browser
+                .entries()
+                .get(index)
+                .map(|entry| entry.id.clone());
+            let applied = match entry {
+                Some(BrowserId::Asset(asset)) => self.studio.preview_asset(asset),
+                _ => Applied {
+                    message: Some("The browser entry no longer exists.".to_owned()),
+                    ..Applied::default()
+                },
+            };
+            self.after(applied);
+            return;
+        }
+        if action == purloom_ui::views::BrowserAction::StopPreview {
+            self.touched += 1;
+            self.studio.stop_preview();
+            return;
+        }
         let Some(index) = self.browser.act(action) else {
             self.touched += 1;
             return;
@@ -1657,7 +1687,9 @@ impl Workbench {
         }
         for event in events {
             if let Event::PointerPressed { at, .. } = event {
-                self.focus_dock = self.in_dock(*at);
+                if !ui.keeps_focus_at(*at) {
+                    self.focus_dock = self.in_dock(*at);
+                }
             }
         }
         for (index, event) in events.iter().enumerate() {
@@ -1771,6 +1803,7 @@ impl Workbench {
         if open && self.browser.open {
             self.browser.refresh(&self.studio);
         }
+        self.end_unreachable_preview(open);
         let layout = shell_layout_for(area, self.shell_parts(open, self.tab.is_some()));
         self.inspector_reach = self.reach_of(area, open);
         self.guard_devices(open, &layout);
@@ -1805,6 +1838,23 @@ impl Workbench {
         };
         self.last = Some(frame.clone());
         frame
+    }
+
+    fn end_unreachable_preview(&mut self, open: bool) {
+        let Some((asset, _)) = self.studio.preview() else {
+            return;
+        };
+        let listed = open
+            && self.browser.open
+            && self
+                .browser
+                .entries()
+                .iter()
+                .any(|entry| entry.id == BrowserId::Asset(asset));
+        if !listed {
+            self.studio.stop_preview();
+            self.touched += 1;
+        }
     }
 
     fn hold_playhead(&mut self, width: f64) {
@@ -1910,7 +1960,8 @@ impl Workbench {
                 .find(|track| track.id == id)
                 .map(|track| names::track_name(&track.name))
         });
-        let browser_rows = self.browser.rows();
+        self.shown_preview = self.studio.preview();
+        let browser_rows = self.browser.rows(self.shown_preview);
         let browser_target = self
             .browser
             .target_text(selected_track.zip(track_name.as_deref()));

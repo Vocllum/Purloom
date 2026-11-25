@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
 
+use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, negotiate, BusMix, Choice, Clock, DriverEvent, EngineConfig, EngineError,
-    HostControl, LaunchTiming, LauncherAction, LauncherState, Preference, PumpConfig, Telemetry,
-    MAX_PLAN_FRAMES,
+    HostControl, LaunchTiming, LauncherAction, LauncherState, Preference, PreviewError,
+    PreviewPhase, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -28,6 +29,24 @@ pub const REOPEN_INTERVAL_NS: u64 = 1_000_000_000;
 pub const MAX_RENEGOTIATIONS: u32 = 3;
 pub const MAX_REOPENS: u32 = 3;
 const MAX_NOTICES: usize = 32;
+const READER_RETRY: &str = "The preview could not start. Try again.";
+const PREVIEW_RATE_CHANGED: &str =
+    "The audio output changed while the file was loading. Press Preview to try again.";
+
+fn preview_unavailable(state: SessionState) -> String {
+    match state {
+        SessionState::Starting | SessionState::Running => {
+            "The audio output is starting. Try again in a moment."
+        }
+        SessionState::Rebuilding => "The audio output is reopening. Try again in a moment.",
+        SessionState::Silent => "No audio output is available. Check your audio device.",
+        SessionState::Faulted => {
+            "The audio output stopped working and stays silent. Restart the app to hear previews."
+        }
+        SessionState::Failed => "The audio output could not be opened. Check your audio device.",
+    }
+    .to_owned()
+}
 
 /// Compiles the project for an engine rate; runs on the session's worker thread.
 pub type CompileFn = Box<dyn FnMut(u32) -> Result<Built, String> + Send>;
@@ -333,6 +352,47 @@ impl Session {
             host.control.set_muted(muted);
         }
         self.intent.muted = muted;
+    }
+
+    pub fn preview_rate(&self) -> Result<u32, String> {
+        match (self.state, self.host.as_ref()) {
+            (SessionState::Running, Some(host)) => Ok(host.choice.rate),
+            (state, _) => Err(preview_unavailable(state)),
+        }
+    }
+
+    /// Plays `pcm` next to the project on the open device; `rate` must still be the device's rate.
+    pub fn preview_start(&mut self, request: u64, rate: u32, pcm: Arc<Pcm>) -> Result<(), String> {
+        let state = self.state;
+        match self.host.as_mut() {
+            Some(host) if state == SessionState::Running && host.choice.rate == rate => {
+                host.control.preview_start(request, pcm).map_err(|error| {
+                    match error {
+                        PreviewError::Busy => {
+                            "The audio output is still finishing an earlier preview. Try again."
+                        }
+                        PreviewError::Request => READER_RETRY,
+                    }
+                    .to_owned()
+                })
+            }
+            Some(_) if state == SessionState::Running => Err(PREVIEW_RATE_CHANGED.to_owned()),
+            _ => Err(preview_unavailable(state)),
+        }
+    }
+
+    pub fn preview_stop(&mut self, request: u64) {
+        if let Some(host) = self.host.as_mut() {
+            host.control.preview_stop(request);
+        }
+    }
+
+    /// `Gone` for a request the open device never saw, and for any request once the stream is lost or faulted.
+    pub fn preview_phase(&self, request: u64) -> PreviewPhase {
+        match (self.state, self.host.as_ref()) {
+            (SessionState::Running, Some(host)) => host.control.preview_phase(request),
+            _ => PreviewPhase::Gone,
+        }
     }
 
     /// The project changed: compile it again at the current rate and swap the result in.

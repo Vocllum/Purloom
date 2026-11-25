@@ -394,6 +394,7 @@ impl Studio {
             Act::Ask(_) => Vec::new(),
             Act::Exit => {
                 self.stop_export();
+                self.stop_preview();
                 self.end_recording(RecordingError::TargetChanged);
                 self.set_midi_arm(None);
                 self.exec.exit = true;

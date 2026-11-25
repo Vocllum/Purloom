@@ -1,11 +1,11 @@
-use purloom_core::{Command, ModuleKind, Project, Tick, TrackId, SUITE_KIND};
+use purloom_core::{AssetId, Command, ModuleKind, Project, Tick, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
-use purloom_ui::views::{BrowserAction, BrowserRow, RowKind};
+use purloom_ui::views::{BrowserAction, BrowserRow, PreviewMark, RowKind};
 
 use super::names::{display_text, track_name};
 use crate::editor::Applied;
 use crate::lifecycle::Generation;
-use crate::studio::{BrowserEntry, BrowserId, Studio};
+use crate::studio::{BrowserEntry, BrowserId, PreviewState, Studio};
 use purloom_core::AssetStatus;
 
 const PAGE: usize = 40;
@@ -43,6 +43,17 @@ fn warning(status: Option<&AssetStatus>) -> Option<String> {
         AssetStatus::HashMismatch => Some("File changed since import".to_owned()),
         AssetStatus::Unreadable(_) => Some("File cannot be read".to_owned()),
     }
+}
+
+fn preview_mark(id: &BrowserId, preview: Option<(AssetId, PreviewState)>) -> Option<PreviewMark> {
+    let BrowserId::Asset(asset) = id else {
+        return None;
+    };
+    Some(match preview {
+        Some((previewed, PreviewState::Loading)) if previewed == *asset => PreviewMark::Loading,
+        Some((previewed, PreviewState::Playing)) if previewed == *asset => PreviewMark::Playing,
+        _ => PreviewMark::Idle,
+    })
 }
 
 fn failed(text: &str) -> Inserted {
@@ -116,7 +127,7 @@ impl Browser {
         self.seen = Some(key);
     }
 
-    pub(super) fn rows(&self) -> Vec<BrowserRow> {
+    pub(super) fn rows(&self, preview: Option<(AssetId, PreviewState)>) -> Vec<BrowserRow> {
         self.entries
             .iter()
             .map(|entry| BrowserRow {
@@ -125,6 +136,7 @@ impl Browser {
                 kind: kind(&entry.id),
                 warning: warning(entry.status.as_ref()),
                 selected: self.selected.as_ref() == Some(&entry.id),
+                preview: preview_mark(&entry.id, preview),
             })
             .collect()
     }
@@ -190,7 +202,9 @@ impl Browser {
                 self.page += usize::from(self.more);
                 None
             }
-            BrowserAction::SuiteFile => None,
+            BrowserAction::SuiteFile | BrowserAction::Preview(_) | BrowserAction::StopPreview => {
+                None
+            }
             BrowserAction::UseSample(index) => {
                 self.selected = self.entries.get(index).map(|entry| entry.id.clone());
                 None

@@ -6,8 +6,13 @@ mod tables;
 mod time_map;
 mod transport;
 
+use std::sync::Arc;
+
+use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
-pub use purloom_engine::{LaunchTiming, LauncherAction, LauncherSource, LauncherState};
+pub use purloom_engine::{
+    LaunchTiming, LauncherAction, LauncherSource, LauncherState, PreviewPhase,
+};
 
 pub use crate::audio::Reported;
 use crate::audio::{MidiRouting, SessionState};
@@ -110,4 +115,18 @@ pub trait PlaybackPort {
     fn midi_routing(&self) -> MidiRouting {
         MidiRouting::Unavailable
     }
+    fn preview_rate(&mut self) -> Result<u32, String> {
+        Err(PREVIEW_UNSUPPORTED.to_owned())
+    }
+    /// Plays `pcm` next to the project; `request` grows with every call and `rate` must still be the device's rate.
+    fn preview_start(&mut self, _request: u64, _rate: u32, _pcm: Arc<Pcm>) -> Result<(), String> {
+        Err(PREVIEW_UNSUPPORTED.to_owned())
+    }
+    /// Silences the preview and every start older than `request`.
+    fn preview_stop(&mut self, _request: u64) {}
+    fn preview_phase(&mut self, _request: u64) -> PreviewPhase {
+        PreviewPhase::Gone
+    }
 }
+
+const PREVIEW_UNSUPPORTED: &str = "Previewing is not available with this audio output.";

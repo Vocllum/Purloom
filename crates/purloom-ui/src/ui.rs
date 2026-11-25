@@ -89,6 +89,8 @@ pub struct Ui {
     clipboard: Option<String>,
     shown: Vec<(WidgetId, Rect)>,
     building: Vec<(WidgetId, Rect)>,
+    kept: Vec<WidgetId>,
+    keepers: Vec<WidgetId>,
     interactions: HashMap<(WidgetId, Button), Interaction>,
     wheels: HashMap<WidgetId, Point>,
     wheel_gate: bool,
@@ -132,6 +134,8 @@ impl Ui {
             clipboard: None,
             shown: Vec::new(),
             building: Vec::new(),
+            kept: Vec::new(),
+            keepers: Vec::new(),
             interactions: HashMap::new(),
             wheels: HashMap::new(),
             wheel_gate: true,
@@ -162,6 +166,7 @@ impl Ui {
             .map_or(0.0, |previous| (now - previous).max(0.0) as f32);
         self.now = Some(now);
         self.building.clear();
+        self.keepers.clear();
         self.parked.regions.clear();
         self.interactions.clear();
         self.wheels.clear();
@@ -223,6 +228,7 @@ impl Ui {
             self.scene.push(command.clone());
         }
         std::mem::swap(&mut self.shown, &mut self.building);
+        std::mem::swap(&mut self.kept, &mut self.keepers);
         std::mem::replace(&mut self.scene, Scene::new(1, 1, SHELL_BASE))
     }
 
@@ -285,6 +291,15 @@ impl Ui {
 
     pub fn has_focus(&self, id: WidgetId) -> bool {
         self.focus == Some(id)
+    }
+
+    pub(crate) fn keep_focus(&mut self, id: WidgetId) {
+        self.keepers.push(id);
+    }
+
+    /// True when the previous frame's topmost region at `at` is a control whose press leaves the focus alone.
+    pub fn keeps_focus_at(&self, at: Point) -> bool {
+        self.topmost(at).is_some_and(|id| self.kept.contains(&id))
     }
 
     /// True while some widget holds the keyboard focus.
@@ -511,7 +526,8 @@ impl Ui {
         if target.is_some_and(|id| self.lost.contains(&(id, button))) {
             return;
         }
-        if self.focus != target {
+        let keeps = target.is_some_and(|id| self.kept.contains(&id));
+        if self.focus != target && !keeps {
             self.handoff.get_or_insert((self.applying, self.focus));
             self.focus = None;
         }

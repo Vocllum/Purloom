@@ -70,6 +70,7 @@ mod capture;
 mod clock;
 mod host;
 mod negotiate;
+mod preview;
 mod telemetry;
 
 pub use capture::{capture_queue, CaptureInput, CaptureReader, CaptureSpec};
@@ -80,6 +81,9 @@ pub use host::{
 pub use negotiate::{
     negotiate, open_with_default_fallback, BufferCaps, BufferChoice, CapRange, Choice, DeviceCaps,
     NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
+};
+pub use preview::{
+    preview_channel, PreviewError, PreviewPhase, PreviewReceiver, PreviewSender, PREVIEW_IN_FLIGHT,
 };
 pub use telemetry::{HostState, OutputAnchor, Telemetry};
 

@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
 use crate::launcher::{LaunchTiming, LauncherAction};
+use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
     BusMix, Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
     LaneTable, MidiPorts, PlanBus, Pump, PumpConfig, RenderPlan, Telemetry,
 };
+use purloom_audio_io::Pcm;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PollReport {
@@ -23,11 +25,30 @@ pub struct HostControl {
     engine: Engine,
     telemetry: Arc<Telemetry>,
     bus_peaks: Option<BusPeakReader>,
+    preview: PreviewSender,
     sent: u64,
     last_seek: u64,
 }
 
 impl HostControl {
+    /// Starts `pcm`, rendered for this host's rate, on the preview voice next to the project; `request` must grow with every call.
+    pub fn preview_start(&mut self, request: u64, pcm: Arc<Pcm>) -> Result<(), PreviewError> {
+        self.preview.start(request, pcm)
+    }
+
+    /// Silences the preview voice and every start older than `request`; never blocks.
+    pub fn preview_stop(&mut self, request: u64) {
+        self.preview.stop(request);
+    }
+
+    pub fn preview_phase(&self, request: u64) -> PreviewPhase {
+        self.preview.phase(request)
+    }
+
+    pub fn previews_in_flight(&self) -> usize {
+        self.preview.in_flight()
+    }
+
     pub fn play(&mut self) -> Result<(), EngineError> {
         self.send(Transport::Play)
     }
@@ -119,6 +140,7 @@ impl HostControl {
 
     /// Frees plans, buses and tables the audio thread has replaced and takes the driver events reported since the last poll.
     pub fn poll(&mut self) -> PollReport {
+        self.preview.collect();
         PollReport {
             collected: self.engine.collect_retired(),
             events: self.telemetry.take_events(),
@@ -188,14 +210,17 @@ fn assemble(
         .map(|writer| writer.reader());
     let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
-    let pump =
-        Pump::new(processor, engine.sample_rate, pump_config, clock)?.with_transport(receiver);
+    let (preview, voice) = preview_channel();
+    let pump = Pump::new(processor, engine.sample_rate, pump_config, clock)?
+        .with_transport(receiver)
+        .with_preview(voice);
     let control = HostControl {
         stream: None,
         transport: sender,
         engine: handle,
         telemetry: pump.telemetry(),
         bus_peaks,
+        preview,
         sent: 0,
         last_seek: 0,
     };

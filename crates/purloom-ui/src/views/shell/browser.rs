@@ -17,18 +17,28 @@ const EARLIER: WidgetId = BROWSER.child(4);
 const LATER: WidgetId = BROWSER.child(5);
 const SUITE: WidgetId = BROWSER.child(6);
 const SAMPLE: WidgetId = BROWSER.child(7);
+const PREVIEW: WidgetId = BROWSER.child(8);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
 const ICON_SLOT: f32 = 26.0;
 const MAX_ROWS_DRAWN: usize = 512;
 const PAGER_SIDE: f32 = 28.0;
+const PREVIEW_SIDE: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
     Audio,
     Instrument,
     Effect,
+}
+
+/// How a row's Preview button looks and what pressing it asks for: Preview while idle, Stop otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMark {
+    Idle,
+    Loading,
+    Playing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +48,7 @@ pub struct BrowserRow {
     pub kind: RowKind,
     pub warning: Option<String>,
     pub selected: bool,
+    pub preview: Option<PreviewMark>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,9 +75,42 @@ pub enum BrowserAction {
     Pick(usize),
     Insert(usize),
     UseSample(usize),
+    Preview(usize),
+    StopPreview,
     Earlier,
     Later,
     SuiteFile,
+}
+
+fn panel_rows(panel: Rect) -> Vec<Rect> {
+    column(
+        inset(tidy(panel), SPACE_3, SPACE_2),
+        &[
+            Size::Fixed(TEXT_13.line_height),
+            Size::Fixed(CONTROL_STANDARD),
+            Size::Fill(1.0),
+            Size::Fixed(TEXT_11.line_height),
+            Size::Fixed(CONTROL_STANDARD),
+        ],
+        SPACE_2,
+    )
+}
+
+fn preview_slot(row: Rect) -> Rect {
+    let face = inset(row, SPACE_1, 1.0);
+    Rect::new(
+        face.right() - SPACE_1 - PREVIEW_SIDE,
+        face.center().y - PREVIEW_SIDE / 2.0,
+        PREVIEW_SIDE,
+        PREVIEW_SIDE,
+    )
+}
+
+pub fn browser_preview_rect(panel: Rect, index: usize, scroll: f32) -> Rect {
+    let area = panel_rows(panel)[2];
+    let (well, _) = split_left(area, (area.width - BAR_WIDTH).max(0.0));
+    let top = well.y + index as f32 * ROW_HEIGHT - scroll;
+    preview_slot(Rect::new(well.x, top, well.width, ROW_HEIGHT))
 }
 
 fn kind_color(kind: RowKind) -> Color {
@@ -162,18 +206,7 @@ impl Ui {
             color: BORDER_SUBTLE,
         });
         self.push_clip(rect);
-        let body = inset(rect, SPACE_3, SPACE_2);
-        let rows = column(
-            body,
-            &[
-                Size::Fixed(TEXT_13.line_height),
-                Size::Fixed(CONTROL_STANDARD),
-                Size::Fill(1.0),
-                Size::Fixed(TEXT_11.line_height),
-                Size::Fixed(CONTROL_STANDARD),
-            ],
-            SPACE_2,
-        );
+        let rows = panel_rows(rect);
         let (suite, title) = split_right(rows[0], 104.0);
         self.label(
             title,
@@ -281,7 +314,9 @@ impl Ui {
                     BrowserAction::Pick(index)
                 });
             }
-            self.browser_row(rect, &view.rows[index], hit.hovered);
+            if let Some(preview) = self.browser_row(rect, index, &view.rows[index], hit.hovered) {
+                action = Some(preview);
+            }
         }
         self.pop_clip();
         if view.rows.is_empty() {
@@ -302,8 +337,20 @@ impl Ui {
         action
     }
 
-    fn browser_row(&mut self, rect: Rect, row: &BrowserRow, hovered: bool) {
+    fn browser_row(
+        &mut self,
+        rect: Rect,
+        index: usize,
+        row: &BrowserRow,
+        hovered: bool,
+    ) -> Option<BrowserAction> {
         let face = inset(rect, SPACE_1, 1.0);
+        let button = row.preview.map(|_| preview_slot(rect));
+        let over_button = button.is_some_and(|button| {
+            self.pointer()
+                .is_some_and(|pointer| button.contains(pointer))
+        });
+        let hovered = hovered || over_button;
         if row.selected || hovered {
             let color = if row.selected {
                 SURFACE_ACTIVE
@@ -326,11 +373,30 @@ impl Ui {
         let (slot, rest) = split_left(inset(rect, SPACE_2, 0.0), ICON_SLOT);
         glyph(self, slot, row.kind);
         let rest = inset(rest, SPACE_1, 5.0);
+        let rest = match button {
+            Some(_) => split_left(rest, (rest.width - PREVIEW_SIDE - 2.0 * SPACE_1).max(0.0)).0,
+            None => rest,
+        };
         let (title, detail) = split_top(rest, TEXT_13.line_height + 1.0);
         self.label(title, &row.name, TEXT_13, TEXT_PRIMARY, Align::Start);
         match &row.warning {
             Some(warning) => self.label(detail, warning, TEXT_11, ACCENT_RECORD, Align::Start),
             None => self.label(detail, &row.detail, TEXT_11, TEXT_SECONDARY, Align::Start),
         }
+        let (mark, button) = row.preview.zip(button)?;
+        let icon = if mark == PreviewMark::Idle {
+            Icon::Play
+        } else {
+            Icon::Stop
+        };
+        let on = mark == PreviewMark::Playing;
+        let reply = self.icon_toggle_keeping_focus(PREVIEW.child(index as u64), button, icon, on);
+        reply.clicked.then(|| {
+            if mark == PreviewMark::Idle {
+                BrowserAction::Preview(index)
+            } else {
+                BrowserAction::StopPreview
+            }
+        })
     }
 }

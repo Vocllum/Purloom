@@ -9,6 +9,7 @@ mod imports;
 mod lifecycle;
 mod peaks;
 mod playback;
+mod preview;
 mod recording;
 mod suites;
 
@@ -38,6 +39,7 @@ pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
+pub use preview::{PreviewLoad, PreviewRead, PreviewState};
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
     InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
@@ -56,6 +58,7 @@ pub struct Services {
     pub wake: Arc<dyn Fn() + Send + Sync>,
     pub playback: Option<PlaybackFactory>,
     pub input: Option<InputFactory>,
+    pub preview: Option<PreviewLoad>,
 }
 
 impl Services {
@@ -64,6 +67,7 @@ impl Services {
             wake: Arc::new(|| {}),
             playback: None,
             input: None,
+            preview: None,
         }
     }
 
@@ -76,6 +80,7 @@ impl Services {
             } else {
                 None
             },
+            preview: None,
         }
     }
 }
@@ -89,6 +94,7 @@ pub struct Studio {
     lifecycle: Lifecycle,
     events: EventQueue,
     audio: Audio,
+    preview: preview::Preview,
     armed_midi: Option<TrackId>,
     recorder: recording::Recorder,
     exec: Exec,
@@ -112,6 +118,7 @@ impl Studio {
         (folder, lifecycle): (Option<PathBuf>, Lifecycle),
         services: Services,
     ) -> Self {
+        let preview = preview::Preview::new(Arc::clone(&services.wake), services.preview);
         let mut studio = Self {
             project,
             history: History::new(),
@@ -121,6 +128,7 @@ impl Studio {
             lifecycle,
             events: EventQueue::default(),
             audio: Audio::new(services.playback),
+            preview,
             armed_midi: None,
             recorder: recording::Recorder::new(services.input),
             exec: Exec::new(services.wake),
