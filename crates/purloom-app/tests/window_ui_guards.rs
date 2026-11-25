@@ -4,11 +4,15 @@ mod studio_e2e_support;
 mod window_rig;
 
 use std::fs;
+use std::path::PathBuf;
 
 use purloom_app::Dialog;
 use purloom_core::TrackId;
 use purloom_gfx::{Command as Draw, Point, Rect, Scene};
-use purloom_ui::theme::{ACCENT_SELECTION, RADIUS_PANEL, SURFACE_RAISED};
+use purloom_ui::theme::{
+    ACCENT_SELECTION, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, RADIUS_CONTROL, RADIUS_PANEL,
+    SURFACE_ACTIVE, SURFACE_RAISED,
+};
 use purloom_ui::{Button, Event, Key, Modifiers};
 use window_rig::{path_in, Window, SIZE};
 
@@ -54,21 +58,13 @@ fn project_with_audio(tag: &str) -> Window {
     window
 }
 
-fn choose_export_with_the_keyboard(window: &mut Window) {
-    window.click(Point::new(24.0, 15.0));
-    for _ in 0..5 {
-        window.plain(Key::Down);
-    }
-    window.plain(Key::Enter);
-}
-
 #[test]
 fn choosing_export_audio_from_the_file_menu_with_enter_only_opens_the_dialog() {
     let mut window = project_with_audio("guard-export-enter");
     let old = path_in(&window, "Guard/mixdown.wav");
     fs::write(&old, OLDER).unwrap();
 
-    choose_export_with_the_keyboard(&mut window);
+    choose_file_row_with_enter(&mut window, &file_menu_rows(), "Export audio\u{2026}");
 
     assert_eq!(window.wb().dialog(), Dialog::Export);
     assert!(window.wb().studio().jobs().export.is_none());
@@ -297,9 +293,7 @@ fn choosing_new_project_from_the_file_menu_with_enter_only_opens_the_chooser() {
     let mut window = Window::new("guard-new-project");
     let start = window.temp.path().to_path_buf();
 
-    window.click(Point::new(24.0, 15.0));
-    window.plain(Key::Down);
-    window.plain(Key::Enter);
+    choose_file_row_with_enter(&mut window, &file_menu_rows(), "New project\u{2026}");
 
     assert_eq!(window.wb().dialog(), Dialog::Chooser);
     assert!(!window.wb().studio().is_open());
@@ -317,11 +311,7 @@ fn choosing_quit_with_unsaved_changes_from_the_file_menu_with_enter_only_asks() 
     let mut window = project_with_audio("guard-quit-enter");
     assert!(window.wb().studio().is_dirty());
 
-    window.click(Point::new(24.0, 15.0));
-    for _ in 0..7 {
-        window.plain(Key::Down);
-    }
-    window.plain(Key::Enter);
+    choose_file_row_with_enter(&mut window, &file_menu_rows(), "Quit");
 
     assert_eq!(window.wb().dialog(), Dialog::Question);
     assert!(window.wb().studio().is_dirty());
@@ -332,10 +322,6 @@ fn choosing_quit_with_unsaved_changes_from_the_file_menu_with_enter_only_asks() 
     window.settle();
     assert!(!window.wb().studio().is_dirty());
 }
-
-use std::path::PathBuf;
-
-use purloom_ui::theme::{MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, RADIUS_CONTROL, SURFACE_ACTIVE};
 
 const MENUS_SOURCE: &str = include_str!("../src/workbench/menus.rs");
 const NO_DIALOG: &[&str] = &["Save"];
@@ -444,7 +430,7 @@ fn choose_file_row_with(
     while highlighted_row(&scene_in(window, SIZE, &[]), popup, &tops) != Some(target) {
         assert!(
             downs <= rows.len(),
-            "Down never reached {label:?}: is the row disabled?"
+            "Down never reached {label:?}: is the row disabled, or did the highlight colour or radius change?"
         );
         window.plain(Key::Down);
         downs += 1;
@@ -569,6 +555,15 @@ fn every_file_menu_row_that_opens_a_dialog_only_opens_it_when_chosen_with_enter(
         if !wrong.is_empty() {
             failures.push(format!("{:?} ({how}): {}", case.label, wrong.join("; ")));
         }
+    }
+    for label in NO_DIALOG {
+        let mut window = project_with_audio("guard-file-rows");
+        choose_file_row_with_enter(&mut window, &rows, label);
+        let dialog = window.wb().dialog();
+        if dialog != Dialog::None {
+            failures.push(format!("{label:?}: dialog is {dialog:?}, wanted None"));
+        }
+        window.settle();
     }
     assert!(
         failures.is_empty(),
