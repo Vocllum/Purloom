@@ -2,7 +2,8 @@
 pub(crate) mod support;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::AtomicBool;
 
 use purloom_audio_io::{encode_wav, Dither, OutputFormat, SampleFormat, WavReader, WavSpec};
@@ -143,13 +144,45 @@ impl Fixture {
             "fixture_version": "lotus-46-v2", "reference_probe_sha256": REFERENCE_PROBE_SHA256,
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
             "asset_budget_bytes": ASSET_BUDGET, "assets": assets, "settings": format!("{settings:?}")});
-        self.media.verify_sha256(name, &artifact.bytes, sha);
+        verify_sha256(self.media.path(), name, &artifact.bytes, sha);
         fs::write(
             self.media.path().join(format!("{name}.receipt.json")),
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
     }
+}
+
+pub(crate) fn verify_sha256(directory: &Path, name: &str, bytes: &[u8], expected: &str) {
+    fs::write(directory.join(name), bytes).unwrap();
+    let result = ProcessCommand::new("shasum")
+        .args(["-a", "256", name])
+        .current_dir(directory)
+        .output()
+        .unwrap();
+    fs::write(
+        directory.join(format!("{name}.shasum.stdout")),
+        &result.stdout,
+    )
+    .unwrap();
+    fs::write(
+        directory.join(format!("{name}.shasum.stderr")),
+        &result.stderr,
+    )
+    .unwrap();
+    fs::write(
+        directory.join(format!("{name}.shasum.exit")),
+        format!("{:?}\n", result.status.code()),
+    )
+    .unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        std::str::from_utf8(&result.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next(),
+        Some(expected)
+    );
 }
 
 fn settings(format: OutputFormat, range: ExportRange) -> ExportSettings {
@@ -272,7 +305,7 @@ fn f1_clipping_and_range() {
             1488,
             6044,
             "88fcaaae7a5a1900430dcc433364bce8fdd18c0d9ca40ddbcb8c236bf7fff78d",
-            0.91012952930700353,
+            0.910_129_529_307_003_5,
         ),
         (
             1484,
@@ -450,12 +483,12 @@ fn f3_effects_stretch_resampling_and_tempo() {
         (
             131_834,
             "d65abb18b3636de7ed2687da4051f79ee9db8305df6aef9764a70ed3f71d5cd4",
-            [0.35058896428541675, 0.32860634080618528],
+            [0.35058896428541675, 0.328_606_340_806_185_3],
         ),
         (
             175_778,
             "a5290d011fb6fbd2ea458ec6121c8058848269d0aca3d30b309efc862e16a755",
-            [0.35058896430408748, 0.32860634046641185],
+            [0.350_588_964_304_087_5, 0.32860634046641185],
         ),
     ]) {
         let export = settings(format, ExportRange::Arrangement);

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,39 +38,6 @@ impl Directory {
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn verify_sha256(&self, name: &str, bytes: &[u8], expected: &str) {
-        let path = self.path.join(name);
-        fs::write(&path, bytes).unwrap();
-        let result = Command::new("shasum")
-            .args(["-a", "256", name])
-            .current_dir(&self.path)
-            .output()
-            .unwrap();
-        fs::write(
-            path.with_file_name(format!("{name}.shasum.stdout")),
-            &result.stdout,
-        )
-        .unwrap();
-        fs::write(
-            path.with_file_name(format!("{name}.shasum.stderr")),
-            &result.stderr,
-        )
-        .unwrap();
-        fs::write(
-            path.with_file_name(format!("{name}.shasum.exit")),
-            format!("{:?}\n", result.status.code()),
-        )
-        .unwrap();
-        assert!(result.status.success());
-        assert_eq!(
-            std::str::from_utf8(&result.stdout)
-                .unwrap()
-                .split_whitespace()
-                .next(),
-            Some(expected)
-        );
     }
 }
 

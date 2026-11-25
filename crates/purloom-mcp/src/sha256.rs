@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -62,10 +64,11 @@ impl Sha256 {
         marker[0] = 0x80;
         self.update(&marker[..padding]);
         self.update(&bit_length.to_be_bytes());
-        self.state
-            .iter()
-            .map(|word| format!("{word:08x}"))
-            .collect()
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            write!(hex, "{word:08x}").unwrap();
+        }
+        hex
     }
 }
 

@@ -3,7 +3,7 @@ use std::io::{BufReader, BufWriter};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use crate::fixtures::support::Directory;
+use crate::fixtures::{support::Directory, verify_sha256};
 use crate::{session, sha256};
 
 use super::*;
@@ -151,7 +151,7 @@ mod live {
             assert_eq!(fields["bytes"], bytes.len());
             let hash = fields["sha256"].as_str().unwrap();
             assert_eq!(hash, sha256::digest(&bytes));
-            dir.verify_sha256(filename, &bytes, hash);
+            verify_sha256(dir.path(), filename, &bytes, hash);
             fs::write(
                 dir.path().join(format!("{filename}.receipt.json")),
                 fields.to_string(),

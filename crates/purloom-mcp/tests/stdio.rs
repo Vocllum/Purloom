@@ -112,12 +112,15 @@ impl Client {
             thread::sleep(Duration::from_millis(5));
         };
         fs::write(evidence.join("exit.txt"), format!("{:?}\n", status.code())).unwrap();
-        while let Ok(line) = self.lines.recv_timeout(WAIT) {
-            self.replies.write_all(&line).unwrap();
-            panic!(
-                "unexpected stdout following the final reply: {}",
-                String::from_utf8_lossy(&line)
-            );
+        match self.lines.recv_timeout(WAIT) {
+            Ok(line) => {
+                self.replies.write_all(&line).unwrap();
+                panic!(
+                    "unexpected stdout following the final reply: {}",
+                    String::from_utf8_lossy(&line)
+                );
+            }
+            Err(error) => assert_eq!(error, mpsc::RecvTimeoutError::Disconnected),
         }
         assert!(status.success());
     }
