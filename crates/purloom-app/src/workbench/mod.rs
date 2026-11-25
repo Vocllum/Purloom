@@ -2389,7 +2389,7 @@ impl Workbench {
         let reply = ui.menu(CONTEXT, &menu.items, &mut menu.state);
         if let Some(chosen) = reply.chosen {
             match menu.picks.get(chosen) {
-                Some(Pick::Command(command)) => self.run_menu(*command, width),
+                Some(Pick::Command(command)) => self.run_context_command(*command, width),
                 Some(Pick::Rename(row)) => {
                     self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
                 }

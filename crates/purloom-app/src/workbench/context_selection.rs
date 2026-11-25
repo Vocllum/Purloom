@@ -1,7 +1,7 @@
 use purloom_core::ClipId;
 use purloom_ui::views::{ArrangementAction, ContextTarget};
 
-use super::Workbench;
+use super::{Menu, Workbench};
 use crate::editor::AppAction;
 
 impl Workbench {
@@ -22,6 +22,22 @@ impl Workbench {
             }
             ContextTarget::Empty { .. } => false,
         }
+    }
+
+    pub(super) fn run_context_command(&mut self, command: Menu, width: f64) {
+        let Menu::App(action) = command else {
+            self.run_menu(command, width);
+            return;
+        };
+        let ctx = self.context(width);
+        let applied = match self.note_clips.perform(&mut self.studio, action, &ctx) {
+            Some(applied) => {
+                self.touched += 1;
+                applied
+            }
+            None => self.perform(action, ctx),
+        };
+        self.after(applied);
     }
 
     pub(super) fn delete_menu_tracks(&mut self, width: f64) {

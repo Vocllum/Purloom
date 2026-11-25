@@ -684,3 +684,52 @@ fn the_delete_key_is_still_consumed_by_a_focused_dock() {
     assert_eq!(s.world(), s.before);
     assert_eq!(s.steps(), steps);
 }
+
+#[test]
+fn a_clip_menu_delete_removes_the_clip_after_the_pointer_last_pressed_in_the_open_dock() {
+    let mut s = scene("clip-menu-dock-delete");
+    let expected = s.before.without_clips(&[s.audio[0]]);
+    let clip = s.audio[0];
+    let outcome = s.observe(|s| {
+        s.focus_open_dock(1);
+        s.clip_menu(clip, AUDIO_DELETE);
+    });
+    expect_edit(
+        &outcome,
+        &expected,
+        "Devices tab open, pointer last pressed in the dock, right-click an audio clip, Delete",
+    );
+}
+
+#[test]
+fn a_clip_menu_duplicate_copies_the_clip_after_the_pointer_last_pressed_in_the_open_dock() {
+    let mut s = scene("clip-menu-dock-duplicate");
+    let clip = s.audio[0];
+    let target = s.target;
+    let outcome = s.observe(|s| {
+        s.focus_open_dock(1);
+        s.clip_menu(clip, AUDIO_DUPLICATE);
+    });
+    expect_copies(
+        &outcome,
+        &[target],
+        &[],
+        "Devices tab open, pointer last pressed in the dock, right-click an audio clip, Duplicate",
+    );
+}
+
+#[test]
+fn a_note_clip_menu_delete_removes_the_clip_after_the_pointer_last_pressed_in_the_open_dock() {
+    let mut s = scene("note-menu-dock-delete");
+    let expected = s.before.without_clips(&[s.own_notes]);
+    let clip = s.own_notes;
+    let outcome = s.observe(|s| {
+        s.focus_open_dock(1);
+        s.clip_menu(clip, NOTE_DELETE);
+    });
+    expect_edit(
+        &outcome,
+        &expected,
+        "Devices tab open, pointer last pressed in the dock, right-click a note clip, Delete",
+    );
+}
