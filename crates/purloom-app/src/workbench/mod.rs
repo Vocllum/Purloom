@@ -925,6 +925,16 @@ impl Workbench {
             return;
         }
         if seen.0 != self.seen.0 {
+            self.backlog.retain(|event| match event {
+                Event::Text(_)
+                | Event::Ime(
+                    purloom_ui::ImeEvent::Preedit { .. } | purloom_ui::ImeEvent::Commit(_),
+                ) => false,
+                Event::Key {
+                    key, pressed: true, ..
+                } => matches!(key, purloom_ui::Key::Other(_)),
+                _ => true,
+            });
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
