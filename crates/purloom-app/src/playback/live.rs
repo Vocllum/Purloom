@@ -562,8 +562,11 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn preview_output(&mut self) -> Result<PreviewOutput, String> {
-        match self.session.as_ref() {
-            Some(session) => session.preview_output(),
+        match self.session.as_mut() {
+            Some(session) => {
+                session.consume_device_events();
+                session.preview_output()
+            }
             None => Err(NO_OUTPUT.to_owned()),
         }
     }

@@ -796,3 +796,200 @@ fn an_offline_export_is_the_same_with_and_without_a_preview_sounding() {
         Some((probe, PreviewState::Playing))
     );
 }
+
+mod ready_together {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::thread;
+    use std::time::Instant;
+
+    use purloom_app::{
+        LaunchTiming, LauncherAction, LauncherState, MidiRouting, PlaybackClock, PlaybackPort,
+        PlaybackStatus, PreviewOutput, PreviewPhase,
+    };
+    use purloom_core::{ChangeSet, LoopRange};
+
+    use super::*;
+
+    type Starts = Rc<RefCell<Vec<u64>>>;
+
+    struct Recording {
+        inner: Box<dyn PlaybackPort>,
+        starts: Starts,
+    }
+
+    impl PlaybackPort for Recording {
+        fn play_from(&mut self, tick: Tick) {
+            self.inner.play_from(tick);
+        }
+
+        fn stop(&mut self) -> Tick {
+            self.inner.stop()
+        }
+
+        fn seek(&mut self, tick: Tick) {
+            self.inner.seek(tick);
+        }
+
+        fn set_loop(&mut self, range: Option<LoopRange>) {
+            self.inner.set_loop(range);
+        }
+
+        fn project_changed(&mut self, project: &Project, changes: &ChangeSet) {
+            self.inner.project_changed(project, changes);
+        }
+
+        fn poll(&mut self) {
+            self.inner.poll();
+        }
+
+        fn status(&mut self) -> PlaybackStatus {
+            self.inner.status()
+        }
+
+        fn take_peaks(&mut self) -> [f32; 2] {
+            self.inner.take_peaks()
+        }
+
+        fn recording_clock(&self) -> Option<PlaybackClock> {
+            self.inner.recording_clock()
+        }
+
+        fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
+            self.inner.track_peaks()
+        }
+
+        fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
+            self.inner.launcher(action, timing)
+        }
+
+        fn launch_from(&mut self, action: LauncherAction, tick: Tick) -> Result<(), String> {
+            self.inner.launch_from(action, tick)
+        }
+
+        fn launcher_state(&self, track: TrackId) -> LauncherState {
+            self.inner.launcher_state(track)
+        }
+
+        fn restart(&mut self) {
+            self.inner.restart();
+        }
+
+        fn arm_midi(&mut self, track: Option<TrackId>) {
+            self.inner.arm_midi(track);
+        }
+
+        fn midi_routing(&self) -> MidiRouting {
+            self.inner.midi_routing()
+        }
+
+        fn preview_output(&mut self) -> Result<PreviewOutput, String> {
+            self.inner.preview_output()
+        }
+
+        fn preview_start(
+            &mut self,
+            request: u64,
+            output: PreviewOutput,
+            pcm: Arc<Pcm>,
+        ) -> Result<(), String> {
+            self.starts.borrow_mut().push(request);
+            self.inner.preview_start(request, output, pcm)
+        }
+
+        fn preview_stop(&mut self, request: u64) {
+            self.inner.preview_stop(request);
+        }
+
+        fn preview_phase(&mut self, request: u64) -> PreviewPhase {
+            self.inner.preview_phase(request)
+        }
+    }
+
+    fn recorded(name: &str, load: PreviewLoad) -> (Session, Starts) {
+        let starts: Starts = Rc::default();
+        let devices = Devices::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut inner = factory(RATE, &devices);
+        let seen = Rc::clone(&starts);
+        let mut services = Services::headless();
+        services.wake = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        services.playback = Some(Box::new(
+            move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
+                Box::new(Recording {
+                    inner: inner(folder, project),
+                    starts: Rc::clone(&seen),
+                })
+            },
+        ));
+        services.preview = Some(load);
+        let session = Session {
+            studio: Studio::empty(services),
+            devices,
+            wakes,
+            temp: Temp::new(name),
+            now: 0.0,
+            trail: Vec::new(),
+        };
+        (song_in(session, &[("slow.wav", 4_800)]), starts)
+    }
+
+    fn the_read_is_ready(session: &Session, gate: &Gate) {
+        let counted = session.wakes.load(Ordering::SeqCst);
+        gate.open();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while session.wakes.load(Ordering::SeqCst) == counted {
+            assert!(Instant::now() < deadline, "the reader never answered");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_read_and_a_same_rate_reroute_that_are_ready_in_one_poll_never_start_the_old_request() {
+        let (load, gate) = gated();
+        let (mut session, starts) = recorded("preview-ready-together", load);
+        let slow = asset(&session, "slow.wav");
+        assert_eq!(session.studio.preview_asset(slow), Applied::default());
+        session.until("the reader holds the file", |_| gate.seen() == 1);
+        session.events();
+
+        session.device().sim.emit(BackendEvent::Rerouted);
+        the_read_is_ready(&session, &gate);
+        session.poll();
+
+        assert_eq!(*starts.borrow(), Vec::<u64>::new());
+        assert_eq!(session.studio.preview(), None);
+        let events = session.events();
+        assert!(notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
+        assert!(silent(&session.device().render(2_000)));
+    }
+
+    #[test]
+    fn the_same_ready_read_without_a_reroute_starts_exactly_once() {
+        let (load, gate) = gated();
+        let (mut session, starts) = recorded("preview-ready-alone", load);
+        let slow = asset(&session, "slow.wav");
+        assert_eq!(session.studio.preview_asset(slow), Applied::default());
+        let request = session.studio.preview_request().unwrap();
+        session.until("the reader holds the file", |_| gate.seen() == 1);
+        session.events();
+
+        the_read_is_ready(&session, &gate);
+        session.poll();
+
+        assert_eq!(*starts.borrow(), [request]);
+        assert_eq!(
+            session.studio.preview(),
+            Some((slow, PreviewState::Playing))
+        );
+        assert!(quiet_about_previews(&session.events()));
+        assert!(session
+            .device()
+            .render(2_000)
+            .iter()
+            .any(|sample| *sample != 0.0));
+    }
+}

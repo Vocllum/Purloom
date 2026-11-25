@@ -363,6 +363,10 @@ impl Session {
         self.intent.muted = muted;
     }
 
+    pub(crate) fn consume_device_events(&mut self) {
+        self.poll_host();
+    }
+
     pub fn preview_output(&self) -> Result<PreviewOutput, String> {
         match (self.state, self.host.as_ref()) {
             (SessionState::Running, Some(host)) => Ok(PreviewOutput {
