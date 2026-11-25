@@ -93,7 +93,12 @@ impl Content {
         ui.set_scale(scale);
         let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
         let queued = match self {
-            Self::Workbench(workbench) => workbench.take_backlog(),
+            Self::Workbench(workbench) => {
+                if workbench.take_drop_capture() {
+                    ui.cancel_capture();
+                }
+                workbench.take_backlog()
+            }
             Self::DeviceChain(_) => Vec::new(),
         };
         let all: Vec<Event> = queued.into_iter().chain(events.iter().cloned()).collect();

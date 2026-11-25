@@ -99,6 +99,22 @@ fn a_whole_click_on_the_cancelled_widget_in_the_next_frame_is_a_click_not_a_canc
 }
 
 #[test]
+fn a_press_after_cancelling_capture_is_not_a_double_click() {
+    let mut rig = Rig::new();
+    let target = WidgetId::new("press-target");
+    let draw = |ui: &mut Ui| ui.interact(target, TRACK);
+    rig.frame(&[], draw);
+    let first = rig.frame(&[press(GRIP)], draw);
+    assert!(first.pressed && first.active && !first.double_clicked);
+
+    rig.ui.cancel_capture();
+    let next = rig.frame(&[press(GRIP)], draw);
+    assert!(next.pressed && next.active && !next.double_clicked && !next.cancelled);
+    let final_release = rig.frame(&[release(GRIP)], draw);
+    assert!(final_release.clicked && !final_release.active);
+}
+
+#[test]
 fn a_capture_loss_still_waits_behind_the_events_of_the_next_frame() {
     let mut rig = held_fader();
     rig.ui.capture_lost();

@@ -403,6 +403,10 @@ impl Workbench {
         std::mem::take(&mut self.backlog)
     }
 
+    pub(crate) fn take_drop_capture(&mut self) -> bool {
+        std::mem::take(&mut self.drop_capture)
+    }
+
     pub fn keep_backlog(&mut self, events: Vec<Event>) {
         self.backlog = events;
     }
@@ -925,9 +929,14 @@ impl Workbench {
             return;
         }
         if seen.0 != self.seen.0 {
+            self.drop_capture = true;
             self.backlog.retain(|event| match event {
                 Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
-                Event::Text(_) | Event::Ime(purloom_ui::ImeEvent::Commit(_)) => false,
+                Event::Text(_)
+                | Event::Ime(purloom_ui::ImeEvent::Commit(_))
+                | Event::PointerPressed { .. }
+                | Event::ButtonPressed { .. }
+                | Event::Wheel { .. } => false,
                 Event::Key {
                     key, pressed: true, ..
                 } => matches!(key, purloom_ui::Key::Other(_)),

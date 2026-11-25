@@ -7,10 +7,11 @@ use std::path::Path;
 use std::thread;
 use std::time::Instant;
 
+use purloom_core::{Addr, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers};
-use window_rig::{Window, SIZE, WATCHDOG};
+use window_rig::{primary, Window, SIZE, WATCHDOG};
 
 fn open_replacement(window: &mut Window, folder: &Path) {
     let old = window.wb().studio().generation();
@@ -104,4 +105,121 @@ fn an_empty_old_preedit_clears_a_field_that_keeps_focus() {
         .map(|entry| entry.name.as_str())
         .collect();
     assert_eq!(names, ["Basic Synth"]);
+}
+
+fn snap_center(window: &mut Window) -> Point {
+    let transport = window.layout().transport;
+    Point::new(transport.x + 785.0, transport.center().y)
+}
+
+fn snap_enabled(window: &mut Window) -> bool {
+    window.wb().studio().editor().snap.enabled
+}
+
+fn press(at: Point) -> Event {
+    Event::PointerPressed {
+        at,
+        modifiers: Modifiers::default(),
+    }
+}
+
+#[test]
+fn a_release_after_poll_only_replacement_cannot_complete_the_old_snap_click() {
+    let mut window = Window::new("snap-capture-source");
+    window.create_project("A");
+    let mut replacement = Window::new("snap-capture-replacement");
+    replacement.create_project("B");
+    let folder = replacement.wb().folder().to_path_buf();
+
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+    window.frame(&[Event::PointerMoved(snap), press(snap)]);
+    assert!(window.ui.is_dragging());
+    assert_eq!(snap_enabled(&mut window), before);
+
+    open_replacement(&mut window, &folder);
+    let before = snap_enabled(&mut window);
+    window.frame(&[Event::PointerReleased { at: snap }]);
+    assert_eq!(snap_enabled(&mut window), before);
+    assert!(!window.ui.is_dragging());
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), !before);
+}
+
+#[test]
+fn an_entire_old_snap_click_in_the_backlog_cannot_click_the_replacement() {
+    let mut window = Window::new("snap-backlog-source");
+    window.create_project("A");
+    let mut replacement = Window::new("snap-backlog-replacement");
+    replacement.create_project("B");
+    let folder = replacement.wb().folder().to_path_buf();
+
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+    window.frame(&after_chunk_budget([
+        Event::PointerMoved(snap),
+        press(snap),
+        Event::PointerReleased { at: snap },
+    ]));
+    assert_eq!(snap_enabled(&mut window), before);
+    assert!(!window.ui.is_dragging());
+
+    open_replacement(&mut window, &folder);
+    let before = snap_enabled(&mut window);
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), before);
+    assert!(!window.ui.is_dragging());
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), !before);
+}
+
+fn cutoff(window: &mut Window, address: &Addr) -> f64 {
+    window.wb().studio().device_param_value(address).unwrap()
+}
+
+#[test]
+fn an_in_flight_knob_drag_cannot_edit_a_replacement_with_the_same_device_id() {
+    let mut window = Window::new("knob-capture-source");
+    window.create_project("A");
+    let track = window.add_track("Synth");
+    let device = window.add_synth(track);
+    window.key(Key::S, primary());
+    window.settle();
+
+    let mut replacement = Window::new("knob-capture-replacement");
+    replacement.create_project("B");
+    let replacement_track = replacement.add_track("Synth");
+    assert_eq!(track, replacement_track);
+    assert_eq!(device, replacement.add_synth(replacement_track));
+    replacement.key(Key::S, primary());
+    replacement.settle();
+    let folder = replacement.wb().folder().to_path_buf();
+    let address = Addr {
+        device,
+        key: ParamKey::new("cutoff").unwrap(),
+    };
+    let replacement_cutoff = cutoff(&mut replacement, &address);
+
+    window.open_devices();
+    window.wait(2.0);
+    let knob = window.knob_center(0);
+    let before = cutoff(&mut window, &address);
+    window.press_at(knob);
+    window.move_to(Point::new(knob.x, knob.y + 50.0));
+    window.frame(&[]);
+    assert!(window.wb().device_gesture_active());
+    assert!(window.wb().studio().editor().busy());
+    assert!(window.ui.is_dragging());
+    assert!((cutoff(&mut window, &address) - before).abs() > 1.0e-6);
+
+    open_replacement(&mut window, &folder);
+    let undo = window.wb().history().undo_len();
+    assert!(!window.wb().device_gesture_active());
+    let at = Point::new(knob.x, knob.y - 60.0);
+    window.frame(&[Event::PointerMoved(at), Event::PointerReleased { at }]);
+    assert!(!window.ui.is_dragging());
+    assert!(!window.wb().studio().editor().busy());
+    assert_eq!(cutoff(&mut window, &address), replacement_cutoff);
+    assert_eq!(window.wb().history().undo_len(), undo);
+    assert!(!window.wb().studio().is_dirty());
 }
