@@ -129,10 +129,6 @@ impl ExportDraft {
             Err(hint) => format!("{length}Current means {engine_rate} Hz. {hint}"),
         };
         let loop_summary = match &ticks {
-            Ok(ticks) if empty => format!(
-                "{} The project has no sound yet, so the file will be silent.",
-                describe_loop(project, ticks, engine_rate)
-            ),
             Ok(ticks) => describe_loop(project, ticks, engine_rate),
             Err(hint) => (*hint).to_owned(),
         };
@@ -459,11 +455,9 @@ mod tests {
         draft.choose_range(LOOP);
         let (view, _) = draft.parts();
         assert!(view.can_export && view.problem.is_none());
-        assert!(
-            view.summary
-                .ends_with("The project has no sound yet, so the file will be silent."),
-            "{}",
-            view.summary
+        assert_eq!(
+            view.summary,
+            describe_loop(&project, &(Tick(SPAN.0)..Tick(SPAN.1)), 48_000)
         );
         assert_eq!(
             draft.request(span()).unwrap().range,

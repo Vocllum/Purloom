@@ -431,8 +431,7 @@ fn a_saved_loop_over_a_cleared_arrangement_still_exports_its_length_of_silence()
     assert_not_started(&mut window, &folder, &old);
     pick_range(&mut window, 1);
     let chosen = summary(&mut window);
-    let silent = "The project has no sound yet, so the file will be silent.";
-    assert_eq!(chosen, format!("{} {silent}", loop_text(FIRST)));
+    assert_eq!(chosen, loop_text(FIRST));
     let (title, lines) = window.finish_export();
     assert_eq!(title, "Export finished");
     assert!(lines[1].starts_with("4.00 s at 48000 Hz"), "{lines:?}");
