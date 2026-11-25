@@ -464,6 +464,9 @@ fn at_the_smallest_window_hold_and_clear_lane_keep_apart_and_clear_keeps_its_wid
 
 const BAR: i64 = 3_840;
 const FRAMES_PER_TICK: usize = 25;
+const SAMPLE_RATE: u32 = 48_000;
+const SECOND_POINT_FRAME: usize = BAR as usize * FRAMES_PER_TICK;
+const CONTROL_MARGIN_FRAMES: usize = 64;
 
 fn export_to(window: &mut Window, name: &str) -> Vec<f32> {
     assert_eq!(
@@ -476,15 +479,29 @@ fn export_to(window: &mut Window, name: &str) -> Vec<f32> {
     let from = path_in(window, "Heard/mixdown.wav");
     let to = path_in(window, &format!("Heard/{name}.wav"));
     std::fs::rename(&from, &to).expect("the mixdown was written");
+    let file = std::fs::File::open(&to).expect("the mixdown opens");
+    let spec = purloom_audio_io::WavReader::new(file)
+        .expect("the mixdown is a wav file")
+        .spec();
+    assert_eq!(
+        (spec.channels, spec.sample_rate, spec.format),
+        (2, SAMPLE_RATE, purloom_audio_io::SampleFormat::Int24),
+        "the {name} mixdown is stereo, 24-bit, at the engine rate"
+    );
     read_wav(&to)
 }
 
-fn peak_between(samples: &[f32], channel: usize, from_tick: i64, to_tick: i64) -> f32 {
+fn peak_in_frames(samples: &[f32], channel: usize, from: usize, to: usize) -> f32 {
     samples
         .chunks_exact(2)
-        .skip(from_tick as usize * FRAMES_PER_TICK)
-        .take((to_tick - from_tick) as usize * FRAMES_PER_TICK)
+        .skip(from)
+        .take(to - from)
         .fold(0.0_f32, |peak, frame| peak.max(frame[channel].abs()))
+}
+
+fn peak_between(samples: &[f32], channel: usize, from_tick: i64, to_tick: i64) -> f32 {
+    let frame_of = |tick: i64| tick as usize * FRAMES_PER_TICK;
+    peak_in_frames(samples, channel, frame_of(from_tick), frame_of(to_tick))
 }
 
 #[test]
@@ -532,13 +549,32 @@ fn the_offline_export_holds_the_value_of_a_stepped_point_until_the_next_one() {
         [Shape::Hold, Shape::Linear, Shape::Linear]
     );
     let step = export_to(&mut window, "step");
-    assert!(peak_between(&step, 0, 1_440, 3_360) > 0.05);
+    let settled = (SECOND_POINT_FRAME + CONTROL_MARGIN_FRAMES) * 2;
+    assert_eq!(step.len(), ramp.len(), "both mixdowns are the same length");
     assert!(
-        peak_between(&step, 1, 1_440, 3_360) < 1.0e-4,
-        "the held hard-left pan stays hard left until the next point"
+        step.len() > settled,
+        "the mixdown reaches past the second point"
+    );
+    assert!(peak_between(&step, 0, 1_440, 3_360) > 0.05);
+    assert_eq!(
+        peak_in_frames(&step, 1, 0, SECOND_POINT_FRAME - CONTROL_MARGIN_FRAMES),
+        0.0,
+        "the held hard-left pan keeps the right channel silent until the next point"
+    );
+    assert!(
+        peak_between(&step, 0, 4_800, 5_760) > 0.05,
+        "the segment that stayed linear is heard on the left as the sweep passes the middle"
     );
     assert!(
         peak_between(&step, 1, 4_800, 5_760) > 0.05,
         "the segment that stayed linear still sweeps across"
+    );
+    let first_difference = step[settled..]
+        .iter()
+        .zip(&ramp[settled..])
+        .position(|(held, swept)| held != swept);
+    assert_eq!(
+        first_difference, None,
+        "after the next point the stepped mixdown is the plain ramp sample for sample"
     );
 }
