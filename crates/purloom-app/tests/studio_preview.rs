@@ -17,7 +17,7 @@ use purloom_app::studio::{
 use purloom_app::{Applied, BackendEvent, ExportRequest, PlaybackState};
 use purloom_audio_io::{AssetStore, OutputFormat, Pcm, DEFAULT_BUDGET_BYTES};
 use purloom_core::{AssetId, Command, Project, Tick, TrackId};
-use purloom_engine::ExportRate;
+use purloom_engine::{ExportRange, ExportRate};
 use studio_e2e_support::device::{factory, Devices, MS};
 use studio_e2e_support::{notices, tone, Session};
 
@@ -679,6 +679,7 @@ fn export_request(output: PathBuf) -> ExportRequest {
         rate: ExportRate::Hz(44_100),
         format: OutputFormat::Pcm24,
         dither: None,
+        range: ExportRange::Arrangement,
     }
 }
 
