@@ -42,7 +42,8 @@ fn menu_fits_the_current_song_and_width_without_editing_the_project() {
     });
     let clip = ClipId(clip.changes.created[0]);
     let end = Tick(16 * bar);
-    window.wb().set_tempo("121");
+    let generation = window.wb().studio().generation();
+    window.wb().set_tempo("121", generation);
     assert!(window.wb().undo().changed);
     window.key(Key::A, primary());
     window.plain(Key::Plus);
