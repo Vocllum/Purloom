@@ -10,7 +10,7 @@ use purloom_ui::views::{
     RecordPhase, RecordView, ShellAction, ShellOutput, ShellState, ShellView, StartAction,
     StartView, StatusAction, StatusView, StripView, Tone, TransportAction, TransportView, WaveLook,
 };
-use purloom_ui::{Event, Key, MenuItem, Modifiers, Ui};
+use purloom_ui::{frame_chunks, Event, Key, MenuItem, Modifiers, Ui};
 
 const TRANSPORT_Y: f32 = MENU_STRIP_HEIGHT + 26.0;
 const SIGNATURE_AT: (f32, f32) = (554.0, TRANSPORT_Y);
@@ -531,6 +531,116 @@ fn the_signature_field_confirms_with_enter_cancels_with_escape_and_commits_when_
         Window::transport_actions(&left),
         vec![set_signature("7/8", GENERATION)]
     );
+}
+
+fn click_events(x: f32, y: f32) -> [Event; 3] {
+    [
+        Event::PointerMoved(at(x, y)),
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: at(x, y) },
+    ]
+}
+
+#[test]
+fn the_last_character_and_an_outside_click_in_one_batch_commit_the_whole_draft() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(window.rig.ui.focused().is_none());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn the_shell_chunks_of_a_last_key_character_and_outside_click_commit_once() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut events = vec![press(Key::Digit6), Event::Text("6".to_owned())];
+    events.extend(click_events(640.0, 400.0));
+    let (chunks, rest) = frame_chunks(&events, 16);
+    assert!(rest.is_empty());
+    assert_eq!(chunks.len(), 2);
+    let mut sent = Vec::new();
+    for chunk in chunks {
+        sent.extend(window.events(chunk));
+    }
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+}
+
+#[test]
+fn a_character_after_the_outside_click_is_not_taken_by_the_old_signature() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let (x, y) = (640.0, 400.0);
+    let sent = window.events(&[
+        Event::PointerMoved(at(x, y)),
+        Event::PointerPressed {
+            at: at(x, y),
+            modifiers: Modifiers::default(),
+        },
+        Event::Text("6".to_owned()),
+        Event::PointerReleased { at: at(x, y) },
+    ]);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/1", GENERATION)]
+    );
+    assert_eq!(window.state.transport.signature.edit.text(), "3/1");
+}
+
+#[test]
+fn enter_then_an_outside_click_in_one_batch_commit_exactly_once() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned()), press(Key::Enter)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert_eq!(
+        Window::transport_actions(&sent),
+        vec![set_signature("3/16", GENERATION)]
+    );
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+}
+
+#[test]
+fn escape_then_an_outside_click_in_one_batch_write_nothing() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    let mut batch = vec![Event::Text("6".to_owned()), press(Key::Escape)];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
+}
+
+#[test]
+fn a_batched_draft_for_another_project_is_dropped_instead_of_sent() {
+    let mut window = Window::new(Frame::working());
+    replace_signature(&mut window, "3/1");
+    window.frame.transport = Some(TransportView {
+        project_generation: GENERATION + 1,
+        ..transport()
+    });
+    let mut batch = vec![Event::Text("6".to_owned())];
+    batch.extend(click_events(640.0, 400.0));
+    let sent = window.events(&batch);
+    assert!(Window::transport_actions(&sent).is_empty());
+    assert!(Window::transport_actions(&window.idle()).is_empty());
+    assert_eq!(window.state.transport.signature.edit.text(), "4/4");
 }
 
 #[test]

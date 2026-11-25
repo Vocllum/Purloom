@@ -485,19 +485,11 @@ impl Ui {
         if state.signature_held.is_some_and(|held| held != generation) {
             self.release_signature(state);
         }
-        if !self.has_focus(SIGNATURE) {
-            if let Some(held) = state.signature_held.take() {
-                let typed = state.signature.edit.text().to_owned();
-                if typed != view.signature {
-                    actions.push(TransportAction::SetSignature {
-                        text: typed,
-                        project_generation: held,
-                    });
-                }
-            }
-            if state.signature.edit.text() != view.signature {
-                state.signature.edit.set_text(view.signature);
-            }
+        if state.signature_held.is_none()
+            && !self.has_focus(SIGNATURE)
+            && state.signature.edit.text() != view.signature
+        {
+            state.signature.edit.set_text(view.signature);
         }
         let reply = self.text_field(SIGNATURE, field, &mut state.signature);
         if reply.submitted {
@@ -513,6 +505,14 @@ impl Ui {
             state.signature_held = None;
         } else if reply.focused {
             state.signature_held = state.signature_held.or(Some(generation));
+        } else if let Some(held) = state.signature_held.take() {
+            let typed = state.signature.edit.text().to_owned();
+            if typed != view.signature {
+                actions.push(TransportAction::SetSignature {
+                    text: typed,
+                    project_generation: held,
+                });
+            }
         }
     }
 

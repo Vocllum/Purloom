@@ -12,7 +12,7 @@ use purloom_app::{meters_for_ui, Dialog};
 use purloom_core::{open_project, Command, Meter, MeterMap, Project, Tempo, TempoMap, Tick};
 use purloom_gfx::Point;
 use purloom_ui::timeline::{position_text, ruler, MeterEntry, RulerLevel, RulerMark, Viewport};
-use purloom_ui::Key;
+use purloom_ui::{Event, Key, Modifiers};
 use studio_e2e_support::device::MS;
 use window_rig::{note, path_in, primary, shifted, Window};
 
@@ -64,6 +64,30 @@ fn type_signature(window: &mut Window, text: &str) {
 
 fn status_bar() -> Point {
     Point::new(300.0, 707.0)
+}
+
+fn draft_signature(window: &mut Window, text: &str) {
+    let at = signature_point(window);
+    window.double_click(at);
+    window.text(text);
+}
+
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn click_events(at: Point) -> [Event; 3] {
+    let modifiers = Modifiers::default();
+    [
+        Event::PointerMoved(at),
+        Event::PointerPressed { at, modifiers },
+        Event::PointerReleased { at },
+    ]
 }
 
 fn mark_at(tick: i64, meters: &[MeterEntry]) -> RulerMark {
@@ -238,6 +262,76 @@ fn refused_and_repeated_inputs_write_nothing() {
     window.click(status_bar());
     assert_eq!(window.wb().history().undo_len(), depth);
     assert!(window.wb().project() == &before);
+}
+
+#[test]
+fn the_last_character_and_an_outside_click_in_one_redraw_commit_the_whole_draft() {
+    let (mut window, _) = fixture("signature-batched");
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    draft_signature(&mut window, "3/1");
+    let mut events = vec![key_down(Key::Digit6), Event::Text("6".to_owned())];
+    events.extend(click_events(status_bar()));
+    window.frame(&events);
+    assert_eq!(
+        window.wb().project().meter_map().entries(),
+        [(Tick(0), meter(3, 16))]
+    );
+    assert_eq!(
+        window.wb().status_message().as_deref(),
+        Some("Time signature set to 3/16.")
+    );
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+    window.frame(&[]);
+    window.frame(&[]);
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+
+    window.key(Key::Z, primary());
+    assert!(window.wb().project() == &before);
+    assert_eq!(window.wb().history().undo_len(), depth);
+    assert_eq!(window.wb().history().redo_len(), 1);
+}
+
+#[test]
+fn separate_frames_for_the_last_key_character_and_click_commit_the_draft_once() {
+    let (mut window, _) = fixture("signature-separate");
+    let depth = window.wb().history().undo_len();
+    draft_signature(&mut window, "3/1");
+    window.frame(&[key_down(Key::Digit6)]);
+    window.text("6");
+    window.click(status_bar());
+    assert_eq!(
+        window.wb().project().meter_map().entries(),
+        [(Tick(0), meter(3, 16))]
+    );
+    assert_eq!(
+        window.wb().status_message().as_deref(),
+        Some("Time signature set to 3/16.")
+    );
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+    window.frame(&[]);
+    assert_eq!(window.wb().history().undo_len(), depth + 1);
+}
+
+#[test]
+fn escape_after_the_last_character_in_one_redraw_cancels_the_draft() {
+    let (mut window, _) = fixture("signature-batched-escape");
+    let before = window.wb().project().snapshot();
+    let depth = window.wb().history().undo_len();
+    draft_signature(&mut window, "3/1");
+    window.frame(&[
+        key_down(Key::Digit6),
+        Event::Text("6".to_owned()),
+        key_down(Key::Escape),
+    ]);
+    assert_eq!(window.wb().history().undo_len(), depth);
+    assert!(window.wb().project() == &before);
+    window.click(status_bar());
+    window.frame(&[]);
+    assert_eq!(window.wb().history().undo_len(), depth);
+    assert!(window.wb().project() == &before);
+    let note = window.wb().status_message().unwrap_or_default();
+    assert!(!note.starts_with("Time signature"), "{note}");
 }
 
 #[test]
