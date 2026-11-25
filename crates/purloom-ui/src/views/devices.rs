@@ -298,7 +298,7 @@ impl Ui {
                 actions.push(DeviceAction::ChipMenu {
                     rack: view.rack,
                     device: chip.id,
-                    at: Point::new(cell.x, cell.bottom()),
+                    at: Point::new(cell.right(), cell.y),
                 });
             }
             let face = if chip.selected {
