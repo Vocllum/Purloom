@@ -237,3 +237,25 @@ fn cancelled_and_failed_opens_keep_the_current_projects_queued_input_in_order() 
         assert_eq!(history_depth(&mut window), (undo + 1, redo));
     }
 }
+
+#[test]
+fn bpm_field_edits_survive_save_and_reopen() {
+    let mut window = Window::new("bpm-save-source");
+    window.create_project("Tempo");
+    assert_eq!(transport_values(&mut window).0, 120_000);
+
+    edit_field(&mut window, TEMPO_X, "137.125");
+    assert_eq!(transport_values(&mut window).0, 137_125);
+    assert!(window.wb().studio().is_dirty());
+    window.key(Key::S, primary());
+    window.settle();
+    assert!(!window.wb().studio().is_dirty());
+
+    let folder = path_in(&window, "Tempo");
+    let mut reopened = Window::new("bpm-save-reopened");
+    reopened.frame(&[Event::FilesDropped(vec![folder.clone()])]);
+    reopened.settle();
+    assert!(reopened.wb().studio().is_open());
+    assert_eq!(reopened.wb().folder(), folder.as_path());
+    assert_eq!(transport_values(&mut reopened).0, 137_125);
+}
