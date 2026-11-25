@@ -386,6 +386,62 @@ fn enter_in_the_open_range_popup_selects_or_does_nothing_and_never_submits_the_f
 }
 
 #[test]
+fn the_keystroke_that_opens_the_export_dialog_does_not_submit_it() {
+    let view = export_view(true);
+    let mut state = ExportState::default();
+    state.path.edit.set_text("/tmp/mixdown.wav");
+    let mut rig = Rig::new();
+    assert_eq!(
+        export(&mut rig, &view, &mut state, &[press(Key::Enter)]),
+        None
+    );
+    assert_eq!(state.path.edit.text(), "/tmp/mixdown.wav");
+    assert_eq!(export(&mut rig, &view, &mut state, &[]), None);
+    assert_eq!(
+        export(&mut rig, &view, &mut state, &[press(Key::Enter)]),
+        Some(ExportAction::Submit)
+    );
+}
+
+fn enter_never_submits_under_a_format_popup(
+    field: (f32, f32),
+    open: fn(&ExportState) -> bool,
+    to_current: &[Key],
+) {
+    let view = export_view(true);
+    let (mut rig, mut state) = (Rig::new(), ExportState::default());
+    export(&mut rig, &view, &mut state, &[]);
+    assert_eq!(
+        export_click(&mut rig, &view, &mut state, field.0, field.1),
+        None
+    );
+    assert!(open(&state));
+    assert_eq!(keys(&mut rig, &view, &mut state, &[Key::Enter]), None);
+    assert!(open(&state));
+    let current = [to_current, &[Key::Enter]].concat();
+    assert_eq!(keys(&mut rig, &view, &mut state, &current), None);
+    assert!(!open(&state));
+    assert_eq!(
+        keys(&mut rig, &view, &mut state, &[Key::Enter]),
+        Some(ExportAction::Submit)
+    );
+}
+
+#[test]
+fn enter_in_an_open_rate_or_depth_popup_selects_or_does_nothing_and_never_submits_the_form() {
+    enter_never_submits_under_a_format_popup(
+        (876.0, 291.0),
+        |state| state.rate_menu.open,
+        &[Key::Down],
+    );
+    enter_never_submits_under_a_format_popup(
+        (876.0, 327.0),
+        |state| state.depth_menu.open,
+        &[Key::Down, Key::Down],
+    );
+}
+
+#[test]
 fn the_export_dialog_keeps_every_control_inside_a_small_window() {
     let view = export_view(true);
     for size in [(640, 400), (700, 420), (1280, 720), (3840, 2160)] {

@@ -60,6 +60,12 @@ pub struct ExportState {
     pub depth_menu: MenuState,
 }
 
+impl ExportState {
+    fn popup_open(&self) -> bool {
+        self.range_menu.open || self.rate_menu.open || self.depth_menu.open
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportAction {
     Browse,
@@ -148,7 +154,7 @@ impl Ui {
             0.0,
         );
         self.source_column(id, columns[0], view, state);
-        if let Some(chosen) = self.format_column(id, columns[2], view, state) {
+        if let Some(chosen) = self.format_column(id, columns[2], view, state, opening) {
             action = Some(chosen);
         }
         let footer = inset(footer, 0.0, SPACE_3);
@@ -214,8 +220,7 @@ impl Ui {
                     }
                 )
             });
-        let range_open = state.range_menu.open;
-        if action.is_none() && entered && view.can_export && !range_open {
+        if action.is_none() && entered && view.can_export && !opening && !state.popup_open() {
             action = Some(ExportAction::Submit);
         }
         action = self.format_popups(id, view, state).or(action);
@@ -291,6 +296,7 @@ impl Ui {
         area: Rect,
         view: &ExportView,
         state: &mut ExportState,
+        opening: bool,
     ) -> Option<ExportAction> {
         let mut action = None;
         let mut column = Column { area, y: area.y };
@@ -336,7 +342,7 @@ impl Ui {
         );
         let path_id = id.child(PATH);
         let reply = self.text_field(path_id, field, &mut state.path);
-        if reply.submitted && view.can_export && !state.range_menu.open {
+        if reply.submitted && view.can_export && !opening && !state.popup_open() {
             action = Some(ExportAction::Submit);
         }
         let browse = Rect::new(
