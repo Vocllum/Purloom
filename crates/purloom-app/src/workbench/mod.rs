@@ -1397,6 +1397,11 @@ impl Workbench {
                 self.inspector_open = !self.inspector_open;
                 self.touched += 1;
             }
+            Menu::RestartAudio => {
+                let applied = self.studio.restart_audio();
+                self.touched += 1;
+                self.after(applied);
+            }
         }
     }
 

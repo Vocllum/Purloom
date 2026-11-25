@@ -471,6 +471,9 @@ impl PlaybackPort for LivePlayback {
     }
 
     fn recording_clock(&self) -> Option<super::PlaybackClock> {
+        if self.restart_wanted {
+            return None;
+        }
         self.session.as_ref()?.recording_clock()
     }
 

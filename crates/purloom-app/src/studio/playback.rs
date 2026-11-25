@@ -13,11 +13,19 @@ use crate::playback::{
 pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPort>>;
 
 const NOT_ATTACHED: &str = "audio playback is not attached";
+const RESTART_DURING_TAKE: &str =
+    "audio output was not restarted: a recording take is not finished";
 const POLL_INTERVAL: f64 = 0.1;
 const MIDI_POLL_INTERVAL: f64 = 1.0;
 const POLL_SLACK: f64 = 1e-9;
 const NOTICES_PER_POLL: usize = 8;
 const RESTART_POLLS: u8 = 12;
+
+enum RestartBlock {
+    Take,
+    Closed,
+    Detached,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -255,12 +263,34 @@ impl Studio {
         peaks
     }
 
-    pub fn restart_audio(&mut self) {
-        self.interrupt_recording_clock();
+    fn restart_block(&self) -> Option<RestartBlock> {
+        if self.recording_activity() != RecordingActivity::Idle {
+            Some(RestartBlock::Take)
+        } else if !self.is_open() {
+            Some(RestartBlock::Closed)
+        } else if !self.audio.attached() {
+            Some(RestartBlock::Detached)
+        } else {
+            None
+        }
+    }
+
+    pub fn can_restart_audio(&self) -> bool {
+        self.restart_block().is_none()
+    }
+
+    pub fn restart_audio(&mut self) -> Applied {
+        match self.restart_block() {
+            Some(RestartBlock::Take) => return Applied::failed(&RESTART_DURING_TAKE),
+            Some(RestartBlock::Closed) => return refused(),
+            Some(RestartBlock::Detached) => return Applied::failed(&NOT_ATTACHED),
+            None => {}
+        }
         if let Some(port) = self.audio.port.as_mut() {
             port.restart();
             self.audio.restart_polls = RESTART_POLLS;
         }
+        Applied::default()
     }
 
     pub fn wants_frame(&self) -> bool {

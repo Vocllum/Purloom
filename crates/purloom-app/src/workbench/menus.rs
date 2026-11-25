@@ -12,6 +12,7 @@ pub(super) enum Command {
     ToggleFollow,
     ToggleBrowser,
     ToggleInspector,
+    RestartAudio,
 }
 
 struct Row {
@@ -57,7 +58,7 @@ const ADD: [Row; 2] = [
     row("Note clip", Command::AddNoteClip, false),
 ];
 
-const VIEW: [Row; 10] = [
+const VIEW: [Row; 11] = [
     row("Zoom in", Command::App(A::ZoomIn), false),
     row("Zoom out", Command::App(A::ZoomOut), true),
     row("Finer grid", Command::App(A::GridFiner), false),
@@ -67,7 +68,8 @@ const VIEW: [Row; 10] = [
     row("Follow playhead", Command::ToggleFollow, false),
     row("Loop", Command::App(A::ToggleLoop), true),
     row("Browser", Command::ToggleBrowser, false),
-    row("Inspector", Command::ToggleInspector, false),
+    row("Inspector", Command::ToggleInspector, true),
+    row("Restart Audio Output", Command::RestartAudio, false),
 ];
 
 const MENUS: [(&str, &[Row]); 4] = [
@@ -113,6 +115,7 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
         }
         Command::App(action) => studio.can(action),
         Command::AddNoteClip => studio.is_open(),
+        Command::RestartAudio => studio.can_restart_audio(),
         Command::Quit
         | Command::ToggleFollow
         | Command::ToggleBrowser

@@ -331,6 +331,62 @@ fn the_transport_reaches_the_port_whatever_the_state_of_the_session() {
 }
 
 #[test]
+fn an_explicit_restart_is_its_own_call_and_the_presses_around_it_stay_poll_and_play() {
+    let (mut studio, handle) = attached();
+    assert!(studio.can_restart_audio());
+    for state in [S::Unavailable, S::Silent, S::Faulted, S::Failed] {
+        handle.state(state);
+        key(&mut studio, A::PlayStop);
+        assert_eq!(
+            handle.take(),
+            [Call::Poll, Call::Play(Tick(0))],
+            "{state:?}"
+        );
+        studio.take_events();
+        let (edits, dirty) = (studio.edits(), studio.is_dirty());
+        assert_eq!(studio.restart_audio(), Applied::default(), "{state:?}");
+        assert_eq!(handle.take(), [Call::Restart], "{state:?}");
+        assert_eq!((studio.edits(), studio.is_dirty()), (edits, dirty));
+        assert!(studio.take_events().is_empty(), "{state:?}");
+        key(&mut studio, A::StopOrHome);
+        assert_eq!(handle.take(), [Call::Poll, Call::Stop], "{state:?}");
+        assert_eq!(studio.restart_audio(), Applied::default(), "{state:?}");
+        assert_eq!(handle.take(), [Call::Restart], "{state:?}");
+        key(&mut studio, A::PlayStop);
+        assert_eq!(
+            handle.take(),
+            [Call::Poll, Call::Play(Tick(0))],
+            "{state:?}"
+        );
+        key(&mut studio, A::StopOrHome);
+        assert_eq!(handle.take(), [Call::Poll, Call::Stop], "{state:?}");
+    }
+}
+
+#[test]
+fn a_restart_without_a_port_or_a_project_is_refused_by_name_and_sends_nothing() {
+    let mut portless = open(Services::headless());
+    assert!(!portless.can_restart_audio());
+    let answer = Applied {
+        message: Some(NOT_ATTACHED.to_owned()),
+        ..Applied::default()
+    };
+    assert_eq!(portless.restart_audio(), answer);
+    assert!(!portless.wants_frame() && portless.take_events().is_empty());
+
+    let (mut empty, handle) = (Studio::empty(Services::headless()), Handle::new());
+    empty.attach_playback(Box::new(Recorder(handle.clone())));
+    handle.take();
+    assert!(!empty.can_restart_audio());
+    let refused = Applied {
+        message: Some("no project is open".to_owned()),
+        ..Applied::default()
+    };
+    assert_eq!(empty.restart_audio(), refused);
+    assert!(handle.take().is_empty());
+}
+
+#[test]
 fn a_stop_tick_outside_the_range_is_clamped_into_it() {
     let (mut studio, handle) = attached();
     for (stopped, expected) in [(i64::MAX, 1_i64 << 53), (i64::MIN, 0), (-5, 0), (42, 42)] {
