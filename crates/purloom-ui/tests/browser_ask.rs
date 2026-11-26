@@ -170,6 +170,32 @@ fn a_held_browser_row_cannot_change_selection_after_the_command_bar_opens() {
 }
 
 #[test]
+fn a_later_press_on_another_row_does_not_downgrade_a_completed_double_click() {
+    for opening in [false, true] {
+        let mut browser = Browser::new(None);
+        browser.rows = vec![audio("Kick.wav", true), audio("Snare.wav", false)];
+        let first = Point::new(412.0, 122.0);
+        let second = Point::new(first.x, first.y + 44.0);
+        browser.draw(&[]);
+        assert_eq!(browser.draw(&tap(second)).0 .0, [BrowserAction::Pick(1)]);
+        let [down, up] = tap(second);
+        assert!(browser.draw(&[down]).0 .0.is_empty());
+
+        let [next, _] = tap(first);
+        if opening {
+            assert_eq!(browser.draw(&[up]).0 .0, [BrowserAction::Insert(1)]);
+            browser.command_bar = Some(CommandBarState::default());
+            assert!(browser.draw(&[next]).0 .0.is_empty());
+            assert!(!browser.rig.ui.is_dragging());
+        } else {
+            assert_eq!(browser.draw(&[up, next]).0 .0, [BrowserAction::Insert(1)]);
+            assert!(browser.rig.ui.is_dragging());
+        }
+        assert_eq!(browser.selected(), Some(1));
+    }
+}
+
+#[test]
 fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_width() {
     let mut legacy = Browser::new(None);
     let (_, plain) = legacy.draw(&[]);

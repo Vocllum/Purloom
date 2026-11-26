@@ -350,17 +350,23 @@ impl Ui {
         let first = (state.scroll.offset / ROW_HEIGHT).floor().max(0.0) as usize;
         let shown = (well.height / ROW_HEIGHT).ceil() as usize + 1;
         let mut action = None;
+        let mut pending_insert = None;
         self.push_clip(well);
         for index in (first..view.rows.len()).take(shown.min(MAX_ROWS_DRAWN)) {
             let top = well.y + index as f32 * ROW_HEIGHT - state.scroll.offset;
             let rect = Rect::new(well.x, top, well.width, ROW_HEIGHT);
             let hit = self.interact(LIST.child(1 + index as u64), rect);
             wheel += hit.wheel;
-            if hit.pressed {
-                state.pending_insert = hit.double_clicked.then_some(index);
+            let double = if hit.pressed {
+                hit.double_clicked
+            } else {
+                state.pending_insert == Some(index)
+            };
+            if hit.active && double {
+                pending_insert = Some(index);
             }
             if hit.clicked {
-                action = Some(if state.pending_insert.take() == Some(index) {
+                action = Some(if double {
                     BrowserAction::Insert(index)
                 } else {
                     BrowserAction::Pick(index)
@@ -370,6 +376,7 @@ impl Ui {
                 action = Some(preview);
             }
         }
+        state.pending_insert = pending_insert;
         self.pop_clip();
         if view.rows.is_empty() {
             let can_ask = state.ask.is_some_and(|ask| ask != BrowserAsk::NoProject);
