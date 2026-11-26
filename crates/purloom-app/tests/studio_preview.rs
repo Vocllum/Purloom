@@ -787,9 +787,9 @@ fn a_stream_that_runs_dry_in_its_last_block_stops_with_the_slow_read_notice() {
     let tail = asset(&session, "tail.wav");
     hold.arm();
     play(&mut session, tail);
-    let heard = session.device().render(12_288 + 256);
-    assert!(!silent(&heard[..2 * 12_288]));
-    assert!(silent(&heard[2 * 12_288..]));
+    let device = session.device();
+    assert!(!silent(&device.render(12_288)));
+    assert!(silent(&device.render(256)));
     for _ in 0..10 {
         session.poll();
     }
