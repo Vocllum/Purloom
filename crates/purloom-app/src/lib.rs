@@ -15,6 +15,7 @@ mod midir_backend;
 mod picture;
 mod play;
 mod playback;
+pub mod preferences;
 mod sample;
 mod shell;
 mod shell_events;
