@@ -10,7 +10,7 @@ use std::fs;
 
 use ask_rig::{solid, tap, text_at};
 use playback_sim::sim::lock;
-use purloom_app::{AppAction, Dialog, Keymap};
+use purloom_app::{AppAction, Dialog, Keymap, SHORTCUT_COMMANDS};
 use purloom_core::{ClipId, TrackId};
 use purloom_gfx::{Color, Point, Scene};
 use purloom_ui::theme::{
@@ -231,6 +231,43 @@ fn suggestions_filter_and_run_the_existing_menu_actions() {
         .status_message()
         .unwrap()
         .contains("shortcuts.json"));
+
+    let tools = [
+        ("notes_tool_select", "Tool: Select"),
+        ("notes_tool_draw", "Tool: Draw"),
+        ("notes_tool_erase", "Tool: Erase"),
+    ];
+    for (id, _) in tools {
+        assert!(SHORTCUT_COMMANDS.iter().any(|&(_, stable)| stable == id));
+    }
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    let clip = window.add_phrase(track, 0, 2 * 3_840, vec![note(0, 480, 60)]);
+    window.frame(&[]);
+    let center = window.clip_center(clip);
+    window.double_click(center);
+    window.frame(&[]);
+    search(&mut window, "notes_tool");
+    let scene = draw(&mut window, &[]);
+    for (_, name) in tools {
+        label(&scene, name, TEXT_12, TEXT_DISABLED);
+    }
+    label(&scene, "Piano Roll", TEXT_11, TEXT_MUTED);
+    label(
+        &scene,
+        "Focus the piano roll to use this command.",
+        TEXT_11,
+        TEXT_MUTED,
+    );
+    window.plain(Key::Escape);
+    let dock = window.layout().dock;
+    window.click(Point::new(dock.x + 2.0, dock.y + 2.0));
+    search(&mut window, "notes_tool");
+    let scene = draw(&mut window, &[]);
+    for (_, name) in tools {
+        label(&scene, name, TEXT_12, TEXT_PRIMARY);
+    }
+    window.plain(Key::Escape);
 }
 
 #[test]
