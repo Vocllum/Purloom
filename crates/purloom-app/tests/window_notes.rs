@@ -3,7 +3,7 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use purloom_app::{AppAction, Content, Keymap, ViewContext};
+use purloom_app::{AppAction, Content, Dialog, Keymap, ViewContext};
 use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui::views::{browser_preview_rect, NotesTool};
@@ -1025,6 +1025,36 @@ fn a_tool_key_leaves_a_held_focus_keeping_slider_alone_while_the_piano_roll_has_
     assert!(window.ui.is_dragging());
     slider_frame(&mut window, rect, &[Event::PointerReleased { at: end }]);
     assert_tool(&mut window, NotesTool::Select);
+}
+
+#[test]
+fn a_tool_key_after_a_closed_dialog_cancels_the_draw_drag_held_through_it() {
+    let (mut window, _, clip) = phrase_window("dialog-closed-draw-drag");
+    window.key(Key::S, primary());
+    window.settle();
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let original = clip_of(&mut window, clip);
+    let saved = save_to_string(window.wb().project());
+    let from = window.notes_point(2_880, 61);
+    let to = window.notes_point(3_840, 62);
+    begin_drag(&mut window, from, to);
+    assert!(window.wb().notes_gesture_active());
+    window.key(Key::O, primary());
+    assert_eq!(window.wb().dialog(), Dialog::Chooser);
+    assert!(window.ui.is_dragging());
+    window.plain(Key::Escape);
+    assert_eq!(window.wb().dialog(), Dialog::None);
+    assert!(window.ui.is_dragging());
+    window.plain(Key::Digit1);
+    assert!(!window.ui.is_dragging());
+    assert!(!window.wb().notes_gesture_active());
+    assert_tool(&mut window, NotesTool::Select);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    window.frame(&[]);
+    assert_eq!(clip_of(&mut window, clip), original);
+    assert_eq!(save_to_string(window.wb().project()), saved);
+    assert_eq!(undo_len(&mut window), before);
 }
 
 #[test]
