@@ -1726,8 +1726,10 @@ impl Workbench {
             return;
         }
         if let purloom_ui::views::BrowserAction::UseSample(index) = action {
-            self.browser
-                .act(purloom_ui::views::BrowserAction::UseSample(index));
+            self.browser.act(
+                purloom_ui::views::BrowserAction::UseSample(index),
+                &mut self.studio,
+            );
             self.use_sample();
             return;
         }
@@ -1753,7 +1755,7 @@ impl Workbench {
             self.studio.stop_preview();
             return;
         }
-        let Some(index) = self.browser.act(action) else {
+        let Some(index) = self.browser.act(action, &mut self.studio) else {
             self.touched += 1;
             return;
         };
@@ -2299,7 +2301,7 @@ impl Workbench {
                 browser: self.browser.open,
             }),
             inspector: inspector.as_ref().map(record::InspectorData::view),
-            browser: (open && self.browser.open).then_some(BrowserView {
+            browser: (open && self.browser.open).then(|| BrowserView {
                 rows: &browser_rows,
                 target: &browser_target,
                 can_insert: self.browser.can_insert(selected_track),
@@ -2307,8 +2309,8 @@ impl Workbench {
                     && self.devices.sample_target().is_some(),
                 earlier: self.browser.has_earlier(),
                 later: self.browser.has_later(),
-                message: None,
-                volume: None,
+                message: self.studio.preview_volume_notice(),
+                volume: browser::preview_volume(&self.studio),
             }),
             dock: dock_view.filter(|_| !full),
             status: StatusView {

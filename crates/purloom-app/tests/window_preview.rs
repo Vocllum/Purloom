@@ -7,14 +7,17 @@ use std::fs;
 use std::thread;
 use std::time::Instant;
 
+use purloom_app::lifecycle::project_file;
 use purloom_app::studio::{PreviewState, StudioEvent};
-use purloom_app::BackendEvent;
-use purloom_core::{AssetId, Project, TrackId};
-use purloom_gfx::Point;
-use purloom_ui::views::browser_preview_rect;
-use purloom_ui::{Event, Key, Modifiers};
+use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
+use purloom_audio_io::{encode_wav, Dither, OutputFormat};
+use purloom_core::{AssetId, Command, Project, TrackId};
+use purloom_gfx::{Color, Command as Draw, Mask, Point, Rect, Scene};
+use purloom_ui::theme::{ACCENT_RECORD, CONTROL_STANDARD, SPACE_2, TEXT_11, TEXT_SECONDARY};
+use purloom_ui::views::{browser_preview_rect, browser_volume_rect};
+use purloom_ui::{Event, Key, Modifiers, TextStyle, TextSystem};
 use std::collections::BTreeSet;
-use window_rig::{Window, WATCHDOG};
+use window_rig::{primary, Window, SIZE, WATCHDOG};
 
 fn open_browser(window: &mut Window) {
     let layout = window.layout();
@@ -480,4 +483,344 @@ fn a_press_on_one_sample_does_not_preview_another_that_took_its_row() {
     release(&mut window, button);
     assert_eq!(window.wb().studio().preview(), None);
     assert_eq!(window.ui.focused(), focus);
+}
+
+const TONE: &str = "preview-tone.wav";
+const RATE: u32 = 48_000;
+const AMPLITUDE: f32 = 0.25;
+
+fn import_tone(window: &mut Window) {
+    let path = window.temp.join(TONE);
+    let samples = vec![AMPLITUDE; 96_000];
+    let bytes = encode_wav(&samples, 1, RATE, OutputFormat::Pcm16, Dither::None).unwrap();
+    fs::write(&path, bytes).unwrap();
+    window.frame(&[Event::FilesDropped(vec![path])]);
+    window.settle();
+    assert_eq!(window.wb().project().assets().len(), 1);
+}
+
+fn volume_project(tag: &str) -> Window {
+    let mut window = Window::new(tag);
+    window.create_project("Volume");
+    import_tone(&mut window);
+    open_browser(&mut window);
+    window.audio_ready();
+    window
+}
+
+fn volume_area(window: &mut Window) -> Rect {
+    browser_volume_rect(window.layout().browser)
+}
+
+fn slider_point(area: Rect) -> Point {
+    Point::new(area.x + CONTROL_STANDARD + SPACE_2 + 70.0, area.center().y)
+}
+
+fn speaker_point(area: Rect) -> Point {
+    Point::new(area.x + CONTROL_STANDARD / 2.0, area.center().y)
+}
+
+fn volume_db(window: &mut Window) -> f32 {
+    window.wb().studio().preview_volume().db()
+}
+
+fn draw_scene(window: &mut Window, events: &[Event]) -> Scene {
+    window.now += 1.0 / 60.0;
+    window
+        .content
+        .frame(&mut window.ui, SIZE, window.scale, window.now, events)
+}
+
+fn volume_row_drawn(window: &mut Window) -> bool {
+    let area = volume_area(window);
+    let slider = slider_point(area);
+    draw_scene(window, &[]).commands().iter().any(|command| {
+        matches!(command, Draw::Gradient { rect, .. }
+            if rect.width == 10.0 && rect.height == 22.0 && rect.center().y == slider.y
+                && area.contains(rect.center()))
+    })
+}
+
+fn glyphs(scene: &Scene, area: Rect, ink: Color) -> Vec<&Mask> {
+    let mut clips = vec![area];
+    scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Draw::PushClip(rect) => {
+                let clip = clips.last().unwrap().intersect(*rect);
+                clips.push(clip);
+                None
+            }
+            Draw::PopClip => {
+                clips.pop();
+                None
+            }
+            Draw::Mask { x, y, mask, color }
+                if *color == ink
+                    && clips
+                        .last()
+                        .unwrap()
+                        .contains(Point::new(*x as f32, *y as f32)) =>
+            {
+                Some(mask.as_ref())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_written(scene: &Scene, area: Rect, text: &str, style: TextStyle, ink: Color) {
+    let mut system = TextSystem::bundled();
+    let layout = system.layout(text, style, None);
+    let mut expected = Scene::new(400, 40, Color::rgb(0, 0, 0));
+    system.draw(&mut expected, &layout, Point::new(0.0, 0.0), ink);
+    let expected = glyphs(&expected, Rect::new(-100.0, -100.0, 500.0, 140.0), ink);
+    assert!(!expected.is_empty());
+    assert!(glyphs(scene, area, ink) == expected, "expected {text:?}");
+}
+
+fn assert_readout(window: &mut Window, text: &str) {
+    let area = volume_area(window);
+    let value = Rect::new(area.right() - 56.0, area.y, 56.0, area.height);
+    assert_written(
+        &draw_scene(window, &[]),
+        value,
+        text,
+        TEXT_11.mono(),
+        TEXT_SECONDARY,
+    );
+}
+
+fn start_tone(window: &mut Window) -> Point {
+    let button = preview_button(window, TONE);
+    let asset = asset_named(window, TONE);
+    window.click(button);
+    until(window, "the tone starts playing", |window| {
+        previewing(window, asset, PreviewState::Playing)
+    });
+    button
+}
+
+fn export_bytes(window: &mut Window, name: &str) -> Vec<u8> {
+    let output = window.temp.join(name);
+    assert_eq!(window.export_through_the_file_menu(), Dialog::Export);
+    window.text(&output.to_string_lossy());
+    let (title, _) = window.finish_export();
+    assert_eq!(title, "Export finished");
+    window.plain(Key::Enter);
+    fs::read(output).unwrap()
+}
+
+#[test]
+fn the_volume_row_follows_project_assets_even_when_the_search_hides_every_row() {
+    let mut window = Window::new("volume-row-assets");
+    window.create_project("Assets");
+    open_browser(&mut window);
+    assert!(!volume_row_drawn(&mut window));
+
+    import_tone(&mut window);
+    assert!(volume_row_drawn(&mut window));
+    assert_readout(&mut window, "+0.0 dB");
+
+    focus_search(&mut window);
+    window.text("no-matching-audio-or-instruments");
+    assert!(window.wb().browser_entries().is_empty());
+    assert!(volume_row_drawn(&mut window));
+    let clip = window.clip_ids()[0];
+    let asset = asset_named(&mut window, TONE);
+    window.edit(Command::RemoveClip { id: clip });
+    assert!(volume_row_drawn(&mut window));
+    window.edit(Command::RemoveAsset { id: asset });
+    assert!(window.wb().project().assets().is_empty());
+    assert!(!volume_row_drawn(&mut window));
+}
+
+#[test]
+fn the_volume_row_and_rebound_commands_share_a_value_outside_the_saved_mix() {
+    let mut window = volume_project("volume-row-commands");
+    let keymap = Keymap::new(vec![
+        (AppAction::PreviewVolumeDown, vec!["Q".parse().unwrap()]),
+        (AppAction::PreviewVolumeUp, vec!["W".parse().unwrap()]),
+        (AppAction::ResetPreviewVolume, vec!["R".parse().unwrap()]),
+        (AppAction::MutePreview, vec!["M".parse().unwrap()]),
+    ])
+    .unwrap();
+    window.wb().set_keymap(keymap);
+    window.key(Key::S, primary());
+    window.settle();
+    let file = project_file(window.wb().folder());
+    let saved = fs::read(&file).unwrap();
+    assert!(!window.wb().studio().is_dirty());
+    let original = Quiet::of(&mut window);
+    let redo = window.wb().history().redo_len();
+    let mix = export_bytes(&mut window, "baseline.wav");
+
+    let area = volume_area(&mut window);
+    let slider = slider_point(area);
+    window.drag(slider, Point::new(slider.x - 24.0, slider.y));
+    let dragged = volume_db(&mut window);
+    assert!(dragged < -8.0 && dragged > -9.0, "{dragged}");
+    window.wheel_at(slider, 1.0);
+    let wheeled = volume_db(&mut window);
+    assert!((wheeled - dragged + 0.485).abs() < 0.002, "{wheeled}");
+    assert_readout(&mut window, &format!("{wheeled:+.1} dB"));
+    window.wait(0.5);
+    window.double_click(slider);
+    assert_eq!(volume_db(&mut window), 0.0);
+
+    window.plain(Key::Q);
+    assert_eq!(volume_db(&mut window), -1.0);
+    assert_readout(&mut window, "-1.0 dB");
+    window.plain(Key::W);
+    assert_eq!(volume_db(&mut window), 0.0);
+    assert_readout(&mut window, "+0.0 dB");
+    window.plain(Key::Q);
+    let speaker = speaker_point(area);
+    window.click(speaker);
+    assert!(window.wb().studio().preview_volume().muted());
+    assert_eq!(volume_db(&mut window), -1.0);
+    assert_readout(&mut window, "Muted");
+    window.plain(Key::M);
+    assert!(!window.wb().studio().preview_volume().muted());
+    assert_readout(&mut window, "-1.0 dB");
+    window.plain(Key::R);
+    assert_eq!(volume_db(&mut window), 0.0);
+    assert_readout(&mut window, "+0.0 dB");
+
+    window.plain(Key::Q);
+    window.plain(Key::M);
+    start_tone(&mut window);
+    original.assert_unchanged(&mut window);
+    assert_eq!(window.wb().history().redo_len(), redo);
+    window.key(Key::S, primary());
+    window.settle();
+    assert_eq!(fs::read(file).unwrap(), saved);
+    assert_eq!(export_bytes(&mut window, "muted.wav"), mix);
+    original.assert_unchanged(&mut window);
+}
+
+#[test]
+fn volume_gestures_keep_the_search_caret_and_space_still_controls_the_project() {
+    let mut window = volume_project("volume-row-focus");
+    focus_search(&mut window);
+    window.text("preview");
+    window.plain(Key::Left);
+    let caret = window.ui.ime_request().expect("the Browser search caret");
+    let area = volume_area(&mut window);
+    let slider = slider_point(area);
+    assert!(window.ui.keeps_focus_at(slider));
+    window.press_at(slider);
+    assert!(window.ui.is_dragging());
+    assert_eq!(window.ui.ime_request(), Some(caret));
+    let dragged = Point::new(slider.x - 20.0, slider.y);
+    window.move_to(dragged);
+    assert!(volume_db(&mut window) < 0.0);
+    assert_eq!(window.ui.ime_request(), Some(caret));
+    window.release_at(dragged);
+    let before_wheel = volume_db(&mut window);
+    window.wheel_at(slider, 1.0);
+    assert!(volume_db(&mut window) < before_wheel);
+    assert_eq!(window.ui.focused(), Some(caret.field));
+    assert_eq!(window.ui.ime_request(), Some(caret));
+    assert_eq!(entry_names(&mut window), [TONE]);
+
+    start_tone(&mut window);
+    let preview = window.wb().studio().preview();
+    window.plain(Key::Space);
+    assert!(!project_playing(&mut window));
+    assert_eq!(window.ui.ime_request(), Some(caret));
+    let row = row_center(&mut window, TONE);
+    window.click(row);
+    assert_eq!(window.ui.focused(), None);
+    let device = window.devices.last().unwrap();
+    window.plain(Key::Space);
+    device.render(512);
+    assert!(project_playing(&mut window));
+    assert_eq!(window.wb().studio().preview(), preview);
+    window.plain(Key::Space);
+    device.render(512);
+    device.render(512);
+    assert!(!project_playing(&mut window));
+    assert_eq!(window.wb().studio().preview(), preview);
+}
+
+#[test]
+fn starting_a_preview_draws_the_short_notice_for_off_low_and_muted_volume() {
+    let mut window = volume_project("volume-row-notices");
+    let area = volume_area(&mut window);
+    let slider = slider_point(area);
+    let speaker = speaker_point(area);
+    let message = Rect::new(
+        area.x,
+        area.bottom() + SPACE_2,
+        area.width,
+        TEXT_11.line_height,
+    );
+    let device = window.devices.last().unwrap();
+    for (lines, muted, notice) in [
+        (100.0, false, "Preview volume is off."),
+        (85.0, false, "Preview volume is low."),
+        (0.0, true, "Preview is muted."),
+    ] {
+        window.move_to(slider);
+        window.wait(0.5);
+        window.double_click(slider);
+        window.wheel_at(slider, lines);
+        if muted {
+            window.click(speaker);
+        }
+        let button = start_tone(&mut window);
+        let scene = draw_scene(&mut window, &[]);
+        assert_written(&scene, message, notice, TEXT_11, ACCENT_RECORD);
+        let samples = device.render(1_024);
+        assert_eq!(silent(&samples), muted || lines == 100.0);
+        assert_eq!(
+            window
+                .wb()
+                .studio()
+                .preview_progress()
+                .unwrap()
+                .played_frames,
+            1_024
+        );
+        window.click(button);
+        assert!(window.wb().studio().preview().is_none());
+        let scene = draw_scene(&mut window, &[]);
+        assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
+        device.render(1_024);
+    }
+}
+
+#[test]
+fn changing_the_volume_reaches_the_next_callback_and_survives_an_output_reopen() {
+    let mut window = volume_project("volume-row-output");
+    let device = window.devices.last().unwrap();
+    start_tone(&mut window);
+    assert_eq!(device.render(1_024)[2 * 1_023], AMPLITUDE);
+
+    let slider = slider_point(volume_area(&mut window));
+    window.wheel_at(slider, 24.75);
+    let db = volume_db(&mut window);
+    assert!((db + 12.0).abs() < 0.001, "{db}");
+    assert_readout(&mut window, "-12.0 dB");
+    let level = AMPLITUDE * 10.0_f32.powf(db / 20.0);
+    let samples = device.render(512);
+    assert!(samples[2] < AMPLITUDE && samples[2] > level);
+    assert_eq!(samples[2 * 511], level);
+
+    device.sim.emit(BackendEvent::Rebuild);
+    until(&mut window, "the old preview ends", |window| {
+        window.wb().studio().preview().is_none()
+    });
+    device.advance(1_000_000_000);
+    until(&mut window, "the output reopens", |_| {
+        device.sim.opens().len() == 2
+    });
+    window.audio_ready();
+    assert!(silent(&device.render(512)));
+    assert_eq!(volume_db(&mut window), db);
+    assert_readout(&mut window, "-12.0 dB");
+    start_tone(&mut window);
+    assert_eq!(device.render(512)[2 * 511], level);
 }
