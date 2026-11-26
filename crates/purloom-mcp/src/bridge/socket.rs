@@ -458,6 +458,7 @@ impl PrivateDirectory {
             || metadata.uid() != self.uid
             || metadata.mode() & 0o7777 != 0o700
             || file_identity(&metadata) != self.identity
+            || platform::has_extended_acl(&self.pin)?
         {
             return Err(ErrorKind::PermissionDenied.into());
         }
@@ -538,11 +539,11 @@ fn file_identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 mod platform {
+    #[cfg(target_os = "linux")]
+    use std::ffi::c_ulong;
     #[cfg(target_os = "macos")]
     use std::ffi::{c_char, CString};
-    use std::ffi::{c_int, c_short, c_uint};
-    #[cfg(target_os = "linux")]
-    use std::ffi::{c_ulong, c_void};
+    use std::ffi::{c_int, c_short, c_uint, c_void};
     #[cfg(target_os = "linux")]
     use std::fs::{self, OpenOptions, Permissions};
     use std::fs::{File, Metadata};
@@ -647,6 +648,33 @@ mod platform {
     #[cfg(target_os = "macos")]
     pub(super) fn directory_entry(_pin: &File, path: &Path, name: &str) -> PathBuf {
         path.join(name)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_extended_acl(directory: &File) -> io::Result<bool> {
+        const ACL_TYPE_EXTENDED: c_int = 0x100;
+        extern "C" {
+            fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
+            fn acl_free(object: *mut c_void) -> c_int;
+        }
+        // SAFETY: The FD is a live directory FD and a non-null result is an ACL that this function owns.
+        let acl = unsafe { acl_get_fd_np(directory.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::NotFound => Ok(false),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: The ACL came from acl_get_fd_np above and is not used again.
+        unsafe { acl_free(acl) };
+        Ok(true)
+    }
+
+    // Linux POSIX ACL entries are capped by the group bits, which the exact 0700 check requires to be zero.
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_extended_acl(_directory: &File) -> io::Result<bool> {
+        Ok(false)
     }
 
     pub(super) fn peer_closed(stream: &UnixStream) -> io::Result<bool> {

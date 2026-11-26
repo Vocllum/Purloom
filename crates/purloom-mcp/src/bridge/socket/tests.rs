@@ -850,3 +850,66 @@ fn socket_entry_replaced_before_tightening_is_refused_and_left_untouched() {
         drop(foreign);
     }
 }
+
+#[cfg(target_os = "macos")]
+fn grant_everyone_write_access(directory: &Path) {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    extern "C" {
+        fn acl_from_text(text: *const c_char) -> *mut c_void;
+        fn acl_set_file(path: *const c_char, kind: c_int, acl: *mut c_void) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+    let text = CString::new(
+        "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow:write,delete_child\n",
+    )
+    .unwrap();
+    let path = CString::new(directory.as_os_str().as_bytes()).unwrap();
+    // SAFETY: Both strings are NUL-terminated and outlive the calls, and the ACL is freed once after use.
+    let status = unsafe {
+        let acl = acl_from_text(text.as_ptr());
+        assert!(!acl.is_null());
+        let status = acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, acl);
+        acl_free(acl);
+        status
+    };
+    assert_eq!(status, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_directory_with_an_extra_acl_grant_is_refused_before_any_socket_exists() {
+    let root = Directory::new();
+    let run = root.join("run");
+    private_directory(&run);
+    grant_everyone_write_access(&run);
+    assert_eq!(mode_of(&run), 0o700);
+    let mut window = WindowSocket::new(BINDING, Instant::now);
+
+    assert_eq!(
+        window.enable(&run).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(window.socket_path().is_none());
+    assert!(!run.join(SOCKET_NAME).exists());
+    assert!(run.is_dir());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_grant_added_to_the_live_directory_revokes_the_listener() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let mut window = WindowSocket::new(BINDING, Instant::now);
+    window.enable(&run).unwrap();
+
+    grant_everyone_write_access(&run);
+    assert_eq!(
+        window.poll_pairing().unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(window.socket_path().is_none());
+    assert!(!run.join(SOCKET_NAME).exists());
+}
