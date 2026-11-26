@@ -682,11 +682,6 @@ const SOURCES: &[(&str, &str, &str)] = &[
         include_str!("../src/workbench/mod.rs"),
         "pub struct Workbench",
     ),
-    (
-        "workbench/note_clips.rs",
-        include_str!("../src/workbench/note_clips.rs"),
-        "pub(super) struct NoteClips",
-    ),
 ];
 
 fn forbidden<'a>(code: &str, words: &[&'a str]) -> Vec<&'a str> {

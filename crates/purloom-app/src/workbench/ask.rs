@@ -157,8 +157,7 @@ impl Workbench {
                 .single_selected_track()
                 .filter(|id| {
                     self.editor().selection().clips.is_empty()
-                        && (self.note_clips.is_clear()
-                            || self.note_clips.implicit_track() != Some(*id))
+                        && (self.note_clips.is_clear() || self.implied_track != Some(*id))
                 })
                 .and_then(|id| track(project, id))
                 .map_or_else(

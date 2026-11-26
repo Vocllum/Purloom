@@ -36,7 +36,6 @@ struct Resize {
 #[derive(Default)]
 pub(super) struct NoteClips {
     pub(super) selection: BTreeSet<ClipId>,
-    implicit: Option<TrackId>,
     gesture: Option<Resize>,
 }
 
@@ -96,11 +95,8 @@ impl NoteClips {
         project.note_clip(ClipId(id)).is_some()
     }
 
-    pub(super) fn prune(&mut self, project: &Project, selected_track: Option<TrackId>) {
+    pub(super) fn prune(&mut self, project: &Project) {
         self.selection.retain(|id| project.note_clip(*id).is_some());
-        if self.selection.is_empty() || self.implicit != selected_track {
-            self.implicit = None;
-        }
         let stale = self
             .gesture
             .as_ref()
@@ -116,16 +112,6 @@ impl NoteClips {
 
     pub(super) fn clear(&mut self) {
         self.selection.clear();
-        self.implicit = None;
-    }
-
-    pub(super) fn select_only(&mut self, clip: ClipId, track: TrackId) {
-        self.selection = BTreeSet::from([clip]);
-        self.implicit = Some(track);
-    }
-
-    pub(super) fn implicit_track(&self) -> Option<TrackId> {
-        self.implicit
     }
 
     pub(super) fn overlay(&self, view: &mut ArrangementView) {
@@ -179,7 +165,6 @@ impl NoteClips {
                     self.selection = BTreeSet::from([id]);
                     studio.anchor_on(id);
                     handled.track = studio.project().note_clip(id).map(|found| found.track);
-                    self.implicit = handled.track;
                 }
                 handled.menu = Some((id, at));
                 Some(handled)
@@ -209,7 +194,6 @@ impl NoteClips {
         } else {
             self.selection = BTreeSet::from([clip]);
             handled.track = project.note_clip(clip).map(|found| found.track);
-            self.implicit = handled.track;
         }
         handled
     }
