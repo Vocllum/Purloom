@@ -829,9 +829,36 @@ fn a_dock_split_with_two_millisecond_on_demand_fades_exports_the_same_samples() 
     );
 }
 
+fn export_start(window: &mut Window, clip: ClipId) -> (f32, f32, f32) {
+    let start = clip_of(window, clip).start.0;
+    let first = frame_of(window, start) as usize;
+    let out = exported(window);
+    let gain = out[2 * (first + 1_000)] / AMPLITUDES[0];
+    assert!((0.4..1.6).contains(&gain), "{gain}");
+    (out[2 * first], out[2 * (first + 150)], gain)
+}
+
+#[test]
+fn a_new_project_fades_a_clip_start_over_two_milliseconds_and_the_legacy_rule_over_four() {
+    let (mut window, clip) = signal_window("new-default-fade-length");
+    let (first, near, gain) = export_start(&mut window, clip);
+    assert!(first.abs() < 1.0e-6, "{first}");
+    let full = gain * AMPLITUDES[0];
+    assert!((near - full).abs() < 2.0e-3, "{near} vs {full}");
+
+    window.edit(Command::SetEdgeFades(EdgeFades::LEGACY));
+    let (first, near, gain) = export_start(&mut window, clip);
+    assert!(first.abs() < 1.0e-6, "{first}");
+    let full = gain * AMPLITUDES[0];
+    assert!(
+        near > 0.6 * full && near < 0.9 * full,
+        "{near} is not inside a 4 ms ramp of {full}"
+    );
+}
+
 fn assert_inaudible_dock_split(tag: &str, fades: EdgeFades) {
     let (mut window, clip) = signal_window(tag);
-    if fades != EdgeFades::LEGACY {
+    if window.wb().project().edge_fades() != fades {
         window.edit(Command::SetEdgeFades(fades));
     }
     let before = clip_of(&mut window, clip);

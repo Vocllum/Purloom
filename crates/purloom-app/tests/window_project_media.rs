@@ -7,7 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use lifecycle_support::pcm16;
+use lifecycle_support::{expected_new_project, pcm16};
 use purloom_app::studio::{BrowserEntry, BrowserId};
 use purloom_app::Dialog;
 use purloom_core::{open_project, AssetId, AssetStatus, Project};
@@ -369,7 +369,7 @@ fn creating_another_project_after_media_dispatch_leaves_the_copy_only_in_the_ori
     });
     assert_eq!(created.message, None);
     assert_ne!(window.wb().studio().generation(), generation);
-    let replacement_before = Project::new();
+    let replacement_before = expected_new_project();
     assert_clean_media_switch_project(&mut window, &replacement, &replacement_before);
     assert!(media_files(&replacement).is_empty());
     results

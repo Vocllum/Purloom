@@ -7,7 +7,9 @@ use std::fs;
 use std::path::Path;
 
 use purloom_app::Dialog;
-use purloom_core::{load_suite, open_project, Command, DeviceId, NodePosition, Suite, TrackId};
+use purloom_core::{
+    load_suite, open_project, Command, DeviceId, EdgeFades, NodePosition, Suite, TrackId,
+};
 use purloom_gfx::Point;
 use purloom_ui::views::{DeviceAction, DeviceMode, GraphAction};
 use purloom_ui::{Event, Key, Modifiers};
@@ -279,6 +281,7 @@ fn saving_and_reopening_read_the_positions_from_the_project_and_the_suite_file()
         stored(&mut window, device, adsr),
     );
     let (low_rect, env_rect) = (window.graph_node("Lowpass").1, window.graph_node("Adsr").1);
+    window.edit(Command::SetEdgeFades(EdgeFades::LEGACY));
 
     window.key(Key::S, primary());
     window.settle();
