@@ -772,22 +772,49 @@ fn a_batch_of_seven_fine_wheel_steps_from_off_matches_seven_separate_frames() {
 }
 
 #[test]
-fn five_fine_steps_left_near_minus_48_db_enter_the_off_range_in_both_frame_schedules() {
+fn five_fine_steps_left_near_minus_48_db_reach_the_floor_in_both_frame_schedules() {
     let slider = cells()[1].center();
-    let off = vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)];
     let mut separate = Window::new(level(FLOOR_REGRESSION_DB), 3);
     for _ in 0..4 {
         let db = level_of(&separate.wheel(slider, -1.0, true));
         assert!(db > -48.0, "{db}");
     }
-    assert_eq!(separate.wheel(slider, -1.0, true), off);
+    let floor = vec![BrowserAction::SetPreviewVolume(-48.0)];
+    assert_eq!(separate.wheel(slider, -1.0, true), floor);
 
     let mut merged = Window::new(level(FLOOR_REGRESSION_DB), 3);
     let (actions, scene) = merged.draw(&[wheel_event(slider, -1.0, true); 5]);
-    assert_eq!(actions, off);
+    assert_eq!(actions, floor);
     let position = slider_position(&separate.draw(&[]).1);
-    assert!(position > 0.009 && position < 0.01 - 1.0e-6, "{position}");
+    assert!((0.00975..0.01).contains(&position), "{position}");
     assert_slider_position(&scene, position);
+
+    let off = vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)];
+    assert_eq!(separate.wheel(slider, -0.5, true), off);
+    assert_eq!(merged.wheel(slider, -0.5, true), off);
+}
+
+#[test]
+fn fractional_wheel_input_near_the_finite_floor_agrees_across_frames() {
+    let slider = cells()[1].center();
+    let start_lines = 14_154_726.0_f32 / 1_048_576.0;
+    let remaining = [-0.5, -1.0, -2.0].map(|lines| wheel_event(slider, lines, true));
+    let floor = vec![BrowserAction::SetPreviewVolume(-48.0)];
+
+    let mut merged = Window::new(level(f32::NEG_INFINITY), 3);
+    assert!(level_of(&merged.wheel(slider, start_lines, true)) > -48.0);
+    let (actions, scene) = merged.draw(&remaining);
+    assert_eq!(actions, floor);
+
+    let mut separate = Window::new(level(f32::NEG_INFINITY), 3);
+    assert!(level_of(&separate.wheel(slider, start_lines, true)) > -48.0);
+    for event in &remaining[..2] {
+        let (actions, _) = separate.draw(std::slice::from_ref(event));
+        assert!(level_of(&actions) > -48.0);
+    }
+    let (actions, split_scene) = separate.draw(&remaining[2..]);
+    assert_eq!(actions, floor);
+    assert_slider_position(&split_scene, slider_position(&scene));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use purloom_ui::views::{
     preview_volume_db, preview_volume_position, preview_volume_text, PREVIEW_VOLUME_FLOOR_DB,
 };
+use purloom_ui::{FINE_WHEEL_STEP, WHEEL_STEP};
 
 const NAN: f32 = f32::NAN;
 const FIRST_FINITE_POSITION: f32 = 0.01;
@@ -15,14 +16,57 @@ fn the_slider_is_minus_infinity_at_the_left_end_and_runs_linearly_from_minus_48_
         let position = FIRST_FINITE_POSITION + fraction * (1.0 - FIRST_FINITE_POSITION);
         assert!((preview_volume_db(position) - db).abs() < 1.0e-3);
     }
-    for position in [f32::MIN_POSITIVE, 0.005, 0.009] {
+    let off_boundary = FIRST_FINITE_POSITION - FINE_WHEEL_STEP / 4.0;
+    for position in [
+        f32::MIN_POSITIVE,
+        0.005,
+        0.0095,
+        off_boundary - f32::EPSILON,
+    ] {
         assert_eq!(preview_volume_db(position), f32::NEG_INFINITY);
     }
-    assert_eq!(
-        preview_volume_db(FIRST_FINITE_POSITION - f32::EPSILON),
-        -48.0
-    );
+    assert_eq!(preview_volume_db(off_boundary), -48.0);
     assert!(preview_volume_db(1.0).is_sign_positive());
+}
+
+fn scroll_position(position: f32, half_lines: usize, signed_step: f32) -> f32 {
+    (position + (half_lines as f32 / 2.0) * signed_step).clamp(0.0, 1.0)
+}
+
+#[test]
+fn all_half_tick_positions_keep_the_same_wheel_result_in_every_frame_partition() {
+    for half_tick in 0..=2000 {
+        let start = half_tick as f32 / 2000.0;
+        for signed_step in [WHEEL_STEP, -WHEEL_STEP, FINE_WHEEL_STEP, -FINE_WHEEL_STEP] {
+            let mut reached = vec![vec![start]];
+            for half_lines in 1..=20 {
+                let mut split_positions = Vec::new();
+                for (prefix, positions) in reached.iter().enumerate() {
+                    for &position in positions {
+                        let next = scroll_position(position, half_lines - prefix, signed_step);
+                        if !split_positions.contains(&next) {
+                            split_positions.push(next);
+                        }
+                    }
+                }
+                let merged = scroll_position(start, half_lines, signed_step);
+                let merged_db = preview_volume_db(merged);
+                for &split in &split_positions {
+                    assert!(
+                        (split - merged).abs() <= 1.0e-6,
+                        "{start}, {half_lines} half lines at {signed_step}: {split} vs {merged}"
+                    );
+                    let split_db = preview_volume_db(split);
+                    assert!(
+                        (merged_db.is_finite() && split_db.is_finite())
+                            || (merged_db == f32::NEG_INFINITY && split_db == f32::NEG_INFINITY),
+                        "{start}, {half_lines} half lines at {signed_step}: {split_db} vs {merged_db}"
+                    );
+                }
+                reached.push(split_positions);
+            }
+        }
+    }
 }
 
 #[test]

@@ -9,7 +9,10 @@ use crate::theme::{
     TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
     TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
-use crate::{Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, WHEEL_STEP};
+use crate::{
+    Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, FINE_WHEEL_STEP,
+    WHEEL_STEP,
+};
 
 const BROWSER: WidgetId = WidgetId::new("shell.browser");
 const QUERY: WidgetId = BROWSER.child(1);
@@ -32,7 +35,7 @@ const PAGER_SIDE: f32 = 28.0;
 const PREVIEW_SIDE: f32 = 24.0;
 const VOLUME_SLIDER_WIDTH: f32 = 148.0;
 const VOLUME_FLOOR_POSITION: f32 = WHEEL_STEP;
-const VOLUME_POSITION_EPSILON: f32 = 1.0e-6;
+const VOLUME_OFF_CUTOFF_POSITION: f32 = VOLUME_FLOOR_POSITION - FINE_WHEEL_STEP / 4.0;
 const VOLUME_TEXT_WIDTH: f32 = 56.0;
 const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
 
@@ -121,7 +124,7 @@ pub fn preview_volume_position(db: f32) -> f32 {
 }
 
 pub fn preview_volume_db(position: f32) -> f32 {
-    if position.is_nan() || position < VOLUME_FLOOR_POSITION - VOLUME_POSITION_EPSILON {
+    if position.is_nan() || position < VOLUME_OFF_CUTOFF_POSITION {
         return f32::NEG_INFINITY;
     }
     let fraction = (position.clamp(VOLUME_FLOOR_POSITION, 1.0) - VOLUME_FLOOR_POSITION)
