@@ -30,6 +30,7 @@ const SECOND: u64 = 1_000 * MS;
 const OUTPUT_CHANGED: &str =
     "The audio output changed while the file was loading. Press Preview to try again.";
 const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
+const RESTART_OUTPUT: &str = "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews.";
 
 fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
     with_device(name, load, |devices| {
@@ -1544,6 +1545,26 @@ mod ready_together {
             .render(2_000)
             .iter()
             .any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn a_read_and_an_output_fault_that_are_ready_in_one_poll_keep_the_restart_guidance() {
+        let (load, gate) = gated();
+        let (mut session, starts) = recorded("preview-ready-fault", load);
+        let slow = asset(&session, "slow.wav");
+        assert_eq!(session.studio.preview_asset(slow), Applied::default());
+        session.until("the reader holds the file", |_| gate.seen() == 1);
+        session.events();
+
+        session.device().sim.render_wrong_sample_type();
+        the_read_is_ready(&session, &gate);
+        session.poll();
+
+        assert_eq!(*starts.borrow(), Vec::<u64>::new());
+        assert_eq!(session.studio.preview(), None);
+        let events = session.events();
+        assert!(notices(&events).contains(&RESTART_OUTPUT), "{events:?}");
+        assert!(!notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
     }
 
     fn a_device_event_right_after_the_pull_still_rebuilds_without_outside_input(

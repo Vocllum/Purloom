@@ -732,24 +732,26 @@ impl Studio {
     }
 
     fn land_preview(&mut self, done: Done) {
-        let finished = matches!(&done.update, Update::Finished(_));
-        if self.preview_request() == Some(done.request)
-            && !matches!(&done.update, Update::Finished(Ok(())))
-        {
-            self.pull_once();
-            self.check_preview();
-            if self.preview_request() == Some(done.request) {
-                match done.update {
-                    Update::Ready(input) => self.deliver_preview(done.request, input),
-                    Update::Finished(Err(text)) => {
+        let Done { request, update } = done;
+        let finished = matches!(&update, Update::Finished(_));
+        if self.preview_request() == Some(request) {
+            match update {
+                Update::Ready(input) => {
+                    self.pull_once();
+                    self.deliver_preview(request, input);
+                }
+                Update::Finished(Err(text)) => {
+                    self.pull_once();
+                    self.check_preview();
+                    if self.preview_request() == Some(request) {
                         self.stop_preview();
                         self.warn(text);
                     }
-                    Update::Finished(Ok(())) => {}
                 }
+                Update::Finished(Ok(())) => {}
             }
         }
-        if finished && self.preview.reading == Some(done.request) {
+        if finished && self.preview.reading == Some(request) {
             self.preview.reading = None;
             if let Some(read) = self.preview.queued.take() {
                 if let Err(text) = self.preview.submit(read) {
@@ -761,26 +763,42 @@ impl Studio {
     }
 
     fn deliver_preview(&mut self, request: u64, input: Input) {
-        let Some(current) = self.preview.current.as_mut() else {
+        let Some(current) = self
+            .preview
+            .current
+            .as_ref()
+            .filter(|current| current.request == request)
+        else {
             return;
         };
-        let output = current.output;
+        let (asset, output, generation) = (current.asset, current.output, current.generation);
+        let unchanged = self.project.assets().get(&asset) == Some(&current.record);
+        if !(self.is_open() && generation == self.lifecycle.generation() && unchanged) {
+            self.stop_preview();
+            return;
+        }
         let total_frames = input.total_frames();
         let streaming = matches!(&input, Input::Stream(_));
         let sent = match self.audio.port() {
-            Some(port) => match input {
-                Input::Whole(pcm) => port.preview_start(request, output, pcm),
-                Input::Stream(stream) => port.preview_start_stream(request, output, stream),
+            Some(port) => match port.preview_output() {
+                Ok(now) if now == output => match input {
+                    Input::Whole(pcm) => port.preview_start(request, output, pcm),
+                    Input::Stream(stream) => port.preview_start_stream(request, output, stream),
+                },
+                Ok(_) => Err(DEVICE_CHANGED.to_owned()),
+                Err(text) => Err(text),
             },
             None => Err(NO_AUDIO.to_owned()),
         };
         match sent {
             Ok(()) => {
-                current.phase = Phase::Playing {
-                    total_frames,
-                    streaming,
-                };
-                current.loading_notice_at = None;
+                if let Some(current) = self.preview.current.as_mut() {
+                    current.phase = Phase::Playing {
+                        total_frames,
+                        streaming,
+                    };
+                    current.loading_notice_at = None;
+                }
             }
             Err(text) => {
                 self.stop_preview();
