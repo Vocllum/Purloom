@@ -468,6 +468,12 @@ fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input
         let ((_, base), _) = rig.frame(&tap(button.center()), |ui| draw(ui, None));
         assert!(base.clicked);
         assert!(rig.ui.keyboard_free_at(0));
+
+        let ((overlay, base), _) = bar_frame(&mut rig, &tap(button.center()), |ui| {
+            draw(ui, Some(&mut state))
+        });
+        assert!(overlay.unwrap().field.focused && !base.clicked);
+        assert!(!rig.ui.is_dragging());
     }
 }
 

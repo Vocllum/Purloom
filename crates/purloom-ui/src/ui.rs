@@ -387,7 +387,7 @@ impl Ui {
     }
 
     pub fn has_focus(&self, id: WidgetId) -> bool {
-        self.focus == Some(id)
+        self.modal_input.scope != ModalScope::Reserved && self.focus == Some(id)
     }
 
     pub(crate) fn keep_focus(&mut self, id: WidgetId) {
@@ -537,7 +537,7 @@ impl Ui {
     }
 
     pub(crate) fn request_ime(&mut self, request: ImeRequest) {
-        if self.has_focus(request.field) && self.modal_input.scope != ModalScope::Reserved {
+        if self.has_focus(request.field) {
             self.ime = Some(request);
         }
     }
