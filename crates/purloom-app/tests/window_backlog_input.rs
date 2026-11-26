@@ -10,9 +10,9 @@ use std::thread;
 use std::time::Instant;
 
 use lifecycle_support::pcm16;
-use purloom_app::lifecycle::project_file;
+use purloom_app::lifecycle::{project_file, Choice, Generation};
 use purloom_app::studio::{NoticeKind, Services, StudioEvent};
-use purloom_app::{AppAction, Content, Keymap, Workbench};
+use purloom_app::{AppAction, Content, Dialog, Keymap, Workbench};
 use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
@@ -25,6 +25,22 @@ fn open_replacement(window: &mut Window, folder: &Path) {
     let old = window.wb().studio().generation();
     window.wb().open_in_background(folder.to_path_buf());
     assert!(window.wb().studio().jobs().opening);
+    finish_replacement(window, folder, old);
+}
+
+fn discard_into_replacement(window: &mut Window, folder: &Path) {
+    let old = window.wb().studio().generation();
+    assert!(window.wb().studio().is_dirty());
+    window.wb().open_in_background(folder.to_path_buf());
+    assert_eq!(window.wb().dialog(), Dialog::Question);
+    assert!(!window.wb().studio().jobs().opening);
+    assert_eq!(window.wb().studio().generation(), old);
+    window.wb().answer(Choice::Discard);
+    assert!(window.wb().studio().jobs().opening);
+    finish_replacement(window, folder, old);
+}
+
+fn finish_replacement(window: &mut Window, folder: &Path, old: Generation) {
     let deadline = Instant::now() + WATCHDOG;
     while window.wb().studio().jobs().opening {
         assert!(!window.poll());
@@ -220,7 +236,7 @@ fn an_in_flight_knob_drag_cannot_edit_a_replacement_with_the_same_device_id() {
     assert!(window.ui.is_dragging());
     assert!((cutoff(&mut window, &address) - before).abs() > 1.0e-6);
 
-    open_replacement(&mut window, &folder);
+    discard_into_replacement(&mut window, &folder);
     let undo = window.wb().history().undo_len();
     assert!(!window.wb().device_gesture_active());
     let at = Point::new(knob.x, knob.y - 60.0);
