@@ -429,9 +429,17 @@ fn snap_button(window: &mut Window) -> Point {
     Point::new(transport.x + 785.0, transport.center().y)
 }
 
+fn viewport_scale(window: &mut Window) -> f64 {
+    window.wb().view_state().viewport.scale
+}
+
 fn assert_the_bar_takes_over_an_open_graph_menu(window: &mut Window, menu: WidgetId, at: Point) {
     let project = window.wb().project().snapshot();
     let history = window.wb().history().undo_len();
+    let start = viewport_scale(window);
+    window.plain(Key::Plus);
+    let step = viewport_scale(window) / start;
+    assert!(step > 1.0);
     window.click(at);
     assert_eq!(window.ui.focused(), Some(menu));
     window.key(Key::K, primary());
@@ -451,7 +459,19 @@ fn assert_the_bar_takes_over_an_open_graph_menu(window: &mut Window, menu: Widge
     assert_eq!(window.wb().studio().editor().snap.enabled, !before);
     window.click(at);
     assert_eq!(window.ui.focused(), Some(menu));
-    window.plain(Key::Escape);
+    let scale = viewport_scale(window);
+    let none = Modifiers::default();
+    window.frame(&[
+        key(Key::K, primary()),
+        key(Key::Plus, none),
+        key(Key::Escape, none),
+        key(Key::Plus, none),
+    ]);
+    assert_eq!(window.ui.focused(), None);
+    assert!(!window.ui.wants_keyboard());
+    let zoomed = viewport_scale(window) / scale;
+    assert!((zoomed - step).abs() < 1e-9 * step);
+    window.frame(&[]);
     assert_eq!(window.ui.focused(), None);
 }
 
