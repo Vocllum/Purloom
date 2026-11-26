@@ -234,3 +234,79 @@ fn a_stream_whose_writer_has_gone_is_freed_only_when_control_collects() {
         assert_eq!(control.previews_in_flight(), 0);
     }
 }
+
+fn run_dry_at_the_tail_is_free<T: DeviceSample + Default>(
+    format: DeviceFormat,
+    channels: u16,
+    written: usize,
+) {
+    let total = 1_112;
+    let (mut control, mut pump) = rig_in(format, channels);
+    let (mut writer, stream) = preview_stream(written, total, [0.5; 2]);
+    assert_eq!(
+        writer.write(std::iter::repeat_n([0.5; 2], written)),
+        written
+    );
+    control.preview_start_stream(1, stream).unwrap();
+
+    let mut callbacks = Callbacks::<T>::new(usize::from(channels));
+    assert_eq!(callbacks.render(&mut pump), 0, "the buffered frames");
+    assert_eq!(control.preview_phase(1), PreviewPhase::Playing);
+    assert!(!control.preview_ran_dry(1));
+    assert_eq!(callbacks.render(&mut pump), 0, "the tail that runs dry");
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    assert!(control.preview_ran_dry(1), "written {written}");
+    assert_eq!(control.preview_played_frames(1), Some(total));
+    assert_eq!(writer.underrun_frames(), total - written as u64);
+    assert_eq!(callbacks.render(&mut pump), 0, "after the end");
+}
+
+#[test]
+fn a_stream_that_runs_dry_at_its_last_frame_retires_without_heap_events() {
+    for written in [1_000, 1_050] {
+        run_dry_at_the_tail_is_free::<f32>(DeviceFormat::F32, 2, written);
+        run_dry_at_the_tail_is_free::<i16>(DeviceFormat::I16, 2, written);
+        run_dry_at_the_tail_is_free::<i16>(DeviceFormat::I16, 1, written);
+        run_dry_at_the_tail_is_free::<f32>(DeviceFormat::F32, 1, written);
+    }
+}
+
+fn empty_ring_then_stop_or_replace_is_free<T: DeviceSample + Default>(
+    format: DeviceFormat,
+    channels: u16,
+    replace: bool,
+) {
+    let (mut control, mut pump) = rig_in(format, channels);
+    let (mut writer, stream) = preview_stream(1_000, 20_000, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_000)), 1_000);
+    control.preview_start_stream(1, stream).unwrap();
+
+    let mut callbacks = Callbacks::<T>::new(usize::from(channels));
+    assert_eq!(callbacks.render(&mut pump), 0, "the whole ring is played");
+    assert_eq!(writer.buffered_frames(), 0);
+    if replace {
+        control.preview_start(2, level(0.25, 20_000)).unwrap();
+    } else {
+        control.preview_stop(2);
+    }
+    assert_eq!(callbacks.render(&mut pump), 0, "the fade on the held frame");
+    assert_eq!(writer.underrun_frames(), 480);
+    let phase = if replace {
+        PreviewPhase::Gone
+    } else {
+        PreviewPhase::Ended
+    };
+    assert_eq!(control.preview_phase(1), phase);
+    assert!(!control.preview_ran_dry(1));
+    assert_eq!(callbacks.render(&mut pump), 0, "after the fade");
+}
+
+#[test]
+fn a_stop_or_replacement_that_meets_an_already_empty_ring_makes_no_heap_events() {
+    for replace in [false, true] {
+        empty_ring_then_stop_or_replace_is_free::<f32>(DeviceFormat::F32, 2, replace);
+        empty_ring_then_stop_or_replace_is_free::<i16>(DeviceFormat::I16, 2, replace);
+        empty_ring_then_stop_or_replace_is_free::<i16>(DeviceFormat::I16, 1, replace);
+        empty_ring_then_stop_or_replace_is_free::<f32>(DeviceFormat::F32, 1, replace);
+    }
+}
