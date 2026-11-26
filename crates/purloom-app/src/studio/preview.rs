@@ -140,6 +140,7 @@ pub struct PreviewRead {
 pub type PreviewLoad = Box<dyn FnMut(&PreviewRead) -> Result<Arc<Pcm>, String> + Send>;
 
 /// Called on the reader thread at every cancellation poll with the request being read; fixtures hold or count reads with it.
+#[doc(hidden)]
 pub type PreviewPoll = Arc<dyn Fn(u64) + Send + Sync>;
 
 enum Input {

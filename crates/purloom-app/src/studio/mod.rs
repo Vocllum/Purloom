@@ -64,6 +64,7 @@ pub struct Services {
     pub input: Option<InputFactory>,
     pub preview: Option<PreviewLoad>,
     pub preview_budget_bytes: u64,
+    #[doc(hidden)]
     pub preview_poll: Option<PreviewPoll>,
 }
 
