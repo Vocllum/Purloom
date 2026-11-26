@@ -2837,12 +2837,41 @@ impl Workbench {
                 return;
             }
             Some(ExportAction::Submit) => match draft.request(self.studio.project().loop_range()) {
-                Ok(request) => {
-                    let applied = self.studio.start_export(request);
+                Ok(mut request) => {
+                    let rewritten = request.output.extension().is_some_and(|extension| {
+                        !extension.is_empty()
+                            && !extension.eq_ignore_ascii_case("wav")
+                            && request
+                                .output
+                                .as_os_str()
+                                .as_encoded_bytes()
+                                .ends_with(extension.as_encoded_bytes())
+                    });
+                    let applied = if rewritten {
+                        request.output.set_extension("wav");
+                        self.studio.start_new_export(request)
+                    } else {
+                        self.studio.start_export(request)
+                    };
                     match applied.message {
                         None => {
+                            if rewritten {
+                                let message = "Only WAV export is available.";
+                                self.feedback.note(message, Tone::Warning, self.now);
+                                self.feedback
+                                    .toast(message, purloom_ui::ToastKind::Info, self.now);
+                            }
                             self.touched += 1;
                             return;
+                        }
+                        Some(message)
+                            if rewritten && message == crate::export::REWRITTEN_WAV_EXISTS =>
+                        {
+                            self.feedback.note(message, Tone::Warning, self.now);
+                            draft.problem = Some(
+                                "The .wav file already exists. Choose another name.".to_owned(),
+                            );
+                            self.touched += 1;
                         }
                         Some(message) => draft.problem = Some(display_text(&message)),
                     }

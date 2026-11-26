@@ -8,8 +8,8 @@ use purloom_core::Project;
 use purloom_engine::{ExportRange, ExportRate, ExportSettings};
 
 use crate::export::{
-    absolute, begin, check_range, describe, run_export, settings_for, ExportAssets, Failure, Gauge,
-    Pace, PendingFile, Rendered,
+    absolute, begin_with_publication, check_range, describe, run_export, settings_for,
+    ExportAssets, ExportPublication, Failure, Gauge, Pace, PendingFile, Rendered,
 };
 use crate::lifecycle::{project_folder, run_guarded};
 
@@ -77,15 +77,23 @@ impl ExportJob {
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, String> {
-        Self::start_with_asset_budget(project, project_file, request, wake, DEFAULT_BUDGET_BYTES)
+        Self::start_with_options(
+            project,
+            project_file,
+            request,
+            wake,
+            DEFAULT_BUDGET_BYTES,
+            ExportPublication::Replace,
+        )
     }
 
-    pub(crate) fn start_with_asset_budget(
+    pub(crate) fn start_with_options(
         project: Project,
         project_file: PathBuf,
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
         asset_budget_bytes: u64,
+        publication: ExportPublication,
     ) -> Result<Self, String> {
         Self::launch(
             project,
@@ -93,6 +101,7 @@ impl ExportJob {
             request,
             wake,
             asset_budget_bytes,
+            publication,
             run_export,
         )
     }
@@ -103,12 +112,14 @@ impl ExportJob {
         request: ExportRequest,
         wake: Arc<dyn Fn() + Send + Sync>,
         asset_budget_bytes: u64,
+        publication: ExportPublication,
         run: Run,
     ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
         check_range(&request.range).map_err(|failure| failure.into_lines().join("\n"))?;
-        let mut pending = begin(&request.output, &project_file, &project)
-            .map_err(|failure| failure.into_lines().join("\n"))?;
+        let mut pending =
+            begin_with_publication(&request.output, &project_file, &project, publication)
+                .map_err(|failure| failure.into_lines().join("\n"))?;
         pending.pin();
         let gauge = Arc::new(Gauge::default());
         let (sender, ends) = mpsc::channel();
@@ -251,6 +262,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::export::begin;
     use crate::export::tests::{audible_project, Dir};
 
     fn scratch(name: &str) -> Dir {
@@ -425,6 +437,7 @@ mod tests {
             request,
             Arc::clone(&wake),
             DEFAULT_BUDGET_BYTES,
+            ExportPublication::Replace,
             exploding,
         )
         .unwrap();
@@ -444,6 +457,7 @@ mod tests {
             request,
             wake,
             DEFAULT_BUDGET_BYTES,
+            ExportPublication::Replace,
             run_export,
         )
         .unwrap();
@@ -478,6 +492,7 @@ mod tests {
             request_in(&dir),
             wake,
             DEFAULT_BUDGET_BYTES,
+            ExportPublication::Replace,
             spy,
         )
         .unwrap();

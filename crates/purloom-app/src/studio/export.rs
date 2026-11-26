@@ -6,6 +6,7 @@ use purloom_audio_io::DEFAULT_BUDGET_BYTES;
 use super::lifecycle::BUSY;
 use super::{refused, Studio, StudioEvent};
 use crate::editor::Applied;
+use crate::export::ExportPublication;
 use crate::export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest};
 use crate::lifecycle::project_file;
 
@@ -29,6 +30,19 @@ impl Studio {
         request: ExportRequest,
         asset_budget_bytes: u64,
     ) -> Applied {
+        self.start_export_with_options(request, asset_budget_bytes, ExportPublication::Replace)
+    }
+
+    pub(crate) fn start_new_export(&mut self, request: ExportRequest) -> Applied {
+        self.start_export_with_options(request, DEFAULT_BUDGET_BYTES, ExportPublication::CreateNew)
+    }
+
+    fn start_export_with_options(
+        &mut self,
+        request: ExportRequest,
+        asset_budget_bytes: u64,
+        publication: ExportPublication,
+    ) -> Applied {
         let Some(file) = self
             .folder
             .as_deref()
@@ -38,7 +52,9 @@ impl Studio {
             return refused();
         };
         Applied {
-            message: self.launch_export(file, request, asset_budget_bytes).err(),
+            message: self
+                .launch_export(file, request, asset_budget_bytes, publication)
+                .err(),
             ..Applied::default()
         }
     }
@@ -58,6 +74,7 @@ impl Studio {
         file: PathBuf,
         request: ExportRequest,
         asset_budget_bytes: u64,
+        publication: ExportPublication,
     ) -> Result<(), String> {
         if self.export.is_some() {
             return Err(RUNNING.to_owned());
@@ -66,12 +83,13 @@ impl Studio {
             return Err(BUSY.to_owned());
         }
         let wake = Arc::clone(&self.exec.wake);
-        let job = ExportJob::start_with_asset_budget(
+        let job = ExportJob::start_with_options(
             self.project.snapshot(),
             file,
             request,
             wake,
             asset_budget_bytes,
+            publication,
         )?;
         self.export = Some(job);
         Ok(())

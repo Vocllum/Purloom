@@ -16,6 +16,8 @@ use purloom_engine::{
 use crate::lifecycle::project_folder;
 
 pub const EXPORT_USAGE: &str = "usage: purloom export <project> <out.wav> [--rate N] [--format 16|24|f32] [--dither none|tpdf] [--budget BYTES] [--allow-unavailable]";
+pub(crate) const REWRITTEN_WAV_EXISTS: &str =
+    "Only WAV export is available, and the .wav file already exists. Choose another name.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportArgs {
@@ -263,13 +265,30 @@ pub(crate) fn begin(
     project_file: &Path,
     project: &Project,
 ) -> Result<PendingFile, Failure> {
-    refuse_to_replace(output, project_file, project)?;
-    PendingFile::create(output).map_err(|error| {
+    begin_with_publication(output, project_file, project, ExportPublication::Replace)
+}
+
+pub(crate) fn begin_with_publication(
+    output: &Path,
+    project_file: &Path,
+    project: &Project,
+    publication: ExportPublication,
+) -> Result<PendingFile, Failure> {
+    let cannot_create = |error| {
         Failure::Run(format!(
             "cannot create file: {error} ({})",
             output.display()
         ))
-    })
+    };
+    if publication == ExportPublication::CreateNew {
+        match fs::symlink_metadata(output) {
+            Ok(_) => return Err(Failure::Run(REWRITTEN_WAV_EXISTS.to_owned())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(cannot_create(error)),
+        }
+    }
+    refuse_to_replace(output, project_file, project)?;
+    PendingFile::create(output, publication).map_err(cannot_create)
 }
 
 #[derive(Clone, Copy)]
@@ -559,14 +578,21 @@ fn graph_problem(diag: &GraphDiag) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportPublication {
+    Replace,
+    CreateNew,
+}
+
 pub(crate) struct PendingFile {
     path: PathBuf,
     target: PathBuf,
     writer: Option<BufWriter<File>>,
+    publication: ExportPublication,
 }
 
 impl PendingFile {
-    fn create(target: &Path) -> io::Result<Self> {
+    fn create(target: &Path, publication: ExportPublication) -> io::Result<Self> {
         let name = target
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file name"))?
@@ -581,6 +607,7 @@ impl PendingFile {
                         path,
                         target: target.to_path_buf(),
                         writer: Some(BufWriter::new(file)),
+                        publication,
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -613,8 +640,13 @@ impl PendingFile {
             .map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&self.path, &self.target)?;
-        self.path = PathBuf::new();
+        match self.publication {
+            ExportPublication::Replace => {
+                fs::rename(&self.path, &self.target)?;
+                self.path = PathBuf::new();
+            }
+            ExportPublication::CreateNew => fs::hard_link(&self.path, &self.target)?,
+        }
         Ok(())
     }
 }
@@ -908,6 +940,31 @@ pub(crate) mod tests {
             pace,
         );
         assert!(matches!(failure, Err(Failure::Cancelled)), "{failure:?}");
+    }
+
+    #[test]
+    fn a_target_that_appears_after_export_starts_is_preserved_at_publication() {
+        let dir =
+            std::env::temp_dir().join(format!("purloom-export-publish-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = Dir(dir);
+        let target = dir.0.join("mix.wav");
+        let mut pending = begin_with_publication(
+            &target,
+            &dir.0.join("song.purloom"),
+            &Project::new(),
+            ExportPublication::CreateNew,
+        )
+        .unwrap();
+        let partial = pending.path.clone();
+        pending.writer().write_all(b"rendered data").unwrap();
+        assert!(partial.is_file());
+        fs::write(&target, b"late file").unwrap();
+
+        let error = pending.commit().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(target).unwrap(), b"late file");
+        assert!(!partial.exists());
     }
 
     fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
