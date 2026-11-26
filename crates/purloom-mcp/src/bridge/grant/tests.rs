@@ -5,24 +5,34 @@ use super::Capability::*;
 use super::FileAccessKind::*;
 use super::*;
 
-struct Script<Query> {
-    replies: VecDeque<bool>,
-    otherwise: bool,
+struct Script<Query, Reply> {
+    replies: VecDeque<Reply>,
+    otherwise: Reply,
     asked: Vec<Query>,
 }
 
-impl<Query> Script<Query> {
-    fn answer(&mut self, query: Query) -> bool {
+impl<Query, Reply: Copy> Script<Query, Reply> {
+    fn answer(&mut self, query: Query) -> Reply {
         self.asked.push(query);
         self.replies.pop_front().unwrap_or(self.otherwise)
     }
 }
 
+#[derive(Clone, Copy)]
+enum Reading {
+    Accepted,
+    Declined,
+    Unreadable,
+}
+
+type ApprovalScript = Script<(OperationKey, Confirmation), Reading>;
+type AuditScript = Script<(OperationKey, Capability), bool>;
+
 #[derive(Clone)]
-struct ScriptedApprovalPort(Arc<Mutex<Script<(OperationKey, Confirmation)>>>);
+struct ScriptedApprovalPort(Arc<Mutex<ApprovalScript>>);
 
 impl ScriptedApprovalPort {
-    fn replying(replies: &[bool], otherwise: bool) -> Self {
+    fn replying(replies: &[Reading], otherwise: Reading) -> Self {
         Self(Arc::new(Mutex::new(Script {
             replies: replies.iter().copied().collect(),
             otherwise,
@@ -30,8 +40,8 @@ impl ScriptedApprovalPort {
         })))
     }
 
-    fn always(answer: bool) -> Self {
-        Self::replying(&[], answer)
+    fn always(reading: Reading) -> Self {
+        Self::replying(&[], reading)
     }
 
     fn asked(&self) -> Vec<(OperationKey, Confirmation)> {
@@ -40,13 +50,22 @@ impl ScriptedApprovalPort {
 }
 
 impl ApprovalPort for ScriptedApprovalPort {
-    fn accepted(&self, key: OperationKey, confirmation: Confirmation) -> bool {
-        self.0.lock().unwrap().answer((key, confirmation))
+    fn accepted(
+        &self,
+        key: OperationKey,
+        confirmation: Confirmation,
+    ) -> Result<bool, ApprovalReadFailed> {
+        let reading = self.0.lock().unwrap().answer((key, confirmation));
+        match reading {
+            Reading::Accepted => Ok(true),
+            Reading::Declined => Ok(false),
+            Reading::Unreadable => Err(ApprovalReadFailed),
+        }
     }
 }
 
 #[derive(Clone)]
-struct ScriptedAuditPort(Arc<Mutex<Script<(OperationKey, Capability)>>>);
+struct ScriptedAuditPort(Arc<Mutex<AuditScript>>);
 
 impl ScriptedAuditPort {
     fn replying(replies: &[bool], otherwise: bool) -> Self {
@@ -87,7 +106,7 @@ fn new_grant(
         delivered,
         startup_limit,
         folders,
-        Box::new(ScriptedApprovalPort::always(true)),
+        Box::new(ScriptedApprovalPort::always(Reading::Accepted)),
         Box::new(ScriptedAuditPort::always(true)),
     )
 }
@@ -167,7 +186,7 @@ fn configured_with_ports(
 fn configured(permissions: Permissions) -> (Grant, SessionId) {
     configured_with_ports(
         permissions,
-        &ScriptedApprovalPort::always(true),
+        &ScriptedApprovalPort::always(Reading::Accepted),
         &ScriptedAuditPort::always(true),
     )
 }
@@ -315,7 +334,7 @@ fn off_refuses_every_capability_and_view_only_allows_memory_reads() {
 
 #[test]
 fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
-    let approvals = ScriptedApprovalPort::replying(&[false], true);
+    let approvals = ScriptedApprovalPort::replying(&[Reading::Declined], Reading::Accepted);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::ReviewEdits),
         &approvals,
@@ -824,7 +843,7 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
     let audit = ScriptedAuditPort::replying(&[true, true, false], true);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::FullAccess),
-        &ScriptedApprovalPort::always(true),
+        &ScriptedApprovalPort::always(Reading::Accepted),
         &audit,
     );
     let pending = ready(
@@ -1587,7 +1606,7 @@ fn pending_operations_are_bounded_and_registered_ids_are_still_served() {
 
 #[test]
 fn a_declining_approval_port_mints_no_credential_so_a_review_edit_cannot_commit() {
-    let approvals = ScriptedApprovalPort::always(false);
+    let approvals = ScriptedApprovalPort::always(Reading::Declined);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::ReviewEdits),
         &approvals,
@@ -1620,8 +1639,111 @@ fn a_declining_approval_port_mints_no_credential_so_a_review_edit_cannot_commit(
 }
 
 #[test]
+fn the_approval_port_may_accept_decline_or_fail_to_read_and_each_ends_differently() {
+    let approvals = ScriptedApprovalPort::replying(
+        &[Reading::Declined, Reading::Unreadable, Reading::Accepted],
+        Reading::Declined,
+    );
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &ScriptedAuditPort::always(true),
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let key = permit.operation().key;
+    let declined = approval(&grant, &permit).err();
+    let unreadable = approval(&grant, &permit).err();
+    assert_eq!(declined, Some(GrantDenial::ConfirmationRequired));
+    assert_eq!(unreadable, Some(GrantDenial::ApprovalChanged));
+    assert_eq!(
+        declined.map(GrantDenial::code),
+        Some("CONFIRMATION_REQUIRED")
+    );
+    assert_eq!(unreadable.map(GrantDenial::code), Some("APPROVAL_CHANGED"));
+    assert!(approval(&grant, &permit).is_ok());
+    assert_eq!(approvals.asked(), [(key, Confirmation::Preview); 3]);
+}
+
+#[test]
+fn an_unreadable_approval_port_is_asked_once_and_mints_nothing_beside_a_matching_audit_intent() {
+    let approvals = ScriptedApprovalPort::always(Reading::Unreadable);
+    let audit = ScriptedAuditPort::always(true);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &audit,
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let key = permit.operation().key;
+    let issued = approval(&grant, &permit);
+    assert_eq!(issued.as_ref().err(), Some(&GrantDenial::ApprovalChanged));
+    assert_eq!(approvals.asked(), [(key, Confirmation::Preview)]);
+    let context = CommitContext {
+        approval: issued.ok(),
+        ..audited(&grant, &permit)
+    };
+    assert_eq!(audit.asked(), [(key, EditProject)]);
+    let receipt = grant.commit(permit, context, |_| {
+        panic!("an unreadable approval still reached the effect")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::ConfirmationRequired)
+    );
+    assert_eq!(approvals.asked().len(), 1);
+    assert_eq!(
+        finished(grant.admit(operation(session, 1, EditProject), 99)),
+        receipt
+    );
+}
+
+#[test]
+fn an_unreadable_approval_port_rejects_only_that_issuance_and_leaves_the_permit_live() {
+    let approvals = ScriptedApprovalPort::replying(
+        &[Reading::Unreadable, Reading::Accepted],
+        Reading::Declined,
+    );
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &ScriptedAuditPort::always(true),
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let key = permit.operation().key;
+    assert_eq!(
+        approval(&grant, &permit).err(),
+        Some(GrantDenial::ApprovalChanged)
+    );
+    assert_eq!(grant.recheck(&permit), Ok(()));
+    assert!(matches!(
+        grant.admit(operation(session, 1, EditProject), 99),
+        Admission::InFlight
+    ));
+    let context = accepted(&grant, &permit);
+    assert_eq!(approvals.asked(), [(key, Confirmation::Preview); 2]);
+    let mut effects = 0;
+    let receipt = grant.commit(permit, context, |_| {
+        effects += 1;
+        (OperationResult::Committed, 11)
+    });
+    assert_eq!((receipt.result, effects), (OperationResult::Committed, 1));
+}
+
+#[test]
 fn each_issuance_asks_its_port_once_with_the_permit_key_and_required_method() {
-    let approvals = ScriptedApprovalPort::replying(&[true], false);
+    let approvals = ScriptedApprovalPort::replying(&[Reading::Accepted], Reading::Declined);
     let audit = ScriptedAuditPort::replying(&[true], false);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::ReviewEdits),
@@ -1653,7 +1775,7 @@ fn each_issuance_asks_its_port_once_with_the_permit_key_and_required_method() {
 
 #[test]
 fn full_access_skips_the_approval_port_but_every_effect_needs_a_written_audit_intent() {
-    let approvals = ScriptedApprovalPort::always(false);
+    let approvals = ScriptedApprovalPort::always(Reading::Unreadable);
     let audit = ScriptedAuditPort::replying(&[false], true);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::FullAccess),
@@ -1707,7 +1829,7 @@ fn full_access_skips_the_approval_port_but_every_effect_needs_a_written_audit_in
 
 #[test]
 fn ports_are_not_asked_once_the_live_recheck_fails() {
-    let approvals = ScriptedApprovalPort::always(true);
+    let approvals = ScriptedApprovalPort::always(Reading::Accepted);
     let audit = ScriptedAuditPort::always(true);
     let (mut grant, session) = configured_with_ports(
         Permissions::for_preset(Preset::ReviewEdits),

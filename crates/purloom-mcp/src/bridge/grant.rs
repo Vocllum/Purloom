@@ -474,8 +474,15 @@ pub struct CommitContext {
     pub audit_intent: Option<AuditIntent>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct ApprovalReadFailed;
+
 pub trait ApprovalPort: Send + Sync {
-    fn accepted(&self, key: OperationKey, confirmation: Confirmation) -> bool;
+    fn accepted(
+        &self,
+        key: OperationKey,
+        confirmation: Confirmation,
+    ) -> Result<bool, ApprovalReadFailed>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -518,10 +525,12 @@ mod credential {
             self.recheck(permit)?;
             let key = permit.operation().key;
             let confirmation = permit.confirmation();
-            if confirmation != Confirmation::Direct
-                && !self.approval_port.accepted(key, confirmation)
-            {
-                return Err(GrantDenial::ConfirmationRequired);
+            if confirmation != Confirmation::Direct {
+                match self.approval_port.accepted(key, confirmation) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(GrantDenial::ConfirmationRequired),
+                    Err(_) => return Err(GrantDenial::ApprovalChanged),
+                }
             }
             Ok(Approval { key, confirmation })
         }
