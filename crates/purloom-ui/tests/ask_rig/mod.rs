@@ -25,7 +25,7 @@ pub fn solid(scene: &Scene, color: Color) -> Vec<Rect> {
         .collect()
 }
 
-fn masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask)> {
+fn masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask, bool)> {
     let window = Rect::new(0.0, 0.0, scene.width() as f32, scene.height() as f32);
     let scale = scene.scale();
     let mut clips = Vec::new();
@@ -48,14 +48,15 @@ fn masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask)> {
                 mask,
                 color: ink,
             } if *ink == color => {
-                let visible = clip.intersect(Rect::new(
+                let bounds = Rect::new(
                     *x as f32,
                     *y as f32,
                     mask.width() as f32,
                     mask.height() as f32,
-                ));
+                );
+                let visible = clip.intersect(bounds);
                 if visible.width > 0.0 && visible.height > 0.0 {
-                    masks.push((*x, *y, mask.as_ref()));
+                    masks.push((*x, *y, mask.as_ref(), visible == bounds));
                 }
             }
             _ => {}
@@ -76,15 +77,24 @@ pub fn text_at(
     let mut expected = Scene::with_scale(scene.width(), scene.height(), scale, SHELL_BASE);
     let layout = fonts.layout(text, style, wrap);
     fonts.draw(&mut expected, &layout, Point::new(0.0, 0.0), color);
-    let wanted = masks(&expected, color);
+    let wanted: Vec<_> = expected
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Mask { x, y, mask, .. } => Some((*x, *y, mask.as_ref())),
+            _ => None,
+        })
+        .collect();
     let actual = masks(scene, color);
     let &(left, top, _) = wanted.first()?;
     actual.windows(wanted.len()).find_map(|window| {
-        let (x, y, _) = window[0];
+        let (x, y, _, _) = window[0];
         window
             .iter()
             .zip(&wanted)
-            .all(|(&(ax, ay, a), &(bx, by, b))| (ax - x, ay - y, a) == (bx - left, by - top, b))
+            .all(|(&(ax, ay, a, whole), &(bx, by, b))| {
+                whole && (ax - x, ay - y, a) == (bx - left, by - top, b)
+            })
             .then_some(Point::new(
                 (x - left) as f32 / scale,
                 (y - top) as f32 / scale,

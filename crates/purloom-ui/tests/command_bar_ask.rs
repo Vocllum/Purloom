@@ -3,10 +3,10 @@ mod chrome_rig;
 
 use ask_rig::{solid, tap, text_at};
 use chrome_rig::{press, Rig};
-use purloom_gfx::{Point, Rect, Scene};
+use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
-    ACCENT_SELECTION, MODAL_SCRIM, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED, TEXT_10, TEXT_11,
-    TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_SELECTION, MODAL_SCRIM, SHELL_BASE, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED,
+    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
@@ -336,6 +336,40 @@ fn the_read_only_question_shows_three_lines_and_clips_the_fourth() {
         .collect::<Vec<_>>();
     assert_eq!(visible[2].y - visible[0].y, 2.0 * TEXT_11.line_height);
     assert!(text_at(&scene, &mut fonts, lines[3], TEXT_11, TEXT_PRIMARY, None).is_none());
+}
+
+#[test]
+fn a_partially_clipped_glyph_cannot_match_the_full_text() {
+    let mut fonts = TextSystem::bundled();
+    let text = "Last glyph W";
+    let layout = fonts.layout(text, TEXT_12, None);
+    let mut full = Scene::new(180, 60, SHELL_BASE);
+    let origin = Point::new(20.0, 16.0);
+    fonts.draw(&mut full, &layout, origin, TEXT_PRIMARY);
+    assert_eq!(
+        text_at(&full, &mut fonts, text, TEXT_12, TEXT_PRIMARY, None),
+        Some(origin)
+    );
+
+    let viewport = Rect::new(0.0, 0.0, 180.0, 60.0);
+    let Command::Mask { x, mask, .. } = full.commands().last().unwrap() else {
+        panic!("expected the last glyph's mask");
+    };
+    assert!(mask.width() > 1);
+    let mut clipped = Scene::new(180, 60, SHELL_BASE);
+    clipped.push(Command::PushClip(viewport));
+    clipped.push(Command::PushClip(Rect::new(
+        0.0,
+        0.0,
+        *x as f32 + 1.0,
+        60.0,
+    )));
+    for command in full.commands() {
+        clipped.push(command.clone());
+    }
+    clipped.push(Command::PopClip);
+    clipped.push(Command::PopClip);
+    assert!(text_at(&clipped, &mut fonts, text, TEXT_12, TEXT_PRIMARY, None).is_none());
 }
 
 #[test]
