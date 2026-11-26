@@ -17,6 +17,7 @@ use purloom_ui::theme::{
     MODAL_SCRIM, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
+use purloom_ui::views::{graph_geometry, DeviceAction, GraphAction};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers, TextStyle, TextSystem, WidgetId};
 use record_rig::{three_devices, Rig};
 use window_rig::{note, path_in, primary, Window, SIZE};
@@ -25,6 +26,8 @@ const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
 const DEVICE_MENU: WidgetId = WidgetId::new("shell.inspector").child(2).child(0);
 const CHANNELS_MENU: WidgetId = WidgetId::new("shell.inspector").child(3).child(0);
 const TEMPO: WidgetId = WidgetId::new("shell.transport").child(6);
+const GRAPH_ADD_MENU: WidgetId = WidgetId::new("graph").child(3);
+const GRAPH_ASSET_MENU: WidgetId = WidgetId::new("graph").child(7);
 const NO_SCOPE: &str = "Select a track, clip, range or device to ask about.";
 const NO_SERVICE: &str = "No assistant is set up yet.";
 
@@ -389,6 +392,87 @@ fn opening_the_bar_closes_the_inspector_menus_and_escape_does_not_bring_them_bac
         rig.window.frame(&[]);
         assert_eq!(rig.window.ui.focused(), None);
     }
+}
+
+fn sampler_graph(tag: &str) -> Window {
+    let mut window = Window::new(tag);
+    window.create_project("Graph menus");
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    window.add_phrase(track, 0, 3_840, vec![note(0, 480, 60)]);
+    window.open_devices();
+    window.set_device_mode("graph");
+    window.expand_dock();
+    let module = window
+        .wb()
+        .graph_catalogue()
+        .iter()
+        .position(|label| label.trim() == "sampler")
+        .expect("a sampler module in the catalogue");
+    window
+        .wb()
+        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+    window.frame(&[]);
+    window.frame(&[]);
+    window
+}
+
+fn graph_add_button(window: &mut Window) -> Point {
+    let rect = window.graph_rect();
+    let nodes = window.wb().graph_nodes();
+    let inspector = graph_geometry(rect, &nodes, Point::new(0.0, 0.0)).inspector;
+    Point::new(inspector.right() - SPACE_3 - 42.0, inspector.y + 14.0)
+}
+
+fn snap_button(window: &mut Window) -> Point {
+    let transport = window.layout().transport;
+    Point::new(transport.x + 785.0, transport.center().y)
+}
+
+fn assert_the_bar_takes_over_an_open_graph_menu(window: &mut Window, menu: WidgetId, at: Point) {
+    let project = window.wb().project().snapshot();
+    let history = window.wb().history().undo_len();
+    window.click(at);
+    assert_eq!(window.ui.focused(), Some(menu));
+    window.key(Key::K, primary());
+    assert_eq!(window.ui.focused(), Some(QUERY));
+    window.plain(Key::Escape);
+    assert_eq!(window.ui.focused(), None);
+    assert!(!window.ui.wants_keyboard());
+    window.frame(&[]);
+    assert_eq!(window.ui.focused(), None);
+    assert!(!window.ui.wants_keyboard());
+    assert!(*window.wb().project() == project);
+    assert_eq!(window.wb().history().undo_len(), history);
+
+    let snap = snap_button(window);
+    let before = window.wb().studio().editor().snap.enabled;
+    window.click(snap);
+    assert_eq!(window.wb().studio().editor().snap.enabled, !before);
+    window.click(at);
+    assert_eq!(window.ui.focused(), Some(menu));
+    window.plain(Key::Escape);
+    assert_eq!(window.ui.focused(), None);
+}
+
+#[test]
+fn opening_the_bar_closes_the_graph_add_menu_and_escape_does_not_bring_it_back() {
+    let mut window = sampler_graph("command-bar-graph-add");
+    let add = graph_add_button(&mut window);
+    assert_the_bar_takes_over_an_open_graph_menu(&mut window, GRAPH_ADD_MENU, add);
+}
+
+#[test]
+fn opening_the_bar_closes_the_graph_project_menu_and_escape_does_not_bring_it_back() {
+    let mut window = sampler_graph("command-bar-graph-project");
+    window.import_three();
+    window.select_track_row(0);
+    window.frame(&[]);
+    let header = window.graph_header("Sampler");
+    window.click(header);
+    assert!(window.wb().project().assets().len() >= 3);
+    let project = window.sample_button(0, "project");
+    assert_the_bar_takes_over_an_open_graph_menu(&mut window, GRAPH_ASSET_MENU, project);
 }
 
 #[test]
