@@ -1910,3 +1910,50 @@ fn an_evicted_id_reports_expiry_before_a_stale_preset_claim_is_looked_at() {
     retry.claimed_preset = Some(Preset::FullAccess);
     assert_denied(&mut grant, retry, GrantDenial::OperationExpired);
 }
+
+#[test]
+fn read_derived_new_files_need_the_export_root_while_memory_reads_do_not() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    for (id, target) in [
+        (1, project_file("render.wav")),
+        (2, folders().export.unwrap()),
+    ] {
+        assert_denied(
+            &mut grant,
+            render_with(session, id, file(CreateNew, target)),
+            GrantDenial::FolderDenied,
+        );
+    }
+    ready(
+        &mut grant,
+        render_with(session, 3, file(CreateNew, export_file("render.wav"))),
+        Confirmation::Direct,
+    );
+
+    grant.set_allowed_folders(AllowedFolders::new(folders().project, None).unwrap());
+    for (id, target) in [
+        (4, project_file("render.wav")),
+        (5, export_file("render.wav")),
+    ] {
+        assert_denied(
+            &mut grant,
+            render_with(session, id, file(CreateNew, target)),
+            GrantDenial::FolderDenied,
+        );
+    }
+    ready(
+        &mut grant,
+        operation(session, 6, ReadRendersAndSnapshots),
+        Confirmation::Direct,
+    );
+    ready(
+        &mut grant,
+        render_with(session, 7, file(Read, project_file("source.wav"))),
+        Confirmation::Direct,
+    );
+    ready(
+        &mut grant,
+        operation(session, 8, SaveCopy),
+        Confirmation::Direct,
+    );
+}

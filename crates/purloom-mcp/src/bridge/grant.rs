@@ -234,7 +234,8 @@ impl AllowedFolders {
                 && file.kind == FileAccessKind::CreateNew
                 && capability != Capability::ImportAllowedAudio;
         }
-        self.project.as_deref().is_some_and(under)
+        let derived_new_file = capability.is_read_only() && file.kind == FileAccessKind::CreateNew;
+        !derived_new_file && self.project.as_deref().is_some_and(under)
     }
 }
 
