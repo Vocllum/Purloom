@@ -1,0 +1,273 @@
+use purloom_gfx::{Command, Rect};
+
+use super::ask::{AskQuestion, AskUnavailable, AskView, SEARCH_PLACEHOLDER};
+use crate::layout::{coordinate, inset, split_left, split_right, split_top};
+use crate::theme::{
+    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, MODAL_SCRIM,
+    RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SURFACE_ACTIVE,
+    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::{Align, Event, FieldResponse, Key, Material, TextField, Ui, WidgetId};
+
+const BAR: WidgetId = WidgetId::new("shell.command_bar");
+const SCRIM: WidgetId = BAR.child(1);
+const PANEL: WidgetId = BAR.child(2);
+const QUERY: WidgetId = BAR.child(3);
+const ASK: WidgetId = BAR.child(4);
+const MAX_SUGGESTIONS: usize = 5;
+const RESULT_HEIGHT: f32 = 32.0;
+const FOOTER_HEIGHT: f32 = 20.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandAvailability<'a> {
+    Available,
+    Unavailable(Option<&'a str>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSuggestion<'a> {
+    pub label: &'a str,
+    pub shortcut: Option<&'a str>,
+    pub group: Option<&'a str>,
+    pub icon: Option<&'a str>,
+    pub availability: CommandAvailability<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandBarSelection {
+    Suggestion(usize),
+    Ask,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandListView<'a> {
+    pub suggestions: &'a [CommandSuggestion<'a>],
+    pub selected: Option<CommandBarSelection>,
+    pub ask_unavailable: Option<AskUnavailable>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandBarView<'a> {
+    Commands(CommandListView<'a>),
+    Ask(AskView<'a>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommandBarState {
+    pub query: TextField,
+    /// The caller saves this focus when opening the overlay and restores it on close.
+    pub previous_focus: Option<WidgetId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandBarResponse {
+    pub field: FieldResponse,
+    pub escape_pressed: bool,
+    pub outside_pressed: bool,
+}
+
+fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
+    let width = COMMAND_BAR_WIDTH.min((window.width - 2.0 * SPACE_4).max(0.0));
+    let height = height.min((window.height - 2.0 * SPACE_4).max(0.0));
+    let bottom = (window.height - height - SPACE_4).max(0.0);
+    let top = (coordinate(transport_bottom) + SPACE_6).clamp(0.0, bottom);
+    Rect::new(
+        ((window.width - width) / 2.0).round(),
+        top.round(),
+        width,
+        height,
+    )
+}
+
+impl Ui {
+    /// Draw before the shell so the overlay owns the keyboard during base widgets' input pass.
+    pub fn command_bar(
+        &mut self,
+        transport_bottom: f32,
+        view: CommandBarView<'_>,
+        state: &mut CommandBarState,
+    ) -> CommandBarResponse {
+        let (width, height) = self.size();
+        let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+        let readonly = match view {
+            CommandBarView::Ask(AskView {
+                question: AskQuestion::Browser(question),
+                ..
+            }) => Some(question),
+            _ => None,
+        };
+        self.focus(if readonly.is_some() { PANEL } else { QUERY });
+        self.begin_overlay();
+        self.keep_focus(SCRIM);
+        self.keep_focus(PANEL);
+        let outside_pressed = self.interact(SCRIM, window).pressed;
+        self.scene().push(Command::Rect {
+            rect: window,
+            radius: 0.0,
+            color: MODAL_SCRIM,
+        });
+
+        let body_height = match view {
+            CommandBarView::Commands(list) => {
+                let rows = list.suggestions.len().min(MAX_SUGGESTIONS) + 1;
+                rows as f32 * RESULT_HEIGHT + FOOTER_HEIGHT
+            }
+            CommandBarView::Ask(ask) => ask.body_height(),
+        };
+        let panel = panel_rect(
+            window,
+            transport_bottom,
+            COMMAND_BAR_INPUT_HEIGHT + body_height,
+        );
+        self.interact(PANEL, panel);
+        self.panel(panel, Material::Floating);
+        let (head, body) = split_top(panel, COMMAND_BAR_INPUT_HEIGHT);
+        self.push_clip(panel);
+        let field = if let Some(question) = readonly {
+            self.ask_question(head, question);
+            FieldResponse::default()
+        } else {
+            self.command_query(head, &mut state.query)
+        };
+        match view {
+            CommandBarView::Commands(list) => {
+                self.command_results(body, list, state.query.edit.text())
+            }
+            CommandBarView::Ask(ask) => self.ask_panel(ASK, body, ask),
+        }
+        self.pop_clip();
+        self.end_overlay();
+
+        let escape_pressed = (readonly.is_some() || field.cancelled)
+            && self.events().iter().any(|event| {
+                matches!(event, Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers } if !modifiers.primary() && !modifiers.alt)
+            });
+        CommandBarResponse {
+            field,
+            escape_pressed,
+            outside_pressed,
+        }
+    }
+
+    fn command_query(&mut self, head: Rect, query: &mut TextField) -> FieldResponse {
+        let field = self.text_field(QUERY, inset(head, SPACE_3, SPACE_2), query);
+        if query.edit.text().is_empty() && query.edit.preedit().is_none() {
+            self.label(
+                inset(head, 2.0 * SPACE_3, 0.0),
+                SEARCH_PLACEHOLDER,
+                TEXT_13,
+                TEXT_MUTED,
+                Align::Start,
+            );
+        }
+        field
+    }
+
+    fn command_results(&mut self, body: Rect, list: CommandListView<'_>, query: &str) {
+        let mut rest = inset(body, SPACE_2, 0.0);
+        for (index, result) in list.suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
+            let (row, next) = split_top(rest, RESULT_HEIGHT);
+            self.command_suggestion(
+                row,
+                *result,
+                list.selected == Some(CommandBarSelection::Suggestion(index)),
+            );
+            rest = next;
+        }
+        if !query.is_empty() {
+            let (row, next) = split_top(rest, RESULT_HEIGHT);
+            let label = format!("Ask Assistant: \"{query}\"");
+            let availability = list
+                .ask_unavailable
+                .map_or(CommandAvailability::Available, |state| {
+                    CommandAvailability::Unavailable(Some(state.reason(false)))
+                });
+            let ask = CommandSuggestion {
+                label: &label,
+                shortcut: Some("Tab"),
+                group: None,
+                icon: None,
+                availability,
+            };
+            self.command_suggestion(row, ask, list.selected == Some(CommandBarSelection::Ask));
+            rest = next;
+        }
+        self.label(
+            rest,
+            "↑↓ choose     Enter run     Tab ask     Esc close",
+            TEXT_11,
+            TEXT_MUTED,
+            Align::Center,
+        );
+    }
+
+    fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, selected: bool) {
+        if selected {
+            self.scene().push(Command::Rect {
+                rect: row,
+                radius: RADIUS_CONTROL,
+                color: SURFACE_ACTIVE,
+            });
+            let (edge, _) = split_left(inset(row, 0.0, SPACE_1), 2.0);
+            self.scene().push(Command::Rect {
+                rect: edge,
+                radius: 1.0,
+                color: ACCENT_SELECTION,
+            });
+        }
+        let (reason, ink) = match result.availability {
+            CommandAvailability::Available => (None, TEXT_PRIMARY),
+            CommandAvailability::Unavailable(reason) => (
+                Some(
+                    reason
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or("Not available right now."),
+                ),
+                TEXT_DISABLED,
+            ),
+        };
+        let mut text = inset(row, SPACE_2, 0.0);
+        if let Some(shortcut) = result.shortcut {
+            let width = self
+                .text()
+                .layout(shortcut, TEXT_10.medium(), None)
+                .width()
+                .ceil()
+                + 2.0 * SPACE_2;
+            let (cap, rest) = split_right(text, width.max(CONTROL_COMPACT).min(text.width / 2.0));
+            let cap = inset(cap, 0.0, SPACE_2);
+            self.scene().push(Command::Rect {
+                rect: cap,
+                radius: RADIUS_CONTROL,
+                color: SHELL_INSET,
+            });
+            self.label(
+                inset(cap, SPACE_1, 0.0),
+                shortcut,
+                TEXT_10.medium(),
+                TEXT_SECONDARY,
+                Align::Center,
+            );
+            text = split_right(rest, SPACE_2).1;
+        }
+        if let Some(group) = result.group {
+            let width = self.text().layout(group, TEXT_11, None).width().ceil();
+            let (slot, rest) = split_right(text, width.min(text.width / 3.0));
+            self.label(slot, group, TEXT_11, TEXT_MUTED, Align::End);
+            text = split_right(rest, SPACE_2).1;
+        }
+        if let Some(icon) = result.icon {
+            let (slot, rest) = split_left(text, CONTROL_COMPACT);
+            self.label(slot, icon, TEXT_13, ink, Align::Start);
+            text = rest;
+        }
+        let title = if let Some(reason) = reason {
+            let (title, detail) = split_top(text, TEXT_12.line_height);
+            self.label(detail, reason, TEXT_11, TEXT_MUTED, Align::Start);
+            title
+        } else {
+            text
+        };
+        self.label(title, result.label, TEXT_12, ink, Align::Start);
+    }
+}

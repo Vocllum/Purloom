@@ -1,0 +1,303 @@
+mod ask_rig;
+mod chrome_rig;
+
+use ask_rig::{solid, tap, text_at};
+use chrome_rig::{press, Rig};
+use purloom_gfx::{Point, Rect};
+use purloom_ui::theme::{
+    ACCENT_SELECTION, MODAL_SCRIM, SURFACE_ACTIVE, SURFACE_RAISED, TEXT_10, TEXT_11, TEXT_12,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use purloom_ui::views::{
+    AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+};
+use purloom_ui::{Event, Key, TextField, TextSystem, WidgetId};
+
+const MIN_WINDOW: (u32, u32) = (640, 400);
+const WINDOW: Rect = Rect::new(0.0, 0.0, 640.0, 400.0);
+const TRANSPORT_BOTTOM: f32 = 82.0;
+const UNDER: WidgetId = WidgetId::new("test.under_ask");
+
+fn ask(question: AskQuestion<'_>, unavailable: AskUnavailable) -> CommandBarView<'_> {
+    CommandBarView::Ask(AskView {
+        question,
+        scope: "Target: a new track",
+        sends: "Question · tempo 120 · built-in device and preset names",
+        unavailable,
+    })
+}
+
+#[test]
+fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
+    let labels = [
+        "Open project…",
+        "Save",
+        "Undo",
+        "Redo",
+        "Zoom to fit",
+        "Extra result",
+    ];
+    let shortcuts = ["Return", "Ctrl+S", "Ctrl+Z", "Ctrl+Shift+Z", "G", "X"];
+    let suggestions: Vec<_> = labels
+        .into_iter()
+        .zip(shortcuts)
+        .enumerate()
+        .map(|(index, (label, shortcut))| CommandSuggestion {
+            label,
+            shortcut: Some(shortcut),
+            group: None,
+            icon: None,
+            availability: match index {
+                1 => CommandAvailability::Unavailable(Some("Open a project first.")),
+                2 => CommandAvailability::Unavailable(None),
+                _ => CommandAvailability::Available,
+            },
+        })
+        .collect();
+    let list = CommandBarView::Commands(CommandListView {
+        suggestions: &suggestions,
+        selected: Some(CommandBarSelection::Suggestion(1)),
+        ask_unavailable: Some(AskUnavailable::NoSelection),
+    });
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut fonts = TextSystem::bundled();
+    let (_, empty) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, list, &mut state));
+    assert!(text_at(
+        &empty,
+        &mut fonts,
+        "Search, or ask Assistant…",
+        TEXT_13,
+        TEXT_MUTED,
+        None
+    )
+    .is_some());
+    assert!(text_at(
+        &empty,
+        &mut fonts,
+        "Tab",
+        TEXT_10.medium(),
+        TEXT_SECONDARY,
+        None
+    )
+    .is_none());
+
+    let (typed, scene) = rig.frame(&[Event::Text("warm reverb".to_owned())], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
+    assert!(typed.field.changed);
+    assert_eq!(solid(&scene, MODAL_SCRIM), [WINDOW]);
+    assert_eq!(
+        solid(&scene, SURFACE_RAISED),
+        [Rect::new(16.0, 106.0, 608.0, 264.0)]
+    );
+    assert_eq!(
+        solid(&scene, SURFACE_ACTIVE),
+        [Rect::new(24.0, 190.0, 592.0, 32.0)]
+    );
+    assert!(solid(&scene, ACCENT_SELECTION).contains(&Rect::new(24.0, 194.0, 2.0, 24.0)));
+    let caps: Vec<_> = shortcuts[..5]
+        .iter()
+        .copied()
+        .chain(["Tab"])
+        .map(|keycap| {
+            text_at(
+                &scene,
+                &mut fonts,
+                keycap,
+                TEXT_10.medium(),
+                TEXT_SECONDARY,
+                None,
+            )
+            .unwrap()
+            .y
+        })
+        .collect();
+    assert!(caps.windows(2).all(|pair| pair[0] < pair[1]));
+    for (index, label) in labels[..5].iter().enumerate() {
+        let ink = if [1, 2].contains(&index) {
+            TEXT_DISABLED
+        } else {
+            TEXT_PRIMARY
+        };
+        assert!(
+            text_at(&scene, &mut fonts, label, TEXT_12, ink, None).is_some(),
+            "{label}"
+        );
+    }
+    assert!(text_at(&scene, &mut fonts, labels[5], TEXT_12, TEXT_PRIMARY, None).is_none());
+    let ask = text_at(
+        &scene,
+        &mut fonts,
+        "Ask Assistant: \"warm reverb\"",
+        TEXT_12,
+        TEXT_DISABLED,
+        None,
+    )
+    .unwrap();
+    assert!(ask.y > caps[4]);
+    for reason in [
+        "Open a project first.",
+        "Not available right now.",
+        "Select a track, clip, range or device to ask about.",
+    ] {
+        assert!(
+            text_at(&scene, &mut fonts, reason, TEXT_11, TEXT_MUTED, None).is_some(),
+            "{reason}"
+        );
+    }
+
+    rig.size = (1280, 720);
+    let (_, wide) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, list, &mut state));
+    assert_eq!(
+        solid(&wide, SURFACE_RAISED),
+        [Rect::new(280.0, 106.0, 720.0, 264.0)]
+    );
+}
+
+#[test]
+fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut fonts = TextSystem::bundled();
+    let view = ask(
+        AskQuestion::Browser("Find a warm reverb"),
+        AskUnavailable::NotConfigured,
+    );
+    let (_, scene) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, view, &mut state));
+    assert_eq!(
+        solid(&scene, SURFACE_RAISED),
+        [Rect::new(16.0, 106.0, 608.0, 268.0)]
+    );
+    for label in ["Scope", "Sends", "Never sends", "Service"] {
+        assert!(
+            text_at(
+                &scene,
+                &mut fonts,
+                label,
+                TEXT_12.medium(),
+                TEXT_SECONDARY,
+                None
+            )
+            .is_some(),
+            "{label}"
+        );
+    }
+    for button in ["Choose service…", "Send"] {
+        assert!(
+            text_at(
+                &scene,
+                &mut fonts,
+                button,
+                TEXT_12.medium(),
+                TEXT_DISABLED,
+                None
+            )
+            .is_some(),
+            "{button}"
+        );
+    }
+    for (label, style, color) in [
+        ("Find a warm reverb", TEXT_11, TEXT_PRIMARY),
+        ("Target: a new track", TEXT_12, TEXT_PRIMARY),
+        (
+            "Question · tempo 120 · built-in device and preset names",
+            TEXT_12,
+            TEXT_PRIMARY,
+        ),
+        ("Not configured", TEXT_12, TEXT_PRIMARY),
+        ("No assistant is set up yet.", TEXT_12, TEXT_MUTED),
+        ("Your own samples are never sent.", TEXT_11, TEXT_MUTED),
+        (
+            "Nothing leaves this device until you press Send.",
+            TEXT_12,
+            TEXT_SECONDARY,
+        ),
+    ] {
+        assert!(
+            text_at(&scene, &mut fonts, label, style, color, None).is_some(),
+            "{label}"
+        );
+    }
+    let never = "Audio · other tracks · project name · collaborator · file paths and file names · audio and MIDI hardware names";
+    let width = 476.0;
+    let wrapped = fonts.layout(never, TEXT_12, Some(width));
+    assert_eq!(wrapped.line_count(), 2);
+    assert!(text_at(
+        &scene,
+        &mut fonts,
+        never,
+        TEXT_12,
+        TEXT_PRIMARY,
+        Some(width)
+    )
+    .is_some());
+
+    for at in [Point::new(500.0, 286.0), Point::new(72.0, 334.0)] {
+        assert!(rig.ui.keeps_focus_at(at));
+        let reply = rig
+            .frame(&tap(at), |ui| {
+                ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+            })
+            .0;
+        assert_eq!(reply, CommandBarResponse::default());
+        assert!(rig.ui.wants_keyboard());
+    }
+    for (question, copy) in [
+        (
+            AskQuestion::Editable,
+            "Offline: Ask is unavailable. Local commands keep working.",
+        ),
+        (
+            AskQuestion::Browser("warm reverb"),
+            "Offline: Ask is unavailable. Search keeps working.",
+        ),
+    ] {
+        let (_, offline) = rig.frame(&[], |ui| {
+            ui.command_bar(
+                TRANSPORT_BOTTOM,
+                ask(question, AskUnavailable::Offline),
+                &mut state,
+            )
+        });
+        assert!(text_at(&offline, &mut fonts, copy, TEXT_12, TEXT_MUTED, None).is_some());
+    }
+}
+
+#[test]
+fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut below = TextField::new("keep this");
+    rig.ui.focus(UNDER);
+    let lists = CommandBarView::Commands(CommandListView {
+        suggestions: &[],
+        selected: None,
+        ask_unavailable: Some(AskUnavailable::NotConfigured),
+    });
+    let outside = Point::new(25.0, 60.0);
+    for view in [
+        lists,
+        ask(
+            AskQuestion::Browser("reverb"),
+            AskUnavailable::NotConfigured,
+        ),
+    ] {
+        let mut draw = |ui: &mut purloom_ui::Ui| {
+            let reply = ui.command_bar(TRANSPORT_BOTTOM, view, &mut state);
+            let base = ui.text_field(UNDER, WINDOW, &mut below);
+            (reply, base)
+        };
+        rig.frame(&[], &mut draw);
+        let mut events = tap(outside).to_vec();
+        events.extend([Event::Text("x".to_owned()), press(Key::Escape)]);
+        let ((reply, base), _) = rig.frame(&events, &mut draw);
+        assert!(reply.outside_pressed && reply.escape_pressed);
+        assert!(!base.changed && !base.focused && !base.cancelled);
+        assert!(!rig.ui.keyboard_free_at(events.len() - 1));
+        let ((reply, _), _) = rig.frame(&[press(Key::Tab)], &mut draw);
+        assert_eq!(reply.field.tab, view == lists);
+    }
+    assert_eq!(below.edit.text(), "keep this");
+}

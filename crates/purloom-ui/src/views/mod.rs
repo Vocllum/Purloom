@@ -66,4 +66,8 @@ pub use shell::{
     StartAction, StartView, StatusAction, StatusView, StripState, StripView, Tone, TransportAction,
     TransportState, TransportView,
 };
+pub use shell::{
+    AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+};
 pub use touch::{Pad, Stroke};
