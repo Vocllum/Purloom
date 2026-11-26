@@ -79,6 +79,7 @@ pub struct Ui {
     lost: Vec<(WidgetId, Button)>,
     loss_requested: bool,
     cancel_requested: bool,
+    dropped_capture: Option<(WidgetId, Button)>,
     hover: Option<WidgetId>,
     last_press: Option<LastPress>,
     clips: Vec<Rect>,
@@ -121,6 +122,7 @@ impl Ui {
             lost: Vec::new(),
             loss_requested: false,
             cancel_requested: false,
+            dropped_capture: None,
             hover: None,
             last_press: None,
             clips: Vec::new(),
@@ -193,6 +195,7 @@ impl Ui {
         } else {
             None
         };
+        self.dropped_capture = dropped;
         for (index, event) in applied.iter().enumerate() {
             self.applying = index;
             self.apply(event);
@@ -414,6 +417,10 @@ impl Ui {
 
     pub(crate) fn modifiers_at_frame_start(&self) -> Modifiers {
         self.frame_modifiers
+    }
+
+    pub(crate) fn capture_dropped_at_frame_start(&self, id: WidgetId, button: Button) -> bool {
+        self.dropped_capture == Some((id, button))
     }
 
     pub(crate) fn spend_space(&mut self) {
