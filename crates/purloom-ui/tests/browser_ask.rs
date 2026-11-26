@@ -163,9 +163,32 @@ fn a_held_browser_row_cannot_change_selection_after_the_command_bar_opens() {
         assert_eq!(browser.selected(), Some(1));
 
         browser.command_bar = None;
-        browser.draw(&[]);
         assert_eq!(browser.draw(&tap(at)).0 .0, [BrowserAction::Pick(0)]);
         assert_eq!(browser.selected(), Some(0));
+    }
+}
+
+#[test]
+fn an_insert_waits_for_the_second_release_when_the_presses_share_a_frame_boundary() {
+    let row = Point::new(412.0, 122.0);
+    let outside = Point::new(360.0, row.y);
+    for (release_at, expected) in [(row, Some(BrowserAction::Insert(0))), (outside, None)] {
+        let mut browser = Browser::new(None);
+        browser.rows = vec![audio("Kick.wav", false)];
+        browser.draw(&[]);
+
+        let [down, up] = tap(row);
+        assert!(browser.draw(&[down.clone()]).0 .0.is_empty());
+        assert_eq!(browser.draw(&[up, down]).0 .0, [BrowserAction::Pick(0)]);
+        assert!(browser.rig.ui.is_dragging());
+        assert_eq!(
+            browser
+                .draw(&[Event::PointerReleased { at: release_at }])
+                .0
+                 .0,
+            expected.into_iter().collect::<Vec<_>>()
+        );
+        assert!(!browser.rig.ui.is_dragging());
     }
 }
 

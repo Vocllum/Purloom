@@ -51,6 +51,19 @@ struct LastPress {
     button: Button,
 }
 
+#[derive(Clone, Copy)]
+struct PointerCapture {
+    id: WidgetId,
+    button: Button,
+    double_click: bool,
+}
+
+#[derive(Default)]
+struct PointerHit {
+    response: Interaction,
+    double_release: bool,
+}
+
 struct Layer {
     scene: Scene,
     regions: Vec<(WidgetId, Rect)>,
@@ -92,7 +105,7 @@ pub struct Ui {
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
     overtaken: Vec<WidgetId>,
-    active: Option<(WidgetId, Button)>,
+    active: Option<PointerCapture>,
     lost: Vec<(WidgetId, Button)>,
     loss_requested: bool,
     cancel_requested: bool,
@@ -110,7 +123,7 @@ pub struct Ui {
     building: Vec<(WidgetId, Rect)>,
     kept: Vec<WidgetId>,
     keepers: Vec<WidgetId>,
-    interactions: HashMap<(WidgetId, Button), Interaction>,
+    interactions: HashMap<(WidgetId, Button), PointerHit>,
     wheels: HashMap<WidgetId, Point>,
     wheel_gate: bool,
     animations: HashMap<(WidgetId, u8), f32>,
@@ -255,25 +268,28 @@ impl Ui {
             !self
                 .interactions
                 .get(press)
-                .is_some_and(|entry| entry.pressed)
+                .is_some_and(|hit| hit.response.pressed)
         }) {
             self.lost.push(press);
         }
         while let Some((id, button)) = self.lost.pop() {
             self.wheels.remove(&id);
-            let interaction = self.entry(id, button);
-            *interaction = Interaction {
-                pressed: interaction.pressed,
-                cancelled: true,
-                ..Interaction::default()
+            let hit = self.interactions.entry((id, button)).or_default();
+            *hit = PointerHit {
+                response: Interaction {
+                    pressed: hit.response.pressed,
+                    cancelled: true,
+                    ..Interaction::default()
+                },
+                ..PointerHit::default()
             };
         }
         self.hover = match self.active {
-            Some((id, _)) => Some(id),
+            Some(capture) => Some(capture.id),
             None => self.pointer.and_then(|at| self.topmost(at)),
         };
-        if let Some((id, button)) = self.active {
-            self.entry(id, button).active = true;
+        if let Some(capture) = self.active {
+            self.entry(capture.id, capture.button).active = true;
         }
     }
 
@@ -546,13 +562,19 @@ impl Ui {
         let mut interaction = self
             .interactions
             .get(&(id, button))
-            .copied()
+            .map(|hit| hit.response)
             .unwrap_or_default();
         interaction.hovered = self.hover == Some(id);
         interaction.wheel = wheel.y;
         interaction.wheel_x = wheel.x;
         interaction.modifiers = self.modifiers;
         interaction
+    }
+
+    pub(crate) fn double_click_released(&self, id: WidgetId) -> bool {
+        self.interactions
+            .get(&(id, Button::Primary))
+            .is_some_and(|hit| hit.double_release)
     }
 
     /// Starts at `target`, then moves toward it at one unit per `seconds` seconds.
@@ -569,17 +591,19 @@ impl Ui {
     }
 
     fn entry(&mut self, id: WidgetId, button: Button) -> &mut Interaction {
-        self.interactions.entry((id, button)).or_default()
+        &mut self.interactions.entry((id, button)).or_default().response
     }
 
     fn drop_capture(&mut self) -> Option<(WidgetId, Button)> {
         self.last_press = None;
-        self.active.take()
+        self.active
+            .take()
+            .map(|capture| (capture.id, capture.button))
     }
 
     fn abandon(&mut self) {
-        if let Some(press) = self.active.take() {
-            self.lost.push(press);
+        if let Some(capture) = self.active.take() {
+            self.lost.push((capture.id, capture.button));
             self.last_press = None;
         }
     }
@@ -627,9 +651,9 @@ impl Ui {
     }
 
     fn move_to(&mut self, at: Point) {
-        if let (Some((id, button)), Some(from)) = (self.active, self.pointer) {
+        if let (Some(capture), Some(from)) = (self.active, self.pointer) {
             let scale = if self.modifiers.shift { FINE_DRAG } else { 1.0 };
-            let drag = &mut self.entry(id, button).drag;
+            let drag = &mut self.entry(capture.id, capture.button).drag;
             drag.x += (at.x - from.x) * scale;
             drag.y += (at.y - from.y) * scale;
         }
@@ -641,7 +665,7 @@ impl Ui {
         self.overtaken.extend(
             self.interactions
                 .iter()
-                .filter(|((id, _), hit)| hit.pressed && Some(*id) != target)
+                .filter(|((id, _), hit)| hit.response.pressed && Some(*id) != target)
                 .map(|((id, _), _)| *id),
         );
     }
@@ -649,7 +673,7 @@ impl Ui {
     fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.move_to(at);
-        if self.active.is_some_and(|(_, held)| held != button) {
+        if self.active.is_some_and(|capture| capture.button != button) {
             return;
         }
         self.abandon();
@@ -677,7 +701,11 @@ impl Ui {
             button,
         });
         if let Some(id) = target {
-            self.active = Some((id, button));
+            self.active = Some(PointerCapture {
+                id,
+                button,
+                double_click: repeated,
+            });
             let interaction = self.entry(id, button);
             interaction.pressed = true;
             interaction.double_clicked = repeated;
@@ -686,19 +714,25 @@ impl Ui {
 
     fn release(&mut self, button: Button, at: Point) {
         self.move_to(at);
-        if let Some((id, held)) = self.active.filter(|(_, held)| *held == button) {
+        if let Some(capture) = self.active.filter(|capture| capture.button == button) {
             self.active = None;
-            let inside = self.region(id).is_some_and(|rect| rect.contains(at));
-            let interaction = self.entry(id, held);
-            interaction.released = true;
-            interaction.clicked = inside;
+            let inside = self
+                .region(capture.id)
+                .is_some_and(|rect| rect.contains(at));
+            let hit = self.interactions.entry((capture.id, button)).or_default();
+            hit.response.released = true;
+            hit.response.clicked = inside;
+            hit.double_release = inside && capture.double_click;
         }
     }
 
     fn scroll(&mut self, at: Point, lines: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.pointer = Some(at);
-        let target = self.active.map(|(id, _)| id).or_else(|| self.topmost(at));
+        let target = self
+            .active
+            .map(|capture| capture.id)
+            .or_else(|| self.topmost(at));
         if let Some(id) = target {
             let wheel = self.wheels.entry(id).or_default();
             wheel.x += lines.x;
