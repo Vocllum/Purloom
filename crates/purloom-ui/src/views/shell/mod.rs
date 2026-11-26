@@ -24,6 +24,7 @@ use crate::views::{
 use crate::{Align, Ui};
 
 pub use ask::{AskQuestion, AskUnavailable, AskView};
+pub use browser::BrowserAsk;
 pub use browser::{
     browser_preview_rect, BrowserAction, BrowserRow, BrowserState, BrowserView, PreviewButton,
     PreviewMark, RowKind,

@@ -669,6 +669,32 @@ fn set_signature(text: &str, project_generation: u64) -> TransportAction {
 }
 
 #[test]
+fn tempo_and_signature_keep_their_drafts_when_tab_is_pressed() {
+    let mut window = Window::new(Frame::working());
+    replace_tempo(&mut window, "137");
+    let focused = window.rig.ui.focused();
+    assert!(focused.is_some());
+    assert!(Window::transport_actions(&window.key(Key::Tab)).is_empty());
+    assert_eq!(window.rig.ui.focused(), focused);
+    assert_eq!(window.state.transport.tempo.edit.text(), "137");
+    assert_eq!(
+        Window::transport_actions(&window.key(Key::Enter)),
+        [set_tempo("137", GENERATION)]
+    );
+
+    replace_signature(&mut window, "7/8");
+    let focused = window.rig.ui.focused();
+    assert!(focused.is_some());
+    assert!(Window::transport_actions(&window.key(Key::Tab)).is_empty());
+    assert_eq!(window.rig.ui.focused(), focused);
+    assert_eq!(window.state.transport.signature.edit.text(), "7/8");
+    assert_eq!(
+        Window::transport_actions(&window.key(Key::Enter)),
+        [set_signature("7/8", GENERATION)]
+    );
+}
+
+#[test]
 fn the_signature_field_confirms_with_enter_cancels_with_escape_and_commits_when_left() {
     let mut window = Window::new(Frame::working());
     replace_signature(&mut window, "3/4");

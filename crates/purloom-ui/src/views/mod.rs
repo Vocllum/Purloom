@@ -57,6 +57,7 @@ pub use notes::{
     key_name, notes_layout, NoteAction, NoteLook, NotesLayout, NotesOutput, NotesState, NotesView,
     KEY_COUNT, KEY_ROW,
 };
+pub use shell::BrowserAsk;
 pub use shell::{
     browser_preview_rect, dock_body, shell_layout, shell_layout_for, AudioChip, BrowserAction,
     BrowserRow, BrowserState, BrowserView, DetailTab, DockAction, DockBody, DockView, InputView,
