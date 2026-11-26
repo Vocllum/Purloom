@@ -4,10 +4,18 @@ use purloom_ui::{frame_chunks, Event, Ui};
 
 use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
-use crate::workbench::{locate, Workbench, WorkbenchError};
+use crate::workbench::{
+    locate, opening_key_can_type, opening_pointer_event, Workbench, WorkbenchError,
+};
 use crate::{apply_chain_action, sample_chain};
 
 const MAX_CHUNKS: usize = 16;
+
+#[derive(Default)]
+struct FrameInput {
+    stale_ime: bool,
+    opening_command_bar: bool,
+}
 
 pub enum Content {
     DeviceChain(Box<DeviceChainView>),
@@ -82,6 +90,44 @@ impl Content {
         }
     }
 
+    fn command_bar_key(&self, event: &Event) -> bool {
+        matches!(self, Self::Workbench(workbench) if workbench.is_command_bar_shortcut(event))
+    }
+
+    fn paint_frame(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        size: (u32, u32),
+        now: f64,
+        events: &[Event],
+        input: &mut FrameInput,
+    ) -> (Scene, bool) {
+        if let Self::Workbench(workbench) = self {
+            if let Some(opening) = workbench.prepare_input_frame(ui, area) {
+                input.stale_ime = true;
+                input.opening_command_bar |= opening;
+            }
+        }
+        let filtered;
+        let events: &[Event] = if input.stale_ime {
+            filtered = events
+                .iter()
+                .filter(|event| {
+                    !matches!(event, Event::Ime(_))
+                        && !(input.opening_command_bar && opening_pointer_event(event))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            &filtered
+        } else {
+            events
+        };
+        ui.begin_frame(size.0, size.1, now, events);
+        let changed = self.paint(ui, area, events);
+        (ui.end_frame(), changed)
+    }
+
     pub fn frame(
         &mut self,
         ui: &mut Ui,
@@ -109,22 +155,44 @@ impl Content {
         if let Self::Workbench(workbench) = self {
             workbench.keep_backlog(rest.to_vec());
         }
-        let (last, earlier) = chunks
-            .split_last()
-            .map_or((&[][..], &[][..]), |(last, earlier)| (*last, earlier));
-        for chunk in earlier {
-            ui.begin_frame(size.0, size.1, now, chunk);
-            self.paint(ui, area, chunk);
-            let _ = ui.end_frame();
+        let mut input = FrameInput::default();
+        let mut paired_text = false;
+        let mut frame = None;
+        for mut chunk in chunks {
+            if std::mem::take(&mut paired_text) && matches!(chunk.first(), Some(Event::Text(_))) {
+                chunk = &chunk[1..];
+            }
+            if let Some((key, prefix)) = chunk
+                .split_last()
+                .filter(|(key, _)| self.command_bar_key(key))
+            {
+                let closing =
+                    matches!(self, Self::Workbench(workbench) if workbench.command_bar_closing());
+                if !prefix.is_empty() || closing {
+                    let _ = self.paint_frame(ui, area, size, now, prefix, &mut input);
+                    chunk = std::slice::from_ref(key);
+                }
+                if self.command_bar_key(key) {
+                    if let Self::Workbench(workbench) = self {
+                        workbench.open_command_bar();
+                    }
+                    paired_text = opening_key_can_type(key);
+                    frame = None;
+                    continue;
+                }
+            }
+            frame = Some(self.paint_frame(ui, area, size, now, chunk, &mut input));
         }
-        ui.begin_frame(size.0, size.1, now, last);
-        let changed = self.paint(ui, area, last);
-        let drawn = ui.end_frame();
+        if paired_text {
+            if let Self::Workbench(workbench) = self {
+                workbench.consume_command_bar_text();
+            }
+        }
+        let (drawn, changed) =
+            frame.unwrap_or_else(|| self.paint_frame(ui, area, size, now, &[], &mut input));
         if !changed {
             return drawn;
         }
-        ui.begin_frame(size.0, size.1, now, &[]);
-        self.paint(ui, area, &[]);
-        ui.end_frame()
+        self.paint_frame(ui, area, size, now, &[], &mut input).0
     }
 }
