@@ -60,10 +60,18 @@ struct Layer {
 #[derive(Default)]
 struct ModalInput {
     pending: bool,
-    active: bool,
-    drawing: bool,
+    scope: ModalScope,
     shown: Range<usize>,
     building: Range<usize>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ModalScope {
+    #[default]
+    Base,
+    Reserved,
+    Drawing,
+    Ended,
 }
 
 /// Resolves input against the previous frame's hit regions.
@@ -196,18 +204,33 @@ impl Ui {
         self.events
             .extend(events.iter().skip(skip).cloned().chain(requested));
         self.frame_modifiers = self.modifiers;
-        let applied = std::mem::take(&mut self.events);
+        let mut applied = std::mem::take(&mut self.events);
         self.handoff = None;
+        let previous_scope = self.modal_input.scope;
         let was_modal = !self.modal_input.shown.is_empty();
-        self.modal_input.active = std::mem::take(&mut self.modal_input.pending);
-        let opening = self.modal_input.active && !was_modal;
+        let modal = std::mem::take(&mut self.modal_input.pending);
+        self.modal_input.scope = if modal {
+            ModalScope::Reserved
+        } else {
+            ModalScope::Base
+        };
+        let opening = modal && !was_modal;
         if opening {
             self.focus = None;
-        } else if was_modal && !self.modal_input.active {
-            self.shown
-                .drain(std::mem::take(&mut self.modal_input.shown));
+        } else if was_modal && !modal {
+            let shown = std::mem::take(&mut self.modal_input.shown);
+            if self.shown[shown.clone()]
+                .iter()
+                .any(|(id, _)| self.focus == Some(*id))
+            {
+                self.focus = None;
+            }
+            self.shown.drain(shown);
         }
-        let dropped = if self.cancel_requested || self.modal_input.active != was_modal {
+        if !modal && previous_scope == ModalScope::Ended {
+            applied.retain(|event| !matches!(event, Event::Ime(_)));
+        }
+        let dropped = if std::mem::take(&mut self.cancel_requested) || modal != was_modal {
             self.drop_capture()
         } else {
             None
@@ -261,6 +284,14 @@ impl Ui {
         }
         self.close_clips();
         let modal = std::mem::take(&mut self.modal_input.building);
+        if self.modal_input.scope == ModalScope::Reserved {
+            if modal.is_empty() {
+                let _ = self.drop_capture();
+                self.focus = None;
+                self.hover = None;
+            }
+            self.modal_input.scope = ModalScope::Ended;
+        }
         let base = self.building.len();
         self.modal_input.shown = (base + modal.start)..(base + modal.end);
         self.building.append(&mut self.parked.regions);
@@ -308,15 +339,17 @@ impl Ui {
             .sum()
     }
 
-    /// Takes the focus now, also for widgets drawn later in this frame, unless a later press of the frame overtook the press of `id`.
+    /// Takes focus for this scope unless a later press of the frame overtook the press of `id`.
     pub fn focus(&mut self, id: WidgetId) {
-        if !self.overtaken.contains(&id) {
+        if self.modal_input.scope != ModalScope::Reserved && !self.overtaken.contains(&id) {
             self.focus = Some(id);
         }
     }
 
     pub fn blur(&mut self) {
-        self.blurred |= self.focus.take().is_some();
+        if self.modal_input.scope != ModalScope::Reserved {
+            self.blurred |= self.focus.take().is_some();
+        }
     }
 
     pub fn focused(&self) -> Option<WidgetId> {
@@ -422,20 +455,23 @@ impl Ui {
     }
 
     pub(crate) fn begin_modal_overlay(&mut self) {
-        debug_assert!(self.modal_input.active && !self.modal_input.drawing);
+        debug_assert!(self.modal_input.scope == ModalScope::Reserved);
         self.begin_overlay();
-        self.modal_input.drawing = true;
+        self.modal_input.scope = ModalScope::Drawing;
         self.modal_input.building.start = self.building.len();
     }
 
     pub(crate) fn end_modal_overlay(&mut self) {
         self.modal_input.building.end = self.building.len();
-        self.modal_input.drawing = false;
+        self.modal_input.scope = ModalScope::Reserved;
         self.end_overlay();
     }
 
     fn modal_blocks_input(&self) -> bool {
-        self.modal_input.active && !self.modal_input.drawing
+        matches!(
+            self.modal_input.scope,
+            ModalScope::Reserved | ModalScope::Ended
+        )
     }
 
     /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.
@@ -485,7 +521,9 @@ impl Ui {
     }
 
     pub(crate) fn request_ime(&mut self, request: ImeRequest) {
-        self.ime = Some(request);
+        if self.has_focus(request.field) && self.modal_input.scope != ModalScope::Reserved {
+            self.ime = Some(request);
+        }
     }
 
     pub fn clipboard(&self) -> Option<&str> {
@@ -535,7 +573,6 @@ impl Ui {
     }
 
     fn drop_capture(&mut self) -> Option<(WidgetId, Button)> {
-        self.cancel_requested = false;
         self.last_press = None;
         self.active.take()
     }
@@ -582,7 +619,7 @@ impl Ui {
     }
 
     fn input_regions(&self) -> &[(WidgetId, Rect)] {
-        if self.modal_input.active {
+        if self.modal_input.scope != ModalScope::Base {
             &self.shown[self.modal_input.shown.clone()]
         } else {
             &self.shown

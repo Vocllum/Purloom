@@ -80,7 +80,7 @@ fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
 }
 
 impl Ui {
-    /// Before each modal `begin_frame`, reserve input for `command_bar` after consuming its opening shortcut.
+    /// Before each modal `begin_frame`, reserve input after consuming the opening shortcut and its paired text.
     pub fn prepare_command_bar_frame(&mut self) {
         self.prepare_modal_frame();
     }

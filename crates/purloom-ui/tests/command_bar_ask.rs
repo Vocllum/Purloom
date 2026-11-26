@@ -13,7 +13,7 @@ use purloom_ui::views::{
     CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
 };
 use purloom_ui::{
-    ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
+    Button, ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
 };
 
 const MIN_WINDOW: (u32, u32) = (640, 400);
@@ -451,10 +451,93 @@ fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input
         bar_frame(&mut rig, &[up], |ui| draw(ui, Some(&mut state)));
         assert!(!rig.ui.is_dragging());
 
-        rig.frame(&[], |ui| draw(ui, None));
         let ((_, base), _) = rig.frame(&tap(button.center()), |ui| draw(ui, None));
         assert!(base.clicked);
+        assert!(rig.ui.keyboard_free_at(0));
     }
+}
+
+#[test]
+fn a_base_field_cannot_reclaim_modal_focus_or_ime() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut rename = TextField::default();
+    let mut state = CommandBarState::default();
+    rig.ui.focus(UNDER);
+    rig.frame(&[], |ui| ui.text_field(UNDER, WINDOW, &mut rename));
+
+    bar_frame(&mut rig, &[], |ui| {
+        let bar = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        assert!(bar.field.focused);
+        let ime = ui.ime_request().unwrap();
+        assert_ne!(ime.field, UNDER);
+        if !ui.has_focus(UNDER) && rename.edit.text().is_empty() {
+            rename.edit.set_text("Track");
+            rename.edit.select_all();
+            ui.focus(UNDER);
+        }
+        let reply = ui.text_field(UNDER, WINDOW, &mut rename);
+        assert!(!reply.focused && !ui.has_focus(UNDER));
+        ui.blur();
+        assert_eq!(ui.focused(), Some(ime.field));
+        assert_eq!(ui.ime_request(), Some(ime));
+    });
+
+    rig.ui.focus(UNDER);
+    let events = [
+        Event::Ime(ImeEvent::Commit("old modal IME".to_owned())),
+        Event::Text("resumed".to_owned()),
+    ];
+    let (reply, _) = rig.frame(&events, |ui| ui.text_field(UNDER, WINDOW, &mut rename));
+    assert!(reply.focused && reply.changed);
+    assert_eq!(rename.edit.text(), "resumed");
+    assert_eq!(rig.ui.ime_request().unwrap().field, UNDER);
+}
+
+#[test]
+fn a_reserved_frame_that_skips_the_bar_releases_its_capture() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let query = Point::new(38.0, 132.0);
+    let draw_base = |ui: &mut Ui| ui.interact_button(UNDER, WINDOW, Button::Secondary);
+    bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        draw_base(ui);
+    });
+    let [down, _] = tap(query);
+    bar_frame(&mut rig, &[down], |ui| {
+        assert!(ui.is_dragging());
+        assert!(!draw_base(ui).active);
+    });
+    assert!(!rig.ui.is_dragging() && !rig.ui.needs_frame());
+    assert_eq!(rig.ui.focused(), None);
+    assert_eq!(rig.ui.ime_request(), None);
+
+    let events = [
+        Event::Wheel {
+            at: query,
+            dx: 0.0,
+            dy: 3.0,
+            modifiers: Modifiers::default(),
+        },
+        Event::ButtonPressed {
+            button: Button::Secondary,
+            at: query,
+            modifiers: Modifiers::default(),
+        },
+        Event::ButtonReleased {
+            button: Button::Secondary,
+            at: query,
+        },
+    ];
+    let (base, _) = rig.frame(&events, draw_base);
+    assert!(base.clicked);
+    assert_eq!(base.wheel, 3.0);
+
+    let (reopened, _) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state)
+    });
+    assert!(reopened.field.focused);
+    assert!(rig.ui.ime_request().is_some());
 }
 
 #[test]
@@ -565,4 +648,30 @@ fn an_ime_commit_belongs_to_its_old_field_until_the_modal_ime_owner_is_ready() {
     assert!(continued.field.changed && continued.field.tab);
     assert_eq!(state.query.edit.text(), "reverb 新");
     assert_eq!(below.edit.text(), "Draft: 日本");
+}
+
+#[test]
+fn a_printable_opening_key_consumes_only_its_own_paired_text() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::default();
+    let mut state = CommandBarState::default();
+    let native_batch = [
+        Event::Text("prefix".to_owned()),
+        press(Key::K),
+        Event::Text("k".to_owned()),
+        Event::Text("k".to_owned()),
+    ];
+    let (prefix, opening_key_and_suffix) = native_batch.split_at(1);
+    let (_, suffix) = opening_key_and_suffix.split_at(2);
+    rig.ui.focus(UNDER);
+    rig.frame(prefix, |ui| ui.text_field(UNDER, WINDOW, &mut below));
+    let (opened, _) = bar_frame(&mut rig, suffix, |ui| {
+        let bar = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        let field = ui.text_field(UNDER, WINDOW, &mut below);
+        assert!(!field.changed && !field.focused);
+        bar
+    });
+    assert!(opened.field.changed);
+    assert_eq!(below.edit.text(), "prefix");
+    assert_eq!(state.query.edit.text(), "k");
 }
