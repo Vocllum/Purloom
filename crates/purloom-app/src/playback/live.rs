@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
-use purloom_engine::{Clock, EngineError, Preference, MAX_PLAN_FRAMES};
+use purloom_engine::{Clock, EngineError, Preference, PreviewStream, MAX_PLAN_FRAMES};
 
 use super::route::{route, settle, Routed};
 use super::source::{live_compile, live_position, publish, Published};
@@ -583,6 +583,18 @@ impl PlaybackPort for LivePlayback {
     ) -> Result<(), String> {
         match self.session.as_mut() {
             Some(session) => session.preview_start(request, output, pcm),
+            None => Err(NO_OUTPUT.to_owned()),
+        }
+    }
+
+    fn preview_start_stream(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        stream: PreviewStream,
+    ) -> Result<(), String> {
+        match self.session.as_mut() {
+            Some(session) => session.preview_start_stream(request, output, stream),
             None => Err(NO_OUTPUT.to_owned()),
         }
     }

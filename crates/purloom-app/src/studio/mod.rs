@@ -62,6 +62,7 @@ pub struct Services {
     pub playback: Option<PlaybackFactory>,
     pub input: Option<InputFactory>,
     pub preview: Option<PreviewLoad>,
+    pub preview_budget_bytes: u64,
 }
 
 impl Services {
@@ -71,6 +72,7 @@ impl Services {
             playback: None,
             input: None,
             preview: None,
+            preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
         }
     }
 
@@ -84,6 +86,7 @@ impl Services {
                 None
             },
             preview: None,
+            preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
         }
     }
 }
@@ -121,7 +124,11 @@ impl Studio {
         (folder, lifecycle): (Option<PathBuf>, Lifecycle),
         services: Services,
     ) -> Self {
-        let preview = preview::Preview::new(Arc::clone(&services.wake), services.preview);
+        let preview = preview::Preview::new(
+            Arc::clone(&services.wake),
+            services.preview,
+            services.preview_budget_bytes,
+        );
         let mut studio = Self {
             project,
             history: History::new(),

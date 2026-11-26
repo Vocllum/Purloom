@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
+use purloom_engine::PreviewStream;
 pub use purloom_engine::{
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, PreviewPhase,
 };
@@ -128,6 +129,14 @@ pub trait PlaybackPort {
         _request: u64,
         _output: PreviewOutput,
         _pcm: Arc<Pcm>,
+    ) -> Result<(), String> {
+        Err(PREVIEW_UNSUPPORTED.to_owned())
+    }
+    fn preview_start_stream(
+        &mut self,
+        _request: u64,
+        _output: PreviewOutput,
+        _stream: PreviewStream,
     ) -> Result<(), String> {
         Err(PREVIEW_UNSUPPORTED.to_owned())
     }

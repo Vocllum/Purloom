@@ -4,9 +4,10 @@ mod studio_e2e_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use lifecycle_support::Temp;
@@ -41,6 +42,15 @@ fn with_device(
     load: Option<PreviewLoad>,
     playback: impl FnOnce(&Devices) -> Option<PlaybackFactory>,
 ) -> Session {
+    with_services(name, load, playback, |_| {})
+}
+
+fn with_services(
+    name: &str,
+    load: Option<PreviewLoad>,
+    playback: impl FnOnce(&Devices) -> Option<PlaybackFactory>,
+    configure: impl FnOnce(&mut Services),
+) -> Session {
     let temp = Temp::new(name);
     let devices = Devices::default();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -51,6 +61,7 @@ fn with_device(
     });
     services.playback = playback(&devices);
     services.preview = load;
+    configure(&mut services);
     Session {
         studio: Studio::empty(services),
         devices,
@@ -94,6 +105,29 @@ fn gain_song(name: &str, files: &[(&str, usize)]) -> Session {
             Default::default(),
         ))
     });
+    song_in(session, files)
+}
+
+fn stream_song(
+    name: &str,
+    files: &[(&str, usize)],
+    configure: impl FnOnce(&mut Services),
+) -> Session {
+    let session = with_services(
+        name,
+        None,
+        |devices| {
+            Some(ready_together::recording_port(
+                devices,
+                Default::default(),
+                Default::default(),
+            ))
+        },
+        |services| {
+            services.preview_budget_bytes = 16 << 10;
+            configure(services);
+        },
+    );
     song_in(session, files)
 }
 
@@ -247,6 +281,184 @@ fn a_project_sample_previews_through_the_open_device_and_changes_nothing() {
 
     before.assert_unchanged(&session);
     assert!(notices(&session.events()).is_empty());
+}
+
+fn reroute_to(session: &mut Session, rate: u32) {
+    let device = session.device();
+    device.sim.set_rate(rate);
+    device.sim.emit(BackendEvent::Rerouted);
+    session.until_audio("the new output runs", |status| {
+        status.state == PlaybackState::Running && status.rate == Some(rate)
+    });
+}
+
+#[test]
+fn a_wav_over_the_budget_matches_the_whole_file_path_at_both_output_rates() {
+    let files = [("sample.wav", 9_600)];
+    let mut whole = gain_song("preview-whole-reference", &files);
+    let mut streaming = stream_song("preview-stream-comparison", &files, |_| {});
+    let whole_asset = asset(&whole, "sample.wav");
+    let streamed_asset = asset(&streaming, "sample.wav");
+    for rate in [RATE, 44_100] {
+        if rate != RATE {
+            reroute_to(&mut whole, rate);
+            reroute_to(&mut streaming, rate);
+        }
+        play(&mut whole, whole_asset);
+        play(&mut streaming, streamed_asset);
+        let reference = whole.device().render(10_000);
+        let result = streaming.device().render(10_000);
+        assert_eq!(reference.len(), result.len());
+        assert!(!silent(&result));
+        for (index, (expected, actual)) in reference.iter().zip(&result).enumerate() {
+            if rate == RATE {
+                assert_eq!(expected.to_bits(), actual.to_bits(), "sample {index}");
+            } else {
+                assert!((*expected - *actual).abs() <= 1.0e-6_f32, "sample {index}");
+            }
+        }
+        for session in [&mut whole, &mut streaming] {
+            session.until("the file ends", |studio| studio.preview().is_none());
+            assert!(quiet_about_previews(&session.events()));
+        }
+    }
+}
+
+#[test]
+fn stopping_a_pending_stream_drops_its_late_result_and_starts_the_replacement() {
+    let mut session = stream_song(
+        "preview-stream-stop-loading",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        |_| {},
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    session.studio.preview_asset(old);
+    assert_eq!(session.studio.preview(), Some((old, PreviewState::Loading)));
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * RAMP].to_bits(), expected.samples[RAMP].to_bits());
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_stream_starts_before_the_end_of_the_file_and_stop_releases_the_reader() {
+    let mut session = stream_song(
+        "preview-stream-stop-playing",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        |_| {},
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    play(&mut session, old);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+    let progress = session.studio.preview_progress().unwrap();
+    assert_eq!(progress.played_frames, 1_000);
+    assert_eq!(progress.total_frames, 144_000);
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&device.render(2_000)[2 * RAMP..]));
+    play(&mut session, next);
+    assert!(!silent(&device.render(1_000)));
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn moving_the_playing_file_releases_the_stream_and_reports_it_missing() {
+    let mut session = stream_song("preview-stream-missing", &[("long.wav", 144_000)], |_| {});
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    session.until("the missing stream stops", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&"Preview stopped: the audio file is no longer available."));
+    assert!(silent(&device.render(2_000)[2 * RAMP..]));
+}
+
+#[test]
+fn a_reader_held_after_the_prebuffer_reports_an_underrun() {
+    let pause = Arc::new(AtomicBool::new(false));
+    let (resume, paused) = mpsc::channel::<()>();
+    let paused = Mutex::new(paused);
+    let hold = Arc::clone(&pause);
+    let mut session = stream_song(
+        "preview-stream-underrun",
+        &[("long.wav", 144_000)],
+        |services| {
+            let wake = Arc::clone(&services.wake);
+            services.wake = Arc::new(move || {
+                if thread::current().name() == Some("purloom-preview")
+                    && hold.swap(false, Ordering::AcqRel)
+                {
+                    let _ = paused.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                }
+                wake();
+            });
+        },
+    );
+    let long = asset(&session, "long.wav");
+    pause.store(true, Ordering::Release);
+    play(&mut session, long);
+    let heard = session.device().render(24_000);
+    assert!(!silent(&heard[..2 * 12_000]));
+    assert!(silent(&heard[2 * 16_384..]));
+    resume.send(()).unwrap();
+    session.until("the starved stream stops", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events)
+        .contains(&"Preview stopped: the audio file could not be read fast enough."));
+}
+
+#[test]
+fn a_stream_is_cancelled_on_reroute_and_restart_and_the_next_start_keeps_its_gain() {
+    let mut session = stream_song("preview-stream-rate", &[("long.wav", 144_000)], |_| {});
+    let long = asset(&session, "long.wav");
+    session
+        .studio
+        .adjust_preview_volume(PreviewVolumeAction::SetDb(-12.0));
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+
+    let rate = 44_100;
+    reroute_to(&mut session, rate);
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&device.render(1_000)));
+    play(&mut session, long);
+    let pcm = AssetStore::new(
+        session.studio.folder().unwrap().to_path_buf(),
+        DEFAULT_BUDGET_BYTES,
+    )
+    .ensure(&session.studio.project().assets()[&long], rate)
+    .unwrap();
+    let gain = 10.0_f32.powf(-12.0 / 20.0);
+    let heard = device.render(1_000);
+    assert_eq!(heard[2 * RAMP], pcm.samples[RAMP] * gain);
+
+    session.studio.restart_audio();
+    assert_eq!(session.studio.preview(), None);
+    device.advance(SECOND);
+    session.until_audio("the restarted output runs", |status| {
+        status.state == PlaybackState::Running && !status.compiling
+    });
+    assert!(silent(&device.render(1_000)));
+    play(&mut session, long);
+    assert_eq!(device.render(1_000)[2 * RAMP], pcm.samples[RAMP] * gain);
 }
 
 #[test]
@@ -1028,6 +1240,7 @@ mod ready_together {
         PlaybackPort, PlaybackStatus, PreviewOutput, PreviewPhase,
     };
     use purloom_core::{ChangeSet, LoopRange};
+    use purloom_engine::PreviewStream;
 
     use super::*;
 
@@ -1126,6 +1339,18 @@ mod ready_together {
         ) -> Result<(), String> {
             self.starts.borrow_mut().push(request);
             self.inner.preview_start(request, output, pcm)
+        }
+
+        fn preview_start_stream(
+            &mut self,
+            request: u64,
+            output: PreviewOutput,
+            stream: PreviewStream,
+        ) -> Result<(), String> {
+            self.starts.borrow_mut().push(request);
+            self.live
+                .borrow_mut()
+                .preview_start_stream(request, output, stream)
         }
 
         fn preview_stop(&mut self, request: u64) {
