@@ -98,7 +98,7 @@ fn volume_edits_keep_unknown_settings_and_leave_shortcuts_alone() {
 fn invalid_numbers_use_defaults_and_invalid_saves_preserve_the_previous_file() {
     let scratch = Scratch::new("preferences-range");
     let path = scratch.path().join("preferences.json");
-    for number in ["-49", "1.0", "1e999", "-inf", "NaN"] {
+    for number in ["-48.0000011", "0.0000011", "1e999", "-inf", "NaN"] {
         let input = format!(r#"{{"version":1,"preview_volume":{{"db":{number},"off":false}}}}"#);
         write_fixture(&path, input.as_bytes());
         let (preferences, notices) = Preferences::load(&path);
@@ -141,6 +141,9 @@ fn the_size_limit_applies_to_input_and_output() {
 
 #[test]
 fn first_save_archives_corrupt_and_newer_files_once() {
+    let mut oversized = br#"{"version":1}"#.to_vec();
+    oversized.resize(64 * 1024 + 1, b' ');
+    assert!(serde_json::from_slice::<Value>(&oversized).is_ok());
     for (source, notice) in [
         (
             b"this is not JSON".to_vec(),
@@ -150,10 +153,7 @@ fn first_save_archives_corrupt_and_newer_files_once() {
             br#"{"version":1,"preview_volume":{ "#.to_vec(),
             "Preferences are invalid. Using defaults.",
         ),
-        (
-            vec![b' '; 64 * 1024 + 1],
-            "Preferences are invalid. Using defaults.",
-        ),
+        (oversized, "Preferences are invalid. Using defaults."),
         (
             br#"{"version":2,"preview_volume":[-12]}"#.to_vec(),
             "Preferences are from a newer version. Using defaults.",
@@ -180,22 +180,55 @@ fn first_save_archives_corrupt_and_newer_files_once() {
 }
 
 #[test]
-fn an_existing_backup_and_the_current_unusable_file_are_both_preserved() {
+fn identical_backups_are_reused_and_distinct_originals_get_the_next_slot() {
     let scratch = Scratch::new("preferences-backup-collision");
     let path = scratch.path().join("preferences.json");
     let backup = scratch.path().join("preferences.json.bad");
-    let previous_backup = b"previous backup";
+    let next_backup = scratch.path().join("preferences.json.bad.1");
+    let previous_backup = b"broken";
+    let distinct = b"damage";
     write_fixture(&backup, previous_backup);
-    for source in [b"broken".as_slice(), br#"{"version":2,"future":true}"#] {
-        fs::write(&path, source).unwrap();
-        assert_eq!(
-            Preferences::default().save(&path).unwrap_err(),
-            "Could not save preferences. Move preferences.json.bad and try again."
-        );
-        assert_eq!(fs::read(&path).unwrap(), source);
+    let preferences = Preferences::default();
+    fs::write(&path, previous_backup).unwrap();
+    preferences.save(&path).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), previous_backup.as_slice());
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+
+    for _ in 0..2 {
+        fs::write(&path, distinct).unwrap();
+        preferences.save(&path).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), previous_backup.as_slice());
-        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
+        assert_eq!(fs::read(&next_backup).unwrap(), distinct.as_slice());
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 3);
     }
+    assert_eq!(Preferences::load(&path), (preferences, Vec::new()));
+}
+
+#[test]
+fn ten_occupied_backup_slots_leave_the_original_in_place() {
+    let scratch = Scratch::new("preferences-backups-full");
+    let path = scratch.path().join("preferences.json");
+    let source = br#"{"version":2,"future":true}"#;
+    write_fixture(&path, source);
+    let backups: Vec<_> = std::iter::once(scratch.path().join("preferences.json.bad"))
+        .chain((1..10).map(|slot| scratch.path().join(format!("preferences.json.bad.{slot}"))))
+        .collect();
+    for (index, backup) in backups.iter().enumerate() {
+        fs::write(backup, format!("previous backup {index}")).unwrap();
+    }
+
+    assert_eq!(
+        Preferences::default().save(&path).unwrap_err(),
+        "Could not save preferences. All ten backup names are in use."
+    );
+    assert_eq!(fs::read(&path).unwrap(), source.as_slice());
+    for (index, backup) in backups.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(backup).unwrap(),
+            format!("previous backup {index}")
+        );
+    }
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 11);
 }
 
 #[test]
@@ -212,6 +245,48 @@ fn an_unreadable_target_returns_notices_and_is_left_in_place() {
     );
     assert!(path.is_dir());
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_saves_use_private_defaults_and_preserve_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const CHILD: &str = "PURLOOM_TEST_PREFERENCES_UMASK_022";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                "umask 022 && exec \"$1\" --exact \"$2\"",
+                "preferences-test",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg("unix_saves_use_private_defaults_and_preserve_existing_permissions")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let scratch = Scratch::new("preferences-mode");
+    let path = scratch.path().join("preferences.json");
+    let mut preferences = Preferences::default();
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    preferences.save(&path).unwrap();
+    assert_eq!(mode(), 0o600);
+    for (expected, db) in [(0o600, -12.0), (0o640, -24.0)] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(expected)).unwrap();
+        preferences.preview_volume = PreviewVolumePreference::Db(db);
+        preferences.save(&path).unwrap();
+        assert_eq!(mode(), expected);
+    }
 }
 
 #[cfg(unix)]
