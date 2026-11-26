@@ -200,17 +200,25 @@ fn assert_denied(grant: &mut Grant, operation: Operation, reason: GrantDenial) -
     receipt
 }
 
+fn intent(grant: &Grant, permit: &OperationPermit) -> Result<AuditIntent, GrantDenial> {
+    grant.record_audit_intent(permit, |_| true)
+}
+
+fn approval(grant: &Grant, permit: &OperationPermit) -> Result<Approval, GrantDenial> {
+    grant.accept(permit, permit.confirmation())
+}
+
 fn audited(grant: &Grant, permit: &OperationPermit) -> CommitContext {
     CommitContext {
         revision: 10,
-        audit_intent: Some(grant.record_audit_intent(permit, |_| true).unwrap()),
+        audit_intent: Some(intent(grant, permit).unwrap()),
         approval: None,
     }
 }
 
-fn accepted(grant: &Grant, permit: &OperationPermit, confirmation: Confirmation) -> CommitContext {
+fn accepted(grant: &Grant, permit: &OperationPermit) -> CommitContext {
     CommitContext {
-        approval: Some(grant.accept(permit, confirmation).unwrap()),
+        approval: Some(approval(grant, permit).unwrap()),
         ..audited(grant, permit)
     }
 }
@@ -371,7 +379,7 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
         operation(session, 14, EditProject),
         Confirmation::Preview,
     );
-    let context = accepted(&grant, &permit, Confirmation::Preview);
+    let context = accepted(&grant, &permit);
     let receipt = grant.commit(permit, context, |_| (OperationResult::Committed, 11));
     assert_eq!(receipt.result, OperationResult::Committed);
     assert_eq!(receipt.to_json()["confirmation"], "preview");
@@ -423,7 +431,7 @@ fn custom_uses_each_capability_rule_and_asks_for_destructive_edits() {
     let remove = ready(&mut grant, remove_track, Confirmation::Ask);
     let record = ready(&mut grant, operation(session, 3, Record), Confirmation::Ask);
     let mut context = audited(&grant, &remove);
-    context.approval = Some(grant.accept(&record, Confirmation::Ask).unwrap());
+    context.approval = Some(approval(&grant, &record).unwrap());
     assert_eq!(
         grant
             .commit(remove, context, |_| panic!(
@@ -433,7 +441,7 @@ fn custom_uses_each_capability_rule_and_asks_for_destructive_edits() {
         OperationResult::Denied(GrantDenial::ConfirmationRequired)
     );
 
-    let context = accepted(&grant, &record, Confirmation::Ask);
+    let context = accepted(&grant, &record);
     assert_eq!(
         grant
             .commit(record, context, |_| (OperationResult::Committed, 11))
@@ -618,11 +626,11 @@ fn tightening_revokes_affected_work_and_restoring_settings_cannot_resurrect_it()
     assert_eq!(grant.recheck(&edit), Err(GrantDenial::ApprovalChanged));
     assert_eq!(grant.recheck(&read), Ok(()));
     assert_eq!(
-        grant.record_audit_intent(&record, |_| true).err(),
+        intent(&grant, &record).err(),
         Some(GrantDenial::CapabilityDisabled)
     );
     assert_eq!(
-        grant.accept(&edit, Confirmation::Preview).err(),
+        approval(&grant, &edit).err(),
         Some(GrantDenial::ApprovalChanged)
     );
     grant.select(Permissions::for_preset(Preset::FullAccess));
@@ -678,7 +686,7 @@ fn full_access_stops_before_commit_and_old_sessions_cannot_cross_windows_or_gene
         GrantDenial::SessionInactive,
     );
     assert_eq!(
-        grant.record_audit_intent(&rejected, |_| true).err(),
+        intent(&grant, &rejected).err(),
         Some(GrantDenial::SessionInactive)
     );
     let late = grant.commit(rejected, stale, |_| {
@@ -816,7 +824,7 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
         ]
     );
     assert_eq!(
-        grant.record_audit_intent(&pending, |_| true).err(),
+        intent(&grant, &pending).err(),
         Some(GrantDenial::AuditUnavailable)
     );
     let receipt = grant.commit(pending, context, |_| {
@@ -847,7 +855,7 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
         operation(session, 5, EditProject),
         Confirmation::Direct,
     );
-    let borrowed = grant.record_audit_intent(&other, |_| true).unwrap();
+    let borrowed = intent(&grant, &other).unwrap();
     let missing = ready(
         &mut grant,
         operation(session, 6, EditProject),
@@ -1265,7 +1273,7 @@ fn read_derived_disk_writes_need_the_audit_intent_of_their_own_operation() {
         operation(session, 1, EditProject),
         Confirmation::Direct,
     );
-    let borrowed = grant.record_audit_intent(&other, |_| true).unwrap();
+    let borrowed = intent(&grant, &other).unwrap();
     let missing = ready(
         &mut grant,
         render_with(session, 2, file(CreateNew, export_file("a.wav"))),
@@ -1319,7 +1327,7 @@ fn read_derived_disk_writes_need_the_audit_intent_of_their_own_operation() {
     );
     let context = CommitContext {
         revision: 10,
-        approval: Some(grant.accept(&permit, Confirmation::Ask).unwrap()),
+        approval: Some(approval(&grant, &permit).unwrap()),
         audit_intent: None,
     };
     let receipt = grant.commit(permit, context, |_| {
