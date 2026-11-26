@@ -5,11 +5,11 @@ use purloom_gfx::{Color, Command, Rect};
 use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
-    SLIDER_THUMB_LENGTH, SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL,
-    TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
+    SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
+    TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
-use crate::{Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId};
+use crate::{Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, WHEEL_STEP};
 
 const BROWSER: WidgetId = WidgetId::new("shell.browser");
 const QUERY: WidgetId = BROWSER.child(1);
@@ -31,7 +31,8 @@ const MAX_ROWS_DRAWN: usize = 512;
 const PAGER_SIDE: f32 = 28.0;
 const PREVIEW_SIDE: f32 = 24.0;
 const VOLUME_SLIDER_WIDTH: f32 = 148.0;
-const VOLUME_FLOOR_POSITION: f32 = 1.0 / (VOLUME_SLIDER_WIDTH - SLIDER_THUMB_LENGTH);
+const VOLUME_FLOOR_POSITION: f32 = WHEEL_STEP;
+const VOLUME_POSITION_EPSILON: f32 = 1.0e-6;
 const VOLUME_TEXT_WIDTH: f32 = 56.0;
 const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
 
@@ -90,6 +91,7 @@ pub struct BrowserState {
     pub query: TextField,
     pub scroll: Scroll,
     pending_insert: Option<usize>,
+    volume_position: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,31 +121,12 @@ pub fn preview_volume_position(db: f32) -> f32 {
 }
 
 pub fn preview_volume_db(position: f32) -> f32 {
-    if position.is_nan() || position <= 0.0 {
+    if position.is_nan() || position < VOLUME_FLOOR_POSITION - VOLUME_POSITION_EPSILON {
         return f32::NEG_INFINITY;
     }
     let fraction = (position.clamp(VOLUME_FLOOR_POSITION, 1.0) - VOLUME_FLOOR_POSITION)
         / (1.0 - VOLUME_FLOOR_POSITION);
     PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB
-}
-
-fn adjust_preview_volume_position(start: f32, dragged: f32, lines: f32, step: f32) -> f32 {
-    let position = if dragged >= VOLUME_FLOOR_POSITION {
-        dragged.min(1.0)
-    } else if start == 0.0 && dragged > 0.0 {
-        VOLUME_FLOOR_POSITION
-    } else {
-        0.0
-    };
-    if position == 0.0 && lines > 0.0 {
-        return VOLUME_FLOOR_POSITION + (lines - 1.0).max(0.0) * step;
-    }
-    let next = position + lines * step;
-    if next < VOLUME_FLOOR_POSITION {
-        0.0
-    } else {
-        next
-    }
 }
 
 pub fn preview_volume_text(db: f32, muted: bool) -> String {
@@ -336,9 +319,15 @@ impl Ui {
         } else {
             (rows[3], rows[4])
         };
-        let hint = view
-            .volume
-            .and_then(|volume| self.browser_volume(rows[3], volume, &mut actions));
+        let hint = match view.volume {
+            Some(volume) => {
+                self.browser_volume(rows[3], volume, &mut state.volume_position, &mut actions)
+            }
+            None => {
+                state.volume_position = None;
+                None
+            }
+        };
         let note = view.message.unwrap_or(view.target);
         let ink = if view.message.is_some() {
             ACCENT_RECORD
@@ -382,6 +371,7 @@ impl Ui {
         &mut self,
         area: Rect,
         volume: PreviewVolume,
+        stored_position: &mut Option<f32>,
         actions: &mut Vec<BrowserAction>,
     ) -> Option<Cow<'static, str>> {
         let [mute, level, value] = volume_cells(area);
@@ -396,8 +386,11 @@ impl Ui {
         {
             actions.push(BrowserAction::ToggleMutePreview);
         }
+        let position = stored_position
+            .filter(|&position| preview_volume_db(position) == volume.db)
+            .unwrap_or_else(|| preview_volume_position(volume.db));
         let slider = Slider {
-            value: preview_volume_position(volume.db),
+            value: position,
             default: 1.0,
             bipolar: false,
             color: if volume.muted {
@@ -406,22 +399,20 @@ impl Ui {
                 ACCENT_SELECTION
             },
         };
-        let reply = self.slider_keeping_focus_with_wheel(
-            VOLUME_LEVEL,
-            level,
-            &slider,
-            |position, lines, step| {
-                adjust_preview_volume_position(slider.value, position, lines, step)
-            },
-        );
+        let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
         let shown = if reply.double_clicked {
             actions.push(BrowserAction::ResetPreviewVolume);
+            *stored_position = Some(slider.default);
             0.0
-        } else if let Some(position) = reply.changed {
-            let db = preview_volume_db(position);
-            actions.push(BrowserAction::SetPreviewVolume(db));
+        } else if let Some(next) = reply.changed {
+            let db = preview_volume_db(next);
+            if db != volume.db {
+                actions.push(BrowserAction::SetPreviewVolume(db));
+            }
+            *stored_position = Some(next);
             db
         } else {
+            *stored_position = Some(position);
             volume.db
         };
         let text = preview_volume_text(shown, volume.muted);

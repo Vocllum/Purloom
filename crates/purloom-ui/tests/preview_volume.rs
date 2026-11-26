@@ -3,7 +3,7 @@ use purloom_ui::views::{
 };
 
 const NAN: f32 = f32::NAN;
-const FIRST_FINITE_POSITION: f32 = 1.0 / 138.0;
+const FIRST_FINITE_POSITION: f32 = 0.01;
 
 #[test]
 fn the_slider_is_minus_infinity_at_the_left_end_and_runs_linearly_from_minus_48_to_0_db() {
@@ -15,7 +15,13 @@ fn the_slider_is_minus_infinity_at_the_left_end_and_runs_linearly_from_minus_48_
         let position = FIRST_FINITE_POSITION + fraction * (1.0 - FIRST_FINITE_POSITION);
         assert!((preview_volume_db(position) - db).abs() < 1.0e-3);
     }
-    assert_eq!(preview_volume_db(f32::MIN_POSITIVE), -48.0);
+    for position in [f32::MIN_POSITIVE, 0.005, 0.009] {
+        assert_eq!(preview_volume_db(position), f32::NEG_INFINITY);
+    }
+    assert_eq!(
+        preview_volume_db(FIRST_FINITE_POSITION - f32::EPSILON),
+        -48.0
+    );
     assert!(preview_volume_db(1.0).is_sign_positive());
 }
 

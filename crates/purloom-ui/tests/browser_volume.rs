@@ -6,7 +6,9 @@ use std::sync::Arc;
 use arrangement_rig::view;
 use chrome_rig::{at, Rig};
 use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
-use purloom_ui::theme::{ACCENT_RECORD, RADIUS_CONTROL, SHELL_INSET, TEXT_11, TEXT_SECONDARY};
+use purloom_ui::theme::{
+    ACCENT_RECORD, ACCENT_SELECTION, RADIUS_CONTROL, SHELL_INSET, TEXT_11, TEXT_SECONDARY,
+};
 use purloom_ui::views::{
     browser_preview_rect, browser_volume_rect, shell_layout_for, ArrangementState, ArrangementView,
     BrowserAction, BrowserRow, BrowserView, PageView, PagesView, PreviewButton, PreviewMark,
@@ -21,7 +23,9 @@ const HINT: &str = "Double-click to reset to 0 dB.";
 const LOW: &str = "Preview volume is low.";
 const LIST_TOP_OFFSET: f32 = 18.0 + 8.0 + 28.0 + 8.0;
 const TRACK: f32 = 138.0;
-const FINITE_TRACK: f32 = TRACK - 1.0;
+const OFF_TRACK: f32 = TRACK * 0.01;
+const FINITE_TRACK: f32 = TRACK - OFF_TRACK;
+const FLOOR_REGRESSION_DB: f32 = -48.0 + 63374.0 / 262144.0;
 
 type Ink = (Arc<Mask>, Color);
 
@@ -369,6 +373,33 @@ fn thumb(scene: &Scene) -> Rect {
         .expect("the slider thumb")
 }
 
+fn slider_position(scene: &Scene) -> f32 {
+    let slider = cells()[1];
+    scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            Command::Rect { rect, color, .. }
+                if *color == ACCENT_SELECTION
+                    && rect.x == slider.x + 5.0
+                    && rect.height == 4.0
+                    && slider.contains(rect.center()) =>
+            {
+                Some(rect.width / TRACK)
+            }
+            _ => None,
+        })
+        .expect("the slider fill")
+}
+
+fn assert_slider_position(scene: &Scene, expected: f32) {
+    let position = slider_position(scene);
+    assert!(
+        (position - expected).abs() < 1.0e-6,
+        "{position} vs {expected}"
+    );
+}
+
 fn list_background(scene: &Scene) -> Rect {
     let top = list_top();
     scene
@@ -601,7 +632,7 @@ fn a_drag_moves_the_level_relative_to_the_thumb_and_the_thumb_follows_it() {
     let (_, rest) = window.draw(&[]);
     assert_eq!(
         thumb(&rest).x,
-        (slider.x + 1.0 + FINITE_TRACK / 2.0).round()
+        (slider.x + OFF_TRACK + FINITE_TRACK / 2.0).round()
     );
     window.press(start);
     let down_at = at(start.x - FINITE_TRACK / 4.0, start.y);
@@ -610,13 +641,28 @@ fn a_drag_moves_the_level_relative_to_the_thumb_and_the_thumb_follows_it() {
     let (_, scene) = window.draw(&[]);
     assert_eq!(
         thumb(&scene).x,
-        (slider.x + 1.0 + FINITE_TRACK / 4.0).round()
+        (slider.x + OFF_TRACK + FINITE_TRACK / 4.0).round()
     );
     let up_at = at(start.x + FINITE_TRACK / 4.0, start.y);
     let up = level_of(&window.move_to(up_at));
     assert!((up + 12.0).abs() < 1.0e-3, "{up}");
     window.release(up_at);
     assert!((window.db() + 12.0).abs() < 1.0e-3);
+}
+
+#[test]
+fn dragging_out_of_the_off_range_reaches_the_finite_floor_at_one_coarse_step() {
+    let start = cells()[1].center();
+    let mut window = Window::new(level(f32::NEG_INFINITY), 3);
+    assert!(window.press(start).is_empty());
+    let halfway = at(start.x + OFF_TRACK / 2.0, start.y);
+    assert!(window.move_to(halfway).is_empty());
+    assert_slider_position(&window.draw(&[]).1, 0.005);
+    let floor = at(start.x + OFF_TRACK, start.y);
+    let db = level_of(&window.move_to(floor));
+    assert!((-48.0..-47.999).contains(&db), "{db}");
+    assert_slider_position(&window.draw(&[]).1, 0.01);
+    assert!(window.release(floor).is_empty());
 }
 
 #[test]
@@ -656,20 +702,42 @@ fn the_wheel_stops_at_the_ends() {
 }
 
 #[test]
-fn a_fine_wheel_step_can_cross_between_minus_48_db_and_the_off_position() {
-    let slider = cells()[1];
+fn a_fine_wheel_step_below_minus_48_db_keeps_its_position_in_the_off_range() {
+    let slider = cells()[1].center();
     let mut window = Window::new(level(-48.0), 3);
-    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x + 1.0);
+    assert_slider_position(&window.draw(&[]).1, 0.01);
     assert_eq!(
-        window.wheel(slider.center(), -1.0, true),
+        window.wheel(slider, -1.0, true),
         vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
     );
-    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x);
+    assert_slider_position(&window.draw(&[]).1, 0.009);
     assert_eq!(
-        window.wheel(slider.center(), 1.0, true),
+        window.wheel(slider, 1.0, true),
         vec![BrowserAction::SetPreviewVolume(-48.0)]
     );
-    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x + 1.0);
+    assert_slider_position(&window.draw(&[]).1, 0.01);
+}
+
+#[test]
+fn two_coarse_half_steps_from_off_reach_minus_48_db_in_one_frame_or_two() {
+    let slider = cells()[1].center();
+    let half = wheel_event(slider, 0.5, false);
+    let expected = vec![BrowserAction::SetPreviewVolume(-48.0)];
+    let mut separate = Window::new(level(f32::NEG_INFINITY), 3);
+    let (actions, scene) = separate.draw(std::slice::from_ref(&half));
+    assert!(actions.is_empty());
+    assert_slider_position(&scene, 0.005);
+    let (actions, scene) = separate.draw(std::slice::from_ref(&half));
+    assert_eq!(actions, expected);
+    assert_slider_position(&scene, 0.01);
+
+    let mut merged = Window::new(level(f32::NEG_INFINITY), 3);
+    let (actions, scene) = merged.draw(&[half.clone(), half]);
+    assert_eq!(actions, expected);
+    assert_slider_position(&scene, 0.01);
+
+    let mut single = Window::new(level(f32::NEG_INFINITY), 3);
+    assert_eq!(single.wheel(slider, 1.0, false), expected);
 }
 
 #[test]
@@ -677,10 +745,16 @@ fn a_batch_of_seven_fine_wheel_steps_from_off_matches_seven_separate_frames() {
     let slider = cells()[1].center();
     let mut separate = Window::new(level(f32::NEG_INFINITY), 3);
     for _ in 0..7 {
-        level_of(&separate.wheel(slider, 1.0, true));
+        assert!(separate.wheel(slider, 1.0, true).is_empty());
     }
-    let expected = separate.db();
-    assert!((expected + 47.71).abs() < 0.001, "{expected}");
+    assert_eq!(separate.db(), f32::NEG_INFINITY);
+    assert_slider_position(&separate.draw(&[]).1, 0.007);
+    for _ in 0..2 {
+        assert!(separate.wheel(slider, 1.0, true).is_empty());
+    }
+    let expected = vec![BrowserAction::SetPreviewVolume(-48.0)];
+    assert_eq!(separate.wheel(slider, 1.0, true), expected);
+    assert_slider_position(&separate.draw(&[]).1, 0.01);
 
     let batches = [
         vec![wheel_event(slider, 1.0, true); 7],
@@ -689,10 +763,31 @@ fn a_batch_of_seven_fine_wheel_steps_from_off_matches_seven_separate_frames() {
     for batch in batches {
         let mut merged = Window::new(level(f32::NEG_INFINITY), 3);
         let (actions, scene) = merged.draw(&batch);
-        let db = level_of(&actions);
-        assert!((db - expected).abs() < 0.001, "{db} vs {expected}");
-        assert_eq!(thumb(&scene), thumb(&separate.draw(&[]).1));
+        assert!(actions.is_empty());
+        assert_eq!(merged.db(), f32::NEG_INFINITY);
+        assert_slider_position(&scene, 0.007);
+        assert_eq!(merged.wheel(slider, 3.0, true), expected);
+        assert_slider_position(&merged.draw(&[]).1, 0.01);
     }
+}
+
+#[test]
+fn five_fine_steps_left_near_minus_48_db_enter_the_off_range_in_both_frame_schedules() {
+    let slider = cells()[1].center();
+    let off = vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)];
+    let mut separate = Window::new(level(FLOOR_REGRESSION_DB), 3);
+    for _ in 0..4 {
+        let db = level_of(&separate.wheel(slider, -1.0, true));
+        assert!(db > -48.0, "{db}");
+    }
+    assert_eq!(separate.wheel(slider, -1.0, true), off);
+
+    let mut merged = Window::new(level(FLOOR_REGRESSION_DB), 3);
+    let (actions, scene) = merged.draw(&[wheel_event(slider, -1.0, true); 5]);
+    assert_eq!(actions, off);
+    let position = slider_position(&separate.draw(&[]).1);
+    assert!(position > 0.009 && position < 0.01 - 1.0e-6, "{position}");
+    assert_slider_position(&scene, position);
 }
 
 #[test]
@@ -703,15 +798,82 @@ fn scrolling_left_past_the_finite_floor_lands_at_off_in_one_batch_or_separate_fr
         let db = level_of(&separate.wheel(slider, -1.0, false));
         assert!((-48.0..0.0).contains(&db), "{db}");
     }
+    assert!((separate.db() + 48.0).abs() < 1.0e-3);
+    assert_slider_position(&separate.draw(&[]).1, 0.01);
     assert_eq!(
         separate.wheel(slider, -1.0, false),
+        vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
+    );
+    assert_slider_position(&separate.draw(&[]).1, 0.0);
+
+    let mut merged = Window::new(level(0.0), 3);
+    let (actions, scene) = merged.draw(&[wheel_event(slider, -99.0, false)]);
+    assert!((level_of(&actions) + 48.0).abs() < 1.0e-3);
+    assert_slider_position(&scene, 0.01);
+    assert_eq!(
+        merged.wheel(slider, -1.0, false),
         vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
     );
 
     let mut merged = Window::new(level(0.0), 3);
     let (actions, scene) = merged.draw(&[wheel_event(slider, -100.0, false)]);
     assert_eq!(level_of(&actions), separate.db());
-    assert_eq!(thumb(&scene), thumb(&separate.draw(&[]).1));
+    assert_slider_position(&scene, 0.0);
+}
+
+#[test]
+fn same_direction_wheel_deltas_add_the_same_way_with_or_without_frame_boundaries() {
+    let slider = cells()[1].center();
+    for (shift, step) in [(false, 0.01), (true, 0.001)] {
+        for lines in [[0.5, 1.0, 2.0], [-0.5, -1.0, -2.0]] {
+            let events = lines.map(|lines| wheel_event(slider, lines, shift));
+            let delta = lines.into_iter().sum::<f32>() * step;
+            for (db, start) in [
+                (f32::NEG_INFINITY, 0.0),
+                (-48.0, 0.01),
+                (
+                    FLOOR_REGRESSION_DB,
+                    0.01 + (FLOOR_REGRESSION_DB + 48.0) * 0.99 / 48.0,
+                ),
+                (-24.0, 0.505),
+                (0.0, 1.0),
+            ] {
+                let mut separate = Window::new(level(db), 3);
+                for event in &events {
+                    separate.draw(std::slice::from_ref(event));
+                }
+                let mut merged = Window::new(level(db), 3);
+                let (_, scene) = merged.draw(&events);
+                let separate_position = slider_position(&separate.draw(&[]).1);
+                assert_slider_position(&scene, separate_position);
+                assert!((separate_position - (start + delta).clamp(0.0, 1.0)).abs() < 1.0e-6);
+                assert!(
+                    separate.db() == merged.db() || (separate.db() - merged.db()).abs() < 1.0e-4,
+                    "{db} {lines:?} {shift}: {} vs {}",
+                    separate.db(),
+                    merged.db()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_external_level_change_or_a_hidden_row_clears_the_partial_off_position() {
+    let slider = cells()[1].center();
+    let mut window = Window::new(level(f32::NEG_INFINITY), 3);
+    assert!(window.wheel(slider, 0.5, false).is_empty());
+    assert_slider_position(&window.draw(&[]).1, 0.005);
+    window.volume = level(-24.0);
+    assert_slider_position(&window.draw(&[]).1, 0.505);
+    window.volume = level(f32::NEG_INFINITY);
+    assert_slider_position(&window.draw(&[]).1, 0.0);
+
+    assert!(window.wheel(slider, 0.5, false).is_empty());
+    window.volume = None;
+    window.draw(&[]);
+    window.volume = level(f32::NEG_INFINITY);
+    assert_slider_position(&window.draw(&[]).1, 0.0);
 }
 
 #[test]
@@ -919,7 +1081,7 @@ fn a_cancelled_drag_keeps_the_level_that_was_applied_and_reports_nothing() {
     let (_, scene) = window.draw(&[]);
     assert_eq!(
         thumb(&scene).x,
-        (cells()[1].x + 1.0 + FINITE_TRACK * 0.75).round()
+        (cells()[1].x + OFF_TRACK + FINITE_TRACK * 0.75).round()
     );
 }
 
