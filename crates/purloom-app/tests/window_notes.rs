@@ -3,8 +3,9 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
+use purloom_app::studio::PreviewState;
 use purloom_app::{AppAction, Content, Dialog, Keymap, ViewContext};
-use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
+use purloom_core::{save_to_string, AssetId, ClipId, Note, Tick, TrackId};
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui::theme::{SPACE_4, TOAST_BOTTOM_CLEARANCE, TOAST_HEIGHT};
 use purloom_ui::views::{browser_preview_rect, NotesTool};
@@ -152,6 +153,12 @@ fn preview_button(window: &mut Window, name: &str) -> Point {
         .unwrap_or_else(|| panic!("no browser row named {name}"));
     let browser = window.layout().browser;
     browser_preview_rect(browser, index, 0.0).center()
+}
+
+fn asset_named(window: &mut Window, name: &str) -> AssetId {
+    let assets = window.wb().project().assets();
+    let found = assets.values().find(|asset| asset.rel_path.ends_with(name));
+    found.map(|asset| asset.id).expect("an imported asset")
 }
 
 fn slider_frame(window: &mut Window, rect: Rect, events: &[Event]) -> Option<f32> {
@@ -995,15 +1002,21 @@ fn a_tool_key_leaves_a_held_browser_preview_button_alone_while_the_piano_roll_ha
     let on_note = window.notes_point(100, 60);
     window.click(on_note);
     let button = preview_button(&mut window, "tone-48000.wav");
+    let sounding = asset_named(&mut window, "tone-48000.wav");
     window.frame(&[Event::PointerMoved(button)]);
     window.frame(&[primary_down(button)]);
     assert!(window.ui.is_dragging());
+    assert_eq!(window.wb().studio().preview(), None);
     window.plain(Key::Digit1);
     assert!(window.ui.is_dragging());
+    assert_eq!(window.wb().studio().preview(), None);
     window.frame(&[Event::PointerReleased { at: button }]);
     window.frame(&[]);
     assert_tool(&mut window, NotesTool::Select);
-    assert!(window.wb().studio().preview().is_some());
+    assert_eq!(
+        window.wb().studio().preview(),
+        Some((sounding, PreviewState::Loading))
+    );
 }
 
 #[test]
