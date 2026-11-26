@@ -1004,6 +1004,48 @@ fn select_picks_the_note_a_click_lands_on_in_the_batch_of_the_tool_key() {
 }
 
 #[test]
+fn select_moves_the_note_a_drag_lands_on_in_the_batch_of_the_tool_key_as_when_delivered_apart() {
+    let (mut batched, clip, on_second) = right_button_held_in_draw("select-batch-drag");
+    let (mut apart, apart_clip, apart_on_second) = right_button_held_in_draw("select-apart-drag");
+    let before = undo_len(&mut batched);
+    let second = note_with_key(&mut batched, clip, 64);
+    let lifted = batched.notes_point(2_060, 66);
+    batched.frame(&[
+        key_down(Key::Digit1),
+        Event::PointerMoved(on_second),
+        primary_down(on_second),
+        Event::PointerMoved(lifted),
+        Event::PointerReleased { at: lifted },
+    ]);
+    assert_tool(&mut batched, NotesTool::Select);
+    assert!(!batched.wb().notes_gesture_active());
+    let moved = *clip_of(&mut batched, clip)
+        .notes()
+        .iter()
+        .find(|note| note.id == second.id)
+        .expect("the same note");
+    assert_eq!(moved.key, 66);
+    assert!(moved.start.0 > second.start.0, "{moved:?}");
+    assert_eq!(batched.wb().selected_notes(), [second.id]);
+    assert_eq!(undo_len(&mut batched), before + 1);
+
+    let apart_lifted = apart.notes_point(2_060, 66);
+    apart.plain(Key::Digit1);
+    apart.frame(&[
+        Event::PointerMoved(apart_on_second),
+        primary_down(apart_on_second),
+        Event::PointerMoved(apart_lifted),
+        Event::PointerReleased { at: apart_lifted },
+    ]);
+    assert_eq!(clip_of(&mut batched, clip), clip_of(&mut apart, apart_clip));
+    assert_eq!(batched.wb().selected_notes(), apart.wb().selected_notes());
+    assert_eq!(undo_len(&mut batched), undo_len(&mut apart));
+
+    assert!(batched.wb().undo().changed);
+    assert_eq!(note_with_key(&mut batched, clip, 64), second);
+}
+
+#[test]
 fn a_tool_key_cancels_the_right_button_the_piano_roll_accepted_earlier_in_its_batch() {
     let (mut window, _, clip) = phrase_window("accepted-right-then-key");
     open_editor(&mut window, clip);
