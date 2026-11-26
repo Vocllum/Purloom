@@ -1623,3 +1623,213 @@ fn pending_operations_are_bounded_and_registered_ids_are_still_served() {
         GrantDenial::TooManyPending,
     );
 }
+
+#[test]
+fn a_declining_approval_port_mints_no_credential_so_a_review_edit_cannot_commit() {
+    let approvals = ScriptedApprovalPort::always(false);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &ScriptedAuditPort::always(true),
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let key = permit.operation().key;
+    assert_eq!(
+        approval(&grant, &permit).err(),
+        Some(GrantDenial::ConfirmationRequired)
+    );
+    assert_eq!(approvals.asked(), [(key, Confirmation::Preview)]);
+    let context = audited(&grant, &permit);
+    let receipt = grant.commit(permit, context, |_| {
+        panic!("a declined approval still reached the effect")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::ConfirmationRequired)
+    );
+    assert_eq!(approvals.asked().len(), 1);
+    assert_eq!(
+        finished(grant.admit(operation(session, 1, EditProject), 99)),
+        receipt
+    );
+}
+
+#[test]
+fn each_issuance_asks_its_port_once_with_the_permit_key_and_required_method() {
+    let approvals = ScriptedApprovalPort::replying(&[true], false);
+    let audit = ScriptedAuditPort::replying(&[true], false);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &audit,
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let key = permit.operation().key;
+    assert!(approval(&grant, &permit).is_ok());
+    assert_eq!(approvals.asked(), [(key, Confirmation::Preview)]);
+    assert!(intent(&grant, &permit).is_ok());
+    assert_eq!(audit.asked(), [(key, EditProject)]);
+
+    assert_eq!(
+        approval(&grant, &permit).err(),
+        Some(GrantDenial::ConfirmationRequired)
+    );
+    assert_eq!(
+        intent(&grant, &permit).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    assert_eq!(approvals.asked().len(), 2);
+    assert_eq!(audit.asked().len(), 2);
+}
+
+#[test]
+fn full_access_skips_the_approval_port_but_every_effect_needs_a_written_audit_intent() {
+    let approvals = ScriptedApprovalPort::always(false);
+    let audit = ScriptedAuditPort::replying(&[false], true);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::FullAccess),
+        &approvals,
+        &audit,
+    );
+    let first = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Direct,
+    );
+    let first_key = first.operation().key;
+    let approved = approval(&grant, &first).unwrap();
+    assert!(approvals.asked().is_empty());
+    assert_eq!(
+        intent(&grant, &first).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    let context = CommitContext {
+        revision: 10,
+        approval: Some(approved),
+        audit_intent: None,
+    };
+    let receipt = grant.commit(first, context, |_| {
+        panic!("an unwritten audit intent reached the effect")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::AuditIntentRequired)
+    );
+
+    let second = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Direct,
+    );
+    let second_key = second.operation().key;
+    let context = audited(&grant, &second);
+    let mut effects = 0;
+    let receipt = grant.commit(second, context, |_| {
+        effects += 1;
+        (OperationResult::Committed, 11)
+    });
+    assert_eq!((receipt.result, effects), (OperationResult::Committed, 1));
+    assert_eq!(
+        audit.asked(),
+        [(first_key, EditProject), (second_key, EditProject)]
+    );
+    assert!(approvals.asked().is_empty());
+}
+
+#[test]
+fn ports_are_not_asked_once_the_live_recheck_fails() {
+    let approvals = ScriptedApprovalPort::always(true);
+    let audit = ScriptedAuditPort::always(true);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &audit,
+    );
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    grant.set_audit_ready(false);
+    assert_eq!(
+        approval(&grant, &permit).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    assert_eq!(
+        intent(&grant, &permit).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    grant.set_audit_ready(true);
+    assert_eq!(
+        approval(&grant, &permit).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    let receipt = grant.commit(permit, CommitContext::default(), |_| {
+        panic!("an ended operation reached the effect")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::AuditUnavailable)
+    );
+
+    let other = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Preview,
+    );
+    grant.stop();
+    assert_eq!(
+        approval(&grant, &other).err(),
+        Some(GrantDenial::SessionInactive)
+    );
+    assert_eq!(
+        intent(&grant, &other).err(),
+        Some(GrantDenial::SessionInactive)
+    );
+    assert!(approvals.asked().is_empty());
+    assert!(audit.asked().is_empty());
+}
+
+#[test]
+fn a_credential_for_another_key_or_method_cannot_be_reused() {
+    let (mut grant, session) = with_preset(Preset::ReviewEdits);
+    let edit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+    let other_edit = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Preview,
+    );
+    let copy = ready(
+        &mut grant,
+        operation(session, 3, SaveCopy),
+        Confirmation::Ask,
+    );
+    for target in [other_edit, copy] {
+        let context = CommitContext {
+            approval: Some(approval(&grant, &edit).unwrap()),
+            ..audited(&grant, &target)
+        };
+        let receipt = grant.commit(target, context, |_| {
+            panic!("a credential issued for another operation reached the effect")
+        });
+        assert_eq!(
+            receipt.result,
+            OperationResult::Denied(GrantDenial::ConfirmationRequired)
+        );
+    }
+    let context = accepted(&grant, &edit);
+    let receipt = grant.commit(edit, context, |_| (OperationResult::Committed, 11));
+    assert_eq!(receipt.result, OperationResult::Committed);
+}
