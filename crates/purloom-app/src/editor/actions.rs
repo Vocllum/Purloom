@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use purloom_core::{ClipId, History, Project};
+use purloom_ui::views::NotesTool;
 
 use super::{Applied, Editor, ViewContext};
 
@@ -41,6 +42,7 @@ pub enum AppAction {
     PreviewVolumeDown,
     ResetPreviewVolume,
     MutePreview,
+    SetNotesTool(NotesTool),
 }
 
 impl AppAction {
@@ -178,6 +180,7 @@ impl Editor {
             | AppAction::PreviewVolumeDown
             | AppAction::ResetPreviewVolume
             | AppAction::MutePreview
+            | AppAction::SetNotesTool(_)
             | AppAction::ZoomIn
             | AppAction::ZoomOut
             | AppAction::ZoomFit

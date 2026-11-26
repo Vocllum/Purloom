@@ -19,7 +19,7 @@ mod record;
 mod state;
 mod view;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -34,14 +34,16 @@ use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
     ArrangementAction, ArrangementOutput, AudioChip, AudioState, AutomationAction, AutomationView,
     BrowserView, ConfirmButton, ConfirmView, ContextTarget, ControlPhase, DetailTab, DeviceAction,
-    DevicesView, DockAction, DockBody, DockView, ExportAction, GraphView, LaneLook, LauncherAction,
-    LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction, NotesView, PageView,
-    PagesAction, PagesView, PanelGrid, RecordView, ShellAction, ShellLayout, ShellParts,
-    ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripView, Tone,
-    TransportAction, TransportView,
+    DevicesView, DockAction, DockBody, DockView, DragPhase, ExportAction, GraphView, LaneLook,
+    LauncherAction, LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction,
+    NotesTool, NotesView, PageView, PagesAction, PagesView, PanelGrid, RecordView, ShellAction,
+    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
+    StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
-use purloom_ui::{Button, ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, Ui, WidgetId};
+use purloom_ui::{
+    Button, ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, ToastKind, Ui, WidgetId,
+};
 
 pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::ViewState;
@@ -148,6 +150,7 @@ struct ContextMenu {
 pub struct Workbench {
     studio: Studio,
     keymap: Keymap,
+    reported_shortcut_notices: BTreeSet<String>,
     content: f64,
     view: ViewState,
     cache: ColumnCache,
@@ -167,6 +170,9 @@ pub struct Workbench {
     browser: browser::Browser,
     note_clips: note_clips::NoteClips,
     note_editor: notes::NoteEditor,
+    pending_note_tool: Option<NotesTool>,
+    shown_note_tool: NotesTool,
+    notes_have_capture: bool,
     audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
     sample_request: Option<DeviceAssetImport>,
@@ -295,6 +301,35 @@ fn folder_name(folder: &Path) -> String {
     )
 }
 
+fn during_notes_tool_change(action: NoteAction) -> bool {
+    matches!(
+        action,
+        NoteAction::SetTool { .. }
+            | NoteAction::Draw {
+                phase: ControlPhase::Cancel,
+                ..
+            }
+            | NoteAction::Erase {
+                phase: ControlPhase::Cancel,
+                ..
+            }
+            | NoteAction::Velocity {
+                phase: ControlPhase::Cancel,
+                ..
+            }
+            | NoteAction::Move {
+                phase: DragPhase::Cancel,
+                ..
+            }
+            | NoteAction::Resize {
+                phase: DragPhase::Cancel,
+                ..
+            }
+            | NoteAction::Zoom { .. }
+            | NoteAction::ScrollTimeline { .. }
+    )
+}
+
 impl Workbench {
     pub fn from_studio(studio: Studio) -> Self {
         Self {
@@ -302,6 +337,7 @@ impl Workbench {
             seen: (studio.generation(), studio.edits()),
             studio,
             keymap: Keymap::default(),
+            reported_shortcut_notices: BTreeSet::new(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
             shell: ShellState::default(),
@@ -319,6 +355,9 @@ impl Workbench {
             browser: browser::Browser::default(),
             note_clips: note_clips::NoteClips::default(),
             note_editor: notes::NoteEditor::new(),
+            pending_note_tool: None,
+            shown_note_tool: NotesTool::default(),
+            notes_have_capture: false,
             audio: audio::AudioEditor::new(),
             suite_request: None,
             sample_request: None,
@@ -361,6 +400,11 @@ impl Workbench {
     }
 
     pub fn set_keymap(&mut self, keymap: Keymap) {
+        for notice in keymap.notices() {
+            if self.reported_shortcut_notices.insert(notice.clone()) {
+                self.feedback.toast(notice, ToastKind::Info, self.now);
+            }
+        }
         self.keymap = keymap;
         if let Some(menu) = &mut self.context {
             let mac = cfg!(target_os = "macos");
@@ -406,7 +450,7 @@ impl Workbench {
     }
 
     pub(crate) fn take_drop_capture(&mut self) -> bool {
-        std::mem::take(&mut self.drop_capture)
+        std::mem::take(&mut self.drop_capture) || self.pending_note_tool.is_some()
     }
 
     pub fn keep_backlog(&mut self, events: Vec<Event>) {
@@ -731,6 +775,8 @@ impl Workbench {
             || self.chip_owed()
             || self.studio.jobs().opening
             || self.studio.preview() != self.shown_preview
+            || self.pending_note_tool.is_some()
+            || (self.dock_is_notes() && self.note_editor.tool != self.shown_note_tool)
     }
 
     fn chip_owed(&self) -> bool {
@@ -783,6 +829,22 @@ impl Workbench {
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
+        if let AppAction::SetNotesTool(tool) = action {
+            if self.focus_dock
+                && self.dock_is_notes()
+                && self.dialog() == Dialog::None
+                && self.context.is_none()
+                && tool != self.pending_note_tool.unwrap_or(self.note_editor.tool)
+            {
+                if self.notes_have_capture || self.pending_note_tool.is_some() {
+                    self.pending_note_tool = Some(tool);
+                } else {
+                    self.note_editor.tool = tool;
+                }
+                self.touched += 1;
+            }
+            return Applied::default();
+        }
         if action.view_level() {
             let meter = left_meter(self.studio.project(), self.view.viewport);
             self.view
@@ -1334,7 +1396,13 @@ impl Workbench {
     fn release_notes_capture(&mut self) {
         self.drop_capture = true;
         self.focus_dock = false;
+        self.pending_note_tool = None;
+        self.notes_have_capture = false;
         self.note_editor.cancel_gesture();
+        self.reset_notes_view();
+    }
+
+    fn reset_notes_view(&mut self) {
         let scroll = self.shell.notes.scroll.offset;
         self.shell.notes = purloom_ui::views::NotesState::default();
         self.shell.notes.scroll.offset = scroll;
@@ -2032,26 +2100,52 @@ impl Workbench {
             self.feedback.meter.feed(self.now, peaks);
         }
         self.feed_track_meters();
+        let finishing_tool_change = self.pending_note_tool.is_some();
         let output = self.paint(ui, area, dock_clip, open, width);
+        self.shown_note_tool = self.note_editor.tool;
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
         let shown_clip = dock_clip.filter(|_| notes.is_some());
         self.route_dock_focus(ui, events);
+        self.notes_have_capture = shown_clip.is_some() && self.focus_dock && ui.is_dragging();
+        let mut button_tool = None;
         for action in output.actions {
-            if matches!(action, ShellAction::Dock(DockAction::Notes(_)))
-                && shown_clip != self.notes_clip()
-            {
-                continue;
+            if let ShellAction::Dock(DockAction::Notes(note_action)) = action {
+                if shown_clip != self.notes_clip()
+                    || (finishing_tool_change && !during_notes_tool_change(note_action))
+                {
+                    continue;
+                }
+                if let NoteAction::SetTool { tool } = note_action {
+                    button_tool = Some(tool);
+                    continue;
+                }
             }
             self.shell_action(action, width, layout);
         }
         if shown_clip.is_some() && shown_clip != self.notes_clip() {
             self.release_notes_capture();
+        } else if let Some(tool) = button_tool {
+            self.perform(AppAction::SetNotesTool(tool), self.context(width));
         }
         self.drops(events);
         self.overlay_pass(ui, layout, width);
         self.route_keys(ui, events, width);
         self.pump();
+        if finishing_tool_change {
+            if let Some(tool) = self.pending_note_tool.take() {
+                self.note_editor.cancel_gesture();
+                self.note_editor.tool = tool;
+                if self.notes_have_capture {
+                    self.reset_notes_view();
+                    self.notes_have_capture = false;
+                    ui.cancel_capture();
+                }
+                self.touched += 1;
+            }
+        } else if self.pending_note_tool.is_some() {
+            ui.cancel_capture();
+        }
         if std::mem::take(&mut self.drop_capture) {
             ui.cancel_capture();
         }

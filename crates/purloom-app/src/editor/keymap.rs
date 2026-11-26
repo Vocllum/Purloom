@@ -1,5 +1,6 @@
 use std::fmt;
 
+use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 
 use super::AppAction as A;
@@ -57,6 +58,9 @@ pub const SHORTCUT_COMMANDS: &[(A, &str)] = &[
     (A::PreviewVolumeDown, "preview_volume_down"),
     (A::ResetPreviewVolume, "preview_volume_reset"),
     (A::MutePreview, "preview_volume_mute"),
+    (A::SetNotesTool(NotesTool::Select), "notes_tool_select"),
+    (A::SetNotesTool(NotesTool::Draw), "notes_tool_draw"),
+    (A::SetNotesTool(NotesTool::Erase), "notes_tool_erase"),
 ];
 
 impl A {
@@ -98,7 +102,7 @@ const fn row(key: Key, held: u8, action: A) -> Binding {
     }
 }
 
-pub const BINDINGS: [Binding; 30] = [
+pub const BINDINGS: [Binding; 33] = [
     row(Key::Z, P, A::Undo),
     row(Key::Z, P | S, A::Redo),
     row(Key::Y, P | OFF_MAC, A::Redo),
@@ -129,6 +133,9 @@ pub const BINDINGS: [Binding; 30] = [
     row(Key::N, P, A::NewProject),
     row(Key::O, P, A::OpenProject),
     row(Key::S, P, A::SaveProject),
+    row(Key::Digit1, 0, A::SetNotesTool(NotesTool::Select)),
+    row(Key::Digit2, 0, A::SetNotesTool(NotesTool::Draw)),
+    row(Key::Digit3, 0, A::SetNotesTool(NotesTool::Erase)),
 ];
 
 impl Binding {
@@ -206,6 +213,7 @@ impl std::error::Error for KeymapError {
 pub struct Keymap {
     overrides: Vec<(A, Vec<Shortcut>)>,
     effective: Vec<Binding>,
+    notices: Vec<String>,
 }
 
 impl Keymap {
@@ -213,14 +221,14 @@ impl Keymap {
         if overrides.is_empty() {
             return Ok(Self::default());
         }
-        let mut effective: Vec<_> = BINDINGS
-            .iter()
-            .copied()
-            .filter(|binding| {
-                !overrides
-                    .iter()
-                    .any(|(action, _)| *action == binding.action)
-            })
+        let defaults = BINDINGS.iter().copied().filter(|binding| {
+            !overrides
+                .iter()
+                .any(|(action, _)| *action == binding.action)
+        });
+        let mut effective: Vec<_> = defaults
+            .clone()
+            .filter(|binding| !matches!(binding.action, A::SetNotesTool(_)))
             .collect();
         for (index, (action, chords)) in overrides.iter().enumerate() {
             if action.shortcut_id().is_none() {
@@ -250,10 +258,34 @@ impl Keymap {
                 effective.push(second);
             }
         }
+        let mut notices = Vec::new();
+        for binding in defaults {
+            let A::SetNotesTool(tool) = binding.action else {
+                continue;
+            };
+            if effective.iter().any(|other| other.overlaps(binding)) {
+                let command = match tool {
+                    NotesTool::Select => "Tool: Select",
+                    NotesTool::Draw => "Tool: Draw",
+                    NotesTool::Erase => "Tool: Erase",
+                };
+                notices.push(format!(
+                    "\"{}\" is used by your shortcuts file, so \"{command}\" has no default key.",
+                    binding.chord()
+                ));
+            } else {
+                effective.push(binding);
+            }
+        }
         Ok(Self {
             overrides,
             effective,
+            notices,
         })
+    }
+
+    pub(crate) fn notices(&self) -> &[String] {
+        &self.notices
     }
 
     pub fn overrides(&self) -> &[(A, Vec<Shortcut>)] {

@@ -3,6 +3,7 @@ mod workbench_common;
 use std::fs;
 
 use purloom_app::{AppAction as A, Keymap, KeymapError, Shortcut, BINDINGS, SHORTCUT_COMMANDS};
+use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 use workbench_common::Scratch;
 
@@ -12,6 +13,7 @@ fn chord(text: &str) -> Shortcut {
 
 #[test]
 fn each_command_id_is_unique_and_every_default_has_one() {
+    assert_eq!(SHORTCUT_COMMANDS.len(), 42);
     for (index, &(command, id)) in SHORTCUT_COMMANDS.iter().enumerate() {
         assert!(!SHORTCUT_COMMANDS[..index]
             .iter()
@@ -20,6 +22,13 @@ fn each_command_id_is_unique_and_every_default_has_one() {
     assert!(BINDINGS
         .iter()
         .all(|binding| binding.action.shortcut_id().is_some()));
+    for (tool, id) in [
+        (NotesTool::Select, "notes_tool_select"),
+        (NotesTool::Draw, "notes_tool_draw"),
+        (NotesTool::Erase, "notes_tool_erase"),
+    ] {
+        assert_eq!(A::SetNotesTool(tool).shortcut_id(), Some(id));
+    }
 }
 
 #[test]

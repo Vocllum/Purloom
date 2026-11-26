@@ -1,4 +1,5 @@
 use purloom_app::{key_actions, resolve_for, AppAction as A, BINDINGS};
+use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -6,7 +7,7 @@ const MAC: bool = cfg!(target_os = "macos");
 fn keys() -> Vec<Key> {
     let extra = [
         Key::B,
-        Key::Digit1,
+        Key::Digit4,
         Key::Tab,
         Key::Enter,
         Key::End,
@@ -66,6 +67,9 @@ fn expected(key: Key, m: Modifiers, mac: bool) -> Option<A> {
         (Key::Comma, false, false) => Some(A::GridFiner),
         (Key::Period, false, false) => Some(A::GridCoarser),
         (Key::Slash, false, false) => Some(A::ToggleAdaptiveGrid),
+        (Key::Digit1, false, false) if !shift => Some(A::SetNotesTool(NotesTool::Select)),
+        (Key::Digit2, false, false) if !shift => Some(A::SetNotesTool(NotesTool::Draw)),
+        (Key::Digit3, false, false) if !shift => Some(A::SetNotesTool(NotesTool::Erase)),
         _ => None,
     }
 }
@@ -92,7 +96,7 @@ fn every_key_with_every_modifier_set_resolves_as_the_spec_says_on_both_platforms
             }
         }
     }
-    assert_eq!(resolved, 35 + 34);
+    assert_eq!(resolved, 38 + 37);
 }
 
 #[test]
@@ -159,6 +163,9 @@ fn text_focus_swallows_every_key_and_only_presses_and_listed_repeats_resolve() {
             (Key::E, primary),
             (Key::N, primary),
             (Key::O, primary),
+            (Key::Digit1, plain),
+            (Key::Digit2, plain),
+            (Key::Digit3, plain),
         ],
     ]
     .concat();

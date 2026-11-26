@@ -3,6 +3,7 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
+use purloom_app::{AppAction, Keymap, ViewContext};
 use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui::views::NotesTool;
@@ -93,6 +94,15 @@ fn begin_drag(window: &mut Window, from: Point, to: Point) {
         Event::PointerMoved(to),
     ]);
     assert!(window.ui.is_dragging());
+}
+
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }
 }
 
 #[test]
@@ -440,6 +450,247 @@ fn draw_drag_commits_at_release_and_closing_the_dock_discards_a_held_note() {
     assert!(!window.ui.is_dragging());
     assert_eq!(clip_of(&mut window, clip).notes().len(), 4);
     assert_eq!(undo_len(&mut window), before + 1);
+}
+
+#[test]
+fn erase_previews_distinct_hits_and_undoes_the_entire_drag_at_once() {
+    let (mut window, track) = synth_window("erase-drag");
+    let rows = vec![note(0, 480, 60), note(960, 480, 60), note(1_920, 480, 60)];
+    let clip = window.add_phrase(track, 0, 2 * BAR, rows);
+    open_editor(&mut window, clip);
+    let first = window.notes_point(100, 60);
+    let last = window.notes_point(2_100, 60);
+    window.click(first);
+    window.plain(Key::Digit3);
+    let before = undo_len(&mut window);
+    let original = clip_of(&mut window, clip);
+    begin_drag(&mut window, first, last);
+    assert_eq!(clip_of(&mut window, clip), original);
+    assert_eq!(undo_len(&mut window), before);
+    assert!(window
+        .wb()
+        .last_frame()
+        .unwrap()
+        .notes
+        .as_ref()
+        .unwrap()
+        .notes
+        .is_empty());
+    window.frame(&[Event::Focus(false)]);
+    assert_eq!(clip_of(&mut window, clip), original);
+    assert_eq!(undo_len(&mut window), before);
+    window.frame(&[Event::Focus(true)]);
+    begin_drag(&mut window, first, last);
+    window.frame(&[
+        Event::PointerMoved(first),
+        Event::PointerReleased { at: first },
+    ]);
+    assert!(clip_of(&mut window, clip).notes().is_empty());
+    assert_eq!(undo_len(&mut window), before + 1);
+    assert!(window.wb().undo().changed);
+    assert_eq!(clip_of(&mut window, clip), original);
+    assert!(window.wb().redo().changed);
+    assert!(clip_of(&mut window, clip).notes().is_empty());
+}
+
+#[test]
+fn select_button_keeps_empty_single_click_and_double_click_behaviors() {
+    let (mut window, _, clip) = phrase_window("select-tool");
+    open_editor(&mut window, clip);
+    let select = tool_buttons(&mut window)[0].0.center();
+    window.click(select);
+    assert_tool(&mut window, NotesTool::Select);
+    let existing = window.notes_point(100, 60);
+    window.click(existing);
+    let at = window.notes_point(3_000, 62);
+    let before = undo_len(&mut window);
+    window.click(at);
+    assert!(window.wb().selected_notes().is_empty());
+    assert_eq!(undo_len(&mut window), before);
+    window.wait(0.5);
+    window.double_click(at);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 4);
+    assert_eq!(undo_len(&mut window), before + 1);
+}
+
+#[test]
+fn note_tool_shortcuts_are_scoped_to_the_focused_dock_and_leave_text_input_alone() {
+    let (mut window, _, clip) = phrase_window("note-tool-focus");
+    open_editor(&mut window, clip);
+    window.plain(Key::Digit1);
+    assert_tool(&mut window, NotesTool::Draw);
+
+    let note = window.notes_point(100, 60);
+    window.click(note);
+    window.plain(Key::Digit1);
+    assert_tool(&mut window, NotesTool::Select);
+    window.plain(Key::Digit2);
+    assert_tool(&mut window, NotesTool::Draw);
+    window.plain(Key::Digit3);
+    assert_tool(&mut window, NotesTool::Erase);
+
+    let transport = window.layout().transport;
+    let tempo = Point::new(
+        transport.x + 450.0,
+        transport.y + (transport.height - 1.0) / 2.0,
+    );
+    window.click(tempo);
+    assert!(window.ui.wants_keyboard());
+    window.key(Key::A, primary());
+    window.frame(&[
+        key_down(Key::Digit1),
+        Event::Text("1".to_owned()),
+        key_down(Key::Digit2),
+        Event::Text("2".to_owned()),
+        key_down(Key::Digit3),
+        Event::Text("3".to_owned()),
+        key_down(Key::Enter),
+    ]);
+    assert_eq!(
+        window
+            .wb()
+            .project()
+            .tempo_map()
+            .tempo_at(Tick(0))
+            .milli_bpm(),
+        123_000
+    );
+    assert_tool(&mut window, NotesTool::Erase);
+
+    let draw = tool_buttons(&mut window)[1].0.center();
+    window.click(draw);
+    let width_px = f64::from(window.layout().page.width);
+    let view = window.wb().view_state();
+    let ctx = ViewContext {
+        viewport: view.viewport,
+        width_px,
+        grid: view.grid,
+        mac: cfg!(target_os = "macos"),
+    };
+    let applied = window
+        .wb()
+        .perform(AppAction::SetNotesTool(NotesTool::Erase), ctx);
+    assert!(!applied.changed);
+    window.frame(&[
+        Event::PointerMoved(note),
+        Event::PointerPressed {
+            at: note,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: note },
+    ]);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 2);
+    assert_tool(&mut window, NotesTool::Erase);
+}
+
+#[test]
+fn saved_global_binding_displaces_the_tool_default_and_shows_one_notice() {
+    let (mut window, _, clip) = phrase_window("note-tool-conflict");
+    open_editor(&mut window, clip);
+    let path = path_in(&window, "shortcuts.json");
+    std::fs::write(&path, r#"{"version":1,"bindings":[{"command":"toggle_snap","keys":["1"]},{"command":"notes_tool_select","keys":["4"]}]}"#).unwrap();
+    let explicit = Keymap::load(&path).unwrap();
+    assert!(explicit
+        .bindings(AppAction::SetNotesTool(NotesTool::Select), false)
+        .any(|binding| binding.key == Key::Digit4));
+
+    std::fs::write(
+        &path,
+        r#"{"version":1,"bindings":[{"command":"toggle_snap","keys":["1"]}]}"#,
+    )
+    .unwrap();
+    let keymap = Keymap::load(&path).unwrap();
+    let toasts = window.wb().toast_count();
+    window.wb().set_keymap(keymap.clone());
+    window.wb().set_keymap(keymap);
+    assert_eq!(window.wb().toast_count(), toasts + 1);
+
+    let at = window.notes_point(100, 60);
+    window.click(at);
+    let snap = window.wb().editor().snap.enabled;
+    window.plain(Key::Digit1);
+    assert_eq!(window.wb().editor().snap.enabled, !snap);
+    assert_tool(&mut window, NotesTool::Draw);
+    window.plain(Key::Digit3);
+    assert_tool(&mut window, NotesTool::Erase);
+
+    window.wb().set_keymap(explicit);
+    let draw = tool_buttons(&mut window)[1].0.center();
+    window.click(draw);
+    window.plain(Key::Digit4);
+    assert_tool(&mut window, NotesTool::Select);
+}
+
+#[test]
+fn changing_tools_cancels_an_in_progress_velocity_drag_before_its_release() {
+    let (mut window, _, clip) = phrase_window("tool-cancel-velocity");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let note = note_with_key(&mut window, clip, 60);
+    let lane = window
+        .wb()
+        .last_frame()
+        .unwrap()
+        .notes
+        .as_ref()
+        .unwrap()
+        .layout
+        .lane;
+    let x = lane.x + window.wb().notes_viewport().tick_to_px(note.start.0 as f64) + 2.0;
+    let from = Point::new(x, lane.center().y);
+    let to = Point::new(x, lane.bottom() - 8.0);
+    begin_drag(&mut window, from, to);
+    assert_eq!(window.wb().selected_notes(), [note.id]);
+    window.frame(&[key_down(Key::Digit1), Event::PointerReleased { at: to }]);
+    assert_tool(&mut window, NotesTool::Select);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(note_with_key(&mut window, clip, 60), note);
+    assert_eq!(undo_len(&mut window), before);
+
+    window.plain(Key::Digit2);
+    window.drag(from, to);
+    assert_ne!(note_with_key(&mut window, clip, 60).velocity, note.velocity);
+    assert_eq!(undo_len(&mut window), before + 1);
+}
+
+#[test]
+fn a_pending_erase_cannot_write_to_the_replacement_project_with_the_same_note_ids() {
+    let (mut window, _, clip) = phrase_window("erase-generation-old");
+    let (mut replacement, _, replacement_clip) = phrase_window("erase-generation-new");
+    replacement.key(Key::S, primary());
+    replacement.settle();
+    let original = clip_of(&mut replacement, replacement_clip);
+    assert_eq!(original, clip_of(&mut window, clip));
+    window.key(Key::S, primary());
+    window.settle();
+    open_editor(&mut window, clip);
+    let from = window.notes_point(100, 60);
+    let to = window.notes_point(2_100, 67);
+    window.click(from);
+    window.plain(Key::Digit3);
+    begin_drag(&mut window, from, to);
+
+    let generation = window.wb().studio().generation();
+    window
+        .wb()
+        .open_in_background(path_in(&replacement, "Notes"));
+    let deadline = std::time::Instant::now() + window_rig::WATCHDOG;
+    while window.wb().studio().jobs().opening {
+        assert!(!window.poll());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "open did not complete"
+        );
+        std::thread::yield_now();
+    }
+    assert_ne!(window.wb().studio().generation(), generation);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    assert_eq!(window.wb().detail(), None);
+    open_editor(&mut window, replacement_clip);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(clip_of(&mut window, replacement_clip), original);
+    assert_eq!(undo_len(&mut window), 0);
+    assert!(!window.wb().studio().is_dirty());
 }
 
 fn synth_window(tag: &str) -> (Window, TrackId) {
