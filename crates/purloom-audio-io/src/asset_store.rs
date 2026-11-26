@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ pub const DEFAULT_BUDGET_BYTES: u64 = 1 << 30;
 
 const SAMPLE_BYTES: u64 = 4;
 const MAX_KEPT_CHANNELS: u16 = 2;
+const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetFailure {
@@ -353,7 +354,11 @@ fn checked_path(root: &Path, asset: &Asset) -> Result<PathBuf, AssetFailure> {
 
 fn open_checked(path: &Path, asset: &Asset) -> Result<WavReader<BufReader<File>>, AssetFailure> {
     let file = File::open(path).map_err(|error| io_failure(&error))?;
-    let reader = WavReader::new(BufReader::new(file)).map_err(unreadable)?;
+    checked_header(BufReader::new(file), asset)
+}
+
+fn checked_header<R: Read>(inner: R, asset: &Asset) -> Result<WavReader<R>, AssetFailure> {
+    let reader = WavReader::new(inner).map_err(unreadable)?;
     let spec = reader.spec();
     if spec.channels != asset.channels
         || spec.sample_rate != asset.sample_rate
@@ -365,7 +370,14 @@ fn open_checked(path: &Path, asset: &Asset) -> Result<WavReader<BufReader<File>>
 }
 
 fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, AssetFailure> {
-    let mut reader = open_checked(path, asset)?;
+    decode_opened(&mut open_checked(path, asset)?, rate, budget)
+}
+
+fn decode_opened(
+    reader: &mut WavReader<impl Read>,
+    rate: u32,
+    budget: u64,
+) -> Result<Pcm, AssetFailure> {
     let spec = reader.spec();
     let kept_channels = usize::from(spec.channels.min(MAX_KEPT_CHANNELS));
     let output_samples =
@@ -379,7 +391,7 @@ fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, Ass
         .try_reserve_exact(usize::try_from(output_samples).map_err(|_| too_large.clone())?)
         .map_err(|_| too_large)?;
 
-    resample_channels(&mut reader, rate, MAX_KEPT_CHANNELS, |chunk| {
+    resample_channels(reader, rate, MAX_KEPT_CHANNELS, |chunk| {
         let start = samples.len();
         samples.extend_from_slice(chunk);
         for sample in &mut samples[start..] {
@@ -394,4 +406,114 @@ fn decode(path: &Path, asset: &Asset, rate: u32, budget: u64) -> Result<Pcm, Ass
     Pcm::new(kept_channels as u8, samples.into_boxed_slice()).ok_or_else(|| {
         AssetFailure::Unreadable("the decoded samples are not a whole number of frames".to_owned())
     })
+}
+
+struct Cancellable<R, C> {
+    inner: R,
+    cancelled: C,
+}
+
+impl<R: Read, C: Fn() -> bool> Read for Cancellable<R, C> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let count = buffer.len().min(VERIFY_CHUNK_BYTES);
+        self.inner.read(&mut buffer[..count])
+    }
+}
+
+pub struct VerifiedWav<C> {
+    reader: WavReader<Cancellable<BufReader<File>, C>>,
+    rate: u32,
+}
+
+impl<C: Fn() -> bool> VerifiedWav<C> {
+    pub fn open(root: &Path, asset: &Asset, rate: u32, cancelled: C) -> Result<Self, AssetFailure> {
+        if let Some(reason) = record_flaw(asset, rate) {
+            return Err(AssetFailure::Unreadable(reason.to_owned()));
+        }
+        let path = resolve(root, &asset.rel_path)?;
+        let metadata = path.metadata().map_err(|error| io_failure(&error))?;
+        if !metadata.is_file() {
+            return Err(AssetFailure::Unreadable("not a regular file".to_owned()));
+        }
+        let mut file = Cancellable {
+            inner: File::open(path).map_err(|error| io_failure(&error))?,
+            cancelled,
+        };
+        let mut buffer = [0; VERIFY_CHUNK_BYTES];
+        let mut hash = blake3::Hasher::new();
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    hash.update(&buffer[..count]);
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(io_failure(&error)),
+            }
+        }
+        if !hash
+            .finalize()
+            .to_hex()
+            .as_str()
+            .eq_ignore_ascii_case(&asset.content_hash)
+        {
+            return Err(AssetFailure::Changed);
+        }
+        file.inner
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| io_failure(&error))?;
+        let reader = checked_header(
+            Cancellable {
+                inner: BufReader::new(file.inner),
+                cancelled: file.cancelled,
+            },
+            asset,
+        )?;
+        Ok(Self { reader, rate })
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.reader.spec().channels.min(MAX_KEPT_CHANNELS)
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        let spec = self.reader.spec();
+        resampled_frames(spec.frames, spec.sample_rate, self.rate)
+    }
+
+    pub fn decode(mut self, budget: u64) -> Result<Pcm, AssetFailure> {
+        decode_opened(&mut self.reader, self.rate, budget)
+    }
+
+    pub fn render(mut self, sink: impl FnMut(&[f32]) -> crate::Result<()>) -> crate::Result<u64> {
+        resample_channels(&mut self.reader, self.rate, MAX_KEPT_CHANNELS, sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn the_next_read_after_cancellation_leaves_the_rest_of_the_file_unread() {
+        let cancelled = Cell::new(false);
+        let mut reader = Cancellable {
+            inner: Cursor::new(vec![1_u8; VERIFY_CHUNK_BYTES * 2]),
+            cancelled: || cancelled.get(),
+        };
+        let mut buffer = vec![0_u8; VERIFY_CHUNK_BYTES * 2];
+        assert_eq!(reader.read(&mut buffer).unwrap(), VERIFY_CHUNK_BYTES);
+        cancelled.set(true);
+        assert_eq!(
+            reader.read(&mut buffer).unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert_eq!(reader.inner.position(), VERIFY_CHUNK_BYTES as u64);
+    }
 }
