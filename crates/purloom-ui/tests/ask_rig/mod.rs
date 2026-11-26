@@ -25,7 +25,7 @@ pub fn solid(scene: &Scene, color: Color) -> Vec<Rect> {
         .collect()
 }
 
-fn masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask, bool)> {
+pub fn visible_masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask, bool)> {
     let window = Rect::new(0.0, 0.0, scene.width() as f32, scene.height() as f32);
     let scale = scene.scale();
     let mut clips = Vec::new();
@@ -85,7 +85,7 @@ pub fn text_at(
             _ => None,
         })
         .collect();
-    let actual = masks(scene, color);
+    let actual = visible_masks(scene, color);
     let &(left, top, _) = wanted.first()?;
     actual.windows(wanted.len()).find_map(|window| {
         let (x, y, _, _) = window[0];

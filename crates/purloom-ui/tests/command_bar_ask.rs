@@ -1,7 +1,7 @@
 mod ask_rig;
 mod chrome_rig;
 
-use ask_rig::{solid, tap, text_at};
+use ask_rig::{solid, tap, text_at, visible_masks};
 use chrome_rig::{press, Rig};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
@@ -335,7 +335,18 @@ fn the_read_only_question_shows_three_lines_and_clips_the_fourth() {
         })
         .collect::<Vec<_>>();
     assert_eq!(visible[2].y - visible[0].y, 2.0 * TEXT_11.line_height);
-    assert!(text_at(&scene, &mut fonts, lines[3], TEXT_11, TEXT_PRIMARY, None).is_none());
+    let fourth_origin = Point::new(visible[0].x, visible[0].y + 3.0 * TEXT_11.line_height);
+    let mut unclipped = Scene::with_scale(scene.width(), scene.height(), scene.scale(), SHELL_BASE);
+    let fourth_layout = fonts.layout(lines[3], TEXT_11, None);
+    fonts.draw(&mut unclipped, &fourth_layout, fourth_origin, TEXT_PRIMARY);
+    let fourth = visible_masks(&unclipped, TEXT_PRIMARY);
+    assert!(!fourth.is_empty());
+    let rendered = visible_masks(&scene, TEXT_PRIMARY);
+    for (x, y, mask, _) in fourth {
+        assert!(rendered
+            .iter()
+            .all(|&(ax, ay, glyph, _)| (ax, ay, glyph) != (x, y, mask)));
+    }
 }
 
 #[test]
@@ -352,7 +363,7 @@ fn a_partially_clipped_glyph_cannot_match_the_full_text() {
     );
 
     let viewport = Rect::new(0.0, 0.0, 180.0, 60.0);
-    let Command::Mask { x, mask, .. } = full.commands().last().unwrap() else {
+    let Command::Mask { x, y, mask, .. } = full.commands().last().unwrap() else {
         panic!("expected the last glyph's mask");
     };
     assert!(mask.width() > 1);
@@ -370,6 +381,9 @@ fn a_partially_clipped_glyph_cannot_match_the_full_text() {
     clipped.push(Command::PopClip);
     clipped.push(Command::PopClip);
     assert!(text_at(&clipped, &mut fonts, text, TEXT_12, TEXT_PRIMARY, None).is_none());
+    assert!(visible_masks(&clipped, TEXT_PRIMARY)
+        .iter()
+        .any(|&(ax, ay, glyph, whole)| !whole && (ax, ay, glyph) == (*x, *y, mask.as_ref())));
 }
 
 #[test]
