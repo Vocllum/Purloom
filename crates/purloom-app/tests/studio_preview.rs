@@ -667,6 +667,33 @@ fn a_file_moved_after_its_last_frame_was_queued_is_still_reported_gone() {
 }
 
 #[test]
+fn a_reader_freed_after_a_stop_observes_the_cancellation_before_its_last_file_check() {
+    let (hold, hold_reader) = holding();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&polls);
+    let mut session = stream_song(
+        "preview-stream-stop-at-tail",
+        &[("tail.wav", 9_600)],
+        move |services| {
+            hold_reader(services);
+            services.preview_poll = Some(Arc::new(move |_: u64| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+        },
+    );
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    assert!(!silent(&session.device().render(10_000)));
+    session.studio.stop_preview();
+    let before = polls.load(Ordering::SeqCst);
+
+    hold.release();
+    wait_for("the stopped reader hands back", || hold.handed_back() == 2);
+    assert!(polls.load(Ordering::SeqCst) > before);
+}
+
+#[test]
 fn a_file_cut_short_while_it_streams_is_reported_gone() {
     let (hold, configure) = holding();
     let mut session = stream_song("preview-stream-cut", &[("long.wav", 144_000)], configure);

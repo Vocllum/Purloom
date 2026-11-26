@@ -379,6 +379,9 @@ fn stream<C: Fn() -> bool>(
             if writer.underrun_frames() != 0 {
                 check(writer)?;
             }
+            if cancelled() {
+                return Err(Error::Io(ErrorKind::ConnectionAborted.into()));
+            }
             present()?;
         }
         Ok(())
