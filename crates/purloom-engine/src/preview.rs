@@ -375,6 +375,7 @@ struct Voice {
     fade_in_frames: u32,
     down: Option<u32>,
     underrun: bool,
+    held: [f32; 2],
 }
 
 impl Voice {
@@ -384,6 +385,7 @@ impl Voice {
 
     // Real-time: audio thread. Adds up to the block's frames and clamps the sum; no allocation, bounded by the block length.
     fn mix(&mut self, out: &mut [f32], ramp: Ramp, volume: &mut Gain) -> usize {
+        let fading = self.down.is_some();
         let mut used = 0;
         let mut missed = 0;
         for frame in out.chunks_exact_mut(2) {
@@ -402,8 +404,23 @@ impl Voice {
                     };
                     Some([left, right])
                 }
-                Source::Stream(stream) if missed == 0 => stream.frames.pop().ok(),
-                Source::Stream(_) => None,
+                Source::Stream(stream) => {
+                    let popped = if missed == 0 {
+                        stream.frames.pop().ok()
+                    } else {
+                        None
+                    };
+                    match popped {
+                        Some(next) => {
+                            self.held = next;
+                            Some(next)
+                        }
+                        None => {
+                            missed += 1;
+                            fading.then_some(self.held)
+                        }
+                    }
+                }
             };
             let mut gain = ramp.gain(self.total - self.cursor);
             if self.cursor < u64::from(self.fade_in_frames) {
@@ -417,8 +434,6 @@ impl Voice {
             if let Some([left, right]) = input {
                 frame[0] = (frame[0] + finite(left) * gain).clamp(-1.0, 1.0);
                 frame[1] = (frame[1] + finite(right) * gain).clamp(-1.0, 1.0);
-            } else {
-                missed += 1;
             }
             self.cursor += 1;
             used += 1;
@@ -429,7 +444,9 @@ impl Voice {
                     .queue
                     .underrun_frames
                     .fetch_add(missed, Ordering::Release);
-                self.underrun = true;
+                if !fading {
+                    self.underrun = true;
+                }
             }
         }
         used
@@ -560,6 +577,7 @@ impl Preview {
             fade_in_frames,
             down: None,
             underrun: false,
+            held: [0.0; 2],
         });
         true
     }

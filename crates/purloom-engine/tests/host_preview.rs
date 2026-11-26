@@ -101,6 +101,68 @@ fn an_empty_stream_consumes_the_rest_of_the_block_as_silence_and_retires() {
 }
 
 #[test]
+fn a_stop_that_finds_the_stream_ring_nearly_drained_still_fades_over_the_whole_ramp() {
+    let frames = 48_000_usize;
+    let (mut whole, mut whole_pump) = rig(RenderPlan::empty());
+    whole.preview_start(1, level(0.5, frames)).unwrap();
+    render(&mut whole_pump, 1_000);
+    whole.preview_stop(2);
+    let expected = render(&mut whole_pump, 1_000);
+    assert_eq!(common::left(&expected)[RAMP - 1], 0.5 * inverse());
+    assert!(all_zero(&expected[2 * RAMP..]));
+
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_064, frames as u64, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_064)), 1_064);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_000);
+    assert_eq!(writer.buffered_frames(), 64);
+    control.preview_stop(2);
+    let heard = render(&mut pump, 1_000);
+    common::assert_same_bits("fade over a drained ring", &expected, &heard);
+    assert_eq!(writer.underrun_frames(), (RAMP - 64) as u64);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_replacement_over_a_nearly_drained_stream_ring_fades_the_old_voice_over_the_whole_ramp() {
+    let (mut whole, mut whole_pump) = rig(RenderPlan::empty());
+    whole.preview_start(1, level(0.5, 48_000)).unwrap();
+    render(&mut whole_pump, 1_000);
+    whole.preview_start(2, level(-0.25, 48_000)).unwrap();
+    let expected = render(&mut whole_pump, 2_000);
+    assert_eq!(common::left(&expected)[RAMP - 1], 0.5 * inverse());
+
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_064, 48_000, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_064)), 1_064);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_000);
+    control.preview_start(2, level(-0.25, 48_000)).unwrap();
+    let heard = render(&mut pump, 2_000);
+    common::assert_same_bits("replacement over a drained ring", &expected, &heard);
+    assert_eq!(writer.underrun_frames(), (RAMP - 64) as u64);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Gone);
+    assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
+}
+
+#[test]
+fn a_dry_ring_outside_a_fade_still_ends_the_voice_at_the_first_missing_frame() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_064, 48_000, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_064)), 1_064);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_000);
+    let block = render(&mut pump, 1_000);
+    assert_eq!(block[2 * 63], 0.5);
+    assert!(all_zero(&block[2 * 64..]));
+    assert_eq!(writer.underrun_frames(), 936);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+}
+
+#[test]
 fn a_stream_buffer_has_the_same_capacity_for_a_short_or_very_long_total() {
     for total in [48_000_u64, 2_000_000_000] {
         let (mut writer, stream) = preview_stream(1_024, total, [0.0; 2]);

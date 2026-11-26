@@ -183,6 +183,32 @@ fn closing_the_audio_side_with_a_voice_playing_does_not_free_the_audio() {
 }
 
 #[test]
+fn a_stop_or_replacement_over_a_drained_stream_ring_fades_out_without_heap_events() {
+    for replace in [false, true] {
+        let (mut control, mut pump) = rig();
+        let (mut writer, stream) = preview_stream(1_200, 20_000, [0.5; 2]);
+        assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_200)), 1_200);
+        control.preview_start_stream(1, stream).unwrap();
+
+        let mut callbacks = Callbacks::<f32>::new(2);
+        assert_eq!(callbacks.render(&mut pump), 0, "steady");
+        if replace {
+            control.preview_start(2, level(0.25, 20_000)).unwrap();
+        } else {
+            control.preview_stop(2);
+        }
+        assert_eq!(callbacks.render(&mut pump), 0, "fade over the held frame");
+        assert_eq!(writer.underrun_frames(), 280);
+        let phase = if replace {
+            PreviewPhase::Gone
+        } else {
+            PreviewPhase::Ended
+        };
+        assert_eq!(control.preview_phase(1), phase);
+    }
+}
+
+#[test]
 fn a_stream_whose_writer_has_gone_is_freed_only_when_control_collects() {
     for (total_frames, stop) in [(1_500_u64, false), (20_000, true), (20_000, false)] {
         let (mut control, mut pump) = rig();
