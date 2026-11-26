@@ -18,6 +18,8 @@ pub use arm::LIVE_NOTE_BIT;
 #[doc(hidden)]
 pub use bus::fill_feed;
 pub use bus::ClipMap;
+#[doc(hidden)]
+pub use compile::compile as compile_with_project_fades;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
     compile_track, compile_with_edge_fade, compile_with_event_limit, flatten, place_clip,
