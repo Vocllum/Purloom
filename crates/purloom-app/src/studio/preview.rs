@@ -72,6 +72,18 @@ impl PreviewVolume {
         }
     }
 
+    fn notice(self) -> Option<&'static str> {
+        if self.muted {
+            Some("Preview is muted.")
+        } else if self.db == f32::NEG_INFINITY {
+            Some("Preview volume is off.")
+        } else if self.db < -40.0 {
+            Some("Preview volume is low.")
+        } else {
+            None
+        }
+    }
+
     fn stepped(self, step: f32) -> f32 {
         if self.db == f32::NEG_INFINITY && step > 0.0 {
             Self::MIN_DB
@@ -500,6 +512,12 @@ enum Phase {
     Playing { total_frames: u64, streaming: bool },
 }
 
+#[derive(Clone, Copy)]
+struct StartNotice {
+    text: &'static str,
+    shown_at: Option<f64>,
+}
+
 struct Current {
     request: u64,
     asset: AssetId,
@@ -522,6 +540,7 @@ pub(super) struct Preview {
     reading: Option<u64>,
     queued: Option<PreviewRead>,
     volume: PreviewVolume,
+    started: Option<StartNotice>,
 }
 
 impl Preview {
@@ -543,6 +562,7 @@ impl Preview {
             reading: None,
             queued: None,
             volume: PreviewVolume::default(),
+            started: None,
         }
     }
 
@@ -641,16 +661,21 @@ impl Studio {
         if current.phase == Phase::Loading {
             return None;
         }
-        let volume = self.preview.volume;
-        if volume.muted {
-            Some("Preview is muted.")
-        } else if volume.db == f32::NEG_INFINITY {
-            Some("Preview volume is off.")
-        } else if volume.db < -40.0 {
-            Some("Preview volume is low.")
-        } else {
-            None
-        }
+        self.preview.volume.notice()
+    }
+
+    /// The start notice of a preview that ended before any frame showed it, given out for the frame time `now` that first took it.
+    pub fn take_preview_start_notice(&mut self, now: f64) -> Option<&'static str> {
+        let notice = self.preview.started?;
+        let owed = match notice.shown_at {
+            None => self.preview.current.is_none(),
+            Some(at) => at == now,
+        };
+        self.preview.started = owed.then_some(StartNotice {
+            shown_at: Some(now),
+            ..notice
+        });
+        owed.then_some(notice.text)
     }
 
     pub fn preview_progress(&self) -> Option<PreviewProgress> {
@@ -704,6 +729,7 @@ impl Studio {
             }
         };
         let request = self.preview.fresh();
+        self.preview.started = None;
         if let Some(port) = self.audio.port() {
             port.preview_stop(request);
         }
@@ -748,6 +774,7 @@ impl Studio {
     pub fn stop_preview(&mut self) {
         let had = self.preview.current.take().is_some();
         self.preview.cancel_read();
+        self.preview.started = None;
         if had {
             let request = self.preview.fresh();
             if let Some(port) = self.audio.port() {
@@ -894,6 +921,10 @@ impl Studio {
                     };
                     current.loading_notice_at = None;
                 }
+                self.preview.started = self.preview.volume.notice().map(|text| StartNotice {
+                    text,
+                    shown_at: None,
+                });
             }
             Err(text) => {
                 self.stop_preview();

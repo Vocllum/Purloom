@@ -2,12 +2,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use purloom_core::{AssetId, Command, ModuleKind, Project, Tick, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
-use purloom_ui::views::{BrowserAction, BrowserRow, PreviewButton, PreviewMark, RowKind};
+use purloom_ui::views::{
+    BrowserAction, BrowserRow, PreviewButton, PreviewMark, PreviewVolume, RowKind,
+};
 
 use super::names::{display_text, track_name};
 use crate::editor::Applied;
 use crate::lifecycle::Generation;
-use crate::studio::{BrowserEntry, BrowserId, PreviewState, Studio};
+use crate::studio::{BrowserEntry, BrowserId, PreviewState, PreviewVolumeAction, Studio};
 use purloom_core::AssetStatus;
 
 const PAGE: usize = 40;
@@ -75,6 +77,16 @@ fn preview_button(
     Some(PreviewButton {
         mark,
         bind: preview_bind(generation, *asset, stop),
+    })
+}
+
+pub(super) fn preview_volume(studio: &Studio) -> Option<PreviewVolume> {
+    (!studio.project().assets().is_empty()).then(|| {
+        let volume = studio.preview_volume();
+        PreviewVolume {
+            db: volume.db(),
+            muted: volume.muted(),
+        }
     })
 }
 
@@ -221,7 +233,7 @@ impl Browser {
         }
     }
 
-    pub(super) fn act(&mut self, action: BrowserAction) -> Option<usize> {
+    pub(super) fn act(&mut self, action: BrowserAction, studio: &mut Studio) -> Option<usize> {
         match action {
             BrowserAction::Query(text) => {
                 self.query = text;
@@ -247,10 +259,19 @@ impl Browser {
             BrowserAction::Ask { .. }
             | BrowserAction::SuiteFile
             | BrowserAction::Preview(_)
-            | BrowserAction::StopPreview
-            | BrowserAction::SetPreviewVolume(_)
-            | BrowserAction::ToggleMutePreview
-            | BrowserAction::ResetPreviewVolume => None,
+            | BrowserAction::StopPreview => None,
+            BrowserAction::SetPreviewVolume(db) => {
+                studio.adjust_preview_volume(PreviewVolumeAction::SetDb(db));
+                None
+            }
+            BrowserAction::ToggleMutePreview => {
+                studio.adjust_preview_volume(PreviewVolumeAction::ToggleMute);
+                None
+            }
+            BrowserAction::ResetPreviewVolume => {
+                studio.adjust_preview_volume(PreviewVolumeAction::Reset);
+                None
+            }
             BrowserAction::UseSample(index) => {
                 self.select(index);
                 None

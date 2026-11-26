@@ -136,6 +136,14 @@ impl PlaybackPort for Port {
     fn preview_phase(&mut self, request: u64) -> PreviewPhase {
         self.0.live.borrow_mut().preview_phase(request)
     }
+
+    fn set_preview_gain(&mut self, linear: f32) {
+        self.0.live.borrow_mut().set_preview_gain(linear);
+    }
+
+    fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
+        self.0.live.borrow().preview_played_frames(request, output)
+    }
 }
 
 pub fn factory(rate: u32, made: &Devices) -> PlaybackFactory {

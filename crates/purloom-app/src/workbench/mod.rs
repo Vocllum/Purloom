@@ -1716,8 +1716,10 @@ impl Workbench {
             return;
         }
         if let purloom_ui::views::BrowserAction::UseSample(index) = action {
-            self.browser
-                .act(purloom_ui::views::BrowserAction::UseSample(index));
+            self.browser.act(
+                purloom_ui::views::BrowserAction::UseSample(index),
+                &mut self.studio,
+            );
             self.use_sample();
             return;
         }
@@ -1743,7 +1745,7 @@ impl Workbench {
             self.studio.stop_preview();
             return;
         }
-        let Some(index) = self.browser.act(action) else {
+        let Some(index) = self.browser.act(action, &mut self.studio) else {
             self.touched += 1;
             return;
         };
@@ -1895,11 +1897,10 @@ impl Workbench {
     }
 
     fn drops(&mut self, events: &[Event]) {
-        if self.dialog() != Dialog::None {
-            self.hovering = 0;
-            return;
-        }
         for event in events {
+            if self.dialog() != Dialog::None {
+                break;
+            }
             match event {
                 Event::FilesHovered(paths) => self.hovering = paths.len(),
                 Event::FilesCancelled => self.hovering = 0,
@@ -1910,25 +1911,20 @@ impl Workbench {
                 _ => {}
             }
         }
+        if self.dialog() != Dialog::None {
+            self.hovering = 0;
+        }
     }
 
     pub fn drop_files(&mut self, paths: &[PathBuf]) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.studio.is_open() {
-            self.request(Request::Import {
-                files: paths.to_vec(),
-            });
-            return;
-        }
         match paths {
+            [] => {}
             [folder] if folder.join(PROJECT_FILE).is_file() => {
                 self.open_in_background(folder.clone());
             }
-            _ => {
+            files => {
                 self.request(Request::Import {
-                    files: paths.to_vec(),
+                    files: files.to_vec(),
                 });
             }
         }
@@ -2119,6 +2115,7 @@ impl Workbench {
                 .map(|track| names::track_name(&track.name))
         });
         self.shown_preview = self.studio.preview();
+        let start_notice = self.studio.take_preview_start_notice(self.now);
         let browser_rows = self.browser.rows(
             self.shown_preview,
             self.studio.generation(),
@@ -2289,7 +2286,7 @@ impl Workbench {
                 browser: self.browser.open,
             }),
             inspector: inspector.as_ref().map(record::InspectorData::view),
-            browser: (open && self.browser.open).then_some(BrowserView {
+            browser: (open && self.browser.open).then(|| BrowserView {
                 rows: &browser_rows,
                 target: &browser_target,
                 can_insert: self.browser.can_insert(selected_track),
@@ -2297,8 +2294,8 @@ impl Workbench {
                     && self.devices.sample_target().is_some(),
                 earlier: self.browser.has_earlier(),
                 later: self.browser.has_later(),
-                message: None,
-                volume: None,
+                message: self.studio.preview_volume_notice().or(start_notice),
+                volume: browser::preview_volume(&self.studio),
             }),
             dock: dock_view.filter(|_| !full),
             status: StatusView {
@@ -2600,7 +2597,7 @@ impl Workbench {
         }
         self.had_dialog = open;
         if self.hovering > 0 && self.studio.is_open() {
-            ui.drop_hint(page, "Drop audio files to import them");
+            ui.drop_hint(page, "Drop audio files or a project folder");
         } else if self.hovering > 0 {
             ui.drop_hint(page, "Create or open a project first");
         }
