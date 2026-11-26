@@ -35,7 +35,22 @@ pub enum Stroke {
 
 pub(crate) enum OrderedStroke {
     Stroke(Stroke),
-    BeforeDrag { from: Point, at: Point },
+    Tap {
+        at: Point,
+        press: TapPress,
+        modifiers: Modifiers,
+    },
+    ResetTapSequence,
+    BeforeDrag {
+        from: Point,
+        at: Point,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TapPress {
+    pub(crate) at: Point,
+    pub(crate) time: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +59,7 @@ struct Hold {
     seen: Point,
     began: bool,
     double: bool,
+    pressed_at: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +82,13 @@ pub(crate) fn finite(point: Point) -> Option<Point> {
 
 fn travel(from: Point, to: Point) -> f64 {
     (f64::from(to.x) - f64::from(from.x)).hypot(f64::from(to.y) - f64::from(from.y))
+}
+
+fn interrupts_taps(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerPressed { .. } | Event::ButtonPressed { .. } | Event::Focus(false)
+    )
 }
 
 fn scan(events: &[Event], rect: Rect) -> (Vec<Edge>, Option<Point>) {
@@ -102,6 +125,7 @@ impl Hold {
             seen: from,
             began: false,
             double,
+            pressed_at: 0.0,
         }
     }
 
@@ -262,6 +286,7 @@ impl Pad {
         let mut out = Vec::new();
         if ui.capture_dropped_at_frame_start(id, Button::Primary) {
             self.cancel_ordered(&mut out);
+            out.push(OrderedStroke::ResetTapSequence);
         }
         out.extend(menu.map(OrderedStroke::Stroke));
         let region = ui.region(id).unwrap_or(rect);
@@ -299,6 +324,9 @@ impl Pad {
     ) {
         if touch.cancelled || !(touch.active || touch.released) {
             self.cancel_ordered(out);
+            if touch.cancelled || ui.events().iter().any(interrupts_taps) {
+                out.push(OrderedStroke::ResetTapSequence);
+            }
             return;
         }
         let mut hold = self.hold.take();
@@ -320,7 +348,13 @@ impl Pad {
                         last_move = None;
                         hold = finite(*at)
                             .filter(|at| region.contains(*at))
-                            .map(|at| Hold::start(at, touch.double_clicked));
+                            .map(|at| Hold {
+                                pressed_at: ui.now(),
+                                ..Hold::start(at, false)
+                            });
+                    }
+                    if hold.is_none() {
+                        out.push(OrderedStroke::ResetTapSequence);
                     }
                 }
                 Event::PointerMoved(at) => {
@@ -336,8 +370,19 @@ impl Pad {
                 } => {
                     if touch.released {
                         if let Some(old) = hold.take() {
+                            let press = TapPress {
+                                at: old.from,
+                                time: old.pressed_at,
+                            };
                             old.finish(finite(*at), modifiers, |stroke| {
-                                out.push(OrderedStroke::Stroke(stroke))
+                                out.push(match stroke {
+                                    Stroke::Tap { at, modifiers, .. } => OrderedStroke::Tap {
+                                        at,
+                                        press,
+                                        modifiers,
+                                    },
+                                    _ => OrderedStroke::Stroke(stroke),
+                                })
                             });
                         }
                     }
@@ -348,10 +393,14 @@ impl Pad {
                 }
                 | Event::Wheel {
                     modifiers: next, ..
-                }
-                | Event::ButtonPressed {
-                    modifiers: next, ..
                 } => modifiers = *next,
+                Event::ButtonPressed {
+                    modifiers: next, ..
+                } => {
+                    modifiers = *next;
+                    out.push(OrderedStroke::ResetTapSequence);
+                }
+                Event::Focus(false) => out.push(OrderedStroke::ResetTapSequence),
                 _ => {}
             }
         }

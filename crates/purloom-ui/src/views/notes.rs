@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use super::touch::{finite, OrderedStroke, Pad, Stroke};
+use super::touch::{finite, OrderedStroke, Pad, Stroke, TapPress};
 use super::{ClipEdge, ControlPhase, DragPhase};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
@@ -33,6 +33,8 @@ const STEM_REACH: f32 = 3.0;
 const WHEEL_ZOOM: f64 = 1.2;
 const LIMIT: f64 = 1.0e12;
 const NEW_NOTE_VELOCITY: u8 = 100;
+const DRAW_DOUBLE_CLICK_SECONDS: f64 = 0.4;
+const DRAW_DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteLook {
@@ -214,6 +216,42 @@ struct Shown {
     visible: Rect,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DrawClick {
+    press: TapPress,
+    placement: NotePlacement,
+    prior_ids: BTreeSet<u64>,
+}
+
+impl DrawClick {
+    fn repeated_note(
+        &self,
+        press: TapPress,
+        next: NotePlacement,
+        notes: &[NoteLook],
+    ) -> Option<u64> {
+        let placed = self.placement;
+        let elapsed = press.time - self.press.time;
+        let distance = (press.at.x - self.press.at.x).hypot(press.at.y - self.press.at.y);
+        if !(0.0..=DRAW_DOUBLE_CLICK_SECONDS).contains(&elapsed)
+            || distance > DRAW_DOUBLE_CLICK_DISTANCE
+            || (next.start, next.key) != (placed.start, placed.key)
+        {
+            return None;
+        }
+
+        let mut added = notes.iter().filter(|note| {
+            !note.ghost
+                && note.key == placed.key
+                && note.start == placed.start
+                && note.end == placed.start.saturating_add(placed.length)
+                && !self.prior_ids.contains(&note.id)
+        });
+        let note = added.next()?;
+        added.next().is_none().then_some(note.id)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NotesState {
     pub scroll: Scroll,
@@ -221,6 +259,7 @@ pub struct NotesState {
     pad: Pad,
     lane: Pad,
     drag: Option<Drag>,
+    draw_click: Option<DrawClick>,
     erase_pending: Option<EraseTrail>,
     velocity_note: Option<u64>,
     shown: Vec<Shown>,
@@ -815,6 +854,9 @@ impl Ui {
         if tool != NotesTool::Erase {
             state.erase_pending = None;
         }
+        if tool != NotesTool::Draw {
+            state.draw_click = None;
+        }
         let (strokes, ordered) = match tool {
             NotesTool::Select => (state.pad.run(self, GRID, l.grid), Vec::new()),
             NotesTool::Draw | NotesTool::Erase => {
@@ -851,6 +893,27 @@ impl Ui {
         for stroke in ordered {
             match stroke {
                 OrderedStroke::Stroke(stroke) => grid_stroke(f, state, shown, stroke, actions),
+                OrderedStroke::Tap {
+                    at,
+                    press,
+                    modifiers,
+                } if tool == NotesTool::Draw => {
+                    actions.extend(draw_tap(
+                        f,
+                        &mut state.draw_click,
+                        shown,
+                        at,
+                        press,
+                        modifiers,
+                    ));
+                }
+                OrderedStroke::Tap { at, .. } => {
+                    state.erase_pending = None;
+                    if let Some(hit) = pick(shown, at) {
+                        erase_note(hit.note(), actions);
+                    }
+                }
+                OrderedStroke::ResetTapSequence => state.draw_click = None,
                 OrderedStroke::BeforeDrag { from, at } if tool == NotesTool::Erase => {
                     let trail = state
                         .erase_pending
@@ -961,53 +1024,26 @@ fn grid_stroke(
             at,
             double,
             modifiers,
-        } => {
-            state.erase_pending = None;
-            let note = pick(shown, at).map(Grab::note);
-            match (tool, note) {
-                (NotesTool::Erase, Some(note)) => erase_note(note, actions),
-                (NotesTool::Erase, None) => {}
-                (_, Some(note)) => actions.push(NoteAction::Tap {
-                    note: Some(note),
-                    modifiers,
-                }),
-                (NotesTool::Select, None) if double => actions.push(NoteAction::Create {
-                    tick: f.tick_at(at.x),
-                    key: f.key_at(at.y).clamp(0, 127) as u8,
-                }),
-                (NotesTool::Select, None) => actions.push(NoteAction::Tap {
-                    note: None,
-                    modifiers,
-                }),
-                (NotesTool::Draw, None) if !modifiers.primary() => {
-                    let (candidate, allowed) = f.placement(at, modifiers);
-                    let placement = allowed.then_some(candidate);
-                    let note = placement.filter(|_| double).and_then(|placement| {
-                        f.view.notes.iter().rev().find(|note| {
-                            !note.ghost
-                                && note.key == placement.key
-                                && (note.start..note.end).contains(&placement.start)
-                        })
-                    });
-                    actions.push(match note {
-                        Some(note) => NoteAction::Tap {
-                            note: Some(note.id),
-                            modifiers,
-                        },
-                        None => NoteAction::Draw {
-                            phase: ControlPhase::Instant,
-                            placement,
-                        },
-                    });
-                }
-                (NotesTool::Draw, None) => {}
-            }
-        }
+        } => match pick(shown, at) {
+            Some(hit) => actions.push(NoteAction::Tap {
+                note: Some(hit.note()),
+                modifiers,
+            }),
+            None if double => actions.push(NoteAction::Create {
+                tick: f.tick_at(at.x),
+                key: f.key_at(at.y).clamp(0, 127) as u8,
+            }),
+            None => actions.push(NoteAction::Tap {
+                note: None,
+                modifiers,
+            }),
+        },
         Stroke::Begin {
             from,
             at,
             modifiers,
         } => {
+            state.draw_click = None;
             state.drag = Some(match tool {
                 NotesTool::Erase => Drag::Erase(
                     state
@@ -1072,6 +1108,7 @@ fn grid_stroke(
             );
             state.drag = None;
             state.erase_pending = None;
+            state.draw_click = None;
         }
         Stroke::Menu { at } => {
             if tool != NotesTool::Select {
@@ -1081,6 +1118,52 @@ fn grid_stroke(
             }
         }
     }
+}
+
+fn draw_tap(
+    f: &Frame,
+    last_click: &mut Option<DrawClick>,
+    shown: &[Shown],
+    at: Point,
+    press: TapPress,
+    modifiers: Modifiers,
+) -> Option<NoteAction> {
+    let previous = last_click.take();
+    if let Some(hit) = pick(shown, at) {
+        return Some(NoteAction::Tap {
+            note: Some(hit.note()),
+            modifiers,
+        });
+    }
+    if modifiers.primary() {
+        return None;
+    }
+
+    let (candidate, allowed) = f.placement(at, modifiers);
+    let placement = allowed.then_some(candidate);
+    let repeated =
+        previous.and_then(|previous| previous.repeated_note(press, placement?, f.view.notes));
+    if let Some(note) = repeated {
+        return Some(NoteAction::Tap {
+            note: Some(note),
+            modifiers,
+        });
+    }
+    *last_click = placement.map(|placement| DrawClick {
+        press,
+        placement,
+        prior_ids: f
+            .view
+            .notes
+            .iter()
+            .filter(|note| !note.ghost)
+            .map(|note| note.id)
+            .collect(),
+    });
+    Some(NoteAction::Draw {
+        phase: ControlPhase::Instant,
+        placement,
+    })
 }
 
 fn draw_note_at(

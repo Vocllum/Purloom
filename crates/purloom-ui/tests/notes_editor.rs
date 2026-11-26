@@ -485,6 +485,133 @@ fn draw_repeated_click_selects_the_note_created_at_the_effective_placement() {
 }
 
 #[test]
+fn draw_click_after_selecting_an_old_note_or_ignoring_a_primary_tap_still_creates() {
+    for ignored in [false, true] {
+        let mut editor = Editor::new(vec![
+            note(7, 1_600, 1_620, 64, 80),
+            note(9, 1_680, 1_920, 64, 100),
+        ]);
+        editor.tools.tool = NotesTool::Draw;
+        let empty = editor.at_tick_key(1_630.0, 64);
+        let (at, modifiers) = if ignored {
+            (empty, primary(false))
+        } else {
+            (editor.at_tick_key(1_610.0, 64), Modifiers::default())
+        };
+        let first = editor.draw(&[
+            Event::PointerPressed { at, modifiers },
+            Event::PointerReleased { at },
+        ]);
+        if ignored {
+            assert!(first.is_empty());
+        } else {
+            assert_eq!(
+                first,
+                [NoteAction::Tap {
+                    note: Some(7),
+                    modifiers,
+                }]
+            );
+        }
+
+        let click = [
+            Event::PointerPressed {
+                at: empty,
+                modifiers: Modifiers::default(),
+            },
+            Event::PointerReleased { at: empty },
+        ];
+        assert_eq!(
+            editor.draw(&click),
+            [placement(1_680, 240, 64, ControlPhase::Instant)]
+        );
+        editor.notes.insert(0, note(8, 1_680, 1_920, 64, 100));
+        assert_eq!(
+            editor.draw(&click),
+            [NoteAction::Tap {
+                note: Some(8),
+                modifiers: Modifiers::default(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn draw_direct_hit_uses_the_current_projection_even_outside_double_click_distance() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    editor.tools.default_length = Some(360);
+    let empty = editor.at_tick_key(1_630.0, 64);
+    assert!(editor.press(empty).is_empty());
+    assert_eq!(
+        editor.release(empty),
+        [placement(1_680, 360, 64, ControlPhase::Instant)]
+    );
+
+    editor.notes.push(note(8, 1_680, 2_040, 64, 100));
+    let body = editor.at_tick_key(1_800.0, 64);
+    assert_eq!(
+        editor.draw(&[
+            Event::PointerPressed {
+                at: body,
+                modifiers: Modifiers::default(),
+            },
+            Event::PointerReleased { at: body },
+        ]),
+        [NoteAction::Tap {
+            note: Some(8),
+            modifiers: Modifiers::default(),
+        }]
+    );
+}
+
+#[test]
+fn draw_repeat_selection_requires_a_nearby_press_in_time_and_the_same_grid_cell() {
+    for (first, start, second, next_start, wait_frames) in [
+        (1_630.0, 1_680, 1_630.0, 1_680, 26),
+        (1_630.0, 1_680, 1_580.0, 1_680, 0),
+        (1_550.0, 1_440, 1_570.0, 1_680, 0),
+    ] {
+        let mut editor = Editor::new(vec![]);
+        editor.tools.tool = NotesTool::Draw;
+        editor.tools.default_length = Some(30);
+        let first = editor.at_tick_key(first, 64);
+        assert_eq!(
+            editor.tap(first),
+            [placement(start, 30, 64, ControlPhase::Instant)]
+        );
+        editor.notes.push(note(8, start, start + 30, 64, 100));
+        for _ in 0..wait_frames {
+            editor.draw(&[]);
+        }
+        let second = editor.at_tick_key(second, 64);
+        assert_eq!(
+            editor.tap(second),
+            [placement(next_start, 30, 64, ControlPhase::Instant)]
+        );
+    }
+}
+
+#[test]
+fn draw_repeat_selection_resets_when_focus_is_lost_or_another_control_is_pressed() {
+    for lose_focus in [true, false] {
+        let mut editor = Editor::new(vec![]);
+        editor.tools.tool = NotesTool::Draw;
+        let point = editor.at_tick_key(1_630.0, 64);
+        let request = [placement(1_680, 240, 64, ControlPhase::Instant)];
+        assert_eq!(editor.tap(point), request);
+        editor.notes.push(note(8, 1_680, 1_920, 64, 100));
+        if lose_focus {
+            assert!(editor.draw(&[Event::Focus(false)]).is_empty());
+        } else {
+            let lane = at(point.x, editor.layout().lane.y + 6.0);
+            assert!(editor.tap(lane).is_empty());
+        }
+        assert_eq!(editor.tap(point), request);
+    }
+}
+
+#[test]
 fn draw_without_a_default_length_uses_one_grid_step() {
     let mut editor = Editor::new(vec![]);
     editor.tools.tool = NotesTool::Draw;
@@ -497,13 +624,26 @@ fn draw_without_a_default_length_uses_one_grid_step() {
 
 #[test]
 fn draw_repeated_click_requires_a_real_note_at_the_snapped_tick_and_pitch() {
-    let mut preview = note(9, 1_680, 2_040, 64, 100);
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    let point = editor.at_tick_key(1_630.0, 64);
+    let request = [placement(1_680, 240, 64, ControlPhase::Instant)];
+    assert_eq!(editor.tap(point), request);
+
+    let mut preview = note(9, 1_680, 1_920, 64, 100);
     preview.ghost = true;
-    let mut editor = Editor::new(vec![
+    editor.notes.extend([
         note(7, 1_660, 1_680, 64, 80),
-        note(8, 1_680, 2_040, 65, 80),
+        note(8, 1_680, 1_920, 65, 80),
         preview,
+        note(10, 1_680, 2_040, 64, 100),
     ]);
+    assert_eq!(editor.tap(point), request);
+}
+
+#[test]
+fn draw_repeated_click_does_not_claim_a_preexisting_note_when_creation_was_not_projected() {
+    let mut editor = Editor::new(vec![note(9, 1_680, 1_920, 64, 100)]);
     editor.tools.tool = NotesTool::Draw;
     let point = editor.at_tick_key(1_630.0, 64);
     for _ in 0..2 {
