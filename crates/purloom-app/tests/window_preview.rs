@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Instant;
 
 use purloom_app::lifecycle::project_file;
-use purloom_app::studio::{PreviewState, StudioEvent};
+use purloom_app::studio::{PreviewState, Request, StudioEvent};
 use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{AssetId, Command, Project, TrackId};
@@ -823,4 +823,85 @@ fn changing_the_volume_reaches_the_next_callback_and_survives_an_output_reopen()
     assert_readout(&mut window, "-12.0 dB");
     start_tone(&mut window);
     assert_eq!(device.render(512)[2 * 511], level);
+}
+
+fn save_project(window: &mut Window) {
+    window.key(Key::S, primary());
+    window.settle();
+    assert!(!window.wb().studio().is_dirty());
+}
+
+fn begin_volume_drag(window: &mut Window) -> (Point, f32) {
+    let slider = slider_point(volume_area(window));
+    assert_eq!(volume_db(window), 0.0);
+    window.press_at(slider);
+    let at = Point::new(slider.x - 20.0, slider.y);
+    window.move_to(at);
+    let applied = volume_db(window);
+    assert!(applied < 0.0 && applied.is_finite());
+    assert!(window.ui.is_dragging());
+    (at, applied)
+}
+
+fn assert_old_drag_cancelled(window: &mut Window, at: Point, retained: f32) {
+    assert_eq!(volume_db(window), retained);
+    let late = Point::new(at.x - 30.0, at.y);
+    window.move_to(late);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(volume_db(window), retained);
+    window.release_at(late);
+    assert_eq!(volume_db(window), retained);
+    assert_eq!(window.wb().history().undo_len(), 0);
+    assert!(!window.wb().studio().is_dirty());
+}
+
+#[test]
+fn new_cancels_the_drag_and_hides_the_volume_row_in_the_empty_project() {
+    let mut window = volume_project("volume-new-source");
+    save_project(&mut window);
+    let (at, retained) = begin_volume_drag(&mut window);
+    let generation = window.wb().studio().generation();
+    let folder = window.temp.join("New");
+    window.wb().request(Request::New {
+        folder: folder.clone(),
+    });
+    assert_eq!(window.wb().folder(), folder.as_path());
+    assert_ne!(window.wb().studio().generation(), generation);
+    assert_old_drag_cancelled(&mut window, at, retained);
+    assert!(window.wb().project().assets().is_empty());
+    assert!(!volume_row_drawn(&mut window));
+}
+
+#[test]
+fn open_and_drop_cancel_the_drag_when_the_replacement_still_has_a_volume_row() {
+    let mut target = volume_project("volume-switch-target");
+    save_project(&mut target);
+    let folder = target.wb().folder().to_path_buf();
+    for (tag, drop) in [("volume-open-source", false), ("volume-drop-source", true)] {
+        let mut window = volume_project(tag);
+        save_project(&mut window);
+        let (at, retained) = begin_volume_drag(&mut window);
+        let generation = window.wb().studio().generation();
+        if drop {
+            window.frame(&[Event::FilesDropped(vec![folder.clone()])]);
+        } else {
+            window.wb().open_in_background(folder.clone());
+        }
+        assert!(window.wb().studio().jobs().opening, "{tag}");
+        let deadline = Instant::now() + WATCHDOG;
+        while window.wb().studio().jobs().opening {
+            window.poll();
+            assert!(Instant::now() < deadline, "the project never opened: {tag}");
+            thread::yield_now();
+        }
+        assert_ne!(window.wb().studio().generation(), generation, "{tag}");
+        assert_eq!(window.wb().folder(), folder.as_path(), "{tag}");
+        assert_old_drag_cancelled(&mut window, at, retained);
+        assert_eq!(window.wb().project().assets().len(), 1);
+        assert_readout(&mut window, &format!("{retained:+.1} dB"));
+
+        let slider = slider_point(volume_area(&mut window));
+        window.drag(slider, Point::new(slider.x - 20.0, slider.y));
+        assert!(volume_db(&mut window) < retained, "{tag}");
+    }
 }

@@ -1925,22 +1925,14 @@ impl Workbench {
     }
 
     pub fn drop_files(&mut self, paths: &[PathBuf]) {
-        if paths.is_empty() {
-            return;
-        }
-        if self.studio.is_open() {
-            self.request(Request::Import {
-                files: paths.to_vec(),
-            });
-            return;
-        }
         match paths {
+            [] => {}
             [folder] if folder.join(PROJECT_FILE).is_file() => {
                 self.open_in_background(folder.clone());
             }
-            _ => {
+            files => {
                 self.request(Request::Import {
-                    files: paths.to_vec(),
+                    files: files.to_vec(),
                 });
             }
         }
@@ -2612,7 +2604,7 @@ impl Workbench {
         }
         self.had_dialog = open;
         if self.hovering > 0 && self.studio.is_open() {
-            ui.drop_hint(page, "Drop audio files to import them");
+            ui.drop_hint(page, "Drop audio files or a project folder");
         } else if self.hovering > 0 {
             ui.drop_hint(page, "Create or open a project first");
         }
