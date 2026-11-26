@@ -282,6 +282,12 @@ enum Phase {
     Playing { total_frames: u64 },
 }
 
+#[derive(Clone, Copy)]
+struct StartNotice {
+    text: &'static str,
+    shown_at: Option<f64>,
+}
+
 struct Current {
     request: u64,
     asset: AssetId,
@@ -300,7 +306,7 @@ pub(super) struct Preview {
     reading: Option<u64>,
     queued: Option<PreviewRead>,
     volume: PreviewVolume,
-    started: Option<&'static str>,
+    started: Option<StartNotice>,
 }
 
 impl Preview {
@@ -395,10 +401,18 @@ impl Studio {
         self.preview.volume.notice()
     }
 
-    /// The start notice of a preview that ended before any frame showed it, given out once.
-    pub fn take_preview_start_notice(&mut self) -> Option<&'static str> {
-        let started = self.preview.started.take();
-        started.filter(|_| self.preview.current.is_none())
+    /// The start notice of a preview that ended before any frame showed it, given out for the frame time `now` that first took it.
+    pub fn take_preview_start_notice(&mut self, now: f64) -> Option<&'static str> {
+        let notice = self.preview.started?;
+        let owed = match notice.shown_at {
+            None => self.preview.current.is_none(),
+            Some(at) => at == now,
+        };
+        self.preview.started = owed.then_some(StartNotice {
+            shown_at: Some(now),
+            ..notice
+        });
+        owed.then_some(notice.text)
     }
 
     pub fn preview_progress(&self) -> Option<PreviewProgress> {
@@ -600,7 +614,10 @@ impl Studio {
                 if let Some(current) = self.preview.current.as_mut() {
                     current.phase = Phase::Playing { total_frames };
                 }
-                self.preview.started = self.preview.volume.notice();
+                self.preview.started = self.preview.volume.notice().map(|text| StartNotice {
+                    text,
+                    shown_at: None,
+                });
             }
             Err(text) => {
                 self.preview.current = None;

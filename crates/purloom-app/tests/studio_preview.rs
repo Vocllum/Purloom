@@ -358,7 +358,7 @@ fn muted_and_off_previews_stay_silent_while_their_positions_advance() {
 }
 
 #[test]
-fn a_preview_that_ends_unseen_leaves_its_start_notice_to_be_taken_once() {
+fn a_preview_that_ends_unseen_leaves_its_start_notice_for_the_frame_that_takes_it() {
     use PreviewVolumeAction::ToggleMute;
 
     let mut session = gain_song(
@@ -376,25 +376,56 @@ fn a_preview_that_ends_unseen_leaves_its_start_notice_to_be_taken_once() {
         .clone();
     fs::remove_file(folder.join(&record.rel_path)).unwrap();
     let device = session.device();
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.take_preview_start_notice(session.now), None);
 
     session.studio.adjust_preview_volume(ToggleMute);
     play(&mut session, short);
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.take_preview_start_notice(session.now), None);
     device.render(4_800);
     session.until("the seen preview ends", |studio| studio.preview().is_none());
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.take_preview_start_notice(session.now), None);
 
     play(&mut session, short);
     device.render(4_800);
     session.until("the unseen preview ends", |studio| {
         studio.preview().is_none()
     });
+    let frame = session.now;
+    for at in [frame, frame] {
+        assert_eq!(
+            session.studio.take_preview_start_notice(at),
+            Some("Preview is muted.")
+        );
+    }
+    assert_eq!(session.studio.take_preview_start_notice(frame + 0.1), None);
+    assert_eq!(session.studio.take_preview_start_notice(frame), None);
+
+    play(&mut session, short);
+    device.render(4_800);
+    session.until("the next-request preview ends", |studio| {
+        studio.preview().is_none()
+    });
+    let frame = session.now;
     assert_eq!(
-        session.studio.take_preview_start_notice(),
+        session.studio.take_preview_start_notice(frame),
         Some("Preview is muted.")
     );
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.preview_asset(short), Applied::default());
+    assert_eq!(session.studio.take_preview_start_notice(frame), None);
+    session.studio.stop_preview();
+
+    play(&mut session, short);
+    device.render(4_800);
+    session.until("the taken preview ends", |studio| {
+        studio.preview().is_none()
+    });
+    let frame = session.now;
+    assert_eq!(
+        session.studio.take_preview_start_notice(frame),
+        Some("Preview is muted.")
+    );
+    session.studio.stop_preview();
+    assert_eq!(session.studio.take_preview_start_notice(frame), None);
 
     play(&mut session, short);
     device.render(4_800);
@@ -402,7 +433,7 @@ fn a_preview_that_ends_unseen_leaves_its_start_notice_to_be_taken_once() {
         studio.preview().is_none()
     });
     session.studio.stop_preview();
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.take_preview_start_notice(session.now), None);
 
     play(&mut session, short);
     device.render(4_800);
@@ -413,7 +444,7 @@ fn a_preview_that_ends_unseen_leaves_its_start_notice_to_be_taken_once() {
     session.until("the missing file fails", |studio| {
         studio.preview().is_none()
     });
-    assert_eq!(session.studio.take_preview_start_notice(), None);
+    assert_eq!(session.studio.take_preview_start_notice(session.now), None);
 }
 
 #[test]
