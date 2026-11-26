@@ -304,6 +304,13 @@ fn help_plate(scene: &Scene) -> Option<(Rect, Rect)> {
     None
 }
 
+fn inside(inner: Rect, outer: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
 #[test]
 fn notes_tool_help_fits_the_minimum_window_with_transport_and_pages() {
     let screen = Rect::new(0.0, 0.0, 640.0, 400.0);
@@ -382,7 +389,7 @@ fn notes_tool_help_fits_the_minimum_window_with_transport_and_pages() {
         let at = Point::new(x, dock.y + 20.0);
         let (_, scene) = rig.frame(&[Event::PointerMoved(at)], &mut draw);
         let (plate, clip) = help_plate(&scene).expect("the hovered tool's help plate");
-        assert_eq!(plate.intersect(clip), plate);
+        assert!(inside(plate, clip));
         assert!(plate.y >= layout.grid.y && plate.bottom() <= layout.lane.bottom());
 
         let width = layout.grid.width - 2.0 * (SPACE_3 + SPACE_2);
@@ -413,5 +420,30 @@ fn notes_tool_help_fits_the_minimum_window_with_transport_and_pages() {
             .collect();
         assert!(!reference.commands().is_empty());
         assert_eq!(marks.as_slice(), reference.commands());
+    }
+}
+
+#[test]
+fn a_help_plate_overhanging_its_clip_by_one_pixel_on_any_side_is_not_inside_it() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, notes(NotesTool::Draw)));
+    let at = Point::new(260.0, output.layout.dock.y + 20.0);
+    let (_, scene) = rig.frame(&[Event::PointerMoved(at)], |ui| {
+        shell(ui, &mut state, notes(NotesTool::Draw))
+    });
+    let (plate, clip) = help_plate(&scene).expect("the hovered tool's help plate");
+    assert!(inside(plate, clip));
+
+    let (left, top) = (clip.x - 1.0, clip.y - 1.0);
+    let (right, bottom) = (clip.right() + 1.0, clip.bottom() + 1.0);
+    let overhangs = [
+        Rect::new(left, plate.y, plate.right() - left, plate.height),
+        Rect::new(plate.x, top, plate.width, plate.bottom() - top),
+        Rect::new(plate.x, plate.y, right - plate.x, plate.height),
+        Rect::new(plate.x, plate.y, plate.width, bottom - plate.y),
+    ];
+    for overhang in overhangs {
+        assert!(!inside(overhang, clip));
     }
 }
