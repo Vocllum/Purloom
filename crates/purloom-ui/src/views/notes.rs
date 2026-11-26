@@ -8,8 +8,8 @@ use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tid
 use crate::theme::{
     ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE,
     GRID_LINE, HIGHLIGHT, MARQUEE_BORDER, MARQUEE_FILL, MISSING_FILL, RULER_BACKGROUND, SHELL_BASE,
-    SHELL_INSET, SURFACE_PANEL, SURFACE_RAISED, TEXT_10, TEXT_11, TEXT_DISABLED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, SURFACE_RAISED, TEXT_10, TEXT_11,
+    TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::timeline::{ruler, MeterEntry, RulerLevel, Viewport};
 use crate::{Align, Axis, CursorIcon, Modifiers, Scroll, Ui, WidgetId};
@@ -84,6 +84,9 @@ pub struct NotePlacement {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NoteAction {
+    SetTool {
+        tool: NotesTool,
+    },
     Tap {
         note: Option<u64>,
         modifiers: Modifiers,
@@ -672,6 +675,46 @@ impl Ui {
             );
             self.pop_clip();
         }
+    }
+
+    pub(super) fn notes_tool_hint(&mut self, grid: Rect, tool: NotesTool) {
+        let text = match tool {
+            NotesTool::Draw => {
+                "Draw: click to add a note, drag to move it, right-click a note to erase it."
+            }
+            NotesTool::Select => "Select: drag to select notes. Double-click to add one.",
+            NotesTool::Erase => "Erase: click or drag over notes to erase them.",
+        };
+        let width = grid.width - 2.0 * (SPACE_3 + SPACE_2);
+        if width <= 0.0 {
+            return;
+        }
+        let help = self.text().layout(text, TEXT_11, Some(width));
+        let snap_help = (tool != NotesTool::Erase).then(|| {
+            self.text()
+                .layout("Hold Shift to invert snapping.", TEXT_11, Some(width))
+        });
+        let width = help
+            .width()
+            .max(snap_help.as_ref().map_or(0.0, |line| line.width()));
+        let height = help.height() + snap_help.as_ref().map_or(0.0, |line| line.height());
+        let plate = Rect::new(
+            grid.x + SPACE_3,
+            grid.bottom() - height - SPACE_3 - 2.0 * SPACE_1,
+            width + 2.0 * SPACE_2,
+            height + 2.0 * SPACE_1,
+        );
+        self.push_clip(grid);
+        fill(self, plate, SURFACE_PANEL.with_alpha(0.94));
+        outline(self, plate, 1.0, BORDER_STRONG);
+        let origin = Point::new(plate.x + SPACE_2, plate.y + SPACE_1);
+        let (scene, system) = self.parts();
+        system.draw(scene, &help, origin, TEXT_PRIMARY);
+        if let Some(line) = &snap_help {
+            let origin = Point::new(origin.x, origin.y + help.height());
+            system.draw(scene, line, origin, TEXT_SECONDARY);
+        }
+        self.pop_clip();
     }
 
     fn draw_note(&mut self, color: Color, note: &NoteLook, rect: Rect) {

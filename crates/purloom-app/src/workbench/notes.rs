@@ -331,9 +331,10 @@ impl NoteEditor {
                 Applied::default()
             }
             NoteAction::Create { tick, key } => self.create(studio, env, whole(tick), key),
-            NoteAction::Draw { .. } | NoteAction::Erase { .. } | NoteAction::DrawMarquee { .. } => {
-                Applied::default()
-            }
+            NoteAction::Draw { .. }
+            | NoteAction::Erase { .. }
+            | NoteAction::DrawMarquee { .. }
+            | NoteAction::SetTool { .. } => Applied::default(),
             NoteAction::Move {
                 note,
                 phase,

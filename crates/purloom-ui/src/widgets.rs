@@ -132,6 +132,9 @@ pub enum Icon {
     Loop,
     Undo,
     Redo,
+    Pointer,
+    Pencil,
+    Eraser,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -702,6 +705,49 @@ impl Ui {
             Icon::Loop => loop_arrow(self.scene(), center, side, width, ink),
             Icon::Undo => undo_arrow(self.scene(), center, side, width, ink),
             Icon::Redo => redo_arrow(self.scene(), center, side, width, ink),
+            Icon::Pointer | Icon::Pencil => {
+                let points: &[(f32, f32)] = if icon == Icon::Pointer {
+                    &[
+                        (-0.4, -0.5),
+                        (0.4, 0.09),
+                        (0.01, 0.11),
+                        (0.16, 0.43),
+                        (-0.01, 0.5),
+                        (-0.16, 0.18),
+                        (-0.4, 0.45),
+                    ]
+                } else {
+                    &[
+                        (-0.47, 0.47),
+                        (-0.37, 0.09),
+                        (0.23, -0.5),
+                        (0.5, -0.23),
+                        (-0.09, 0.37),
+                    ]
+                };
+                self.scene().push(Command::Polygon {
+                    points: points
+                        .iter()
+                        .map(|&(x, y)| Point::new(center.x + x * side, center.y + y * side))
+                        .collect(),
+                    color: ink,
+                });
+            }
+            Icon::Eraser => {
+                let q = reach / 2.0;
+                let outline = [
+                    (-reach, q),
+                    (q, -reach),
+                    (reach, -q),
+                    (0.0, reach),
+                    (-q, reach),
+                ];
+                let scene = self.scene();
+                for (from, to) in outline.into_iter().zip(outline.into_iter().cycle().skip(1)) {
+                    scene.push(stroke(center, width, from, to, ink));
+                }
+                scene.push(stroke(center, width, (-q, 0.0), (q, reach / 4.0), ink));
+            }
             Icon::Plus => {
                 let scene = self.scene();
                 scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));
