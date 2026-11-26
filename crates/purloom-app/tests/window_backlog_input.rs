@@ -3,22 +3,30 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
 
 use lifecycle_support::pcm16;
+use playback_sim::sim::{Log, Sim, SimMidi};
 use purloom_app::lifecycle::{project_file, Choice, Generation};
-use purloom_app::studio::{NoticeKind, Services, StudioEvent};
-use purloom_app::{AppAction, Content, Dialog, Keymap, Workbench};
-use purloom_core::{open_project, Addr, AssetStatus, ParamKey};
+use purloom_app::studio::{NoticeKind, PlaybackFactory, Services, StudioEvent};
+use purloom_app::{
+    live_compile, AppAction, Content, Dialog, Keymap, LiveConfig, LivePlayback, PlaybackPort,
+    Workbench,
+};
+use purloom_core::{open_project, Addr, AssetStatus, ParamKey, Project};
+use purloom_engine::ManualClock;
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY,
 };
 use purloom_ui::{Event, ImeEvent, Key, Modifiers};
+use studio_e2e_support::device::Devices;
 use window_rig::{primary, Window, SIZE, WATCHDOG};
 
 fn open_replacement(window: &mut Window, folder: &Path) {
@@ -422,6 +430,55 @@ fn close_receiving_an_open_completion_isolates_the_first_replacement_frame() {
     assert_eq!(snap_enabled(&mut window), !snap_before);
 }
 
+type HeldCompile = Rc<RefCell<Option<mpsc::Receiver<()>>>>;
+
+fn playback_holding_next_compile(held: &HeldCompile) -> PlaybackFactory {
+    let held = Rc::clone(held);
+    Box::new(
+        move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
+            let clock = Arc::new(ManualClock::new(0));
+            let sim = Sim::new(Arc::clone(&clock), Log::default(), 48_000);
+            let backend = Box::new(move || Ok(sim.backend()));
+            let mut config = LiveConfig::new(backend, clock, folder.to_path_buf());
+            let midi = SimMidi::new(Log::default());
+            config.midi = Box::new(move || Some(midi.backend()));
+            if let Some(gate) = held.borrow_mut().take() {
+                let (mut gate, root) = (Some(gate), folder.to_path_buf());
+                config.source = Some(Box::new(move |published, reported| {
+                    let gate = gate.take().expect("one session");
+                    let mut compile = live_compile(published, reported, root.clone());
+                    Box::new(move |rate| {
+                        let _ = gate.recv();
+                        compile(rate)
+                    })
+                }));
+            }
+            Box::new(LivePlayback::start(config, project))
+        },
+    )
+}
+
+fn replacement_audio_at_rest(window: &mut Window) {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        assert!(!window.poll());
+        window.frame(&[]);
+        let rest = window
+            .wb()
+            .studio()
+            .audio()
+            .is_some_and(|audio| audio.rate.is_some() && !audio.compiling);
+        if rest {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement audio never came up"
+        );
+        thread::yield_now();
+    }
+}
+
 fn shows_drop_hint(scene: &Scene, page: Rect) -> bool {
     scene.commands().iter().any(|command| {
         matches!(command, Command::Rect { rect, radius, color }
@@ -432,7 +489,12 @@ fn shows_drop_hint(scene: &Scene, page: Rect) -> bool {
 #[test]
 fn replacement_clears_the_drawn_drop_hint_and_discards_backlogged_hover() {
     for queue_hover in [false, true] {
-        let mut window = Window::new("hover-backlog-source");
+        let held = HeldCompile::default();
+        let mut window = Window::with_playback(
+            "hover-backlog-source",
+            Devices::default(),
+            playback_holding_next_compile(&held),
+        );
         window.create_project("A");
         let mut replacement = Window::new("hover-backlog-replacement");
         replacement.create_project("B");
@@ -452,7 +514,11 @@ fn replacement_clears_the_drawn_drop_hint_and_discards_backlogged_hover() {
         assert!(shows_drop_hint(&scene, window.layout().page));
         assert_eq!(window.wb().studio().jobs().importing, 0);
 
+        let (release, gate) = mpsc::channel::<()>();
+        *held.borrow_mut() = Some(gate);
         open_replacement(&mut window, &folder);
+        assert!(window.content.wants_frame());
+        drop(release);
         let scene = draw(&mut window, &[]);
         assert!(
             !shows_drop_hint(&scene, window.layout().page),
@@ -462,6 +528,7 @@ fn replacement_clears_the_drawn_drop_hint_and_discards_backlogged_hover() {
         assert_eq!(window.wb().toast_count(), 0);
         assert_eq!(window.wb().status_message(), None);
         assert_eq!(media_state(&mut window), (0, 0, 0, false));
+        replacement_audio_at_rest(&mut window);
         assert!(!window.content.wants_frame());
 
         let scene = draw(&mut window, &[hovered]);
