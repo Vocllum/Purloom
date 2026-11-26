@@ -570,8 +570,12 @@ impl ApprovedSession {
             .count()
     }
 
+    fn is_retired(&self, id: OperationId) -> bool {
+        self.retired_through.is_some_and(|floor| id.0 <= floor)
+    }
+
     fn limit_for(&self, id: OperationId) -> Option<GrantDenial> {
-        if self.retired_through.is_some_and(|floor| id.0 <= floor) {
+        if self.is_retired(id) {
             Some(GrantDenial::OperationExpired)
         } else if self.in_flight() >= MAX_IN_FLIGHT {
             Some(GrantDenial::TooManyPending)
@@ -775,6 +779,9 @@ impl Grant {
             Some(Entry::Done(receipt)) => {
                 return Err(receipt.denial().unwrap_or(GrantDenial::Cancelled))
             }
+            None if session.is_retired(operation.key.id) => {
+                return Err(GrantDenial::OperationExpired)
+            }
             None => return Err(GrantDenial::SessionInactive),
         }
         self.check(
@@ -890,8 +897,10 @@ impl Grant {
         else {
             return receipt;
         };
-        if let Some(Entry::Done(existing)) = session.operations.get(&receipt.key.id) {
-            return *existing;
+        match session.operations.get(&receipt.key.id) {
+            Some(Entry::Done(existing)) => return *existing,
+            None if session.is_retired(receipt.key.id) => return receipt,
+            _ => {}
         }
         session.retire_smallest_receipt_when_full();
         session

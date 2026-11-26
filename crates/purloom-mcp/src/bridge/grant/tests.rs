@@ -1833,3 +1833,73 @@ fn a_credential_for_another_key_or_method_cannot_be_reused() {
     let receipt = grant.commit(edit, context, |_| (OperationResult::Committed, 11));
     assert_eq!(receipt.result, OperationResult::Committed);
 }
+
+#[test]
+fn a_late_commit_or_cancel_of_an_evicted_permit_expires_without_touching_the_ledger() {
+    let last = MAX_RETAINED_RECEIPTS as u64 + 1;
+    for cancel in [false, true] {
+        let (mut grant, session) = with_preset(Preset::FullAccess);
+        let survivor = ready(
+            &mut grant,
+            operation(session, 0, ReadProjectState),
+            Confirmation::Direct,
+        );
+        let late = ready(
+            &mut grant,
+            operation(session, 1, Record),
+            Confirmation::Direct,
+        );
+        grant.select(Permissions::for_preset(Preset::ViewOnly));
+        let mut reads = Vec::new();
+        for id in 2..=last {
+            let permit = ready(
+                &mut grant,
+                operation(session, id, ReadProjectState),
+                Confirmation::Direct,
+            );
+            reads.push(grant.commit(permit, CommitContext::default(), |_| {
+                (OperationResult::NoChange, 10)
+            }));
+        }
+        assert_denied(
+            &mut grant,
+            operation(session, 1, Record),
+            GrantDenial::OperationExpired,
+        );
+        assert_eq!(grant.recheck(&late), Err(GrantDenial::OperationExpired));
+
+        let receipt = if cancel {
+            grant.cancel(late, 77)
+        } else {
+            grant.commit(late, CommitContext::default(), |_| {
+                panic!("an expired permit reached the effect")
+            })
+        };
+        assert_eq!(
+            receipt.result,
+            OperationResult::Denied(GrantDenial::OperationExpired)
+        );
+        assert_denied(
+            &mut grant,
+            operation(session, 1, Record),
+            GrantDenial::OperationExpired,
+        );
+        for (id, original) in (2..).zip(&reads) {
+            assert_eq!(
+                finished(grant.admit(operation(session, id, ReadProjectState), 99)),
+                *original
+            );
+        }
+
+        assert!(matches!(
+            grant.admit(operation(session, 0, ReadProjectState), 99),
+            Admission::InFlight
+        ));
+        let mut effects = 0;
+        let served = grant.commit(survivor, CommitContext::default(), |_| {
+            effects += 1;
+            (OperationResult::NoChange, 10)
+        });
+        assert_eq!((served.result, effects), (OperationResult::NoChange, 1));
+    }
+}
