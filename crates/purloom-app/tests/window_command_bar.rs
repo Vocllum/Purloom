@@ -610,6 +610,112 @@ fn the_browser_ask_target_tells_an_explicit_track_from_one_a_clip_implies() {
     assert!(!shows(&scene, "instrument track"));
 }
 
+const NETWORK: &[&str] = &[
+    "std::net",
+    "TcpStream",
+    "UdpSocket",
+    "ToSocketAddrs",
+    "reqwest",
+    "ureq",
+    "hyper",
+    "http://",
+    "https://",
+    "std::process",
+];
+const NETWORK_CRATES: &[&str] = &[
+    "reqwest",
+    "ureq",
+    "hyper",
+    "curl",
+    "isahc",
+    "surf",
+    "attohttpc",
+    "tokio",
+    "async-std",
+    "socket2",
+    "tungstenite",
+    "rustls",
+    "native-tls",
+    "openssl",
+    "h2",
+    "mio",
+];
+const PRIVATE: &[&str] = &[".assets()", "rel_path", "BrowserId::Asset"];
+const SOURCES: &[(&str, &str, &str)] = &[
+    (
+        "content.rs",
+        include_str!("../src/content.rs"),
+        "frame_chunks",
+    ),
+    (
+        "editor/actions.rs",
+        include_str!("../src/editor/actions.rs"),
+        "pub enum AppAction",
+    ),
+    (
+        "editor/keymap.rs",
+        include_str!("../src/editor/keymap.rs"),
+        "SHORTCUT_COMMANDS",
+    ),
+    (
+        "studio/catalog.rs",
+        include_str!("../src/studio/catalog.rs"),
+        "ask_factory_catalogue",
+    ),
+    (
+        "workbench/ask.rs",
+        include_str!("../src/workbench/ask.rs"),
+        "Studio::ask_factory_catalogue()",
+    ),
+    (
+        "workbench/command_bar.rs",
+        include_str!("../src/workbench/command_bar.rs"),
+        "prepare_input_frame",
+    ),
+    (
+        "workbench/menus.rs",
+        include_str!("../src/workbench/menus.rs"),
+        "const VIEW",
+    ),
+    (
+        "workbench/mod.rs",
+        include_str!("../src/workbench/mod.rs"),
+        "pub struct Workbench",
+    ),
+    (
+        "workbench/note_clips.rs",
+        include_str!("../src/workbench/note_clips.rs"),
+        "pub(super) struct NoteClips",
+    ),
+];
+
+fn forbidden<'a>(code: &str, words: &[&'a str]) -> Vec<&'a str> {
+    words
+        .iter()
+        .copied()
+        .filter(|word| code.contains(*word))
+        .collect()
+}
+
+fn dependency_crates(manifest: &str) -> Vec<String> {
+    let mut listed = false;
+    let mut names = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            listed = section.ends_with("dependencies");
+            if let Some((_, name)) = section.rsplit_once("dependencies.") {
+                names.push(name.to_owned());
+            }
+        } else if let Some((name, _)) = line.split_once('=').filter(|_| listed) {
+            names.push(name.trim().to_owned());
+        }
+    }
+    names
+}
+
 #[test]
 fn ask_preview_uses_local_dependencies_only() {
     let ask = include_str!("../src/workbench/ask.rs");
@@ -623,22 +729,40 @@ fn ask_preview_uses_local_dependencies_only() {
     assert!(ask.contains("Studio::ask_factory_catalogue()"));
     assert!(catalogue.contains("suites()") && catalogue.contains(".presets"));
     for code in [ask, catalogue] {
-        for dependency in [
-            "std::net",
-            "TcpStream",
-            "UdpSocket",
-            "ToSocketAddrs",
-            "reqwest",
-            "http://",
-            "https://",
-            ".assets()",
-            "rel_path",
-            "BrowserId::Asset",
-        ] {
-            assert!(
-                !code.contains(dependency),
-                "unexpected dependency {dependency}"
-            );
-        }
+        let found = forbidden(code, NETWORK);
+        assert!(found.is_empty(), "unexpected dependency {found:?}");
+        let found = forbidden(code, PRIVATE);
+        assert!(found.is_empty(), "unexpected user data {found:?}");
     }
+}
+
+#[test]
+fn application_sources_and_manifest_have_no_network_or_process_dependencies() {
+    for &(name, code, marker) in SOURCES {
+        assert!(code.contains(marker), "{name} is not the scanned file");
+        let found = forbidden(code, NETWORK);
+        assert!(found.is_empty(), "{name} uses {found:?}");
+    }
+    let crates = dependency_crates(include_str!("../Cargo.toml"));
+    assert!(crates.iter().any(|name| name == "purloom-ui"));
+    for name in &crates {
+        assert!(
+            !NETWORK_CRATES.contains(&name.as_str()),
+            "network crate {name}"
+        );
+    }
+}
+
+#[test]
+fn the_static_scan_flags_what_it_forbids() {
+    for &word in NETWORK {
+        let sample = format!("fn leak() {{ connect(\"{word}\"); }}");
+        assert_eq!(forbidden(&sample, NETWORK), [word]);
+    }
+    assert!(forbidden("fn local() { undo(); }", NETWORK).is_empty());
+    let manifest = "[dependencies]\nserde = \"1\"\nreqwest = { version = \"0.12\" }\n\n[target.'cfg(unix)'.dev-dependencies]\nureq = \"2\"\n\n[dependencies.hyper]\nversion = \"1\"\n\n[features]\nlocal = []\n";
+    assert_eq!(
+        dependency_crates(manifest),
+        ["serde", "reqwest", "ureq", "hyper"]
+    );
 }
