@@ -114,6 +114,34 @@ fn the_staged_paths_allocate_and_free_nothing_either() {
 }
 
 #[test]
+fn ramping_the_preview_gain_and_publishing_progress_make_no_heap_events() {
+    let (mut control, mut pump) = rig_in(DeviceFormat::F32, 1);
+    let mut callbacks = Callbacks::<f32>::new(1);
+    control.preview_start(1, level(0.5, 4_000)).unwrap();
+    assert_eq!(callbacks.render(&mut pump), 0);
+    assert_eq!(control.preview_played_frames(1), Some(1_000));
+    for (gain, played) in [(0.0, 2_000), (1.0, 3_000)] {
+        control.set_preview_gain(gain);
+        assert_eq!(callbacks.render(&mut pump), 0);
+        assert_eq!(control.preview_played_frames(1), Some(played));
+    }
+    assert_eq!(callbacks.render(&mut pump), 0);
+    assert_eq!(control.preview_played_frames(1), Some(4_000));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+}
+
+#[test]
+fn a_near_silent_first_frame_bypasses_the_fade_without_heap_events() {
+    let (mut control, mut pump) = rig();
+    let mut callbacks = Callbacks::<f32>::new(2);
+    let mut samples = vec![0.5; 2_000];
+    samples[0] = 1.0 / 8_192.0;
+    control.preview_start(1, common::mono(&samples)).unwrap();
+    assert_eq!(callbacks.render(&mut pump), 0);
+    assert_eq!(callbacks.buffer[..4], [samples[0], samples[0], 0.5, 0.5]);
+}
+
+#[test]
 fn a_full_queue_overtaken_by_stop_is_handed_back_without_a_free_on_the_audio_thread() {
     let (mut control, mut pump) = rig();
     let mut callbacks = Callbacks::<f32>::new(2);

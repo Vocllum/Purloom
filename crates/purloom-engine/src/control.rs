@@ -45,6 +45,14 @@ impl HostControl {
         self.preview.phase(request)
     }
 
+    pub fn set_preview_gain(&self, linear: f32) {
+        self.preview.set_gain(linear);
+    }
+
+    pub fn preview_played_frames(&self, request: u64) -> Option<u64> {
+        self.preview.played_frames(request)
+    }
+
     pub fn previews_in_flight(&self) -> usize {
         self.preview.in_flight()
     }

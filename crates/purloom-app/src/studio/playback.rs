@@ -3,7 +3,7 @@ use std::path::Path;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
 
 use super::{refused, NoticeKind, RecordingActivity, Studio, StudioEvent};
-use crate::audio::MidiRouting;
+use crate::audio::{MidiRouting, PreviewOutput};
 use crate::editor::{AppAction, Applied};
 use crate::playback::{
     stop_play_start, LaunchTiming, LauncherAction, LauncherState, PlaybackClock, PlaybackPort,
@@ -62,6 +62,10 @@ impl Audio {
 
     pub(super) fn port(&mut self) -> Option<&mut Box<dyn PlaybackPort>> {
         self.port.as_mut()
+    }
+
+    pub(super) fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
+        self.port.as_ref()?.preview_played_frames(request, output)
     }
 
     fn attach(&mut self, port: Box<dyn PlaybackPort>) {
@@ -395,6 +399,9 @@ impl Studio {
         };
         port.poll();
         let mut status = port.status();
+        if status.state == PlaybackState::Running {
+            self.publish_preview_gain();
+        }
         let before = self.audio.status.as_ref().map(|known| known.state);
         if before != Some(status.state) {
             self.events.push(StudioEvent::AudioState(status.state));

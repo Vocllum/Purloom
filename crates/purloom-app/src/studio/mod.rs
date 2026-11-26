@@ -40,7 +40,9 @@ pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
-pub use preview::{PreviewLoad, PreviewRead, PreviewState};
+pub use preview::{
+    PreviewLoad, PreviewProgress, PreviewRead, PreviewState, PreviewVolume, PreviewVolumeAction,
+};
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
     InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
@@ -249,6 +251,10 @@ impl Studio {
         ctx: ViewContext,
         notes: &mut BTreeSet<ClipId>,
     ) -> Applied {
+        if let Some(volume) = action.preview_volume() {
+            self.adjust_preview_volume(volume);
+            return Applied::default();
+        }
         if action == AppAction::SaveProject {
             return self.request(Request::Save);
         }

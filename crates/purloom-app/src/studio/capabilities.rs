@@ -5,6 +5,7 @@ impl Studio {
     pub fn can(&self, action: AppAction) -> bool {
         match action {
             _ if action.view_level() => true,
+            _ if action.preview_volume().is_some() => true,
             AppAction::NewProject | AppAction::OpenProject => true,
             _ if !self.is_open() => false,
             AppAction::PlayStop | AppAction::StopOrHome => self.audio.attached(),

@@ -415,6 +415,20 @@ impl Session {
         }
     }
 
+    pub(crate) fn set_preview_gain(&self, linear: f32) {
+        if let Some(host) = self.host.as_ref() {
+            host.control.set_preview_gain(linear);
+        }
+    }
+
+    pub(crate) fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
+        let host = self.host.as_ref()?;
+        if self.preview_output().ok()? != output {
+            return None;
+        }
+        host.control.preview_played_frames(request)
+    }
+
     /// The project changed: compile it again at the current rate and swap the result in.
     pub fn edited(&mut self) {
         if let Some(rate) = self.target_rate() {

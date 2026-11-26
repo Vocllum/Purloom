@@ -46,6 +46,7 @@ fn heap_events_during(work: impl FnOnce()) -> usize {
 }
 
 const RAMP: usize = 480;
+const FADE_IN: usize = 96;
 const CALLBACK_FRAMES: [usize; 9] = [1, 7, 63, 64, 127, 480, 481, 1_000, 4_097];
 const MAX_CALLBACK: usize = 4_097;
 const PCM_FRAMES: [usize; 9] = [1, 2, 3, 479, 480, 481, 960, 4_800, 48_000];
@@ -80,8 +81,8 @@ fn render_f32(pump: &mut Pump, frames: usize) -> Vec<f32> {
     out
 }
 
-fn assert_steps(path: &[f32], peak: f32, rising: bool) {
-    let limit = peak / RAMP as f32 * 1.01;
+fn assert_steps(path: &[f32], peak: f32, frames: usize, rising: bool) {
+    let limit = peak / frames as f32 * 1.01;
     for (at, pair) in path.windows(2).enumerate() {
         let step = if rising {
             pair[1] - pair[0]
@@ -131,7 +132,7 @@ fn a_pending_replacement_overtaken_by_a_stop_never_sounds() {
     assert!(silent <= RAMP, "the fall took {silent} frames");
     let mut fall = vec![0.5_f32];
     fall.extend(&left[..=silent]);
-    assert_steps(&fall, 0.5, false);
+    assert_steps(&fall, 0.5, RAMP, false);
     assert_eq!(
         left[silent..]
             .iter()
@@ -150,9 +151,9 @@ fn a_pending_replacement_overtaken_by_a_newer_start_never_sounds() {
         overtaken(|control| control.preview_start(3, level(0.25, 48_000)).unwrap());
     let mut fall = vec![0.5_f32];
     fall.extend(&left[..RAMP]);
-    assert_steps(&fall, 0.5, false);
+    assert_steps(&fall, 0.5, RAMP, false);
     assert!(left[RAMP - 1] > 0.0, "the first preview fell silent early");
-    assert_steps(&left[RAMP..], 0.25, true);
+    assert_steps(&left[RAMP..], 0.25, FADE_IN, true);
     assert!(
         (left[RAMP - 1] - left[RAMP]).abs() <= 0.5 / RAMP as f32 * 1.01,
         "the hand-over from {} to {} is a click",
@@ -294,7 +295,7 @@ fn script(rng: &mut Rng, callbacks: usize) -> Vec<usize> {
 fn step_limits(channels: usize, shapes: &[Shape]) -> [f32; 2] {
     let loudest = |side: fn(&Shape) -> f32| shapes.iter().map(side).fold(FINAL_LEVEL, f32::max);
     let (left, right) = (loudest(|shape| shape.left), loudest(|shape| shape.right));
-    let limit = |peak: f32| peak / RAMP as f32 * 1.01 + 1e-6;
+    let limit = |peak: f32| (peak / FADE_IN as f32 + peak / RAMP as f32) * 1.01 + 1e-6;
     if channels == 1 {
         [limit((left + right) / 2.0); 2]
     } else {
@@ -399,7 +400,7 @@ struct Storm {
     rng: Rng,
     shapes: Vec<Shape>,
     last_id: u64,
-    current: Option<(u64, u8)>,
+    current: Option<(u64, u8, u64, u64)>,
     weaks: Vec<Weak<Pcm>>,
     accepted: usize,
     playing: usize,
@@ -427,8 +428,14 @@ impl Storm {
     }
 
     fn observe(&mut self, control: &HostControl) -> Option<PreviewPhase> {
-        let (id, seen) = self.current?;
+        let (id, seen, previous, total) = self.current?;
         let phase = control.preview_phase(id);
+        let frames = control.preview_played_frames(id).unwrap();
+        assert!(
+            (previous..=total).contains(&frames),
+            "{}: start {id} played {frames} frames after {previous} of {total}",
+            self.label
+        );
         let rank = match phase {
             PreviewPhase::Queued => 0,
             PreviewPhase::Playing => {
@@ -443,16 +450,17 @@ impl Storm {
             "{}: start {id} went back from phase rank {seen} to {phase:?}",
             self.label
         );
-        self.current = Some((id, rank));
+        self.current = Some((id, rank, frames, total));
         Some(phase)
     }
 
     fn start(&mut self, control: &mut HostControl, pcm: Arc<Pcm>) -> Result<(), PreviewError> {
         let id = self.id();
+        let total = pcm.available_frames();
         self.weaks.push(Arc::downgrade(&pcm));
         control.preview_start(id, pcm)?;
         self.accepted += 1;
-        self.current = Some((id, 0));
+        self.current = Some((id, 0, 0, total));
         self.observe(control);
         Ok(())
     }
@@ -485,11 +493,14 @@ impl Storm {
                 let id = self.id();
                 control.preview_stop(id);
             }
-            55..75 => {
+            55..70 => {
                 control.poll();
             }
-            75..95 => {
+            70..85 => {
                 self.observe(control);
+            }
+            85..95 => {
+                control.set_preview_gain([0.0, 0.25, 0.5, 1.0][self.rng.below(4)]);
             }
             _ => thread::yield_now(),
         }
@@ -527,6 +538,7 @@ impl Storm {
         let id = self.id();
         control.preview_stop(id);
         self.drain(control, deadline);
+        control.set_preview_gain(1.0);
         loop {
             match self.start(control, level(FINAL_LEVEL, FINAL_FRAMES)) {
                 Ok(()) => break,

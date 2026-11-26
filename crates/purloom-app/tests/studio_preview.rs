@@ -12,13 +12,15 @@ use std::time::{Duration, SystemTime};
 use lifecycle_support::Temp;
 use purloom_app::lifecycle::{create_project, Choice, Generation};
 use purloom_app::studio::{
-    PreviewLoad, PreviewRead, PreviewState, Request, Services, Studio, StudioEvent,
+    PlaybackFactory, PreviewLoad, PreviewProgress, PreviewRead, PreviewState, PreviewVolumeAction,
+    Request, Services, Studio, StudioEvent,
 };
-use purloom_app::{Applied, BackendEvent, ExportRequest, PlaybackState};
+use purloom_app::{AppAction, Applied, BackendEvent, ExportRequest, Keymap, PlaybackState};
 use purloom_audio_io::{AssetStore, OutputFormat, Pcm, DEFAULT_BUDGET_BYTES};
 use purloom_core::{AssetId, Command, Project, Tick, TrackId};
 use purloom_engine::{ExportRange, ExportRate};
 use studio_e2e_support::device::{factory, Devices, MS};
+use studio_e2e_support::gestures::ctx;
 use studio_e2e_support::{notices, tone, Session};
 
 const RATE: u32 = 48_000;
@@ -29,6 +31,16 @@ const OUTPUT_CHANGED: &str =
 const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
 
 fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
+    with_device(name, load, |devices| {
+        attached.then(|| factory(RATE, devices))
+    })
+}
+
+fn with_device(
+    name: &str,
+    load: Option<PreviewLoad>,
+    playback: impl FnOnce(&Devices) -> Option<PlaybackFactory>,
+) -> Session {
     let temp = Temp::new(name);
     let devices = Devices::default();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -37,9 +49,7 @@ fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
     services.wake = Arc::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
     });
-    if attached {
-        services.playback = Some(factory(RATE, &devices));
-    }
+    services.playback = playback(&devices);
     services.preview = load;
     Session {
         studio: Studio::empty(services),
@@ -74,6 +84,17 @@ fn song_in(mut session: Session, files: &[(&str, usize)]) -> Session {
 
 fn song(name: &str, load: Option<PreviewLoad>, files: &[(&str, usize)]) -> Session {
     song_in(session(name, load, true), files)
+}
+
+fn gain_song(name: &str, files: &[(&str, usize)]) -> Session {
+    let session = with_device(name, None, |devices| {
+        Some(ready_together::recording_port(
+            devices,
+            Default::default(),
+            Default::default(),
+        ))
+    });
+    song_in(session, files)
 }
 
 fn asset(session: &Session, name: &str) -> AssetId {
@@ -226,6 +247,201 @@ fn a_project_sample_previews_through_the_open_device_and_changes_nothing() {
 
     before.assert_unchanged(&session);
     assert!(notices(&session.events()).is_empty());
+}
+
+#[test]
+fn preview_volume_commands_and_direct_adjustments_leave_the_saved_project_alone() {
+    use AppAction::{MutePreview, PreviewVolumeDown, PreviewVolumeUp, ResetPreviewVolume};
+    use PreviewVolumeAction::SetDb;
+
+    let mut session = gain_song("preview-volume-commands", &[("kick.wav", 4_800)]);
+    assert_eq!(session.studio.request(Request::Save), Applied::default());
+    session.until("the save lands", |studio| {
+        !studio.jobs().saving && !studio.is_dirty()
+    });
+    let before = Before::of(&session);
+    let studio = &mut session.studio;
+    let redo = studio.history().redo_len();
+    assert_eq!(studio.preview_volume().label(), "+0.0 dB");
+    assert_eq!(studio.preview(), None);
+    assert!(studio.adjust_preview_volume(SetDb(-90.0)));
+    assert_eq!(studio.preview_volume().db(), -48.0);
+    assert!(!studio.adjust_preview_volume(SetDb(-90.0)));
+    assert!(!studio.adjust_preview_volume(SetDb(f32::NAN)));
+    assert!(!studio.adjust_preview_volume(SetDb(f32::INFINITY)));
+    assert!(studio.adjust_preview_volume(SetDb(10.0)));
+    assert_eq!(studio.preview_volume().db(), 0.0);
+    assert!(studio.adjust_preview_volume(SetDb(-48.0)));
+
+    for (action, id, label) in [
+        (PreviewVolumeDown, "preview_volume_down", "-inf dB"),
+        (PreviewVolumeUp, "preview_volume_up", "-48.0 dB"),
+        (PreviewVolumeUp, "preview_volume_up", "-47.0 dB"),
+        (MutePreview, "preview_volume_mute", "Muted"),
+        (MutePreview, "preview_volume_mute", "-47.0 dB"),
+        (ResetPreviewVolume, "preview_volume_reset", "+0.0 dB"),
+    ] {
+        assert!(studio.can(action));
+        assert_eq!(action.shortcut_id(), Some(id));
+        let map = Keymap::default();
+        assert!(map.bindings(action, false).next().is_none());
+        assert!(map.bindings(action, true).next().is_none());
+        assert!(Keymap::new(vec![(action, vec!["Alt+M".parse().unwrap()])]).is_ok());
+        assert_eq!(studio.perform(action, ctx()), Applied::default());
+        assert_eq!(studio.preview_volume().label(), label);
+    }
+    assert_eq!(studio.preview(), None);
+    assert_eq!(studio.preview_volume_notice(), None);
+    assert!(!studio.is_dirty());
+    assert_eq!(studio.history().redo_len(), redo);
+    before.assert_unchanged(&session);
+}
+
+#[test]
+fn muted_and_off_previews_stay_silent_while_their_positions_advance() {
+    use PreviewVolumeAction::{SetDb, ToggleMute};
+
+    let mut session = gain_song("preview-volume-silence", &[("long.wav", 4_800)]);
+    let long = asset(&session, "long.wav");
+    let pcm = decoded(&session, long);
+    let device = session.device();
+    session.studio.adjust_preview_volume(SetDb(-41.0));
+    session.studio.adjust_preview_volume(ToggleMute);
+    play(&mut session, long);
+    assert_eq!(
+        session.studio.preview_volume_notice(),
+        Some("Preview is muted.")
+    );
+    assert!(silent(&device.render(1_000)));
+    assert_eq!(
+        session.studio.preview_progress(),
+        Some(PreviewProgress {
+            played_frames: 1_000,
+            total_frames: 4_800,
+            sample_rate: RATE,
+        })
+    );
+    session.studio.adjust_preview_volume(ToggleMute);
+    assert_eq!(session.studio.preview_volume().db(), -41.0);
+    assert_eq!(
+        session.studio.preview_volume_notice(),
+        Some("Preview volume is low.")
+    );
+    let resumed = device.render(RAMP + 1);
+    assert!(!silent(&resumed));
+    let settled = pcm.samples[1_000 + RAMP] * 10.0_f32.powf(-41.0 / 20.0);
+    assert_eq!(resumed[2 * RAMP], settled);
+    assert_eq!(
+        session.studio.preview_progress().unwrap().played_frames,
+        1_481
+    );
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview_progress(), None);
+    device.render(RAMP);
+
+    session
+        .studio
+        .adjust_preview_volume(SetDb(f32::NEG_INFINITY));
+    play(&mut session, long);
+    assert_eq!(
+        session.studio.preview_volume_notice(),
+        Some("Preview volume is off.")
+    );
+    assert!(silent(&device.render(4_800)));
+    assert_eq!(
+        session.studio.preview_progress().unwrap().played_frames,
+        4_800
+    );
+    session.until("the preview ends", |studio| studio.preview().is_none());
+    assert_eq!(session.studio.preview_progress(), None);
+    assert_eq!(session.studio.preview_volume_notice(), None);
+}
+
+#[test]
+fn muting_before_replacing_a_nearly_finished_preview_starts_the_replacement_silent() {
+    let mut session = gain_song(
+        "preview-mute-replacement",
+        &[("old.wav", 1_001), ("new.wav", 3_000)],
+    );
+    let (old, new) = (asset(&session, "old.wav"), asset(&session, "new.wav"));
+    let device = session.device();
+    play(&mut session, old);
+    assert!(!silent(&device.render(1_000)));
+    assert_eq!(
+        session.studio.preview_progress().unwrap().played_frames,
+        1_000
+    );
+
+    assert_eq!(
+        session.studio.perform(AppAction::MutePreview, ctx()),
+        Applied::default()
+    );
+    play(&mut session, new);
+    assert_eq!(
+        session.studio.preview_volume_notice(),
+        Some("Preview is muted.")
+    );
+    let out = device.render(1_000);
+    assert!(silent(&out[2..]));
+    assert_eq!(
+        session.studio.preview_progress(),
+        Some(PreviewProgress {
+            played_frames: 999,
+            total_frames: 3_000,
+            sample_rate: RATE,
+        })
+    );
+    assert!(silent(&device.render(2_001)));
+    session.until("the muted replacement ends", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(session.studio.preview_progress(), None);
+}
+
+#[test]
+fn changing_the_device_rate_preserves_preview_volume_for_the_next_start() {
+    let mut session = gain_song("preview-volume-reroute", &[("long.wav", 4_800)]);
+    let long = asset(&session, "long.wav");
+    session
+        .studio
+        .adjust_preview_volume(PreviewVolumeAction::SetDb(-12.0));
+    play(&mut session, long);
+    let device = session.device();
+    device.render(1_000);
+
+    let new_rate = 44_100;
+    device.sim.set_rate(new_rate);
+    device.sim.emit(BackendEvent::Rerouted);
+    session.until_audio("the new output runs", |status| {
+        status.state == PlaybackState::Running && status.rate == Some(new_rate)
+    });
+    assert_eq!(session.studio.preview(), None);
+    assert_eq!(session.studio.preview_volume().label(), "-12.0 dB");
+    assert!(silent(&device.render(1_000)));
+
+    play(&mut session, long);
+    let folder = session.studio.folder().unwrap().to_path_buf();
+    let record = session.studio.project().assets().get(&long).unwrap();
+    let pcm = AssetStore::new(folder, DEFAULT_BUDGET_BYTES)
+        .ensure(record, new_rate)
+        .unwrap();
+    let output = device.render(480);
+    let gain = 10.0_f32.powf(-12.0 / 20.0);
+    for frame in 88..480 {
+        assert_eq!(
+            output[2 * frame],
+            pcm.samples[frame] * gain,
+            "frame {frame}"
+        );
+    }
+    assert_eq!(
+        session.studio.preview_progress(),
+        Some(PreviewProgress {
+            played_frames: 480,
+            total_frames: pcm.available_frames(),
+            sample_rate: new_rate,
+        })
+    );
 }
 
 #[test]
@@ -765,9 +981,8 @@ fn export(session: &mut Session, name: &str) -> Vec<u8> {
 
 #[test]
 fn an_offline_export_is_the_same_with_and_without_a_preview_sounding() {
-    let mut session = song(
+    let mut session = gain_song(
         "preview-export",
-        None,
         &[("loop.wav", 24_000), ("probe.wav", 96_000)],
     );
     let (looped, probe) = (asset(&session, "loop.wav"), asset(&session, "probe.wav"));
@@ -789,6 +1004,10 @@ fn an_offline_export_is_the_same_with_and_without_a_preview_sounding() {
     let quiet = export(&mut session, "quiet.wav");
     play(&mut session, probe);
     session.device().render(2_000);
+    session
+        .studio
+        .adjust_preview_volume(PreviewVolumeAction::SetDb(-12.0));
+    session.device().render(RAMP);
     let sounding = export(&mut session, "sounding.wav");
     assert!(!quiet.is_empty());
     assert!(quiet == sounding);
@@ -805,18 +1024,19 @@ mod ready_together {
     use std::time::Instant;
 
     use purloom_app::{
-        LaunchTiming, LauncherAction, LauncherState, MidiRouting, PlaybackClock, PlaybackPort,
-        PlaybackStatus, PreviewOutput, PreviewPhase,
+        LaunchTiming, LauncherAction, LauncherState, LivePlayback, MidiRouting, PlaybackClock,
+        PlaybackPort, PlaybackStatus, PreviewOutput, PreviewPhase,
     };
     use purloom_core::{ChangeSet, LoopRange};
 
     use super::*;
 
-    type Starts = Rc<RefCell<Vec<u64>>>;
-    type Hook = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+    pub(super) type Starts = Rc<RefCell<Vec<u64>>>;
+    pub(super) type Hook = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
 
     struct Recording {
         inner: Box<dyn PlaybackPort>,
+        live: Rc<RefCell<LivePlayback>>,
         starts: Starts,
         after_status: Hook,
     }
@@ -882,6 +1102,10 @@ mod ready_together {
             self.inner.restart();
         }
 
+        fn restart_pending(&self) -> bool {
+            self.inner.restart_pending()
+        }
+
         fn arm_midi(&mut self, track: Option<TrackId>) {
             self.inner.arm_midi(track);
         }
@@ -911,6 +1135,34 @@ mod ready_together {
         fn preview_phase(&mut self, request: u64) -> PreviewPhase {
             self.inner.preview_phase(request)
         }
+
+        fn set_preview_gain(&mut self, linear: f32) {
+            self.live.borrow_mut().set_preview_gain(linear);
+        }
+
+        fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
+            self.live.borrow().preview_played_frames(request, output)
+        }
+    }
+
+    pub(super) fn recording_port(
+        devices: &Devices,
+        starts: Starts,
+        after_status: Hook,
+    ) -> PlaybackFactory {
+        let devices = Rc::clone(devices);
+        let mut inner = factory(RATE, &devices);
+        Box::new(
+            move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
+                let inner = inner(folder, project);
+                Box::new(Recording {
+                    inner,
+                    live: devices.last().unwrap().live,
+                    starts: Rc::clone(&starts),
+                    after_status: Rc::clone(&after_status),
+                })
+            },
+        )
     }
 
     fn recorded(name: &str, load: PreviewLoad) -> (Session, Starts) {
@@ -921,34 +1173,13 @@ mod ready_together {
     fn recorded_hooked(name: &str, load: PreviewLoad) -> (Session, Starts, Hook) {
         let starts: Starts = Rc::default();
         let hook: Hook = Rc::default();
-        let armed = Rc::clone(&hook);
-        let devices = Devices::default();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&wakes);
-        let mut inner = factory(RATE, &devices);
-        let seen = Rc::clone(&starts);
-        let mut services = Services::headless();
-        services.wake = Arc::new(move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+        let session = with_device(name, Some(load), |devices| {
+            Some(recording_port(
+                devices,
+                Rc::clone(&starts),
+                Rc::clone(&hook),
+            ))
         });
-        services.playback = Some(Box::new(
-            move |folder: &Path, project: &Project| -> Box<dyn PlaybackPort> {
-                Box::new(Recording {
-                    inner: inner(folder, project),
-                    starts: Rc::clone(&seen),
-                    after_status: Rc::clone(&armed),
-                })
-            },
-        ));
-        services.preview = Some(load);
-        let session = Session {
-            studio: Studio::empty(services),
-            devices,
-            wakes,
-            temp: Temp::new(name),
-            now: 0.0,
-            trail: Vec::new(),
-        };
         (song_in(session, &[("slow.wav", 4_800)]), starts, hook)
     }
 

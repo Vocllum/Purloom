@@ -11,7 +11,7 @@ use purloom_core::{Asset, AssetId};
 
 use super::{refused, Studio};
 use crate::audio::PreviewOutput;
-use crate::editor::Applied;
+use crate::editor::{AppAction, Applied};
 use crate::lifecycle::Generation;
 use crate::playback::PreviewPhase;
 use crate::workbench::asset_name;
@@ -29,6 +29,96 @@ const DEVICE_CHANGED: &str =
 pub enum PreviewState {
     Loading,
     Playing,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PreviewVolume {
+    db: f32,
+    muted: bool,
+}
+
+impl PreviewVolume {
+    pub const MIN_DB: f32 = -48.0;
+
+    pub fn db(self) -> f32 {
+        self.db
+    }
+
+    pub fn muted(self) -> bool {
+        self.muted
+    }
+
+    pub fn label(self) -> String {
+        if self.muted {
+            "Muted".to_owned()
+        } else {
+            format!("{:+.1} dB", self.db)
+        }
+    }
+
+    fn gain(self) -> f32 {
+        if self.muted || self.db == f32::NEG_INFINITY {
+            0.0
+        } else {
+            10.0_f32.powf(self.db / 20.0)
+        }
+    }
+
+    fn stepped(self, step: f32) -> f32 {
+        if self.db == f32::NEG_INFINITY && step > 0.0 {
+            Self::MIN_DB
+        } else if self.db == Self::MIN_DB && step < 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            self.db + step
+        }
+    }
+
+    fn apply(mut self, action: PreviewVolumeAction) -> Self {
+        let db = match action {
+            PreviewVolumeAction::SetDb(db) => db,
+            PreviewVolumeAction::StepDb(step) if step.is_finite() => self.stepped(step),
+            PreviewVolumeAction::Reset => 0.0,
+            PreviewVolumeAction::ToggleMute => {
+                self.muted = !self.muted;
+                return self;
+            }
+            PreviewVolumeAction::StepDb(_) => return self,
+        };
+        if db.is_finite() {
+            self.db = db.clamp(Self::MIN_DB, 0.0) + 0.0;
+        } else if db == f32::NEG_INFINITY {
+            self.db = db;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PreviewVolumeAction {
+    SetDb(f32),
+    StepDb(f32),
+    Reset,
+    ToggleMute,
+}
+
+impl AppAction {
+    pub(crate) fn preview_volume(self) -> Option<PreviewVolumeAction> {
+        match self {
+            Self::PreviewVolumeUp => Some(PreviewVolumeAction::StepDb(1.0)),
+            Self::PreviewVolumeDown => Some(PreviewVolumeAction::StepDb(-1.0)),
+            Self::ResetPreviewVolume => Some(PreviewVolumeAction::Reset),
+            Self::MutePreview => Some(PreviewVolumeAction::ToggleMute),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewProgress {
+    pub played_frames: u64,
+    pub total_frames: u64,
+    pub sample_rate: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -177,7 +267,7 @@ impl Drop for Reader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Loading,
-    Playing,
+    Playing { total_frames: u64 },
 }
 
 struct Current {
@@ -197,6 +287,7 @@ pub(super) struct Preview {
     current: Option<Current>,
     reading: Option<u64>,
     queued: Option<PreviewRead>,
+    volume: PreviewVolume,
 }
 
 impl Preview {
@@ -209,6 +300,7 @@ impl Preview {
             current: None,
             reading: None,
             queued: None,
+            volume: PreviewVolume::default(),
         }
     }
 
@@ -261,6 +353,57 @@ impl Drop for Preview {
 }
 
 impl Studio {
+    pub fn preview_volume(&self) -> PreviewVolume {
+        self.preview.volume
+    }
+
+    pub fn adjust_preview_volume(&mut self, action: PreviewVolumeAction) -> bool {
+        let volume = self.preview.volume.apply(action);
+        if volume == self.preview.volume {
+            return false;
+        }
+        self.preview.volume = volume;
+        self.publish_preview_gain();
+        true
+    }
+
+    pub(super) fn publish_preview_gain(&mut self) {
+        if let Some(port) = self.audio.port() {
+            port.set_preview_gain(self.preview.volume.gain());
+        }
+    }
+
+    pub fn preview_volume_notice(&self) -> Option<&'static str> {
+        let current = self.preview.current.as_ref()?;
+        if current.phase == Phase::Loading {
+            return None;
+        }
+        let volume = self.preview.volume;
+        if volume.muted {
+            Some("Preview is muted.")
+        } else if volume.db == f32::NEG_INFINITY {
+            Some("Preview volume is off.")
+        } else if volume.db < -40.0 {
+            Some("Preview volume is low.")
+        } else {
+            None
+        }
+    }
+
+    pub fn preview_progress(&self) -> Option<PreviewProgress> {
+        let current = self.preview.current.as_ref()?;
+        let Phase::Playing { total_frames } = current.phase else {
+            return None;
+        };
+        Some(PreviewProgress {
+            played_frames: self
+                .audio
+                .preview_played_frames(current.request, current.output)?,
+            total_frames,
+            sample_rate: current.output.rate,
+        })
+    }
+
     pub fn preview_request(&self) -> Option<u64> {
         self.preview.current.as_ref().map(|current| current.request)
     }
@@ -269,7 +412,7 @@ impl Studio {
         let current = self.preview.current.as_ref()?;
         let state = match current.phase {
             Phase::Loading => PreviewState::Loading,
-            Phase::Playing => PreviewState::Playing,
+            Phase::Playing { .. } => PreviewState::Playing,
         };
         Some((current.asset, state))
     }
@@ -357,7 +500,7 @@ impl Studio {
             return;
         };
         match phase {
-            Phase::Playing => {
+            Phase::Playing { .. } => {
                 let (same_output, heard) = match self.audio.port() {
                     Some(port) => (
                         port.preview_output() == Ok(output),
@@ -430,6 +573,7 @@ impl Studio {
             return;
         }
         self.pull_once();
+        let total_frames = pcm.available_frames();
         let sent = match self.audio.port() {
             Some(port) => match port.preview_output() {
                 Ok(now) if now == output => port.preview_start(request, output, pcm),
@@ -441,7 +585,7 @@ impl Studio {
         match sent {
             Ok(()) => {
                 if let Some(current) = self.preview.current.as_mut() {
-                    current.phase = Phase::Playing;
+                    current.phase = Phase::Playing { total_frames };
                 }
             }
             Err(text) => {
