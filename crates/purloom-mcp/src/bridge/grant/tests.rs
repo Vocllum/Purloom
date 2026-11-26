@@ -1,6 +1,96 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 use super::Capability::*;
 use super::FileAccessKind::*;
 use super::*;
+
+struct Script<Query> {
+    replies: VecDeque<bool>,
+    otherwise: bool,
+    asked: Vec<Query>,
+}
+
+impl<Query> Script<Query> {
+    fn answer(&mut self, query: Query) -> bool {
+        self.asked.push(query);
+        self.replies.pop_front().unwrap_or(self.otherwise)
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedApprovalPort(Arc<Mutex<Script<(OperationKey, Confirmation)>>>);
+
+impl ScriptedApprovalPort {
+    fn replying(replies: &[bool], otherwise: bool) -> Self {
+        Self(Arc::new(Mutex::new(Script {
+            replies: replies.iter().copied().collect(),
+            otherwise,
+            asked: Vec::new(),
+        })))
+    }
+
+    fn always(answer: bool) -> Self {
+        Self::replying(&[], answer)
+    }
+
+    fn asked(&self) -> Vec<(OperationKey, Confirmation)> {
+        self.0.lock().unwrap().asked.clone()
+    }
+}
+
+impl ApprovalPort for ScriptedApprovalPort {
+    fn accepted(&self, key: OperationKey, confirmation: Confirmation) -> bool {
+        self.0.lock().unwrap().answer((key, confirmation))
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedAuditPort(Arc<Mutex<Script<(OperationKey, Capability)>>>);
+
+impl ScriptedAuditPort {
+    fn replying(replies: &[bool], otherwise: bool) -> Self {
+        Self(Arc::new(Mutex::new(Script {
+            replies: replies.iter().copied().collect(),
+            otherwise,
+            asked: Vec::new(),
+        })))
+    }
+
+    fn always(answer: bool) -> Self {
+        Self::replying(&[], answer)
+    }
+
+    fn asked(&self) -> Vec<(OperationKey, Capability)> {
+        self.0.lock().unwrap().asked.clone()
+    }
+}
+
+impl AuditPort for ScriptedAuditPort {
+    fn write_intent(&self, plan: &Operation) -> Result<(), AuditWriteFailed> {
+        if self.0.lock().unwrap().answer((plan.key, plan.capability)) {
+            Ok(())
+        } else {
+            Err(AuditWriteFailed)
+        }
+    }
+}
+
+fn new_grant(
+    delivered: &[Capability],
+    startup_limit: Option<&[Capability]>,
+    folders: AllowedFolders,
+) -> Grant {
+    Grant::new(
+        1,
+        2,
+        delivered,
+        startup_limit,
+        folders,
+        Box::new(ScriptedApprovalPort::always(true)),
+        Box::new(ScriptedAuditPort::always(true)),
+    )
+}
 
 fn folders() -> AllowedFolders {
     let base = std::env::current_dir().unwrap().join("grant-fixture");
@@ -54,12 +144,32 @@ fn operation(session: SessionId, id: u64, capability: Capability) -> Operation {
     }
 }
 
-fn configured(permissions: Permissions) -> (Grant, SessionId) {
-    let mut grant = Grant::new(1, 2, &Capability::ALL, None, folders());
+fn configured_with_ports(
+    permissions: Permissions,
+    approvals: &ScriptedApprovalPort,
+    audit: &ScriptedAuditPort,
+) -> (Grant, SessionId) {
+    let mut grant = Grant::new(
+        1,
+        2,
+        &Capability::ALL,
+        None,
+        folders(),
+        Box::new(approvals.clone()),
+        Box::new(audit.clone()),
+    );
     grant.set_audit_ready(true);
     grant.select(permissions);
     let session = grant.approve(&Capability::ALL).unwrap();
     (grant, session)
+}
+
+fn configured(permissions: Permissions) -> (Grant, SessionId) {
+    configured_with_ports(
+        permissions,
+        &ScriptedApprovalPort::always(true),
+        &ScriptedAuditPort::always(true),
+    )
 }
 
 fn with_preset(preset: Preset) -> (Grant, SessionId) {
@@ -124,7 +234,7 @@ fn each_layer_can_independently_hide_and_deny_each_capability() {
             (all.as_slice(), None, false, all.as_slice()),
             (all.as_slice(), None, true, remaining.as_slice()),
         ] {
-            let mut grant = Grant::new(1, 2, delivered, startup_limit, folders());
+            let mut grant = new_grant(delivered, startup_limit, folders());
             grant.set_audit_ready(true);
             let mut selected = Permissions::for_preset(Preset::FullAccess);
             if !window_enabled {
@@ -154,7 +264,7 @@ fn each_layer_can_independently_hide_and_deny_each_capability() {
 #[test]
 fn off_refuses_every_capability_and_view_only_allows_memory_reads() {
     let (mut grant, session) = with_preset(Preset::ViewOnly);
-    let mut fresh = Grant::new(1, 2, &Capability::ALL, None, folders());
+    let mut fresh = new_grant(&Capability::ALL, None, folders());
     assert_eq!(fresh.approve(&Capability::ALL), None);
     assert_eq!(fresh.discover(session), Err(GrantDenial::SessionInactive));
     assert_eq!(
@@ -819,7 +929,7 @@ fn empty_allowed_folders_deny_every_file_action() {
         AllowedFolders::default(),
         AllowedFolders::new(None, None).unwrap(),
     ] {
-        let mut grant = Grant::new(1, 2, &Capability::ALL, None, empty);
+        let mut grant = new_grant(&Capability::ALL, None, empty);
         grant.set_audit_ready(true);
         grant.select(Permissions::for_preset(Preset::FullAccess));
         let session = grant.approve(&Capability::ALL).unwrap();

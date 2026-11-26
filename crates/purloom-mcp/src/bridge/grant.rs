@@ -473,6 +473,17 @@ pub struct CommitContext {
     pub audit_intent: Option<AuditIntent>,
 }
 
+pub trait ApprovalPort: Send {
+    fn accepted(&self, key: OperationKey, confirmation: Confirmation) -> bool;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuditWriteFailed;
+
+pub trait AuditPort: Send {
+    fn write_intent(&self, plan: &Operation) -> Result<(), AuditWriteFailed>;
+}
+
 pub use credential::{Approval, AuditIntent};
 
 mod credential {
@@ -597,6 +608,8 @@ pub struct Grant {
     folders: AllowedFolders,
     folders_revision: u64,
     audit_ready: bool,
+    approval_port: Box<dyn ApprovalPort>,
+    audit_port: Box<dyn AuditPort>,
     session: Option<ApprovedSession>,
 }
 
@@ -607,6 +620,8 @@ impl Grant {
         delivered: &[Capability],
         startup_limit: Option<&[Capability]>,
         folders: AllowedFolders,
+        approval_port: Box<dyn ApprovalPort>,
+        audit_port: Box<dyn AuditPort>,
     ) -> Self {
         let mut ceiling = Permissions::for_preset(Preset::FullAccess);
         ceiling.limit_to(delivered);
@@ -621,6 +636,8 @@ impl Grant {
             folders,
             folders_revision: 0,
             audit_ready: false,
+            approval_port,
+            audit_port,
             session: None,
         }
     }
