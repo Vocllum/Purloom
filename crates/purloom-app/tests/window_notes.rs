@@ -972,6 +972,37 @@ fn select_moves_the_drag_after_the_tool_key_cancels_a_held_draw_stroke_as_when_d
     assert_eq!(note_with_key(&mut batched, clip, 64), second);
 }
 
+fn right_button_held_in_draw(tag: &str) -> (Window, ClipId, Point) {
+    let (mut window, _, clip) = phrase_window(tag);
+    open_editor(&mut window, clip);
+    let first = note_with_key(&mut window, clip, 60).id;
+    let on_first = window.notes_point(100, 60);
+    let blank = window.notes_point(2_880, 61);
+    let on_second = window.notes_point(1_100, 64);
+    window.click(on_first);
+    assert_eq!(window.wb().selected_notes(), [first]);
+    window.frame(&[Event::PointerMoved(blank)]);
+    window.frame(&[secondary_down(blank)]);
+    assert!(window.ui.is_dragging());
+    (window, clip, on_second)
+}
+
+#[test]
+fn select_picks_the_note_a_click_lands_on_in_the_batch_of_the_tool_key() {
+    let (mut window, clip, on_second) = right_button_held_in_draw("select-batch-click");
+    let before = undo_len(&mut window);
+    let second = note_with_key(&mut window, clip, 64).id;
+    window.frame(&[
+        key_down(Key::Digit1),
+        Event::PointerMoved(on_second),
+        primary_down(on_second),
+        Event::PointerReleased { at: on_second },
+    ]);
+    assert_tool(&mut window, NotesTool::Select);
+    assert_eq!(window.wb().selected_notes(), [second]);
+    assert_eq!(undo_len(&mut window), before);
+}
+
 #[test]
 fn a_tool_key_cancels_the_right_button_the_piano_roll_accepted_earlier_in_its_batch() {
     let (mut window, _, clip) = phrase_window("accepted-right-then-key");
