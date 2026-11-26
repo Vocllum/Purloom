@@ -474,14 +474,14 @@ pub struct CommitContext {
     pub audit_intent: Option<AuditIntent>,
 }
 
-pub trait ApprovalPort: Send {
+pub trait ApprovalPort: Send + Sync {
     fn accepted(&self, key: OperationKey, confirmation: Confirmation) -> bool;
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct AuditWriteFailed;
 
-pub trait AuditPort: Send {
+pub trait AuditPort: Send + Sync {
     fn write_intent(&self, plan: &Operation) -> Result<(), AuditWriteFailed>;
 }
 

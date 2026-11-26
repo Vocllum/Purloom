@@ -1006,6 +1006,11 @@ assert_not_impl!(AuditIntent: Clone);
 assert_not_impl!(AuditIntent: Copy);
 assert_not_impl!(AuditIntent: Default);
 
+const _: fn() = || {
+    fn auto_traits<T: Send + Sync>() {}
+    auto_traits::<Grant>();
+};
+
 fn plan(
     session: SessionId,
     id: u64,
