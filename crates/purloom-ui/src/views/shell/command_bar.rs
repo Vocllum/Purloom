@@ -80,7 +80,7 @@ fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
 }
 
 impl Ui {
-    /// Draw before the shell so the overlay owns the keyboard during base widgets' input pass.
+    /// Draw before the shell to take focus and cancel the base layer's pointer input on opening.
     pub fn command_bar(
         &mut self,
         transport_bottom: f32,
@@ -89,6 +89,9 @@ impl Ui {
     ) -> CommandBarResponse {
         let (width, height) = self.size();
         let window = Rect::new(0.0, 0.0, width as f32, height as f32);
+        if self.region(SCRIM).is_none() {
+            self.cancel_capture_in_frame();
+        }
         let readonly = match view {
             CommandBarView::Ask(AskView {
                 question: AskQuestion::Browser(question),

@@ -187,9 +187,8 @@ impl Ui {
         self.frame_modifiers = self.modifiers;
         let applied = std::mem::take(&mut self.events);
         self.handoff = None;
-        let dropped = if std::mem::take(&mut self.cancel_requested) {
-            self.last_press = None;
-            self.active.take()
+        let dropped = if self.cancel_requested {
+            self.drop_capture()
         } else {
             None
         };
@@ -374,6 +373,18 @@ impl Ui {
         self.cancel_requested = true;
     }
 
+    pub(crate) fn cancel_capture_in_frame(&mut self) {
+        let _ = self.drop_capture();
+        self.hover = None;
+        self.wheels.clear();
+        for interaction in self.interactions.values_mut() {
+            *interaction = Interaction {
+                cancelled: true,
+                ..Interaction::default()
+            };
+        }
+    }
+
     /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.
     pub fn push_clip(&mut self, rect: Rect) {
         let clip = self
@@ -464,6 +475,12 @@ impl Ui {
 
     fn entry(&mut self, id: WidgetId, button: Button) -> &mut Interaction {
         self.interactions.entry((id, button)).or_default()
+    }
+
+    fn drop_capture(&mut self) -> Option<(WidgetId, Button)> {
+        self.cancel_requested = false;
+        self.last_press = None;
+        self.active.take()
     }
 
     fn abandon(&mut self) {

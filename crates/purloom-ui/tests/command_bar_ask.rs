@@ -12,7 +12,7 @@ use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
     CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
 };
-use purloom_ui::{Event, Key, TextField, TextSystem, WidgetId};
+use purloom_ui::{ButtonKind, Event, Key, TextField, TextSystem, Ui, WidgetId};
 
 const MIN_WINDOW: (u32, u32) = (640, 400);
 const WINDOW: Rect = Rect::new(0.0, 0.0, 640.0, 400.0);
@@ -300,4 +300,56 @@ fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
         assert_eq!(reply.field.tab, view == lists);
     }
     assert_eq!(below.edit.text(), "keep this");
+}
+
+#[test]
+fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input() {
+    let button = Rect::new(25.0, 50.0, 86.0, 28.0);
+    let query = Point::new(38.0, 132.0);
+    let view = CommandBarView::Commands(CommandListView {
+        suggestions: &[],
+        selected: None,
+        ask_unavailable: None,
+    });
+    let draw = |ui: &mut Ui, open: Option<&mut CommandBarState>| {
+        let overlay = open.map(|state| ui.command_bar(TRANSPORT_BOTTOM, view, state));
+        let base = ui.action_button(UNDER, button, "Preview", ButtonKind::Plain, true);
+        (overlay, base)
+    };
+
+    for release_on_open in [false, true] {
+        let mut rig = Rig::sized(MIN_WINDOW);
+        rig.frame(&[], |ui| draw(ui, None));
+        let [down, up] = tap(button.center());
+        let ((_, held), _) = rig.frame(&[down], |ui| draw(ui, None));
+        assert!(held.drag_started && held.active);
+
+        let mut state = CommandBarState {
+            query: TextField::new("reverb"),
+            ..CommandBarState::default()
+        };
+        let opening = if release_on_open {
+            std::slice::from_ref(&up)
+        } else {
+            &[]
+        };
+        let ((overlay, base), _) = rig.frame(opening, |ui| draw(ui, Some(&mut state)));
+        assert!(!overlay.unwrap().outside_pressed);
+        assert!(base.drag_cancelled && !base.clicked && !base.active && !base.drag_ended);
+        if !release_on_open {
+            let ((overlay, base), _) = rig.frame(&[up], |ui| draw(ui, Some(&mut state)));
+            assert!(!overlay.unwrap().outside_pressed && !base.clicked && !base.drag_ended);
+        }
+
+        let [down, up] = tap(query);
+        rig.frame(&[down], |ui| draw(ui, Some(&mut state)));
+        assert!(rig.ui.is_dragging());
+        assert!(state.query.edit.cursor() < "reverb".len());
+        rig.frame(&[up], |ui| draw(ui, Some(&mut state)));
+        assert!(!rig.ui.is_dragging());
+
+        rig.frame(&[], |ui| draw(ui, None));
+        let ((_, base), _) = rig.frame(&tap(button.center()), |ui| draw(ui, None));
+        assert!(base.clicked);
+    }
 }

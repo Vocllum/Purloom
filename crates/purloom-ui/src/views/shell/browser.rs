@@ -356,8 +356,8 @@ impl Ui {
             let rect = Rect::new(well.x, top, well.width, ROW_HEIGHT);
             let hit = self.interact(LIST.child(1 + index as u64), rect);
             wheel += hit.wheel;
-            if hit.pressed && hit.double_clicked {
-                state.pending_insert = Some(index);
+            if hit.pressed {
+                state.pending_insert = hit.double_clicked.then_some(index);
             }
             if hit.clicked {
                 action = Some(if state.pending_insert.take() == Some(index) {

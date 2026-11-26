@@ -8,8 +8,9 @@ use purloom_ui::theme::{
     BORDER_STRONG, SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_MUTED, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
-    ArrangementState, BrowserAction, BrowserAsk, BrowserView, PageView, ShellAction, ShellState,
-    ShellView, StartView, StatusView, StripView,
+    ArrangementState, BrowserAction, BrowserAsk, BrowserRow, BrowserView, CommandBarState,
+    CommandBarView, CommandListView, PageView, RowKind, ShellAction, ShellState, ShellView,
+    StartView, StatusView, StripView,
 };
 use purloom_ui::{Event, ImeEvent, Key, TextField, TextSystem, WidgetId};
 
@@ -19,10 +20,23 @@ const UNDER: WidgetId = WidgetId::new("test.under_ask");
 const QUERY: Rect = Rect::new(380.0, 64.0, 204.0, 28.0);
 const ASK_BUTTON: Rect = Rect::new(588.0, 64.0, 40.0, 28.0);
 
+fn audio(name: &str, selected: bool) -> BrowserRow {
+    BrowserRow {
+        name: name.to_owned(),
+        detail: "Audio".to_owned(),
+        kind: RowKind::Audio,
+        warning: None,
+        selected,
+        preview: None,
+    }
+}
+
 struct Browser {
     rig: Rig,
     state: ShellState,
     arrangement: ArrangementState,
+    rows: Vec<BrowserRow>,
+    command_bar: Option<CommandBarState>,
 }
 
 impl Browser {
@@ -31,6 +45,8 @@ impl Browser {
             rig: Rig::sized(MIN_WINDOW),
             state: ShellState::default(),
             arrangement: ArrangementState::default(),
+            rows: Vec::new(),
+            command_bar: None,
         };
         browser.state.browser.ask = ask;
         browser
@@ -38,7 +54,19 @@ impl Browser {
 
     fn draw(&mut self, events: &[Event]) -> ((Vec<BrowserAction>, bool), Scene) {
         let (state, arrangement) = (&mut self.state, &mut self.arrangement);
-        self.rig.frame(events, |ui| {
+        let (rows, command_bar) = (&self.rows, &mut self.command_bar);
+        let frame = self.rig.frame(events, |ui| {
+            if let Some(command_bar) = command_bar {
+                ui.command_bar(
+                    30.0,
+                    CommandBarView::Commands(CommandListView {
+                        suggestions: &[],
+                        selected: None,
+                        ask_unavailable: None,
+                    }),
+                    command_bar,
+                );
+            }
             let under = ui.interact(UNDER, ASK_BUTTON).clicked;
             let shell = ShellView {
                 strip: StripView {
@@ -53,7 +81,7 @@ impl Browser {
                 pages: None,
                 inspector: None,
                 browser: Some(BrowserView {
-                    rows: &[],
+                    rows,
                     target: "Insert into a new track",
                     can_insert: false,
                     can_sample: false,
@@ -72,7 +100,7 @@ impl Browser {
                     audio: None,
                 },
             };
-            let actions = ui
+            let actions: Vec<_> = ui
                 .shell(WINDOW, &shell, state, arrangement)
                 .actions
                 .into_iter()
@@ -82,7 +110,58 @@ impl Browser {
                 })
                 .collect();
             (actions, under)
-        })
+        });
+        let ((actions, _), _) = &frame;
+        for action in actions {
+            if let BrowserAction::Pick(index) | BrowserAction::Insert(index) = action {
+                for (row_index, row) in self.rows.iter_mut().enumerate() {
+                    row.selected = row_index == *index;
+                }
+            }
+        }
+        frame
+    }
+
+    fn selected(&self) -> Option<usize> {
+        self.rows.iter().position(|row| row.selected)
+    }
+}
+
+#[test]
+fn a_held_browser_row_cannot_change_selection_after_the_command_bar_opens() {
+    for (release_on_open, double_press) in [(false, false), (true, false), (false, true)] {
+        let mut browser = Browser::new(None);
+        browser.rows = vec![audio("Kick.wav", false), audio("Snare.wav", true)];
+        let at = Point::new(412.0, 122.0);
+        let [down, up] = tap(at);
+        browser.draw(&[]);
+        if double_press {
+            browser.draw(&[
+                down.clone(),
+                Event::PointerReleased {
+                    at: Point::new(360.0, at.y),
+                },
+            ]);
+        }
+        assert!(browser.draw(&[down]).0 .0.is_empty());
+        assert!(browser.rig.ui.is_dragging());
+        assert_eq!(browser.selected(), Some(1));
+
+        browser.command_bar = Some(CommandBarState::default());
+        if !release_on_open {
+            assert!(browser.draw(&[]).0 .0.is_empty());
+        }
+        let ((released, _), _) = browser.draw(&[up]);
+        assert!(
+            released.is_empty(),
+            "opening-frame release: {release_on_open}, double press: {double_press}"
+        );
+        assert_eq!(browser.selected(), Some(1));
+
+        browser.command_bar = None;
+        browser.draw(&[]);
+        assert_eq!(browser.draw(&tap(at)).0 .0, [BrowserAction::Pick(0)]);
+        assert_eq!(browser.selected(), Some(0));
     }
 }
 
