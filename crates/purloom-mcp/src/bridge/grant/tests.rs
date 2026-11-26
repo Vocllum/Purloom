@@ -539,7 +539,7 @@ fn tightening_revokes_affected_work_and_restoring_settings_cannot_resurrect_it()
     grant.set_allowed_folders(AllowedFolders::default());
     assert_eq!(grant.recheck(&export), Err(GrantDenial::FolderDenied));
     grant.set_allowed_folders(folders());
-    assert_eq!(grant.recheck(&export), Err(GrantDenial::ApprovalChanged));
+    assert_eq!(grant.recheck(&export), Err(GrantDenial::FolderDenied));
     assert_eq!(grant.recheck(&read), Ok(()));
 }
 
@@ -1256,4 +1256,118 @@ fn a_finished_retry_returns_its_receipt_after_the_preset_changes_but_new_claims_
     let mut stale = operation(session, 1, EditProject);
     stale.claimed_preset = Some(Preset::FullAccess);
     assert_denied(&mut grant, stale, GrantDenial::SessionInactive);
+}
+
+#[test]
+fn tightening_ends_affected_in_flight_ids_with_their_reason_instead_of_leaving_them_pending() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let record = ready(
+        &mut grant,
+        operation(session, 1, Record),
+        Confirmation::Direct,
+    );
+    let edit = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Direct,
+    );
+    ready(
+        &mut grant,
+        operation(session, 3, ReadProjectState),
+        Confirmation::Direct,
+    );
+    assert!(matches!(
+        grant.admit(operation(session, 1, Record), 10),
+        Admission::InFlight
+    ));
+    let mut narrowed = Permissions::for_preset(Preset::FullAccess);
+    narrowed.set(Record, None).unwrap();
+    narrowed
+        .set(EditProject, Some(ConfirmationRule::PreviewThenAccept))
+        .unwrap();
+    grant.select(narrowed);
+
+    let ended = finished(grant.admit(operation(session, 1, Record), 99));
+    assert_eq!(
+        ended.result,
+        OperationResult::Denied(GrantDenial::CapabilityDisabled)
+    );
+    assert_eq!(ended.revision, 10);
+    assert_eq!(ended.confirmation, Some(Confirmation::Direct));
+    assert_eq!(
+        finished(grant.admit(operation(session, 2, EditProject), 99)).result,
+        OperationResult::Denied(GrantDenial::ApprovalChanged)
+    );
+    assert!(matches!(
+        grant.admit(operation(session, 3, ReadProjectState), 99),
+        Admission::InFlight
+    ));
+
+    let late = grant.commit(record, CommitContext::default(), |_| {
+        panic!("an ended operation reached the effect")
+    });
+    assert_eq!(late, ended);
+    let cancelled = grant.cancel(edit, 50);
+    assert_eq!(
+        cancelled.result,
+        OperationResult::Denied(GrantDenial::ApprovalChanged)
+    );
+    assert_eq!(
+        finished(grant.admit(operation(session, 2, EditProject), 99)),
+        cancelled
+    );
+
+    let export = ready(
+        &mut grant,
+        operation(session, 4, ExportNewFile),
+        Confirmation::Direct,
+    );
+    grant.set_allowed_folders(AllowedFolders::default());
+    assert_eq!(
+        finished(grant.admit(operation(session, 4, ExportNewFile), 99)).result,
+        OperationResult::Denied(GrantDenial::FolderDenied)
+    );
+    grant.set_allowed_folders(folders());
+    assert_eq!(grant.recheck(&export), Err(GrantDenial::FolderDenied));
+    let late = grant.commit(export, CommitContext::default(), |_| {
+        panic!("an ended export reached the effect")
+    });
+    assert_eq!(
+        late.result,
+        OperationResult::Denied(GrantDenial::FolderDenied)
+    );
+
+    let pending = ready(
+        &mut grant,
+        operation(session, 5, PlayAndStop),
+        Confirmation::Direct,
+    );
+    grant.set_audit_ready(false);
+    assert!(matches!(
+        grant.admit(operation(session, 3, ReadProjectState), 99),
+        Admission::InFlight
+    ));
+    assert_eq!(
+        finished(grant.admit(operation(session, 5, PlayAndStop), 99)).result,
+        OperationResult::Denied(GrantDenial::AuditUnavailable)
+    );
+    grant.set_audit_ready(true);
+    assert_eq!(
+        finished(grant.admit(operation(session, 5, PlayAndStop), 99)).result,
+        OperationResult::Denied(GrantDenial::AuditUnavailable)
+    );
+    let late = grant.commit(pending, CommitContext::default(), |_| {
+        panic!("an operation ended by an audit outage reached the effect")
+    });
+    assert_eq!(
+        late.result,
+        OperationResult::Denied(GrantDenial::AuditUnavailable)
+    );
+
+    grant.stop();
+    assert_denied(
+        &mut grant,
+        operation(session, 3, ReadProjectState),
+        GrantDenial::SessionInactive,
+    );
 }

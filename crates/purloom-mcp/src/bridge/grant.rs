@@ -4,6 +4,7 @@ mod tests;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -339,7 +340,7 @@ pub enum Admission {
 }
 
 pub struct OperationPermit {
-    operation: Operation,
+    operation: Arc<Operation>,
     confirmation: Confirmation,
     folders_revision: u64,
 }
@@ -433,6 +434,13 @@ impl OperationReceipt {
         })
     }
 
+    fn denial(&self) -> Option<GrantDenial> {
+        match self.result {
+            OperationResult::Denied(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     fn denied(operation: &Operation, revision: u64, reason: GrantDenial) -> Self {
         Self::new(operation, revision, None, OperationResult::Denied(reason))
     }
@@ -521,10 +529,22 @@ mod credential {
     }
 }
 
+struct Pending {
+    operation: Arc<Operation>,
+    confirmation: Confirmation,
+    folders_revision: u64,
+    revision: u64,
+}
+
+enum Entry {
+    InFlight(Pending),
+    Done(OperationReceipt),
+}
+
 struct ApprovedSession {
     id: SessionId,
     permissions: Permissions,
-    operations: HashMap<OperationId, Option<OperationReceipt>>,
+    operations: HashMap<OperationId, Entry>,
 }
 
 pub struct Grant {
@@ -570,6 +590,7 @@ impl Grant {
         } else if let Some(session) = &mut self.session {
             session.permissions.intersect(&self.window);
         }
+        self.reconcile();
     }
 
     pub fn approve(&mut self, approved: &[Capability]) -> Option<SessionId> {
@@ -610,11 +631,13 @@ impl Grant {
                 .folders_revision
                 .checked_add(1)
                 .expect("folder revisions exhausted");
+            self.reconcile();
         }
     }
 
     pub fn set_audit_ready(&mut self, ready: bool) {
         self.audit_ready = ready;
+        self.reconcile();
     }
 
     pub fn revoke(&mut self) {
@@ -647,10 +670,10 @@ impl Grant {
                 return Admission::Finished(OperationReceipt::denied(&operation, revision, reason))
             }
         };
-        if let Some(receipt) = session.operations.get(&operation.key.id) {
-            return match receipt {
-                Some(receipt) => Admission::Finished(*receipt),
-                None => Admission::InFlight,
+        if let Some(entry) = session.operations.get(&operation.key.id) {
+            return match entry {
+                Entry::Done(receipt) => Admission::Finished(*receipt),
+                Entry::InFlight(_) => Admission::InFlight,
             };
         }
         if !self.claim_matches(session, &operation) {
@@ -662,15 +685,21 @@ impl Grant {
         }
         match self.confirmation(session, &operation) {
             Ok(confirmation) => {
-                self.session
-                    .as_mut()
-                    .unwrap()
-                    .operations
-                    .insert(operation.key.id, None);
+                let operation = Arc::new(operation);
+                let folders_revision = self.folders_revision;
+                self.session.as_mut().unwrap().operations.insert(
+                    operation.key.id,
+                    Entry::InFlight(Pending {
+                        operation: Arc::clone(&operation),
+                        confirmation,
+                        folders_revision,
+                        revision,
+                    }),
+                );
                 Admission::Ready(OperationPermit {
                     operation,
                     confirmation,
-                    folders_revision: self.folders_revision,
+                    folders_revision,
                 })
             }
             Err(reason) => Admission::Finished(
@@ -682,13 +711,67 @@ impl Grant {
     pub fn recheck(&self, permit: &OperationPermit) -> Result<(), GrantDenial> {
         let operation = permit.operation();
         let session = self.session(operation.key.session)?;
-        let confirmation = self.confirmation(session, operation)?;
-        if confirmation != permit.confirmation()
-            || (!operation.files.is_empty() && self.folders_revision != permit.folders_revision)
+        match session.operations.get(&operation.key.id) {
+            Some(Entry::InFlight(_)) => {}
+            Some(Entry::Done(receipt)) => {
+                return Err(receipt.denial().unwrap_or(GrantDenial::Cancelled))
+            }
+            None => return Err(GrantDenial::SessionInactive),
+        }
+        self.check(
+            session,
+            operation,
+            permit.confirmation(),
+            permit.folders_revision,
+        )
+    }
+
+    fn check(
+        &self,
+        session: &ApprovedSession,
+        operation: &Operation,
+        confirmation: Confirmation,
+        folders_revision: u64,
+    ) -> Result<(), GrantDenial> {
+        let current = self.confirmation(session, operation)?;
+        if current != confirmation
+            || (!operation.files.is_empty() && self.folders_revision != folders_revision)
         {
             return Err(GrantDenial::ApprovalChanged);
         }
         Ok(())
+    }
+
+    fn reconcile(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let stale: Vec<_> = session
+            .operations
+            .values()
+            .filter_map(|entry| match entry {
+                Entry::InFlight(pending) => self
+                    .check(
+                        session,
+                        &pending.operation,
+                        pending.confirmation,
+                        pending.folders_revision,
+                    )
+                    .err()
+                    .map(|reason| {
+                        OperationReceipt::new(
+                            &pending.operation,
+                            pending.revision,
+                            Some(pending.confirmation),
+                            OperationResult::Denied(reason),
+                        )
+                    }),
+                Entry::Done(_) => None,
+            })
+            .collect();
+        for receipt in stale {
+            self.finish(receipt);
+        }
     }
 
     pub fn commit(
@@ -741,11 +824,19 @@ impl Grant {
     }
 
     fn finish(&mut self, receipt: OperationReceipt) -> OperationReceipt {
-        if let Some(session) = &mut self.session {
-            if session.id == receipt.key.session {
-                session.operations.insert(receipt.key.id, Some(receipt));
-            }
+        let Some(session) = self
+            .session
+            .as_mut()
+            .filter(|session| session.id == receipt.key.session)
+        else {
+            return receipt;
+        };
+        if let Some(Entry::Done(existing)) = session.operations.get(&receipt.key.id) {
+            return *existing;
         }
+        session
+            .operations
+            .insert(receipt.key.id, Entry::Done(receipt));
         receipt
     }
 
