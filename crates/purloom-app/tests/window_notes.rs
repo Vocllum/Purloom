@@ -653,7 +653,7 @@ fn saved_global_binding_displaces_the_tool_default_and_shows_one_notice() {
 }
 
 #[test]
-fn changing_tools_cancels_an_in_progress_velocity_drag_before_its_release() {
+fn changing_tools_consumes_the_cancel_of_an_in_progress_velocity_drag_in_both_directions() {
     let (mut window, _, clip) = phrase_window("tool-cancel-velocity");
     open_editor(&mut window, clip);
     let before = undo_len(&mut window);
@@ -669,19 +669,37 @@ fn changing_tools_cancels_an_in_progress_velocity_drag_before_its_release() {
         .lane;
     let x = lane.x + window.wb().notes_viewport().tick_to_px(note.start.0 as f64) + 2.0;
     let from = Point::new(x, lane.center().y);
-    let to = Point::new(x, lane.bottom() - 8.0);
-    begin_drag(&mut window, from, to);
+    let low = Point::new(x, lane.bottom() - 8.0);
+    let high = Point::new(x, lane.y + 8.0);
+
+    begin_drag(&mut window, from, low);
     assert_eq!(window.wb().selected_notes(), [note.id]);
-    window.frame(&[key_down(Key::Digit1), Event::PointerReleased { at: to }]);
+    assert!(window.wb().notes_gesture_active());
+    window.frame(&[key_down(Key::Digit1), Event::PointerReleased { at: low }]);
     assert_tool(&mut window, NotesTool::Select);
     assert!(!window.ui.is_dragging());
+    assert!(!window.wb().notes_gesture_active());
     assert_eq!(note_with_key(&mut window, clip, 60), note);
     assert_eq!(undo_len(&mut window), before);
 
-    window.plain(Key::Digit2);
-    window.drag(from, to);
-    assert_ne!(note_with_key(&mut window, clip, 60).velocity, note.velocity);
+    window.drag(from, low);
+    let lowered = note_with_key(&mut window, clip, 60);
+    assert_ne!(lowered.velocity, note.velocity);
     assert_eq!(undo_len(&mut window), before + 1);
+
+    begin_drag(&mut window, from, high);
+    assert!(window.wb().notes_gesture_active());
+    window.frame(&[key_down(Key::Digit2), Event::PointerReleased { at: high }]);
+    assert_tool(&mut window, NotesTool::Draw);
+    assert!(!window.ui.is_dragging());
+    assert!(!window.wb().notes_gesture_active());
+    assert_eq!(note_with_key(&mut window, clip, 60), lowered);
+    assert_eq!(undo_len(&mut window), before + 1);
+
+    window.drag(from, high);
+    let raised = note_with_key(&mut window, clip, 60);
+    assert_ne!(raised.velocity, lowered.velocity);
+    assert_eq!(undo_len(&mut window), before + 2);
 }
 
 #[test]

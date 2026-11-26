@@ -708,6 +708,10 @@ impl Workbench {
         self.note_editor.selection.iter().copied().collect()
     }
 
+    pub fn notes_gesture_active(&self) -> bool {
+        self.note_editor.holding()
+    }
+
     pub fn notes_scroll(&self) -> f32 {
         self.shell.notes.scroll.offset
     }
@@ -2157,13 +2161,7 @@ impl Workbench {
         self.pump();
         if finishing_tool_change {
             if let Some(tool) = self.pending_note_tool.take() {
-                self.note_editor.cancel_gesture();
                 self.note_editor.tool = tool;
-                if self.notes_have_capture {
-                    self.reset_notes_view();
-                    self.notes_have_capture = false;
-                    ui.cancel_capture();
-                }
                 self.touched += 1;
             }
         } else if self.pending_note_tool.is_some() {

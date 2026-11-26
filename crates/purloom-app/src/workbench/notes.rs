@@ -189,6 +189,10 @@ impl NoteEditor {
         self.gesture = None;
     }
 
+    pub(super) fn holding(&self) -> bool {
+        self.gesture.is_some()
+    }
+
     pub(super) fn open(&mut self, project: &Project, clip: ClipId) {
         if self.clip == Some(clip) {
             return;
