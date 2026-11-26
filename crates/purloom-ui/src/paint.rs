@@ -204,6 +204,47 @@ pub(crate) fn redo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32
     arrow_arc(scene, center, side, width, color, (0.8 * pi, 1.2 * pi));
 }
 
+pub(crate) fn speaker(scene: &mut Scene, center: Point, side: f32, color: Color, muted: bool) {
+    let unit = side / 12.0;
+    let at = |x: f32, y: f32| Point::new(center.x + x * unit, center.y + y * unit);
+    scene.push(Command::Rect {
+        rect: Rect::new(
+            center.x - 5.5 * unit,
+            center.y - 2.5 * unit,
+            3.0 * unit,
+            5.0 * unit,
+        ),
+        radius: 0.0,
+        color,
+    });
+    scene.push(Command::Polygon {
+        points: vec![at(-3.0, -2.5), at(0.5, -5.5), at(0.5, 5.5), at(-3.0, 2.5)],
+        color,
+    });
+    let width = 1.5 * unit;
+    if muted {
+        for (from, to) in [((1.5, -2.0), (5.0, 2.0)), ((1.5, 2.0), (5.0, -2.0))] {
+            scene.push(Command::Line {
+                from: at(from.0, from.1),
+                to: at(to.0, to.1),
+                width,
+                color,
+            });
+        }
+        return;
+    }
+    for radius in [2.3, 4.3] {
+        scene.push(Command::Arc {
+            center: at(0.5, 0.0),
+            radius: radius * unit,
+            start: -std::f32::consts::FRAC_PI_4,
+            sweep: std::f32::consts::FRAC_PI_2,
+            width,
+            color,
+        });
+    }
+}
+
 fn twill_tile() -> Option<Arc<Mask>> {
     let side = TWILL_TILE;
     let coverage = (0..side * side)
