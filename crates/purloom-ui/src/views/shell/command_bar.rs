@@ -80,7 +80,12 @@ fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
 }
 
 impl Ui {
-    /// Draw before the shell to take focus and cancel the base layer's pointer input on opening.
+    /// Before each modal `begin_frame`, reserve input for `command_bar` after consuming its opening shortcut.
+    pub fn prepare_command_bar_frame(&mut self) {
+        self.prepare_modal_frame();
+    }
+
+    /// Draw the modal in a frame reserved with `prepare_command_bar_frame`.
     pub fn command_bar(
         &mut self,
         transport_bottom: f32,
@@ -89,9 +94,6 @@ impl Ui {
     ) -> CommandBarResponse {
         let (width, height) = self.size();
         let window = Rect::new(0.0, 0.0, width as f32, height as f32);
-        if self.region(SCRIM).is_none() {
-            self.cancel_capture_in_frame();
-        }
         let readonly = match view {
             CommandBarView::Ask(AskView {
                 question: AskQuestion::Browser(question),
@@ -99,8 +101,8 @@ impl Ui {
             }) => Some(question),
             _ => None,
         };
+        self.begin_modal_overlay();
         self.focus(if readonly.is_some() { PANEL } else { QUERY });
-        self.begin_overlay();
         self.keep_focus(SCRIM);
         self.keep_focus(PANEL);
         let outside_pressed = self.interact(SCRIM, window).pressed;
@@ -139,12 +141,11 @@ impl Ui {
             CommandBarView::Ask(ask) => self.ask_panel(ASK, body, ask),
         }
         self.pop_clip();
-        self.end_overlay();
-
         let escape_pressed = (readonly.is_some() || field.cancelled)
             && self.events().iter().any(|event| {
                 matches!(event, Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers } if !modifiers.primary() && !modifiers.alt)
             });
+        self.end_modal_overlay();
         CommandBarResponse {
             field,
             escape_pressed,

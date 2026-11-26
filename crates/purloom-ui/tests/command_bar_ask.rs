@@ -3,7 +3,7 @@ mod chrome_rig;
 
 use ask_rig::{solid, tap, text_at};
 use chrome_rig::{press, Rig};
-use purloom_gfx::{Point, Rect};
+use purloom_gfx::{Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, MODAL_SCRIM, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED, TEXT_10, TEXT_11,
     TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -12,12 +12,27 @@ use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
     CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
 };
-use purloom_ui::{ButtonKind, Event, Key, TextField, TextSystem, Ui, WidgetId};
+use purloom_ui::{
+    ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
+};
 
 const MIN_WINDOW: (u32, u32) = (640, 400);
 const WINDOW: Rect = Rect::new(0.0, 0.0, 640.0, 400.0);
 const TRANSPORT_BOTTOM: f32 = 82.0;
 const UNDER: WidgetId = WidgetId::new("test.under_ask");
+
+fn bar_frame<R>(rig: &mut Rig, events: &[Event], draw: impl FnOnce(&mut Ui) -> R) -> (R, Scene) {
+    rig.ui.prepare_command_bar_frame();
+    rig.frame(events, draw)
+}
+
+fn empty_commands() -> CommandBarView<'static> {
+    CommandBarView::Commands(CommandListView {
+        suggestions: &[],
+        selected: None,
+        ask_unavailable: None,
+    })
+}
 
 fn ask(question: AskQuestion<'_>, unavailable: AskUnavailable) -> CommandBarView<'_> {
     CommandBarView::Ask(AskView {
@@ -63,7 +78,9 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
     let mut state = CommandBarState::default();
     let mut rig = Rig::sized(MIN_WINDOW);
     let mut fonts = TextSystem::bundled();
-    let (_, empty) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, list, &mut state));
+    let (_, empty) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
     assert!(text_at(
         &empty,
         &mut fonts,
@@ -93,7 +110,7 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
     .expect("the empty command bar still explains Tab");
     assert!((318.0..370.0).contains(&footer.y));
 
-    let (typed, scene) = rig.frame(&[Event::Text("warm reverb".to_owned())], |ui| {
+    let (typed, scene) = bar_frame(&mut rig, &[Event::Text("warm reverb".to_owned())], |ui| {
         ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
     });
     assert!(typed.field.changed);
@@ -169,7 +186,9 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
     }
 
     rig.size = (1280, 720);
-    let (_, wide) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, list, &mut state));
+    let (_, wide) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
     assert_eq!(
         solid(&wide, SURFACE_RAISED),
         [Rect::new(280.0, 106.0, 720.0, 264.0)]
@@ -185,7 +204,9 @@ fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
         AskQuestion::Browser("Find a warm reverb"),
         AskUnavailable::NotConfigured,
     );
-    let (_, scene) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, view, &mut state));
+    let (_, scene) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+    });
     assert_eq!(
         solid(&scene, SURFACE_RAISED),
         [Rect::new(16.0, 106.0, 608.0, 268.0)]
@@ -256,11 +277,9 @@ fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
 
     for at in [Point::new(500.0, 286.0), Point::new(72.0, 334.0)] {
         assert!(rig.ui.keeps_focus_at(at));
-        let reply = rig
-            .frame(&tap(at), |ui| {
-                ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
-            })
-            .0;
+        let (reply, _) = bar_frame(&mut rig, &tap(at), |ui| {
+            ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+        });
         assert_eq!(reply, CommandBarResponse::default());
         assert!(rig.ui.wants_keyboard());
     }
@@ -274,7 +293,7 @@ fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
             "Offline: Ask is unavailable. Search keeps working.",
         ),
     ] {
-        let (_, offline) = rig.frame(&[], |ui| {
+        let (_, offline) = bar_frame(&mut rig, &[], |ui| {
             ui.command_bar(
                 TRANSPORT_BOTTOM,
                 ask(question, AskUnavailable::Offline),
@@ -301,7 +320,9 @@ fn the_read_only_question_shows_three_lines_and_clips_the_fourth() {
         AskQuestion::Browser(&question),
         AskUnavailable::NotConfigured,
     );
-    let (_, scene) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, view, &mut state));
+    let (_, scene) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+    });
     assert_eq!(
         fonts.layout(&question, TEXT_11, Some(568.0)).line_count(),
         4
@@ -341,14 +362,14 @@ fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
             let base = ui.text_field(UNDER, WINDOW, &mut below);
             (reply, base)
         };
-        rig.frame(&[], &mut draw);
+        bar_frame(&mut rig, &[], &mut draw);
         let mut events = tap(outside).to_vec();
         events.extend([Event::Text("x".to_owned()), press(Key::Escape)]);
-        let ((reply, base), _) = rig.frame(&events, &mut draw);
+        let ((reply, base), _) = bar_frame(&mut rig, &events, &mut draw);
         assert!(reply.outside_pressed && reply.escape_pressed);
         assert!(!base.changed && !base.focused && !base.cancelled);
         assert!(!rig.ui.keyboard_free_at(events.len() - 1));
-        let ((reply, _), _) = rig.frame(&[press(Key::Tab)], &mut draw);
+        let ((reply, _), _) = bar_frame(&mut rig, &[press(Key::Tab)], &mut draw);
         assert_eq!(reply.field.tab, view == lists);
     }
     assert_eq!(below.edit.text(), "keep this");
@@ -358,11 +379,7 @@ fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
 fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input() {
     let button = Rect::new(25.0, 50.0, 86.0, 28.0);
     let query = Point::new(38.0, 132.0);
-    let view = CommandBarView::Commands(CommandListView {
-        suggestions: &[],
-        selected: None,
-        ask_unavailable: None,
-    });
+    let view = empty_commands();
     let draw = |ui: &mut Ui, open: Option<&mut CommandBarState>| {
         let overlay = open.map(|state| ui.command_bar(TRANSPORT_BOTTOM, view, state));
         let base = ui.action_button(UNDER, button, "Preview", ButtonKind::Plain, true);
@@ -385,23 +402,133 @@ fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input
         } else {
             &[]
         };
-        let ((overlay, base), _) = rig.frame(opening, |ui| draw(ui, Some(&mut state)));
+        let ((overlay, base), _) = bar_frame(&mut rig, opening, |ui| draw(ui, Some(&mut state)));
         assert!(!overlay.unwrap().outside_pressed);
         assert!(base.drag_cancelled && !base.clicked && !base.active && !base.drag_ended);
         if !release_on_open {
-            let ((overlay, base), _) = rig.frame(&[up], |ui| draw(ui, Some(&mut state)));
+            let ((overlay, base), _) = bar_frame(&mut rig, &[up], |ui| draw(ui, Some(&mut state)));
             assert!(!overlay.unwrap().outside_pressed && !base.clicked && !base.drag_ended);
         }
 
         let [down, up] = tap(query);
-        rig.frame(&[down], |ui| draw(ui, Some(&mut state)));
+        bar_frame(&mut rig, &[down], |ui| draw(ui, Some(&mut state)));
         assert!(rig.ui.is_dragging());
         assert!(state.query.edit.cursor() < "reverb".len());
-        rig.frame(&[up], |ui| draw(ui, Some(&mut state)));
+        bar_frame(&mut rig, &[up], |ui| draw(ui, Some(&mut state)));
         assert!(!rig.ui.is_dragging());
 
         rig.frame(&[], |ui| draw(ui, None));
         let ((_, base), _) = rig.frame(&tap(button.center()), |ui| draw(ui, None));
         assert!(base.clicked);
     }
+}
+
+#[test]
+fn a_release_and_new_press_in_the_opening_frame_leave_the_base_selection_alone() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::new("keep this selection");
+    let mut state = CommandBarState::default();
+    let field = Rect::new(24.0, 50.0, 200.0, 28.0);
+    let button = Rect::new(240.0, 50.0, 90.0, 28.0);
+    let button_id = WidgetId::new("test.base_button");
+    let draw_base = |ui: &mut Ui, below: &mut TextField| {
+        let field = ui.text_field(UNDER, field, below);
+        let button = ui.action_button(button_id, button, "Preview", ButtonKind::Plain, true);
+        (field, button)
+    };
+
+    rig.ui.focus(UNDER);
+    rig.frame(&[], |ui| draw_base(ui, &mut below));
+    let [down, _] = tap(Point::new(34.0, 64.0));
+    rig.frame(&[down], |ui| draw_base(ui, &mut below));
+    assert!(rig.ui.is_dragging());
+    let before = below.edit.clone();
+
+    let at = Point::new(150.0, 64.0);
+    let [next, _] = tap(button.center());
+    let events = [
+        Event::PointerMoved(at),
+        Event::PointerReleased { at },
+        next,
+        Event::Wheel {
+            at,
+            dx: 0.0,
+            dy: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        Event::Text("new query".to_owned()),
+        press(Key::Tab),
+    ];
+    let (overlay, _) = bar_frame(&mut rig, &events, |ui| {
+        let (field, button) = draw_base(ui, &mut below);
+        assert!(!field.changed && !field.tab && !button.drag_started && !button.clicked);
+        assert!(ui.events().is_empty());
+        assert_eq!(ui.wheel_over(WINDOW), 0.0);
+        assert!(!ui.keyboard_free_at(events.len() - 1));
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state)
+    });
+    assert!(!rig.ui.is_dragging());
+    assert_eq!(below.edit, before);
+    assert!(overlay.field.changed && overlay.field.tab && !overlay.outside_pressed);
+    assert_eq!(state.query.edit.text(), "new query");
+}
+
+#[test]
+fn an_ime_commit_belongs_to_its_old_field_until_the_modal_ime_owner_is_ready() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::new("Draft: ");
+    let mut state = CommandBarState::default();
+    rig.ui.focus(UNDER);
+    rig.frame(
+        &[Event::Ime(ImeEvent::Preedit {
+            text: "nihon".to_owned(),
+            cursor: None,
+        })],
+        |ui| ui.text_field(UNDER, WINDOW, &mut below),
+    );
+    assert!(below.edit.preedit().is_some());
+
+    let batch = [
+        Event::Ime(ImeEvent::Commit("日本".to_owned())),
+        Event::Key {
+            key: Key::K,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                meta: cfg!(target_os = "macos"),
+                ..Modifiers::default()
+            },
+        },
+        Event::Ime(ImeEvent::Commit("旧".to_owned())),
+        Event::Text("reverb".to_owned()),
+    ];
+    let shortcut = batch
+        .iter()
+        .position(|event| matches!(event, Event::Key { key: Key::K, modifiers, .. } if modifiers.primary()))
+        .unwrap();
+    let (prefix, opening) = batch.split_at(shortcut);
+    let (old_field, _) = rig.frame(prefix, |ui| ui.text_field(UNDER, WINDOW, &mut below));
+    assert!(old_field.changed);
+    assert_eq!(below.edit.text(), "Draft: 日本");
+
+    let mut draw = |ui: &mut Ui| {
+        let overlay = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        let old_field = ui.text_field(UNDER, WINDOW, &mut below);
+        assert!(!old_field.changed && !old_field.focused);
+        overlay
+    };
+    let (opened, _) = bar_frame(&mut rig, &opening[1..], &mut draw);
+    assert!(opened.field.changed && opened.field.focused);
+    let (continued, _) = bar_frame(
+        &mut rig,
+        &[
+            Event::Ime(ImeEvent::Commit(" 新".to_owned())),
+            press(Key::Tab),
+        ],
+        &mut draw,
+    );
+    assert!(continued.field.changed && continued.field.tab);
+    assert_eq!(state.query.edit.text(), "reverb 新");
+    assert_eq!(below.edit.text(), "Draft: 日本");
 }

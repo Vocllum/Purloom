@@ -54,6 +54,9 @@ impl Browser {
     }
 
     fn draw(&mut self, events: &[Event]) -> ((Vec<BrowserAction>, bool), Scene) {
+        if self.command_bar.is_some() {
+            self.rig.ui.prepare_command_bar_frame();
+        }
         let (state, arrangement) = (&mut self.state, &mut self.arrangement);
         let (rows, command_bar) = (&self.rows, &mut self.command_bar);
         let frame = self.rig.frame(events, |ui| {

@@ -57,6 +57,15 @@ struct Layer {
     clips: Vec<Rect>,
 }
 
+#[derive(Default)]
+struct ModalInput {
+    pending: bool,
+    active: bool,
+    drawing: bool,
+    shown: Range<usize>,
+    building: Range<usize>,
+}
+
 /// Resolves input against the previous frame's hit regions.
 pub struct Ui {
     text: TextSystem,
@@ -84,6 +93,7 @@ pub struct Ui {
     clips: Vec<Rect>,
     parked: Layer,
     overlay_depth: usize,
+    modal_input: ModalInput,
     pub(crate) modals: Vec<crate::widgets::Dismissal>,
     cursor: CursorIcon,
     ime: Option<ImeRequest>,
@@ -130,6 +140,7 @@ impl Ui {
                 clips: Vec::new(),
             },
             overlay_depth: 0,
+            modal_input: ModalInput::default(),
             modals: Vec::new(),
             cursor: CursorIcon::Default,
             ime: None,
@@ -187,7 +198,16 @@ impl Ui {
         self.frame_modifiers = self.modifiers;
         let applied = std::mem::take(&mut self.events);
         self.handoff = None;
-        let dropped = if self.cancel_requested {
+        let was_modal = !self.modal_input.shown.is_empty();
+        self.modal_input.active = std::mem::take(&mut self.modal_input.pending);
+        let opening = self.modal_input.active && !was_modal;
+        if opening {
+            self.focus = None;
+        } else if was_modal && !self.modal_input.active {
+            self.shown
+                .drain(std::mem::take(&mut self.modal_input.shown));
+        }
+        let dropped = if self.cancel_requested || self.modal_input.active != was_modal {
             self.drop_capture()
         } else {
             None
@@ -197,6 +217,17 @@ impl Ui {
             self.apply(event);
         }
         self.events = applied;
+        if opening {
+            self.events.retain(|event| {
+                matches!(
+                    event,
+                    Event::Key { .. }
+                        | Event::Text(_)
+                        | Event::ModifiersChanged(_)
+                        | Event::Focus(_)
+                )
+            });
+        }
         if let Some(press) = dropped.filter(|press| {
             !self
                 .interactions
@@ -229,6 +260,9 @@ impl Ui {
             self.close_overlay();
         }
         self.close_clips();
+        let modal = std::mem::take(&mut self.modal_input.building);
+        let base = self.building.len();
+        self.modal_input.shown = (base + modal.start)..(base + modal.end);
         self.building.append(&mut self.parked.regions);
         let overlay = std::mem::replace(&mut self.parked.scene, Scene::new(1, 1, SHELL_BASE));
         for command in overlay.commands() {
@@ -248,9 +282,13 @@ impl Ui {
         self.now.unwrap_or_default()
     }
 
-    /// The events `begin_frame` applied this frame, a `Focus(false)` from `capture_lost` last.
+    /// This scope's input events, with a queued `Focus(false)` from `capture_lost` last.
     pub fn events(&self) -> &[Event] {
-        &self.events
+        if self.modal_blocks_input() {
+            &[]
+        } else {
+            &self.events
+        }
     }
 
     pub fn gate_wheel(&mut self, open: bool) {
@@ -261,7 +299,7 @@ impl Ui {
         if !self.wheel_gate || self.active.is_some() {
             return 0.0;
         }
-        self.events
+        self.events()
             .iter()
             .filter_map(|event| match event {
                 Event::Wheel { at, dy, .. } if dy.is_finite() && area.contains(*at) => Some(*dy),
@@ -286,6 +324,9 @@ impl Ui {
     }
 
     pub(crate) fn focus_span(&self, id: WidgetId) -> Range<usize> {
+        if self.modal_blocks_input() {
+            return 0..0;
+        }
         let (cut, holder) = self.handoff.unwrap_or((0, None));
         let from = if holder == Some(id) { 0 } else { cut };
         let to = if self.has_focus(id) {
@@ -315,7 +356,7 @@ impl Ui {
     }
 
     pub fn keyboard_free_at(&self, index: usize) -> bool {
-        if self.blurred {
+        if self.blurred || self.modal_blocks_input() {
             return false;
         }
         let (cut, holder) = self.handoff.unwrap_or((0, None));
@@ -360,7 +401,10 @@ impl Ui {
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.is_dragging() || self.loss_requested || self.cancel_requested
+        self.is_dragging()
+            || self.loss_requested
+            || self.cancel_requested
+            || self.modal_input.pending
     }
 
     /// Queues `Event::Focus(false)` behind the events of the next frame.
@@ -373,16 +417,25 @@ impl Ui {
         self.cancel_requested = true;
     }
 
-    pub(crate) fn cancel_capture_in_frame(&mut self) {
-        let _ = self.drop_capture();
-        self.hover = None;
-        self.wheels.clear();
-        for interaction in self.interactions.values_mut() {
-            *interaction = Interaction {
-                cancelled: true,
-                ..Interaction::default()
-            };
-        }
+    pub(crate) fn prepare_modal_frame(&mut self) {
+        self.modal_input.pending = true;
+    }
+
+    pub(crate) fn begin_modal_overlay(&mut self) {
+        debug_assert!(self.modal_input.active && !self.modal_input.drawing);
+        self.begin_overlay();
+        self.modal_input.drawing = true;
+        self.modal_input.building.start = self.building.len();
+    }
+
+    pub(crate) fn end_modal_overlay(&mut self) {
+        self.modal_input.building.end = self.building.len();
+        self.modal_input.drawing = false;
+        self.end_overlay();
+    }
+
+    fn modal_blocks_input(&self) -> bool {
+        self.modal_input.active && !self.modal_input.drawing
     }
 
     /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.
@@ -412,7 +465,11 @@ impl Ui {
 
     /// Position of the latest event that carried one; `None` before the first and after `PointerLeft` unless a press is held.
     pub fn pointer(&self) -> Option<Point> {
-        self.pointer
+        if self.modal_blocks_input() {
+            None
+        } else {
+            self.pointer
+        }
     }
 
     pub fn ime_request(&self) -> Option<ImeRequest> {
@@ -509,7 +566,7 @@ impl Ui {
     }
 
     fn topmost(&self, at: Point) -> Option<WidgetId> {
-        self.shown
+        self.input_regions()
             .iter()
             .rev()
             .find(|(_, rect)| rect.contains(at))
@@ -522,6 +579,14 @@ impl Ui {
             .rev()
             .find(|(shown, _)| *shown == id)
             .map(|(_, rect)| *rect)
+    }
+
+    fn input_regions(&self) -> &[(WidgetId, Rect)] {
+        if self.modal_input.active {
+            &self.shown[self.modal_input.shown.clone()]
+        } else {
+            &self.shown
+        }
     }
 
     fn move_to(&mut self, at: Point) {
