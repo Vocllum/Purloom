@@ -526,6 +526,64 @@ fn the_ask_entries_show_the_same_privacy_panel_and_refuse_every_send_click() {
     );
 }
 
+fn shows(scene: &Scene, text: &str) -> bool {
+    text_at(
+        scene,
+        &mut TextSystem::bundled(),
+        text,
+        TEXT_12,
+        TEXT_PRIMARY,
+        None,
+    )
+    .is_some()
+}
+
+fn browser_ask(window: &mut Window, search: Point) -> Scene {
+    window.click(search);
+    window.plain(Key::Tab);
+    let scene = draw(window, &[]);
+    window.plain(Key::Escape);
+    scene
+}
+
+#[test]
+fn the_browser_ask_target_tells_an_explicit_track_from_one_a_clip_implies() {
+    let mut window = Window::new("command-bar-ask-target");
+    window.create_project("Targets");
+    window.add_track("Plain");
+    let keys = window.add_track("Keys");
+    window.add_synth(keys);
+    let clip = window.add_phrase(keys, 0, 3_840, vec![note(0, 240, 60)]);
+    let (search, _) = browser(&mut window);
+    window.click(search);
+    window.text("kick");
+
+    window.select_track_row(0);
+    let scene = browser_ask(&mut window, search);
+    assert!(shows(&scene, "Target: Plain") && shows(&scene, "audio track"));
+
+    window.select_track_row(1);
+    let scene = browser_ask(&mut window, search);
+    assert!(shows(&scene, "Target: Keys") && shows(&scene, "instrument track"));
+
+    let at = window.clip_center(clip);
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    window.click_with(at, shift);
+    assert_eq!(window.wb().selected_note_clips(), [clip]);
+    assert_eq!(window.wb().editor().selection().tracks.len(), 1);
+    let scene = browser_ask(&mut window, search);
+    assert!(shows(&scene, "Target: Keys") && shows(&scene, "instrument track"));
+
+    window.click(at);
+    assert_eq!(window.wb().selected_note_clips(), [clip]);
+    let scene = browser_ask(&mut window, search);
+    assert!(shows(&scene, "Target: a new track"));
+    assert!(!shows(&scene, "instrument track"));
+}
+
 #[test]
 fn ask_preview_uses_local_dependencies_only() {
     let ask = include_str!("../src/workbench/ask.rs");

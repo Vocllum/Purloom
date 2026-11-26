@@ -1335,7 +1335,7 @@ impl Workbench {
             return;
         };
         self.select_track(track, width);
-        self.note_clips.selection = std::collections::BTreeSet::from([id]);
+        self.note_clips.select_only(id, track);
         self.studio.anchor_on(id);
         self.dock = Some(id);
         self.tab = Some(Tab::Clip);
@@ -2022,7 +2022,8 @@ impl Workbench {
         if let Some(track) = self.current_track() {
             self.last_track = Some(track);
         }
-        self.note_clips.prune(self.studio.project());
+        let selected_track = self.single_selected_track();
+        self.note_clips.prune(self.studio.project(), selected_track);
         self.note_editor.prune(self.studio.project());
         if open && self.browser.open {
             self.browser.refresh(&self.studio);
