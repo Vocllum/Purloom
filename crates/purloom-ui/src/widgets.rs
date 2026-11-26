@@ -4,7 +4,7 @@ use std::f32::consts::PI;
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{extent, inset, split_bottom, split_top, tidy};
-use crate::paint::{loop_arrow, raised, redo_arrow, soft_shadow, undo_arrow};
+use crate::paint::{loop_arrow, raised, redo_arrow, soft_shadow, speaker, undo_arrow};
 use crate::theme::{
     ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE,
     HIGHLIGHT, HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK,
@@ -132,6 +132,8 @@ pub enum Icon {
     Loop,
     Undo,
     Redo,
+    Speaker,
+    SpeakerMuted,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -635,6 +637,11 @@ impl Ui {
         response
     }
 
+    pub fn slider_keeping_focus(&mut self, id: WidgetId, rect: Rect, slider: &Slider) -> Response {
+        self.keep_focus(id);
+        self.slider(id, rect, slider)
+    }
+
     /// Stereo peak meter; levels in dBFS.
     pub fn meter(&mut self, rect: Rect, levels_db: [f32; 2]) {
         let scene = self.scene();
@@ -702,6 +709,8 @@ impl Ui {
             Icon::Loop => loop_arrow(self.scene(), center, side, width, ink),
             Icon::Undo => undo_arrow(self.scene(), center, side, width, ink),
             Icon::Redo => redo_arrow(self.scene(), center, side, width, ink),
+            Icon::Speaker => speaker(self.scene(), center, side, ink, false),
+            Icon::SpeakerMuted => speaker(self.scene(), center, side, ink, true),
             Icon::Plus => {
                 let scene = self.scene();
                 scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));

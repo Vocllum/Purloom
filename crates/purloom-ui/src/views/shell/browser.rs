@@ -1,13 +1,18 @@
+use std::borrow::Cow;
+
 use purloom_gfx::{Color, Command, Rect};
 
-use crate::layout::{column, inset, split_left, split_right, split_top, tidy, Size};
+use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
     SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS, TRACK_INSTRUMENTS,
-    TRACK_TEXTURE,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
+    TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
-use crate::{Align, Axis, ButtonKind, Icon, Scroll, TextField, Ui, WidgetId};
+use crate::{
+    Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, FINE_WHEEL_STEP,
+    WHEEL_STEP,
+};
 
 const BROWSER: WidgetId = WidgetId::new("shell.browser");
 const QUERY: WidgetId = BROWSER.child(1);
@@ -18,6 +23,9 @@ const LATER: WidgetId = BROWSER.child(5);
 const SUITE: WidgetId = BROWSER.child(6);
 const SAMPLE: WidgetId = BROWSER.child(7);
 const PREVIEW: WidgetId = BROWSER.child(8);
+const VOLUME: WidgetId = BROWSER.child(9);
+const VOLUME_MUTE: WidgetId = VOLUME.child(1);
+const VOLUME_LEVEL: WidgetId = VOLUME.child(2);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -25,6 +33,11 @@ const ICON_SLOT: f32 = 26.0;
 const MAX_ROWS_DRAWN: usize = 512;
 const PAGER_SIDE: f32 = 28.0;
 const PREVIEW_SIDE: f32 = 24.0;
+const VOLUME_SLIDER_WIDTH: f32 = 148.0;
+const VOLUME_FLOOR_POSITION: f32 = WHEEL_STEP;
+const VOLUME_OFF_CUTOFF_POSITION: f32 = VOLUME_FLOOR_POSITION - FINE_WHEEL_STEP / 4.0;
+const VOLUME_TEXT_WIDTH: f32 = 56.0;
+const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -59,6 +72,12 @@ pub struct BrowserRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewVolume {
+    pub db: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrowserView<'a> {
     pub rows: &'a [BrowserRow],
     pub target: &'a str,
@@ -67,6 +86,7 @@ pub struct BrowserView<'a> {
     pub earlier: bool,
     pub later: bool,
     pub message: Option<&'a str>,
+    pub volume: Option<PreviewVolume>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -74,9 +94,10 @@ pub struct BrowserState {
     pub query: TextField,
     pub scroll: Scroll,
     pending_insert: Option<usize>,
+    volume_position: Option<f32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BrowserAction {
     Query(String),
     Pick(usize),
@@ -84,23 +105,77 @@ pub enum BrowserAction {
     UseSample(usize),
     Preview(usize),
     StopPreview,
+    SetPreviewVolume(f32),
+    ToggleMutePreview,
+    ResetPreviewVolume,
     Earlier,
     Later,
     SuiteFile,
 }
 
-fn panel_rows(panel: Rect) -> Vec<Rect> {
-    column(
-        inset(tidy(panel), SPACE_3, SPACE_2),
+pub const PREVIEW_VOLUME_FLOOR_DB: f32 = -48.0;
+
+pub fn preview_volume_position(db: f32) -> f32 {
+    if db.is_nan() || db == f32::NEG_INFINITY {
+        return 0.0;
+    }
+    let fraction = ((db - PREVIEW_VOLUME_FLOOR_DB) / -PREVIEW_VOLUME_FLOOR_DB).clamp(0.0, 1.0);
+    VOLUME_FLOOR_POSITION + fraction * (1.0 - VOLUME_FLOOR_POSITION)
+}
+
+pub fn preview_volume_db(position: f32) -> f32 {
+    if position.is_nan() || position < VOLUME_OFF_CUTOFF_POSITION {
+        return f32::NEG_INFINITY;
+    }
+    let fraction = (position.clamp(VOLUME_FLOOR_POSITION, 1.0) - VOLUME_FLOOR_POSITION)
+        / (1.0 - VOLUME_FLOOR_POSITION);
+    normalize_preview_volume_zero(PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB)
+}
+
+fn normalize_preview_volume_zero(db: f32) -> f32 {
+    if db == 0.0 {
+        0.0
+    } else {
+        db
+    }
+}
+
+pub fn preview_volume_text(db: f32, muted: bool) -> String {
+    if muted {
+        "Muted".to_owned()
+    } else if db.is_nan() || db == f32::NEG_INFINITY {
+        "-inf dB".to_owned()
+    } else {
+        let db = normalize_preview_volume_zero(db.clamp(PREVIEW_VOLUME_FLOOR_DB, 0.0));
+        format!("{db:+.1} dB")
+    }
+}
+
+fn panel_rows(panel: Rect, volume: bool) -> Vec<Rect> {
+    let mut sizes = vec![
+        Size::Fixed(TEXT_13.line_height),
+        Size::Fixed(CONTROL_STANDARD),
+        Size::Fill(1.0),
+    ];
+    if volume {
+        sizes.push(Size::Fixed(CONTROL_STANDARD));
+    }
+    sizes.push(Size::Fixed(TEXT_11.line_height));
+    sizes.push(Size::Fixed(CONTROL_STANDARD));
+    column(inset(tidy(panel), SPACE_3, SPACE_2), &sizes, SPACE_2)
+}
+
+fn volume_cells(area: Rect) -> [Rect; 3] {
+    let cells = row(
+        area,
         &[
-            Size::Fixed(TEXT_13.line_height),
             Size::Fixed(CONTROL_STANDARD),
-            Size::Fill(1.0),
-            Size::Fixed(TEXT_11.line_height),
-            Size::Fixed(CONTROL_STANDARD),
+            Size::Fixed(VOLUME_SLIDER_WIDTH),
+            Size::Fixed(VOLUME_TEXT_WIDTH),
         ],
         SPACE_2,
-    )
+    );
+    [cells[0], cells[1], cells[2]]
 }
 
 fn preview_slot(row: Rect) -> Rect {
@@ -113,8 +188,12 @@ fn preview_slot(row: Rect) -> Rect {
     )
 }
 
+pub fn browser_volume_rect(panel: Rect) -> Rect {
+    panel_rows(panel, true)[3]
+}
+
 pub fn browser_preview_rect(panel: Rect, index: usize, scroll: f32) -> Rect {
-    let area = panel_rows(panel)[2];
+    let area = panel_rows(panel, false)[2];
     let (well, _) = split_left(area, (area.width - BAR_WIDTH).max(0.0));
     let top = well.y + index as f32 * ROW_HEIGHT - scroll;
     preview_slot(Rect::new(well.x, top, well.width, ROW_HEIGHT))
@@ -196,6 +275,12 @@ impl Ui {
         view: &BrowserView,
         state: &mut BrowserState,
     ) -> Vec<BrowserAction> {
+        if view.volume.is_none() {
+            state.volume_position = None;
+            if self.has_capture(VOLUME_LEVEL) {
+                self.cancel_capture();
+            }
+        }
         let rect = tidy(rect);
         let mut actions = Vec::new();
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -213,7 +298,7 @@ impl Ui {
             color: BORDER_SUBTLE,
         });
         self.push_clip(rect);
-        let rows = panel_rows(rect);
+        let rows = panel_rows(rect, view.volume.is_some());
         let (suite, title) = split_right(rows[0], 104.0);
         self.label(
             title,
@@ -247,14 +332,25 @@ impl Ui {
         if let Some(action) = self.browser_list(rows[2], view, state) {
             actions.push(action);
         }
+        let (note_row, button_row) = if view.volume.is_some() {
+            (rows[4], rows[5])
+        } else {
+            (rows[3], rows[4])
+        };
+        let hint = view.volume.and_then(|volume| {
+            self.browser_volume(rows[3], volume, &mut state.volume_position, &mut actions)
+        });
         let note = view.message.unwrap_or(view.target);
         let ink = if view.message.is_some() {
             ACCENT_RECORD
         } else {
             TEXT_SECONDARY
         };
-        self.label(rows[3], note, TEXT_11, ink, Align::Start);
-        let (insert, rest) = split_right(rows[4], 96.0);
+        match hint {
+            Some(text) => self.label(note_row, &text, TEXT_11, TEXT_SECONDARY, Align::Start),
+            None => self.label(note_row, note, TEXT_11, ink, Align::Start),
+        }
+        let (insert, rest) = split_right(button_row, 96.0);
         let (sample, pager) = split_right(inset(rest, SPACE_1, 0.0), 88.0);
         let (earlier, rest) = split_left(pager, PAGER_SIDE);
         let (later, _) = split_left(inset(rest, SPACE_1, 0.0), PAGER_SIDE);
@@ -281,6 +377,65 @@ impl Ui {
         }
         self.pop_clip();
         actions
+    }
+
+    fn browser_volume(
+        &mut self,
+        area: Rect,
+        volume: PreviewVolume,
+        stored_position: &mut Option<f32>,
+        actions: &mut Vec<BrowserAction>,
+    ) -> Option<Cow<'static, str>> {
+        let [mute, level, value] = volume_cells(area);
+        let icon = if volume.muted {
+            Icon::SpeakerMuted
+        } else {
+            Icon::Speaker
+        };
+        if self
+            .icon_toggle_keeping_focus(VOLUME_MUTE, mute, icon, volume.muted)
+            .clicked
+        {
+            actions.push(BrowserAction::ToggleMutePreview);
+        }
+        let position = stored_position
+            .filter(|&position| preview_volume_db(position) == volume.db)
+            .unwrap_or_else(|| preview_volume_position(volume.db));
+        let slider = Slider {
+            value: position,
+            default: 1.0,
+            bipolar: false,
+            color: if volume.muted {
+                TEXT_DISABLED
+            } else {
+                ACCENT_SELECTION
+            },
+        };
+        let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
+        let shown = if reply.double_clicked {
+            actions.push(BrowserAction::ResetPreviewVolume);
+            *stored_position = Some(slider.default);
+            0.0
+        } else if let Some(next) = reply.changed {
+            let db = preview_volume_db(next);
+            if db != volume.db {
+                actions.push(BrowserAction::SetPreviewVolume(db));
+            }
+            *stored_position = Some(next);
+            db
+        } else {
+            *stored_position = Some(position);
+            volume.db
+        };
+        let text = preview_volume_text(shown, volume.muted);
+        self.label(value, &text, TEXT_11.mono(), TEXT_SECONDARY, Align::End);
+        if reply.active {
+            Some(Cow::Owned(format!("Preview volume {text}")))
+        } else if reply.hovered {
+            Some(Cow::Borrowed(VOLUME_HINT))
+        } else {
+            None
+        }
     }
 
     fn browser_list(
