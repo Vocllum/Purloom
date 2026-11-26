@@ -487,7 +487,7 @@ pub trait AuditPort: Send {
 pub use credential::{Approval, AuditIntent};
 
 mod credential {
-    use super::{Confirmation, Grant, GrantDenial, Operation, OperationKey, OperationPermit};
+    use super::{Confirmation, Grant, GrantDenial, OperationKey, OperationPermit};
 
     #[derive(Debug)]
     pub struct Approval {
@@ -513,30 +513,26 @@ mod credential {
     }
 
     impl Grant {
-        pub fn accept(
-            &self,
-            permit: &OperationPermit,
-            confirmation: Confirmation,
-        ) -> Result<Approval, GrantDenial> {
+        pub fn accept(&self, permit: &OperationPermit) -> Result<Approval, GrantDenial> {
             self.recheck(permit)?;
-            if confirmation != permit.confirmation() {
+            let key = permit.operation().key;
+            let confirmation = permit.confirmation();
+            if confirmation != Confirmation::Direct
+                && !self.approval_port.accepted(key, confirmation)
+            {
                 return Err(GrantDenial::ConfirmationRequired);
             }
-            Ok(Approval {
-                key: permit.operation().key,
-                confirmation,
-            })
+            Ok(Approval { key, confirmation })
         }
 
         pub fn record_audit_intent(
             &self,
             permit: &OperationPermit,
-            write: impl FnOnce(&Operation) -> bool,
         ) -> Result<AuditIntent, GrantDenial> {
             self.recheck(permit)?;
-            if !write(permit.operation()) {
-                return Err(GrantDenial::AuditUnavailable);
-            }
+            self.audit_port
+                .write_intent(permit.operation())
+                .map_err(|_| GrantDenial::AuditUnavailable)?;
             Ok(AuditIntent {
                 key: permit.operation().key,
             })

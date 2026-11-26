@@ -201,11 +201,11 @@ fn assert_denied(grant: &mut Grant, operation: Operation, reason: GrantDenial) -
 }
 
 fn intent(grant: &Grant, permit: &OperationPermit) -> Result<AuditIntent, GrantDenial> {
-    grant.record_audit_intent(permit, |_| true)
+    grant.record_audit_intent(permit)
 }
 
 fn approval(grant: &Grant, permit: &OperationPermit) -> Result<Approval, GrantDenial> {
-    grant.accept(permit, permit.confirmation())
+    grant.accept(permit)
 }
 
 fn audited(grant: &Grant, permit: &OperationPermit) -> CommitContext {
@@ -315,7 +315,12 @@ fn off_refuses_every_capability_and_view_only_allows_memory_reads() {
 
 #[test]
 fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
-    let (mut grant, session) = with_preset(Preset::ReviewEdits);
+    let approvals = ScriptedApprovalPort::replying(&[false], true);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::ReviewEdits),
+        &approvals,
+        &ScriptedAuditPort::always(true),
+    );
     assert_eq!(
         grant.discover(session).unwrap(),
         vec![
@@ -363,7 +368,7 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
     );
     let context = audited(&grant, &permit);
     assert_eq!(
-        grant.accept(&permit, Confirmation::Ask).err(),
+        approval(&grant, &permit).err(),
         Some(GrantDenial::ConfirmationRequired)
     );
     let receipt = grant.commit(permit, context, |_| {
@@ -383,6 +388,14 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
     let receipt = grant.commit(permit, context, |_| (OperationResult::Committed, 11));
     assert_eq!(receipt.result, OperationResult::Committed);
     assert_eq!(receipt.to_json()["confirmation"], "preview");
+    assert_eq!(
+        approvals
+            .asked()
+            .into_iter()
+            .map(|(_, confirmation)| confirmation)
+            .collect::<Vec<_>>(),
+        [Confirmation::Preview; 2]
+    );
 }
 
 #[test]
@@ -808,7 +821,12 @@ fn replay_preserves_the_original_receipt_and_cannot_commit_twice() {
 
 #[test]
 fn audit_is_required_even_for_unconfirmed_full_access_effects() {
-    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let audit = ScriptedAuditPort::replying(&[true, true, false], true);
+    let (mut grant, session) = configured_with_ports(
+        Permissions::for_preset(Preset::FullAccess),
+        &ScriptedApprovalPort::always(true),
+        &audit,
+    );
     let pending = ready(
         &mut grant,
         operation(session, 1, EditProject),
@@ -881,12 +899,13 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
         );
     }
     assert_eq!(
-        grant.record_audit_intent(&other, |_| false).err(),
+        intent(&grant, &other).err(),
         Some(GrantDenial::AuditUnavailable)
     );
     let context = audited(&grant, &other);
     let receipt = grant.commit(other, context, |_| (OperationResult::Committed, 11));
     assert_eq!(receipt.result, OperationResult::Committed);
+    assert_eq!(audit.asked().len(), 4);
 
     let rejected = assert_denied(
         &mut grant,
