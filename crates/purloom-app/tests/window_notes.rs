@@ -6,6 +6,7 @@ mod window_rig;
 use purloom_app::{AppAction, Content, Dialog, Keymap, ViewContext};
 use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
 use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_ui::theme::{SPACE_4, TOAST_BOTTOM_CLEARANCE, TOAST_HEIGHT};
 use purloom_ui::views::{browser_preview_rect, NotesTool};
 use purloom_ui::{Button, Event, Key, Modifiers, Slider, WidgetId};
 use window_rig::{note, path_in, primary, read_wav, shifted, Window, SIZE};
@@ -1083,6 +1084,37 @@ fn a_press_that_hits_nothing_does_not_hide_the_right_button_accepted_later_in_th
     assert_eq!(left.notes().len(), 1);
     assert_eq!(left.notes()[0].key, 67);
     assert_eq!(undo_len(&mut window), before + 2);
+}
+
+#[test]
+fn a_tool_key_leaves_a_held_toast_over_the_dock_alone() {
+    let (mut window, _, clip) = phrase_window("tool-key-toast");
+    open_editor(&mut window, clip);
+    let path = path_in(&window, "shortcuts.json");
+    std::fs::write(
+        &path,
+        r#"{"version":1,"bindings":[{"command":"toggle_snap","keys":["1"]}]}"#,
+    )
+    .unwrap();
+    let toasts = window.wb().toast_count();
+    window.wb().set_keymap(Keymap::load(&path).unwrap());
+    assert_eq!(window.wb().toast_count(), toasts + 1);
+    let on_note = window.notes_point(100, 60);
+    window.click(on_note);
+    let page = window.layout().page;
+    let toast = Point::new(
+        page.right() - SPACE_4 - 8.0,
+        SIZE.1 as f32 - TOAST_BOTTOM_CLEARANCE - TOAST_HEIGHT / 2.0,
+    );
+    assert!(window.layout().dock.contains(toast));
+    window.frame(&[Event::PointerMoved(toast)]);
+    window.frame(&[primary_down(toast)]);
+    assert!(window.ui.is_dragging());
+    window.plain(Key::Digit3);
+    assert!(window.ui.is_dragging());
+    window.frame(&[Event::PointerReleased { at: toast }]);
+    assert_eq!(window.wb().toast_count(), toasts);
+    assert_tool(&mut window, NotesTool::Erase);
 }
 
 #[test]
