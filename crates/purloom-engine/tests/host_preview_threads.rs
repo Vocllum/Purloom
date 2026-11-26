@@ -3,9 +3,9 @@ mod host_common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -783,4 +783,414 @@ fn concurrent_stream_writes_starts_and_stops_retire_without_callback_heap_events
     pump.render(&mut [0.0_f32; 2_000]);
     control.poll();
     assert_eq!(control.previews_in_flight(), 0);
+}
+
+const RING: usize = 1_024;
+const RING_FRAME: [f32; 2] = [0.25, -0.25];
+const PACED_SIZES: [usize; 8] = [64, 7, 480, 127, 1, 481, 63, 1_000];
+const WRITE_CHUNKS: [usize; 6] = [1, 3, 17, 64, 97, 256];
+const STREAM_ROUNDS: usize = 150;
+const STOP_AFTER: u64 = 2_500;
+const WRITTEN_BEFORE_DRY: u64 = 3_000;
+const MIN_OVERLAPPED_WRITES: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Complete,
+    RunsDry,
+    RunsDryAtTail,
+    Stopped,
+    StoppedOverEmptyRing,
+}
+
+impl Ending {
+    const ALL: [Ending; 5] = [
+        Self::Complete,
+        Self::RunsDry,
+        Self::RunsDryAtTail,
+        Self::Stopped,
+        Self::StoppedOverEmptyRing,
+    ];
+
+    fn total(self) -> u64 {
+        match self {
+            Self::Complete => 5_000,
+            Self::RunsDryAtTail => WRITTEN_BEFORE_DRY + 112,
+            Self::RunsDry | Self::Stopped | Self::StoppedOverEmptyRing => 8_000,
+        }
+    }
+
+    fn written(self) -> u64 {
+        match self {
+            Self::Complete | Self::Stopped => self.total(),
+            Self::RunsDry | Self::RunsDryAtTail | Self::StoppedOverEmptyRing => WRITTEN_BEFORE_DRY,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lane {
+    granted: AtomicU64,
+    served: AtomicU64,
+    frames: AtomicUsize,
+    epoch: AtomicU64,
+    heard: AtomicU64,
+    overlapped: AtomicU64,
+}
+
+struct Feed {
+    writer: Mutex<PreviewStreamWriter>,
+    written: AtomicU64,
+    done: AtomicBool,
+    abandoned: AtomicBool,
+}
+
+struct Job {
+    feed: Arc<Feed>,
+    frames: u64,
+}
+
+#[derive(Default)]
+struct Tally {
+    streams: usize,
+    sounded: usize,
+    wrapped: usize,
+    ran_dry: usize,
+    stopped: usize,
+    stopped_with_underrun: usize,
+}
+
+fn paced_audio<T: Unit>(
+    mut pump: Pump,
+    label: &str,
+    channels: usize,
+    lane: &Lane,
+    finished: &AtomicBool,
+) -> (Pump, Report) {
+    let deadline = Deadline::new(label, AUDIO_LIMIT);
+    let mut buffer = vec![T::POISON; MAX_CALLBACK * channels];
+    let mut report = Report::default();
+    let mut served = 0;
+    while !finished.load(Ordering::Acquire) {
+        if deadline.expired() {
+            report
+                .fault
+                .get_or_insert_with(|| format!("{label}: the audio thread outlived its limit"));
+            break;
+        }
+        if lane.granted.load(Ordering::Acquire) == served {
+            thread::yield_now();
+            continue;
+        }
+        let frames = lane.frames.load(Ordering::Relaxed);
+        let block = &mut buffer[..frames * channels];
+        block.fill(T::POISON);
+        lane.epoch.fetch_add(1, Ordering::AcqRel);
+        let events = heap_events_during(|| pump.render(block));
+        lane.epoch.fetch_add(1, Ordering::AcqRel);
+        if events != 0 {
+            report.heap_events += events;
+            report.first_heap_event.get_or_insert_with(|| {
+                format!("{label}: callback {served} of {frames} frames made {events} heap events")
+            });
+        }
+        let mut audible = false;
+        for sample in block.iter() {
+            let value = sample.unit();
+            audible |= value != 0.0;
+            if report.fault.is_none() && (!value.is_finite() || value.abs() > 1.0) {
+                report.fault = Some(format!("{label}: callback {served}: {value}"));
+            }
+        }
+        if audible {
+            report.sounded = true;
+            lane.heard.fetch_add(1, Ordering::Release);
+        }
+        served += 1;
+        lane.served.store(served, Ordering::Release);
+    }
+    report.calls = served;
+    (pump, report)
+}
+
+fn feed_streams(jobs: mpsc::Receiver<Job>, lane: &Lane, finished: &AtomicBool) {
+    for job in jobs {
+        let mut written = 0_u64;
+        let mut turn = 0;
+        while written < job.frames
+            && !job.feed.abandoned.load(Ordering::Acquire)
+            && !finished.load(Ordering::Acquire)
+        {
+            let chunk =
+                WRITE_CHUNKS[turn % WRITE_CHUNKS.len()].min((job.frames - written) as usize);
+            turn += 1;
+            let mut writer = job.feed.writer.lock().unwrap();
+            let before = lane.epoch.load(Ordering::Acquire);
+            let count = writer.write(std::iter::repeat_n(RING_FRAME, chunk));
+            let after = lane.epoch.load(Ordering::Acquire);
+            drop(writer);
+            if count > 0 && before == after && before % 2 == 1 {
+                lane.overlapped.fetch_add(1, Ordering::Relaxed);
+            }
+            written += count as u64;
+            job.feed.written.store(written, Ordering::Release);
+            if count == 0 {
+                thread::yield_now();
+            }
+        }
+        job.feed.done.store(true, Ordering::Release);
+    }
+}
+
+struct Bench<'a> {
+    label: String,
+    control: HostControl,
+    lane: &'a Lane,
+    jobs: mpsc::SyncSender<Job>,
+    deadline: Deadline,
+    granted: u64,
+    step: usize,
+    next_request: u64,
+}
+
+impl Bench<'_> {
+    fn grant(&mut self, frames: usize) {
+        self.granted += 1;
+        self.lane.frames.store(frames, Ordering::Relaxed);
+        self.lane.granted.store(self.granted, Ordering::Release);
+        while self.lane.served.load(Ordering::Acquire) != self.granted {
+            self.deadline.check("the audio thread to finish a callback");
+            thread::yield_now();
+        }
+    }
+
+    fn next_size(&mut self) -> usize {
+        self.step += 1;
+        PACED_SIZES[self.step % PACED_SIZES.len()]
+    }
+
+    fn await_supply(&self, feed: &Feed, need: usize) -> (usize, bool) {
+        loop {
+            let finished = feed.done.load(Ordering::Acquire);
+            let buffered = feed.writer.lock().unwrap().buffered_frames();
+            if buffered >= need || finished {
+                return (buffered, finished);
+            }
+            self.deadline
+                .check("the writer to supply the next callback");
+            thread::yield_now();
+        }
+    }
+
+    fn ended(&self, request: u64) -> bool {
+        self.control.preview_phase(request) == PreviewPhase::Ended
+    }
+
+    fn run_out(&mut self, ending: Ending, request: u64, feed: &Feed) {
+        let total = ending.total();
+        let mut consumed = 0_u64;
+        while !self.ended(request) {
+            let mut frames = self.next_size();
+            let need = (frames as u64).min(total - consumed) as usize;
+            let (_, finished) = self.await_supply(feed, need);
+            if finished && matches!(ending, Ending::RunsDryAtTail) {
+                frames = (total - consumed) as usize;
+            }
+            self.grant(frames);
+            consumed = (consumed + frames as u64).min(total);
+        }
+    }
+
+    fn run_then_stop(&mut self, request: u64, feed: &Feed) {
+        let total = Ending::Stopped.total();
+        let mut stopped = false;
+        while !self.ended(request) {
+            let played = self.control.preview_played_frames(request).unwrap();
+            if !stopped && played >= STOP_AFTER {
+                self.control.preview_stop(request + 1);
+                stopped = true;
+            }
+            let frames = self.next_size();
+            let reach = if stopped { RAMP as u64 } else { total - played };
+            self.await_supply(feed, (frames as u64).min(reach) as usize);
+            self.grant(frames);
+        }
+    }
+
+    fn drain_then_stop(&mut self, request: u64, feed: &Feed) {
+        loop {
+            let frames = self.next_size();
+            let (buffered, finished) = self.await_supply(feed, frames);
+            if !finished {
+                self.grant(frames);
+            } else if buffered > 0 {
+                self.grant(frames.min(buffered));
+            } else {
+                break;
+            }
+        }
+        self.control.preview_stop(request + 1);
+        while !self.ended(request) {
+            let frames = self.next_size();
+            self.grant(frames);
+        }
+    }
+
+    fn play(&mut self, ending: Ending, tally: &mut Tally) {
+        let request = self.next_request;
+        self.next_request += 2;
+        let total = ending.total();
+        let (writer, stream) = preview_stream(RING, total, RING_FRAME);
+        let feed = Arc::new(Feed {
+            writer: Mutex::new(writer),
+            written: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+        });
+        let heard = self.lane.heard.load(Ordering::Acquire);
+        let job = Job {
+            feed: Arc::clone(&feed),
+            frames: ending.written(),
+        };
+        self.jobs.send(job).unwrap();
+        self.control.preview_start_stream(request, stream).unwrap();
+        match ending {
+            Ending::Complete | Ending::RunsDry | Ending::RunsDryAtTail => {
+                self.run_out(ending, request, &feed);
+            }
+            Ending::Stopped => self.run_then_stop(request, &feed),
+            Ending::StoppedOverEmptyRing => self.drain_then_stop(request, &feed),
+        }
+
+        let why = format!("{} {ending:?} request {request}", self.label);
+        assert!(self.ended(request), "{why}");
+        let ran_dry = self.control.preview_ran_dry(request);
+        let played = self.control.preview_played_frames(request).unwrap();
+        let underrun = feed.writer.lock().unwrap().underrun_frames();
+        feed.abandoned.store(true, Ordering::Release);
+        while !feed.done.load(Ordering::Acquire) {
+            self.deadline.check("the writer to stop");
+            thread::yield_now();
+        }
+        let written = feed.written.load(Ordering::Acquire);
+        match ending {
+            Ending::Complete => {
+                assert!(!ran_dry, "{why}");
+                assert_eq!((played, underrun, written), (total, 0, total), "{why}");
+            }
+            Ending::RunsDry => {
+                assert!(ran_dry, "{why}");
+                assert!(
+                    (WRITTEN_BEFORE_DRY..total).contains(&played),
+                    "{why}: {played}"
+                );
+                assert!(underrun > 0, "{why}");
+            }
+            Ending::RunsDryAtTail => {
+                assert!(ran_dry, "{why}");
+                assert_eq!(played, total, "{why}");
+                assert_eq!(underrun, total - WRITTEN_BEFORE_DRY, "{why}");
+            }
+            Ending::Stopped => {
+                assert!(!ran_dry, "{why}");
+                assert!((STOP_AFTER..total).contains(&played), "{why}: {played}");
+                assert_eq!(underrun, 0, "{why}");
+            }
+            Ending::StoppedOverEmptyRing => {
+                assert!(!ran_dry, "{why}");
+                assert_eq!(played, WRITTEN_BEFORE_DRY + RAMP as u64, "{why}");
+                assert_eq!(underrun, RAMP as u64, "{why}");
+            }
+        }
+        self.control.poll();
+        assert_eq!(self.control.previews_in_flight(), 0, "{why}");
+
+        let stopped = matches!(ending, Ending::Stopped | Ending::StoppedOverEmptyRing);
+        tally.streams += 1;
+        tally.sounded += usize::from(self.lane.heard.load(Ordering::Acquire) > heard);
+        tally.wrapped += usize::from(played > RING as u64 && written > 2 * RING as u64);
+        tally.ran_dry += usize::from(ran_dry);
+        tally.stopped += usize::from(stopped);
+        tally.stopped_with_underrun += usize::from(stopped && underrun > 0);
+    }
+}
+
+fn concurrent_streams_end_in_every_way<T: Unit>(format: DeviceFormat, channels: u16) {
+    let label = format!("{format:?} x{channels} streams");
+    let (control, pump) = rig(RenderPlan::empty(), format, channels);
+    let telemetry = control.telemetry();
+    let lane = Lane::default();
+    let finished = AtomicBool::new(false);
+    let (jobs, queue) = mpsc::sync_channel::<Job>(1);
+    let (lane_ref, finished_ref) = (&lane, &finished);
+    let (control, tally, rounds, (pump, report)) = thread::scope(|scope| {
+        let _release = Release(&finished);
+        let audio = scope.spawn(|| {
+            paced_audio::<T>(pump, &label, usize::from(channels), lane_ref, finished_ref)
+        });
+        let feeder = scope.spawn(move || feed_streams(queue, lane_ref, finished_ref));
+        let mut bench = Bench {
+            label: label.clone(),
+            control,
+            lane: lane_ref,
+            jobs,
+            deadline: Deadline::new(&label, CONTROL_LIMIT),
+            granted: 0,
+            step: 0,
+            next_request: 1,
+        };
+        let mut tally = Tally::default();
+        let mut rounds = 0;
+        while rounds < STREAM_ROUNDS
+            || lane.overlapped.load(Ordering::Acquire) < MIN_OVERLAPPED_WRITES
+        {
+            bench.deadline.check("enough writes inside callbacks");
+            for ending in Ending::ALL {
+                bench.play(ending, &mut tally);
+            }
+            rounds += 1;
+        }
+        let Bench { control, jobs, .. } = bench;
+        drop(jobs);
+        finished.store(true, Ordering::Release);
+        feeder.join().unwrap();
+        (control, tally, rounds, audio.join().unwrap())
+    });
+    drop(pump);
+    let overlapped = lane.overlapped.load(Ordering::Acquire);
+    eprintln!(
+        "{label}: {rounds} rounds, {} streams, {} sounded, {} wrapped the ring, {} ran dry, {} stopped ({} over underrun), {overlapped} writes inside a callback, {} callbacks",
+        tally.streams,
+        tally.sounded,
+        tally.wrapped,
+        tally.ran_dry,
+        tally.stopped,
+        tally.stopped_with_underrun,
+        report.calls
+    );
+
+    assert_eq!(report.fault, None, "{label}");
+    assert_eq!(report.heap_events, 0, "{:?}", report.first_heap_event);
+    assert_eq!(telemetry.state(), HostState::Running, "{label}");
+    assert_eq!(telemetry.callbacks(), report.calls, "{label}");
+    assert_eq!(control.previews_in_flight(), 0, "{label}");
+    assert_eq!(tally.streams, rounds * Ending::ALL.len(), "{label}");
+    assert_eq!(
+        tally.sounded, tally.streams,
+        "{label}: streams that made no sound"
+    );
+    assert_eq!(
+        tally.wrapped, tally.streams,
+        "{label}: streams that never wrapped the ring"
+    );
+    assert_eq!(tally.ran_dry, rounds * 2, "{label}");
+    assert_eq!(tally.stopped, rounds * 2, "{label}");
+    assert!(tally.stopped_with_underrun >= rounds, "{label}");
+    assert!(overlapped >= MIN_OVERLAPPED_WRITES, "{label}: {overlapped}");
+}
+
+#[test]
+fn streams_written_while_they_play_complete_run_dry_or_stop_without_callback_heap_events() {
+    concurrent_streams_end_in_every_way::<f32>(DeviceFormat::F32, 2);
+    concurrent_streams_end_in_every_way::<i16>(DeviceFormat::I16, 1);
 }
