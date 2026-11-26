@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use purloom_gfx::rasterize;
+use purloom_gfx::{rasterize, Scene};
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -14,9 +14,10 @@ use winit::window::{Window, WindowId};
 
 use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
+use crate::lifecycle::Generation;
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
 use crate::shell_events::{KeyInput, Translator};
-use crate::studio::Services;
+use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
 use crate::Keymap;
 
@@ -104,6 +105,31 @@ struct Shell {
 }
 
 impl Shell {
+    fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+        Self {
+            surface: None,
+            ui,
+            content,
+            translator: Translator::new(),
+            ime: ImeSync::default(),
+            events: Vec::new(),
+            image: Vec::new(),
+            image_size: (0, 0),
+            fill: 0,
+            buffer_size: (0, 0),
+            cursor: CursorIcon::Default,
+            title: String::new(),
+            dirty: true,
+            started: Instant::now(),
+            last_input: Instant::now(),
+            next_frame: Instant::now(),
+            frames_left: args.frames.unwrap_or(0),
+            drawn: 0,
+            exit_when_done: args.exit,
+            error: None,
+        }
+    }
+
     fn pull_input(&mut self) {
         let queued = self.events.len();
         self.translator.flush(&mut self.events);
@@ -111,6 +137,39 @@ impl Shell {
             self.last_input = Instant::now();
             self.dirty = true;
         }
+    }
+
+    fn poll_content(&mut self) -> Polled {
+        self.pull_input();
+        let generation = self.project_generation();
+        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        self.discard_replaced_input(generation);
+        polled
+    }
+
+    fn close_content(&mut self) -> bool {
+        let generation = self.project_generation();
+        let exit = self.content.close_requested();
+        self.discard_replaced_input(generation);
+        exit
+    }
+
+    fn project_generation(&self) -> Option<Generation> {
+        match &self.content {
+            Content::Workbench(workbench) => Some(workbench.studio().generation()),
+            Content::DeviceChain(_) => None,
+        }
+    }
+
+    fn discard_replaced_input(&mut self, previous: Option<Generation>) {
+        if self.project_generation() == previous {
+            return;
+        }
+        self.pull_input();
+        if let Content::Workbench(workbench) = &mut self.content {
+            workbench.discard_shell_input(&mut self.events);
+        }
+        self.dirty = true;
     }
 
     fn wants_frame(&self) -> bool {
@@ -121,16 +180,20 @@ impl Shell {
             || self.last_input.elapsed() < ANIMATION_WINDOW
     }
 
-    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
+    fn compose(&mut self, geometry: &Geometry) -> Scene {
         let events = std::mem::take(&mut self.events);
         let now = self.started.elapsed().as_secs_f64();
-        let scene = self.content.frame(
+        self.content.frame(
             &mut self.ui,
             geometry.logical,
             geometry.scale as f32,
             now,
             &events,
-        );
+        )
+    }
+
+    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
+        let scene = self.compose(geometry);
         let calls = self.ime.step(self.ui.ime_request(), geometry.scale);
         if let Some(surface) = &self.surface {
             calls
@@ -240,7 +303,7 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::CloseRequested => {
-                if self.content.close_requested() {
+                if self.close_content() {
                     event_loop.exit();
                 }
                 self.dirty = true;
@@ -268,8 +331,7 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.pull_input();
-        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        let polled = self.poll_content();
         if polled.exit {
             event_loop.exit();
             return;
@@ -328,28 +390,11 @@ pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, Shell
         workbench.set_keymap(keymap);
     }
     let event_loop = looped?;
-    let mut shell = Shell {
-        surface: None,
-        ui: Ui::new(TextSystem::with_system_fonts()),
-        content,
-        translator: Translator::new(),
-        ime: ImeSync::default(),
-        events: Vec::new(),
-        image: Vec::new(),
-        image_size: (0, 0),
-        fill: 0,
-        buffer_size: (0, 0),
-        cursor: CursorIcon::Default,
-        title: String::new(),
-        dirty: true,
-        started: Instant::now(),
-        last_input: Instant::now(),
-        next_frame: Instant::now(),
-        frames_left: args.frames.unwrap_or(0),
-        drawn: 0,
-        exit_when_done: args.exit,
-        error: None,
-    };
+    let mut shell = Shell::new(content, Ui::new(TextSystem::with_system_fonts()), args);
     event_loop.run_app(&mut shell).map_err(failure)?;
     shell.error.map_or(Ok(shell.drawn), Err)
 }
+
+#[cfg(test)]
+#[path = "../tests/shell_input_buffer/mod.rs"]
+mod tests;
