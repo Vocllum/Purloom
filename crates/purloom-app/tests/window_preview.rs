@@ -1061,3 +1061,68 @@ fn an_unseen_start_notice_does_not_follow_a_project_replacement() {
     let scene = draw_scene(&mut window, &[]);
     assert!(glyphs(&scene, message_area(area), ACCENT_RECORD).is_empty());
 }
+
+fn end_first_unseen_holding_second(window: &mut Window) -> (AssetId, Point) {
+    let area = volume_area(window);
+    window.click(speaker_point(area));
+    assert!(window.wb().studio().preview_volume().muted());
+    let first = asset_named(window, "tone-48000.wav");
+    let second = asset_named(window, "tone-44100.wav");
+    let first_button = preview_button(window, "tone-48000.wav");
+    let second_button = preview_button(window, "tone-44100.wav");
+    window.click(first_button);
+    press(window, second_button);
+    finish_unseen(window, first);
+    (second, second_button)
+}
+
+#[test]
+fn a_start_notice_taken_for_one_preview_does_not_label_the_preview_that_starts_in_the_same_frame() {
+    let mut window = ready("preview-notice-next-loading");
+    let (second, button) = end_first_unseen_holding_second(&mut window);
+    let message = message_area(volume_area(&mut window));
+
+    let scene = draw_scene(&mut window, &[Event::PointerReleased { at: button }]);
+    assert!(previewing(&mut window, second, PreviewState::Loading));
+    assert_eq!(
+        window.wb().shown_preview(),
+        Some((second, PreviewState::Loading))
+    );
+    assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
+
+    until(&mut window, "the second preview plays", |window| {
+        previewing(window, second, PreviewState::Playing)
+    });
+    let scene = draw_scene(&mut window, &[]);
+    assert_written(&scene, message, "Preview is muted.", TEXT_11, ACCENT_RECORD);
+}
+
+#[test]
+fn a_start_notice_taken_for_one_preview_does_not_outlive_the_stop_of_the_preview_after_it() {
+    let mut window = ready("preview-notice-next-stop");
+    let (second, button) = end_first_unseen_holding_second(&mut window);
+    let message = message_area(volume_area(&mut window));
+    let modifiers = Modifiers::default();
+
+    let scene = draw_scene(
+        &mut window,
+        &[
+            Event::PointerReleased { at: button },
+            Event::Key {
+                key: Key::Other(0),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+            Event::PointerPressed {
+                at: button,
+                modifiers,
+            },
+            Event::PointerReleased { at: button },
+        ],
+    );
+    assert!(!previewing(&mut window, second, PreviewState::Loading));
+    assert_eq!(window.wb().studio().preview(), None);
+    assert_eq!(window.wb().shown_preview(), None);
+    assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
+}
