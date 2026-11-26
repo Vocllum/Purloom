@@ -419,8 +419,68 @@ impl OperationReceipt {
 #[derive(Default)]
 pub struct CommitContext {
     pub revision: u64,
-    pub approval: Option<(OperationKey, Confirmation)>,
-    pub audit_intent: Option<OperationKey>,
+    pub approval: Option<Approval>,
+    pub audit_intent: Option<AuditIntent>,
+}
+
+pub use credential::{Approval, AuditIntent};
+
+mod credential {
+    use super::{Confirmation, Grant, GrantDenial, Operation, OperationKey, OperationPermit};
+
+    #[derive(Debug)]
+    pub struct Approval {
+        key: OperationKey,
+        confirmation: Confirmation,
+    }
+
+    #[derive(Debug)]
+    pub struct AuditIntent {
+        key: OperationKey,
+    }
+
+    impl Approval {
+        pub(super) fn matches(&self, key: OperationKey, confirmation: Confirmation) -> bool {
+            self.key == key && self.confirmation == confirmation
+        }
+    }
+
+    impl AuditIntent {
+        pub(super) fn matches(&self, key: OperationKey) -> bool {
+            self.key == key
+        }
+    }
+
+    impl Grant {
+        pub fn accept(
+            &self,
+            permit: &OperationPermit,
+            confirmation: Confirmation,
+        ) -> Result<Approval, GrantDenial> {
+            self.recheck(permit)?;
+            if confirmation != permit.confirmation() {
+                return Err(GrantDenial::ConfirmationRequired);
+            }
+            Ok(Approval {
+                key: permit.operation().key,
+                confirmation,
+            })
+        }
+
+        pub fn record_audit_intent(
+            &self,
+            permit: &OperationPermit,
+            write: impl FnOnce(&Operation) -> bool,
+        ) -> Result<AuditIntent, GrantDenial> {
+            self.recheck(permit)?;
+            if !write(permit.operation()) {
+                return Err(GrantDenial::AuditUnavailable);
+            }
+            Ok(AuditIntent {
+                key: permit.operation().key,
+            })
+        }
+    }
 }
 
 struct ApprovedSession {
@@ -602,25 +662,24 @@ impl Grant {
     ) -> OperationReceipt {
         let operation = permit.operation();
         let confirmation = permit.confirmation();
+        let approved = context
+            .approval
+            .as_ref()
+            .is_some_and(|approval| approval.matches(operation.key, confirmation));
+        let audited = context
+            .audit_intent
+            .as_ref()
+            .is_some_and(|intent| intent.matches(operation.key));
         let (result, revision) = match self.recheck(&permit) {
             Err(reason) => (OperationResult::Denied(reason), context.revision),
-            Ok(())
-                if confirmation != Confirmation::Direct
-                    && context.approval != Some((operation.key, confirmation)) =>
-            {
-                (
-                    OperationResult::Denied(GrantDenial::ConfirmationRequired),
-                    context.revision,
-                )
-            }
-            Ok(())
-                if operation.has_side_effects() && context.audit_intent != Some(operation.key) =>
-            {
-                (
-                    OperationResult::Denied(GrantDenial::AuditIntentRequired),
-                    context.revision,
-                )
-            }
+            Ok(()) if confirmation != Confirmation::Direct && !approved => (
+                OperationResult::Denied(GrantDenial::ConfirmationRequired),
+                context.revision,
+            ),
+            Ok(()) if operation.has_side_effects() && !audited => (
+                OperationResult::Denied(GrantDenial::AuditIntentRequired),
+                context.revision,
+            ),
             Ok(()) => apply(operation),
         };
         self.finish(OperationReceipt::new(

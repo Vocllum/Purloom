@@ -84,11 +84,18 @@ fn assert_denied(grant: &mut Grant, operation: Operation, reason: GrantDenial) -
     receipt
 }
 
-fn audited(permit: &OperationPermit) -> CommitContext {
+fn audited(grant: &Grant, permit: &OperationPermit) -> CommitContext {
     CommitContext {
         revision: 10,
-        audit_intent: Some(permit.operation().key),
+        audit_intent: Some(grant.record_audit_intent(permit, |_| true).unwrap()),
         approval: None,
+    }
+}
+
+fn accepted(grant: &Grant, permit: &OperationPermit, confirmation: Confirmation) -> CommitContext {
+    CommitContext {
+        approval: Some(grant.accept(permit, confirmation).unwrap()),
+        ..audited(grant, permit)
     }
 }
 
@@ -208,7 +215,7 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
         };
         let permit = ready(&mut grant, requested, confirmation);
         if confirmation != Confirmation::Direct {
-            let context = audited(&permit);
+            let context = audited(&grant, &permit);
             let receipt = grant.commit(permit, context, |_| {
                 panic!("missing approval reached the effect")
             });
@@ -230,8 +237,11 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
         operation(session, 13, EditProject),
         Confirmation::Preview,
     );
-    let mut context = audited(&permit);
-    context.approval = Some((permit.operation().key, Confirmation::Ask));
+    let context = audited(&grant, &permit);
+    assert_eq!(
+        grant.accept(&permit, Confirmation::Ask).err(),
+        Some(GrantDenial::ConfirmationRequired)
+    );
     let receipt = grant.commit(permit, context, |_| {
         panic!("a request-card approval accepted a preview")
     });
@@ -245,8 +255,7 @@ fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
         operation(session, 14, EditProject),
         Confirmation::Preview,
     );
-    let mut context = audited(&permit);
-    context.approval = Some((permit.operation().key, Confirmation::Preview));
+    let context = accepted(&grant, &permit, Confirmation::Preview);
     let receipt = grant.commit(permit, context, |_| (OperationResult::Committed, 11));
     assert_eq!(receipt.result, OperationResult::Committed);
     assert_eq!(receipt.to_json()["confirmation"], "preview");
@@ -295,24 +304,23 @@ fn custom_uses_each_capability_rule_and_asks_for_destructive_edits() {
     );
     let mut remove_track = operation(session, 2, EditProject);
     remove_track.destructive_edit = true;
-    let permit = ready(&mut grant, remove_track, Confirmation::Ask);
-    let mut context = audited(&permit);
-    context.approval = Some((operation(session, 1, EditProject).key, Confirmation::Ask));
+    let remove = ready(&mut grant, remove_track, Confirmation::Ask);
+    let record = ready(&mut grant, operation(session, 3, Record), Confirmation::Ask);
+    let mut context = audited(&grant, &remove);
+    context.approval = Some(grant.accept(&record, Confirmation::Ask).unwrap());
     assert_eq!(
         grant
-            .commit(permit, context, |_| panic!(
+            .commit(remove, context, |_| panic!(
                 "another operation's approval was reused"
             ))
             .result,
         OperationResult::Denied(GrantDenial::ConfirmationRequired)
     );
 
-    let permit = ready(&mut grant, operation(session, 3, Record), Confirmation::Ask);
-    let mut context = audited(&permit);
-    context.approval = Some((permit.operation().key, Confirmation::Ask));
+    let context = accepted(&grant, &record, Confirmation::Ask);
     assert_eq!(
         grant
-            .commit(permit, context, |_| (OperationResult::Committed, 11))
+            .commit(record, context, |_| (OperationResult::Committed, 11))
             .result,
         OperationResult::Committed
     );
@@ -354,7 +362,7 @@ fn approved_full_access_commits_each_capability_without_operation_confirmation()
         requested.claimed_preset = Some(Preset::FullAccess);
         requested.destructive_edit = capability == EditProject;
         let permit = ready(&mut grant, requested, Confirmation::Direct);
-        let context = audited(&permit);
+        let context = audited(&grant, &permit);
         let receipt = grant.commit(permit, context, |operation| {
             effects.push(operation.capability);
             (OperationResult::Committed, 11)
@@ -493,13 +501,20 @@ fn tightening_revokes_affected_work_and_restoring_settings_cannot_resurrect_it()
     assert_eq!(grant.recheck(&record), Err(GrantDenial::CapabilityDisabled));
     assert_eq!(grant.recheck(&edit), Err(GrantDenial::ApprovalChanged));
     assert_eq!(grant.recheck(&read), Ok(()));
+    assert_eq!(
+        grant.record_audit_intent(&record, |_| true).err(),
+        Some(GrantDenial::CapabilityDisabled)
+    );
+    assert_eq!(
+        grant.accept(&edit, Confirmation::Preview).err(),
+        Some(GrantDenial::ApprovalChanged)
+    );
     grant.select(Permissions::for_preset(Preset::FullAccess));
     for (permit, reason) in [
         (record, GrantDenial::CapabilityDisabled),
         (edit, GrantDenial::ApprovalChanged),
     ] {
-        let context = audited(&permit);
-        let receipt = grant.commit(permit, context, |_| {
+        let receipt = grant.commit(permit, CommitContext::default(), |_| {
             panic!("tightened permission still reached the effect")
         });
         assert_eq!(receipt.result, OperationResult::Denied(reason));
@@ -535,8 +550,9 @@ fn full_access_stops_before_commit_and_old_sessions_cannot_cross_windows_or_gene
         operation(first, 2, PlayAndStop),
         Confirmation::Direct,
     );
-    let context = audited(&committed);
+    let context = audited(&grant, &committed);
     let prior = grant.commit(committed, context, |_| (OperationResult::Committed, 11));
+    let stale = audited(&grant, &rejected);
     grant.stop();
     assert_eq!(grant.approve(&Capability::ALL), None);
     assert_eq!(grant.discover(first), Err(GrantDenial::SessionInactive));
@@ -545,8 +561,11 @@ fn full_access_stops_before_commit_and_old_sessions_cannot_cross_windows_or_gene
         operation(first, 2, PlayAndStop),
         GrantDenial::SessionInactive,
     );
-    let context = audited(&rejected);
-    let late = grant.commit(rejected, context, |_| {
+    assert_eq!(
+        grant.record_audit_intent(&rejected, |_| true).err(),
+        Some(GrantDenial::SessionInactive)
+    );
+    let late = grant.commit(rejected, stale, |_| {
         panic!("stopped operation still reached the effect")
     });
     assert_eq!(
@@ -607,7 +626,7 @@ fn replay_preserves_the_original_receipt_and_cannot_commit_twice() {
         Admission::InFlight
     ));
     let mut calls = 0;
-    let mut context = audited(&permit);
+    let mut context = audited(&grant, &permit);
     context.revision = 11;
     let receipt = grant.commit(permit, context, |operation| {
         assert_eq!(operation.expected_revision, 10);
@@ -653,7 +672,7 @@ fn replay_preserves_the_original_receipt_and_cannot_commit_twice() {
             operation(session, id, Record),
             Confirmation::Direct,
         );
-        let context = audited(&permit);
+        let context = audited(&grant, &permit);
         let receipt = grant.commit(permit, context, |_| (result, 15));
         assert_eq!(receipt.to_json()["result"], status);
         assert_eq!(
@@ -671,6 +690,7 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
         operation(session, 1, EditProject),
         Confirmation::Direct,
     );
+    let context = audited(&grant, &pending);
     grant.set_audit_ready(false);
     assert_eq!(
         grant.discover(session).unwrap(),
@@ -679,7 +699,10 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
             (ReadRendersAndSnapshots, ConfirmationRule::Direct)
         ]
     );
-    let context = audited(&pending);
+    assert_eq!(
+        grant.record_audit_intent(&pending, |_| true).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
     let receipt = grant.commit(pending, context, |_| {
         panic!("disabled audit still allowed a write")
     });
@@ -703,12 +726,23 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
     );
     grant.set_audit_ready(true);
 
-    for (id, audit_intent) in [(5, None), (6, Some(operation(session, 5, EditProject).key))] {
-        let permit = ready(
-            &mut grant,
-            operation(session, id, EditProject),
-            Confirmation::Direct,
-        );
+    let other = ready(
+        &mut grant,
+        operation(session, 5, EditProject),
+        Confirmation::Direct,
+    );
+    let borrowed = grant.record_audit_intent(&other, |_| true).unwrap();
+    let missing = ready(
+        &mut grant,
+        operation(session, 6, EditProject),
+        Confirmation::Direct,
+    );
+    let unrelated = ready(
+        &mut grant,
+        operation(session, 7, EditProject),
+        Confirmation::Direct,
+    );
+    for (permit, audit_intent) in [(missing, None), (unrelated, Some(borrowed))] {
         let context = CommitContext {
             revision: 10,
             audit_intent,
@@ -722,11 +756,18 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
             OperationResult::Denied(GrantDenial::AuditIntentRequired)
         );
     }
+    assert_eq!(
+        grant.record_audit_intent(&other, |_| false).err(),
+        Some(GrantDenial::AuditUnavailable)
+    );
+    let context = audited(&grant, &other);
+    let receipt = grant.commit(other, context, |_| (OperationResult::Committed, 11));
+    assert_eq!(receipt.result, OperationResult::Committed);
 
     let rejected = assert_denied(
         &mut grant,
         {
-            let mut operation = operation(session, 7, SaveCopy);
+            let mut operation = operation(session, 8, SaveCopy);
             operation.files[0].resolved_target = project_file("../outside-sentinel.lotus");
             operation
         },
@@ -799,5 +840,69 @@ fn empty_allowed_folders_deny_every_file_action() {
             operation(session, 9, ReadProjectState),
             Confirmation::Direct,
         );
+    }
+}
+
+macro_rules! assert_not_impl {
+    ($ty:ty: $bound:path) => {
+        const _: fn() = || {
+            trait Probe<A> {
+                fn probe() {}
+            }
+            impl<T> Probe<()> for T {}
+            impl<T: $bound> Probe<u8> for T {}
+            let _ = <$ty as Probe<_>>::probe;
+        };
+    };
+}
+
+assert_not_impl!(Approval: Clone);
+assert_not_impl!(Approval: Copy);
+assert_not_impl!(Approval: Default);
+assert_not_impl!(AuditIntent: Clone);
+assert_not_impl!(AuditIntent: Copy);
+assert_not_impl!(AuditIntent: Default);
+
+fn credential_source() -> (&'static str, String) {
+    let source = include_str!("../grant.rs");
+    let start = source.find("mod credential {").unwrap();
+    let end = start + source[start..].find("\n}\n").unwrap();
+    (
+        &source[start..end],
+        format!("{}{}", &source[..start], &source[end..]),
+    )
+}
+
+#[test]
+fn credentials_have_no_construction_path_outside_their_module() {
+    let (module, outside) = credential_source();
+    for needle in [
+        "Clone",
+        "Copy",
+        "Default",
+        "Deserialize",
+        "Serialize",
+        "-> Self",
+        "unsafe",
+    ] {
+        assert!(!module.contains(needle), "credential module has {needle}");
+    }
+    assert_eq!(module.matches("pub fn ").count(), 2);
+    for name in ["Approval", "AuditIntent"] {
+        let definition = format!("pub struct {name} {{");
+        let body = &module[module.find(&definition).unwrap() + definition.len()..];
+        assert!(
+            !body[..body.find('}').unwrap()].contains("pub"),
+            "{name} exposes a field"
+        );
+        let literal = format!("{name} {{");
+        let constructors = module
+            .lines()
+            .filter(|line| {
+                line.contains(&literal) && !line.contains("struct ") && !line.contains("impl ")
+            })
+            .count();
+        assert_eq!(constructors, 1, "{name} must be built in exactly one place");
+        assert!(!outside.contains(&literal), "{name} is built outside");
     }
 }
