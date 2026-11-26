@@ -213,11 +213,15 @@ impl Workbench {
         self.command_bar.reserved = reserved;
         let changed = std::mem::replace(&mut self.command_bar.last_reserved, reserved) != reserved;
         if changed {
-            self.backlog.retain(|event| {
-                !matches!(event, Event::Ime(_)) && !(reserved && opening_pointer_event(event))
-            });
+            self.backlog.retain(|event| !matches!(event, Event::Ime(_)));
         }
         changed.then_some(reserved)
+    }
+
+    pub(crate) fn drop_opening_pointer_backlog(&mut self) {
+        if self.command_bar.is_open() {
+            self.backlog.retain(|event| !opening_pointer_event(event));
+        }
     }
 
     fn command_bar_focus_exists(&self, focus: WidgetId, area: Rect) -> bool {

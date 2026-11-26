@@ -106,7 +106,7 @@ impl Content {
         if let Self::Workbench(workbench) = self {
             if let Some(opening) = workbench.prepare_input_frame(ui, area) {
                 input.stale_ime = true;
-                input.opening_command_bar |= opening;
+                input.opening_command_bar = opening;
             }
         }
         let filtered;
@@ -190,9 +190,16 @@ impl Content {
         }
         let (drawn, changed) =
             frame.unwrap_or_else(|| self.paint_frame(ui, area, size, now, &[], &mut input));
-        if !changed {
-            return drawn;
+        let scene = if changed {
+            self.paint_frame(ui, area, size, now, &[], &mut input).0
+        } else {
+            drawn
+        };
+        if input.opening_command_bar {
+            if let Self::Workbench(workbench) = self {
+                workbench.drop_opening_pointer_backlog();
+            }
         }
-        self.paint_frame(ui, area, size, now, &[], &mut input).0
+        scene
     }
 }
