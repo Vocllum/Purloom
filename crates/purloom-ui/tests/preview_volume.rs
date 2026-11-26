@@ -104,6 +104,7 @@ fn the_position_and_the_level_map_back_to_each_other() {
 #[test]
 fn the_value_reads_like_the_track_volume_and_a_mute_wins_over_any_level() {
     assert_eq!(preview_volume_text(0.0, false), "+0.0 dB");
+    assert_eq!(preview_volume_text(-0.0, false), "+0.0 dB");
     assert_eq!(preview_volume_text(-12.0, false), "-12.0 dB");
     assert_eq!(preview_volume_text(-47.52, false), "-47.5 dB");
     assert_eq!(preview_volume_text(-0.48, false), "-0.5 dB");

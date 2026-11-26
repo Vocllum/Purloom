@@ -129,7 +129,15 @@ pub fn preview_volume_db(position: f32) -> f32 {
     }
     let fraction = (position.clamp(VOLUME_FLOOR_POSITION, 1.0) - VOLUME_FLOOR_POSITION)
         / (1.0 - VOLUME_FLOOR_POSITION);
-    PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB
+    normalize_preview_volume_zero(PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB)
+}
+
+fn normalize_preview_volume_zero(db: f32) -> f32 {
+    if db == 0.0 {
+        0.0
+    } else {
+        db
+    }
 }
 
 pub fn preview_volume_text(db: f32, muted: bool) -> String {
@@ -138,7 +146,8 @@ pub fn preview_volume_text(db: f32, muted: bool) -> String {
     } else if db.is_nan() || db == f32::NEG_INFINITY {
         "-inf dB".to_owned()
     } else {
-        format!("{:+.1} dB", db.clamp(PREVIEW_VOLUME_FLOOR_DB, 0.0))
+        let db = normalize_preview_volume_zero(db.clamp(PREVIEW_VOLUME_FLOOR_DB, 0.0));
+        format!("{db:+.1} dB")
     }
 }
 

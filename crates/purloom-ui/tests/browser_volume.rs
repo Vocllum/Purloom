@@ -921,6 +921,22 @@ fn a_double_click_on_the_slider_resets_to_0_db_and_a_single_click_changes_nothin
 }
 
 #[test]
+fn negative_zero_reads_as_positive_zero_and_the_slider_emits_positive_zero() {
+    let slider = cells()[1].center();
+    let mut window = Window::new(level(-0.0), 3);
+    let (actions, scene) = window.draw(&[]);
+    assert!(actions.is_empty());
+    assert_eq!(
+        inks(&scene, value_region()),
+        written("+0.0 dB", TEXT_11.mono(), TEXT_SECONDARY)
+    );
+    assert!(window.wheel(slider, 1.0, false).is_empty());
+    assert!(level_of(&window.wheel(slider, -1.0, false)) < 0.0);
+    let zero = level_of(&window.wheel(slider, 1.0, false));
+    assert_eq!(zero.to_bits(), 0.0_f32.to_bits());
+}
+
+#[test]
 fn the_speaker_mutes_and_unmutes_and_the_slider_stays_where_it_was() {
     let speaker = cells()[0];
     let mut window = Window::new(level(-12.0), 3);
