@@ -33,6 +33,11 @@ pub enum Stroke {
     },
 }
 
+pub(crate) enum OrderedStroke {
+    Stroke(Stroke),
+    BeforeDrag { from: Point, at: Point },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Hold {
     from: Point,
@@ -108,25 +113,25 @@ impl Hold {
         mut self,
         pointer: Option<Point>,
         modifiers: Modifiers,
-        out: &mut Vec<Stroke>,
+        mut emit: impl FnMut(Stroke),
     ) -> Self {
         let at = pointer.unwrap_or(self.seen);
         self.seen = at;
         if self.began || self.crossed(at) {
             let from = self.from;
             if self.began {
-                out.push(Stroke::Update {
+                emit(Stroke::Update {
                     from,
                     at,
                     modifiers,
                 });
             } else {
-                out.push(Stroke::Begin {
+                emit(Stroke::Begin {
                     from,
                     at,
                     modifiers,
                 });
-                out.push(Stroke::Update {
+                emit(Stroke::Update {
                     from,
                     at,
                     modifiers,
@@ -137,24 +142,24 @@ impl Hold {
         self
     }
 
-    fn finish(self, at: Option<Point>, modifiers: Modifiers, out: &mut Vec<Stroke>) {
+    fn finish(self, at: Option<Point>, modifiers: Modifiers, mut emit: impl FnMut(Stroke)) {
         let at = at.unwrap_or(self.seen);
         let from = self.from;
         if self.began || self.crossed(at) {
             if !self.began {
-                out.push(Stroke::Begin {
+                emit(Stroke::Begin {
                     from,
                     at,
                     modifiers,
                 });
             }
-            out.push(Stroke::End {
+            emit(Stroke::End {
                 from,
                 at,
                 modifiers,
             });
         } else {
-            out.push(Stroke::Tap {
+            emit(Stroke::Tap {
                 at,
                 double: self.double,
                 modifiers,
@@ -166,6 +171,19 @@ impl Hold {
         if self.began {
             out.push(Stroke::Cancel { from: self.from });
         }
+    }
+
+    fn follow_ordered(self, at: Point, modifiers: Modifiers, out: &mut Vec<OrderedStroke>) -> Self {
+        let next = self.follow(Some(at), modifiers, |stroke| {
+            out.push(OrderedStroke::Stroke(stroke))
+        });
+        if !next.began && self.seen != at {
+            out.push(OrderedStroke::BeforeDrag {
+                from: self.seen,
+                at,
+            });
+        }
+        next
     }
 }
 
@@ -191,45 +209,21 @@ impl Pad {
     }
 
     pub fn run(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect) -> Vec<Stroke> {
-        self.run_inner(ui, id, rect, false)
-    }
-
-    pub(crate) fn run_ordered(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect) -> Vec<Stroke> {
-        self.run_inner(ui, id, rect, true)
-    }
-
-    fn run_inner(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect, ordered: bool) -> Vec<Stroke> {
-        let touch = ui.interact(id, rect);
-        let menu = ui.interact_button(id, rect, Button::Secondary);
+        let (touch, edges, menu) = self.observe(ui, id, rect);
         let pointer = ui.pointer().and_then(finite);
-        let (edges, menu_at) = scan(ui.events(), rect);
         let modifiers = touch.modifiers;
-        self.modifiers = modifiers;
-        self.hovered = touch.hovered;
-        let lines = |value: f32| if value.is_finite() { value } else { 0.0 };
-        self.wheel = Point::new(lines(touch.wheel_x), lines(touch.wheel));
-        let mut out = Vec::new();
-        if menu.pressed {
-            out.push(Stroke::Menu {
-                at: menu_at.or(pointer).unwrap_or_default(),
-            });
-        }
-        if ordered {
-            let region = ui.region(id).unwrap_or(rect);
-            self.follow_events(ui, region, touch, &mut out);
-            return out;
-        }
+        let mut out: Vec<_> = menu.into_iter().collect();
         let mut edges = edges.into_iter().peekable();
         let mut next = None;
         if let Some(old) = self.hold.take() {
             if touch.active && !touch.pressed {
-                next = Some(old.follow(pointer, modifiers, &mut out));
+                next = Some(old.follow(pointer, modifiers, |stroke| out.push(stroke)));
             } else if touch.released {
                 let up = match edges.next_if(|edge| matches!(edge, Edge::Up(_))) {
                     Some(Edge::Up(at)) => finite(at),
                     _ => None,
                 };
-                old.finish(up.or(pointer), modifiers, &mut out);
+                old.finish(up.or(pointer), modifiers, |stroke| out.push(stroke));
             } else {
                 old.cancel(&mut out);
             }
@@ -242,28 +236,72 @@ impl Pad {
                     Edge::Up(at) => {
                         if let Some(from) = down.take().filter(|_| touch.released) {
                             let tap = Hold::start(from, touch.double_clicked);
-                            tap.finish(finite(at).or(pointer), modifiers, &mut out);
+                            tap.finish(finite(at).or(pointer), modifiers, |stroke| {
+                                out.push(stroke)
+                            });
                         }
                     }
                 }
             }
             if let Some(from) = down.filter(|_| touch.active) {
                 let hold = Hold::start(from, touch.double_clicked);
-                next = Some(hold.follow(pointer, modifiers, &mut out));
+                next = Some(hold.follow(pointer, modifiers, |stroke| out.push(stroke)));
             }
         }
         self.hold = next;
         out
     }
 
-    fn follow_events(&mut self, ui: &Ui, region: Rect, touch: Interaction, out: &mut Vec<Stroke>) {
-        let mut hold = self.hold.take();
+    pub(crate) fn run_ordered(
+        &mut self,
+        ui: &mut Ui,
+        id: WidgetId,
+        rect: Rect,
+    ) -> Vec<OrderedStroke> {
+        let (touch, _, menu) = self.observe(ui, id, rect);
+        let mut out = Vec::new();
+        if ui.capture_dropped_at_frame_start(id, Button::Primary) {
+            self.cancel_ordered(&mut out);
+        }
+        out.extend(menu.map(OrderedStroke::Stroke));
+        let region = ui.region(id).unwrap_or(rect);
+        self.follow_events(ui, region, touch, &mut out);
+        out
+    }
+
+    fn observe(
+        &mut self,
+        ui: &mut Ui,
+        id: WidgetId,
+        rect: Rect,
+    ) -> (Interaction, Vec<Edge>, Option<Stroke>) {
+        let touch = ui.interact(id, rect);
+        let menu = ui.interact_button(id, rect, Button::Secondary);
+        let (edges, menu_at) = scan(ui.events(), rect);
+        self.modifiers = touch.modifiers;
+        self.hovered = touch.hovered;
+        let lines = |value: f32| if value.is_finite() { value } else { 0.0 };
+        self.wheel = Point::new(lines(touch.wheel_x), lines(touch.wheel));
+        let menu = menu.pressed.then(|| Stroke::Menu {
+            at: menu_at
+                .or_else(|| ui.pointer().and_then(finite))
+                .unwrap_or_default(),
+        });
+        (touch, edges, menu)
+    }
+
+    fn follow_events(
+        &mut self,
+        ui: &Ui,
+        region: Rect,
+        touch: Interaction,
+        out: &mut Vec<OrderedStroke>,
+    ) {
         if touch.cancelled || !(touch.active || touch.released) {
-            if let Some(old) = hold {
-                old.cancel(out);
-            }
+            self.cancel_ordered(out);
             return;
         }
+        let mut hold = self.hold.take();
         let mut modifiers = ui.modifiers_at_frame_start();
         let mut last_move = None;
         for event in ui.events() {
@@ -279,6 +317,7 @@ impl Pad {
                 } => {
                     modifiers = *next;
                     if touch.pressed && hold.is_none() {
+                        last_move = None;
                         hold = finite(*at)
                             .filter(|at| region.contains(*at))
                             .map(|at| Hold::start(at, touch.double_clicked));
@@ -286,7 +325,7 @@ impl Pad {
                 }
                 Event::PointerMoved(at) => {
                     if let (Some(old), Some(at)) = (hold, finite(*at)) {
-                        hold = Some(old.follow(Some(at), modifiers, out));
+                        hold = Some(old.follow_ordered(at, modifiers, out));
                         last_move = Some((at, modifiers));
                     }
                 }
@@ -297,7 +336,9 @@ impl Pad {
                 } => {
                     if touch.released {
                         if let Some(old) = hold.take() {
-                            old.finish(finite(*at), modifiers, out);
+                            old.finish(finite(*at), modifiers, |stroke| {
+                                out.push(OrderedStroke::Stroke(stroke))
+                            });
                         }
                     }
                 }
@@ -319,8 +360,14 @@ impl Pad {
             self.hold = Some(if last_move == Some((at, modifiers)) {
                 old
             } else {
-                old.follow(Some(at), modifiers, out)
+                old.follow_ordered(at, modifiers, out)
             });
+        }
+    }
+
+    fn cancel_ordered(&mut self, out: &mut Vec<OrderedStroke>) {
+        if let Some(old) = self.hold.take() {
+            out.push(OrderedStroke::Stroke(Stroke::Cancel { from: old.from }));
         }
     }
 }

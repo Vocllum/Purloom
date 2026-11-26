@@ -97,7 +97,7 @@ impl Editor {
 
     fn at_tick_key(&self, tick: f64, key: u8) -> Point {
         let layout = self.layout();
-        let x = layout.grid.x + (tick * SCALE) as f32;
+        let x = layout.grid.x + ((tick - self.viewport.left) * self.viewport.scale) as f32;
         let y = layout.grid.y + f32::from(127 - key) * KEY_ROW - self.state.scroll.offset
             + KEY_ROW / 2.0;
         at(x, y)
@@ -426,14 +426,27 @@ fn placement(start: i64, length: i64, key: u8, phase: ControlPhase) -> NoteActio
 }
 
 fn ghost(scene: &Scene) -> Option<(Rect, purloom_gfx::Color)> {
-    scene.commands().iter().find_map(|command| match command {
-        Command::Rect { rect, color, .. }
-            if rect.height == KEY_ROW - 2.0 && color.a > 0.0 && color.a < 1.0 =>
-        {
-            Some((*rect, *color))
+    let mut clips: Vec<Rect> = Vec::new();
+    for command in scene.commands() {
+        match command {
+            Command::PushClip(rect) => {
+                clips.push(clips.last().map_or(*rect, |clip| clip.intersect(*rect)))
+            }
+            Command::PopClip => {
+                clips.pop();
+            }
+            Command::Rect { rect, color, .. }
+                if rect.height == KEY_ROW - 2.0 && color.a > 0.0 && color.a < 1.0 =>
+            {
+                let visible = clips.last().map_or(*rect, |clip| clip.intersect(*rect));
+                if visible.width > 0.0 && visible.height > 0.0 {
+                    return Some((visible, *color));
+                }
+            }
+            _ => {}
         }
-        _ => None,
-    })
+    }
+    None
 }
 
 #[test]
@@ -441,7 +454,7 @@ fn draw_click_requests_one_note_and_the_next_click_selects_that_note() {
     let mut editor = Editor::new(vec![note(7, 480, 960, 60, 80)]);
     editor.tools.tool = NotesTool::default();
     editor.tools.default_length = Some(360);
-    let point = editor.at_tick_key(1_630.0, 64);
+    let point = editor.at_tick_key(1_550.0, 64);
     assert!(editor.press(point).is_empty());
     assert_eq!(
         editor.release(point),
@@ -449,9 +462,15 @@ fn draw_click_requests_one_note_and_the_next_click_selects_that_note() {
     );
 
     editor.notes.push(note(8, 1_440, 1_800, 64, 100));
-    editor.draw(&[]);
+    let next_click = editor.draw(&[
+        Event::PointerPressed {
+            at: point,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at: point },
+    ]);
     assert!(matches!(
-        editor.tap(point).as_slice(),
+        next_click.as_slice(),
         [NoteAction::Tap { note: Some(8), .. }]
     ));
 
@@ -562,7 +581,7 @@ fn draw_marquee_latches_primary_at_the_threshold_and_only_shift_adds() {
                 at: from,
                 modifiers: press_modifiers,
             },
-            Event::ModifiersChanged(primary(additive)),
+            Event::ModifiersChanged(primary(!additive)),
             Event::PointerMoved(to),
             Event::ModifiersChanged(Modifiers {
                 shift: additive,
@@ -631,7 +650,7 @@ fn draw_and_erase_right_click_delete_only_the_note_that_was_pressed() {
             button: Button::Secondary,
             at,
         };
-        let action = editor.draw(&[press(hit)]);
+        let action = editor.draw(&[press(hit), Event::PointerMoved(other)]);
         if tool == NotesTool::Select {
             assert!(action.is_empty());
         } else {
@@ -684,6 +703,235 @@ fn erase_click_hits_a_note_and_a_held_stroke_erases_every_crossed_note_once() {
         vec![erase(ControlPhase::Cancel, None)]
     );
     assert!(editor.release(middle).is_empty());
+}
+
+#[test]
+fn draw_uses_project_grid_lines_inside_a_non_aligned_clip() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    editor.clip.0 = 120;
+    let point = editor.at_tick_key(650.0, 62);
+    let (_, scene) = editor.frame(&[Event::PointerMoved(point)]);
+    let (preview, _) = ghost(&scene).expect("the snapped ghost");
+    assert_eq!(preview.x, editor.at_tick_key(720.0, 62).x);
+    assert_eq!(
+        editor.tap(point),
+        [placement(720, 240, 62, ControlPhase::Instant)]
+    );
+}
+
+#[test]
+fn the_ghost_follows_a_pressed_pointer_across_a_grid_boundary_before_dragging() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    let from = editor.at_tick_key(590.0, 63);
+    let to = editor.at_tick_key(610.0, 63);
+    let (actions, scene) = editor.frame(&[Event::PointerPressed {
+        at: from,
+        modifiers: Modifiers::default(),
+    }]);
+    assert!(actions.is_empty());
+    assert_eq!(ghost(&scene).unwrap().0.x, editor.at_tick_key(480.0, 63).x);
+    let (actions, scene) = editor.frame(&[Event::PointerMoved(to)]);
+    assert!(actions.is_empty());
+    assert_eq!(ghost(&scene).unwrap().0.x, editor.at_tick_key(720.0, 63).x);
+    assert_eq!(
+        editor.release(to),
+        [placement(720, 240, 63, ControlPhase::Instant)]
+    );
+}
+
+#[test]
+fn short_draw_ghosts_stay_visible_at_the_left_edge_without_changing_placement() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    editor.tools.default_length = Some(30);
+    editor.clip.1 = 3_850;
+    let mut colours = Vec::new();
+    for (left, tick, expected) in [
+        (
+            1_000.0,
+            1_030.0,
+            placement(960, 30, 62, ControlPhase::Instant),
+        ),
+        (
+            3_890.0,
+            3_900.0,
+            NoteAction::Draw {
+                phase: ControlPhase::Instant,
+                placement: None,
+            },
+        ),
+    ] {
+        editor.viewport.left = left;
+        let point = editor.at_tick_key(tick, 62);
+        let (_, scene) = editor.frame(&[Event::PointerMoved(point)]);
+        let (visible, color) = ghost(&scene).expect("the ghost is inside the effective clip");
+        assert_eq!(visible.x, editor.layout().grid.x);
+        assert_eq!(visible.width, 3.0);
+        let (actions, scene) = editor.frame(&[Event::PointerPressed {
+            at: point,
+            modifiers: Modifiers::default(),
+        }]);
+        assert!(actions.is_empty());
+        assert_eq!(ghost(&scene), Some((visible, color)));
+        assert_eq!(editor.release(point), [expected]);
+        colours.push(color);
+    }
+    assert_ne!(colours[0], colours[1]);
+}
+
+#[test]
+fn a_fresh_grid_click_is_distinct_from_the_previous_drag_with_or_without_cancellation() {
+    for tool in [NotesTool::Draw, NotesTool::Erase] {
+        for cancel in [true, false] {
+            let notes = if tool == NotesTool::Erase {
+                vec![note(7, 1_200, 1_440, 62, 100)]
+            } else {
+                vec![]
+            };
+            let mut editor = Editor::new(notes);
+            editor.tools.tool = tool;
+            let from = editor.at_tick_key(360.0, 62);
+            let old_release = editor.at_tick_key(800.0, 62);
+            let next_click = editor.at_tick_key(1_290.0, 62);
+            editor.press(from);
+            assert!(!editor.draw(&[Event::PointerMoved(old_release)]).is_empty());
+            if cancel {
+                editor.rig.ui.cancel_capture();
+            }
+            let actions = editor.draw(&[
+                Event::PointerReleased { at: old_release },
+                Event::PointerPressed {
+                    at: next_click,
+                    modifiers: Modifiers::default(),
+                },
+                Event::PointerReleased { at: next_click },
+            ]);
+            let (closed, tapped) = match (tool, cancel) {
+                (NotesTool::Draw, true) => (
+                    NoteAction::Draw {
+                        phase: ControlPhase::Cancel,
+                        placement: None,
+                    },
+                    placement(1_200, 240, 62, ControlPhase::Instant),
+                ),
+                (NotesTool::Draw, false) => (
+                    placement(720, 240, 62, ControlPhase::End),
+                    placement(1_200, 240, 62, ControlPhase::Instant),
+                ),
+                (_, true) => (
+                    erase(ControlPhase::Cancel, None),
+                    erase(ControlPhase::Instant, Some(7)),
+                ),
+                (_, false) => (
+                    erase(ControlPhase::End, None),
+                    erase(ControlPhase::Instant, Some(7)),
+                ),
+            };
+            assert_eq!(actions, [closed, tapped], "{tool:?}, cancellation {cancel}");
+        }
+    }
+}
+
+#[test]
+fn erase_replays_a_turn_before_the_drag_threshold_when_it_begins() {
+    for crosses_on_release in [false, true] {
+        let mut editor = Editor::new(vec![note(7, 480, 600, 60, 100)]);
+        editor.tools.tool = NotesTool::Erase;
+        let from = editor.at_tick_key(460.0, 60);
+        let shallow_hit = at(from.x + 3.0, from.y);
+        let below = at(from.x, from.y + 6.0);
+        assert!(editor.press(from).is_empty());
+        assert!(editor.draw(&[Event::PointerMoved(shallow_hit)]).is_empty());
+        if crosses_on_release {
+            assert!(editor.draw(&[Event::PointerMoved(from)]).is_empty());
+        }
+        let mut actions = if crosses_on_release {
+            Vec::new()
+        } else {
+            editor.draw(&[Event::PointerMoved(below)])
+        };
+        actions.extend(editor.release(below));
+        assert_eq!(
+            actions,
+            [
+                erase(ControlPhase::Begin, None),
+                erase(ControlPhase::Update, Some(7)),
+                erase(ControlPhase::End, None)
+            ]
+        );
+    }
+}
+
+#[test]
+fn erase_checks_the_open_and_closed_edges_of_note_hit_boxes() {
+    let mut editor = Editor::new(vec![note(7, 480, 600, 60, 100)]);
+    editor.tools.tool = NotesTool::Erase;
+    let center = editor.at_tick_key(540.0, 60);
+    let right = editor.at_tick_key(600.0, 60);
+    let edge_y = center.y + (KEY_ROW - 2.0) / 2.0;
+    let bottom = at(center.x, edge_y);
+    for (from, to) in [
+        (right, at(right.x + 8.0, right.y)),
+        (at(right.x + 8.0, right.y), right),
+        (bottom, at(bottom.x, bottom.y + 6.0)),
+    ] {
+        assert_eq!(
+            editor.drag(from, to),
+            [
+                erase(ControlPhase::Begin, None),
+                erase(ControlPhase::End, None)
+            ]
+        );
+    }
+    let left = editor.at_tick_key(480.0, 60);
+    let top_left = at(left.x, center.y - (KEY_ROW - 2.0) / 2.0);
+    assert_eq!(
+        editor.drag(at(top_left.x - 8.0, top_left.y), top_left),
+        [
+            erase(ControlPhase::Begin, None),
+            erase(ControlPhase::Update, Some(7)),
+            erase(ControlPhase::End, None)
+        ]
+    );
+}
+
+#[test]
+fn cancelling_a_velocity_drag_keeps_the_new_select_grid_drag() {
+    let mut editor = Editor::new(vec![note(7, 480, 1_440, 60, 100)]);
+    let layout = editor.layout();
+    let stem = at(layout.grid.x + 480.0 * SCALE + 3.0, layout.lane.y + 6.0);
+    editor.press(stem);
+    let velocity = editor.draw(&[Event::PointerMoved(at(stem.x, stem.y + 10.0))]);
+    assert!(velocity.iter().any(|action| matches!(
+        action,
+        NoteAction::Velocity {
+            note: 7,
+            phase: ControlPhase::Begin,
+            ..
+        }
+    )));
+    let from = editor.at_tick_key(960.0, 60);
+    let to = editor.at_tick_key(1_200.0, 60);
+    let actions = editor.draw(&[
+        Event::Focus(false),
+        Event::PointerPressed {
+            at: from,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerMoved(to),
+    ]);
+    assert_eq!(phases_of(&actions), [DragPhase::Begin, DragPhase::Update]);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        NoteAction::Velocity {
+            note: 7,
+            phase: ControlPhase::Cancel,
+            ..
+        }
+    )));
+    assert_eq!(phases_of(&editor.release(to)), [DragPhase::End]);
 }
 
 #[test]
