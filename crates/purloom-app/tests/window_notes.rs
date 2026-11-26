@@ -105,6 +105,28 @@ fn key_down(key: Key) -> Event {
     }
 }
 
+fn primary_down(at: Point) -> Event {
+    Event::PointerPressed {
+        at,
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn secondary_down(at: Point) -> Event {
+    Event::ButtonPressed {
+        button: Button::Secondary,
+        at,
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn secondary_up(at: Point) -> Event {
+    Event::ButtonReleased {
+        button: Button::Secondary,
+        at,
+    }
+}
+
 #[test]
 fn a_note_clip_is_drawn_in_the_arrangement_and_a_click_selects_it_and_its_track() {
     let (mut window, track, clip) = phrase_window("clip-select");
@@ -651,6 +673,34 @@ fn changing_tools_cancels_an_in_progress_velocity_drag_before_its_release() {
     window.drag(from, to);
     assert_ne!(note_with_key(&mut window, clip, 60).velocity, note.velocity);
     assert_eq!(undo_len(&mut window), before + 1);
+}
+
+#[test]
+fn a_right_press_the_ui_rejects_neither_focuses_the_dock_nor_cancels_an_arrangement_drag() {
+    let (mut window, _, clip) = phrase_window("rejected-right-press");
+    let second = window.add_track("Second");
+    window.frame(&[]);
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let from = window.clip_center(clip);
+    let started = Point::new(from.x + 40.0, from.y + 40.0);
+    let to = Point::new(from.x + 123.0, from.y + 72.0);
+    let inside = window.notes_point(100, 60);
+    window.frame(&[Event::PointerMoved(from)]);
+    window.frame(&[primary_down(from)]);
+    window.frame(&[Event::PointerMoved(started)]);
+    window.frame(&[Event::PointerMoved(inside)]);
+    window.frame(&[secondary_down(inside)]);
+    window.frame(&[key_down(Key::Digit1)]);
+    assert!(window.ui.is_dragging());
+    window.frame(&[secondary_up(inside)]);
+    window.frame(&[Event::PointerMoved(to)]);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    window.frame(&[]);
+    assert_eq!(clip_of(&mut window, clip).track, second);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 3);
+    assert_eq!(undo_len(&mut window), before + 1);
+    assert_tool(&mut window, NotesTool::Draw);
 }
 
 #[test]

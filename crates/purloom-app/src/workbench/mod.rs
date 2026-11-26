@@ -1554,6 +1554,15 @@ impl Workbench {
     }
 
     fn notes_action(&mut self, action: NoteAction) {
+        if matches!(
+            action,
+            NoteAction::Erase {
+                phase: ControlPhase::Instant,
+                ..
+            }
+        ) {
+            self.focus_dock = true;
+        }
         match action {
             NoteAction::Draw { phase, .. } | NoteAction::Erase { phase, .. }
                 if !self.focus_dock && phase != ControlPhase::Cancel =>
@@ -1947,13 +1956,6 @@ impl Workbench {
                     ..
                 } if !ui.keeps_focus_at(*at) => {
                     self.focus_dock = self.in_dock(*at);
-                }
-                Event::ButtonPressed {
-                    button: Button::Secondary,
-                    at,
-                    ..
-                } if self.dock_is_notes() && self.in_dock(*at) && !ui.keeps_focus_at(*at) => {
-                    self.focus_dock = true;
                 }
                 _ => {}
             }
