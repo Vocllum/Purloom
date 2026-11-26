@@ -35,6 +35,7 @@ pub(super) struct CommandBar {
     reserved: bool,
     text_pair: bool,
     restore: Option<WidgetId>,
+    guarded: usize,
     selected: usize,
     first: usize,
     recent: Vec<Menu>,
@@ -61,6 +62,7 @@ impl CommandBar {
     pub(super) fn invalidate(&mut self) {
         self.close();
         self.restore = None;
+        self.guarded = 0;
     }
 
     fn open(&mut self, mode: Mode) {
@@ -191,6 +193,22 @@ impl Workbench {
         self.command_bar.last_reserved && !self.command_bar.is_open()
     }
 
+    pub(crate) fn command_bar_open(&self) -> bool {
+        self.command_bar.is_open()
+    }
+
+    pub(crate) fn take_backlog_guard(&mut self) -> usize {
+        std::mem::take(&mut self.command_bar.guarded)
+    }
+
+    pub(crate) fn guard_backlog(&mut self, count: usize) {
+        self.command_bar.guarded = if self.command_bar.is_open() {
+            count.min(self.backlog.len())
+        } else {
+            0
+        };
+    }
+
     pub(crate) fn is_command_bar_shortcut(&self, event: &Event) -> bool {
         !self.command_bar.is_open()
             && self.dialog() == Dialog::None
@@ -254,12 +272,6 @@ impl Workbench {
             self.backlog.retain(|event| !matches!(event, Event::Ime(_)));
         }
         changed.then_some(reserved)
-    }
-
-    pub(crate) fn drop_opening_pointer_backlog(&mut self) {
-        if self.command_bar.is_open() {
-            self.backlog.retain(|event| !opening_pointer_event(event));
-        }
     }
 
     fn command_bar_focus_exists(&self, focus: WidgetId, area: Rect) -> bool {

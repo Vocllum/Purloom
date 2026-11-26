@@ -10,11 +10,13 @@ use crate::workbench::{
 use crate::{apply_chain_action, sample_chain};
 
 const MAX_CHUNKS: usize = 16;
+const ENTIRE_BATCH: usize = usize::MAX;
 
 #[derive(Default)]
 struct FrameInput {
     stale_ime: bool,
-    opening_command_bar: bool,
+    guarded: usize,
+    routed: usize,
 }
 
 pub enum Content {
@@ -103,21 +105,26 @@ impl Content {
         events: &[Event],
         input: &mut FrameInput,
     ) -> (Scene, bool) {
+        let mut open = false;
         if let Self::Workbench(workbench) = self {
             if let Some(opening) = workbench.prepare_input_frame(ui, area) {
                 input.stale_ime = true;
-                input.opening_command_bar = opening;
+                input.guarded = if opening { ENTIRE_BATCH } else { 0 };
             }
+            open = workbench.command_bar_open();
         }
+        let first = input.routed;
+        input.routed += events.len();
         let filtered;
-        let events: &[Event] = if input.stale_ime {
+        let events: &[Event] = if input.stale_ime || (open && first < input.guarded) {
             filtered = events
                 .iter()
-                .filter(|event| {
-                    !matches!(event, Event::Ime(_))
-                        && !(input.opening_command_bar && opening_pointer_event(event))
+                .enumerate()
+                .filter(|(index, event)| {
+                    !(input.stale_ime && matches!(event, Event::Ime(_)))
+                        && !(open && first + index < input.guarded && opening_pointer_event(event))
                 })
-                .cloned()
+                .map(|(_, event)| event.clone())
                 .collect::<Vec<_>>();
             &filtered
         } else {
@@ -138,14 +145,16 @@ impl Content {
     ) -> Scene {
         ui.set_scale(scale);
         let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        let queued = match self {
+        let (queued, guarded) = match self {
             Self::Workbench(workbench) => {
                 if workbench.take_drop_capture() {
                     ui.cancel_capture();
                 }
-                workbench.take_backlog()
+                let queued = workbench.take_backlog();
+                let guarded = workbench.take_backlog_guard().min(queued.len());
+                (queued, guarded)
             }
-            Self::DeviceChain(_) => Vec::new(),
+            Self::DeviceChain(_) => (Vec::new(), 0),
         };
         let all: Vec<Event> = queued.into_iter().chain(events.iter().cloned()).collect();
         let (chunks, rest) = match self {
@@ -155,12 +164,16 @@ impl Content {
         if let Self::Workbench(workbench) = self {
             workbench.keep_backlog(rest.to_vec());
         }
-        let mut input = FrameInput::default();
+        let mut input = FrameInput {
+            guarded,
+            ..FrameInput::default()
+        };
         let mut paired_text = false;
         let mut frame = None;
         for mut chunk in chunks {
             if std::mem::take(&mut paired_text) && matches!(chunk.first(), Some(Event::Text(_))) {
                 chunk = &chunk[1..];
+                input.routed += 1;
             }
             if let Some((key, prefix)) = chunk
                 .split_last()
@@ -178,6 +191,7 @@ impl Content {
                     }
                     paired_text = opening_key_can_type(key);
                     frame = None;
+                    input.routed += 1;
                     continue;
                 }
             }
@@ -198,10 +212,8 @@ impl Content {
         } else {
             drawn
         };
-        if input.opening_command_bar {
-            if let Self::Workbench(workbench) = self {
-                workbench.drop_opening_pointer_backlog();
-            }
+        if let Self::Workbench(workbench) = self {
+            workbench.guard_backlog(input.guarded.saturating_sub(input.routed));
         }
         scene
     }
