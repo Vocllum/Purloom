@@ -1995,7 +1995,10 @@ impl Workbench {
         if std::mem::take(&mut self.shortcut_notices) {
             for binding in self.keymap.displaced_defaults() {
                 let keys = binding.label(cfg!(target_os = "macos"));
-                let command = Menu::App(binding.action).definition().label;
+                let command = Menu::App(binding.action).definition().map_or_else(
+                    || binding.action.shortcut_id().unwrap_or("this command"),
+                    |found| found.label,
+                );
                 let message = format!("\"{keys}\" is used by your shortcuts file, so \"{command}\" has no default key.");
                 self.feedback
                     .toast(&message, purloom_ui::ToastKind::Info, self.now);

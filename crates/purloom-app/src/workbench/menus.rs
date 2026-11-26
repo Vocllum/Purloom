@@ -93,6 +93,8 @@ pub(super) enum Scope {
     Project,
 }
 
+type Meta = (&'static str, &'static str);
+
 #[derive(Clone, Copy)]
 pub(super) struct Definition {
     pub(super) command: Command,
@@ -118,7 +120,44 @@ impl Command {
         })
     }
 
-    pub(super) fn definition(self) -> Definition {
+    fn meta(self) -> Option<Meta> {
+        if let Some((group, row)) = self.menu_row() {
+            return Some((row.label, group));
+        }
+        let meta = match self {
+            Self::App(A::Escape) => ("Clear selection or cancel edit", "Edit"),
+            Self::App(A::SelectClipPrev { extend: false }) => ("Select previous clip", "Edit"),
+            Self::App(A::SelectClipPrev { extend: true }) => {
+                ("Extend selection to previous clip", "Edit")
+            }
+            Self::App(A::SelectClipNext { extend: false }) => ("Select next clip", "Edit"),
+            Self::App(A::SelectClipNext { extend: true }) => {
+                ("Extend selection to next clip", "Edit")
+            }
+            Self::App(A::SelectTrackAbove) => ("Select track above", "Edit"),
+            Self::App(A::SelectTrackBelow) => ("Select track below", "Edit"),
+            Self::App(A::NudgeLeft { fine: false }) => ("Nudge left", "Edit"),
+            Self::App(A::NudgeLeft { fine: true }) => ("Nudge left (fine)", "Edit"),
+            Self::App(A::NudgeRight { fine: false }) => ("Nudge right", "Edit"),
+            Self::App(A::NudgeRight { fine: true }) => ("Nudge right (fine)", "Edit"),
+            Self::App(A::PlayStop) => ("Play / Stop", "Transport"),
+            Self::App(A::StopOrHome) => ("Stop or return to start", "Transport"),
+            Self::App(A::PreviewVolumeUp) => ("Preview Volume Up", "Browser"),
+            Self::App(A::PreviewVolumeDown) => ("Preview Volume Down", "Browser"),
+            Self::App(A::ResetPreviewVolume) => ("Reset Preview Volume", "Browser"),
+            Self::App(A::MutePreview) => ("Mute Preview", "Browser"),
+            Self::App(A::KeyboardShortcuts) => ("Keyboard Shortcuts…", "View"),
+            _ => return None,
+        };
+        Some(meta)
+    }
+
+    pub(super) fn definition(self) -> Option<Definition> {
+        self.define(Self::meta)
+    }
+
+    fn define(self, meta: fn(Self) -> Option<Meta>) -> Option<Definition> {
+        let (label, group) = meta(self)?;
         let (id, scope) = match self {
             Self::App(action) => {
                 let window = action.works_without_project()
@@ -129,7 +168,7 @@ impl Command {
                 } else {
                     Scope::Project
                 };
-                (action.shortcut_id().expect("registered action"), scope)
+                (action.shortcut_id()?, scope)
             }
             Self::AddProjectMedia => ("add_project_media", Scope::Project),
             Self::AddNoteClip => ("add_note_clip", Scope::Project),
@@ -139,45 +178,17 @@ impl Command {
             Self::ToggleInspector => ("toggle_inspector", Scope::Window),
             Self::RestartAudio => ("restart_audio", Scope::Window),
         };
-        let (label, group) = match self.menu_row() {
-            Some((group, row)) => (row.label, group),
-            None => match self {
-                Self::App(A::Escape) => ("Clear selection or cancel edit", "Edit"),
-                Self::App(A::SelectClipPrev { extend: false }) => ("Select previous clip", "Edit"),
-                Self::App(A::SelectClipPrev { extend: true }) => {
-                    ("Extend selection to previous clip", "Edit")
-                }
-                Self::App(A::SelectClipNext { extend: false }) => ("Select next clip", "Edit"),
-                Self::App(A::SelectClipNext { extend: true }) => {
-                    ("Extend selection to next clip", "Edit")
-                }
-                Self::App(A::SelectTrackAbove) => ("Select track above", "Edit"),
-                Self::App(A::SelectTrackBelow) => ("Select track below", "Edit"),
-                Self::App(A::NudgeLeft { fine: false }) => ("Nudge left", "Edit"),
-                Self::App(A::NudgeLeft { fine: true }) => ("Nudge left (fine)", "Edit"),
-                Self::App(A::NudgeRight { fine: false }) => ("Nudge right", "Edit"),
-                Self::App(A::NudgeRight { fine: true }) => ("Nudge right (fine)", "Edit"),
-                Self::App(A::PlayStop) => ("Play / Stop", "Transport"),
-                Self::App(A::StopOrHome) => ("Stop or return to start", "Transport"),
-                Self::App(A::PreviewVolumeUp) => ("Preview Volume Up", "Browser"),
-                Self::App(A::PreviewVolumeDown) => ("Preview Volume Down", "Browser"),
-                Self::App(A::ResetPreviewVolume) => ("Reset Preview Volume", "Browser"),
-                Self::App(A::MutePreview) => ("Mute Preview", "Browser"),
-                Self::App(A::KeyboardShortcuts) => ("Keyboard Shortcuts…", "View"),
-                _ => unreachable!("command without a display name: {self:?}"),
-            },
-        };
-        Definition {
+        Some(Definition {
             command: self,
             id,
             label,
             group,
             scope,
-        }
+        })
     }
 }
 
-pub(super) fn commands() -> impl Iterator<Item = Definition> {
+fn listed() -> impl Iterator<Item = Command> {
     let menu_commands = MENUS
         .iter()
         .flat_map(|&(_, rows)| rows)
@@ -186,7 +197,18 @@ pub(super) fn commands() -> impl Iterator<Item = Definition> {
         .iter()
         .map(|&(action, _)| Command::App(action))
         .filter(|command| command.menu_row().is_none());
-    menu_commands.chain(remaining).map(Command::definition)
+    menu_commands.chain(remaining)
+}
+
+fn describe(
+    commands: impl Iterator<Item = Command>,
+    meta: fn(Command) -> Option<Meta>,
+) -> impl Iterator<Item = Definition> {
+    commands.filter_map(move |command| command.define(meta))
+}
+
+pub(super) fn commands() -> impl Iterator<Item = Definition> {
+    describe(listed(), Command::meta)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -411,4 +433,50 @@ pub(super) fn context_items(
         ));
     }
     rows.into_iter().unzip()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stable() -> impl Iterator<Item = Command> {
+        SHORTCUT_COMMANDS
+            .iter()
+            .map(|&(action, _)| Command::App(action))
+    }
+
+    fn without_play_stop(command: Command) -> Option<Meta> {
+        if command == Command::App(A::PlayStop) {
+            None
+        } else {
+            command.meta()
+        }
+    }
+
+    #[test]
+    fn every_stable_id_is_listed_with_its_metadata_or_skipped() {
+        let shown: Vec<Command> = commands().map(|found| found.command).collect();
+        for command in stable() {
+            assert_eq!(
+                shown.contains(&command),
+                command.definition().is_some(),
+                "{command:?}"
+            );
+        }
+        for found in commands() {
+            assert!(!found.id.is_empty() && !found.label.is_empty() && !found.group.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_command_without_metadata_is_skipped_and_the_rest_stay_listed() {
+        let missing = Command::App(A::PlayStop);
+        assert!(missing.define(without_play_stop).is_none());
+        let kept: Vec<Command> = describe(listed(), without_play_stop)
+            .map(|found| found.command)
+            .collect();
+        assert_eq!(kept.len(), listed().count() - 1);
+        assert!(!kept.contains(&missing));
+        assert!(kept.contains(&Command::App(A::StopOrHome)));
+    }
 }
