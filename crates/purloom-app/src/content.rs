@@ -82,6 +82,18 @@ impl Content {
         }
     }
 
+    fn settle_tool_change(&mut self, ui: &mut Ui, area: Rect, size: (u32, u32), now: f64) {
+        let pending = match self {
+            Self::Workbench(workbench) => workbench.tool_change_pending(),
+            Self::DeviceChain(_) => false,
+        };
+        if pending {
+            ui.begin_frame(size.0, size.1, now, &[]);
+            self.paint(ui, area, &[]);
+            let _ = ui.end_frame();
+        }
+    }
+
     pub fn frame(
         &mut self,
         ui: &mut Ui,
@@ -112,10 +124,12 @@ impl Content {
         let (last, earlier) = chunks
             .split_last()
             .map_or((&[][..], &[][..]), |(last, earlier)| (*last, earlier));
+        self.settle_tool_change(ui, area, size, now);
         for chunk in earlier {
             ui.begin_frame(size.0, size.1, now, chunk);
             self.paint(ui, area, chunk);
             let _ = ui.end_frame();
+            self.settle_tool_change(ui, area, size, now);
         }
         ui.begin_frame(size.0, size.1, now, last);
         let changed = self.paint(ui, area, last);

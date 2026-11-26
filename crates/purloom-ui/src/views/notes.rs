@@ -483,6 +483,10 @@ impl Ui {
         }
     }
 
+    pub fn notes_grid_or_lane_has_capture(&self) -> bool {
+        self.has_capture(GRID) || self.has_capture(STEMS)
+    }
+
     fn notes_backdrop(&mut self, f: &Frame) {
         let l = f.layout;
         fill(self, l.grid, SURFACE_RAISED);
