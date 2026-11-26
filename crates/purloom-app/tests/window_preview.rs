@@ -7,7 +7,7 @@ use std::fs;
 use std::thread;
 use std::time::Instant;
 
-use purloom_app::lifecycle::project_file;
+use purloom_app::lifecycle::{project_file, Choice};
 use purloom_app::studio::{PreviewState, Request, StudioEvent};
 use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
@@ -904,4 +904,40 @@ fn open_and_drop_cancel_the_drag_when_the_replacement_still_has_a_volume_row() {
         window.drag(slider, Point::new(slider.x - 20.0, slider.y));
         assert!(volume_db(&mut window) < retained, "{tag}");
     }
+}
+
+#[test]
+fn a_folder_drop_that_opens_the_save_question_keeps_the_rest_of_its_batch_from_importing() {
+    let mut target = volume_project("volume-ask-target");
+    save_project(&mut target);
+    let folder = target.wb().folder().to_path_buf();
+
+    let mut window = volume_project("volume-ask-source");
+    let late = window.temp.join("late-drop.wav");
+    let samples = vec![AMPLITUDE; 4_800];
+    let bytes = encode_wav(&samples, 1, RATE, OutputFormat::Pcm16, Dither::None).unwrap();
+    fs::write(&late, bytes).unwrap();
+    assert!(window.wb().studio().is_dirty());
+    let unsaved = Quiet::of(&mut window);
+    let assets = window.wb().project().assets().len();
+
+    window.frame(&[
+        Event::FilesDropped(vec![folder]),
+        Event::FilesHovered(vec![late.clone()]),
+        Event::FilesDropped(vec![late.clone()]),
+    ]);
+    assert_eq!(window.wb().dialog(), Dialog::Question);
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    window.settle();
+    assert_eq!(window.wb().dialog(), Dialog::Question);
+    assert_eq!(window.wb().studio().jobs().importing, 0);
+    unsaved.assert_unchanged(&mut window);
+    assert_eq!(window.wb().project().assets().len(), assets);
+
+    window.wb().answer(Choice::Cancel);
+    assert_eq!(window.wb().dialog(), Dialog::None);
+    window.frame(&[Event::FilesDropped(vec![late])]);
+    window.settle();
+    assert_eq!(window.wb().project().assets().len(), assets + 1);
+    assert!(window.wb().studio().is_dirty());
 }
