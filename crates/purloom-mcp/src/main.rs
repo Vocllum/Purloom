@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod bridge;
 mod evidence;
 #[cfg(test)]
 mod fixtures;
