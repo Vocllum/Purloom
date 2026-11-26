@@ -16,7 +16,7 @@ use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
 use crate::shell_events::{KeyInput, Translator};
-use crate::studio::Services;
+use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
 use crate::Keymap;
 
@@ -104,6 +104,31 @@ struct Shell {
 }
 
 impl Shell {
+    fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+        Self {
+            surface: None,
+            ui,
+            content,
+            translator: Translator::new(),
+            ime: ImeSync::default(),
+            events: Vec::new(),
+            image: Vec::new(),
+            image_size: (0, 0),
+            fill: 0,
+            buffer_size: (0, 0),
+            cursor: CursorIcon::Default,
+            title: String::new(),
+            dirty: true,
+            started: Instant::now(),
+            last_input: Instant::now(),
+            next_frame: Instant::now(),
+            frames_left: args.frames.unwrap_or(0),
+            drawn: 0,
+            exit_when_done: args.exit,
+            error: None,
+        }
+    }
+
     fn pull_input(&mut self) {
         let queued = self.events.len();
         self.translator.flush(&mut self.events);
@@ -111,6 +136,15 @@ impl Shell {
             self.last_input = Instant::now();
             self.dirty = true;
         }
+    }
+
+    fn poll_content(&mut self) -> Polled {
+        self.pull_input();
+        self.content.poll(self.started.elapsed().as_secs_f64())
+    }
+
+    fn close_content(&mut self) -> bool {
+        self.content.close_requested()
     }
 
     fn wants_frame(&self) -> bool {
@@ -240,7 +274,7 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::CloseRequested => {
-                if self.content.close_requested() {
+                if self.close_content() {
                     event_loop.exit();
                 }
                 self.dirty = true;
@@ -268,8 +302,7 @@ impl ApplicationHandler<UserEvent> for Shell {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.pull_input();
-        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        let polled = self.poll_content();
         if polled.exit {
             event_loop.exit();
             return;
@@ -328,28 +361,7 @@ pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, Shell
         workbench.set_keymap(keymap);
     }
     let event_loop = looped?;
-    let mut shell = Shell {
-        surface: None,
-        ui: Ui::new(TextSystem::with_system_fonts()),
-        content,
-        translator: Translator::new(),
-        ime: ImeSync::default(),
-        events: Vec::new(),
-        image: Vec::new(),
-        image_size: (0, 0),
-        fill: 0,
-        buffer_size: (0, 0),
-        cursor: CursorIcon::Default,
-        title: String::new(),
-        dirty: true,
-        started: Instant::now(),
-        last_input: Instant::now(),
-        next_frame: Instant::now(),
-        frames_left: args.frames.unwrap_or(0),
-        drawn: 0,
-        exit_when_done: args.exit,
-        error: None,
-    };
+    let mut shell = Shell::new(content, Ui::new(TextSystem::with_system_fonts()), args);
     event_loop.run_app(&mut shell).map_err(failure)?;
     shell.error.map_or(Ok(shell.drawn), Err)
 }
