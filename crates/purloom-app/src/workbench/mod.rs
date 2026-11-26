@@ -1547,6 +1547,7 @@ impl Workbench {
                 self.touched += 1;
                 self.after(applied);
             }
+            Menu::Tempo => self.focus_tempo(),
         }
     }
 

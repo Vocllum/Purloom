@@ -23,6 +23,7 @@ use window_rig::{note, path_in, primary, Window, SIZE};
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
 const DEVICE_MENU: WidgetId = WidgetId::new("shell.inspector").child(2).child(0);
 const CHANNELS_MENU: WidgetId = WidgetId::new("shell.inspector").child(3).child(0);
+const TEMPO: WidgetId = WidgetId::new("shell.transport").child(6);
 const NO_SCOPE: &str = "Select a track, clip, range or device to ask about.";
 const NO_SERVICE: &str = "No assistant is set up yet.";
 
@@ -226,6 +227,31 @@ fn suggestions_filter_and_run_the_existing_menu_actions() {
         .status_message()
         .unwrap()
         .contains("shortcuts.json"));
+}
+
+#[test]
+fn tempo_is_found_through_its_aliases_and_runs_by_focusing_the_bpm_field() {
+    let mut window = Window::new("command-bar-tempo");
+    search(&mut window, "bpm");
+    let scene = draw(&mut window, &[]);
+    label(
+        &scene,
+        "Open a project to use this command.",
+        TEXT_11,
+        TEXT_MUTED,
+    );
+    window.plain(Key::Enter);
+    assert_eq!(window.ui.focused(), Some(QUERY));
+    window.plain(Key::Escape);
+
+    window.create_project("Tempo");
+    for query in ["bpm", "tempo", "speed"] {
+        search(&mut window, query);
+        window.plain(Key::Enter);
+        assert_eq!(window.ui.focused(), Some(TEMPO), "{query}");
+        window.plain(Key::Escape);
+        assert_eq!(window.ui.focused(), None, "{query}");
+    }
 }
 
 #[test]

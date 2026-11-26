@@ -14,6 +14,7 @@ pub(super) enum Command {
     ToggleBrowser,
     ToggleInspector,
     RestartAudio,
+    Tempo,
 }
 
 struct Row {
@@ -102,6 +103,7 @@ pub(super) struct Definition {
     pub(super) label: &'static str,
     pub(super) group: &'static str,
     pub(super) scope: Scope,
+    pub(super) aliases: &'static [&'static str],
 }
 
 impl Command {
@@ -147,9 +149,17 @@ impl Command {
             Self::App(A::ResetPreviewVolume) => ("Reset Preview Volume", "Browser"),
             Self::App(A::MutePreview) => ("Mute Preview", "Browser"),
             Self::App(A::KeyboardShortcuts) => ("Keyboard Shortcuts…", "View"),
+            Self::Tempo => ("Tempo", "Transport"),
             _ => return None,
         };
         Some(meta)
+    }
+
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Tempo => &["bpm", "tempo", "speed"],
+            _ => &[],
+        }
     }
 
     pub(super) fn definition(self) -> Option<Definition> {
@@ -177,6 +187,7 @@ impl Command {
             Self::ToggleBrowser => ("toggle_browser", Scope::Window),
             Self::ToggleInspector => ("toggle_inspector", Scope::Window),
             Self::RestartAudio => ("restart_audio", Scope::Window),
+            Self::Tempo => ("tempo", Scope::Project),
         };
         Some(Definition {
             command: self,
@@ -184,6 +195,7 @@ impl Command {
             label,
             group,
             scope,
+            aliases: self.aliases(),
         })
     }
 }
@@ -209,6 +221,10 @@ fn describe(
 
 pub(super) fn commands() -> impl Iterator<Item = Definition> {
     describe(listed(), Command::meta)
+}
+
+pub(super) fn bar_commands() -> impl Iterator<Item = Definition> {
+    commands().chain(describe([Command::Tempo].into_iter(), Command::meta))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -257,7 +273,7 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
             studio.can(action) || toggles.notes_selected
         }
         Command::App(action) => studio.can(action),
-        Command::AddNoteClip => studio.is_open(),
+        Command::AddNoteClip | Command::Tempo => studio.is_open(),
         Command::RestartAudio => studio.can_restart_audio(),
         Command::Quit
         | Command::ToggleFollow
@@ -478,5 +494,17 @@ mod tests {
         assert_eq!(kept.len(), listed().count() - 1);
         assert!(!kept.contains(&missing));
         assert!(kept.contains(&Command::App(A::StopOrHome)));
+    }
+
+    #[test]
+    fn tempo_is_a_bar_only_command_without_a_stable_id() {
+        assert!(commands().all(|found| found.command != Command::Tempo));
+        let tempo = bar_commands()
+            .find(|found| found.command == Command::Tempo)
+            .unwrap();
+        assert_eq!(tempo.aliases, ["bpm", "tempo", "speed"]);
+        assert_eq!(tempo.command.shortcut(), None);
+        assert!(!SHORTCUT_COMMANDS.iter().any(|&(_, id)| id == tempo.id));
+        assert_eq!(bar_commands().count(), commands().count() + 1);
     }
 }

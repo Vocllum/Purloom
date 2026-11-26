@@ -139,9 +139,29 @@ fn match_rank(query: &str, name: &str) -> Option<u8> {
         .then_some(4)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Name,
+    Id,
+    Alias,
+}
+
+fn rank_of(query: &str, row: &menus::Definition) -> Option<(u8, Source)> {
+    let name = match_rank(query, &row.label.to_lowercase()).map(|rank| (rank, Source::Name));
+    let id = match_rank(query, &row.id.replace('_', " ")).map(|rank| (rank + 1, Source::Id));
+    let aliases = row
+        .aliases
+        .iter()
+        .filter_map(|alias| match_rank(query, alias).map(|rank| (rank + 1, Source::Alias)));
+    name.into_iter()
+        .chain(id)
+        .chain(aliases)
+        .min_by_key(|(rank, _)| *rank)
+}
+
 fn matches(query: &str, recent: &[Menu]) -> Vec<menus::Definition> {
     let query = query.trim().to_lowercase().replace('_', " ");
-    let mut rows: Vec<_> = menus::commands()
+    let mut rows: Vec<_> = menus::bar_commands()
         .filter_map(|mut row| {
             if query.is_empty() {
                 let rank = if let Some(index) =
@@ -158,9 +178,7 @@ fn matches(query: &str, recent: &[Menu]) -> Vec<menus::Definition> {
                 };
                 return Some((rank, row));
             }
-            let name = match_rank(&query, &row.label.to_lowercase());
-            let id = match_rank(&query, &row.id.replace('_', " ")).map(|rank| rank + 1);
-            let rank = name.into_iter().chain(id).min()?;
+            let (rank, _) = rank_of(&query, &row)?;
             Some((usize::from(rank), row))
         })
         .collect();
@@ -196,6 +214,11 @@ impl Workbench {
 
     pub(crate) fn take_command_bar_text_pair(&mut self) -> bool {
         self.command_bar.take_text_pair()
+    }
+
+    pub(super) fn focus_tempo(&mut self) {
+        self.command_bar.restore = Some(TEMPO);
+        self.touched += 1;
     }
 
     pub(crate) fn consume_command_bar_text(&mut self) {
@@ -421,6 +444,36 @@ impl Workbench {
             bar.mode = Some(Mode::Commands);
             bar.reset_selection();
             self.touched += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(query: &str, id: &str) -> Option<(u8, Source)> {
+        let row = menus::bar_commands().find(|row| row.id == id).unwrap();
+        rank_of(query, &row)
+    }
+
+    #[test]
+    fn display_name_stable_id_alias_and_subsequence_rank_apart() {
+        assert_eq!(source("undo", "undo"), Some((0, Source::Name)));
+        assert_eq!(source("toggle snap", "toggle_snap"), Some((1, Source::Id)));
+        assert_eq!(source("tempo", "tempo"), Some((0, Source::Name)));
+        assert_eq!(source("bpm", "tempo"), Some((1, Source::Alias)));
+        assert_eq!(source("speed", "tempo"), Some((1, Source::Alias)));
+        assert_eq!(source("tmp", "tempo"), Some((4, Source::Name)));
+        assert_eq!(source("bpm", "undo"), None);
+    }
+
+    #[test]
+    fn every_tempo_alias_puts_tempo_first() {
+        for query in ["bpm", "tempo", "speed"] {
+            let found = matches(query, &[]);
+            let first = found.first().map(|row| row.command);
+            assert_eq!(first, Some(Menu::Tempo), "{query}");
         }
     }
 }
