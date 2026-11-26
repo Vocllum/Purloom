@@ -1,7 +1,9 @@
+mod ask;
 mod audio;
 mod automation;
 mod browser;
 mod chooser;
+mod command_bar;
 mod context_selection;
 mod devices;
 mod dock;
@@ -50,6 +52,7 @@ pub use state::ViewState;
 pub use view::{arrangement_view, content_of, export_end, left_meter, WaveSource};
 
 use chooser::{start_directory, Chooser, Chosen, Outcome, Purpose};
+pub(crate) use command_bar::{opening_key_can_type, opening_pointer_event};
 use export::ExportDraft;
 use feedback::{Feedback, Report};
 use menus::{Command as Menu, Pick};
@@ -151,6 +154,7 @@ pub struct Workbench {
     studio: Studio,
     keymap: Keymap,
     reported_shortcut_notices: BTreeSet<String>,
+    command_bar: command_bar::CommandBar,
     content: f64,
     view: ViewState,
     cache: ColumnCache,
@@ -338,6 +342,7 @@ impl Workbench {
             studio,
             keymap: Keymap::default(),
             reported_shortcut_notices: BTreeSet::new(),
+            command_bar: command_bar::CommandBar::default(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
             shell: ShellState::default(),
@@ -400,12 +405,21 @@ impl Workbench {
     }
 
     pub fn set_keymap(&mut self, keymap: Keymap) {
-        for notice in keymap.notices() {
-            if self.reported_shortcut_notices.insert(notice.clone()) {
-                self.feedback.toast(notice, ToastKind::Info, self.now);
+        self.keymap = keymap;
+        for binding in self.keymap.displaced_defaults() {
+            let keys = binding.label(cfg!(target_os = "macos"));
+            let command = Menu::App(binding.action).definition().map_or_else(
+                || binding.action.shortcut_id().unwrap_or("this command"),
+                |found| found.label,
+            );
+            let message = format!(
+                "\"{keys}\" is used by your shortcuts file, so \"{command}\" has no default key."
+            );
+            if self.reported_shortcut_notices.insert(message.clone()) {
+                self.feedback.toast(&message, ToastKind::Info, self.now);
+                self.feedback.note(message, Tone::Info, self.now);
             }
         }
-        self.keymap = keymap;
         if let Some(menu) = &mut self.context {
             let mac = cfg!(target_os = "macos");
             for (item, pick) in menu.items.iter_mut().zip(&menu.picks) {
@@ -1008,6 +1022,7 @@ impl Workbench {
         }
         if seen.0 != self.seen.0 {
             self.drop_capture = true;
+            self.command_bar.invalidate();
             self.hovering = 0;
             self.lost_file_drop |= crate::shell_events::InputQueue::Backlog
                 .retain_after_replacement(&mut self.backlog);
@@ -1308,6 +1323,27 @@ impl Workbench {
     }
 
     fn run(&mut self, action: AppAction, width: f64) {
+        match action {
+            AppAction::OpenCommandBar => {
+                self.open_command_bar();
+                return;
+            }
+            AppAction::KeyboardShortcuts => {
+                let message = crate::editor::shortcut_path().map_or_else(
+                    || "The shortcuts.json configuration path is unavailable.".to_owned(),
+                    |path| {
+                        format!(
+                            "Keyboard shortcuts: {}",
+                            display_text(&path.to_string_lossy())
+                        )
+                    },
+                );
+                self.feedback.note(message, Tone::Info, self.now);
+                self.touched += 1;
+                return;
+            }
+            _ => {}
+        }
         if let Some(applied) = self
             .audio_keys(action)
             .or_else(|| self.note_keys(action, width))
@@ -1613,6 +1649,7 @@ impl Workbench {
                 self.touched += 1;
                 self.after(applied);
             }
+            Menu::Tempo => self.focus_tempo(),
         }
     }
 
@@ -1801,6 +1838,16 @@ impl Workbench {
     }
 
     fn browse(&mut self, action: purloom_ui::views::BrowserAction, width: f64) {
+        if let purloom_ui::views::BrowserAction::Ask {
+            query,
+            previous_focus,
+        } = action
+        {
+            if self.studio.is_open() && !query.is_empty() {
+                self.open_ask(ask::Ask::BrowserSearch { question: query }, previous_focus);
+            }
+            return;
+        }
         if action == purloom_ui::views::BrowserAction::SuiteFile {
             self.touched += 1;
             match self.single_selected_track() {
@@ -1944,7 +1991,7 @@ impl Workbench {
     }
 
     fn route_dock_focus(&mut self, ui: &Ui, events: &[Event]) {
-        if self.dialog() != Dialog::None || self.context.is_some() {
+        if self.dialog() != Dialog::None || self.context.is_some() || self.command_bar.is_open() {
             return;
         }
         for event in events {
@@ -1963,16 +2010,21 @@ impl Workbench {
     }
 
     fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
-        if self.dialog() != Dialog::None || self.context.is_some() {
+        if self.dialog() != Dialog::None || self.context.is_some() || self.command_bar.is_open() {
             return;
         }
         for (index, event) in events.iter().enumerate() {
             let blocked = !ui.keyboard_free_at(index);
             if let Some(action) = self.keymap.action_for_event(event, blocked) {
-                let usable = self.studio.is_open()
-                    || matches!(action, AppAction::NewProject | AppAction::OpenProject);
+                let usable = self.studio.is_open() || action.works_without_project();
                 if usable {
                     self.run(action, width);
+                    if action == AppAction::OpenCommandBar
+                        && self.command_bar.is_open()
+                        && opening_key_can_type(event)
+                    {
+                        self.command_bar.pair_text();
+                    }
                 }
             }
         }
@@ -2050,6 +2102,7 @@ impl Workbench {
 
     pub fn frame(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> FrameOutput {
         self.now = ui.now();
+        let modal = self.command_bar.begin_frame();
         let before = self.touched;
         self.studio.poll_waveforms();
         self.follow();
@@ -2102,7 +2155,9 @@ impl Workbench {
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
         let shown_clip = dock_clip.filter(|_| notes.is_some());
-        self.route_dock_focus(ui, events);
+        if !modal {
+            self.route_dock_focus(ui, events);
+        }
         self.notes_have_capture = shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
         let mut button_tool = None;
         for action in output.actions {
@@ -2124,9 +2179,15 @@ impl Workbench {
         } else if let Some(tool) = button_tool {
             self.perform(AppAction::SetNotesTool(tool), self.context(width));
         }
-        self.drops(events);
+        if modal {
+            self.command_bar_pass(ui, layout.transport.bottom(), events, width);
+        } else {
+            self.drops(events);
+        }
         self.overlay_pass(ui, layout, width);
-        self.route_keys(ui, events, width);
+        if !modal {
+            self.route_keys(ui, events, width);
+        }
         self.pump();
         if finishing_tool_change {
             if let Some(tool) = self.pending_note_tool.take() {
@@ -2176,6 +2237,19 @@ impl Workbench {
         }
     }
 
+    fn command_toggles(&self) -> menus::Toggles {
+        menus::Toggles {
+            adaptive_grid: self.view.grid.adaptive,
+            snap: self.studio.editor().snap.enabled,
+            follow: self.follow,
+            looping: self.studio.editor().loop_enabled(),
+            browser: self.browser.open,
+            inspector: self.inspector_open,
+            notes_selected: !self.note_clips.is_clear(),
+            notes_tools: self.focus_dock && self.dock_is_notes(),
+        }
+    }
+
     fn paint(
         &mut self,
         ui: &mut Ui,
@@ -2193,15 +2267,7 @@ impl Workbench {
             }
             _ => String::new(),
         };
-        let toggles = menus::Toggles {
-            adaptive_grid: self.view.grid.adaptive,
-            snap: self.studio.editor().snap.enabled,
-            follow: self.follow,
-            looping: self.studio.editor().loop_enabled(),
-            browser: self.browser.open,
-            inspector: self.inspector_open,
-            notes_selected: !self.note_clips.is_clear(),
-        };
+        let toggles = self.command_toggles();
         let menus = menus::build(&self.studio, &self.keymap, toggles, mac);
         let project_name = if open {
             folder_name(self.studio.folder().unwrap_or(Path::new("")))
@@ -2470,9 +2536,16 @@ impl Workbench {
                     .map(|(text, tone)| AudioChip { text, tone: *tone }),
             },
         };
-        let covered =
-            !self.overlays.is_empty() || self.context.is_some() || self.shell.strip.open.is_some();
+        let covered = !self.overlays.is_empty()
+            || self.context.is_some()
+            || self.shell.strip.open.is_some()
+            || self.command_bar.is_open();
         ui.gate_wheel(!covered);
+        self.shell.browser.ask = Some(if open {
+            purloom_ui::views::BrowserAsk::NotConfigured
+        } else {
+            purloom_ui::views::BrowserAsk::NoProject
+        });
         let output = ui.shell(area, &view, &mut self.shell, &mut self.view.state);
         self.shown_chip.clone_from(&audio);
         if let Some(arranged) = &output.arrangement {
@@ -2775,6 +2848,7 @@ impl Workbench {
                 Some(Pick::DeleteTracks) => self.delete_menu_tracks(width),
                 Some(Pick::Slot(slot)) => self.slot_pick(*slot),
                 Some(Pick::ReplaceDevice(request)) => self.replace_device(request, layout),
+                Some(Pick::Ask(target)) => self.open_ask(ask::Ask::ContextTarget(*target), None),
                 Some(Pick::NoteClipAt { track, tick }) => {
                     let row = track.and_then(|row| self.studio.project().tracks().get(row));
                     let track = row.map(|found| found.id);

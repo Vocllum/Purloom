@@ -4,10 +4,20 @@ use purloom_ui::{frame_chunks, Event, Ui};
 
 use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
-use crate::workbench::{locate, Workbench, WorkbenchError};
+use crate::workbench::{
+    locate, opening_key_can_type, opening_pointer_event, Workbench, WorkbenchError,
+};
 use crate::{apply_chain_action, sample_chain};
 
 const MAX_CHUNKS: usize = 16;
+const ENTIRE_BATCH: usize = usize::MAX;
+
+#[derive(Default)]
+struct FrameInput {
+    stale_ime: bool,
+    guarded: usize,
+    routed: usize,
+}
 
 pub enum Content {
     DeviceChain(Box<DeviceChainView>),
@@ -82,15 +92,63 @@ impl Content {
         }
     }
 
-    fn settle_tool_change(&mut self, ui: &mut Ui, area: Rect, size: (u32, u32), now: f64) {
+    fn command_bar_key(&self, event: &Event) -> bool {
+        matches!(self, Self::Workbench(workbench) if workbench.is_command_bar_shortcut(event))
+    }
+
+    fn paint_frame(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        size: (u32, u32),
+        now: f64,
+        events: &[Event],
+        input: &mut FrameInput,
+    ) -> (Scene, bool) {
+        let mut open = false;
+        if let Self::Workbench(workbench) = self {
+            if let Some(opening) = workbench.prepare_input_frame(ui, area) {
+                input.stale_ime = true;
+                input.guarded = if opening { ENTIRE_BATCH } else { 0 };
+            }
+            open = workbench.command_bar_open();
+        }
+        let first = input.routed;
+        input.routed += events.len();
+        let filtered;
+        let events: &[Event] = if input.stale_ime || (open && first < input.guarded) {
+            filtered = events
+                .iter()
+                .enumerate()
+                .filter(|(index, event)| {
+                    !(input.stale_ime && matches!(event, Event::Ime(_)))
+                        && !(open && first + index < input.guarded && opening_pointer_event(event))
+                })
+                .map(|(_, event)| event.clone())
+                .collect::<Vec<_>>();
+            &filtered
+        } else {
+            events
+        };
+        ui.begin_frame(size.0, size.1, now, events);
+        let changed = self.paint(ui, area, events);
+        (ui.end_frame(), changed)
+    }
+
+    fn settle_tool_change(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        size: (u32, u32),
+        now: f64,
+        input: &mut FrameInput,
+    ) {
         let pending = match self {
             Self::Workbench(workbench) => workbench.tool_change_pending(),
             Self::DeviceChain(_) => false,
         };
         if pending {
-            ui.begin_frame(size.0, size.1, now, &[]);
-            self.paint(ui, area, &[]);
-            let _ = ui.end_frame();
+            let _ = self.paint_frame(ui, area, size, now, &[], input);
         }
     }
 
@@ -104,14 +162,16 @@ impl Content {
     ) -> Scene {
         ui.set_scale(scale);
         let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        let queued = match self {
+        let (queued, guarded) = match self {
             Self::Workbench(workbench) => {
                 if workbench.take_drop_capture() {
                     ui.cancel_capture();
                 }
-                workbench.take_backlog()
+                let queued = workbench.take_backlog();
+                let guarded = workbench.take_backlog_guard().min(queued.len());
+                (queued, guarded)
             }
-            Self::DeviceChain(_) => Vec::new(),
+            Self::DeviceChain(_) => (Vec::new(), 0),
         };
         let all: Vec<Event> = queued.into_iter().chain(events.iter().cloned()).collect();
         let (chunks, rest) = match self {
@@ -121,24 +181,59 @@ impl Content {
         if let Self::Workbench(workbench) = self {
             workbench.keep_backlog(rest.to_vec());
         }
-        let (last, earlier) = chunks
-            .split_last()
-            .map_or((&[][..], &[][..]), |(last, earlier)| (*last, earlier));
-        self.settle_tool_change(ui, area, size, now);
-        for chunk in earlier {
-            ui.begin_frame(size.0, size.1, now, chunk);
-            self.paint(ui, area, chunk);
-            let _ = ui.end_frame();
-            self.settle_tool_change(ui, area, size, now);
+        let mut input = FrameInput {
+            guarded,
+            ..FrameInput::default()
+        };
+        let mut paired_text = false;
+        let mut frame = None;
+        for mut chunk in chunks {
+            if std::mem::take(&mut paired_text) && matches!(chunk.first(), Some(Event::Text(_))) {
+                chunk = &chunk[1..];
+                input.routed += 1;
+            }
+            self.settle_tool_change(ui, area, size, now, &mut input);
+            if let Some((key, prefix)) = chunk
+                .split_last()
+                .filter(|(key, _)| self.command_bar_key(key))
+            {
+                let closing =
+                    matches!(self, Self::Workbench(workbench) if workbench.command_bar_closing());
+                if !prefix.is_empty() || closing {
+                    let _ = self.paint_frame(ui, area, size, now, prefix, &mut input);
+                    chunk = std::slice::from_ref(key);
+                }
+                if self.command_bar_key(key) {
+                    self.settle_tool_change(ui, area, size, now, &mut input);
+                    if let Self::Workbench(workbench) = self {
+                        workbench.open_command_bar();
+                    }
+                    paired_text = opening_key_can_type(key);
+                    frame = None;
+                    input.routed += 1;
+                    continue;
+                }
+            }
+            frame = Some(self.paint_frame(ui, area, size, now, chunk, &mut input));
+            if let Self::Workbench(workbench) = self {
+                paired_text = workbench.take_command_bar_text_pair();
+            }
         }
-        ui.begin_frame(size.0, size.1, now, last);
-        let changed = self.paint(ui, area, last);
-        let drawn = ui.end_frame();
-        if !changed {
-            return drawn;
+        if paired_text {
+            if let Self::Workbench(workbench) = self {
+                workbench.consume_command_bar_text();
+            }
         }
-        ui.begin_frame(size.0, size.1, now, &[]);
-        self.paint(ui, area, &[]);
-        ui.end_frame()
+        let (drawn, changed) =
+            frame.unwrap_or_else(|| self.paint_frame(ui, area, size, now, &[], &mut input));
+        let scene = if changed {
+            self.paint_frame(ui, area, size, now, &[], &mut input).0
+        } else {
+            drawn
+        };
+        if let Self::Workbench(workbench) = self {
+            workbench.guard_backlog(input.guarded.saturating_sub(input.routed));
+        }
+        scene
     }
 }

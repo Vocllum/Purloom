@@ -1,8 +1,8 @@
-use purloom_ui::views::{ContextTarget, MenuTitle};
+use purloom_ui::views::{ContextTarget, MenuTitle, NotesTool};
 use purloom_ui::MenuItem;
 
-use crate::editor::{AppAction as A, Keymap};
-use crate::studio::Studio;
+use crate::editor::{AppAction as A, Keymap, SHORTCUT_COMMANDS};
+use crate::studio::{RecordingActivity, Studio};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
@@ -14,6 +14,7 @@ pub(super) enum Command {
     ToggleBrowser,
     ToggleInspector,
     RestartAudio,
+    Tempo,
 }
 
 struct Row {
@@ -64,7 +65,8 @@ const ADD: [Row; 2] = [
     row("Note clip", Command::AddNoteClip, false),
 ];
 
-const VIEW: [Row; 12] = [
+const VIEW: [Row; 13] = [
+    row("Command Bar…", Command::App(A::OpenCommandBar), true),
     row("Zoom in", Command::App(A::ZoomIn), false),
     row("Zoom out", Command::App(A::ZoomOut), false),
     row("Zoom to fit", Command::App(A::ZoomFit), true),
@@ -86,6 +88,148 @@ const MENUS: [(&str, &[Row]); 4] = [
     ("View", &VIEW),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope {
+    Window,
+    Project,
+}
+
+type Meta = (&'static str, &'static str);
+
+#[derive(Clone, Copy)]
+pub(super) struct Definition {
+    pub(super) command: Command,
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) group: &'static str,
+    pub(super) scope: Scope,
+    pub(super) aliases: &'static [&'static str],
+}
+
+impl Command {
+    pub(super) fn shortcut(self) -> Option<A> {
+        match self {
+            Self::App(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    fn menu_row(self) -> Option<(&'static str, &'static Row)> {
+        MENUS.iter().find_map(|&(group, rows)| {
+            rows.iter()
+                .find(|row| row.command == self)
+                .map(|row| (group, row))
+        })
+    }
+
+    fn meta(self) -> Option<Meta> {
+        if let Some((group, row)) = self.menu_row() {
+            return Some((row.label, group));
+        }
+        let meta = match self {
+            Self::App(A::Escape) => ("Clear selection or cancel edit", "Edit"),
+            Self::App(A::SelectClipPrev { extend: false }) => ("Select previous clip", "Edit"),
+            Self::App(A::SelectClipPrev { extend: true }) => {
+                ("Extend selection to previous clip", "Edit")
+            }
+            Self::App(A::SelectClipNext { extend: false }) => ("Select next clip", "Edit"),
+            Self::App(A::SelectClipNext { extend: true }) => {
+                ("Extend selection to next clip", "Edit")
+            }
+            Self::App(A::SelectTrackAbove) => ("Select track above", "Edit"),
+            Self::App(A::SelectTrackBelow) => ("Select track below", "Edit"),
+            Self::App(A::NudgeLeft { fine: false }) => ("Nudge left", "Edit"),
+            Self::App(A::NudgeLeft { fine: true }) => ("Nudge left (fine)", "Edit"),
+            Self::App(A::NudgeRight { fine: false }) => ("Nudge right", "Edit"),
+            Self::App(A::NudgeRight { fine: true }) => ("Nudge right (fine)", "Edit"),
+            Self::App(A::PlayStop) => ("Play / Stop", "Transport"),
+            Self::App(A::StopOrHome) => ("Stop or return to start", "Transport"),
+            Self::App(A::PreviewVolumeUp) => ("Preview Volume Up", "Browser"),
+            Self::App(A::PreviewVolumeDown) => ("Preview Volume Down", "Browser"),
+            Self::App(A::ResetPreviewVolume) => ("Reset Preview Volume", "Browser"),
+            Self::App(A::MutePreview) => ("Mute Preview", "Browser"),
+            Self::App(A::SetNotesTool(NotesTool::Select)) => ("Tool: Select", "Piano Roll"),
+            Self::App(A::SetNotesTool(NotesTool::Draw)) => ("Tool: Draw", "Piano Roll"),
+            Self::App(A::SetNotesTool(NotesTool::Erase)) => ("Tool: Erase", "Piano Roll"),
+            Self::App(A::KeyboardShortcuts) => ("Keyboard Shortcuts…", "View"),
+            Self::Tempo => ("Tempo", "Transport"),
+            _ => return None,
+        };
+        Some(meta)
+    }
+
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Tempo => &["bpm", "tempo", "speed"],
+            _ => &[],
+        }
+    }
+
+    pub(super) fn definition(self) -> Option<Definition> {
+        self.define(Self::meta)
+    }
+
+    fn define(self, meta: fn(Self) -> Option<Meta>) -> Option<Definition> {
+        let (label, group) = meta(self)?;
+        let (id, scope) = match self {
+            Self::App(action) => {
+                let window = action.works_without_project()
+                    || action.view_level()
+                    || action.preview_volume().is_some();
+                let scope = if window {
+                    Scope::Window
+                } else {
+                    Scope::Project
+                };
+                (action.shortcut_id()?, scope)
+            }
+            Self::AddProjectMedia => ("add_project_media", Scope::Project),
+            Self::AddNoteClip => ("add_note_clip", Scope::Project),
+            Self::Quit => ("quit", Scope::Window),
+            Self::ToggleFollow => ("toggle_follow", Scope::Window),
+            Self::ToggleBrowser => ("toggle_browser", Scope::Window),
+            Self::ToggleInspector => ("toggle_inspector", Scope::Window),
+            Self::RestartAudio => ("restart_audio", Scope::Window),
+            Self::Tempo => ("tempo", Scope::Project),
+        };
+        Some(Definition {
+            command: self,
+            id,
+            label,
+            group,
+            scope,
+            aliases: self.aliases(),
+        })
+    }
+}
+
+fn listed() -> impl Iterator<Item = Command> {
+    let menu_commands = MENUS
+        .iter()
+        .flat_map(|&(_, rows)| rows)
+        .map(|row| row.command);
+    let remaining = SHORTCUT_COMMANDS
+        .iter()
+        .map(|&(action, _)| Command::App(action))
+        .filter(|command| command.menu_row().is_none());
+    menu_commands.chain(remaining)
+}
+
+fn describe(
+    commands: impl Iterator<Item = Command>,
+    meta: fn(Command) -> Option<Meta>,
+) -> impl Iterator<Item = Definition> {
+    commands.filter_map(move |command| command.define(meta))
+}
+
+pub(super) fn commands() -> impl Iterator<Item = Definition> {
+    describe(listed(), Command::meta)
+}
+
+pub(super) fn bar_commands() -> impl Iterator<Item = Definition> {
+    commands().chain(describe([Command::Tempo].into_iter(), Command::meta))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Toggles {
     pub adaptive_grid: bool,
@@ -95,6 +239,7 @@ pub(super) struct Toggles {
     pub browser: bool,
     pub inspector: bool,
     pub notes_selected: bool,
+    pub notes_tools: bool,
 }
 
 pub(super) fn shortcut_text(keys: &Keymap, action: A, mac: bool) -> Option<String> {
@@ -127,16 +272,62 @@ pub(super) fn project_media_blocked(studio: &Studio) -> Option<&'static str> {
 fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
     match command {
         Command::AddProjectMedia => project_media_blocked(studio).is_none(),
+        Command::App(A::OpenCommandBar | A::KeyboardShortcuts) => true,
         Command::App(action @ (A::DeleteSelection | A::DuplicateSelection)) => {
             studio.can(action) || toggles.notes_selected
         }
+        Command::App(A::SetNotesTool(_)) => toggles.notes_tools,
         Command::App(action) => studio.can(action),
-        Command::AddNoteClip => studio.is_open(),
+        Command::AddNoteClip | Command::Tempo => studio.is_open(),
         Command::RestartAudio => studio.can_restart_audio(),
         Command::Quit
         | Command::ToggleFollow
         | Command::ToggleBrowser
         | Command::ToggleInspector => true,
+    }
+}
+
+impl Definition {
+    pub(super) fn disabled_reason(self, studio: &Studio, toggles: Toggles) -> Option<&'static str> {
+        if enabled(studio, self.command, toggles) {
+            return None;
+        }
+        if self.command == Command::AddProjectMedia {
+            return project_media_blocked(studio);
+        }
+        if self.scope == Scope::Project && !studio.is_open() {
+            return Some("Open a project to use this command.");
+        }
+        if matches!(self.command, Command::App(A::SetNotesTool(_))) {
+            return Some("Focus the piano roll to use this command.");
+        }
+        if matches!(studio.recording_activity(), RecordingActivity::Active(_)) {
+            return Some("Stop recording to use this command.");
+        }
+        let jobs = studio.jobs();
+        if jobs.opening || jobs.saving || jobs.asking {
+            return Some("Another project operation is in progress.");
+        }
+        let selection = studio.editor().selection();
+        let reason = match self.command {
+            Command::App(A::Undo) if studio.history().undo_len() == 0 => "Nothing to undo.",
+            Command::App(A::Redo) if studio.history().redo_len() == 0 => "Nothing to redo.",
+            Command::App(A::PlayStop | A::StopOrHome) => "Audio is not running.",
+            Command::App(A::ExportAudio) if jobs.export.is_some() => "An export is in progress.",
+            Command::App(
+                A::DeleteSelection
+                | A::DuplicateSelection
+                | A::NudgeLeft { .. }
+                | A::NudgeRight { .. },
+            ) if selection.clips.is_empty()
+                && selection.tracks.is_empty()
+                && !toggles.notes_selected =>
+            {
+                "Select something to edit first."
+            }
+            _ => "Not available right now.",
+        };
+        Some(reason)
     }
 }
 
@@ -149,10 +340,10 @@ pub(super) fn build(studio: &Studio, keys: &Keymap, toggles: Toggles, mac: bool)
                 .iter()
                 .map(|row| MenuItem {
                     label: row.label.to_owned(),
-                    shortcut: match row.command {
-                        Command::App(action) => shortcut_text(keys, action, mac),
-                        _ => None,
-                    },
+                    shortcut: row
+                        .command
+                        .shortcut()
+                        .and_then(|action| shortcut_text(keys, action, mac)),
                     enabled: enabled(studio, row.command, toggles),
                     checked: checked(row.command, toggles),
                     separator_after: row.rule,
@@ -180,6 +371,7 @@ pub(super) enum Pick {
     NoteClipAt { track: Option<usize>, tick: i64 },
     Slot(super::launcher::SlotPick),
     ReplaceDevice(super::devices::Replacement),
+    Ask(Option<super::ask::Target>),
 }
 
 impl Pick {
@@ -222,7 +414,7 @@ pub(super) fn context_items(
         let shown = item(label, true, shortcut_text(keys, action, mac), rule);
         (shown, Pick::Command(Command::App(action)))
     };
-    let rows = match target {
+    let mut rows = match target {
         ContextTarget::Clip(_) if note_clip => vec![
             own("Duplicate", A::DuplicateSelection, false),
             own("Delete", A::DeleteSelection, false),
@@ -258,5 +450,69 @@ pub(super) fn context_items(
             action("Import audio\u{2026}", A::ImportAudio, false),
         ],
     };
+    if matches!(target, ContextTarget::Track(_) | ContextTarget::Clip(_)) {
+        rows.push((
+            item("Ask Assistant…", true, None, false),
+            Pick::Ask(super::ask::Target::context(studio.project(), target)),
+        ));
+    }
     rows.into_iter().unzip()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stable() -> impl Iterator<Item = Command> {
+        SHORTCUT_COMMANDS
+            .iter()
+            .map(|&(action, _)| Command::App(action))
+    }
+
+    fn without_play_stop(command: Command) -> Option<Meta> {
+        if command == Command::App(A::PlayStop) {
+            None
+        } else {
+            command.meta()
+        }
+    }
+
+    #[test]
+    fn every_stable_id_is_listed_with_its_metadata_or_skipped() {
+        let shown: Vec<Command> = commands().map(|found| found.command).collect();
+        for command in stable() {
+            assert_eq!(
+                shown.contains(&command),
+                command.definition().is_some(),
+                "{command:?}"
+            );
+        }
+        for found in commands() {
+            assert!(!found.id.is_empty() && !found.label.is_empty() && !found.group.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_command_without_metadata_is_skipped_and_the_rest_stay_listed() {
+        let missing = Command::App(A::PlayStop);
+        assert!(missing.define(without_play_stop).is_none());
+        let kept: Vec<Command> = describe(listed(), without_play_stop)
+            .map(|found| found.command)
+            .collect();
+        assert_eq!(kept.len(), listed().count() - 1);
+        assert!(!kept.contains(&missing));
+        assert!(kept.contains(&Command::App(A::StopOrHome)));
+    }
+
+    #[test]
+    fn tempo_is_a_bar_only_command_without_a_stable_id() {
+        assert!(commands().all(|found| found.command != Command::Tempo));
+        let tempo = bar_commands()
+            .find(|found| found.command == Command::Tempo)
+            .unwrap();
+        assert_eq!(tempo.aliases, ["bpm", "tempo", "speed"]);
+        assert_eq!(tempo.command.shortcut(), None);
+        assert!(!SHORTCUT_COMMANDS.iter().any(|&(_, id)| id == tempo.id));
+        assert_eq!(bar_commands().count(), commands().count() + 1);
+    }
 }

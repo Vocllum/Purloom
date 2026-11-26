@@ -52,6 +52,7 @@ fn expected(key: Key, m: Modifiers, mac: bool) -> Option<A> {
         (Key::N, true, false) if !shift => Some(A::NewProject),
         (Key::O, true, false) if !shift => Some(A::OpenProject),
         (Key::S, true, false) if !shift => Some(A::SaveProject),
+        (Key::K, true, false) if !shift => Some(A::OpenCommandBar),
         (Key::Escape, false, false) if !shift => Some(A::Escape),
         (Key::Delete | Key::Backspace, false, false) if !shift => Some(A::DeleteSelection),
         (Key::Left, false, false) => Some(A::SelectClipPrev { extend: shift }),
@@ -96,7 +97,7 @@ fn every_key_with_every_modifier_set_resolves_as_the_spec_says_on_both_platforms
             }
         }
     }
-    assert_eq!(resolved, 38 + 37);
+    assert_eq!(resolved, 39 + 38);
 }
 
 #[test]
@@ -111,10 +112,14 @@ fn no_two_rows_share_a_chord() {
 }
 
 #[test]
-fn text_focus_swallows_every_key_and_only_presses_and_listed_repeats_resolve() {
+fn only_the_open_command_bar_chord_works_with_text_focus_and_repeat_rules_still_apply() {
     for mac in [false, true] {
         for key in keys() {
-            assert!((0..16).all(|bits| resolve_for(mac, key, held(bits), true).is_none()));
+            for bits in 0..16 {
+                let expected =
+                    expected(key, held(bits), mac).filter(|action| *action == A::OpenCommandBar);
+                assert_eq!(resolve_for(mac, key, held(bits), true), expected);
+            }
         }
     }
     let plain = Modifiers::default();
@@ -166,6 +171,7 @@ fn text_focus_swallows_every_key_and_only_presses_and_listed_repeats_resolve() {
             (Key::Digit1, plain),
             (Key::Digit2, plain),
             (Key::Digit3, plain),
+            (Key::K, primary),
         ],
     ]
     .concat();
@@ -176,7 +182,11 @@ fn text_focus_swallows_every_key_and_only_presses_and_listed_repeats_resolve() {
             press(*key, *m, true, true),
         );
         assert_eq!(key_actions(&text, false).next(), action);
-        assert!(action.is_some() && key_actions(&text, true).next().is_none());
+        assert!(action.is_some());
+        assert_eq!(
+            key_actions(&text, true).next(),
+            action.filter(|action| *action == A::OpenCommandBar)
+        );
         assert_eq!(key_actions(&release, false).count(), 0);
         let again = key_actions(&held_down, false).next().is_some();
         assert_eq!(again, repeating.contains(chord), "{key:?}");

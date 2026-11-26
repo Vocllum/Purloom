@@ -43,9 +43,22 @@ pub enum AppAction {
     ResetPreviewVolume,
     MutePreview,
     SetNotesTool(NotesTool),
+    OpenCommandBar,
+    KeyboardShortcuts,
 }
 
 impl AppAction {
+    pub(crate) fn works_without_project(self) -> bool {
+        matches!(
+            self,
+            Self::NewProject | Self::OpenProject | Self::OpenCommandBar | Self::KeyboardShortcuts
+        )
+    }
+
+    pub(crate) fn works_while_typing(self) -> bool {
+        self == Self::OpenCommandBar
+    }
+
     pub(crate) fn view_level(self) -> bool {
         matches!(
             self,
@@ -181,6 +194,8 @@ impl Editor {
             | AppAction::ResetPreviewVolume
             | AppAction::MutePreview
             | AppAction::SetNotesTool(_)
+            | AppAction::OpenCommandBar
+            | AppAction::KeyboardShortcuts
             | AppAction::ZoomIn
             | AppAction::ZoomOut
             | AppAction::ZoomFit

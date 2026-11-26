@@ -25,9 +25,11 @@ use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY,
 };
-use purloom_ui::{Event, ImeEvent, Key, Modifiers};
+use purloom_ui::{Event, ImeEvent, Key, Modifiers, WidgetId};
 use studio_e2e_support::device::Devices;
 use window_rig::{primary, Window, SIZE, WATCHDOG};
+
+const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
 
 fn open_replacement(window: &mut Window, folder: &Path) {
     let old = window.wb().studio().generation();
@@ -59,14 +61,18 @@ fn finish_replacement(window: &mut Window, folder: &Path, old: Generation) {
     assert_eq!(window.wb().folder(), folder);
 }
 
-fn after_chunk_budget(events: impl IntoIterator<Item = Event>) -> Vec<Event> {
+fn boundary_keys(count: usize) -> Vec<Event> {
     let boundary = Event::Key {
         key: Key::Other(0),
         pressed: true,
         repeat: false,
         modifiers: Modifiers::default(),
     };
-    std::iter::repeat_n(boundary, 16).chain(events).collect()
+    vec![boundary; count]
+}
+
+fn after_chunk_budget(events: impl IntoIterator<Item = Event>) -> Vec<Event> {
+    boundary_keys(16).into_iter().chain(events).collect()
 }
 
 fn browser_query(window: &mut Window) -> Rect {
@@ -613,4 +619,163 @@ fn a_lost_drop_note_stays_visible_when_the_replacement_warns_about_missing_media
         assert_eq!(window.wb().status_message(), None);
         assert_eq!(window.wb().toast_count(), 0);
     }
+}
+
+fn key_down(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn click_at(at: Point) -> [Event; 3] {
+    [
+        Event::PointerMoved(at),
+        press(at),
+        Event::PointerReleased { at },
+    ]
+}
+
+#[test]
+fn a_click_after_the_bar_closes_inside_one_batch_reaches_the_window() {
+    let mut window = Window::new("bar-closes-inside-batch");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    let mut batch = vec![
+        key_down(Key::K, primary()),
+        key_down(Key::Escape, Modifiers::default()),
+    ];
+    batch.extend(click_at(snap));
+    window.frame(&batch);
+    assert_eq!(snap_enabled(&mut window), !before);
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), before);
+}
+
+#[test]
+fn a_click_beyond_the_chunk_budget_survives_a_bar_that_closed_inside_the_batch() {
+    let mut window = Window::new("bar-closes-before-budget");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    let mut batch = vec![
+        key_down(Key::K, primary()),
+        key_down(Key::Escape, Modifiers::default()),
+    ];
+    batch.extend(boundary_keys(14));
+    batch.extend(click_at(snap));
+    window.frame(&batch);
+    assert_eq!(snap_enabled(&mut window), before);
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), !before);
+}
+
+#[test]
+fn a_click_in_the_batch_that_opens_the_bar_never_reaches_the_window_below() {
+    let mut window = Window::new("bar-stays-open");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    for queued in [0, 15] {
+        let mut batch = vec![key_down(Key::K, primary())];
+        batch.extend(boundary_keys(queued));
+        batch.extend(click_at(snap));
+        window.frame(&batch);
+        window.frame(&[]);
+        assert_eq!(snap_enabled(&mut window), before, "{queued} boundary keys");
+        assert_eq!(window.ui.focused(), Some(QUERY), "{queued} boundary keys");
+        window.plain(Key::Escape);
+    }
+}
+
+fn escape() -> Event {
+    key_down(Key::Escape, Modifiers::default())
+}
+
+fn opening_batch(rest: impl IntoIterator<Item = Event>) -> Vec<Event> {
+    let mut batch = vec![key_down(Key::K, primary())];
+    batch.extend(boundary_keys(15));
+    batch.extend(rest);
+    batch
+}
+
+#[test]
+fn an_escape_and_a_click_behind_the_chunk_budget_replay_in_order() {
+    let mut window = Window::new("bar-escape-behind-budget");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    window.frame(&opening_batch([escape()].into_iter().chain(click_at(snap))));
+    assert_eq!(snap_enabled(&mut window), before);
+    assert_eq!(window.ui.focused(), Some(QUERY));
+
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), !before);
+    assert_ne!(window.ui.focused(), Some(QUERY));
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), !before);
+}
+
+#[test]
+fn clicks_before_and_after_an_escape_replay_in_order_across_several_budgets() {
+    let mut window = Window::new("bar-escape-across-budgets");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    let mut batch = opening_batch(click_at(snap));
+    batch.extend(boundary_keys(15));
+    batch.push(escape());
+    batch.extend(click_at(snap));
+    window.frame(&batch);
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), before);
+    assert_eq!(window.ui.focused(), Some(QUERY));
+
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), !before);
+    assert_ne!(window.ui.focused(), Some(QUERY));
+    window.frame(&[]);
+    assert_eq!(snap_enabled(&mut window), !before);
+}
+
+#[test]
+fn only_the_click_after_an_escape_in_the_same_chunk_budget_reaches_the_window() {
+    let mut window = Window::new("bar-escape-inside-budget");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+
+    let mut batch = vec![key_down(Key::K, primary())];
+    batch.extend(click_at(snap));
+    batch.push(escape());
+    batch.extend(click_at(snap));
+    window.frame(&batch);
+    assert_eq!(snap_enabled(&mut window), !before);
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), before);
+}
+
+#[test]
+fn a_new_click_after_the_opening_batch_is_not_held_back_with_the_old_backlog() {
+    let mut window = Window::new("bar-fresh-click-after-backlog");
+    window.create_project("A");
+    let snap = snap_center(&mut window);
+    let before = snap_enabled(&mut window);
+    let elsewhere = Point::new(20.0, SIZE.1 as f32 - 20.0);
+
+    window.frame(&opening_batch(click_at(snap)));
+    assert_eq!(window.ui.focused(), Some(QUERY));
+    window.frame(&click_at(elsewhere));
+    assert_eq!(snap_enabled(&mut window), before);
+    assert_ne!(window.ui.focused(), Some(QUERY));
+    window.click(snap);
+    assert_eq!(snap_enabled(&mut window), !before);
 }

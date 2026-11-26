@@ -69,6 +69,27 @@ fn factory_entry(def: &SuiteDef) -> BrowserEntry {
 }
 
 impl Studio {
+    pub(crate) fn ask_factory_catalogue() -> (&'static str, &'static str) {
+        static CATALOGUE: OnceLock<(String, String)> = OnceLock::new();
+        let (devices, presets) = CATALOGUE.get_or_init(|| {
+            let devices = suites()
+                .iter()
+                .map(|def| display_text(&def.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let presets = suites()
+                .iter()
+                .flat_map(|def| &def.suite.0.presets)
+                .map(|preset| display_text(&preset.name))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ");
+            (devices, presets)
+        });
+        (devices, presets)
+    }
+
     pub fn browser_entries(&self, query: &str) -> Vec<BrowserEntry> {
         self.browser_entries_page(query, 0, 256)
     }

@@ -61,6 +61,8 @@ pub const SHORTCUT_COMMANDS: &[(A, &str)] = &[
     (A::SetNotesTool(NotesTool::Select), "notes_tool_select"),
     (A::SetNotesTool(NotesTool::Draw), "notes_tool_draw"),
     (A::SetNotesTool(NotesTool::Erase), "notes_tool_erase"),
+    (A::OpenCommandBar, "open_command_bar"),
+    (A::KeyboardShortcuts, "keyboard_shortcuts"),
 ];
 
 impl A {
@@ -102,7 +104,14 @@ const fn row(key: Key, held: u8, action: A) -> Binding {
     }
 }
 
-pub const BINDINGS: [Binding; 33] = [
+const NEW_DEFAULTS: &[Binding] = &[
+    row(Key::Digit1, 0, A::SetNotesTool(NotesTool::Select)),
+    row(Key::Digit2, 0, A::SetNotesTool(NotesTool::Draw)),
+    row(Key::Digit3, 0, A::SetNotesTool(NotesTool::Erase)),
+    row(Key::K, P, A::OpenCommandBar),
+];
+
+pub const BINDINGS: [Binding; 34] = [
     row(Key::Z, P, A::Undo),
     row(Key::Z, P | S, A::Redo),
     row(Key::Y, P | OFF_MAC, A::Redo),
@@ -133,9 +142,10 @@ pub const BINDINGS: [Binding; 33] = [
     row(Key::N, P, A::NewProject),
     row(Key::O, P, A::OpenProject),
     row(Key::S, P, A::SaveProject),
-    row(Key::Digit1, 0, A::SetNotesTool(NotesTool::Select)),
-    row(Key::Digit2, 0, A::SetNotesTool(NotesTool::Draw)),
-    row(Key::Digit3, 0, A::SetNotesTool(NotesTool::Erase)),
+    NEW_DEFAULTS[0],
+    NEW_DEFAULTS[1],
+    NEW_DEFAULTS[2],
+    NEW_DEFAULTS[3],
 ];
 
 impl Binding {
@@ -153,6 +163,12 @@ impl Binding {
             && self.primary == other.primary
             && self.alt == other.alt
             && self.shift.zip(other.shift).is_none_or(|(a, b)| a == b)
+    }
+
+    fn can_yield(self) -> bool {
+        NEW_DEFAULTS
+            .iter()
+            .any(|default| default.action == self.action && default.overlaps(self))
     }
 
     pub fn label(self, mac: bool) -> String {
@@ -213,7 +229,7 @@ impl std::error::Error for KeymapError {
 pub struct Keymap {
     overrides: Vec<(A, Vec<Shortcut>)>,
     effective: Vec<Binding>,
-    notices: Vec<String>,
+    displaced_defaults: Vec<Binding>,
 }
 
 impl Keymap {
@@ -221,15 +237,7 @@ impl Keymap {
         if overrides.is_empty() {
             return Ok(Self::default());
         }
-        let defaults = BINDINGS.iter().copied().filter(|binding| {
-            !overrides
-                .iter()
-                .any(|(action, _)| *action == binding.action)
-        });
-        let mut effective: Vec<_> = defaults
-            .clone()
-            .filter(|binding| !matches!(binding.action, A::SetNotesTool(_)))
-            .collect();
+        let mut custom = Vec::<Binding>::new();
         for (index, (action, chords)) in overrides.iter().enumerate() {
             if action.shortcut_id().is_none() {
                 return Err(KeymapError::UnsupportedCommand(*action));
@@ -252,44 +260,41 @@ impl Keymap {
                     off_mac: false,
                     action: *action,
                 };
-                if let Some(&first) = effective.iter().find(|first| first.overlaps(second)) {
+                if let Some(&first) = custom.iter().find(|first| first.overlaps(second)) {
                     return Err(KeymapError::Conflict { first, second });
                 }
-                effective.push(second);
+                custom.push(second);
             }
         }
-        let mut notices = Vec::new();
-        for binding in defaults {
-            let A::SetNotesTool(tool) = binding.action else {
+        let mut effective = Vec::new();
+        let mut displaced_defaults = Vec::new();
+        for first in BINDINGS {
+            if overrides.iter().any(|(action, _)| *action == first.action) {
                 continue;
-            };
-            if effective.iter().any(|other| other.overlaps(binding)) {
-                let command = match tool {
-                    NotesTool::Select => "Tool: Select",
-                    NotesTool::Draw => "Tool: Draw",
-                    NotesTool::Erase => "Tool: Erase",
-                };
-                notices.push(format!(
-                    "\"{}\" is used by your shortcuts file, so \"{command}\" has no default key.",
-                    binding.chord()
-                ));
+            }
+            if let Some(&second) = custom.iter().find(|second| first.overlaps(**second)) {
+                if !first.can_yield() {
+                    return Err(KeymapError::Conflict { first, second });
+                }
+                displaced_defaults.push(first);
             } else {
-                effective.push(binding);
+                effective.push(first);
             }
         }
+        effective.extend(custom);
         Ok(Self {
             overrides,
             effective,
-            notices,
+            displaced_defaults,
         })
-    }
-
-    pub(crate) fn notices(&self) -> &[String] {
-        &self.notices
     }
 
     pub fn overrides(&self) -> &[(A, Vec<Shortcut>)] {
         &self.overrides
+    }
+
+    pub(crate) fn displaced_defaults(&self) -> &[Binding] {
+        &self.displaced_defaults
     }
 
     fn effective(&self) -> &[Binding] {
@@ -329,13 +334,11 @@ fn resolve_in(
     modifiers: Modifiers,
     text_focus: bool,
 ) -> Option<A> {
-    if text_focus {
-        return None;
-    }
     bindings
         .iter()
         .find(|binding| binding.matches(key, mac, modifiers))
         .map(|binding| binding.action)
+        .filter(|action| !text_focus || action.works_while_typing())
 }
 
 pub fn resolve_for(mac: bool, key: Key, modifiers: Modifiers, text_focus: bool) -> Option<A> {
