@@ -85,8 +85,8 @@ impl From<EdgeFades> for EdgeFadesDto {
     }
 }
 
-impl From<EdgeFadesDto> for EdgeFades {
-    fn from(dto: EdgeFadesDto) -> Self {
+impl From<&EdgeFadesDto> for EdgeFades {
+    fn from(dto: &EdgeFadesDto) -> Self {
         Self {
             length_us: dto.length_us,
             mode: match dto.mode {
@@ -343,7 +343,10 @@ impl FileV1 {
         if self.min_reader == 0 || self.min_reader > self.version {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
-        let edge_fades = self.edge_fades.map_or(EdgeFades::LEGACY, EdgeFades::from);
+        let edge_fades = self
+            .edge_fades
+            .as_ref()
+            .map_or(EdgeFades::LEGACY, EdgeFades::from);
         if edge_fades != EdgeFades::LEGACY && self.min_reader < FADES_READER_VERSION {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
