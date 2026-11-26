@@ -980,7 +980,25 @@ fn grid_stroke(
                     modifiers,
                 }),
                 (NotesTool::Draw, None) if !modifiers.primary() => {
-                    draw_note_at(f, at, modifiers, ControlPhase::Instant, actions);
+                    let (candidate, allowed) = f.placement(at, modifiers);
+                    let placement = allowed.then_some(candidate);
+                    let note = placement.filter(|_| double).and_then(|placement| {
+                        f.view.notes.iter().rev().find(|note| {
+                            !note.ghost
+                                && note.key == placement.key
+                                && (note.start..note.end).contains(&placement.start)
+                        })
+                    });
+                    actions.push(match note {
+                        Some(note) => NoteAction::Tap {
+                            note: Some(note.id),
+                            modifiers,
+                        },
+                        None => NoteAction::Draw {
+                            phase: ControlPhase::Instant,
+                            placement,
+                        },
+                    });
                 }
                 (NotesTool::Draw, None) => {}
             }

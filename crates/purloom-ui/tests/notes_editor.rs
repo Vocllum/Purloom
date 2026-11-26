@@ -450,36 +450,68 @@ fn ghost(scene: &Scene) -> Option<(Rect, purloom_gfx::Color)> {
 }
 
 #[test]
-fn draw_click_requests_one_note_and_the_next_click_selects_that_note() {
-    let mut editor = Editor::new(vec![note(7, 480, 960, 60, 80)]);
-    editor.tools.tool = NotesTool::default();
-    editor.tools.default_length = Some(360);
-    let point = editor.at_tick_key(1_550.0, 64);
-    assert!(editor.press(point).is_empty());
-    assert_eq!(
-        editor.release(point),
-        vec![placement(1_440, 360, 64, ControlPhase::Instant)]
-    );
+fn draw_repeated_click_selects_the_note_created_at_the_effective_placement() {
+    for (tick, snapped) in [(1_550, 1_440), (1_630, 1_680)] {
+        for (snap_enabled, shift) in [(true, false), (false, true), (true, true)] {
+            let mut editor = Editor::new(vec![note(7, 480, 960, 60, 80)]);
+            editor.tools.tool = NotesTool::default();
+            editor.tools.default_length = Some(360);
+            editor.tools.snap_enabled = snap_enabled;
+            let at = editor.at_tick_key(tick as f64, 64);
+            let modifiers = Modifiers {
+                shift,
+                ..Modifiers::default()
+            };
+            let press = Event::PointerPressed { at, modifiers };
+            let release = Event::PointerReleased { at };
+            let start = if snap_enabled != shift { snapped } else { tick };
+            assert!(editor.draw(std::slice::from_ref(&press)).is_empty());
+            assert_eq!(
+                editor.draw(std::slice::from_ref(&release)),
+                [placement(start, 360, 64, ControlPhase::Instant)]
+            );
 
-    editor.notes.push(note(8, 1_440, 1_800, 64, 100));
-    let next_click = editor.draw(&[
-        Event::PointerPressed {
-            at: point,
-            modifiers: Modifiers::default(),
-        },
-        Event::PointerReleased { at: point },
-    ]);
-    assert!(matches!(
-        next_click.as_slice(),
-        [NoteAction::Tap { note: Some(8), .. }]
-    ));
+            editor.notes.push(note(8, start, start + 360, 64, 100));
+            assert_eq!(
+                editor.draw(&[press, release]),
+                [NoteAction::Tap {
+                    note: Some(8),
+                    modifiers,
+                }],
+                "tick {tick}, snap {snap_enabled}, Shift {shift}"
+            );
+        }
+    }
+}
 
-    editor.tools.default_length = None;
+#[test]
+fn draw_without_a_default_length_uses_one_grid_step() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
     let point = editor.at_tick_key(2_030.0, 65);
     assert_eq!(
         editor.tap(point),
-        vec![placement(1_920, 240, 65, ControlPhase::Instant)]
+        [placement(1_920, 240, 65, ControlPhase::Instant)]
     );
+}
+
+#[test]
+fn draw_repeated_click_requires_a_real_note_at_the_snapped_tick_and_pitch() {
+    let mut preview = note(9, 1_680, 2_040, 64, 100);
+    preview.ghost = true;
+    let mut editor = Editor::new(vec![
+        note(7, 1_660, 1_680, 64, 80),
+        note(8, 1_680, 2_040, 65, 80),
+        preview,
+    ]);
+    editor.tools.tool = NotesTool::Draw;
+    let point = editor.at_tick_key(1_630.0, 64);
+    for _ in 0..2 {
+        assert_eq!(
+            editor.tap(point),
+            [placement(1_680, 240, 64, ControlPhase::Instant)]
+        );
+    }
 }
 
 #[test]
