@@ -51,10 +51,40 @@ struct LastPress {
     button: Button,
 }
 
+#[derive(Clone, Copy)]
+struct PointerCapture {
+    id: WidgetId,
+    button: Button,
+    double_click: bool,
+}
+
+#[derive(Default)]
+struct PointerHit {
+    response: Interaction,
+    double_release: bool,
+}
+
 struct Layer {
     scene: Scene,
     regions: Vec<(WidgetId, Rect)>,
     clips: Vec<Rect>,
+}
+
+#[derive(Default)]
+struct ModalInput {
+    pending: bool,
+    scope: ModalScope,
+    shown: Range<usize>,
+    building: Range<usize>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ModalScope {
+    #[default]
+    Base,
+    Reserved,
+    Drawing,
+    Ended,
 }
 
 /// Resolves input against the previous frame's hit regions.
@@ -75,7 +105,7 @@ pub struct Ui {
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
     overtaken: Vec<WidgetId>,
-    active: Option<(WidgetId, Button)>,
+    active: Option<PointerCapture>,
     lost: Vec<(WidgetId, Button)>,
     loss_requested: bool,
     cancel_requested: bool,
@@ -85,6 +115,7 @@ pub struct Ui {
     clips: Vec<Rect>,
     parked: Layer,
     overlay_depth: usize,
+    modal_input: ModalInput,
     pub(crate) modals: Vec<crate::widgets::Dismissal>,
     cursor: CursorIcon,
     ime: Option<ImeRequest>,
@@ -93,7 +124,7 @@ pub struct Ui {
     building: Vec<(WidgetId, Rect)>,
     kept: Vec<WidgetId>,
     keepers: Vec<WidgetId>,
-    interactions: HashMap<(WidgetId, Button), Interaction>,
+    interactions: HashMap<(WidgetId, Button), PointerHit>,
     wheels: HashMap<WidgetId, Point>,
     wheel_gate: bool,
     animations: HashMap<(WidgetId, u8), f32>,
@@ -132,6 +163,7 @@ impl Ui {
                 clips: Vec::new(),
             },
             overlay_depth: 0,
+            modal_input: ModalInput::default(),
             modals: Vec::new(),
             cursor: CursorIcon::Default,
             ime: None,
@@ -187,11 +219,34 @@ impl Ui {
         self.events
             .extend(events.iter().skip(skip).cloned().chain(requested));
         self.frame_modifiers = self.modifiers;
-        let applied = std::mem::take(&mut self.events);
+        let mut applied = std::mem::take(&mut self.events);
         self.handoff = None;
-        let dropped = if std::mem::take(&mut self.cancel_requested) {
-            self.last_press = None;
-            self.active.take()
+        let previous_scope = self.modal_input.scope;
+        let was_modal = !self.modal_input.shown.is_empty();
+        let modal = std::mem::take(&mut self.modal_input.pending);
+        self.modal_input.scope = if modal {
+            ModalScope::Reserved
+        } else {
+            ModalScope::Base
+        };
+        let opening = modal && !was_modal;
+        if opening {
+            self.focus = None;
+        } else if was_modal && !modal {
+            let shown = std::mem::take(&mut self.modal_input.shown);
+            if self.shown[shown.clone()]
+                .iter()
+                .any(|(id, _)| self.focus == Some(*id))
+            {
+                self.focus = None;
+            }
+            self.shown.drain(shown);
+        }
+        if !modal && previous_scope == ModalScope::Ended {
+            applied.retain(|event| !matches!(event, Event::Ime(_)));
+        }
+        let dropped = if std::mem::take(&mut self.cancel_requested) || modal != was_modal {
+            self.drop_capture()
         } else {
             None
         };
@@ -201,29 +256,43 @@ impl Ui {
             self.apply(event);
         }
         self.events = applied;
+        if opening {
+            self.events.retain(|event| {
+                matches!(
+                    event,
+                    Event::Key { .. }
+                        | Event::Text(_)
+                        | Event::ModifiersChanged(_)
+                        | Event::Focus(_)
+                )
+            });
+        }
         if let Some(press) = dropped.filter(|press| {
             !self
                 .interactions
                 .get(press)
-                .is_some_and(|entry| entry.pressed)
+                .is_some_and(|hit| hit.response.pressed)
         }) {
             self.lost.push(press);
         }
         while let Some((id, button)) = self.lost.pop() {
             self.wheels.remove(&id);
-            let interaction = self.entry(id, button);
-            *interaction = Interaction {
-                pressed: interaction.pressed,
-                cancelled: true,
-                ..Interaction::default()
+            let hit = self.interactions.entry((id, button)).or_default();
+            *hit = PointerHit {
+                response: Interaction {
+                    pressed: hit.response.pressed,
+                    cancelled: true,
+                    ..Interaction::default()
+                },
+                ..PointerHit::default()
             };
         }
         self.hover = match self.active {
-            Some((id, _)) => Some(id),
+            Some(capture) => Some(capture.id),
             None => self.pointer.and_then(|at| self.topmost(at)),
         };
-        if let Some((id, button)) = self.active {
-            self.entry(id, button).active = true;
+        if let Some(capture) = self.active {
+            self.entry(capture.id, capture.button).active = true;
         }
     }
 
@@ -233,6 +302,17 @@ impl Ui {
             self.close_overlay();
         }
         self.close_clips();
+        let modal = std::mem::take(&mut self.modal_input.building);
+        if self.modal_input.scope == ModalScope::Reserved {
+            if modal.is_empty() {
+                let _ = self.drop_capture();
+                self.focus = None;
+                self.hover = None;
+            }
+            self.modal_input.scope = ModalScope::Ended;
+        }
+        let base = self.building.len();
+        self.modal_input.shown = (base + modal.start)..(base + modal.end);
         self.building.append(&mut self.parked.regions);
         let overlay = std::mem::replace(&mut self.parked.scene, Scene::new(1, 1, SHELL_BASE));
         for command in overlay.commands() {
@@ -252,9 +332,13 @@ impl Ui {
         self.now.unwrap_or_default()
     }
 
-    /// The events `begin_frame` applied this frame, a `Focus(false)` from `capture_lost` last.
+    /// This scope's input events, with a queued `Focus(false)` from `capture_lost` last.
     pub fn events(&self) -> &[Event] {
-        &self.events
+        if self.modal_blocks_input() {
+            &[]
+        } else {
+            &self.events
+        }
     }
 
     pub fn gate_wheel(&mut self, open: bool) {
@@ -265,7 +349,7 @@ impl Ui {
         if !self.wheel_gate || self.active.is_some() {
             return 0.0;
         }
-        self.events
+        self.events()
             .iter()
             .filter_map(|event| match event {
                 Event::Wheel { at, dy, .. } if dy.is_finite() && area.contains(*at) => Some(*dy),
@@ -274,15 +358,17 @@ impl Ui {
             .sum()
     }
 
-    /// Takes the focus now, also for widgets drawn later in this frame, unless a later press of the frame overtook the press of `id`.
+    /// Takes focus for this scope unless a later press of the frame overtook the press of `id`.
     pub fn focus(&mut self, id: WidgetId) {
-        if !self.overtaken.contains(&id) {
+        if self.modal_input.scope != ModalScope::Reserved && !self.overtaken.contains(&id) {
             self.focus = Some(id);
         }
     }
 
     pub fn blur(&mut self) {
-        self.blurred |= self.focus.take().is_some();
+        if self.modal_input.scope != ModalScope::Reserved {
+            self.blurred |= self.focus.take().is_some();
+        }
     }
 
     pub fn focused(&self) -> Option<WidgetId> {
@@ -290,6 +376,9 @@ impl Ui {
     }
 
     pub(crate) fn focus_span(&self, id: WidgetId) -> Range<usize> {
+        if self.modal_blocks_input() {
+            return 0..0;
+        }
         let (cut, holder) = self.handoff.unwrap_or((0, None));
         let from = if holder == Some(id) { 0 } else { cut };
         let to = if self.has_focus(id) {
@@ -301,7 +390,7 @@ impl Ui {
     }
 
     pub fn has_focus(&self, id: WidgetId) -> bool {
-        self.focus == Some(id)
+        self.modal_input.scope != ModalScope::Reserved && self.focus == Some(id)
     }
 
     pub(crate) fn keep_focus(&mut self, id: WidgetId) {
@@ -319,7 +408,7 @@ impl Ui {
     }
 
     pub fn keyboard_free_at(&self, index: usize) -> bool {
-        if self.blurred {
+        if self.blurred || self.modal_blocks_input() {
             return false;
         }
         let (cut, holder) = self.handoff.unwrap_or((0, None));
@@ -364,11 +453,14 @@ impl Ui {
     }
 
     pub(crate) fn has_capture(&self, id: WidgetId) -> bool {
-        self.active.is_some_and(|(active, _)| active == id)
+        self.active.is_some_and(|capture| capture.id == id)
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.is_dragging() || self.loss_requested || self.cancel_requested
+        self.is_dragging()
+            || self.loss_requested
+            || self.cancel_requested
+            || self.modal_input.pending
     }
 
     /// Queues `Event::Focus(false)` behind the events of the next frame.
@@ -379,6 +471,30 @@ impl Ui {
     /// Ends the pointer capture before the events of the next frame, unlike `capture_lost`.
     pub fn cancel_capture(&mut self) {
         self.cancel_requested = true;
+    }
+
+    pub(crate) fn prepare_modal_frame(&mut self) {
+        self.modal_input.pending = true;
+    }
+
+    pub(crate) fn begin_modal_overlay(&mut self) {
+        debug_assert!(self.modal_input.scope == ModalScope::Reserved);
+        self.begin_overlay();
+        self.modal_input.scope = ModalScope::Drawing;
+        self.modal_input.building.start = self.building.len();
+    }
+
+    pub(crate) fn end_modal_overlay(&mut self) {
+        self.modal_input.building.end = self.building.len();
+        self.modal_input.scope = ModalScope::Reserved;
+        self.end_overlay();
+    }
+
+    fn modal_blocks_input(&self) -> bool {
+        matches!(
+            self.modal_input.scope,
+            ModalScope::Reserved | ModalScope::Ended
+        )
     }
 
     /// Clips drawing and hit regions to `rect` until the matching `pop_clip`.
@@ -408,7 +524,11 @@ impl Ui {
 
     /// Position of the latest event that carried one; `None` before the first and after `PointerLeft` unless a press is held.
     pub fn pointer(&self) -> Option<Point> {
-        self.pointer
+        if self.modal_blocks_input() {
+            None
+        } else {
+            self.pointer
+        }
     }
 
     pub fn ime_request(&self) -> Option<ImeRequest> {
@@ -428,7 +548,9 @@ impl Ui {
     }
 
     pub(crate) fn request_ime(&mut self, request: ImeRequest) {
-        self.ime = Some(request);
+        if self.has_focus(request.field) {
+            self.ime = Some(request);
+        }
     }
 
     pub fn clipboard(&self) -> Option<&str> {
@@ -451,13 +573,19 @@ impl Ui {
         let mut interaction = self
             .interactions
             .get(&(id, button))
-            .copied()
+            .map(|hit| hit.response)
             .unwrap_or_default();
         interaction.hovered = self.hover == Some(id);
         interaction.wheel = wheel.y;
         interaction.wheel_x = wheel.x;
         interaction.modifiers = self.modifiers;
         interaction
+    }
+
+    pub(crate) fn double_click_released(&self, id: WidgetId) -> bool {
+        self.interactions
+            .get(&(id, Button::Primary))
+            .is_some_and(|hit| hit.double_release)
     }
 
     /// Starts at `target`, then moves toward it at one unit per `seconds` seconds.
@@ -474,12 +602,19 @@ impl Ui {
     }
 
     fn entry(&mut self, id: WidgetId, button: Button) -> &mut Interaction {
-        self.interactions.entry((id, button)).or_default()
+        &mut self.interactions.entry((id, button)).or_default().response
+    }
+
+    fn drop_capture(&mut self) -> Option<(WidgetId, Button)> {
+        self.last_press = None;
+        self.active
+            .take()
+            .map(|capture| (capture.id, capture.button))
     }
 
     fn abandon(&mut self) {
-        if let Some(press) = self.active.take() {
-            self.lost.push(press);
+        if let Some(capture) = self.active.take() {
+            self.lost.push((capture.id, capture.button));
             self.last_press = None;
         }
     }
@@ -503,7 +638,7 @@ impl Ui {
     }
 
     fn topmost(&self, at: Point) -> Option<WidgetId> {
-        self.shown
+        self.input_regions()
             .iter()
             .rev()
             .find(|(_, rect)| rect.contains(at))
@@ -518,10 +653,18 @@ impl Ui {
             .map(|(_, rect)| *rect)
     }
 
+    fn input_regions(&self) -> &[(WidgetId, Rect)] {
+        if self.modal_input.scope != ModalScope::Base {
+            &self.shown[self.modal_input.shown.clone()]
+        } else {
+            &self.shown
+        }
+    }
+
     fn move_to(&mut self, at: Point) {
-        if let (Some((id, button)), Some(from)) = (self.active, self.pointer) {
+        if let (Some(capture), Some(from)) = (self.active, self.pointer) {
             let scale = if self.modifiers.shift { FINE_DRAG } else { 1.0 };
-            let drag = &mut self.entry(id, button).drag;
+            let drag = &mut self.entry(capture.id, capture.button).drag;
             drag.x += (at.x - from.x) * scale;
             drag.y += (at.y - from.y) * scale;
         }
@@ -533,7 +676,7 @@ impl Ui {
         self.overtaken.extend(
             self.interactions
                 .iter()
-                .filter(|((id, _), hit)| hit.pressed && Some(*id) != target)
+                .filter(|((id, _), hit)| hit.response.pressed && Some(*id) != target)
                 .map(|((id, _), _)| *id),
         );
     }
@@ -541,7 +684,7 @@ impl Ui {
     fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.move_to(at);
-        if self.active.is_some_and(|(_, held)| held != button) {
+        if self.active.is_some_and(|capture| capture.button != button) {
             return;
         }
         self.abandon();
@@ -569,7 +712,11 @@ impl Ui {
             button,
         });
         if let Some(id) = target {
-            self.active = Some((id, button));
+            self.active = Some(PointerCapture {
+                id,
+                button,
+                double_click: repeated,
+            });
             let interaction = self.entry(id, button);
             interaction.pressed = true;
             interaction.double_clicked = repeated;
@@ -578,19 +725,25 @@ impl Ui {
 
     fn release(&mut self, button: Button, at: Point) {
         self.move_to(at);
-        if let Some((id, held)) = self.active.filter(|(_, held)| *held == button) {
+        if let Some(capture) = self.active.filter(|capture| capture.button == button) {
             self.active = None;
-            let inside = self.region(id).is_some_and(|rect| rect.contains(at));
-            let interaction = self.entry(id, held);
-            interaction.released = true;
-            interaction.clicked = inside;
+            let inside = self
+                .region(capture.id)
+                .is_some_and(|rect| rect.contains(at));
+            let hit = self.interactions.entry((capture.id, button)).or_default();
+            hit.response.released = true;
+            hit.response.clicked = inside;
+            hit.double_release = inside && capture.double_click;
         }
     }
 
     fn scroll(&mut self, at: Point, lines: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.pointer = Some(at);
-        let target = self.active.map(|(id, _)| id).or_else(|| self.topmost(at));
+        let target = self
+            .active
+            .map(|capture| capture.id)
+            .or_else(|| self.topmost(at));
         if let Some(id) = target {
             let wheel = self.wheels.entry(id).or_default();
             wheel.x += lines.x;

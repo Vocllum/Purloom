@@ -1,0 +1,697 @@
+mod ask_rig;
+mod chrome_rig;
+
+use ask_rig::{solid, tap, text_at, visible_masks};
+use chrome_rig::{press, Rig};
+use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_ui::theme::{
+    ACCENT_SELECTION, MODAL_SCRIM, SHELL_BASE, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED,
+    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use purloom_ui::views::{
+    AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+};
+use purloom_ui::{
+    Button, ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
+};
+
+const MIN_WINDOW: (u32, u32) = (640, 400);
+const WINDOW: Rect = Rect::new(0.0, 0.0, 640.0, 400.0);
+const TRANSPORT_BOTTOM: f32 = 82.0;
+const UNDER: WidgetId = WidgetId::new("test.under_ask");
+
+fn bar_frame<R>(rig: &mut Rig, events: &[Event], draw: impl FnOnce(&mut Ui) -> R) -> (R, Scene) {
+    rig.ui.prepare_command_bar_frame();
+    rig.frame(events, draw)
+}
+
+fn empty_commands() -> CommandBarView<'static> {
+    CommandBarView::Commands(CommandListView {
+        suggestions: &[],
+        selected: None,
+        ask_unavailable: None,
+    })
+}
+
+fn ask(question: AskQuestion<'_>, unavailable: AskUnavailable) -> CommandBarView<'_> {
+    CommandBarView::Ask(AskView {
+        question,
+        scope: "Target: a new track",
+        sends: "Question · tempo 120 · built-in device and preset names",
+        unavailable,
+    })
+}
+
+#[test]
+fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
+    let labels = [
+        "Open project…",
+        "Save",
+        "Undo",
+        "Redo",
+        "Zoom to fit",
+        "Extra result",
+    ];
+    let shortcuts = ["Return", "Ctrl+S", "Ctrl+Z", "Ctrl+Shift+Z", "G", "X"];
+    let suggestions: Vec<_> = labels
+        .into_iter()
+        .zip(shortcuts)
+        .enumerate()
+        .map(|(index, (label, shortcut))| CommandSuggestion {
+            label,
+            shortcut: Some(shortcut),
+            group: None,
+            icon: None,
+            availability: match index {
+                1 => CommandAvailability::Unavailable(Some("Open a project first.")),
+                2 => CommandAvailability::Unavailable(None),
+                _ => CommandAvailability::Available,
+            },
+        })
+        .collect();
+    let list = CommandBarView::Commands(CommandListView {
+        suggestions: &suggestions,
+        selected: Some(CommandBarSelection::Suggestion(1)),
+        ask_unavailable: Some(AskUnavailable::NoSelection),
+    });
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut fonts = TextSystem::bundled();
+    let (_, empty) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
+    assert!(text_at(
+        &empty,
+        &mut fonts,
+        "Search, or ask Assistant…",
+        TEXT_13,
+        TEXT_MUTED,
+        None
+    )
+    .is_some());
+    assert!(text_at(
+        &empty,
+        &mut fonts,
+        "Tab",
+        TEXT_10.medium(),
+        TEXT_SECONDARY,
+        None
+    )
+    .is_none());
+    let footer = text_at(
+        &empty,
+        &mut fonts,
+        "↑↓ choose     Enter run     Tab ask     Esc close",
+        TEXT_11,
+        TEXT_MUTED,
+        None,
+    )
+    .expect("the empty command bar still explains Tab");
+    assert!((318.0..370.0).contains(&footer.y));
+
+    let (typed, scene) = bar_frame(&mut rig, &[Event::Text("warm reverb".to_owned())], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
+    assert!(typed.field.changed);
+    assert_eq!(solid(&scene, MODAL_SCRIM), [WINDOW]);
+    assert_eq!(
+        solid(&scene, SURFACE_RAISED),
+        [Rect::new(16.0, 106.0, 608.0, 264.0)]
+    );
+    assert_eq!(
+        solid(&scene, SURFACE_ACTIVE),
+        [Rect::new(24.0, 190.0, 592.0, 32.0)]
+    );
+    assert!(solid(&scene, ACCENT_SELECTION).contains(&Rect::new(24.0, 194.0, 2.0, 24.0)));
+    let caps: Vec<_> = shortcuts[..5]
+        .iter()
+        .copied()
+        .chain(["Tab"])
+        .map(|keycap| {
+            text_at(
+                &scene,
+                &mut fonts,
+                keycap,
+                TEXT_10.medium(),
+                TEXT_SECONDARY,
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(caps.windows(2).all(|pair| pair[0].y < pair[1].y));
+    let cap_faces: Vec<_> = solid(&scene, SHELL_INSET)
+        .into_iter()
+        .filter(|rect| rect.height == 16.0 && rect.right() == 608.0)
+        .collect();
+    assert_eq!(cap_faces.len(), caps.len());
+    for (face, label) in cap_faces.into_iter().zip(&caps) {
+        assert!(
+            face.contains(*label),
+            "the shortcut label sits on its keycap"
+        );
+    }
+    for (index, label) in labels[..5].iter().enumerate() {
+        let ink = if [1, 2].contains(&index) {
+            TEXT_DISABLED
+        } else {
+            TEXT_PRIMARY
+        };
+        assert!(
+            text_at(&scene, &mut fonts, label, TEXT_12, ink, None).is_some(),
+            "{label}"
+        );
+    }
+    assert!(text_at(&scene, &mut fonts, labels[5], TEXT_12, TEXT_PRIMARY, None).is_none());
+    let ask = text_at(
+        &scene,
+        &mut fonts,
+        "Ask Assistant: \"warm reverb\"",
+        TEXT_12,
+        TEXT_DISABLED,
+        None,
+    )
+    .unwrap();
+    assert!(ask.y > caps[4].y);
+    for reason in [
+        "Open a project first.",
+        "Not available right now.",
+        "Select a track, clip, range or device to ask about.",
+    ] {
+        assert!(
+            text_at(&scene, &mut fonts, reason, TEXT_11, TEXT_MUTED, None).is_some(),
+            "{reason}"
+        );
+    }
+
+    rig.size = (1280, 720);
+    let (_, wide) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
+    });
+    assert_eq!(
+        solid(&wide, SURFACE_RAISED),
+        [Rect::new(280.0, 106.0, 720.0, 264.0)]
+    );
+}
+
+#[test]
+fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut fonts = TextSystem::bundled();
+    let view = ask(
+        AskQuestion::Browser("Find a warm reverb"),
+        AskUnavailable::NotConfigured,
+    );
+    let (_, scene) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+    });
+    assert_eq!(
+        solid(&scene, SURFACE_RAISED),
+        [Rect::new(16.0, 106.0, 608.0, 268.0)]
+    );
+    for label in ["Scope", "Sends", "Never sends", "Service"] {
+        assert!(
+            text_at(
+                &scene,
+                &mut fonts,
+                label,
+                TEXT_12.medium(),
+                TEXT_SECONDARY,
+                None
+            )
+            .is_some(),
+            "{label}"
+        );
+    }
+    for button in ["Choose service…", "Send"] {
+        assert!(
+            text_at(
+                &scene,
+                &mut fonts,
+                button,
+                TEXT_12.medium(),
+                TEXT_DISABLED,
+                None
+            )
+            .is_some(),
+            "{button}"
+        );
+    }
+    for (label, style, color) in [
+        ("Find a warm reverb", TEXT_11, TEXT_PRIMARY),
+        ("Target: a new track", TEXT_12, TEXT_PRIMARY),
+        (
+            "Question · tempo 120 · built-in device and preset names",
+            TEXT_12,
+            TEXT_PRIMARY,
+        ),
+        ("Not configured", TEXT_12, TEXT_PRIMARY),
+        ("No assistant is set up yet.", TEXT_12, TEXT_MUTED),
+        ("Your own samples are never sent.", TEXT_11, TEXT_MUTED),
+        (
+            "Nothing leaves this device until you press Send.",
+            TEXT_12,
+            TEXT_SECONDARY,
+        ),
+    ] {
+        assert!(
+            text_at(&scene, &mut fonts, label, style, color, None).is_some(),
+            "{label}"
+        );
+    }
+    let never = "Audio · other tracks · project name · collaborator · file paths and file names · audio and MIDI hardware names";
+    let width = 476.0;
+    let wrapped = fonts.layout(never, TEXT_12, Some(width));
+    assert_eq!(wrapped.line_count(), 2);
+    assert!(text_at(
+        &scene,
+        &mut fonts,
+        never,
+        TEXT_12,
+        TEXT_PRIMARY,
+        Some(width)
+    )
+    .is_some());
+
+    for at in [Point::new(500.0, 286.0), Point::new(72.0, 334.0)] {
+        assert!(rig.ui.keeps_focus_at(at));
+        let (reply, _) = bar_frame(&mut rig, &tap(at), |ui| {
+            ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+        });
+        assert_eq!(reply, CommandBarResponse::default());
+        assert!(rig.ui.wants_keyboard());
+    }
+    for (question, copy) in [
+        (
+            AskQuestion::Editable,
+            "Offline: Ask is unavailable. Local commands keep working.",
+        ),
+        (
+            AskQuestion::Browser("warm reverb"),
+            "Offline: Ask is unavailable. Search keeps working.",
+        ),
+    ] {
+        let (_, offline) = bar_frame(&mut rig, &[], |ui| {
+            ui.command_bar(
+                TRANSPORT_BOTTOM,
+                ask(question, AskUnavailable::Offline),
+                &mut state,
+            )
+        });
+        assert!(text_at(&offline, &mut fonts, copy, TEXT_12, TEXT_MUTED, None).is_some());
+    }
+}
+
+#[test]
+fn the_read_only_question_shows_three_lines_and_clips_the_fourth() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut fonts = TextSystem::bundled();
+    let lines = [
+        "First question line",
+        "Second question line",
+        "Third question line",
+        "Fourth question line",
+    ];
+    let question = lines.join("\n");
+    let view = ask(
+        AskQuestion::Browser(&question),
+        AskUnavailable::NotConfigured,
+    );
+    let (_, scene) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, &mut state)
+    });
+    assert_eq!(
+        fonts.layout(&question, TEXT_11, Some(568.0)).line_count(),
+        4
+    );
+    let visible = lines[..3]
+        .iter()
+        .map(|line| {
+            text_at(&scene, &mut fonts, line, TEXT_11, TEXT_PRIMARY, None)
+                .unwrap_or_else(|| panic!("{line} should be visible"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(visible[2].y - visible[0].y, 2.0 * TEXT_11.line_height);
+    let fourth_origin = Point::new(visible[0].x, visible[0].y + 3.0 * TEXT_11.line_height);
+    let mut unclipped = Scene::with_scale(scene.width(), scene.height(), scene.scale(), SHELL_BASE);
+    let fourth_layout = fonts.layout(lines[3], TEXT_11, None);
+    fonts.draw(&mut unclipped, &fourth_layout, fourth_origin, TEXT_PRIMARY);
+    let fourth = visible_masks(&unclipped, TEXT_PRIMARY);
+    assert!(!fourth.is_empty());
+    let rendered = visible_masks(&scene, TEXT_PRIMARY);
+    for (x, y, mask, _) in fourth {
+        assert!(rendered
+            .iter()
+            .all(|&(ax, ay, glyph, _)| (ax, ay, glyph) != (x, y, mask)));
+    }
+}
+
+#[test]
+fn a_partially_clipped_glyph_cannot_match_the_full_text() {
+    let mut fonts = TextSystem::bundled();
+    let text = "Last glyph W";
+    let layout = fonts.layout(text, TEXT_12, None);
+    let mut full = Scene::new(180, 60, SHELL_BASE);
+    let origin = Point::new(20.0, 16.0);
+    fonts.draw(&mut full, &layout, origin, TEXT_PRIMARY);
+    assert_eq!(
+        text_at(&full, &mut fonts, text, TEXT_12, TEXT_PRIMARY, None),
+        Some(origin)
+    );
+
+    let viewport = Rect::new(0.0, 0.0, 180.0, 60.0);
+    let Command::Mask { x, y, mask, .. } = full.commands().last().unwrap() else {
+        panic!("expected the last glyph's mask");
+    };
+    assert!(mask.width() > 1);
+    let mut clipped = Scene::new(180, 60, SHELL_BASE);
+    clipped.push(Command::PushClip(viewport));
+    clipped.push(Command::PushClip(Rect::new(
+        0.0,
+        0.0,
+        *x as f32 + 1.0,
+        60.0,
+    )));
+    for command in full.commands() {
+        clipped.push(command.clone());
+    }
+    clipped.push(Command::PopClip);
+    clipped.push(Command::PopClip);
+    assert!(text_at(&clipped, &mut fonts, text, TEXT_12, TEXT_PRIMARY, None).is_none());
+    assert!(visible_masks(&clipped, TEXT_PRIMARY)
+        .iter()
+        .any(|&(ax, ay, glyph, whole)| !whole && (ax, ay, glyph) == (*x, *y, mask.as_ref())));
+}
+
+#[test]
+fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut below = TextField::new("keep this");
+    rig.ui.focus(UNDER);
+    let lists = CommandBarView::Commands(CommandListView {
+        suggestions: &[],
+        selected: None,
+        ask_unavailable: Some(AskUnavailable::NotConfigured),
+    });
+    let outside = Point::new(25.0, 60.0);
+    for view in [
+        lists,
+        ask(
+            AskQuestion::Browser("reverb"),
+            AskUnavailable::NotConfigured,
+        ),
+    ] {
+        let mut draw = |ui: &mut purloom_ui::Ui| {
+            let reply = ui.command_bar(TRANSPORT_BOTTOM, view, &mut state);
+            let base = ui.text_field(UNDER, WINDOW, &mut below);
+            (reply, base)
+        };
+        bar_frame(&mut rig, &[], &mut draw);
+        let mut events = tap(outside).to_vec();
+        events.extend([Event::Text("x".to_owned()), press(Key::Escape)]);
+        let ((reply, base), _) = bar_frame(&mut rig, &events, &mut draw);
+        assert!(reply.outside_pressed && reply.escape_pressed);
+        assert!(!base.changed && !base.focused && !base.cancelled);
+        assert!(!rig.ui.keyboard_free_at(events.len() - 1));
+        let ((reply, _), _) = bar_frame(&mut rig, &[press(Key::Tab)], &mut draw);
+        assert_eq!(reply.field.tab, view == lists);
+    }
+    assert_eq!(below.edit.text(), "keep this");
+}
+
+#[test]
+fn opening_the_command_bar_cancels_a_held_button_and_accepts_fresh_pointer_input() {
+    let button = Rect::new(25.0, 50.0, 86.0, 28.0);
+    let query = Point::new(38.0, 132.0);
+    let view = empty_commands();
+    let draw = |ui: &mut Ui, open: Option<&mut CommandBarState>| {
+        let overlay = open.map(|state| ui.command_bar(TRANSPORT_BOTTOM, view, state));
+        let base = ui.action_button(UNDER, button, "Preview", ButtonKind::Plain, true);
+        (overlay, base)
+    };
+
+    for release_on_open in [false, true] {
+        let mut rig = Rig::sized(MIN_WINDOW);
+        rig.frame(&[], |ui| draw(ui, None));
+        let [down, up] = tap(button.center());
+        let ((_, held), _) = rig.frame(&[down], |ui| draw(ui, None));
+        assert!(held.drag_started && held.active);
+
+        let mut state = CommandBarState {
+            query: TextField::new("reverb"),
+            ..CommandBarState::default()
+        };
+        let opening = if release_on_open {
+            std::slice::from_ref(&up)
+        } else {
+            &[]
+        };
+        let ((overlay, base), _) = bar_frame(&mut rig, opening, |ui| draw(ui, Some(&mut state)));
+        assert!(!overlay.unwrap().outside_pressed);
+        assert!(base.drag_cancelled && !base.clicked && !base.active && !base.drag_ended);
+        if !release_on_open {
+            let ((overlay, base), _) = bar_frame(&mut rig, &[up], |ui| draw(ui, Some(&mut state)));
+            assert!(!overlay.unwrap().outside_pressed && !base.clicked && !base.drag_ended);
+        }
+
+        let [down, up] = tap(query);
+        bar_frame(&mut rig, &[down], |ui| draw(ui, Some(&mut state)));
+        assert!(rig.ui.is_dragging());
+        assert!(state.query.edit.cursor() < "reverb".len());
+        bar_frame(&mut rig, &[up], |ui| draw(ui, Some(&mut state)));
+        assert!(!rig.ui.is_dragging());
+
+        let ((_, base), _) = rig.frame(&tap(button.center()), |ui| draw(ui, None));
+        assert!(base.clicked);
+        assert!(rig.ui.keyboard_free_at(0));
+
+        let ((overlay, base), _) = bar_frame(&mut rig, &tap(button.center()), |ui| {
+            draw(ui, Some(&mut state))
+        });
+        assert!(overlay.unwrap().field.focused && !base.clicked);
+        assert!(!rig.ui.is_dragging());
+    }
+}
+
+#[test]
+fn a_base_field_cannot_reclaim_modal_focus_or_ime() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut rename = TextField::default();
+    let mut state = CommandBarState::default();
+    rig.ui.focus(UNDER);
+    rig.frame(&[], |ui| ui.text_field(UNDER, WINDOW, &mut rename));
+
+    bar_frame(&mut rig, &[], |ui| {
+        let bar = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        assert!(bar.field.focused);
+        let ime = ui.ime_request().unwrap();
+        assert_ne!(ime.field, UNDER);
+        if !ui.has_focus(UNDER) && rename.edit.text().is_empty() {
+            rename.edit.set_text("Track");
+            rename.edit.select_all();
+            ui.focus(UNDER);
+        }
+        let reply = ui.text_field(UNDER, WINDOW, &mut rename);
+        assert!(!reply.focused && !ui.has_focus(UNDER));
+        ui.blur();
+        assert_eq!(ui.focused(), Some(ime.field));
+        assert_eq!(ui.ime_request(), Some(ime));
+    });
+
+    rig.ui.focus(UNDER);
+    let events = [
+        Event::Ime(ImeEvent::Commit("old modal IME".to_owned())),
+        Event::Text("resumed".to_owned()),
+    ];
+    let (reply, _) = rig.frame(&events, |ui| ui.text_field(UNDER, WINDOW, &mut rename));
+    assert!(reply.focused && reply.changed);
+    assert_eq!(rename.edit.text(), "resumed");
+    assert_eq!(rig.ui.ime_request().unwrap().field, UNDER);
+}
+
+#[test]
+fn a_reserved_frame_that_skips_the_bar_releases_its_capture() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let query = Point::new(38.0, 132.0);
+    let draw_base = |ui: &mut Ui| ui.interact_button(UNDER, WINDOW, Button::Secondary);
+    bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        draw_base(ui);
+    });
+    let [down, _] = tap(query);
+    bar_frame(&mut rig, &[down], |ui| {
+        assert!(ui.is_dragging());
+        assert!(!draw_base(ui).active);
+    });
+    assert!(!rig.ui.is_dragging() && !rig.ui.needs_frame());
+    assert_eq!(rig.ui.focused(), None);
+    assert_eq!(rig.ui.ime_request(), None);
+
+    let events = [
+        Event::Wheel {
+            at: query,
+            dx: 0.0,
+            dy: 3.0,
+            modifiers: Modifiers::default(),
+        },
+        Event::ButtonPressed {
+            button: Button::Secondary,
+            at: query,
+            modifiers: Modifiers::default(),
+        },
+        Event::ButtonReleased {
+            button: Button::Secondary,
+            at: query,
+        },
+    ];
+    let (base, _) = rig.frame(&events, draw_base);
+    assert!(base.clicked);
+    assert_eq!(base.wheel, 3.0);
+
+    let (reopened, _) = bar_frame(&mut rig, &[], |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state)
+    });
+    assert!(reopened.field.focused);
+    assert!(rig.ui.ime_request().is_some());
+}
+
+#[test]
+fn a_release_and_new_press_in_the_opening_frame_leave_the_base_selection_alone() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::new("keep this selection");
+    let mut state = CommandBarState::default();
+    let field = Rect::new(24.0, 50.0, 200.0, 28.0);
+    let button = Rect::new(240.0, 50.0, 90.0, 28.0);
+    let button_id = WidgetId::new("test.base_button");
+    let draw_base = |ui: &mut Ui, below: &mut TextField| {
+        let field = ui.text_field(UNDER, field, below);
+        let button = ui.action_button(button_id, button, "Preview", ButtonKind::Plain, true);
+        (field, button)
+    };
+
+    rig.ui.focus(UNDER);
+    rig.frame(&[], |ui| draw_base(ui, &mut below));
+    let [down, _] = tap(Point::new(34.0, 64.0));
+    rig.frame(&[down], |ui| draw_base(ui, &mut below));
+    assert!(rig.ui.is_dragging());
+    let before = below.edit.clone();
+
+    let at = Point::new(150.0, 64.0);
+    let [next, _] = tap(button.center());
+    let events = [
+        Event::PointerMoved(at),
+        Event::PointerReleased { at },
+        next,
+        Event::Wheel {
+            at,
+            dx: 0.0,
+            dy: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        Event::Text("new query".to_owned()),
+        press(Key::Tab),
+    ];
+    let (overlay, _) = bar_frame(&mut rig, &events, |ui| {
+        let (field, button) = draw_base(ui, &mut below);
+        assert!(!field.changed && !field.tab && !button.drag_started && !button.clicked);
+        assert!(ui.events().is_empty());
+        assert_eq!(ui.wheel_over(WINDOW), 0.0);
+        assert!(!ui.keyboard_free_at(events.len() - 1));
+        ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state)
+    });
+    assert!(!rig.ui.is_dragging());
+    assert_eq!(below.edit, before);
+    assert!(overlay.field.changed && overlay.field.tab && !overlay.outside_pressed);
+    assert_eq!(state.query.edit.text(), "new query");
+}
+
+#[test]
+fn an_ime_commit_belongs_to_its_old_field_until_the_modal_ime_owner_is_ready() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::new("Draft: ");
+    let mut state = CommandBarState::default();
+    rig.ui.focus(UNDER);
+    rig.frame(
+        &[Event::Ime(ImeEvent::Preedit {
+            text: "nihon".to_owned(),
+            cursor: None,
+        })],
+        |ui| ui.text_field(UNDER, WINDOW, &mut below),
+    );
+    assert!(below.edit.preedit().is_some());
+
+    let batch = [
+        Event::Ime(ImeEvent::Commit("日本".to_owned())),
+        Event::Key {
+            key: Key::K,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                meta: cfg!(target_os = "macos"),
+                ..Modifiers::default()
+            },
+        },
+        Event::Ime(ImeEvent::Commit("旧".to_owned())),
+        Event::Text("reverb".to_owned()),
+    ];
+    let shortcut = batch
+        .iter()
+        .position(|event| matches!(event, Event::Key { key: Key::K, modifiers, .. } if modifiers.primary()))
+        .unwrap();
+    let (prefix, opening) = batch.split_at(shortcut);
+    let (old_field, _) = rig.frame(prefix, |ui| ui.text_field(UNDER, WINDOW, &mut below));
+    assert!(old_field.changed);
+    assert_eq!(below.edit.text(), "Draft: 日本");
+
+    let mut draw = |ui: &mut Ui| {
+        let overlay = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        let old_field = ui.text_field(UNDER, WINDOW, &mut below);
+        assert!(!old_field.changed && !old_field.focused);
+        overlay
+    };
+    let (opened, _) = bar_frame(&mut rig, &opening[1..], &mut draw);
+    assert!(opened.field.changed && opened.field.focused);
+    let (continued, _) = bar_frame(
+        &mut rig,
+        &[
+            Event::Ime(ImeEvent::Commit(" 新".to_owned())),
+            press(Key::Tab),
+        ],
+        &mut draw,
+    );
+    assert!(continued.field.changed && continued.field.tab);
+    assert_eq!(state.query.edit.text(), "reverb 新");
+    assert_eq!(below.edit.text(), "Draft: 日本");
+}
+
+#[test]
+fn a_printable_opening_key_consumes_only_its_own_paired_text() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut below = TextField::default();
+    let mut state = CommandBarState::default();
+    let native_batch = [
+        Event::Text("prefix".to_owned()),
+        press(Key::K),
+        Event::Text("k".to_owned()),
+        Event::Text("k".to_owned()),
+    ];
+    let (prefix, opening_key_and_suffix) = native_batch.split_at(1);
+    let (_, suffix) = opening_key_and_suffix.split_at(2);
+    rig.ui.focus(UNDER);
+    rig.frame(prefix, |ui| ui.text_field(UNDER, WINDOW, &mut below));
+    let (opened, _) = bar_frame(&mut rig, suffix, |ui| {
+        let bar = ui.command_bar(TRANSPORT_BOTTOM, empty_commands(), &mut state);
+        let field = ui.text_field(UNDER, WINDOW, &mut below);
+        assert!(!field.changed && !field.focused);
+        bar
+    });
+    assert!(opened.field.changed);
+    assert_eq!(below.edit.text(), "prefix");
+    assert_eq!(state.query.edit.text(), "k");
+}

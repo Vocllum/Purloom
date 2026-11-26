@@ -39,6 +39,7 @@ pub struct FieldResponse {
     pub changed: bool,
     pub submitted: bool,
     pub cancelled: bool,
+    pub tab: bool,
     pub focused: bool,
 }
 
@@ -136,10 +137,10 @@ impl Ui {
                     key,
                     pressed: true,
                     modifiers,
-                    ..
+                    repeat,
                 } => {
                     held = modifiers;
-                    self.field_key(field, response, key, modifiers);
+                    self.field_key(field, response, key, modifiers, repeat);
                 }
                 Event::Key { modifiers, .. } | Event::ModifiersChanged(modifiers) => {
                     held = modifiers;
@@ -161,6 +162,7 @@ impl Ui {
         response: &mut FieldResponse,
         key: Key,
         modifiers: Modifiers,
+        repeat: bool,
     ) {
         if field.edit.preedit().is_some() {
             return;
@@ -177,6 +179,7 @@ impl Ui {
             Key::Delete if plain => response.changed |= edit.delete(),
             Key::Enter if plain => response.submitted = true,
             Key::Escape if plain => response.cancelled = true,
+            Key::Tab if plain && !extend && !repeat => response.tab = true,
             Key::A if command => edit.select_all(),
             Key::C | Key::X if command => {
                 let cutting = key == Key::X;

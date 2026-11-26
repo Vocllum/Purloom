@@ -1,4 +1,6 @@
+mod ask;
 mod browser;
+mod command_bar;
 mod dock;
 mod inspector;
 mod pages;
@@ -21,10 +23,16 @@ use crate::views::{
 };
 use crate::{Align, Ui};
 
+pub use ask::{AskQuestion, AskUnavailable, AskView};
+pub use browser::BrowserAsk;
 pub use browser::{
     browser_preview_rect, browser_volume_rect, preview_volume_db, preview_volume_position,
     preview_volume_text, BrowserAction, BrowserRow, BrowserState, BrowserView, PreviewButton,
     PreviewMark, PreviewVolume, RowKind, PREVIEW_VOLUME_FLOOR_DB,
+};
+pub use command_bar::{
+    CommandAvailability, CommandBarResponse, CommandBarSelection, CommandBarState, CommandBarView,
+    CommandListView, CommandSuggestion,
 };
 pub use dock::{dock_body, DockAction, DockBody, DockView};
 pub use inspector::{

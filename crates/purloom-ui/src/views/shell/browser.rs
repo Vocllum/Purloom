@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use purloom_gfx::{Color, Command, Rect};
 
+use super::ask::{NO_SERVICE, SEARCH_PLACEHOLDER};
 use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
@@ -26,6 +27,7 @@ const PREVIEW: WidgetId = BROWSER.child(8);
 const VOLUME: WidgetId = BROWSER.child(9);
 const VOLUME_MUTE: WidgetId = VOLUME.child(1);
 const VOLUME_LEVEL: WidgetId = VOLUME.child(2);
+const ASK: WidgetId = BROWSER.child(10);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -38,6 +40,7 @@ const VOLUME_FLOOR_POSITION: f32 = WHEEL_STEP;
 const VOLUME_OFF_CUTOFF_POSITION: f32 = VOLUME_FLOOR_POSITION - FINE_WHEEL_STEP / 4.0;
 const VOLUME_TEXT_WIDTH: f32 = 56.0;
 const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
+const ASK_WIDTH: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -89,17 +92,29 @@ pub struct BrowserView<'a> {
     pub volume: Option<PreviewVolume>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserAsk {
+    NoProject,
+    NotConfigured,
+    Offline,
+    Available,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BrowserState {
     pub query: TextField,
     pub scroll: Scroll,
-    pending_insert: Option<usize>,
+    pub ask: Option<BrowserAsk>,
     volume_position: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrowserAction {
     Query(String),
+    Ask {
+        query: String,
+        previous_focus: Option<WidgetId>,
+    },
     Pick(usize),
     Insert(usize),
     UseSample(usize),
@@ -314,21 +329,50 @@ impl Ui {
         {
             actions.push(BrowserAction::SuiteFile);
         }
+        let (query_rect, ask_rect) = if state.ask.is_some() {
+            let (ask, rest) = split_right(rows[1], ASK_WIDTH);
+            (split_right(rest, SPACE_1).1, Some(ask))
+        } else {
+            (rows[1], None)
+        };
         let before = state.query.edit.text().to_owned();
-        let reply = self.text_field(QUERY, rows[1], &mut state.query);
-        if state.query.edit.text().is_empty() && !reply.focused {
+        let reply = self.text_field(QUERY, query_rect, &mut state.query);
+        let query = state.query.edit.text();
+        if query.is_empty() && !reply.focused {
             self.label(
-                inset(rows[1], SPACE_2, 0.0),
-                "Search instruments, effects, audio",
+                inset(query_rect, SPACE_2, 0.0),
+                if state.ask.is_some() {
+                    SEARCH_PLACEHOLDER
+                } else {
+                    "Search instruments, effects, audio"
+                },
                 TEXT_12,
                 TEXT_MUTED,
                 Align::Start,
             );
         }
-        if state.query.edit.text() != before {
-            actions.push(BrowserAction::Query(state.query.edit.text().to_owned()));
+        if query != before.as_str() {
+            actions.push(BrowserAction::Query(query.to_owned()));
             state.scroll.offset = 0.0;
         }
+        let ask_hint = state.ask.zip(ask_rect).and_then(|(ask, ask_rect)| {
+            let enabled = !query.is_empty() && ask != BrowserAsk::NoProject;
+            let (kind, hint) = match ask {
+                BrowserAsk::NoProject => (ButtonKind::Plain, ""),
+                BrowserAsk::NotConfigured => (ButtonKind::Muted, NO_SERVICE),
+                BrowserAsk::Offline => (ButtonKind::Muted, "Offline. Search keeps working."),
+                BrowserAsk::Available => (ButtonKind::Plain, "Ask Assistant (Tab)"),
+            };
+            let button = self.action_button_keeping_focus(ASK, ask_rect, "Ask", kind, enabled);
+            if enabled && (button.clicked || (reply.focused && reply.tab)) {
+                actions.push(BrowserAction::Ask {
+                    query: query.to_owned(),
+                    previous_focus: self.focused(),
+                });
+            }
+            (button.hovered && self.pointer().is_some_and(|at| ask_rect.contains(at)))
+                .then_some(hint)
+        });
         if let Some(action) = self.browser_list(rows[2], view, state) {
             actions.push(action);
         }
@@ -340,8 +384,8 @@ impl Ui {
         let hint = view.volume.and_then(|volume| {
             self.browser_volume(rows[3], volume, &mut state.volume_position, &mut actions)
         });
-        let note = view.message.unwrap_or(view.target);
-        let ink = if view.message.is_some() {
+        let note = ask_hint.or(view.message).unwrap_or(view.target);
+        let ink = if ask_hint.is_none() && view.message.is_some() {
             ACCENT_RECORD
         } else {
             TEXT_SECONDARY
@@ -464,13 +508,11 @@ impl Ui {
         for index in (first..view.rows.len()).take(shown.min(MAX_ROWS_DRAWN)) {
             let top = well.y + index as f32 * ROW_HEIGHT - state.scroll.offset;
             let rect = Rect::new(well.x, top, well.width, ROW_HEIGHT);
-            let hit = self.interact(LIST.child(1 + index as u64), rect);
+            let id = LIST.child(1 + index as u64);
+            let hit = self.interact(id, rect);
             wheel += hit.wheel;
-            if hit.pressed && hit.double_clicked {
-                state.pending_insert = Some(index);
-            }
             if hit.clicked {
-                action = Some(if state.pending_insert.take() == Some(index) {
+                action = Some(if self.double_click_released(id) {
                     BrowserAction::Insert(index)
                 } else {
                     BrowserAction::Pick(index)
@@ -482,7 +524,13 @@ impl Ui {
         }
         self.pop_clip();
         if view.rows.is_empty() {
-            self.label(well, "Nothing matches", TEXT_12, TEXT_MUTED, Align::Center);
+            let can_ask = state.ask.is_some_and(|ask| ask != BrowserAsk::NoProject);
+            let empty = if can_ask && !state.query.edit.text().is_empty() {
+                "No matches. Tab to ask Assistant."
+            } else {
+                "Nothing matches"
+            };
+            self.label(well, empty, TEXT_12, TEXT_MUTED, Align::Center);
         }
         if wheel != 0.0 {
             state.scroll.offset =
