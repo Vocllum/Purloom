@@ -185,13 +185,39 @@ pub struct FileAccess {
     pub resolved_target: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct InvalidFolderRoot;
+
+fn is_usable_root(root: &Path) -> bool {
+    root.is_absolute()
+        && root
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
+        && root.components().all(|part| part != Component::ParentDir)
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub struct AllowedFolders {
-    pub project: Option<PathBuf>,
-    pub export: Option<PathBuf>,
+    project: Option<PathBuf>,
+    export: Option<PathBuf>,
 }
 
 impl AllowedFolders {
+    pub fn new(
+        project: Option<PathBuf>,
+        export: Option<PathBuf>,
+    ) -> Result<Self, InvalidFolderRoot> {
+        let roots = [project.as_deref(), export.as_deref()];
+        if roots
+            .into_iter()
+            .flatten()
+            .any(|root| !is_usable_root(root))
+        {
+            return Err(InvalidFolderRoot);
+        }
+        Ok(Self { project, export })
+    }
+
     fn allows(&self, file: &FileAccess, capability: Capability) -> bool {
         let target = &file.resolved_target;
         let under = |root: &Path| target.as_path() != root && target.starts_with(root);

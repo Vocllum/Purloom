@@ -4,10 +4,7 @@ use super::*;
 
 fn folders() -> AllowedFolders {
     let base = std::env::current_dir().unwrap().join("grant-fixture");
-    AllowedFolders {
-        project: Some(base.join("project")),
-        export: Some(base.join("exports")),
-    }
+    AllowedFolders::new(Some(base.join("project")), Some(base.join("exports"))).unwrap()
 }
 
 fn project_file(name: &str) -> PathBuf {
@@ -455,10 +452,9 @@ fn full_access_checks_each_target_and_never_expands_the_export_root() {
     import.files.clear();
     assert_denied(&mut grant, import, GrantDenial::MissingFileTarget);
 
-    grant.set_allowed_folders(AllowedFolders {
-        project: folders().project,
-        export: Some(project_file("exports")),
-    });
+    grant.set_allowed_folders(
+        AllowedFolders::new(folders().project, Some(project_file("exports"))).unwrap(),
+    );
     let mut overwrite = operation(session, 12, OverwriteOrDeleteFiles);
     overwrite.files = vec![file(OverwriteOrDelete, project_file("exports/old.wav"))];
     assert_denied(&mut grant, overwrite, GrantDenial::FolderDenied);
@@ -738,4 +734,70 @@ fn audit_is_required_even_for_unconfirmed_full_access_effects() {
     );
     assert_eq!(rejected.to_json()["reason"], "FOLDER_DENIED");
     assert!(!rejected.to_json().to_string().contains("outside-sentinel"));
+}
+
+#[test]
+fn unusable_folder_roots_are_rejected_before_they_can_allow_anything() {
+    let project = folders().project.unwrap();
+    for root in [
+        PathBuf::new(),
+        PathBuf::from("relative/root"),
+        PathBuf::from("/"),
+        project.join("../escape"),
+    ] {
+        assert_eq!(
+            AllowedFolders::new(Some(root.clone()), None).err(),
+            Some(InvalidFolderRoot)
+        );
+        assert_eq!(
+            AllowedFolders::new(None, Some(root)).err(),
+            Some(InvalidFolderRoot)
+        );
+    }
+    assert_eq!(
+        AllowedFolders::new(Some(project.clone()), Some(PathBuf::new())).err(),
+        Some(InvalidFolderRoot)
+    );
+    assert_eq!(
+        AllowedFolders::new(Some(PathBuf::new()), Some(project.clone())).err(),
+        Some(InvalidFolderRoot)
+    );
+    assert!(AllowedFolders::new(Some(project), None).is_ok());
+}
+
+#[test]
+fn empty_allowed_folders_deny_every_file_action() {
+    let anywhere = std::env::temp_dir().join("anywhere.wav");
+    for empty in [
+        AllowedFolders::default(),
+        AllowedFolders::new(None, None).unwrap(),
+    ] {
+        let mut grant = Grant::new(1, 2, &Capability::ALL, None, empty);
+        grant.set_audit_ready(true);
+        grant.select(Permissions::for_preset(Preset::FullAccess));
+        let session = grant.approve(&Capability::ALL).unwrap();
+        for (id, (capability, kind)) in (1_u64..).zip([
+            (ReadRendersAndSnapshots, Read),
+            (ReadRendersAndSnapshots, CreateNew),
+            (ExportNewFile, CreateNew),
+            (SaveCopy, CreateNew),
+            (OverwriteOrDeleteFiles, OverwriteOrDelete),
+            (Record, CreateNew),
+            (OpenCreateCloseProject, Read),
+        ]) {
+            let mut requested = operation(session, id, capability);
+            requested.files = vec![file(kind, anywhere.clone())];
+            assert_denied(&mut grant, requested, GrantDenial::FolderDenied);
+        }
+        assert_denied(
+            &mut grant,
+            operation(session, 8, ImportAllowedAudio),
+            GrantDenial::FolderDenied,
+        );
+        ready(
+            &mut grant,
+            operation(session, 9, ReadProjectState),
+            Confirmation::Direct,
+        );
+    }
 }
