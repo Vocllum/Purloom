@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
 use purloom_core::{
-    Asset, AssetId, Clip, Device, DeviceId, EdgeFades, LauncherClip, Project, RateMap, Target,
-    Track, TrackId,
+    Asset, AssetId, Clip, Device, DeviceId, EdgeFadeMode, EdgeFades, LauncherClip, Project,
+    RateMap, Target, Track, TrackId,
 };
 use purloom_devices::ModuleRegistry;
 
@@ -55,10 +55,32 @@ enum ClipFades {
 }
 
 impl ClipFades {
-    fn frames(self, rate: u32, clip_frames: u64) -> u32 {
-        match self {
-            Self::Project(fades) => time::edge_fade_frames(rate, fades.length_us, clip_frames),
-            Self::OverrideMs(ms) => time::edge_fade_override_frames(rate, ms, clip_frames),
+    fn for_slice(self, rate: u32, pcm: &Pcm, slice: Placement) -> (u32, u32) {
+        let (frames, mode) = match self {
+            Self::Project(fades) => (
+                time::edge_fade_frames(rate, fades.length_us, slice.frames),
+                fades.mode,
+            ),
+            Self::OverrideMs(ms) => (
+                time::edge_fade_override_frames(rate, ms, slice.frames),
+                EdgeFadeMode::Always,
+            ),
+        };
+        match mode {
+            EdgeFadeMode::OnDemand if frames > 0 => {
+                let fade = |frame| {
+                    if needs_edge_fade(pcm, frame) {
+                        frames
+                    } else {
+                        0
+                    }
+                };
+                (
+                    fade(slice.pcm_start),
+                    fade(slice.pcm_start + slice.frames - 1),
+                )
+            }
+            EdgeFadeMode::Always | EdgeFadeMode::OnDemand => (frames, frames),
         }
     }
 
@@ -71,6 +93,18 @@ impl ClipFades {
             Self::OverrideMs(_) => self,
         }
     }
+}
+
+const EDGE_FADE_PEAK: f32 = 1.0 / 4_096.0;
+
+fn needs_edge_fade(pcm: &Pcm, frame: u64) -> bool {
+    let channels = usize::from(pcm.channels);
+    let first = frame as usize * channels;
+    let peak = pcm.samples[first..first + channels]
+        .iter()
+        .map(|sample| sample.abs())
+        .fold(0.0_f32, f32::max);
+    peak > EDGE_FADE_PEAK
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,14 +608,14 @@ impl<'a> Sources<'a> {
     ) -> Option<PlanClip> {
         match self.clip_audio(view, clip, diagnostics) {
             Ok(audio) => audio.map(|(pcm, slice)| {
-                let fade = edge_fades.frames(view.rate(), slice.frames);
+                let (fade_in, fade_out) = edge_fades.for_slice(view.rate(), &pcm, slice);
                 PlanClip {
                     pcm,
                     start: slice.start,
                     pcm_start: slice.pcm_start,
                     frames: slice.frames,
-                    fade_in: fade,
-                    fade_out: fade,
+                    fade_in,
+                    fade_out,
                 }
             }),
             Err(kind) => {
