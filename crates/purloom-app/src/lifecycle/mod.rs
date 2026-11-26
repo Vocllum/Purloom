@@ -10,8 +10,8 @@ pub(crate) use batch::{plan_import, ImportPlacement};
 pub use dialogs::{FileDialogs, ScriptedDialogs};
 pub use guard::{Choice, Guard, Intent, Step};
 pub use paths::{
-    create_project, open_folder, project_file, project_folder, LifecycleError, MEDIA_DIR,
-    PROJECT_FILE,
+    create_project, fresh_project, open_folder, project_file, project_folder, LifecycleError,
+    MEDIA_DIR, NEW_PROJECT_EDGE_FADES, PROJECT_FILE,
 };
 pub use texts::{
     asset_notice_text, import_error_text, not_a_file_text, open_error_text, save_error_text,
