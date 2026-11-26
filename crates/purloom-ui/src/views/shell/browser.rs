@@ -266,6 +266,12 @@ impl Ui {
         view: &BrowserView,
         state: &mut BrowserState,
     ) -> Vec<BrowserAction> {
+        if view.volume.is_none() {
+            state.volume_position = None;
+            if self.has_capture(VOLUME_LEVEL) {
+                self.cancel_capture();
+            }
+        }
         let rect = tidy(rect);
         let mut actions = Vec::new();
         if rect.width <= 0.0 || rect.height <= 0.0 {
@@ -322,15 +328,9 @@ impl Ui {
         } else {
             (rows[3], rows[4])
         };
-        let hint = match view.volume {
-            Some(volume) => {
-                self.browser_volume(rows[3], volume, &mut state.volume_position, &mut actions)
-            }
-            None => {
-                state.volume_position = None;
-                None
-            }
-        };
+        let hint = view.volume.and_then(|volume| {
+            self.browser_volume(rows[3], volume, &mut state.volume_position, &mut actions)
+        });
         let note = view.message.unwrap_or(view.target);
         let ink = if view.message.is_some() {
             ACCENT_RECORD

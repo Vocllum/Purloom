@@ -360,6 +360,10 @@ impl Ui {
         self.active.is_some()
     }
 
+    pub(crate) fn has_capture(&self, id: WidgetId) -> bool {
+        self.active.is_some_and(|(active, _)| active == id)
+    }
+
     pub fn needs_frame(&self) -> bool {
         self.is_dragging() || self.loss_requested || self.cancel_requested
     }

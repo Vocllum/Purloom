@@ -1126,6 +1126,38 @@ fn losing_the_window_focus_mid_drag_also_keeps_the_applied_level() {
 }
 
 #[test]
+fn hiding_the_volume_row_ends_the_current_slider_drag_before_it_reappears() {
+    let slider = cells()[1].center();
+    let mut window = Window::new(level(-24.0), 3);
+    window.press(slider);
+    let moved = at(slider.x + FINITE_TRACK / 4.0, slider.y);
+    let applied = level_of(&window.move_to(moved));
+    assert!(window.rig.ui.is_dragging());
+
+    window.volume = None;
+    assert!(window.draw(&[]).0.is_empty());
+    window.volume = level(applied);
+    let late = at(moved.x + 15.0, moved.y);
+    assert!(window.move_to(late).is_empty());
+    assert!(!window.rig.ui.is_dragging());
+    assert!(window.release(late).is_empty());
+    assert_eq!(window.db(), applied);
+}
+
+#[test]
+fn hiding_the_volume_row_leaves_the_pager_press_captured() {
+    let body = body();
+    let earlier = at(body.x + 18.0, body.bottom() - 14.0);
+    let mut window = Window::new(level(-24.0), 3);
+    assert!(window.press(earlier).is_empty());
+    assert!(window.rig.ui.is_dragging());
+
+    window.volume = None;
+    assert!(window.draw(&[]).0.is_empty());
+    assert_eq!(window.release(earlier), vec![BrowserAction::Earlier]);
+}
+
+#[test]
 fn pressing_dragging_and_turning_the_row_leave_the_search_focus_and_caret_alone() {
     let body = body();
     let [speaker, slider, _] = cells();
