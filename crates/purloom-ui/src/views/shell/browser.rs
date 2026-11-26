@@ -1,13 +1,15 @@
+use std::borrow::Cow;
+
 use purloom_gfx::{Color, Command, Rect};
 
-use crate::layout::{column, inset, split_left, split_right, split_top, tidy, Size};
+use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
     SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS, TRACK_INSTRUMENTS,
-    TRACK_TEXTURE,
+    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
+    TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
-use crate::{Align, Axis, ButtonKind, Icon, Scroll, TextField, Ui, WidgetId};
+use crate::{Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId};
 
 const BROWSER: WidgetId = WidgetId::new("shell.browser");
 const QUERY: WidgetId = BROWSER.child(1);
@@ -18,6 +20,9 @@ const LATER: WidgetId = BROWSER.child(5);
 const SUITE: WidgetId = BROWSER.child(6);
 const SAMPLE: WidgetId = BROWSER.child(7);
 const PREVIEW: WidgetId = BROWSER.child(8);
+const VOLUME: WidgetId = BROWSER.child(9);
+const VOLUME_MUTE: WidgetId = VOLUME.child(1);
+const VOLUME_LEVEL: WidgetId = VOLUME.child(2);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -25,6 +30,9 @@ const ICON_SLOT: f32 = 26.0;
 const MAX_ROWS_DRAWN: usize = 512;
 const PAGER_SIDE: f32 = 28.0;
 const PREVIEW_SIDE: f32 = 24.0;
+const VOLUME_SLIDER_WIDTH: f32 = 148.0;
+const VOLUME_TEXT_WIDTH: f32 = 56.0;
+const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
@@ -125,18 +133,31 @@ pub fn preview_volume_text(db: f32, muted: bool) -> String {
     }
 }
 
-fn panel_rows(panel: Rect) -> Vec<Rect> {
-    column(
-        inset(tidy(panel), SPACE_3, SPACE_2),
+fn panel_rows(panel: Rect, volume: bool) -> Vec<Rect> {
+    let mut sizes = vec![
+        Size::Fixed(TEXT_13.line_height),
+        Size::Fixed(CONTROL_STANDARD),
+        Size::Fill(1.0),
+    ];
+    if volume {
+        sizes.push(Size::Fixed(CONTROL_STANDARD));
+    }
+    sizes.push(Size::Fixed(TEXT_11.line_height));
+    sizes.push(Size::Fixed(CONTROL_STANDARD));
+    column(inset(tidy(panel), SPACE_3, SPACE_2), &sizes, SPACE_2)
+}
+
+fn volume_cells(area: Rect) -> [Rect; 3] {
+    let cells = row(
+        area,
         &[
-            Size::Fixed(TEXT_13.line_height),
             Size::Fixed(CONTROL_STANDARD),
-            Size::Fill(1.0),
-            Size::Fixed(TEXT_11.line_height),
-            Size::Fixed(CONTROL_STANDARD),
+            Size::Fixed(VOLUME_SLIDER_WIDTH),
+            Size::Fixed(VOLUME_TEXT_WIDTH),
         ],
         SPACE_2,
-    )
+    );
+    [cells[0], cells[1], cells[2]]
 }
 
 fn preview_slot(row: Rect) -> Rect {
@@ -149,8 +170,12 @@ fn preview_slot(row: Rect) -> Rect {
     )
 }
 
+pub fn browser_volume_rect(panel: Rect) -> Rect {
+    panel_rows(panel, true)[3]
+}
+
 pub fn browser_preview_rect(panel: Rect, index: usize, scroll: f32) -> Rect {
-    let area = panel_rows(panel)[2];
+    let area = panel_rows(panel, false)[2];
     let (well, _) = split_left(area, (area.width - BAR_WIDTH).max(0.0));
     let top = well.y + index as f32 * ROW_HEIGHT - scroll;
     preview_slot(Rect::new(well.x, top, well.width, ROW_HEIGHT))
@@ -249,7 +274,7 @@ impl Ui {
             color: BORDER_SUBTLE,
         });
         self.push_clip(rect);
-        let rows = panel_rows(rect);
+        let rows = panel_rows(rect, view.volume.is_some());
         let (suite, title) = split_right(rows[0], 104.0);
         self.label(
             title,
@@ -283,14 +308,25 @@ impl Ui {
         if let Some(action) = self.browser_list(rows[2], view, state) {
             actions.push(action);
         }
+        let (note_row, button_row) = if view.volume.is_some() {
+            (rows[4], rows[5])
+        } else {
+            (rows[3], rows[4])
+        };
+        let hint = view
+            .volume
+            .and_then(|volume| self.browser_volume(rows[3], volume, &mut actions));
         let note = view.message.unwrap_or(view.target);
         let ink = if view.message.is_some() {
             ACCENT_RECORD
         } else {
             TEXT_SECONDARY
         };
-        self.label(rows[3], note, TEXT_11, ink, Align::Start);
-        let (insert, rest) = split_right(rows[4], 96.0);
+        match hint {
+            Some(text) => self.label(note_row, &text, TEXT_11, TEXT_SECONDARY, Align::Start),
+            None => self.label(note_row, note, TEXT_11, ink, Align::Start),
+        }
+        let (insert, rest) = split_right(button_row, 96.0);
         let (sample, pager) = split_right(inset(rest, SPACE_1, 0.0), 88.0);
         let (earlier, rest) = split_left(pager, PAGER_SIDE);
         let (later, _) = split_left(inset(rest, SPACE_1, 0.0), PAGER_SIDE);
@@ -317,6 +353,52 @@ impl Ui {
         }
         self.pop_clip();
         actions
+    }
+
+    fn browser_volume(
+        &mut self,
+        area: Rect,
+        volume: PreviewVolume,
+        actions: &mut Vec<BrowserAction>,
+    ) -> Option<Cow<'static, str>> {
+        let [mute, level, value] = volume_cells(area);
+        let icon = if volume.muted {
+            Icon::SpeakerMuted
+        } else {
+            Icon::Speaker
+        };
+        if self
+            .icon_toggle_keeping_focus(VOLUME_MUTE, mute, icon, volume.muted)
+            .clicked
+        {
+            actions.push(BrowserAction::ToggleMutePreview);
+        }
+        let slider = Slider {
+            value: preview_volume_position(volume.db),
+            default: 1.0,
+            bipolar: false,
+            color: if volume.muted {
+                TEXT_DISABLED
+            } else {
+                ACCENT_SELECTION
+            },
+        };
+        let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
+        if reply.double_clicked {
+            actions.push(BrowserAction::ResetPreviewVolume);
+        } else if let Some(position) = reply.changed {
+            actions.push(BrowserAction::SetPreviewVolume(preview_volume_db(position)));
+        }
+        let shown = reply.changed.map_or(volume.db, preview_volume_db);
+        let text = preview_volume_text(shown, volume.muted);
+        self.label(value, &text, TEXT_11.mono(), TEXT_SECONDARY, Align::End);
+        if reply.active {
+            Some(Cow::Owned(format!("Preview volume {text}")))
+        } else if reply.hovered {
+            Some(Cow::Borrowed(VOLUME_HINT))
+        } else {
+            None
+        }
     }
 
     fn browser_list(
