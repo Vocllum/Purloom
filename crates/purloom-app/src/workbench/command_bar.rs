@@ -216,6 +216,7 @@ impl Workbench {
                 }
                 self.context = None;
                 self.shell.strip = Default::default();
+                self.shell.inspector = Default::default();
                 self.hovering = 0;
             }
             ui.prepare_command_bar_frame();

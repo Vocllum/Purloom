@@ -2,12 +2,14 @@
 mod ask_rig;
 mod lifecycle_support;
 mod playback_sim;
+mod record_rig;
 mod studio_e2e_support;
 mod window_rig;
 
 use std::fs;
 
 use ask_rig::{solid, tap, text_at};
+use playback_sim::sim::lock;
 use purloom_app::{AppAction, Dialog, Keymap};
 use purloom_gfx::{Color, Point, Scene};
 use purloom_ui::theme::{
@@ -15,9 +17,12 @@ use purloom_ui::theme::{
     TEXT_SECONDARY,
 };
 use purloom_ui::{Event, ImeEvent, Key, Modifiers, TextStyle, TextSystem, WidgetId};
+use record_rig::{three_devices, Rig};
 use window_rig::{note, path_in, primary, Window, SIZE};
 
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
+const DEVICE_MENU: WidgetId = WidgetId::new("shell.inspector").child(2).child(0);
+const CHANNELS_MENU: WidgetId = WidgetId::new("shell.inspector").child(3).child(0);
 const NO_SCOPE: &str = "Select a track, clip, range or device to ask about.";
 const NO_SERVICE: &str = "No assistant is set up yet.";
 
@@ -338,6 +343,25 @@ fn a_conflicting_shortcuts_file_keeps_the_users_chord_and_shows_one_notice() {
     assert!(window.wb().status_message().is_none());
     window.key(Key::K, primary());
     assert_eq!(window.wb().dialog(), Dialog::Chooser);
+}
+
+#[test]
+fn opening_the_bar_closes_the_inspector_menus_and_escape_does_not_bring_them_back() {
+    let mut rig = Rig::new();
+    lock(&rig.input).listing = Some(three_devices());
+    rig.select(1);
+    let device = rig.inspector_device_field();
+    let channels = rig.inspector_channels_field();
+    for (field, menu) in [(device, DEVICE_MENU), (channels, CHANNELS_MENU)] {
+        rig.window.click(field);
+        assert_eq!(rig.window.ui.focused(), Some(menu));
+        rig.window.key(Key::K, primary());
+        assert_eq!(rig.window.ui.focused(), Some(QUERY));
+        rig.window.plain(Key::Escape);
+        assert_eq!(rig.window.ui.focused(), None);
+        rig.window.frame(&[]);
+        assert_eq!(rig.window.ui.focused(), None);
+    }
 }
 
 #[test]
