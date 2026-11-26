@@ -4,7 +4,7 @@ mod studio_e2e_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -132,9 +132,12 @@ fn stream_song(
     song_in(session, files)
 }
 
+const GATE_TIMEOUT: &str = "the gate timed out and freed the reader by itself";
+
 struct Hold {
     armed: Arc<AtomicBool>,
     open: mpsc::Sender<()>,
+    lapsed: Arc<AtomicBool>,
 }
 
 impl Hold {
@@ -143,31 +146,46 @@ impl Hold {
     }
 
     fn release(&self) {
+        assert!(!self.lapsed.load(Ordering::SeqCst), "{GATE_TIMEOUT}");
         self.open.send(()).unwrap();
     }
 }
 
 fn holding() -> (Hold, impl FnOnce(&mut Services)) {
     let armed = Arc::new(AtomicBool::new(false));
+    let lapsed = Arc::new(AtomicBool::new(false));
     let (open, shut) = mpsc::channel::<()>();
     let shut = Mutex::new(shut);
     let flag = Arc::clone(&armed);
+    let timed_out = Arc::clone(&lapsed);
     let configure = move |services: &mut Services| {
         let wake = Arc::clone(&services.wake);
         services.wake = Arc::new(move || {
             if thread::current().name() == Some("purloom-preview")
                 && flag.swap(false, Ordering::AcqRel)
             {
-                let _ = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                let waited = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                if matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)) {
+                    timed_out.store(true, Ordering::SeqCst);
+                }
             }
             wake();
         });
     };
-    (Hold { armed, open }, configure)
+    (
+        Hold {
+            armed,
+            open,
+            lapsed,
+        },
+        configure,
+    )
 }
 
 struct Frozen {
     polls: Arc<AtomicUsize>,
+    handed_back: Arc<AtomicUsize>,
+    lapsed: Arc<AtomicBool>,
     open: mpsc::Sender<()>,
 }
 
@@ -176,24 +194,56 @@ impl Frozen {
         self.polls.load(Ordering::SeqCst)
     }
 
+    fn handed_back(&self) -> usize {
+        self.handed_back.load(Ordering::SeqCst)
+    }
+
     fn release(&self) {
+        assert!(!self.lapsed.load(Ordering::SeqCst), "{GATE_TIMEOUT}");
         self.open.send(()).unwrap();
     }
 }
 
 fn freezing(request: u64, at: usize) -> (Frozen, impl FnOnce(&mut Services)) {
     let polls = Arc::new(AtomicUsize::new(0));
+    let handed_back = Arc::new(AtomicUsize::new(0));
+    let lapsed = Arc::new(AtomicBool::new(false));
     let (open, shut) = mpsc::channel::<()>();
     let shut = Mutex::new(shut);
+    let reading = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&polls);
+    let returned = Arc::clone(&handed_back);
+    let timed_out = Arc::clone(&lapsed);
     let configure = move |services: &mut Services| {
+        let last = Arc::clone(&reading);
         services.preview_poll = Some(Arc::new(move |polled: u64| {
+            reading.store(polled, Ordering::SeqCst);
             if polled == request && seen.fetch_add(1, Ordering::SeqCst) + 1 == at {
-                let _ = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                let waited = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                if matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)) {
+                    timed_out.store(true, Ordering::SeqCst);
+                }
             }
         }));
+        let wake = Arc::clone(&services.wake);
+        services.wake = Arc::new(move || {
+            wake();
+            if thread::current().name() == Some("purloom-preview")
+                && last.load(Ordering::SeqCst) == request
+            {
+                returned.fetch_add(1, Ordering::SeqCst);
+            }
+        });
     };
-    (Frozen { polls, open }, configure)
+    (
+        Frozen {
+            polls,
+            handed_back,
+            lapsed,
+            open,
+        },
+        configure,
+    )
 }
 
 fn asset(session: &Session, name: &str) -> AssetId {
@@ -406,11 +456,9 @@ fn stopping_a_pending_stream_drops_its_late_result_and_starts_the_replacement() 
     session.studio.stop_preview();
     assert_eq!(session.studio.preview(), None);
     assert!(silent(&session.device().render(2_000)));
-    let wakes = Arc::clone(&session.wakes);
-    let counted = wakes.load(Ordering::SeqCst);
     frozen.release();
-    session.until("the stopped read hands the reader back", |_| {
-        wakes.load(Ordering::SeqCst) > counted
+    session.until("the stopped request hands its own reader back", |_| {
+        frozen.handed_back() == 1
     });
     assert_eq!(frozen.polls(), 3);
 
