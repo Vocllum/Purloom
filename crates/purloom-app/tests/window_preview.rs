@@ -1126,3 +1126,24 @@ fn a_start_notice_taken_for_one_preview_does_not_outlive_the_stop_of_the_preview
     assert_eq!(window.wb().shown_preview(), None);
     assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
 }
+
+#[test]
+fn a_project_saved_while_muted_opens_in_a_new_window_at_the_default_preview_volume() {
+    let mut window = volume_project("volume-reopen-source");
+    let area = volume_area(&mut window);
+    window.wheel_at(slider_point(area), 10.0);
+    window.click(speaker_point(area));
+    assert!(volume_db(&mut window) < 0.0);
+    assert!(window.wb().studio().preview_volume().muted());
+    save_project(&mut window);
+    let folder = window.wb().folder().to_path_buf();
+
+    let mut reopened = Window::new("volume-reopen-target");
+    reopened.frame(&[Event::FilesDropped(vec![folder.clone()])]);
+    reopened.settle();
+    assert_eq!(reopened.wb().folder(), folder.as_path());
+    assert_eq!(reopened.wb().project().assets().len(), 1);
+    assert_eq!(volume_db(&mut reopened), 0.0);
+    assert!(!reopened.wb().studio().preview_volume().muted());
+    assert!(window.wb().studio().preview_volume().muted());
+}
