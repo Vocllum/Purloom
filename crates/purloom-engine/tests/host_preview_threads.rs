@@ -1194,3 +1194,87 @@ fn streams_written_while_they_play_complete_run_dry_or_stop_without_callback_hea
     concurrent_streams_end_in_every_way::<f32>(DeviceFormat::F32, 2);
     concurrent_streams_end_in_every_way::<i16>(DeviceFormat::I16, 1);
 }
+
+const ORDER_ROUNDS: usize = 100_000;
+const ORDER_CALLBACK_FRAMES: usize = 8;
+const DRY_STREAMS: [(usize, u64); 4] = [(0, 100), (1, 2), (0, 8), (7, 100)];
+const WHOLE_STREAMS: [usize; 5] = [1, 2, 8, 9, 64];
+
+fn hot_audio(mut pump: Pump, finished: &AtomicBool) -> (Pump, Report) {
+    let mut buffer = [0.0_f32; ORDER_CALLBACK_FRAMES * 2];
+    let mut report = Report::default();
+    while !finished.load(Ordering::Acquire) {
+        let events = heap_events_during(|| pump.render(&mut buffer));
+        if events != 0 {
+            report.heap_events += events;
+            report.first_heap_event.get_or_insert_with(|| {
+                format!("callback {} made {events} heap events", report.calls)
+            });
+        }
+        report.calls += 1;
+        if report.calls % 256 == 0 {
+            thread::yield_now();
+        }
+    }
+    (pump, report)
+}
+
+fn buffered_stream(runs_dry: bool, round: usize) -> purloom_engine::PreviewStream {
+    let (written, total) = if runs_dry {
+        DRY_STREAMS[round % DRY_STREAMS.len()]
+    } else {
+        let frames = WHOLE_STREAMS[round % WHOLE_STREAMS.len()];
+        (frames, frames as u64)
+    };
+    let (mut writer, stream) = preview_stream(written.max(1), total, RING_FRAME);
+    assert_eq!(
+        writer.write(std::iter::repeat_n(RING_FRAME, written)),
+        written
+    );
+    stream
+}
+
+#[test]
+fn an_ended_stream_always_reads_ran_dry_as_the_audio_thread_decided() {
+    let (mut control, pump) = rig(RenderPlan::empty(), DeviceFormat::F32, 2);
+    let finished = AtomicBool::new(false);
+    let (torn, (pump, report)) = thread::scope(|scope| {
+        let audio = scope.spawn(|| hot_audio(pump, &finished));
+        let _release = Release(&finished);
+        let deadline = Deadline::new("ran dry order", CONTROL_LIMIT);
+        let mut torn = Vec::new();
+        let mut request = 0;
+        for round in 0..ORDER_ROUNDS {
+            for runs_dry in [true, false] {
+                request += 1;
+                control
+                    .preview_start_stream(request, buffered_stream(runs_dry, round))
+                    .unwrap();
+                let mut spins = 0_u32;
+                while control.preview_phase(request) != PreviewPhase::Ended {
+                    spins += 1;
+                    if spins % 1_024 == 0 {
+                        deadline.check("a stream to end");
+                        thread::yield_now();
+                    }
+                    std::hint::spin_loop();
+                }
+                if control.preview_ran_dry(request) != runs_dry {
+                    torn.push((request, runs_dry));
+                }
+                control.poll();
+            }
+        }
+        finished.store(true, Ordering::Release);
+        (torn, audio.join().unwrap())
+    });
+    drop(pump);
+    assert_eq!(report.heap_events, 0, "{:?}", report.first_heap_event);
+    assert!(
+        torn.is_empty(),
+        "{} of {} streams read ran_dry differently from how they ended, first (request, designed to run dry): {:?}",
+        torn.len(),
+        ORDER_ROUNDS * 2,
+        &torn[..torn.len().min(5)]
+    );
+}
