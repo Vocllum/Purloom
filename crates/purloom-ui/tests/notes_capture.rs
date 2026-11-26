@@ -3,8 +3,10 @@ mod chrome_rig;
 use chrome_rig::{at, Rig};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::timeline::{MeterEntry, Viewport};
-use purloom_ui::views::{notes_layout, NotesState, NotesTool, NotesTools, NotesView};
-use purloom_ui::{Button, Event, Modifiers, WidgetId};
+use purloom_ui::views::{
+    notes_layout, NotesState, NotesTool, NotesTools, NotesView, KEY_COUNT, KEY_ROW,
+};
+use purloom_ui::{thumb_span, Button, Event, Modifiers, WidgetId};
 
 const AREA: Rect = Rect::new(0.0, 0.0, 900.0, 360.0);
 const OVER: WidgetId = WidgetId::new("test.over-the-grid");
@@ -81,6 +83,13 @@ fn up(button: Button, point: Point) -> Event {
     Event::ButtonReleased { button, at: point }
 }
 
+fn vertical_thumb() -> Point {
+    let layout = notes_layout(AREA);
+    let rows = KEY_COUNT as f32 * KEY_ROW;
+    let (start, length) = thumb_span(rows, layout.grid.height, 0.0, layout.vbar.height);
+    at(layout.vbar.center().x, layout.vbar.y + start + length / 2.0)
+}
+
 #[test]
 fn the_grid_and_the_lane_hold_the_capture_of_any_button_until_it_ends() {
     let mut editor = Editor::new();
@@ -108,6 +117,21 @@ fn a_capture_over_the_grid_that_belongs_to_another_widget_is_not_the_notes() {
         editor.frame(&[up(Button::Primary, point)]);
         assert!(!editor.rig.ui.is_dragging());
     }
+}
+
+#[test]
+fn the_thumb_of_the_vertical_scrollbar_holds_a_capture_that_is_not_the_notes() {
+    let mut editor = Editor::new();
+    let grab = vertical_thumb();
+    editor.frame(&[down(Button::Primary, grab)]);
+    assert!(editor.rig.ui.is_dragging() && !editor.holds());
+    assert_eq!(editor.state.scroll.offset, 0.0);
+    let to = at(grab.x, grab.y + 40.0);
+    editor.frame(&[Event::PointerMoved(to)]);
+    assert!(editor.state.scroll.offset > 0.0);
+    assert!(editor.rig.ui.is_dragging() && !editor.holds());
+    editor.frame(&[up(Button::Primary, to)]);
+    assert!(!editor.rig.ui.is_dragging());
 }
 
 #[test]
