@@ -83,7 +83,8 @@ pub use negotiate::{
     NegotiateError, Preference, DEFAULT_BUFFER_TARGET,
 };
 pub use preview::{
-    preview_channel, PreviewError, PreviewPhase, PreviewReceiver, PreviewSender, PREVIEW_IN_FLIGHT,
+    preview_channel, preview_stream, PreviewError, PreviewPhase, PreviewReceiver, PreviewSender,
+    PreviewStream, PreviewStreamWriter, PREVIEW_IN_FLIGHT,
 };
 pub use telemetry::{HostState, OutputAnchor, Telemetry};
 

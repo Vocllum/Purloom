@@ -8,8 +8,8 @@ use std::thread;
 
 use purloom_audio_io::Pcm;
 use purloom_engine::{
-    host_pair, DeviceFormat, DeviceSample, HostControl, ManualClock, PreviewPhase, Pump,
-    PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+    host_pair, preview_stream, DeviceFormat, DeviceSample, HostControl, ManualClock, PreviewPhase,
+    Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
 };
 
 struct CountingAllocator;
@@ -180,4 +180,31 @@ fn closing_the_audio_side_with_a_voice_playing_does_not_free_the_audio() {
     assert!(weak.upgrade().is_some(), "the control side still holds it");
     drop(control);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_stream_whose_writer_has_gone_is_freed_only_when_control_collects() {
+    for (total_frames, stop) in [(1_500_u64, false), (20_000, true), (20_000, false)] {
+        let (mut control, mut pump) = rig();
+        let (mut writer, stream) = preview_stream(1_500, total_frames, [0.5; 2]);
+        assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_500)), 1_500);
+        control.preview_start_stream(1, stream).unwrap();
+        drop(writer);
+
+        let mut callbacks = Callbacks::<f32>::new(2);
+        assert_eq!(callbacks.render(&mut pump), 0);
+        if stop {
+            control.preview_stop(2);
+        }
+        assert_eq!(callbacks.render(&mut pump), 0);
+        assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+        let freed = heap_events_during(|| {
+            control.poll();
+        });
+        assert!(
+            freed >= 2,
+            "the frame ring and its owner should be freed: {freed}"
+        );
+        assert_eq!(control.previews_in_flight(), 0);
+    }
 }

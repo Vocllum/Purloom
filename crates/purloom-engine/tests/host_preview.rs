@@ -6,8 +6,9 @@ use std::sync::Arc;
 use host_common::{plan_one, pump_on, render_all, Callback};
 use purloom_audio_io::Pcm;
 use purloom_engine::{
-    host_pair, preview_channel, DeviceFormat, DeviceSample, Engine, HostControl, HostState,
-    ManualClock, PreviewError, PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+    host_pair, preview_channel, preview_stream, DeviceFormat, DeviceSample, Engine, HostControl,
+    HostState, ManualClock, PreviewError, PreviewPhase, Pump, PumpConfig, RenderPlan,
+    PREVIEW_IN_FLIGHT,
 };
 
 const RAMP: usize = 480;
@@ -42,6 +43,71 @@ fn render(pump: &mut Pump, frames: usize) -> Vec<f32> {
 
 fn all_zero(samples: &[f32]) -> bool {
     samples.iter().all(|sample| sample.to_bits() == 0)
+}
+
+#[test]
+fn the_stereo_stream_matches_whole_pcm_through_both_onset_decisions_and_the_end_fade() {
+    for first in [[0.0_f32, 1.0 / 8_192.0], [0.0_f32, -0.5]] {
+        let frames = 4_096_usize;
+        let mut samples = vec![[0.25_f32, -0.125]; frames];
+        samples[0] = first;
+        samples[1] = [f32::NAN, -0.0];
+        let pcm = Arc::new(
+            Pcm::new(
+                2,
+                samples
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<f32>>()
+                    .into_boxed_slice(),
+            )
+            .unwrap(),
+        );
+        let (mut whole, mut whole_pump) = rig(RenderPlan::empty());
+        whole.preview_start(1, pcm).unwrap();
+        let expected = render(&mut whole_pump, frames + 64);
+
+        let (mut control, mut pump) = rig(RenderPlan::empty());
+        let (mut writer, stream) = preview_stream(256, frames as u64, first);
+        control.preview_start_stream(1, stream).unwrap();
+        let mut heard = Vec::new();
+        for samples in samples.chunks_exact(128) {
+            assert_eq!(writer.write(samples.iter().copied()), 128);
+            heard.extend(render(&mut pump, 128));
+        }
+        heard.extend(render(&mut pump, 64));
+        common::assert_same_bits("streaming stereo", &expected, &heard);
+        assert_eq!(writer.underrun_frames(), 0);
+        assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    }
+}
+
+#[test]
+fn an_empty_stream_consumes_the_rest_of_the_block_as_silence_and_retires() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(512, 48_000, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 512)), 512);
+    control.preview_start_stream(1, stream).unwrap();
+    let block = render(&mut pump, 1_000);
+    assert_eq!(block[2 * 511], 0.5);
+    assert!(all_zero(&block[2 * 512..]));
+    assert_eq!(writer.underrun_frames(), 488);
+    assert_eq!(control.preview_played_frames(1), Some(1_000));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    assert!(all_zero(&render(&mut pump, 1_000)));
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn a_stream_buffer_has_the_same_capacity_for_a_short_or_very_long_total() {
+    for total in [48_000_u64, 2_000_000_000] {
+        let (mut writer, stream) = preview_stream(1_024, total, [0.0; 2]);
+        assert_eq!(writer.write(std::iter::repeat_n([0.0; 2], 2_048)), 1_024);
+        assert_eq!(writer.buffered_frames(), 1_024);
+        assert_eq!(stream.total_frames(), total);
+    }
 }
 
 #[test]
