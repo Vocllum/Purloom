@@ -3,17 +3,19 @@ use purloom_ui::views::{
 };
 
 const NAN: f32 = f32::NAN;
+const FIRST_FINITE_POSITION: f32 = 1.0 / 138.0;
 
 #[test]
 fn the_slider_is_minus_infinity_at_the_left_end_and_runs_linearly_from_minus_48_to_0_db() {
     assert_eq!(PREVIEW_VOLUME_FLOOR_DB, -48.0);
     assert_eq!(preview_volume_db(0.0), f32::NEG_INFINITY);
+    assert_eq!(preview_volume_db(FIRST_FINITE_POSITION), -48.0);
     assert_eq!(preview_volume_db(1.0), 0.0);
-    assert_eq!(preview_volume_db(0.5), -24.0);
-    assert_eq!(preview_volume_db(0.75), -12.0);
-    assert!((preview_volume_db(0.01) + 47.52).abs() < 1.0e-3);
-    assert!(preview_volume_db(f32::MIN_POSITIVE) >= PREVIEW_VOLUME_FLOOR_DB);
-    assert!(preview_volume_db(f32::MIN_POSITIVE).is_finite());
+    for (fraction, db) in [(0.01, -47.52), (0.5, -24.0), (0.75, -12.0)] {
+        let position = FIRST_FINITE_POSITION + fraction * (1.0 - FIRST_FINITE_POSITION);
+        assert!((preview_volume_db(position) - db).abs() < 1.0e-3);
+    }
+    assert_eq!(preview_volume_db(f32::MIN_POSITIVE), -48.0);
     assert!(preview_volume_db(1.0).is_sign_positive());
 }
 
@@ -29,11 +31,9 @@ fn a_position_outside_the_slider_never_goes_below_the_end_or_above_0_db() {
 #[test]
 fn a_level_has_one_position_and_there_is_no_gain_above_0_db() {
     assert_eq!(preview_volume_position(0.0), 1.0);
-    assert_eq!(preview_volume_position(-12.0), 0.75);
-    assert_eq!(preview_volume_position(-24.0), 0.5);
-    assert_eq!(preview_volume_position(-48.0), 0.0);
+    assert_eq!(preview_volume_position(-48.0), FIRST_FINITE_POSITION);
     assert_eq!(preview_volume_position(f32::NEG_INFINITY), 0.0);
-    assert_eq!(preview_volume_position(-1.0e9), 0.0);
+    assert_eq!(preview_volume_position(-1.0e9), FIRST_FINITE_POSITION);
     assert_eq!(preview_volume_position(NAN), 0.0);
     assert_eq!(preview_volume_position(6.0), 1.0);
     assert_eq!(preview_volume_position(f32::INFINITY), 1.0);
@@ -41,13 +41,13 @@ fn a_level_has_one_position_and_there_is_no_gain_above_0_db() {
 
 #[test]
 fn the_position_and_the_level_map_back_to_each_other() {
-    for position in [0.125, 0.25, 0.5, 0.75, 0.9, 1.0] {
+    for position in [0.0, FIRST_FINITE_POSITION, 0.125, 0.25, 0.5, 0.75, 0.9, 1.0] {
         let back = preview_volume_position(preview_volume_db(position));
         assert!((back - position).abs() < 1.0e-6, "{position} {back}");
     }
-    for db in [-47.5, -36.0, -12.0, -0.5, 0.0] {
+    for db in [f32::NEG_INFINITY, -48.0, -47.5, -36.0, -12.0, -0.5, 0.0] {
         let back = preview_volume_db(preview_volume_position(db));
-        assert!((back - db).abs() < 1.0e-4, "{db} {back}");
+        assert!(back == db || (back - db).abs() < 1.0e-4, "{db} {back}");
     }
 }
 

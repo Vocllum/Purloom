@@ -21,6 +21,7 @@ const HINT: &str = "Double-click to reset to 0 dB.";
 const LOW: &str = "Preview volume is low.";
 const LIST_TOP_OFFSET: f32 = 18.0 + 8.0 + 28.0 + 8.0;
 const TRACK: f32 = 138.0;
+const FINITE_TRACK: f32 = TRACK - 1.0;
 
 type Ink = (Arc<Mask>, Color);
 
@@ -527,15 +528,23 @@ fn a_drag_moves_the_level_relative_to_the_thumb_and_the_thumb_follows_it() {
     let start = slider.center();
     let mut window = Window::new(level(-24.0), 3);
     let (_, rest) = window.draw(&[]);
-    assert_eq!(thumb(&rest).x, slider.x + TRACK / 2.0);
+    assert_eq!(
+        thumb(&rest).x,
+        (slider.x + 1.0 + FINITE_TRACK / 2.0).round()
+    );
     window.press(start);
-    let down = level_of(&window.move_to(at(start.x - 34.5, start.y)));
+    let down_at = at(start.x - FINITE_TRACK / 4.0, start.y);
+    let down = level_of(&window.move_to(down_at));
     assert!((down + 36.0).abs() < 1.0e-3, "{down}");
     let (_, scene) = window.draw(&[]);
-    assert_eq!(thumb(&scene).x, (slider.x + TRACK / 4.0).round());
-    let up = level_of(&window.move_to(at(start.x + 34.5, start.y)));
+    assert_eq!(
+        thumb(&scene).x,
+        (slider.x + 1.0 + FINITE_TRACK / 4.0).round()
+    );
+    let up_at = at(start.x + FINITE_TRACK / 4.0, start.y);
+    let up = level_of(&window.move_to(up_at));
     assert!((up + 12.0).abs() < 1.0e-3, "{up}");
-    window.release(at(start.x + 34.5, start.y));
+    window.release(up_at);
     assert!((window.db() + 12.0).abs() < 1.0e-3);
 }
 
@@ -544,17 +553,18 @@ fn the_wheel_turns_the_level_in_the_mixer_steps_and_never_scrolls_the_list() {
     let mut window = Window::new(level(-12.0), 100);
     let slider = cells()[1].center();
     let coarse = level_of(&window.wheel(slider, 1.0, false));
-    assert!((coarse + 11.52).abs() < 1.0e-3, "{coarse}");
+    let coarse_step = coarse + 12.0;
+    assert!((coarse_step - 0.48).abs() < 0.005, "{coarse}");
     let fine = level_of(&window.wheel(slider, 1.0, true));
-    assert!((fine + 11.472).abs() < 1.0e-3, "{fine}");
+    assert!((fine - coarse - 0.048).abs() < 0.001, "{fine}");
     let down = level_of(&window.wheel(slider, -3.0, false));
-    assert!((down + 12.912).abs() < 1.0e-3, "{down}");
+    assert!((down - (fine - 3.0 * coarse_step)).abs() < 1.0e-3, "{down}");
     assert_eq!(window.state.browser.scroll.offset, 0.0);
 
     let list = at(body().x + 60.0, list_top() + 20.0);
     assert!(window.wheel(list, -2.0, false).is_empty());
     assert!(window.state.browser.scroll.offset > 0.0);
-    assert!((window.db() + 12.912).abs() < 1.0e-3);
+    assert_eq!(window.db(), down);
 }
 
 #[test]
@@ -572,6 +582,23 @@ fn the_wheel_stops_at_the_ends() {
         vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
     );
     assert!(window.wheel(slider, -5.0, false).is_empty());
+}
+
+#[test]
+fn a_fine_wheel_step_can_cross_between_minus_48_db_and_the_off_position() {
+    let slider = cells()[1];
+    let mut window = Window::new(level(-48.0), 3);
+    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x + 1.0);
+    assert_eq!(
+        window.wheel(slider.center(), -1.0, true),
+        vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
+    );
+    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x);
+    assert_eq!(
+        window.wheel(slider.center(), 1.0, true),
+        vec![BrowserAction::SetPreviewVolume(-48.0)]
+    );
+    assert_eq!(thumb(&window.draw(&[]).1).x, slider.x + 1.0);
 }
 
 #[test]
@@ -638,9 +665,10 @@ fn a_muted_slider_still_reports_a_new_level_and_leaves_the_mute_to_the_app() {
         3,
     );
     window.press(slider);
-    let moved = level_of(&window.move_to(at(slider.x - 34.5, slider.y)));
+    let end = at(slider.x - FINITE_TRACK / 4.0, slider.y);
+    let moved = level_of(&window.move_to(end));
     assert!((moved + 24.0).abs() < 1.0e-3, "{moved}");
-    window.release(at(slider.x - 34.5, slider.y));
+    window.release(end);
     assert!(window.muted());
     assert!((window.db() + 24.0).abs() < 1.0e-3);
 }
@@ -729,7 +757,7 @@ fn the_message_row_shows_what_the_slider_does_while_it_is_hovered_or_held() {
         shown(&window.draw(&[press]).1),
         held("Preview volume -12.0 dB")
     );
-    let moved = at(slider.x + 17.25, slider.y);
+    let moved = at(slider.x + FINITE_TRACK / 8.0, slider.y);
     assert_eq!(
         shown(&window.draw(&[Event::PointerMoved(moved)]).1),
         held("Preview volume -6.0 dB")
@@ -757,7 +785,7 @@ fn a_cancelled_drag_keeps_the_level_that_was_applied_and_reports_nothing() {
     let slider = cells()[1].center();
     let mut window = Window::new(level(-24.0), 3);
     window.press(slider);
-    let moved = level_of(&window.move_to(at(slider.x + 34.5, slider.y)));
+    let moved = level_of(&window.move_to(at(slider.x + FINITE_TRACK / 4.0, slider.y)));
     assert!((moved + 12.0).abs() < 1.0e-3, "{moved}");
     assert!(window.rig.ui.is_dragging());
 
@@ -776,7 +804,10 @@ fn a_cancelled_drag_keeps_the_level_that_was_applied_and_reports_nothing() {
     assert!(late.0.is_empty());
     assert!((window.db() + 12.0).abs() < 1.0e-3);
     let (_, scene) = window.draw(&[]);
-    assert_eq!(thumb(&scene).x, (cells()[1].x + TRACK * 0.75).round());
+    assert_eq!(
+        thumb(&scene).x,
+        (cells()[1].x + 1.0 + FINITE_TRACK * 0.75).round()
+    );
 }
 
 #[test]
@@ -784,7 +815,7 @@ fn losing_the_window_focus_mid_drag_also_keeps_the_applied_level() {
     let slider = cells()[1].center();
     let mut window = Window::new(level(-24.0), 3);
     window.press(slider);
-    window.move_to(at(slider.x + 34.5, slider.y));
+    window.move_to(at(slider.x + FINITE_TRACK / 4.0, slider.y));
     let lost = window.draw(&[Event::Focus(false)]);
     assert!(lost.0.is_empty());
     assert!((window.db() + 12.0).abs() < 1.0e-3);

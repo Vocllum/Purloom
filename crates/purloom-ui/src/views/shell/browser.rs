@@ -5,9 +5,9 @@ use purloom_gfx::{Color, Command, Rect};
 use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
-    SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
-    TRACK_INSTRUMENTS, TRACK_TEXTURE,
+    SLIDER_THUMB_LENGTH, SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL,
+    TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
 use crate::{Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId};
 
@@ -31,6 +31,7 @@ const MAX_ROWS_DRAWN: usize = 512;
 const PAGER_SIDE: f32 = 28.0;
 const PREVIEW_SIDE: f32 = 24.0;
 const VOLUME_SLIDER_WIDTH: f32 = 148.0;
+const VOLUME_FLOOR_POSITION: f32 = 1.0 / (VOLUME_SLIDER_WIDTH - SLIDER_THUMB_LENGTH);
 const VOLUME_TEXT_WIDTH: f32 = 56.0;
 const VOLUME_HINT: &str = "Double-click to reset to 0 dB.";
 
@@ -110,17 +111,20 @@ pub enum BrowserAction {
 pub const PREVIEW_VOLUME_FLOOR_DB: f32 = -48.0;
 
 pub fn preview_volume_position(db: f32) -> f32 {
-    if db.is_nan() {
+    if db.is_nan() || db == f32::NEG_INFINITY {
         return 0.0;
     }
-    ((db - PREVIEW_VOLUME_FLOOR_DB) / -PREVIEW_VOLUME_FLOOR_DB).clamp(0.0, 1.0)
+    let fraction = ((db - PREVIEW_VOLUME_FLOOR_DB) / -PREVIEW_VOLUME_FLOOR_DB).clamp(0.0, 1.0);
+    VOLUME_FLOOR_POSITION + fraction * (1.0 - VOLUME_FLOOR_POSITION)
 }
 
 pub fn preview_volume_db(position: f32) -> f32 {
     if position.is_nan() || position <= 0.0 {
         return f32::NEG_INFINITY;
     }
-    PREVIEW_VOLUME_FLOOR_DB + position.min(1.0) * -PREVIEW_VOLUME_FLOOR_DB
+    let fraction = (position.clamp(VOLUME_FLOOR_POSITION, 1.0) - VOLUME_FLOOR_POSITION)
+        / (1.0 - VOLUME_FLOOR_POSITION);
+    PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB
 }
 
 pub fn preview_volume_text(db: f32, muted: bool) -> String {
@@ -384,12 +388,20 @@ impl Ui {
             },
         };
         let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
-        if reply.double_clicked {
+        let shown = if reply.double_clicked {
             actions.push(BrowserAction::ResetPreviewVolume);
+            0.0
         } else if let Some(position) = reply.changed {
-            actions.push(BrowserAction::SetPreviewVolume(preview_volume_db(position)));
-        }
-        let shown = reply.changed.map_or(volume.db, preview_volume_db);
+            let db = if slider.value > 0.0 && position < VOLUME_FLOOR_POSITION {
+                f32::NEG_INFINITY
+            } else {
+                preview_volume_db(position)
+            };
+            actions.push(BrowserAction::SetPreviewVolume(db));
+            db
+        } else {
+            volume.db
+        };
         let text = preview_volume_text(shown, volume.muted);
         self.label(value, &text, TEXT_11.mono(), TEXT_SECONDARY, Align::End);
         if reply.active {
