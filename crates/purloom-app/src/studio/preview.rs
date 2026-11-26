@@ -741,16 +741,20 @@ impl Studio {
     }
 
     pub(super) fn check_preview(&mut self) {
-        let Some(current) = self.preview.current.as_ref() else {
-            return;
-        };
+        if let Some((request, streaming)) = self.audit_preview() {
+            self.finish_preview(request, streaming);
+        }
+    }
+
+    fn audit_preview(&mut self) -> Option<(u64, bool)> {
+        let current = self.preview.current.as_ref()?;
         let (request, output, phase) = (current.request, current.output, current.phase);
         if !self.is_open()
             || self.lifecycle.generation() != current.generation
             || self.project.assets().get(&current.asset) != Some(&current.record)
         {
             self.stop_preview();
-            return;
+            return None;
         }
         let port = self.audio.port();
         let same_output = port.is_some_and(|port| port.preview_output() == Ok(output));
@@ -761,11 +765,12 @@ impl Studio {
             }
         } else if let Phase::Playing { streaming, .. } = phase {
             match self.audio.port().map(|port| port.preview_phase(request)) {
-                Some(PreviewPhase::Ended) => self.finish_preview(request, streaming),
+                Some(PreviewPhase::Ended) => return Some((request, streaming)),
                 Some(PreviewPhase::Gone) => self.stop_preview(),
                 _ => {}
             }
         }
+        None
     }
 
     fn finish_preview(&mut self, request: u64, streaming: bool) {
@@ -797,7 +802,7 @@ impl Studio {
                 }
                 Update::Finished(Err(text)) => {
                     self.pull_once();
-                    self.check_preview();
+                    self.audit_preview();
                     if self.preview_request() == Some(request) {
                         self.stop_preview();
                         self.warn(text);

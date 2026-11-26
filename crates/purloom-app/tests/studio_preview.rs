@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lifecycle_support::Temp;
 use purloom_app::lifecycle::{create_project, Choice, Generation};
@@ -31,6 +31,7 @@ const OUTPUT_CHANGED: &str =
     "The audio output changed while the file was loading. Press Preview to try again.";
 const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
 const SLOW_READ: &str = "Preview stopped: the audio file could not be read fast enough.";
+const GONE_FILE: &str = "Preview stopped: the audio file is no longer available.";
 const RESTART_OUTPUT: &str = "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews.";
 
 fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
@@ -139,11 +140,16 @@ struct Hold {
     armed: Arc<AtomicBool>,
     open: mpsc::Sender<()>,
     lapsed: Arc<AtomicBool>,
+    handed_back: Arc<AtomicUsize>,
 }
 
 impl Hold {
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+    }
+
+    fn handed_back(&self) -> usize {
+        self.handed_back.load(Ordering::SeqCst)
     }
 
     fn release(&self) {
@@ -155,22 +161,26 @@ impl Hold {
 fn holding() -> (Hold, impl FnOnce(&mut Services)) {
     let armed = Arc::new(AtomicBool::new(false));
     let lapsed = Arc::new(AtomicBool::new(false));
+    let handed_back = Arc::new(AtomicUsize::new(0));
     let (open, shut) = mpsc::channel::<()>();
     let shut = Mutex::new(shut);
     let flag = Arc::clone(&armed);
     let timed_out = Arc::clone(&lapsed);
+    let returned = Arc::clone(&handed_back);
     let configure = move |services: &mut Services| {
         let wake = Arc::clone(&services.wake);
         services.wake = Arc::new(move || {
-            if thread::current().name() == Some("purloom-preview")
-                && flag.swap(false, Ordering::AcqRel)
-            {
+            let reader = thread::current().name() == Some("purloom-preview");
+            if reader && flag.swap(false, Ordering::AcqRel) {
                 let waited = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
                 if matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)) {
                     timed_out.store(true, Ordering::SeqCst);
                 }
             }
             wake();
+            if reader {
+                returned.fetch_add(1, Ordering::SeqCst);
+            }
         });
     };
     (
@@ -178,9 +188,18 @@ fn holding() -> (Hold, impl FnOnce(&mut Services)) {
             armed,
             open,
             lapsed,
+            handed_back,
         },
         configure,
     )
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 struct Frozen {
@@ -660,6 +679,36 @@ fn a_starved_stream_stops_and_reports_the_slow_read_while_its_reader_is_still_he
     }
     assert_eq!(session.studio.preview(), None);
     assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_missing_file_reported_with_a_dry_ring_keeps_its_own_notice() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-gone-and-dry",
+        &[("long.wav", 144_000)],
+        configure,
+    );
+    let long = asset(&session, "long.wav");
+    hold.arm();
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(12_032)));
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    hold.release();
+    wait_for("the reader reports the missing file", || {
+        hold.handed_back() == 2
+    });
+    assert!(silent(&device.render(512)[2 * 256..]));
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    assert!(notices(&events).contains(&GONE_FILE), "{events:?}");
+    assert!(!notices(&events).contains(&SLOW_READ), "{events:?}");
 }
 
 #[test]
