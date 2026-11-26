@@ -739,7 +739,7 @@ fn opening_another_clip_does_not_cancel_the_arrangement_drag_that_press_just_beg
     open_editor(&mut window, shown);
     let before = undo_len(&mut window);
     let at = window.clip_center(other);
-    let to = Point::new(at.x + 123.0, at.y + 72.0);
+    let to = Point::new(at.x - 123.0, at.y + 72.0);
     window.frame(&[Event::PointerMoved(at)]);
     window.frame(&[
         primary_down(at),
