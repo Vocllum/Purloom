@@ -2128,6 +2128,7 @@ impl Workbench {
                     playhead: data.playhead,
                     color: data.color,
                     hint: data.hint,
+                    tools: notes::view_tools(self.studio.editor().snap.enabled),
                 }),
                 height: DOCK_TALL,
                 expanded: full,

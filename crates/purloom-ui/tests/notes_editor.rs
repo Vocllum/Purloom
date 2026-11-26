@@ -1,13 +1,13 @@
 mod chrome_rig;
 
 use chrome_rig::{at, Rig};
-use purloom_gfx::{Point, Rect};
-use purloom_ui::timeline::{MeterEntry, Viewport};
+use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_ui::timeline::{snap, MeterEntry, SnapSettings, Viewport};
 use purloom_ui::views::{
-    key_name, notes_layout, ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotesLayout,
-    NotesState, NotesView, KEY_ROW,
+    key_name, notes_layout, ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotePlacement,
+    NotesLayout, NotesState, NotesTool, NotesTools, NotesView, KEY_ROW,
 };
-use purloom_ui::{Event, Modifiers};
+use purloom_ui::{Button, Event, Modifiers};
 
 const AREA: Rect = Rect::new(0.0, 0.0, 900.0, 360.0);
 const SCALE: f64 = 0.1;
@@ -31,6 +31,7 @@ struct Editor {
     viewport: Viewport,
     clip: (i64, i64),
     meters: Vec<MeterEntry>,
+    tools: NotesTools,
 }
 
 impl Editor {
@@ -49,6 +50,11 @@ impl Editor {
                 beats_per_bar: 4,
                 beat_ticks: 960,
             }],
+            tools: NotesTools {
+                tool: NotesTool::Select,
+                snap_enabled: true,
+                default_length: None,
+            },
         };
         editor.state.scroll.offset = 56.0 * KEY_ROW;
         editor.draw(&[]);
@@ -60,6 +66,10 @@ impl Editor {
     }
 
     fn draw(&mut self, events: &[Event]) -> Vec<NoteAction> {
+        self.frame(events).0
+    }
+
+    fn frame(&mut self, events: &[Event]) -> (Vec<NoteAction>, Scene) {
         let Self {
             rig,
             state,
@@ -67,6 +77,7 @@ impl Editor {
             viewport,
             clip,
             meters,
+            tools,
         } = self;
         let view = NotesView {
             notes,
@@ -78,9 +89,10 @@ impl Editor {
             playhead: Some(480),
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
             hint: None,
+            tools: *tools,
         };
-        let (output, _) = rig.frame(events, |ui| ui.notes_editor(AREA, &view, state));
-        output.actions
+        let (output, scene) = rig.frame(events, |ui| ui.notes_editor(AREA, &view, state));
+        (output.actions, scene)
     }
 
     fn at_tick_key(&self, tick: f64, key: u8) -> Point {
@@ -399,4 +411,360 @@ fn hostile_data_draws_without_panicking() {
     editor.draw(&[]);
     editor.state.scroll.offset = 1.0e30;
     editor.draw(&[]);
+}
+
+fn placement(start: i64, length: i64, key: u8, phase: ControlPhase) -> NoteAction {
+    NoteAction::Draw {
+        phase,
+        placement: Some(NotePlacement {
+            start,
+            length,
+            key,
+            velocity: 100,
+        }),
+    }
+}
+
+fn ghost(scene: &Scene) -> Option<(Rect, purloom_gfx::Color)> {
+    scene.commands().iter().find_map(|command| match command {
+        Command::Rect { rect, color, .. }
+            if rect.height == KEY_ROW - 2.0 && color.a > 0.0 && color.a < 1.0 =>
+        {
+            Some((*rect, *color))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn draw_click_requests_one_note_and_the_next_click_selects_that_note() {
+    let mut editor = Editor::new(vec![note(7, 480, 960, 60, 80)]);
+    editor.tools.tool = NotesTool::default();
+    editor.tools.default_length = Some(360);
+    let point = editor.at_tick_key(1_630.0, 64);
+    assert!(editor.press(point).is_empty());
+    assert_eq!(
+        editor.release(point),
+        vec![placement(1_440, 360, 64, ControlPhase::Instant)]
+    );
+
+    editor.notes.push(note(8, 1_440, 1_800, 64, 100));
+    editor.draw(&[]);
+    assert!(matches!(
+        editor.tap(point).as_slice(),
+        [NoteAction::Tap { note: Some(8), .. }]
+    ));
+
+    editor.tools.default_length = None;
+    let point = editor.at_tick_key(2_030.0, 65);
+    assert_eq!(
+        editor.tap(point),
+        vec![placement(1_920, 240, 65, ControlPhase::Instant)]
+    );
+}
+
+#[test]
+fn draw_hover_and_press_show_the_same_ghost_and_the_clip_boundary_blocks_placement() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    editor.tools.default_length = Some(600);
+    let point = editor.at_tick_key(3_699.0, 62);
+    let (_, hovered) = editor.frame(&[Event::PointerMoved(point)]);
+    let (rect, color) = ghost(&hovered).expect("a translucent note inside the clip");
+    assert_eq!(rect.x, editor.at_tick_key(3_600.0, 62).x);
+    assert_eq!(rect.width, 24.0);
+    let (actions, pressed) = editor.frame(&[Event::PointerPressed {
+        at: point,
+        modifiers: Modifiers::default(),
+    }]);
+    assert!(actions.is_empty());
+    assert_eq!(ghost(&pressed), Some((rect, color)));
+    assert_eq!(
+        editor.release(point),
+        vec![placement(3_600, 240, 62, ControlPhase::Instant)]
+    );
+
+    editor.clip.1 = 3_850;
+    let outside = editor.at_tick_key(3_900.0, 62);
+    let (_, hovered) = editor.frame(&[Event::PointerMoved(outside)]);
+    let (rect, blocked) = ghost(&hovered).expect("a translucent blocked note outside the clip");
+    assert_eq!(rect.x, editor.at_tick_key(3_840.0, 62).x);
+    assert_ne!(blocked, color);
+    assert_eq!(
+        editor.tap(outside),
+        vec![NoteAction::Draw {
+            phase: ControlPhase::Instant,
+            placement: None
+        }]
+    );
+    assert!(ghost(&editor.frame(&[Event::PointerLeft]).1).is_none());
+}
+
+#[test]
+fn the_draw_drag_starts_at_the_threshold_and_moves_the_pending_note_before_release() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    let from = editor.at_tick_key(495.0, 65);
+    let start = editor.at_tick_key(570.0, 65);
+    let moved = editor.at_tick_key(1_020.0, 62);
+    assert!(editor.press(from).is_empty());
+    assert!(editor
+        .draw(&[Event::PointerMoved(at(from.x + 1.0, from.y))])
+        .is_empty());
+    let (begin, _) = editor.frame(&[Event::PointerMoved(start)]);
+    assert_eq!(
+        begin,
+        vec![
+            placement(480, 240, 65, ControlPhase::Begin),
+            placement(480, 240, 65, ControlPhase::Update)
+        ]
+    );
+    let (update, scene) = editor.frame(&[Event::PointerMoved(moved)]);
+    assert_eq!(update, vec![placement(960, 240, 62, ControlPhase::Update)]);
+    assert_eq!(ghost(&scene).unwrap().0.x, editor.at_tick_key(960.0, 62).x);
+    assert_eq!(
+        editor.release(moved),
+        vec![placement(960, 240, 62, ControlPhase::End)]
+    );
+
+    editor.press(from);
+    editor.draw(&[Event::PointerMoved(start)]);
+    let (cancel, scene) = editor.frame(&[Event::Focus(false), Event::PointerLeft]);
+    assert_eq!(
+        cancel,
+        vec![NoteAction::Draw {
+            phase: ControlPhase::Cancel,
+            placement: None
+        }]
+    );
+    assert!(ghost(&scene).is_none());
+    assert!(editor.release(start).is_empty());
+}
+
+fn primary(shift: bool) -> Modifiers {
+    Modifiers {
+        meta: cfg!(target_os = "macos"),
+        control: !cfg!(target_os = "macos"),
+        shift,
+        ..Modifiers::default()
+    }
+}
+
+#[test]
+fn draw_marquee_latches_primary_at_the_threshold_and_only_shift_adds() {
+    let mut editor = Editor::new(vec![note(7, 480, 960, 60, 100)]);
+    editor.tools.tool = NotesTool::Draw;
+    let from = editor.at_tick_key(240.0, 66);
+    let to = editor.at_tick_key(1_200.0, 58);
+    for (press_modifiers, additive) in [(primary(false), false), (Modifiers::default(), true)] {
+        let begin = editor.draw(&[
+            Event::PointerPressed {
+                at: from,
+                modifiers: press_modifiers,
+            },
+            Event::ModifiersChanged(primary(additive)),
+            Event::PointerMoved(to),
+            Event::ModifiersChanged(Modifiers {
+                shift: additive,
+                ..Modifiers::default()
+            }),
+        ]);
+        assert!(begin.is_empty(), "{begin:?}");
+        let actions = editor.release(to);
+        assert!(
+            matches!(actions.as_slice(), [NoteAction::DrawMarquee {
+            tick_from, tick_to, key_from: 58, key_to: 66, additive: actual,
+        }] if (*tick_from - 240.0).abs() < 1.0 && (*tick_to - 1_200.0).abs() < 1.0 && *actual == additive),
+            "{actions:?}"
+        );
+    }
+}
+
+#[test]
+fn draw_tap_uses_the_modifiers_at_release_and_ignores_later_changes() {
+    let mut editor = Editor::new(vec![]);
+    editor.tools.tool = NotesTool::Draw;
+    let at = editor.at_tick_key(1_030.0, 65);
+    assert!(editor.press(at).is_empty());
+    assert!(editor
+        .draw(&[
+            Event::ModifiersChanged(primary(false)),
+            Event::PointerReleased { at },
+            Event::ModifiersChanged(Modifiers::default()),
+        ])
+        .is_empty());
+    editor.draw(&[Event::PointerPressed {
+        at,
+        modifiers: primary(false),
+    }]);
+    assert_eq!(
+        editor.draw(&[
+            Event::ModifiersChanged(Modifiers::default()),
+            Event::PointerReleased { at },
+            Event::ModifiersChanged(primary(false)),
+        ]),
+        vec![placement(960, 240, 65, ControlPhase::Instant)]
+    );
+}
+
+fn erase(phase: ControlPhase, note: Option<u64>) -> NoteAction {
+    NoteAction::Erase { phase, note }
+}
+
+#[test]
+fn draw_and_erase_right_click_delete_only_the_note_that_was_pressed() {
+    let mut editor = Editor::new(vec![
+        note(7, 480, 960, 60, 100),
+        note(8, 1_200, 1_680, 60, 80),
+    ]);
+    let hit = editor.at_tick_key(700.0, 60);
+    let other = editor.at_tick_key(1_300.0, 60);
+    let empty = editor.at_tick_key(1_300.0, 61);
+    for tool in [NotesTool::Select, NotesTool::Draw, NotesTool::Erase] {
+        editor.tools.tool = tool;
+        let press = |at| Event::ButtonPressed {
+            button: Button::Secondary,
+            at,
+            modifiers: Modifiers::default(),
+        };
+        let release = |at| Event::ButtonReleased {
+            button: Button::Secondary,
+            at,
+        };
+        let action = editor.draw(&[press(hit)]);
+        if tool == NotesTool::Select {
+            assert!(action.is_empty());
+        } else {
+            assert_eq!(action, vec![erase(ControlPhase::Instant, Some(7))]);
+        }
+        assert!(editor
+            .draw(&[Event::PointerMoved(other), release(other)])
+            .is_empty());
+        assert!(editor.draw(&[press(empty), release(empty)]).is_empty());
+    }
+}
+
+#[test]
+fn erase_click_hits_a_note_and_a_held_stroke_erases_every_crossed_note_once() {
+    let mut editor = Editor::new(vec![
+        note(7, 480, 600, 60, 100),
+        note(8, 1_200, 1_320, 60, 100),
+        note(9, 1_800, 1_920, 62, 100),
+    ]);
+    editor.tools.tool = NotesTool::Erase;
+    let hit = editor.at_tick_key(540.0, 60);
+    assert_eq!(editor.tap(hit), vec![erase(ControlPhase::Instant, Some(7))]);
+    let from = editor.at_tick_key(120.0, 60);
+    let middle = editor.at_tick_key(900.0, 60);
+    let end = editor.at_tick_key(2_000.0, 60);
+    let above = editor.at_tick_key(2_000.0, 63);
+    assert!(editor.press(from).is_empty());
+    let wiped = editor.draw(&[
+        Event::PointerMoved(middle),
+        Event::PointerMoved(end),
+        Event::PointerMoved(above),
+    ]);
+    assert_eq!(
+        wiped,
+        vec![
+            erase(ControlPhase::Begin, None),
+            erase(ControlPhase::Update, Some(7)),
+            erase(ControlPhase::Update, Some(8))
+        ]
+    );
+    assert!(editor
+        .draw(&[Event::PointerMoved(end), Event::PointerMoved(from)])
+        .is_empty());
+    assert_eq!(editor.release(from), vec![erase(ControlPhase::End, None)]);
+
+    editor.press(from);
+    editor.draw(&[Event::PointerMoved(middle)]);
+    assert_eq!(
+        editor.draw(&[Event::Focus(false)]),
+        vec![erase(ControlPhase::Cancel, None)]
+    );
+    assert!(editor.release(middle).is_empty());
+}
+
+#[test]
+fn shift_inverts_draw_placement_and_reaches_both_existing_note_drag_actions() {
+    let mut editor = Editor::new(vec![note(7, 480, 1_440, 60, 100)]);
+    for enabled in [true, false] {
+        for shift in [false, true] {
+            let settings = SnapSettings {
+                enabled,
+                to_edges: false,
+            };
+            let modifiers = Modifiers {
+                shift,
+                ..Modifiers::default()
+            };
+            editor.tools.snap_enabled = enabled;
+            editor.tools.tool = NotesTool::Draw;
+            let at = editor.at_tick_key(1_030.0, 63);
+            let clicked = editor.draw(&[
+                Event::PointerPressed { at, modifiers },
+                Event::PointerReleased { at },
+            ]);
+            let expected_start = if enabled != shift { 960 } else { 1_030 };
+            assert_eq!(
+                clicked,
+                vec![placement(expected_start, 240, 63, ControlPhase::Instant)]
+            );
+
+            for tool in [NotesTool::Select, NotesTool::Draw] {
+                editor.tools.tool = tool;
+                let body = editor.at_tick_key(960.0, 60);
+                let edge = editor.at_tick_key(1_420.0, 60);
+                let to = editor.at_tick_key(1_510.0, 60);
+                let mut drag = |from, at| {
+                    editor.draw(&[Event::PointerPressed {
+                        at: from,
+                        modifiers,
+                    }]);
+                    editor.draw(&[Event::PointerMoved(at)]);
+                    editor.release(at)
+                };
+                let moved = drag(body, to);
+                let [NoteAction::Move {
+                    note: 7,
+                    phase: DragPhase::End,
+                    delta_ticks,
+                    modifiers: held,
+                    ..
+                }] = moved.as_slice()
+                else {
+                    panic!("a completed move: {moved:?}");
+                };
+                assert_eq!(*held, modifiers);
+                assert_eq!(
+                    snap(
+                        480 + delta_ticks.round() as i64,
+                        240,
+                        &[],
+                        settings,
+                        held.shift
+                    ),
+                    if enabled != shift { 960 } else { 1_030 }
+                );
+
+                let sized = drag(edge, to);
+                let [NoteAction::Resize {
+                    note: 7,
+                    phase: DragPhase::End,
+                    tick,
+                    modifiers: held,
+                    ..
+                }] = sized.as_slice()
+                else {
+                    panic!("a completed resize: {sized:?}");
+                };
+                assert_eq!(*held, modifiers);
+                assert_eq!(
+                    snap(tick.round() as i64, 240, &[], settings, held.shift),
+                    if enabled != shift { 1_440 } else { 1_510 }
+                );
+            }
+        }
+    }
 }

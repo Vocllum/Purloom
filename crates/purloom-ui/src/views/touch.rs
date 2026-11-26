@@ -1,7 +1,7 @@
 use purloom_gfx::{Point, Rect};
 
 use crate::theme::DRAG_THRESHOLD_PX;
-use crate::{Button, Event, Modifiers, Ui, WidgetId};
+use crate::{Button, Event, Interaction, Modifiers, Ui, WidgetId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stroke {
@@ -52,6 +52,7 @@ pub struct Pad {
     hold: Option<Hold>,
     wheel: Point,
     modifiers: Modifiers,
+    hovered: bool,
 }
 
 pub(crate) fn finite(point: Point) -> Option<Point> {
@@ -185,13 +186,26 @@ impl Pad {
         self.modifiers
     }
 
+    pub(crate) fn hovered(&self) -> bool {
+        self.hovered
+    }
+
     pub fn run(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect) -> Vec<Stroke> {
+        self.run_inner(ui, id, rect, false)
+    }
+
+    pub(crate) fn run_ordered(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect) -> Vec<Stroke> {
+        self.run_inner(ui, id, rect, true)
+    }
+
+    fn run_inner(&mut self, ui: &mut Ui, id: WidgetId, rect: Rect, ordered: bool) -> Vec<Stroke> {
         let touch = ui.interact(id, rect);
         let menu = ui.interact_button(id, rect, Button::Secondary);
         let pointer = ui.pointer().and_then(finite);
         let (edges, menu_at) = scan(ui.events(), rect);
         let modifiers = touch.modifiers;
         self.modifiers = modifiers;
+        self.hovered = touch.hovered;
         let lines = |value: f32| if value.is_finite() { value } else { 0.0 };
         self.wheel = Point::new(lines(touch.wheel_x), lines(touch.wheel));
         let mut out = Vec::new();
@@ -199,6 +213,11 @@ impl Pad {
             out.push(Stroke::Menu {
                 at: menu_at.or(pointer).unwrap_or_default(),
             });
+        }
+        if ordered {
+            let region = ui.region(id).unwrap_or(rect);
+            self.follow_events(ui, region, touch, &mut out);
+            return out;
         }
         let mut edges = edges.into_iter().peekable();
         let mut next = None;
@@ -235,5 +254,73 @@ impl Pad {
         }
         self.hold = next;
         out
+    }
+
+    fn follow_events(&mut self, ui: &Ui, region: Rect, touch: Interaction, out: &mut Vec<Stroke>) {
+        let mut hold = self.hold.take();
+        if touch.cancelled || !(touch.active || touch.released) {
+            if let Some(old) = hold {
+                old.cancel(out);
+            }
+            return;
+        }
+        let mut modifiers = ui.modifiers_at_frame_start();
+        let mut last_move = None;
+        for event in ui.events() {
+            match event {
+                Event::PointerPressed {
+                    at,
+                    modifiers: next,
+                }
+                | Event::ButtonPressed {
+                    button: Button::Primary,
+                    at,
+                    modifiers: next,
+                } => {
+                    modifiers = *next;
+                    if touch.pressed && hold.is_none() {
+                        hold = finite(*at)
+                            .filter(|at| region.contains(*at))
+                            .map(|at| Hold::start(at, touch.double_clicked));
+                    }
+                }
+                Event::PointerMoved(at) => {
+                    if let (Some(old), Some(at)) = (hold, finite(*at)) {
+                        hold = Some(old.follow(Some(at), modifiers, out));
+                        last_move = Some((at, modifiers));
+                    }
+                }
+                Event::PointerReleased { at }
+                | Event::ButtonReleased {
+                    button: Button::Primary,
+                    at,
+                } => {
+                    if touch.released {
+                        if let Some(old) = hold.take() {
+                            old.finish(finite(*at), modifiers, out);
+                        }
+                    }
+                }
+                Event::ModifiersChanged(next)
+                | Event::Key {
+                    modifiers: next, ..
+                }
+                | Event::Wheel {
+                    modifiers: next, ..
+                }
+                | Event::ButtonPressed {
+                    modifiers: next, ..
+                } => modifiers = *next,
+                _ => {}
+            }
+        }
+        if let Some(old) = hold.filter(|_| touch.active) {
+            let at = ui.pointer().and_then(finite).unwrap_or(old.seen);
+            self.hold = Some(if last_move == Some((at, modifiers)) {
+                old
+            } else {
+                old.follow(Some(at), modifiers, out)
+            });
+        }
     }
 }

@@ -5,7 +5,9 @@ use purloom_core::{
     MAX_TIME,
 };
 use purloom_ui::timeline::{fit_scale, snap, GridMode, SnapSettings, Viewport, MAX_SCALE};
-use purloom_ui::views::{ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook};
+use purloom_ui::views::{
+    ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotesTool, NotesTools,
+};
 use purloom_ui::Modifiers;
 
 use crate::editor::{AppAction, Applied};
@@ -23,6 +25,14 @@ pub(super) struct Env {
     pub grid: GridMode,
     pub mac: bool,
     pub width: f64,
+}
+
+pub(super) fn view_tools(snap_enabled: bool) -> NotesTools {
+    NotesTools {
+        tool: NotesTool::Select,
+        snap_enabled,
+        default_length: None,
+    }
 }
 
 fn whole(value: f64) -> i64 {
@@ -321,6 +331,9 @@ impl NoteEditor {
                 Applied::default()
             }
             NoteAction::Create { tick, key } => self.create(studio, env, whole(tick), key),
+            NoteAction::Draw { .. } | NoteAction::Erase { .. } | NoteAction::DrawMarquee { .. } => {
+                Applied::default()
+            }
             NoteAction::Move {
                 note,
                 phase,
