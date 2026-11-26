@@ -1,0 +1,741 @@
+use super::Capability::*;
+use super::FileAccessKind::*;
+use super::*;
+
+fn folders() -> AllowedFolders {
+    let base = std::env::current_dir().unwrap().join("grant-fixture");
+    AllowedFolders {
+        project: Some(base.join("project")),
+        export: Some(base.join("exports")),
+    }
+}
+
+fn project_file(name: &str) -> PathBuf {
+    folders().project.unwrap().join(name)
+}
+
+fn export_file(name: &str) -> PathBuf {
+    folders().export.unwrap().join(name)
+}
+
+fn file(kind: FileAccessKind, resolved_target: PathBuf) -> FileAccess {
+    FileAccess {
+        kind,
+        resolved_target,
+    }
+}
+
+fn operation(session: SessionId, id: u64, capability: Capability) -> Operation {
+    let files = match capability {
+        ImportAllowedAudio => vec![
+            file(Read, project_file("source.wav")),
+            file(CreateNew, project_file("media/source.wav")),
+        ],
+        SaveCopy => vec![file(CreateNew, project_file("copy.lotus"))],
+        ExportNewFile => vec![file(CreateNew, export_file("mix.wav"))],
+        OverwriteOrDeleteFiles => vec![file(OverwriteOrDelete, project_file("original.lotus"))],
+        Record => vec![file(CreateNew, project_file("media/recording.wav"))],
+        OpenCreateCloseProject => vec![file(Read, project_file("next.lotus"))],
+        _ => Vec::new(),
+    };
+    Operation {
+        key: OperationKey {
+            session,
+            id: OperationId(id),
+        },
+        expected_revision: 10,
+        capability,
+        claimed_preset: None,
+        destructive_edit: false,
+        files,
+    }
+}
+
+fn configured(permissions: Permissions) -> (Grant, SessionId) {
+    let mut grant = Grant::new(1, 2, &Capability::ALL, None, folders());
+    grant.set_audit_ready(true);
+    grant.select(permissions);
+    let session = grant.approve(&Capability::ALL).unwrap();
+    (grant, session)
+}
+
+fn with_preset(preset: Preset) -> (Grant, SessionId) {
+    configured(Permissions::for_preset(preset))
+}
+
+fn ready(grant: &mut Grant, operation: Operation, confirmation: Confirmation) -> OperationPermit {
+    match grant.admit(operation, 10) {
+        Admission::Ready(permit) => {
+            assert_eq!(permit.confirmation(), confirmation);
+            permit
+        }
+        Admission::InFlight => panic!("operation already in flight"),
+        Admission::Finished(receipt) => panic!("expected permit, got {receipt:?}"),
+    }
+}
+
+fn finished(admission: Admission) -> OperationReceipt {
+    match admission {
+        Admission::Finished(receipt) => receipt,
+        Admission::Ready(_) | Admission::InFlight => panic!("expected a terminal receipt"),
+    }
+}
+
+fn assert_denied(grant: &mut Grant, operation: Operation, reason: GrantDenial) -> OperationReceipt {
+    let receipt = finished(grant.admit(operation, 10));
+    assert_eq!(receipt.result, OperationResult::Denied(reason));
+    receipt
+}
+
+fn audited(permit: &OperationPermit) -> CommitContext {
+    CommitContext {
+        revision: 10,
+        audit_intent: Some(permit.operation().key),
+        approval: None,
+    }
+}
+
+#[test]
+fn each_layer_can_independently_hide_and_deny_each_capability() {
+    let all = Capability::ALL;
+    for disabled in Capability::ALL {
+        let remaining: Vec<_> = Capability::ALL
+            .into_iter()
+            .filter(|capability| *capability != disabled)
+            .collect();
+        for (delivered, startup_limit, window_enabled, approved) in [
+            (remaining.as_slice(), None, true, all.as_slice()),
+            (
+                all.as_slice(),
+                Some(remaining.as_slice()),
+                true,
+                all.as_slice(),
+            ),
+            (all.as_slice(), None, false, all.as_slice()),
+            (all.as_slice(), None, true, remaining.as_slice()),
+        ] {
+            let mut grant = Grant::new(1, 2, delivered, startup_limit, folders());
+            grant.set_audit_ready(true);
+            let mut selected = Permissions::for_preset(Preset::FullAccess);
+            if !window_enabled {
+                selected.set(disabled, None).unwrap();
+            }
+            grant.select(selected);
+            let session = grant.approve(approved).unwrap();
+            let discovered: Vec<_> = grant
+                .discover(session)
+                .unwrap()
+                .into_iter()
+                .map(|(capability, _)| capability)
+                .collect();
+            assert_eq!(discovered, remaining);
+            for (id, capability) in (1_u64..).zip(Capability::ALL) {
+                let operation = operation(session, id, capability);
+                if capability == disabled {
+                    assert_denied(&mut grant, operation, GrantDenial::CapabilityDisabled);
+                } else {
+                    ready(&mut grant, operation, Confirmation::Direct);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn off_refuses_every_capability_and_view_only_allows_memory_reads() {
+    let (mut grant, session) = with_preset(Preset::ViewOnly);
+    let mut fresh = Grant::new(1, 2, &Capability::ALL, None, folders());
+    assert_eq!(fresh.approve(&Capability::ALL), None);
+    assert_eq!(fresh.discover(session), Err(GrantDenial::SessionInactive));
+    assert_eq!(
+        grant.discover(session).unwrap(),
+        vec![
+            (ReadProjectState, ConfirmationRule::Direct),
+            (ReadRendersAndSnapshots, ConfirmationRule::Direct)
+        ]
+    );
+    for (id, capability) in (1_u64..).zip(Capability::ALL) {
+        assert_denied(
+            &mut fresh,
+            operation(session, id, capability),
+            GrantDenial::SessionInactive,
+        );
+        if matches!(capability, ReadProjectState | ReadRendersAndSnapshots) {
+            let permit = ready(
+                &mut grant,
+                operation(session, id, capability),
+                Confirmation::Direct,
+            );
+            let receipt = grant.commit(permit, CommitContext::default(), |_| {
+                (OperationResult::NoChange, 10)
+            });
+            assert_eq!(receipt.result, OperationResult::NoChange);
+        } else {
+            assert_denied(
+                &mut grant,
+                operation(session, id, capability),
+                GrantDenial::CapabilityDisabled,
+            );
+        }
+    }
+    let mut render_to_disk = operation(session, 12, ReadRendersAndSnapshots);
+    render_to_disk
+        .files
+        .push(file(CreateNew, export_file("snapshot.png")));
+    assert_denied(&mut grant, render_to_disk, GrantDenial::CapabilityDisabled);
+}
+
+#[test]
+fn review_edits_previews_changes_and_asks_before_saving_or_exporting() {
+    let (mut grant, session) = with_preset(Preset::ReviewEdits);
+    assert_eq!(
+        grant.discover(session).unwrap(),
+        vec![
+            (ReadProjectState, ConfirmationRule::Direct),
+            (ReadRendersAndSnapshots, ConfirmationRule::Direct),
+            (EditProject, ConfirmationRule::PreviewThenAccept),
+            (SaveCopy, ConfirmationRule::AskEachTime),
+            (ExportNewFile, ConfirmationRule::AskEachTime),
+        ]
+    );
+    for (id, capability) in (1_u64..).zip(Capability::ALL) {
+        let requested = operation(session, id, capability);
+        let confirmation = match capability {
+            ReadProjectState | ReadRendersAndSnapshots => Confirmation::Direct,
+            EditProject => Confirmation::Preview,
+            SaveCopy | ExportNewFile => Confirmation::Ask,
+            _ => {
+                assert_denied(&mut grant, requested, GrantDenial::CapabilityDisabled);
+                continue;
+            }
+        };
+        let permit = ready(&mut grant, requested, confirmation);
+        if confirmation != Confirmation::Direct {
+            let context = audited(&permit);
+            let receipt = grant.commit(permit, context, |_| {
+                panic!("missing approval reached the effect")
+            });
+            assert_eq!(
+                receipt.result,
+                OperationResult::Denied(GrantDenial::ConfirmationRequired)
+            );
+            assert_eq!(receipt.confirmation, Some(confirmation));
+        }
+    }
+    let mut render_to_disk = operation(session, 12, ReadRendersAndSnapshots);
+    render_to_disk
+        .files
+        .push(file(CreateNew, export_file("mix.wav")));
+    ready(&mut grant, render_to_disk, Confirmation::Ask);
+
+    let permit = ready(
+        &mut grant,
+        operation(session, 13, EditProject),
+        Confirmation::Preview,
+    );
+    let mut context = audited(&permit);
+    context.approval = Some((permit.operation().key, Confirmation::Ask));
+    let receipt = grant.commit(permit, context, |_| {
+        panic!("a request-card approval accepted a preview")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::ConfirmationRequired)
+    );
+
+    let permit = ready(
+        &mut grant,
+        operation(session, 14, EditProject),
+        Confirmation::Preview,
+    );
+    let mut context = audited(&permit);
+    context.approval = Some((permit.operation().key, Confirmation::Preview));
+    let receipt = grant.commit(permit, context, |_| (OperationResult::Committed, 11));
+    assert_eq!(receipt.result, OperationResult::Committed);
+    assert_eq!(receipt.to_json()["confirmation"], "preview");
+}
+
+#[test]
+fn custom_uses_each_capability_rule_and_asks_for_destructive_edits() {
+    let mut permissions = Permissions::for_preset(Preset::ViewOnly);
+    assert_eq!(
+        permissions.set(ReadProjectState, Some(ConfirmationRule::AskEachTime)),
+        Err(InvalidConfirmationRule)
+    );
+    assert_eq!(
+        permissions.set(Record, Some(ConfirmationRule::PreviewThenAccept)),
+        Err(InvalidConfirmationRule)
+    );
+    assert_eq!(permissions.preset(), Preset::ViewOnly);
+    permissions
+        .set(
+            EditProject,
+            Some(ConfirmationRule::AskBeforeOverwriteOrDelete),
+        )
+        .unwrap();
+    permissions
+        .set(Record, Some(ConfirmationRule::AskEachTime))
+        .unwrap();
+    permissions
+        .set(ChooseAudioMidiDevices, Some(ConfirmationRule::Direct))
+        .unwrap();
+    assert_eq!(permissions.preset(), Preset::Custom);
+    assert_eq!(
+        permissions.capabilities().collect::<Vec<_>>(),
+        [
+            ReadProjectState,
+            ReadRendersAndSnapshots,
+            EditProject,
+            Record,
+            ChooseAudioMidiDevices
+        ]
+    );
+    let (mut grant, session) = configured(permissions);
+    ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Direct,
+    );
+    let mut remove_track = operation(session, 2, EditProject);
+    remove_track.destructive_edit = true;
+    let permit = ready(&mut grant, remove_track, Confirmation::Ask);
+    let mut context = audited(&permit);
+    context.approval = Some((operation(session, 1, EditProject).key, Confirmation::Ask));
+    assert_eq!(
+        grant
+            .commit(permit, context, |_| panic!(
+                "another operation's approval was reused"
+            ))
+            .result,
+        OperationResult::Denied(GrantDenial::ConfirmationRequired)
+    );
+
+    let permit = ready(&mut grant, operation(session, 3, Record), Confirmation::Ask);
+    let mut context = audited(&permit);
+    context.approval = Some((permit.operation().key, Confirmation::Ask));
+    assert_eq!(
+        grant
+            .commit(permit, context, |_| (OperationResult::Committed, 11))
+            .result,
+        OperationResult::Committed
+    );
+    ready(
+        &mut grant,
+        operation(session, 4, ChooseAudioMidiDevices),
+        Confirmation::Direct,
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, 5, SaveCopy),
+        GrantDenial::CapabilityDisabled,
+    );
+}
+
+#[test]
+fn approved_full_access_commits_each_capability_without_operation_confirmation() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let all = [
+        ReadProjectState,
+        ReadRendersAndSnapshots,
+        EditProject,
+        ImportAllowedAudio,
+        SaveCopy,
+        ExportNewFile,
+        OverwriteOrDeleteFiles,
+        PlayAndStop,
+        Record,
+        ChooseAudioMidiDevices,
+        OpenCreateCloseProject,
+    ];
+    assert_eq!(
+        grant.discover(session).unwrap(),
+        all.map(|capability| (capability, ConfirmationRule::Direct))
+    );
+    let mut effects = Vec::new();
+    for (id, capability) in (1_u64..).zip(all) {
+        let mut requested = operation(session, id, capability);
+        requested.claimed_preset = Some(Preset::FullAccess);
+        requested.destructive_edit = capability == EditProject;
+        let permit = ready(&mut grant, requested, Confirmation::Direct);
+        let context = audited(&permit);
+        let receipt = grant.commit(permit, context, |operation| {
+            effects.push(operation.capability);
+            (OperationResult::Committed, 11)
+        });
+        assert_eq!(receipt.result, OperationResult::Committed);
+        assert_eq!(receipt.capability, capability);
+        assert_eq!(receipt.to_json()["confirmation"], "direct");
+    }
+    assert_eq!(effects, all);
+}
+
+#[test]
+fn claimed_full_access_cannot_replace_a_window_and_connection_approval() {
+    let (mut grant, session) = with_preset(Preset::ReviewEdits);
+    let mut forged = operation(session, 1, EditProject);
+    forged.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, forged, GrantDenial::PresetMismatch);
+    ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Preview,
+    );
+
+    grant.select(Permissions::for_preset(Preset::FullAccess));
+    let mut forged = operation(session, 2, Record);
+    forged.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, forged, GrantDenial::PresetMismatch);
+    assert_denied(
+        &mut grant,
+        operation(session, 2, Record),
+        GrantDenial::CapabilityDisabled,
+    );
+    ready(
+        &mut grant,
+        operation(session, 3, EditProject),
+        Confirmation::Preview,
+    );
+
+    let reapproved = grant.approve(&Capability::ALL).unwrap();
+    ready(
+        &mut grant,
+        operation(reapproved, 2, Record),
+        Confirmation::Direct,
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, 4, ReadProjectState),
+        GrantDenial::SessionInactive,
+    );
+}
+
+#[test]
+fn full_access_checks_each_target_and_never_expands_the_export_root() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let base = folders().project.unwrap().parent().unwrap().to_path_buf();
+    let sibling = base.join("project-other/audio.wav");
+    for (id, capability, access) in [
+        (1, ReadRendersAndSnapshots, file(Read, sibling)),
+        (2, SaveCopy, file(CreateNew, base.join("outside.lotus"))),
+        (
+            3,
+            OverwriteOrDeleteFiles,
+            file(OverwriteOrDelete, export_file("old.wav")),
+        ),
+        (
+            4,
+            ReadRendersAndSnapshots,
+            file(Read, export_file("existing.wav")),
+        ),
+        (
+            5,
+            ExportNewFile,
+            file(CreateNew, project_file("../escaped.wav")),
+        ),
+        (6, Record, file(CreateNew, PathBuf::from("relative.wav"))),
+        (
+            7,
+            OpenCreateCloseProject,
+            file(Read, base.join("outside.lotus")),
+        ),
+        (8, ExportNewFile, file(CreateNew, folders().export.unwrap())),
+    ] {
+        let mut requested = operation(session, id, capability);
+        requested.files = vec![access];
+        assert_denied(&mut grant, requested, GrantDenial::FolderDenied);
+    }
+
+    let mut import = operation(session, 9, ImportAllowedAudio);
+    import.files[0] = file(Read, base.join("outside.wav"));
+    assert_denied(&mut grant, import, GrantDenial::FolderDenied);
+    let mut import = operation(session, 10, ImportAllowedAudio);
+    import.files[1] = file(CreateNew, export_file("copy.wav"));
+    assert_denied(&mut grant, import, GrantDenial::FolderDenied);
+    let mut import = operation(session, 11, ImportAllowedAudio);
+    import.files.clear();
+    assert_denied(&mut grant, import, GrantDenial::MissingFileTarget);
+
+    grant.set_allowed_folders(AllowedFolders {
+        project: folders().project,
+        export: Some(project_file("exports")),
+    });
+    let mut overwrite = operation(session, 12, OverwriteOrDeleteFiles);
+    overwrite.files = vec![file(OverwriteOrDelete, project_file("exports/old.wav"))];
+    assert_denied(&mut grant, overwrite, GrantDenial::FolderDenied);
+    let mut export = operation(session, 13, ExportNewFile);
+    export.files = vec![file(CreateNew, project_file("exports/new.wav"))];
+    ready(&mut grant, export, Confirmation::Direct);
+    let mut overwrite = operation(session, 14, OverwriteOrDeleteFiles);
+    overwrite.files = vec![file(OverwriteOrDelete, project_file("exports"))];
+    assert_denied(&mut grant, overwrite, GrantDenial::FolderDenied);
+}
+
+#[test]
+fn tightening_revokes_affected_work_and_restoring_settings_cannot_resurrect_it() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let record = ready(
+        &mut grant,
+        operation(session, 1, Record),
+        Confirmation::Direct,
+    );
+    let edit = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Direct,
+    );
+    let read = ready(
+        &mut grant,
+        operation(session, 3, ReadProjectState),
+        Confirmation::Direct,
+    );
+    let mut narrowed = Permissions::for_preset(Preset::FullAccess);
+    narrowed.set(Record, None).unwrap();
+    narrowed
+        .set(EditProject, Some(ConfirmationRule::PreviewThenAccept))
+        .unwrap();
+    grant.select(narrowed);
+    assert_eq!(grant.recheck(&record), Err(GrantDenial::CapabilityDisabled));
+    assert_eq!(grant.recheck(&edit), Err(GrantDenial::ApprovalChanged));
+    assert_eq!(grant.recheck(&read), Ok(()));
+    grant.select(Permissions::for_preset(Preset::FullAccess));
+    for (permit, reason) in [
+        (record, GrantDenial::CapabilityDisabled),
+        (edit, GrantDenial::ApprovalChanged),
+    ] {
+        let context = audited(&permit);
+        let receipt = grant.commit(permit, context, |_| {
+            panic!("tightened permission still reached the effect")
+        });
+        assert_eq!(receipt.result, OperationResult::Denied(reason));
+    }
+    ready(
+        &mut grant,
+        operation(session, 4, EditProject),
+        Confirmation::Preview,
+    );
+
+    let export = ready(
+        &mut grant,
+        operation(session, 5, ExportNewFile),
+        Confirmation::Direct,
+    );
+    grant.set_allowed_folders(AllowedFolders::default());
+    assert_eq!(grant.recheck(&export), Err(GrantDenial::FolderDenied));
+    grant.set_allowed_folders(folders());
+    assert_eq!(grant.recheck(&export), Err(GrantDenial::ApprovalChanged));
+    assert_eq!(grant.recheck(&read), Ok(()));
+}
+
+#[test]
+fn full_access_stops_before_commit_and_old_sessions_cannot_cross_windows_or_generations() {
+    let (mut grant, first) = with_preset(Preset::FullAccess);
+    let rejected = ready(
+        &mut grant,
+        operation(first, 1, EditProject),
+        Confirmation::Direct,
+    );
+    let committed = ready(
+        &mut grant,
+        operation(first, 2, PlayAndStop),
+        Confirmation::Direct,
+    );
+    let context = audited(&committed);
+    let prior = grant.commit(committed, context, |_| (OperationResult::Committed, 11));
+    grant.stop();
+    assert_eq!(grant.approve(&Capability::ALL), None);
+    assert_eq!(grant.discover(first), Err(GrantDenial::SessionInactive));
+    assert_denied(
+        &mut grant,
+        operation(first, 2, PlayAndStop),
+        GrantDenial::SessionInactive,
+    );
+    let context = audited(&rejected);
+    let late = grant.commit(rejected, context, |_| {
+        panic!("stopped operation still reached the effect")
+    });
+    assert_eq!(
+        late.result,
+        OperationResult::Denied(GrantDenial::SessionInactive)
+    );
+    assert_eq!(
+        (prior.result, prior.revision),
+        (OperationResult::Committed, 11)
+    );
+
+    grant.select(Permissions::for_preset(Preset::FullAccess));
+    let second = grant.approve(&Capability::ALL).unwrap();
+    assert_ne!(first, second);
+    let (mut other, _) = with_preset(Preset::FullAccess);
+    assert_denied(
+        &mut other,
+        operation(second, 1, ReadProjectState),
+        GrantDenial::SessionInactive,
+    );
+    let queued = ready(
+        &mut grant,
+        operation(second, 1, EditProject),
+        Confirmation::Direct,
+    );
+    grant.set_generation(3);
+    assert_eq!(grant.recheck(&queued), Err(GrantDenial::SessionInactive));
+    let third = grant.approve(&Capability::ALL).unwrap();
+    assert_eq!(third.generation(), 3);
+    assert_denied(
+        &mut grant,
+        operation(second, 2, ReadProjectState),
+        GrantDenial::SessionInactive,
+    );
+    ready(
+        &mut grant,
+        operation(third, 1, EditProject),
+        Confirmation::Direct,
+    );
+    grant.revoke();
+    assert_denied(
+        &mut grant,
+        operation(third, 2, ReadProjectState),
+        GrantDenial::SessionInactive,
+    );
+}
+
+#[test]
+fn replay_preserves_the_original_receipt_and_cannot_commit_twice() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let permit = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Direct,
+    );
+    assert!(matches!(
+        grant.admit(operation(session, 1, Record), 10),
+        Admission::InFlight
+    ));
+    let mut calls = 0;
+    let mut context = audited(&permit);
+    context.revision = 11;
+    let receipt = grant.commit(permit, context, |operation| {
+        assert_eq!(operation.expected_revision, 10);
+        calls += 1;
+        (OperationResult::Committed, 12)
+    });
+    assert_eq!(
+        finished(grant.admit(operation(session, 1, Record), 99)),
+        receipt
+    );
+    assert_eq!(calls, 1);
+    let serialized = receipt.to_json();
+    assert_eq!(serialized["operation_id"], "1");
+    assert_eq!(serialized["session_id"], session.serial().to_string());
+    assert_eq!(serialized["window_id"], "1");
+    assert_eq!(serialized["generation"], "2");
+    assert_eq!(serialized["capability"], "edit_project");
+    assert_eq!(serialized["expected_revision"], "10");
+    assert_eq!(serialized["revision"], "12");
+    assert_eq!(serialized["result"], "committed");
+
+    let cancelled = ready(
+        &mut grant,
+        operation(session, 2, EditProject),
+        Confirmation::Direct,
+    );
+    let receipt = grant.cancel(cancelled, 13);
+    assert_eq!(receipt.to_json()["reason"], "CANCELLED");
+    assert_eq!(
+        finished(grant.admit(operation(session, 2, EditProject), 14)),
+        receipt
+    );
+
+    for (id, (result, status)) in (3_u64..).zip([
+        (
+            OperationResult::Denied(GrantDenial::RevisionConflict),
+            "denied",
+        ),
+        (OperationResult::Failed, "failed"),
+    ]) {
+        let permit = ready(
+            &mut grant,
+            operation(session, id, Record),
+            Confirmation::Direct,
+        );
+        let context = audited(&permit);
+        let receipt = grant.commit(permit, context, |_| (result, 15));
+        assert_eq!(receipt.to_json()["result"], status);
+        assert_eq!(
+            finished(grant.admit(operation(session, id, Record), 16)),
+            receipt
+        );
+    }
+}
+
+#[test]
+fn audit_is_required_even_for_unconfirmed_full_access_effects() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let pending = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Direct,
+    );
+    grant.set_audit_ready(false);
+    assert_eq!(
+        grant.discover(session).unwrap(),
+        [
+            (ReadProjectState, ConfirmationRule::Direct),
+            (ReadRendersAndSnapshots, ConfirmationRule::Direct)
+        ]
+    );
+    let context = audited(&pending);
+    let receipt = grant.commit(pending, context, |_| {
+        panic!("disabled audit still allowed a write")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::AuditUnavailable)
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, 2, ChooseAudioMidiDevices),
+        GrantDenial::AuditUnavailable,
+    );
+
+    let mut disk_read = operation(session, 3, ReadRendersAndSnapshots);
+    disk_read.files.push(file(Read, project_file("source.wav")));
+    assert_denied(&mut grant, disk_read, GrantDenial::AuditUnavailable);
+    ready(
+        &mut grant,
+        operation(session, 4, ReadRendersAndSnapshots),
+        Confirmation::Direct,
+    );
+    grant.set_audit_ready(true);
+
+    for (id, audit_intent) in [(5, None), (6, Some(operation(session, 5, EditProject).key))] {
+        let permit = ready(
+            &mut grant,
+            operation(session, id, EditProject),
+            Confirmation::Direct,
+        );
+        let context = CommitContext {
+            revision: 10,
+            audit_intent,
+            approval: None,
+        };
+        let receipt = grant.commit(permit, context, |_| {
+            panic!("missing or unrelated audit intent allowed an effect")
+        });
+        assert_eq!(
+            receipt.result,
+            OperationResult::Denied(GrantDenial::AuditIntentRequired)
+        );
+    }
+
+    let rejected = assert_denied(
+        &mut grant,
+        {
+            let mut operation = operation(session, 7, SaveCopy);
+            operation.files[0].resolved_target = project_file("../outside-sentinel.lotus");
+            operation
+        },
+        GrantDenial::FolderDenied,
+    );
+    assert_eq!(rejected.to_json()["reason"], "FOLDER_DENIED");
+    assert!(!rejected.to_json().to_string().contains("outside-sentinel"));
+}
