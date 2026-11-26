@@ -11,6 +11,7 @@ use std::fs;
 use ask_rig::{solid, tap, text_at};
 use playback_sim::sim::lock;
 use purloom_app::{AppAction, Dialog, Keymap};
+use purloom_core::{ClipId, TrackId};
 use purloom_gfx::{Color, Point, Scene};
 use purloom_ui::theme::{
     MODAL_SCRIM, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
@@ -546,7 +547,7 @@ fn the_ask_entries_show_the_same_privacy_panel_and_refuse_every_send_click() {
     window.plain(Key::Tab);
     label(
         &draw(&mut window, &[]),
-        "Target: a new track",
+        "Target: Keys",
         TEXT_12,
         TEXT_PRIMARY,
     );
@@ -572,42 +573,283 @@ fn browser_ask(window: &mut Window, search: Point) -> Scene {
     scene
 }
 
-#[test]
-fn the_browser_ask_target_tells_an_explicit_track_from_one_a_clip_implies() {
-    let mut window = Window::new("command-bar-ask-target");
-    window.create_project("Targets");
-    window.add_track("Plain");
-    let keys = window.add_track("Keys");
-    window.add_synth(keys);
-    let clip = window.add_phrase(keys, 0, 3_840, vec![note(0, 240, 60)]);
-    let (search, _) = browser(&mut window);
-    window.click(search);
-    window.text("kick");
-
-    window.select_track_row(0);
-    let scene = browser_ask(&mut window, search);
-    assert!(shows(&scene, "Target: Plain") && shows(&scene, "audio track"));
-
-    window.select_track_row(1);
-    let scene = browser_ask(&mut window, search);
-    assert!(shows(&scene, "Target: Keys") && shows(&scene, "instrument track"));
-
-    let at = window.clip_center(clip);
-    let shift = Modifiers {
+fn shift() -> Modifiers {
+    Modifiers {
         shift: true,
         ..Modifiers::default()
-    };
-    window.click_with(at, shift);
-    assert_eq!(window.wb().selected_note_clips(), [clip]);
-    assert_eq!(window.wb().editor().selection().tracks.len(), 1);
-    let scene = browser_ask(&mut window, search);
-    assert!(shows(&scene, "Target: Keys") && shows(&scene, "instrument track"));
+    }
+}
 
-    window.click(at);
+fn browser_row_shows(scene: &Scene, text: &str) -> bool {
+    text_at(
+        scene,
+        &mut TextSystem::bundled(),
+        text,
+        TEXT_11,
+        TEXT_SECONDARY,
+        None,
+    )
+    .is_some()
+}
+
+fn sends_start_with(scene: &Scene, kind: &str) -> bool {
+    let sends = format!("Question · tempo 120 BPM · {kind}");
+    shows(scene, &sends)
+}
+
+fn click_clip(window: &mut Window, clip: ClipId, modifiers: Modifiers) {
+    let at = window.clip_center(clip);
+    window.click_with(at, modifiers);
+}
+
+fn click_header(window: &mut Window, track: TrackId, modifiers: Modifiers) {
+    let row = window
+        .wb()
+        .project()
+        .tracks()
+        .iter()
+        .position(|found| found.id == track)
+        .unwrap();
+    let at = window.track_header_point(row);
+    window.click_with(at, modifiers);
+}
+
+fn selected_tracks(window: &mut Window) -> usize {
+    window.wb().editor().selection().tracks.len()
+}
+
+fn assert_target(window: &mut Window, search: Point, step: &str, track: Option<(&str, &str)>) {
+    let row = draw(window, &[]);
+    let ask = browser_ask(window, search);
+    match track {
+        Some((name, kind)) => {
+            assert!(
+                browser_row_shows(&row, &format!("Insert into {name}")),
+                "{step}: Browser row"
+            );
+            assert!(shows(&ask, &format!("Target: {name}")), "{step}: Ask scope");
+            assert!(sends_start_with(&ask, kind), "{step}: Ask track type");
+        }
+        None => {
+            assert!(
+                browser_row_shows(&row, "Insert into a new track"),
+                "{step}: Browser row"
+            );
+            assert!(shows(&ask, "Target: a new track"), "{step}: Ask scope");
+            for kind in ["instrument track", "audio track"] {
+                assert!(!sends_start_with(&ask, kind), "{step}: {kind}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_browser_ask_target_is_the_track_the_browser_row_names_at_every_step() {
+    let mut window = Window::new("command-bar-ask-target");
+    window.create_project("Targets");
+    window.import_three();
+    let plain = window.add_track("Plain");
+    let keys = window.add_track("Keys");
+    window.add_synth(keys);
+    let keys_clip = window.add_phrase(keys, 0, 3_840, vec![note(0, 240, 60)]);
+    let other = window.add_track("Other");
+    window.add_synth(other);
+    let other_clip = window.add_phrase(other, 0, 3_840, vec![note(0, 240, 62)]);
+    let audio_clip = window.clip_ids()[0];
+    window.plain(Key::Escape);
+    window.plain(Key::Escape);
+    let (search, _) = browser(&mut window);
+    window.click(search);
+    window.text("Basic");
+    let none = Modifiers::default();
+    let instrument = Some(("Keys", "instrument track"));
+
+    assert_eq!(selected_tracks(&mut window), 0);
+    assert_target(&mut window, search, "nothing selected", None);
+
+    click_header(&mut window, plain, none);
+    let audio = Some(("Plain", "audio track"));
+    assert_target(&mut window, search, "an audio track header", audio);
+
+    click_header(&mut window, keys, none);
+    assert_target(
+        &mut window,
+        search,
+        "an instrument track header",
+        instrument,
+    );
+
+    click_clip(&mut window, keys_clip, none);
+    assert_eq!(window.wb().selected_note_clips(), [keys_clip]);
+    assert_eq!(selected_tracks(&mut window), 1);
+    assert_target(&mut window, search, "a plain note clip click", instrument);
+
+    click_header(&mut window, keys, shift());
+    assert_eq!(window.wb().selected_note_clips(), [keys_clip]);
+    assert_eq!(selected_tracks(&mut window), 1);
+    assert_target(&mut window, search, "Shift on the same header", instrument);
+
+    click_header(&mut window, keys, primary());
+    assert_eq!(window.wb().selected_note_clips(), [keys_clip]);
+    assert_eq!(selected_tracks(&mut window), 0);
+    assert_target(&mut window, search, "Primary on the same header", None);
+
+    click_clip(&mut window, keys_clip, none);
+    click_header(&mut window, other, shift());
+    assert!(selected_tracks(&mut window) > 1);
+    assert_target(&mut window, search, "Shift on another header", None);
+
+    click_clip(&mut window, audio_clip, none);
+    assert_eq!(selected_tracks(&mut window), 0);
+    assert_target(&mut window, search, "a plain audio clip click", None);
+
+    click_header(&mut window, keys, none);
+    click_clip(&mut window, other_clip, shift());
+    assert_eq!(selected_tracks(&mut window), 1);
+    assert_target(
+        &mut window,
+        search,
+        "Shift adds a clip to a track",
+        instrument,
+    );
+    click_clip(&mut window, keys_clip, primary());
+    assert_eq!(selected_tracks(&mut window), 1);
+    assert_target(
+        &mut window,
+        search,
+        "Primary adds a clip to a track",
+        instrument,
+    );
+
+    click_clip(&mut window, keys_clip, none);
+    click_clip(&mut window, other_clip, shift());
+    assert_eq!(window.wb().selected_note_clips().len(), 2);
+    assert_target(
+        &mut window,
+        search,
+        "Shift adds a clip of another track",
+        instrument,
+    );
+
+    click_clip(&mut window, audio_clip, shift());
+    assert_eq!(selected_tracks(&mut window), 0);
+    assert_target(&mut window, search, "Shift adds an audio clip", None);
+}
+
+fn browser_row(window: &mut Window, name: &str) -> Point {
+    let layout = window.layout();
+    let index = window
+        .wb()
+        .browser_entries()
+        .iter()
+        .position(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("no browser row named {name}"));
+    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
+}
+
+fn insert_button(window: &mut Window) -> Point {
+    let layout = window.layout();
+    Point::new(
+        layout.browser.right() - 12.0 - 48.0,
+        layout.browser.bottom() - 8.0 - 14.0,
+    )
+}
+
+fn devices_of(window: &mut Window, track: TrackId) -> Vec<String> {
+    let tracks = window.wb().project().tracks().to_vec();
+    let found = tracks
+        .iter()
+        .find(|candidate| candidate.id == track)
+        .unwrap();
+    found
+        .devices
+        .iter()
+        .map(|device| {
+            device.inner.as_ref().map_or_else(
+                || device.kind.as_str().to_owned(),
+                |suite| suite.name.clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_browser_insert_lands_on_the_track_both_target_texts_name() {
+    let mut window = Window::new("command-bar-insert-target");
+    window.create_project("Insert");
+    let keys = window.add_track("Keys");
+    let clip = window.add_phrase(keys, 0, 3_840, vec![note(0, 240, 60)]);
+    let other = window.add_track("Other");
+    window.plain(Key::Escape);
+    window.plain(Key::Escape);
+    let (search, _) = browser(&mut window);
+    window.click(search);
+    window.text("Basic");
+    let none = Modifiers::default();
+
+    click_clip(&mut window, clip, none);
+    let silent = Some(("Keys", "audio track"));
+    assert_target(
+        &mut window,
+        search,
+        "a note clip on a track without a device",
+        silent,
+    );
+    let tracks = window.wb().project().tracks().len();
+    let synth = browser_row(&mut window, "Basic Synth");
+    window.click(synth);
+    let insert = insert_button(&mut window);
+    window.click(insert);
+    assert_eq!(window.wb().project().tracks().len(), tracks);
+    assert_eq!(devices_of(&mut window, keys), ["Basic Synth"]);
+    assert!(devices_of(&mut window, other).is_empty());
+    let sounding = Some(("Keys", "instrument track"));
+    assert_target(&mut window, search, "after the insert", sounding);
+
+    click_header(&mut window, keys, primary());
     assert_eq!(window.wb().selected_note_clips(), [clip]);
-    let scene = browser_ask(&mut window, search);
-    assert!(shows(&scene, "Target: a new track"));
-    assert!(!shows(&scene, "instrument track"));
+    assert_target(&mut window, search, "Primary on the same header", None);
+    let insert = insert_button(&mut window);
+    window.click(insert);
+    let project = window.wb().project();
+    assert_eq!(project.tracks().len(), tracks + 1);
+    let created = project.tracks().last().unwrap().id;
+    assert_ne!(created, keys);
+    assert_eq!(devices_of(&mut window, created), ["Basic Synth"]);
+    assert_eq!(devices_of(&mut window, keys), ["Basic Synth"]);
+    assert!(devices_of(&mut window, other).is_empty());
+    let new = Some(("Basic Synth", "instrument track"));
+    assert_target(&mut window, search, "the track the insert created", new);
+}
+
+#[test]
+fn an_effect_without_a_single_target_keeps_the_browser_hint_and_asks_for_a_new_track() {
+    let mut window = Window::new("command-bar-effect-target");
+    window.create_project("Effect");
+    window.add_track("Bus");
+    let (search, _) = browser(&mut window);
+    window.click(search);
+    window.text("Peak");
+    window.frame(&[]);
+    let effect = browser_row(&mut window, "Peak EQ");
+    window.click(effect);
+    let row = draw(&mut window, &[]);
+    assert!(browser_row_shows(
+        &row,
+        "Select a track to put this effect on."
+    ));
+    let ask = browser_ask(&mut window, search);
+    assert!(shows(&ask, "Target: a new track"));
+    assert!(!sends_start_with(&ask, "audio track"));
+
+    window.select_track_row(0);
+    assert_target(
+        &mut window,
+        search,
+        "an effect with a track",
+        Some(("Bus", "audio track")),
+    );
 }
 
 const NETWORK: &[&str] = &[

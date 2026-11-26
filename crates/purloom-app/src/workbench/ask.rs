@@ -155,10 +155,6 @@ impl Workbench {
         if matches!(ask, Ask::BrowserSearch { .. }) {
             let scope = self
                 .single_selected_track()
-                .filter(|id| {
-                    self.editor().selection().clips.is_empty()
-                        && (self.note_clips.is_clear() || self.implied_track != Some(*id))
-                })
                 .and_then(|id| track(project, id))
                 .map_or_else(
                     || "Target: a new track".to_owned(),

@@ -171,7 +171,6 @@ pub struct Workbench {
     full: bool,
     browser: browser::Browser,
     note_clips: note_clips::NoteClips,
-    implied_track: Option<TrackId>,
     note_editor: notes::NoteEditor,
     audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
@@ -326,7 +325,6 @@ impl Workbench {
             full: false,
             browser: browser::Browser::default(),
             note_clips: note_clips::NoteClips::default(),
-            implied_track: None,
             note_editor: notes::NoteEditor::new(),
             audio: audio::AudioEditor::new(),
             suite_request: None,
@@ -1133,7 +1131,6 @@ impl Workbench {
             self.touched += 1;
             if let Some(track) = handled.track {
                 self.select_track(track, width);
-                self.implied_track = Some(track);
             }
             if let Some((clip, at)) = handled.menu {
                 self.open_context(ContextTarget::Clip(clip.0), at);
@@ -1339,7 +1336,6 @@ impl Workbench {
         };
         self.select_track(track, width);
         self.note_clips.selection = std::collections::BTreeSet::from([id]);
-        self.implied_track = Some(track);
         self.studio.anchor_on(id);
         self.dock = Some(id);
         self.tab = Some(Tab::Clip);
@@ -2031,9 +2027,6 @@ impl Workbench {
             self.last_track = Some(track);
         }
         self.note_clips.prune(self.studio.project());
-        if self.note_clips.is_clear() || self.implied_track != self.single_selected_track() {
-            self.implied_track = None;
-        }
         self.note_editor.prune(self.studio.project());
         if open && self.browser.open {
             self.browser.refresh(&self.studio);
