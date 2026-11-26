@@ -816,6 +816,38 @@ fn a_right_click_in_the_batch_of_a_tool_key_goes_to_the_new_tool_after_a_select_
 }
 
 #[test]
+fn a_right_click_the_ui_accepts_erases_the_note_and_gives_the_dock_the_focus() {
+    let (mut window, _, clip) = phrase_window("right-click-focus");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let at = window.notes_point(100, 60);
+    right_click(&mut window, at);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 2);
+    assert_eq!(undo_len(&mut window), before + 1);
+    window.plain(Key::Digit1);
+    assert_tool(&mut window, NotesTool::Select);
+}
+
+#[test]
+fn removing_the_open_clip_cancels_the_note_gesture_the_dock_held() {
+    let (mut window, _, clip) = phrase_window("clip-removed-held");
+    open_editor(&mut window, clip);
+    let from = window.notes_point(2_880, 61);
+    let to = window.notes_point(3_840, 62);
+    begin_drag(&mut window, from, to);
+    window.edit(purloom_core::Command::RemoveNoteClip { id: clip });
+    window.frame(&[]);
+    assert_eq!(window.wb().detail(), None);
+    assert!(!window.ui.is_dragging());
+    assert!(!window.wb().notes_gesture_active());
+    let steps = undo_len(&mut window);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    window.frame(&[]);
+    assert_eq!(undo_len(&mut window), steps);
+    assert!(window.wb().project().note_clip(clip).is_none());
+}
+
+#[test]
 fn a_pending_erase_cannot_write_to_the_replacement_project_with_the_same_note_ids() {
     let (mut window, _, clip) = phrase_window("erase-generation-old");
     let (mut replacement, _, replacement_clip) = phrase_window("erase-generation-new");
