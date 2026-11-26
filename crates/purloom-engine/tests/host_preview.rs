@@ -111,19 +111,22 @@ fn a_stop_that_finds_the_stream_ring_nearly_drained_still_fades_over_the_whole_r
     assert_eq!(common::left(&expected)[RAMP - 1], 0.5 * inverse());
     assert!(all_zero(&expected[2 * RAMP..]));
 
-    let (mut control, mut pump) = rig(RenderPlan::empty());
-    let (mut writer, stream) = preview_stream(1_064, frames as u64, [0.5; 2]);
-    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_064)), 1_064);
-    control.preview_start_stream(1, stream).unwrap();
-    render(&mut pump, 1_000);
-    assert_eq!(writer.buffered_frames(), 64);
-    control.preview_stop(2);
-    let heard = render(&mut pump, 1_000);
-    common::assert_same_bits("fade over a drained ring", &expected, &heard);
-    assert_eq!(writer.underrun_frames(), (RAMP - 64) as u64);
-    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
-    control.poll();
-    assert_eq!(control.previews_in_flight(), 0);
+    for left in [64_usize, 0] {
+        let (mut control, mut pump) = rig(RenderPlan::empty());
+        let (mut writer, stream) = preview_stream(1_000 + left, frames as u64, [0.5; 2]);
+        let written = writer.write(std::iter::repeat_n([0.5; 2], 1_000 + left));
+        assert_eq!(written, 1_000 + left);
+        control.preview_start_stream(1, stream).unwrap();
+        render(&mut pump, 1_000);
+        assert_eq!(writer.buffered_frames(), left);
+        control.preview_stop(2);
+        let heard = render(&mut pump, 1_000);
+        common::assert_same_bits("fade over a drained ring", &expected, &heard);
+        assert_eq!(writer.underrun_frames(), (RAMP - left) as u64);
+        assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+        control.poll();
+        assert_eq!(control.previews_in_flight(), 0);
+    }
 }
 
 #[test]
