@@ -155,6 +155,25 @@ fn borders(commands: &[Command]) -> Vec<Color> {
 }
 
 #[test]
+fn tab_is_reported_only_for_a_focused_unmodified_press_outside_preedit() {
+    let mut rig = Rig::new("query");
+    assert!(!rig.frame(&keys("Tab")).tab);
+    rig.ui.focus(ID);
+    assert!(rig.frame(&keys("Tab")).tab);
+    for modified in ["P-Tab", "A-Tab", "S-Tab"] {
+        assert!(!rig.frame(&keys(modified)).tab, "{modified}");
+    }
+    assert!(!rig.frame(&keys_as("Tab", true, true)).tab);
+    assert!(!rig.frame(&keys_as("Tab", false, false)).tab);
+    rig.frame(&[preedit("kana", Some((0, 4)))]);
+    assert!(!rig.frame(&keys("Tab")).tab);
+    assert_eq!(rig.preedit(), Some("kana"));
+    rig.frame(&[Event::Ime(ImeEvent::Disabled)]);
+    assert!(rig.frame(&keys("Tab")).tab);
+    assert_eq!(rig.state(), ("query", 5, 5));
+}
+
+#[test]
 fn a_press_focuses_the_field_and_places_extends_and_drags_the_caret() {
     let word = "hello world";
     let x = |index| LEFT + offset(word, index);

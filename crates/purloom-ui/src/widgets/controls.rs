@@ -18,6 +18,7 @@ pub enum ButtonKind {
     Plain,
     Primary,
     Selected,
+    Muted,
 }
 
 impl Ui {
@@ -30,7 +31,7 @@ impl Ui {
         enabled: bool,
     ) -> Response {
         let rect = tidy(rect);
-        if !enabled {
+        if !enabled || kind == ButtonKind::Muted {
             let shape = snapped(rect);
             let scene = self.scene();
             scene.push(Command::Rect {
@@ -51,7 +52,11 @@ impl Ui {
                 TEXT_DISABLED,
                 Align::Center,
             );
-            return Response::default();
+            return if enabled {
+                Response::from(self.interact(id, rect))
+            } else {
+                Response::default()
+            };
         }
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
@@ -62,7 +67,7 @@ impl Ui {
                 .mix(TEXT_PRIMARY, 0.25 * press)
         };
         let (top, bottom, ink) = match kind {
-            ButtonKind::Plain => {
+            ButtonKind::Plain | ButtonKind::Muted => {
                 let shade = |color: Color| {
                     color
                         .mix(SURFACE_HOVER, hover)
@@ -91,6 +96,20 @@ impl Ui {
             Align::Center,
         );
         Response::from(interaction)
+    }
+
+    pub fn action_button_keeping_focus(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        label: &str,
+        kind: ButtonKind,
+        enabled: bool,
+    ) -> Response {
+        if enabled {
+            self.keep_focus(id);
+        }
+        self.action_button(id, rect, label, kind, enabled)
     }
 
     pub fn segmented(
