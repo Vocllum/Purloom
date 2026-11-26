@@ -702,7 +702,8 @@ impl Ui {
         }
     }
 
-    pub(super) fn notes_tool_hint(&mut self, grid: Rect, tool: NotesTool) {
+    pub(super) fn notes_tool_hint(&mut self, layout: NotesLayout, tool: NotesTool) {
+        let grid = layout.grid;
         let text = match tool {
             NotesTool::Draw => {
                 "Draw: click to add a note, drag to move it, right-click a note to erase it."
@@ -722,14 +723,23 @@ impl Ui {
         let width = help
             .width()
             .max(snap_help.as_ref().map_or(0.0, |line| line.width()));
-        let height = help.height() + snap_help.as_ref().map_or(0.0, |line| line.height());
+        let height =
+            help.height() + snap_help.as_ref().map_or(0.0, |line| line.height()) + 2.0 * SPACE_1;
+        let area = if height + SPACE_3 <= grid.height {
+            grid
+        } else {
+            Rect::new(grid.x, grid.y, grid.width, layout.lane.bottom() - grid.y)
+        };
+        if height > area.height {
+            return;
+        }
         let plate = Rect::new(
-            grid.x + SPACE_3,
-            grid.bottom() - height - SPACE_3 - 2.0 * SPACE_1,
+            area.x + SPACE_3,
+            (area.bottom() - height - SPACE_3).max(area.y),
             width + 2.0 * SPACE_2,
-            height + 2.0 * SPACE_1,
+            height,
         );
-        self.push_clip(grid);
+        self.push_clip(area);
         fill(self, plate, SURFACE_PANEL.with_alpha(0.94));
         outline(self, plate, 1.0, BORDER_STRONG);
         let origin = Point::new(plate.x + SPACE_2, plate.y + SPACE_1);

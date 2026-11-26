@@ -102,7 +102,7 @@ impl Ui {
             DockBody::Notes(editor) => {
                 let mut output = self.notes_editor(below, &editor, notes);
                 if let Some(tool) = hovered_tool {
-                    self.notes_tool_hint(output.layout.grid, tool);
+                    self.notes_tool_hint(output.layout, tool);
                 }
                 let moves = std::mem::take(&mut output.actions);
                 actions.extend(moves.into_iter().map(DockAction::Notes));
