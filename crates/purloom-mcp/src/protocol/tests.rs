@@ -8,6 +8,9 @@ use crate::{session, sha256};
 
 use super::*;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod pressure;
+
 static INPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static PREVIEW_READS: AtomicUsize = AtomicUsize::new(0);
 

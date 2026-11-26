@@ -156,6 +156,27 @@ fn assert_hash(value: &Value) {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
 }
 
+#[test]
+fn eof_drains_complete_responses_in_order() {
+    let directory = Directory::new("ordered-stdout");
+    let mut client = Client::new(directory.path(), directory.path(), &[]);
+    client.initialize();
+    for id in 2..14 {
+        client.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}));
+    }
+    client.input.take();
+    for id in 2..14 {
+        let frame = client.lines.recv_timeout(WAIT).unwrap();
+        client.replies.write_all(&frame).unwrap();
+        assert_eq!(frame.last(), Some(&b'\n'));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame).unwrap(),
+            json!({"jsonrpc":"2.0","id":id,"result":{}})
+        );
+    }
+    client.finish(directory.path());
+}
+
 fn cwd_entries(cwd: &Path) -> Vec<String> {
     let mut entries = fs::read_dir(cwd)
         .unwrap()

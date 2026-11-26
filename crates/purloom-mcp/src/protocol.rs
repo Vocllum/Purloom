@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 mod tools;
+mod writer;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -69,6 +70,7 @@ enum Event {
     Line(Vec<u8>),
     InputEnded(io::Result<()>),
     Completed(Result<Report, Error>),
+    OutputFailed,
 }
 
 struct Report {
@@ -96,8 +98,8 @@ struct Running {
     delivery: Option<Delivery>,
 }
 
-struct Server<W> {
-    output: W,
+struct Server {
+    output: writer::Output,
     events: SyncSender<Event>,
     connection: Connection,
     roots: Roots,
@@ -107,7 +109,7 @@ struct Server<W> {
     running: Option<Running>,
 }
 
-pub(crate) fn serve<R: Read + Send + 'static, W: Write>(
+pub(crate) fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(
     input: R,
     output: W,
     roots: Roots,
@@ -116,7 +118,7 @@ pub(crate) fn serve<R: Read + Send + 'static, W: Write>(
     serve_with(input, output, roots, services, Arc::new(Job::run))
 }
 
-fn serve_with<R: Read + Send + 'static, W: Write>(
+fn serve_with<R: Read + Send + 'static, W: Write + Send + 'static>(
     input: R,
     output: W,
     roots: Roots,
@@ -124,6 +126,7 @@ fn serve_with<R: Read + Send + 'static, W: Write>(
     runner: Runner,
 ) -> io::Result<()> {
     let (events, receiver) = mpsc::sync_channel(16);
+    let output = writer::Output::start(output, events.clone())?;
     let input_events = events.clone();
     thread::Builder::new()
         .name("mcp-stdio".into())
@@ -145,7 +148,7 @@ fn serve_with<R: Read + Send + 'static, W: Write>(
     if let Some(running) = server.running {
         running.cancel.store(true, Ordering::Release);
     }
-    result
+    server.output.close(result)
 }
 
 fn read_input(mut input: impl BufRead, events: &SyncSender<Event>) -> io::Result<()> {
@@ -179,7 +182,7 @@ fn read_input(mut input: impl BufRead, events: &SyncSender<Event>) -> io::Result
     }
 }
 
-impl<W: Write> Server<W> {
+impl Server {
     fn listen(&mut self, receiver: Receiver<Event>) -> io::Result<()> {
         loop {
             self.expire()?;
@@ -208,6 +211,7 @@ impl<W: Write> Server<W> {
             match event {
                 Event::Line(bytes) => self.line(&bytes)?,
                 Event::Completed(result) => self.complete(result)?,
+                Event::OutputFailed => return Err(writer::disconnected()),
                 Event::InputEnded(_) => unreachable!(),
             }
         }
@@ -444,9 +448,7 @@ impl<W: Write> Server<W> {
     }
 
     fn send(&mut self, message: Value) -> io::Result<()> {
-        serde_json::to_writer(&mut self.output, &message)?;
-        self.output.write_all(b"\n")?;
-        self.output.flush()
+        self.output.send(message)
     }
 }
 

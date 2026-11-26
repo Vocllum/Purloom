@@ -18,11 +18,32 @@ fn main() -> ExitCode {
         }
     };
     eprintln!("{}", roots.startup_message());
-    match protocol::serve(io::stdin(), io::stdout().lock(), roots, session::headless) {
+    match stdout_writer()
+        .and_then(|output| protocol::serve(io::stdin(), output, roots, session::headless))
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("purloom-mcp: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn stdout_writer() -> io::Result<impl io::Write + Send + 'static> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(std::fs::File::from(
+            io::stdout().as_fd().try_clone_to_owned()?,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(std::fs::File::from(
+            io::stdout().as_handle().try_clone_to_owned()?,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Ok(io::stdout())
 }
