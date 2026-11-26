@@ -256,6 +256,7 @@ impl Peer {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BindPhase {
     DirectoryPinned,
+    SocketCreated,
     SocketBound,
 }
 
@@ -281,9 +282,11 @@ impl Endpoint {
         let directory = PrivateDirectory::open(directory)?;
         observe(BindPhase::DirectoryPinned);
         let entry = directory.entry();
-        let listener = platform::bind_private(&SocketAddr::from_pathname(&entry)?)?;
-        observe(BindPhase::SocketBound);
+        let listener = UnixListener::bind_addr(&SocketAddr::from_pathname(&entry)?)?;
         let socket = SocketPath::claim(directory, path, entry)?;
+        observe(BindPhase::SocketCreated);
+        socket.tighten()?;
+        observe(BindPhase::SocketBound);
         socket.validate()?;
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -496,14 +499,26 @@ impl SocketPath {
         })
     }
 
+    fn is_claimed(&self, metadata: &Metadata) -> bool {
+        metadata.file_type().is_socket()
+            && metadata.uid() == self.directory.uid
+            && file_identity(metadata) == self.identity
+    }
+
+    fn tighten(&self) -> io::Result<()> {
+        self.directory.validate()?;
+        if !self.is_claimed(&fs::symlink_metadata(&self.entry)?) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        platform::tighten(&self.directory.pin, SOCKET_NAME, |metadata| {
+            self.is_claimed(metadata)
+        })
+    }
+
     fn validate(&self) -> io::Result<()> {
         self.directory.validate()?;
         let metadata = fs::symlink_metadata(&self.path)?;
-        if !metadata.file_type().is_socket()
-            || file_identity(&metadata) != self.identity
-            || metadata.uid() != self.directory.uid
-            || metadata.mode() & 0o7777 != 0o600
-        {
+        if !self.is_claimed(&metadata) || metadata.mode() & 0o7777 != 0o600 {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Ok(())
@@ -512,11 +527,7 @@ impl SocketPath {
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
-        if matches!(fs::symlink_metadata(&self.entry), Ok(metadata)
-            if metadata.file_type().is_socket()
-                && file_identity(&metadata) == self.identity
-                && metadata.uid() == self.directory.uid)
-        {
+        if matches!(fs::symlink_metadata(&self.entry), Ok(metadata) if self.is_claimed(&metadata)) {
             let _ = fs::remove_file(&self.entry);
         }
     }
@@ -527,15 +538,20 @@ fn file_identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 mod platform {
+    #[cfg(target_os = "macos")]
+    use std::ffi::{c_char, CString};
     use std::ffi::{c_int, c_short, c_uint};
     #[cfg(target_os = "linux")]
     use std::ffi::{c_ulong, c_void};
-    use std::fs::File;
+    #[cfg(target_os = "linux")]
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::fs::{File, Metadata};
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, PoisonError};
 
     const POLLERR: c_short = 0x0008;
     const POLLHUP: c_short = 0x0010;
@@ -552,12 +568,19 @@ mod platform {
     #[cfg(target_os = "macos")]
     type PollCount = c_uint;
 
-    #[cfg(target_os = "linux")]
-    type Mode = c_uint;
     #[cfg(target_os = "macos")]
     type Mode = u16;
 
-    static CREATION_MASK: Mutex<()> = Mutex::new(());
+    #[cfg(target_os = "linux")]
+    const O_PATH: c_int = 0o10_000_000;
+    // Linux O_NOFOLLOW differs by ABI: 0o100000 on arm and aarch64, 0o400000 on x86 and the generic ABIs.
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: c_int = 0o100_000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "arm", target_arch = "aarch64"))
+    ))]
+    const O_NOFOLLOW: c_int = 0o400_000;
 
     #[repr(C)]
     struct PollFd {
@@ -569,7 +592,6 @@ mod platform {
     extern "C" {
         fn geteuid() -> c_uint;
         fn poll(fds: *mut PollFd, count: PollCount, timeout: c_int) -> c_int;
-        fn umask(mask: Mode) -> Mode;
     }
 
     pub(super) fn effective_uid() -> u32 {
@@ -577,19 +599,49 @@ mod platform {
         unsafe { geteuid() }
     }
 
-    pub(super) fn bind_private(address: &SocketAddr) -> io::Result<UnixListener> {
-        let _serial = CREATION_MASK.lock().unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: umask takes a plain mode value, cannot fail and only swaps the process creation mask.
-        let previous = unsafe { umask(0o177) };
-        let listener = UnixListener::bind_addr(address);
-        // SAFETY: This restores the creation mask returned by the call above.
-        unsafe { umask(previous) };
-        listener
+    #[cfg(target_os = "linux")]
+    fn proc_fd(file: &File) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn directory_entry(pin: &File, _path: &Path, name: &str) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())).join(name)
+        proc_fd(pin).join(name)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tighten(
+        pin: &File,
+        name: &str,
+        claimed: impl Fn(&Metadata) -> bool,
+    ) -> io::Result<()> {
+        let inode = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(proc_fd(pin).join(name))?;
+        if !claimed(&inode.metadata()?) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::set_permissions(proc_fd(&inode), Permissions::from_mode(0o600))
+    }
+
+    // Darwin refuses to open a socket inode (EOPNOTSUPP), so the entry is tightened by name relative to the pinned directory.
+    #[cfg(target_os = "macos")]
+    pub(super) fn tighten(
+        pin: &File,
+        name: &str,
+        _claimed: impl Fn(&Metadata) -> bool,
+    ) -> io::Result<()> {
+        const AT_SYMLINK_NOFOLLOW: c_int = 0x20;
+        extern "C" {
+            fn fchmodat(fd: c_int, path: *const c_char, mode: Mode, flag: c_int) -> c_int;
+        }
+        let name = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: The pin is a live directory FD and name is a NUL-terminated entry name that outlives the call.
+        if unsafe { fchmodat(pin.as_raw_fd(), name.as_ptr(), 0o600, AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]

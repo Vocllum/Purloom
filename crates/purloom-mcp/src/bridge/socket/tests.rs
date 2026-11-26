@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 use std::fs::Permissions;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -122,6 +122,17 @@ fn assert_revoked<C: Fn() -> Instant>(
         ErrorKind::NotConnected
     );
     assert!(!window.is_authorized(connection));
+}
+
+fn assert_listener_closed(socket: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while UnixStream::connect(socket).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "listener still accepts on {socket:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn private_directory(path: &Path) {
@@ -699,4 +710,143 @@ fn stop_never_removes_a_socket_it_did_not_create() {
     assert_eq!(file_identity(&remaining), foreign_identity);
     UnixStream::connect(&socket).unwrap();
     drop(foreign);
+}
+
+#[test]
+fn concurrent_enables_and_directory_creations_keep_exact_modes() {
+    let root = Directory::new();
+    let enabling = AtomicBool::new(true);
+    let (wrong, enabled) = std::thread::scope(|scope| {
+        let creators: Vec<_> = (0..4)
+            .map(|worker| {
+                let (root, enabling) = (&root, &enabling);
+                scope.spawn(move || {
+                    let mut wrong = Vec::new();
+                    let mut serial = 0_u64;
+                    while enabling.load(Ordering::Relaxed) {
+                        let path = root.join(&format!("probe-{worker}-{serial}"));
+                        serial += 1;
+                        match DirBuilder::new().mode(0o700).create(&path) {
+                            Ok(()) if mode_of(&path) == 0o700 => fs::remove_dir(&path).unwrap(),
+                            Ok(()) => wrong
+                                .push(format!("{path:?} requested 0700, got {:o}", mode_of(&path))),
+                            Err(error) => wrong.push(format!("{path:?} not created: {error}")),
+                        }
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        let binders: Vec<_> = (0..4)
+            .map(|worker| {
+                let root = &root;
+                scope.spawn(move || {
+                    for round in 0..50 {
+                        let mut window = WindowSocket::new(BINDING, Instant::now);
+                        let run = root.join(&format!("run-{worker}-{round}"));
+                        window.enable(&run).unwrap();
+                        assert_eq!(mode_of(&run), 0o700);
+                        assert_eq!(mode_of(&run.join(SOCKET_NAME)), 0o600);
+                        window.stop();
+                        assert!(!run.exists());
+                    }
+                })
+            })
+            .collect();
+        let enabled: Vec<_> = binders.into_iter().map(|binder| binder.join()).collect();
+        enabling.store(false, Ordering::Relaxed);
+        let wrong: Vec<_> = creators
+            .into_iter()
+            .flat_map(|creator| creator.join().unwrap())
+            .collect();
+        (wrong, enabled)
+    });
+
+    assert_eq!(wrong, Vec::<String>::new());
+    for result in enabled {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn the_socket_is_exactly_0600_when_the_bind_completes() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let socket = run.join(SOCKET_NAME);
+    let mut phases = Vec::new();
+    let endpoint = Endpoint::bind_with(&run, |phase| {
+        let mode = fs::symlink_metadata(&socket)
+            .ok()
+            .map(|metadata| metadata.mode() & 0o7777);
+        phases.push((phase, mode));
+    })
+    .unwrap();
+
+    assert_eq!(phases.len(), 3);
+    assert!(phases[0] == (BindPhase::DirectoryPinned, None));
+    assert!(phases[1].0 == BindPhase::SocketCreated && phases[1].1.is_some());
+    assert!(phases[2] == (BindPhase::SocketBound, Some(0o600)));
+    assert_eq!(mode_of(&run), 0o700);
+    assert_eq!(mode_of(&socket), 0o600);
+    drop(endpoint);
+    assert!(!run.exists());
+}
+
+#[test]
+fn socket_entry_replaced_before_tightening_is_refused_and_left_untouched() {
+    type Replace = fn(&Path, &Path, &Path) -> Option<UnixListener>;
+    let cases: [(&str, Replace); 4] = [
+        ("regular file", |socket, _, _| {
+            fs::write(socket, b"replacement").unwrap();
+            fs::set_permissions(socket, Permissions::from_mode(0o644)).unwrap();
+            None
+        }),
+        ("symlink to a decoy", |socket, _, decoy| {
+            symlink(decoy, socket).unwrap();
+            None
+        }),
+        ("directory", |socket, _, _| {
+            fs::create_dir(socket).unwrap();
+            fs::set_permissions(socket, Permissions::from_mode(0o755)).unwrap();
+            None
+        }),
+        ("foreign socket", |socket, _, _| {
+            let foreign = UnixListener::bind(socket).unwrap();
+            fs::set_permissions(socket, Permissions::from_mode(0o755)).unwrap();
+            Some(foreign)
+        }),
+    ];
+    for (label, replace) in cases {
+        let root = Directory::new();
+        let run = root.join("run");
+        let socket = run.join(SOCKET_NAME);
+        let stash = root.join("stash.sock");
+        let decoy = root.join("decoy");
+        fs::write(&decoy, b"decoy").unwrap();
+        fs::set_permissions(&decoy, Permissions::from_mode(0o644)).unwrap();
+        let mut foreign = None;
+        let mut before = None;
+        let error = Endpoint::bind_with(&run, |phase| {
+            if phase == BindPhase::SocketCreated {
+                fs::rename(&socket, &stash).unwrap();
+                foreign = replace(&socket, &stash, &decoy);
+                let metadata = fs::symlink_metadata(&socket).unwrap();
+                before = Some((metadata.mode() & 0o7777, file_identity(&metadata)));
+            }
+        })
+        .err()
+        .unwrap();
+
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{label}");
+        let after = fs::symlink_metadata(&socket).unwrap();
+        assert_eq!(
+            Some((after.mode() & 0o7777, file_identity(&after))),
+            before,
+            "{label}: the replacement must keep its inode and mode"
+        );
+        assert_eq!(mode_of(&decoy), 0o644, "{label}");
+        assert_eq!(fs::read(&decoy).unwrap(), b"decoy", "{label}");
+        assert_listener_closed(&stash);
+        drop(foreign);
+    }
 }
