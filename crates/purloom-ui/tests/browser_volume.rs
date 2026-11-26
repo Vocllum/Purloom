@@ -783,7 +783,8 @@ fn five_fine_steps_left_near_minus_48_db_reach_the_floor_in_both_frame_schedules
     assert_eq!(separate.wheel(slider, -1.0, true), floor);
 
     let mut merged = Window::new(level(FLOOR_REGRESSION_DB), 3);
-    let (actions, scene) = merged.draw(&[wheel_event(slider, -1.0, true); 5]);
+    let wheels: [Event; 5] = std::array::from_fn(|_| wheel_event(slider, -1.0, true));
+    let (actions, scene) = merged.draw(&wheels);
     assert_eq!(actions, floor);
     let position = slider_position(&separate.draw(&[]).1);
     assert!((0.00975..0.01).contains(&position), "{position}");
