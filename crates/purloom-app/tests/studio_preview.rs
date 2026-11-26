@@ -521,6 +521,44 @@ fn a_replacement_does_not_wait_for_an_old_read_that_is_stuck_in_the_file() {
 }
 
 #[test]
+fn a_replacement_cannot_decode_beyond_the_total_while_a_stuck_decode_keeps_its_share() {
+    let (frozen, freeze) = freezing(1, 20);
+    let mut session = stream_song(
+        "preview-stuck-decode-budget",
+        &[("old.wav", 144_000), ("next.wav", 144_000)],
+        |services| {
+            freeze(services);
+            services.preview_budget_bytes = 1 << 20;
+        },
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    assert_eq!(session.studio.preview_asset(old), Applied::default());
+    session.until("the first read is inside its decode", |_| {
+        frozen.polls() == 20
+    });
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview_asset(next), Applied::default());
+    session.until("the replacement is answered", |studio| {
+        studio.preview() != Some((next, PreviewState::Loading))
+    });
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    let refused = notices(&events)
+        .iter()
+        .any(|text| text.contains("too large"));
+    assert!(refused, "{events:?}");
+
+    frozen.release();
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * RAMP].to_bits(), expected.samples[RAMP].to_bits());
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
 fn a_stream_starts_before_the_end_of_the_file_and_stop_releases_the_reader() {
     let mut session = stream_song(
         "preview-stream-stop-playing",

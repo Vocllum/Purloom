@@ -181,24 +181,48 @@ fn failure_text(name: &str, failure: &AssetFailure) -> String {
     format!("Cannot preview {name}: {reason}")
 }
 
-type Held = Vec<(Weak<Pcm>, u64)>;
+#[derive(Default)]
+struct Books {
+    live: Vec<(Weak<Pcm>, u64)>,
+    reserved: u64,
+}
 
 #[derive(Clone, Default)]
 struct Ledger {
-    held: Arc<Mutex<Held>>,
+    books: Arc<Mutex<Books>>,
+}
+
+struct Reservation {
+    ledger: Ledger,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut books = self.ledger.guard();
+        books.reserved = books.reserved.saturating_sub(self.bytes);
+    }
 }
 
 impl Ledger {
-    fn guard(&self) -> MutexGuard<'_, Held> {
-        self.held
+    fn guard(&self) -> MutexGuard<'_, Books> {
+        self.books
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn in_use(&self) -> u64 {
-        let mut held = self.guard();
-        held.retain(|(pcm, _)| pcm.strong_count() > 0);
-        held.iter().map(|(_, bytes)| *bytes).sum()
+    fn reserve(&self, needed: u64, budget: u64) -> Option<Reservation> {
+        let mut books = self.guard();
+        books.live.retain(|(pcm, _)| pcm.strong_count() > 0);
+        let live: u64 = books.live.iter().map(|(_, bytes)| *bytes).sum();
+        if live.saturating_add(books.reserved).saturating_add(needed) > budget {
+            return None;
+        }
+        books.reserved += needed;
+        Some(Reservation {
+            ledger: self.clone(),
+            bytes: needed,
+        })
     }
 
     fn admit(
@@ -207,24 +231,31 @@ impl Ledger {
         budget: u64,
         wait: Duration,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<(), AssetFailure> {
+    ) -> Result<Reservation, AssetFailure> {
         let too_large = AssetFailure::TooLarge { needed, budget };
         if needed > budget {
             return Err(too_large);
         }
         let deadline = Instant::now() + wait;
-        while self.in_use().saturating_add(needed) > budget {
+        loop {
+            if let Some(reservation) = self.reserve(needed, budget) {
+                return Ok(reservation);
+            }
             if cancelled() || Instant::now() >= deadline {
                 return Err(too_large);
             }
             thread::sleep(RECLAIM_STEP);
         }
-        Ok(())
     }
 
-    fn record(&self, pcm: &Arc<Pcm>) {
-        self.guard()
+    fn record(&self, pcm: &Arc<Pcm>, mut reservation: Reservation) {
+        let mut books = self.guard();
+        books
+            .live
             .push((Arc::downgrade(pcm), pcm.samples.len() as u64 * 4));
+        books.reserved = books
+            .reserved
+            .saturating_sub(std::mem::take(&mut reservation.bytes));
     }
 }
 
@@ -255,23 +286,23 @@ impl DiskReader {
         let name = asset_name(&read.asset.rel_path);
         let refuse = |failure: AssetFailure| failure_text(&name, &failure);
         let needed = needed_bytes(&read.asset, read.rate);
-        if needed <= self.budget {
-            self.ledger
-                .admit(needed, self.budget, self.wait, &cancelled)
+        if needed > self.budget {
+            let wav = VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled)
                 .map_err(refuse)?;
+            return stream(read, wav, &cancelled, publish);
         }
+        let reservation = self
+            .ledger
+            .admit(needed, self.budget, self.wait, &cancelled)
+            .map_err(refuse)?;
         let wav =
             VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled).map_err(refuse)?;
-        if needed > self.budget {
-            stream(read, wav, &cancelled, publish)
-        } else {
-            let pcm = Arc::new(wav.decode(self.budget).map_err(refuse)?);
-            if !cancelled() {
-                self.ledger.record(&pcm);
-                publish(Input::Whole(pcm));
-            }
-            Ok(())
+        let pcm = Arc::new(wav.decode(self.budget).map_err(refuse)?);
+        if !cancelled() {
+            self.ledger.record(&pcm, reservation);
+            publish(Input::Whole(pcm));
         }
+        Ok(())
     }
 }
 
@@ -897,23 +928,34 @@ mod tests {
         }
     }
 
+    fn held(ledger: &Ledger, pcm: &Arc<Pcm>) {
+        let bytes = pcm.samples.len() as u64 * 4;
+        let reservation = ledger
+            .admit(bytes, u64::MAX, Duration::ZERO, &|| false)
+            .unwrap();
+        ledger.record(pcm, reservation);
+    }
+
+    fn fits(ledger: &Ledger, needed: u64, budget: u64) -> Result<(), AssetFailure> {
+        ledger
+            .admit(needed, budget, Duration::ZERO, &|| false)
+            .map(drop)
+    }
+
     #[test]
     fn a_decode_that_would_pass_the_total_is_refused_until_the_live_audio_is_gone() {
         let ledger = Ledger::default();
         let live = pcm_of(400);
-        ledger.record(&live);
-        assert_eq!(ledger.admit(600, 1_000, Duration::ZERO, &|| false), Ok(()));
+        held(&ledger, &live);
+        assert_eq!(fits(&ledger, 600, 1_000), Ok(()));
         let refused = AssetFailure::TooLarge {
             needed: 601,
             budget: 1_000,
         };
-        assert_eq!(
-            ledger.admit(601, 1_000, Duration::ZERO, &|| false),
-            Err(refused)
-        );
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused));
         drop(live);
-        assert_eq!(ledger.admit(601, 1_000, Duration::ZERO, &|| false), Ok(()));
-        assert!(ledger.guard().is_empty());
+        assert_eq!(fits(&ledger, 601, 1_000), Ok(()));
+        assert!(ledger.guard().live.is_empty());
     }
 
     #[test]
@@ -924,7 +966,9 @@ mod tests {
             budget: 1_000,
         };
         assert_eq!(
-            ledger.admit(1_001, 1_000, Duration::from_secs(60), &|| false),
+            ledger
+                .admit(1_001, 1_000, Duration::from_secs(60), &|| false)
+                .map(drop),
             Err(refused)
         );
     }
@@ -933,13 +977,15 @@ mod tests {
     fn a_decode_waits_for_audio_that_is_being_reclaimed() {
         let ledger = Ledger::default();
         let live = pcm_of(800);
-        ledger.record(&live);
+        held(&ledger, &live);
         let reclaimer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             drop(live);
         });
         assert_eq!(
-            ledger.admit(500, 1_000, Duration::from_secs(20), &|| false),
+            ledger
+                .admit(500, 1_000, Duration::from_secs(20), &|| false)
+                .map(drop),
             Ok(())
         );
         reclaimer.join().unwrap();
@@ -950,17 +996,59 @@ mod tests {
         let first = Ledger::default();
         let second = first.clone();
         let live = pcm_of(800);
-        first.record(&live);
+        held(&first, &live);
         let refused = AssetFailure::TooLarge {
             needed: 500,
             budget: 1_000,
         };
-        assert_eq!(
-            second.admit(500, 1_000, Duration::ZERO, &|| false),
-            Err(refused)
-        );
+        assert_eq!(fits(&second, 500, 1_000), Err(refused));
         drop(live);
-        assert_eq!(second.admit(500, 1_000, Duration::ZERO, &|| false), Ok(()));
+        assert_eq!(fits(&second, 500, 1_000), Ok(()));
+    }
+
+    #[test]
+    fn a_reader_started_later_counts_the_decode_of_the_one_it_replaced_until_that_read_returns() {
+        let first = Ledger::default();
+        let second = first.clone();
+        let stuck = first.admit(800, 1_000, Duration::ZERO, &|| false).unwrap();
+        let refused = AssetFailure::TooLarge {
+            needed: 500,
+            budget: 1_000,
+        };
+        assert_eq!(fits(&second, 500, 1_000), Err(refused));
+        drop(stuck);
+        assert_eq!(fits(&second, 500, 1_000), Ok(()));
+        assert_eq!(second.guard().reserved, 0);
+    }
+
+    #[test]
+    fn a_registered_decode_counts_once_and_keeps_counting_while_its_audio_lives() {
+        let ledger = Ledger::default();
+        let reservation = ledger.admit(400, 1_000, Duration::ZERO, &|| false).unwrap();
+        let refused = AssetFailure::TooLarge {
+            needed: 601,
+            budget: 1_000,
+        };
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused.clone()));
+        let live = pcm_of(400);
+        ledger.record(&live, reservation);
+        assert_eq!(ledger.guard().reserved, 0);
+        assert_eq!(fits(&ledger, 600, 1_000), Ok(()));
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused));
+        drop(live);
+        assert_eq!(fits(&ledger, 1_000, 1_000), Ok(()));
+    }
+
+    #[test]
+    fn a_read_that_fails_gives_its_reservation_back() {
+        let ledger = Ledger::default();
+        let mut reader = DiskReader::new(PREVIEW_BUDGET_BYTES, ledger.clone());
+        reader.wait = Duration::ZERO;
+        let text = reader
+            .load(&read_of(mono_record(1_000)), || false, |_| unreachable!())
+            .unwrap_err();
+        assert!(text.contains("is missing"), "{text}");
+        assert_eq!(ledger.guard().reserved, 0);
     }
 
     #[test]
@@ -985,7 +1073,7 @@ mod tests {
         let mut reader = DiskReader::new(PREVIEW_BUDGET_BYTES, Ledger::default());
         reader.wait = Duration::ZERO;
         let live = pcm_of(40 << 20);
-        reader.ledger.record(&live);
+        held(&reader.ledger, &live);
         let thirty_mib_of_frames = (30 << 20) / 4;
         let read = read_of(mono_record(thirty_mib_of_frames));
         let text = reader
