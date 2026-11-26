@@ -897,41 +897,74 @@ fn erase_checks_the_open_and_closed_edges_of_note_hit_boxes() {
     );
 }
 
+fn begin_select_velocity_drag(editor: &mut Editor) {
+    let stem = at(
+        editor.at_tick_key(480.0, 60).x + 3.0,
+        editor.layout().lane.y + 6.0,
+    );
+    assert!(editor.press(stem).is_empty());
+    assert_eq!(
+        editor.draw(&[Event::PointerMoved(at(stem.x, stem.y + 10.0))]),
+        [
+            NoteAction::Velocity {
+                note: 7,
+                velocity: 85,
+                phase: ControlPhase::Begin,
+            },
+            NoteAction::Velocity {
+                note: 7,
+                velocity: 85,
+                phase: ControlPhase::Update,
+            },
+        ]
+    );
+}
+
 #[test]
-fn cancelling_a_velocity_drag_keeps_the_new_select_grid_drag() {
+fn select_only_cancels_the_old_velocity_when_the_lane_still_owns_the_drag() {
     let mut editor = Editor::new(vec![note(7, 480, 1_440, 60, 100)]);
-    let layout = editor.layout();
-    let stem = at(layout.grid.x + 480.0 * SCALE + 3.0, layout.lane.y + 6.0);
-    editor.press(stem);
-    let velocity = editor.draw(&[Event::PointerMoved(at(stem.x, stem.y + 10.0))]);
-    assert!(velocity.iter().any(|action| matches!(
-        action,
-        NoteAction::Velocity {
+    begin_select_velocity_drag(&mut editor);
+    assert_eq!(
+        editor.draw(&[Event::Focus(false)]),
+        [NoteAction::Velocity {
             note: 7,
-            phase: ControlPhase::Begin,
-            ..
-        }
-    )));
+            velocity: 64,
+            phase: ControlPhase::Cancel,
+        }]
+    );
+    let stem = at(
+        editor.at_tick_key(480.0, 60).x + 3.0,
+        editor.layout().lane.y + 16.0,
+    );
+    assert!(editor.release(stem).is_empty());
+}
+
+#[test]
+fn select_same_frame_velocity_loss_and_grid_press_keep_the_original_move_sequence() {
+    let mut editor = Editor::new(vec![note(7, 480, 1_440, 60, 100)]);
+    begin_select_velocity_drag(&mut editor);
     let from = editor.at_tick_key(960.0, 60);
-    let to = editor.at_tick_key(1_200.0, 60);
+    let to = editor.at_tick_key(1_200.0, 61);
+    let modifiers = Modifiers::default();
     let actions = editor.draw(&[
         Event::Focus(false),
         Event::PointerPressed {
             at: from,
-            modifiers: Modifiers::default(),
+            modifiers,
         },
         Event::PointerMoved(to),
     ]);
-    assert_eq!(phases_of(&actions), [DragPhase::Begin, DragPhase::Update]);
-    assert!(actions.iter().any(|action| matches!(
-        action,
-        NoteAction::Velocity {
+    assert_eq!(
+        actions,
+        [DragPhase::Begin, DragPhase::Update].map(|phase| NoteAction::Move {
             note: 7,
-            phase: ControlPhase::Cancel,
-            ..
-        }
-    )));
-    assert_eq!(phases_of(&editor.release(to)), [DragPhase::End]);
+            phase,
+            delta_ticks: 240.0,
+            delta_keys: 1,
+            modifiers,
+        })
+    );
+    assert!(editor.release(to).is_empty());
 }
 
 #[test]

@@ -172,11 +172,12 @@ impl Grab {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum GridDrag {
+enum Drag {
     Note(Grab),
     Marquee { draw: bool },
     Draw,
     Erase(EraseTrail),
+    Velocity(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,7 +220,7 @@ pub struct NotesState {
     horizontal: Scroll,
     pad: Pad,
     lane: Pad,
-    grid_drag: Option<GridDrag>,
+    drag: Option<Drag>,
     erase_pending: Option<EraseTrail>,
     velocity_note: Option<u64>,
     shown: Vec<Shown>,
@@ -866,14 +867,14 @@ impl Ui {
         let pointer = self.pointer().and_then(finite);
         let idle = !self.is_dragging();
         let over = pointer.filter(|at| l.grid.contains(*at) && idle);
-        let hit = match state.grid_drag {
-            Some(GridDrag::Note(grab)) => Some(grab),
+        let hit = match state.drag {
+            Some(Drag::Note(grab)) => Some(grab),
             None if tool == NotesTool::Select => over.and_then(|at| pick(&state.shown, at)),
             None if tool == NotesTool::Draw => over.and_then(|at| pick(shown, at)),
             _ => None,
         };
         match hit {
-            Some(Grab::Body(_)) if state.grid_drag.is_some() => {
+            Some(Grab::Body(_)) if state.drag.is_some() => {
                 self.request_cursor(CursorIcon::Grabbing)
             }
             Some(Grab::Body(_)) => self.request_cursor(CursorIcon::Grab),
@@ -887,7 +888,7 @@ impl Ui {
             return;
         };
         let origin = state.pad.origin();
-        if matches!(state.grid_drag, Some(GridDrag::Marquee { .. })) {
+        if matches!(state.drag, Some(Drag::Marquee { .. })) {
             if let Some(from) = origin {
                 let area = Rect::new(
                     from.x.min(pointer.x),
@@ -903,8 +904,8 @@ impl Ui {
             return;
         }
         let modifiers = state.pad.modifiers();
-        let at = match state.grid_drag {
-            Some(GridDrag::Draw) => pointer,
+        let at = match state.drag {
+            Some(Drag::Draw) => pointer,
             None if f.view.tools.tool == NotesTool::Draw
                 && state.pad.hovered()
                 && !modifiers.primary()
@@ -989,24 +990,24 @@ fn grid_stroke(
             at,
             modifiers,
         } => {
-            state.grid_drag = Some(match tool {
-                NotesTool::Erase => GridDrag::Erase(
+            state.drag = Some(match tool {
+                NotesTool::Erase => Drag::Erase(
                     state
                         .erase_pending
                         .take()
                         .unwrap_or_else(|| EraseTrail::start(from)),
                 ),
                 NotesTool::Draw | NotesTool::Select => match pick(shown, from) {
-                    Some(grab) => GridDrag::Note(grab),
-                    None if tool == NotesTool::Draw && !modifiers.primary() => GridDrag::Draw,
-                    None => GridDrag::Marquee {
+                    Some(grab) => Drag::Note(grab),
+                    None if tool == NotesTool::Draw && !modifiers.primary() => Drag::Draw,
+                    None => Drag::Marquee {
                         draw: tool == NotesTool::Draw,
                     },
                 },
             });
             push_drag(
                 f,
-                &mut state.grid_drag,
+                &mut state.drag,
                 shown,
                 (from, at, modifiers),
                 DragPhase::Begin,
@@ -1020,7 +1021,7 @@ fn grid_stroke(
         } => {
             push_drag(
                 f,
-                &mut state.grid_drag,
+                &mut state.drag,
                 shown,
                 (from, at, modifiers),
                 DragPhase::Update,
@@ -1034,24 +1035,24 @@ fn grid_stroke(
         } => {
             push_drag(
                 f,
-                &mut state.grid_drag,
+                &mut state.drag,
                 shown,
                 (from, at, modifiers),
                 DragPhase::End,
                 actions,
             );
-            state.grid_drag = None;
+            state.drag = None;
         }
         Stroke::Cancel { from } => {
             push_drag(
                 f,
-                &mut state.grid_drag,
+                &mut state.drag,
                 shown,
                 (from, from, Modifiers::default()),
                 DragPhase::Cancel,
                 actions,
             );
-            state.grid_drag = None;
+            state.drag = None;
             state.erase_pending = None;
         }
         Stroke::Menu { at } => {
@@ -1130,28 +1131,28 @@ fn control_phase(phase: DragPhase) -> ControlPhase {
 
 fn push_drag(
     f: &Frame,
-    drag: &mut Option<GridDrag>,
+    drag: &mut Option<Drag>,
     shown: &[Shown],
     (from, at, modifiers): (Point, Point, Modifiers),
     phase: DragPhase,
     actions: &mut Vec<NoteAction>,
 ) {
     match drag {
-        Some(GridDrag::Note(Grab::Body(note))) => actions.push(NoteAction::Move {
+        Some(Drag::Note(Grab::Body(note))) => actions.push(NoteAction::Move {
             note: *note,
             phase,
             delta_ticks: f.tick_at(at.x) - f.tick_at(from.x),
             delta_keys: f.key_at(at.y) - f.key_at(from.y),
             modifiers,
         }),
-        Some(GridDrag::Note(Grab::Edge(note, edge))) => actions.push(NoteAction::Resize {
+        Some(Drag::Note(Grab::Edge(note, edge))) => actions.push(NoteAction::Resize {
             note: *note,
             edge: *edge,
             phase,
             tick: f.tick_at(at.x),
             modifiers,
         }),
-        Some(GridDrag::Marquee { draw }) if phase == DragPhase::End => {
+        Some(Drag::Marquee { draw }) if phase == DragPhase::End => {
             let (a, b) = (f.tick_at(from.x), f.tick_at(at.x));
             let (ka, kb) = (f.key_at(from.y), f.key_at(at.y));
             let (tick_from, tick_to) = (a.min(b), a.max(b));
@@ -1177,8 +1178,8 @@ fn push_drag(
                 }
             });
         }
-        Some(GridDrag::Draw) => draw_note_at(f, at, modifiers, control_phase(phase), actions),
-        Some(GridDrag::Erase(trail)) => {
+        Some(Drag::Draw) => draw_note_at(f, at, modifiers, control_phase(phase), actions),
+        Some(Drag::Erase(trail)) => {
             let erase = |note| NoteAction::Erase {
                 phase: ControlPhase::Update,
                 note: Some(note),
@@ -1205,7 +1206,8 @@ fn push_drag(
 }
 
 fn lane_stroke(f: &Frame, state: &mut NotesState, stroke: Stroke, actions: &mut Vec<NoteAction>) {
-    match stroke {
+    let select = f.view.tools.tool == NotesTool::Select;
+    let (phase, at) = match stroke {
         Stroke::Tap { at, .. } => {
             if let Some(note) = pick_stem(&state.stems, at) {
                 actions.push(NoteAction::Velocity {
@@ -1214,44 +1216,42 @@ fn lane_stroke(f: &Frame, state: &mut NotesState, stroke: Stroke, actions: &mut 
                     phase: ControlPhase::Instant,
                 });
             }
+            return;
         }
         Stroke::Begin { from, at, .. } => {
-            state.velocity_note = pick_stem(&state.stems, from);
-            if let Some(note) = state.velocity_note {
-                actions.push(NoteAction::Velocity {
-                    note,
-                    velocity: f.velocity_of(at.y),
-                    phase: ControlPhase::Begin,
-                });
+            let note = pick_stem(&state.stems, from);
+            if select {
+                state.drag = note.map(Drag::Velocity);
+            } else {
+                state.velocity_note = note;
             }
+            (ControlPhase::Begin, Some(at))
         }
-        Stroke::Update { at, .. } | Stroke::End { at, .. } => {
-            let closing = matches!(stroke, Stroke::End { .. });
-            if let Some(note) = state.velocity_note {
-                let step = if closing {
-                    DragPhase::End
-                } else {
-                    DragPhase::Update
-                };
-                actions.push(NoteAction::Velocity {
-                    note,
-                    velocity: f.velocity_of(at.y),
-                    phase: control_phase(step),
-                });
-            }
-            if closing {
-                state.velocity_note = None;
-            }
+        Stroke::Update { at, .. } => (ControlPhase::Update, Some(at)),
+        Stroke::End { at, .. } => (ControlPhase::End, Some(at)),
+        Stroke::Cancel { .. } => (ControlPhase::Cancel, None),
+        Stroke::Menu { .. } => return,
+    };
+    let closing = matches!(phase, ControlPhase::End | ControlPhase::Cancel);
+    let note = if select {
+        let note = match state.drag {
+            Some(Drag::Velocity(note)) => Some(note),
+            _ => None,
+        };
+        if closing {
+            state.drag = None;
         }
-        Stroke::Cancel { .. } => {
-            if let Some(note) = state.velocity_note.take() {
-                actions.push(NoteAction::Velocity {
-                    note,
-                    velocity: 64,
-                    phase: ControlPhase::Cancel,
-                });
-            }
-        }
-        Stroke::Menu { .. } => {}
+        note
+    } else if closing {
+        state.velocity_note.take()
+    } else {
+        state.velocity_note
+    };
+    if let Some(note) = note {
+        actions.push(NoteAction::Velocity {
+            note,
+            velocity: at.map_or(64, |at| f.velocity_of(at.y)),
+            phase,
+        });
     }
 }
