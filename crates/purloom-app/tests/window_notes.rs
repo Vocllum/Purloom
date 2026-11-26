@@ -1078,6 +1078,12 @@ fn a_tool_key_leaves_a_held_browser_preview_button_alone_while_the_piano_roll_ha
     window.import_three();
     open_browser(&mut window);
     window.audio_ready();
+    let ready = window
+        .wb()
+        .studio()
+        .audio()
+        .is_some_and(|status| !status.compiling && status.rate.is_some());
+    assert!(ready, "the simulated audio device never became ready");
     open_editor(&mut window, clip);
     let on_note = window.notes_point(100, 60);
     window.click(on_note);
