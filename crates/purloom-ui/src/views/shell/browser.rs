@@ -127,6 +127,25 @@ pub fn preview_volume_db(position: f32) -> f32 {
     PREVIEW_VOLUME_FLOOR_DB + fraction * -PREVIEW_VOLUME_FLOOR_DB
 }
 
+fn adjust_preview_volume_position(start: f32, dragged: f32, lines: f32, step: f32) -> f32 {
+    let position = if dragged >= VOLUME_FLOOR_POSITION {
+        dragged.min(1.0)
+    } else if start == 0.0 && dragged > 0.0 {
+        VOLUME_FLOOR_POSITION
+    } else {
+        0.0
+    };
+    if position == 0.0 && lines > 0.0 {
+        return VOLUME_FLOOR_POSITION + (lines - 1.0).max(0.0) * step;
+    }
+    let next = position + lines * step;
+    if next < VOLUME_FLOOR_POSITION {
+        0.0
+    } else {
+        next
+    }
+}
+
 pub fn preview_volume_text(db: f32, muted: bool) -> String {
     if muted {
         "Muted".to_owned()
@@ -387,16 +406,19 @@ impl Ui {
                 ACCENT_SELECTION
             },
         };
-        let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
+        let reply = self.slider_keeping_focus_with_wheel(
+            VOLUME_LEVEL,
+            level,
+            &slider,
+            |position, lines, step| {
+                adjust_preview_volume_position(slider.value, position, lines, step)
+            },
+        );
         let shown = if reply.double_clicked {
             actions.push(BrowserAction::ResetPreviewVolume);
             0.0
         } else if let Some(position) = reply.changed {
-            let db = if slider.value > 0.0 && position < VOLUME_FLOOR_POSITION {
-                f32::NEG_INFINITY
-            } else {
-                preview_volume_db(position)
-            };
+            let db = preview_volume_db(position);
             actions.push(BrowserAction::SetPreviewVolume(db));
             db
         } else {

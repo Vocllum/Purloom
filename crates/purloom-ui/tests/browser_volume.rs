@@ -90,6 +90,18 @@ fn level(db: f32) -> Option<PreviewVolume> {
     Some(PreviewVolume { db, muted: false })
 }
 
+fn wheel_event(at: Point, dy: f32, shift: bool) -> Event {
+    Event::Wheel {
+        at,
+        dx: 0.0,
+        dy,
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+    }
+}
+
 fn transport() -> TransportView<'static> {
     TransportView {
         playing: false,
@@ -276,17 +288,7 @@ impl Window {
     }
 
     fn wheel(&mut self, point: Point, lines: f32, shift: bool) -> Vec<BrowserAction> {
-        let modifiers = Modifiers {
-            shift,
-            ..Modifiers::default()
-        };
-        let events = [Event::Wheel {
-            at: point,
-            dx: 0.0,
-            dy: lines,
-            modifiers,
-        }];
-        self.draw(&events).0
+        self.draw(&[wheel_event(point, lines, shift)]).0
     }
 
     fn list_height(&mut self) -> f32 {
@@ -599,6 +601,48 @@ fn a_fine_wheel_step_can_cross_between_minus_48_db_and_the_off_position() {
         vec![BrowserAction::SetPreviewVolume(-48.0)]
     );
     assert_eq!(thumb(&window.draw(&[]).1).x, slider.x + 1.0);
+}
+
+#[test]
+fn a_batch_of_seven_fine_wheel_steps_from_off_matches_seven_separate_frames() {
+    let slider = cells()[1].center();
+    let mut separate = Window::new(level(f32::NEG_INFINITY), 3);
+    for _ in 0..7 {
+        level_of(&separate.wheel(slider, 1.0, true));
+    }
+    let expected = separate.db();
+    assert!((expected + 47.71).abs() < 0.001, "{expected}");
+
+    let batches = [
+        vec![wheel_event(slider, 1.0, true); 7],
+        vec![wheel_event(slider, 7.0, true)],
+    ];
+    for batch in batches {
+        let mut merged = Window::new(level(f32::NEG_INFINITY), 3);
+        let (actions, scene) = merged.draw(&batch);
+        let db = level_of(&actions);
+        assert!((db - expected).abs() < 0.001, "{db} vs {expected}");
+        assert_eq!(thumb(&scene), thumb(&separate.draw(&[]).1));
+    }
+}
+
+#[test]
+fn scrolling_left_past_the_finite_floor_lands_at_off_in_one_batch_or_separate_frames() {
+    let slider = cells()[1].center();
+    let mut separate = Window::new(level(0.0), 3);
+    for _ in 0..99 {
+        let db = level_of(&separate.wheel(slider, -1.0, false));
+        assert!((-48.0..0.0).contains(&db), "{db}");
+    }
+    assert_eq!(
+        separate.wheel(slider, -1.0, false),
+        vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
+    );
+
+    let mut merged = Window::new(level(0.0), 3);
+    let (actions, scene) = merged.draw(&[wheel_event(slider, -100.0, false)]);
+    assert_eq!(level_of(&actions), separate.db());
+    assert_eq!(thumb(&scene), thumb(&separate.draw(&[]).1));
 }
 
 #[test]

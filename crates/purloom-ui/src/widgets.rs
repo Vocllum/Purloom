@@ -201,20 +201,24 @@ fn adjust(
     increase: f32,
     drag_pixels: f32,
     default: f32,
+    apply_wheel: impl FnOnce(f32, f32, f32) -> f32,
 ) -> Option<f32> {
-    let mut next = if interaction.double_clicked {
+    let position = if interaction.double_clicked {
         default
     } else {
         value + increase / drag_pixels
     };
-    next += interaction.wheel
-        * if interaction.modifiers.shift {
-            FINE_WHEEL_STEP
-        } else {
-            WHEEL_STEP
-        };
-    let next = next.clamp(0.0, 1.0);
+    let step = if interaction.modifiers.shift {
+        FINE_WHEEL_STEP
+    } else {
+        WHEEL_STEP
+    };
+    let next = apply_wheel(position, interaction.wheel, step).clamp(0.0, 1.0);
     (next != value).then_some(next)
+}
+
+fn linear_wheel(position: f32, lines: f32, step: f32) -> f32 {
+    position + lines * step
 }
 
 impl Ui {
@@ -421,6 +425,7 @@ impl Ui {
             -interaction.drag.y,
             KNOB_DRAG_PIXELS,
             knob.default,
+            linear_wheel,
         );
         let value = response.changed.unwrap_or(knob.value);
 
@@ -521,6 +526,7 @@ impl Ui {
             -interaction.drag.y,
             track_area.height.max(1.0),
             fader.default,
+            linear_wheel,
         );
         let value = response.changed.unwrap_or(fader.value);
         let slot = snapped(Rect::new(
@@ -574,6 +580,16 @@ impl Ui {
     }
 
     pub fn slider(&mut self, id: WidgetId, rect: Rect, slider: &Slider) -> Response {
+        self.slider_with_wheel(id, rect, slider, linear_wheel)
+    }
+
+    fn slider_with_wheel(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        slider: &Slider,
+        apply_wheel: impl FnOnce(f32, f32, f32) -> f32,
+    ) -> Response {
         let rect = tidy(rect);
         let interaction = self.interact(id, rect);
         let (hover, _) = self.feedback(id, &interaction);
@@ -589,7 +605,14 @@ impl Ui {
         let value = extent(slider.value).min(1.0);
         let drag = Some(interaction.drag.x).filter(|x| x.is_finite());
         let (drag, travel) = (drag.unwrap_or(0.0), slot.width.max(1.0));
-        let step = adjust(value, &interaction, drag, travel, slider.default);
+        let step = adjust(
+            value,
+            &interaction,
+            drag,
+            travel,
+            slider.default,
+            apply_wheel,
+        );
         let mut response = Response::from(interaction);
         response.changed = step.filter(|next| !next.is_nan());
         let shown = response.changed.unwrap_or(value);
@@ -640,6 +663,17 @@ impl Ui {
     pub fn slider_keeping_focus(&mut self, id: WidgetId, rect: Rect, slider: &Slider) -> Response {
         self.keep_focus(id);
         self.slider(id, rect, slider)
+    }
+
+    pub(crate) fn slider_keeping_focus_with_wheel(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        slider: &Slider,
+        apply_wheel: impl FnOnce(f32, f32, f32) -> f32,
+    ) -> Response {
+        self.keep_focus(id);
+        self.slider_with_wheel(id, rect, slider, apply_wheel)
     }
 
     /// Stereo peak meter; levels in dBFS.
