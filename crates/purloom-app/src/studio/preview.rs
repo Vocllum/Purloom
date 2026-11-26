@@ -274,6 +274,13 @@ fn stream<C: Fn() -> bool>(
     let capacity = read.rate as usize * 2;
     let prebuffer = total.min(u64::from(read.rate / 4).max(1)) as usize;
     let path = read.folder.join(&read.asset.rel_path);
+    let present = || -> io::Result<()> {
+        if path.metadata()?.is_file() {
+            Ok(())
+        } else {
+            Err(ErrorKind::NotFound.into())
+        }
+    };
     let mut next_check = Instant::now();
     let mut check = |writer: &PreviewStreamWriter| -> io::Result<()> {
         if cancelled() {
@@ -282,9 +289,7 @@ fn stream<C: Fn() -> bool>(
         let missed = writer.underrun_frames();
         let now = Instant::now();
         if missed > 0 || now >= next_check {
-            if !path.metadata()?.is_file() {
-                return Err(ErrorKind::NotFound.into());
-            }
+            present()?;
             next_check = now + STREAM_FILE_CHECK;
         }
         if missed > 0 {
@@ -331,6 +336,7 @@ fn stream<C: Fn() -> bool>(
             if writer.underrun_frames() != 0 {
                 check(writer)?;
             }
+            present()?;
         }
         Ok(())
     });

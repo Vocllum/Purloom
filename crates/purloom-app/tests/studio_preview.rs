@@ -131,6 +131,40 @@ fn stream_song(
     song_in(session, files)
 }
 
+struct Hold {
+    armed: Arc<AtomicBool>,
+    open: mpsc::Sender<()>,
+}
+
+impl Hold {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn release(&self) {
+        self.open.send(()).unwrap();
+    }
+}
+
+fn holding() -> (Hold, impl FnOnce(&mut Services)) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let (open, shut) = mpsc::channel::<()>();
+    let shut = Mutex::new(shut);
+    let flag = Arc::clone(&armed);
+    let configure = move |services: &mut Services| {
+        let wake = Arc::clone(&services.wake);
+        services.wake = Arc::new(move || {
+            if thread::current().name() == Some("purloom-preview")
+                && flag.swap(false, Ordering::AcqRel)
+            {
+                let _ = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            }
+            wake();
+        });
+    };
+    (Hold { armed, open }, configure)
+}
+
 fn asset(session: &Session, name: &str) -> AssetId {
     let assets = session.studio.project().assets();
     let found = assets.values().find(|asset| asset.rel_path.ends_with(name));
@@ -386,6 +420,54 @@ fn moving_the_playing_file_releases_the_stream_and_reports_it_missing() {
     let events = session.events();
     assert!(notices(&events).contains(&"Preview stopped: the audio file is no longer available."));
     assert!(silent(&device.render(2_000)[2 * RAMP..]));
+}
+
+#[test]
+fn a_file_moved_after_its_last_frame_was_queued_is_still_reported_gone() {
+    let (hold, configure) = holding();
+    let mut session = stream_song("preview-stream-tail", &[("tail.wav", 9_600)], configure);
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    let record = &session.studio.project().assets()[&tail];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    let device = session.device();
+    assert!(!silent(&device.render(10_000)));
+
+    hold.release();
+    session.until("the removal is reported", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(
+        notices(&events).contains(&"Preview stopped: the audio file is no longer available."),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_file_cut_short_while_it_streams_is_reported_gone() {
+    let (hold, configure) = holding();
+    let mut session = stream_song("preview-stream-cut", &[("long.wav", 144_000)], configure);
+    let long = asset(&session, "long.wav");
+    hold.arm();
+    play(&mut session, long);
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(30_000).unwrap();
+
+    hold.release();
+    session.until("the cut file stops the stream", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(
+        notices(&events).contains(&"Preview stopped: the audio file is no longer available."),
+        "{events:?}"
+    );
+    assert!(silent(&session.device().render(2_000)[2 * RAMP..]));
 }
 
 #[test]
