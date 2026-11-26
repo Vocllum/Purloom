@@ -38,6 +38,7 @@ struct Shared {
     wanted: AtomicU64,
     started: AtomicU64,
     ended: AtomicU64,
+    ran_dry: AtomicU64,
     gain_target: AtomicU32,
     played_frames: AtomicU64,
 }
@@ -151,6 +152,7 @@ pub fn preview_channel() -> (PreviewSender, PreviewReceiver) {
         wanted: AtomicU64::new(0),
         started: AtomicU64::new(0),
         ended: AtomicU64::new(0),
+        ran_dry: AtomicU64::new(0),
         gain_target: AtomicU32::new(1.0_f32.to_bits()),
         played_frames: AtomicU64::new(0),
     });
@@ -242,6 +244,12 @@ impl PreviewSender {
         } else {
             PreviewPhase::Queued
         }
+    }
+
+    /// True once the voice of `request` ended because its stream ran dry, whatever its played position says.
+    pub fn ran_dry(&self, request: u64) -> bool {
+        self.phase(request) == PreviewPhase::Ended
+            && self.shared.ran_dry.load(Ordering::Acquire) == request
     }
 
     pub fn set_gain(&self, linear: f32) {
@@ -463,6 +471,7 @@ pub(crate) struct Preview {
     played: Option<(u64, u64)>,
     published_request: u64,
     ended: u64,
+    ran_dry: u64,
 }
 
 impl Preview {
@@ -477,6 +486,7 @@ impl Preview {
             played: None,
             published_request: 0,
             ended: 0,
+            ran_dry: 0,
         }
     }
 
@@ -535,6 +545,9 @@ impl Preview {
             self.played = Some((voice.order.request, voice.cursor));
             if voice.finished() {
                 if let Some(voice) = self.voice.take() {
+                    if voice.underrun {
+                        self.ran_dry = self.ran_dry.max(voice.order.request);
+                    }
                     self.retire(voice.order);
                 }
             }
@@ -549,6 +562,10 @@ impl Preview {
                 shared.started.store(request, Ordering::Release);
                 self.published_request = request;
             }
+        }
+        let ran_dry = std::mem::take(&mut self.ran_dry);
+        if ran_dry != 0 {
+            shared.ran_dry.fetch_max(ran_dry, Ordering::Release);
         }
         let ended = std::mem::take(&mut self.ended);
         if ended != 0 {

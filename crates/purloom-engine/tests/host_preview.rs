@@ -166,6 +166,42 @@ fn a_dry_ring_outside_a_fade_still_ends_the_voice_at_the_first_missing_frame() {
 }
 
 #[test]
+fn only_a_stream_that_runs_dry_outside_a_fade_ends_as_ran_dry() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_000, 1_112, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_000)), 1_000);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_000);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Playing);
+    assert!(!control.preview_ran_dry(1));
+    assert!(all_zero(&render(&mut pump, 256)));
+    assert_eq!(writer.underrun_frames(), 112);
+    assert_eq!(control.preview_played_frames(1), Some(1_112));
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    assert!(control.preview_ran_dry(1));
+
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_112, 1_112, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_112)), 1_112);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_400);
+    assert_eq!(writer.underrun_frames(), 0);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    assert!(!control.preview_ran_dry(1));
+
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut writer, stream) = preview_stream(1_064, 48_000, [0.5; 2]);
+    assert_eq!(writer.write(std::iter::repeat_n([0.5; 2], 1_064)), 1_064);
+    control.preview_start_stream(1, stream).unwrap();
+    render(&mut pump, 1_000);
+    control.preview_stop(2);
+    render(&mut pump, 1_000);
+    assert!(writer.underrun_frames() > 0);
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    assert!(!control.preview_ran_dry(1));
+}
+
+#[test]
 fn a_stream_buffer_has_the_same_capacity_for_a_short_or_very_long_total() {
     for total in [48_000_u64, 2_000_000_000] {
         let (mut writer, stream) = preview_stream(1_024, total, [0.0; 2]);

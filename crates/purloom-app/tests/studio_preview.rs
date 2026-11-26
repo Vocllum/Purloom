@@ -30,6 +30,7 @@ const SECOND: u64 = 1_000 * MS;
 const OUTPUT_CHANGED: &str =
     "The audio output changed while the file was loading. Press Preview to try again.";
 const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
+const SLOW_READ: &str = "Preview stopped: the audio file could not be read fast enough.";
 const RESTART_OUTPUT: &str = "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews.";
 
 fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
@@ -659,6 +660,29 @@ fn a_starved_stream_stops_and_reports_the_slow_read_while_its_reader_is_still_he
     }
     assert_eq!(session.studio.preview(), None);
     assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_stream_that_runs_dry_in_its_last_block_stops_with_the_slow_read_notice() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-last-block",
+        &[("tail.wav", 12_400)],
+        configure,
+    );
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    let heard = session.device().render(12_288 + 256);
+    assert!(!silent(&heard[..2 * 12_288]));
+    assert!(silent(&heard[2 * 12_288..]));
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    assert!(notices(&events).contains(&SLOW_READ), "{events:?}");
+    hold.release();
 }
 
 #[test]
@@ -1640,6 +1664,10 @@ mod ready_together {
 
         fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
             self.live.borrow().preview_played_frames(request, output)
+        }
+
+        fn preview_ran_dry(&self, request: u64) -> bool {
+            self.live.borrow().preview_ran_dry(request)
         }
     }
 

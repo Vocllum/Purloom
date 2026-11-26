@@ -759,33 +759,21 @@ impl Studio {
             if phase == Phase::Loading {
                 self.warn(DEVICE_CHANGED.to_owned());
             }
-        } else if let Phase::Playing {
-            total_frames,
-            streaming,
-        } = phase
-        {
+        } else if let Phase::Playing { streaming, .. } = phase {
             match self.audio.port().map(|port| port.preview_phase(request)) {
-                Some(PreviewPhase::Ended) => {
-                    self.finish_preview(request, output, total_frames, streaming);
-                }
+                Some(PreviewPhase::Ended) => self.finish_preview(request, streaming),
                 Some(PreviewPhase::Gone) => self.stop_preview(),
                 _ => {}
             }
         }
     }
 
-    fn finish_preview(
-        &mut self,
-        request: u64,
-        output: PreviewOutput,
-        total_frames: u64,
-        streaming: bool,
-    ) {
+    fn finish_preview(&mut self, request: u64, streaming: bool) {
         let starved = streaming
             && self
                 .audio
-                .preview_played_frames(request, output)
-                .is_some_and(|played| played < total_frames);
+                .port()
+                .is_some_and(|port| port.preview_ran_dry(request));
         if starved {
             self.stop_preview();
             self.warn(STREAM_SLOW.to_owned());

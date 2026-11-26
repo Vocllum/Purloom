@@ -145,6 +145,10 @@ pub trait PlaybackPort {
     fn preview_phase(&mut self, _request: u64) -> PreviewPhase {
         PreviewPhase::Gone
     }
+    /// True once the engine ended `request` because its stream ran dry, whatever the played position says.
+    fn preview_ran_dry(&self, _request: u64) -> bool {
+        false
+    }
     fn set_preview_gain(&mut self, _linear: f32) {}
     fn preview_played_frames(&self, _request: u64, _output: PreviewOutput) -> Option<u64> {
         None

@@ -434,6 +434,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn preview_ran_dry(&self, request: u64) -> bool {
+        match (self.state, self.host.as_ref()) {
+            (SessionState::Running, Some(host)) => host.control.preview_ran_dry(request),
+            _ => false,
+        }
+    }
+
     pub(crate) fn set_preview_gain(&self, linear: f32) {
         if let Some(host) = self.host.as_ref() {
             host.control.set_preview_gain(linear);

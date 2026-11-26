@@ -53,6 +53,10 @@ impl HostControl {
         self.preview.phase(request)
     }
 
+    pub fn preview_ran_dry(&self, request: u64) -> bool {
+        self.preview.ran_dry(request)
+    }
+
     pub fn set_preview_gain(&self, linear: f32) {
         self.preview.set_gain(linear);
     }
