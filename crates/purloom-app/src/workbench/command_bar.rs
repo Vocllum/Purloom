@@ -252,6 +252,7 @@ impl Workbench {
         let reserved = self.command_bar.is_open();
         if reserved {
             if std::mem::take(&mut self.command_bar.entering) {
+                self.shell.devices.graph.close_menus(ui);
                 if !self.command_bar.browser() {
                     self.command_bar.widgets.previous_focus = ui.focused();
                 }
