@@ -117,7 +117,7 @@ fn a_snapshot_validates_equals_and_then_diverges_independently() {
 
 #[test]
 fn every_golden_project_validates_after_loading() {
-    for name in ["v0_basic", "v1_basic", "v1_full"] {
+    for name in ["v0_basic", "v1_basic", "v1_full", "v7_edge_fades"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/golden")
             .join(format!("{name}.purloom"));

@@ -10,9 +10,9 @@ use crate::stretch::AudioRange;
 use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
-    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LaneId,
-    LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NodePosition, NoteId, PanelId,
-    ParamKey, Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
+    Addr, Asset, AssetId, Clip, ClipId, Device, DeviceId, EdgeFades, Error, InvariantViolation,
+    LaneId, LauncherClip, LauncherSlot, LoopRange, MeterMap, ModuleKind, NodePosition, NoteId,
+    PanelId, ParamKey, Project, Result, Target, TempoMap, Tick, Track, TrackId, TrackMix, WireId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +91,7 @@ pub enum Command {
         meter_map: MeterMap,
     },
     SetLoopRange(Option<LoopRange>),
+    SetEdgeFades(EdgeFades),
     AddDevice {
         track: TrackId,
         position: usize,
@@ -363,6 +364,7 @@ pub(crate) enum Edit {
         meter_map: MeterMap,
     },
     SetLoopRange(Option<LoopRange>),
+    SetEdgeFades(EdgeFades),
     RestoreDevice {
         track: TrackId,
         position: usize,
@@ -642,6 +644,7 @@ impl Edit {
                 meter_map: project.set_meter_map(meter_map.clone()),
             },
             Self::SetLoopRange(range) => Self::SetLoopRange(project.set_loop_range(*range)?),
+            Self::SetEdgeFades(fades) => Self::SetEdgeFades(project.set_edge_fades(*fades)?),
             Self::RestoreDevice {
                 track,
                 position,
@@ -983,6 +986,10 @@ impl Project {
             Command::SetLoopRange(range) => {
                 let old = self.set_loop_range(range)?;
                 step(Edit::SetLoopRange(range), Edit::SetLoopRange(old))
+            }
+            Command::SetEdgeFades(fades) => {
+                let old = self.set_edge_fades(fades)?;
+                step(Edit::SetEdgeFades(fades), Edit::SetEdgeFades(old))
             }
             Command::AddDevice {
                 track,

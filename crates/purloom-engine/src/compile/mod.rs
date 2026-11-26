@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
 use purloom_core::{
-    Asset, AssetId, Clip, Device, DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId,
+    Asset, AssetId, Clip, Device, DeviceId, EdgeFadeMode, EdgeFades, LauncherClip, Project,
+    RateMap, Target, Track, TrackId,
 };
 use purloom_devices::ModuleRegistry;
 
@@ -45,7 +46,66 @@ pub use upgrade::{
 };
 
 const MAX_TAIL_SECONDS: u64 = 10;
-pub const EDGE_FADE_MS: f64 = 4.0;
+pub const EDGE_FADE_MS: f64 = EdgeFades::LEGACY.length_us as f64 / 1_000.0;
+
+#[derive(Clone, Copy)]
+enum ClipFades {
+    Project(EdgeFades),
+    OverrideMs(f64),
+}
+
+impl ClipFades {
+    fn for_slice(self, rate: u32, pcm: &Pcm, slice: Placement) -> (u32, u32) {
+        let (frames, mode) = match self {
+            Self::Project(fades) => (
+                time::edge_fade_frames(rate, fades.length_us, slice.frames),
+                fades.mode,
+            ),
+            Self::OverrideMs(ms) => (
+                time::edge_fade_override_frames(rate, ms, slice.frames),
+                EdgeFadeMode::Always,
+            ),
+        };
+        match mode {
+            EdgeFadeMode::OnDemand if frames > 0 => {
+                let fade = |frame| {
+                    if needs_edge_fade(pcm, frame) {
+                        frames
+                    } else {
+                        0
+                    }
+                };
+                (
+                    fade(slice.pcm_start),
+                    fade(slice.pcm_start + slice.frames - 1),
+                )
+            }
+            EdgeFadeMode::Always | EdgeFadeMode::OnDemand => (frames, frames),
+        }
+    }
+
+    fn for_launcher(self) -> Self {
+        match self {
+            Self::Project(fades) => Self::Project(EdgeFades {
+                length_us: fades.length_us.min(EdgeFades::LEGACY.length_us),
+                ..fades
+            }),
+            Self::OverrideMs(_) => self,
+        }
+    }
+}
+
+const EDGE_FADE_PEAK: f32 = 1.0 / 4_096.0;
+
+fn needs_edge_fade(pcm: &Pcm, frame: u64) -> bool {
+    let channels = usize::from(pcm.channels);
+    let first = frame as usize * channels;
+    let peak = pcm.samples[first..first + channels]
+        .iter()
+        .map(|sample| sample.abs())
+        .fold(0.0_f32, f32::max);
+    peak > EDGE_FADE_PEAK
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileError {
@@ -186,7 +246,7 @@ pub fn compile(
     registry: &ModuleRegistry,
     rate: u32,
 ) -> Result<Compiled, CompileError> {
-    compile_with_edge_fade(project, store, registry, rate, EDGE_FADE_MS)
+    compile_with_event_limit(project, store, registry, rate, MAX_TABLE_EVENTS)
 }
 
 pub fn compile_live(
@@ -201,7 +261,7 @@ pub fn compile_live(
         store,
         registry,
         rate,
-        EDGE_FADE_MS,
+        ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
         true,
     )
@@ -220,7 +280,7 @@ pub fn compile_with_edge_fade(
         store,
         registry,
         rate,
-        edge_fade_ms,
+        ClipFades::OverrideMs(edge_fade_ms),
         MAX_TABLE_EVENTS,
         false,
     )
@@ -239,7 +299,7 @@ pub fn compile_with_event_limit(
         store,
         registry,
         rate,
-        EDGE_FADE_MS,
+        ClipFades::Project(project.edge_fades()),
         event_limit,
         false,
     )
@@ -250,11 +310,11 @@ fn compile_limited(
     store: &AssetStore,
     registry: &ModuleRegistry,
     rate: u32,
-    edge_fade_ms: f64,
+    edge_fades: ClipFades,
     event_limit: usize,
     launcher: bool,
 ) -> Result<Compiled, CompileError> {
-    let mut pass = Pass::new(project, store, registry, rate, edge_fade_ms, event_limit)?;
+    let mut pass = Pass::new(project, store, registry, rate, edge_fades, event_limit)?;
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
     let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
@@ -314,7 +374,7 @@ pub fn compile_track(
         store,
         registry,
         rate,
-        EDGE_FADE_MS,
+        ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
     )?;
     let track = project
@@ -328,7 +388,7 @@ pub fn compile_track(
 struct Pass<'a> {
     project: &'a Project,
     registry: &'a ModuleRegistry,
-    edge_fade_ms: f64,
+    edge_fades: ClipFades,
     view: RateMap,
     any_solo: bool,
     dangling: BTreeMap<TrackId, BTreeSet<DeviceId>>,
@@ -343,7 +403,7 @@ impl<'a> Pass<'a> {
         store: &'a AssetStore,
         registry: &'a ModuleRegistry,
         rate: u32,
-        edge_fade_ms: f64,
+        edge_fades: ClipFades,
         event_limit: usize,
     ) -> Result<Self, CompileError> {
         check_rate(rate)?;
@@ -354,7 +414,7 @@ impl<'a> Pass<'a> {
         Ok(Self {
             project,
             registry,
-            edge_fade_ms,
+            edge_fades,
             view,
             any_solo: project.tracks().iter().any(|track| track.mix.solo),
             dangling: graph::dangling(project),
@@ -378,7 +438,7 @@ impl<'a> Pass<'a> {
             &self.view,
             &mut self.sources,
             &mut diagnostics,
-            self.edge_fade_ms,
+            self.edge_fades,
         );
         let mut effects = graph::effects(
             track,
@@ -439,18 +499,16 @@ impl<'a> Pass<'a> {
     }
 
     fn build_launcher(&mut self, track: TrackId, diagnostics: &mut Vec<Diagnostic>) -> Launcher {
+        let edge_fades = self.edge_fades.for_launcher();
         let slots = self
             .project
             .launcher_on_track(track)
             .map(|(slot, clip)| {
                 let (length, content) = match clip {
                     LauncherClip::Audio(clip) => {
-                        let audio = self.sources.plan_clip(
-                            &self.view,
-                            clip,
-                            diagnostics,
-                            self.edge_fade_ms,
-                        );
+                        let audio =
+                            self.sources
+                                .plan_clip(&self.view, clip, diagnostics, edge_fades);
                         audio.map_or((1, Content::Silent), |audio| {
                             (audio.frames as i64, Content::Audio(audio))
                         })
@@ -546,18 +604,18 @@ impl<'a> Sources<'a> {
         view: &RateMap,
         clip: &Clip,
         diagnostics: &mut Vec<Diagnostic>,
-        edge_fade_ms: f64,
+        edge_fades: ClipFades,
     ) -> Option<PlanClip> {
         match self.clip_audio(view, clip, diagnostics) {
             Ok(audio) => audio.map(|(pcm, slice)| {
-                let fade = time::edge_fade_frames(view.rate(), edge_fade_ms, slice.frames);
+                let (fade_in, fade_out) = edge_fades.for_slice(view.rate(), &pcm, slice);
                 PlanClip {
                     pcm,
                     start: slice.start,
                     pcm_start: slice.pcm_start,
                     frames: slice.frames,
-                    fade_in: fade,
-                    fade_out: fade,
+                    fade_in,
+                    fade_out,
                 }
             }),
             Err(kind) => {
@@ -645,7 +703,7 @@ fn place_track(
     view: &RateMap,
     sources: &mut Sources<'_>,
     diagnostics: &mut Vec<Diagnostic>,
-    edge_fade_ms: f64,
+    edge_fades: ClipFades,
 ) -> Placed {
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
@@ -661,7 +719,7 @@ fn place_track(
             ));
             continue;
         }
-        let Some(audio) = sources.plan_clip(view, clip, diagnostics, edge_fade_ms) else {
+        let Some(audio) = sources.plan_clip(view, clip, diagnostics, edge_fades) else {
             continue;
         };
         let end = audio.end();

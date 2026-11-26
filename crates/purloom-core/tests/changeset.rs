@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use gen::{random_command, SplitMix64};
 use purloom_core::{
-    validate_project, Addr, AssetId, ChangeSet, Clip, ClipId, Command, DeviceId, History, LaneId,
-    LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Target, Tempo, TempoMap, Tick,
-    Track, TrackId, TrackMix,
+    validate_project, Addr, AssetId, ChangeSet, Clip, ClipId, Command, DeviceId, EdgeFadeMode,
+    EdgeFades, History, LaneId, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Target,
+    Tempo, TempoMap, Tick, Track, TrackId, TrackMix,
 };
 
 const A: TrackId = TrackId(3);
@@ -172,6 +172,9 @@ fn rows() -> Vec<(&'static str, Command, &'static str, &'static str)> {
         "meter to the same map": meter(4) => "", "";
         "loop range": looped => "transport", "transport";
         "loop range to none": Command::SetLoopRange(None) => "", "";
+        "edge fade mode": Command::SetEdgeFades(EdgeFades { mode: EdgeFadeMode::OnDemand, ..EdgeFades::LEGACY }) => "global", "global";
+        "edge fade length": Command::SetEdgeFades(EdgeFades { length_us: 2_000, ..EdgeFades::LEGACY }) => "global", "global";
+        "edge fades to the same settings": Command::SetEdgeFades(EdgeFades::LEGACY) => "", "";
         "add device": device(B, 1) => "track=B created=11", "track=B";
         "remove device": Command::RemoveDevice { id: D1 } => "track=A", "track=A";
         "move device in its chain": Command::MoveDevice { id: DeviceId(9), track: A, position: 0 } => "track=A", "track=A";

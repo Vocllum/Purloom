@@ -69,6 +69,25 @@ pub struct LoopRange {
     pub end: Tick,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeFadeMode {
+    Always,
+    OnDemand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeFades {
+    pub length_us: u32,
+    pub mode: EdgeFadeMode,
+}
+
+impl EdgeFades {
+    pub const LEGACY: Self = Self {
+        length_us: 4_000,
+        mode: EdgeFadeMode::Always,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackMix {
     pub gain: f32,
@@ -135,6 +154,7 @@ pub struct Project {
     pub(crate) tempo_map: TempoMap,
     pub(crate) meter_map: MeterMap,
     pub(crate) loop_range: Option<LoopRange>,
+    pub(crate) edge_fades: EdgeFades,
     pub(crate) assets: BTreeMap<AssetId, Asset>,
     pub(crate) tracks: Vec<Track>,
     pub(crate) clips: BTreeMap<ClipId, Clip>,
@@ -156,6 +176,7 @@ impl PartialEq for Project {
             tempo_map,
             meter_map,
             loop_range,
+            edge_fades,
             assets,
             tracks,
             clips,
@@ -173,6 +194,7 @@ impl PartialEq for Project {
             && *tempo_map == other.tempo_map
             && *meter_map == other.meter_map
             && *loop_range == other.loop_range
+            && *edge_fades == other.edge_fades
             && *assets == other.assets
             && *tracks == other.tracks
             && *clips == other.clips
@@ -190,6 +212,7 @@ impl Default for Project {
             tempo_map: TempoMap::default(),
             meter_map: MeterMap::default(),
             loop_range: None,
+            edge_fades: EdgeFades::LEGACY,
             assets: BTreeMap::new(),
             tracks: Vec::new(),
             clips: BTreeMap::new(),
@@ -422,6 +445,10 @@ impl Project {
         self.loop_range
     }
 
+    pub fn edge_fades(&self) -> EdgeFades {
+        self.edge_fades
+    }
+
     pub fn next_id(&self) -> u64 {
         self.next_id
     }
@@ -433,6 +460,7 @@ impl Project {
             tempo_map: self.tempo_map.clone(),
             meter_map: self.meter_map.clone(),
             loop_range: self.loop_range,
+            edge_fades: self.edge_fades,
             assets: self.assets.clone(),
             tracks: self.tracks.clone(),
             clips: self.clips.clone(),
@@ -820,6 +848,11 @@ impl Project {
     pub(crate) fn set_loop_range(&mut self, range: Option<LoopRange>) -> Result<Option<LoopRange>> {
         let range = range.map(validate_loop_range).transpose()?;
         Ok(std::mem::replace(&mut self.loop_range, range))
+    }
+
+    pub(crate) fn set_edge_fades(&mut self, fades: EdgeFades) -> Result<EdgeFades> {
+        crate::validate::validate_edge_fades(fades)?;
+        Ok(std::mem::replace(&mut self.edge_fades, fades))
     }
 
     pub(crate) fn add_device(

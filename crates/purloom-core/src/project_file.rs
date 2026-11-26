@@ -11,14 +11,15 @@ use crate::dto::{prune_unknown_fields, FileV1};
 use crate::launcher_dto::LAUNCHER_READER_VERSION;
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
 use crate::{
-    tree_cost, Clip, ClipId, Error, InvariantViolation, LauncherClip, LauncherSlot, Project,
-    Result, Suite,
+    tree_cost, Clip, ClipId, EdgeFades, Error, InvariantViolation, LauncherClip, LauncherSlot,
+    Project, Result, Suite,
 };
 
 const FORMAT: &str = "purloom-project";
 const SAMPLER_READER_VERSION: u64 = 3;
 pub(crate) const NODE_POSITIONS_READER_VERSION: u64 = 5;
 pub(crate) const STRETCH_READER_VERSION: u64 = 6;
+pub(crate) const FADES_READER_VERSION: u64 = 7;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -88,6 +89,9 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if project.edge_fades() != EdgeFades::LEGACY {
+        return FADES_READER_VERSION;
+    }
     if has_stretch(project.clips(), project.launcher_slots()) {
         return STRETCH_READER_VERSION;
     }
@@ -137,6 +141,10 @@ fn serialize(project: &Project, reader: u64) -> String {
 }
 
 pub(crate) fn load_from_str(source: &str) -> Result<Project> {
+    load_with_reader(source, READER_VERSION)
+}
+
+fn load_with_reader(source: &str, reader_version: u64) -> Result<Project> {
     let header: Header = serde_json::from_str(source)?;
     if header.format != FORMAT {
         return Err(Error::InvalidFormat {
@@ -145,7 +153,7 @@ pub(crate) fn load_from_str(source: &str) -> Result<Project> {
     }
     if header
         .min_reader
-        .is_some_and(|min_reader| min_reader > READER_VERSION)
+        .is_some_and(|min_reader| min_reader > reader_version)
     {
         return Err(Error::UnsupportedVersion {
             version: header.required_version(),
@@ -237,6 +245,16 @@ mod tests {
     use std::io::{self, Cursor};
 
     use super::*;
+
+    #[test]
+    fn reader_six_rejects_a_project_that_changes_the_edge_fades() {
+        let source = include_str!("../tests/golden/v7_edge_fades.purloom");
+        assert!(load_from_str(source).is_ok());
+        assert!(matches!(
+            load_with_reader(source, 6),
+            Err(Error::UnsupportedVersion { version: 7 })
+        ));
+    }
 
     fn is_file_size<T: std::fmt::Debug>(result: Result<T>) -> bool {
         matches!(

@@ -180,6 +180,7 @@ impl Edit {
             | Self::TrimClip { .. }
             | Self::SetAudioRange { .. }
             | Self::SetLoopRange(_)
+            | Self::SetEdgeFades(_)
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. } => 0,
@@ -197,7 +198,8 @@ impl Step {
 mod tests {
     use super::*;
     use crate::{
-        Applied, ClipId, Command, Meter, MeterMap, ModuleKind, NoteClip, Project, TempoMap, TrackId,
+        Applied, ClipId, Command, EdgeFadeMode, EdgeFades, Meter, MeterMap, ModuleKind, NoteClip,
+        Project, TempoMap, TrackId,
     };
 
     #[test]
@@ -232,6 +234,7 @@ mod tests {
             (Command::RemoveAsset { id: asset.unwrap() }, 11 + 64),
             (Command::SetTempoMap { tempo_map: TempoMap::new(Tempo::DEFAULT, &tempos).unwrap() }, 4 * size_of::<(Tick, Tempo)>()),
             (Command::SetMeterMap { meter_map: MeterMap::new(&meters).unwrap() }, (3 + old_meters) * size_of::<(Tick, Meter)>()),
+            (Command::SetEdgeFades(EdgeFades { length_us: 2_000, mode: EdgeFadeMode::OnDemand }), 0),
             (Command::RemoveDevice { id: device }, 6 + (1 + entry) + (3 + entry) + (8 + entry)),
         ];
         let heap = |project: &mut Project, command: Command| {

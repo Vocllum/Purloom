@@ -58,8 +58,8 @@ pub use limits::{
     MAX_TREE_ESTIMATE_BYTES, MIN_SAMPLE_RATE,
 };
 pub use model::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, LoopRange, Project, Track, TrackId, TrackMix,
-    DEFAULT_PREFERRED_SAMPLE_RATE,
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, EdgeFadeMode, EdgeFades, LoopRange, Project,
+    Track, TrackId, TrackMix, DEFAULT_PREFERRED_SAMPLE_RATE,
 };
 pub use names::{validate_track_name, ModuleKind, ParamKey};
 pub use notes::{NewNote, Note, NoteClip};
