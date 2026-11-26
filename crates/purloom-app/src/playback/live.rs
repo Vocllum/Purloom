@@ -598,4 +598,16 @@ impl PlaybackPort for LivePlayback {
             .as_ref()
             .map_or(PreviewPhase::Gone, |session| session.preview_phase(request))
     }
+
+    fn set_preview_gain(&mut self, linear: f32) {
+        if let Some(session) = self.session.as_ref() {
+            session.set_preview_gain(linear);
+        }
+    }
+
+    fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
+        self.session
+            .as_ref()?
+            .preview_played_frames(request, output)
+    }
 }
