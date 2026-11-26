@@ -1058,6 +1058,34 @@ fn a_tool_key_after_a_closed_dialog_cancels_the_draw_drag_held_through_it() {
 }
 
 #[test]
+fn a_press_that_hits_nothing_does_not_hide_the_right_button_accepted_later_in_the_batch() {
+    let (mut window, _, clip) = phrase_window("miss-then-right-then-key");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let pages = window.layout().pages;
+    let margin = Point::new(pages.x + 2.0, pages.y + 1.0);
+    let on_first = window.notes_point(100, 60);
+    let on_second = window.notes_point(1_100, 64);
+    window.frame(&[Event::PointerMoved(margin)]);
+    window.frame(&[
+        primary_down(margin),
+        Event::PointerMoved(on_first),
+        secondary_down(on_first),
+        key_down(Key::Digit3),
+        Event::PointerReleased { at: on_first },
+        Event::PointerMoved(on_second),
+        primary_down(on_second),
+        Event::PointerReleased { at: on_second },
+    ]);
+    assert_tool(&mut window, NotesTool::Erase);
+    assert!(!window.ui.is_dragging());
+    let left = clip_of(&mut window, clip);
+    assert_eq!(left.notes().len(), 1);
+    assert_eq!(left.notes()[0].key, 67);
+    assert_eq!(undo_len(&mut window), before + 2);
+}
+
+#[test]
 fn a_pending_erase_cannot_write_to_the_replacement_project_with_the_same_note_ids() {
     let (mut window, _, clip) = phrase_window("erase-generation-old");
     let (mut replacement, _, replacement_clip) = phrase_window("erase-generation-new");
