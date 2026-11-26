@@ -64,6 +64,18 @@ impl PreviewVolume {
         }
     }
 
+    fn notice(self) -> Option<&'static str> {
+        if self.muted {
+            Some("Preview is muted.")
+        } else if self.db == f32::NEG_INFINITY {
+            Some("Preview volume is off.")
+        } else if self.db < -40.0 {
+            Some("Preview volume is low.")
+        } else {
+            None
+        }
+    }
+
     fn stepped(self, step: f32) -> f32 {
         if self.db == f32::NEG_INFINITY && step > 0.0 {
             Self::MIN_DB
@@ -288,6 +300,7 @@ pub(super) struct Preview {
     reading: Option<u64>,
     queued: Option<PreviewRead>,
     volume: PreviewVolume,
+    started: Option<&'static str>,
 }
 
 impl Preview {
@@ -301,6 +314,7 @@ impl Preview {
             reading: None,
             queued: None,
             volume: PreviewVolume::default(),
+            started: None,
         }
     }
 
@@ -378,16 +392,13 @@ impl Studio {
         if current.phase == Phase::Loading {
             return None;
         }
-        let volume = self.preview.volume;
-        if volume.muted {
-            Some("Preview is muted.")
-        } else if volume.db == f32::NEG_INFINITY {
-            Some("Preview volume is off.")
-        } else if volume.db < -40.0 {
-            Some("Preview volume is low.")
-        } else {
-            None
-        }
+        self.preview.volume.notice()
+    }
+
+    /// The start notice of a preview that ended before any frame showed it, given out once.
+    pub fn take_preview_start_notice(&mut self) -> Option<&'static str> {
+        let started = self.preview.started.take();
+        started.filter(|_| self.preview.current.is_none())
     }
 
     pub fn preview_progress(&self) -> Option<PreviewProgress> {
@@ -441,6 +452,7 @@ impl Studio {
             }
         };
         let request = self.preview.fresh();
+        self.preview.started = None;
         if let Some(port) = self.audio.port() {
             port.preview_stop(request);
         }
@@ -476,6 +488,7 @@ impl Studio {
     pub fn stop_preview(&mut self) {
         let had = self.preview.current.take().is_some();
         self.preview.queued = None;
+        self.preview.started = None;
         if had {
             let request = self.preview.fresh();
             if let Some(port) = self.audio.port() {
@@ -587,6 +600,7 @@ impl Studio {
                 if let Some(current) = self.preview.current.as_mut() {
                     current.phase = Phase::Playing { total_frames };
                 }
+                self.preview.started = self.preview.volume.notice();
             }
             Err(text) => {
                 self.preview.current = None;

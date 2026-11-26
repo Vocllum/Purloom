@@ -358,6 +358,65 @@ fn muted_and_off_previews_stay_silent_while_their_positions_advance() {
 }
 
 #[test]
+fn a_preview_that_ends_unseen_leaves_its_start_notice_to_be_taken_once() {
+    use PreviewVolumeAction::ToggleMute;
+
+    let mut session = gain_song(
+        "preview-start-notice",
+        &[("short.wav", 4_800), ("gone.wav", 4_800)],
+    );
+    let (short, gone) = (asset(&session, "short.wav"), asset(&session, "gone.wav"));
+    let folder = session.studio.folder().unwrap().to_path_buf();
+    let record = session
+        .studio
+        .project()
+        .assets()
+        .get(&gone)
+        .unwrap()
+        .clone();
+    fs::remove_file(folder.join(&record.rel_path)).unwrap();
+    let device = session.device();
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+
+    session.studio.adjust_preview_volume(ToggleMute);
+    play(&mut session, short);
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+    device.render(4_800);
+    session.until("the seen preview ends", |studio| studio.preview().is_none());
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+
+    play(&mut session, short);
+    device.render(4_800);
+    session.until("the unseen preview ends", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(
+        session.studio.take_preview_start_notice(),
+        Some("Preview is muted.")
+    );
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+
+    play(&mut session, short);
+    device.render(4_800);
+    session.until("the stopped preview ends", |studio| {
+        studio.preview().is_none()
+    });
+    session.studio.stop_preview();
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+
+    play(&mut session, short);
+    device.render(4_800);
+    session.until("the replaced preview ends", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(session.studio.preview_asset(gone), Applied::default());
+    session.until("the missing file fails", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(session.studio.take_preview_start_notice(), None);
+}
+
+#[test]
 fn muting_before_replacing_a_nearly_finished_preview_starts_the_replacement_silent() {
     let mut session = gain_song(
         "preview-mute-replacement",

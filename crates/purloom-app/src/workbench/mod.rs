@@ -182,6 +182,7 @@ pub struct Workbench {
     noted_until: Option<f64>,
     shown_chip: Option<(String, Tone)>,
     shown_preview: Option<(AssetId, PreviewState)>,
+    preview_notice: Option<(&'static str, f64)>,
     touched: u64,
     now: f64,
     last: Option<FrameOutput>,
@@ -334,6 +335,7 @@ impl Workbench {
             noted_until: None,
             shown_chip: None,
             shown_preview: None,
+            preview_notice: None,
             touched: 0,
             now: 0.0,
             last: None,
@@ -939,6 +941,7 @@ impl Workbench {
         if seen.0 != self.seen.0 {
             self.drop_capture = true;
             self.hovering = 0;
+            self.preview_notice = None;
             let mut dropped_files = 0;
             self.backlog.retain(|event| match event {
                 Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
@@ -2125,6 +2128,13 @@ impl Workbench {
                 .map(|track| names::track_name(&track.name))
         });
         self.shown_preview = self.studio.preview();
+        if let Some(text) = self.studio.take_preview_start_notice() {
+            self.preview_notice = Some((text, self.now));
+        }
+        let start_notice = self
+            .preview_notice
+            .filter(|(_, at)| *at == self.now)
+            .map(|(text, _)| text);
         let browser_rows = self.browser.rows(
             self.shown_preview,
             self.studio.generation(),
@@ -2303,7 +2313,7 @@ impl Workbench {
                     && self.devices.sample_target().is_some(),
                 earlier: self.browser.has_earlier(),
                 later: self.browser.has_later(),
-                message: self.studio.preview_volume_notice(),
+                message: self.studio.preview_volume_notice().or(start_notice),
                 volume: browser::preview_volume(&self.studio),
             }),
             dock: dock_view.filter(|_| !full),

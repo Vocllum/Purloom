@@ -941,3 +941,123 @@ fn a_folder_drop_that_opens_the_save_question_keeps_the_rest_of_its_batch_from_i
     assert_eq!(window.wb().project().assets().len(), assets + 1);
     assert!(window.wb().studio().is_dirty());
 }
+
+fn message_area(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.bottom() + SPACE_2,
+        area.width,
+        TEXT_11.line_height,
+    )
+}
+
+fn finish_unseen(window: &mut Window, asset: AssetId) {
+    let device = window.devices.last().unwrap();
+    let deadline = Instant::now() + WATCHDOG;
+    while !previewing(window, asset, PreviewState::Playing) {
+        assert!(Instant::now() < deadline, "the tone never started");
+        window.poll();
+        thread::yield_now();
+    }
+    device.render(100_000);
+    while window.wb().studio().preview().is_some() {
+        assert!(Instant::now() < deadline, "the tone never ended");
+        window.poll();
+        thread::yield_now();
+    }
+    assert_eq!(
+        window.wb().shown_preview(),
+        Some((asset, PreviewState::Loading))
+    );
+}
+
+#[test]
+fn a_preview_that_ends_before_the_next_frame_still_shows_its_start_notice_once() {
+    let mut window = volume_project("volume-notice-unseen");
+    let area = volume_area(&mut window);
+    let slider = slider_point(area);
+    let speaker = speaker_point(area);
+    let message = message_area(area);
+    for (lines, muted, notice) in [
+        (0.0, false, None),
+        (100.0, false, Some("Preview volume is off.")),
+        (85.0, false, Some("Preview volume is low.")),
+        (0.0, true, Some("Preview is muted.")),
+    ] {
+        window.move_to(slider);
+        window.wait(0.5);
+        window.double_click(slider);
+        window.wheel_at(slider, lines);
+        if muted {
+            window.click(speaker);
+        }
+        let asset = asset_named(&mut window, TONE);
+        let button = preview_button(&mut window, TONE);
+        window.click(button);
+        finish_unseen(&mut window, asset);
+        assert!(window.wb().animating());
+
+        let scene = draw_scene(&mut window, &[]);
+        match notice {
+            Some(text) => assert_written(&scene, message, text, TEXT_11, ACCENT_RECORD),
+            None => assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty()),
+        }
+        let scene = draw_scene(&mut window, &[]);
+        assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
+    }
+}
+
+#[test]
+fn the_start_notice_stays_through_the_repaint_that_settles_the_frame_showing_it() {
+    let mut window = volume_project("volume-notice-settle");
+    let area = volume_area(&mut window);
+    window.click(speaker_point(area));
+    assert!(window.wb().studio().preview_volume().muted());
+    let asset = asset_named(&mut window, TONE);
+    let button = preview_button(&mut window, TONE);
+    let row = row_center(&mut window, TONE);
+    window.click(button);
+    window.move_to(row);
+    finish_unseen(&mut window, asset);
+
+    let modifiers = Modifiers::default();
+    let scene = draw_scene(
+        &mut window,
+        &[
+            Event::PointerPressed { at: row, modifiers },
+            Event::PointerReleased { at: row },
+        ],
+    );
+    let message = message_area(area);
+    assert_written(&scene, message, "Preview is muted.", TEXT_11, ACCENT_RECORD);
+    let scene = draw_scene(&mut window, &[]);
+    assert!(glyphs(&scene, message, ACCENT_RECORD).is_empty());
+}
+
+#[test]
+fn an_unseen_start_notice_does_not_follow_a_project_replacement() {
+    let mut target = volume_project("volume-notice-target");
+    save_project(&mut target);
+    let folder = target.wb().folder().to_path_buf();
+
+    let mut window = volume_project("volume-notice-source");
+    save_project(&mut window);
+    let area = volume_area(&mut window);
+    window.click(speaker_point(area));
+    let asset = asset_named(&mut window, TONE);
+    let button = preview_button(&mut window, TONE);
+    window.click(button);
+    finish_unseen(&mut window, asset);
+
+    window.wb().open_in_background(folder.clone());
+    let deadline = Instant::now() + WATCHDOG;
+    while window.wb().studio().jobs().opening {
+        assert!(Instant::now() < deadline, "the project never opened");
+        window.poll();
+        thread::yield_now();
+    }
+    assert_eq!(window.wb().folder(), folder.as_path());
+    assert!(window.wb().studio().preview_volume().muted());
+    let scene = draw_scene(&mut window, &[]);
+    assert!(glyphs(&scene, message_area(area), ACCENT_RECORD).is_empty());
+}
