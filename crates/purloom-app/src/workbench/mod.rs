@@ -1394,7 +1394,7 @@ impl Workbench {
     }
 
     fn release_notes_capture(&mut self) {
-        self.drop_capture = true;
+        self.drop_capture |= self.notes_have_capture;
         self.focus_dock = false;
         self.pending_note_tool = None;
         self.notes_have_capture = false;

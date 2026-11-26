@@ -704,6 +704,32 @@ fn a_right_press_the_ui_rejects_neither_focuses_the_dock_nor_cancels_an_arrangem
 }
 
 #[test]
+fn opening_another_clip_does_not_cancel_the_arrangement_drag_that_press_just_began() {
+    let (mut window, track, shown) = phrase_window("clip-switch-drag");
+    let other = window.add_phrase(track, 3 * BAR, BAR, vec![note(0, 480, 62)]);
+    let second = window.add_track("Second");
+    window.frame(&[]);
+    open_editor(&mut window, shown);
+    let before = undo_len(&mut window);
+    let at = window.clip_center(other);
+    let to = Point::new(at.x + 123.0, at.y + 72.0);
+    window.frame(&[Event::PointerMoved(at)]);
+    window.frame(&[
+        primary_down(at),
+        Event::PointerReleased { at },
+        primary_down(at),
+    ]);
+    assert_eq!(window.wb().detail(), Some(other));
+    assert!(window.ui.is_dragging());
+    window.frame(&[Event::PointerMoved(to)]);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    window.frame(&[]);
+    assert_eq!(clip_of(&mut window, other).track, second);
+    assert_eq!(undo_len(&mut window), before + 1);
+    assert_eq!(window.wb().detail(), Some(other));
+}
+
+#[test]
 fn a_pending_erase_cannot_write_to_the_replacement_project_with_the_same_note_ids() {
     let (mut window, _, clip) = phrase_window("erase-generation-old");
     let (mut replacement, _, replacement_clip) = phrase_window("erase-generation-new");
