@@ -3,11 +3,11 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use purloom_app::{AppAction, Keymap, ViewContext};
+use purloom_app::{AppAction, Content, Keymap, ViewContext};
 use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
-use purloom_gfx::{Command, Point, Rect};
-use purloom_ui::views::NotesTool;
-use purloom_ui::{Button, Event, Key, Modifiers};
+use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_ui::views::{browser_preview_rect, NotesTool};
+use purloom_ui::{Button, Event, Key, Modifiers, Slider, WidgetId};
 use window_rig::{note, path_in, primary, read_wav, shifted, Window, SIZE};
 
 const BAR: i64 = 3_840;
@@ -134,6 +134,43 @@ fn tool_key_then_right_click(window: &mut Window, key: Key, at: Point) {
         secondary_down(at),
         secondary_up(at),
     ]);
+}
+
+fn open_browser(window: &mut Window) {
+    let band = window.layout().pages;
+    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.layout().browser.width > 0.0, "the browser opened");
+}
+
+fn preview_button(window: &mut Window, name: &str) -> Point {
+    let index = window
+        .wb()
+        .browser_entries()
+        .iter()
+        .position(|entry| entry.name == name)
+        .unwrap_or_else(|| panic!("no browser row named {name}"));
+    let browser = window.layout().browser;
+    browser_preview_rect(browser, index, 0.0).center()
+}
+
+fn slider_frame(window: &mut Window, rect: Rect, events: &[Event]) -> Option<f32> {
+    window.now += 1.0 / 60.0;
+    let area = Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32);
+    let Content::Workbench(workbench) = &mut window.content else {
+        panic!("expected the workbench");
+    };
+    window.ui.begin_frame(SIZE.0, SIZE.1, window.now, events);
+    workbench.frame(&mut window.ui, area, events);
+    let slider = Slider {
+        value: 0.5,
+        default: 0.5,
+        bipolar: false,
+        color: Color::rgb(0x8E, 0x9B, 0x88),
+    };
+    let id = WidgetId::new("test.keeping-slider");
+    let reply = window.ui.slider_keeping_focus(id, rect, &slider);
+    window.ui.end_frame();
+    reply.changed
 }
 
 #[test]
@@ -918,6 +955,76 @@ fn select_moves_the_note_a_drag_lands_on_in_the_batch_of_the_tool_key_as_when_de
 
     assert!(batched.wb().undo().changed);
     assert_eq!(note_with_key(&mut batched, clip, 64), second);
+}
+
+#[test]
+fn a_tool_key_cancels_the_right_button_the_piano_roll_accepted_earlier_in_its_batch() {
+    let (mut window, _, clip) = phrase_window("accepted-right-then-key");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let on_first = window.notes_point(100, 60);
+    let on_second = window.notes_point(1_100, 64);
+    window.frame(&[Event::PointerMoved(on_first)]);
+    window.frame(&[
+        secondary_down(on_first),
+        key_down(Key::Digit3),
+        Event::PointerMoved(on_second),
+        primary_down(on_second),
+        Event::PointerReleased { at: on_second },
+    ]);
+    assert_tool(&mut window, NotesTool::Erase);
+    assert!(!window.ui.is_dragging());
+    let left = clip_of(&mut window, clip);
+    assert_eq!(left.notes().len(), 1);
+    assert_eq!(left.notes()[0].key, 67);
+    assert_eq!(undo_len(&mut window), before + 2);
+}
+
+#[test]
+fn a_tool_key_leaves_a_held_browser_preview_button_alone_while_the_piano_roll_has_the_focus() {
+    let mut window = Window::new("tool-key-preview-button");
+    window.create_project("Notes");
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    let clip = window.add_phrase(track, 0, 2 * BAR, vec![note(0, 480, 60)]);
+    window.import_three();
+    open_browser(&mut window);
+    window.audio_ready();
+    open_editor(&mut window, clip);
+    let on_note = window.notes_point(100, 60);
+    window.click(on_note);
+    let button = preview_button(&mut window, "tone-48000.wav");
+    window.frame(&[Event::PointerMoved(button)]);
+    window.frame(&[primary_down(button)]);
+    assert!(window.ui.is_dragging());
+    window.plain(Key::Digit1);
+    assert!(window.ui.is_dragging());
+    window.frame(&[Event::PointerReleased { at: button }]);
+    window.frame(&[]);
+    assert_tool(&mut window, NotesTool::Select);
+    assert!(window.wb().studio().preview().is_some());
+}
+
+#[test]
+fn a_tool_key_leaves_a_held_focus_keeping_slider_alone_while_the_piano_roll_has_the_focus() {
+    let (mut window, _, clip) = phrase_window("tool-key-slider");
+    open_editor(&mut window, clip);
+    let on_note = window.notes_point(100, 60);
+    window.click(on_note);
+    let page = window.layout().page;
+    let rect = Rect::new(page.x + 8.0, page.y + 8.0, 120.0, 24.0);
+    let start = rect.center();
+    let end = Point::new(start.x + 25.0, start.y);
+    slider_frame(&mut window, rect, &[]);
+    slider_frame(&mut window, rect, &[Event::PointerMoved(start)]);
+    slider_frame(&mut window, rect, &[primary_down(start)]);
+    assert!(window.ui.is_dragging());
+    slider_frame(&mut window, rect, &[key_down(Key::Digit1)]);
+    let moved = slider_frame(&mut window, rect, &[Event::PointerMoved(end)]);
+    assert!(moved.is_some());
+    assert!(window.ui.is_dragging());
+    slider_frame(&mut window, rect, &[Event::PointerReleased { at: end }]);
+    assert_tool(&mut window, NotesTool::Select);
 }
 
 #[test]
