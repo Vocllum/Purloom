@@ -908,8 +908,8 @@ fn draw_stroke_held(tag: &str) -> (Window, ClipId, Point, Point) {
 }
 
 #[test]
-fn select_picks_the_note_a_click_lands_on_in_the_batch_of_the_tool_key() {
-    let (mut window, clip, on_second, held_at) = draw_stroke_held("select-batch-click");
+fn select_picks_the_click_after_the_tool_key_cancels_a_held_draw_stroke() {
+    let (mut window, clip, on_second, held_at) = draw_stroke_held("select-stroke-click");
     let before = undo_len(&mut window);
     let second = note_with_key(&mut window, clip, 64).id;
     window.frame(&[
@@ -927,10 +927,10 @@ fn select_picks_the_note_a_click_lands_on_in_the_batch_of_the_tool_key() {
 }
 
 #[test]
-fn select_moves_the_note_a_drag_lands_on_in_the_batch_of_the_tool_key_as_when_delivered_apart() {
-    let (mut batched, clip, on_second, held_at) = draw_stroke_held("select-batch-drag");
+fn select_moves_the_drag_after_the_tool_key_cancels_a_held_draw_stroke_as_when_delivered_apart() {
+    let (mut batched, clip, on_second, held_at) = draw_stroke_held("select-stroke-drag");
     let (mut apart, apart_clip, apart_on_second, apart_held_at) =
-        draw_stroke_held("select-apart-drag");
+        draw_stroke_held("select-stroke-apart");
     let before = undo_len(&mut batched);
     let second = note_with_key(&mut batched, clip, 64);
     let lifted = batched.notes_point(2_060, 66);
