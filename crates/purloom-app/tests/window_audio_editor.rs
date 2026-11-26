@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use purloom_app::{AppAction, Dialog};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
-use purloom_core::{Clip, ClipId, Tick};
+use purloom_core::{Clip, ClipId, Command, EdgeFadeMode, EdgeFades, Tick};
 use purloom_engine::EDGE_FADE_MS;
 use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{audio_layout, dock_body, AudioLayout};
@@ -815,7 +815,25 @@ fn what_the_dock_trims_is_what_the_export_plays() {
 #[test]
 fn a_split_from_the_dock_is_inaudible_and_the_export_matches_the_unsplit_project_sample_for_sample()
 {
-    let (mut window, clip) = signal_window("export-split");
+    assert_inaudible_dock_split("export-split", EdgeFades::LEGACY);
+}
+
+#[test]
+fn a_dock_split_with_two_millisecond_on_demand_fades_exports_the_same_samples() {
+    assert_inaudible_dock_split(
+        "export-split-on-demand",
+        EdgeFades {
+            length_us: 2_000,
+            mode: EdgeFadeMode::OnDemand,
+        },
+    );
+}
+
+fn assert_inaudible_dock_split(tag: &str, fades: EdgeFades) {
+    let (mut window, clip) = signal_window(tag);
+    if fades != EdgeFades::LEGACY {
+        window.edit(Command::SetEdgeFades(fades));
+    }
     let before = clip_of(&mut window, clip);
     let whole = exported(&mut window);
     let seam = 2 * frame_of(&mut window, 2 * SECOND + 480) as usize;

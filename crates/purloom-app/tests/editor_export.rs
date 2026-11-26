@@ -10,8 +10,10 @@ use keys_common::Keys;
 use purloom_app::AppAction as A;
 use purloom_audio_io::DEFAULT_BUDGET_BYTES;
 use purloom_audio_io::{encode_wav, import_wav, AssetStore, Dither, OutputFormat, WavReader};
-use purloom_core::{AssetId, History, Project, Tick};
-use purloom_engine::{export_project_with_edge_fade, ExportSettings, ModuleRegistry, EDGE_FADE_MS};
+use purloom_core::{AssetId, Command, EdgeFadeMode, EdgeFades, History, Project, Tick};
+use purloom_engine::{
+    export_project, export_project_with_edge_fade, ExportSettings, ModuleRegistry, EDGE_FADE_MS,
+};
 use workbench_common::Scratch;
 
 const START: i64 = 960;
@@ -30,7 +32,7 @@ fn asset(dir: &Path, project: &mut Project, rate: u32, frames: usize) -> AssetId
     id
 }
 
-fn render(dir: &Path, project: &Project, fade_ms: f64) -> Vec<f32> {
+fn render(dir: &Path, project: &Project, fade_ms: Option<f64>) -> Vec<f32> {
     let settings = ExportSettings {
         format: OutputFormat::Float32,
         dither: Some(Dither::None),
@@ -42,9 +44,12 @@ fn render(dir: &Path, project: &Project, fade_ms: f64) -> Vec<f32> {
     );
     let rate = project.preferred_sample_rate();
     let registry = ModuleRegistry::builtin();
-    export_project_with_edge_fade(
-        project, &mut store, &registry, rate, &settings, fade_ms, &mut bytes,
-    )
+    match fade_ms {
+        Some(ms) => export_project_with_edge_fade(
+            project, &mut store, &registry, rate, &settings, ms, &mut bytes,
+        ),
+        None => export_project(project, &mut store, &registry, rate, &settings, &mut bytes),
+    }
     .unwrap();
     let mut reader = WavReader::new(&bytes[..]).unwrap();
     let (mut audio, mut chunk) = (Vec::new(), vec![0.0; 8_192]);
@@ -62,10 +67,18 @@ fn differing_frames_after_a_split(
     rate: u32,
     offset: i64,
     cut: i64,
-    fade: f64,
+    fade: Option<f64>,
 ) -> (Vec<usize>, usize) {
     let scratch = Scratch::new("split-export");
     let mut project = Project::with_preferred_sample_rate(engine).unwrap();
+    if fade.is_none() {
+        project
+            .apply(Command::SetEdgeFades(EdgeFades {
+                length_us: 2_000,
+                mode: EdgeFadeMode::OnDemand,
+            }))
+            .unwrap();
+    }
     let frames = rate as usize * 2;
     let asset = asset(scratch.path(), &mut project, rate, frames);
     let track = project.add_track("T0").unwrap();
@@ -104,7 +117,8 @@ fn a_split_exports_the_same_audio_and_across_rates_differs_at_most_one_frame_at_
             (48_000, 48_000, 20_000),
         ] {
             for cut in cuts {
-                let (found, at) = differing_frames_after_a_split(engine, rate, offset, cut, fade);
+                let (found, at) =
+                    differing_frames_after_a_split(engine, rate, offset, cut, Some(fade));
                 let note = format!(
                     "fade {fade} {engine}/{rate} offset {offset} cut {cut}: {found:?} at {at}"
                 );
@@ -114,6 +128,19 @@ fn a_split_exports_the_same_audio_and_across_rates_differs_at_most_one_frame_at_
                     "{note}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn an_arrangement_split_with_two_millisecond_on_demand_fades_exports_the_same_samples() {
+    for (rate, offset) in [(48_000, 0), (44_100, 0), (48_000, 20_000)] {
+        for cut in [1_920, 1_921, 1_937, 2_001, 2_500, 2_879] {
+            let (found, at) = differing_frames_after_a_split(rate, rate, offset, cut, None);
+            assert!(
+                found.is_empty(),
+                "{rate} offset {offset} cut {cut}: {found:?} at {at}"
+            );
         }
     }
 }
