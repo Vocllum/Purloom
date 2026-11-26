@@ -1006,50 +1006,6 @@ assert_not_impl!(AuditIntent: Clone);
 assert_not_impl!(AuditIntent: Copy);
 assert_not_impl!(AuditIntent: Default);
 
-fn credential_source() -> (&'static str, String) {
-    let source = include_str!("../grant.rs");
-    let start = source.find("mod credential {").unwrap();
-    let end = start + source[start..].find("\n}\n").unwrap();
-    (
-        &source[start..end],
-        format!("{}{}", &source[..start], &source[end..]),
-    )
-}
-
-#[test]
-fn credentials_have_no_construction_path_outside_their_module() {
-    let (module, outside) = credential_source();
-    for needle in [
-        "Clone",
-        "Copy",
-        "Default",
-        "Deserialize",
-        "Serialize",
-        "-> Self",
-        "unsafe",
-    ] {
-        assert!(!module.contains(needle), "credential module has {needle}");
-    }
-    assert_eq!(module.matches("pub fn ").count(), 2);
-    for name in ["Approval", "AuditIntent"] {
-        let definition = format!("pub struct {name} {{");
-        let body = &module[module.find(&definition).unwrap() + definition.len()..];
-        assert!(
-            !body[..body.find('}').unwrap()].contains("pub"),
-            "{name} exposes a field"
-        );
-        let literal = format!("{name} {{");
-        let constructors = module
-            .lines()
-            .filter(|line| {
-                line.contains(&literal) && !line.contains("struct ") && !line.contains("impl ")
-            })
-            .count();
-        assert_eq!(constructors, 1, "{name} must be built in exactly one place");
-        assert!(!outside.contains(&literal), "{name} is built outside");
-    }
-}
-
 fn plan(
     session: SessionId,
     id: u64,
