@@ -317,6 +317,9 @@ impl Pump {
             out.fill(T::SILENCE);
         }
         self.processor.publish_bus_peaks();
+        if let Some(preview) = self.preview.as_mut() {
+            preview.publish_progress();
+        }
         Rendered {
             exit,
             position: self.processor.position(),

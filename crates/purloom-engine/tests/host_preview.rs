@@ -11,6 +11,7 @@ use purloom_engine::{
 };
 
 const RAMP: usize = 480;
+const FADE_IN: usize = 96;
 
 fn inverse() -> f32 {
     1.0_f32 / 480.0_f32
@@ -74,15 +75,15 @@ fn an_idle_preview_leaves_every_output_bit_and_every_counter_as_they_were() {
 }
 
 #[test]
-fn a_known_pcm_sounds_alone_in_a_silent_project_with_ramps_at_both_ends() {
+fn a_loud_start_fades_in_over_two_ms_and_still_fades_out_over_ten_ms() {
     let (mut control, mut pump) = rig(RenderPlan::empty());
     control.preview_start(1, level(0.5, 3_000)).unwrap();
     let out = render(&mut pump, 4_000);
     let left = common::left(&out);
     assert_eq!(left, common::right(&out));
-    assert_eq!(left[0], 0.5 * inverse());
-    assert!(left[..RAMP].windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(left[RAMP - 1..=3_000 - RAMP].iter().all(|x| *x == 0.5));
+    assert_eq!(left[0].to_bits(), 0);
+    assert!(left[..=FADE_IN].windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(left[FADE_IN..=3_000 - RAMP].iter().all(|x| *x == 0.5));
     assert!(left[3_000 - RAMP..3_000]
         .windows(2)
         .all(|pair| pair[0] > pair[1]));
@@ -91,6 +92,123 @@ fn a_known_pcm_sounds_alone_in_a_silent_project_with_ramps_at_both_ends() {
     assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
     control.poll();
     assert_eq!(control.previews_in_flight(), 0);
+}
+
+#[test]
+fn unity_gain_preserves_the_pcm_and_the_original_end_fade_bit_for_bit() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let mut samples = common::noise(2_000, 7);
+    samples[0] = 1.0 / 4_096.0;
+    control.preview_start(1, common::mono(&samples)).unwrap();
+    let expected: Vec<_> = samples
+        .iter()
+        .enumerate()
+        .map(|(frame, sample)| {
+            let remaining = samples.len() - frame;
+            if remaining >= RAMP {
+                *sample
+            } else {
+                sample * (remaining as f32 * inverse())
+            }
+        })
+        .collect();
+    let actual = render(&mut pump, samples.len());
+    common::assert_same_bits("left at unity", &expected, &common::left(&actual));
+    common::assert_same_bits("right at unity", &expected, &common::right(&actual));
+}
+
+#[test]
+fn leading_silence_and_non_finite_first_samples_leave_the_following_attack_intact() {
+    for first in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (mut control, mut pump) = rig(RenderPlan::empty());
+        let mut samples = vec![0.5; 2_000];
+        samples[0] = first;
+        control.preview_start(1, common::mono(&samples)).unwrap();
+        let left = common::left(&render(&mut pump, FADE_IN));
+        assert_eq!(left[0].to_bits(), 0);
+        assert!(left[1..].iter().all(|sample| *sample == 0.5));
+    }
+}
+
+#[test]
+fn a_dc_offset_on_either_channel_triggers_a_fade_at_the_output_rate() {
+    for (rate, frames) in [(44_100_u32, 88_usize), (48_000, 96)] {
+        let (mut control, mut pump) = host_pair(
+            common::config_at(rate),
+            PumpConfig::new(DeviceFormat::F32, 2),
+            RenderPlan::empty(),
+            Arc::new(ManualClock::new(0)),
+        )
+        .unwrap();
+        let mut left = vec![0.25; 2_000];
+        left[0] = 0.0;
+        let pcm = common::stereo(&left, &vec![-0.5; 2_000]);
+        control.preview_start(1, pcm).unwrap();
+        let actual = render(&mut pump, frames + 1);
+        assert!(all_zero(&actual[..2]));
+        for (index, frame) in actual.chunks_exact(2).enumerate().skip(1) {
+            let phase = index as f32 / frames as f32;
+            assert_eq!(frame, [0.25 * phase, -0.5 * phase]);
+        }
+    }
+}
+
+#[test]
+fn a_gain_change_ramps_from_the_current_value_and_reaches_the_exact_target() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 6_000)).unwrap();
+    assert_eq!(render(&mut pump, 1_000)[1_998], 0.5);
+    control.set_preview_gain(0.0);
+    let first = common::left(&render(&mut pump, 100));
+    let current = first[99];
+    assert!(current < 0.5 && current > 0.375);
+    control.set_preview_gain(0.75);
+    let mut rise = vec![current];
+    rise.extend(common::left(&render(&mut pump, 100)));
+    control.set_preview_gain(0.75);
+    rise.extend(common::left(&render(&mut pump, RAMP - 100)));
+    assert!(rise.windows(2).all(|pair| {
+        let step = pair[0] - pair[1];
+        step > 0.0 && step <= (current - 0.375) / RAMP as f32 + 1e-6
+    }));
+    assert_eq!(rise[RAMP].to_bits(), 0.375_f32.to_bits());
+    assert_eq!(render(&mut pump, 1), [0.375; 2]);
+}
+
+#[test]
+fn an_idle_gain_starts_at_its_clamped_target_and_ignores_non_finite_values() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.set_preview_gain(-2.0);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        control.set_preview_gain(invalid);
+    }
+    control.preview_start(1, level(0.5, 3_000)).unwrap();
+    assert!(all_zero(&render(&mut pump, 1_000)));
+    assert_eq!(control.preview_played_frames(1), Some(1_000));
+    control.set_preview_gain(2.0);
+    let out = common::left(&render(&mut pump, RAMP));
+    assert!(out[..RAMP - 1].iter().all(|sample| *sample < 0.5));
+    assert_eq!(out[RAMP - 1].to_bits(), 0.5_f32.to_bits());
+}
+
+#[test]
+fn muted_preview_progress_counts_every_staged_frame_and_stops_at_the_end() {
+    let (mut control, mut pump) = rig_with(RenderPlan::empty(), DeviceFormat::F32, 1);
+    control.set_preview_gain(0.0);
+    control.preview_start(1, level(0.5, 5_000)).unwrap();
+    assert_eq!(control.preview_played_frames(1), Some(0));
+    for (size, played) in [(3_000, 3_000), (4_000, 5_000), (500, 5_000)] {
+        let mut out = vec![9.0_f32; size];
+        pump.render(&mut out);
+        assert!(all_zero(&out));
+        assert_eq!(control.preview_played_frames(1), Some(played));
+    }
+    assert_eq!(control.preview_phase(1), PreviewPhase::Ended);
+    control.poll();
+    assert_eq!(control.preview_played_frames(1), Some(5_000));
+    control.preview_start(2, level(0.5, 3_000)).unwrap();
+    assert_eq!(control.preview_played_frames(1), None);
+    assert_eq!(control.preview_played_frames(2), Some(0));
 }
 
 #[test]
@@ -137,8 +255,8 @@ fn a_newer_start_replaces_the_voice_after_its_ramp_and_hands_the_old_audio_back(
     let left = common::left(&render(&mut pump, 2_000));
     assert_eq!(left[0], 0.5);
     assert_eq!(left[RAMP - 1], 0.5 * inverse());
-    assert_eq!(left[RAMP], -0.25 * inverse());
-    assert_eq!(left[RAMP + RAMP - 1], -0.25);
+    assert_eq!(left[RAMP].to_bits(), 0);
+    assert_eq!(left[RAMP + FADE_IN], -0.25);
     assert_eq!(control.preview_phase(1), PreviewPhase::Gone);
     assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
     control.poll();
@@ -245,10 +363,13 @@ fn the_project_meters_the_clip_count_and_the_clock_do_not_see_the_preview() {
     with.play().unwrap();
     reference.play().unwrap();
     with.preview_start(1, level(1.0, 6_000)).unwrap();
-    let script = [Callback::frames(2_000), Callback::frames(4_000)];
-    let mixed = render_all(&mut with_pump, 2, &script, 9.0_f32);
-    render_all(&mut reference_pump, 2, &script, 9.0_f32);
+    let mut mixed = render(&mut with_pump, 2_000);
+    let mut alone = render(&mut reference_pump, 2_000);
+    with.set_preview_gain(0.0);
+    mixed.extend(render(&mut with_pump, 4_000));
+    alone.extend(render(&mut reference_pump, 4_000));
     assert!(mixed.iter().all(|sample| sample.abs() <= 1.0));
+    assert_eq!(&alone[2 * (2_000 + RAMP)..], &mixed[2 * (2_000 + RAMP)..]);
     let (a, b) = (with.telemetry(), reference.telemetry());
     assert_eq!(a.clipped(), b.clipped());
     assert_eq!(a.take_peaks(), b.take_peaks());
@@ -268,6 +389,7 @@ fn staged_meters_ignore_the_preview<T: DeviceSample + PartialEq + std::fmt::Debu
     let (mut reference, mut reference_pump) = rig_with(plan_one(), format, channels);
     with.play().unwrap();
     reference.play().unwrap();
+    with.set_preview_gain(0.5);
     with.preview_start(1, level(1.0, 6_000)).unwrap();
     let script = [Callback::frames(2_000), Callback::frames(4_000)];
     let channels = usize::from(channels);

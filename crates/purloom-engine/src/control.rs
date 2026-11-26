@@ -45,6 +45,14 @@ impl HostControl {
         self.preview.phase(request)
     }
 
+    pub fn set_preview_gain(&self, linear: f32) {
+        self.preview.set_gain(linear);
+    }
+
+    pub fn preview_played_frames(&self, request: u64) -> Option<u64> {
+        self.preview.played_frames(request)
+    }
+
     pub fn previews_in_flight(&self) -> usize {
         self.preview.in_flight()
     }
@@ -210,7 +218,7 @@ fn assemble(
         .map(|writer| writer.reader());
     let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
-    let (preview, voice) = preview_channel();
+    let (preview, voice) = preview_channel(engine.sample_rate);
     let pump = Pump::new(processor, engine.sample_rate, pump_config, clock)?
         .with_transport(receiver)
         .with_preview(voice);
