@@ -269,10 +269,21 @@ pub struct OperationKey {
     pub id: OperationId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Standard,
+    RecordStart,
+    RecordStop,
+    OpenProject,
+    CreateProject,
+    CloseProject,
+}
+
 pub struct Operation {
     pub key: OperationKey,
     pub expected_revision: u64,
     pub capability: Capability,
+    pub action: Action,
     pub claimed_preset: Option<Preset>,
     pub destructive_edit: bool,
     pub files: Vec<FileAccess>,
@@ -287,14 +298,35 @@ impl Operation {
                 .any(|file| file.kind != FileAccessKind::Read)
     }
 
+    fn has_allowed_shape(&self) -> bool {
+        let action_fits = match self.capability {
+            Capability::Record => matches!(self.action, Action::RecordStart | Action::RecordStop),
+            Capability::OpenCreateCloseProject => matches!(
+                self.action,
+                Action::OpenProject | Action::CreateProject | Action::CloseProject
+            ),
+            _ => self.action == Action::Standard,
+        };
+        let overwrites = self
+            .files
+            .iter()
+            .any(|file| file.kind == FileAccessKind::OverwriteOrDelete);
+        action_fits && !(self.capability.is_read_only() && overwrites)
+    }
+
     fn has_required_files(&self) -> bool {
         let has = |kind| self.files.iter().any(|file| file.kind == kind);
-        match self.capability {
-            Capability::ImportAllowedAudio => {
+        match (self.capability, self.action) {
+            (Capability::ImportAllowedAudio, _) => {
                 has(FileAccessKind::Read) && has(FileAccessKind::CreateNew)
             }
-            Capability::SaveCopy | Capability::ExportNewFile => has(FileAccessKind::CreateNew),
-            Capability::OverwriteOrDeleteFiles => has(FileAccessKind::OverwriteOrDelete),
+            (Capability::SaveCopy | Capability::ExportNewFile, _) => has(FileAccessKind::CreateNew),
+            (Capability::OverwriteOrDeleteFiles, _) => has(FileAccessKind::OverwriteOrDelete),
+            (Capability::Record, Action::RecordStart)
+            | (Capability::OpenCreateCloseProject, Action::CreateProject) => {
+                has(FileAccessKind::CreateNew)
+            }
+            (Capability::OpenCreateCloseProject, Action::OpenProject) => has(FileAccessKind::Read),
             _ => true,
         }
     }
@@ -329,6 +361,7 @@ pub enum GrantDenial {
     CapabilityDisabled,
     FolderDenied,
     MissingFileTarget,
+    ActionNotAllowed,
     AuditUnavailable,
     ApprovalChanged,
     ConfirmationRequired,
@@ -345,6 +378,7 @@ impl GrantDenial {
             Self::CapabilityDisabled => "CAPABILITY_DISABLED",
             Self::FolderDenied => "FOLDER_DENIED",
             Self::MissingFileTarget => "MISSING_FILE_TARGET",
+            Self::ActionNotAllowed => "ACTION_NOT_ALLOWED",
             Self::AuditUnavailable => "AUDIT_UNAVAILABLE",
             Self::ApprovalChanged => "APPROVAL_CHANGED",
             Self::ConfirmationRequired => "CONFIRMATION_REQUIRED",
@@ -750,6 +784,9 @@ impl Grant {
         operation: &Operation,
     ) -> Result<Confirmation, GrantDenial> {
         let rule = self.rule(session, operation.capability)?;
+        if !operation.has_allowed_shape() {
+            return Err(GrantDenial::ActionNotAllowed);
+        }
         if !operation.has_required_files() {
             return Err(GrantDenial::MissingFileTarget);
         }

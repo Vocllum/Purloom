@@ -35,6 +35,11 @@ fn operation(session: SessionId, id: u64, capability: Capability) -> Operation {
         OpenCreateCloseProject => vec![file(Read, project_file("next.lotus"))],
         _ => Vec::new(),
     };
+    let action = match capability {
+        Record => Action::RecordStart,
+        OpenCreateCloseProject => Action::OpenProject,
+        _ => Action::Standard,
+    };
     Operation {
         key: OperationKey {
             session,
@@ -42,6 +47,7 @@ fn operation(session: SessionId, id: u64, capability: Capability) -> Operation {
         },
         expected_revision: 10,
         capability,
+        action,
         claimed_preset: None,
         destructive_edit: false,
         files,
@@ -905,4 +911,312 @@ fn credentials_have_no_construction_path_outside_their_module() {
         assert_eq!(constructors, 1, "{name} must be built in exactly one place");
         assert!(!outside.contains(&literal), "{name} is built outside");
     }
+}
+
+fn plan(
+    session: SessionId,
+    id: u64,
+    capability: Capability,
+    action: Action,
+    files: Vec<FileAccess>,
+) -> Operation {
+    let mut requested = operation(session, id, capability);
+    requested.action = action;
+    requested.files = files;
+    requested
+}
+
+fn render_with(session: SessionId, id: u64, access: FileAccess) -> Operation {
+    plan(
+        session,
+        id,
+        ReadRendersAndSnapshots,
+        Action::Standard,
+        vec![access],
+    )
+}
+
+#[test]
+fn recording_start_and_project_open_need_a_guarded_target_but_stop_and_close_do_not() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    for (id, capability, action, files) in [
+        (1, Record, Action::RecordStart, vec![]),
+        (
+            2,
+            Record,
+            Action::RecordStart,
+            vec![file(Read, project_file("media/recording.wav"))],
+        ),
+        (3, OpenCreateCloseProject, Action::OpenProject, vec![]),
+        (
+            4,
+            OpenCreateCloseProject,
+            Action::OpenProject,
+            vec![file(CreateNew, project_file("next.lotus"))],
+        ),
+        (5, OpenCreateCloseProject, Action::CreateProject, vec![]),
+        (
+            6,
+            OpenCreateCloseProject,
+            Action::CreateProject,
+            vec![file(Read, project_file("next.lotus"))],
+        ),
+    ] {
+        assert_denied(
+            &mut grant,
+            plan(session, id, capability, action, files),
+            GrantDenial::MissingFileTarget,
+        );
+    }
+
+    let outside = folders().project.unwrap().join("../outside.lotus");
+    for (id, capability, action, files) in [
+        (7, Record, Action::RecordStop, vec![]),
+        (8, OpenCreateCloseProject, Action::CloseProject, vec![]),
+        (
+            9,
+            Record,
+            Action::RecordStart,
+            vec![file(CreateNew, project_file("media/take.wav"))],
+        ),
+        (
+            10,
+            OpenCreateCloseProject,
+            Action::OpenProject,
+            vec![file(Read, project_file("next.lotus"))],
+        ),
+        (
+            11,
+            OpenCreateCloseProject,
+            Action::CreateProject,
+            vec![file(CreateNew, project_file("fresh.lotus"))],
+        ),
+        (
+            12,
+            OpenCreateCloseProject,
+            Action::CloseProject,
+            vec![
+                file(OverwriteOrDelete, project_file("original.lotus")),
+                file(CreateNew, project_file("original.lotus.bak")),
+            ],
+        ),
+    ] {
+        ready(
+            &mut grant,
+            plan(session, id, capability, action, files),
+            Confirmation::Direct,
+        );
+    }
+    for (id, action, files) in [
+        (
+            13,
+            Action::CloseProject,
+            vec![file(OverwriteOrDelete, outside.clone())],
+        ),
+        (
+            14,
+            Action::OpenProject,
+            vec![
+                file(Read, project_file("next.lotus")),
+                file(OverwriteOrDelete, outside.clone()),
+            ],
+        ),
+        (
+            15,
+            Action::CreateProject,
+            vec![file(CreateNew, outside.clone())],
+        ),
+    ] {
+        assert_denied(
+            &mut grant,
+            plan(session, id, OpenCreateCloseProject, action, files),
+            GrantDenial::FolderDenied,
+        );
+    }
+
+    let mut narrowed = Permissions::for_preset(Preset::FullAccess);
+    narrowed.set(OverwriteOrDeleteFiles, None).unwrap();
+    let (mut limited, limited_session) = configured(narrowed);
+    assert_denied(
+        &mut limited,
+        plan(
+            limited_session,
+            1,
+            OpenCreateCloseProject,
+            Action::CloseProject,
+            vec![file(OverwriteOrDelete, project_file("original.lotus"))],
+        ),
+        GrantDenial::CapabilityDisabled,
+    );
+
+    for (id, capability, action) in [
+        (20, Record, Action::Standard),
+        (21, OpenCreateCloseProject, Action::Standard),
+        (22, EditProject, Action::RecordStart),
+        (23, PlayAndStop, Action::CloseProject),
+        (24, Record, Action::OpenProject),
+        (25, OpenCreateCloseProject, Action::RecordStop),
+    ] {
+        assert_denied(
+            &mut grant,
+            plan(session, id, capability, action, Vec::new()),
+            GrantDenial::ActionNotAllowed,
+        );
+    }
+
+    let start = ready(
+        &mut grant,
+        plan(
+            session,
+            30,
+            Record,
+            Action::RecordStart,
+            vec![file(CreateNew, project_file("media/take.wav"))],
+        ),
+        Confirmation::Direct,
+    );
+    let open = ready(
+        &mut grant,
+        plan(
+            session,
+            31,
+            OpenCreateCloseProject,
+            Action::OpenProject,
+            vec![file(Read, project_file("next.lotus"))],
+        ),
+        Confirmation::Direct,
+    );
+    for permit in [start, open] {
+        let receipt = grant.commit(permit, CommitContext::default(), |_| {
+            panic!("an unaudited start or open reached the effect")
+        });
+        assert_eq!(
+            receipt.result,
+            OperationResult::Denied(GrantDenial::AuditIntentRequired)
+        );
+    }
+}
+
+#[test]
+fn read_capabilities_cannot_derive_overwrites_and_exports_need_their_own_capability() {
+    let mut permissions = Permissions::for_preset(Preset::ViewOnly);
+    permissions
+        .set(OverwriteOrDeleteFiles, Some(ConfirmationRule::Direct))
+        .unwrap();
+    permissions
+        .set(EditProject, Some(ConfirmationRule::Direct))
+        .unwrap();
+    let (mut grant, session) = configured(permissions);
+    for (id, capability) in [(1, ReadRendersAndSnapshots), (2, ReadProjectState)] {
+        let mut requested = operation(session, id, capability);
+        requested.files = vec![file(OverwriteOrDelete, project_file("original.lotus"))];
+        assert_denied(&mut grant, requested, GrantDenial::ActionNotAllowed);
+    }
+    assert_denied(
+        &mut grant,
+        render_with(session, 3, file(CreateNew, export_file("mix.wav"))),
+        GrantDenial::CapabilityDisabled,
+    );
+    let mut edit = operation(session, 4, EditProject);
+    edit.files = vec![file(OverwriteOrDelete, project_file("original.lotus"))];
+    ready(&mut grant, edit, Confirmation::Direct);
+
+    let mut permissions = Permissions::for_preset(Preset::ViewOnly);
+    permissions
+        .set(EditProject, Some(ConfirmationRule::Direct))
+        .unwrap();
+    let (mut grant, session) = configured(permissions);
+    let mut edit = operation(session, 1, EditProject);
+    edit.files = vec![file(OverwriteOrDelete, project_file("original.lotus"))];
+    assert_denied(&mut grant, edit, GrantDenial::CapabilityDisabled);
+
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    assert_denied(
+        &mut grant,
+        render_with(
+            session,
+            1,
+            file(OverwriteOrDelete, project_file("original.lotus")),
+        ),
+        GrantDenial::ActionNotAllowed,
+    );
+    ready(
+        &mut grant,
+        render_with(session, 2, file(CreateNew, export_file("mix.wav"))),
+        Confirmation::Direct,
+    );
+}
+
+#[test]
+fn read_derived_disk_writes_need_the_audit_intent_of_their_own_operation() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let other = ready(
+        &mut grant,
+        operation(session, 1, EditProject),
+        Confirmation::Direct,
+    );
+    let borrowed = grant.record_audit_intent(&other, |_| true).unwrap();
+    let missing = ready(
+        &mut grant,
+        render_with(session, 2, file(CreateNew, export_file("a.wav"))),
+        Confirmation::Direct,
+    );
+    let unrelated = ready(
+        &mut grant,
+        render_with(session, 3, file(CreateNew, export_file("b.wav"))),
+        Confirmation::Direct,
+    );
+    for (permit, audit_intent) in [(missing, None), (unrelated, Some(borrowed))] {
+        let context = CommitContext {
+            revision: 10,
+            audit_intent,
+            approval: None,
+        };
+        let receipt = grant.commit(permit, context, |_| {
+            panic!("a render published a file without its own audit intent")
+        });
+        assert_eq!(
+            receipt.result,
+            OperationResult::Denied(GrantDenial::AuditIntentRequired)
+        );
+    }
+    let published = ready(
+        &mut grant,
+        render_with(session, 4, file(CreateNew, export_file("c.wav"))),
+        Confirmation::Direct,
+    );
+    let context = audited(&grant, &published);
+    let receipt = grant.commit(published, context, |_| (OperationResult::Committed, 11));
+    assert_eq!(receipt.result, OperationResult::Committed);
+
+    let read = ready(
+        &mut grant,
+        render_with(session, 5, file(Read, project_file("source.wav"))),
+        Confirmation::Direct,
+    );
+    let mut calls = 0;
+    let receipt = grant.commit(read, CommitContext::default(), |_| {
+        calls += 1;
+        (OperationResult::NoChange, 10)
+    });
+    assert_eq!((receipt.result, calls), (OperationResult::NoChange, 1));
+
+    let (mut grant, session) = with_preset(Preset::ReviewEdits);
+    let permit = ready(
+        &mut grant,
+        render_with(session, 1, file(CreateNew, export_file("a.wav"))),
+        Confirmation::Ask,
+    );
+    let context = CommitContext {
+        revision: 10,
+        approval: Some(grant.accept(&permit, Confirmation::Ask).unwrap()),
+        audit_intent: None,
+    };
+    let receipt = grant.commit(permit, context, |_| {
+        panic!("an approved render published a file without an audit intent")
+    });
+    assert_eq!(
+        receipt.result,
+        OperationResult::Denied(GrantDenial::AuditIntentRequired)
+    );
 }
