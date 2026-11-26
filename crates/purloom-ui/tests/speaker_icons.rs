@@ -83,15 +83,21 @@ fn the_speaker_is_a_body_and_a_cone_with_two_waves_and_the_muted_one_has_a_cross
             Command::Arc { .. }
         ]
     ));
-    assert!(matches!(
-        muted.as_slice(),
-        [
-            Command::Rect { .. },
-            Command::Polygon { .. },
-            Command::Line { .. },
-            Command::Line { .. }
-        ]
-    ));
+    let [Command::Rect { .. }, Command::Polygon { .. }, Command::Line {
+        from: top_left,
+        to: bottom_right,
+        ..
+    }, Command::Line {
+        from: bottom_left,
+        to: top_right,
+        ..
+    }] = muted.as_slice()
+    else {
+        panic!("expected a speaker with two crossing lines: {muted:?}");
+    };
+    assert!(top_left.x < bottom_right.x && top_left.y < bottom_right.y);
+    assert_eq!(*bottom_left, Point::new(top_left.x, bottom_right.y));
+    assert_eq!(*top_right, Point::new(bottom_right.x, top_left.y));
     assert_eq!(plain[..2], muted[..2]);
     for command in plain.iter().chain(&muted) {
         assert_eq!(ink(command), TEXT_PRIMARY);

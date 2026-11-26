@@ -193,8 +193,8 @@ impl Window {
                 rows: rows.as_slice(),
                 target: TARGET,
                 can_insert: true,
-                can_sample: false,
-                earlier: false,
+                can_sample: true,
+                earlier: true,
                 later: true,
                 message: *message,
                 volume: *volume,
@@ -305,16 +305,36 @@ fn level_of(actions: &[BrowserAction]) -> f32 {
     }
 }
 
-fn placed(scene: &Scene, area: Rect) -> Vec<(i32, Ink)> {
+fn visible_glyphs(
+    scene: &Scene,
+    area: Rect,
+) -> impl Iterator<Item = (i32, i32, &Arc<Mask>, Color)> {
+    let mut clips = vec![area];
     scene
         .commands()
         .iter()
-        .filter_map(|command| match command {
-            Command::Mask { x, y, mask, color } if area.contains(at(*x as f32, *y as f32)) => {
-                Some((*x, (mask.clone(), *color)))
+        .filter_map(move |command| match command {
+            Command::PushClip(rect) => {
+                let clip = clips.last().unwrap().intersect(*rect);
+                clips.push(clip);
+                None
+            }
+            Command::PopClip => {
+                clips.pop();
+                None
+            }
+            Command::Mask { x, y, mask, color }
+                if clips.last().unwrap().contains(at(*x as f32, *y as f32)) =>
+            {
+                Some((*x, *y, mask, *color))
             }
             _ => None,
         })
+}
+
+fn placed(scene: &Scene, area: Rect) -> Vec<(i32, Ink)> {
+    visible_glyphs(scene, area)
+        .map(|(x, _, mask, color)| (x, (mask.clone(), color)))
         .collect()
 }
 
@@ -396,7 +416,29 @@ fn the_row_is_28_tall_8_below_the_list_and_8_above_the_message_which_keeps_its_p
     let message = Rect::new(body.x, body.bottom() - 51.0, 248.0, 15.0);
     assert_eq!(row.bottom() + 8.0, message.y);
     assert_eq!(message.bottom() + 8.0, body.bottom() - 28.0);
-    assert_eq!(row.y - 8.0, list_top() + 87.0);
+
+    let mut text = TextSystem::bundled();
+    let layout = text.layout(TARGET, TEXT_11, None);
+    let mut expected = Scene::new(SIZE.0, SIZE.1, Color::rgb(0, 0, 0));
+    let text_top = (message.center().y - layout.height() / 2.0).round();
+    text.draw(
+        &mut expected,
+        &layout,
+        at(message.x, text_top),
+        TEXT_SECONDARY,
+    );
+    let region = note_region();
+    let expected_glyphs: Vec<_> = visible_glyphs(&expected, region).collect();
+    assert!(!expected_glyphs.is_empty());
+    for volume in [None, level(0.0)] {
+        let mut window = Window::new(volume, 5);
+        let (_, scene) = window.draw(&[]);
+        let glyphs: Vec<_> = visible_glyphs(&scene, region).collect();
+        assert_eq!(glyphs, expected_glyphs);
+        if volume.is_some() {
+            assert_eq!(list_background(&scene).bottom() + 8.0, row.y);
+        }
+    }
 }
 
 #[test]
@@ -463,10 +505,37 @@ fn the_list_top_the_first_rows_and_the_bottom_buttons_are_the_same_with_and_with
         let mut window = Window::new(volume, 5);
         window.rows[1].selected = true;
         let body = body();
+        let button_top = body.bottom() - 28.0;
+        let buttons = [
+            (
+                Rect::new(body.x + 4.0, button_top, 28.0, 28.0),
+                BrowserAction::Earlier,
+            ),
+            (
+                Rect::new(body.x + 36.0, button_top, 20.0, 28.0),
+                BrowserAction::Later,
+            ),
+            (
+                Rect::new(body.right() - 188.0, button_top, 88.0, 28.0),
+                BrowserAction::UseSample(1),
+            ),
+            (
+                Rect::new(body.right() - 96.0, button_top, 96.0, 28.0),
+                BrowserAction::Insert(1),
+            ),
+        ];
+        let (_, scene) = window.draw(&[]);
+        for (bounds, action) in buttons {
+            assert!(
+                scene.commands().iter().any(|command| {
+                    matches!(command, Command::Gradient { rect, .. } if *rect == bounds)
+                }),
+                "{action:?} at {bounds:?}"
+            );
+            assert_eq!(window.click(bounds.center()), vec![action]);
+        }
         let first = at(body.x + 60.0, list_top() + 22.0);
         assert_eq!(window.click(first), vec![BrowserAction::Pick(0)]);
-        let insert = at(body.right() - 48.0, body.bottom() - 14.0);
-        assert_eq!(window.click(insert), vec![BrowserAction::Insert(1)]);
         let preview = browser_preview_rect(panel(), 0, 0.0).center();
         assert_eq!(window.click(preview), vec![BrowserAction::Preview(0)]);
     }
@@ -948,20 +1017,26 @@ fn a_hidden_row_registers_nothing_and_a_shown_row_registers_the_speaker_and_the_
 
 #[test]
 fn the_volume_row_stays_visible_during_preview_and_when_no_rows_match() {
-    let slider = cells()[1];
+    let [speaker, slider, _] = cells();
     let mut window = Window::new(level(-12.0), 1);
     let initial_thumb = thumb(&window.draw(&[]).1);
+    let expected_value = written("-12.0 dB", TEXT_11.mono(), TEXT_SECONDARY);
+    let assert_volume_visible = |scene: &Scene| {
+        assert_eq!(thumb(scene), initial_thumb);
+        assert_eq!(list_background(scene).height, 87.0);
+        assert_eq!(speaker_shapes(scene), (2, 0));
+        assert_eq!(inks(scene, value_region()), expected_value);
+    };
     for mark in [PreviewMark::Loading, PreviewMark::Playing] {
         window.rows[0].preview.as_mut().unwrap().mark = mark;
         let (_, scene) = window.draw(&[]);
-        assert_eq!(thumb(&scene), initial_thumb);
-        assert_eq!(list_background(&scene).height, 87.0);
+        assert_volume_visible(&scene);
     }
 
     window.rows.clear();
     let (_, scene) = window.draw(&[]);
-    assert_eq!(thumb(&scene), initial_thumb);
-    assert_eq!(list_background(&scene).height, 87.0);
+    assert_volume_visible(&scene);
+    assert!(window.rig.ui.keeps_focus_at(speaker.center()));
     assert!(window.rig.ui.keeps_focus_at(slider.center()));
 }
 
@@ -982,19 +1057,29 @@ fn the_row_survives_levels_that_are_not_numbers_or_out_of_range() {
     for db in odd {
         for muted in [false, true] {
             let mut window = Window::new(Some(PreviewVolume { db, muted }), 3);
-            let mut reported = Vec::new();
-            reported.extend(window.press(start));
-            reported.extend(window.move_to(at(start.x + 30.0, start.y)));
-            reported.extend(window.release(at(start.x + 30.0, start.y)));
-            reported.extend(window.wheel(start, 3.0, false));
-            reported.extend(window.wheel(start, -3.0, true));
-            reported.extend(window.click(speaker.center()));
-            reported.extend(window.double_click(start));
-            for action in reported {
-                if let BrowserAction::SetPreviewVolume(value) = action {
-                    assert!(!value.is_nan() && value <= 0.0, "{db} {muted}: {value}");
-                }
+            let drag_x = if db >= 0.0 { -30.0 } else { 30.0 };
+            let end = at(start.x + drag_x, start.y);
+            assert!(window.press(start).is_empty());
+            let dragged = level_of(&window.move_to(end));
+            assert!(window.release(end).is_empty());
+            let raised = level_of(&window.wheel(start, 3.0, false));
+            let lowered = level_of(&window.wheel(start, -3.0, true));
+            for value in [dragged, raised, lowered] {
+                assert!((-48.0..=0.0).contains(&value), "{db} {muted}: {value}");
             }
+            assert!(raised > dragged && lowered < raised, "{db} {muted}");
+            assert_eq!(
+                window.wheel(start, -200.0, false),
+                vec![BrowserAction::SetPreviewVolume(f32::NEG_INFINITY)]
+            );
+            assert_eq!(
+                window.click(speaker.center()),
+                vec![BrowserAction::ToggleMutePreview]
+            );
+            assert_eq!(
+                window.double_click(start),
+                vec![BrowserAction::ResetPreviewVolume]
+            );
             assert_eq!(window.db(), 0.0, "{db} {muted}");
         }
     }
