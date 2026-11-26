@@ -1988,7 +1988,7 @@ fn a_late_commit_or_cancel_of_an_evicted_permit_expires_without_touching_the_led
 }
 
 #[test]
-fn a_stale_preset_claim_is_refused_before_the_pending_limit_is_reached() {
+fn after_a_preset_switch_explicit_claims_mismatch_and_only_an_unclaimed_id_meets_the_limit() {
     let (mut grant, session) = with_preset(Preset::FullAccess);
     let mut held = Vec::new();
     for id in 1..=MAX_IN_FLIGHT as u64 {
@@ -2019,7 +2019,30 @@ fn a_stale_preset_claim_is_refused_before_the_pending_limit_is_reached() {
     let mut replay = operation(session, 1, ReadProjectState);
     replay.claimed_preset = Some(Preset::FullAccess);
     assert!(matches!(grant.admit(replay, 99), Admission::InFlight));
-    assert_eq!(held.len(), MAX_IN_FLIGHT);
+
+    grant.cancel(held.remove(0), 10);
+    let mut claimed = operation(session, overflow, ReadProjectState);
+    claimed.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, claimed, GrantDenial::PresetMismatch);
+    ready(
+        &mut grant,
+        operation(session, overflow, ReadProjectState),
+        Confirmation::Direct,
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, overflow + 1, ReadProjectState),
+        GrantDenial::TooManyPending,
+    );
+    assert_eq!(held.len(), MAX_IN_FLIGHT - 1);
+
+    let reapproved = grant.approve(&Capability::ALL).unwrap();
+    let mut old = operation(session, overflow + 2, ReadProjectState);
+    old.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, old, GrantDenial::SessionInactive);
+    let mut renewed = operation(reapproved, 1, ReadProjectState);
+    renewed.claimed_preset = Some(Preset::ViewOnly);
+    ready(&mut grant, renewed, Confirmation::Direct);
 }
 
 #[test]
