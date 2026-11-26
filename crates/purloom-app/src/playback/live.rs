@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
-use purloom_engine::{Clock, EngineError, Preference, MAX_PLAN_FRAMES};
+use purloom_engine::{Clock, EngineError, Preference, PreviewStream, MAX_PLAN_FRAMES};
 
 use super::route::{route, settle, Routed};
 use super::source::{live_compile, live_position, publish, Published};
@@ -587,6 +587,18 @@ impl PlaybackPort for LivePlayback {
         }
     }
 
+    fn preview_start_stream(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        stream: PreviewStream,
+    ) -> Result<(), String> {
+        match self.session.as_mut() {
+            Some(session) => session.preview_start_stream(request, output, stream),
+            None => Err(NO_OUTPUT.to_owned()),
+        }
+    }
+
     fn preview_stop(&mut self, request: u64) {
         if let Some(session) = self.session.as_mut() {
             session.preview_stop(request);
@@ -597,6 +609,12 @@ impl PlaybackPort for LivePlayback {
         self.session
             .as_ref()
             .map_or(PreviewPhase::Gone, |session| session.preview_phase(request))
+    }
+
+    fn preview_ran_dry(&self, request: u64) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.preview_ran_dry(request))
     }
 
     fn set_preview_gain(&mut self, linear: f32) {

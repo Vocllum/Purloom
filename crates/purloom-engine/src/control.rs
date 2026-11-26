@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
 use crate::launcher::{LaunchTiming, LauncherAction};
-use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender};
+use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender, PreviewStream};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
 use crate::{
     BusMix, Clock, Engine, EngineConfig, EngineError, EventTable, HostError, HostState, LaneSlot,
@@ -36,6 +36,14 @@ impl HostControl {
         self.preview.start(request, pcm)
     }
 
+    pub fn preview_start_stream(
+        &mut self,
+        request: u64,
+        stream: PreviewStream,
+    ) -> Result<(), PreviewError> {
+        self.preview.start_stream(request, stream)
+    }
+
     /// Silences the preview voice and every start older than `request`; never blocks.
     pub fn preview_stop(&mut self, request: u64) {
         self.preview.stop(request);
@@ -43,6 +51,10 @@ impl HostControl {
 
     pub fn preview_phase(&self, request: u64) -> PreviewPhase {
         self.preview.phase(request)
+    }
+
+    pub fn preview_ran_dry(&self, request: u64) -> bool {
+        self.preview.ran_dry(request)
     }
 
     pub fn set_preview_gain(&self, linear: f32) {

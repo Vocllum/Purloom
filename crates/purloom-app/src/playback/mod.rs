@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
+use purloom_engine::PreviewStream;
 pub use purloom_engine::{
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, PreviewPhase,
 };
@@ -131,10 +132,22 @@ pub trait PlaybackPort {
     ) -> Result<(), String> {
         Err(PREVIEW_UNSUPPORTED.to_owned())
     }
+    fn preview_start_stream(
+        &mut self,
+        _request: u64,
+        _output: PreviewOutput,
+        _stream: PreviewStream,
+    ) -> Result<(), String> {
+        Err(PREVIEW_UNSUPPORTED.to_owned())
+    }
     /// Silences the preview and every start older than `request`.
     fn preview_stop(&mut self, _request: u64) {}
     fn preview_phase(&mut self, _request: u64) -> PreviewPhase {
         PreviewPhase::Gone
+    }
+    /// True once the engine ended `request` because its stream ran dry, whatever the played position says.
+    fn preview_ran_dry(&self, _request: u64) -> bool {
+        false
     }
     fn set_preview_gain(&mut self, _linear: f32) {}
     fn preview_played_frames(&self, _request: u64, _output: PreviewOutput) -> Option<u64> {

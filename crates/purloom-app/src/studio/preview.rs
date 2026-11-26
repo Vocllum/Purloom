@@ -1,15 +1,17 @@
-use std::io;
+use std::io::{self, ErrorKind};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use purloom_audio_io::{needed_bytes, AssetFailure, AssetStore, Pcm};
+use purloom_audio_io::{needed_bytes, AssetFailure, Error, Pcm, VerifiedWav};
 use purloom_core::{Asset, AssetId};
+use purloom_engine::{preview_stream, PreviewStream, PreviewStreamWriter};
 
-use super::{refused, Studio};
+use super::{refused, NoticeKind, Studio, StudioEvent};
 use crate::audio::PreviewOutput;
 use crate::editor::{AppAction, Applied};
 use crate::lifecycle::Generation;
@@ -19,6 +21,12 @@ use crate::workbench::asset_name;
 pub const PREVIEW_BUDGET_BYTES: u64 = 64 << 20;
 const RECLAIM_WAIT: Duration = Duration::from_millis(1_000);
 const RECLAIM_STEP: Duration = Duration::from_millis(10);
+const STREAM_WAIT: Duration = Duration::from_millis(4);
+const STREAM_FILE_CHECK: Duration = Duration::from_millis(50);
+const STREAM_WRITE_FRAMES: usize = 4_096;
+const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(400);
+const STREAM_GONE: &str = "Preview stopped: the audio file is no longer available.";
+const STREAM_SLOW: &str = "Preview stopped: the audio file could not be read fast enough.";
 const READER_STOPPED: &str = "The preview could not start. Try again.";
 const FILE_GONE: &str = "That audio file is no longer in the project.";
 const NO_AUDIO: &str = "No audio output is available. Check your audio device.";
@@ -131,9 +139,32 @@ pub struct PreviewRead {
 
 pub type PreviewLoad = Box<dyn FnMut(&PreviewRead) -> Result<Arc<Pcm>, String> + Send>;
 
+/// Called on the reader thread at every cancellation poll with the request being read; fixtures hold or count reads with it.
+#[doc(hidden)]
+pub type PreviewPoll = Arc<dyn Fn(u64) + Send + Sync>;
+
+enum Input {
+    Whole(Arc<Pcm>),
+    Stream(PreviewStream),
+}
+
+impl Input {
+    fn total_frames(&self) -> u64 {
+        match self {
+            Self::Whole(pcm) => pcm.available_frames(),
+            Self::Stream(stream) => stream.total_frames(),
+        }
+    }
+}
+
+enum Update {
+    Ready(Input),
+    Finished(Result<(), String>),
+}
+
 struct Done {
     request: u64,
-    result: Result<Arc<Pcm>, String>,
+    update: Update,
 }
 
 fn failure_text(name: &str, failure: &AssetFailure) -> String {
@@ -152,34 +183,80 @@ fn failure_text(name: &str, failure: &AssetFailure) -> String {
 }
 
 #[derive(Default)]
+struct Books {
+    live: Vec<(Weak<Pcm>, u64)>,
+    reserved: u64,
+}
+
+#[derive(Clone, Default)]
 struct Ledger {
-    held: Vec<(Weak<Pcm>, u64)>,
+    books: Arc<Mutex<Books>>,
+}
+
+struct Reservation {
+    ledger: Ledger,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut books = self.ledger.guard();
+        books.reserved = books.reserved.saturating_sub(self.bytes);
+    }
 }
 
 impl Ledger {
-    fn in_use(&mut self) -> u64 {
-        self.held.retain(|(pcm, _)| pcm.strong_count() > 0);
-        self.held.iter().map(|(_, bytes)| *bytes).sum()
+    fn guard(&self) -> MutexGuard<'_, Books> {
+        self.books
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn admit(&mut self, needed: u64, budget: u64, wait: Duration) -> Result<(), AssetFailure> {
+    fn reserve(&self, needed: u64, budget: u64) -> Option<Reservation> {
+        let mut books = self.guard();
+        books.live.retain(|(pcm, _)| pcm.strong_count() > 0);
+        let live: u64 = books.live.iter().map(|(_, bytes)| *bytes).sum();
+        if live.saturating_add(books.reserved).saturating_add(needed) > budget {
+            return None;
+        }
+        books.reserved += needed;
+        Some(Reservation {
+            ledger: self.clone(),
+            bytes: needed,
+        })
+    }
+
+    fn admit(
+        &self,
+        needed: u64,
+        budget: u64,
+        wait: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Reservation, AssetFailure> {
         let too_large = AssetFailure::TooLarge { needed, budget };
         if needed > budget {
             return Err(too_large);
         }
         let deadline = Instant::now() + wait;
-        while self.in_use().saturating_add(needed) > budget {
-            if Instant::now() >= deadline {
+        loop {
+            if let Some(reservation) = self.reserve(needed, budget) {
+                return Ok(reservation);
+            }
+            if cancelled() || Instant::now() >= deadline {
                 return Err(too_large);
             }
             thread::sleep(RECLAIM_STEP);
         }
-        Ok(())
     }
 
-    fn record(&mut self, pcm: &Arc<Pcm>) {
-        self.held
+    fn record(&self, pcm: &Arc<Pcm>, mut reservation: Reservation) {
+        let mut books = self.guard();
+        books
+            .live
             .push((Arc::downgrade(pcm), pcm.samples.len() as u64 * 4));
+        books.reserved = books
+            .reserved
+            .saturating_sub(std::mem::take(&mut reservation.bytes));
     }
 }
 
@@ -190,26 +267,140 @@ struct DiskReader {
 }
 
 impl DiskReader {
-    fn new() -> Self {
+    fn new(budget: u64, ledger: Ledger) -> Self {
         Self {
-            ledger: Ledger::default(),
-            budget: PREVIEW_BUDGET_BYTES,
+            ledger,
+            budget,
             wait: RECLAIM_WAIT,
         }
     }
 
-    fn load(&mut self, read: &PreviewRead) -> Result<Arc<Pcm>, String> {
+    fn load(
+        &mut self,
+        read: &PreviewRead,
+        cancelled: impl Fn() -> bool,
+        publish: impl Fn(Input) -> bool,
+    ) -> Result<(), String> {
+        if cancelled() {
+            return Ok(());
+        }
         let name = asset_name(&read.asset.rel_path);
         let refuse = |failure: AssetFailure| failure_text(&name, &failure);
-        self.ledger
-            .admit(needed_bytes(&read.asset, read.rate), self.budget, self.wait)
+        let needed = needed_bytes(&read.asset, read.rate);
+        if needed > self.budget {
+            let wav = VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled)
+                .map_err(refuse)?;
+            return stream(read, wav, &cancelled, publish);
+        }
+        let reservation = self
+            .ledger
+            .admit(needed, self.budget, self.wait, &cancelled)
             .map_err(refuse)?;
-        let mut store = AssetStore::new(read.folder.clone(), self.budget);
-        let pcm = store
-            .ensure_verified(&read.asset, read.rate)
-            .map_err(refuse)?;
-        self.ledger.record(&pcm);
-        Ok(pcm)
+        let wav =
+            VerifiedWav::open(&read.folder, &read.asset, read.rate, &cancelled).map_err(refuse)?;
+        let pcm = Arc::new(wav.decode(self.budget).map_err(refuse)?);
+        if !cancelled() {
+            self.ledger.record(&pcm, reservation);
+            publish(Input::Whole(pcm));
+        }
+        Ok(())
+    }
+}
+
+fn stream<C: Fn() -> bool>(
+    read: &PreviewRead,
+    wav: VerifiedWav<C>,
+    cancelled: &impl Fn() -> bool,
+    publish: impl Fn(Input) -> bool,
+) -> Result<(), String> {
+    let channels = usize::from(wav.channels());
+    let total = wav.total_frames();
+    let capacity = read.rate as usize * 2;
+    let prebuffer = total.min(u64::from(read.rate / 4).max(1)) as usize;
+    let path = read.folder.join(&read.asset.rel_path);
+    let present = || -> io::Result<()> {
+        if path.metadata()?.is_file() {
+            Ok(())
+        } else {
+            Err(ErrorKind::NotFound.into())
+        }
+    };
+    let mut next_check = Instant::now();
+    let mut check = |writer: &PreviewStreamWriter| -> io::Result<()> {
+        if cancelled() {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        let missed = writer.underrun_frames();
+        let now = Instant::now();
+        if missed > 0 || now >= next_check {
+            present()?;
+            next_check = now + STREAM_FILE_CHECK;
+        }
+        if missed > 0 {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    };
+    let mut transfer = None;
+    let result = wav.render(|chunk| {
+        let stereo = |frame: &[f32]| [frame[0], frame.get(1).copied().unwrap_or(frame[0])];
+        let (writer, ready) = transfer.get_or_insert_with(|| {
+            let (writer, stream) = preview_stream(capacity, total, stereo(&chunk[..channels]));
+            (writer, Some(stream))
+        });
+        let mut frames = chunk.chunks_exact(channels).map(stereo);
+        while frames.len() != 0 {
+            check(writer)?;
+            if writer.write(frames.by_ref().take(STREAM_WRITE_FRAMES)) == 0 {
+                thread::sleep(STREAM_WAIT);
+            }
+            if ready.is_some() && writer.buffered_frames() >= prebuffer {
+                if let Some(stream) = ready.take() {
+                    if !publish(Input::Stream(stream)) {
+                        return Err(Error::Io(ErrorKind::ConnectionAborted.into()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    let started = transfer.as_ref().is_some_and(|(_, ready)| ready.is_none());
+    let result = result.and_then(|actual| {
+        if actual != total {
+            return Err(Error::FrameCount {
+                declared: total,
+                actual,
+            });
+        }
+        if let Some((writer, _)) = &transfer {
+            while writer.buffered_frames() != 0 {
+                check(writer)?;
+                thread::sleep(STREAM_WAIT);
+            }
+            if writer.underrun_frames() != 0 {
+                check(writer)?;
+            }
+            if cancelled() {
+                return Err(Error::Io(ErrorKind::ConnectionAborted.into()));
+            }
+            present()?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if cancelled() => Ok(()),
+        Err(Error::Io(error)) if started && error.kind() == ErrorKind::TimedOut => {
+            Err(STREAM_SLOW.to_owned())
+        }
+        Err(_) if started => Err(STREAM_GONE.to_owned()),
+        Err(error) => {
+            let failure = match error {
+                Error::Io(error) if error.kind() == ErrorKind::NotFound => AssetFailure::Missing,
+                error => AssetFailure::Unreadable(error.to_string()),
+            };
+            Err(failure_text(&asset_name(&read.asset.rel_path), &failure))
+        }
     }
 }
 
@@ -217,38 +408,76 @@ struct Reader {
     jobs: Option<Sender<PreviewRead>>,
     done: Receiver<Done>,
     thread: Option<JoinHandle<()>>,
+    wanted: Arc<AtomicU64>,
+    custom: bool,
 }
 
 impl Reader {
-    fn start(mut load: PreviewLoad, wake: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+    fn start(
+        mut load: Option<PreviewLoad>,
+        budget: u64,
+        ledger: Ledger,
+        poll: Option<PreviewPoll>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<PreviewRead>();
         let (sender, done) = mpsc::channel::<Done>();
+        let wanted = Arc::new(AtomicU64::new(0));
+        let requested = Arc::clone(&wanted);
+        let custom = load.is_some();
         let thread = thread::Builder::new()
             .name("purloom-preview".to_owned())
             .spawn(move || {
+                let mut disk = DiskReader::new(budget, ledger);
                 for read in queue {
                     let request = read.request;
-                    let result =
-                        catch_unwind(AssertUnwindSafe(|| load(&read))).unwrap_or_else(|_| {
-                            Err(format!(
-                                "Cannot preview {}: something went wrong while reading the audio file. Try again.",
-                                asset_name(&read.asset.rel_path)
-                            ))
-                        });
-                    if sender.send(Done { request, result }).is_err() {
+                    let cancelled = || {
+                        if let Some(poll) = poll.as_ref() {
+                            poll(request);
+                        }
+                        requested.load(Ordering::Acquire) != request
+                    };
+                    let publish = |update| {
+                        let sent = sender.send(Done { request, update }).is_ok();
+                        if sent {
+                            let _ = catch_unwind(AssertUnwindSafe(|| (*wake)()));
+                        }
+                        sent
+                    };
+                    let ready = |input| !cancelled() && publish(Update::Ready(input));
+                    let result = catch_unwind(AssertUnwindSafe(|| match load.as_mut() {
+                        Some(load) => {
+                            ready(Input::Whole(load(&read)?));
+                            Ok(())
+                        }
+                        None => disk.load(&read, &cancelled, ready),
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(format!(
+                            "Cannot preview {}: something went wrong while reading the audio file. Try again.",
+                            asset_name(&read.asset.rel_path)
+                        ))
+                    });
+                    if !publish(Update::Finished(result)) {
                         return;
                     }
-                    let _ = catch_unwind(AssertUnwindSafe(|| (*wake)()));
                 }
             })?;
         Ok(Self {
             jobs: Some(jobs),
             done,
             thread: Some(thread),
+            wanted,
+            custom,
         })
     }
 
+    fn cancel(&self) {
+        self.wanted.store(0, Ordering::Release);
+    }
+
     fn submit(&self, read: PreviewRead) -> bool {
+        self.wanted.store(read.request, Ordering::Release);
         self.jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send(read).is_ok())
@@ -257,6 +486,7 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        self.cancel();
         self.jobs.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -267,7 +497,7 @@ impl Drop for Reader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Loading,
-    Playing { total_frames: u64 },
+    Playing { total_frames: u64, streaming: bool },
 }
 
 struct Current {
@@ -277,11 +507,15 @@ struct Current {
     generation: Generation,
     output: PreviewOutput,
     phase: Phase,
+    loading_notice_at: Option<Instant>,
 }
 
 pub(super) struct Preview {
     wake: Arc<dyn Fn() + Send + Sync>,
+    poll: Option<PreviewPoll>,
     load: Option<PreviewLoad>,
+    budget: u64,
+    ledger: Ledger,
     reader: Option<Reader>,
     last: u64,
     current: Option<Current>,
@@ -291,10 +525,18 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    pub(super) fn new(wake: Arc<dyn Fn() + Send + Sync>, load: Option<PreviewLoad>) -> Self {
+    pub(super) fn new(
+        wake: Arc<dyn Fn() + Send + Sync>,
+        load: Option<PreviewLoad>,
+        budget: u64,
+        poll: Option<PreviewPoll>,
+    ) -> Self {
         Self {
             wake,
+            poll,
             load,
+            budget,
+            ledger: Ledger::default(),
             reader: None,
             last: 0,
             current: None,
@@ -309,17 +551,31 @@ impl Preview {
         self.last
     }
 
+    fn defers(&self) -> bool {
+        self.reading.is_some() && self.reader.as_ref().is_some_and(|reader| reader.custom)
+    }
+
+    fn abandon_reader(&mut self) {
+        if let Some(mut reader) = self.reader.take() {
+            reader.cancel();
+            drop(reader.thread.take());
+        }
+        self.reading = None;
+    }
+
     fn submit(&mut self, read: PreviewRead) -> Result<(), String> {
+        if self.reading.is_some() && !self.defers() {
+            self.abandon_reader();
+        }
         if self.reader.is_none() {
-            let load: PreviewLoad = match self.load.take() {
-                Some(load) => load,
-                None => {
-                    let mut disk = DiskReader::new();
-                    Box::new(move |read: &PreviewRead| disk.load(read))
-                }
-            };
-            let reader = Reader::start(load, Arc::clone(&self.wake))
-                .map_err(|_| READER_STOPPED.to_owned())?;
+            let reader = Reader::start(
+                self.load.take(),
+                self.budget,
+                self.ledger.clone(),
+                self.poll.clone(),
+                Arc::clone(&self.wake),
+            )
+            .map_err(|_| READER_STOPPED.to_owned())?;
             self.reader = Some(reader);
         }
         let request = read.request;
@@ -334,6 +590,13 @@ impl Preview {
             self.reader = None;
             self.reading = None;
             Err(READER_STOPPED.to_owned())
+        }
+    }
+
+    fn cancel_read(&mut self) {
+        self.queued = None;
+        if let Some(reader) = &self.reader {
+            reader.cancel();
         }
     }
 
@@ -392,7 +655,7 @@ impl Studio {
 
     pub fn preview_progress(&self) -> Option<PreviewProgress> {
         let current = self.preview.current.as_ref()?;
-        let Phase::Playing { total_frames } = current.phase else {
+        let Phase::Playing { total_frames, .. } = current.phase else {
             return None;
         };
         Some(PreviewProgress {
@@ -450,6 +713,15 @@ impl Studio {
             rate: output.rate,
             folder,
         };
+        let disk = self.preview.load.is_none()
+            && self
+                .preview
+                .reader
+                .as_ref()
+                .is_none_or(|reader| !reader.custom);
+        let loading_notice_at = (disk && needed_bytes(&record, output.rate) > self.preview.budget)
+            .then(|| Instant::now() + LOADING_NOTICE_DELAY);
+        self.preview.cancel_read();
         self.preview.current = Some(Current {
             request,
             asset,
@@ -457,9 +729,9 @@ impl Studio {
             generation: self.lifecycle.generation(),
             output,
             phase: Phase::Loading,
+            loading_notice_at,
         });
-        self.preview.queued = None;
-        let started = if self.preview.reading.is_some() {
+        let started = if self.preview.defers() {
             self.preview.queued = Some(read);
             Ok(())
         } else {
@@ -475,7 +747,7 @@ impl Studio {
     /// Ends the preview, also while its file is still loading; the project's own playback is not touched.
     pub fn stop_preview(&mut self) {
         let had = self.preview.current.take().is_some();
-        self.preview.queued = None;
+        self.preview.cancel_read();
         if had {
             let request = self.preview.fresh();
             if let Some(port) = self.audio.port() {
@@ -488,42 +760,65 @@ impl Studio {
         while let Some(done) = self.preview.try_done() {
             self.land_preview(done);
         }
+        if let Some(current) = self.preview.current.as_mut() {
+            if current
+                .loading_notice_at
+                .take_if(|at| Instant::now() >= *at)
+                .is_some()
+            {
+                let name = asset_name(&current.record.rel_path);
+                self.events.push(StudioEvent::Notice {
+                    kind: NoticeKind::Info,
+                    text: format!("Loading \"{name}\"…"),
+                });
+            }
+        }
     }
 
     pub(super) fn check_preview(&mut self) {
-        let Some((request, output, phase)) = self
-            .preview
-            .current
-            .as_ref()
-            .map(|current| (current.request, current.output, current.phase))
-        else {
-            return;
-        };
-        match phase {
-            Phase::Playing { .. } => {
-                let (same_output, heard) = match self.audio.port() {
-                    Some(port) => (
-                        port.preview_output() == Ok(output),
-                        port.preview_phase(request),
-                    ),
-                    None => (false, PreviewPhase::Gone),
-                };
-                if !same_output {
-                    self.stop_preview();
-                } else if matches!(heard, PreviewPhase::Ended | PreviewPhase::Gone) {
-                    self.preview.current = None;
-                }
+        if let Some((request, streaming)) = self.audit_preview() {
+            self.finish_preview(request, streaming);
+        }
+    }
+
+    fn audit_preview(&mut self) -> Option<(u64, bool)> {
+        let current = self.preview.current.as_ref()?;
+        let (request, output, phase) = (current.request, current.output, current.phase);
+        if !self.is_open()
+            || self.lifecycle.generation() != current.generation
+            || self.project.assets().get(&current.asset) != Some(&current.record)
+        {
+            self.stop_preview();
+            return None;
+        }
+        let port = self.audio.port();
+        let same_output = port.is_some_and(|port| port.preview_output() == Ok(output));
+        if !same_output {
+            self.stop_preview();
+            if phase == Phase::Loading {
+                self.warn(DEVICE_CHANGED.to_owned());
             }
-            Phase::Loading => {
-                let same_output = self
-                    .audio
-                    .port()
-                    .is_some_and(|port| port.preview_output() == Ok(output));
-                if !same_output {
-                    self.stop_preview();
-                    self.warn(DEVICE_CHANGED.to_owned());
-                }
+        } else if let Phase::Playing { streaming, .. } = phase {
+            match self.audio.port().map(|port| port.preview_phase(request)) {
+                Some(PreviewPhase::Ended) => return Some((request, streaming)),
+                Some(PreviewPhase::Gone) => self.stop_preview(),
+                _ => {}
             }
+        }
+        None
+    }
+
+    fn finish_preview(&mut self, request: u64, streaming: bool) {
+        let starved = streaming
+            && self
+                .audio
+                .port()
+                .is_some_and(|port| port.preview_ran_dry(request));
+        if starved {
+            self.stop_preview();
+            self.warn(STREAM_SLOW.to_owned());
+        } else if !streaming || self.preview.reading != Some(request) {
+            self.preview.current = None;
         }
     }
 
@@ -532,22 +827,27 @@ impl Studio {
     }
 
     fn land_preview(&mut self, done: Done) {
-        if self.preview.reading == Some(done.request) {
-            self.preview.reading = None;
-        }
-        let waiting = self.preview.current.as_ref().is_some_and(|current| {
-            current.request == done.request && current.phase == Phase::Loading
-        });
-        if waiting {
-            match done.result {
-                Ok(pcm) => self.deliver_preview(done.request, pcm),
-                Err(text) => {
-                    self.preview.current = None;
-                    self.warn(text);
+        let Done { request, update } = done;
+        let finished = matches!(&update, Update::Finished(_));
+        if self.preview_request() == Some(request) {
+            match update {
+                Update::Ready(input) => {
+                    self.pull_once();
+                    self.deliver_preview(request, input);
                 }
+                Update::Finished(Err(text)) => {
+                    self.pull_once();
+                    self.audit_preview();
+                    if self.preview_request() == Some(request) {
+                        self.stop_preview();
+                        self.warn(text);
+                    }
+                }
+                Update::Finished(Ok(())) => {}
             }
         }
-        if self.preview.reading.is_none() {
+        if finished && self.preview.reading == Some(request) {
+            self.preview.reading = None;
             if let Some(read) = self.preview.queued.take() {
                 if let Err(text) = self.preview.submit(read) {
                     self.preview.current = None;
@@ -557,7 +857,7 @@ impl Studio {
         }
     }
 
-    fn deliver_preview(&mut self, request: u64, pcm: Arc<Pcm>) {
+    fn deliver_preview(&mut self, request: u64, input: Input) {
         let Some(current) = self
             .preview
             .current
@@ -569,14 +869,17 @@ impl Studio {
         let (asset, output, generation) = (current.asset, current.output, current.generation);
         let unchanged = self.project.assets().get(&asset) == Some(&current.record);
         if !(self.is_open() && generation == self.lifecycle.generation() && unchanged) {
-            self.preview.current = None;
+            self.stop_preview();
             return;
         }
-        self.pull_once();
-        let total_frames = pcm.available_frames();
+        let total_frames = input.total_frames();
+        let streaming = matches!(&input, Input::Stream(_));
         let sent = match self.audio.port() {
             Some(port) => match port.preview_output() {
-                Ok(now) if now == output => port.preview_start(request, output, pcm),
+                Ok(now) if now == output => match input {
+                    Input::Whole(pcm) => port.preview_start(request, output, pcm),
+                    Input::Stream(stream) => port.preview_start_stream(request, output, stream),
+                },
                 Ok(_) => Err(DEVICE_CHANGED.to_owned()),
                 Err(text) => Err(text),
             },
@@ -585,11 +888,15 @@ impl Studio {
         match sent {
             Ok(()) => {
                 if let Some(current) = self.preview.current.as_mut() {
-                    current.phase = Phase::Playing { total_frames };
+                    current.phase = Phase::Playing {
+                        total_frames,
+                        streaming,
+                    };
+                    current.loading_notice_at = None;
                 }
             }
             Err(text) => {
-                self.preview.current = None;
+                self.stop_preview();
                 self.warn(text);
             }
         }
@@ -625,71 +932,162 @@ mod tests {
         }
     }
 
+    fn held(ledger: &Ledger, pcm: &Arc<Pcm>) {
+        let bytes = pcm.samples.len() as u64 * 4;
+        let reservation = ledger
+            .admit(bytes, u64::MAX, Duration::ZERO, &|| false)
+            .unwrap();
+        ledger.record(pcm, reservation);
+    }
+
+    fn fits(ledger: &Ledger, needed: u64, budget: u64) -> Result<(), AssetFailure> {
+        ledger
+            .admit(needed, budget, Duration::ZERO, &|| false)
+            .map(drop)
+    }
+
     #[test]
     fn a_decode_that_would_pass_the_total_is_refused_until_the_live_audio_is_gone() {
-        let mut ledger = Ledger::default();
+        let ledger = Ledger::default();
         let live = pcm_of(400);
-        ledger.record(&live);
-        assert_eq!(ledger.admit(600, 1_000, Duration::ZERO), Ok(()));
+        held(&ledger, &live);
+        assert_eq!(fits(&ledger, 600, 1_000), Ok(()));
         let refused = AssetFailure::TooLarge {
             needed: 601,
             budget: 1_000,
         };
-        assert_eq!(ledger.admit(601, 1_000, Duration::ZERO), Err(refused));
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused));
         drop(live);
-        assert_eq!(ledger.admit(601, 1_000, Duration::ZERO), Ok(()));
-        assert!(ledger.held.is_empty());
+        assert_eq!(fits(&ledger, 601, 1_000), Ok(()));
+        assert!(ledger.guard().live.is_empty());
     }
 
     #[test]
     fn a_decode_larger_than_the_whole_budget_is_refused_without_waiting() {
-        let mut ledger = Ledger::default();
+        let ledger = Ledger::default();
         let refused = AssetFailure::TooLarge {
             needed: 1_001,
             budget: 1_000,
         };
         assert_eq!(
-            ledger.admit(1_001, 1_000, Duration::from_secs(60)),
+            ledger
+                .admit(1_001, 1_000, Duration::from_secs(60), &|| false)
+                .map(drop),
             Err(refused)
         );
     }
 
     #[test]
     fn a_decode_waits_for_audio_that_is_being_reclaimed() {
-        let mut ledger = Ledger::default();
+        let ledger = Ledger::default();
         let live = pcm_of(800);
-        ledger.record(&live);
+        held(&ledger, &live);
         let reclaimer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(50));
             drop(live);
         });
-        assert_eq!(ledger.admit(500, 1_000, Duration::from_secs(20)), Ok(()));
+        assert_eq!(
+            ledger
+                .admit(500, 1_000, Duration::from_secs(20), &|| false)
+                .map(drop),
+            Ok(())
+        );
         reclaimer.join().unwrap();
     }
 
     #[test]
-    fn the_disk_reader_refuses_a_file_over_the_budget_before_it_touches_the_file() {
-        let mut reader = DiskReader::new();
+    fn a_reader_started_later_counts_the_live_audio_of_the_one_it_replaced() {
+        let first = Ledger::default();
+        let second = first.clone();
+        let live = pcm_of(800);
+        held(&first, &live);
+        let refused = AssetFailure::TooLarge {
+            needed: 500,
+            budget: 1_000,
+        };
+        assert_eq!(fits(&second, 500, 1_000), Err(refused));
+        drop(live);
+        assert_eq!(fits(&second, 500, 1_000), Ok(()));
+    }
+
+    #[test]
+    fn a_reader_started_later_counts_the_decode_of_the_one_it_replaced_until_that_read_returns() {
+        let first = Ledger::default();
+        let second = first.clone();
+        let stuck = first.admit(800, 1_000, Duration::ZERO, &|| false).unwrap();
+        let refused = AssetFailure::TooLarge {
+            needed: 500,
+            budget: 1_000,
+        };
+        assert_eq!(fits(&second, 500, 1_000), Err(refused));
+        drop(stuck);
+        assert_eq!(fits(&second, 500, 1_000), Ok(()));
+        assert_eq!(second.guard().reserved, 0);
+    }
+
+    #[test]
+    fn a_registered_decode_counts_once_and_keeps_counting_while_its_audio_lives() {
+        let ledger = Ledger::default();
+        let reservation = ledger.admit(400, 1_000, Duration::ZERO, &|| false).unwrap();
+        let refused = AssetFailure::TooLarge {
+            needed: 601,
+            budget: 1_000,
+        };
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused.clone()));
+        let live = pcm_of(400);
+        ledger.record(&live, reservation);
+        assert_eq!(ledger.guard().reserved, 0);
+        assert_eq!(fits(&ledger, 600, 1_000), Ok(()));
+        assert_eq!(fits(&ledger, 601, 1_000), Err(refused));
+        drop(live);
+        assert_eq!(fits(&ledger, 1_000, 1_000), Ok(()));
+    }
+
+    #[test]
+    fn a_read_that_fails_gives_its_reservation_back() {
+        let ledger = Ledger::default();
+        let mut reader = DiskReader::new(PREVIEW_BUDGET_BYTES, ledger.clone());
         reader.wait = Duration::ZERO;
-        let text = reader.load(&read_of(mono_record(100_000_000))).unwrap_err();
+        let text = reader
+            .load(&read_of(mono_record(1_000)), || false, |_| unreachable!())
+            .unwrap_err();
+        assert!(text.contains("is missing"), "{text}");
+        assert_eq!(ledger.guard().reserved, 0);
+    }
+
+    #[test]
+    fn a_file_over_the_budget_is_still_checked_on_disk() {
+        let mut reader = DiskReader::new(PREVIEW_BUDGET_BYTES, Ledger::default());
+        reader.wait = Duration::ZERO;
+        let text = reader
+            .load(
+                &read_of(mono_record(100_000_000)),
+                || false,
+                |_| unreachable!(),
+            )
+            .unwrap_err();
         assert_eq!(
             text,
-            "Cannot preview long.wav: the audio file is too large to load for previewing."
+            "Cannot preview long.wav: the audio file is missing. Import it again to hear it."
         );
     }
 
     #[test]
     fn a_sounding_preview_counts_against_the_total_until_its_audio_is_dropped() {
-        let mut reader = DiskReader::new();
+        let mut reader = DiskReader::new(PREVIEW_BUDGET_BYTES, Ledger::default());
         reader.wait = Duration::ZERO;
         let live = pcm_of(40 << 20);
-        reader.ledger.record(&live);
+        held(&reader.ledger, &live);
         let thirty_mib_of_frames = (30 << 20) / 4;
         let read = read_of(mono_record(thirty_mib_of_frames));
-        let text = reader.load(&read).unwrap_err();
+        let text = reader
+            .load(&read, || false, |_| unreachable!())
+            .unwrap_err();
         assert!(text.contains("too large"), "{text}");
         drop(live);
-        let text = reader.load(&read).unwrap_err();
+        let text = reader
+            .load(&read, || false, |_| unreachable!())
+            .unwrap_err();
         assert!(text.contains("is missing"), "{text}");
     }
 }

@@ -13,7 +13,7 @@ use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, negotiate, BusMix, Choice, Clock, DriverEvent, EngineConfig, EngineError,
     HostControl, LaunchTiming, LauncherAction, LauncherState, Preference, PreviewError,
-    PreviewPhase, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
+    PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -380,13 +380,32 @@ impl Session {
         output: PreviewOutput,
         pcm: Arc<Pcm>,
     ) -> Result<(), String> {
+        self.start_preview(output, |control| control.preview_start(request, pcm))
+    }
+
+    pub(crate) fn preview_start_stream(
+        &mut self,
+        request: u64,
+        output: PreviewOutput,
+        stream: PreviewStream,
+    ) -> Result<(), String> {
+        self.start_preview(output, |control| {
+            control.preview_start_stream(request, stream)
+        })
+    }
+
+    fn start_preview(
+        &mut self,
+        output: PreviewOutput,
+        start: impl FnOnce(&mut HostControl) -> Result<(), PreviewError>,
+    ) -> Result<(), String> {
         let state = self.state;
         let current = self.output_epoch == output.epoch;
         match self.host.as_mut() {
             Some(host)
                 if state == SessionState::Running && current && host.choice.rate == output.rate =>
             {
-                host.control.preview_start(request, pcm).map_err(|error| {
+                start(&mut host.control).map_err(|error| {
                     match error {
                         PreviewError::Busy => {
                             "The audio output is still finishing an earlier preview. Try again."
@@ -412,6 +431,13 @@ impl Session {
         match (self.state, self.host.as_ref()) {
             (SessionState::Running, Some(host)) => host.control.preview_phase(request),
             _ => PreviewPhase::Gone,
+        }
+    }
+
+    pub(crate) fn preview_ran_dry(&self, request: u64) -> bool {
+        match (self.state, self.host.as_ref()) {
+            (SessionState::Running, Some(host)) => host.control.preview_ran_dry(request),
+            _ => false,
         }
     }
 

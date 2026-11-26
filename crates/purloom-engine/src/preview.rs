@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::Pcm;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -38,14 +38,94 @@ struct Shared {
     wanted: AtomicU64,
     started: AtomicU64,
     ended: AtomicU64,
+    ran_dry: AtomicU64,
     gain_target: AtomicU32,
     played_frames: AtomicU64,
 }
 
 struct Order {
     request: u64,
-    pcm: Arc<Pcm>,
+    source: Source,
     fade_in: bool,
+}
+
+enum Source {
+    Whole(Arc<Pcm>),
+    Stream(PreviewStream),
+}
+
+enum Held {
+    Whole { _pcm: Arc<Pcm> },
+    Stream { _queue: Arc<StreamQueue> },
+}
+
+struct StreamQueue {
+    producer: Mutex<Producer<[f32; 2]>>,
+    underrun_frames: AtomicU64,
+}
+
+pub struct PreviewStreamWriter {
+    queue: Arc<StreamQueue>,
+}
+
+pub struct PreviewStream {
+    frames: Consumer<[f32; 2]>,
+    queue: Arc<StreamQueue>,
+    total_frames: u64,
+    fade_in: bool,
+}
+
+pub fn preview_stream(
+    capacity: usize,
+    total_frames: u64,
+    first_frame: [f32; 2],
+) -> (PreviewStreamWriter, PreviewStream) {
+    let (producer, frames) = RingBuffer::new(capacity);
+    let queue = Arc::new(StreamQueue {
+        producer: Mutex::new(producer),
+        underrun_frames: AtomicU64::new(0),
+    });
+    (
+        PreviewStreamWriter {
+            queue: Arc::clone(&queue),
+        },
+        PreviewStream {
+            frames,
+            queue,
+            total_frames,
+            fade_in: needs_fade(&first_frame),
+        },
+    )
+}
+
+impl PreviewStreamWriter {
+    pub fn write(&mut self, frames: impl IntoIterator<Item = [f32; 2]>) -> usize {
+        let mut producer = self.queue.producer.lock().unwrap();
+        let slots = producer.slots();
+        let mut written = 0;
+        for frame in frames.into_iter().take(slots) {
+            if producer.push(frame).is_err() {
+                break;
+            }
+            written += 1;
+        }
+        written
+    }
+
+    pub fn buffered_frames(&self) -> usize {
+        let producer = self.queue.producer.lock().unwrap();
+        producer.buffer().capacity() - producer.slots()
+    }
+
+    pub fn underrun_frames(&self) -> u64 {
+        self.queue.underrun_frames.load(Ordering::Acquire)
+    }
+}
+
+impl PreviewStream {
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
 }
 
 /// Control-thread end of one preview voice; requests carry increasing ids and only the newest id stays valid.
@@ -53,7 +133,7 @@ pub struct PreviewSender {
     orders: Producer<Order>,
     retired: Consumer<Order>,
     shared: Arc<Shared>,
-    kept: Vec<(u64, Arc<Pcm>)>,
+    kept: Vec<(u64, Held)>,
     wanted: u64,
     last_start: u64,
 }
@@ -72,6 +152,7 @@ pub fn preview_channel() -> (PreviewSender, PreviewReceiver) {
         wanted: AtomicU64::new(0),
         started: AtomicU64::new(0),
         ended: AtomicU64::new(0),
+        ran_dry: AtomicU64::new(0),
         gain_target: AtomicU32::new(1.0_f32.to_bits()),
         played_frames: AtomicU64::new(0),
     });
@@ -94,6 +175,33 @@ pub fn preview_channel() -> (PreviewSender, PreviewReceiver) {
 impl PreviewSender {
     /// Replaces whatever sounds; `request` must exceed every earlier start and not trail a stop; `Busy` until enough starts are collected.
     pub fn start(&mut self, request: u64, pcm: Arc<Pcm>) -> Result<(), PreviewError> {
+        let fade_in =
+            pcm.available_frames() > 0 && needs_fade(&pcm.samples[..usize::from(pcm.channels)]);
+        let kept = Held::Whole {
+            _pcm: Arc::clone(&pcm),
+        };
+        self.send(request, Source::Whole(pcm), fade_in, kept)
+    }
+
+    pub fn start_stream(
+        &mut self,
+        request: u64,
+        stream: PreviewStream,
+    ) -> Result<(), PreviewError> {
+        let kept = Held::Stream {
+            _queue: Arc::clone(&stream.queue),
+        };
+        let fade_in = stream.fade_in;
+        self.send(request, Source::Stream(stream), fade_in, kept)
+    }
+
+    fn send(
+        &mut self,
+        request: u64,
+        source: Source,
+        fade_in: bool,
+        kept: Held,
+    ) -> Result<(), PreviewError> {
         if request <= self.last_start || request < self.wanted {
             return Err(PreviewError::Request);
         }
@@ -101,13 +209,9 @@ impl PreviewSender {
         if self.kept.len() == PREVIEW_IN_FLIGHT {
             return Err(PreviewError::Busy);
         }
-        let fade_in = pcm.available_frames() > 0
-            && pcm.samples[..usize::from(pcm.channels)]
-                .iter()
-                .any(|&sample| finite(sample).abs() > START_THRESHOLD);
         let order = Order {
             request,
-            pcm: Arc::clone(&pcm),
+            source,
             fade_in,
         };
         self.shared.wanted.store(request, Ordering::Release);
@@ -115,7 +219,7 @@ impl PreviewSender {
             self.shared.wanted.store(self.wanted, Ordering::Release);
             return Err(PreviewError::Busy);
         }
-        self.kept.push((request, pcm));
+        self.kept.push((request, kept));
         self.wanted = request;
         self.last_start = request;
         Ok(())
@@ -140,6 +244,12 @@ impl PreviewSender {
         } else {
             PreviewPhase::Queued
         }
+    }
+
+    /// True once the voice of `request` ended because its stream ran dry, whatever its played position says.
+    pub fn ran_dry(&self, request: u64) -> bool {
+        self.phase(request) == PreviewPhase::Ended
+            && self.shared.ran_dry.load(Ordering::Acquire) == request
     }
 
     pub fn set_gain(&self, linear: f32) {
@@ -179,6 +289,12 @@ impl PreviewSender {
     pub fn in_flight(&self) -> usize {
         self.kept.len()
     }
+}
+
+fn needs_fade(first_frame: &[f32]) -> bool {
+    first_frame
+        .iter()
+        .any(|&sample| finite(sample).abs() > START_THRESHOLD)
 }
 
 fn finite(sample: f32) -> f32 {
@@ -266,28 +382,53 @@ struct Voice {
     cursor: u64,
     fade_in_frames: u32,
     down: Option<u32>,
+    underrun: bool,
+    held: [f32; 2],
 }
 
 impl Voice {
     fn finished(&self) -> bool {
-        self.cursor >= self.total || self.down == Some(0)
+        self.cursor >= self.total || self.down == Some(0) || self.underrun
     }
 
     // Real-time: audio thread. Adds up to the block's frames and clamps the sum; no allocation, bounded by the block length.
     fn mix(&mut self, out: &mut [f32], ramp: Ramp, volume: &mut Gain) -> usize {
-        let channels = usize::from(self.order.pcm.channels);
+        let fading = self.down.is_some();
         let mut used = 0;
+        let mut missed = 0;
         for frame in out.chunks_exact_mut(2) {
             if self.finished() {
                 break;
             }
-            let at = self.cursor as usize * channels;
-            let samples = &self.order.pcm.samples;
-            let left = finite(samples[at]);
-            let right = if channels == 2 {
-                finite(samples[at + 1])
-            } else {
-                left
+            let input = match &mut self.order.source {
+                Source::Whole(pcm) => {
+                    let channels = usize::from(pcm.channels);
+                    let at = self.cursor as usize * channels;
+                    let left = pcm.samples[at];
+                    let right = if channels == 2 {
+                        pcm.samples[at + 1]
+                    } else {
+                        left
+                    };
+                    Some([left, right])
+                }
+                Source::Stream(stream) => {
+                    let popped = if missed == 0 {
+                        stream.frames.pop().ok()
+                    } else {
+                        None
+                    };
+                    match popped {
+                        Some(next) => {
+                            self.held = next;
+                            Some(next)
+                        }
+                        None => {
+                            missed += 1;
+                            fading.then_some(self.held)
+                        }
+                    }
+                }
             };
             let mut gain = ramp.gain(self.total - self.cursor);
             if self.cursor < u64::from(self.fade_in_frames) {
@@ -298,10 +439,23 @@ impl Voice {
                 *frames_left -= 1;
             }
             gain *= volume.advance(ramp);
-            frame[0] = (frame[0] + left * gain).clamp(-1.0, 1.0);
-            frame[1] = (frame[1] + right * gain).clamp(-1.0, 1.0);
+            if let Some([left, right]) = input {
+                frame[0] = (frame[0] + finite(left) * gain).clamp(-1.0, 1.0);
+                frame[1] = (frame[1] + finite(right) * gain).clamp(-1.0, 1.0);
+            }
             self.cursor += 1;
             used += 1;
+        }
+        if missed > 0 {
+            if let Source::Stream(stream) = &self.order.source {
+                stream
+                    .queue
+                    .underrun_frames
+                    .fetch_add(missed, Ordering::Release);
+                if !fading {
+                    self.underrun = true;
+                }
+            }
         }
         used
     }
@@ -317,6 +471,7 @@ pub(crate) struct Preview {
     played: Option<(u64, u64)>,
     published_request: u64,
     ended: u64,
+    ran_dry: u64,
 }
 
 impl Preview {
@@ -331,6 +486,7 @@ impl Preview {
             played: None,
             published_request: 0,
             ended: 0,
+            ran_dry: 0,
         }
     }
 
@@ -389,6 +545,9 @@ impl Preview {
             self.played = Some((voice.order.request, voice.cursor));
             if voice.finished() {
                 if let Some(voice) = self.voice.take() {
+                    if voice.underrun {
+                        self.ran_dry = self.ran_dry.max(voice.order.request);
+                    }
                     self.retire(voice.order);
                 }
             }
@@ -404,6 +563,10 @@ impl Preview {
                 self.published_request = request;
             }
         }
+        let ran_dry = std::mem::take(&mut self.ran_dry);
+        if ran_dry != 0 {
+            shared.ran_dry.fetch_max(ran_dry, Ordering::Release);
+        }
         let ended = std::mem::take(&mut self.ended);
         if ended != 0 {
             shared.ended.fetch_max(ended, Ordering::Release);
@@ -414,7 +577,10 @@ impl Preview {
         let Some(order) = self.next.take() else {
             return false;
         };
-        let total = order.pcm.available_frames();
+        let total = match &order.source {
+            Source::Whole(pcm) => pcm.available_frames(),
+            Source::Stream(stream) => stream.total_frames,
+        };
         let fade_in_frames = if order.fade_in {
             self.fade_in_frames
         } else {
@@ -427,6 +593,8 @@ impl Preview {
             cursor: 0,
             fade_in_frames,
             down: None,
+            underrun: false,
+            held: [0.0; 2],
         });
         true
     }

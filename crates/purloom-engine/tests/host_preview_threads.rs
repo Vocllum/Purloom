@@ -4,6 +4,7 @@ mod host_common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,8 +12,9 @@ use std::time::{Duration, Instant};
 use common::Rng;
 use purloom_audio_io::Pcm;
 use purloom_engine::{
-    host_pair, DeviceFormat, DeviceSample, HostControl, HostState, ManualClock, PreviewError,
-    PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+    host_pair, preview_stream, DeviceFormat, DeviceSample, HostControl, HostState, ManualClock,
+    PreviewError, PreviewPhase, PreviewStreamWriter, Pump, PumpConfig, RenderPlan,
+    PREVIEW_IN_FLIGHT,
 };
 
 struct CountingAllocator;
@@ -731,4 +733,54 @@ fn a_concurrent_preview_storm_leaves_the_playing_project_untouched() {
         storm_over_a_playing_project::<f32>(DeviceFormat::F32, seed);
         storm_over_a_playing_project::<i16>(DeviceFormat::I16, seed);
     }
+}
+
+#[test]
+fn concurrent_stream_writes_starts_and_stops_retire_without_callback_heap_events() {
+    let (mut control, pump) = rig(RenderPlan::empty(), DeviceFormat::F32, 2);
+    let finished = AtomicBool::new(false);
+    let script_done = AtomicBool::new(false);
+    let script = CALLBACK_FRAMES;
+    let run = AudioRun {
+        label: "stream starts and stops",
+        channels: 2,
+        steps: None,
+        script: &script,
+        script_done: &script_done,
+        linger: Some(&finished),
+    };
+    let (writers, queue) = mpsc::sync_channel::<PreviewStreamWriter>(PREVIEW_IN_FLIGHT);
+    let (mut pump, report) = thread::scope(|scope| {
+        let audio = scope.spawn(|| audio::<f32>(pump, &run, &[]));
+        let reader = scope.spawn(move || {
+            for mut writer in queue {
+                writer.write(std::iter::repeat_n([0.25, -0.25], 1_024));
+            }
+        });
+        let _release = Release(&finished);
+        let deadline = Deadline::new(run.label, CONTROL_LIMIT);
+        for request in (1..=1_001_u64).step_by(2) {
+            while control.previews_in_flight() == PREVIEW_IN_FLIGHT {
+                deadline.check("a retired preview");
+                control.poll();
+                thread::yield_now();
+            }
+            let (mut writer, stream) = preview_stream(2_048, 20_000, [0.25, -0.25]);
+            writer.write(std::iter::repeat_n([0.25, -0.25], 1_024));
+            control.preview_start_stream(request, stream).unwrap();
+            assert!(writers.send(writer).is_ok());
+            control.preview_stop(request + 1);
+            control.poll();
+            thread::yield_now();
+        }
+        drop(writers);
+        reader.join().unwrap();
+        finished.store(true, Ordering::Release);
+        audio.join().unwrap()
+    });
+    assert_eq!(report.fault, None);
+    assert_eq!(report.heap_events, 0, "{:?}", report.first_heap_event);
+    pump.render(&mut [0.0_f32; 2_000]);
+    control.poll();
+    assert_eq!(control.previews_in_flight(), 0);
 }

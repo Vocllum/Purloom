@@ -1670,6 +1670,7 @@ dependencies = [
 name = "purloom-audio-io"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "purloom-core",
  "rubato",
 ]

@@ -10,7 +10,7 @@ mod wav;
 mod wav_writer;
 
 pub use asset_store::{
-    channels_dropped, needed_bytes, AssetFailure, AssetStore, DEFAULT_BUDGET_BYTES,
+    channels_dropped, needed_bytes, AssetFailure, AssetStore, VerifiedWav, DEFAULT_BUDGET_BYTES,
 };
 pub use error::{Error, Result};
 #[doc(hidden)]

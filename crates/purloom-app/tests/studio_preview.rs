@@ -4,10 +4,11 @@ mod studio_e2e_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use lifecycle_support::Temp;
 use purloom_app::lifecycle::{create_project, Choice, Generation};
@@ -29,6 +30,9 @@ const SECOND: u64 = 1_000 * MS;
 const OUTPUT_CHANGED: &str =
     "The audio output changed while the file was loading. Press Preview to try again.";
 const NO_OUTPUT: &str = "No audio output is available. Check your audio device.";
+const SLOW_READ: &str = "Preview stopped: the audio file could not be read fast enough.";
+const GONE_FILE: &str = "Preview stopped: the audio file is no longer available.";
+const RESTART_OUTPUT: &str = "The audio output stopped working and stays silent. Choose View > Restart Audio Output to hear previews.";
 
 fn session(name: &str, load: Option<PreviewLoad>, attached: bool) -> Session {
     with_device(name, load, |devices| {
@@ -41,6 +45,15 @@ fn with_device(
     load: Option<PreviewLoad>,
     playback: impl FnOnce(&Devices) -> Option<PlaybackFactory>,
 ) -> Session {
+    with_services(name, load, playback, |_| {})
+}
+
+fn with_services(
+    name: &str,
+    load: Option<PreviewLoad>,
+    playback: impl FnOnce(&Devices) -> Option<PlaybackFactory>,
+    configure: impl FnOnce(&mut Services),
+) -> Session {
     let temp = Temp::new(name);
     let devices = Devices::default();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -51,6 +64,7 @@ fn with_device(
     });
     services.playback = playback(&devices);
     services.preview = load;
+    configure(&mut services);
     Session {
         studio: Studio::empty(services),
         devices,
@@ -95,6 +109,161 @@ fn gain_song(name: &str, files: &[(&str, usize)]) -> Session {
         ))
     });
     song_in(session, files)
+}
+
+fn stream_song(
+    name: &str,
+    files: &[(&str, usize)],
+    configure: impl FnOnce(&mut Services),
+) -> Session {
+    let session = with_services(
+        name,
+        None,
+        |devices| {
+            Some(ready_together::recording_port(
+                devices,
+                Default::default(),
+                Default::default(),
+            ))
+        },
+        |services| {
+            services.preview_budget_bytes = 16 << 10;
+            configure(services);
+        },
+    );
+    song_in(session, files)
+}
+
+const GATE_TIMEOUT: &str = "the gate timed out and freed the reader by itself";
+
+struct Hold {
+    armed: Arc<AtomicBool>,
+    open: mpsc::Sender<()>,
+    lapsed: Arc<AtomicBool>,
+    handed_back: Arc<AtomicUsize>,
+}
+
+impl Hold {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    fn handed_back(&self) -> usize {
+        self.handed_back.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        assert!(!self.lapsed.load(Ordering::SeqCst), "{GATE_TIMEOUT}");
+        self.open.send(()).unwrap();
+    }
+}
+
+fn holding() -> (Hold, impl FnOnce(&mut Services)) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let lapsed = Arc::new(AtomicBool::new(false));
+    let handed_back = Arc::new(AtomicUsize::new(0));
+    let (open, shut) = mpsc::channel::<()>();
+    let shut = Mutex::new(shut);
+    let flag = Arc::clone(&armed);
+    let timed_out = Arc::clone(&lapsed);
+    let returned = Arc::clone(&handed_back);
+    let configure = move |services: &mut Services| {
+        let wake = Arc::clone(&services.wake);
+        services.wake = Arc::new(move || {
+            let reader = thread::current().name() == Some("purloom-preview");
+            if reader && flag.swap(false, Ordering::AcqRel) {
+                let waited = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                if matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)) {
+                    timed_out.store(true, Ordering::SeqCst);
+                }
+            }
+            wake();
+            if reader {
+                returned.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    };
+    (
+        Hold {
+            armed,
+            open,
+            lapsed,
+            handed_back,
+        },
+        configure,
+    )
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct Frozen {
+    polls: Arc<AtomicUsize>,
+    handed_back: Arc<AtomicUsize>,
+    lapsed: Arc<AtomicBool>,
+    open: mpsc::Sender<()>,
+}
+
+impl Frozen {
+    fn polls(&self) -> usize {
+        self.polls.load(Ordering::SeqCst)
+    }
+
+    fn handed_back(&self) -> usize {
+        self.handed_back.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        assert!(!self.lapsed.load(Ordering::SeqCst), "{GATE_TIMEOUT}");
+        self.open.send(()).unwrap();
+    }
+}
+
+fn freezing(request: u64, at: usize) -> (Frozen, impl FnOnce(&mut Services)) {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let handed_back = Arc::new(AtomicUsize::new(0));
+    let lapsed = Arc::new(AtomicBool::new(false));
+    let (open, shut) = mpsc::channel::<()>();
+    let shut = Mutex::new(shut);
+    let reading = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&polls);
+    let returned = Arc::clone(&handed_back);
+    let timed_out = Arc::clone(&lapsed);
+    let configure = move |services: &mut Services| {
+        let last = Arc::clone(&reading);
+        services.preview_poll = Some(Arc::new(move |polled: u64| {
+            reading.store(polled, Ordering::SeqCst);
+            if polled == request && seen.fetch_add(1, Ordering::SeqCst) + 1 == at {
+                let waited = shut.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                if matches!(waited, Err(mpsc::RecvTimeoutError::Timeout)) {
+                    timed_out.store(true, Ordering::SeqCst);
+                }
+            }
+        }));
+        let wake = Arc::clone(&services.wake);
+        services.wake = Arc::new(move || {
+            wake();
+            if thread::current().name() == Some("purloom-preview")
+                && last.load(Ordering::SeqCst) == request
+            {
+                returned.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    };
+    (
+        Frozen {
+            polls,
+            handed_back,
+            lapsed,
+            open,
+        },
+        configure,
+    )
 }
 
 fn asset(session: &Session, name: &str) -> AssetId {
@@ -247,6 +416,460 @@ fn a_project_sample_previews_through_the_open_device_and_changes_nothing() {
 
     before.assert_unchanged(&session);
     assert!(notices(&session.events()).is_empty());
+}
+
+fn reroute_to(session: &mut Session, rate: u32) {
+    let device = session.device();
+    device.sim.set_rate(rate);
+    device.sim.emit(BackendEvent::Rerouted);
+    session.until_audio("the new output runs", |status| {
+        status.state == PlaybackState::Running && status.rate == Some(rate)
+    });
+}
+
+#[test]
+fn a_wav_over_the_budget_matches_the_whole_file_path_at_both_output_rates() {
+    let files = [("sample.wav", 9_600)];
+    let mut whole = gain_song("preview-whole-reference", &files);
+    let mut streaming = stream_song("preview-stream-comparison", &files, |_| {});
+    let whole_asset = asset(&whole, "sample.wav");
+    let streamed_asset = asset(&streaming, "sample.wav");
+    for rate in [RATE, 44_100] {
+        if rate != RATE {
+            reroute_to(&mut whole, rate);
+            reroute_to(&mut streaming, rate);
+        }
+        play(&mut whole, whole_asset);
+        play(&mut streaming, streamed_asset);
+        let reference = whole.device().render(10_000);
+        let result = streaming.device().render(10_000);
+        assert_eq!(reference.len(), result.len());
+        assert!(!silent(&result));
+        for (index, (expected, actual)) in reference.iter().zip(&result).enumerate() {
+            if rate == RATE {
+                assert_eq!(expected.to_bits(), actual.to_bits(), "sample {index}");
+            } else {
+                assert!((*expected - *actual).abs() <= 1.0e-6_f32, "sample {index}");
+            }
+        }
+        for session in [&mut whole, &mut streaming] {
+            session.until("the file ends", |studio| studio.preview().is_none());
+            assert!(quiet_about_previews(&session.events()));
+        }
+    }
+}
+
+#[test]
+fn stopping_a_pending_stream_drops_its_late_result_and_starts_the_replacement() {
+    let (frozen, configure) = freezing(1, 3);
+    let mut session = stream_song(
+        "preview-stream-stop-loading",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        configure,
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    session.studio.preview_asset(old);
+    assert_eq!(session.studio.preview(), Some((old, PreviewState::Loading)));
+    session.until("the reader is inside the file", |_| frozen.polls() == 3);
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&session.device().render(2_000)));
+    frozen.release();
+    session.until("the stopped request hands its own reader back", |_| {
+        frozen.handed_back() == 1
+    });
+    assert_eq!(frozen.polls(), 3);
+
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * RAMP].to_bits(), expected.samples[RAMP].to_bits());
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_replacement_does_not_wait_for_an_old_read_that_is_stuck_in_the_file() {
+    let (frozen, configure) = freezing(1, 3);
+    let mut session = stream_song(
+        "preview-stream-stuck-read",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        configure,
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    session.studio.preview_asset(old);
+    session.until("the reader is inside the file", |_| frozen.polls() == 3);
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * RAMP].to_bits(), expected.samples[RAMP].to_bits());
+
+    frozen.release();
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(
+        session.studio.preview(),
+        Some((next, PreviewState::Playing))
+    );
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_replacement_cannot_decode_beyond_the_total_while_a_stuck_decode_keeps_its_share() {
+    let (frozen, freeze) = freezing(1, 20);
+    let mut session = stream_song(
+        "preview-stuck-decode-budget",
+        &[("old.wav", 144_000), ("next.wav", 144_000)],
+        |services| {
+            freeze(services);
+            services.preview_budget_bytes = 1 << 20;
+        },
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    assert_eq!(session.studio.preview_asset(old), Applied::default());
+    session.until("the first read is inside its decode", |_| {
+        frozen.polls() == 20
+    });
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview_asset(next), Applied::default());
+    session.until("the replacement is answered", |studio| {
+        studio.preview() != Some((next, PreviewState::Loading))
+    });
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    let refused = notices(&events)
+        .iter()
+        .any(|text| text.contains("too large"));
+    assert!(refused, "{events:?}");
+
+    frozen.release();
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = session.device().render(2_000);
+    assert_eq!(heard[2 * RAMP].to_bits(), expected.samples[RAMP].to_bits());
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_stream_starts_before_the_end_of_the_file_and_stop_releases_the_reader() {
+    let mut session = stream_song(
+        "preview-stream-stop-playing",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        |_| {},
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    play(&mut session, old);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+    let progress = session.studio.preview_progress().unwrap();
+    assert_eq!(progress.played_frames, 1_000);
+    assert_eq!(progress.total_frames, 144_000);
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&device.render(2_000)[2 * RAMP..]));
+    play(&mut session, next);
+    assert!(!silent(&device.render(1_000)));
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn stopping_a_stream_whose_ring_is_nearly_drained_still_fades_over_the_whole_ramp() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-drained-stop",
+        &[("long.wav", 144_000)],
+        configure,
+    );
+    let long = asset(&session, "long.wav");
+    let pcm = decoded(&session, long);
+    hold.arm();
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(12_000)));
+
+    session.studio.stop_preview();
+    let fade = device.render(2_000);
+    let inverse = 1.0_f32 / RAMP as f32;
+    for frame in 0..RAMP {
+        let source = if frame < 288 { 12_000 + frame } else { 12_287 };
+        let gain = if frame == 0 {
+            1.0
+        } else {
+            (RAMP - frame) as f32 * inverse
+        };
+        let expected = pcm.samples[source] * gain;
+        assert_eq!(
+            fade[2 * frame].to_bits(),
+            expected.to_bits(),
+            "left {frame}"
+        );
+        assert_eq!(
+            fade[2 * frame + 1].to_bits(),
+            expected.to_bits(),
+            "right {frame}"
+        );
+    }
+    assert!(silent(&fade[2 * RAMP..]));
+    hold.release();
+}
+
+#[test]
+fn moving_the_playing_file_releases_the_stream_and_reports_it_missing() {
+    let mut session = stream_song("preview-stream-missing", &[("long.wav", 144_000)], |_| {});
+    let long = asset(&session, "long.wav");
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    session.until("the missing stream stops", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events).contains(&"Preview stopped: the audio file is no longer available."));
+    assert!(silent(&device.render(2_000)[2 * RAMP..]));
+}
+
+#[test]
+fn a_file_moved_after_its_last_frame_was_queued_is_still_reported_gone() {
+    let (hold, configure) = holding();
+    let mut session = stream_song("preview-stream-tail", &[("tail.wav", 9_600)], configure);
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    let record = &session.studio.project().assets()[&tail];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    let device = session.device();
+    assert!(!silent(&device.render(10_000)));
+
+    hold.release();
+    session.until("the removal is reported", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(
+        notices(&events).contains(&"Preview stopped: the audio file is no longer available."),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_reader_freed_after_a_stop_observes_the_cancellation_before_its_last_file_check() {
+    let (hold, hold_reader) = holding();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&polls);
+    let mut session = stream_song(
+        "preview-stream-stop-at-tail",
+        &[("tail.wav", 9_600)],
+        move |services| {
+            hold_reader(services);
+            services.preview_poll = Some(Arc::new(move |_: u64| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+        },
+    );
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    assert!(!silent(&session.device().render(10_000)));
+    session.studio.stop_preview();
+    let before = polls.load(Ordering::SeqCst);
+
+    hold.release();
+    wait_for("the stopped reader hands back", || hold.handed_back() == 2);
+    assert!(polls.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn a_file_cut_short_while_it_streams_is_reported_gone() {
+    let (hold, configure) = holding();
+    let mut session = stream_song("preview-stream-cut", &[("long.wav", 144_000)], configure);
+    let long = asset(&session, "long.wav");
+    hold.arm();
+    play(&mut session, long);
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_len(30_000).unwrap();
+
+    hold.release();
+    session.until("the cut file stops the stream", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(
+        notices(&events).contains(&"Preview stopped: the audio file is no longer available."),
+        "{events:?}"
+    );
+    assert!(silent(&session.device().render(2_000)[2 * RAMP..]));
+}
+
+#[test]
+fn a_starved_stream_stops_and_reports_the_slow_read_while_its_reader_is_still_held() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-underrun",
+        &[("long.wav", 144_000)],
+        configure,
+    );
+    let long = asset(&session, "long.wav");
+    hold.arm();
+    play(&mut session, long);
+    let heard = session.device().render(24_000);
+    assert!(!silent(&heard[..2 * 12_000]));
+    assert!(silent(&heard[2 * 16_384..]));
+    session.until("the starved stream stops", |studio| {
+        studio.preview().is_none()
+    });
+    let events = session.events();
+    assert!(notices(&events)
+        .contains(&"Preview stopped: the audio file could not be read fast enough."));
+
+    hold.release();
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(session.studio.preview(), None);
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_missing_file_reported_with_a_dry_ring_keeps_its_own_notice() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-gone-and-dry",
+        &[("long.wav", 144_000)],
+        configure,
+    );
+    let long = asset(&session, "long.wav");
+    hold.arm();
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(12_032)));
+    let record = &session.studio.project().assets()[&long];
+    let path = session.studio.folder().unwrap().join(&record.rel_path);
+    fs::rename(path, session.path("moved.wav")).unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    hold.release();
+    wait_for("the reader reports the missing file", || {
+        hold.handed_back() == 2
+    });
+    assert!(silent(&device.render(512)[2 * 256..]));
+    session.poll();
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    assert!(notices(&events).contains(&GONE_FILE), "{events:?}");
+    assert!(!notices(&events).contains(&SLOW_READ), "{events:?}");
+}
+
+#[test]
+fn a_stream_that_runs_dry_in_its_last_block_stops_with_the_slow_read_notice() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-last-block",
+        &[("tail.wav", 12_400)],
+        configure,
+    );
+    let tail = asset(&session, "tail.wav");
+    hold.arm();
+    play(&mut session, tail);
+    let device = session.device();
+    assert!(!silent(&device.render(12_288)));
+    assert!(silent(&device.render(256)));
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(session.studio.preview(), None);
+    let events = session.events();
+    assert!(notices(&events).contains(&SLOW_READ), "{events:?}");
+    hold.release();
+}
+
+#[test]
+fn stop_and_a_replacement_do_not_wait_for_a_reader_held_after_the_prebuffer() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-held-replace",
+        &[("old.wav", 144_000), ("next.wav", 2_400)],
+        configure,
+    );
+    let old = asset(&session, "old.wav");
+    let next = asset(&session, "next.wav");
+    hold.arm();
+    play(&mut session, old);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+
+    session.studio.stop_preview();
+    assert_eq!(session.studio.preview(), None);
+    play(&mut session, next);
+    let expected = decoded(&session, next);
+    let heard = device.render(2_000);
+    assert_eq!(
+        heard[2 * 2 * RAMP].to_bits(),
+        expected.samples[RAMP].to_bits()
+    );
+
+    hold.release();
+    for _ in 0..10 {
+        session.poll();
+    }
+    assert_eq!(
+        session.studio.preview(),
+        Some((next, PreviewState::Playing))
+    );
+    assert!(quiet_about_previews(&session.events()));
+}
+
+#[test]
+fn a_stream_is_cancelled_on_reroute_and_restart_and_the_next_start_keeps_its_gain() {
+    let mut session = stream_song("preview-stream-rate", &[("long.wav", 144_000)], |_| {});
+    let long = asset(&session, "long.wav");
+    session
+        .studio
+        .adjust_preview_volume(PreviewVolumeAction::SetDb(-12.0));
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(1_000)));
+
+    let rate = 44_100;
+    reroute_to(&mut session, rate);
+    assert_eq!(session.studio.preview(), None);
+    assert!(silent(&device.render(1_000)));
+    play(&mut session, long);
+    let pcm = AssetStore::new(
+        session.studio.folder().unwrap().to_path_buf(),
+        DEFAULT_BUDGET_BYTES,
+    )
+    .ensure(&session.studio.project().assets()[&long], rate)
+    .unwrap();
+    let gain = 10.0_f32.powf(-12.0 / 20.0);
+    let heard = device.render(1_000);
+    assert_eq!(heard[2 * RAMP], pcm.samples[RAMP] * gain);
+
+    session.studio.restart_audio();
+    assert_eq!(session.studio.preview(), None);
+    device.advance(SECOND);
+    session.until_audio("the restarted output runs", |status| {
+        status.state == PlaybackState::Running && !status.compiling
+    });
+    assert!(silent(&device.render(1_000)));
+    play(&mut session, long);
+    assert_eq!(device.render(1_000)[2 * RAMP], pcm.samples[RAMP] * gain);
 }
 
 #[test]
@@ -1028,6 +1651,7 @@ mod ready_together {
         PlaybackPort, PlaybackStatus, PreviewOutput, PreviewPhase,
     };
     use purloom_core::{ChangeSet, LoopRange};
+    use purloom_engine::PreviewStream;
 
     use super::*;
 
@@ -1128,6 +1752,18 @@ mod ready_together {
             self.inner.preview_start(request, output, pcm)
         }
 
+        fn preview_start_stream(
+            &mut self,
+            request: u64,
+            output: PreviewOutput,
+            stream: PreviewStream,
+        ) -> Result<(), String> {
+            self.starts.borrow_mut().push(request);
+            self.live
+                .borrow_mut()
+                .preview_start_stream(request, output, stream)
+        }
+
         fn preview_stop(&mut self, request: u64) {
             self.inner.preview_stop(request);
         }
@@ -1142,6 +1778,10 @@ mod ready_together {
 
         fn preview_played_frames(&self, request: u64, output: PreviewOutput) -> Option<u64> {
             self.live.borrow().preview_played_frames(request, output)
+        }
+
+        fn preview_ran_dry(&self, request: u64) -> bool {
+            self.live.borrow().preview_ran_dry(request)
         }
     }
 
@@ -1237,6 +1877,26 @@ mod ready_together {
             .render(2_000)
             .iter()
             .any(|sample| *sample != 0.0));
+    }
+
+    #[test]
+    fn a_read_and_an_output_fault_that_are_ready_in_one_poll_keep_the_restart_guidance() {
+        let (load, gate) = gated();
+        let (mut session, starts) = recorded("preview-ready-fault", load);
+        let slow = asset(&session, "slow.wav");
+        assert_eq!(session.studio.preview_asset(slow), Applied::default());
+        session.until("the reader holds the file", |_| gate.seen() == 1);
+        session.events();
+
+        session.device().sim.render_wrong_sample_type();
+        the_read_is_ready(&session, &gate);
+        session.poll();
+
+        assert_eq!(*starts.borrow(), Vec::<u64>::new());
+        assert_eq!(session.studio.preview(), None);
+        let events = session.events();
+        assert!(notices(&events).contains(&RESTART_OUTPUT), "{events:?}");
+        assert!(!notices(&events).contains(&OUTPUT_CHANGED), "{events:?}");
     }
 
     fn a_device_event_right_after_the_pull_still_rebuilds_without_outside_input(
