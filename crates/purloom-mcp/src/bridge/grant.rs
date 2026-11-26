@@ -433,6 +433,10 @@ impl OperationReceipt {
         })
     }
 
+    fn denied(operation: &Operation, revision: u64, reason: GrantDenial) -> Self {
+        Self::new(operation, revision, None, OperationResult::Denied(reason))
+    }
+
     fn new(
         operation: &Operation,
         revision: u64,
@@ -637,15 +641,10 @@ impl Grant {
     }
 
     pub fn admit(&mut self, operation: Operation, revision: u64) -> Admission {
-        let session = match self.session_for(&operation) {
+        let session = match self.session(operation.key.session) {
             Ok(session) => session,
             Err(reason) => {
-                return Admission::Finished(OperationReceipt::new(
-                    &operation,
-                    revision,
-                    None,
-                    OperationResult::Denied(reason),
-                ))
+                return Admission::Finished(OperationReceipt::denied(&operation, revision, reason))
             }
         };
         if let Some(receipt) = session.operations.get(&operation.key.id) {
@@ -653,6 +652,13 @@ impl Grant {
                 Some(receipt) => Admission::Finished(*receipt),
                 None => Admission::InFlight,
             };
+        }
+        if !self.claim_matches(session, &operation) {
+            return Admission::Finished(OperationReceipt::denied(
+                &operation,
+                revision,
+                GrantDenial::PresetMismatch,
+            ));
         }
         match self.confirmation(session, &operation) {
             Ok(confirmation) => {
@@ -667,12 +673,9 @@ impl Grant {
                     folders_revision: self.folders_revision,
                 })
             }
-            Err(reason) => Admission::Finished(self.finish(OperationReceipt::new(
-                &operation,
-                revision,
-                None,
-                OperationResult::Denied(reason),
-            ))),
+            Err(reason) => Admission::Finished(
+                self.finish(OperationReceipt::denied(&operation, revision, reason)),
+            ),
         }
     }
 
@@ -753,14 +756,10 @@ impl Grant {
             .ok_or(GrantDenial::SessionInactive)
     }
 
-    fn session_for(&self, operation: &Operation) -> Result<&ApprovedSession, GrantDenial> {
-        let session = self.session(operation.key.session)?;
-        if let Some(claim) = operation.claimed_preset {
-            if claim != self.window.preset() || claim != session.permissions.preset() {
-                return Err(GrantDenial::PresetMismatch);
-            }
-        }
-        Ok(session)
+    fn claim_matches(&self, session: &ApprovedSession, operation: &Operation) -> bool {
+        operation.claimed_preset.is_none_or(|claim| {
+            claim == self.window.preset() && claim == session.permissions.preset()
+        })
     }
 
     fn rule(

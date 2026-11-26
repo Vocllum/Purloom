@@ -1220,3 +1220,40 @@ fn read_derived_disk_writes_need_the_audit_intent_of_their_own_operation() {
         OperationResult::Denied(GrantDenial::AuditIntentRequired)
     );
 }
+
+#[test]
+fn a_finished_retry_returns_its_receipt_after_the_preset_changes_but_new_claims_do_not() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let mut claimed = operation(session, 1, EditProject);
+    claimed.claimed_preset = Some(Preset::FullAccess);
+    let permit = ready(&mut grant, claimed, Confirmation::Direct);
+    let context = audited(&grant, &permit);
+    let receipt = grant.commit(permit, context, |_| (OperationResult::Committed, 11));
+    assert_eq!(receipt.result, OperationResult::Committed);
+
+    grant.select(Permissions::for_preset(Preset::ViewOnly));
+    let mut closed = operation(session, 2, Record);
+    closed.claimed_preset = Some(Preset::ViewOnly);
+    assert_denied(&mut grant, closed, GrantDenial::PresetMismatch);
+    let terminal_denial = assert_denied(
+        &mut grant,
+        operation(session, 3, Record),
+        GrantDenial::CapabilityDisabled,
+    );
+
+    let mut retry = operation(session, 1, EditProject);
+    retry.claimed_preset = Some(Preset::FullAccess);
+    assert_eq!(finished(grant.admit(retry, 99)), receipt);
+    let mut retry = operation(session, 3, Record);
+    retry.claimed_preset = Some(Preset::ReviewEdits);
+    assert_eq!(finished(grant.admit(retry, 99)), terminal_denial);
+
+    let mut fresh = operation(session, 4, ReadProjectState);
+    fresh.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, fresh, GrantDenial::PresetMismatch);
+
+    grant.stop();
+    let mut stale = operation(session, 1, EditProject);
+    stale.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, stale, GrantDenial::SessionInactive);
+}
