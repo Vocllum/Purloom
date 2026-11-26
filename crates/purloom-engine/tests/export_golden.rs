@@ -5,7 +5,7 @@ use std::fs;
 
 use compile_common::Studio;
 use export_common::{export_faded_ok, export_ok, float_settings, RATE};
-use purloom_core::hash_file;
+use purloom_core::{hash_file, open_project, save_to_string, AssetStatus, Command, EdgeFades};
 
 const FRAMES: usize = 2_450;
 const FADE: usize = 192;
@@ -30,9 +30,13 @@ fn b_samples() -> Vec<f32> {
 }
 
 fn fixture() -> Studio {
+    fixture_at(RATE, &a_samples(), &b_samples())
+}
+
+fn fixture_at(rate: u32, a: &[f32], b: &[f32]) -> Studio {
     let mut studio = Studio::new();
-    let a = studio.float("a.wav", &a_samples(), 2, RATE);
-    let b = studio.float("b.wav", &b_samples(), 1, RATE);
+    let a = studio.float("a.wav", a, 2, rate);
+    let b = studio.float("b.wav", b, 1, rate);
     let t1 = studio.track();
     let t2 = studio.track();
     studio.mix(t1, 0.5, 0.0, false, false);
@@ -42,36 +46,56 @@ fn fixture() -> Studio {
     studio
 }
 
-fn edge_gain(index: usize, frames: usize, fade: usize) -> f32 {
-    let fade = fade.min(frames / 2);
-    if index < fade {
-        index as f32 / fade as f32
-    } else if index + fade >= frames {
-        (frames - 1 - index) as f32 / fade as f32
+fn edge_gain(index: usize, frames: usize, [fade_in, fade_out]: [usize; 2]) -> f32 {
+    if index < fade_in {
+        index as f32 / fade_in as f32
+    } else if index + fade_out >= frames {
+        (frames - 1 - index) as f32 / fade_out as f32
     } else {
         1.0
     }
 }
 
 fn expected_file(fade: usize) -> Vec<u8> {
-    let (a, b) = (a_samples(), b_samples());
-    let mut samples: Vec<f32> = Vec::with_capacity(FRAMES * 2);
-    for frame in 0..FRAMES {
+    mixed_file(
+        RATE,
+        1_250,
+        &a_samples(),
+        [fade; 2],
+        &b_samples(),
+        [fade; 2],
+    )
+}
+
+fn mixed_file(
+    rate: u32,
+    b_start: usize,
+    a: &[f32],
+    a_fades: [usize; 2],
+    b: &[f32],
+    b_fades: [usize; 2],
+) -> Vec<u8> {
+    let a_frames = a.len() / 2;
+    let b_end = b_start + b.len();
+    let frames = a_frames.max(b_end);
+    let mut samples: Vec<f32> = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
         let (mut left, mut right) = (0.0_f32, 0.0_f32);
-        if frame < 2_400 {
-            let gain = edge_gain(frame, 2_400, fade);
+        if frame < a_frames {
+            let gain = edge_gain(frame, a_frames, a_fades);
             left += a[2 * frame] * gain * 0.5;
             right += a[2 * frame + 1] * gain * 0.5;
         }
-        if frame >= 1_250 {
-            let value = b[frame - 1_250] * edge_gain(frame - 1_250, 1_200, fade);
+        if (b_start..b_end).contains(&frame) {
+            let index = frame - b_start;
+            let value = b[index] * edge_gain(index, b.len(), b_fades);
             left += value * 0.0;
             right += value * 0.25;
         }
         samples.push(left + 0.0);
         samples.push(right + 0.0);
     }
-    let data = (FRAMES * 8) as u32;
+    let data = (frames * 8) as u32;
     let mut file = Vec::new();
     file.extend_from_slice(b"RIFF");
     file.extend_from_slice(&(50 + data).to_le_bytes());
@@ -79,14 +103,14 @@ fn expected_file(fade: usize) -> Vec<u8> {
     file.extend_from_slice(&18_u32.to_le_bytes());
     file.extend_from_slice(&3_u16.to_le_bytes());
     file.extend_from_slice(&2_u16.to_le_bytes());
-    file.extend_from_slice(&48_000_u32.to_le_bytes());
-    file.extend_from_slice(&384_000_u32.to_le_bytes());
+    file.extend_from_slice(&rate.to_le_bytes());
+    file.extend_from_slice(&(rate * 8).to_le_bytes());
     file.extend_from_slice(&8_u16.to_le_bytes());
     file.extend_from_slice(&32_u16.to_le_bytes());
     file.extend_from_slice(&0_u16.to_le_bytes());
     file.extend_from_slice(b"fact");
     file.extend_from_slice(&4_u32.to_le_bytes());
-    file.extend_from_slice(&(FRAMES as u32).to_le_bytes());
+    file.extend_from_slice(&(frames as u32).to_le_bytes());
     file.extend_from_slice(b"data");
     file.extend_from_slice(&data.to_le_bytes());
     for sample in samples {
@@ -121,4 +145,38 @@ fn the_float_export_with_the_default_edge_fades_is_the_independently_built_file_
     assert!(report.diagnostics.is_empty());
     assert!(bytes == expected_file(FADE));
     pinned(&studio, &bytes, FADED_BLAKE3);
+}
+
+#[test]
+fn opening_an_old_project_preserves_its_faded_export_byte_for_byte() {
+    let mut studio = fixture();
+    let path = studio.dir.path().join("legacy.purloom");
+    let source = save_to_string(&studio.project);
+    assert!(!source.contains("\"edge_fades\""));
+    fs::write(&path, &source).unwrap();
+    let opened = open_project(&path).unwrap();
+    assert_eq!(opened.asset_statuses.len(), 2);
+    assert!(opened
+        .asset_statuses
+        .values()
+        .all(|status| *status == AssetStatus::Ok));
+    assert_eq!(save_to_string(&opened.project), source);
+    studio.project = opened.project;
+    let (bytes, report) = export_faded_ok(&studio, RATE, &float_settings());
+    assert!(report.diagnostics.is_empty());
+    assert!(bytes == expected_file(FADE));
+    pinned(&studio, &bytes, FADED_BLAKE3);
+}
+
+#[test]
+fn a_zero_project_fade_length_exports_the_pinned_unfaded_file() {
+    let mut studio = fixture();
+    studio.run(Command::SetEdgeFades(EdgeFades {
+        length_us: 0,
+        ..EdgeFades::LEGACY
+    }));
+    let (bytes, report) = export_faded_ok(&studio, RATE, &float_settings());
+    assert!(report.diagnostics.is_empty());
+    assert!(bytes == expected_file(0));
+    pinned(&studio, &bytes, PLAIN_BLAKE3);
 }
