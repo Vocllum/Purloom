@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use purloom_gfx::rasterize;
+use purloom_gfx::{rasterize, Scene};
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -180,16 +180,20 @@ impl Shell {
             || self.last_input.elapsed() < ANIMATION_WINDOW
     }
 
-    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
+    fn compose(&mut self, geometry: &Geometry) -> Scene {
         let events = std::mem::take(&mut self.events);
         let now = self.started.elapsed().as_secs_f64();
-        let scene = self.content.frame(
+        self.content.frame(
             &mut self.ui,
             geometry.logical,
             geometry.scale as f32,
             now,
             &events,
-        );
+        )
+    }
+
+    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
+        let scene = self.compose(geometry);
         let calls = self.ime.step(self.ui.ime_request(), geometry.scale);
         if let Some(surface) = &self.surface {
             calls
