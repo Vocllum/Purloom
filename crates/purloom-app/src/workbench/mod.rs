@@ -173,7 +173,6 @@ pub struct Workbench {
     pending_note_tool: Option<NotesTool>,
     shown_note_tool: NotesTool,
     notes_have_capture: bool,
-    capture: Option<Capture>,
     audio: audio::AudioEditor,
     suite_request: Option<devices::SuiteRequest>,
     sample_request: Option<DeviceAssetImport>,
@@ -359,7 +358,6 @@ impl Workbench {
             pending_note_tool: None,
             shown_note_tool: NotesTool::default(),
             notes_have_capture: false,
-            capture: None,
             audio: audio::AudioEditor::new(),
             suite_request: None,
             sample_request: None,
@@ -452,11 +450,7 @@ impl Workbench {
     }
 
     pub(crate) fn take_drop_capture(&mut self) -> bool {
-        let dropped = std::mem::take(&mut self.drop_capture) || self.pending_note_tool.is_some();
-        if dropped {
-            self.capture = None;
-        }
-        dropped
+        std::mem::take(&mut self.drop_capture) || self.pending_note_tool.is_some()
     }
 
     pub(crate) fn tool_change_pending(&self) -> bool {
@@ -1976,37 +1970,6 @@ impl Workbench {
         }
     }
 
-    fn track_capture(&mut self, ui: &Ui, events: &[Event]) {
-        let modal = self.dialog() != Dialog::None || self.context.is_some();
-        let mut held = self.capture.filter(|_| !modal);
-        for event in events {
-            let pressed = match event {
-                Event::PointerPressed { at, .. } => Some((Button::Primary, *at)),
-                Event::ButtonPressed { button, at, .. } => Some((*button, *at)),
-                _ => None,
-            };
-            if let Some((button, at)) = pressed {
-                if held.is_none_or(|capture| capture.button == button) {
-                    held = Some(Capture {
-                        button,
-                        in_dock: !modal && self.in_dock(at),
-                    });
-                }
-                continue;
-            }
-            let released = match event {
-                Event::PointerReleased { .. } => Some(Button::Primary),
-                Event::ButtonReleased { button, .. } => Some(*button),
-                _ => None,
-            };
-            let lost = matches!(event, Event::Focus(false));
-            if lost || held.is_some_and(|capture| released == Some(capture.button)) {
-                held = None;
-            }
-        }
-        self.capture = held.filter(|_| ui.is_dragging());
-    }
-
     fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
         if self.dialog() != Dialog::None || self.context.is_some() {
             return;
@@ -2154,9 +2117,7 @@ impl Workbench {
         let notes = output.notes.clone();
         let shown_clip = dock_clip.filter(|_| notes.is_some());
         self.route_dock_focus(ui, events);
-        self.track_capture(ui, events);
-        self.notes_have_capture =
-            shown_clip.is_some() && self.capture.is_some_and(|capture| capture.in_dock);
+        self.notes_have_capture = shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
         let mut button_tool = None;
         for action in output.actions {
             if let ShellAction::Dock(DockAction::Notes(note_action)) = action {
@@ -2188,11 +2149,9 @@ impl Workbench {
             }
         } else if self.pending_note_tool.is_some() {
             ui.cancel_capture();
-            self.capture = None;
         }
         if std::mem::take(&mut self.drop_capture) {
             ui.cancel_capture();
-            self.capture = None;
         }
         let frame = FrameOutput {
             changed: self.touched != before,
@@ -3096,12 +3055,6 @@ enum Page {
     Arrange,
     Mixer,
     Launcher,
-}
-
-#[derive(Clone, Copy)]
-struct Capture {
-    button: Button,
-    in_dock: bool,
 }
 
 struct DeviceDock {
