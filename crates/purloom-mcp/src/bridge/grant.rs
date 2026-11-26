@@ -574,14 +574,8 @@ impl ApprovedSession {
         self.retired_through.is_some_and(|floor| id.0 <= floor)
     }
 
-    fn limit_for(&self, id: OperationId) -> Option<GrantDenial> {
-        if self.is_retired(id) {
-            Some(GrantDenial::OperationExpired)
-        } else if self.in_flight() >= MAX_IN_FLIGHT {
-            Some(GrantDenial::TooManyPending)
-        } else {
-            None
-        }
+    fn is_full(&self) -> bool {
+        self.in_flight() >= MAX_IN_FLIGHT
     }
 
     fn retire_smallest_receipt_when_full(&mut self) {
@@ -736,14 +730,25 @@ impl Grant {
                 Entry::InFlight(_) => Admission::InFlight,
             };
         }
-        if let Some(reason) = session.limit_for(operation.key.id) {
-            return Admission::Finished(OperationReceipt::denied(&operation, revision, reason));
+        if session.is_retired(operation.key.id) {
+            return Admission::Finished(OperationReceipt::denied(
+                &operation,
+                revision,
+                GrantDenial::OperationExpired,
+            ));
         }
         if !self.claim_matches(session, &operation) {
             return Admission::Finished(OperationReceipt::denied(
                 &operation,
                 revision,
                 GrantDenial::PresetMismatch,
+            ));
+        }
+        if session.is_full() {
+            return Admission::Finished(OperationReceipt::denied(
+                &operation,
+                revision,
+                GrantDenial::TooManyPending,
             ));
         }
         match self.confirmation(session, &operation) {

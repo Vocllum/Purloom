@@ -1903,3 +1903,54 @@ fn a_late_commit_or_cancel_of_an_evicted_permit_expires_without_touching_the_led
         assert_eq!((served.result, effects), (OperationResult::NoChange, 1));
     }
 }
+
+#[test]
+fn a_stale_preset_claim_is_refused_before_the_pending_limit_is_reached() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let mut held = Vec::new();
+    for id in 1..=MAX_IN_FLIGHT as u64 {
+        held.push(ready(
+            &mut grant,
+            operation(session, id, ReadProjectState),
+            Confirmation::Direct,
+        ));
+    }
+    let overflow = MAX_IN_FLIGHT as u64 + 1;
+    let mut current = operation(session, overflow, ReadProjectState);
+    current.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, current, GrantDenial::TooManyPending);
+
+    grant.select(Permissions::for_preset(Preset::ViewOnly));
+    let mut stale = operation(session, overflow, ReadProjectState);
+    stale.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, stale, GrantDenial::PresetMismatch);
+    let mut renamed = operation(session, overflow, ReadProjectState);
+    renamed.claimed_preset = Some(Preset::ViewOnly);
+    assert_denied(&mut grant, renamed, GrantDenial::PresetMismatch);
+    assert_denied(
+        &mut grant,
+        operation(session, overflow, ReadProjectState),
+        GrantDenial::TooManyPending,
+    );
+
+    let mut replay = operation(session, 1, ReadProjectState);
+    replay.claimed_preset = Some(Preset::FullAccess);
+    assert!(matches!(grant.admit(replay, 99), Admission::InFlight));
+    assert_eq!(held.len(), MAX_IN_FLIGHT);
+}
+
+#[test]
+fn an_evicted_id_reports_expiry_before_a_stale_preset_claim_is_looked_at() {
+    let (mut grant, session) = with_preset(Preset::ViewOnly);
+    let last = MAX_RETAINED_RECEIPTS as u64 + 1;
+    for id in 1..=last {
+        assert_denied(
+            &mut grant,
+            operation(session, id, Record),
+            GrantDenial::CapabilityDisabled,
+        );
+    }
+    let mut retry = operation(session, 1, Record);
+    retry.claimed_preset = Some(Preset::FullAccess);
+    assert_denied(&mut grant, retry, GrantDenial::OperationExpired);
+}
