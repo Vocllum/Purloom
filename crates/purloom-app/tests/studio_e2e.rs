@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 use export_job_common::{partials, Probe};
-use lifecycle_support::Temp;
+use lifecycle_support::{expected_new_project, Temp};
 use purloom_app::lifecycle::{create_project, project_file, Choice, Generation, Intent, MEDIA_DIR};
 use purloom_app::studio::{
     FolderUse, Jobs, Need, NoticeKind, Question, Request, Services, Studio, StudioEvent,
@@ -168,12 +168,12 @@ fn step_2_new_writes_an_empty_project_file(session: &mut Session) -> PathBuf {
     assert!(studio.is_open() && !studio.is_dirty());
     assert_eq!(studio.folder(), Some(folder.as_path()));
     assert_eq!((studio.edits(), studio.generation()), (0, Generation(1)));
-    assert_eq!(studio.project(), &Project::new());
+    assert_eq!(studio.project(), &expected_new_project());
     let reopened = open_project(&project_file(&folder)).unwrap();
-    assert_eq!(reopened.project, Project::new());
+    assert_eq!(reopened.project, expected_new_project());
     assert!(reopened.asset_statuses.is_empty());
     assert_eq!(session.devices.count(), 1);
-    session.trail.push(Project::new());
+    session.trail.push(expected_new_project());
     folder
 }
 

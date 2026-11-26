@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use lifecycle_support::{names, pcm16, Temp};
+use lifecycle_support::{expected_new_project, names, pcm16, Temp};
 use purloom_app::lifecycle::{project_file, Choice};
 use purloom_app::studio::{Jobs, Request, StudioEvent};
 use purloom_app::{open_workbench_for_snapshot, render_workbench, PyramidState, Workbench};
@@ -145,7 +145,7 @@ fn an_import_held_for_the_editor_is_dropped_when_the_document_is_replaced() {
     rig.idle();
     let folder = fresh;
     assert_eq!(rig.studio.take_events(), [StudioEvent::Opened { folder }]);
-    assert_eq!(rig.studio.project(), &Project::new());
+    assert_eq!(rig.studio.project(), &expected_new_project());
 }
 
 #[test]

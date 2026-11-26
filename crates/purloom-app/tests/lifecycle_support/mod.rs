@@ -10,7 +10,18 @@ use std::time::Duration;
 
 use purloom_app::lifecycle::{project_file, Done, Generation, Job, ProjectWorker};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
-use purloom_core::Project;
+use purloom_core::{Command, EdgeFadeMode, EdgeFades, Project};
+
+pub fn expected_new_project() -> Project {
+    let mut project = Project::new();
+    project
+        .apply(Command::SetEdgeFades(EdgeFades {
+            length_us: 2_000,
+            mode: EdgeFadeMode::OnDemand,
+        }))
+        .unwrap();
+    project
+}
 
 pub struct Temp(PathBuf);
 

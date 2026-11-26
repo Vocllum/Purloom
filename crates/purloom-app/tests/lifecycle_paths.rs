@@ -3,17 +3,18 @@ mod lifecycle_support;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lifecycle_support::{names, pcm16, Temp};
+use lifecycle_support::{expected_new_project, names, pcm16, Temp};
 use purloom_app::lifecycle::{create_project, open_folder, project_file, project_folder};
 use purloom_app::lifecycle::{FileDialogs, LifecycleError as E, ScriptedDialogs};
 use purloom_app::lifecycle::{MEDIA_DIR, PROJECT_FILE};
 use purloom_audio_io::import_wav;
-use purloom_core::{open_project, Project};
+use purloom_core::{open_project, required_reader, EdgeFadeMode, EdgeFades, Project};
 
-fn assert_new_project(folder: &Path) {
+fn assert_new_project(folder: &Path) -> Project {
     assert_eq!(names(folder), [PROJECT_FILE]);
     let opened = open_project(&project_file(folder)).unwrap();
-    assert_eq!(opened.project, Project::new());
+    assert_eq!(opened.project, expected_new_project());
+    opened.project
 }
 
 #[test]
@@ -39,12 +40,49 @@ fn the_names_are_fixed_and_the_importer_agrees() {
 fn a_missing_folder_is_created_and_an_empty_one_is_used() {
     let temp = Temp::new("create");
     let missing = temp.join("one/two/three");
-    assert_eq!(create_project(&missing).unwrap(), Project::new());
-    assert_new_project(&missing);
+    let created = create_project(&missing).unwrap();
+    assert_eq!(created, assert_new_project(&missing));
     let empty = temp.join("empty");
     fs::create_dir(&empty).unwrap();
     create_project(&empty).unwrap();
     assert_new_project(&empty);
+}
+
+#[test]
+fn a_new_project_is_two_milliseconds_on_demand_in_memory_and_on_disk() {
+    let temp = Temp::new("new-fades");
+    let folder = temp.join("song");
+    let created = create_project(&folder).unwrap();
+    let wanted = EdgeFades {
+        length_us: 2_000,
+        mode: EdgeFadeMode::OnDemand,
+    };
+    assert_eq!(created.edge_fades(), wanted);
+    assert_eq!(required_reader(&created), 7);
+    assert_eq!(assert_new_project(&folder), created);
+    let text = fs::read_to_string(project_file(&folder)).unwrap();
+    assert!(
+        text.contains("\"version\": 7,\n  \"min_reader\": 7,"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "\"edge_fades\": {\n    \"length_us\": 2000,\n    \"mode\": \"on_demand\"\n  }"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn two_new_projects_in_different_folders_are_the_same_bytes() {
+    let temp = Temp::new("same-bytes");
+    let (first, second) = (temp.join("first"), temp.join("deeper/second"));
+    create_project(&first).unwrap();
+    create_project(&second).unwrap();
+    assert_eq!(
+        fs::read(project_file(&first)).unwrap(),
+        fs::read(project_file(&second)).unwrap()
+    );
 }
 
 #[test]

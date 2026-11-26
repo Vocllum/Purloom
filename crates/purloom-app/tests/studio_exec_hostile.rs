@@ -4,7 +4,7 @@ mod studio_exec_support;
 use std::fs;
 use std::path::PathBuf;
 
-use lifecycle_support::{pcm16, Temp};
+use lifecycle_support::{expected_new_project, pcm16, Temp};
 use purloom_app::lifecycle::{project_file, Choice, Intent};
 use purloom_app::studio::{Jobs, Question, Request, Studio, StudioEvent};
 use purloom_app::{AppAction, Applied};
@@ -135,7 +135,7 @@ fn a_project_imports_its_own_media_and_opens_its_own_folder_again() {
     assert_eq!(rig.studio.question(), Some(Question::SaveChanges { then }));
     rig.studio.answer(Choice::Discard);
     rig.idle();
-    assert_eq!(rig.studio.project(), &Project::new());
+    assert_eq!(rig.studio.project(), &expected_new_project());
     assert!(!rig.studio.is_dirty() && rig.studio.statuses().is_empty());
     rig.studio.request(open);
     rig.idle();

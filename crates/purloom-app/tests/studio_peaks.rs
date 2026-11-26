@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use lifecycle_support::Temp;
+use lifecycle_support::{expected_new_project, Temp};
 use purloom_app::studio::{PlaybackFactory, Request, Studio, StudioEvent};
 use purloom_app::{open_workbench, open_workbench_for_snapshot, render_workbench, AppAction};
 use purloom_app::{PlaybackPort, PyramidRequest, PyramidState, PyramidWorker};
@@ -148,7 +148,7 @@ fn a_snapshot_workbench_has_every_waveform_ready_and_follows_a_replaced_document
     assert!(bench.view_state().fitted);
     let folder = temp.join("fresh");
     bench.request(Request::New { folder });
-    assert!(!bench.view_state().fitted && bench.project() == &Project::new());
+    assert!(!bench.view_state().fitted && bench.project() == &expected_new_project());
     assert!(assets.iter().all(|a| bench.waveform_state(*a).is_none()));
     render_workbench(&mut bench, 800, 400, 1.0);
     assert!(bench.view_state().fitted);
