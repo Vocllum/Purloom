@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const SUN_PATH_BYTES: usize = 104;
+#[cfg(target_os = "linux")]
+const SUN_PATH_BYTES: usize = 108;
 const BINDING: WindowBinding = WindowBinding {
     app_instance: 1,
     window: 2,
@@ -16,14 +20,18 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
+        Self::under(Path::new("/tmp"))
+    }
+
+    fn under(base: &Path) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos();
+            .as_nanos()
+            & 0xff_ffff;
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let directory =
-            Path::new("/tmp").join(format!("plb-{}-{nonce:x}-{serial:x}", std::process::id()));
+        let directory = base.join(format!("plb-{}-{nonce:x}-{serial:x}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&directory).unwrap();
         Self(directory)
     }
@@ -912,4 +920,50 @@ fn an_acl_grant_added_to_the_live_directory_revokes_the_listener() {
     );
     assert!(window.socket_path().is_none());
     assert!(!run.join(SOCKET_NAME).exists());
+}
+
+fn run_with_socket_path_of(root: &Path, bytes: usize) -> Option<PathBuf> {
+    let fixed = root.as_os_str().len() + "//".len() + SOCKET_NAME.len();
+    let name = bytes.checked_sub(fixed).filter(|name| *name > 0)?;
+    Some(root.join("r".repeat(name)))
+}
+
+fn assert_sun_path_budget(root: &Path) {
+    let mut window = WindowSocket::new(BINDING, Instant::now);
+    let Some(fits) = run_with_socket_path_of(root, SUN_PATH_BYTES - 1) else {
+        let run = root.join("r");
+        assert_eq!(
+            window.enable(&run).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(!run.exists());
+        return;
+    };
+    let too_long = run_with_socket_path_of(root, SUN_PATH_BYTES).unwrap();
+    assert_eq!(
+        window.enable(&too_long).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(!too_long.exists());
+
+    window.enable(&fits).unwrap();
+    let socket = window.socket_path().unwrap().to_owned();
+    assert_eq!(socket.as_os_str().len(), SUN_PATH_BYTES - 1);
+    assert_eq!(mode_of(&fits), 0o700);
+    assert_eq!(mode_of(&socket), 0o600);
+    UnixStream::connect(&socket).unwrap();
+    window.stop();
+    assert!(!fits.exists());
+}
+
+#[test]
+fn a_socket_path_at_the_sun_path_limit_binds_and_one_byte_more_is_refused() {
+    let root = Directory::new();
+    assert_sun_path_budget(&root.0);
+}
+
+#[test]
+fn the_sun_path_limit_holds_under_the_real_temporary_directory() {
+    let root = Directory::under(&std::env::temp_dir());
+    assert_sun_path_budget(&root.0);
 }
