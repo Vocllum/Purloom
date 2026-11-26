@@ -4,12 +4,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
-use purloom_gfx::Point;
+use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, SPACE_3, TEXT_13, TEXT_PRIMARY};
 use purloom_ui::{Button, Event, ImeEvent, Key, Modifiers, TextSystem, Ui};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceId, ElementState, Ime, Modifiers as WinitModifiers, MouseButton};
 use winit::event::{MouseScrollDelta, TouchPhase, WindowEvent};
-use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, NativeKeyCode};
+use winit::keyboard::{PhysicalKey, SmolStr};
 
 use super::{Geometry, Shell, WINDOW_HEIGHT, WINDOW_WIDTH};
 use crate::export::tests::Dir;
@@ -86,15 +88,59 @@ impl ShellFixture {
         assert_eq!(self.workbench().folder(), self.replacement.as_path());
     }
 
+    fn workbench_mut(&mut self) -> &mut Workbench {
+        let Content::Workbench(workbench) = &mut self.shell.content else {
+            panic!("expected the workbench");
+        };
+        workbench
+    }
+
     fn render(&mut self) {
         self.shell.pull_input();
-        self.shell
-            .render(&Geometry {
-                physical: PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT),
-                scale: 1.0,
-                logical: (WINDOW_WIDTH, WINDOW_HEIGHT),
-            })
-            .unwrap();
+        self.shell.render(&geometry()).unwrap();
+    }
+
+    fn draw(&mut self) -> Scene {
+        self.shell.pull_input();
+        self.shell.compose(&geometry())
+    }
+
+    fn click_settled(&mut self, at: Point) {
+        self.shell.translator.window_event(&moved(at));
+        self.render();
+        for state in [ElementState::Pressed, ElementState::Released] {
+            self.shell
+                .translator
+                .window_event(&mouse(state, MouseButton::Left));
+        }
+        self.render();
+        self.render();
+    }
+
+    fn open_browser(&mut self) -> Rect {
+        assert!(self.workbench_mut().run_menu_item("View", "Browser"));
+        self.render();
+        let browser = self.workbench().last_frame().unwrap().layout.browser;
+        assert!(browser.width > 2.0 * SPACE_3);
+        Rect::new(
+            browser.x + SPACE_3,
+            browser.y + 2.0 * SPACE_2 + TEXT_13.line_height,
+            browser.width - 2.0 * SPACE_3,
+            CONTROL_STANDARD,
+        )
+    }
+
+    fn query_matches(&self) -> Vec<&str> {
+        let entries = self.workbench().browser_entries();
+        entries.iter().map(|entry| entry.name.as_str()).collect()
+    }
+}
+
+fn geometry() -> Geometry {
+    Geometry {
+        physical: PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT),
+        scale: 1.0,
+        logical: (WINDOW_WIDTH, WINDOW_HEIGHT),
     }
 }
 
@@ -121,6 +167,36 @@ fn click(shell: &mut Shell, at: Point) {
     ] {
         shell.translator.window_event(&event);
     }
+}
+
+fn tap(shell: &mut Shell, logical: WinitKey, text: Option<&str>) {
+    let mut key = KeyInput {
+        unmodified: logical.clone(),
+        logical,
+        physical: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+        text: text.map(SmolStr::new),
+        pressed: true,
+        repeat: false,
+    };
+    shell.translator.key(&key, false);
+    key.pressed = false;
+    shell.translator.key(&key, false);
+}
+
+fn type_letters(shell: &mut Shell, letters: &str) {
+    for letter in letters.chars() {
+        let letter = letter.to_string();
+        let logical = WinitKey::Character(SmolStr::new(letter.as_str()));
+        tap(shell, logical, Some(letter.as_str()));
+    }
+}
+
+fn shows_preedit(scene: &Scene, query: Rect) -> bool {
+    scene.commands().iter().any(|command| {
+        matches!(command, Command::Rect { rect, color, .. }
+            if *color == TEXT_PRIMARY && rect.height == 1.0 && rect.width > 2.0
+                && query.contains(rect.center()))
+    })
 }
 
 fn queue_mixed_input(shell: &mut Shell) -> Vec<Event> {
@@ -309,4 +385,71 @@ fn close_that_completes_replacement_discards_both_shell_queues() {
         .chain([Event::PointerMoved(fresh)])
         .collect();
     assert_eq!(fixture.shell.events, expected);
+}
+
+#[test]
+fn replacement_clears_the_composition_of_a_field_that_keeps_focus() {
+    let cancels = [
+        (
+            "empty-preedit",
+            vec![
+                Ime::Preedit("stale".to_owned(), None),
+                Ime::Preedit(String::new(), None),
+                Ime::Commit("stale".to_owned()),
+            ],
+        ),
+        (
+            "disabled",
+            vec![Ime::Preedit("stale".to_owned(), None), Ime::Disabled],
+        ),
+    ];
+    for (tag, queued) in cancels {
+        let mut fixture = ShellFixture::new(&format!("preedit-{tag}"));
+        fixture.render();
+        let query = fixture.open_browser();
+        fixture.click_settled(query.center());
+        type_letters(&mut fixture.shell, "basicz");
+        fixture.render();
+        fixture.render();
+        assert!(fixture.query_matches().is_empty());
+        let field = fixture.shell.ui.ime_request().unwrap().field;
+        assert_eq!(fixture.shell.ui.focused(), Some(field));
+
+        fixture
+            .shell
+            .translator
+            .window_event(&WindowEvent::Ime(Ime::Preedit("old".to_owned(), None)));
+        assert!(shows_preedit(&fixture.draw(), query));
+
+        let generation = fixture.wait_for_open_completion();
+        for event in queued {
+            fixture
+                .shell
+                .translator
+                .window_event(&WindowEvent::Ime(event));
+        }
+        assert!(!fixture.shell.poll_content().exit);
+        fixture.assert_replaced(generation);
+
+        assert!(
+            !shows_preedit(&fixture.draw(), query),
+            "the composition of A is still drawn in B ({tag})"
+        );
+        assert_eq!(fixture.shell.ui.focused(), Some(field));
+        assert_eq!(fixture.shell.ui.ime_request().unwrap().field, field);
+        assert!(fixture.query_matches().is_empty());
+
+        tap(
+            &mut fixture.shell,
+            WinitKey::Named(NamedKey::Backspace),
+            None,
+        );
+        fixture.render();
+        fixture.render();
+        assert_eq!(
+            fixture.query_matches(),
+            ["Basic Synth"],
+            "Backspace did not edit the search text in B ({tag})"
+        );
+    }
 }
