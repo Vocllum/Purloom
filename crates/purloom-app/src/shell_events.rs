@@ -323,7 +323,7 @@ impl InputQueue {
         let backlog = matches!(self, Self::Backlog);
         let mut lost_file_drop = false;
         events.retain(|event| match event {
-            Event::Ime(ImeEvent::Preedit { text, .. }) => backlog && text.is_empty(),
+            Event::Ime(ImeEvent::Preedit { text, .. }) => text.is_empty(),
             Event::Text(_)
             | Event::Ime(ImeEvent::Commit(_))
             | Event::PointerPressed { .. }
@@ -338,12 +338,14 @@ impl InputQueue {
                 key, pressed: true, ..
             } => backlog && matches!(key, Key::Other(_)),
             Event::Key { pressed: false, .. }
-            | Event::Ime(ImeEvent::Enabled | ImeEvent::Disabled)
             | Event::PointerMoved(_)
             | Event::PointerReleased { .. }
             | Event::ButtonReleased { .. }
             | Event::FilesCancelled => backlog,
-            Event::Focus(_) | Event::ModifiersChanged(_) | Event::PointerLeft => true,
+            Event::Ime(ImeEvent::Enabled | ImeEvent::Disabled)
+            | Event::Focus(_)
+            | Event::ModifiersChanged(_)
+            | Event::PointerLeft => true,
         });
         lost_file_drop
     }

@@ -210,6 +210,17 @@ fn queue_mixed_input(shell: &mut Shell) -> Vec<Event> {
     ]
 }
 
+fn ime_state() -> [Event; 3] {
+    [
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit {
+            text: String::new(),
+            cursor: None,
+        }),
+        Event::Ime(ImeEvent::Disabled),
+    ]
+}
+
 #[test]
 fn replacement_cuts_the_shell_buffer_between_old_and_new_input() {
     let mut fixture = ShellFixture::new("mixed-input");
@@ -238,7 +249,8 @@ fn replacement_cuts_the_shell_buffer_between_old_and_new_input() {
         Event::PointerLeft,
         Event::ModifiersChanged(Modifiers::default()),
     ];
-    assert_eq!(fixture.shell.events, window_state);
+    let survivors: Vec<Event> = ime_state().into_iter().chain(window_state).collect();
+    assert_eq!(fixture.shell.events, survivors);
     assert_eq!(
         fixture.workbench().status_message().as_deref(),
         Some("The project changed, so the dropped file was not imported. Drop it again.")
@@ -246,7 +258,7 @@ fn replacement_cuts_the_shell_buffer_between_old_and_new_input() {
 
     let new = queue_mixed_input(&mut fixture.shell);
     assert!(!fixture.shell.poll_content().exit);
-    let expected: Vec<_> = window_state.into_iter().chain(new).collect();
+    let expected: Vec<_> = survivors.into_iter().chain(new).collect();
     assert_eq!(fixture.shell.events, expected);
 }
 
@@ -292,5 +304,9 @@ fn close_that_completes_replacement_discards_both_shell_queues() {
 
     fixture.shell.translator.window_event(&moved(fresh));
     fixture.shell.pull_input();
-    assert_eq!(fixture.shell.events, [Event::PointerMoved(fresh)]);
+    let expected: Vec<Event> = ime_state()
+        .into_iter()
+        .chain([Event::PointerMoved(fresh)])
+        .collect();
+    assert_eq!(fixture.shell.events, expected);
 }
