@@ -239,6 +239,13 @@ impl GraphState {
         self.landed = None;
     }
 
+    pub fn close_menus(&mut self, ui: &mut Ui) {
+        self.add = MenuState::default();
+        self.assets = MenuState::default();
+        ui.menu(ADD_MENU, &[], &mut self.add);
+        ui.menu(ASSET_MENU, &[], &mut self.assets);
+    }
+
     pub fn holding(&self) -> bool {
         self.grab.is_some() || self.grip.is_some() || self.amount_held
     }
