@@ -3,10 +3,11 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use purloom_core::{ClipId, TrackId};
-use purloom_gfx::Point;
-use purloom_ui::Key;
-use window_rig::{note, path_in, primary, read_wav, Window};
+use purloom_core::{save_to_string, ClipId, Note, Tick, TrackId};
+use purloom_gfx::{Command, Point, Rect};
+use purloom_ui::views::NotesTool;
+use purloom_ui::{Button, Event, Key, Modifiers};
+use window_rig::{note, path_in, primary, read_wav, shifted, Window, SIZE};
 
 const BAR: i64 = 3_840;
 
@@ -36,6 +37,62 @@ fn open_editor(window: &mut Window, clip: ClipId) {
     window.frame(&[]);
     assert_eq!(window.wb().detail(), Some(clip));
     assert!(window.wb().last_frame().unwrap().notes.is_some());
+}
+
+fn undo_len(window: &mut Window) -> usize {
+    window.wb().history().undo_len()
+}
+
+fn note_with_key(window: &mut Window, clip: ClipId, key: u8) -> Note {
+    *clip_of(window, clip)
+        .notes()
+        .iter()
+        .find(|note| note.key == key)
+        .expect("a note on the expected key")
+}
+
+fn tool_buttons(window: &mut Window) -> Vec<(Rect, bool)> {
+    window.now += 1.0 / 60.0;
+    let scene = window
+        .content
+        .frame(&mut window.ui, SIZE, window.scale, window.now, &[]);
+    let dock = window.layout().dock;
+    let mut buttons: Vec<_> = scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Gradient { rect, bottom, .. }
+                if rect.y == dock.y + 8.0
+                    && rect.height == 24.0
+                    && dock.contains(rect.center()) =>
+            {
+                Some((*rect, bottom.b > bottom.r))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buttons.len(), 5, "{buttons:?}");
+    buttons.truncate(3);
+    buttons
+}
+
+fn assert_tool(window: &mut Window, expected: NotesTool) {
+    let flags = tool_buttons(window).into_iter().map(|(_, active)| active);
+    let expected =
+        [NotesTool::Select, NotesTool::Draw, NotesTool::Erase].map(|tool| tool == expected);
+    assert_eq!(flags.collect::<Vec<_>>(), expected);
+}
+
+fn begin_drag(window: &mut Window, from: Point, to: Point) {
+    window.frame(&[
+        Event::PointerMoved(from),
+        Event::PointerPressed {
+            at: from,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerMoved(to),
+    ]);
+    assert!(window.ui.is_dragging());
 }
 
 #[test]
@@ -148,14 +205,16 @@ fn a_double_click_opens_the_note_editor_in_the_dock_and_the_close_button_closes_
 fn the_note_editor_writes_moves_resizes_and_deletes_notes_and_each_step_undoes() {
     let (mut window, _, clip) = phrase_window("editor-edit");
     open_editor(&mut window, clip);
+    assert_tool(&mut window, NotesTool::Draw);
     let step = window.notes_step();
     let created_at = window.notes_point(3_000, 62);
-    window.double_click(created_at);
+    window.click(created_at);
     let notes = clip_of(&mut window, clip).notes().to_vec();
     assert_eq!(notes.len(), 4, "{notes:?}");
     let made = *notes.iter().find(|n| n.key == 62).expect("the new note");
     assert_eq!(made.start.0 % step, 0);
     assert_eq!(made.length.0, step);
+    assert_eq!(made.velocity, 100);
     assert_eq!(window.wb().selected_notes(), vec![made.id]);
 
     let grab = window.notes_point(made.start.0 + made.length.0 / 2, 62);
@@ -213,7 +272,7 @@ fn notes_written_in_the_editor_sound_in_the_export() {
     window.frame(&[]);
     open_editor(&mut window, clip);
     let at = window.notes_point(480, 64);
-    window.double_click(at);
+    window.click(at);
     assert_eq!(clip_of(&mut window, clip).notes().len(), 1);
     window.audio_ready();
     assert_eq!(
@@ -230,17 +289,157 @@ fn notes_written_in_the_editor_sound_in_the_export() {
 }
 
 fn right_click(window: &mut Window, at: Point) {
-    window.frame(&[purloom_ui::Event::PointerMoved(at)]);
-    window.frame(&[purloom_ui::Event::ButtonPressed {
-        button: purloom_ui::Button::Secondary,
+    window.frame(&[Event::PointerMoved(at)]);
+    window.frame(&[Event::ButtonPressed {
+        button: Button::Secondary,
         at,
-        modifiers: purloom_ui::Modifiers::default(),
+        modifiers: Modifiers::default(),
     }]);
-    window.frame(&[purloom_ui::Event::ButtonReleased {
-        button: purloom_ui::Button::Secondary,
+    window.frame(&[Event::ButtonReleased {
+        button: Button::Secondary,
         at,
     }]);
     window.frame(&[]);
+}
+
+#[test]
+fn draw_snaps_a_rapid_double_tap_to_one_note_and_right_click_erases_it_in_one_step() {
+    let (mut window, _, clip) = phrase_window("draw-double-tap");
+    open_editor(&mut window, clip);
+    let existing = window.notes_point(100, 60);
+    window.click(existing);
+    let before = undo_len(&mut window);
+    let step = window.notes_step();
+    let snapped = (3_000 / step + 1) * step;
+    let at = window.notes_point(snapped - step / 4, 62);
+    window.double_click(at);
+    let made = note_with_key(&mut window, clip, 62);
+    assert_eq!(made.start, Tick(snapped));
+    assert_eq!(made.length, Tick(480));
+    assert_eq!(window.wb().selected_notes(), [made.id]);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 4);
+    assert_eq!(undo_len(&mut window), before + 1);
+
+    assert!(window.wb().undo().changed);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 3);
+    assert!(window.wb().redo().changed);
+    assert_eq!(note_with_key(&mut window, clip, 62), made);
+
+    let hit = window.notes_point(made.start.0 + made.length.0 / 2, made.key);
+    right_click(&mut window, hit);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 3);
+    assert!(window.wb().selected_notes().is_empty());
+    assert_eq!(undo_len(&mut window), before + 2);
+    assert!(window.wb().undo().changed);
+    assert_eq!(note_with_key(&mut window, clip, 62), made);
+}
+
+#[test]
+fn draw_uses_the_clicked_length_without_dirtying_the_project_or_persisting_the_preference() {
+    let (mut window, track) = synth_window("draw-length-session");
+    let clip = window.add_phrase(track, 0, 2 * BAR, vec![note(0, 713, 60)]);
+    window.key(Key::S, primary());
+    window.settle();
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let original = clip_of(&mut window, clip);
+    let saved = save_to_string(window.wb().project());
+    let at = window.notes_point(100, 60);
+    window.click(at);
+    assert_eq!(save_to_string(window.wb().project()), saved);
+    assert_eq!(undo_len(&mut window), before);
+    assert!(!window.wb().studio().is_dirty());
+
+    let close = window.layout().dock;
+    window.click(Point::new(close.right() - 24.0, close.y + 20.0));
+    open_editor(&mut window, clip);
+    let at = window.notes_point(2_400, 62);
+    window.click(at);
+    assert_eq!(note_with_key(&mut window, clip, 62).length, Tick(713));
+    assert!(window.wb().undo().changed);
+    assert_eq!(clip_of(&mut window, clip), original);
+    assert!(!window.wb().studio().is_dirty());
+
+    let mut reopened = Window::new("draw-length-reopened");
+    reopened.frame(&[Event::FilesDropped(vec![path_in(&window, "Clips")])]);
+    reopened.settle();
+    open_editor(&mut reopened, clip);
+    let at = reopened.notes_point(2_400, 62);
+    let step = reopened.notes_step();
+    reopened.click(at);
+    assert_eq!(note_with_key(&mut reopened, clip, 62).length, Tick(step));
+}
+
+#[test]
+fn draw_marquee_replaces_selection_with_primary_and_extends_it_with_shift() {
+    let (mut window, _, clip) = phrase_window("draw-marquee");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let existing = window.notes_point(100, 60);
+    window.click(existing);
+    let from = window.notes_point(800, 65);
+    let to = window.notes_point(1_600, 63);
+    window.drag_with(from, to, primary());
+    let second = note_with_key(&mut window, clip, 64).id;
+    assert_eq!(window.wb().selected_notes(), [second]);
+
+    let from = window.notes_point(1_750, 68);
+    let to = window.notes_point(2_450, 66);
+    window.drag_with(from, to, shifted());
+    let third = note_with_key(&mut window, clip, 67).id;
+    assert_eq!(window.wb().selected_notes(), [second, third]);
+    assert_eq!(undo_len(&mut window), before);
+}
+
+#[test]
+fn draw_shift_inverts_snapping_with_either_snap_setting() {
+    let (mut window, _, clip) = phrase_window("draw-invert-snap");
+    open_editor(&mut window, clip);
+    let step = window.notes_step();
+    let snapped = (3_000 / step + 1) * step;
+    let off_grid = snapped - step / 4;
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let at = window.notes_point(off_grid, 62);
+    window.click_with(at, shift);
+    assert_eq!(note_with_key(&mut window, clip, 62).start, Tick(off_grid));
+
+    assert!(window.wb().run_menu_item("View", "Snap to grid"));
+    let at = window.notes_point(off_grid, 63);
+    window.click(at);
+    assert_eq!(note_with_key(&mut window, clip, 63).start, Tick(off_grid));
+    let at = window.notes_point(off_grid, 64);
+    window.click_with(at, shift);
+    assert_eq!(note_with_key(&mut window, clip, 64).start, Tick(snapped));
+}
+
+#[test]
+fn draw_drag_commits_at_release_and_closing_the_dock_discards_a_held_note() {
+    let (mut window, _, clip) = phrase_window("draw-drag-close");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let from = window.notes_point(2_880, 61);
+    let to = window.notes_point(3_840, 62);
+    begin_drag(&mut window, from, to);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 3);
+    assert_eq!(undo_len(&mut window), before);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    assert_eq!(note_with_key(&mut window, clip, 62).start, Tick(3_840));
+    assert_eq!(undo_len(&mut window), before + 1);
+
+    let from = window.notes_point(4_800, 63);
+    let to = window.notes_point(5_760, 63);
+    begin_drag(&mut window, from, to);
+    let dock = window.layout().dock;
+    window.click(Point::new(dock.right() - 24.0, dock.y + 20.0));
+    assert_eq!(window.wb().detail(), None);
+    window.frame(&[Event::PointerReleased { at: to }]);
+    open_editor(&mut window, clip);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 4);
+    assert_eq!(undo_len(&mut window), before + 1);
 }
 
 fn synth_window(tag: &str) -> (Window, TrackId) {

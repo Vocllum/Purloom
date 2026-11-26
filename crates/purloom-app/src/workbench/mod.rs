@@ -33,15 +33,15 @@ use purloom_ui::timeline::position_text;
 use purloom_ui::views::{
     arrangement_layout, dock_body, header_name_rect, notes_layout, shell_layout_for,
     ArrangementAction, ArrangementOutput, AudioChip, AudioState, AutomationAction, AutomationView,
-    BrowserView, ConfirmButton, ConfirmView, ContextTarget, DetailTab, DeviceAction, DevicesView,
-    DockAction, DockBody, DockView, ExportAction, GraphView, LaneLook, LauncherAction,
+    BrowserView, ConfirmButton, ConfirmView, ContextTarget, ControlPhase, DetailTab, DeviceAction,
+    DevicesView, DockAction, DockBody, DockView, ExportAction, GraphView, LaneLook, LauncherAction,
     LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction, NotesView, PageView,
     PagesAction, PagesView, PanelGrid, RecordView, ShellAction, ShellLayout, ShellParts,
     ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripView, Tone,
     TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
-use purloom_ui::{ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, Ui, WidgetId};
+use purloom_ui::{Button, ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, Ui, WidgetId};
 
 pub use names::{asset_name, display_text, track_color, window_title};
 pub use state::ViewState;
@@ -973,9 +973,9 @@ impl Workbench {
             self.full = false;
             self.context = None;
             self.note_clips = note_clips::NoteClips::default();
-            self.note_editor = notes::NoteEditor::new();
+            self.note_editor.reset_project();
+            self.release_notes_capture();
             self.audio = audio::AudioEditor::new();
-            self.shell.notes = purloom_ui::views::NotesState::default();
             self.shell.audio = AudioState::default();
             self.feedback.meter.clear();
             self.input.clear();
@@ -1091,6 +1091,7 @@ impl Workbench {
         for action in &output.actions {
             self.arrange(*action, width);
         }
+        self.route_dock_focus(ui, events);
         self.route_keys(ui, events, width);
         self.pump();
         output
@@ -1322,10 +1323,21 @@ impl Workbench {
     }
 
     fn dock_is_notes(&self) -> bool {
-        self.tab == Some(Tab::Clip)
-            && self
-                .dock
-                .is_some_and(|id| self.studio.project().note_clip(id).is_some())
+        self.notes_clip().is_some()
+    }
+
+    fn notes_clip(&self) -> Option<ClipId> {
+        self.detail()
+            .filter(|id| self.studio.project().note_clip(*id).is_some())
+    }
+
+    fn release_notes_capture(&mut self) {
+        self.drop_capture = true;
+        self.focus_dock = false;
+        self.note_editor.cancel_gesture();
+        let scroll = self.shell.notes.scroll.offset;
+        self.shell.notes = purloom_ui::views::NotesState::default();
+        self.shell.notes.scroll.offset = scroll;
     }
 
     fn current_track(&self) -> Option<TrackId> {
@@ -1474,6 +1486,15 @@ impl Workbench {
     }
 
     fn notes_action(&mut self, action: NoteAction) {
+        match action {
+            NoteAction::Draw { phase, .. } | NoteAction::Erase { phase, .. }
+                if !self.focus_dock && phase != ControlPhase::Cancel =>
+            {
+                return;
+            }
+            NoteAction::DrawMarquee { .. } if !self.focus_dock => return,
+            _ => {}
+        }
         let env = self.note_env();
         let applied = self.note_editor.act(&mut self.studio, action, &env);
         self.touched += 1;
@@ -1845,16 +1866,35 @@ impl Workbench {
         layout.dock.contains(at) || (self.full && self.tab.is_some() && layout.page.contains(at))
     }
 
-    fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
+    fn route_dock_focus(&mut self, ui: &Ui, events: &[Event]) {
         if self.dialog() != Dialog::None || self.context.is_some() {
             return;
         }
         for event in events {
-            if let Event::PointerPressed { at, .. } = event {
-                if !ui.keeps_focus_at(*at) {
+            match event {
+                Event::PointerPressed { at, .. }
+                | Event::ButtonPressed {
+                    button: Button::Primary,
+                    at,
+                    ..
+                } if !ui.keeps_focus_at(*at) => {
                     self.focus_dock = self.in_dock(*at);
                 }
+                Event::ButtonPressed {
+                    button: Button::Secondary,
+                    at,
+                    ..
+                } if self.dock_is_notes() && self.in_dock(*at) && !ui.keeps_focus_at(*at) => {
+                    self.focus_dock = true;
+                }
+                _ => {}
             }
+        }
+    }
+
+    fn route_keys(&mut self, ui: &Ui, events: &[Event], width: f64) {
+        if self.dialog() != Dialog::None || self.context.is_some() {
+            return;
         }
         for (index, event) in events.iter().enumerate() {
             let blocked = !ui.keyboard_free_at(index);
@@ -1958,6 +1998,13 @@ impl Workbench {
                 project.clips().contains_key(id) || project.note_clip(*id).is_some()
             });
         if self.tab == Some(Tab::Clip) && dock_clip.is_none() {
+            if self
+                .last
+                .as_ref()
+                .is_some_and(|frame| frame.notes.is_some())
+            {
+                self.release_notes_capture();
+            }
             self.dock = None;
             self.tab = None;
             self.full = false;
@@ -1988,8 +2035,18 @@ impl Workbench {
         let output = self.paint(ui, area, dock_clip, open, width);
         let arrangement = output.arrangement.clone();
         let notes = output.notes.clone();
+        let shown_clip = dock_clip.filter(|_| notes.is_some());
+        self.route_dock_focus(ui, events);
         for action in output.actions {
+            if matches!(action, ShellAction::Dock(DockAction::Notes(_)))
+                && shown_clip != self.notes_clip()
+            {
+                continue;
+            }
             self.shell_action(action, width, layout);
+        }
+        if shown_clip.is_some() && shown_clip != self.notes_clip() {
+            self.release_notes_capture();
         }
         self.drops(events);
         self.overlay_pass(ui, layout, width);
@@ -2158,7 +2215,9 @@ impl Workbench {
                     playhead: data.playhead,
                     color: data.color,
                     hint: data.hint,
-                    tools: notes::view_tools(self.studio.editor().snap.enabled),
+                    tools: self
+                        .note_editor
+                        .view_tools(self.studio.editor().snap.enabled),
                 }),
                 height: DOCK_TALL,
                 expanded: full,

@@ -6,7 +6,7 @@ use purloom_core::{
 };
 use purloom_ui::timeline::{fit_scale, snap, GridMode, SnapSettings, Viewport, MAX_SCALE};
 use purloom_ui::views::{
-    ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotesTool, NotesTools,
+    ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotePlacement, NotesTool, NotesTools,
 };
 use purloom_ui::Modifiers;
 
@@ -25,14 +25,6 @@ pub(super) struct Env {
     pub grid: GridMode,
     pub mac: bool,
     pub width: f64,
-}
-
-pub(super) fn view_tools(snap_enabled: bool) -> NotesTools {
-    NotesTools {
-        tool: NotesTool::Select,
-        snap_enabled,
-        default_length: None,
-    }
 }
 
 fn whole(value: f64) -> i64 {
@@ -63,6 +55,8 @@ pub(super) fn has_instrument(project: &Project, track: TrackId) -> bool {
 
 #[derive(Clone, Debug)]
 enum Gesture {
+    Draw,
+    Erase(BTreeSet<NoteId>),
     Move {
         base: Vec<Note>,
         delta: i64,
@@ -84,6 +78,8 @@ enum Gesture {
 pub(super) struct NoteEditor {
     pub(super) selection: BTreeSet<NoteId>,
     pub(super) viewport: Viewport,
+    pub(super) tool: NotesTool,
+    default_length: Option<i64>,
     clip: Option<ClipId>,
     fitted: bool,
     center: Option<u8>,
@@ -164,11 +160,33 @@ impl NoteEditor {
                 left: 0.0,
                 scale: MAX_SCALE,
             },
+            tool: NotesTool::default(),
+            default_length: None,
             clip: None,
             fitted: false,
             center: None,
             gesture: None,
         }
+    }
+
+    pub(super) fn reset_project(&mut self) {
+        *self = Self {
+            tool: self.tool,
+            default_length: self.default_length,
+            ..Self::new()
+        };
+    }
+
+    pub(super) fn view_tools(&self, snap_enabled: bool) -> NotesTools {
+        NotesTools {
+            tool: self.tool,
+            snap_enabled,
+            default_length: self.default_length,
+        }
+    }
+
+    pub(super) fn cancel_gesture(&mut self) {
+        self.gesture = None;
     }
 
     pub(super) fn open(&mut self, project: &Project, clip: ClipId) {
@@ -263,7 +281,8 @@ impl NoteEditor {
             let selected = self.selection.contains(&note.id);
             let keeps = match (&self.gesture, selected) {
                 (Some(Gesture::Move { copy, .. }), true) => *copy,
-                (Some(_), true) => false,
+                (Some(Gesture::Resize { .. } | Gesture::Level { .. }), true) => false,
+                (Some(Gesture::Erase(ids)), _) => !ids.contains(&note.id),
                 _ => true,
             };
             if keeps {
@@ -286,7 +305,7 @@ impl NoteEditor {
                 anchor,
                 value,
             }) => Some((leveled(base, *anchor, *value), false)),
-            None => None,
+            Some(Gesture::Draw | Gesture::Erase(_)) | None => None,
         };
         if let Some((rows, ghost)) = preview {
             for (index, note) in rows.iter().enumerate() {
@@ -319,22 +338,24 @@ impl NoteEditor {
     }
 
     pub(super) fn act(&mut self, studio: &mut Studio, action: NoteAction, env: &Env) -> Applied {
-        let Some(id) = self.clip else {
+        let Some(clip) = self.clip(studio.project()) else {
             return Applied::default();
         };
-        if studio.project().note_clip(id).is_none() {
-            return Applied::default();
-        }
         match action {
             NoteAction::Tap { note, modifiers } => {
-                self.tap(note.map(NoteId), modifiers, env.mac);
+                let note = note.map(NoteId);
+                if let Some(hit) =
+                    note.and_then(|id| clip.notes().iter().find(|candidate| candidate.id == id))
+                {
+                    self.default_length = Some(hit.length.0);
+                }
+                self.tap(note, modifiers, env.mac);
                 Applied::default()
             }
             NoteAction::Create { tick, key } => self.create(studio, env, whole(tick), key),
-            NoteAction::Draw { .. }
-            | NoteAction::Erase { .. }
-            | NoteAction::DrawMarquee { .. }
-            | NoteAction::SetTool { .. } => Applied::default(),
+            NoteAction::Draw { phase, placement } => self.draw(studio, phase, placement),
+            NoteAction::Erase { phase, note } => self.erase(studio, phase, note.map(NoteId)),
+            NoteAction::SetTool { .. } => Applied::default(),
             NoteAction::Move {
                 note,
                 phase,
@@ -359,6 +380,21 @@ impl NoteEditor {
                 (NoteId(note), edge, phase),
                 (whole(tick), modifiers),
             ),
+            NoteAction::DrawMarquee {
+                tick_from,
+                tick_to,
+                key_from,
+                key_to,
+                additive,
+            } => {
+                self.marquee(
+                    studio.project(),
+                    (whole(tick_from), whole(tick_to)),
+                    (key_from, key_to),
+                    additive,
+                );
+                Applied::default()
+            }
             NoteAction::Marquee {
                 tick_from,
                 tick_to,
@@ -438,6 +474,103 @@ impl NoteEditor {
             velocity: DEFAULT_VELOCITY,
         }];
         self.commit(studio, Command::AddNotes { clip: id, notes }, 1)
+    }
+
+    fn draw(
+        &mut self,
+        studio: &mut Studio,
+        phase: ControlPhase,
+        placement: Option<NotePlacement>,
+    ) -> Applied {
+        match phase {
+            ControlPhase::Begin => self.gesture = Some(Gesture::Draw),
+            ControlPhase::Update => {}
+            ControlPhase::Cancel => {
+                if matches!(self.gesture, Some(Gesture::Draw)) {
+                    self.cancel_gesture();
+                }
+            }
+            ControlPhase::End if !matches!(self.gesture, Some(Gesture::Draw)) => {}
+            ControlPhase::Instant | ControlPhase::End => {
+                if phase == ControlPhase::End {
+                    self.cancel_gesture();
+                }
+                let Some(placement) = placement else {
+                    return failed(OUT_OF_CLIP);
+                };
+                let Some(clip) = self.clip(studio.project()) else {
+                    return Applied::default();
+                };
+                let start = placement.start - clip.start.0;
+                if !(0..clip.length.0).contains(&start) {
+                    return failed(OUT_OF_CLIP);
+                }
+                let notes = vec![NewNote {
+                    start: Tick(start),
+                    length: Tick(placement.length.clamp(1, clip.length.0 - start)),
+                    key: placement.key,
+                    velocity: placement.velocity,
+                }];
+                return self.commit(
+                    studio,
+                    Command::AddNotes {
+                        clip: clip.id,
+                        notes,
+                    },
+                    1,
+                );
+            }
+        }
+        Applied::default()
+    }
+
+    fn erase(&mut self, studio: &mut Studio, phase: ControlPhase, note: Option<NoteId>) -> Applied {
+        let ids = match phase {
+            ControlPhase::Instant => note.into_iter().collect(),
+            ControlPhase::Begin => {
+                self.gesture = Some(Gesture::Erase(note.into_iter().collect()));
+                return Applied::default();
+            }
+            ControlPhase::Update => {
+                if let Some(Gesture::Erase(ids)) = &mut self.gesture {
+                    ids.extend(note);
+                }
+                return Applied::default();
+            }
+            ControlPhase::Cancel => {
+                if matches!(self.gesture, Some(Gesture::Erase(_))) {
+                    self.cancel_gesture();
+                }
+                return Applied::default();
+            }
+            ControlPhase::End => {
+                let Some(Gesture::Erase(mut ids)) = self.gesture.take() else {
+                    return Applied::default();
+                };
+                ids.extend(note);
+                ids
+            }
+        };
+        let Some(clip) = self.clip(studio.project()) else {
+            return Applied::default();
+        };
+        let present: Vec<_> = clip
+            .notes()
+            .iter()
+            .map(|note| note.id)
+            .filter(|id| ids.contains(id))
+            .collect();
+        if present.is_empty() {
+            return Applied::default();
+        }
+        let applied = studio.commit(Command::RemoveNotes {
+            clip: clip.id,
+            ids: present,
+        });
+        if applied.changed {
+            self.selection.retain(|id| !ids.contains(id));
+        }
+        applied
     }
 
     fn drag_move(
@@ -606,11 +739,19 @@ impl NoteEditor {
                 if delta == 0 {
                     return Applied::default();
                 }
-                let command = Command::EditNotes {
+                let notes = resized(&base, edge, delta);
+                let length = notes
+                    .iter()
+                    .find(|note| note.id == anchor)
+                    .map(|note| note.length.0);
+                let applied = studio.commit(Command::EditNotes {
                     clip: clip_id,
-                    notes: resized(&base, edge, delta),
-                };
-                studio.commit(command)
+                    notes,
+                });
+                if applied.changed {
+                    self.default_length = length.or(self.default_length);
+                }
+                applied
             }
         }
     }
