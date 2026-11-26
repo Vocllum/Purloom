@@ -26,19 +26,42 @@ pub fn solid(scene: &Scene, color: Color) -> Vec<Rect> {
 }
 
 fn masks(scene: &Scene, color: Color) -> Vec<(i32, i32, &Mask)> {
-    scene
-        .commands()
-        .iter()
-        .filter_map(|command| match command {
+    let window = Rect::new(0.0, 0.0, scene.width() as f32, scene.height() as f32);
+    let scale = scene.scale();
+    let mut clips = Vec::new();
+    let mut masks = Vec::new();
+    for command in scene.commands() {
+        let clip = clips.last().copied().unwrap_or(window);
+        match command {
+            Command::PushClip(rect) => clips.push(clip.intersect(Rect::new(
+                rect.x * scale,
+                rect.y * scale,
+                rect.width * scale,
+                rect.height * scale,
+            ))),
+            Command::PopClip => {
+                clips.pop();
+            }
             Command::Mask {
                 x,
                 y,
                 mask,
                 color: ink,
-            } if *ink == color => Some((*x, *y, mask.as_ref())),
-            _ => None,
-        })
-        .collect()
+            } if *ink == color => {
+                let visible = clip.intersect(Rect::new(
+                    *x as f32,
+                    *y as f32,
+                    mask.width() as f32,
+                    mask.height() as f32,
+                ));
+                if visible.width > 0.0 && visible.height > 0.0 {
+                    masks.push((*x, *y, mask.as_ref()));
+                }
+            }
+            _ => {}
+        }
+    }
+    masks
 }
 
 pub fn text_at(
@@ -49,7 +72,8 @@ pub fn text_at(
     color: Color,
     wrap: Option<f32>,
 ) -> Option<Point> {
-    let mut expected = Scene::new(640, 400, SHELL_BASE);
+    let scale = scene.scale();
+    let mut expected = Scene::with_scale(scene.width(), scene.height(), scale, SHELL_BASE);
     let layout = fonts.layout(text, style, wrap);
     fonts.draw(&mut expected, &layout, Point::new(0.0, 0.0), color);
     let wanted = masks(&expected, color);
@@ -61,6 +85,9 @@ pub fn text_at(
             .iter()
             .zip(&wanted)
             .all(|(&(ax, ay, a), &(bx, by, b))| (ax - x, ay - y, a) == (bx - left, by - top, b))
-            .then_some(Point::new((x - left) as f32, (y - top) as f32))
+            .then_some(Point::new(
+                (x - left) as f32 / scale,
+                (y - top) as f32 / scale,
+            ))
     })
 }

@@ -5,7 +5,8 @@ use ask_rig::{solid, tap, text_at};
 use chrome_rig::{press, Rig};
 use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::theme::{
-    BORDER_STRONG, SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_MUTED, TEXT_SECONDARY,
+    BORDER_STRONG, SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
     ArrangementState, BrowserAction, BrowserAsk, BrowserRow, BrowserView, CommandBarState,
@@ -190,6 +191,15 @@ fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_widt
     assert!(text_at(
         &empty,
         &mut fonts,
+        "Ask",
+        TEXT_12.medium(),
+        TEXT_DISABLED,
+        None
+    )
+    .is_some_and(|point| ASK_BUTTON.contains(point)));
+    assert!(text_at(
+        &empty,
+        &mut fonts,
         "Search, or ask Assistant…",
         TEXT_12,
         TEXT_MUTED,
@@ -241,6 +251,21 @@ fn ask_uses_a_fixed_browser_slot_while_the_legacy_search_still_uses_all_the_widt
         None
     )
     .is_none());
+
+    browser.rows.push(audio("Warm Reverb.wav", false));
+    let (_, found) = browser.draw(&[]);
+    assert!(text_at(
+        &found,
+        &mut fonts,
+        "Warm Reverb.wav",
+        TEXT_13,
+        TEXT_PRIMARY,
+        None
+    )
+    .is_some());
+    for empty_copy in ["Nothing matches", "No matches. Tab to ask Assistant."] {
+        assert!(text_at(&found, &mut fonts, empty_copy, TEXT_12, TEXT_MUTED, None).is_none());
+    }
 }
 
 #[test]
@@ -269,10 +294,35 @@ fn browser_click_and_tab_capture_the_query_and_keep_the_caret() {
         cursor: None,
     })]);
     assert!(browser.draw(&[press(Key::Tab)]).0 .0.is_empty());
+    browser.draw(&[Event::Ime(ImeEvent::Disabled)]);
+    assert!(browser.state.browser.query.edit.preedit().is_none());
+    assert_eq!(browser.rig.ui.focused(), focus);
+    assert_eq!(browser.draw(&[press(Key::Tab)]).0 .0, expected);
     browser.state.browser.ask = Some(BrowserAsk::NoProject);
     browser.draw(&[]);
     assert!(browser.draw(&[press(Key::Tab)]).0 .0.is_empty());
     assert!(!browser.rig.ui.keeps_focus_at(ASK_BUTTON.center()));
+}
+
+#[test]
+fn an_available_ask_uses_the_raised_button_style() {
+    let mut browser = Browser::new(Some(BrowserAsk::Available));
+    browser.state.browser.query = TextField::new("reverb");
+    let (_, scene) = browser.draw(&[]);
+    assert!(scene.commands().iter().any(|command| {
+        matches!(command, Command::Gradient { rect, .. } if *rect == ASK_BUTTON)
+    }));
+    assert!(!solid(&scene, SURFACE_PANEL).contains(&ASK_BUTTON));
+    let mut fonts = TextSystem::bundled();
+    assert!(text_at(
+        &scene,
+        &mut fonts,
+        "Ask",
+        TEXT_12.medium(),
+        TEXT_PRIMARY,
+        None
+    )
+    .is_some_and(|point| ASK_BUTTON.contains(point)));
 }
 
 #[test]

@@ -5,8 +5,8 @@ use ask_rig::{solid, tap, text_at};
 use chrome_rig::{press, Rig};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{
-    ACCENT_SELECTION, MODAL_SCRIM, SURFACE_ACTIVE, SURFACE_RAISED, TEXT_10, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_SELECTION, MODAL_SCRIM, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED, TEXT_10, TEXT_11,
+    TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
@@ -82,6 +82,16 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
         None
     )
     .is_none());
+    let footer = text_at(
+        &empty,
+        &mut fonts,
+        "↑↓ choose     Enter run     Tab ask     Esc close",
+        TEXT_11,
+        TEXT_MUTED,
+        None,
+    )
+    .expect("the empty command bar still explains Tab");
+    assert!((318.0..370.0).contains(&footer.y));
 
     let (typed, scene) = rig.frame(&[Event::Text("warm reverb".to_owned())], |ui| {
         ui.command_bar(TRANSPORT_BOTTOM, list, &mut state)
@@ -111,10 +121,20 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
                 None,
             )
             .unwrap()
-            .y
         })
         .collect();
-    assert!(caps.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(caps.windows(2).all(|pair| pair[0].y < pair[1].y));
+    let cap_faces: Vec<_> = solid(&scene, SHELL_INSET)
+        .into_iter()
+        .filter(|rect| rect.height == 16.0 && rect.right() == 608.0)
+        .collect();
+    assert_eq!(cap_faces.len(), caps.len());
+    for (face, label) in cap_faces.into_iter().zip(&caps) {
+        assert!(
+            face.contains(*label),
+            "the shortcut label sits on its keycap"
+        );
+    }
     for (index, label) in labels[..5].iter().enumerate() {
         let ink = if [1, 2].contains(&index) {
             TEXT_DISABLED
@@ -136,7 +156,7 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
         None,
     )
     .unwrap();
-    assert!(ask.y > caps[4]);
+    assert!(ask.y > caps[4].y);
     for reason in [
         "Open a project first.",
         "Not available right now.",
@@ -263,6 +283,38 @@ fn ask_draws_its_send_preview_and_leaves_both_buttons_disabled() {
         });
         assert!(text_at(&offline, &mut fonts, copy, TEXT_12, TEXT_MUTED, None).is_some());
     }
+}
+
+#[test]
+fn the_read_only_question_shows_three_lines_and_clips_the_fourth() {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    let mut fonts = TextSystem::bundled();
+    let lines = [
+        "First question line",
+        "Second question line",
+        "Third question line",
+        "Fourth question line",
+    ];
+    let question = lines.join("\n");
+    let view = ask(
+        AskQuestion::Browser(&question),
+        AskUnavailable::NotConfigured,
+    );
+    let (_, scene) = rig.frame(&[], |ui| ui.command_bar(TRANSPORT_BOTTOM, view, &mut state));
+    assert_eq!(
+        fonts.layout(&question, TEXT_11, Some(568.0)).line_count(),
+        4
+    );
+    let visible = lines[..3]
+        .iter()
+        .map(|line| {
+            text_at(&scene, &mut fonts, line, TEXT_11, TEXT_PRIMARY, None)
+                .unwrap_or_else(|| panic!("{line} should be visible"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(visible[2].y - visible[0].y, 2.0 * TEXT_11.line_height);
+    assert!(text_at(&scene, &mut fonts, lines[3], TEXT_11, TEXT_PRIMARY, None).is_none());
 }
 
 #[test]

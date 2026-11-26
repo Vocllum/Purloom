@@ -4,9 +4,9 @@ use super::{meter_fraction, raised, snapped, Align, Response, METER_CEILING_DB};
 use crate::layout::{inset, row, tidy, Size};
 use crate::theme::{
     ACCENT_PLAYHEAD, ACCENT_PRIMARY, ACCENT_RECORD, ACCENT_RUN, ACCENT_SELECTION, BORDER_SUBTLE,
-    HIGHLIGHT, RADIUS_CONTROL, RADIUS_MARK, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SURFACE_ACTIVE,
-    SURFACE_HOVER, SURFACE_PANEL, TEXT_12, TEXT_DISABLED, TEXT_ON_PRIMARY, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    HIGHLIGHT, RADIUS_CONTROL, RADIUS_MARK, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SPACE_2,
+    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_12, TEXT_DISABLED, TEXT_ON_PRIMARY,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::{TextStyle, Ui, WidgetId};
 
@@ -30,6 +30,18 @@ impl Ui {
         kind: ButtonKind,
         enabled: bool,
     ) -> Response {
+        self.action_button_with_padding(id, rect, label, kind, enabled, 10.0)
+    }
+
+    fn action_button_with_padding(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        label: &str,
+        kind: ButtonKind,
+        enabled: bool,
+        padding: f32,
+    ) -> Response {
         let rect = tidy(rect);
         if !enabled || kind == ButtonKind::Muted {
             let shape = snapped(rect);
@@ -46,7 +58,7 @@ impl Ui {
                 color: BORDER_SUBTLE,
             });
             self.label(
-                inset(shape, 10.0, 0.0),
+                inset(shape, padding, 0.0),
                 label,
                 TEXT_12.medium(),
                 TEXT_DISABLED,
@@ -89,7 +101,7 @@ impl Ui {
         raised(self.scene(), shape, top, bottom);
         let content = Rect::new(shape.x, shape.y + press.round(), shape.width, shape.height);
         self.label(
-            inset(content, 10.0, 0.0),
+            inset(content, padding, 0.0),
             label,
             TEXT_12.medium(),
             ink,
@@ -109,7 +121,7 @@ impl Ui {
         if enabled {
             self.keep_focus(id);
         }
-        self.action_button(id, rect, label, kind, enabled)
+        self.action_button_with_padding(id, rect, label, kind, enabled, SPACE_2)
     }
 
     pub fn segmented(

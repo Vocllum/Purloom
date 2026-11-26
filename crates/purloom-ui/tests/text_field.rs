@@ -174,6 +174,24 @@ fn tab_is_reported_only_for_a_focused_unmodified_press_outside_preedit() {
 }
 
 #[test]
+fn a_tab_in_the_click_frame_belongs_to_the_field_only_after_it_gains_focus() {
+    let tab = keys("Tab").pop().unwrap();
+    let click = [press(LEFT, ""), release(LEFT)];
+
+    let mut before = Rig::new("query");
+    before.ui.focus(OTHER);
+    let input = [std::slice::from_ref(&tab), &click].concat();
+    let response = before.frame(&input);
+    assert!(response.focused && !response.tab);
+
+    let mut after = Rig::new("query");
+    after.ui.focus(OTHER);
+    let input = [click.as_slice(), std::slice::from_ref(&tab)].concat();
+    let response = after.frame(&input);
+    assert!(response.focused && response.tab);
+}
+
+#[test]
 fn a_press_focuses_the_field_and_places_extends_and_drags_the_caret() {
     let word = "hello world";
     let x = |index| LEFT + offset(word, index);
