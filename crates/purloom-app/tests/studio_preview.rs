@@ -477,6 +477,47 @@ fn a_stream_starts_before_the_end_of_the_file_and_stop_releases_the_reader() {
 }
 
 #[test]
+fn stopping_a_stream_whose_ring_is_nearly_drained_still_fades_over_the_whole_ramp() {
+    let (hold, configure) = holding();
+    let mut session = stream_song(
+        "preview-stream-drained-stop",
+        &[("long.wav", 144_000)],
+        configure,
+    );
+    let long = asset(&session, "long.wav");
+    let pcm = decoded(&session, long);
+    hold.arm();
+    play(&mut session, long);
+    let device = session.device();
+    assert!(!silent(&device.render(12_000)));
+
+    session.studio.stop_preview();
+    let fade = device.render(2_000);
+    let inverse = 1.0_f32 / RAMP as f32;
+    for frame in 0..RAMP {
+        let source = if frame < 288 { 12_000 + frame } else { 12_287 };
+        let gain = if frame == 0 {
+            1.0
+        } else {
+            (RAMP - frame) as f32 * inverse
+        };
+        let expected = pcm.samples[source] * gain;
+        assert_eq!(
+            fade[2 * frame].to_bits(),
+            expected.to_bits(),
+            "left {frame}"
+        );
+        assert_eq!(
+            fade[2 * frame + 1].to_bits(),
+            expected.to_bits(),
+            "right {frame}"
+        );
+    }
+    assert!(silent(&fade[2 * RAMP..]));
+    hold.release();
+}
+
+#[test]
 fn moving_the_playing_file_releases_the_stream_and_reports_it_missing() {
     let mut session = stream_song("preview-stream-missing", &[("long.wav", 144_000)], |_| {});
     let long = asset(&session, "long.wav");
