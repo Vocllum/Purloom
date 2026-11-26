@@ -182,6 +182,9 @@ impl Content {
                 }
             }
             frame = Some(self.paint_frame(ui, area, size, now, chunk, &mut input));
+            if let Self::Workbench(workbench) = self {
+                paired_text = workbench.take_command_bar_text_pair();
+            }
         }
         if paired_text {
             if let Self::Workbench(workbench) = self {

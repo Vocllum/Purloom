@@ -1902,6 +1902,12 @@ impl Workbench {
                 let usable = self.studio.is_open() || action.works_without_project();
                 if usable {
                     self.run(action, width);
+                    if action == AppAction::OpenCommandBar
+                        && self.command_bar.is_open()
+                        && opening_key_can_type(event)
+                    {
+                        self.command_bar.pair_text();
+                    }
                 }
             }
         }

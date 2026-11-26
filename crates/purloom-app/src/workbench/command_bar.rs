@@ -33,6 +33,7 @@ pub(super) struct CommandBar {
     entering: bool,
     last_reserved: bool,
     reserved: bool,
+    text_pair: bool,
     restore: Option<WidgetId>,
     selected: usize,
     first: usize,
@@ -45,7 +46,16 @@ impl CommandBar {
     }
 
     pub(super) fn begin_frame(&mut self) -> bool {
+        self.text_pair = false;
         std::mem::take(&mut self.reserved)
+    }
+
+    pub(super) fn pair_text(&mut self) {
+        self.text_pair = true;
+    }
+
+    fn take_text_pair(&mut self) -> bool {
+        std::mem::take(&mut self.text_pair)
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -182,6 +192,10 @@ impl Workbench {
             self.command_bar.widgets.previous_focus = focus;
             self.touched += 1;
         }
+    }
+
+    pub(crate) fn take_command_bar_text_pair(&mut self) -> bool {
+        self.command_bar.take_text_pair()
     }
 
     pub(crate) fn consume_command_bar_text(&mut self) {

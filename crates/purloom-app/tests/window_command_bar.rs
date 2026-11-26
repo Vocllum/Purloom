@@ -273,6 +273,42 @@ fn the_opening_batch_keeps_old_ime_and_pointer_events_out_of_both_layers() {
     assert_eq!(window.ui.focused(), Some(field));
 }
 
+fn boundary_keys(count: usize) -> Vec<Event> {
+    vec![key(Key::Other(0), Modifiers::default()); count]
+}
+
+#[test]
+fn a_dialog_closed_by_the_batch_that_opens_the_bar_leaves_the_query_empty() {
+    let mut window = Window::new("command-bar-dialog-text");
+    window.wb().set_keymap(
+        Keymap::new(vec![(
+            AppAction::OpenCommandBar,
+            vec!["K".parse().unwrap()],
+        )])
+        .unwrap(),
+    );
+    let outside = Point::new(20.0, SIZE.1 as f32 - 20.0);
+    for before in [0, 15] {
+        window.key(Key::N, primary());
+        assert_eq!(window.wb().dialog(), Dialog::Chooser);
+        let mut events = boundary_keys(before);
+        events.extend([
+            Event::PointerPressed {
+                at: outside,
+                modifiers: Modifiers::default(),
+            },
+            key(Key::K, Modifiers::default()),
+            Event::Text("k".to_owned()),
+        ]);
+        let _ = draw(&mut window, &events);
+        let scene = draw(&mut window, &[]);
+        assert_eq!(window.wb().dialog(), Dialog::None);
+        assert_eq!(window.ui.focused(), Some(QUERY));
+        label(&scene, "Search, or ask Assistant…", TEXT_13, TEXT_MUTED);
+        window.plain(Key::Escape);
+    }
+}
+
 #[test]
 fn a_conflicting_shortcuts_file_keeps_the_users_chord_and_shows_one_notice() {
     let mut window = Window::new("command-bar-conflict");
