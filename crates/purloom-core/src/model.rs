@@ -850,6 +850,11 @@ impl Project {
         Ok(std::mem::replace(&mut self.loop_range, range))
     }
 
+    pub(crate) fn set_edge_fades(&mut self, fades: EdgeFades) -> Result<EdgeFades> {
+        crate::validate::validate_edge_fades(fades)?;
+        Ok(std::mem::replace(&mut self.edge_fades, fades))
+    }
+
     pub(crate) fn add_device(
         &mut self,
         track: TrackId,

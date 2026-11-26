@@ -577,7 +577,8 @@ impl Model {
                 }
             }
             Command::Batch(_) => unreachable!("batches are expanded before steps are derived"),
-            Command::CopyToLauncher { .. }
+            Command::SetEdgeFades(_)
+            | Command::CopyToLauncher { .. }
             | Command::CopyToArranger { .. }
             | Command::ClearLauncherSlot { .. }
             | Command::SetDeviceAsset { .. }
@@ -1183,7 +1184,8 @@ impl Model {
                     self.apply_in_place(command)?;
                 }
             }
-            Command::CopyToLauncher { .. }
+            Command::SetEdgeFades(_)
+            | Command::CopyToLauncher { .. }
             | Command::CopyToArranger { .. }
             | Command::ClearLauncherSlot { .. }
             | Command::SetDeviceAsset { .. }

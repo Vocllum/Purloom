@@ -94,7 +94,8 @@ pub fn command_kind(command: &Command) -> usize {
         Command::SetDeviceParam { .. } => 17,
         Command::Batch(_) => 18,
         Command::SetLoopRange(_) => 19,
-        Command::CopyToLauncher { .. }
+        Command::SetEdgeFades(_)
+        | Command::CopyToLauncher { .. }
         | Command::CopyToArranger { .. }
         | Command::ClearLauncherSlot { .. }
         | Command::SetDeviceAsset { .. }

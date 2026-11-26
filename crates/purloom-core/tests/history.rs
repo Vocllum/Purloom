@@ -12,7 +12,8 @@ use gen::{command_kind, fixture, random_command, SplitMix64, KINDS_THAT_CANNOT_F
 use naive::Model;
 use oracle::Oracle;
 use purloom_core::{
-    save_to_string, ClipId, Command, Error, History, LoopRange, Project, Tick, TrackId,
+    required_reader, save_to_string, ClipId, Command, EdgeFadeMode, EdgeFades, Error, History,
+    InvariantViolation, LoopRange, Project, Tick, TrackId,
 };
 use serde_json::Value;
 
@@ -39,6 +40,48 @@ fn range(start: i64, end: i64) -> Option<LoopRange> {
         start: Tick(start),
         end: Tick(end),
     })
+}
+
+#[test]
+fn edge_fades_are_one_history_step_and_invalid_lengths_leave_history_unchanged() {
+    let mut project = Project::new();
+    let mut history = History::new();
+    let original = save_to_string(&project);
+    let before = project.snapshot();
+    let fades = EdgeFades {
+        length_us: 50_000,
+        mode: EdgeFadeMode::OnDemand,
+    };
+    let invalid = Command::SetEdgeFades(EdgeFades {
+        length_us: 50_001,
+        ..fades
+    });
+    let batch = Command::Batch(vec![Command::SetEdgeFades(fades), invalid]);
+    assert!(matches!(
+        history.do_(&mut project, batch),
+        Err(Error::InvariantViolation(
+            InvariantViolation::EdgeFadeLength
+        ))
+    ));
+    assert_eq!(project, before);
+    assert_eq!((history.undo_len(), history.is_dirty()), (0, false));
+
+    history
+        .do_(&mut project, Command::SetEdgeFades(fades))
+        .unwrap();
+    assert_eq!(project.edge_fades(), fades);
+    assert_eq!(required_reader(&project), 7);
+    assert_eq!((history.undo_len(), history.is_dirty()), (1, true));
+    let changed = save_to_string(&project);
+
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project, before);
+    assert_eq!(save_to_string(&project), original);
+    assert!(!history.is_dirty());
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project.edge_fades(), fades);
+    assert_eq!(save_to_string(&project), changed);
+    assert!(history.is_dirty());
 }
 
 #[test]

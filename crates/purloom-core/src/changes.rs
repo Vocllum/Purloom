@@ -109,7 +109,10 @@ impl Edit {
             | Self::RemoveTrack { .. }
             | Self::RestoreAsset { .. }
             | Self::RemoveAsset { .. } => out.global = true,
-            Self::MoveTrack { .. } | Self::SetTempoMap { .. } | Self::SetMeterMap { .. } => {
+            Self::MoveTrack { .. }
+            | Self::SetTempoMap { .. }
+            | Self::SetMeterMap { .. }
+            | Self::SetEdgeFades(_) => {
                 out.global |= self != before;
             }
             Self::RenameTrack { .. } | Self::SetNodePosition { .. } => {
@@ -285,6 +288,7 @@ impl Edit {
             | Self::SetTempoMap { .. }
             | Self::SetMeterMap { .. }
             | Self::SetLoopRange(_)
+            | Self::SetEdgeFades(_)
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
