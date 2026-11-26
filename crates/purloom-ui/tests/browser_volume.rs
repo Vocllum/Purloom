@@ -903,6 +903,25 @@ fn a_hidden_row_registers_nothing_and_a_shown_row_registers_the_speaker_and_the_
 }
 
 #[test]
+fn the_volume_row_stays_visible_during_preview_and_when_no_rows_match() {
+    let slider = cells()[1];
+    let mut window = Window::new(level(-12.0), 1);
+    let initial_thumb = thumb(&window.draw(&[]).1);
+    for mark in [PreviewMark::Loading, PreviewMark::Playing] {
+        window.rows[0].preview.as_mut().unwrap().mark = mark;
+        let (_, scene) = window.draw(&[]);
+        assert_eq!(thumb(&scene), initial_thumb);
+        assert_eq!(list_background(&scene).height, 87.0);
+    }
+
+    window.rows.clear();
+    let (_, scene) = window.draw(&[]);
+    assert_eq!(thumb(&scene), initial_thumb);
+    assert_eq!(list_background(&scene).height, 87.0);
+    assert!(window.rig.ui.keeps_focus_at(slider.center()));
+}
+
+#[test]
 fn the_row_survives_levels_that_are_not_numbers_or_out_of_range() {
     let [speaker, slider, _] = cells();
     let start = slider.center();
