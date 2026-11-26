@@ -14,6 +14,7 @@ use winit::window::{Window, WindowId};
 
 use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
+use crate::lifecycle::Generation;
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
 use crate::shell_events::{KeyInput, Translator};
 use crate::studio::{Polled, Services};
@@ -140,11 +141,35 @@ impl Shell {
 
     fn poll_content(&mut self) -> Polled {
         self.pull_input();
-        self.content.poll(self.started.elapsed().as_secs_f64())
+        let generation = self.project_generation();
+        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        self.discard_replaced_input(generation);
+        polled
     }
 
     fn close_content(&mut self) -> bool {
-        self.content.close_requested()
+        let generation = self.project_generation();
+        let exit = self.content.close_requested();
+        self.discard_replaced_input(generation);
+        exit
+    }
+
+    fn project_generation(&self) -> Option<Generation> {
+        match &self.content {
+            Content::Workbench(workbench) => Some(workbench.studio().generation()),
+            Content::DeviceChain(_) => None,
+        }
+    }
+
+    fn discard_replaced_input(&mut self, previous: Option<Generation>) {
+        if self.project_generation() == previous {
+            return;
+        }
+        self.pull_input();
+        if let Content::Workbench(workbench) = &mut self.content {
+            workbench.discard_shell_input(&mut self.events);
+        }
+        self.dirty = true;
     }
 
     fn wants_frame(&self) -> bool {
@@ -365,3 +390,7 @@ pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, Shell
     event_loop.run_app(&mut shell).map_err(failure)?;
     shell.error.map_or(Ok(shell.drawn), Err)
 }
+
+#[cfg(test)]
+#[path = "../tests/shell_input_buffer/mod.rs"]
+mod tests;

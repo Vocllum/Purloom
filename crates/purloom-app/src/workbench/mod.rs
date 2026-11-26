@@ -939,25 +939,8 @@ impl Workbench {
         if seen.0 != self.seen.0 {
             self.drop_capture = true;
             self.hovering = 0;
-            let mut dropped_files = 0;
-            self.backlog.retain(|event| match event {
-                Event::Ime(purloom_ui::ImeEvent::Preedit { text, .. }) => text.is_empty(),
-                Event::Text(_)
-                | Event::Ime(purloom_ui::ImeEvent::Commit(_))
-                | Event::PointerPressed { .. }
-                | Event::ButtonPressed { .. }
-                | Event::FilesHovered(_)
-                | Event::Wheel { .. } => false,
-                Event::FilesDropped(files) => {
-                    dropped_files += files.len();
-                    false
-                }
-                Event::Key {
-                    key, pressed: true, ..
-                } => matches!(key, purloom_ui::Key::Other(_)),
-                _ => true,
-            });
-            self.lost_file_drop |= dropped_files > 0;
+            self.lost_file_drop |= crate::shell_events::InputQueue::Backlog
+                .retain_after_replacement(&mut self.backlog);
             self.view = ViewState::default();
             self.cache.clear();
             self.dock = None;
@@ -990,6 +973,13 @@ impl Workbench {
         }
         self.seen = seen;
         self.content = content_of(self.studio.project());
+    }
+
+    pub(crate) fn discard_shell_input(&mut self, events: &mut Vec<Event>) {
+        if crate::shell_events::InputQueue::Shell.retain_after_replacement(events) {
+            self.lost_file_drop = true;
+            self.pump();
+        }
     }
 
     fn pump(&mut self) {

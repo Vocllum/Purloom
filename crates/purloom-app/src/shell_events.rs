@@ -313,6 +313,42 @@ impl Translator {
     }
 }
 
+pub(crate) enum InputQueue {
+    Backlog,
+    Shell,
+}
+
+impl InputQueue {
+    pub(crate) fn retain_after_replacement(self, events: &mut Vec<Event>) -> bool {
+        let backlog = matches!(self, Self::Backlog);
+        let mut lost_file_drop = false;
+        events.retain(|event| match event {
+            Event::Ime(ImeEvent::Preedit { text, .. }) => backlog && text.is_empty(),
+            Event::Text(_)
+            | Event::Ime(ImeEvent::Commit(_))
+            | Event::PointerPressed { .. }
+            | Event::ButtonPressed { .. }
+            | Event::FilesHovered(_)
+            | Event::Wheel { .. } => false,
+            Event::FilesDropped(files) => {
+                lost_file_drop |= !files.is_empty();
+                false
+            }
+            Event::Key {
+                key, pressed: true, ..
+            } => backlog && matches!(key, Key::Other(_)),
+            Event::Key { pressed: false, .. }
+            | Event::Ime(ImeEvent::Enabled | ImeEvent::Disabled)
+            | Event::PointerMoved(_)
+            | Event::PointerReleased { .. }
+            | Event::ButtonReleased { .. }
+            | Event::FilesCancelled => backlog,
+            Event::Focus(_) | Event::ModifiersChanged(_) | Event::PointerLeft => true,
+        });
+        lost_file_drop
+    }
+}
+
 pub fn logical_size(physical: (u32, u32), scale: f64) -> (u32, u32) {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
