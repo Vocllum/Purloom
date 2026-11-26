@@ -127,6 +127,15 @@ fn secondary_up(at: Point) -> Event {
     }
 }
 
+fn tool_key_then_right_click(window: &mut Window, key: Key, at: Point) {
+    window.frame(&[
+        key_down(key),
+        Event::PointerMoved(at),
+        secondary_down(at),
+        secondary_up(at),
+    ]);
+}
+
 #[test]
 fn a_note_clip_is_drawn_in_the_arrangement_and_a_click_selects_it_and_its_track() {
     let (mut window, track, clip) = phrase_window("clip-select");
@@ -727,6 +736,65 @@ fn opening_another_clip_does_not_cancel_the_arrangement_drag_that_press_just_beg
     assert_eq!(clip_of(&mut window, other).track, second);
     assert_eq!(undo_len(&mut window), before + 1);
     assert_eq!(window.wb().detail(), Some(other));
+}
+
+#[test]
+fn a_right_click_in_the_batch_of_a_tool_key_goes_to_the_new_tool_and_the_draw_drag_is_dropped() {
+    let (mut window, _, clip) = phrase_window("tool-batch-draw");
+    open_editor(&mut window, clip);
+    let before = undo_len(&mut window);
+    let original = clip_of(&mut window, clip);
+    let from = window.notes_point(2_880, 61);
+    let to = window.notes_point(3_840, 62);
+    let first = window.notes_point(100, 60);
+    begin_drag(&mut window, from, to);
+    tool_key_then_right_click(&mut window, Key::Digit3, first);
+    assert_tool(&mut window, NotesTool::Erase);
+    assert!(!window.ui.is_dragging());
+    let erased = clip_of(&mut window, clip);
+    assert_eq!(erased.notes().len(), 2);
+    assert!(erased
+        .notes()
+        .iter()
+        .all(|note| note.key != 60 && note.key != 61 && note.key != 62));
+    assert_eq!(undo_len(&mut window), before + 1);
+
+    window.plain(Key::Digit2);
+    let second = window.notes_point(1_100, 64);
+    begin_drag(&mut window, from, to);
+    tool_key_then_right_click(&mut window, Key::Digit1, second);
+    assert_tool(&mut window, NotesTool::Select);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(clip_of(&mut window, clip), erased);
+    assert_eq!(undo_len(&mut window), before + 1);
+
+    assert!(window.wb().undo().changed);
+    assert_eq!(clip_of(&mut window, clip), original);
+}
+
+#[test]
+fn a_right_click_in_the_batch_of_a_tool_key_goes_to_the_new_tool_after_a_select_drag() {
+    let (mut window, _, clip) = phrase_window("tool-batch-select");
+    open_editor(&mut window, clip);
+    let select = tool_buttons(&mut window)[0].0.center();
+    window.click(select);
+    assert_tool(&mut window, NotesTool::Select);
+    let before = undo_len(&mut window);
+    let dragged = note_with_key(&mut window, clip, 60);
+    let grab = window.notes_point(240, 60);
+    let raised = window.notes_point(240, 66);
+    let victim = window.notes_point(1_100, 64);
+    begin_drag(&mut window, grab, raised);
+    tool_key_then_right_click(&mut window, Key::Digit2, victim);
+    assert_tool(&mut window, NotesTool::Draw);
+    assert!(!window.ui.is_dragging());
+    assert_eq!(note_with_key(&mut window, clip, 60), dragged);
+    assert_eq!(clip_of(&mut window, clip).notes().len(), 2);
+    assert!(clip_of(&mut window, clip)
+        .notes()
+        .iter()
+        .all(|note| note.key != 64));
+    assert_eq!(undo_len(&mut window), before + 1);
 }
 
 #[test]

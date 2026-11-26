@@ -1402,6 +1402,16 @@ impl Workbench {
         self.reset_notes_view();
     }
 
+    fn settle_note_tool(&mut self) {
+        let Some(tool) = self.pending_note_tool.take() else {
+            return;
+        };
+        self.note_editor.cancel_gesture();
+        self.note_editor.tool = tool;
+        self.reset_notes_view();
+        self.touched += 1;
+    }
+
     fn reset_notes_view(&mut self) {
         let scroll = self.shell.notes.scroll.offset;
         self.shell.notes = purloom_ui::views::NotesState::default();
@@ -2102,7 +2112,18 @@ impl Workbench {
             self.feedback.meter.feed(self.now, peaks);
         }
         self.feed_track_meters();
-        let finishing_tool_change = self.pending_note_tool.is_some();
+        let tool_change_pending = self.pending_note_tool.is_some();
+        let press_after_cancel = tool_change_pending
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerPressed { .. } | Event::ButtonPressed { .. }
+                )
+            });
+        if press_after_cancel {
+            self.settle_note_tool();
+        }
+        let finishing_tool_change = tool_change_pending && !press_after_cancel;
         let output = self.paint(ui, area, dock_clip, open, width);
         self.shown_note_tool = self.note_editor.tool;
         let arrangement = output.arrangement.clone();
