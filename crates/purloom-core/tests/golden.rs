@@ -13,10 +13,11 @@ use std::path::Path;
 use full::full_project;
 use naive::Model;
 use open::open_from_string;
-use purloom_core::{save_to_string, ClipId, Tick};
+use purloom_core::{required_reader, save_to_string, ClipId, EdgeFadeMode, EdgeFades, Tick};
 use serde_json::Value;
 
 const V1_FULL: &str = include_str!("golden/v1_full.purloom");
+const V7_EDGE_FADES: &str = include_str!("golden/v7_edge_fades.purloom");
 
 #[test]
 fn the_full_project_saves_exactly_the_checked_in_golden_bytes() {
@@ -47,6 +48,23 @@ fn the_full_golden_loads_to_the_full_project_and_saves_back_unchanged() {
     let loaded = open_from_string(V1_FULL).unwrap();
     assert_eq!(loaded, full_project());
     assert_eq!(save_to_string(&loaded).as_bytes(), V1_FULL.as_bytes());
+}
+
+#[test]
+fn the_edge_fades_golden_requires_reader_seven_and_saves_back_unchanged() {
+    let loaded = open_from_string(V7_EDGE_FADES).unwrap();
+    assert_eq!(
+        loaded.edge_fades(),
+        EdgeFades {
+            length_us: 2_000,
+            mode: EdgeFadeMode::OnDemand,
+        }
+    );
+    assert_eq!(required_reader(&loaded), 7);
+    assert_eq!(
+        save_to_string(&loaded.snapshot()).as_bytes(),
+        V7_EDGE_FADES.as_bytes()
+    );
 }
 
 #[test]
@@ -81,7 +99,7 @@ fn every_released_version_keeps_a_golden_file_that_names_its_own_version_and_loa
         versions.insert(from_name);
     }
     assert!(
-        versions.contains(&0) && versions.contains(&1),
+        [0, 1, 7].iter().all(|version| versions.contains(version)),
         "{versions:?}"
     );
 }

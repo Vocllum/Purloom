@@ -9,9 +9,20 @@ use crate::model::{
 use crate::notes::{check_project_note_counts, validate_note_clips};
 use crate::suite_index::{device_entries, nested_count, Place};
 use crate::{
-    validate_track_name, Error, InvariantViolation, LauncherClip, Project, Result, MAX_ASSETS,
-    MAX_ASSET_RATES, MAX_CLIPS, MAX_LAUNCHER_SLOTS, MAX_NODES_PER_PROJECT, MAX_TRACKS,
+    validate_track_name, EdgeFades, Error, InvariantViolation, LauncherClip, Project, Result,
+    MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS, MAX_LAUNCHER_SLOTS, MAX_NODES_PER_PROJECT, MAX_TRACKS,
 };
+
+const MAX_EDGE_FADE_US: u32 = 50_000;
+
+pub(crate) fn validate_edge_fades(fades: EdgeFades) -> Result<()> {
+    if fades.length_us > MAX_EDGE_FADE_US {
+        return Err(Error::InvariantViolation(
+            InvariantViolation::EdgeFadeLength,
+        ));
+    }
+    Ok(())
+}
 
 pub(crate) fn check_ids(ids: impl Iterator<Item = u64>, next_id: u64) -> Result<()> {
     let mut seen = BTreeSet::new();
@@ -28,6 +39,7 @@ pub(crate) fn check_ids(ids: impl Iterator<Item = u64>, next_id: u64) -> Result<
 
 pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed)) -> Result<()> {
     validate_preferred_rate(project.preferred_sample_rate)?;
+    validate_edge_fades(project.edge_fades)?;
     within_cap(
         project.tracks.len(),
         MAX_TRACKS,
@@ -236,6 +248,7 @@ mod tests {
             ("clip id too high", |p| { let next = p.next_id; first_clip(p).id = ClipId(next); }, "IdNotBelowNextId"),
             ("preferred rate", |p| p.preferred_sample_rate = 7_999, "InvariantViolation(SampleRate)"),
             ("loop", |p| p.loop_range = Some(LoopRange { start: Tick(5), end: Tick(5) }), "InvariantViolation(LoopRange)"),
+            ("edge fade length", |p| p.edge_fades.length_us = 50_001, "InvariantViolation(EdgeFadeLength)"),
             ("channels", |p| first_asset(p).channels = 0, "InvariantViolation(AssetChannels)"),
             ("hash", |p| first_asset(p).content_hash = "x".into(), "InvariantViolation(ContentHash)"),
             ("frames", |p| first_asset(p).frames = -1, "InvariantViolation(AssetFrames)"),

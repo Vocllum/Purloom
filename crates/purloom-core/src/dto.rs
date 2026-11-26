@@ -17,14 +17,14 @@ use crate::notes::check_note_lens;
 use crate::notes_dto::{
     build_note_clips, note_clip_dtos, note_dto_len, note_ids, prune_note_clips, NoteClipDto,
 };
-use crate::project_file::NODE_POSITIONS_READER_VERSION;
+use crate::project_file::{FADES_READER_VERSION, NODE_POSITIONS_READER_VERSION};
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
 use crate::validate::{check_ids, validate_entities};
 use crate::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, Error, InvariantViolation, LoopRange, Meter,
-    MeterMap, ModuleKind, ParamKey, Project, Result, Tempo, TempoMap, Tick, Track, TrackId,
-    TrackMix, MAX_ASSETS, MAX_CLIPS, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    Asset, AssetId, Clip, ClipId, Device, DeviceId, EdgeFadeMode, EdgeFades, Error,
+    InvariantViolation, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Result, Tempo,
+    TempoMap, Tick, Track, TrackId, TrackMix, MAX_ASSETS, MAX_CLIPS, MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,6 +39,8 @@ pub(crate) struct FileV1 {
     pub(crate) meter_map: Vec<MeterChangeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) loop_range: Option<LoopRangeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edge_fades: Option<EdgeFadesDto>,
     pub(crate) assets: Vec<AssetDto>,
     pub(crate) tracks: Vec<TrackDto>,
     pub(crate) clips: Vec<ClipDto>,
@@ -55,6 +57,44 @@ pub(crate) struct FileV1 {
 pub(crate) struct LoopRangeDto {
     pub(crate) start: i64,
     pub(crate) end: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EdgeFadesDto {
+    length_us: u32,
+    mode: EdgeFadeModeDto,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EdgeFadeModeDto {
+    Always,
+    OnDemand,
+}
+
+impl From<EdgeFades> for EdgeFadesDto {
+    fn from(fades: EdgeFades) -> Self {
+        Self {
+            length_us: fades.length_us,
+            mode: match fades.mode {
+                EdgeFadeMode::Always => EdgeFadeModeDto::Always,
+                EdgeFadeMode::OnDemand => EdgeFadeModeDto::OnDemand,
+            },
+        }
+    }
+}
+
+impl From<EdgeFadesDto> for EdgeFades {
+    fn from(dto: EdgeFadesDto) -> Self {
+        Self {
+            length_us: dto.length_us,
+            mode: match dto.mode {
+                EdgeFadeModeDto::Always => EdgeFadeMode::Always,
+                EdgeFadeModeDto::OnDemand => EdgeFadeMode::OnDemand,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,7 +181,7 @@ pub(crate) struct ClipDto {
     pub(crate) stretch_length: Option<i64>,
 }
 
-const ROOT_KEYS: [&str; 14] = [
+const ROOT_KEYS: [&str; 15] = [
     "format",
     "version",
     "min_reader",
@@ -150,6 +190,7 @@ const ROOT_KEYS: [&str; 14] = [
     "tempo_map",
     "meter_map",
     "loop_range",
+    "edge_fades",
     "assets",
     "tracks",
     "clips",
@@ -161,6 +202,7 @@ const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
 const METER_CHANGE_KEYS: [&str; 3] = ["tick", "numerator", "denominator"];
 const LOOP_RANGE_KEYS: [&str; 2] = ["start", "end"];
+const EDGE_FADES_KEYS: [&str; 2] = ["length_us", "mode"];
 const ASSET_KEYS: [&str; 6] = [
     "id",
     "rel_path",
@@ -232,6 +274,9 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
     if let Some(range) = root.get_mut("loop_range") {
         retain_keys(range, &LOOP_RANGE_KEYS);
     }
+    if let Some(fades) = root.get_mut("edge_fades") {
+        retain_keys(fades, &EDGE_FADES_KEYS);
+    }
     prune_all(root.get_mut("assets"), &ASSET_KEYS);
     for track in items(root.get_mut("tracks")) {
         if let Some(track) = retain_keys(track, &TRACK_KEYS) {
@@ -272,6 +317,8 @@ impl FileV1 {
                 start: range.start.0,
                 end: range.end.0,
             }),
+            edge_fades: (project.edge_fades != EdgeFades::LEGACY)
+                .then(|| project.edge_fades.into()),
             assets: project
                 .assets
                 .values()
@@ -294,6 +341,10 @@ impl FileV1 {
 
     pub(crate) fn into_project(self) -> Result<Project> {
         if self.min_reader == 0 || self.min_reader > self.version {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        let edge_fades = self.edge_fades.map_or(EdgeFades::LEGACY, EdgeFades::from);
+        if edge_fades != EdgeFades::LEGACY && self.min_reader < FADES_READER_VERSION {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         within_cap(
@@ -378,6 +429,7 @@ impl FileV1 {
                 start: Tick(dto.start),
                 end: Tick(dto.end),
             }),
+            edge_fades,
             assets,
             index: tracks
                 .iter()
@@ -716,12 +768,14 @@ mod tests {
             );
         };
         value["launcher_slots"] = serde_json::json!([]);
+        value["edge_fades"] = serde_json::to_value(EdgeFadesDto::from(EdgeFades::LEGACY)).unwrap();
         value["clips"][0]["stretch_length"] = serde_json::json!(240);
         expect(&value, &ROOT_KEYS);
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
         expect(&value["meter_map"][0], &METER_CHANGE_KEYS);
         expect(&value["loop_range"], &LOOP_RANGE_KEYS);
+        expect(&value["edge_fades"], &EDGE_FADES_KEYS);
         expect(&value["assets"][0], &ASSET_KEYS);
         expect(&value["tracks"][0], &TRACK_KEYS);
         expect(&value["tracks"][0]["mix"], &MIX_KEYS);

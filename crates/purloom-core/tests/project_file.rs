@@ -12,8 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    open_project, save_atomic, save_to_string, AssetId, ClipId, Command, Error, InvariantViolation,
-    LoopRange, Project, Tick, TrackId, MAX_TIME,
+    open_project, required_reader, save_atomic, save_to_string, AssetId, ClipId, Command,
+    EdgeFadeMode, EdgeFades, Error, InvariantViolation, LoopRange, Project, Tick, TrackId,
+    MAX_TIME,
 };
 use serde_json::{json, Value};
 
@@ -236,7 +237,7 @@ fn load_rejects_wrong_format() {
 
 #[test]
 fn load_rejects_a_file_that_needs_a_newer_reader() {
-    for (version, min_reader) in [(7, 7), (8, 7), (2, 9), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(8, 8), (9, 8), (2, 9), (u64::MAX, u64::MAX)] {
         let mut value = basic_json();
         value["version"] = json!(version);
         value["min_reader"] = json!(min_reader);
@@ -245,6 +246,78 @@ fn load_rejects_a_file_that_needs_a_newer_reader() {
             Err(Error::UnsupportedVersion { version: found }) if found == version.max(min_reader)
         ));
     }
+}
+
+#[test]
+fn omitted_and_explicit_legacy_edge_fades_both_save_as_the_original_bytes() {
+    let mut value = basic_json();
+    for explicit in [false, true] {
+        if explicit {
+            value["edge_fades"] = json!({ "length_us": 4_000, "mode": "always" });
+        }
+        let project = load_value(&value).unwrap();
+        assert_eq!(project.edge_fades(), EdgeFades::LEGACY);
+        assert_eq!(required_reader(&project), 1);
+        assert_eq!(save_to_string(&project), GOLDEN);
+    }
+}
+
+#[test]
+fn nonlegacy_edge_fades_require_seven_even_without_audio_clips() {
+    let mut value: Value = serde_json::from_str(&save_to_string(&Project::new())).unwrap();
+    value["version"] = json!(7);
+    for (length_us, mode) in [(2_000, "always"), (4_000, "on_demand"), (0, "always")] {
+        value["edge_fades"] = json!({ "length_us": length_us, "mode": mode });
+        value["min_reader"] = json!(6);
+        assert!(matches!(
+            load_value(&value),
+            Err(Error::InvariantViolation(InvariantViolation::MinReader))
+        ));
+        value["min_reader"] = json!(7);
+        let project = load_value(&value).unwrap();
+        assert_eq!(required_reader(&project), 7);
+        assert!(project.clips().is_empty());
+        assert_ne!(project, Project::new());
+    }
+}
+
+#[test]
+fn additive_fields_keep_the_edge_fade_settings_when_a_future_file_is_pruned() {
+    let mut value: Value =
+        serde_json::from_str(include_str!("golden/v7_edge_fades.purloom")).unwrap();
+    value["version"] = json!(8);
+    value["edge_fades"]["future_metadata"] = json!({ "enabled": true });
+    let project = load_value(&value).unwrap();
+    assert_eq!(
+        project.edge_fades(),
+        EdgeFades {
+            length_us: 2_000,
+            mode: EdgeFadeMode::OnDemand
+        }
+    );
+    assert_eq!(required_reader(&project), 7);
+}
+
+#[test]
+fn malformed_edge_fade_settings_are_refused() {
+    let mut value: Value =
+        serde_json::from_str(include_str!("golden/v7_edge_fades.purloom")).unwrap();
+    for fades in [
+        json!({ "length_us": -1, "mode": "always" }),
+        json!({ "length_us": 2.5, "mode": "always" }),
+        json!({ "length_us": 2_000, "mode": "unknown" }),
+        json!({ "length_us": 2_000 }),
+    ] {
+        value["edge_fades"] = fades;
+        assert!(matches!(load_value(&value), Err(Error::InvalidJson(_))));
+    }
+    value["edge_fades"] = json!({ "length_us": 50_001, "mode": "always" });
+    assert!(matches!(
+        load_value(&value),
+        Err(Error::InvariantViolation(
+            InvariantViolation::EdgeFadeLength
+        ))
+    ));
 }
 
 #[test]

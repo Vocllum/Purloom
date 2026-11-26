@@ -8,13 +8,14 @@ use std::path::PathBuf;
 
 use common::TestDirectory;
 use naive::Model;
-use purloom_core::{open_project, save_to_string, ClipId, Error, Project, Tick};
+use purloom_core::{open_project, save_to_string, ClipId, EdgeFades, Error, Project, Tick};
 use serde_json::{json, Value};
 
 const V0_BASIC: &str = include_str!("golden/v0_basic.purloom");
 const V1_BASIC: &str = include_str!("golden/v1_basic.purloom");
 const V1_FULL: &str = include_str!("golden/v1_full.purloom");
-const SEEDS: [&str; 3] = [V0_BASIC, V1_BASIC, V1_FULL];
+const V7_EDGE_FADES: &str = include_str!("golden/v7_edge_fades.purloom");
+const SEEDS: [&str; 4] = [V0_BASIC, V1_BASIC, V1_FULL, V7_EDGE_FADES];
 
 struct SplitMix64(u64);
 
@@ -92,7 +93,9 @@ impl Loader {
         assert_eq!(&again, project);
         assert_eq!(save_to_string(&again), saved);
         let model = Model::from_project(project);
-        assert_eq!(model.render(), saved);
+        if project.edge_fades() == EdgeFades::LEGACY {
+            assert_eq!(model.render(), saved);
+        }
         for placement in model.placements() {
             assert_eq!(
                 project.clip_end(ClipId(placement.id)),
@@ -359,7 +362,7 @@ fn random_garbage_is_rejected_without_panicking() {
 fn byte_mutations_of_the_golden_files_never_panic_and_accepted_files_are_canonical() {
     let mut loader = Loader::new();
     let mut random = SplitMix64(0xb17e_f11b_0002);
-    for round in 0..4_500 {
+    for round in 0..6_000 {
         let seed = SEEDS[round % SEEDS.len()];
         let bytes = byte_mutation(&mut random, seed);
         loader.exercise(&bytes);
@@ -374,7 +377,7 @@ fn structural_mutations_of_the_golden_files_never_panic_and_accepted_files_are_c
     let mut loader = Loader::new();
     let mut random = SplitMix64(0x0005_72c7_0003);
     let pool = pool();
-    for round in 0..4_500 {
+    for round in 0..6_000 {
         let seed = SEEDS[round % SEEDS.len()];
         let bytes = structural_mutation(&mut random, seed, &pool);
         loader.exercise(&bytes);
@@ -407,7 +410,12 @@ fn every_truncation_of_a_golden_file_is_an_error_except_dropping_the_final_newli
 #[test]
 fn single_byte_deletions_and_substitutions_of_the_golden_files_are_safe() {
     let mut loader = Loader::new();
-    for (seed, stride) in [(V0_BASIC, 1), (V1_BASIC, 1), (V1_FULL, 3)] {
+    for (seed, stride) in [
+        (V0_BASIC, 1),
+        (V1_BASIC, 1),
+        (V1_FULL, 3),
+        (V7_EDGE_FADES, 1),
+    ] {
         let bytes = seed.as_bytes();
         for at in (0..bytes.len()).step_by(stride) {
             let mut deleted = bytes.to_vec();

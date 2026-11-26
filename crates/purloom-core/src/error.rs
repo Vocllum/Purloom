@@ -26,6 +26,7 @@ pub enum InvariantViolation {
     Meter,
     MeterMap,
     LoopRange,
+    EdgeFadeLength,
     MixGain,
     MixPan,
     ModuleKind,
