@@ -22,8 +22,9 @@ use crate::views::{
 use crate::{Align, Ui};
 
 pub use browser::{
-    browser_preview_rect, BrowserAction, BrowserRow, BrowserState, BrowserView, PreviewButton,
-    PreviewMark, RowKind,
+    browser_preview_rect, preview_volume_db, preview_volume_position, preview_volume_text,
+    BrowserAction, BrowserRow, BrowserState, BrowserView, PreviewButton, PreviewMark,
+    PreviewVolume, RowKind, PREVIEW_VOLUME_FLOOR_DB,
 };
 pub use dock::{dock_body, DockAction, DockBody, DockView};
 pub use inspector::{

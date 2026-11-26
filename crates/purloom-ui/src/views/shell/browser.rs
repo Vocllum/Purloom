@@ -59,6 +59,12 @@ pub struct BrowserRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewVolume {
+    pub db: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrowserView<'a> {
     pub rows: &'a [BrowserRow],
     pub target: &'a str,
@@ -67,6 +73,7 @@ pub struct BrowserView<'a> {
     pub earlier: bool,
     pub later: bool,
     pub message: Option<&'a str>,
+    pub volume: Option<PreviewVolume>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -76,7 +83,7 @@ pub struct BrowserState {
     pending_insert: Option<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BrowserAction {
     Query(String),
     Pick(usize),
@@ -84,9 +91,38 @@ pub enum BrowserAction {
     UseSample(usize),
     Preview(usize),
     StopPreview,
+    SetPreviewVolume(f32),
+    ToggleMutePreview,
+    ResetPreviewVolume,
     Earlier,
     Later,
     SuiteFile,
+}
+
+pub const PREVIEW_VOLUME_FLOOR_DB: f32 = -48.0;
+
+pub fn preview_volume_position(db: f32) -> f32 {
+    if db.is_nan() {
+        return 0.0;
+    }
+    ((db - PREVIEW_VOLUME_FLOOR_DB) / -PREVIEW_VOLUME_FLOOR_DB).clamp(0.0, 1.0)
+}
+
+pub fn preview_volume_db(position: f32) -> f32 {
+    if position.is_nan() || position <= 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    PREVIEW_VOLUME_FLOOR_DB + position.min(1.0) * -PREVIEW_VOLUME_FLOOR_DB
+}
+
+pub fn preview_volume_text(db: f32, muted: bool) -> String {
+    if muted {
+        "Muted".to_owned()
+    } else if db.is_nan() || db == f32::NEG_INFINITY {
+        "-inf dB".to_owned()
+    } else {
+        format!("{:+.1} dB", db.clamp(PREVIEW_VOLUME_FLOOR_DB, 0.0))
+    }
 }
 
 fn panel_rows(panel: Rect) -> Vec<Rect> {

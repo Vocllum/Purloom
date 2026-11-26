@@ -2277,6 +2277,7 @@ impl Workbench {
                 earlier: self.browser.has_earlier(),
                 later: self.browser.has_later(),
                 message: None,
+                volume: None,
             }),
             dock: dock_view.filter(|_| !full),
             status: StatusView {

@@ -1,0 +1,73 @@
+use purloom_ui::views::{
+    preview_volume_db, preview_volume_position, preview_volume_text, PREVIEW_VOLUME_FLOOR_DB,
+};
+
+const NAN: f32 = f32::NAN;
+
+#[test]
+fn the_slider_is_minus_infinity_at_the_left_end_and_runs_linearly_from_minus_48_to_0_db() {
+    assert_eq!(PREVIEW_VOLUME_FLOOR_DB, -48.0);
+    assert_eq!(preview_volume_db(0.0), f32::NEG_INFINITY);
+    assert_eq!(preview_volume_db(1.0), 0.0);
+    assert_eq!(preview_volume_db(0.5), -24.0);
+    assert_eq!(preview_volume_db(0.75), -12.0);
+    assert!((preview_volume_db(0.01) + 47.52).abs() < 1.0e-3);
+    assert!(preview_volume_db(f32::MIN_POSITIVE) >= PREVIEW_VOLUME_FLOOR_DB);
+    assert!(preview_volume_db(f32::MIN_POSITIVE).is_finite());
+    assert!(preview_volume_db(1.0).is_sign_positive());
+}
+
+#[test]
+fn a_position_outside_the_slider_never_goes_below_the_end_or_above_0_db() {
+    assert_eq!(preview_volume_db(1.5), 0.0);
+    assert_eq!(preview_volume_db(f32::INFINITY), 0.0);
+    assert_eq!(preview_volume_db(-0.5), f32::NEG_INFINITY);
+    assert_eq!(preview_volume_db(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    assert_eq!(preview_volume_db(NAN), f32::NEG_INFINITY);
+}
+
+#[test]
+fn a_level_has_one_position_and_there_is_no_gain_above_0_db() {
+    assert_eq!(preview_volume_position(0.0), 1.0);
+    assert_eq!(preview_volume_position(-12.0), 0.75);
+    assert_eq!(preview_volume_position(-24.0), 0.5);
+    assert_eq!(preview_volume_position(-48.0), 0.0);
+    assert_eq!(preview_volume_position(f32::NEG_INFINITY), 0.0);
+    assert_eq!(preview_volume_position(-1.0e9), 0.0);
+    assert_eq!(preview_volume_position(NAN), 0.0);
+    assert_eq!(preview_volume_position(6.0), 1.0);
+    assert_eq!(preview_volume_position(f32::INFINITY), 1.0);
+}
+
+#[test]
+fn the_position_and_the_level_map_back_to_each_other() {
+    for position in [0.125, 0.25, 0.5, 0.75, 0.9, 1.0] {
+        let back = preview_volume_position(preview_volume_db(position));
+        assert!((back - position).abs() < 1.0e-6, "{position} {back}");
+    }
+    for db in [-47.5, -36.0, -12.0, -0.5, 0.0] {
+        let back = preview_volume_db(preview_volume_position(db));
+        assert!((back - db).abs() < 1.0e-4, "{db} {back}");
+    }
+}
+
+#[test]
+fn the_value_reads_like_the_track_volume_and_a_mute_wins_over_any_level() {
+    assert_eq!(preview_volume_text(0.0, false), "+0.0 dB");
+    assert_eq!(preview_volume_text(-12.0, false), "-12.0 dB");
+    assert_eq!(preview_volume_text(-47.52, false), "-47.5 dB");
+    assert_eq!(preview_volume_text(-0.48, false), "-0.5 dB");
+    assert_eq!(preview_volume_text(-48.0, false), "-48.0 dB");
+    assert_eq!(preview_volume_text(f32::NEG_INFINITY, false), "-inf dB");
+    assert_eq!(preview_volume_text(NAN, false), "-inf dB");
+    for db in [0.0, -12.0, f32::NEG_INFINITY, NAN] {
+        assert_eq!(preview_volume_text(db, true), "Muted");
+    }
+}
+
+#[test]
+fn a_level_outside_the_range_is_shown_at_the_nearest_end() {
+    assert_eq!(preview_volume_text(6.0, false), "+0.0 dB");
+    assert_eq!(preview_volume_text(f32::INFINITY, false), "+0.0 dB");
+    assert_eq!(preview_volume_text(-60.0, false), "-48.0 dB");
+}

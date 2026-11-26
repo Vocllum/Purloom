@@ -244,9 +244,12 @@ impl Browser {
                 self.page += usize::from(self.more);
                 None
             }
-            BrowserAction::SuiteFile | BrowserAction::Preview(_) | BrowserAction::StopPreview => {
-                None
-            }
+            BrowserAction::SuiteFile
+            | BrowserAction::Preview(_)
+            | BrowserAction::StopPreview
+            | BrowserAction::SetPreviewVolume(_)
+            | BrowserAction::ToggleMutePreview
+            | BrowserAction::ResetPreviewVolume => None,
             BrowserAction::UseSample(index) => {
                 self.select(index);
                 None

@@ -191,6 +191,7 @@ impl Shell {
                 earlier: setup.earlier,
                 later: setup.later,
                 message: None,
+                volume: None,
             }),
             transport: None,
             dock: setup.dock.filter(|_| !setup.detail).map(|_| body),
