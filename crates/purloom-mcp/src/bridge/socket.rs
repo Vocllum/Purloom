@@ -1,6 +1,6 @@
-use std::fs::{self, DirBuilder, Metadata, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -253,8 +253,18 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BindPhase {
+    DirectoryPinned,
+    SocketBound,
+}
+
 impl Endpoint {
     fn bind(directory: &Path) -> io::Result<Self> {
+        Self::bind_with(directory, |_| ())
+    }
+
+    fn bind_with(directory: &Path, mut observe: impl FnMut(BindPhase)) -> io::Result<Self> {
         let (Some(parent), Some(name)) = (directory.parent(), directory.file_name()) else {
             return Err(ErrorKind::InvalidInput.into());
         };
@@ -267,11 +277,14 @@ impl Endpoint {
         }
         let directory = parent.join(name);
         let path = directory.join(SOCKET_NAME);
-        let address = SocketAddr::from_pathname(&path)?;
+        let _ = SocketAddr::from_pathname(&path)?;
         let directory = PrivateDirectory::open(directory)?;
-        directory.validate()?;
-        let listener = UnixListener::bind_addr(&address)?;
-        let socket = SocketPath::restrict(directory, path)?;
+        observe(BindPhase::DirectoryPinned);
+        let entry = directory.entry();
+        let listener = platform::bind_private(&SocketAddr::from_pathname(&entry)?)?;
+        observe(BindPhase::SocketBound);
+        let socket = SocketPath::claim(directory, path, entry)?;
+        socket.validate()?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -389,6 +402,7 @@ impl Endpoint {
 
 struct PrivateDirectory {
     path: PathBuf,
+    pin: File,
     uid: u32,
     identity: (u64, u64),
     created: bool,
@@ -403,13 +417,36 @@ impl PrivateDirectory {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
             Err(error) => return Err(error),
         };
-        let metadata = fs::symlink_metadata(&path)?;
+        let directory = Self::pin(path.clone(), created).inspect_err(|_| {
+            if created {
+                let _ = fs::remove_dir(&path);
+            }
+        })?;
+        directory.validate()?;
+        Ok(directory)
+    }
+
+    fn pin(path: PathBuf, created: bool) -> io::Result<Self> {
+        let listed = fs::symlink_metadata(&path)?;
+        if !listed.is_dir() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let pin = File::open(&path)?;
+        let opened = pin.metadata()?;
+        if file_identity(&listed) != file_identity(&opened) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         Ok(Self {
-            path,
             uid: platform::effective_uid(),
-            identity: file_identity(&metadata),
+            identity: file_identity(&opened),
+            path,
+            pin,
             created,
         })
+    }
+
+    fn entry(&self) -> PathBuf {
+        platform::directory_entry(&self.pin, &self.path, SOCKET_NAME)
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -441,24 +478,22 @@ impl Drop for PrivateDirectory {
 struct SocketPath {
     directory: PrivateDirectory,
     path: PathBuf,
+    entry: PathBuf,
     identity: (u64, u64),
 }
 
 impl SocketPath {
-    fn restrict(directory: PrivateDirectory, path: PathBuf) -> io::Result<Self> {
-        directory.validate()?;
-        let metadata = fs::symlink_metadata(&path)?;
+    fn claim(directory: PrivateDirectory, path: PathBuf, entry: PathBuf) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(&entry)?;
         if !metadata.file_type().is_socket() || metadata.uid() != directory.uid {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        let socket = Self {
+        Ok(Self {
+            identity: file_identity(&metadata),
             directory,
             path,
-            identity: file_identity(&metadata),
-        };
-        fs::set_permissions(&socket.path, Permissions::from_mode(0o600))?;
-        socket.validate()?;
-        Ok(socket)
+            entry,
+        })
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -477,11 +512,12 @@ impl SocketPath {
 
 impl Drop for SocketPath {
     fn drop(&mut self) {
-        if self.directory.is_same_directory()
-            && matches!(fs::symlink_metadata(&self.path), Ok(metadata)
-                if metadata.file_type().is_socket() && file_identity(&metadata) == self.identity)
+        if matches!(fs::symlink_metadata(&self.entry), Ok(metadata)
+            if metadata.file_type().is_socket()
+                && file_identity(&metadata) == self.identity
+                && metadata.uid() == self.directory.uid)
         {
-            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(&self.entry);
         }
     }
 }
@@ -494,9 +530,12 @@ mod platform {
     use std::ffi::{c_int, c_short, c_uint};
     #[cfg(target_os = "linux")]
     use std::ffi::{c_ulong, c_void};
+    use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
 
     const POLLERR: c_short = 0x0008;
     const POLLHUP: c_short = 0x0010;
@@ -513,6 +552,13 @@ mod platform {
     #[cfg(target_os = "macos")]
     type PollCount = c_uint;
 
+    #[cfg(target_os = "linux")]
+    type Mode = c_uint;
+    #[cfg(target_os = "macos")]
+    type Mode = u16;
+
+    static CREATION_MASK: Mutex<()> = Mutex::new(());
+
     #[repr(C)]
     struct PollFd {
         fd: c_int,
@@ -523,11 +569,32 @@ mod platform {
     extern "C" {
         fn geteuid() -> c_uint;
         fn poll(fds: *mut PollFd, count: PollCount, timeout: c_int) -> c_int;
+        fn umask(mask: Mode) -> Mode;
     }
 
     pub(super) fn effective_uid() -> u32 {
         // SAFETY: geteuid takes no arguments and returns the process's effective UID.
         unsafe { geteuid() }
+    }
+
+    pub(super) fn bind_private(address: &SocketAddr) -> io::Result<UnixListener> {
+        let _serial = CREATION_MASK.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: umask takes a plain mode value, cannot fail and only swaps the process creation mask.
+        let previous = unsafe { umask(0o177) };
+        let listener = UnixListener::bind_addr(address);
+        // SAFETY: This restores the creation mask returned by the call above.
+        unsafe { umask(previous) };
+        listener
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn directory_entry(pin: &File, _path: &Path, name: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd())).join(name)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn directory_entry(_pin: &File, path: &Path, name: &str) -> PathBuf {
+        path.join(name)
     }
 
     pub(super) fn peer_closed(stream: &UnixStream) -> io::Result<bool> {

@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::Cell;
-use std::os::unix::fs::symlink;
+use std::fs::Permissions;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,6 +122,24 @@ fn assert_revoked<C: Fn() -> Instant>(
         ErrorKind::NotConnected
     );
     assert!(!window.is_authorized(connection));
+}
+
+fn private_directory(path: &Path) {
+    DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn replace_with_symlink(run: &Path, moved: &Path, target: &Path) {
+    fs::rename(run, moved).unwrap();
+    symlink(target, run).unwrap();
+}
+
+fn replace_with_directory(run: &Path, moved: &Path) {
+    fs::rename(run, moved).unwrap();
+    private_directory(run);
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
 #[test]
@@ -488,7 +507,7 @@ fn refusing_unsafe_or_long_socket_paths_leaves_no_listener() {
 }
 
 #[test]
-fn replacing_the_live_directory_with_a_symlink_revokes_without_unlinking_the_target() {
+fn replacing_the_live_directory_with_a_symlink_revokes_and_removes_only_the_own_socket() {
     let root = Directory::new();
     let mut window = WindowSocket::new(BINDING, Instant::now);
     let run = root.join("run");
@@ -499,8 +518,8 @@ fn replacing_the_live_directory_with_a_symlink_revokes_without_unlinking_the_tar
     let connection = approve(&mut window, &mut client, request);
 
     let moved = root.join("moved");
-    fs::rename(&run, &moved).unwrap();
-    symlink(&moved, &run).unwrap();
+    replace_with_symlink(&run, &moved, &moved);
+    fs::write(moved.join("keep"), b"keep").unwrap();
     assert_eq!(
         window.poll_pairing().unwrap_err().kind(),
         ErrorKind::PermissionDenied
@@ -508,7 +527,8 @@ fn replacing_the_live_directory_with_a_symlink_revokes_without_unlinking_the_tar
     assert_revoked(&mut window, connection);
     assert_closed(&mut client);
     assert!(fs::symlink_metadata(&run).unwrap().file_type().is_symlink());
-    assert!(moved.join(SOCKET_NAME).exists());
+    assert!(!moved.join(SOCKET_NAME).exists());
+    assert!(moved.join("keep").is_file());
     assert!(UnixStream::connect(run.join(SOCKET_NAME)).is_err());
 }
 
@@ -530,4 +550,153 @@ fn stop_keeps_a_preexisting_private_directory_and_failed_bind_preserves_the_sock
     assert!(run.is_dir());
     assert!(!run.join(SOCKET_NAME).exists());
     second.enable(&run).unwrap();
+}
+
+#[test]
+fn directory_swapped_for_a_symlink_before_bind_leaves_no_socket_elsewhere() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let moved = root.join("moved");
+    let other = root.join("other");
+    private_directory(&other);
+    let error = Endpoint::bind_with(&run, |phase| {
+        if phase == BindPhase::DirectoryPinned {
+            replace_with_symlink(&run, &moved, &other);
+        }
+    })
+    .err()
+    .unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(!other.join(SOCKET_NAME).exists());
+    assert!(!moved.join(SOCKET_NAME).exists());
+    assert!(fs::symlink_metadata(&run).unwrap().file_type().is_symlink());
+    assert_eq!(mode_of(&other), 0o700);
+    assert!(UnixStream::connect(run.join(SOCKET_NAME)).is_err());
+}
+
+#[test]
+fn directory_replaced_by_another_directory_before_bind_is_refused_and_cleaned() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let moved = root.join("moved");
+    let error = Endpoint::bind_with(&run, |phase| {
+        if phase == BindPhase::DirectoryPinned {
+            replace_with_directory(&run, &moved);
+        }
+    })
+    .err()
+    .unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(!run.join(SOCKET_NAME).exists());
+    assert!(!moved.join(SOCKET_NAME).exists());
+    assert!(run.is_dir());
+    assert_eq!(mode_of(&run), 0o700);
+    assert!(UnixStream::connect(moved.join(SOCKET_NAME)).is_err());
+}
+
+#[test]
+fn directory_swapped_after_bind_is_refused_and_never_binds_elsewhere() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let moved = root.join("moved");
+    let other = root.join("other");
+    private_directory(&other);
+    let error = Endpoint::bind_with(&run, |phase| {
+        if phase == BindPhase::SocketBound {
+            replace_with_symlink(&run, &moved, &other);
+        }
+    })
+    .err()
+    .unwrap();
+
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::NotFound
+    ));
+    assert!(!other.join(SOCKET_NAME).exists());
+    assert!(fs::symlink_metadata(&run).unwrap().file_type().is_symlink());
+    assert_eq!(mode_of(&other), 0o700);
+    assert!(UnixStream::connect(run.join(SOCKET_NAME)).is_err());
+    assert!(UnixStream::connect(moved.join(SOCKET_NAME)).is_err());
+    #[cfg(target_os = "linux")]
+    assert!(!moved.join(SOCKET_NAME).exists());
+}
+
+#[test]
+fn socket_swapped_after_bind_is_refused_and_no_mode_change_reaches_the_replacement() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let socket = run.join(SOCKET_NAME);
+    let stash = root.join("stash.sock");
+    let decoy = root.join("decoy");
+    fs::write(&decoy, b"decoy").unwrap();
+    fs::set_permissions(&decoy, Permissions::from_mode(0o644)).unwrap();
+    let error = Endpoint::bind_with(&run, |phase| {
+        if phase == BindPhase::SocketBound {
+            fs::rename(&socket, &stash).unwrap();
+            symlink(&decoy, &socket).unwrap();
+        }
+    })
+    .err()
+    .unwrap();
+
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(mode_of(&decoy), 0o644);
+    assert_eq!(fs::read(&decoy).unwrap(), b"decoy");
+    assert!(fs::symlink_metadata(&socket)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(UnixStream::connect(&stash).is_err());
+}
+
+#[test]
+fn failed_enable_after_bind_removes_the_socket_and_only_a_created_directory() {
+    let root = Directory::new();
+    let created = root.join("created");
+    let existing = root.join("existing");
+    private_directory(&existing);
+    for run in [&created, &existing] {
+        let socket = run.join(SOCKET_NAME);
+        let error = Endpoint::bind_with(run, |phase| {
+            if phase == BindPhase::SocketBound {
+                fs::set_permissions(&socket, Permissions::from_mode(0o666)).unwrap();
+            }
+        })
+        .err()
+        .unwrap();
+
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(!socket.exists());
+        assert!(UnixStream::connect(&socket).is_err());
+    }
+    assert!(!created.exists());
+    assert!(existing.is_dir());
+    assert_eq!(mode_of(&existing), 0o700);
+
+    let mut window = WindowSocket::new(BINDING, Instant::now);
+    window.enable(&existing).unwrap();
+    assert_eq!(mode_of(&existing.join(SOCKET_NAME)), 0o600);
+}
+
+#[test]
+fn stop_never_removes_a_socket_it_did_not_create() {
+    let root = Directory::new();
+    let run = root.join("run");
+    let socket = run.join(SOCKET_NAME);
+    let stash = root.join("stash.sock");
+    let mut window = WindowSocket::new(BINDING, Instant::now);
+    window.enable(&run).unwrap();
+    fs::rename(&socket, &stash).unwrap();
+    let foreign = UnixListener::bind(&socket).unwrap();
+    let foreign_identity = file_identity(&fs::symlink_metadata(&socket).unwrap());
+
+    window.stop();
+    let remaining = fs::symlink_metadata(&socket).unwrap();
+    assert!(remaining.file_type().is_socket());
+    assert_eq!(file_identity(&remaining), foreign_identity);
+    UnixStream::connect(&socket).unwrap();
+    drop(foreign);
 }
