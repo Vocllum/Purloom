@@ -41,7 +41,8 @@ pub use exec::{FolderUse, Jobs, Need};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 pub use preview::{
-    PreviewLoad, PreviewProgress, PreviewRead, PreviewState, PreviewVolume, PreviewVolumeAction,
+    PreviewLoad, PreviewPoll, PreviewProgress, PreviewRead, PreviewState, PreviewVolume,
+    PreviewVolumeAction,
 };
 pub use purloom_devices::ModuleDescription;
 pub use recording::{
@@ -63,6 +64,7 @@ pub struct Services {
     pub input: Option<InputFactory>,
     pub preview: Option<PreviewLoad>,
     pub preview_budget_bytes: u64,
+    pub preview_poll: Option<PreviewPoll>,
 }
 
 impl Services {
@@ -73,6 +75,7 @@ impl Services {
             input: None,
             preview: None,
             preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
+            preview_poll: None,
         }
     }
 
@@ -87,6 +90,7 @@ impl Services {
             },
             preview: None,
             preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
+            preview_poll: None,
         }
     }
 }
@@ -128,6 +132,7 @@ impl Studio {
             Arc::clone(&services.wake),
             services.preview,
             services.preview_budget_bytes,
+            services.preview_poll,
         );
         let mut studio = Self {
             project,
