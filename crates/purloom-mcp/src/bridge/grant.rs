@@ -363,6 +363,8 @@ pub enum GrantDenial {
     FolderDenied,
     MissingFileTarget,
     ActionNotAllowed,
+    OperationExpired,
+    TooManyPending,
     AuditUnavailable,
     ApprovalChanged,
     ConfirmationRequired,
@@ -380,6 +382,8 @@ impl GrantDenial {
             Self::FolderDenied => "FOLDER_DENIED",
             Self::MissingFileTarget => "MISSING_FILE_TARGET",
             Self::ActionNotAllowed => "ACTION_NOT_ALLOWED",
+            Self::OperationExpired => "OPERATION_EXPIRED",
+            Self::TooManyPending => "TOO_MANY_PENDING",
             Self::AuditUnavailable => "AUDIT_UNAVAILABLE",
             Self::ApprovalChanged => "APPROVAL_CHANGED",
             Self::ConfirmationRequired => "CONFIRMATION_REQUIRED",
@@ -541,10 +545,48 @@ enum Entry {
     Done(OperationReceipt),
 }
 
+const MAX_IN_FLIGHT: usize = 64;
+const MAX_RETAINED_RECEIPTS: usize = 1024;
+
 struct ApprovedSession {
     id: SessionId,
     permissions: Permissions,
     operations: HashMap<OperationId, Entry>,
+    retired_through: Option<u64>,
+}
+
+impl ApprovedSession {
+    fn in_flight(&self) -> usize {
+        self.operations
+            .values()
+            .filter(|entry| matches!(entry, Entry::InFlight(_)))
+            .count()
+    }
+
+    fn limit_for(&self, id: OperationId) -> Option<GrantDenial> {
+        if self.retired_through.is_some_and(|floor| id.0 <= floor) {
+            Some(GrantDenial::OperationExpired)
+        } else if self.in_flight() >= MAX_IN_FLIGHT {
+            Some(GrantDenial::TooManyPending)
+        } else {
+            None
+        }
+    }
+
+    fn retire_smallest_receipt_when_full(&mut self) {
+        if self.operations.len() - self.in_flight() < MAX_RETAINED_RECEIPTS {
+            return;
+        }
+        let smallest = self
+            .operations
+            .iter()
+            .filter_map(|(id, entry)| matches!(entry, Entry::Done(_)).then_some(id.0))
+            .min();
+        if let Some(id) = smallest {
+            self.operations.remove(&OperationId(id));
+            self.retired_through = self.retired_through.max(Some(id));
+        }
+    }
 }
 
 pub struct Grant {
@@ -613,6 +655,7 @@ impl Grant {
             id,
             permissions,
             operations: HashMap::new(),
+            retired_through: None,
         });
         Some(id)
     }
@@ -675,6 +718,9 @@ impl Grant {
                 Entry::Done(receipt) => Admission::Finished(*receipt),
                 Entry::InFlight(_) => Admission::InFlight,
             };
+        }
+        if let Some(reason) = session.limit_for(operation.key.id) {
+            return Admission::Finished(OperationReceipt::denied(&operation, revision, reason));
         }
         if !self.claim_matches(session, &operation) {
             return Admission::Finished(OperationReceipt::denied(
@@ -834,6 +880,7 @@ impl Grant {
         if let Some(Entry::Done(existing)) = session.operations.get(&receipt.key.id) {
             return *existing;
         }
+        session.retire_smallest_receipt_when_full();
         session
             .operations
             .insert(receipt.key.id, Entry::Done(receipt));

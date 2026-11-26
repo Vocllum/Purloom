@@ -1371,3 +1371,118 @@ fn tightening_ends_affected_in_flight_ids_with_their_reason_instead_of_leaving_t
         GrantDenial::SessionInactive,
     );
 }
+
+#[test]
+fn retained_receipts_are_bounded_and_no_submitted_id_can_run_again() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let last = 2 * (MAX_RETAINED_RECEIPTS as u64 + 5);
+    let mut effects = 0;
+    let mut receipts = Vec::new();
+    for id in (2..=last).step_by(2) {
+        let permit = ready(
+            &mut grant,
+            operation(session, id, PlayAndStop),
+            Confirmation::Direct,
+        );
+        let context = audited(&grant, &permit);
+        receipts.push(grant.commit(permit, context, |_| {
+            effects += 1;
+            (OperationResult::Committed, 11)
+        }));
+    }
+    assert_eq!(effects, MAX_RETAINED_RECEIPTS + 5);
+    assert_eq!(
+        grant.session.as_ref().unwrap().operations.len(),
+        MAX_RETAINED_RECEIPTS
+    );
+
+    for (index, id) in (2..=last).step_by(2).enumerate() {
+        let retry = finished(grant.admit(operation(session, id, PlayAndStop), 99));
+        if index < 5 {
+            assert_eq!(
+                retry.result,
+                OperationResult::Denied(GrantDenial::OperationExpired)
+            );
+        } else {
+            assert_eq!(retry, receipts[index]);
+        }
+    }
+    assert_eq!(effects, MAX_RETAINED_RECEIPTS + 5);
+    assert_denied(
+        &mut grant,
+        operation(session, 3, PlayAndStop),
+        GrantDenial::OperationExpired,
+    );
+    ready(
+        &mut grant,
+        operation(session, 11, PlayAndStop),
+        Confirmation::Direct,
+    );
+}
+
+#[test]
+fn denied_requests_with_fresh_ids_cannot_grow_the_ledger_without_bound() {
+    let (mut grant, session) = with_preset(Preset::ViewOnly);
+    let last = MAX_RETAINED_RECEIPTS as u64 + 10;
+    for id in 1..=last {
+        assert_denied(
+            &mut grant,
+            operation(session, id, Record),
+            GrantDenial::CapabilityDisabled,
+        );
+    }
+    assert_eq!(
+        grant.session.as_ref().unwrap().operations.len(),
+        MAX_RETAINED_RECEIPTS
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, 1, Record),
+        GrantDenial::OperationExpired,
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, last, Record),
+        GrantDenial::CapabilityDisabled,
+    );
+    ready(
+        &mut grant,
+        operation(session, last + 1, ReadProjectState),
+        Confirmation::Direct,
+    );
+}
+
+#[test]
+fn pending_operations_are_bounded_and_registered_ids_are_still_served() {
+    let (mut grant, session) = with_preset(Preset::FullAccess);
+    let mut held = Vec::new();
+    for id in 1..=MAX_IN_FLIGHT as u64 {
+        held.push(ready(
+            &mut grant,
+            operation(session, id, PlayAndStop),
+            Confirmation::Direct,
+        ));
+    }
+    let overflow = MAX_IN_FLIGHT as u64 + 1;
+    assert_denied(
+        &mut grant,
+        operation(session, overflow, PlayAndStop),
+        GrantDenial::TooManyPending,
+    );
+    assert!(matches!(
+        grant.admit(operation(session, 1, PlayAndStop), 10),
+        Admission::InFlight
+    ));
+    let first = held.remove(0);
+    grant.cancel(first, 10);
+    ready(
+        &mut grant,
+        operation(session, overflow, PlayAndStop),
+        Confirmation::Direct,
+    );
+    assert_denied(
+        &mut grant,
+        operation(session, overflow + 1, PlayAndStop),
+        GrantDenial::TooManyPending,
+    );
+}
