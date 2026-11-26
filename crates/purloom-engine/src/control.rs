@@ -218,7 +218,7 @@ fn assemble(
         .map(|writer| writer.reader());
     let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
-    let (preview, voice) = preview_channel(engine.sample_rate);
+    let (preview, voice) = preview_channel();
     let pump = Pump::new(processor, engine.sample_rate, pump_config, clock)?
         .with_transport(receiver)
         .with_preview(voice);

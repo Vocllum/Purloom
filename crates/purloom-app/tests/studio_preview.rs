@@ -358,6 +358,47 @@ fn muted_and_off_previews_stay_silent_while_their_positions_advance() {
 }
 
 #[test]
+fn muting_before_replacing_a_nearly_finished_preview_starts_the_replacement_silent() {
+    let mut session = gain_song(
+        "preview-mute-replacement",
+        &[("old.wav", 1_001), ("new.wav", 3_000)],
+    );
+    let (old, new) = (asset(&session, "old.wav"), asset(&session, "new.wav"));
+    let device = session.device();
+    play(&mut session, old);
+    assert!(!silent(&device.render(1_000)));
+    assert_eq!(
+        session.studio.preview_progress().unwrap().played_frames,
+        1_000
+    );
+
+    assert_eq!(
+        session.studio.perform(AppAction::MutePreview, ctx()),
+        Applied::default()
+    );
+    play(&mut session, new);
+    assert_eq!(
+        session.studio.preview_volume_notice(),
+        Some("Preview is muted.")
+    );
+    let out = device.render(1_000);
+    assert!(silent(&out[2..]));
+    assert_eq!(
+        session.studio.preview_progress(),
+        Some(PreviewProgress {
+            played_frames: 999,
+            total_frames: 3_000,
+            sample_rate: RATE,
+        })
+    );
+    assert!(silent(&device.render(2_001)));
+    session.until("the muted replacement ends", |studio| {
+        studio.preview().is_none()
+    });
+    assert_eq!(session.studio.preview_progress(), None);
+}
+
+#[test]
 fn changing_the_device_rate_preserves_preview_volume_for_the_next_start() {
     let mut session = gain_song("preview-volume-reroute", &[("long.wav", 4_800)]);
     let long = asset(&session, "long.wav");

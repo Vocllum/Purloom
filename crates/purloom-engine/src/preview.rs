@@ -45,7 +45,7 @@ struct Shared {
 struct Order {
     request: u64,
     pcm: Arc<Pcm>,
-    fade_in: u32,
+    fade_in: bool,
 }
 
 /// Control-thread end of one preview voice; requests carry increasing ids and only the newest id stays valid.
@@ -56,7 +56,6 @@ pub struct PreviewSender {
     kept: Vec<(u64, Arc<Pcm>)>,
     wanted: u64,
     last_start: u64,
-    fade_in_frames: u32,
 }
 
 /// Audio-thread end of the preview voice; attach it with `Pump::with_preview`.
@@ -66,7 +65,7 @@ pub struct PreviewReceiver {
     shared: Arc<Shared>,
 }
 
-pub fn preview_channel(sample_rate: u32) -> (PreviewSender, PreviewReceiver) {
+pub fn preview_channel() -> (PreviewSender, PreviewReceiver) {
     let (orders, queued) = RingBuffer::new(PREVIEW_IN_FLIGHT);
     let (handed_back, retired) = RingBuffer::new(PREVIEW_IN_FLIGHT);
     let shared = Arc::new(Shared {
@@ -83,7 +82,6 @@ pub fn preview_channel(sample_rate: u32) -> (PreviewSender, PreviewReceiver) {
         kept: Vec::with_capacity(PREVIEW_IN_FLIGHT),
         wanted: 0,
         last_start: 0,
-        fade_in_frames: ((u64::from(sample_rate) * 2 + 500) / 1_000).max(1) as u32,
     };
     let receiver = PreviewReceiver {
         orders: queued,
@@ -103,15 +101,10 @@ impl PreviewSender {
         if self.kept.len() == PREVIEW_IN_FLIGHT {
             return Err(PreviewError::Busy);
         }
-        let fade_in = if pcm.available_frames() > 0
+        let fade_in = pcm.available_frames() > 0
             && pcm.samples[..usize::from(pcm.channels)]
                 .iter()
-                .any(|&sample| finite(sample).abs() > START_THRESHOLD)
-        {
-            self.fade_in_frames
-        } else {
-            0
-        };
+                .any(|&sample| finite(sample).abs() > START_THRESHOLD);
         let order = Order {
             request,
             pcm: Arc::clone(&pcm),
@@ -239,14 +232,18 @@ impl Gain {
 
     fn retarget(&mut self, target: f32, frames: u32) {
         if frames == 0 {
-            self.current = target;
             self.target = target;
-            self.remaining = 0;
+            self.settle();
         } else if target != self.target {
             self.start = self.current;
             self.target = target;
             self.remaining = frames;
         }
+    }
+
+    fn settle(&mut self) {
+        self.current = self.target;
+        self.remaining = 0;
     }
 
     fn advance(&mut self, ramp: Ramp) -> f32 {
@@ -267,6 +264,7 @@ struct Voice {
     order: Order,
     total: u64,
     cursor: u64,
+    fade_in_frames: u32,
     down: Option<u32>,
 }
 
@@ -292,8 +290,8 @@ impl Voice {
                 left
             };
             let mut gain = ramp.gain(self.total - self.cursor);
-            if self.cursor < u64::from(self.order.fade_in) {
-                gain = gain.min(self.cursor as f32 / self.order.fade_in as f32);
+            if self.cursor < u64::from(self.fade_in_frames) {
+                gain = gain.min(self.cursor as f32 / self.fade_in_frames as f32);
             }
             if let Some(frames_left) = self.down.as_mut() {
                 gain = gain.min(ramp.gain(u64::from(*frames_left)));
@@ -314,6 +312,7 @@ pub(crate) struct Preview {
     voice: Option<Voice>,
     next: Option<Order>,
     ramp: Ramp,
+    fade_in_frames: u32,
     volume: Gain,
     played: Option<(u64, u64)>,
     published_request: u64,
@@ -327,6 +326,7 @@ impl Preview {
             voice: None,
             next: None,
             ramp: Ramp::new(sample_rate),
+            fade_in_frames: ((u64::from(sample_rate) * 2 + 500) / 1_000).max(1) as u32,
             volume: Gain::new(),
             played: None,
             published_request: 0,
@@ -415,10 +415,17 @@ impl Preview {
             return false;
         };
         let total = order.pcm.available_frames();
+        let fade_in_frames = if order.fade_in {
+            self.fade_in_frames
+        } else {
+            0
+        };
+        self.volume.settle();
         self.voice = Some(Voice {
             order,
             total,
             cursor: 0,
+            fade_in_frames,
             down: None,
         });
         true

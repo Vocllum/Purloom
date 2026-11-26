@@ -6,8 +6,8 @@ use std::sync::Arc;
 use host_common::{plan_one, pump_on, render_all, Callback};
 use purloom_audio_io::Pcm;
 use purloom_engine::{
-    host_pair, DeviceFormat, DeviceSample, HostControl, HostState, ManualClock, PreviewError,
-    PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
+    host_pair, preview_channel, DeviceFormat, DeviceSample, Engine, HostControl, HostState,
+    ManualClock, PreviewError, PreviewPhase, Pump, PumpConfig, RenderPlan, PREVIEW_IN_FLIGHT,
 };
 
 const RAMP: usize = 480;
@@ -133,23 +133,65 @@ fn leading_silence_and_non_finite_first_samples_leave_the_following_attack_intac
 #[test]
 fn a_dc_offset_on_either_channel_triggers_a_fade_at_the_output_rate() {
     for (rate, frames) in [(44_100_u32, 88_usize), (48_000, 96)] {
-        let (mut control, mut pump) = host_pair(
-            common::config_at(rate),
+        for (first_left, first_right) in [(0.5, 0.0), (0.0, -0.5)] {
+            let (mut control, mut pump) = host_pair(
+                common::config_at(rate),
+                PumpConfig::new(DeviceFormat::F32, 2),
+                RenderPlan::empty(),
+                Arc::new(ManualClock::new(0)),
+            )
+            .unwrap();
+            let (mut left, mut right) = (vec![0.5; 2_000], vec![-0.5; 2_000]);
+            left[0] = first_left;
+            right[0] = first_right;
+            control
+                .preview_start(1, common::stereo(&left, &right))
+                .unwrap();
+            let actual = render(&mut pump, frames + 1);
+            assert!(all_zero(&actual[..2]));
+            for (index, frame) in actual.chunks_exact(2).enumerate().skip(1) {
+                let phase = index as f32 / frames as f32;
+                assert_eq!(frame, [0.5 * phase, -0.5 * phase]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stereo_preview_with_both_first_samples_below_the_threshold_starts_at_full_gain() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    let (mut left, mut right) = (vec![0.5; 2_000], vec![-0.5; 2_000]);
+    left[0] = 1.0 / 8_192.0;
+    right[0] = -1.0 / 16_384.0;
+    control
+        .preview_start(1, common::stereo(&left, &right))
+        .unwrap();
+    common::assert_same_bits(
+        "unfaded stereo start",
+        &[left[0], right[0], left[1], right[1]],
+        &render(&mut pump, 2),
+    );
+}
+
+#[test]
+fn a_preview_channel_queued_before_attachment_uses_the_pumps_rate_for_the_attack() {
+    for (rate, frames) in [(44_100_u32, 88_usize), (48_000, 96), (96_000, 192)] {
+        let (mut sender, receiver) = preview_channel();
+        sender.start(1, level(0.5, 3_000)).unwrap();
+        let (_engine, processor) =
+            Engine::new(common::config_at(rate), RenderPlan::empty()).unwrap();
+        let mut pump = Pump::new(
+            processor,
+            rate,
             PumpConfig::new(DeviceFormat::F32, 2),
-            RenderPlan::empty(),
             Arc::new(ManualClock::new(0)),
         )
-        .unwrap();
-        let mut left = vec![0.25; 2_000];
-        left[0] = 0.0;
-        let pcm = common::stereo(&left, &vec![-0.5; 2_000]);
-        control.preview_start(1, pcm).unwrap();
-        let actual = render(&mut pump, frames + 1);
-        assert!(all_zero(&actual[..2]));
-        for (index, frame) in actual.chunks_exact(2).enumerate().skip(1) {
-            let phase = index as f32 / frames as f32;
-            assert_eq!(frame, [0.25 * phase, -0.5 * phase]);
-        }
+        .unwrap()
+        .with_preview(receiver);
+        let left = common::left(&render(&mut pump, frames + 1));
+        assert_eq!(left[0].to_bits(), 0);
+        assert!(left[1..frames].iter().all(|sample| *sample < 0.5));
+        assert_eq!(left[frames].to_bits(), 0.5_f32.to_bits());
     }
 }
 
@@ -176,12 +218,9 @@ fn a_gain_change_ramps_from_the_current_value_and_reaches_the_exact_target() {
 }
 
 #[test]
-fn an_idle_gain_starts_at_its_clamped_target_and_ignores_non_finite_values() {
+fn an_idle_gain_starts_at_its_clamped_target() {
     let (mut control, mut pump) = rig(RenderPlan::empty());
     control.set_preview_gain(-2.0);
-    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        control.set_preview_gain(invalid);
-    }
     control.preview_start(1, level(0.5, 3_000)).unwrap();
     assert!(all_zero(&render(&mut pump, 1_000)));
     assert_eq!(control.preview_played_frames(1), Some(1_000));
@@ -189,6 +228,41 @@ fn an_idle_gain_starts_at_its_clamped_target_and_ignores_non_finite_values() {
     let out = common::left(&render(&mut pump, RAMP));
     assert!(out[..RAMP - 1].iter().all(|sample| *sample < 0.5));
     assert_eq!(out[RAMP - 1].to_bits(), 0.5_f32.to_bits());
+}
+
+#[test]
+fn non_finite_gain_updates_leave_the_last_finite_target_in_place() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let (mut control, mut pump) = rig(RenderPlan::empty());
+        control.set_preview_gain(0.5);
+        control.set_preview_gain(invalid);
+        control.preview_start(1, level(0.5, 3_000)).unwrap();
+        let left = common::left(&render(&mut pump, 1_000));
+        common::assert_same_bits(
+            "gain after invalid update",
+            &[0.25; 1_000 - FADE_IN],
+            &left[FADE_IN..],
+        );
+    }
+}
+
+#[test]
+fn a_muted_replacement_starts_silent_when_the_old_preview_ends_during_the_gain_ramp() {
+    let (mut control, mut pump) = rig(RenderPlan::empty());
+    control.preview_start(1, level(0.5, 1_001)).unwrap();
+    render(&mut pump, 1_000);
+    assert_eq!(control.preview_played_frames(1), Some(1_000));
+    control.set_preview_gain(0.0);
+    control.preview_start(2, level(0.5, 3_000)).unwrap();
+
+    let out = render(&mut pump, 1_000);
+    assert_eq!(out[..2], [0.5 * (inverse() * (1.0 - inverse())); 2]);
+    assert!(all_zero(&out[2..]));
+    assert_eq!(control.preview_phase(2), PreviewPhase::Playing);
+    assert_eq!(control.preview_played_frames(2), Some(999));
+    assert!(all_zero(&render(&mut pump, 2_001)));
+    assert_eq!(control.preview_phase(2), PreviewPhase::Ended);
+    assert_eq!(control.preview_played_frames(2), Some(3_000));
 }
 
 #[test]
