@@ -1,8 +1,10 @@
 mod chrome_rig;
 
 use chrome_rig::{at, press, Rig};
-use purloom_gfx::{Point, Rect};
-use purloom_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_11};
+use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_ui::theme::{
+    BORDER_STRONG, MENU_ROW_HEIGHT, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_11,
+};
 use purloom_ui::views::{
     graph_geometry, GraphAction, GraphState, GraphView, Inspector, SampleSlot,
 };
@@ -27,6 +29,16 @@ fn item(label: &str) -> MenuItem {
         checked: None,
         separator_after: false,
     }
+}
+
+fn popup_over(scene: &Scene, point: Point) -> bool {
+    scene.commands().iter().any(|command| {
+        matches!(
+            command,
+            Command::Outline { rect, radius, color, .. }
+                if *color == BORDER_STRONG && *radius == RADIUS_PANEL && rect.contains(point)
+        )
+    })
 }
 
 struct Sheet {
@@ -54,7 +66,7 @@ impl Sheet {
         sheet
     }
 
-    fn draw(&mut self, events: &[Event]) -> Vec<GraphAction> {
+    fn frame(&mut self, events: &[Event]) -> (Vec<GraphAction>, Scene) {
         let Self {
             rig,
             state,
@@ -69,8 +81,11 @@ impl Sheet {
             assets,
             epoch: 1,
         };
-        let (actions, _) = rig.frame(events, |ui| ui.graph_editor(AREA, &view, state));
-        actions
+        rig.frame(events, |ui| ui.graph_editor(AREA, &view, state))
+    }
+
+    fn draw(&mut self, events: &[Event]) -> Vec<GraphAction> {
+        self.frame(events).0
     }
 
     fn button(&self, index: usize, slot: f32) -> Point {
@@ -84,6 +99,27 @@ impl Sheet {
             inner_x + slot * (third + SPACE_1) + third / 2.0,
             top + line + (54.0 - line) / 2.0,
         )
+    }
+
+    fn first_row(&self, index: usize) -> Point {
+        let project = self.button(index, 0.0);
+        let line = TEXT_11.line_height + SPACE_1;
+        at(
+            project.x,
+            project.y + (54.0 - line) / 2.0 - 2.0 + MENU_ROW_HEIGHT / 2.0,
+        )
+    }
+
+    fn click(&mut self, point: Point) -> Vec<GraphAction> {
+        self.draw(&[Event::PointerMoved(point)]);
+        let modifiers = Modifiers::default();
+        self.draw(&[
+            Event::PointerPressed {
+                at: point,
+                modifiers,
+            },
+            Event::PointerReleased { at: point },
+        ])
     }
 
     fn open(&mut self, index: usize) {
@@ -188,4 +224,33 @@ fn a_press_on_a_row_button_is_dropped_when_the_row_has_another_identity_at_the_r
     sheet.draw(&[]);
     let released = sheet.draw(&[Event::PointerReleased { at: clear }]);
     assert!(released.is_empty(), "{released:?}");
+}
+
+#[test]
+fn closing_the_menus_takes_the_open_project_menu_off_the_screen_and_gives_the_focus_back() {
+    let mut sheet = Sheet::new(&[10, 20]);
+    let first = sheet.first_row(1);
+    sheet.open(1);
+    assert!(popup_over(&sheet.frame(&[]).1, first));
+    assert_eq!(
+        sheet.click(first),
+        vec![GraphAction::UseAsset { slot: 1, asset: 0 }]
+    );
+    assert!(!popup_over(&sheet.frame(&[]).1, first));
+
+    sheet.open(1);
+    assert!(sheet.rig.ui.wants_keyboard());
+    assert!(popup_over(&sheet.frame(&[]).1, first));
+    sheet.state.close_menus(&mut sheet.rig.ui);
+    assert!(!sheet.rig.ui.wants_keyboard());
+    assert_eq!(sheet.rig.ui.focused(), None);
+    assert!(!popup_over(&sheet.frame(&[]).1, first));
+    let clicked = sheet.click(first);
+    assert!(
+        clicked
+            .iter()
+            .all(|action| !matches!(action, GraphAction::UseAsset { .. })),
+        "{clicked:?}"
+    );
+    assert!(sheet.choose_first().is_empty());
 }

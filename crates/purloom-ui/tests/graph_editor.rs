@@ -1,14 +1,33 @@
 mod chrome_rig;
 
 use chrome_rig::{at, Rig};
-use purloom_gfx::{Point, Rect};
+use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_ui::theme::{BORDER_STRONG, RADIUS_PANEL};
 use purloom_ui::views::{
     graph_geometry, graph_port, ControlPhase, ControlView, GraphAction, GraphState, GraphView,
     Inspector, InspectorControl, NodeKind, NodeView, PortView, Signal, WireInspect, WireView,
 };
-use purloom_ui::{Event, MenuItem, Modifiers};
+use purloom_ui::{Event, MenuItem, Modifiers, WidgetId};
 
 const AREA: Rect = Rect::new(0.0, 0.0, 1100.0, 420.0);
+
+fn popup_over(scene: &Scene, point: Point) -> bool {
+    scene.commands().iter().any(|command| {
+        matches!(
+            command,
+            Command::Outline { rect, radius, color, .. }
+                if *color == BORDER_STRONG && *radius == RADIUS_PANEL && rect.contains(point)
+        )
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct Held {
+    pan: Point,
+    holding: bool,
+    moving: bool,
+    wiring: bool,
+}
 
 fn port(label: &str, signal: Signal) -> PortView {
     PortView {
@@ -122,7 +141,7 @@ impl Editor {
         editor
     }
 
-    fn draw(&mut self, events: &[Event]) -> Vec<GraphAction> {
+    fn frame(&mut self, events: &[Event]) -> (Vec<GraphAction>, Scene) {
         let Self {
             rig,
             state,
@@ -140,8 +159,30 @@ impl Editor {
             assets: &[],
             epoch: *epoch,
         };
-        let (actions, _) = rig.frame(events, |ui| ui.graph_editor(AREA, &view, state));
-        actions
+        rig.frame(events, |ui| ui.graph_editor(AREA, &view, state))
+    }
+
+    fn draw(&mut self, events: &[Event]) -> Vec<GraphAction> {
+        self.frame(events).0
+    }
+
+    fn held(&self) -> Held {
+        Held {
+            pan: self.state.pan,
+            holding: self.state.holding(),
+            moving: self.state.moving(),
+            wiring: self.state.wiring(),
+        }
+    }
+
+    fn add_button(&self) -> Point {
+        let inspector = self.geometry().inspector;
+        at(inspector.right() - 12.0 - 42.0, inspector.y + 14.0)
+    }
+
+    fn add_row(&self) -> Point {
+        let inspector = self.geometry().inspector;
+        at(inspector.right() - 12.0 - 42.0, inspector.y + 28.0 + 12.0)
     }
 
     fn geometry(&self) -> purloom_ui::views::GraphGeometry {
@@ -478,4 +519,93 @@ fn releasing_the_state_drops_a_wire_in_flight() {
     assert!(editor.state.wiring() && editor.state.holding());
     editor.state.release();
     assert!(!editor.state.wiring() && !editor.state.holding());
+}
+
+type Pick = fn(&Editor) -> (Point, Point);
+
+fn interrupted_drag(pick: Pick, close: bool) -> (Held, Held, Vec<GraphAction>) {
+    let mut editor = Editor::new();
+    editor.state.pan = at(-24.0, -6.0);
+    editor.draw(&[]);
+    let (from, to) = pick(&editor);
+    let middle = at((from.x + to.x) / 2.0, (from.y + to.y) / 2.0);
+    editor.press(from);
+    editor.draw(&[Event::PointerMoved(middle)]);
+    editor.draw(&[Event::PointerMoved(to)]);
+    let before = editor.held();
+    if close {
+        editor.state.close_menus(&mut editor.rig.ui);
+    }
+    let after = editor.held();
+    let mut actions = editor.draw(&[Event::PointerReleased { at: to }]);
+    actions.extend(editor.draw(&[]));
+    (before, after, actions)
+}
+
+#[test]
+fn closing_the_menus_takes_the_open_add_menu_off_the_screen_and_gives_the_focus_back() {
+    let mut editor = Editor::new();
+    let (button, first) = (editor.add_button(), editor.add_row());
+    assert!(editor.tap(button).is_empty());
+    assert!(popup_over(&editor.frame(&[]).1, first));
+    assert_eq!(editor.tap(first), vec![GraphAction::Add(0)]);
+    assert!(!popup_over(&editor.frame(&[]).1, first));
+
+    editor.tap(button);
+    assert!(editor.rig.ui.wants_keyboard());
+    assert!(popup_over(&editor.frame(&[]).1, first));
+    editor.state.close_menus(&mut editor.rig.ui);
+    assert!(!editor.rig.ui.wants_keyboard());
+    assert_eq!(editor.rig.ui.focused(), None);
+    assert!(!popup_over(&editor.frame(&[]).1, first));
+    let clicked = editor.tap(first);
+    assert!(
+        clicked
+            .iter()
+            .all(|action| !matches!(action, GraphAction::Add(_))),
+        "{clicked:?}"
+    );
+}
+
+#[test]
+fn closing_the_menus_leaves_the_pan_and_a_drag_in_flight_alone() {
+    let wire: Pick = |editor| (editor.port(1, 0, true), editor.port(2, 1, false));
+    let node: Pick = |editor| {
+        let header = editor.node_header(2);
+        (header, at(header.x + 60.0, header.y + 40.0))
+    };
+    for (pick, wiring, moving) in [(wire, true, false), (node, false, true)] {
+        let (before, after, actions) = interrupted_drag(pick, true);
+        let (_, _, control) = interrupted_drag(pick, false);
+        assert_eq!(after, before);
+        assert!(after.holding && after.pan != at(0.0, 0.0), "{after:?}");
+        assert_eq!((after.wiring, after.moving), (wiring, moving), "{after:?}");
+        assert!(!actions.is_empty(), "{actions:?}");
+        assert_eq!(actions, control);
+    }
+}
+
+#[test]
+fn closing_menus_that_are_already_closed_changes_nothing() {
+    let mut called = Editor::new();
+    let mut plain = Editor::new();
+    called.state.close_menus(&mut called.rig.ui);
+    called.state.close_menus(&mut called.rig.ui);
+    assert_eq!(called.state, plain.state);
+    assert_eq!(called.rig.ui.focused(), plain.rig.ui.focused());
+    let (called_actions, called_scene) = called.frame(&[]);
+    let (plain_actions, plain_scene) = plain.frame(&[]);
+    assert_eq!(called_actions, plain_actions);
+    assert_eq!(called_scene.commands(), plain_scene.commands());
+}
+
+#[test]
+fn closing_the_menus_keeps_the_focus_of_another_widget() {
+    let mut editor = Editor::new();
+    let elsewhere = WidgetId::new("elsewhere");
+    editor.rig.ui.focus(elsewhere);
+    editor.state.close_menus(&mut editor.rig.ui);
+    assert_eq!(editor.rig.ui.focused(), Some(elsewhere));
+    editor.draw(&[]);
+    assert_eq!(editor.rig.ui.focused(), Some(elsewhere));
 }
