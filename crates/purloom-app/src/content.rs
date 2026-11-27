@@ -121,8 +121,8 @@ impl Content {
                 .iter()
                 .enumerate()
                 .filter(|(index, event)| {
-                    !(input.stale_ime && matches!(event, Event::Ime(_)))
-                        && !(open && first + index < input.guarded && opening_pointer_event(event))
+                    !((input.stale_ime && matches!(event, Event::Ime(_)))
+                        || (open && first + index < input.guarded && opening_pointer_event(event)))
                 })
                 .map(|(_, event)| event.clone())
                 .collect::<Vec<_>>();
