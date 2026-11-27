@@ -251,11 +251,16 @@ impl Workbench {
             self.command_bar.invalidate();
         }
         let modal = (dialog != Dialog::None).then(|| (dialog, self.overlays.len()));
-        if modal.is_some() && modal != self.shown_modal {
+        let reserved = self.command_bar.is_open();
+        let dialog_opened = modal.is_some() && modal != self.shown_modal;
+        if dialog_opened || (reserved && !self.command_bar.last_reserved) {
+            let applied = self.studio.finish_held_control();
+            self.after(applied);
+        }
+        if dialog_opened {
             ui.cancel_capture();
         }
         self.shown_modal = modal;
-        let reserved = self.command_bar.is_open();
         if reserved {
             if std::mem::take(&mut self.command_bar.entering) {
                 self.shell.devices.graph.close_menus(ui);

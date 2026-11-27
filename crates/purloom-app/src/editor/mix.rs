@@ -124,6 +124,13 @@ impl Editor {
         }
     }
 
+    pub(crate) fn finish_control(&mut self, history: &mut History) -> Applied {
+        if self.control.is_none() {
+            return Applied::default();
+        }
+        self.end_control(history, Applied::default())
+    }
+
     pub(super) fn cancel_control(
         &mut self,
         project: &mut Project,

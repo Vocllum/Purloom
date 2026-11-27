@@ -325,6 +325,13 @@ impl Studio {
         })
     }
 
+    pub(crate) fn finish_held_control(&mut self) -> Applied {
+        if !self.is_open() {
+            return Applied::default();
+        }
+        self.edit(|editor, _, history| editor.finish_control(history))
+    }
+
     pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {
         self.edit(|editor, project, history| editor.remove_tracks(project, history, tracks))
     }
