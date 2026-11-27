@@ -19,6 +19,7 @@ const DIRTY_RADIUS: f32 = 3.5;
 const NAME_SHARE: f32 = 0.4;
 const NAME_RESERVE: f32 = 96.0;
 const NAME_MIN: f32 = 24.0;
+const MORE_HINT: &str = "More commands";
 const PIN_SIZE: f32 = 24.0;
 const PIN_GAP: f32 = 4.0;
 const PIN_TOP: f32 = 3.0;
@@ -69,6 +70,7 @@ pub enum PinAction {
 }
 
 struct PinHit {
+    hovered: bool,
     clicked: bool,
     menu: bool,
 }
@@ -181,10 +183,17 @@ impl Ui {
             )
         };
         let mut actions = Vec::new();
+        let mut hint = None;
         self.push_clip(rect);
         for (index, pin) in view.pins.iter().enumerate().take(shown) {
             let at = cell(index);
             let hit = self.pin_button(PINS.child(index as u64), at, pin);
+            if hit.hovered {
+                hint = Some(match pin.shortcut {
+                    Some(keys) => format!("{}  {}", pin.label, keys),
+                    None => pin.label.to_owned(),
+                });
+            }
             if hit.clicked {
                 actions.push(PinAction::Run(index));
             }
@@ -194,11 +203,12 @@ impl Ui {
         }
         if shown < total {
             let at = cell(shown);
-            if self
-                .icon_toggle(MORE, at, Icon::More, state.overflow.open)
-                .clicked
-            {
+            let more = self.icon_toggle(MORE, at, Icon::More, state.overflow.open);
+            if more.clicked {
                 state.overflow.open = !state.overflow.open;
+            }
+            if more.hovered {
+                hint = Some(MORE_HINT.to_owned());
             }
             state.overflow.anchor = at;
         }
@@ -209,11 +219,15 @@ impl Ui {
             .floor()
             .min(name_right - name_left)
             .max(0.0);
-        if project_open && name_width >= NAME_MIN {
+        if name_width >= NAME_MIN {
             let block = Rect::new(name_right - name_width, rect.y, name_width, rect.height);
-            let dot = if view.dirty { SPACE_3 } else { 0.0 };
-            let text = Rect::new(block.x + dot, block.y, block.width - dot, block.height);
-            self.project_name(text, block.x, view.project, view.dirty);
+            if let Some(hint) = hint {
+                self.label(block, &hint, TEXT_12.medium(), TEXT_SECONDARY, Align::End);
+            } else if project_open {
+                let dot = if view.dirty { SPACE_3 } else { 0.0 };
+                let text = Rect::new(block.x + dot, block.y, block.width - dot, block.height);
+                self.project_name(text, block.x, view.project, view.dirty);
+            }
         }
         (actions, shown)
     }
@@ -262,6 +276,7 @@ impl Ui {
         };
         let secondary = self.interact_button(id, rect, Button::Secondary);
         PinHit {
+            hovered: secondary.hovered,
             clicked,
             menu: secondary.clicked,
         }
