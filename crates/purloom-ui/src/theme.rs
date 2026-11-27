@@ -41,6 +41,9 @@ pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x71, 0x80, 0x1E);
 pub const TRACK_GUITAR: Color = Color::rgb(0xC4, 0x9B, 0x3D);
 pub const TRACK_VOCAL: Color = Color::rgb(0x94, 0x4E, 0x00);
 pub const TRACK_TEXTURE: Color = Color::rgb(0x73, 0x4F, 0x99);
+pub const TRACK_TEAL: Color = Color::rgb(0x03, 0x9A, 0x97);
+pub const TRACK_GREEN: Color = Color::rgb(0x4A, 0x9A, 0x5E);
+pub const TRACK_RED: Color = Color::rgb(0xC4, 0x67, 0x61);
 pub const TRACK_MASTER: Color = Color::rgb(0x4A, 0x4F, 0x58);
 
 pub const SPACE_1: f32 = 4.0;
