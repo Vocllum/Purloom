@@ -1,7 +1,10 @@
 #![allow(dead_code)]
 
 use purloom_gfx::{Color, Command, Point, Rect, Scene};
-use purloom_ui::theme::{TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_TEXTURE, TRACK_VOCAL};
+use purloom_ui::theme::{
+    TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_RED, TRACK_TEAL,
+    TRACK_TEXTURE, TRACK_VOCAL,
+};
 use purloom_ui::timeline::{MeterEntry, Viewport};
 use purloom_ui::views::{
     ArrangementLayout, ArrangementOutput, ArrangementState, ArrangementView, ClipLook, ClipView,
@@ -14,12 +17,15 @@ pub const ROWS_X: f32 = 220.0;
 pub const ROWS_Y: f32 = 38.0;
 pub const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 pub const WINDOWS: [(u32, u32); 4] = [(640, 400), (1280, 720), (1920, 1080), (3840, 2160)];
-pub const PALETTE: [Color; 5] = [
+pub const PALETTE: [Color; 8] = [
     TRACK_DRUMS,
     TRACK_INSTRUMENTS,
     TRACK_GUITAR,
     TRACK_VOCAL,
     TRACK_TEXTURE,
+    TRACK_TEAL,
+    TRACK_GREEN,
+    TRACK_RED,
 ];
 
 pub fn track(index: usize) -> TrackView {
