@@ -174,6 +174,26 @@ fn an_open_gesture_locks_every_edit_even_undo() {
 }
 
 #[test]
+fn project_settings_need_an_open_project_and_ignore_a_gesture_that_the_commit_refuses_later() {
+    let closed = Studio::empty(Services::headless());
+    assert!(!closed.can(A::ProjectSettings));
+    assert_eq!(
+        closed.project_settings_blocked(),
+        Some("Open a project before changing project settings.")
+    );
+    let bare = open(Project::new());
+    assert!(bare.can(A::ProjectSettings));
+    assert_eq!(bare.project_settings_blocked(), None);
+    let (mut studio, ctx) = (studio(true), context());
+    assert_eq!(studio.project_settings_blocked(), None);
+    let clip = first_clip(&studio);
+    studio.apply(drag(clip, DragPhase::Begin, 480.0), ctx);
+    assert!(studio.editor().busy());
+    assert!(studio.can(A::ProjectSettings));
+    assert_eq!(studio.project_settings_blocked(), None);
+}
+
+#[test]
 fn a_loop_gesture_locks_redo_and_track_moves_that_a_selection_would_allow() {
     let (mut studio, ctx) = (studio(true), context());
     studio.commit(Command::AddTrack { name: "C".into() });
