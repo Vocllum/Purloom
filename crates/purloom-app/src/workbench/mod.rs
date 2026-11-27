@@ -1094,6 +1094,15 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn discard_frame_input(&mut self, events: &[Event]) -> Vec<Event> {
+        let mut kept = events.to_vec();
+        if crate::shell_events::InputQueue::Backlog.retain_after_replacement(&mut kept) {
+            self.lost_file_drop = true;
+            self.pump();
+        }
+        kept
+    }
+
     fn pump(&mut self) {
         let events = self.studio.take_events();
         if events.is_empty() && !self.lost_file_drop {

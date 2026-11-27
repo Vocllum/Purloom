@@ -2,6 +2,7 @@ use purloom_gfx::{Rect, Scene};
 use purloom_ui::views::DeviceChainView;
 use purloom_ui::{frame_chunks, Event, Ui};
 
+use crate::lifecycle::Generation;
 use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
 use crate::workbench::{
@@ -14,9 +15,16 @@ const ENTIRE_BATCH: usize = usize::MAX;
 
 #[derive(Default)]
 struct FrameInput {
+    generation: Option<Generation>,
     stale_ime: bool,
     guarded: usize,
     routed: usize,
+}
+
+impl FrameInput {
+    fn stale_for(&self, workbench: &Workbench) -> bool {
+        self.generation != Some(workbench.studio().generation())
+    }
 }
 
 pub enum Content {
@@ -92,8 +100,9 @@ impl Content {
         }
     }
 
-    fn command_bar_key(&self, event: &Event) -> bool {
-        matches!(self, Self::Workbench(workbench) if workbench.is_command_bar_shortcut(event))
+    fn command_bar_key(&self, event: &Event, input: &FrameInput) -> bool {
+        matches!(self, Self::Workbench(workbench)
+            if !input.stale_for(workbench) && workbench.is_command_bar_shortcut(event))
     }
 
     fn paint_frame(
@@ -130,6 +139,14 @@ impl Content {
         } else {
             events
         };
+        let kept;
+        let events: &[Event] = match self {
+            Self::Workbench(workbench) if input.stale_for(workbench) => {
+                kept = workbench.discard_frame_input(events);
+                &kept
+            }
+            _ => events,
+        };
         ui.begin_frame(size.0, size.1, now, events);
         let changed = self.paint(ui, area, events);
         (ui.end_frame(), changed)
@@ -162,16 +179,16 @@ impl Content {
     ) -> Scene {
         ui.set_scale(scale);
         let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-        let (queued, guarded) = match self {
+        let (queued, guarded, generation) = match self {
             Self::Workbench(workbench) => {
                 if workbench.take_drop_capture() {
                     ui.cancel_capture();
                 }
                 let queued = workbench.take_backlog();
                 let guarded = workbench.take_backlog_guard().min(queued.len());
-                (queued, guarded)
+                (queued, guarded, Some(workbench.studio().generation()))
             }
-            Self::DeviceChain(_) => (Vec::new(), 0),
+            Self::DeviceChain(_) => (Vec::new(), 0, None),
         };
         let all: Vec<Event> = queued.into_iter().chain(events.iter().cloned()).collect();
         let (chunks, rest) = match self {
@@ -182,6 +199,7 @@ impl Content {
             workbench.keep_backlog(rest.to_vec());
         }
         let mut input = FrameInput {
+            generation,
             guarded,
             ..FrameInput::default()
         };
@@ -195,7 +213,7 @@ impl Content {
             self.settle_tool_change(ui, area, size, now, &mut input);
             if let Some((key, prefix)) = chunk
                 .split_last()
-                .filter(|(key, _)| self.command_bar_key(key))
+                .filter(|(key, _)| self.command_bar_key(key, &input))
             {
                 let closing =
                     matches!(self, Self::Workbench(workbench) if workbench.command_bar_closing());
@@ -203,7 +221,7 @@ impl Content {
                     let _ = self.paint_frame(ui, area, size, now, prefix, &mut input);
                     chunk = std::slice::from_ref(key);
                 }
-                if self.command_bar_key(key) {
+                if self.command_bar_key(key, &input) {
                     self.settle_tool_change(ui, area, size, now, &mut input);
                     if let Self::Workbench(workbench) = self {
                         workbench.open_command_bar();
