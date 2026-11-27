@@ -12,7 +12,10 @@ use purloom_app::{PyramidState, ViewState, WaveSource, Workbench};
 use purloom_audio_io::{PyramidBuilder, WaveformPyramid};
 use purloom_core::{AssetId, AssetStatus, Project, Tick, TrackId};
 use purloom_gfx::{Color, Rect};
-use purloom_ui::theme::{TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_TEXTURE, TRACK_VOCAL};
+use purloom_ui::theme::{
+    TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_RED, TRACK_TEAL,
+    TRACK_TEXTURE, TRACK_VOCAL,
+};
 use purloom_ui::timeline::Viewport;
 use purloom_ui::views::{ArrangementOutput, ArrangementView};
 use purloom_ui::waveform::ColumnCache;
@@ -27,13 +30,16 @@ pub fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
-pub fn palette() -> [Color; 5] {
+pub fn palette() -> [Color; 8] {
     [
         TRACK_DRUMS,
         TRACK_INSTRUMENTS,
         TRACK_GUITAR,
         TRACK_VOCAL,
         TRACK_TEXTURE,
+        TRACK_TEAL,
+        TRACK_GREEN,
+        TRACK_RED,
     ]
 }
 
