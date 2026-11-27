@@ -534,6 +534,13 @@ impl Ui {
         self.has_capture(GRID) || self.has_capture(STEMS)
     }
 
+    /// True while the pointer capture belongs to any control the note editor registers, scrollbars included.
+    pub fn notes_dock_has_capture(&self) -> bool {
+        self.notes_grid_or_lane_has_capture()
+            || self.scrollbar_has_capture(VBAR)
+            || self.scrollbar_has_capture(HBAR)
+    }
+
     fn notes_backdrop(&mut self, f: &Frame) {
         let l = f.layout;
         fill(self, l.grid, SURFACE_RAISED);

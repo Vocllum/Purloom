@@ -78,6 +78,12 @@ pub fn wheel_offset(content: f32, viewport: f32, offset: f32, lines: f32) -> f32
 }
 
 impl Ui {
+    pub(crate) fn scrollbar_has_capture(&self, id: WidgetId) -> bool {
+        [id, id.child(BEFORE_THUMB), id.child(AFTER_THUMB)]
+            .into_iter()
+            .any(|part| self.has_capture(part))
+    }
+
     /// Reserves `id.child(u64::MAX)` and `id.child(u64::MAX - 1)` for the track; the thumb is `id`.
     pub fn scrollbar(
         &mut self,
