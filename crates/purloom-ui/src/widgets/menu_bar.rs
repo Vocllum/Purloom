@@ -11,6 +11,20 @@ use crate::{Event, MenuItem, MenuState, Ui, WidgetId};
 const ARROW: &str = "\u{25BC}";
 
 impl Ui {
+    pub(crate) fn menu_cells(&mut self, rect: Rect, titles: &[&str]) -> Vec<Rect> {
+        let rect = tidy(rect);
+        let mut x = rect.x;
+        titles
+            .iter()
+            .map(|title| {
+                let width = self.text().layout(title, TEXT_13, None).width();
+                let cell = Rect::new(x, rect.y, width + 2.0 * SPACE_3, rect.height);
+                x = cell.right();
+                cell
+            })
+            .collect()
+    }
+
     /// Titles left to right; returns the rectangle of the open title, the anchor for `menu`, or a zero rectangle.
     pub fn menu_bar(
         &mut self,
@@ -20,19 +34,7 @@ impl Ui {
         open: &mut Option<usize>,
     ) -> Rect {
         let rect = tidy(rect);
-        let layouts: Vec<_> = titles
-            .iter()
-            .map(|title| self.text().layout(title, TEXT_13, None))
-            .collect();
-        let mut x = rect.x;
-        let cells: Vec<Rect> = layouts
-            .iter()
-            .map(|layout| {
-                let cell = Rect::new(x, rect.y, layout.width() + 2.0 * SPACE_3, rect.height);
-                x = cell.right();
-                cell
-            })
-            .collect();
+        let cells = self.menu_cells(rect, titles);
         *open = open.filter(|&index| index < cells.len());
         let mut hovered = None;
         for (index, cell) in cells.iter().enumerate() {
@@ -60,7 +62,7 @@ impl Ui {
         }
         self.push_clip(rect);
         let (scene, system) = self.parts();
-        for (index, (cell, layout)) in cells.iter().zip(&layouts).enumerate() {
+        for (index, (cell, title)) in cells.iter().zip(titles).enumerate() {
             let fill = if *open == Some(index) {
                 Some(SURFACE_ACTIVE)
             } else if hovered == Some(index) {
@@ -77,7 +79,8 @@ impl Ui {
             }
             let y = cell.y + (cell.height - TEXT_13.line_height) / 2.0;
             let origin = Point::new(reach(cell.x + SPACE_3), reach(y));
-            system.draw(scene, layout, origin, TEXT_PRIMARY);
+            let layout = system.layout(title, TEXT_13, None);
+            system.draw(scene, &layout, origin, TEXT_PRIMARY);
         }
         self.pop_clip();
         open.map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |index| cells[index])
