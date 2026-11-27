@@ -1,5 +1,5 @@
 use purloom_gfx::{Point, Rect};
-use purloom_ui::views::{CommandBarState, CommandBarView, CommandListView};
+use purloom_ui::views::{CommandBarState, CommandBarView, CommandListMode, CommandListView};
 use purloom_ui::{
     Button, Event, Icon, Key, Modifiers, PressOutcome, PrimaryPress, TextSystem, Ui, WidgetId,
 };
@@ -52,6 +52,7 @@ fn bar(ui: &mut Ui, state: &mut CommandBarState) {
         suggestions: &[],
         selected: None,
         ask_unavailable: None,
+        mode: CommandListMode::Run,
     };
     ui.command_bar(82.0, CommandBarView::Commands(list), state);
 }
