@@ -1,4 +1,4 @@
-use purloom_ui::views::{ContextTarget, MenuTitle, NotesTool};
+use purloom_ui::views::{ContextTarget, MenuTitle, NotesTool, NotesToolSet};
 use purloom_ui::MenuItem;
 
 use crate::editor::{AppAction as A, Keymap, SHORTCUT_COMMANDS};
@@ -15,6 +15,7 @@ pub(super) enum Command {
     ToggleInspector,
     RestartAudio,
     Tempo,
+    CustomizeTools,
 }
 
 struct Row {
@@ -158,6 +159,7 @@ impl Command {
             Self::App(A::SetNotesTool(NotesTool::Erase)) => ("Tool: Erase", "Piano Roll"),
             Self::App(A::KeyboardShortcuts) => ("Keyboard Shortcuts…", "View"),
             Self::Tempo => ("Tempo", "Transport"),
+            Self::CustomizeTools => ("Customize Tools…", "Piano Roll"),
             _ => return None,
         };
         Some(meta)
@@ -197,6 +199,7 @@ impl Command {
             Self::ToggleInspector => ("toggle_inspector", Scope::Window),
             Self::RestartAudio => ("restart_audio", Scope::Window),
             Self::Tempo => ("tempo", Scope::Project),
+            Self::CustomizeTools => ("customize_tools", Scope::Window),
         };
         Some(Definition {
             command: self,
@@ -232,8 +235,10 @@ pub(super) fn commands() -> impl Iterator<Item = Definition> {
     describe(listed(), Command::meta)
 }
 
+const BAR_ONLY: [Command; 2] = [Command::Tempo, Command::CustomizeTools];
+
 pub(super) fn bar_commands() -> impl Iterator<Item = Definition> {
-    commands().chain(describe([Command::Tempo].into_iter(), Command::meta))
+    commands().chain(describe(BAR_ONLY.into_iter(), Command::meta))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -246,6 +251,7 @@ pub(super) struct Toggles {
     pub inspector: bool,
     pub notes_selected: bool,
     pub notes_tools: bool,
+    pub notes_dock: bool,
 }
 
 pub(super) fn shortcut_text(keys: &Keymap, action: A, mac: bool) -> Option<String> {
@@ -285,6 +291,7 @@ fn enabled(studio: &Studio, command: Command, toggles: Toggles) -> bool {
         Command::App(A::SetNotesTool(_)) => toggles.notes_tools,
         Command::App(action) => studio.can(action),
         Command::AddNoteClip | Command::Tempo => studio.is_open(),
+        Command::CustomizeTools => toggles.notes_dock,
         Command::RestartAudio => studio.can_restart_audio(),
         Command::Quit
         | Command::ToggleFollow
@@ -303,6 +310,9 @@ impl Definition {
         }
         if self.command == Command::App(A::ProjectSettings) {
             return studio.project_settings_blocked();
+        }
+        if self.command == Command::CustomizeTools {
+            return Some("Open a note clip to customize its tools.");
         }
         if self.scope == Scope::Project && !studio.is_open() {
             return Some("Open a project to use this command.");
@@ -381,6 +391,7 @@ pub(super) enum Pick {
     Slot(super::launcher::SlotPick),
     ReplaceDevice(super::devices::Replacement),
     Ask(Option<super::ask::Target>),
+    ToolShown(NotesTool),
 }
 
 impl Pick {
@@ -388,6 +399,7 @@ impl Pick {
         match self {
             Pick::Command(Command::App(action)) => Some(*action),
             Pick::DeleteTracks => Some(A::DeleteSelection),
+            Pick::ToolShown(tool) => Some(A::SetNotesTool(*tool)),
             _ => None,
         }
     }
@@ -401,6 +413,28 @@ fn item(label: &str, enabled: bool, shortcut: Option<String>, rule: bool) -> Men
         checked: None,
         separator_after: rule,
     }
+}
+
+pub(super) fn tool_items(
+    keys: &Keymap,
+    shown: NotesToolSet,
+    mac: bool,
+) -> (Vec<MenuItem>, Vec<Pick>) {
+    let last = shown.count() == 1;
+    NotesTool::ALL
+        .into_iter()
+        .map(|tool| {
+            let on = shown.contains(tool);
+            let row = MenuItem {
+                label: tool.name().to_owned(),
+                shortcut: shortcut_text(keys, A::SetNotesTool(tool), mac),
+                enabled: !(on && last),
+                checked: Some(on),
+                separator_after: false,
+            };
+            (row, Pick::ToolShown(tool))
+        })
+        .unzip()
 }
 
 pub(super) fn context_items(
@@ -471,6 +505,7 @@ pub(super) fn context_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::studio::Services;
 
     fn stable() -> impl Iterator<Item = Command> {
         SHORTCUT_COMMANDS
@@ -522,6 +557,90 @@ mod tests {
         assert_eq!(tempo.aliases, ["bpm", "tempo", "speed"]);
         assert_eq!(tempo.command.shortcut(), None);
         assert!(!SHORTCUT_COMMANDS.iter().any(|&(_, id)| id == tempo.id));
-        assert_eq!(bar_commands().count(), commands().count() + 1);
+        assert_eq!(bar_commands().count(), commands().count() + BAR_ONLY.len());
+    }
+
+    fn toggles(notes_dock: bool) -> Toggles {
+        Toggles {
+            adaptive_grid: false,
+            snap: false,
+            follow: false,
+            looping: false,
+            browser: false,
+            inspector: false,
+            notes_selected: false,
+            notes_tools: false,
+            notes_dock,
+        }
+    }
+
+    #[test]
+    fn customize_tools_is_a_bar_only_command_with_a_stable_id_and_no_key() {
+        assert!(commands().all(|found| found.command != Command::CustomizeTools));
+        let found = bar_commands()
+            .find(|found| found.command == Command::CustomizeTools)
+            .unwrap();
+        assert_eq!(
+            (found.id, found.label, found.group),
+            ("customize_tools", "Customize Tools…", "Piano Roll")
+        );
+        assert_eq!(found.command.shortcut(), None);
+        assert!(!SHORTCUT_COMMANDS.iter().any(|&(_, id)| id == found.id));
+    }
+
+    #[test]
+    fn customize_tools_needs_the_piano_roll_and_says_to_open_a_note_clip() {
+        let studio = Studio::empty(Services::headless());
+        let found = Command::CustomizeTools.definition().unwrap();
+        assert_eq!(found.disabled_reason(&studio, toggles(true)), None);
+        assert_eq!(
+            found.disabled_reason(&studio, toggles(false)),
+            Some("Open a note clip to customize its tools.")
+        );
+    }
+
+    #[test]
+    fn tool_rows_follow_the_tool_order_with_checks_keys_and_a_greyed_last_tool() {
+        let keys = Keymap::default();
+        let all = NotesToolSet::ALL;
+        let (items, picks) = tool_items(&keys, all, false);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["Select", "Draw", "Erase"]);
+        assert!(items.iter().all(|item| item.enabled));
+        assert!(items.iter().all(|item| item.checked == Some(true)));
+        for (item, tool) in items.iter().zip(NotesTool::ALL) {
+            assert_eq!(
+                item.shortcut,
+                shortcut_text(&keys, A::SetNotesTool(tool), false)
+            );
+            assert!(item.shortcut.is_some());
+        }
+        assert!(picks
+            .iter()
+            .zip(NotesTool::ALL)
+            .all(|(pick, tool)| matches!(pick, Pick::ToolShown(found) if *found == tool)));
+
+        let only_draw = NotesToolSet::NONE.with(NotesTool::Draw, true);
+        let (items, _) = tool_items(&keys, only_draw, false);
+        let state: Vec<_> = items
+            .iter()
+            .map(|item| (item.enabled, item.checked))
+            .collect();
+        assert_eq!(
+            state,
+            [
+                (true, Some(false)),
+                (false, Some(true)),
+                (true, Some(false))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tool_row_names_the_action_whose_key_it_shows() {
+        assert_eq!(
+            Pick::ToolShown(NotesTool::Erase).action(),
+            Some(A::SetNotesTool(NotesTool::Erase))
+        );
     }
 }

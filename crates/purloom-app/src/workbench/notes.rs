@@ -178,12 +178,12 @@ impl NoteEditor {
         };
     }
 
-    pub(super) fn view_tools(&self, snap_enabled: bool) -> NotesTools {
+    pub(super) fn view_tools(&self, snap_enabled: bool, shown: NotesToolSet) -> NotesTools {
         NotesTools {
             tool: self.tool,
             snap_enabled,
             default_length: self.default_length,
-            shown: NotesToolSet::ALL,
+            shown,
         }
     }
 

@@ -781,6 +781,7 @@ impl Workbench {
                 separator_after: false,
             }],
             picks: vec![Pick::ReplaceDevice(request)],
+            keep_open: false,
         });
         self.touched += 1;
     }

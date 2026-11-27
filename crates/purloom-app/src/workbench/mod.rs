@@ -40,13 +40,14 @@ use purloom_ui::views::{
     BrowserView, ConfirmButton, ConfirmView, ContextTarget, ControlPhase, DetailTab, DeviceAction,
     DevicesView, DockAction, DockBody, DockView, DragPhase, ExportAction, GraphView, LaneLook,
     LauncherAction, LauncherView, LayoutView, MixStrip, MixerAction, MixerView, NoteAction,
-    NotesTool, NotesView, PageView, PagesAction, PagesView, PanelGrid, RecordView, ShellAction,
-    ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
-    StatusView, StripView, Tone, TransportAction, TransportView,
+    NotesTool, NotesToolSet, NotesView, PageView, PagesAction, PagesView, PanelGrid, RecordView,
+    ShellAction, ShellLayout, ShellParts, ShellState, ShellView, StartAction, StartView,
+    StatusAction, StatusView, StripView, Tone, TransportAction, TransportView,
 };
 use purloom_ui::waveform::ColumnCache;
 use purloom_ui::{
-    Button, ButtonKind, Event, MenuItem, MenuState, Scroll, TextField, ToastKind, Ui, WidgetId,
+    Button, ButtonKind, Event, MenuItem, MenuOptions, MenuState, Scroll, TextField, ToastKind, Ui,
+    WidgetId,
 };
 
 pub use names::{asset_name, display_text, track_color, window_title};
@@ -153,6 +154,7 @@ struct ContextMenu {
     state: MenuState,
     items: Vec<MenuItem>,
     picks: Vec<Pick>,
+    keep_open: bool,
 }
 
 pub struct Workbench {
@@ -310,6 +312,10 @@ fn folder_name(folder: &Path) -> String {
         || display_text(&folder.to_string_lossy()),
         |name| display_text(&name.to_string_lossy()),
     )
+}
+
+fn tool_id(tool: NotesTool) -> Option<&'static str> {
+    AppAction::SetNotesTool(tool).shortcut_id()
 }
 
 fn during_notes_tool_change(action: NoteAction) -> bool {
@@ -660,6 +666,7 @@ impl Workbench {
             state,
             items,
             picks,
+            keep_open: false,
         });
     }
 
@@ -1339,6 +1346,7 @@ impl Workbench {
             state,
             items,
             picks,
+            keep_open: false,
         });
     }
 
@@ -1611,7 +1619,65 @@ impl Workbench {
         self.note_clips.perform(&mut self.studio, action, &ctx)
     }
 
+    fn shown_tools(&self) -> NotesToolSet {
+        let hidden = self.preferences().notes_tools_hidden().unwrap_or_default();
+        NotesTool::ALL
+            .into_iter()
+            .fold(NotesToolSet::NONE, |shown, tool| {
+                let hide = tool_id(tool).is_some_and(|id| hidden.iter().any(|found| found == id));
+                shown.with(tool, !hide)
+            })
+    }
+
+    fn toggle_tool_shown(&mut self, tool: NotesTool) {
+        let shown = self.shown_tools();
+        let next = shown.with(tool, !shown.contains(tool));
+        if next.count() == 0 {
+            return;
+        }
+        let known = |id: &str| {
+            NotesTool::ALL
+                .into_iter()
+                .any(|tool| tool_id(tool) == Some(id))
+        };
+        let unknown = self
+            .preferences()
+            .notes_tools_hidden()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !known(id));
+        let ids: Vec<String> = NotesTool::ALL
+            .into_iter()
+            .filter(|tool| !next.contains(*tool))
+            .filter_map(tool_id)
+            .map(str::to_owned)
+            .chain(unknown)
+            .collect();
+        self.edit_preferences(|preferences| preferences.set_notes_tools_hidden(&ids));
+        self.touched += 1;
+    }
+
+    fn open_tool_menu(&mut self, anchor: Rect) {
+        let mac = cfg!(target_os = "macos");
+        let (items, picks) = menus::tool_items(&self.keymap, self.shown_tools(), mac);
+        self.context = Some(ContextMenu {
+            state: MenuState {
+                open: true,
+                anchor,
+                highlighted: None,
+            },
+            items,
+            picks,
+            keep_open: true,
+        });
+        self.touched += 1;
+    }
+
     fn notes_action(&mut self, action: NoteAction) {
+        if let NoteAction::CustomizeTools { anchor } = action {
+            self.open_tool_menu(anchor);
+            return;
+        }
         if matches!(
             action,
             NoteAction::Erase {
@@ -1674,6 +1740,17 @@ impl Workbench {
                 self.after(applied);
             }
             Menu::Tempo => self.focus_tempo(),
+            Menu::CustomizeTools => {
+                let strip = self
+                    .last
+                    .as_ref()
+                    .and_then(|frame| frame.notes.as_ref())
+                    .map(|notes| notes.tools_strip)
+                    .filter(|strip| strip.width > 0.0 && strip.height > 0.0);
+                if let Some(anchor) = strip.filter(|_| self.dock_is_notes()) {
+                    self.open_tool_menu(anchor);
+                }
+            }
         }
     }
 
@@ -2132,6 +2209,9 @@ impl Workbench {
         let before = self.touched;
         self.studio.poll_waveforms();
         self.follow();
+        if self.context.as_ref().is_some_and(|menu| menu.keep_open) && !self.dock_is_notes() {
+            self.context = None;
+        }
         let open = self.studio.is_open();
         let dock_clip = self
             .dock
@@ -2274,6 +2354,7 @@ impl Workbench {
             inspector: self.inspector_open,
             notes_selected: !self.note_clips.is_clear(),
             notes_tools: self.focus_dock && self.dock_is_notes(),
+            notes_dock: self.dock_is_notes(),
         }
     }
 
@@ -2286,6 +2367,11 @@ impl Workbench {
         width: f64,
     ) -> purloom_ui::views::ShellOutput {
         let mac = cfg!(target_os = "macos");
+        let key_texts: Vec<Option<String>> = NotesTool::ALL
+            .into_iter()
+            .map(|tool| menus::shortcut_text(&self.keymap, AppAction::SetNotesTool(tool), mac))
+            .collect();
+        let tool_keys: Vec<Option<&str>> = key_texts.iter().map(Option::as_deref).collect();
         let inspector = self.inspector_data(open);
         let activity = self.studio.recording_activity();
         let record_elapsed = match activity {
@@ -2395,8 +2481,8 @@ impl Workbench {
                     hint: data.hint,
                     tools: self
                         .note_editor
-                        .view_tools(self.studio.editor().snap.enabled),
-                    tool_keys: &[],
+                        .view_tools(self.studio.editor().snap.enabled, self.shown_tools()),
+                    tool_keys: &tool_keys,
                 }),
                 height: DOCK_TALL,
                 expanded: full,
@@ -2865,9 +2951,13 @@ impl Workbench {
 
     fn context_pass(&mut self, ui: &mut Ui, width: f64, layout: ShellLayout) {
         let Some(mut menu) = self.context.take() else {
+            ui.menu(CONTEXT, &[], &mut MenuState::default());
             return;
         };
-        let reply = ui.menu(CONTEXT, &menu.items, &mut menu.state);
+        let options = MenuOptions {
+            keep_open: menu.keep_open,
+        };
+        let reply = ui.menu_with(CONTEXT, &menu.items, &mut menu.state, options);
         if let Some(chosen) = reply.chosen {
             match menu.picks.get(chosen) {
                 Some(Pick::Command(command)) => self.run_context_command(*command, width),
@@ -2883,9 +2973,16 @@ impl Workbench {
                     let track = row.map(|found| found.id);
                     self.add_note_clip(track, *tick, width);
                 }
+                Some(Pick::ToolShown(tool)) => {
+                    self.toggle_tool_shown(*tool);
+                    let mac = cfg!(target_os = "macos");
+                    menu.items = menus::tool_items(&self.keymap, self.shown_tools(), mac).0;
+                }
                 None => {}
             }
-            return;
+            if !menu.keep_open {
+                return;
+            }
         }
         if !reply.dismissed && menu.state.open {
             self.context = Some(menu);
