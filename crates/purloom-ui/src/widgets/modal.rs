@@ -15,10 +15,13 @@ pub(crate) struct Dismissal {
 }
 
 impl Ui {
-    /// Opens the overlay of a centred dialog and returns its content rectangle; `end_modal` closes it.
+    /// Opens the overlay of a centred dialog and returns its content rectangle, ending a live pointer capture when the dialog first appears; `end_modal` closes it.
     pub fn begin_modal(&mut self, id: WidgetId, title: &str, size: (f32, f32)) -> Rect {
         let window = window_rect(self);
         let opening = self.region(id.child(SCRIM)).is_none();
+        if opening && self.is_dragging() {
+            self.cancel_capture();
+        }
         self.begin_overlay();
         let outside = self.interact(id.child(SCRIM), window).pressed;
         let escapes = self
