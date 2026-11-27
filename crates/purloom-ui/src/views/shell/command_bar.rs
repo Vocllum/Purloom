@@ -3,11 +3,12 @@ use purloom_gfx::{Command, Rect};
 use super::ask::{AskQuestion, AskUnavailable, AskView, SEARCH_PLACEHOLDER};
 use crate::layout::{coordinate, inset, split_left, split_right, split_top};
 use crate::theme::{
-    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, MODAL_SCRIM,
-    RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SURFACE_ACTIVE,
-    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, ICON_SIZE,
+    MODAL_SCRIM, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6,
+    SURFACE_ACTIVE, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
-use crate::{Align, Event, FieldResponse, Key, Material, TextField, Ui, WidgetId};
+use crate::{Align, Event, FieldResponse, Icon, Key, Material, TextField, TextStyle, Ui, WidgetId};
 
 const BAR: WidgetId = WidgetId::new("shell.command_bar");
 const SCRIM: WidgetId = BAR.child(1);
@@ -20,6 +21,8 @@ const MAX_SUGGESTIONS: usize = 5;
 const RESULT_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 20.0;
 const PIN_CELL: f32 = CONTROL_COMPACT;
+const PIN_HINT: &str = "Pin to Top Bar";
+const UNPIN_HINT: &str = "Unpin from Top Bar";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAvailability<'a> {
@@ -79,6 +82,13 @@ pub struct CommandBarResponse {
     pub hovered: Option<CommandBarSelection>,
     pub clicked: Option<CommandBarSelection>,
     pub pin_clicked: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct RowLook {
+    selected: bool,
+    hovered: bool,
+    pin_hovered: bool,
 }
 
 fn pin_cell(row: Rect) -> Rect {
@@ -254,27 +264,66 @@ impl Ui {
         let id = ROWS.child(slot);
         let body = self.interact(id, row);
         self.keep_focus(id);
-        let mut hovered = body.hovered;
+        let mut look = RowLook {
+            selected,
+            hovered: body.hovered,
+            pin_hovered: false,
+        };
         if result.pin.is_some() {
             let pin_id = PINS.child(slot);
             let pin = self.interact(pin_id, pin_cell(row));
             self.keep_focus(pin_id);
-            hovered |= pin.hovered;
+            look.hovered |= pin.hovered;
+            look.pin_hovered = pin.hovered;
             if let (true, CommandBarSelection::Suggestion(index)) = (pin.clicked, selection) {
                 picks.pin_clicked = Some(index);
             }
         }
-        if hovered {
+        if look.hovered {
             picks.hovered = Some(selection);
         }
         if body.clicked {
             picks.clicked = Some(selection);
         }
-        self.command_suggestion(row, result, selected);
+        self.command_suggestion(row, result, look);
     }
 
-    fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, selected: bool) {
-        if selected {
+    fn measure(&mut self, text: &str, style: TextStyle) -> f32 {
+        self.text().layout(text, style, None).width().ceil()
+    }
+
+    fn keycap_width(&mut self, shortcut: &str) -> f32 {
+        (self.measure(shortcut, TEXT_10.medium()) + 2.0 * SPACE_2).max(CONTROL_COMPACT)
+    }
+
+    fn natural_width(&mut self, result: &CommandSuggestion<'_>) -> f32 {
+        let mut width = self.measure(result.label, TEXT_12);
+        if let Some(shortcut) = result.shortcut {
+            width += self.keycap_width(shortcut) + SPACE_2;
+        }
+        if let Some(group) = result.group {
+            width += self.measure(group, TEXT_11) + SPACE_2;
+        }
+        if result.icon.is_some() {
+            width += CONTROL_COMPACT;
+        }
+        width
+    }
+
+    fn pin_mark(&mut self, cell: Rect, pinned: bool, look: RowLook) {
+        let lit = look.selected || look.hovered;
+        let (icon, ink) = match (pinned, lit) {
+            (true, _) => (Icon::PinFilled, ACCENT_SELECTION),
+            (false, true) if look.pin_hovered => (Icon::Pin, TEXT_PRIMARY),
+            (false, true) => (Icon::Pin, TEXT_MUTED),
+            (false, false) => return,
+        };
+        let inner = (cell.width - ICON_SIZE) / 2.0;
+        self.draw_icon(icon, inset(cell, inner, inner), ink);
+    }
+
+    fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, look: RowLook) {
+        if look.selected {
             self.scene().push(Command::Rect {
                 rect: row,
                 radius: RADIUS_CONTROL,
@@ -299,14 +348,22 @@ impl Ui {
             ),
         };
         let mut text = inset(row, SPACE_2, 0.0);
+        if let Some(pinned) = result.pin {
+            self.pin_mark(pin_cell(row), pinned, look);
+            text = split_right(split_right(text, PIN_CELL).1, SPACE_1).1;
+            if look.selected || look.hovered {
+                let hint = if pinned { UNPIN_HINT } else { PIN_HINT };
+                let width = self.measure(hint, TEXT_11);
+                if self.natural_width(&result) + SPACE_2 + width <= text.width {
+                    let (slot, rest) = split_right(text, width);
+                    self.label(slot, hint, TEXT_11, TEXT_MUTED, Align::End);
+                    text = split_right(rest, SPACE_2).1;
+                }
+            }
+        }
         if let Some(shortcut) = result.shortcut {
-            let width = self
-                .text()
-                .layout(shortcut, TEXT_10.medium(), None)
-                .width()
-                .ceil()
-                + 2.0 * SPACE_2;
-            let (cap, rest) = split_right(text, width.max(CONTROL_COMPACT).min(text.width / 2.0));
+            let width = self.keycap_width(shortcut);
+            let (cap, rest) = split_right(text, width.min(text.width / 2.0));
             let cap = inset(cap, 0.0, SPACE_2);
             self.scene().push(Command::Rect {
                 rect: cap,
@@ -323,7 +380,7 @@ impl Ui {
             text = split_right(rest, SPACE_2).1;
         }
         if let Some(group) = result.group {
-            let width = self.text().layout(group, TEXT_11, None).width().ceil();
+            let width = self.measure(group, TEXT_11);
             let (slot, rest) = split_right(text, width.min(text.width / 3.0));
             self.label(slot, group, TEXT_11, TEXT_MUTED, Align::End);
             text = split_right(rest, SPACE_2).1;
