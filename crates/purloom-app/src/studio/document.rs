@@ -18,7 +18,11 @@ impl Studio {
         self.end_recording(RecordingError::TargetChanged);
         let (project, statuses, folder, notices) = match replacement {
             Replacement::Created { folder } => {
-                let project = self.exec.created.take().unwrap_or_default();
+                let project = self
+                    .exec
+                    .created
+                    .take()
+                    .unwrap_or_else(crate::lifecycle::fresh_project);
                 (project, BTreeMap::new(), folder, Vec::new())
             }
             Replacement::Opened(opened) => {

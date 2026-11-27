@@ -9,9 +9,9 @@ use purloom_app::studio::{Request, Services, Studio, StudioEvent};
 use purloom_app::{stored_value, AppAction, Applied, ExportRequest, ExportSummary, PlaybackState};
 use purloom_audio_io::{OutputFormat, WavReader};
 use purloom_core::{
-    save_atomic, Addr, ClipId, Command, DeviceId, End, Error, Exposed, LanePoint, ModuleKind,
-    NewNote, ParamKey, PortDir, PortDomain, Shape, Suite, SuiteInit, SuitePort, Target, Tick,
-    TrackId, Wire, WireId, SUITE_KIND,
+    save_atomic, Addr, ClipId, Command, DeviceId, EdgeFadeMode, EdgeFades, End, Error, Exposed,
+    LanePoint, ModuleKind, NewNote, ParamKey, PortDir, PortDomain, Project, Shape, Suite,
+    SuiteInit, SuitePort, Target, Tick, TrackId, Wire, WireId, SUITE_KIND,
 };
 use purloom_devices::{Dir, Domain, ScopeCap};
 use purloom_engine::{factory_def, ExportRange, ExportRate, ModuleRegistry, MAX_FAN_IN};
@@ -32,6 +32,12 @@ fn new_song(name: &str) -> Session {
         Applied::default()
     );
     assert!(song.studio.is_open());
+    song
+}
+
+fn legacy_song(name: &str) -> Session {
+    let mut song = new_song(name);
+    edit(&mut song.studio, Command::SetEdgeFades(EdgeFades::LEGACY));
     song
 }
 
@@ -179,6 +185,67 @@ fn save(song: &mut Session) {
 }
 
 #[test]
+fn a_new_song_is_two_milliseconds_on_demand_and_saved_that_way_with_no_history_step() {
+    use std::fs;
+
+    use purloom_app::lifecycle::project_file;
+    use purloom_core::required_reader;
+
+    let song = new_song("studio-new-fades");
+    let project = song.studio.project();
+    let wanted = EdgeFades {
+        length_us: 2_000,
+        mode: EdgeFadeMode::OnDemand,
+    };
+    assert_eq!(project.edge_fades(), wanted);
+    assert_eq!(required_reader(project), 7);
+    assert_eq!(song.studio.history().undo_len(), 0);
+    assert!(!song.studio.is_dirty());
+    let text = fs::read_to_string(project_file(&song.path("song"))).unwrap();
+    assert!(
+        text.contains("\"version\": 7,\n  \"min_reader\": 7,"),
+        "{text}"
+    );
+    let fades = "\"edge_fades\": {\n    \"length_us\": 2000,\n    \"mode\": \"on_demand\"\n  }";
+    assert!(text.contains(fades), "{text}");
+}
+
+#[test]
+fn an_old_project_opens_as_legacy_saves_byte_for_byte_and_keeps_its_fades_out_of_the_file() {
+    use std::fs;
+
+    use purloom_app::lifecycle::project_file;
+    use purloom_core::required_reader;
+
+    let mut song = Session::new("studio-old-project", RATE);
+    let folder = song.path("old");
+    fs::create_dir(&folder).unwrap();
+    let file = project_file(&folder);
+    save_atomic(&Project::new(), &file).unwrap();
+    let old = fs::read(&file).unwrap();
+    assert!(!String::from_utf8_lossy(&old).contains("edge_fades"));
+    let open = Request::Open {
+        folder: folder.clone(),
+    };
+    assert_eq!(song.studio.request(open), Applied::default());
+    song.until("the old project opens", |studio| !studio.jobs().opening);
+    assert_eq!(song.studio.project().edge_fades(), EdgeFades::LEGACY);
+    assert_eq!(required_reader(song.studio.project()), 1);
+
+    save(&mut song);
+    assert_eq!(fs::read(&file).unwrap(), old);
+
+    track(&mut song.studio, "Added");
+    save(&mut song);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("edge_fades"), "{text}");
+    assert!(
+        text.contains("\"version\": 1,\n  \"min_reader\": 1,"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_saved_stretch_drives_the_arranger_launcher_and_official_wav_from_one_project() {
     use std::f64::consts::TAU;
     use std::fs;
@@ -197,7 +264,7 @@ fn a_saved_stretch_drives_the_arranger_launcher_and_official_wav_from_one_projec
             ]
         })
         .collect();
-    let mut song = new_song("studio-stretch");
+    let mut song = legacy_song("studio-stretch");
     let file = song.path("stereo-take.wav");
     let original = encode_wav(&inputs, 2, RATE, OutputFormat::Float32, Dither::None).unwrap();
     fs::write(&file, &original).unwrap();
@@ -1183,7 +1250,7 @@ fn launcher_copies_drive_live_audio_and_notes_and_reopen_in_the_same_project() {
     use purloom_core::{required_reader, AssetStatus, LauncherClip, LauncherSlot, PPQ};
     use purloom_engine::TRANSPORT_QUEUE_CAPACITY;
 
-    let mut song = new_song("studio-launcher");
+    let mut song = legacy_song("studio-launcher");
     let file = tone(&song.path("unique-launch-source.wav"), 6_400, RATE, 7);
     assert_eq!(
         song.studio.request(Request::Import { files: vec![file] }),
@@ -1476,7 +1543,7 @@ fn launcher_notes_trigger_project_samples_after_reopening_and_export_the_arrange
     use purloom_core::{required_reader, LauncherSlot, PPQ};
     use purloom_engine::drum_kit;
 
-    let mut song = new_song("studio-sampled-launcher");
+    let mut song = legacy_song("studio-sampled-launcher");
     let files = vec![
         tone(&song.path("sample.wav"), 1_024, RATE, 9),
         tone(&song.path("launcher.wav"), 2_048, RATE, 14),

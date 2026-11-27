@@ -3,12 +3,16 @@ use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use purloom_core::{save_atomic, Project};
+use purloom_core::{save_atomic, Command, EdgeFadeMode, EdgeFades, Project};
 
 use super::texts::{file_label, save_error_text, short};
 
 pub const PROJECT_FILE: &str = "project.purloom";
 pub const MEDIA_DIR: &str = "media";
+pub const NEW_PROJECT_EDGE_FADES: EdgeFades = EdgeFades {
+    length_us: 2_000,
+    mode: EdgeFadeMode::OnDemand,
+};
 
 #[derive(Debug)]
 pub enum LifecycleError {
@@ -88,9 +92,17 @@ pub fn project_folder(file: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+pub fn fresh_project() -> Project {
+    let mut project = Project::new();
+    project
+        .apply(Command::SetEdgeFades(NEW_PROJECT_EDGE_FADES))
+        .expect("the new-project edge fades are within range");
+    project
+}
+
 pub fn create_project(folder: &Path) -> Result<Project, LifecycleError> {
+    let project = fresh_project();
     let created = prepare_folder(folder)?;
-    let project = Project::new();
     if let Err(source) = save_atomic(&project, project_file(folder)) {
         remove_created(&created);
         return Err(LifecycleError::Save {

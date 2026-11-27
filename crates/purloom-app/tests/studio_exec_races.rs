@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lifecycle_support::Temp;
+use lifecycle_support::{expected_new_project, Temp};
 use purloom_app::lifecycle::Choice;
 use purloom_app::studio::{Jobs, Request, Studio, StudioEvent};
 use purloom_app::{Applied, PyramidState};
-use purloom_core::{Command, Project};
+use purloom_core::Command;
 use studio_exec_support::{notices, on_disk, project_in, sources, Rig, BUSY, OPEN_CHANGED};
 
 fn track(name: &str) -> Command {
@@ -81,10 +81,10 @@ fn an_import_that_finishes_after_the_project_was_replaced_is_dropped() {
     rig.studio.request(Request::New { folder });
     assert_eq!(rig.studio.jobs().importing, 0);
     rig.delivered(1);
-    assert_eq!(rig.studio.project(), &Project::new());
+    assert_eq!(rig.studio.project(), &expected_new_project());
     assert!(!rig.studio.is_dirty() && rig.studio.history().undo_len() == 0);
     assert_eq!(rig.studio.take_events(), [opened(&fresh)]);
-    assert_eq!(on_disk(&fresh), Project::new());
+    assert_eq!(on_disk(&fresh), expected_new_project());
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn an_edit_between_a_clean_open_request_and_its_result_drops_the_open_with_a_not
     rig.studio.answer(Choice::Discard);
     rig.idle();
     assert_eq!(rig.studio.folder(), Some(other.as_path()));
-    assert_eq!(rig.studio.project(), &Project::new());
+    assert_eq!(rig.studio.project(), &expected_new_project());
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn a_worker_result_after_exit_changes_nothing() {
     rig.delivered(1);
     assert!(rig.studio.poll(0.0).exit && rig.studio.jobs() == Jobs::default());
     assert!(rig.studio.take_events().is_empty());
-    assert_eq!(rig.studio.project(), &Project::new());
+    assert_eq!(rig.studio.project(), &expected_new_project());
     assert_eq!(rig.studio.request(Request::Save), Applied::default());
 }
 

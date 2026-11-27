@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use lifecycle_support::{open_job as open, save_job as save, Harness, Temp};
+use lifecycle_support::{expected_new_project, open_job as open, save_job as save, Harness, Temp};
 use purloom_app::lifecycle::PROJECT_FILE;
 use purloom_app::lifecycle::{create_project, project_file, run_guarded, should_mark_saved};
 use purloom_app::lifecycle::{AssetNotice, Done, Generation as G, Opened, ProjectWorker};
@@ -186,7 +186,7 @@ fn opening_a_good_a_corrupt_and_a_missing_project_and_listing_the_assets_that_ar
     let first = opened(harness.one()).unwrap();
     assert_eq!(
         (first.project, first.folder, first.statuses),
-        (Project::new(), good, Vec::new())
+        (expected_new_project(), good, Vec::new())
     );
 
     let broken = temp.join("broken");

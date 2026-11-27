@@ -4,11 +4,11 @@ mod studio_exec_support;
 use std::fs;
 use std::path::PathBuf;
 
-use lifecycle_support::Temp;
+use lifecycle_support::{expected_new_project, Temp};
 use purloom_app::lifecycle::{create_project, project_file, Choice, Intent};
 use purloom_app::studio::{FolderUse, Jobs, Need, Question, Request, Studio, StudioEvent};
 use purloom_app::{AppAction as A, Applied, PyramidState};
-use purloom_core::{open_project, AssetStatus, Command, Project, Tick};
+use purloom_core::{open_project, AssetStatus, Command, Tick};
 use studio_exec_support::{ctx, notices, on_disk, shape, sources, Rig, NO_PROJECT};
 
 fn add_track(rig: &mut Rig, name: &str) {
@@ -26,7 +26,7 @@ fn a_project_is_created_filled_saved_and_reopened_without_a_window() {
     assert_eq!(created, Applied::default());
     assert!(rig.studio.is_open() && !rig.studio.is_dirty());
     assert_eq!(rig.studio.folder(), Some(folder.as_path()));
-    assert_eq!(on_disk(&folder), Project::new());
+    assert_eq!(on_disk(&folder), expected_new_project());
     let opened = StudioEvent::Opened {
         folder: folder.clone(),
     };
