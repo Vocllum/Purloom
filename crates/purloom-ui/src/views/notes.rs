@@ -534,11 +534,12 @@ impl Ui {
         self.has_capture(GRID) || self.has_capture(STEMS)
     }
 
-    /// True while the pointer capture belongs to any control the note editor registers, scrollbars included.
+    /// True while the pointer capture belongs to the notes Dock: its editor, its scrollbars, or a header control of a Notes Dock drawn this frame.
     pub fn notes_dock_has_capture(&self) -> bool {
         self.notes_grid_or_lane_has_capture()
             || self.scrollbar_has_capture(VBAR)
             || self.scrollbar_has_capture(HBAR)
+            || (self.notes_dock_drawn() && self.dock_header_has_capture())
     }
 
     fn notes_backdrop(&mut self, f: &Frame) {

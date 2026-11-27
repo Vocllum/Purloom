@@ -15,6 +15,7 @@ const DOCK: WidgetId = WidgetId::new("shell.dock");
 const CLOSE: WidgetId = DOCK.child(1);
 const EXPAND: WidgetId = DOCK.child(2);
 const TOOLS_STRIP: WidgetId = DOCK.child(0);
+const FIRST_TOOL_BUTTON: u64 = 3;
 const SWATCH: Rect = Rect::new(0.0, 0.0, 6.0, 16.0);
 const CLOSE_SIDE: f32 = 24.0;
 const NOTES_TOOLS: [(NotesTool, Icon); NotesTool::ALL.len()] = [
@@ -22,6 +23,10 @@ const NOTES_TOOLS: [(NotesTool, Icon); NotesTool::ALL.len()] = [
     (NotesTool::Draw, Icon::Pencil),
     (NotesTool::Erase, Icon::Eraser),
 ];
+
+const fn tool_button(index: u64) -> WidgetId {
+    DOCK.child(FIRST_TOOL_BUTTON + index)
+}
 
 fn tools_width(count: usize) -> f32 {
     CLOSE_SIDE * count as f32 + SPACE_1 * count.saturating_sub(1) as f32
@@ -78,6 +83,14 @@ pub enum DockAction {
 }
 
 impl Ui {
+    pub(crate) fn dock_header_has_capture(&self) -> bool {
+        let tools = (0..NotesTool::ALL.len() as u64).map(tool_button);
+        [CLOSE, EXPAND, TOOLS_STRIP]
+            .into_iter()
+            .chain(tools)
+            .any(|id| self.has_capture(id))
+    }
+
     pub(super) fn dock(
         &mut self,
         rect: Rect,
@@ -115,6 +128,7 @@ impl Ui {
                 actions.extend(moves.into_iter().map(DockAction::Audio));
             }
             DockBody::Notes(editor) => {
+                self.mark_notes_dock_drawn();
                 let mut output = self.notes_editor(below, &editor, notes);
                 if let Some(tools) = tools {
                     output.tools_strip = tools.strip;
@@ -217,7 +231,7 @@ impl Ui {
             if button.width <= 0.0 {
                 break;
             }
-            let id = DOCK.child(3 + index as u64);
+            let id = tool_button(index as u64);
             let response = self.icon_toggle(id, button, icon, tools.tool == tool);
             if response.hovered {
                 hovered = Some(tool);
