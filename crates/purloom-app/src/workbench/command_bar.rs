@@ -250,7 +250,7 @@ impl Workbench {
         if dialog != Dialog::None {
             self.command_bar.invalidate();
         }
-        let modal = (dialog != Dialog::None).then(|| (dialog, self.overlays.len()));
+        let modal = (dialog != Dialog::None).then_some((dialog, self.overlays.len()));
         let reserved = self.command_bar.is_open();
         let dialog_opened = modal.is_some() && modal != self.shown_modal;
         if dialog_opened || (reserved && !self.command_bar.last_reserved) {
