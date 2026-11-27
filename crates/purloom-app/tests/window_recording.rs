@@ -432,7 +432,9 @@ fn the_inspector_names_the_selection_and_its_color_in_words() {
     rig.select(1);
     let (title, detail) = rig.wb().inspector_selection();
     assert_eq!(title, "Record here");
-    let palette = ["Blue", "Olive", "Ochre", "Orange", "Violet"];
+    let palette = [
+        "Blue", "Olive", "Ochre", "Orange", "Violet", "Teal", "Green", "Red",
+    ];
     let words: Vec<&str> = detail.split(" \u{b7} ").collect();
     assert!(
         palette.contains(&words[0]) && words[1] == "0 clips",
