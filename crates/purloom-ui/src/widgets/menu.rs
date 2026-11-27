@@ -53,6 +53,7 @@ struct Popup {
     shown: usize,
     lead: f32,
     measured: Vec<(TextLayout, Option<TextLayout>)>,
+    fit: f32,
 }
 
 fn sane(rect: Rect) -> Rect {
@@ -247,7 +248,8 @@ impl Ui {
             .max(anchor.width)
             .clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH);
         let (tops, height) = row_tops(items);
-        let rect = snapped(place_popup(anchor, (width, height), window_rect(self)));
+        let placed = place_popup(anchor, (width, height), window_rect(self));
+        let rect = snapped(placed);
         let shown = tops.iter().take_while(|&&top| top < rect.height).count();
         Popup {
             rect,
@@ -255,6 +257,7 @@ impl Ui {
             shown,
             lead,
             measured,
+            fit: placed.width,
         }
     }
 
@@ -287,7 +290,7 @@ impl Ui {
             let y = (row.y + (MENU_ROW_HEIGHT - TEXT_13.line_height) / 2.0).round();
             let (label, shortcut) = &popup.measured[index];
             let reserve = shortcut.as_ref().map_or(0.0, |s| SPACE_6 + s.width());
-            let room = (rect.width - popup.lead - SPACE_3 - reserve).max(0.0);
+            let room = (rect.width.max(popup.fit) - popup.lead - SPACE_3 - reserve).max(0.0);
             let fitted;
             let label = if label.width() > room {
                 fitted = system.truncated(&one_line(&item.label), TEXT_13, room);
