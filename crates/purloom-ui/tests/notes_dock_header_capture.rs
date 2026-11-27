@@ -118,6 +118,13 @@ fn shell_view(body: DockBody<'static>) -> ShellView<'static> {
     }
 }
 
+fn closed_view() -> ShellView<'static> {
+    ShellView {
+        dock: None,
+        ..shell_view(audio())
+    }
+}
+
 fn down(button: Button, at: Point) -> Event {
     Event::ButtonPressed {
         button,
@@ -212,6 +219,21 @@ impl Dock {
             strip,
             grid,
         }
+    }
+
+    fn observe(&mut self, events: &[Event], body: Option<DockBody<'static>>) -> (bool, bool, bool) {
+        let Self { rig, state, .. } = self;
+        let mut seen = (false, false);
+        rig.frame(events, |ui| {
+            let before = ui.notes_dock_has_capture();
+            let view = match body {
+                Some(body) => shell_view(body),
+                None => closed_view(),
+            };
+            ui.shell(AREA, &view, state, &mut ArrangementState::default());
+            seen = (before, ui.notes_dock_has_capture());
+        });
+        (seen.0, seen.1, self.rig.ui.notes_dock_has_capture())
     }
 
     fn held(&self) -> (bool, bool, bool) {
@@ -400,5 +422,89 @@ fn a_header_press_is_not_a_tool_change_capture_but_a_grid_press_is_both() {
         assert_eq!(dock.held(), (true, true, true), "grid {button:?}");
         dock.frame(&[up(button, places.grid)]);
         assert_eq!(dock.held(), NONE, "grid {button:?}");
+    }
+}
+
+#[test]
+fn a_header_hold_survives_a_frame_without_a_dock_and_is_the_notes_dock_again_when_redrawn() {
+    let mut dock = Dock::new(notes(NotesTool::Draw, NotesToolSet::ALL));
+    let places = dock.places();
+    let body = Some(notes(NotesTool::Draw, NotesToolSet::ALL));
+    for (name, at) in [
+        ("close", places.close),
+        ("expand", places.expand),
+        ("a tool", places.tools[1]),
+    ] {
+        let pressed = dock.observe(&[down(Button::Primary, at)], body);
+        assert_eq!(pressed, (false, true, true), "{name} pressed");
+        let without = dock.observe(&[], None);
+        assert_eq!(without, (false, false, false), "{name} without a Dock");
+        assert_eq!(dock.rig.ui.captured_button(), Some(Button::Primary));
+        let redrawn = dock.observe(&[], body);
+        assert_eq!(redrawn, (false, true, true), "{name} redrawn");
+        let again = dock.observe(&[], body);
+        assert_eq!(again, (false, true, true), "{name} redrawn again");
+        dock.frame(&[up(Button::Primary, at)]);
+        assert_eq!(dock.held(), NONE, "{name} released");
+    }
+}
+
+#[test]
+fn a_tool_hidden_while_held_stays_the_dock_capture_until_it_is_released() {
+    let mut dock = Dock::new(notes(NotesTool::Select, NotesToolSet::ALL));
+    let places = dock.places();
+    let erase = places.tools[2];
+    let hidden = Some(notes(NotesTool::Select, NotesToolSet::NONE));
+    for button in [Button::Primary, Button::Secondary] {
+        dock.body = notes(NotesTool::Select, NotesToolSet::ALL);
+        dock.frame(&[]);
+        dock.frame(&[down(button, erase)]);
+        assert_eq!(dock.held(), HELD, "{button:?} pressed");
+        dock.body = notes(NotesTool::Select, NotesToolSet::NONE);
+        assert_eq!(dock.observe(&[], hidden), (false, true, true), "{button:?}");
+        assert_eq!(dock.observe(&[], hidden), (false, true, true), "{button:?}");
+        let strip = dock.frame(&[]).notes.expect("the notes output").tools_strip;
+        assert_eq!(strip.width, 24.0, "{button:?} the Erase button is gone");
+        assert_eq!(dock.held(), HELD, "{button:?} hidden");
+        let released = dock.frame(&[up(button, erase)]);
+        assert!(
+            released.actions.is_empty(),
+            "{button:?} {:?}",
+            released.actions
+        );
+        assert_eq!(dock.held(), NONE, "{button:?} released");
+    }
+}
+
+#[test]
+fn the_dock_header_ids_are_the_documented_children_of_the_dock_root() {
+    let root = WidgetId::new("shell.dock");
+    let spot = Rect::new(100.0, 100.0, 60.0, 24.0);
+    let cases = [
+        ("the tool strip", root.child(0), true),
+        ("close", root.child(1), true),
+        ("expand", root.child(2), true),
+        ("the first tool", root.child(3), true),
+        ("the second tool", root.child(4), true),
+        ("the third tool", root.child(5), true),
+        ("the id after the tools", root.child(6), false),
+        ("the id after that", root.child(7), false),
+        ("the Dock root itself", root, false),
+    ];
+    let mut dock = Dock::new(notes(NotesTool::Draw, NotesToolSet::ALL));
+    dock.places();
+    for (name, probe, owned) in cases {
+        let draw = |dock: &mut Dock, events: &[Event]| {
+            dock.frame_with(events, |ui| {
+                ui.begin_overlay();
+                ui.interact(probe, spot);
+                ui.end_overlay();
+            });
+        };
+        draw(&mut dock, &[]);
+        draw(&mut dock, &[down(Button::Primary, spot.center())]);
+        assert_eq!(dock.held(), (true, owned, false), "{name}");
+        draw(&mut dock, &[up(Button::Primary, spot.center())]);
+        assert_eq!(dock.held(), NONE, "{name} released");
     }
 }
