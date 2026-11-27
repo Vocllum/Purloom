@@ -3,14 +3,15 @@ mod chrome_rig;
 
 use ask_rig::{solid, tap, text_at, visible_masks};
 use chrome_rig::{press, Rig};
-use purloom_gfx::{Command, Point, Rect, Scene};
+use purloom_gfx::{Color, Command, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, MODAL_SCRIM, SHELL_BASE, SHELL_INSET, SURFACE_ACTIVE, SURFACE_RAISED,
     TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
-    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListMode, CommandListView,
+    CommandSuggestion,
 };
 use purloom_ui::{
     Button, ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
@@ -31,6 +32,7 @@ fn empty_commands() -> CommandBarView<'static> {
         suggestions: &[],
         selected: None,
         ask_unavailable: None,
+        mode: CommandListMode::Run,
     })
 }
 
@@ -68,12 +70,14 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
                 2 => CommandAvailability::Unavailable(None),
                 _ => CommandAvailability::Available,
             },
+            pin: None,
         })
         .collect();
     let list = CommandBarView::Commands(CommandListView {
         suggestions: &suggestions,
         selected: Some(CommandBarSelection::Suggestion(1)),
         ask_unavailable: Some(AskUnavailable::NoSelection),
+        mode: CommandListMode::Run,
     });
     let mut state = CommandBarState::default();
     let mut rig = Rig::sized(MIN_WINDOW);
@@ -396,6 +400,7 @@ fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
         suggestions: &[],
         selected: None,
         ask_unavailable: Some(AskUnavailable::NotConfigured),
+        mode: CommandListMode::Run,
     });
     let outside = Point::new(25.0, 60.0);
     for view in [
@@ -694,4 +699,861 @@ fn a_printable_opening_key_consumes_only_its_own_paired_text() {
     assert!(opened.field.changed);
     assert_eq!(below.edit.text(), "prefix");
     assert_eq!(state.query.edit.text(), "k");
+}
+
+const ROWS_TOP: f32 = 158.0;
+const ROW_HEIGHT: f32 = 32.0;
+const PIN_CELL: f32 = 24.0;
+const ROW_LABELS: [&str; 5] = ["Open project…", "Save", "Undo", "Redo", "Zoom to fit"];
+
+fn row_at(index: usize) -> Rect {
+    Rect::new(
+        24.0,
+        ROWS_TOP + ROW_HEIGHT * index as f32,
+        592.0,
+        ROW_HEIGHT,
+    )
+}
+
+fn pin_cell_at(index: usize) -> Rect {
+    let row = row_at(index);
+    Rect::new(
+        row.right() - 8.0 - PIN_CELL,
+        row.y + 4.0,
+        PIN_CELL,
+        PIN_CELL,
+    )
+}
+
+fn plain(label: &str) -> CommandSuggestion<'_> {
+    CommandSuggestion {
+        label,
+        shortcut: None,
+        group: None,
+        icon: None,
+        availability: CommandAvailability::Available,
+        pin: None,
+    }
+}
+
+fn pinnable(label: &str, pinned: bool) -> CommandSuggestion<'_> {
+    CommandSuggestion {
+        pin: Some(pinned),
+        ..plain(label)
+    }
+}
+
+fn run_list<'a>(
+    suggestions: &'a [CommandSuggestion<'a>],
+    selected: Option<CommandBarSelection>,
+) -> CommandBarView<'a> {
+    CommandBarView::Commands(CommandListView {
+        suggestions,
+        selected,
+        ask_unavailable: None,
+        mode: CommandListMode::Run,
+    })
+}
+
+fn draw_list(
+    rig: &mut Rig,
+    state: &mut CommandBarState,
+    view: CommandBarView<'_>,
+    events: &[Event],
+) -> (CommandBarResponse, Scene) {
+    bar_frame(rig, events, |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, state)
+    })
+}
+
+fn rows_report(
+    reply: CommandBarResponse,
+) -> (
+    Option<CommandBarSelection>,
+    Option<CommandBarSelection>,
+    Option<usize>,
+) {
+    (reply.hovered, reply.clicked, reply.pin_clicked)
+}
+
+#[test]
+fn rows_report_hover_and_click_and_the_pin_cell_reports_its_own_click() {
+    let mut suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    suggestions[1].availability = CommandAvailability::Unavailable(Some("Open a project first."));
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (idle, _) = draw_list(&mut rig, &mut state, view, &[]);
+    assert_eq!(rows_report(idle), (None, None, None));
+
+    for (at, hovered) in [
+        (row_at(2).center(), Some(CommandBarSelection::Suggestion(2))),
+        (row_at(0).center(), Some(CommandBarSelection::Suggestion(0))),
+        (
+            pin_cell_at(1).center(),
+            Some(CommandBarSelection::Suggestion(1)),
+        ),
+        (row_at(5).center(), Some(CommandBarSelection::Ask)),
+        (Point::new(320.0, 360.0), None),
+        (Point::new(25.0, 60.0), None),
+    ] {
+        let (moved, _) = draw_list(&mut rig, &mut state, view, &[Event::PointerMoved(at)]);
+        assert_eq!(rows_report(moved), (hovered, None, None), "{at:?}");
+    }
+
+    let (row, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(3).center()));
+    assert_eq!(
+        rows_report(row),
+        (
+            Some(CommandBarSelection::Suggestion(3)),
+            Some(CommandBarSelection::Suggestion(3)),
+            None
+        )
+    );
+    assert!(!row.outside_pressed);
+
+    let (grey, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(1).center()));
+    assert_eq!(grey.clicked, Some(CommandBarSelection::Suggestion(1)));
+
+    let (pin, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(1).center()));
+    assert_eq!(
+        rows_report(pin),
+        (Some(CommandBarSelection::Suggestion(1)), None, Some(1))
+    );
+    assert!(!pin.outside_pressed);
+
+    let (ask, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(5).center()));
+    assert_eq!(ask.clicked, Some(CommandBarSelection::Ask));
+    assert_eq!(ask.pin_clicked, None);
+
+    let (blank, _) = draw_list(&mut rig, &mut state, view, &tap(Point::new(320.0, 360.0)));
+    assert_eq!(rows_report(blank).1, None);
+    assert_eq!(blank.pin_clicked, None);
+    assert!(!blank.outside_pressed);
+
+    let (scrim, _) = draw_list(&mut rig, &mut state, view, &tap(Point::new(25.0, 60.0)));
+    assert!(scrim.outside_pressed);
+    assert_eq!((scrim.clicked, scrim.pin_clicked), (None, None));
+
+    let [down, _] = tap(row_at(2).center());
+    let [_, up] = tap(row_at(3).center());
+    draw_list(&mut rig, &mut state, view, &[down]);
+    let (dragged, _) = draw_list(&mut rig, &mut state, view, &[up]);
+    assert_eq!((dragged.clicked, dragged.pin_clicked), (None, None));
+}
+
+#[test]
+fn a_row_without_a_pin_has_no_pin_cell() {
+    let suggestions: Vec<_> = ROW_LABELS.iter().map(|label| plain(label)).collect();
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (reply, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(2).center()));
+    assert_eq!(reply.clicked, Some(CommandBarSelection::Suggestion(2)));
+    assert_eq!(reply.pin_clicked, None);
+}
+
+#[test]
+fn a_row_that_appears_in_a_frame_does_not_take_that_frames_press() {
+    let suggestions = [plain("Open project…"), plain("Save"), plain("Undo")];
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    draw_list(&mut rig, &mut state, view, &[]);
+    state.query = TextField::new("warm");
+    let at = row_at(3).center();
+    let (first, _) = draw_list(&mut rig, &mut state, view, &tap(at));
+    assert_eq!(rows_report(first), (None, None, None));
+    assert!(!first.outside_pressed);
+    let (second, _) = draw_list(&mut rig, &mut state, view, &tap(at));
+    assert_eq!(second.clicked, Some(CommandBarSelection::Ask));
+}
+
+#[test]
+fn hovering_and_clicking_rows_and_pins_leave_the_query_focus_and_preedit_alone() {
+    let suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let view = run_list(&suggestions, Some(CommandBarSelection::Suggestion(0)));
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let typing = [
+        Event::Text("warm reverb".to_owned()),
+        press(Key::Left),
+        press(Key::Left),
+        press(Key::Left),
+        Event::Ime(ImeEvent::Preedit {
+            text: "nihon".to_owned(),
+            cursor: None,
+        }),
+    ];
+    draw_list(&mut rig, &mut state, view, &typing);
+    let before = state.query.edit.clone();
+    assert!(before.preedit().is_some());
+    assert!(before.cursor() < "warm reverb".len());
+    let query = rig.ui.ime_request().expect("the query is typing").field;
+    assert_eq!(rig.ui.focused(), Some(query));
+
+    for at in [
+        row_at(2).center(),
+        pin_cell_at(3).center(),
+        row_at(5).center(),
+    ] {
+        assert!(rig.ui.keeps_focus_at(at), "{at:?}");
+        for events in [vec![Event::PointerMoved(at)], tap(at).to_vec()] {
+            draw_list(&mut rig, &mut state, view, &events);
+            assert_eq!(rig.ui.focused(), Some(query), "{at:?}");
+            assert_eq!(state.query.edit, before, "{at:?}");
+            assert_eq!(rig.ui.ime_request().map(|ime| ime.field), Some(query));
+        }
+    }
+}
+
+#[test]
+fn clicks_on_rows_and_pins_do_not_reach_the_controls_underneath() {
+    let suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut draw = |ui: &mut Ui| {
+        let reply = ui.command_bar(TRANSPORT_BOTTOM, view, &mut state);
+        (reply, ui.interact(UNDER, WINDOW))
+    };
+    bar_frame(&mut rig, &[], &mut draw);
+    for at in [
+        row_at(0).center(),
+        pin_cell_at(4).center(),
+        row_at(5).center(),
+    ] {
+        let ((reply, base), _) = bar_frame(&mut rig, &tap(at), &mut draw);
+        assert!(
+            reply.clicked.is_some() || reply.pin_clicked.is_some(),
+            "{at:?}"
+        );
+        assert!(
+            !base.pressed && !base.released && !base.clicked && !base.active,
+            "{at:?}"
+        );
+        assert!(!rig.ui.is_dragging());
+    }
+}
+
+fn inside(inner: Rect, outer: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+fn point_inside(at: Point, area: Rect) -> bool {
+    at.x >= area.x && at.x <= area.right() && at.y >= area.y && at.y <= area.bottom()
+}
+
+fn marks_in(scene: &Scene, cell: Rect) -> Vec<(bool, Color)> {
+    scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Line {
+                from, to, color, ..
+            } if point_inside(*from, cell) && point_inside(*to, cell) => Some((false, *color)),
+            Command::Polygon { points, color }
+                if points.iter().all(|&at| point_inside(at, cell)) =>
+            {
+                Some((true, *color))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const RUN_FOOTER: &str = "↑↓ choose     Enter run     Tab ask     Esc close";
+const PIN_FOOTER: &str = "↑↓ choose     Enter pin or unpin     Esc close";
+const PIN_HINT: &str = "Pin to Top Bar";
+const UNPIN_HINT: &str = "Unpin from Top Bar";
+const KEYCAP_RIGHT_BESIDE_A_CELL: f32 = 580.0;
+
+fn pin_rows() -> [CommandSuggestion<'static>; 5] {
+    [
+        pinnable("Open project…", false),
+        pinnable("Save", true),
+        pinnable("Undo", false),
+        pinnable("Redo", true),
+        plain("Zoom to fit"),
+    ]
+}
+
+fn shown_after(
+    suggestions: &[CommandSuggestion<'_>],
+    selected: Option<usize>,
+    events: &[Event],
+) -> Scene {
+    let view = run_list(suggestions, selected.map(CommandBarSelection::Suggestion));
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    draw_list(&mut rig, &mut state, view, events).1
+}
+
+fn shown(
+    suggestions: &[CommandSuggestion<'_>],
+    selected: Option<usize>,
+    hover: Option<Point>,
+) -> Scene {
+    let events: Vec<_> = hover.into_iter().map(Event::PointerMoved).collect();
+    shown_after(suggestions, selected, &events)
+}
+
+fn press_at(at: Point) -> Event {
+    tap(at)[0].clone()
+}
+
+fn footer_shows(scene: &Scene, fonts: &mut TextSystem, text: &str) -> bool {
+    text_at(scene, fonts, text, TEXT_11, TEXT_MUTED, None)
+        .is_some_and(|at| at.y >= row_at(pin_rows().len()).y)
+}
+
+fn hint_anywhere(scene: &Scene, fonts: &mut TextSystem) -> bool {
+    [PIN_HINT, UNPIN_HINT]
+        .into_iter()
+        .any(|hint| text_at(scene, fonts, hint, TEXT_11, TEXT_MUTED, None).is_some())
+}
+
+fn hollow_pin(marks: &[(bool, Color)], ink: Color) -> bool {
+    !marks.is_empty() && marks.iter().all(|&mark| mark == (false, ink))
+}
+
+fn solid_pin(marks: &[(bool, Color)], ink: Color) -> bool {
+    marks.iter().any(|&(filled, _)| filled)
+        && marks.iter().any(|&(filled, _)| !filled)
+        && marks.iter().all(|&(_, color)| color == ink)
+}
+
+fn cell_marks(scene: &Scene, index: usize) -> Vec<(bool, Color)> {
+    marks_in(scene, pin_cell_at(index))
+}
+
+#[test]
+fn a_pin_shows_for_a_selected_or_hovered_row_and_every_pin_darkens_under_the_pointer() {
+    let rows = pin_rows();
+    let mut fonts = TextSystem::bundled();
+
+    let selected_open = shown(&rows, Some(0), None);
+    assert!(hollow_pin(&cell_marks(&selected_open, 0), TEXT_MUTED));
+    assert!(solid_pin(&cell_marks(&selected_open, 1), ACCENT_SELECTION));
+    assert!(cell_marks(&selected_open, 2).is_empty());
+    assert!(solid_pin(&cell_marks(&selected_open, 3), ACCENT_SELECTION));
+    assert!(cell_marks(&selected_open, 4).is_empty());
+    assert!(!hint_anywhere(&selected_open, &mut fonts));
+
+    let hovered_undo = shown(&rows, None, Some(row_at(2).center()));
+    assert!(hollow_pin(&cell_marks(&hovered_undo, 2), TEXT_MUTED));
+    assert!(cell_marks(&hovered_undo, 0).is_empty());
+    assert!(!hint_anywhere(&hovered_undo, &mut fonts));
+
+    let on_the_cell = shown(&rows, None, Some(pin_cell_at(2).center()));
+    assert!(hollow_pin(&cell_marks(&on_the_cell, 2), TEXT_PRIMARY));
+
+    let on_pinned_cell = shown(&rows, None, Some(pin_cell_at(3).center()));
+    assert!(solid_pin(&cell_marks(&on_pinned_cell, 3), TEXT_PRIMARY));
+    assert!(solid_pin(&cell_marks(&on_pinned_cell, 1), ACCENT_SELECTION));
+
+    let on_pinned_row = shown(&rows, None, Some(row_at(3).center()));
+    assert!(solid_pin(&cell_marks(&on_pinned_row, 3), ACCENT_SELECTION));
+
+    let pressed_pinned = shown_after(&rows, None, &[press_at(pin_cell_at(3).center())]);
+    assert!(solid_pin(&cell_marks(&pressed_pinned, 3), TEXT_PRIMARY));
+    let pressed_open = shown_after(&rows, None, &[press_at(pin_cell_at(2).center())]);
+    assert!(hollow_pin(&cell_marks(&pressed_open, 2), TEXT_PRIMARY));
+
+    let plain_row = shown(&rows, Some(4), Some(row_at(4).center()));
+    assert!(
+        (0..5).all(|index| index == 1 || index == 3 || cell_marks(&plain_row, index).is_empty())
+    );
+}
+
+fn near(a: Point, b: (f32, f32)) -> bool {
+    (a.x - b.0).abs() < 0.01 && (a.y - b.1).abs() < 0.01
+}
+
+#[test]
+fn the_pins_follow_the_product_path_in_a_twelve_unit_box() {
+    let path = [
+        (4.4, 1.8),
+        (7.6, 1.8),
+        (7.1, 4.7),
+        (8.6, 6.2),
+        (3.4, 6.2),
+        (4.9, 4.7),
+    ];
+    let needle = [(6.0, 6.4), (6.0, 10.4)];
+    let rows = pin_rows();
+    let scene = shown(&rows, Some(0), None);
+    let box_at = |index: usize| {
+        let cell = pin_cell_at(index);
+        (cell.x + 6.0, cell.y + 6.0)
+    };
+    let expected_lines = |index: usize| {
+        let (x, y) = box_at(index);
+        let at = |(px, py): (f32, f32)| (x + px, y + py);
+        let mut lines: Vec<_> = path
+            .iter()
+            .zip(path.iter().cycle().skip(1))
+            .map(|(&from, &to)| (at(from), at(to)))
+            .collect();
+        lines.push((at(needle[0]), at(needle[1])));
+        lines
+    };
+    let lines_in = |index: usize| -> Vec<(Point, Point, f32)> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Line {
+                    from, to, width, ..
+                } if point_inside(*from, pin_cell_at(index))
+                    && point_inside(*to, pin_cell_at(index)) =>
+                {
+                    Some((*from, *to, *width))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for index in [0, 1] {
+        let drawn = lines_in(index);
+        let expected = expected_lines(index);
+        assert_eq!(drawn.len(), expected.len(), "pin {index}");
+        for (from, to) in expected {
+            assert!(
+                drawn.iter().any(|&(a, b, width)| {
+                    (width - 1.3).abs() < 0.01
+                        && ((near(a, from) && near(b, to)) || (near(a, to) && near(b, from)))
+                }),
+                "pin {index}: {from:?} to {to:?}"
+            );
+        }
+    }
+    let polygons: Vec<_> = scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Polygon { points, .. }
+                if points.iter().all(|&at| point_inside(at, pin_cell_at(1))) =>
+            {
+                Some(points.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(polygons.len(), 1);
+    let (x, y) = box_at(1);
+    assert_eq!(polygons[0].len(), path.len());
+    for (point, &(px, py)) in polygons[0].iter().zip(&path) {
+        assert!(near(*point, (x + px, y + py)));
+    }
+    assert!(scene.commands().iter().all(|command| !matches!(
+        command,
+        Command::Polygon { points, .. } if points.iter().all(|&at| point_inside(at, pin_cell_at(0)))
+    )));
+}
+
+#[test]
+fn a_row_without_a_pin_ignores_hover_and_keeps_its_right_edge() {
+    let labels = ["Open project…", "Save", "Undo"];
+    let rows = labels.map(|label| CommandSuggestion {
+        shortcut: Some("Ctrl+S"),
+        group: Some("File"),
+        ..plain(label)
+    });
+    let idle = shown(&rows, None, None);
+    let hovered = shown(&rows, None, Some(row_at(1).center()));
+    assert_eq!(idle, hovered);
+    let faces: Vec<_> = solid(&idle, SHELL_INSET)
+        .into_iter()
+        .filter(|face| face.height == 16.0)
+        .collect();
+    assert_eq!(faces.len(), 3);
+    assert!(faces.iter().all(|face| face.right() == 608.0));
+}
+
+#[test]
+fn every_keycap_keeps_its_place_whether_or_not_its_row_is_lit() {
+    let rows = pin_rows().map(|row| CommandSuggestion {
+        shortcut: Some("Ctrl+S"),
+        group: Some("File"),
+        ..row
+    });
+    let rows = &rows[..4];
+    let scene = shown(rows, Some(1), Some(row_at(3).center()));
+    let faces: Vec<_> = solid(&scene, SHELL_INSET)
+        .into_iter()
+        .filter(|face| face.height == 16.0)
+        .collect();
+    assert_eq!(faces.len(), 4);
+    for (index, face) in faces.iter().enumerate() {
+        assert_eq!(face.right(), KEYCAP_RIGHT_BESIDE_A_CELL, "row {index}");
+        assert!(inside(*face, row_at(index)));
+    }
+    let idle = shown(rows, None, None);
+    assert_eq!(
+        solid(&idle, SHELL_INSET)
+            .into_iter()
+            .filter(|face| face.height == 16.0)
+            .collect::<Vec<_>>(),
+        faces
+    );
+}
+
+#[test]
+fn a_pin_cell_pushes_the_row_content_left_and_only_the_title_is_cut() {
+    let mut fonts = TextSystem::bundled();
+    let panel = Rect::new(16.0, 106.0, 608.0, 264.0);
+    let words = "Reset the arrangement view to show every clip in the project at once";
+    let mut stages = [false; 2];
+    for count in 1..=words.split(' ').count() {
+        let label = words.split(' ').take(count).collect::<Vec<_>>().join(" ");
+        let row = CommandSuggestion {
+            shortcut: Some("Ctrl+Shift+Alt+K"),
+            group: Some("Arrangement"),
+            icon: Some("Z"),
+            ..pinnable(&label, false)
+        };
+        let scene = shown(&[row], Some(0), None);
+        let whole = text_at(&scene, &mut fonts, &label, TEXT_12, TEXT_PRIMARY, None).is_some();
+        stages[usize::from(!whole)] = true;
+        let first_word = words.split(' ').next().unwrap();
+        assert!(
+            text_at(&scene, &mut fonts, first_word, TEXT_12, TEXT_PRIMARY, None).is_some(),
+            "{label}"
+        );
+        assert!(!hint_anywhere(&scene, &mut fonts), "{label}");
+        assert!(hollow_pin(&cell_marks(&scene, 0), TEXT_MUTED), "{label}");
+        let row_band = Rect::new(panel.x, row_at(0).y, panel.width, ROW_HEIGHT);
+        for command in scene.commands() {
+            if let Command::Mask { x, y, mask, .. } = command {
+                let band = Rect::new(
+                    *x as f32,
+                    *y as f32,
+                    mask.width() as f32,
+                    mask.height() as f32,
+                );
+                if band.y >= row_band.y && band.bottom() <= row_band.bottom() {
+                    assert!(inside(band, panel), "{band:?} leaves the panel for {label}");
+                }
+            }
+        }
+        let faces: Vec<_> = solid(&scene, SHELL_INSET)
+            .into_iter()
+            .filter(|face| face.height == 16.0)
+            .collect();
+        assert_eq!(faces.len(), 1);
+        assert!(inside(faces[0], row_at(0)), "{label}");
+        assert_eq!(faces[0].right(), KEYCAP_RIGHT_BESIDE_A_CELL, "{label}");
+    }
+    assert_eq!(
+        stages, [true; 2],
+        "a whole title and a cut title both occur"
+    );
+}
+
+fn footer_rig() -> (Rig, CommandBarState) {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    draw_list(&mut rig, &mut state, run_list(&pin_rows(), None), &[]);
+    (rig, state)
+}
+
+fn footer_frame(
+    rig: &mut Rig,
+    state: &mut CommandBarState,
+    selected: Option<usize>,
+    events: &[Event],
+) -> Scene {
+    let rows = pin_rows();
+    let view = run_list(&rows, selected.map(CommandBarSelection::Suggestion));
+    draw_list(rig, state, view, events).1
+}
+
+#[test]
+fn the_footer_offers_to_pin_while_the_pointer_is_on_an_unpinned_rows_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let scene = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[Event::PointerMoved(pin_cell_at(2).center())],
+    );
+    assert!(footer_shows(&scene, &mut fonts, PIN_HINT));
+    assert!(!footer_shows(&scene, &mut fonts, RUN_FOOTER));
+    assert!(!footer_shows(&scene, &mut fonts, UNPIN_HINT));
+    let pressed = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[press_at(pin_cell_at(2).center())],
+    );
+    assert!(footer_shows(&pressed, &mut fonts, PIN_HINT));
+}
+
+#[test]
+fn the_footer_offers_to_unpin_while_the_pointer_is_on_a_pinned_rows_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let scene = footer_frame(
+        &mut rig,
+        &mut state,
+        Some(0),
+        &[Event::PointerMoved(pin_cell_at(1).center())],
+    );
+    assert!(footer_shows(&scene, &mut fonts, UNPIN_HINT));
+    assert!(!footer_shows(&scene, &mut fonts, RUN_FOOTER));
+    assert!(!footer_shows(&scene, &mut fonts, PIN_HINT));
+}
+
+#[test]
+fn the_footer_returns_when_the_pointer_leaves_the_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let on = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[Event::PointerMoved(pin_cell_at(0).center())],
+    );
+    assert!(footer_shows(&on, &mut fonts, PIN_HINT));
+    for away in [
+        row_at(0).center(),
+        row_at(4).center(),
+        Point::new(320.0, 360.0),
+        Point::new(25.0, 60.0),
+    ] {
+        let off = footer_frame(&mut rig, &mut state, None, &[Event::PointerMoved(away)]);
+        assert!(footer_shows(&off, &mut fonts, RUN_FOOTER), "{away:?}");
+        assert!(!footer_shows(&off, &mut fonts, PIN_HINT), "{away:?}");
+        footer_frame(
+            &mut rig,
+            &mut state,
+            None,
+            &[Event::PointerMoved(pin_cell_at(0).center())],
+        );
+    }
+}
+
+#[test]
+fn a_keyboard_selection_leaves_the_footer_alone() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    for selected in [Some(0), Some(1), Some(4)] {
+        let scene = footer_frame(&mut rig, &mut state, selected, &[]);
+        assert!(footer_shows(&scene, &mut fonts, RUN_FOOTER), "{selected:?}");
+        assert!(!hint_anywhere(&scene, &mut fonts), "{selected:?}");
+    }
+}
+
+#[test]
+fn pin_mode_keeps_its_own_footer_under_the_pointer() {
+    let mut fonts = TextSystem::bundled();
+    let rows = pin_rows();
+    let view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(2)),
+    );
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    draw_list(&mut rig, &mut state, view, &[]);
+    for cell in [0, 1, 4] {
+        let (_, scene) = draw_list(
+            &mut rig,
+            &mut state,
+            view,
+            &[Event::PointerMoved(pin_cell_at(cell).center())],
+        );
+        let footer = text_at(&scene, &mut fonts, PIN_FOOTER, TEXT_11, TEXT_MUTED, None);
+        assert!(footer.is_some_and(|at| at.y >= row_at(5).y), "cell {cell}");
+        assert!(!hint_anywhere(&scene, &mut fonts), "cell {cell}");
+    }
+}
+
+fn mode_list<'a>(
+    suggestions: &'a [CommandSuggestion<'a>],
+    mode: CommandListMode,
+    selected: Option<CommandBarSelection>,
+) -> CommandBarView<'a> {
+    CommandBarView::Commands(CommandListView {
+        suggestions,
+        selected,
+        ask_unavailable: None,
+        mode,
+    })
+}
+
+fn panel_height(scene: &Scene) -> f32 {
+    let panels = solid(scene, SURFACE_RAISED);
+    assert_eq!(panels.len(), 1);
+    assert_eq!(
+        (panels[0].x, panels[0].y, panels[0].width),
+        (16.0, 106.0, 608.0)
+    );
+    panels[0].height
+}
+
+#[test]
+fn pin_mode_swaps_the_prompt_and_footer_and_drops_the_ask_row() {
+    let mut fonts = TextSystem::bundled();
+    let run_footer = "↑↓ choose     Enter run     Tab ask     Esc close";
+    let pin_footer = "↑↓ choose     Enter pin or unpin     Esc close";
+    let run_prompt = "Search, or ask Assistant…";
+    let pin_prompt = "Pin commands to the top bar…";
+    let rows = [
+        pinnable("Undo", false),
+        pinnable("Redo", true),
+        plain("Zoom to fit"),
+    ];
+    let has = |scene: &Scene, fonts: &mut TextSystem, text, style, ink| {
+        text_at(scene, fonts, text, style, ink, None).is_some()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+
+    let (_, run) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&rows, CommandListMode::Run, None),
+        &[],
+    );
+    assert!(has(&run, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&run, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&run), 52.0 + 4.0 * 32.0 + 20.0);
+
+    let pin_view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(0)),
+    );
+    let (_, pin) = draw_list(&mut rig, &mut state, pin_view, &[]);
+    assert!(has(&pin, &mut fonts, pin_prompt, TEXT_13, TEXT_MUTED));
+    assert!(!has(&pin, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&pin, &mut fonts, pin_footer, TEXT_11, TEXT_MUTED));
+    assert!(!has(&pin, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&pin), 52.0 + 3.0 * 32.0 + 20.0);
+
+    state.query = TextField::new("warm");
+    let (_, typed) = draw_list(&mut rig, &mut state, pin_view, &[]);
+    assert!(!has(&typed, &mut fonts, pin_prompt, TEXT_13, TEXT_MUTED));
+    for ink in [TEXT_PRIMARY, TEXT_DISABLED] {
+        assert!(!has(
+            &typed,
+            &mut fonts,
+            "Ask Assistant: \"warm\"",
+            TEXT_12,
+            ink
+        ));
+    }
+    assert!(!has(
+        &typed,
+        &mut fonts,
+        "Tab",
+        TEXT_10.medium(),
+        TEXT_SECONDARY
+    ));
+    assert_eq!(panel_height(&typed), 52.0 + 3.0 * 32.0 + 20.0);
+
+    let many: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let (_, full) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&many, CommandListMode::Pin, None),
+        &[],
+    );
+    assert_eq!(panel_height(&full), 52.0 + 5.0 * 32.0 + 20.0);
+    let (_, six) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&many, CommandListMode::Run, None),
+        &[],
+    );
+    assert_eq!(panel_height(&six), 52.0 + 6.0 * 32.0 + 20.0);
+    let (_, none) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&[], CommandListMode::Pin, None),
+        &[],
+    );
+    assert_eq!(panel_height(&none), 52.0 + 20.0);
+
+    state.query = TextField::default();
+    let (_, back) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&rows, CommandListMode::Run, None),
+        &[],
+    );
+    assert!(has(&back, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&back, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert!(!has(&back, &mut fonts, pin_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&back), 52.0 + 4.0 * 32.0 + 20.0);
+}
+
+#[test]
+fn pin_mode_gives_every_row_a_pin_cell_and_no_ask_hit_region() {
+    let rows: Vec<_> = ROW_LABELS.iter().map(|label| plain(label)).collect();
+    let mut fonts = TextSystem::bundled();
+    let view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(2)),
+    );
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (_, scene) = draw_list(&mut rig, &mut state, view, &[]);
+    assert!(!hint_anywhere(&scene, &mut fonts));
+    assert!(hollow_pin(&cell_marks(&scene, 2), TEXT_MUTED));
+    for index in [0, 1, 3, 4] {
+        assert!(marks_in(&scene, pin_cell_at(index)).is_empty());
+    }
+
+    let (pin, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(4).center()));
+    assert_eq!((pin.clicked, pin.pin_clicked), (None, Some(4)));
+    let (row, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(1).center()));
+    assert_eq!(
+        (row.clicked, row.pin_clicked),
+        (Some(CommandBarSelection::Suggestion(1)), None)
+    );
+    let (below, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(5).center()));
+    assert_eq!(rows_report(below), (None, None, None));
+    assert!(!below.outside_pressed);
+    let (hover, _) = draw_list(
+        &mut rig,
+        &mut state,
+        view,
+        &[Event::PointerMoved(row_at(5).center())],
+    );
+    assert_eq!(hover.hovered, None);
 }

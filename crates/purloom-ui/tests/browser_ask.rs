@@ -10,8 +10,8 @@ use purloom_ui::theme::{
 };
 use purloom_ui::views::{
     ArrangementState, BrowserAction, BrowserAsk, BrowserRow, BrowserView, CommandBarState,
-    CommandBarView, CommandListView, PageView, RowKind, ShellAction, ShellState, ShellView,
-    StartView, StatusView, StripView,
+    CommandBarView, CommandListMode, CommandListView, PageView, RowKind, ShellAction, ShellState,
+    ShellView, StartView, StatusView, StripView,
 };
 use purloom_ui::{Event, ImeEvent, Key, TextField, TextSystem, WidgetId};
 
@@ -67,6 +67,7 @@ impl Browser {
                         suggestions: &[],
                         selected: None,
                         ask_unavailable: None,
+                        mode: CommandListMode::Run,
                     }),
                     command_bar,
                 );

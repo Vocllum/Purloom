@@ -73,6 +73,7 @@ pub use shell::{
 };
 pub use shell::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
-    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListMode, CommandListView,
+    CommandSuggestion,
 };
 pub use touch::{Pad, Stroke};

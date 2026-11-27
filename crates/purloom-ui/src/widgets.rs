@@ -39,6 +39,17 @@ const GLYPH_REACH: f32 = 1.0e6;
 const TOGGLE_MARGIN: f32 = 12.0;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
+const PIN_VIEW: f32 = 12.0;
+const PIN_STROKE: f32 = 1.3;
+const PIN_HEAD: [(f32, f32); 6] = [
+    (4.4, 1.8),
+    (7.6, 1.8),
+    (7.1, 4.7),
+    (8.6, 6.2),
+    (3.4, 6.2),
+    (4.9, 4.7),
+];
+const PIN_NEEDLE: [(f32, f32); 2] = [(6.0, 6.4), (6.0, 10.4)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -695,7 +706,7 @@ impl Ui {
         }
     }
 
-    fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
+    pub(crate) fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
         let side = square.width;
         let center = square.center();
         let width = ICON_STROKE.min(side);
@@ -764,6 +775,16 @@ impl Ui {
                 }
                 scene.push(stroke(center, width, (-q, 0.0), (q, reach / 4.0), ink));
             }
+            Icon::Pin => {
+                for command in pin_commands(center, side, ink, false) {
+                    self.scene().push(command);
+                }
+            }
+            Icon::PinFilled => {
+                for command in pin_commands(center, side, ink, true) {
+                    self.scene().push(command);
+                }
+            }
             Icon::Plus => {
                 let scene = self.scene();
                 scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));
@@ -779,30 +800,6 @@ impl Ui {
                 scene.push(stroke(center, width, (-reach, reach), (reach, -reach), ink));
             }
             Icon::More => self.glyph_icon(center, "\u{2026}", ink),
-            Icon::Pin | Icon::PinFilled => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                let bars: &[[f32; 4]] = if icon == Icon::PinFilled {
-                    &[[-3.0, -6.0, 3.0, -1.0], [-5.0, -1.0, 5.0, 1.0]]
-                } else {
-                    &[
-                        [-3.0, -6.0, 3.0, -5.0],
-                        [-3.0, -2.0, 3.0, -1.0],
-                        [-3.0, -5.0, -2.0, -2.0],
-                        [2.0, -5.0, 3.0, -2.0],
-                        [-5.0, -1.0, 5.0, 1.0],
-                    ]
-                };
-                for &bar in bars {
-                    scene.push(block(center, unit, bar, ink));
-                }
-                scene.push(Command::Polygon {
-                    points: [(-1.5, 1.0), (1.5, 1.0), (0.0, 6.0)]
-                        .map(|(x, y)| Point::new(center.x + x * unit, center.y + y * unit))
-                        .to_vec(),
-                    color: ink,
-                });
-            }
             Icon::Save => {
                 let unit = side / ICON_SIZE;
                 let scene = self.scene();
@@ -924,6 +921,28 @@ fn block(center: Point, unit: f32, [left, top, right, bottom]: [f32; 4], color: 
         radius: 0.0,
         color,
     }
+}
+
+fn pin_commands(center: Point, side: f32, ink: Color, filled: bool) -> Vec<Command> {
+    let offset = |(x, y): (f32, f32)| ((x / PIN_VIEW - 0.5) * side, (y / PIN_VIEW - 0.5) * side);
+    let width = PIN_STROKE * side / PIN_VIEW;
+    let head = PIN_HEAD.map(offset);
+    let mut commands = Vec::new();
+    if filled {
+        commands.push(Command::Polygon {
+            points: head
+                .iter()
+                .map(|&(x, y)| Point::new(center.x + x, center.y + y))
+                .collect(),
+            color: ink,
+        });
+    }
+    for (&from, &to) in head.iter().zip(head.iter().cycle().skip(1)) {
+        commands.push(stroke(center, width, from, to, ink));
+    }
+    let [from, to] = PIN_NEEDLE.map(offset);
+    commands.push(stroke(center, width, from, to, ink));
+    commands
 }
 
 fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32), color: Color) -> Command {

@@ -32,7 +32,7 @@ pub use browser::{
 };
 pub use command_bar::{
     CommandAvailability, CommandBarResponse, CommandBarSelection, CommandBarState, CommandBarView,
-    CommandListView, CommandSuggestion,
+    CommandListMode, CommandListView, CommandSuggestion,
 };
 pub use dock::{dock_body, DockAction, DockBody, DockView};
 pub use inspector::{

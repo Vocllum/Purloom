@@ -1,8 +1,8 @@
 use purloom_gfx::Rect;
 use purloom_ui::theme::{CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3, TEXT_13, TRANSPORT_BUTTON};
 use purloom_ui::views::{
-    CommandAvailability, CommandBarSelection, CommandBarState, CommandBarView, CommandListView,
-    CommandSuggestion, RecordPhase,
+    CommandAvailability, CommandBarSelection, CommandBarState, CommandBarView, CommandListMode,
+    CommandListView, CommandSuggestion, RecordPhase,
 };
 use purloom_ui::{Event, Key, Ui, WidgetId};
 
@@ -378,6 +378,7 @@ impl Workbench {
                     group: Some(row.group),
                     icon: None,
                     availability,
+                    pin: None,
                 }
             })
             .collect();
@@ -388,6 +389,7 @@ impl Workbench {
             suggestions: &suggestions,
             selected,
             ask_unavailable,
+            mode: CommandListMode::Run,
         };
         let response = ui.command_bar(bottom, CommandBarView::Commands(view), &mut bar.widgets);
         if response.escape_pressed || response.outside_pressed {

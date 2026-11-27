@@ -3,20 +3,29 @@ use purloom_gfx::{Command, Rect};
 use super::ask::{AskQuestion, AskUnavailable, AskView, SEARCH_PLACEHOLDER};
 use crate::layout::{coordinate, inset, split_left, split_right, split_top};
 use crate::theme::{
-    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, MODAL_SCRIM,
-    RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, SURFACE_ACTIVE,
-    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, ICON_SIZE,
+    MODAL_SCRIM, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6,
+    SURFACE_ACTIVE, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
-use crate::{Align, Event, FieldResponse, Key, Material, TextField, Ui, WidgetId};
+use crate::{Align, Event, FieldResponse, Icon, Key, Material, TextField, TextStyle, Ui, WidgetId};
 
 const BAR: WidgetId = WidgetId::new("shell.command_bar");
 const SCRIM: WidgetId = BAR.child(1);
 const PANEL: WidgetId = BAR.child(2);
 const QUERY: WidgetId = BAR.child(3);
 const ASK: WidgetId = BAR.child(4);
+const ROWS: WidgetId = BAR.child(5);
+const PINS: WidgetId = BAR.child(6);
 const MAX_SUGGESTIONS: usize = 5;
 const RESULT_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 20.0;
+const PIN_CELL: f32 = CONTROL_COMPACT;
+const PIN_HINT: &str = "Pin to Top Bar";
+const UNPIN_HINT: &str = "Unpin from Top Bar";
+const PIN_PLACEHOLDER: &str = "Pin commands to the top bar…";
+const RUN_FOOTER: &str = "↑↓ choose     Enter run     Tab ask     Esc close";
+const PIN_FOOTER: &str = "↑↓ choose     Enter pin or unpin     Esc close";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAvailability<'a> {
@@ -31,6 +40,7 @@ pub struct CommandSuggestion<'a> {
     pub group: Option<&'a str>,
     pub icon: Option<&'a str>,
     pub availability: CommandAvailability<'a>,
+    pub pin: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +49,19 @@ pub enum CommandBarSelection {
     Ask,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandListMode {
+    #[default]
+    Run,
+    Pin,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandListView<'a> {
     pub suggestions: &'a [CommandSuggestion<'a>],
     pub selected: Option<CommandBarSelection>,
     pub ask_unavailable: Option<AskUnavailable>,
+    pub mode: CommandListMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +82,21 @@ pub struct CommandBarResponse {
     pub field: FieldResponse,
     pub escape_pressed: bool,
     pub outside_pressed: bool,
+    pub hovered: Option<CommandBarSelection>,
+    pub clicked: Option<CommandBarSelection>,
+    pub pin_clicked: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct RowLook {
+    selected: bool,
+    hovered: bool,
+    pin_hovered: bool,
+}
+
+fn pin_cell(row: Rect) -> Rect {
+    let (cell, _) = split_right(inset(row, SPACE_2, 0.0), PIN_CELL);
+    inset(cell, 0.0, ((cell.height - PIN_CELL) / 2.0).max(0.0))
 }
 
 fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
@@ -114,7 +147,8 @@ impl Ui {
 
         let body_height = match view {
             CommandBarView::Commands(list) => {
-                let rows = list.suggestions.len().min(MAX_SUGGESTIONS) + 1;
+                let ask = usize::from(list.mode == CommandListMode::Run);
+                let rows = list.suggestions.len().min(MAX_SUGGESTIONS) + ask;
                 rows as f32 * RESULT_HEIGHT + FOOTER_HEIGHT
             }
             CommandBarView::Ask(ask) => ask.body_height(),
@@ -132,14 +166,23 @@ impl Ui {
             self.ask_question(head, question);
             FieldResponse::default()
         } else {
-            self.command_query(head, &mut state.query)
+            let placeholder = match view {
+                CommandBarView::Commands(list) if list.mode == CommandListMode::Pin => {
+                    PIN_PLACEHOLDER
+                }
+                _ => SEARCH_PLACEHOLDER,
+            };
+            self.command_query(head, &mut state.query, placeholder)
         };
-        match view {
+        let rows = match view {
             CommandBarView::Commands(list) => {
                 self.command_results(body, list, state.query.edit.text())
             }
-            CommandBarView::Ask(ask) => self.ask_panel(ASK, body, ask),
-        }
+            CommandBarView::Ask(ask) => {
+                self.ask_panel(ASK, body, ask);
+                CommandBarResponse::default()
+            }
+        };
         self.pop_clip();
         let escape_pressed = (readonly.is_some() || field.cancelled)
             && self.events().iter().any(|event| {
@@ -150,15 +193,23 @@ impl Ui {
             field,
             escape_pressed,
             outside_pressed,
+            hovered: rows.hovered,
+            clicked: rows.clicked,
+            pin_clicked: rows.pin_clicked,
         }
     }
 
-    fn command_query(&mut self, head: Rect, query: &mut TextField) -> FieldResponse {
+    fn command_query(
+        &mut self,
+        head: Rect,
+        query: &mut TextField,
+        placeholder: &str,
+    ) -> FieldResponse {
         let field = self.text_field(QUERY, inset(head, SPACE_3, SPACE_2), query);
         if query.edit.text().is_empty() && query.edit.preedit().is_none() {
             self.label(
                 inset(head, 2.0 * SPACE_3, 0.0),
-                SEARCH_PLACEHOLDER,
+                placeholder,
                 TEXT_13,
                 TEXT_MUTED,
                 Align::Start,
@@ -167,18 +218,32 @@ impl Ui {
         field
     }
 
-    fn command_results(&mut self, body: Rect, list: CommandListView<'_>, query: &str) {
+    fn command_results(
+        &mut self,
+        body: Rect,
+        list: CommandListView<'_>,
+        query: &str,
+    ) -> CommandBarResponse {
+        let mut rows = CommandBarResponse::default();
+        let mut pin_hint = None;
         let mut rest = inset(body, SPACE_2, 0.0);
         for (index, result) in list.suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
-            self.command_suggestion(
-                row,
-                *result,
-                list.selected == Some(CommandBarSelection::Suggestion(index)),
-            );
+            let selection = CommandBarSelection::Suggestion(index);
+            let selected = list.selected == Some(selection);
+            let result = match list.mode {
+                CommandListMode::Run => *result,
+                CommandListMode::Pin => CommandSuggestion {
+                    pin: Some(result.pin.unwrap_or(false)),
+                    ..*result
+                },
+            };
+            pin_hint = self
+                .command_row(&mut rows, selection, row, result, selected)
+                .or(pin_hint);
             rest = next;
         }
-        if !query.is_empty() {
+        if list.mode == CommandListMode::Run && !query.is_empty() {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
             let label = format!("Ask Assistant: \"{query}\"");
             let availability = list
@@ -192,21 +257,89 @@ impl Ui {
                 group: None,
                 icon: None,
                 availability,
+                pin: None,
             };
-            self.command_suggestion(row, ask, list.selected == Some(CommandBarSelection::Ask));
+            let selection = CommandBarSelection::Ask;
+            let selected = list.selected == Some(selection);
+            self.command_row(&mut rows, selection, row, ask, selected);
             rest = next;
         }
-        self.label(
-            rest,
-            "↑↓ choose     Enter run     Tab ask     Esc close",
-            TEXT_11,
-            TEXT_MUTED,
-            Align::Center,
-        );
+        let footer = match (list.mode, pin_hint) {
+            (CommandListMode::Run, Some(hint)) => hint,
+            (CommandListMode::Run, None) => RUN_FOOTER,
+            (CommandListMode::Pin, _) => PIN_FOOTER,
+        };
+        self.label(rest, footer, TEXT_11, TEXT_MUTED, Align::Center);
+        rows
     }
 
-    fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, selected: bool) {
-        if selected {
+    fn command_row(
+        &mut self,
+        picks: &mut CommandBarResponse,
+        selection: CommandBarSelection,
+        row: Rect,
+        result: CommandSuggestion<'_>,
+        selected: bool,
+    ) -> Option<&'static str> {
+        let slot = match selection {
+            CommandBarSelection::Suggestion(index) => index,
+            CommandBarSelection::Ask => MAX_SUGGESTIONS,
+        } as u64;
+        let id = ROWS.child(slot);
+        let body = self.interact(id, row);
+        self.keep_focus(id);
+        let mut look = RowLook {
+            selected,
+            hovered: body.hovered,
+            pin_hovered: false,
+        };
+        let mut hint = None;
+        if let Some(pinned) = result.pin {
+            let pin_id = PINS.child(slot);
+            let pin = self.interact(pin_id, pin_cell(row));
+            self.keep_focus(pin_id);
+            look.hovered |= pin.hovered;
+            look.pin_hovered = pin.hovered;
+            if pin.hovered {
+                hint = Some(if pinned { UNPIN_HINT } else { PIN_HINT });
+            }
+            if let (true, CommandBarSelection::Suggestion(index)) = (pin.clicked, selection) {
+                picks.pin_clicked = Some(index);
+            }
+        }
+        if look.hovered {
+            picks.hovered = Some(selection);
+        }
+        if body.clicked {
+            picks.clicked = Some(selection);
+        }
+        self.command_suggestion(row, result, look);
+        hint
+    }
+
+    fn measure(&mut self, text: &str, style: TextStyle) -> f32 {
+        self.text().layout(text, style, None).width().ceil()
+    }
+
+    fn keycap_width(&mut self, shortcut: &str) -> f32 {
+        (self.measure(shortcut, TEXT_10.medium()) + 2.0 * SPACE_2).max(CONTROL_COMPACT)
+    }
+
+    fn pin_mark(&mut self, cell: Rect, pinned: bool, look: RowLook) {
+        let lit = look.selected || look.hovered;
+        let (icon, ink) = match (pinned, lit) {
+            (true, _) if look.pin_hovered => (Icon::PinFilled, TEXT_PRIMARY),
+            (true, _) => (Icon::PinFilled, ACCENT_SELECTION),
+            (false, true) if look.pin_hovered => (Icon::Pin, TEXT_PRIMARY),
+            (false, true) => (Icon::Pin, TEXT_MUTED),
+            (false, false) => return,
+        };
+        let inner = (cell.width - ICON_SIZE) / 2.0;
+        self.draw_icon(icon, inset(cell, inner, inner), ink);
+    }
+
+    fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, look: RowLook) {
+        if look.selected {
             self.scene().push(Command::Rect {
                 rect: row,
                 radius: RADIUS_CONTROL,
@@ -231,14 +364,13 @@ impl Ui {
             ),
         };
         let mut text = inset(row, SPACE_2, 0.0);
+        if let Some(pinned) = result.pin {
+            self.pin_mark(pin_cell(row), pinned, look);
+            text = split_right(split_right(text, PIN_CELL).1, SPACE_1).1;
+        }
         if let Some(shortcut) = result.shortcut {
-            let width = self
-                .text()
-                .layout(shortcut, TEXT_10.medium(), None)
-                .width()
-                .ceil()
-                + 2.0 * SPACE_2;
-            let (cap, rest) = split_right(text, width.max(CONTROL_COMPACT).min(text.width / 2.0));
+            let width = self.keycap_width(shortcut);
+            let (cap, rest) = split_right(text, width.min(text.width / 2.0));
             let cap = inset(cap, 0.0, SPACE_2);
             self.scene().push(Command::Rect {
                 rect: cap,
@@ -255,7 +387,7 @@ impl Ui {
             text = split_right(rest, SPACE_2).1;
         }
         if let Some(group) = result.group {
-            let width = self.text().layout(group, TEXT_11, None).width().ceil();
+            let width = self.measure(group, TEXT_11);
             let (slot, rest) = split_right(text, width.min(text.width / 3.0));
             self.label(slot, group, TEXT_11, TEXT_MUTED, Align::End);
             text = split_right(rest, SPACE_2).1;
