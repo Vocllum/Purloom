@@ -13,6 +13,8 @@ const STRIP: WidgetId = WidgetId::new("shell.strip");
 const BAR: WidgetId = STRIP.child(0);
 const MENU: WidgetId = STRIP.child(1);
 const PINS: WidgetId = STRIP.child(2);
+const MORE: WidgetId = STRIP.child(3);
+const OVERFLOW: WidgetId = STRIP.child(4);
 const DIRTY_RADIUS: f32 = 3.5;
 const NAME_SHARE: f32 = 0.4;
 const NAME_RESERVE: f32 = 96.0;
@@ -56,6 +58,7 @@ pub struct StripView<'a> {
 pub struct StripState {
     pub open: Option<usize>,
     pub menu: MenuState,
+    pub overflow: MenuState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,17 +118,19 @@ impl Ui {
         });
         let titles: Vec<&str> = view.menus.iter().map(|menu| menu.label.as_str()).collect();
         let anchor = self.menu_bar(BAR, rect, &titles, &mut state.open);
-        let pins = if view.pins.is_empty() {
+        let (mut pins, shown) = if view.pins.is_empty() {
             if !view.project.is_empty() {
                 let (share, _) = split_right(rect, (rect.width * NAME_SHARE).floor());
                 let area = inset(share, SPACE_4, 0.0);
                 self.project_name(area, area.x, view.project, view.dirty);
             }
-            Vec::new()
+            (Vec::new(), 0)
         } else {
-            self.pin_strip(rect, view, &titles)
+            self.pin_strip(rect, view, &titles, state)
         };
-        (self.title_menu(view, state, anchor), pins)
+        let chosen = self.title_menu(view, state, anchor);
+        pins.extend(self.overflow_menu(view, state, shown));
+        (chosen, pins)
     }
 
     fn title_menu(
@@ -149,7 +154,13 @@ impl Ui {
         response.chosen.map(|item| (index, item))
     }
 
-    fn pin_strip(&mut self, rect: Rect, view: &StripView, titles: &[&str]) -> Vec<PinAction> {
+    fn pin_strip(
+        &mut self,
+        rect: Rect,
+        view: &StripView,
+        titles: &[&str],
+        state: &mut StripState,
+    ) -> (Vec<PinAction>, usize) {
         let titles_right = self
             .menu_cells(rect, titles)
             .last()
@@ -161,15 +172,18 @@ impl Ui {
         let width = (PIN_SIZE + PIN_GAP) * cells as f32 - PIN_GAP;
         let left = (rect.right() - SPACE_3 - width).floor();
         let top = (rect.y + PIN_TOP).floor();
-        let mut actions = Vec::new();
-        self.push_clip(rect);
-        for (index, pin) in view.pins.iter().enumerate().take(shown) {
-            let at = Rect::new(
+        let cell = |index: usize| {
+            Rect::new(
                 left + (PIN_SIZE + PIN_GAP) * index as f32,
                 top,
                 PIN_SIZE,
                 PIN_SIZE,
-            );
+            )
+        };
+        let mut actions = Vec::new();
+        self.push_clip(rect);
+        for (index, pin) in view.pins.iter().enumerate().take(shown) {
+            let at = cell(index);
             let hit = self.pin_button(PINS.child(index as u64), at, pin);
             if hit.clicked {
                 actions.push(PinAction::Run(index));
@@ -177,6 +191,16 @@ impl Ui {
             if hit.menu {
                 actions.push(PinAction::Menu { index, anchor: at });
             }
+        }
+        if shown < total {
+            let at = cell(shown);
+            if self
+                .icon_toggle(MORE, at, Icon::More, state.overflow.open)
+                .clicked
+            {
+                state.overflow.open = !state.overflow.open;
+            }
+            state.overflow.anchor = at;
         }
         self.pop_clip();
         let name_left = titles_right + SPACE_3;
@@ -191,7 +215,35 @@ impl Ui {
             let text = Rect::new(block.x + dot, block.y, block.width - dot, block.height);
             self.project_name(text, block.x, view.project, view.dirty);
         }
-        actions
+        (actions, shown)
+    }
+
+    fn overflow_menu(
+        &mut self,
+        view: &StripView,
+        state: &mut StripState,
+        shown: usize,
+    ) -> Option<PinAction> {
+        let hidden = view.pins.get(shown..).unwrap_or_default();
+        if hidden.is_empty() {
+            state.overflow.open = false;
+        }
+        let items: Vec<MenuItem> = if state.overflow.open {
+            hidden
+                .iter()
+                .map(|pin| MenuItem {
+                    label: pin.label.to_owned(),
+                    shortcut: pin.shortcut.map(str::to_owned),
+                    enabled: pin.enabled,
+                    checked: pin.on,
+                    separator_after: false,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let response = self.menu(OVERFLOW, &items, &mut state.overflow);
+        response.chosen.map(|row| PinAction::Overflow(shown + row))
     }
 
     fn pin_button(&mut self, id: WidgetId, rect: Rect, pin: &PinButton) -> PinHit {

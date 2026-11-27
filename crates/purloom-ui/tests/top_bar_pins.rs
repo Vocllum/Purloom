@@ -100,13 +100,20 @@ fn the_six_defaults_sit_in_a_row_at_both_window_widths() {
 }
 
 #[test]
-fn the_minimum_window_holds_eleven_buttons_and_ten_when_there_are_twelve() {
+fn the_minimum_window_holds_eleven_buttons_and_ten_beside_more_when_there_are_twelve() {
     let mut bar = Bar::new(640.0, numbered(11));
     let seen = faces(&bar.idle());
     assert_eq!(seen.len(), 11);
     assert_eq!(seen[0].0, cell(640.0, 11, 0));
     let mut crowded = Bar::new(640.0, numbered(12));
-    assert_eq!(faces(&crowded.idle()).len(), 10);
+    let seen = faces(&crowded.idle());
+    assert_eq!(seen.len(), 11);
+    assert_eq!(seen[10].0, cell(640.0, 11, 10));
+    assert_eq!(
+        pin_actions(&crowded.click_cell(11, 9)),
+        vec![PinAction::Run(9)]
+    );
+    assert!(pin_actions(&crowded.click_cell(11, 10)).is_empty());
 }
 
 #[test]
