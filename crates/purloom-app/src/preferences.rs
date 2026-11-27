@@ -15,12 +15,14 @@ const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
 const INVALID_FILE: &str = "Preferences are invalid. Using defaults.";
 const NEWER_FILE: &str = "Preferences are from a newer version. Using defaults.";
 const READ_FAILED: &str = "Could not read preferences. Using defaults.";
-const SAVE_FAILED: &str = "Could not save preferences.";
+const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
+const SAVE_FAILED: &str =
+    "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
 const SAVE_CHANGED: &str = "Preferences changed on disk, not saved.";
 const SAVE_INVALID_VOLUME: &str =
     "Could not save preferences. Preview volume must be between -48 and 0 dB.";
 const SAVE_TOO_LARGE: &str = "Could not save preferences. The file exceeds 64 KiB.";
-const BACKUP_FULL: &str = "Could not save preferences. All ten backup names are in use.";
+const BACKUP_FULL: &str = "Could not save preferences. There are too many old backup copies (preferences.json.bad) in the preferences folder. Delete some of them.";
 const BACKUP_FAILED: &str = "Could not save preferences. Could not back up the original file.";
 
 type JsonFields = BTreeMap<String, String>;
@@ -63,6 +65,22 @@ pub struct Preferences {
     unknown_fields: JsonFields,
 }
 
+struct Decoded {
+    preferences: Preferences,
+    volume_fallback: bool,
+}
+
+impl Decoded {
+    fn into_loaded(self) -> (Preferences, Vec<String>) {
+        let notices = if self.volume_fallback {
+            vec![VOLUME_FALLBACK.to_owned()]
+        } else {
+            Vec::new()
+        };
+        (self.preferences, notices)
+    }
+}
+
 pub fn preferences_path() -> Option<PathBuf> {
     crate::shortcut_path().map(|path| path.with_file_name("preferences.json"))
 }
@@ -74,7 +92,9 @@ impl Preferences {
             .map_err(|_| ReadError::Io)
             .and_then(|metadata| read_preferences(path, metadata.as_ref()));
         match loaded {
-            Ok(preferences) => (preferences.unwrap_or_default(), Vec::new()),
+            Ok(decoded) => {
+                decoded.map_or_else(|| (Self::default(), Vec::new()), Decoded::into_loaded)
+            }
             Err(error) => (Self::default(), vec![error.notice()]),
         }
     }
@@ -93,7 +113,7 @@ impl Preferences {
     }
 }
 
-fn decode_preferences(data: &[u8]) -> Result<Preferences, ReadError> {
+fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
     if data.len() > LIMIT {
         return Err(ReadError::Invalid);
     }
@@ -106,21 +126,35 @@ fn decode_preferences(data: &[u8]) -> Result<Preferences, ReadError> {
         _ => return Err(ReadError::Invalid),
     }
 
-    let mut preview_fields = take_object(&mut unknown_fields, "preview_volume")?;
     let ui_locations = take_object(&mut unknown_fields, "ui_locations")?;
-    let db = clamped_preview_db(take_field::<f64>(&mut preview_fields, "db")?)
-        .ok_or(ReadError::Invalid)?;
-    let preview_volume = if take_field::<bool>(&mut preview_fields, "off")? {
-        PreviewVolumePreference::Off
-    } else {
-        PreviewVolumePreference::Db(db)
-    };
-    Ok(Preferences {
-        preview_volume,
-        preview_fields,
-        ui_locations,
-        unknown_fields,
+    let (preview_volume, preview_fields, volume_fallback) = take_volume(&mut unknown_fields);
+    Ok(Decoded {
+        preferences: Preferences {
+            preview_volume,
+            preview_fields,
+            ui_locations,
+            unknown_fields,
+        },
+        volume_fallback,
     })
+}
+
+fn take_volume(fields: &mut JsonFields) -> (PreviewVolumePreference, JsonFields, bool) {
+    let Some(raw) = fields.remove("preview_volume") else {
+        return (PreviewVolumePreference::default(), JsonFields::new(), false);
+    };
+    let Ok(mut members) = parse_object(&raw) else {
+        return (PreviewVolumePreference::default(), JsonFields::new(), true);
+    };
+    let db = take_field::<f64>(&mut members, "db")
+        .ok()
+        .and_then(clamped_preview_db);
+    let off = take_field::<bool>(&mut members, "off").ok();
+    match (db, off) {
+        (Some(_), Some(true)) => (PreviewVolumePreference::Off, members, false),
+        (Some(db), Some(false)) => (PreviewVolumePreference::Db(db), members, false),
+        _ => (PreviewVolumePreference::default(), members, true),
+    }
 }
 
 fn clamped_preview_db(db: f64) -> Option<f32> {
@@ -241,7 +275,7 @@ fn path_metadata(path: &Path) -> io::Result<Option<Metadata>> {
 fn read_preferences(
     path: &Path,
     metadata: Option<&Metadata>,
-) -> Result<Option<Preferences>, ReadError> {
+) -> Result<Option<Decoded>, ReadError> {
     let Some(metadata) = metadata else {
         return Ok(None);
     };
@@ -422,12 +456,13 @@ fn copy_backup(
 mod tests {
     use super::*;
 
+    fn decoded(data: &[u8]) -> Result<Preferences, ReadError> {
+        decode_preferences(data).map(|decoded| decoded.preferences)
+    }
+
     #[test]
     fn decodes_default_volume_and_distinct_off_position() {
-        assert_eq!(
-            decode_preferences(br#"{"version":1}"#),
-            Ok(Preferences::default())
-        );
+        assert_eq!(decoded(br#"{"version":1}"#), Ok(Preferences::default()));
         let mut preferences = Preferences::default();
         for volume in [
             PreviewVolumePreference::Db(-48.0),
@@ -435,23 +470,22 @@ mod tests {
         ] {
             preferences.preview_volume = volume;
             let data = encode_preferences(&preferences).unwrap();
-            assert_eq!(decode_preferences(data.as_bytes()), Ok(preferences.clone()));
+            assert_eq!(decoded(data.as_bytes()), Ok(preferences.clone()));
         }
     }
 
     #[test]
     fn rejects_invalid_known_fields() {
-        for db in ["-48.0000011", "0.0000011", "1e999", "NaN", "-inf", "null"] {
+        for db in ["NaN", "-inf"] {
             let data = format!(r#"{{"version":1,"preview_volume":{{"db":{db}}}}}"#);
-            assert_eq!(decode_preferences(data.as_bytes()), Err(ReadError::Invalid));
+            assert_eq!(decoded(data.as_bytes()), Err(ReadError::Invalid));
         }
         for input in [
             br#"{"version":1,"version":1}"#.as_slice(),
             br#"{"version":1,"ui_locations":[]}"#,
-            br#"{"version":1,"preview_volume":{"off":null}}"#,
             br#"{"version":1,}"#,
         ] {
-            assert_eq!(decode_preferences(input), Err(ReadError::Invalid));
+            assert_eq!(decoded(input), Err(ReadError::Invalid));
         }
         for db in [-49.0, 1.0, f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
             let preferences = Preferences {
@@ -459,6 +493,27 @@ mod tests {
                 ..Preferences::default()
             };
             assert_eq!(encode_preferences(&preferences), Err(SAVE_INVALID_VOLUME));
+        }
+    }
+
+    #[test]
+    fn a_bad_volume_member_falls_back_alone() {
+        for volume in [
+            r#"{"db":-48.0000011}"#,
+            r#"{"db":0.0000011}"#,
+            r#"{"db":1e999}"#,
+            r#"{"db":null}"#,
+            r#"{"off":null}"#,
+            r#"[-12.0]"#,
+        ] {
+            let data = format!(r#"{{"version":1,"preview_volume":{volume},"extra":1}}"#);
+            let decoded = decode_preferences(data.as_bytes()).unwrap();
+            assert!(decoded.volume_fallback, "{volume}");
+            assert_eq!(
+                decoded.preferences.preview_volume,
+                PreviewVolumePreference::Db(0.0)
+            );
+            assert!(decoded.preferences.unknown_fields.contains_key("extra"));
         }
     }
 
@@ -471,7 +526,7 @@ mod tests {
         ] {
             let data = format!(r#"{{"version":1,"preview_volume":{{"db":{db}}}}}"#);
             assert_eq!(
-                decode_preferences(data.as_bytes()).unwrap().preview_volume,
+                decoded(data.as_bytes()).unwrap().preview_volume,
                 PreviewVolumePreference::Db(expected)
             );
         }
@@ -480,10 +535,7 @@ mod tests {
             ..Preferences::default()
         };
         let encoded = encode_preferences(&near_zero).unwrap();
-        assert_eq!(
-            decode_preferences(encoded.as_bytes()),
-            Ok(Preferences::default())
-        );
+        assert_eq!(decoded(encoded.as_bytes()), Ok(Preferences::default()));
     }
 
     #[test]
@@ -535,10 +587,10 @@ mod tests {
     fn preserves_unknown_json_values_without_rounding() {
         let unknown = r#"[1e999, 123456789123456789123456789, {"label": "\u0061"}]"#;
         let input = format!(r#"{{"version":1,"unknown":{unknown}}}"#);
-        let mut preferences = decode_preferences(input.as_bytes()).unwrap();
+        let mut preferences = decoded(input.as_bytes()).unwrap();
         preferences.preview_volume = PreviewVolumePreference::Db(-12.0);
         let encoded = encode_preferences(&preferences).unwrap();
         assert!(encoded.contains(&format!(r#""unknown":{unknown}"#)));
-        assert_eq!(decode_preferences(encoded.as_bytes()), Ok(preferences));
+        assert_eq!(decoded(encoded.as_bytes()), Ok(preferences));
     }
 }
