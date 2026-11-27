@@ -40,8 +40,25 @@ fn bounds(command: &Command) -> Option<Rect> {
             let bottom = points.iter().map(|p| p.y).fold(f32::MIN, f32::max);
             Some(Rect::new(left, top, right - left, bottom - top))
         }
+        Command::Line {
+            from, to, width, ..
+        } => Some(Rect::new(
+            from.x.min(to.x) - width / 2.0,
+            from.y.min(to.y) - width / 2.0,
+            (from.x - to.x).abs() + width,
+            (from.y - to.y).abs() + width,
+        )),
         _ => None,
     }
+}
+
+fn polygon_area(points: &[Point]) -> f32 {
+    let twice: f32 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a.x * b.y - b.x * a.y)
+        .sum();
+    twice.abs() / 2.0
 }
 
 fn painted_area(commands: &[Command]) -> f32 {
@@ -49,6 +66,7 @@ fn painted_area(commands: &[Command]) -> f32 {
         .iter()
         .filter_map(|command| match command {
             Command::Rect { rect, .. } => Some(rect.width * rect.height),
+            Command::Polygon { points, .. } => Some(polygon_area(points)),
             _ => None,
         })
         .sum()
@@ -66,6 +84,9 @@ fn every_new_icon_draws_in_the_text_colour_at_12_and_24_pixels() {
                     | Command::Outline { color, .. }
                     | Command::Polygon { color, .. }
                     | Command::Mask { color, .. } => {
+                        assert_eq!(*color, TEXT_PRIMARY, "{icon:?} at {side}")
+                    }
+                    Command::Line { color, .. } if matches!(icon, Pin | PinFilled) => {
                         assert_eq!(*color, TEXT_PRIMARY, "{icon:?} at {side}")
                     }
                     other => panic!("{icon:?} at {side}: {other:?}"),
@@ -128,6 +149,9 @@ fn a_disabled_button_draws_each_new_icon_in_the_disabled_colour() {
             | Command::Outline { color, .. }
             | Command::Polygon { color, .. }
             | Command::Mask { color, .. } => *color == TEXT_DISABLED,
+            Command::Line { color, .. } if matches!(icon, Pin | PinFilled) => {
+                *color == TEXT_DISABLED
+            }
             _ => false,
         });
         assert!(tinted, "{icon:?}: {ink:?}");
