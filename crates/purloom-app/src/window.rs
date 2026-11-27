@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::preferences::{preferences_path, Preferences};
 use crate::shell::run_window;
 use crate::{shortcut_path, Keymap};
 
@@ -100,7 +101,11 @@ pub fn window_command(
             }
         }
     }
-    match run_window(&parsed, keymap) {
+    let preferences_file = preferences_path().filter(|_| !parsed.device_chain);
+    let (preferences, notices) = preferences_file
+        .as_deref()
+        .map_or_else(|| (Preferences::default(), Vec::new()), Preferences::load);
+    match run_window(&parsed, keymap, preferences_file, preferences, notices) {
         Ok(frames) => {
             if parsed.frames.is_some() {
                 let _ = writeln!(stdout, "frames rendered: {frames}");

@@ -17,6 +17,7 @@ mod names;
 mod note_clips;
 mod notes;
 mod panel_grid;
+mod prefs;
 mod record;
 mod state;
 mod view;
@@ -154,6 +155,7 @@ pub struct Workbench {
     studio: Studio,
     keymap: Keymap,
     reported_shortcut_notices: BTreeSet<String>,
+    prefs: prefs::PreferenceState,
     command_bar: command_bar::CommandBar,
     content: f64,
     view: ViewState,
@@ -342,6 +344,7 @@ impl Workbench {
             studio,
             keymap: Keymap::default(),
             reported_shortcut_notices: BTreeSet::new(),
+            prefs: prefs::PreferenceState::default(),
             command_bar: command_bar::CommandBar::default(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
@@ -942,11 +945,16 @@ impl Workbench {
             polled = self.studio.poll(now);
         }
         self.sync_after_poll();
+        self.save_due_preferences(now);
+        if polled.exit {
+            self.flush_preferences();
+        }
         let wake_at = self
             .meter_wake(now)
             .into_iter()
             .chain(polled.wake_at)
             .chain(self.noted_until.filter(|until| *until > now))
+            .chain(self.preference_deadline())
             .reduce(f64::min);
         Polled {
             wants_frame: polled.wants_frame || self.animating(),
@@ -1012,6 +1020,9 @@ impl Workbench {
         self.request(Request::Close);
         let exit = self.studio.poll(self.now).exit;
         self.sync_after_poll();
+        if exit {
+            self.flush_preferences();
+        }
         exit
     }
 
@@ -2102,6 +2113,7 @@ impl Workbench {
 
     pub fn frame(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> FrameOutput {
         self.now = ui.now();
+        self.show_preference_notices();
         let modal = self.command_bar.begin_frame();
         let before = self.touched;
         self.studio.poll_waveforms();
@@ -2200,6 +2212,7 @@ impl Workbench {
         if std::mem::take(&mut self.drop_capture) {
             ui.cancel_capture();
         }
+        self.sync_preferences();
         let frame = FrameOutput {
             changed: self.touched != before,
             arrangement,
