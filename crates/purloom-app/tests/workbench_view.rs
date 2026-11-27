@@ -27,7 +27,7 @@ fn the_sample_project_view_matches_the_hand_computed_values() {
         assert_eq!(track.gain, [1.0, 0.9, 0.7][index]);
         assert_eq!(track.pan, [0.0, -0.2, 0.4][index]);
         assert!(!track.mute && !track.solo && !track.selected);
-        assert_eq!(track.color, palette()[(track.id % 5) as usize]);
+        assert_eq!(track.color, palette()[(track.id % 8) as usize]);
     }
 
     assert_eq!(view.clips.len(), 88);
