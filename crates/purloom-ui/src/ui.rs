@@ -44,6 +44,24 @@ pub struct ImeRequest {
     pub field: WidgetId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrimaryPress {
+    /// Position of the press in `Ui::events()`, the number `Ui::keyboard_free_at` takes.
+    pub index: usize,
+    pub at: Point,
+    pub outcome: PressOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressOutcome {
+    Accepted {
+        target: Option<WidgetId>,
+        keeps_focus: bool,
+    },
+    /// Another button held the capture, or the target is the capture just lost.
+    Rejected,
+}
+
 struct LastPress {
     time: f64,
     at: Point,
@@ -104,6 +122,7 @@ pub struct Ui {
     space_spent: bool,
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
+    primary_presses: Vec<PrimaryPress>,
     overtaken: Vec<WidgetId>,
     active: Option<PointerCapture>,
     lost: Vec<(WidgetId, Button)>,
@@ -148,6 +167,7 @@ impl Ui {
             space_spent: false,
             handoff: None,
             applying: 0,
+            primary_presses: Vec::new(),
             overtaken: Vec::new(),
             active: None,
             lost: Vec::new(),
@@ -203,6 +223,7 @@ impl Ui {
         self.now = Some(now);
         self.building.clear();
         self.keepers.clear();
+        self.primary_presses.clear();
         self.parked.regions.clear();
         self.interactions.clear();
         self.wheels.clear();
@@ -452,6 +473,15 @@ impl Ui {
         self.active.is_some()
     }
 
+    pub fn captured_button(&self) -> Option<Button> {
+        self.active.map(|capture| capture.button)
+    }
+
+    /// The primary presses of the latest frame in event order; empty in a command bar reservation frame.
+    pub fn primary_presses(&self) -> &[PrimaryPress] {
+        &self.primary_presses
+    }
+
     pub(crate) fn has_capture(&self, id: WidgetId) -> bool {
         self.active.is_some_and(|capture| capture.id == id)
     }
@@ -681,18 +711,38 @@ impl Ui {
         );
     }
 
+    fn record_press(&mut self, button: Button, at: Point, outcome: PressOutcome) {
+        if button == Button::Primary && self.modal_input.scope != ModalScope::Reserved {
+            self.primary_presses.push(PrimaryPress {
+                index: self.applying,
+                at,
+                outcome,
+            });
+        }
+    }
+
     fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
         self.modifiers = modifiers;
         self.move_to(at);
         if self.active.is_some_and(|capture| capture.button != button) {
+            self.record_press(button, at, PressOutcome::Rejected);
             return;
         }
         self.abandon();
         let target = self.topmost(at);
         if target.is_some_and(|id| self.lost.contains(&(id, button))) {
+            self.record_press(button, at, PressOutcome::Rejected);
             return;
         }
         let keeps = target.is_some_and(|id| self.kept.contains(&id));
+        self.record_press(
+            button,
+            at,
+            PressOutcome::Accepted {
+                target,
+                keeps_focus: keeps,
+            },
+        );
         if self.focus != target && !keeps {
             self.handoff.get_or_insert((self.applying, self.focus));
             self.focus = None;

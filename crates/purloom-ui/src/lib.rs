@@ -13,7 +13,7 @@ mod widgets;
 pub use input::{frame_chunks, Button, Event, ImeEvent, Key, Modifiers, WidgetId};
 pub use text::{FontRole, TextLayout, TextStats, TextStyle, TextSystem, Weight};
 pub use text_edit::{Preedit, TextEdit};
-pub use ui::{CursorIcon, ImeRequest, Interaction, Ui};
+pub use ui::{CursorIcon, ImeRequest, Interaction, PressOutcome, PrimaryPress, Ui};
 pub use widgets::{
     dial_angle, meter_fraction, offset_at, place_popup, thumb_span, wheel_offset, Align, Axis,
     ButtonKind, Fader, FieldResponse, Icon, Knob, Material, MenuItem, MenuOptions, MenuResponse,
