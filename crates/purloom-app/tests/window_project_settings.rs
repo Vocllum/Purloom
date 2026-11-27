@@ -43,11 +43,12 @@ const SETTINGS_ROW: f32 = 213.0;
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
 const TEMPO: WidgetId = WidgetId::new("shell.transport").child(6);
 const LENGTH: WidgetId = WidgetId::new("workbench.project-settings").child(32);
+const NARROWEST: (u32, u32) = (640, 400);
 const PROBLEM_COLUMN: f32 = 424.0;
 const NOT_A_NUMBER: &str = "Enter a number of milliseconds.";
 const OUT_OF_RANGE: &str = "Fade length needs 0 to 50 ms.";
 const LEGACY_RULE: &str = "This project uses the original fade: 4.0 ms on every edge.";
-const CHANGED_WHILE_OPEN: &str = "The fade settings changed while this window was open. Close it and reopen to see the current values.";
+const STALE_VALUE: &str = "Not applied: settings changed elsewhere. Close and reopen.";
 const NO_PROJECT: &str = "Open a project before changing project settings.";
 const BUSY: &str = "Another project operation is in progress.";
 const RECORDING: &str = "Stop recording to use this command.";
@@ -108,6 +109,19 @@ fn draw(window: &mut Window, events: &[Event]) -> Scene {
     window
         .content
         .frame(&mut window.ui, SIZE, window.scale, window.now, events)
+}
+
+fn draw_in(window: &mut Window, size: (u32, u32), events: &[Event]) -> Scene {
+    window.now += 1.0 / 60.0;
+    window
+        .content
+        .frame(&mut window.ui, size, window.scale, window.now, events)
+}
+
+fn keep_scene(window: &mut Window, size: (u32, u32), name: &str) {
+    let dir = std::env::temp_dir().join("purloom-j42-scenes");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{name}.png")), window.picture(size, 1.0)).unwrap();
 }
 
 fn shows(scene: &Scene, text: &str, style: TextStyle, color: Color) -> Option<Point> {
@@ -897,32 +911,150 @@ fn a_v1_golden_project_keeps_its_bytes_through_the_panel_untouched_and_after_a_c
 #[test]
 fn a_value_changed_elsewhere_while_the_panel_is_open_is_refused_and_kept() {
     let mut window = project("settings-elsewhere");
-    open_from_menu(&mut window);
-    window.text("3");
-    let quiet = accent_runs(&draw(&mut window, &[]));
+    assert!(window
+        .wb()
+        .run_menu_item("File", "Project Settings\u{2026}"));
+    draw_in(&mut window, NARROWEST, &[]);
+    assert_eq!(dialog(&mut window), Dialog::ProjectSettings);
+    draw_in(&mut window, NARROWEST, &[Event::Text("3".to_owned())]);
+    let quiet = accent_runs(&draw_in(&mut window, NARROWEST, &[]));
     let elsewhere = EdgeFades {
         length_us: 1_500,
         mode: EdgeFadeMode::Always,
     };
     assert!(window.wb().commit(Command::SetEdgeFades(elsewhere)).changed);
-    window.frame(&[]);
-    enter(&mut window);
-    assert_eq!(dialog(&mut window), Dialog::ProjectSettings);
-    assert_eq!(fades(&mut window), elsewhere);
-    assert_eq!(steps(&mut window), 1);
-    assert_eq!(note(&mut window).as_deref(), Some(CHANGED_WHILE_OPEN));
-    let loud = accent_runs(&draw(&mut window, &[]));
-    assert!(loud > quiet, "{loud} {quiet}");
-    enter(&mut window);
-    assert_eq!(fades(&mut window), elsewhere);
-    assert_eq!(steps(&mut window), 1);
-    close_panel(&mut window);
+    let external = window.wb().project().snapshot();
 
+    let first = draw_in(&mut window, NARROWEST, &[press(Key::Enter)]);
+    assert_eq!(dialog(&mut window), Dialog::ProjectSettings);
+    let said = note(&mut window).expect("the refusal is in the status line too");
+    assert!(problem(&first, &said), "the panel draws the whole sentence");
+    assert_eq!(said, STALE_VALUE);
+    assert!(accent_runs(&first) > quiet);
+    keep_scene(&mut window, NARROWEST, "first-apply");
+
+    let again = draw_in(&mut window, NARROWEST, &[press(Key::Enter)]);
+    assert_eq!(dialog(&mut window), Dialog::ProjectSettings);
+    assert_eq!(note(&mut window).as_deref(), Some(STALE_VALUE));
+    assert!(problem(&again, STALE_VALUE), "the same sentence again");
+    keep_scene(&mut window, NARROWEST, "repeated-apply");
+
+    assert!(*window.wb().project() == external);
+    assert_eq!(fades(&mut window), elsewhere);
+    assert_eq!((steps(&mut window), dirty(&mut window)), (1, true));
+
+    assert!(window.wb().undo().changed);
+    draw_in(&mut window, NARROWEST, &[]);
+    draw_in(&mut window, NARROWEST, &[press(Key::Enter)]);
+    assert_eq!(dialog(&mut window), Dialog::None);
+    assert_eq!(fades(&mut window), THREE_MS);
+    assert_eq!(steps(&mut window), 1);
+    assert_eq!(note(&mut window).as_deref(), Some(CHANGED));
+}
+
+#[test]
+fn cancel_and_escape_reopen_on_the_real_current_value_after_a_stale_refusal() {
+    let cases = [
+        (
+            "escape",
+            EdgeFades {
+                length_us: 1_500,
+                mode: EdgeFadeMode::Always,
+            },
+            "1.5",
+            TEXT_SECONDARY,
+        ),
+        (
+            "cancel button",
+            EdgeFades {
+                length_us: 2_750,
+                mode: EdgeFadeMode::OnDemand,
+            },
+            "2.75",
+            TEXT_PRIMARY,
+        ),
+    ];
+    for (how, elsewhere, shown, skip_ink) in cases {
+        let mut window = project("settings-stale-reopen");
+        open_from_menu(&mut window);
+        window.text("3");
+        assert!(window.wb().commit(Command::SetEdgeFades(elsewhere)).changed);
+        window.frame(&[]);
+        enter(&mut window);
+        let scene = draw(&mut window, &[]);
+        assert!(problem(&scene, STALE_VALUE), "{how}");
+        if how == "escape" {
+            window.plain(Key::Escape);
+        } else {
+            click_label(&mut window, "Cancel", TEXT_12.medium(), TEXT_PRIMARY);
+        }
+        assert_eq!(dialog(&mut window), Dialog::None, "{how}");
+        assert_eq!(fades(&mut window), elsewhere, "{how}");
+        assert_eq!(steps(&mut window), 1, "{how}");
+
+        open_from_menu(&mut window);
+        let reopened = draw(&mut window, &[]);
+        assert!(
+            shows(&reopened, shown, TEXT_13, TEXT_PRIMARY).is_some(),
+            "{how}"
+        );
+        let skip = shows(
+            &reopened,
+            "Skip fades on silent edges",
+            TEXT_12.medium(),
+            skip_ink,
+        );
+        assert!(skip.is_some(), "{how}");
+        assert!(!problem(&reopened, STALE_VALUE), "{how}");
+        close_panel(&mut window);
+    }
+}
+
+#[test]
+fn the_stale_sentence_fits_the_problem_row_of_the_narrowest_supported_window() {
+    let mut window = project("settings-stale-fit");
+    assert!(window
+        .wb()
+        .run_menu_item("File", "Project Settings\u{2026}"));
+    draw_in(&mut window, NARROWEST, &[]);
+    draw_in(&mut window, NARROWEST, &[Event::Text("3".to_owned())]);
+    let calm = draw_in(&mut window, NARROWEST, &[]);
+    let label = shows(&calm, "Default fade length", TEXT_12, TEXT_SECONDARY)
+        .expect("the length label of the panel");
+    let row = 2.0 * (NARROWEST.0 as f32 / 2.0 - label.x);
+    assert!(
+        (row - PROBLEM_COLUMN).abs() < 2.0,
+        "the problem row is {row} px wide"
+    );
+
+    let elsewhere = EdgeFades {
+        length_us: 1_500,
+        mode: EdgeFadeMode::Always,
+    };
+    assert!(window.wb().commit(Command::SetEdgeFades(elsewhere)).changed);
+    let refused = draw_in(&mut window, NARROWEST, &[press(Key::Enter)]);
+    let said = note(&mut window).expect("the refusal sentence");
+    let width = window.ui.text().layout(&said, TEXT_12, None).width();
+    assert!(width <= row, "{said:?} is {width} px in a {row} px row");
+    assert!(
+        problem(&refused, &said),
+        "{said:?} is drawn whole at {NARROWEST:?}"
+    );
+    assert_eq!(said, STALE_VALUE);
+    keep_scene(&mut window, NARROWEST, "narrowest-refusal");
+}
+
+#[test]
+fn a_host_undo_while_the_panel_is_open_is_refused_the_same_way() {
+    let mut window = project("settings-elsewhere-undo");
+    let elsewhere = EdgeFades {
+        length_us: 1_500,
+        mode: EdgeFadeMode::Always,
+    };
+    window.edit(Command::SetEdgeFades(elsewhere));
     open_from_menu(&mut window);
     let scene = draw(&mut window, &[]);
     assert!(shows(&scene, "1.5", TEXT_13, TEXT_PRIMARY).is_some());
-    assert!(accent_runs(&scene) < loud);
-
     window.text("3");
     assert!(window.wb().undo().changed);
     window.frame(&[]);
@@ -931,6 +1063,9 @@ fn a_value_changed_elsewhere_while_the_panel_is_open_is_refused_and_kept() {
     assert_eq!(dialog(&mut window), Dialog::ProjectSettings);
     assert_eq!(fades(&mut window), NEW_DEFAULT);
     assert_eq!(steps(&mut window), 0);
+    assert_eq!(note(&mut window).as_deref(), Some(STALE_VALUE));
+    let scene = draw(&mut window, &[]);
+    assert!(problem(&scene, STALE_VALUE));
 }
 
 #[test]
