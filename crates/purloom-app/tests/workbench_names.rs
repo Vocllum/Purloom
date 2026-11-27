@@ -64,12 +64,12 @@ fn a_paragraph_separator_between_both_text_directions_cannot_panic_the_text_layo
 }
 
 #[test]
-fn a_track_colour_is_its_id_modulo_five_in_the_theme_order() {
+fn a_track_colour_is_its_id_modulo_eight_in_the_theme_order() {
     for id in (0..40).chain([u64::MAX - 1, u64::MAX]) {
-        let expected = palette()[(id % 5) as usize];
+        let expected = palette()[(id % 8) as usize];
         assert_eq!(track_color(TrackId(id)), expected, "{id}");
     }
-    assert_eq!(track_color(TrackId(u64::MAX)), palette()[0]);
+    assert_eq!(track_color(TrackId(u64::MAX)), palette()[7]);
 }
 
 #[test]
