@@ -2,14 +2,20 @@ use std::path::Path;
 
 use purloom_core::TrackId;
 use purloom_gfx::Color;
-use purloom_ui::theme::{TRACK_DRUMS, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_TEXTURE, TRACK_VOCAL};
+use purloom_ui::theme::{
+    TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_RED, TRACK_TEAL,
+    TRACK_TEXTURE, TRACK_VOCAL,
+};
 
-const PALETTE: [(Color, &str); 5] = [
+const PALETTE: [(Color, &str); 8] = [
     (TRACK_DRUMS, "Blue"),
     (TRACK_INSTRUMENTS, "Olive"),
     (TRACK_GUITAR, "Ochre"),
     (TRACK_VOCAL, "Orange"),
     (TRACK_TEXTURE, "Violet"),
+    (TRACK_TEAL, "Teal"),
+    (TRACK_GREEN, "Green"),
+    (TRACK_RED, "Red"),
 ];
 const TITLE: &str = "Purloom Studio";
 const NAME_LIMIT: usize = purloom_core::MAX_COMPONENT_BYTES;
