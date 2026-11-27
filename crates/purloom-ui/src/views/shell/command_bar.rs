@@ -14,9 +14,12 @@ const SCRIM: WidgetId = BAR.child(1);
 const PANEL: WidgetId = BAR.child(2);
 const QUERY: WidgetId = BAR.child(3);
 const ASK: WidgetId = BAR.child(4);
+const ROWS: WidgetId = BAR.child(5);
+const PINS: WidgetId = BAR.child(6);
 const MAX_SUGGESTIONS: usize = 5;
 const RESULT_HEIGHT: f32 = 32.0;
 const FOOTER_HEIGHT: f32 = 20.0;
+const PIN_CELL: f32 = CONTROL_COMPACT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAvailability<'a> {
@@ -31,6 +34,7 @@ pub struct CommandSuggestion<'a> {
     pub group: Option<&'a str>,
     pub icon: Option<&'a str>,
     pub availability: CommandAvailability<'a>,
+    pub pin: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,11 +43,19 @@ pub enum CommandBarSelection {
     Ask,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandListMode {
+    #[default]
+    Run,
+    Pin,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandListView<'a> {
     pub suggestions: &'a [CommandSuggestion<'a>],
     pub selected: Option<CommandBarSelection>,
     pub ask_unavailable: Option<AskUnavailable>,
+    pub mode: CommandListMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +76,14 @@ pub struct CommandBarResponse {
     pub field: FieldResponse,
     pub escape_pressed: bool,
     pub outside_pressed: bool,
+    pub hovered: Option<CommandBarSelection>,
+    pub clicked: Option<CommandBarSelection>,
+    pub pin_clicked: Option<usize>,
+}
+
+fn pin_cell(row: Rect) -> Rect {
+    let (cell, _) = split_right(inset(row, SPACE_2, 0.0), PIN_CELL);
+    inset(cell, 0.0, ((cell.height - PIN_CELL) / 2.0).max(0.0))
 }
 
 fn panel_rect(window: Rect, transport_bottom: f32, height: f32) -> Rect {
@@ -134,12 +154,15 @@ impl Ui {
         } else {
             self.command_query(head, &mut state.query)
         };
-        match view {
+        let rows = match view {
             CommandBarView::Commands(list) => {
                 self.command_results(body, list, state.query.edit.text())
             }
-            CommandBarView::Ask(ask) => self.ask_panel(ASK, body, ask),
-        }
+            CommandBarView::Ask(ask) => {
+                self.ask_panel(ASK, body, ask);
+                CommandBarResponse::default()
+            }
+        };
         self.pop_clip();
         let escape_pressed = (readonly.is_some() || field.cancelled)
             && self.events().iter().any(|event| {
@@ -150,6 +173,9 @@ impl Ui {
             field,
             escape_pressed,
             outside_pressed,
+            hovered: rows.hovered,
+            clicked: rows.clicked,
+            pin_clicked: rows.pin_clicked,
         }
     }
 
@@ -167,15 +193,19 @@ impl Ui {
         field
     }
 
-    fn command_results(&mut self, body: Rect, list: CommandListView<'_>, query: &str) {
+    fn command_results(
+        &mut self,
+        body: Rect,
+        list: CommandListView<'_>,
+        query: &str,
+    ) -> CommandBarResponse {
+        let mut rows = CommandBarResponse::default();
         let mut rest = inset(body, SPACE_2, 0.0);
         for (index, result) in list.suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
-            self.command_suggestion(
-                row,
-                *result,
-                list.selected == Some(CommandBarSelection::Suggestion(index)),
-            );
+            let selection = CommandBarSelection::Suggestion(index);
+            let selected = list.selected == Some(selection);
+            self.command_row(&mut rows, selection, row, *result, selected);
             rest = next;
         }
         if !query.is_empty() {
@@ -192,8 +222,11 @@ impl Ui {
                 group: None,
                 icon: None,
                 availability,
+                pin: None,
             };
-            self.command_suggestion(row, ask, list.selected == Some(CommandBarSelection::Ask));
+            let selection = CommandBarSelection::Ask;
+            let selected = list.selected == Some(selection);
+            self.command_row(&mut rows, selection, row, ask, selected);
             rest = next;
         }
         self.label(
@@ -203,6 +236,41 @@ impl Ui {
             TEXT_MUTED,
             Align::Center,
         );
+        rows
+    }
+
+    fn command_row(
+        &mut self,
+        picks: &mut CommandBarResponse,
+        selection: CommandBarSelection,
+        row: Rect,
+        result: CommandSuggestion<'_>,
+        selected: bool,
+    ) {
+        let slot = match selection {
+            CommandBarSelection::Suggestion(index) => index,
+            CommandBarSelection::Ask => MAX_SUGGESTIONS,
+        } as u64;
+        let id = ROWS.child(slot);
+        let body = self.interact(id, row);
+        self.keep_focus(id);
+        let mut hovered = body.hovered;
+        if result.pin.is_some() {
+            let pin_id = PINS.child(slot);
+            let pin = self.interact(pin_id, pin_cell(row));
+            self.keep_focus(pin_id);
+            hovered |= pin.hovered;
+            if let (true, CommandBarSelection::Suggestion(index)) = (pin.clicked, selection) {
+                picks.pin_clicked = Some(index);
+            }
+        }
+        if hovered {
+            picks.hovered = Some(selection);
+        }
+        if body.clicked {
+            picks.clicked = Some(selection);
+        }
+        self.command_suggestion(row, result, selected);
     }
 
     fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, selected: bool) {

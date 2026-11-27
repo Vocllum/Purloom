@@ -10,7 +10,8 @@ use purloom_ui::theme::{
 };
 use purloom_ui::views::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,
-    CommandBarSelection, CommandBarState, CommandBarView, CommandListView, CommandSuggestion,
+    CommandBarSelection, CommandBarState, CommandBarView, CommandListMode, CommandListView,
+    CommandSuggestion,
 };
 use purloom_ui::{
     Button, ButtonKind, Event, ImeEvent, Key, Modifiers, TextField, TextSystem, Ui, WidgetId,
@@ -31,6 +32,7 @@ fn empty_commands() -> CommandBarView<'static> {
         suggestions: &[],
         selected: None,
         ask_unavailable: None,
+        mode: CommandListMode::Run,
     })
 }
 
@@ -68,12 +70,14 @@ fn a_command_bar_fits_the_window_and_draws_five_results_then_ask() {
                 2 => CommandAvailability::Unavailable(None),
                 _ => CommandAvailability::Available,
             },
+            pin: None,
         })
         .collect();
     let list = CommandBarView::Commands(CommandListView {
         suggestions: &suggestions,
         selected: Some(CommandBarSelection::Suggestion(1)),
         ask_unavailable: Some(AskUnavailable::NoSelection),
+        mode: CommandListMode::Run,
     });
     let mut state = CommandBarState::default();
     let mut rig = Rig::sized(MIN_WINDOW);
@@ -396,6 +400,7 @@ fn the_scrim_owns_clicks_and_keyboard_focus_in_both_views() {
         suggestions: &[],
         selected: None,
         ask_unavailable: Some(AskUnavailable::NotConfigured),
+        mode: CommandListMode::Run,
     });
     let outside = Point::new(25.0, 60.0);
     for view in [
@@ -694,4 +699,258 @@ fn a_printable_opening_key_consumes_only_its_own_paired_text() {
     assert!(opened.field.changed);
     assert_eq!(below.edit.text(), "prefix");
     assert_eq!(state.query.edit.text(), "k");
+}
+
+const ROWS_TOP: f32 = 158.0;
+const ROW_HEIGHT: f32 = 32.0;
+const PIN_CELL: f32 = 24.0;
+const ROW_LABELS: [&str; 5] = ["Open project…", "Save", "Undo", "Redo", "Zoom to fit"];
+
+fn row_at(index: usize) -> Rect {
+    Rect::new(
+        24.0,
+        ROWS_TOP + ROW_HEIGHT * index as f32,
+        592.0,
+        ROW_HEIGHT,
+    )
+}
+
+fn pin_cell_at(index: usize) -> Rect {
+    let row = row_at(index);
+    Rect::new(
+        row.right() - 8.0 - PIN_CELL,
+        row.y + 4.0,
+        PIN_CELL,
+        PIN_CELL,
+    )
+}
+
+fn plain(label: &str) -> CommandSuggestion<'_> {
+    CommandSuggestion {
+        label,
+        shortcut: None,
+        group: None,
+        icon: None,
+        availability: CommandAvailability::Available,
+        pin: None,
+    }
+}
+
+fn pinnable(label: &str, pinned: bool) -> CommandSuggestion<'_> {
+    CommandSuggestion {
+        pin: Some(pinned),
+        ..plain(label)
+    }
+}
+
+fn run_list<'a>(
+    suggestions: &'a [CommandSuggestion<'a>],
+    selected: Option<CommandBarSelection>,
+) -> CommandBarView<'a> {
+    CommandBarView::Commands(CommandListView {
+        suggestions,
+        selected,
+        ask_unavailable: None,
+        mode: CommandListMode::Run,
+    })
+}
+
+fn draw_list(
+    rig: &mut Rig,
+    state: &mut CommandBarState,
+    view: CommandBarView<'_>,
+    events: &[Event],
+) -> (CommandBarResponse, Scene) {
+    bar_frame(rig, events, |ui| {
+        ui.command_bar(TRANSPORT_BOTTOM, view, state)
+    })
+}
+
+fn rows_report(
+    reply: CommandBarResponse,
+) -> (
+    Option<CommandBarSelection>,
+    Option<CommandBarSelection>,
+    Option<usize>,
+) {
+    (reply.hovered, reply.clicked, reply.pin_clicked)
+}
+
+#[test]
+fn rows_report_hover_and_click_and_the_pin_cell_reports_its_own_click() {
+    let mut suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    suggestions[1].availability = CommandAvailability::Unavailable(Some("Open a project first."));
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (idle, _) = draw_list(&mut rig, &mut state, view, &[]);
+    assert_eq!(rows_report(idle), (None, None, None));
+
+    for (at, hovered) in [
+        (row_at(2).center(), Some(CommandBarSelection::Suggestion(2))),
+        (row_at(0).center(), Some(CommandBarSelection::Suggestion(0))),
+        (
+            pin_cell_at(1).center(),
+            Some(CommandBarSelection::Suggestion(1)),
+        ),
+        (row_at(5).center(), Some(CommandBarSelection::Ask)),
+        (Point::new(320.0, 360.0), None),
+        (Point::new(25.0, 60.0), None),
+    ] {
+        let (moved, _) = draw_list(&mut rig, &mut state, view, &[Event::PointerMoved(at)]);
+        assert_eq!(rows_report(moved), (hovered, None, None), "{at:?}");
+    }
+
+    let (row, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(3).center()));
+    assert_eq!(
+        rows_report(row),
+        (
+            Some(CommandBarSelection::Suggestion(3)),
+            Some(CommandBarSelection::Suggestion(3)),
+            None
+        )
+    );
+    assert!(!row.outside_pressed);
+
+    let (grey, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(1).center()));
+    assert_eq!(grey.clicked, Some(CommandBarSelection::Suggestion(1)));
+
+    let (pin, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(1).center()));
+    assert_eq!(
+        rows_report(pin),
+        (Some(CommandBarSelection::Suggestion(1)), None, Some(1))
+    );
+    assert!(!pin.outside_pressed);
+
+    let (ask, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(5).center()));
+    assert_eq!(ask.clicked, Some(CommandBarSelection::Ask));
+    assert_eq!(ask.pin_clicked, None);
+
+    let (blank, _) = draw_list(&mut rig, &mut state, view, &tap(Point::new(320.0, 360.0)));
+    assert_eq!(rows_report(blank).1, None);
+    assert_eq!(blank.pin_clicked, None);
+    assert!(!blank.outside_pressed);
+
+    let (scrim, _) = draw_list(&mut rig, &mut state, view, &tap(Point::new(25.0, 60.0)));
+    assert!(scrim.outside_pressed);
+    assert_eq!((scrim.clicked, scrim.pin_clicked), (None, None));
+
+    let [down, _] = tap(row_at(2).center());
+    let [_, up] = tap(row_at(3).center());
+    draw_list(&mut rig, &mut state, view, &[down]);
+    let (dragged, _) = draw_list(&mut rig, &mut state, view, &[up]);
+    assert_eq!((dragged.clicked, dragged.pin_clicked), (None, None));
+}
+
+#[test]
+fn a_row_without_a_pin_has_no_pin_cell() {
+    let suggestions: Vec<_> = ROW_LABELS.iter().map(|label| plain(label)).collect();
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (reply, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(2).center()));
+    assert_eq!(reply.clicked, Some(CommandBarSelection::Suggestion(2)));
+    assert_eq!(reply.pin_clicked, None);
+}
+
+#[test]
+fn a_row_that_appears_in_a_frame_does_not_take_that_frames_press() {
+    let suggestions = [plain("Open project…"), plain("Save"), plain("Undo")];
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    draw_list(&mut rig, &mut state, view, &[]);
+    state.query = TextField::new("warm");
+    let at = row_at(3).center();
+    let (first, _) = draw_list(&mut rig, &mut state, view, &tap(at));
+    assert_eq!(rows_report(first), (None, None, None));
+    assert!(!first.outside_pressed);
+    let (second, _) = draw_list(&mut rig, &mut state, view, &tap(at));
+    assert_eq!(second.clicked, Some(CommandBarSelection::Ask));
+}
+
+#[test]
+fn hovering_and_clicking_rows_and_pins_leave_the_query_focus_and_preedit_alone() {
+    let suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let view = run_list(&suggestions, Some(CommandBarSelection::Suggestion(0)));
+    let mut state = CommandBarState::default();
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let typing = [
+        Event::Text("warm reverb".to_owned()),
+        press(Key::Left),
+        press(Key::Left),
+        press(Key::Left),
+        Event::Ime(ImeEvent::Preedit {
+            text: "nihon".to_owned(),
+            cursor: None,
+        }),
+    ];
+    draw_list(&mut rig, &mut state, view, &typing);
+    let before = state.query.edit.clone();
+    assert!(before.preedit().is_some());
+    assert!(before.cursor() < "warm reverb".len());
+    let query = rig.ui.ime_request().expect("the query is typing").field;
+    assert_eq!(rig.ui.focused(), Some(query));
+
+    for at in [
+        row_at(2).center(),
+        pin_cell_at(3).center(),
+        row_at(5).center(),
+    ] {
+        assert!(rig.ui.keeps_focus_at(at), "{at:?}");
+        for events in [vec![Event::PointerMoved(at)], tap(at).to_vec()] {
+            draw_list(&mut rig, &mut state, view, &events);
+            assert_eq!(rig.ui.focused(), Some(query), "{at:?}");
+            assert_eq!(state.query.edit, before, "{at:?}");
+            assert_eq!(rig.ui.ime_request().map(|ime| ime.field), Some(query));
+        }
+    }
+}
+
+#[test]
+fn clicks_on_rows_and_pins_do_not_reach_the_controls_underneath() {
+    let suggestions: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let view = run_list(&suggestions, None);
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut draw = |ui: &mut Ui| {
+        let reply = ui.command_bar(TRANSPORT_BOTTOM, view, &mut state);
+        (reply, ui.interact(UNDER, WINDOW))
+    };
+    bar_frame(&mut rig, &[], &mut draw);
+    for at in [
+        row_at(0).center(),
+        pin_cell_at(4).center(),
+        row_at(5).center(),
+    ] {
+        let ((reply, base), _) = bar_frame(&mut rig, &tap(at), &mut draw);
+        assert!(
+            reply.clicked.is_some() || reply.pin_clicked.is_some(),
+            "{at:?}"
+        );
+        assert!(
+            !base.pressed && !base.released && !base.clicked && !base.active,
+            "{at:?}"
+        );
+        assert!(!rig.ui.is_dragging());
+    }
 }
