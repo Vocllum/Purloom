@@ -53,12 +53,38 @@ const PIN_SOLID: [(f32, f32); 12] = [
     (-5.0, -1.0),
     (-3.0, -1.0),
 ];
-const PIN_STROKES: [((f32, f32), (f32, f32), f32); 5] = [
-    ((-2.5, -4.5), (2.5, -4.5), 1.0),
-    ((-2.5, -3.5), (-2.5, -1.5), 1.0),
-    ((2.5, -3.5), (2.5, -1.5), 1.0),
-    ((-4.0, 0.0), (4.0, 0.0), 2.0),
-    ((-0.5, 1.5), (-0.5, 5.0), 1.0),
+struct PinStroke {
+    from: (f32, f32),
+    to: (f32, f32),
+    thickness: f32,
+}
+
+const PIN_STROKES: [PinStroke; 5] = [
+    PinStroke {
+        from: (-2.5, -4.5),
+        to: (2.5, -4.5),
+        thickness: 1.0,
+    },
+    PinStroke {
+        from: (-2.5, -3.5),
+        to: (-2.5, -1.5),
+        thickness: 1.0,
+    },
+    PinStroke {
+        from: (2.5, -3.5),
+        to: (2.5, -1.5),
+        thickness: 1.0,
+    },
+    PinStroke {
+        from: (-4.0, 0.0),
+        to: (4.0, 0.0),
+        thickness: 2.0,
+    },
+    PinStroke {
+        from: (-0.5, 1.5),
+        to: (-0.5, 5.0),
+        thickness: 1.0,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,7 +809,12 @@ impl Ui {
             Icon::Pin => {
                 let unit = side / ICON_SIZE;
                 let scene = self.scene();
-                for (from, to, thickness) in PIN_STROKES {
+                for PinStroke {
+                    from,
+                    to,
+                    thickness,
+                } in PIN_STROKES
+                {
                     let (from, to) = (scaled(from, unit), scaled(to, unit));
                     scene.push(stroke(center, thickness * unit, from, to, ink));
                 }
