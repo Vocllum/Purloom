@@ -984,10 +984,11 @@ fn marks_in(scene: &Scene, cell: Rect) -> Vec<(bool, Color)> {
         .collect()
 }
 
-fn hint_row(scene: &Scene, fonts: &mut TextSystem, hint: &str) -> Option<usize> {
-    let at = text_at(scene, fonts, hint, TEXT_11, TEXT_MUTED, None)?;
-    Some(((at.y - ROWS_TOP) / ROW_HEIGHT).floor() as usize)
-}
+const RUN_FOOTER: &str = "↑↓ choose     Enter run     Tab ask     Esc close";
+const PIN_FOOTER: &str = "↑↓ choose     Enter pin or unpin     Esc close";
+const PIN_HINT: &str = "Pin to Top Bar";
+const UNPIN_HINT: &str = "Unpin from Top Bar";
+const KEYCAP_RIGHT_BESIDE_A_CELL: f32 = 580.0;
 
 fn pin_rows() -> [CommandSuggestion<'static>; 5] {
     [
@@ -999,65 +1000,179 @@ fn pin_rows() -> [CommandSuggestion<'static>; 5] {
     ]
 }
 
-fn shown(
+fn shown_after(
     suggestions: &[CommandSuggestion<'_>],
     selected: Option<usize>,
-    hover: Option<Point>,
+    events: &[Event],
 ) -> Scene {
     let view = run_list(suggestions, selected.map(CommandBarSelection::Suggestion));
     let mut state = CommandBarState::default();
     let mut rig = Rig::sized(MIN_WINDOW);
     draw_list(&mut rig, &mut state, view, &[]);
+    draw_list(&mut rig, &mut state, view, events).1
+}
+
+fn shown(
+    suggestions: &[CommandSuggestion<'_>],
+    selected: Option<usize>,
+    hover: Option<Point>,
+) -> Scene {
     let events: Vec<_> = hover.into_iter().map(Event::PointerMoved).collect();
-    draw_list(&mut rig, &mut state, view, &events).1
+    shown_after(suggestions, selected, &events)
+}
+
+fn press_at(at: Point) -> Event {
+    tap(at)[0].clone()
+}
+
+fn footer_shows(scene: &Scene, fonts: &mut TextSystem, text: &str) -> bool {
+    text_at(scene, fonts, text, TEXT_11, TEXT_MUTED, None)
+        .is_some_and(|at| at.y >= row_at(pin_rows().len()).y)
+}
+
+fn hint_anywhere(scene: &Scene, fonts: &mut TextSystem) -> bool {
+    [PIN_HINT, UNPIN_HINT]
+        .into_iter()
+        .any(|hint| text_at(scene, fonts, hint, TEXT_11, TEXT_MUTED, None).is_some())
+}
+
+fn hollow_pin(marks: &[(bool, Color)], ink: Color) -> bool {
+    !marks.is_empty() && marks.iter().all(|&mark| mark == (false, ink))
+}
+
+fn solid_pin(marks: &[(bool, Color)], ink: Color) -> bool {
+    marks.iter().any(|&(filled, _)| filled)
+        && marks.iter().any(|&(filled, _)| !filled)
+        && marks.iter().all(|&(_, color)| color == ink)
+}
+
+fn cell_marks(scene: &Scene, index: usize) -> Vec<(bool, Color)> {
+    marks_in(scene, pin_cell_at(index))
 }
 
 #[test]
-fn a_selected_or_hovered_row_offers_its_pin_and_a_pinned_row_always_shows_a_solid_pin() {
+fn a_pin_shows_for_a_selected_or_hovered_row_and_every_pin_darkens_under_the_pointer() {
     let rows = pin_rows();
     let mut fonts = TextSystem::bundled();
-    let (pin, unpin) = ("Pin to Top Bar", "Unpin from Top Bar");
-    let outline = |ink| {
-        move |marks: &[(bool, Color)]| {
-            !marks.is_empty() && marks.iter().all(|&mark| mark == (false, ink))
-        }
-    };
-    let solid_pin = |marks: &[(bool, Color)]| marks == [(true, ACCENT_SELECTION)];
-    let none = |marks: &[(bool, Color)]| marks.is_empty();
 
     let selected_open = shown(&rows, Some(0), None);
-    assert_eq!(hint_row(&selected_open, &mut fonts, pin), Some(0));
-    assert_eq!(hint_row(&selected_open, &mut fonts, unpin), None);
-    let marks = |scene: &Scene, index| marks_in(scene, pin_cell_at(index));
-    assert!(outline(TEXT_MUTED)(&marks(&selected_open, 0)));
-    assert!(solid_pin(&marks(&selected_open, 1)));
-    assert!(none(&marks(&selected_open, 2)));
-    assert!(solid_pin(&marks(&selected_open, 3)));
-    assert!(none(&marks(&selected_open, 4)));
+    assert!(hollow_pin(&cell_marks(&selected_open, 0), TEXT_MUTED));
+    assert!(solid_pin(&cell_marks(&selected_open, 1), ACCENT_SELECTION));
+    assert!(cell_marks(&selected_open, 2).is_empty());
+    assert!(solid_pin(&cell_marks(&selected_open, 3), ACCENT_SELECTION));
+    assert!(cell_marks(&selected_open, 4).is_empty());
+    assert!(!hint_anywhere(&selected_open, &mut fonts));
 
     let hovered_undo = shown(&rows, None, Some(row_at(2).center()));
-    assert_eq!(hint_row(&hovered_undo, &mut fonts, pin), Some(2));
-    assert!(outline(TEXT_MUTED)(&marks(&hovered_undo, 2)));
-    assert!(none(&marks(&hovered_undo, 0)));
+    assert!(hollow_pin(&cell_marks(&hovered_undo, 2), TEXT_MUTED));
+    assert!(cell_marks(&hovered_undo, 0).is_empty());
+    assert!(!hint_anywhere(&hovered_undo, &mut fonts));
 
     let on_the_cell = shown(&rows, None, Some(pin_cell_at(2).center()));
-    assert_eq!(hint_row(&on_the_cell, &mut fonts, pin), Some(2));
-    assert!(outline(TEXT_PRIMARY)(&marks(&on_the_cell, 2)));
-
-    let selected_save = shown(&rows, Some(1), None);
-    assert_eq!(hint_row(&selected_save, &mut fonts, unpin), Some(1));
-    assert_eq!(hint_row(&selected_save, &mut fonts, pin), None);
-    assert!(solid_pin(&marks(&selected_save, 1)));
+    assert!(hollow_pin(&cell_marks(&on_the_cell, 2), TEXT_PRIMARY));
 
     let on_pinned_cell = shown(&rows, None, Some(pin_cell_at(3).center()));
-    assert_eq!(hint_row(&on_pinned_cell, &mut fonts, unpin), Some(3));
-    assert!(solid_pin(&marks(&on_pinned_cell, 3)));
+    assert!(solid_pin(&cell_marks(&on_pinned_cell, 3), TEXT_PRIMARY));
+    assert!(solid_pin(&cell_marks(&on_pinned_cell, 1), ACCENT_SELECTION));
+
+    let on_pinned_row = shown(&rows, None, Some(row_at(3).center()));
+    assert!(solid_pin(&cell_marks(&on_pinned_row, 3), ACCENT_SELECTION));
+
+    let pressed_pinned = shown_after(&rows, None, &[press_at(pin_cell_at(3).center())]);
+    assert!(solid_pin(&cell_marks(&pressed_pinned, 3), TEXT_PRIMARY));
+    let pressed_open = shown_after(&rows, None, &[press_at(pin_cell_at(2).center())]);
+    assert!(hollow_pin(&cell_marks(&pressed_open, 2), TEXT_PRIMARY));
 
     let plain_row = shown(&rows, Some(4), Some(row_at(4).center()));
-    for hint in [pin, unpin] {
-        assert_eq!(hint_row(&plain_row, &mut fonts, hint), None);
+    assert!(
+        (0..5).all(|index| index == 1 || index == 3 || cell_marks(&plain_row, index).is_empty())
+    );
+}
+
+fn near(a: Point, b: (f32, f32)) -> bool {
+    (a.x - b.0).abs() < 0.01 && (a.y - b.1).abs() < 0.01
+}
+
+#[test]
+fn the_pins_follow_the_product_path_in_a_twelve_unit_box() {
+    let path = [
+        (4.4, 1.8),
+        (7.6, 1.8),
+        (7.1, 4.7),
+        (8.6, 6.2),
+        (3.4, 6.2),
+        (4.9, 4.7),
+    ];
+    let needle = [(6.0, 6.4), (6.0, 10.4)];
+    let rows = pin_rows();
+    let scene = shown(&rows, Some(0), None);
+    let box_at = |index: usize| {
+        let cell = pin_cell_at(index);
+        (cell.x + 6.0, cell.y + 6.0)
+    };
+    let expected_lines = |index: usize| {
+        let (x, y) = box_at(index);
+        let at = |(px, py): (f32, f32)| (x + px, y + py);
+        let mut lines: Vec<_> = path
+            .iter()
+            .zip(path.iter().cycle().skip(1))
+            .map(|(&from, &to)| (at(from), at(to)))
+            .collect();
+        lines.push((at(needle[0]), at(needle[1])));
+        lines
+    };
+    let lines_in = |index: usize| -> Vec<(Point, Point, f32)> {
+        scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Line {
+                    from, to, width, ..
+                } if point_inside(*from, pin_cell_at(index))
+                    && point_inside(*to, pin_cell_at(index)) =>
+                {
+                    Some((*from, *to, *width))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for index in [0, 1] {
+        let drawn = lines_in(index);
+        let expected = expected_lines(index);
+        assert_eq!(drawn.len(), expected.len(), "pin {index}");
+        for (from, to) in expected {
+            assert!(
+                drawn.iter().any(|&(a, b, width)| {
+                    (width - 1.3).abs() < 0.01
+                        && ((near(a, from) && near(b, to)) || (near(a, to) && near(b, from)))
+                }),
+                "pin {index}: {from:?} to {to:?}"
+            );
+        }
     }
-    assert!((0..5).all(|index| index == 1 || index == 3 || none(&marks(&plain_row, index))));
+    let polygons: Vec<_> = scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::Polygon { points, .. }
+                if points.iter().all(|&at| point_inside(at, pin_cell_at(1))) =>
+            {
+                Some(points.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(polygons.len(), 1);
+    let (x, y) = box_at(1);
+    assert_eq!(polygons[0].len(), path.len());
+    for (point, &(px, py)) in polygons[0].iter().zip(&path) {
+        assert!(near(*point, (x + px, y + py)));
+    }
+    assert!(scene.commands().iter().all(|command| !matches!(
+        command,
+        Command::Polygon { points, .. } if points.iter().all(|&at| point_inside(at, pin_cell_at(0)))
+    )));
 }
 
 #[test]
@@ -1080,11 +1195,39 @@ fn a_row_without_a_pin_ignores_hover_and_keeps_its_right_edge() {
 }
 
 #[test]
-fn a_pin_cell_pushes_the_row_content_left_and_the_hint_never_crowds_the_title() {
+fn every_keycap_keeps_its_place_whether_or_not_its_row_is_lit() {
+    let rows = pin_rows().map(|row| CommandSuggestion {
+        shortcut: Some("Ctrl+S"),
+        group: Some("File"),
+        ..row
+    });
+    let rows = &rows[..4];
+    let scene = shown(rows, Some(1), Some(row_at(3).center()));
+    let faces: Vec<_> = solid(&scene, SHELL_INSET)
+        .into_iter()
+        .filter(|face| face.height == 16.0)
+        .collect();
+    assert_eq!(faces.len(), 4);
+    for (index, face) in faces.iter().enumerate() {
+        assert_eq!(face.right(), KEYCAP_RIGHT_BESIDE_A_CELL, "row {index}");
+        assert!(inside(*face, row_at(index)));
+    }
+    let idle = shown(rows, None, None);
+    assert_eq!(
+        solid(&idle, SHELL_INSET)
+            .into_iter()
+            .filter(|face| face.height == 16.0)
+            .collect::<Vec<_>>(),
+        faces
+    );
+}
+
+#[test]
+fn a_pin_cell_pushes_the_row_content_left_and_only_the_title_is_cut() {
     let mut fonts = TextSystem::bundled();
     let panel = Rect::new(16.0, 106.0, 608.0, 264.0);
     let words = "Reset the arrangement view to show every clip in the project at once";
-    let mut stages = [false; 3];
+    let mut stages = [false; 2];
     for count in 1..=words.split(' ').count() {
         let label = words.split(' ').take(count).collect::<Vec<_>>().join(" ");
         let row = CommandSuggestion {
@@ -1095,36 +1238,26 @@ fn a_pin_cell_pushes_the_row_content_left_and_the_hint_never_crowds_the_title() 
         };
         let scene = shown(&[row], Some(0), None);
         let whole = text_at(&scene, &mut fonts, &label, TEXT_12, TEXT_PRIMARY, None).is_some();
-        let hint = hint_row(&scene, &mut fonts, "Pin to Top Bar").is_some();
-        assert!(
-            whole || !hint,
-            "the title is cut while the hint stays: {label}"
-        );
+        stages[usize::from(!whole)] = true;
         let first_word = words.split(' ').next().unwrap();
         assert!(
             text_at(&scene, &mut fonts, first_word, TEXT_12, TEXT_PRIMARY, None).is_some(),
             "{label}"
         );
-        stages[match (whole, hint) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, _) => 2,
-        }] = true;
+        assert!(!hint_anywhere(&scene, &mut fonts), "{label}");
+        assert!(hollow_pin(&cell_marks(&scene, 0), TEXT_MUTED), "{label}");
         let row_band = Rect::new(panel.x, row_at(0).y, panel.width, ROW_HEIGHT);
         for command in scene.commands() {
-            let band = match command {
-                Command::Mask { x, y, mask, .. } => Some(Rect::new(
+            if let Command::Mask { x, y, mask, .. } = command {
+                let band = Rect::new(
                     *x as f32,
                     *y as f32,
                     mask.width() as f32,
                     mask.height() as f32,
-                )),
-                _ => None,
-            };
-            if let Some(band) =
-                band.filter(|band| band.y >= row_band.y && band.bottom() <= row_band.bottom())
-            {
-                assert!(inside(band, panel), "{band:?} leaves the panel for {label}");
+                );
+                if band.y >= row_band.y && band.bottom() <= row_band.bottom() {
+                    assert!(inside(band, panel), "{band:?} leaves the panel for {label}");
+                }
             }
         }
         let faces: Vec<_> = solid(&scene, SHELL_INSET)
@@ -1133,26 +1266,132 @@ fn a_pin_cell_pushes_the_row_content_left_and_the_hint_never_crowds_the_title() 
             .collect();
         assert_eq!(faces.len(), 1);
         assert!(inside(faces[0], row_at(0)), "{label}");
-        assert!(faces[0].right() <= pin_cell_at(0).x, "{label}");
-        if hint {
-            let at = text_at(
-                &scene,
-                &mut fonts,
-                "Pin to Top Bar",
-                TEXT_11,
-                TEXT_MUTED,
-                None,
-            )
-            .unwrap();
-            let width = fonts.layout("Pin to Top Bar", TEXT_11, None).width();
-            assert!(at.x + width <= pin_cell_at(0).x, "{label}");
-            assert!(faces[0].right() <= at.x, "{label}");
-        }
+        assert_eq!(faces[0].right(), KEYCAP_RIGHT_BESIDE_A_CELL, "{label}");
     }
     assert_eq!(
-        stages, [true; 3],
-        "hint and whole title, title only, cut title all occur"
+        stages, [true; 2],
+        "a whole title and a cut title both occur"
     );
+}
+
+fn footer_rig() -> (Rig, CommandBarState) {
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    draw_list(&mut rig, &mut state, run_list(&pin_rows(), None), &[]);
+    (rig, state)
+}
+
+fn footer_frame(
+    rig: &mut Rig,
+    state: &mut CommandBarState,
+    selected: Option<usize>,
+    events: &[Event],
+) -> Scene {
+    let rows = pin_rows();
+    let view = run_list(&rows, selected.map(CommandBarSelection::Suggestion));
+    draw_list(rig, state, view, events).1
+}
+
+#[test]
+fn the_footer_offers_to_pin_while_the_pointer_is_on_an_unpinned_rows_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let scene = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[Event::PointerMoved(pin_cell_at(2).center())],
+    );
+    assert!(footer_shows(&scene, &mut fonts, PIN_HINT));
+    assert!(!footer_shows(&scene, &mut fonts, RUN_FOOTER));
+    assert!(!footer_shows(&scene, &mut fonts, UNPIN_HINT));
+    let pressed = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[press_at(pin_cell_at(2).center())],
+    );
+    assert!(footer_shows(&pressed, &mut fonts, PIN_HINT));
+}
+
+#[test]
+fn the_footer_offers_to_unpin_while_the_pointer_is_on_a_pinned_rows_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let scene = footer_frame(
+        &mut rig,
+        &mut state,
+        Some(0),
+        &[Event::PointerMoved(pin_cell_at(1).center())],
+    );
+    assert!(footer_shows(&scene, &mut fonts, UNPIN_HINT));
+    assert!(!footer_shows(&scene, &mut fonts, RUN_FOOTER));
+    assert!(!footer_shows(&scene, &mut fonts, PIN_HINT));
+}
+
+#[test]
+fn the_footer_returns_when_the_pointer_leaves_the_pin() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    let on = footer_frame(
+        &mut rig,
+        &mut state,
+        None,
+        &[Event::PointerMoved(pin_cell_at(0).center())],
+    );
+    assert!(footer_shows(&on, &mut fonts, PIN_HINT));
+    for away in [
+        row_at(0).center(),
+        row_at(4).center(),
+        Point::new(320.0, 360.0),
+        Point::new(25.0, 60.0),
+    ] {
+        let off = footer_frame(&mut rig, &mut state, None, &[Event::PointerMoved(away)]);
+        assert!(footer_shows(&off, &mut fonts, RUN_FOOTER), "{away:?}");
+        assert!(!footer_shows(&off, &mut fonts, PIN_HINT), "{away:?}");
+        footer_frame(
+            &mut rig,
+            &mut state,
+            None,
+            &[Event::PointerMoved(pin_cell_at(0).center())],
+        );
+    }
+}
+
+#[test]
+fn a_keyboard_selection_leaves_the_footer_alone() {
+    let mut fonts = TextSystem::bundled();
+    let (mut rig, mut state) = footer_rig();
+    for selected in [Some(0), Some(1), Some(4)] {
+        let scene = footer_frame(&mut rig, &mut state, selected, &[]);
+        assert!(footer_shows(&scene, &mut fonts, RUN_FOOTER), "{selected:?}");
+        assert!(!hint_anywhere(&scene, &mut fonts), "{selected:?}");
+    }
+}
+
+#[test]
+fn pin_mode_keeps_its_own_footer_under_the_pointer() {
+    let mut fonts = TextSystem::bundled();
+    let rows = pin_rows();
+    let view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(2)),
+    );
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+    draw_list(&mut rig, &mut state, view, &[]);
+    for cell in [0, 1, 4] {
+        let (_, scene) = draw_list(
+            &mut rig,
+            &mut state,
+            view,
+            &[Event::PointerMoved(pin_cell_at(cell).center())],
+        );
+        let footer = text_at(&scene, &mut fonts, PIN_FOOTER, TEXT_11, TEXT_MUTED, None);
+        assert!(footer.is_some_and(|at| at.y >= row_at(5).y), "cell {cell}");
+        assert!(!hint_anywhere(&scene, &mut fonts), "cell {cell}");
+    }
 }
 
 fn mode_list<'a>(
@@ -1294,9 +1533,8 @@ fn pin_mode_gives_every_row_a_pin_cell_and_no_ask_hit_region() {
     let mut rig = Rig::sized(MIN_WINDOW);
     draw_list(&mut rig, &mut state, view, &[]);
     let (_, scene) = draw_list(&mut rig, &mut state, view, &[]);
-    assert_eq!(hint_row(&scene, &mut fonts, "Pin to Top Bar"), Some(2));
-    let marks = marks_in(&scene, pin_cell_at(2));
-    assert!(!marks.is_empty() && marks.iter().all(|&mark| mark == (false, TEXT_MUTED)));
+    assert!(!hint_anywhere(&scene, &mut fonts));
+    assert!(hollow_pin(&cell_marks(&scene, 2), TEXT_MUTED));
     for index in [0, 1, 3, 4] {
         assert!(marks_in(&scene, pin_cell_at(index)).is_empty());
     }

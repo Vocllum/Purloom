@@ -39,53 +39,17 @@ const GLYPH_REACH: f32 = 1.0e6;
 const TOGGLE_MARGIN: f32 = 12.0;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
-const PIN_SOLID: [(f32, f32); 12] = [
-    (-3.0, -5.0),
-    (3.0, -5.0),
-    (3.0, -1.0),
-    (5.0, -1.0),
-    (5.0, 1.0),
-    (0.0, 1.0),
-    (0.0, 5.5),
-    (-1.0, 5.5),
-    (-1.0, 1.0),
-    (-5.0, 1.0),
-    (-5.0, -1.0),
-    (-3.0, -1.0),
+const PIN_VIEW: f32 = 12.0;
+const PIN_STROKE: f32 = 1.3;
+const PIN_HEAD: [(f32, f32); 6] = [
+    (4.4, 1.8),
+    (7.6, 1.8),
+    (7.1, 4.7),
+    (8.6, 6.2),
+    (3.4, 6.2),
+    (4.9, 4.7),
 ];
-struct PinStroke {
-    from: (f32, f32),
-    to: (f32, f32),
-    thickness: f32,
-}
-
-const PIN_STROKES: [PinStroke; 5] = [
-    PinStroke {
-        from: (-2.5, -4.5),
-        to: (2.5, -4.5),
-        thickness: 1.0,
-    },
-    PinStroke {
-        from: (-2.5, -3.5),
-        to: (-2.5, -1.5),
-        thickness: 1.0,
-    },
-    PinStroke {
-        from: (2.5, -3.5),
-        to: (2.5, -1.5),
-        thickness: 1.0,
-    },
-    PinStroke {
-        from: (-4.0, 0.0),
-        to: (4.0, 0.0),
-        thickness: 2.0,
-    },
-    PinStroke {
-        from: (-0.5, 1.5),
-        to: (-0.5, 5.0),
-        thickness: 1.0,
-    },
-];
+const PIN_NEEDLE: [(f32, f32); 2] = [(6.0, 6.4), (6.0, 10.4)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -807,30 +771,14 @@ impl Ui {
                 scene.push(stroke(center, width, (-q, 0.0), (q, reach / 4.0), ink));
             }
             Icon::Pin => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                for PinStroke {
-                    from,
-                    to,
-                    thickness,
-                } in PIN_STROKES
-                {
-                    let (from, to) = (scaled(from, unit), scaled(to, unit));
-                    scene.push(stroke(center, thickness * unit, from, to, ink));
+                for command in pin_commands(center, side, ink, false) {
+                    self.scene().push(command);
                 }
             }
             Icon::PinFilled => {
-                let unit = side / ICON_SIZE;
-                self.scene().push(Command::Polygon {
-                    points: PIN_SOLID
-                        .iter()
-                        .map(|&point| {
-                            let (x, y) = scaled(point, unit);
-                            Point::new(center.x + x, center.y + y)
-                        })
-                        .collect(),
-                    color: ink,
-                });
+                for command in pin_commands(center, side, ink, true) {
+                    self.scene().push(command);
+                }
             }
             Icon::Plus => {
                 let scene = self.scene();
@@ -893,8 +841,26 @@ impl Ui {
     }
 }
 
-fn scaled(point: (f32, f32), unit: f32) -> (f32, f32) {
-    (point.0 * unit, point.1 * unit)
+fn pin_commands(center: Point, side: f32, ink: Color, filled: bool) -> Vec<Command> {
+    let offset = |(x, y): (f32, f32)| ((x / PIN_VIEW - 0.5) * side, (y / PIN_VIEW - 0.5) * side);
+    let width = PIN_STROKE * side / PIN_VIEW;
+    let head = PIN_HEAD.map(offset);
+    let mut commands = Vec::new();
+    if filled {
+        commands.push(Command::Polygon {
+            points: head
+                .iter()
+                .map(|&(x, y)| Point::new(center.x + x, center.y + y))
+                .collect(),
+            color: ink,
+        });
+    }
+    for (&from, &to) in head.iter().zip(head.iter().cycle().skip(1)) {
+        commands.push(stroke(center, width, from, to, ink));
+    }
+    let [from, to] = PIN_NEEDLE.map(offset);
+    commands.push(stroke(center, width, from, to, ink));
+    commands
 }
 
 fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32), color: Color) -> Command {

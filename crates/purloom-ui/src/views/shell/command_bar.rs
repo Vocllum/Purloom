@@ -225,6 +225,7 @@ impl Ui {
         query: &str,
     ) -> CommandBarResponse {
         let mut rows = CommandBarResponse::default();
+        let mut pin_hint = None;
         let mut rest = inset(body, SPACE_2, 0.0);
         for (index, result) in list.suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
@@ -237,7 +238,9 @@ impl Ui {
                     ..*result
                 },
             };
-            self.command_row(&mut rows, selection, row, result, selected);
+            pin_hint = self
+                .command_row(&mut rows, selection, row, result, selected)
+                .or(pin_hint);
             rest = next;
         }
         if list.mode == CommandListMode::Run && !query.is_empty() {
@@ -261,9 +264,10 @@ impl Ui {
             self.command_row(&mut rows, selection, row, ask, selected);
             rest = next;
         }
-        let footer = match list.mode {
-            CommandListMode::Run => RUN_FOOTER,
-            CommandListMode::Pin => PIN_FOOTER,
+        let footer = match (list.mode, pin_hint) {
+            (CommandListMode::Run, Some(hint)) => hint,
+            (CommandListMode::Run, None) => RUN_FOOTER,
+            (CommandListMode::Pin, _) => PIN_FOOTER,
         };
         self.label(rest, footer, TEXT_11, TEXT_MUTED, Align::Center);
         rows
@@ -276,7 +280,7 @@ impl Ui {
         row: Rect,
         result: CommandSuggestion<'_>,
         selected: bool,
-    ) {
+    ) -> Option<&'static str> {
         let slot = match selection {
             CommandBarSelection::Suggestion(index) => index,
             CommandBarSelection::Ask => MAX_SUGGESTIONS,
@@ -289,12 +293,16 @@ impl Ui {
             hovered: body.hovered,
             pin_hovered: false,
         };
-        if result.pin.is_some() {
+        let mut hint = None;
+        if let Some(pinned) = result.pin {
             let pin_id = PINS.child(slot);
             let pin = self.interact(pin_id, pin_cell(row));
             self.keep_focus(pin_id);
             look.hovered |= pin.hovered;
             look.pin_hovered = pin.hovered;
+            if pin.hovered {
+                hint = Some(if pinned { UNPIN_HINT } else { PIN_HINT });
+            }
             if let (true, CommandBarSelection::Suggestion(index)) = (pin.clicked, selection) {
                 picks.pin_clicked = Some(index);
             }
@@ -306,6 +314,7 @@ impl Ui {
             picks.clicked = Some(selection);
         }
         self.command_suggestion(row, result, look);
+        hint
     }
 
     fn measure(&mut self, text: &str, style: TextStyle) -> f32 {
@@ -316,23 +325,10 @@ impl Ui {
         (self.measure(shortcut, TEXT_10.medium()) + 2.0 * SPACE_2).max(CONTROL_COMPACT)
     }
 
-    fn natural_width(&mut self, result: &CommandSuggestion<'_>) -> f32 {
-        let mut width = self.measure(result.label, TEXT_12);
-        if let Some(shortcut) = result.shortcut {
-            width += self.keycap_width(shortcut) + SPACE_2;
-        }
-        if let Some(group) = result.group {
-            width += self.measure(group, TEXT_11) + SPACE_2;
-        }
-        if result.icon.is_some() {
-            width += CONTROL_COMPACT;
-        }
-        width
-    }
-
     fn pin_mark(&mut self, cell: Rect, pinned: bool, look: RowLook) {
         let lit = look.selected || look.hovered;
         let (icon, ink) = match (pinned, lit) {
+            (true, _) if look.pin_hovered => (Icon::PinFilled, TEXT_PRIMARY),
             (true, _) => (Icon::PinFilled, ACCENT_SELECTION),
             (false, true) if look.pin_hovered => (Icon::Pin, TEXT_PRIMARY),
             (false, true) => (Icon::Pin, TEXT_MUTED),
@@ -371,15 +367,6 @@ impl Ui {
         if let Some(pinned) = result.pin {
             self.pin_mark(pin_cell(row), pinned, look);
             text = split_right(split_right(text, PIN_CELL).1, SPACE_1).1;
-            if look.selected || look.hovered {
-                let hint = if pinned { UNPIN_HINT } else { PIN_HINT };
-                let width = self.measure(hint, TEXT_11);
-                if self.natural_width(&result) + SPACE_2 + width <= text.width {
-                    let (slot, rest) = split_right(text, width);
-                    self.label(slot, hint, TEXT_11, TEXT_MUTED, Align::End);
-                    text = split_right(rest, SPACE_2).1;
-                }
-            }
         }
         if let Some(shortcut) = result.shortcut {
             let width = self.keycap_width(shortcut);
