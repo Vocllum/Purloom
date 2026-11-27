@@ -1,5 +1,6 @@
 use std::fmt;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use winit::window::{Window, WindowId};
 use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
 use crate::lifecycle::Generation;
+use crate::preferences::Preferences;
 use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
 use crate::shell_events::{KeyInput, Translator};
 use crate::studio::{Polled, Services};
@@ -379,7 +381,13 @@ fn wake_of(event_loop: &EventLoop<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
-pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, ShellError> {
+pub(crate) fn run_window(
+    args: &WindowArgs,
+    keymap: Keymap,
+    preferences_file: Option<PathBuf>,
+    preferences: Preferences,
+    notices: Vec<String>,
+) -> Result<u32, ShellError> {
     let looped = create_event_loop();
     let services = || match &looped {
         Ok(event_loop) => Services::real(wake_of(event_loop)),
@@ -388,6 +396,7 @@ pub(crate) fn run_window(args: &WindowArgs, keymap: Keymap) -> Result<u32, Shell
     let mut content = open_content_with(args, services).map_err(failure)?;
     if let Content::Workbench(workbench) = &mut content {
         workbench.set_keymap(keymap);
+        workbench.set_preferences(preferences_file, preferences, notices);
     }
     let event_loop = looped?;
     let mut shell = Shell::new(content, Ui::new(TextSystem::with_system_fonts()), args);

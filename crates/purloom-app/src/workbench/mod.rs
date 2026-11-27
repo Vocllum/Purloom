@@ -17,6 +17,7 @@ mod names;
 mod note_clips;
 mod notes;
 mod panel_grid;
+mod prefs;
 mod record;
 mod state;
 mod view;
@@ -154,6 +155,7 @@ pub struct Workbench {
     studio: Studio,
     keymap: Keymap,
     reported_shortcut_notices: BTreeSet<String>,
+    prefs: prefs::PreferenceState,
     command_bar: command_bar::CommandBar,
     content: f64,
     view: ViewState,
@@ -342,6 +344,7 @@ impl Workbench {
             studio,
             keymap: Keymap::default(),
             reported_shortcut_notices: BTreeSet::new(),
+            prefs: prefs::PreferenceState::default(),
             command_bar: command_bar::CommandBar::default(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
@@ -2102,6 +2105,7 @@ impl Workbench {
 
     pub fn frame(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> FrameOutput {
         self.now = ui.now();
+        self.show_preference_notices();
         let modal = self.command_bar.begin_frame();
         let before = self.touched;
         self.studio.poll_waveforms();
@@ -2200,6 +2204,7 @@ impl Workbench {
         if std::mem::take(&mut self.drop_capture) {
             ui.cancel_capture();
         }
+        self.sync_preferences();
         let frame = FrameOutput {
             changed: self.touched != before,
             arrangement,
