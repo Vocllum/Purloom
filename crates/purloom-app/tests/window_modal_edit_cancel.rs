@@ -3,12 +3,16 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use purloom_app::{AppAction, Dialog, Keymap};
-use purloom_core::{save_to_string, ClipId, LaneId, LanePoint, NoteId, TrackId};
+use purloom_app::lifecycle::Choice;
+use purloom_app::{sample_chain, AppAction, Content, Dialog, Keymap};
+use purloom_core::{
+    open_project, save_to_string, Addr, ClipId, Command, LaneId, LanePoint, NoteId, ParamKey,
+    TrackId, TrackMix,
+};
 use purloom_gfx::{Point, Rect};
-use purloom_ui::views::browser_volume_rect;
-use purloom_ui::{Event, Key, Modifiers, WidgetId};
-use window_rig::{note, primary, Window, SIZE};
+use purloom_ui::views::{browser_volume_rect, Control};
+use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui, WidgetId, KNOB_DRAG_PIXELS};
+use window_rig::{note, path_in, primary, Window, SIZE};
 
 const BAR: i64 = 3_840;
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
@@ -78,11 +82,12 @@ fn complete(window: &mut Window, from: Point, to: Point) {
     window.frame(&[]);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Open {
     CtrlO,
     Export,
     Close,
+    CommandBar,
 }
 
 impl Open {
@@ -90,6 +95,7 @@ impl Open {
         match self {
             Self::CtrlO => Some(key_event(Key::O, primary())),
             Self::Export => Some(key_event(Key::X, Modifiers::default())),
+            Self::CommandBar => Some(key_event(Key::K, primary())),
             Self::Close => None,
         }
     }
@@ -99,6 +105,7 @@ impl Open {
             Self::CtrlO => Dialog::Chooser,
             Self::Export => Dialog::Export,
             Self::Close => Dialog::Question,
+            Self::CommandBar => Dialog::None,
         }
     }
 
@@ -109,6 +116,9 @@ impl Open {
         }
         window.frame(&[]);
         assert_eq!(window.wb().dialog(), self.expected(), "{self:?}");
+        if self == Self::CommandBar {
+            assert_eq!(window.ui.focused(), Some(QUERY), "{self:?}");
+        }
     }
 }
 
@@ -626,4 +636,560 @@ fn an_automation_point_drag_a_dialog_cancels_changes_nothing_where_a_completed_d
         assert!(!window.ui.is_dragging(), "{open:?}");
         assert!(!window.wb().device_gesture_active(), "{open:?}");
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct Ended {
+    steps: usize,
+    redo: usize,
+    dirty: bool,
+}
+
+struct Live {
+    window: Window,
+    from: Point,
+    to: Point,
+    far: Point,
+    fresh: Point,
+    read: fn(&mut Window) -> String,
+}
+
+fn gain_of(window: &mut Window) -> String {
+    format!("{:?}", window.wb().project().tracks()[0].mix.gain)
+}
+
+fn pan_of(window: &mut Window) -> String {
+    format!("{:?}", window.wb().project().tracks()[0].mix.pan)
+}
+
+fn cutoff_of(window: &mut Window) -> String {
+    let device = window.wb().project().tracks()[0].devices[0].id;
+    let key = ParamKey::new("cutoff").unwrap();
+    let value = window
+        .wb()
+        .studio()
+        .device_param_value(&Addr { device, key });
+    format!("{value:?}")
+}
+
+fn seed_redo(window: &mut Window) {
+    let track = window.wb().project().tracks()[0].clone();
+    let mix = TrackMix {
+        mute: true,
+        ..track.mix
+    };
+    window.edit(Command::SetTrackMix { id: track.id, mix });
+    assert!(window.wb().undo().changed);
+    window.frame(&[]);
+    assert_eq!(window.wb().history().redo_len(), 1);
+}
+
+fn mixer_window(tag: &str) -> Window {
+    let mut window = Window::new(tag);
+    window.create_project("Mix");
+    window.import_three();
+    window.frame(&[]);
+    window.click_page(1);
+    assert!(window.wb().mixer_open());
+    seed_redo(&mut window);
+    save(&mut window);
+    bind_export(&mut window);
+    window
+}
+
+fn fader(tag: &str) -> Live {
+    let mut window = mixer_window(tag);
+    let from = window.strip_point(0, "fader");
+    Live {
+        to: Point::new(from.x, from.y - 40.0),
+        far: Point::new(from.x, from.y + 40.0),
+        fresh: Point::new(from.x, from.y + 30.0),
+        read: gain_of,
+        from,
+        window,
+    }
+}
+
+fn pan(tag: &str) -> Live {
+    let mut window = mixer_window(tag);
+    let from = window.strip_point(0, "pan");
+    Live {
+        to: Point::new(from.x + 20.0, from.y),
+        far: Point::new(from.x - 20.0, from.y),
+        fresh: Point::new(from.x - 15.0, from.y),
+        read: pan_of,
+        from,
+        window,
+    }
+}
+
+fn knob(tag: &str) -> Live {
+    let mut window = Window::new(tag);
+    window.create_project("Rack");
+    let track = window.add_track("Synth");
+    window.add_synth(track);
+    let notes = vec![note(0, 960, 60), note(960, 960, 64), note(1_920, 960, 67)];
+    window.add_phrase(track, 0, 2 * BAR, notes);
+    window.open_devices();
+    seed_redo(&mut window);
+    save(&mut window);
+    bind_export(&mut window);
+    let from = window.knob_center(0);
+    Live {
+        to: Point::new(from.x, from.y - 40.0),
+        far: Point::new(from.x, from.y + 40.0),
+        fresh: Point::new(from.x, from.y + 30.0),
+        read: cutoff_of,
+        from,
+        window,
+    }
+}
+
+fn released_normally(name: &str, make: fn(&str) -> Live) -> Ended {
+    let mut normal = make(&format!("{name}-normal"));
+    let rest = (normal.read)(&mut normal.window);
+    let untouched = state(&mut normal.window);
+    assert_eq!((untouched.redo, untouched.dirty), (1, false), "{name}");
+    hold(&mut normal.window, normal.from, normal.to);
+    normal.window.frame(&[released(normal.to)]);
+    normal.window.frame(&[]);
+    assert_ne!((normal.read)(&mut normal.window), rest, "{name}");
+    let ended = state(&mut normal.window);
+    assert_eq!(ended.undo, untouched.undo + 1, "{name}");
+    Ended {
+        steps: ended.undo,
+        redo: ended.redo,
+        dirty: ended.dirty,
+    }
+}
+
+fn close_modal(window: &mut Window, open: Open) {
+    window.plain(Key::Escape);
+    assert_eq!(window.wb().dialog(), Dialog::None, "{open:?}");
+    assert_ne!(window.ui.focused(), Some(QUERY), "{open:?}");
+}
+
+fn assert_modal_ends_the_live_gesture(name: &str, make: fn(&str) -> Live, open: Open) {
+    let label = format!("{name} via {open:?}");
+    let tag = format!("{name}-{open:?}");
+    let normal = released_normally(&tag, make);
+    let mut live = make(&tag);
+    let rest = (live.read)(&mut live.window);
+    let before = state(&mut live.window);
+    let quiet = notices(&mut live.window);
+    assert_eq!(before.undo + 1, normal.steps, "{label}");
+
+    hold(&mut live.window, live.from, live.to);
+    let applied = (live.read)(&mut live.window);
+    let held = state(&mut live.window);
+    assert_ne!(
+        applied, rest,
+        "{label}: the drag wrote its value while held"
+    );
+    assert_ne!(held.project, before.project, "{label}");
+    assert_eq!(held.undo, before.undo + 1, "{label}: one open group");
+    assert!(held.dirty, "{label}");
+    assert!(live.window.wb().studio().editor().busy(), "{label}");
+
+    open.run(&mut live.window);
+    assert_eq!(
+        state(&mut live.window),
+        held,
+        "{label}: the open wrote nothing"
+    );
+    assert_eq!(
+        (live.read)(&mut live.window),
+        applied,
+        "{label}: value kept"
+    );
+    assert!(
+        !live.window.wb().studio().editor().busy(),
+        "{label}: the group ended"
+    );
+    assert!(!live.window.ui.is_dragging(), "{label}");
+    assert_eq!(notices(&mut live.window), quiet, "{label}: no prompt");
+
+    live.window.frame(&[Event::PointerMoved(live.far)]);
+    live.window.frame(&[released(live.far)]);
+    live.window.frame(&[]);
+    assert_eq!(state(&mut live.window), held, "{label}: the old release");
+    assert_eq!((live.read)(&mut live.window), applied, "{label}");
+
+    close_modal(&mut live.window, open);
+    live.window.frame(&[Event::PointerMoved(live.far)]);
+    live.window.frame(&[released(live.far)]);
+    live.window.frame(&[]);
+    assert_eq!(state(&mut live.window), held, "{label}: a move after close");
+    assert_eq!((live.read)(&mut live.window), applied, "{label}");
+    assert_eq!(notices(&mut live.window), quiet, "{label}");
+
+    let kept = Ended {
+        steps: held.undo,
+        redo: held.redo,
+        dirty: held.dirty,
+    };
+    assert_eq!(kept, normal, "{label}: the history of a normal release");
+
+    assert!(live.window.wb().undo().changed, "{label}");
+    assert_eq!(state(&mut live.window).project, before.project, "{label}");
+    assert_eq!((live.read)(&mut live.window), rest, "{label}: undo");
+    assert!(live.window.wb().redo().changed, "{label}");
+    assert_eq!(state(&mut live.window), held, "{label}: redo");
+    assert_eq!((live.read)(&mut live.window), applied, "{label}: redo");
+
+    live.window.drag(live.from, live.fresh);
+    assert_ne!((live.read)(&mut live.window), applied, "{label}: new drag");
+    let after = state(&mut live.window);
+    assert_eq!(
+        after.undo,
+        held.undo + 1,
+        "{label}: one step for the new drag"
+    );
+    assert_eq!(after.redo, 0, "{label}");
+}
+
+#[test]
+fn a_mixer_fader_held_when_a_modal_opens_keeps_its_gain_as_one_history_step() {
+    for open in [Open::CtrlO, Open::CommandBar, Open::Export] {
+        assert_modal_ends_the_live_gesture("fader", fader, open);
+    }
+}
+
+#[test]
+fn a_mixer_pan_held_when_a_modal_opens_keeps_its_value_as_one_history_step() {
+    for open in [Open::CtrlO, Open::CommandBar, Open::Export] {
+        assert_modal_ends_the_live_gesture("pan", pan, open);
+    }
+}
+
+#[test]
+fn a_device_knob_held_when_a_modal_opens_keeps_its_value_as_one_history_step() {
+    for open in [Open::CtrlO, Open::CommandBar, Open::Export] {
+        assert_modal_ends_the_live_gesture("knob", knob, open);
+    }
+}
+
+#[test]
+fn a_release_before_the_open_ends_the_gesture_at_its_own_value_and_a_release_after_it_changes_nothing(
+) {
+    for (name, make) in [("fader", fader as fn(&str) -> Live), ("knob", knob)] {
+        let mut early = make(&format!("{name}-release-first"));
+        let rest = (early.read)(&mut early.window);
+        let before = state(&mut early.window);
+        hold(&mut early.window, early.from, early.to);
+        let applied = (early.read)(&mut early.window);
+        early.window.frame(&[
+            Event::PointerMoved(early.far),
+            released(early.far),
+            key_event(Key::O, primary()),
+        ]);
+        early.window.frame(&[]);
+        assert_eq!(early.window.wb().dialog(), Dialog::Chooser, "{name}");
+        let released_at = (early.read)(&mut early.window);
+        assert_ne!(released_at, applied, "{name}: the release moved it");
+        assert_ne!(released_at, rest, "{name}");
+        let after = state(&mut early.window);
+        assert_eq!(after.undo, before.undo + 1, "{name}");
+        assert_eq!((after.redo, after.dirty), (0, true), "{name}");
+        assert!(!early.window.wb().studio().editor().busy(), "{name}");
+
+        let mut late = make(&format!("{name}-open-first"));
+        hold(&mut late.window, late.from, late.to);
+        let held = state(&mut late.window);
+        late.window.frame(&[
+            key_event(Key::O, primary()),
+            Event::PointerMoved(late.far),
+            released(late.far),
+        ]);
+        late.window.frame(&[]);
+        assert_eq!(late.window.wb().dialog(), Dialog::Chooser, "{name}");
+        assert_eq!(
+            (late.read)(&mut late.window),
+            applied,
+            "{name}: the held value"
+        );
+        assert_eq!(state(&mut late.window), held, "{name}");
+        assert!(!late.window.wb().studio().editor().busy(), "{name}");
+    }
+}
+
+#[test]
+fn a_live_control_pressed_without_a_change_leaves_no_history_step_when_a_modal_opens() {
+    let controls = [
+        ("fader", fader as fn(&str) -> Live, false),
+        ("pan", pan, true),
+        ("knob", knob, true),
+    ];
+    for (name, make, plain_release_is_empty) in controls {
+        if plain_release_is_empty {
+            let mut normal = make(&format!("{name}-empty-normal"));
+            let before = state(&mut normal.window);
+            normal.window.press_at(normal.from);
+            assert!(normal.window.wb().studio().editor().busy(), "{name}");
+            normal.window.release_at(normal.from);
+            assert_eq!(state(&mut normal.window), before, "{name}: plain release");
+        }
+
+        for open in [Open::CtrlO, Open::CommandBar] {
+            let label = format!("{name} via {open:?}");
+            let mut live = make(&format!("{name}-empty-{open:?}"));
+            let rest = (live.read)(&mut live.window);
+            let before = state(&mut live.window);
+            let quiet = notices(&mut live.window);
+            live.window.press_at(live.from);
+            assert!(live.window.ui.is_dragging(), "{label}");
+            assert!(live.window.wb().studio().editor().busy(), "{label}");
+            assert_eq!(state(&mut live.window), before, "{label}: nothing written");
+
+            open.run(&mut live.window);
+            assert!(!live.window.wb().studio().editor().busy(), "{label}");
+            assert_eq!(
+                state(&mut live.window),
+                before,
+                "{label}: no step, still clean"
+            );
+            live.window.frame(&[Event::PointerMoved(live.far)]);
+            live.window.frame(&[released(live.far)]);
+            live.window.frame(&[]);
+            close_modal(&mut live.window, open);
+            live.window.frame(&[Event::PointerMoved(live.far)]);
+            live.window.frame(&[released(live.far)]);
+            live.window.frame(&[]);
+            assert_eq!(state(&mut live.window), before, "{label}: after the close");
+            assert_eq!((live.read)(&mut live.window), rest, "{label}");
+            assert_eq!(notices(&mut live.window), quiet, "{label}");
+
+            live.window.drag(live.from, live.fresh);
+            assert_ne!((live.read)(&mut live.window), rest, "{label}: new drag");
+            assert_eq!(state(&mut live.window).undo, before.undo + 1, "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_close_request_during_a_live_edit_asks_the_usual_question_over_the_kept_step() {
+    for (name, make) in [("fader", fader as fn(&str) -> Live), ("knob", knob)] {
+        let mut live = make(&format!("{name}-close"));
+        let rest = (live.read)(&mut live.window);
+        let before = state(&mut live.window);
+        let quiet = notices(&mut live.window);
+        hold(&mut live.window, live.from, live.to);
+        let applied = (live.read)(&mut live.window);
+        let held = state(&mut live.window);
+        Open::Close.run(&mut live.window);
+        assert_eq!(state(&mut live.window), held, "{name}");
+        assert_eq!((live.read)(&mut live.window), applied, "{name}");
+        assert!(!live.window.wb().studio().editor().busy(), "{name}");
+        live.window.frame(&[Event::PointerMoved(live.far)]);
+        live.window.frame(&[released(live.far)]);
+        live.window.frame(&[]);
+        assert_eq!(state(&mut live.window), held, "{name}: the old release");
+        assert_eq!(notices(&mut live.window), quiet, "{name}");
+
+        live.window.wb().answer(Choice::Cancel);
+        live.window.frame(&[]);
+        assert_eq!(live.window.wb().dialog(), Dialog::None, "{name}");
+        assert!(live.window.wb().undo().changed, "{name}");
+        assert_eq!(state(&mut live.window).project, before.project, "{name}");
+        assert_eq!((live.read)(&mut live.window), rest, "{name}");
+    }
+}
+
+fn two_projects(tag: &str) -> (Window, String) {
+    let mut window = Window::new(tag);
+    window.create_project("Other");
+    window.add_track("Alt");
+    save(&mut window);
+    let other = save_to_string(window.wb().project());
+    window.create_project("Mix");
+    window.import_three();
+    window.frame(&[]);
+    window.click_page(1);
+    assert!(window.wb().mixer_open());
+    save(&mut window);
+    bind_export(&mut window);
+    let folder = path_in(&window, "Other");
+    window.wb().set_start_directory(folder);
+    (window, other)
+}
+
+fn saved_gain(window: &Window) -> f32 {
+    let file = path_in(window, "Mix/project.purloom");
+    let reopened = open_project(&file)
+        .expect("the old project is on disk")
+        .project;
+    reopened.tracks()[0].mix.gain
+}
+
+#[test]
+fn opening_another_project_after_a_modal_ended_a_live_edit_leaves_the_step_with_the_old_project() {
+    for choice in [Choice::Save, Choice::Discard] {
+        let tag = format!("swap-{choice:?}");
+        let (mut window, other) = two_projects(&tag);
+        let start = saved_gain(&window);
+        let from = window.strip_point(0, "fader");
+        hold(&mut window, from, Point::new(from.x, from.y - 40.0));
+        let applied = gain_of(&mut window);
+        assert_ne!(applied, format!("{start:?}"), "{choice:?}");
+        let quiet = notices(&mut window);
+
+        Open::CtrlO.run(&mut window);
+        window.plain(Key::Enter);
+        window.frame(&[]);
+        assert_eq!(window.wb().dialog(), Dialog::Question, "{choice:?}");
+        assert_eq!(
+            gain_of(&mut window),
+            applied,
+            "{choice:?}: kept for the question"
+        );
+        assert!(!window.wb().studio().editor().busy(), "{choice:?}");
+        assert_eq!(notices(&mut window), quiet, "{choice:?}");
+
+        window.wb().answer(choice);
+        window.settle();
+        assert!(window.wb().folder().ends_with("Other"), "{choice:?}");
+        assert_eq!(save_to_string(window.wb().project()), other, "{choice:?}");
+        assert_eq!(window.wb().history().undo_len(), 0, "{choice:?}");
+        assert_eq!(window.wb().history().redo_len(), 0, "{choice:?}");
+        assert!(!window.wb().studio().is_dirty(), "{choice:?}");
+        assert!(!window.wb().studio().editor().busy(), "{choice:?}");
+        let expected = match choice {
+            Choice::Save => format!("{applied}"),
+            _ => format!("{start:?}"),
+        };
+        assert_eq!(format!("{:?}", saved_gain(&window)), expected, "{choice:?}");
+        window.frame(&[Event::PointerMoved(from)]);
+        window.frame(&[released(from)]);
+        window.frame(&[]);
+        assert_eq!(
+            window.wb().history().undo_len(),
+            0,
+            "{choice:?}: the old release"
+        );
+        assert_eq!(save_to_string(window.wb().project()), other, "{choice:?}");
+    }
+}
+
+#[test]
+fn a_press_held_without_a_change_when_the_project_is_replaced_leaves_the_new_history_alone() {
+    let (mut window, other) = two_projects("replace-empty");
+    let from = window.strip_point(0, "fader");
+    window.press_at(from);
+    assert!(window.wb().studio().editor().busy());
+    let folder = path_in(&window, "Other");
+    window.frame(&[Event::FilesDropped(vec![folder])]);
+    window.settle();
+    assert!(window.wb().folder().ends_with("Other"));
+    assert_eq!(save_to_string(window.wb().project()), other);
+    assert!(!window.wb().studio().editor().busy());
+    window.frame(&[Event::PointerMoved(Point::new(from.x, from.y + 40.0))]);
+    window.frame(&[released(from)]);
+    window.frame(&[]);
+    assert_eq!(window.wb().history().undo_len(), 0);
+    assert_eq!(window.wb().history().redo_len(), 0);
+    assert!(!window.wb().studio().is_dirty());
+    assert_eq!(save_to_string(window.wb().project()), other);
+}
+
+#[test]
+fn a_previewing_drag_has_written_nothing_to_the_project_while_it_is_held() {
+    let makers: [(&str, fn(&str) -> Held); 5] = [
+        ("marquee", marquee),
+        ("note-move", move_note),
+        ("note-resize", resize_note),
+        ("clip-move", clip_move),
+        ("clip-resize", clip_resize),
+    ];
+    for (name, make) in makers {
+        let mut held = make(&format!("{name}-preview"));
+        let untouched = state(&mut held.window);
+        hold(&mut held.window, held.from, held.to);
+        assert_eq!(state(&mut held.window), untouched, "{name}: held");
+        held.window.frame(&[released(held.to)]);
+        held.window.frame(&[]);
+        assert!(!held.window.ui.is_dragging(), "{name}");
+    }
+
+    let (mut window, _, clip) = phrase_window("draw-preview", true);
+    let strokes = stroke(&mut window);
+    let untouched = state(&mut window);
+    hold(&mut window, strokes.from, strokes.to);
+    assert_eq!(state(&mut window), untouched, "draw: held");
+    assert_eq!(clip_notes(&mut window, clip).len(), 3, "draw: held");
+    window.frame(&[released(strokes.to)]);
+    window.frame(&[]);
+    assert_eq!(
+        clip_notes(&mut window, clip).len(),
+        4,
+        "draw: the release writes"
+    );
+    assert_eq!(window.wb().history().undo_len(), untouched.undo + 1);
+}
+
+#[test]
+fn an_automation_point_drag_writes_only_at_its_end_in_one_step() {
+    let (mut window, lane) = automation_window("automation-phases");
+    let at = middle_point(&mut window);
+    let points = automation_points(&mut window, lane);
+    let untouched = state(&mut window);
+    let to = Point::new(at.x + 40.0, at.y - 30.0);
+    hold(&mut window, at, to);
+    assert_eq!(automation_points(&mut window, lane), points, "held");
+    assert_eq!(state(&mut window), untouched, "held: project and history");
+    window.frame(&[released(to)]);
+    window.frame(&[]);
+    assert_ne!(automation_points(&mut window, lane), points, "End writes");
+    assert_eq!(window.wb().history().undo_len(), untouched.undo + 1);
+}
+
+#[test]
+fn a_standalone_chain_view_keeps_the_value_a_knob_applied_when_its_capture_is_cancelled() {
+    let size = (1_200_u32, 520_u32);
+    let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+    let control = Control::Param {
+        device: 0,
+        param: 1,
+    };
+    let rect = {
+        let mut probe = Ui::new(TextSystem::bundled());
+        probe.begin_frame(size.0, size.1, 0.0, &[]);
+        let output = probe.device_chain(area, &sample_chain());
+        probe.end_frame();
+        output
+            .controls
+            .iter()
+            .find(|(drawn, _)| *drawn == control)
+            .map(|(_, rect)| *rect)
+            .expect("the knob is drawn")
+    };
+    let at = Point::new(rect.center().x, rect.y + 20.0);
+    let to = Point::new(at.x, at.y - 40.0);
+    let mut ui = Ui::new(TextSystem::bundled());
+    let mut content = Content::DeviceChain(Box::new(sample_chain()));
+    let mut now = 0.0;
+    let mut frame = |content: &mut Content, ui: &mut Ui, events: &[Event]| {
+        now += 0.5;
+        let _ = content.frame(ui, size, 1.0, now, events);
+    };
+    let value = |content: &Content| match content {
+        Content::DeviceChain(view) => view.devices[0].params[1].value,
+        Content::Workbench(_) => unreachable!(),
+    };
+    frame(&mut content, &mut ui, &[Event::PointerMoved(at)]);
+    let start = value(&content);
+    frame(&mut content, &mut ui, &[pressed(at)]);
+    frame(&mut content, &mut ui, &[Event::PointerMoved(to)]);
+    let applied = value(&content);
+    assert_eq!(applied, start + 40.0 / KNOB_DRAG_PIXELS);
+    ui.cancel_capture();
+    frame(&mut content, &mut ui, &[]);
+    assert!(!ui.is_dragging());
+    assert_eq!(
+        value(&content),
+        applied,
+        "the cancel keeps the applied value"
+    );
+    frame(&mut content, &mut ui, &[Event::PointerMoved(at)]);
+    frame(&mut content, &mut ui, &[released(at)]);
+    assert_eq!(value(&content), applied, "the old release changes nothing");
 }
