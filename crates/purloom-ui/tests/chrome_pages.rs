@@ -170,6 +170,7 @@ impl Shell {
                 menus: &[],
                 project: "Song",
                 dirty: false,
+                pins: &[],
             },
             page: if setup.detail {
                 PageView::Detail(&body)

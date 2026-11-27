@@ -77,6 +77,7 @@ impl Browser {
                     menus: &[],
                     project: "Song",
                     dirty: false,
+                    pins: &[],
                 },
                 page: PageView::Start(StartView {
                     opening: None,

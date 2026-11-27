@@ -60,14 +60,15 @@ pub use notes::{
 pub use notes::{NotePlacement, NotesTool, NotesTools};
 pub use shell::BrowserAsk;
 pub use shell::{
-    browser_preview_rect, browser_volume_rect, dock_body, preview_volume_db,
+    browser_preview_rect, browser_volume_rect, dock_body, pin_capacity, preview_volume_db,
     preview_volume_position, preview_volume_text, shell_layout, shell_layout_for, AudioChip,
     BrowserAction, BrowserRow, BrowserState, BrowserView, DetailTab, DockAction, DockBody,
     DockView, InputView, InspectorPanelAction, InspectorPanelState, InspectorPanelView, MenuTitle,
-    PageView, PagesAction, PagesView, PreviewButton, PreviewMark, PreviewVolume, RecordPhase,
-    RecordView, RowKind, SelectionView, ShellAction, ShellLayout, ShellOutput, ShellParts,
-    ShellState, ShellView, StartAction, StartView, StatusAction, StatusView, StripState, StripView,
-    Tone, TransportAction, TransportState, TransportView, PREVIEW_VOLUME_FLOOR_DB,
+    PageView, PagesAction, PagesView, PinAction, PinButton, PinGlyph, PreviewButton, PreviewMark,
+    PreviewVolume, RecordPhase, RecordView, RowKind, SelectionView, ShellAction, ShellLayout,
+    ShellOutput, ShellParts, ShellState, ShellView, StartAction, StartView, StatusAction,
+    StatusView, StripState, StripView, Tone, TransportAction, TransportState, TransportView,
+    PREVIEW_VOLUME_FLOOR_DB,
 };
 pub use shell::{
     AskQuestion, AskUnavailable, AskView, CommandAvailability, CommandBarResponse,

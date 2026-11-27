@@ -184,6 +184,7 @@ impl Window {
                 menus: &[],
                 project: "Song",
                 dirty: false,
+                pins: &[],
             },
             page: PageView::Arrangement(arrangement),
             pages: Some(PagesView {

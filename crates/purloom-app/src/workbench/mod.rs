@@ -1659,6 +1659,7 @@ impl Workbench {
                 self.touched += 1;
             }
             ShellAction::Status(StatusAction::CancelJob) => self.cancel_export(),
+            ShellAction::Pin(_) => {}
         }
     }
 
@@ -2250,6 +2251,7 @@ impl Workbench {
                 menus: &menus,
                 project: &project_name,
                 dirty: self.studio.is_dirty(),
+                pins: &[],
             },
             page: if let (true, Some(detail)) = (full, dock_view.as_ref()) {
                 PageView::Detail(detail)
