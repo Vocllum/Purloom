@@ -36,11 +36,11 @@ pub const FIELD_SELECTION: Color = Color {
     ..ACCENT_SELECTION
 };
 
-pub const TRACK_DRUMS: Color = Color::rgb(0x39, 0x7B, 0xBB);
-pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x71, 0x80, 0x1E);
-pub const TRACK_GUITAR: Color = Color::rgb(0xC4, 0x9B, 0x3D);
-pub const TRACK_VOCAL: Color = Color::rgb(0x94, 0x4E, 0x00);
-pub const TRACK_TEXTURE: Color = Color::rgb(0x73, 0x4F, 0x99);
+pub const TRACK_DRUMS: Color = Color::rgb(0x44, 0x8B, 0xCB);
+pub const TRACK_INSTRUMENTS: Color = Color::rgb(0x80, 0x8F, 0x31);
+pub const TRACK_GUITAR: Color = Color::rgb(0xC1, 0x98, 0x3A);
+pub const TRACK_VOCAL: Color = Color::rgb(0xBD, 0x71, 0x38);
+pub const TRACK_TEXTURE: Color = Color::rgb(0x92, 0x74, 0xC3);
 pub const TRACK_TEAL: Color = Color::rgb(0x03, 0x9A, 0x97);
 pub const TRACK_GREEN: Color = Color::rgb(0x4A, 0x9A, 0x5E);
 pub const TRACK_RED: Color = Color::rgb(0xC4, 0x67, 0x61);
