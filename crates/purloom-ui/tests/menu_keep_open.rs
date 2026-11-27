@@ -91,17 +91,30 @@ fn a_kept_open_menu_reports_each_choice_and_stays_open_until_dismissed() {
         "secondary outside: rdown@out => dismissed closed",
         "middle outside: mdown@out => dismissed closed",
         "press outside after a choice: click@open | down@out => dismissed closed",
+        "escape in the choosing frame: Down Enter Escape => chose:0 dismissed closed",
+        "escape after a space in one frame: End Space Escape => chose:3 dismissed closed",
+        "escape after a click in one frame: click@open Escape => chose:0 dismissed closed",
+        "move on in the choosing frame: Down Enter Down => chose:0 hl:1",
+        "jump after a choice in one frame: Down Enter End => chose:0 hl:3",
+        "move on after a click in one frame: click@open Down => chose:0 hl:1",
+        "the last choice of a frame is reported: Down Enter Down Enter => chose:1 hl:1",
+        "a repeated escape does nothing: Down Enter Escape~ => chose:0 hl:0",
     ];
+    let mut mismatches = Vec::new();
     for row in table {
         let (name, body) = row.split_once(": ").unwrap();
         let (input, want) = body.split_once("=>").unwrap();
         let mut session = Session::new(&STANDARD, Some(KEEP));
-        assert_eq!(session.outcome(input), want.trim(), "{name}");
+        let got = session.outcome(input);
         let open = session.state.open;
-        assert_eq!(session.rig.ui.has_focus(MENU), open, "{name}");
-        assert_eq!(session.rig.ui.wants_keyboard(), open, "{name}");
-        assert_eq!(session.rig.popups().len(), usize::from(open), "{name}");
+        let focused = session.rig.ui.has_focus(MENU) == open
+            && session.rig.ui.wants_keyboard() == open
+            && session.rig.popups().len() == usize::from(open);
+        if got != want.trim() || !focused {
+            mismatches.push(format!("{name}: got {got:?}, want {:?}", want.trim()));
+        }
     }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 }
 
 #[test]
@@ -167,6 +180,12 @@ fn menu_is_menu_with_default_options_and_both_close_after_a_choice() {
         "down@out",
         "rdown@out",
         "click@open | Escape",
+        "Down Enter Escape",
+        "Down Enter Down",
+        "Down Enter Down Enter",
+        "End Space Escape",
+        "click@open Escape",
+        "click@open Down",
     ];
     for text in scripts {
         let mut plain = Session::new(&STANDARD, None);
@@ -180,6 +199,27 @@ fn menu_is_menu_with_default_options_and_both_close_after_a_choice() {
         let mut with = Session::new(&STANDARD, Some(MenuOptions::default()));
         assert!(with.outcome(text).contains("closed"), "{text}");
         assert!(!with.rig.ui.wants_keyboard(), "{text}");
+    }
+}
+
+#[test]
+fn a_menu_that_closes_on_a_choice_ignores_the_keys_after_the_choosing_key() {
+    let table = [
+        "Down Enter Escape => chose:0 closed",
+        "Down Enter Down => chose:0 closed",
+        "Down Enter Down Enter => chose:0 closed",
+        "End Space Escape => chose:3 closed",
+        "click@open Escape => chose:0 closed",
+        "click@open Down => chose:0 closed",
+    ];
+    for options in [None, Some(MenuOptions::default())] {
+        for row in table {
+            let (input, want) = row.split_once("=>").unwrap();
+            let mut session = Session::new(&STANDARD, options);
+            assert_eq!(session.outcome(input), want.trim(), "{row}");
+            assert!(!session.rig.ui.wants_keyboard(), "{row}");
+            assert!(session.rig.popups().is_empty(), "{row}");
+        }
     }
 }
 

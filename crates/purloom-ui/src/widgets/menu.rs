@@ -186,9 +186,10 @@ impl Ui {
         {
             highlighted = hovered.or(highlighted);
         }
+        highlighted = response.chosen.or(highlighted);
         let mut by_space = false;
         for event in self.events() {
-            if response != MenuResponse::default() {
+            if response.dismissed || (response.chosen.is_some() && !options.keep_open) {
                 break;
             }
             let &Event::Key {
@@ -223,9 +224,9 @@ impl Ui {
         }
         let stays_open = !response.dismissed && (response.chosen.is_none() || options.keep_open);
         if stays_open {
-            state.highlighted = response.chosen.or(highlighted);
+            state.highlighted = highlighted;
             self.focus(id);
-            self.draw_popup(items, &popup, state.highlighted);
+            self.draw_popup(items, &popup, highlighted);
         } else {
             state.open = false;
             state.highlighted = None;
