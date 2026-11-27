@@ -945,11 +945,16 @@ impl Workbench {
             polled = self.studio.poll(now);
         }
         self.sync_after_poll();
+        self.save_due_preferences(now);
+        if polled.exit {
+            self.flush_preferences();
+        }
         let wake_at = self
             .meter_wake(now)
             .into_iter()
             .chain(polled.wake_at)
             .chain(self.noted_until.filter(|until| *until > now))
+            .chain(self.preference_deadline())
             .reduce(f64::min);
         Polled {
             wants_frame: polled.wants_frame || self.animating(),
@@ -1015,6 +1020,9 @@ impl Workbench {
         self.request(Request::Close);
         let exit = self.studio.poll(self.now).exit;
         self.sync_after_poll();
+        if exit {
+            self.flush_preferences();
+        }
         exit
     }
 

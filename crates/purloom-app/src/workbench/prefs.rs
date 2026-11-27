@@ -9,6 +9,7 @@ use crate::studio::PreviewVolumeAction;
 
 const INTERFACE_NOTICE: &str =
     "Some interface settings were not understood. Using defaults for them.";
+const VOLUME_SAVE_DELAY: f64 = 0.5;
 
 #[derive(Default)]
 pub(super) struct PreferenceState {
@@ -16,6 +17,8 @@ pub(super) struct PreferenceState {
     preferences: Preferences,
     notices: Vec<String>,
     edited: bool,
+    unsaved: bool,
+    volume_changed: Option<f64>,
     failure: Option<String>,
     #[cfg(test)]
     saves: usize,
@@ -54,7 +57,10 @@ impl Workbench {
     pub(super) fn edit_preferences(&mut self, edit: impl FnOnce(&mut Preferences)) {
         let before = self.prefs.preferences.clone();
         edit(&mut self.prefs.preferences);
-        self.prefs.edited |= self.prefs.preferences != before;
+        if self.prefs.preferences != before {
+            self.prefs.edited = true;
+            self.prefs.unsaved = true;
+        }
     }
 
     pub(super) fn show_preference_notices(&mut self) {
@@ -64,14 +70,57 @@ impl Workbench {
     }
 
     pub(super) fn sync_preferences(&mut self) {
+        self.track_preview_volume();
         if self.prefs.edited {
             self.save_preferences();
         }
     }
 
+    pub(super) fn save_due_preferences(&mut self, now: f64) {
+        let volume_due = self
+            .prefs
+            .volume_changed
+            .is_some_and(|changed| now - changed >= VOLUME_SAVE_DELAY);
+        if volume_due || self.prefs.edited {
+            self.save_preferences();
+        }
+    }
+
+    pub(super) fn preference_deadline(&self) -> Option<f64> {
+        self.prefs
+            .volume_changed
+            .map(|changed| changed + VOLUME_SAVE_DELAY)
+    }
+
+    pub(super) fn flush_preferences(&mut self) {
+        self.track_preview_volume();
+        if self.prefs.unsaved {
+            self.save_preferences();
+        }
+    }
+
+    fn track_preview_volume(&mut self) {
+        let db = self.studio.preview_volume().db();
+        let volume = if db == f32::NEG_INFINITY {
+            PreviewVolumePreference::Off
+        } else {
+            PreviewVolumePreference::Db(db)
+        };
+        if volume == self.prefs.preferences.preview_volume {
+            return;
+        }
+        self.prefs.preferences.preview_volume = volume;
+        if self.prefs.path.is_some() {
+            self.prefs.volume_changed = Some(self.now);
+            self.prefs.unsaved = true;
+        }
+    }
+
     fn save_preferences(&mut self) {
         self.prefs.edited = false;
+        self.prefs.volume_changed = None;
         let Some(path) = self.prefs.path.as_deref() else {
+            self.prefs.unsaved = false;
             return;
         };
         #[cfg(test)]
@@ -79,7 +128,10 @@ impl Workbench {
             self.prefs.saves += 1;
         }
         match self.prefs.preferences.save(path) {
-            Ok(()) => self.prefs.failure = None,
+            Ok(()) => {
+                self.prefs.unsaved = false;
+                self.prefs.failure = None;
+            }
             Err(text) => {
                 if self.prefs.failure.as_ref() != Some(&text) {
                     self.warn(text.clone());
@@ -258,10 +310,10 @@ mod tests {
     fn an_edit_writes_the_whole_loaded_document_with_its_unknown_members() {
         let scratch = Scratch::new("whole");
         let path = scratch.write(
-            r#"{"version":1,"theme":{"accent": "a"},"preview_volume":{"db":-10.0,"off":false,"meter":[true]},"ui_locations":{"future":{"k": 1.50}}}"#,
+            r#"{"version":1,"theme":{"accent": "a"},"preview_volume":{"db":-10.0,"off":false,"meter":[true]},"ui_locations":{"future":{"k": 1.50},"top_bar":{"pinned":["undo"],"layout":{"gap": 1.50}},"piano_toolbar":{"hidden":[],"order":[3, 2,1]}}}"#,
         );
         let mut rig = Rig::loaded(&path);
-        rig.pins(&["undo"]);
+        rig.pins(&["redo", "undo"]);
         rig.frame(1.0);
         let saved = fs::read_to_string(&path).unwrap();
         for kept in [
@@ -269,7 +321,9 @@ mod tests {
             r#""meter":[true]"#,
             r#""future":{"k": 1.50}"#,
             r#""db":-10.0"#,
-            r#""pinned":["undo"]"#,
+            r#""layout":{"gap": 1.50}"#,
+            r#""order":[3, 2,1]"#,
+            r#""pinned":["redo","undo"]"#,
         ] {
             assert!(saved.contains(kept), "{kept} in {saved}");
         }
