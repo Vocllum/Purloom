@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -16,6 +16,8 @@ const INVALID_FILE: &str = "Preferences are invalid. Using defaults.";
 const NEWER_FILE: &str = "Preferences are from a newer version. Using defaults.";
 const READ_FAILED: &str = "Could not read preferences. Using defaults.";
 const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
+const TOP_BAR_INVALID: &str = "The top bar setting is not a list of command names.";
+const PIANO_TOOLBAR_INVALID: &str = "The piano roll tools setting is not a list of command names.";
 const SAVE_FAILED: &str =
     "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
 const SAVE_CHANGED: &str = "Preferences changed on disk, not saved.";
@@ -99,6 +101,31 @@ impl Preferences {
         }
     }
 
+    pub fn notes_tools_hidden(&self) -> Result<Vec<String>, String> {
+        read_ids(&self.ui_locations, "piano_toolbar", "hidden")
+            .map(Option::unwrap_or_default)
+            .map_err(|_| PIANO_TOOLBAR_INVALID.to_owned())
+    }
+
+    pub fn set_notes_tools_hidden(&mut self, ids: &[String]) {
+        write_ids(
+            &mut self.ui_locations,
+            "piano_toolbar",
+            "hidden",
+            Some(ids).filter(|ids| !ids.is_empty()),
+        );
+    }
+
+    pub fn top_bar_pins(&self) -> Result<Option<Vec<String>>, String> {
+        read_ids(&self.ui_locations, "top_bar", "pinned")
+            .map(|ids| ids.map(first_occurrences))
+            .map_err(|_| TOP_BAR_INVALID.to_owned())
+    }
+
+    pub fn set_top_bar_pins(&mut self, ids: Option<&[String]>) {
+        write_ids(&mut self.ui_locations, "top_bar", "pinned", ids);
+    }
+
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
         let data = encode_preferences(self)?;
@@ -137,6 +164,53 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
         },
         volume_fallback,
     })
+}
+
+fn read_ids(
+    locations: &JsonFields,
+    member: &str,
+    key: &str,
+) -> Result<Option<Vec<String>>, ReadError> {
+    let Some(raw) = locations.get(member) else {
+        return Ok(None);
+    };
+    parse_object(raw)?
+        .get(key)
+        .map(|ids| serde_json::from_str(ids).map_err(|_| ReadError::Invalid))
+        .transpose()
+}
+
+fn write_ids(
+    locations: &mut JsonFields,
+    member: &str,
+    key: &str,
+    ids: Option<&[String]>,
+) -> Option<()> {
+    let mut fields = locations
+        .get(member)
+        .and_then(|raw| parse_object(raw).ok())
+        .unwrap_or_default();
+    match ids {
+        Some(ids) => {
+            fields.insert(key.to_owned(), serde_json::to_string(ids).ok()?);
+        }
+        None => {
+            fields.remove(key);
+        }
+    }
+    if fields.is_empty() {
+        locations.remove(member);
+    } else {
+        locations.insert(member.to_owned(), encode_object(&[], &fields).ok()?);
+    }
+    Some(())
+}
+
+fn first_occurrences(ids: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    ids.into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
 }
 
 fn take_volume(fields: &mut JsonFields) -> (PreviewVolumePreference, JsonFields, bool) {

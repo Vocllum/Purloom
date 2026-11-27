@@ -548,3 +548,260 @@ fn a_read_only_directory_without_a_file_returns_the_same_notice_and_leaves_nothi
         assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
     }
 }
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn locations_of(path: &Path) -> Value {
+    let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    document["ui_locations"].clone()
+}
+
+#[test]
+fn interface_members_round_trip_with_stable_bytes() {
+    let scratch = Scratch::new("preferences-interface-round-trip");
+    let path = scratch.path().join("preferences.json");
+    let mut preferences = Preferences::default();
+    assert_eq!(preferences.notes_tools_hidden(), Ok(Vec::new()));
+    assert_eq!(preferences.top_bar_pins(), Ok(None));
+
+    preferences.set_notes_tools_hidden(&ids(&["notes_tool_select"]));
+    preferences.set_top_bar_pins(Some(&ids(&["save_project", "zoom_fit"])));
+    preferences.save(&path).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert_eq!(
+        locations_of(&path),
+        json!({
+            "top_bar": {"pinned": ["save_project", "zoom_fit"]},
+            "piano_toolbar": {"hidden": ["notes_tool_select"]}
+        })
+    );
+    let (loaded, notices) = Preferences::load(&path);
+    assert!(notices.is_empty());
+    assert_eq!(loaded, preferences);
+    assert_eq!(loaded.notes_tools_hidden(), Ok(ids(&["notes_tool_select"])));
+    assert_eq!(
+        loaded.top_bar_pins(),
+        Ok(Some(ids(&["save_project", "zoom_fit"])))
+    );
+    loaded.save(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn each_member_is_read_without_the_other_and_a_missing_one_means_the_default() {
+    let scratch = Scratch::new("preferences-interface-missing");
+    let path = scratch.path().join("preferences.json");
+    for (source, hidden, pins) in [
+        (r#"{"version":1}"#, Vec::new(), None),
+        (r#"{"version":1,"ui_locations":{}}"#, Vec::new(), None),
+        (
+            r#"{"version":1,"ui_locations":{"piano_toolbar":{"hidden":["notes_tool_draw"]}}}"#,
+            ids(&["notes_tool_draw"]),
+            None,
+        ),
+        (
+            r#"{"version":1,"ui_locations":{"top_bar":{"pinned":["undo"]}}}"#,
+            Vec::new(),
+            Some(ids(&["undo"])),
+        ),
+        (
+            r#"{"version":1,"ui_locations":{"top_bar":{"layout":1},"piano_toolbar":{}}}"#,
+            Vec::new(),
+            None,
+        ),
+    ] {
+        write_fixture(&path, source.as_bytes());
+        let (preferences, notices) = Preferences::load(&path);
+        assert!(notices.is_empty(), "{source}");
+        assert_eq!(preferences.notes_tools_hidden(), Ok(hidden), "{source}");
+        assert_eq!(preferences.top_bar_pins(), Ok(pins), "{source}");
+    }
+}
+
+#[test]
+fn a_member_of_the_wrong_type_is_an_error_for_that_member_only() {
+    let scratch = Scratch::new("preferences-interface-wrong-type");
+    let path = scratch.path().join("preferences.json");
+    for bad in [
+        "5",
+        "null",
+        "[]",
+        r#""pinned""#,
+        r#"{"pinned":"save"}"#,
+        r#"{"pinned":null}"#,
+        r#"{"pinned":["undo",1]}"#,
+        r#"{"pinned":{"undo":true}}"#,
+    ] {
+        let source = format!(
+            r#"{{"version":1,"preview_volume":{{"db":-9.0,"off":false}},"ui_locations":{{"top_bar":{bad},"piano_toolbar":{{"hidden":["notes_tool_erase"]}}}}}}"#
+        );
+        write_fixture(&path, source.as_bytes());
+        let (preferences, notices) = Preferences::load(&path);
+        assert!(notices.is_empty(), "{bad}");
+        assert!(preferences.top_bar_pins().is_err(), "{bad}");
+        assert_eq!(
+            preferences.notes_tools_hidden(),
+            Ok(ids(&["notes_tool_erase"]))
+        );
+        assert_eq!(
+            preferences.preview_volume,
+            PreviewVolumePreference::Db(-9.0)
+        );
+    }
+    for bad in [
+        "5",
+        "[]",
+        r#"{"hidden":"notes_tool_draw"}"#,
+        r#"{"hidden":[null]}"#,
+        r#"{"hidden":[["notes_tool_draw"]]}"#,
+    ] {
+        let source = format!(
+            r#"{{"version":1,"preview_volume":{{"db":-9.0,"off":false}},"ui_locations":{{"piano_toolbar":{bad},"top_bar":{{"pinned":[]}}}}}}"#
+        );
+        write_fixture(&path, source.as_bytes());
+        let (preferences, notices) = Preferences::load(&path);
+        assert!(notices.is_empty(), "{bad}");
+        assert!(preferences.notes_tools_hidden().is_err(), "{bad}");
+        assert_eq!(preferences.top_bar_pins(), Ok(Some(Vec::new())));
+        assert_eq!(
+            preferences.preview_volume,
+            PreviewVolumePreference::Db(-9.0)
+        );
+    }
+}
+
+#[test]
+fn an_empty_hidden_list_deletes_the_key_and_an_empty_pin_list_differs_from_a_missing_one() {
+    let scratch = Scratch::new("preferences-interface-empty");
+    let path = scratch.path().join("preferences.json");
+    let mut preferences = Preferences::default();
+    preferences.set_notes_tools_hidden(&ids(&["notes_tool_draw"]));
+    preferences.set_top_bar_pins(Some(&[]));
+    preferences.save(&path).unwrap();
+    assert_eq!(
+        locations_of(&path),
+        json!({"top_bar": {"pinned": []}, "piano_toolbar": {"hidden": ["notes_tool_draw"]}})
+    );
+    let (loaded, _) = Preferences::load(&path);
+    assert_eq!(loaded.top_bar_pins(), Ok(Some(Vec::new())));
+    assert_ne!(loaded.top_bar_pins(), Preferences::default().top_bar_pins());
+
+    preferences.set_notes_tools_hidden(&[]);
+    preferences.save(&path).unwrap();
+    assert_eq!(locations_of(&path), json!({"top_bar": {"pinned": []}}));
+    assert_eq!(preferences.notes_tools_hidden(), Ok(Vec::new()));
+
+    preferences.set_top_bar_pins(None);
+    preferences.save(&path).unwrap();
+    assert_eq!(locations_of(&path), json!({}));
+    assert_eq!(preferences.top_bar_pins(), Ok(None));
+    assert_eq!(Preferences::load(&path), (preferences, Vec::new()));
+}
+
+#[test]
+fn unknown_ids_and_unknown_keys_survive_edits_of_the_two_members() {
+    let scratch = Scratch::new("preferences-interface-unknown");
+    let path = scratch.path().join("preferences.json");
+    let source = r#"{"version":1,"ui_locations":{"top_bar":{"pinned":["save_project","future_command"],"layout":{"gap": 1.50}},"piano_toolbar":{"hidden":["notes_tool_future"],"order":[3, 2,1]},"future_panel":[null, 1e999]}}"#;
+    write_fixture(&path, source.as_bytes());
+    let (mut preferences, notices) = Preferences::load(&path);
+    assert!(notices.is_empty());
+    assert_eq!(
+        preferences.top_bar_pins(),
+        Ok(Some(ids(&["save_project", "future_command"])))
+    );
+    assert_eq!(
+        preferences.notes_tools_hidden(),
+        Ok(ids(&["notes_tool_future"]))
+    );
+
+    preferences.set_top_bar_pins(Some(&ids(&["future_command", "save_project"])));
+    preferences.set_notes_tools_hidden(&ids(&["notes_tool_future", "notes_tool_select"]));
+    preferences.save(&path).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    for kept in [
+        r#""layout":{"gap": 1.50}"#,
+        r#""order":[3, 2,1]"#,
+        r#""future_panel":[null, 1e999]"#,
+        r#""pinned":["future_command","save_project"]"#,
+        r#""hidden":["notes_tool_future","notes_tool_select"]"#,
+    ] {
+        assert!(after.contains(kept), "{kept} in {after}");
+    }
+
+    preferences.set_top_bar_pins(None);
+    preferences.set_notes_tools_hidden(&[]);
+    preferences.save(&path).unwrap();
+    let cleared = fs::read_to_string(&path).unwrap();
+    assert!(cleared.contains(r#""top_bar":{"layout":{"gap": 1.50}}"#));
+    assert!(cleared.contains(r#""piano_toolbar":{"order":[3, 2,1]}"#));
+    assert!(cleared.contains(r#""future_panel":[null, 1e999]"#));
+    assert!(!cleared.contains("pinned") && !cleared.contains("hidden"));
+    let (reloaded, _) = Preferences::load(&path);
+    assert_eq!(reloaded.top_bar_pins(), Ok(None));
+    assert_eq!(reloaded.notes_tools_hidden(), Ok(Vec::new()));
+}
+
+#[test]
+fn pins_are_deduplicated_on_read_keeping_the_first_occurrence() {
+    let scratch = Scratch::new("preferences-interface-dedupe");
+    let path = scratch.path().join("preferences.json");
+    let source = r#"{"version":1,"ui_locations":{"top_bar":{"pinned":["a","b","a","c","b","a"]}}}"#;
+    write_fixture(&path, source.as_bytes());
+    let (preferences, _) = Preferences::load(&path);
+    assert_eq!(preferences.top_bar_pins(), Ok(Some(ids(&["a", "b", "c"]))));
+}
+
+#[test]
+fn the_first_edit_replaces_a_member_of_the_wrong_type_and_leaves_the_other_alone() {
+    let scratch = Scratch::new("preferences-interface-replace");
+    let path = scratch.path().join("preferences.json");
+    let source = r#"{"version":1,"ui_locations":{"top_bar":5,"piano_toolbar":{"hidden":["notes_tool_draw"]}}}"#;
+    write_fixture(&path, source.as_bytes());
+    let (mut preferences, _) = Preferences::load(&path);
+    assert!(preferences.top_bar_pins().is_err());
+
+    preferences.set_top_bar_pins(Some(&ids(&["undo"])));
+    assert_eq!(preferences.top_bar_pins(), Ok(Some(ids(&["undo"]))));
+    preferences.save(&path).unwrap();
+    assert_eq!(
+        locations_of(&path),
+        json!({"top_bar": {"pinned": ["undo"]}, "piano_toolbar": {"hidden": ["notes_tool_draw"]}})
+    );
+
+    write_fixture(&path, source.as_bytes());
+    let (mut preferences, _) = Preferences::load(&path);
+    preferences.set_top_bar_pins(None);
+    assert_eq!(preferences.top_bar_pins(), Ok(None));
+    preferences.save(&path).unwrap();
+    assert_eq!(
+        locations_of(&path),
+        json!({"piano_toolbar": {"hidden": ["notes_tool_draw"]}})
+    );
+}
+
+#[test]
+fn ids_with_quotes_and_non_ascii_text_round_trip_and_the_size_limit_still_applies() {
+    let scratch = Scratch::new("preferences-interface-text");
+    let path = scratch.path().join("preferences.json");
+    let odd = ids(&["quote\"slash\\", "tab\tnew\nline", "caf\u{e9} \u{1f3b9}"]);
+    let mut preferences = Preferences::default();
+    preferences.set_top_bar_pins(Some(&odd));
+    preferences.save(&path).unwrap();
+    assert_eq!(Preferences::load(&path).0.top_bar_pins(), Ok(Some(odd)));
+
+    let before = fs::read(&path).unwrap();
+    let long: Vec<String> = (0..6_000)
+        .map(|index| format!("command_number_{index}"))
+        .collect();
+    preferences.set_notes_tools_hidden(&long);
+    assert_eq!(
+        preferences.save(&path).unwrap_err(),
+        "Could not save preferences. The file exceeds 64 KiB."
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+}
