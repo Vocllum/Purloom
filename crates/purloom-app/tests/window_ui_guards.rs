@@ -525,6 +525,11 @@ fn every_file_menu_row_that_opens_a_dialog_only_opens_it_when_chosen_with_enter(
             project: true,
         },
         DialogRow {
+            label: "Project Settings\u{2026}",
+            dialog: Dialog::ProjectSettings,
+            project: true,
+        },
+        DialogRow {
             label: "Quit",
             dialog: Dialog::Question,
             project: true,

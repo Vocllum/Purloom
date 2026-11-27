@@ -18,6 +18,7 @@ mod note_clips;
 mod notes;
 mod panel_grid;
 mod prefs;
+mod project_settings;
 mod record;
 mod state;
 mod view;
@@ -57,6 +58,7 @@ pub(crate) use command_bar::{opening_key_can_type, opening_pointer_event};
 use export::ExportDraft;
 use feedback::{Feedback, Report};
 use menus::{Command as Menu, Pick};
+use project_settings::ProjectSettingsDraft;
 
 use crate::editor::{AppAction, Applied, Editor, Keymap, ViewContext};
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation, Intent};
@@ -127,6 +129,7 @@ pub enum Dialog {
     Export,
     Report,
     Recording,
+    ProjectSettings,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +146,7 @@ enum Overlay {
     Report(Report),
     ReplacementReport { report: Report, scroll: Scroll },
     Recording,
+    ProjectSettings(Box<ProjectSettingsDraft>),
 }
 
 struct ContextMenu {
@@ -459,6 +463,7 @@ impl Workbench {
             Some(Overlay::Export(_)) => Dialog::Export,
             Some(Overlay::Report(_) | Overlay::ReplacementReport { .. }) => Dialog::Report,
             Some(Overlay::Recording) => Dialog::Recording,
+            Some(Overlay::ProjectSettings(_)) => Dialog::ProjectSettings,
         }
     }
 
@@ -1063,7 +1068,9 @@ impl Workbench {
             self.overlays.retain(|overlay| {
                 !matches!(
                     overlay,
-                    Overlay::Recording | Overlay::ReplacementReport { .. }
+                    Overlay::Recording
+                        | Overlay::ReplacementReport { .. }
+                        | Overlay::ProjectSettings(_)
                 )
             });
         }
@@ -1337,6 +1344,10 @@ impl Workbench {
         match action {
             AppAction::OpenCommandBar => {
                 self.open_command_bar();
+                return;
+            }
+            AppAction::ProjectSettings => {
+                self.begin_project_settings();
                 return;
             }
             AppAction::KeyboardShortcuts => {
@@ -2197,7 +2208,7 @@ impl Workbench {
         } else {
             self.drops(events);
         }
-        self.overlay_pass(ui, layout, width);
+        self.overlay_pass(ui, layout, width, modal);
         if !modal {
             self.route_keys(ui, events, width);
         }
@@ -2829,13 +2840,13 @@ impl Workbench {
         self.after(applied);
     }
 
-    fn overlay_pass(&mut self, ui: &mut Ui, layout: ShellLayout, width: f64) {
+    fn overlay_pass(&mut self, ui: &mut Ui, layout: ShellLayout, width: f64, reserved: bool) {
         self.context_pass(ui, width, layout);
         let page = layout.page;
         if let Some(question) = self.studio.question() {
             self.question_pass(ui, question);
         } else {
-            self.dialog_pass(ui);
+            self.dialog_pass(ui, reserved);
         }
         let open = self.dialog() != Dialog::None;
         if self.had_dialog && !open {
@@ -2927,7 +2938,7 @@ impl Workbench {
         self.answer(choice);
     }
 
-    fn dialog_pass(&mut self, ui: &mut Ui) {
+    fn dialog_pass(&mut self, ui: &mut Ui, reserved: bool) {
         let Some(overlay) = self.overlays.pop() else {
             return;
         };
@@ -2967,6 +2978,10 @@ impl Workbench {
                 self.export_action(action, draft);
             }
             Overlay::Recording => self.recording_prompt(ui),
+            Overlay::ProjectSettings(draft) if reserved => {
+                self.overlays.push(Overlay::ProjectSettings(draft));
+            }
+            Overlay::ProjectSettings(draft) => self.project_settings_pass(ui, draft),
             Overlay::ReplacementReport { report, mut scroll } => {
                 if ui.device_replacement_report(
                     DEVICE_REPORT,

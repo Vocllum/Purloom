@@ -31,7 +31,7 @@ const fn row(label: &'static str, command: Command, rule: bool) -> Row {
     }
 }
 
-const FILE: [Row; 7] = [
+const FILE: [Row; 8] = [
     row("New project\u{2026}", Command::App(A::NewProject), false),
     row("Open project\u{2026}", Command::App(A::OpenProject), true),
     row("Save", Command::App(A::SaveProject), true),
@@ -40,6 +40,11 @@ const FILE: [Row; 7] = [
     row(
         "Add Audio to Project Media\u{2026}",
         Command::AddProjectMedia,
+        true,
+    ),
+    row(
+        "Project Settings\u{2026}",
+        Command::App(A::ProjectSettings),
         true,
     ),
     row("Quit", Command::Quit, false),
@@ -161,6 +166,7 @@ impl Command {
     fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Tempo => &["bpm", "tempo", "speed"],
+            Self::App(A::ProjectSettings) => &["fade", "fades", "edge fade"],
             _ => &[],
         }
     }
@@ -294,6 +300,9 @@ impl Definition {
         }
         if self.command == Command::AddProjectMedia {
             return project_media_blocked(studio);
+        }
+        if self.command == Command::App(A::ProjectSettings) {
+            return studio.project_settings_blocked();
         }
         if self.scope == Scope::Project && !studio.is_open() {
             return Some("Open a project to use this command.");

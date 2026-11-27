@@ -13,7 +13,7 @@ fn chord(text: &str) -> Shortcut {
 
 #[test]
 fn each_command_id_is_unique_and_every_default_has_one() {
-    assert_eq!(SHORTCUT_COMMANDS.len(), 44);
+    assert_eq!(SHORTCUT_COMMANDS.len(), 45);
     for (index, &(command, id)) in SHORTCUT_COMMANDS.iter().enumerate() {
         assert!(!SHORTCUT_COMMANDS[..index]
             .iter()

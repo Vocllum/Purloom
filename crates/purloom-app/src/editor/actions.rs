@@ -38,6 +38,7 @@ pub enum AppAction {
     SaveProject,
     ImportAudio,
     ExportAudio,
+    ProjectSettings,
     PreviewVolumeUp,
     PreviewVolumeDown,
     ResetPreviewVolume,
@@ -189,6 +190,7 @@ impl Editor {
             | AppAction::SaveProject
             | AppAction::ImportAudio
             | AppAction::ExportAudio
+            | AppAction::ProjectSettings
             | AppAction::PreviewVolumeUp
             | AppAction::PreviewVolumeDown
             | AppAction::ResetPreviewVolume

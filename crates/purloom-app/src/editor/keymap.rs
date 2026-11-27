@@ -54,6 +54,7 @@ pub const SHORTCUT_COMMANDS: &[(A, &str)] = &[
     (A::SaveProject, "save_project"),
     (A::ImportAudio, "import_audio"),
     (A::ExportAudio, "export_audio"),
+    (A::ProjectSettings, "project_settings"),
     (A::PreviewVolumeUp, "preview_volume_up"),
     (A::PreviewVolumeDown, "preview_volume_down"),
     (A::ResetPreviewVolume, "preview_volume_reset"),
