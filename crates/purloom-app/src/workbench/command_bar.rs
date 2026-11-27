@@ -246,9 +246,15 @@ impl Workbench {
     }
 
     pub(crate) fn prepare_input_frame(&mut self, ui: &mut Ui, area: Rect) -> Option<bool> {
-        if self.dialog() != Dialog::None {
+        let dialog = self.dialog();
+        if dialog != Dialog::None {
             self.command_bar.invalidate();
         }
+        let modal = (dialog != Dialog::None).then(|| (dialog, self.overlays.len()));
+        if modal.is_some() && modal != self.shown_modal {
+            ui.cancel_capture();
+        }
+        self.shown_modal = modal;
         let reserved = self.command_bar.is_open();
         if reserved {
             if std::mem::take(&mut self.command_bar.entering) {

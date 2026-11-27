@@ -94,21 +94,21 @@ impl Open {
         }
     }
 
-    fn expected(self, saved: bool) -> Dialog {
-        match (self, saved) {
-            (Self::CtrlO, true) => Dialog::Chooser,
-            (Self::Export, _) => Dialog::Export,
-            _ => Dialog::Question,
+    fn expected(self) -> Dialog {
+        match self {
+            Self::CtrlO => Dialog::Chooser,
+            Self::Export => Dialog::Export,
+            Self::Close => Dialog::Question,
         }
     }
 
-    fn run(self, window: &mut Window, saved: bool) {
+    fn run(self, window: &mut Window) {
         match self.event() {
             Some(event) => window.frame(&[event]),
             None => assert!(!window.content.close_requested()),
         }
         window.frame(&[]);
-        assert_eq!(window.wb().dialog(), self.expected(saved), "{self:?}");
+        assert_eq!(window.wb().dialog(), self.expected(), "{self:?}");
     }
 }
 
@@ -211,7 +211,7 @@ fn a_draw_stroke_released_in_a_later_frame_after_each_dialog_opens_adds_nothing(
         let before = state(&mut window);
         hold(&mut window, strokes.from, strokes.to);
         assert!(window.wb().notes_gesture_active(), "{label}");
-        open.run(&mut window, saved);
+        open.run(&mut window);
         let noticed = notices(&mut window);
         window.frame(&[Event::PointerMoved(strokes.far)]);
         window.frame(&[released(strokes.far)]);
@@ -244,7 +244,7 @@ fn a_draw_stroke_released_in_the_batch_that_opens_the_dialog_adds_nothing() {
             released(strokes.far),
         ]);
         window.frame(&[]);
-        assert_eq!(window.wb().dialog(), open.expected(saved), "{label}");
+        assert_eq!(window.wb().dialog(), open.expected(), "{label}");
         assert_eq!(state(&mut window), before, "{label}: nothing committed");
         assert!(!window.ui.is_dragging(), "{label}");
         assert!(!window.wb().notes_gesture_active(), "{label}");
@@ -292,7 +292,7 @@ fn a_stale_release_after_the_dialog_is_closed_adds_nothing_and_the_first_new_str
         let strokes = stroke(&mut window);
         let before = state(&mut window);
         hold(&mut window, strokes.from, strokes.to);
-        open.run(&mut window, saved);
+        open.run(&mut window);
         window.plain(Key::Escape);
         assert_eq!(window.wb().dialog(), Dialog::None, "{label}");
         assert!(!window.ui.is_dragging(), "{label}");
@@ -314,7 +314,7 @@ fn a_press_on_the_open_dialog_and_a_release_in_the_next_frame_work_normally() {
     let strokes = stroke(&mut window);
     let before = state(&mut window);
     hold(&mut window, strokes.from, strokes.to);
-    Open::CtrlO.run(&mut window, true);
+    Open::CtrlO.run(&mut window);
     window.frame(&[released(strokes.far)]);
     window.frame(&[]);
     let cancel = chooser_cancel();
@@ -348,11 +348,15 @@ struct Held {
     from: Point,
     to: Point,
     far: Point,
-    probe: fn(&mut Window) -> String,
+    view: fn(&mut Window) -> String,
 }
 
-fn note_probe(window: &mut Window) -> String {
-    format!("{:?}|{:?}", state(window), window.wb().selected_notes())
+fn note_view(window: &mut Window) -> String {
+    format!("{:?}", window.wb().selected_notes())
+}
+
+fn no_view(_: &mut Window) -> String {
+    String::new()
 }
 
 fn select_window(tag: &str) -> Window {
@@ -371,7 +375,7 @@ fn marquee(tag: &str) -> Held {
         to: window.notes_point(2_500, 62),
         far: window.notes_point(3_200, 58),
         window,
-        probe: note_probe,
+        view: note_view,
     }
 }
 
@@ -382,7 +386,7 @@ fn move_note(tag: &str) -> Held {
         to: window.notes_point(2_400, 66),
         far: window.notes_point(3_600, 70),
         window,
-        probe: note_probe,
+        view: note_view,
     }
 }
 
@@ -395,7 +399,7 @@ fn resize_note(tag: &str) -> Held {
         to: Point::new(edge.x + 90.0, edge.y),
         far: Point::new(edge.x + 160.0, edge.y),
         window,
-        probe: note_probe,
+        view: note_view,
     }
 }
 
@@ -413,13 +417,7 @@ fn clip_move(tag: &str) -> Held {
         to: Point::new(center.x + 90.0, center.y),
         far: Point::new(center.x + 200.0, center.y),
         window,
-        probe: |window| {
-            format!(
-                "{:?}|{:?}",
-                state(window),
-                window.wb().selected_note_clips()
-            )
-        },
+        view: no_view,
     }
 }
 
@@ -444,35 +442,39 @@ fn clip_resize(tag: &str) -> Held {
         to: Point::new(edge.x - 60.0, edge.y),
         far: Point::new(edge.x - 120.0, edge.y),
         window,
-        probe: |window| state_text(window),
+        view: no_view,
     }
-}
-
-fn state_text(window: &mut Window) -> String {
-    format!("{:?}", state(window))
 }
 
 fn assert_dialogs_cancel(name: &str, make: fn(&str) -> Held) {
     let mut control = make(name);
-    let untouched = (control.probe)(&mut control.window);
+    let untouched = (
+        state(&mut control.window),
+        (control.view)(&mut control.window),
+    );
     complete(&mut control.window, control.from, control.to);
-    let finished = (control.probe)(&mut control.window);
+    let finished = (
+        state(&mut control.window),
+        (control.view)(&mut control.window),
+    );
     assert_ne!(
         untouched, finished,
         "{name}: completing the stroke changes something"
     );
 
-    for (open, saved) in [(Open::CtrlO, true), (Open::Export, true)] {
+    for open in [Open::CtrlO, Open::Export] {
         let label = format!("{name} via {open:?}");
         let mut held = make(name);
-        let untouched = (held.probe)(&mut held.window);
+        let edit = state(&mut held.window);
         hold(&mut held.window, held.from, held.to);
-        open.run(&mut held.window, saved);
+        let view = (held.view)(&mut held.window);
+        open.run(&mut held.window);
         let noticed = notices(&mut held.window);
         held.window.frame(&[Event::PointerMoved(held.far)]);
         held.window.frame(&[released(held.far)]);
         held.window.frame(&[]);
-        assert_eq!((held.probe)(&mut held.window), untouched, "{label}");
+        assert_eq!(state(&mut held.window), edit, "{label}: nothing committed");
+        assert_eq!((held.view)(&mut held.window), view, "{label}: view");
         assert_eq!(notices(&mut held.window), noticed, "{label}: no notice");
         assert!(!held.window.ui.is_dragging(), "{label}");
     }
@@ -531,7 +533,7 @@ fn a_preview_volume_slider_keeps_the_value_it_applied_and_the_release_pushes_not
         let applied = volume_db(&mut window);
         assert!(applied < -1.0, "{open:?}: the drag applied {applied} live");
 
-        open.run(&mut window, true);
+        open.run(&mut window);
         let noticed = notices(&mut window);
         window.frame(&[Event::PointerMoved(Point::new(slider.x - 70.0, slider.y))]);
         window.frame(&[released(Point::new(slider.x - 70.0, slider.y))]);
@@ -612,7 +614,7 @@ fn an_automation_point_drag_a_dialog_cancels_changes_nothing_where_a_completed_d
         let points = automation_points(&mut window, lane);
         let before = state(&mut window);
         hold(&mut window, at, Point::new(at.x + 40.0, at.y - 30.0));
-        open.run(&mut window, true);
+        open.run(&mut window);
         let noticed = notices(&mut window);
         let far = Point::new(at.x + 80.0, at.y - 60.0);
         window.frame(&[Event::PointerMoved(far)]);

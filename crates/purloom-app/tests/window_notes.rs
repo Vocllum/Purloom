@@ -1128,7 +1128,8 @@ fn a_tool_key_leaves_a_held_focus_keeping_slider_alone_while_the_piano_roll_has_
 }
 
 #[test]
-fn a_tool_key_after_a_closed_dialog_cancels_the_draw_drag_held_through_it() {
+fn a_dialog_cancels_the_draw_drag_held_through_it_and_a_tool_key_after_it_closes_only_changes_the_tool(
+) {
     let (mut window, _, clip) = phrase_window("dialog-closed-draw-drag");
     window.key(Key::S, primary());
     window.settle();
@@ -1142,12 +1143,12 @@ fn a_tool_key_after_a_closed_dialog_cancels_the_draw_drag_held_through_it() {
     assert!(window.wb().notes_gesture_active());
     window.key(Key::O, primary());
     assert_eq!(window.wb().dialog(), Dialog::Chooser);
-    assert!(window.ui.is_dragging());
+    assert!(!window.ui.is_dragging());
+    assert!(!window.wb().notes_gesture_active());
     window.plain(Key::Escape);
     assert_eq!(window.wb().dialog(), Dialog::None);
-    assert!(window.ui.is_dragging());
-    window.plain(Key::Digit1);
     assert!(!window.ui.is_dragging());
+    window.plain(Key::Digit1);
     assert!(!window.wb().notes_gesture_active());
     assert_tool(&mut window, NotesTool::Select);
     window.frame(&[Event::PointerReleased { at: to }]);
