@@ -1054,7 +1054,7 @@ fn opening_another_project_after_a_modal_ended_a_live_edit_leaves_the_step_with_
         assert!(!window.wb().studio().is_dirty(), "{choice:?}");
         assert!(!window.wb().studio().editor().busy(), "{choice:?}");
         let expected = match choice {
-            Choice::Save => format!("{applied}"),
+            Choice::Save => applied.clone(),
             _ => format!("{start:?}"),
         };
         assert_eq!(format!("{:?}", saved_gain(&window)), expected, "{choice:?}");
@@ -1093,8 +1093,8 @@ fn a_press_held_without_a_change_when_the_project_is_replaced_leaves_the_new_his
 
 #[test]
 fn a_previewing_drag_has_written_nothing_to_the_project_while_it_is_held() {
-    let makers: [(&str, fn(&str) -> Held); 5] = [
-        ("marquee", marquee),
+    let makers = [
+        ("marquee", marquee as fn(&str) -> Held),
         ("note-move", move_note),
         ("note-resize", resize_note),
         ("clip-move", clip_move),
