@@ -23,6 +23,9 @@ const FOOTER_HEIGHT: f32 = 20.0;
 const PIN_CELL: f32 = CONTROL_COMPACT;
 const PIN_HINT: &str = "Pin to Top Bar";
 const UNPIN_HINT: &str = "Unpin from Top Bar";
+const PIN_PLACEHOLDER: &str = "Pin commands to the top bar…";
+const RUN_FOOTER: &str = "↑↓ choose     Enter run     Tab ask     Esc close";
+const PIN_FOOTER: &str = "↑↓ choose     Enter pin or unpin     Esc close";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAvailability<'a> {
@@ -144,7 +147,8 @@ impl Ui {
 
         let body_height = match view {
             CommandBarView::Commands(list) => {
-                let rows = list.suggestions.len().min(MAX_SUGGESTIONS) + 1;
+                let ask = usize::from(list.mode == CommandListMode::Run);
+                let rows = list.suggestions.len().min(MAX_SUGGESTIONS) + ask;
                 rows as f32 * RESULT_HEIGHT + FOOTER_HEIGHT
             }
             CommandBarView::Ask(ask) => ask.body_height(),
@@ -162,7 +166,13 @@ impl Ui {
             self.ask_question(head, question);
             FieldResponse::default()
         } else {
-            self.command_query(head, &mut state.query)
+            let placeholder = match view {
+                CommandBarView::Commands(list) if list.mode == CommandListMode::Pin => {
+                    PIN_PLACEHOLDER
+                }
+                _ => SEARCH_PLACEHOLDER,
+            };
+            self.command_query(head, &mut state.query, placeholder)
         };
         let rows = match view {
             CommandBarView::Commands(list) => {
@@ -189,12 +199,17 @@ impl Ui {
         }
     }
 
-    fn command_query(&mut self, head: Rect, query: &mut TextField) -> FieldResponse {
+    fn command_query(
+        &mut self,
+        head: Rect,
+        query: &mut TextField,
+        placeholder: &str,
+    ) -> FieldResponse {
         let field = self.text_field(QUERY, inset(head, SPACE_3, SPACE_2), query);
         if query.edit.text().is_empty() && query.edit.preedit().is_none() {
             self.label(
                 inset(head, 2.0 * SPACE_3, 0.0),
-                SEARCH_PLACEHOLDER,
+                placeholder,
                 TEXT_13,
                 TEXT_MUTED,
                 Align::Start,
@@ -215,10 +230,17 @@ impl Ui {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
             let selection = CommandBarSelection::Suggestion(index);
             let selected = list.selected == Some(selection);
-            self.command_row(&mut rows, selection, row, *result, selected);
+            let result = match list.mode {
+                CommandListMode::Run => *result,
+                CommandListMode::Pin => CommandSuggestion {
+                    pin: Some(result.pin.unwrap_or(false)),
+                    ..*result
+                },
+            };
+            self.command_row(&mut rows, selection, row, result, selected);
             rest = next;
         }
-        if !query.is_empty() {
+        if list.mode == CommandListMode::Run && !query.is_empty() {
             let (row, next) = split_top(rest, RESULT_HEIGHT);
             let label = format!("Ask Assistant: \"{query}\"");
             let availability = list
@@ -239,13 +261,11 @@ impl Ui {
             self.command_row(&mut rows, selection, row, ask, selected);
             rest = next;
         }
-        self.label(
-            rest,
-            "↑↓ choose     Enter run     Tab ask     Esc close",
-            TEXT_11,
-            TEXT_MUTED,
-            Align::Center,
-        );
+        let footer = match list.mode {
+            CommandListMode::Run => RUN_FOOTER,
+            CommandListMode::Pin => PIN_FOOTER,
+        };
+        self.label(rest, footer, TEXT_11, TEXT_MUTED, Align::Center);
         rows
     }
 

@@ -1154,3 +1154,168 @@ fn a_pin_cell_pushes_the_row_content_left_and_the_hint_never_crowds_the_title() 
         "hint and whole title, title only, cut title all occur"
     );
 }
+
+fn mode_list<'a>(
+    suggestions: &'a [CommandSuggestion<'a>],
+    mode: CommandListMode,
+    selected: Option<CommandBarSelection>,
+) -> CommandBarView<'a> {
+    CommandBarView::Commands(CommandListView {
+        suggestions,
+        selected,
+        ask_unavailable: None,
+        mode,
+    })
+}
+
+fn panel_height(scene: &Scene) -> f32 {
+    let panels = solid(scene, SURFACE_RAISED);
+    assert_eq!(panels.len(), 1);
+    assert_eq!(
+        (panels[0].x, panels[0].y, panels[0].width),
+        (16.0, 106.0, 608.0)
+    );
+    panels[0].height
+}
+
+#[test]
+fn pin_mode_swaps_the_prompt_and_footer_and_drops_the_ask_row() {
+    let mut fonts = TextSystem::bundled();
+    let run_footer = "↑↓ choose     Enter run     Tab ask     Esc close";
+    let pin_footer = "↑↓ choose     Enter pin or unpin     Esc close";
+    let run_prompt = "Search, or ask Assistant…";
+    let pin_prompt = "Pin commands to the top bar…";
+    let rows = [
+        pinnable("Undo", false),
+        pinnable("Redo", true),
+        plain("Zoom to fit"),
+    ];
+    let has = |scene: &Scene, fonts: &mut TextSystem, text, style, ink| {
+        text_at(scene, fonts, text, style, ink, None).is_some()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    let mut state = CommandBarState::default();
+
+    let (_, run) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&rows, CommandListMode::Run, None),
+        &[],
+    );
+    assert!(has(&run, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&run, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&run), 52.0 + 4.0 * 32.0 + 20.0);
+
+    let pin_view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(0)),
+    );
+    let (_, pin) = draw_list(&mut rig, &mut state, pin_view, &[]);
+    assert!(has(&pin, &mut fonts, pin_prompt, TEXT_13, TEXT_MUTED));
+    assert!(!has(&pin, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&pin, &mut fonts, pin_footer, TEXT_11, TEXT_MUTED));
+    assert!(!has(&pin, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&pin), 52.0 + 3.0 * 32.0 + 20.0);
+
+    state.query = TextField::new("warm");
+    let (_, typed) = draw_list(&mut rig, &mut state, pin_view, &[]);
+    assert!(!has(&typed, &mut fonts, pin_prompt, TEXT_13, TEXT_MUTED));
+    for ink in [TEXT_PRIMARY, TEXT_DISABLED] {
+        assert!(!has(
+            &typed,
+            &mut fonts,
+            "Ask Assistant: \"warm\"",
+            TEXT_12,
+            ink
+        ));
+    }
+    assert!(!has(
+        &typed,
+        &mut fonts,
+        "Tab",
+        TEXT_10.medium(),
+        TEXT_SECONDARY
+    ));
+    assert_eq!(panel_height(&typed), 52.0 + 3.0 * 32.0 + 20.0);
+
+    let many: Vec<_> = ROW_LABELS
+        .iter()
+        .map(|label| pinnable(label, false))
+        .collect();
+    let (_, full) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&many, CommandListMode::Pin, None),
+        &[],
+    );
+    assert_eq!(panel_height(&full), 52.0 + 5.0 * 32.0 + 20.0);
+    let (_, six) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&many, CommandListMode::Run, None),
+        &[],
+    );
+    assert_eq!(panel_height(&six), 52.0 + 6.0 * 32.0 + 20.0);
+    let (_, none) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&[], CommandListMode::Pin, None),
+        &[],
+    );
+    assert_eq!(panel_height(&none), 52.0 + 20.0);
+
+    state.query = TextField::default();
+    let (_, back) = draw_list(
+        &mut rig,
+        &mut state,
+        mode_list(&rows, CommandListMode::Run, None),
+        &[],
+    );
+    assert!(has(&back, &mut fonts, run_prompt, TEXT_13, TEXT_MUTED));
+    assert!(has(&back, &mut fonts, run_footer, TEXT_11, TEXT_MUTED));
+    assert!(!has(&back, &mut fonts, pin_footer, TEXT_11, TEXT_MUTED));
+    assert_eq!(panel_height(&back), 52.0 + 4.0 * 32.0 + 20.0);
+}
+
+#[test]
+fn pin_mode_gives_every_row_a_pin_cell_and_no_ask_hit_region() {
+    let rows: Vec<_> = ROW_LABELS.iter().map(|label| plain(label)).collect();
+    let mut fonts = TextSystem::bundled();
+    let view = mode_list(
+        &rows,
+        CommandListMode::Pin,
+        Some(CommandBarSelection::Suggestion(2)),
+    );
+    let mut state = CommandBarState {
+        query: TextField::new("warm"),
+        ..CommandBarState::default()
+    };
+    let mut rig = Rig::sized(MIN_WINDOW);
+    draw_list(&mut rig, &mut state, view, &[]);
+    let (_, scene) = draw_list(&mut rig, &mut state, view, &[]);
+    assert_eq!(hint_row(&scene, &mut fonts, "Pin to Top Bar"), Some(2));
+    let marks = marks_in(&scene, pin_cell_at(2));
+    assert!(!marks.is_empty() && marks.iter().all(|&mark| mark == (false, TEXT_MUTED)));
+    for index in [0, 1, 3, 4] {
+        assert!(marks_in(&scene, pin_cell_at(index)).is_empty());
+    }
+
+    let (pin, _) = draw_list(&mut rig, &mut state, view, &tap(pin_cell_at(4).center()));
+    assert_eq!((pin.clicked, pin.pin_clicked), (None, Some(4)));
+    let (row, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(1).center()));
+    assert_eq!(
+        (row.clicked, row.pin_clicked),
+        (Some(CommandBarSelection::Suggestion(1)), None)
+    );
+    let (below, _) = draw_list(&mut rig, &mut state, view, &tap(row_at(5).center()));
+    assert_eq!(rows_report(below), (None, None, None));
+    assert!(!below.outside_pressed);
+    let (hover, _) = draw_list(
+        &mut rig,
+        &mut state,
+        view,
+        &[Event::PointerMoved(row_at(5).center())],
+    );
+    assert_eq!(hover.hovered, None);
+}
