@@ -496,9 +496,9 @@ fn draw_shift_inverts_snapping_with_either_snap_setting() {
     let at = window.notes_point(off_grid, 63);
     window.click(at);
     assert_eq!(note_with_key(&mut window, clip, 63).start, Tick(off_grid));
-    let at = window.notes_point(off_grid, 64);
+    let at = window.notes_point(off_grid, 65);
     window.click_with(at, shift);
-    assert_eq!(note_with_key(&mut window, clip, 64).start, Tick(snapped));
+    assert_eq!(note_with_key(&mut window, clip, 65).start, Tick(snapped));
 }
 
 #[test]
