@@ -39,6 +39,27 @@ const GLYPH_REACH: f32 = 1.0e6;
 const TOGGLE_MARGIN: f32 = 12.0;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
+const PIN_SOLID: [(f32, f32); 12] = [
+    (-3.0, -5.0),
+    (3.0, -5.0),
+    (3.0, -1.0),
+    (5.0, -1.0),
+    (5.0, 1.0),
+    (0.0, 1.0),
+    (0.0, 5.5),
+    (-1.0, 5.5),
+    (-1.0, 1.0),
+    (-5.0, 1.0),
+    (-5.0, -1.0),
+    (-3.0, -1.0),
+];
+const PIN_STROKES: [((f32, f32), (f32, f32), f32); 5] = [
+    ((-2.5, -4.5), (2.5, -4.5), 1.0),
+    ((-2.5, -3.5), (-2.5, -1.5), 1.0),
+    ((2.5, -3.5), (2.5, -1.5), 1.0),
+    ((-4.0, 0.0), (4.0, 0.0), 2.0),
+    ((-0.5, 1.5), (-0.5, 5.0), 1.0),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -137,6 +158,8 @@ pub enum Icon {
     Pointer,
     Pencil,
     Eraser,
+    Pin,
+    PinFilled,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -688,7 +711,7 @@ impl Ui {
         }
     }
 
-    fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
+    pub(crate) fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
         let side = square.width;
         let center = square.center();
         let width = ICON_STROKE.min(side);
@@ -757,6 +780,27 @@ impl Ui {
                 }
                 scene.push(stroke(center, width, (-q, 0.0), (q, reach / 4.0), ink));
             }
+            Icon::Pin => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                for (from, to, thickness) in PIN_STROKES {
+                    let (from, to) = (scaled(from, unit), scaled(to, unit));
+                    scene.push(stroke(center, thickness * unit, from, to, ink));
+                }
+            }
+            Icon::PinFilled => {
+                let unit = side / ICON_SIZE;
+                self.scene().push(Command::Polygon {
+                    points: PIN_SOLID
+                        .iter()
+                        .map(|&point| {
+                            let (x, y) = scaled(point, unit);
+                            Point::new(center.x + x, center.y + y)
+                        })
+                        .collect(),
+                    color: ink,
+                });
+            }
             Icon::Plus => {
                 let scene = self.scene();
                 scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));
@@ -816,6 +860,10 @@ impl Ui {
             self.ease(id, PRESS_CHANNEL, press_target, PRESS_SECONDS),
         )
     }
+}
+
+fn scaled(point: (f32, f32), unit: f32) -> (f32, f32) {
+    (point.0 * unit, point.1 * unit)
 }
 
 fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32), color: Color) -> Command {
