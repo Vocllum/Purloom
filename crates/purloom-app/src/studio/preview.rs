@@ -462,7 +462,7 @@ impl Reader {
                             ready(Input::Whole(load(&read)?));
                             Ok(())
                         }
-                        None => disk.load(&read, &cancelled, ready),
+                        None => disk.load(&read, cancelled, ready),
                     }))
                     .unwrap_or_else(|_| {
                         Err(format!(
