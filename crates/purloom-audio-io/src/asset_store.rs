@@ -438,6 +438,9 @@ impl<C: Fn() -> bool> VerifiedWav<C> {
         if !metadata.is_file() {
             return Err(AssetFailure::Unreadable("not a regular file".to_owned()));
         }
+        if cancelled() {
+            return Err(io_failure(&ErrorKind::ConnectionAborted.into()));
+        }
         let mut file = Cancellable {
             inner: File::open(path).map_err(|error| io_failure(&error))?,
             cancelled,
@@ -496,9 +499,89 @@ impl<C: Fn() -> bool> VerifiedWav<C> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::io::Cursor;
 
     use super::*;
+    use crate::{encode_wav, Dither, OutputFormat};
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "purloom-verified-wav-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn stored_wav() -> (Folder, Asset) {
+        let folder = Folder::new();
+        let bytes =
+            encode_wav(&[0.5; 480], 1, 48_000, OutputFormat::Float32, Dither::None).unwrap();
+        fs::write(folder.0.join("x.wav"), &bytes).unwrap();
+        let asset = Asset {
+            id: purloom_core::AssetId(1),
+            rel_path: "x.wav".to_owned(),
+            content_hash: blake3::hash(&bytes).to_hex().to_string(),
+            channels: 1,
+            sample_rate: 48_000,
+            frames: 480,
+        };
+        (folder, asset)
+    }
+
+    fn cancelled_failure() -> AssetFailure {
+        io_failure(&io::ErrorKind::ConnectionAborted.into())
+    }
+
+    #[cfg(unix)]
+    fn unreadable_wav() -> (Folder, Asset) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (folder, asset) = stored_wav();
+        fs::set_permissions(folder.0.join("x.wav"), fs::Permissions::from_mode(0o000)).unwrap();
+        (folder, asset)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_open_cancelled_before_the_file_is_opened_fails_as_cancelled() {
+        let (folder, asset) = unreadable_wav();
+        let opened = VerifiedWav::open(&folder.0, &asset, 48_000, || true);
+        assert_eq!(opened.err(), Some(cancelled_failure()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_cancellation_check_runs_before_the_file_is_opened() {
+        let (folder, asset) = unreadable_wav();
+        let checks = Cell::new(0);
+        let opened = VerifiedWav::open(&folder.0, &asset, 48_000, || {
+            checks.set(checks.get() + 1);
+            true
+        });
+        assert!(opened.is_err());
+        assert!(checks.get() >= 1, "{}", checks.get());
+    }
+
+    #[test]
+    fn an_open_that_is_never_cancelled_succeeds() {
+        let (folder, asset) = stored_wav();
+        let opened = VerifiedWav::open(&folder.0, &asset, 48_000, || false).unwrap();
+        assert_eq!(opened.total_frames(), 480);
+    }
 
     #[test]
     fn the_next_read_after_cancellation_leaves_the_rest_of_the_file_unread() {
