@@ -75,7 +75,7 @@ fn a_project_adds_the_arrangement_picture_with_every_track_colour() {
     assert_eq!((image.width(), image.height()), (1_440, 800));
     let byte = |value: f32| (value * 255.0).round() as u8;
     for track in open_workbench(sample.path()).unwrap().project().tracks() {
-        let color = palette()[(track.id.0 % 5) as usize];
+        let color = palette()[(track.id.0 % 8) as usize];
         let wanted = [byte(color.r), byte(color.g), byte(color.b), 255];
         assert!(has_pixel(&image, wanted), "{}", track.name);
     }
