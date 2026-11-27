@@ -1,10 +1,10 @@
 mod workbench_common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_app::studio::{Services, Studio};
 use purloom_app::{ViewContext, Workbench};
-use purloom_core::{save_to_string, Project};
+use purloom_core::{save_to_string, Project, TrackId};
 use purloom_gfx::{Color, Command, Rect};
 use purloom_ui::theme::{
     CLIP_FILL_MIX, SHELL_BASE, TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS,
@@ -172,13 +172,15 @@ fn the_inspector_names_the_eight_colours_in_the_theme_order() {
 
 #[test]
 fn the_arrangement_paints_each_header_and_clip_in_its_tracks_colour() {
-    let mut project = Project::new();
+    let mut project = tracks(10);
     let asset = new_asset(&mut project, "media/a.wav", 48_000, 48_000);
-    for index in 0..10 {
-        let track = project.add_track(format!("Track {index}")).unwrap();
+    let ids: Vec<TrackId> = project.tracks().iter().map(|track| track.id).collect();
+    for track in ids {
         new_clip(&mut project, track, asset, [0, 0, 6_000]);
     }
     let view = view_at(&project, &mut Doubles::new(), [0.0, 1.0, 1_208.0]);
+    let residues: BTreeSet<u64> = view.tracks.iter().map(|track| track.id % 8).collect();
+    assert_eq!(residues.len(), 8);
     let mut ui = Ui::new(TextSystem::bundled());
     ui.begin_frame(1_440, 800, 0.0, &[]);
     let area = Rect::new(0.0, 0.0, 1_440.0, 800.0);
