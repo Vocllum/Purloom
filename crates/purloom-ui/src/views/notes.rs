@@ -115,6 +115,7 @@ pub struct NotesView<'a> {
     pub color: Color,
     pub hint: Option<&'a str>,
     pub tools: NotesTools,
+    pub tool_keys: &'a [Option<&'a str>],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

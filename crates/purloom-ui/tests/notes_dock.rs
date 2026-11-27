@@ -23,6 +23,14 @@ fn notes(tool: NotesTool) -> DockBody<'static> {
 }
 
 fn notes_with(tool: NotesTool, shown: NotesToolSet) -> DockBody<'static> {
+    notes_keyed(tool, shown, &[])
+}
+
+fn notes_keyed(
+    tool: NotesTool,
+    shown: NotesToolSet,
+    tool_keys: &'static [Option<&'static str>],
+) -> DockBody<'static> {
     DockBody::Notes(NotesView {
         notes: &[],
         clip: (0, 3_840),
@@ -42,6 +50,7 @@ fn notes_with(tool: NotesTool, shown: NotesToolSet) -> DockBody<'static> {
             default_length: None,
             shown,
         },
+        tool_keys,
     })
 }
 
@@ -548,6 +557,79 @@ fn a_right_click_on_the_strip_blurs_a_focused_field_and_later_frames_still_get_i
             }))]
         );
     }
+}
+
+type Keys = &'static [Option<&'static str>];
+
+#[test]
+fn hovering_a_tool_titles_the_dock_with_its_name_and_key_and_leaving_restores_it() {
+    use NotesTool::{Draw, Erase, Select};
+    const ALL_KEYS: Keys = &[Some("1"), Some("2"), Some("3")];
+    const SOME_KEYS: Keys = &[None, Some("2"), None];
+    const SHORT_KEYS: Keys = &[Some("1")];
+    const LONG_KEYS: Keys = &[Some("Ctrl+Shift+Alt+Option+Super+Hyper+Meta")];
+    let drawn_alone = only(&[Draw]);
+    let cases: [(Keys, NotesTool, NotesToolSet, NotesTool, &str); 12] = [
+        (ALL_KEYS, Draw, NotesToolSet::ALL, Select, "Select (1)"),
+        (ALL_KEYS, Draw, NotesToolSet::ALL, Draw, "Draw (2)"),
+        (ALL_KEYS, Draw, NotesToolSet::ALL, Erase, "Erase (3)"),
+        (ALL_KEYS, Erase, drawn_alone, Draw, "Draw (2)"),
+        (ALL_KEYS, Erase, drawn_alone, Erase, "Erase (3)"),
+        (SOME_KEYS, Draw, NotesToolSet::ALL, Select, "Select"),
+        (SOME_KEYS, Draw, NotesToolSet::ALL, Draw, "Draw (2)"),
+        (SOME_KEYS, Draw, NotesToolSet::ALL, Erase, "Erase"),
+        (SHORT_KEYS, Draw, NotesToolSet::ALL, Draw, "Draw"),
+        (SHORT_KEYS, Draw, NotesToolSet::ALL, Select, "Select (1)"),
+        (&[], Draw, NotesToolSet::ALL, Draw, "Draw"),
+        (
+            LONG_KEYS,
+            Draw,
+            NotesToolSet::ALL,
+            Select,
+            "Select (Ctrl+Shift+Alt+Option+Super+Hyper+Meta)",
+        ),
+    ];
+    let mut labels = Rig::sized((368, 400));
+    let mut reference = |text: &str, width: f32, y: f32| {
+        let title = Rect::new(26.0, y, width, 24.0);
+        let (_, scene) = labels.frame(&[], |ui| {
+            ui.label(title, text, TEXT_13.medium(), TEXT_PRIMARY, Align::Start)
+        });
+        title_masks(&scene, title)
+    };
+    for (keys, current, shown, hovered, text) in cases {
+        let mut rig = Rig::sized((368, 400));
+        let mut state = ShellState::default();
+        let body = notes_keyed(current, shown, keys);
+        let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, body));
+        let y = output.layout.dock.y + 8.0;
+        let drawn = shown.with(current, true);
+        let count = drawn.count();
+        let place = NotesTool::ALL
+            .iter()
+            .filter(|tool| drawn.contains(**tool))
+            .position(|tool| *tool == hovered)
+            .expect("the hovered tool is drawn");
+        let at = Point::new(
+            304.0 - 28.0 * count as f32 + 28.0 * place as f32 + 12.0,
+            y + 12.0,
+        );
+        let width = 368.0 - 98.0 - 28.0 * count as f32;
+        let (_, scene) = rig.frame(&[Event::PointerMoved(at)], |ui| shell(ui, &mut state, body));
+        assert_eq!(
+            title_masks(&scene, Rect::new(26.0, y, width, 24.0)),
+            reference(text, width, y),
+            "{text}"
+        );
+        let (_, away) = rig.frame(&[Event::PointerLeft], |ui| shell(ui, &mut state, body));
+        assert_eq!(
+            title_masks(&away, Rect::new(26.0, y, width, 24.0)),
+            reference(TITLE, width, y),
+            "{text}"
+        );
+    }
+    let narrow = reference(cases[11].4, 186.0, 8.0);
+    assert!(narrow != reference(cases[11].4, 1_000.0, 8.0));
 }
 
 #[test]

@@ -27,6 +27,13 @@ fn tools_width(count: usize) -> f32 {
     CLOSE_SIDE * count as f32 + SPACE_1 * count.saturating_sub(1) as f32
 }
 
+fn tool_title(tool: NotesTool, keys: &[Option<&str>]) -> String {
+    match keys.get(tool as usize).copied().flatten() {
+        Some(key) => format!("{} ({key})", tool.name()),
+        None => tool.name().to_owned(),
+    }
+}
+
 struct ToolsHeader {
     hovered: Option<NotesTool>,
     strip: Rect,
@@ -165,10 +172,13 @@ impl Ui {
             color: view.color,
         });
         let (_, title) = split_left(rest, SWATCH.width + SPACE_2);
-        let hovered = tools.as_ref().and_then(|tools| tools.hovered);
+        let hovered = match (view.body, tools.as_ref().and_then(|tools| tools.hovered)) {
+            (DockBody::Notes(notes), Some(tool)) => Some(tool_title(tool, notes.tool_keys)),
+            _ => None,
+        };
         self.label(
             title,
-            hovered.map_or(view.title, |tool| tool.name()),
+            hovered.as_deref().unwrap_or(view.title),
             TEXT_13.medium(),
             TEXT_PRIMARY,
             Align::Start,

@@ -2383,6 +2383,7 @@ impl Workbench {
                     tools: self
                         .note_editor
                         .view_tools(self.studio.editor().snap.enabled),
+                    tool_keys: &[],
                 }),
                 height: DOCK_TALL,
                 expanded: full,

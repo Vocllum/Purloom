@@ -80,6 +80,7 @@ impl Notes {
                 default_length: None,
                 shown: NotesToolSet::ALL,
             },
+            tool_keys: &[],
         };
         let (output, scene) = frame(rig, events, open, |ui| {
             ui.notes_editor(NOTES_AREA, &view, state)

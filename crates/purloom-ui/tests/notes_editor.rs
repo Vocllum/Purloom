@@ -91,6 +91,7 @@ impl Editor {
             color: purloom_ui::theme::TRACK_INSTRUMENTS,
             hint: None,
             tools: *tools,
+            tool_keys: &[],
         };
         let (output, scene) = rig.frame(events, |ui| ui.notes_editor(AREA, &view, state));
         (output.actions, scene)

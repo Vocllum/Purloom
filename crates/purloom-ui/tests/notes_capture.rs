@@ -59,6 +59,7 @@ impl Editor {
                 default_length: None,
                 shown: NotesToolSet::ALL,
             },
+            tool_keys: &[],
         };
         let over = self.over();
         let state = &mut self.state;
