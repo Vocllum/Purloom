@@ -9,11 +9,12 @@ use crate::views::{
     DeviceAction, DevicesState, DevicesView, NoteAction, NotesOutput, NotesState, NotesTool,
     NotesTools, NotesView,
 };
-use crate::{Align, Icon, Ui, WidgetId};
+use crate::{Align, Button, Icon, Ui, WidgetId};
 
 const DOCK: WidgetId = WidgetId::new("shell.dock");
 const CLOSE: WidgetId = DOCK.child(1);
 const EXPAND: WidgetId = DOCK.child(2);
+const TOOLS_STRIP: WidgetId = DOCK.child(0);
 const SWATCH: Rect = Rect::new(0.0, 0.0, 6.0, 16.0);
 const CLOSE_SIDE: f32 = 24.0;
 const NOTES_TOOLS: [(NotesTool, Icon); NotesTool::ALL.len()] = [
@@ -195,6 +196,9 @@ impl Ui {
         let drawn = tools.shown.with(tools.tool, true);
         let mut rest = strip;
         let mut hovered = None;
+        let mut customize = self
+            .interact_button(TOOLS_STRIP, strip, Button::Secondary)
+            .clicked;
         for (index, (tool, icon)) in NOTES_TOOLS.into_iter().enumerate() {
             if !drawn.contains(tool) {
                 continue;
@@ -211,7 +215,13 @@ impl Ui {
             if response.clicked {
                 actions.push(DockAction::Notes(NoteAction::SetTool { tool }));
             }
+            customize |= self.interact_button(id, button, Button::Secondary).clicked;
             (_, rest) = split_left(after, SPACE_1);
+        }
+        if customize {
+            actions.push(DockAction::Notes(NoteAction::CustomizeTools {
+                anchor: strip,
+            }));
         }
         ToolsHeader { hovered, strip }
     }

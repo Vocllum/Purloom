@@ -13,7 +13,7 @@ use purloom_ui::views::{
     PagesView, ShellAction, ShellOutput, ShellParts, ShellState, ShellView, StartView, StatusView,
     StripView, TransportView, WaveLook,
 };
-use purloom_ui::{Align, Event, Icon, Modifiers, TextSystem, Ui, WidgetId};
+use purloom_ui::{Align, Button, Event, Icon, Modifiers, TextSystem, Ui, WidgetId};
 
 const AREA: Rect = Rect::new(0.0, 0.0, 368.0, 400.0);
 const TITLE: &str = "Notes - Synth";
@@ -399,6 +399,155 @@ fn a_tool_button_that_appears_this_frame_is_not_pressed_until_it_has_been_drawn(
             tool: NotesTool::Select
         }))]
     );
+}
+
+fn right_click(at: Point) -> [Event; 2] {
+    [
+        Event::ButtonPressed {
+            button: Button::Secondary,
+            at,
+            modifiers: Modifiers::default(),
+        },
+        Event::ButtonReleased {
+            button: Button::Secondary,
+            at,
+        },
+    ]
+}
+
+fn customize(anchor: Rect) -> ShellAction {
+    ShellAction::Dock(DockAction::Notes(NoteAction::CustomizeTools { anchor }))
+}
+
+#[test]
+fn a_right_click_on_the_strip_or_between_its_buttons_asks_to_customize_the_tools() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, notes(NotesTool::Draw)));
+    let y = output.layout.dock.y + 8.0;
+    let strip = strip_of(3, y);
+    assert_eq!(output.notes.expect("notes output").tools_strip, strip);
+    let middle = y + 12.0;
+    for x in [220.0, 232.0, 246.0, 260.0, 274.0, 288.0, 299.5] {
+        let at = Point::new(x, middle);
+        rig.frame(&[Event::PointerMoved(at)], |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        let (output, _) = rig.frame(&right_click(at), |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        assert_eq!(output.actions, [customize(strip)], "x = {x}");
+    }
+
+    let grid = output.layout.dock;
+    let away = [
+        Point::new(100.0, middle),
+        Point::new(216.0, middle),
+        Point::new(302.0, middle),
+        Point::new(260.0, y - 2.0),
+        Point::new(260.0, y + 26.0),
+        Point::new(grid.center().x, grid.bottom() - 40.0),
+    ];
+    for at in away {
+        rig.frame(&[Event::PointerMoved(at)], |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        let (output, _) = rig.frame(&right_click(at), |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        assert!(
+            output.actions.iter().all(|action| !matches!(
+                action,
+                ShellAction::Dock(DockAction::Notes(
+                    NoteAction::CustomizeTools { .. } | NoteAction::SetTool { .. }
+                ))
+            )),
+            "{at:?}"
+        );
+    }
+}
+
+#[test]
+fn a_left_click_between_the_strip_buttons_does_nothing() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, notes(NotesTool::Draw)));
+    let at = Point::new(246.0, output.layout.dock.y + 20.0);
+    let output = rig.click(at, |ui| shell(ui, &mut state, notes(NotesTool::Draw)));
+    assert!(output.actions.is_empty());
+}
+
+#[test]
+fn the_customize_anchor_is_the_strip_that_is_drawn() {
+    use NotesTool::{Draw, Erase};
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let shown = only(&[Draw]);
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, notes_with(Erase, shown)));
+    let y = output.layout.dock.y + 8.0;
+    let strip = strip_of(2, y);
+    assert_eq!(output.notes.expect("notes output").tools_strip, strip);
+    for (x, asks) in [(232.0, false), (262.0, true), (274.0, true), (288.0, true)] {
+        let at = Point::new(x, y + 12.0);
+        rig.frame(&[Event::PointerMoved(at)], |ui| {
+            shell(ui, &mut state, notes_with(Erase, shown))
+        });
+        let (output, _) = rig.frame(&right_click(at), |ui| {
+            shell(ui, &mut state, notes_with(Erase, shown))
+        });
+        let expected: Vec<ShellAction> = if asks { vec![customize(strip)] } else { vec![] };
+        assert_eq!(output.actions, expected, "x = {x}");
+    }
+}
+
+#[test]
+fn a_strip_that_appears_this_frame_is_not_right_clicked_until_it_has_been_drawn() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let hidden = notes_with(NotesTool::Erase, NotesToolSet::NONE);
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, hidden));
+    let y = output.layout.dock.y + 8.0;
+    let at = Point::new(232.0, y + 12.0);
+    let (first, _) = rig.frame(&right_click(at), |ui| {
+        shell(ui, &mut state, notes(NotesTool::Erase))
+    });
+    assert!(first.actions.is_empty());
+    let (second, _) = rig.frame(&right_click(at), |ui| {
+        shell(ui, &mut state, notes(NotesTool::Erase))
+    });
+    assert_eq!(second.actions, [customize(strip_of(3, y))]);
+}
+
+#[test]
+fn a_right_click_on_the_strip_blurs_a_focused_field_and_later_frames_still_get_input() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, notes(NotesTool::Draw)));
+    let y = output.layout.dock.y + 8.0;
+    let field = WidgetId::new("test.focused.field");
+    for x in [232.0, 246.0] {
+        let at = Point::new(x, y + 12.0);
+        rig.frame(&[Event::PointerMoved(at)], |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        assert!(!rig.ui.keeps_focus_at(at));
+        rig.ui.focus(field);
+        let (output, _) = rig.frame(&right_click(at), |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        assert_eq!(output.actions, [customize(strip_of(3, y))]);
+        assert_eq!(rig.ui.focused(), None);
+        let draw_button = Point::new(260.0, y + 12.0);
+        let clicked = rig.click(draw_button, |ui| {
+            shell(ui, &mut state, notes(NotesTool::Draw))
+        });
+        assert_eq!(
+            clicked.actions,
+            [ShellAction::Dock(DockAction::Notes(NoteAction::SetTool {
+                tool: NotesTool::Draw
+            }))]
+        );
+    }
 }
 
 #[test]

@@ -361,7 +361,7 @@ impl NoteEditor {
             NoteAction::Create { tick, key } => self.create(studio, env, whole(tick), key),
             NoteAction::Draw { phase, placement } => self.draw(studio, phase, placement),
             NoteAction::Erase { phase, note } => self.erase(studio, phase, note.map(NoteId)),
-            NoteAction::SetTool { .. } => Applied::default(),
+            NoteAction::SetTool { .. } | NoteAction::CustomizeTools { .. } => Applied::default(),
             NoteAction::Move {
                 note,
                 phase,

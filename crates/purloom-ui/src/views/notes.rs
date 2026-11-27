@@ -186,6 +186,9 @@ pub enum NoteAction {
     ScrollTimeline {
         left_ticks: f64,
     },
+    CustomizeTools {
+        anchor: Rect,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
