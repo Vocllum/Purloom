@@ -46,6 +46,7 @@ fn shell_view(body: DockBody<'_>) -> ShellView<'_> {
             menus: &[],
             project: "Song",
             dirty: false,
+            pins: &[],
         },
         page: PageView::Start(StartView {
             opening: None,

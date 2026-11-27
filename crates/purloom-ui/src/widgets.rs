@@ -137,6 +137,13 @@ pub enum Icon {
     Pointer,
     Pencil,
     Eraser,
+    More,
+    Pin,
+    PinFilled,
+    Save,
+    Import,
+    AddTrack,
+    ZoomFit,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -771,6 +778,94 @@ impl Ui {
                 scene.push(stroke(center, width, (-reach, -reach), (reach, reach), ink));
                 scene.push(stroke(center, width, (-reach, reach), (reach, -reach), ink));
             }
+            Icon::More => self.glyph_icon(center, "\u{2026}", ink),
+            Icon::Pin | Icon::PinFilled => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                let bars: &[[f32; 4]] = if icon == Icon::PinFilled {
+                    &[[-3.0, -6.0, 3.0, -1.0], [-5.0, -1.0, 5.0, 1.0]]
+                } else {
+                    &[
+                        [-3.0, -6.0, 3.0, -5.0],
+                        [-3.0, -2.0, 3.0, -1.0],
+                        [-3.0, -5.0, -2.0, -2.0],
+                        [2.0, -5.0, 3.0, -2.0],
+                        [-5.0, -1.0, 5.0, 1.0],
+                    ]
+                };
+                for &bar in bars {
+                    scene.push(block(center, unit, bar, ink));
+                }
+                scene.push(Command::Polygon {
+                    points: [(-1.5, 1.0), (1.5, 1.0), (0.0, 6.0)]
+                        .map(|(x, y)| Point::new(center.x + x * unit, center.y + y * unit))
+                        .to_vec(),
+                    color: ink,
+                });
+            }
+            Icon::Save => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                scene.push(Command::Outline {
+                    rect: Rect::new(
+                        center.x - 5.0 * unit,
+                        center.y - 5.0 * unit,
+                        10.0 * unit,
+                        10.0 * unit,
+                    ),
+                    radius: unit,
+                    width: unit,
+                    color: ink,
+                });
+                scene.push(block(center, unit, [-3.0, -5.0, 2.0, -2.0], ink));
+                scene.push(block(center, unit, [-3.0, 1.0, 3.0, 5.0], ink));
+            }
+            Icon::Import => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                for bar in [
+                    [-5.0, 1.0, -3.0, 6.0],
+                    [3.0, 1.0, 5.0, 6.0],
+                    [-5.0, 4.0, 5.0, 6.0],
+                    [-1.0, -6.0, 1.0, 0.0],
+                ] {
+                    scene.push(block(center, unit, bar, ink));
+                }
+                scene.push(Command::Polygon {
+                    points: [(-3.5, -1.0), (3.5, -1.0), (0.0, 3.5)]
+                        .map(|(x, y)| Point::new(center.x + x * unit, center.y + y * unit))
+                        .to_vec(),
+                    color: ink,
+                });
+            }
+            Icon::AddTrack => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                for bar in [
+                    [-6.0, -6.0, 6.0, -4.0],
+                    [-6.0, -3.0, 6.0, -1.0],
+                    [-1.0, 2.0, 5.0, 4.0],
+                    [1.0, 0.0, 3.0, 6.0],
+                ] {
+                    scene.push(block(center, unit, bar, ink));
+                }
+            }
+            Icon::ZoomFit => {
+                let unit = side / ICON_SIZE;
+                let scene = self.scene();
+                for bar in [
+                    [-6.0, -6.0, -2.0, -4.0],
+                    [-6.0, -6.0, -4.0, -2.0],
+                    [2.0, -6.0, 6.0, -4.0],
+                    [4.0, -6.0, 6.0, -2.0],
+                    [-6.0, 4.0, -2.0, 6.0],
+                    [-6.0, 2.0, -4.0, 6.0],
+                    [2.0, 4.0, 6.0, 6.0],
+                    [4.0, 2.0, 6.0, 6.0],
+                ] {
+                    scene.push(block(center, unit, bar, ink));
+                }
+            }
         }
     }
 
@@ -815,6 +910,19 @@ impl Ui {
             self.ease(id, HOVER_CHANNEL, hover_target, HOVER_SECONDS),
             self.ease(id, PRESS_CHANNEL, press_target, PRESS_SECONDS),
         )
+    }
+}
+
+fn block(center: Point, unit: f32, [left, top, right, bottom]: [f32; 4], color: Color) -> Command {
+    Command::Rect {
+        rect: Rect::new(
+            center.x + left * unit,
+            center.y + top * unit,
+            (right - left) * unit,
+            (bottom - top) * unit,
+        ),
+        radius: 0.0,
+        color,
     }
 }
 

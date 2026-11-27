@@ -126,6 +126,7 @@ impl Frame {
                 menus: &self.menus,
                 project: "Song",
                 dirty: true,
+                pins: &[],
             },
             page: if self.start {
                 PageView::Start(StartView {
@@ -370,6 +371,7 @@ fn a_narrow_transport_drops_its_optional_groups_from_the_right() {
                 menus: &frame.menus,
                 project: "Song",
                 dirty: false,
+                pins: &[],
             },
             page: PageView::Arrangement(&frame.arrangement),
             pages: None,
@@ -1069,6 +1071,7 @@ fn a_long_audio_message_gets_the_room_of_an_empty_status_line() {
                 menus: &frame.menus,
                 project: "Song",
                 dirty: false,
+                pins: &[],
             },
             page: PageView::Arrangement(&frame.arrangement),
             pages: None,

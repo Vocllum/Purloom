@@ -41,7 +41,7 @@ pub use inspector::{
 pub use pages::{DetailTab, PagesAction, PagesView};
 pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
-pub use strip::{MenuTitle, StripState, StripView};
+pub use strip::{pin_capacity, MenuTitle, PinAction, PinButton, PinGlyph, StripState, StripView};
 pub use transport::{RecordPhase, RecordView, TransportAction, TransportState, TransportView};
 
 const DOCK_SHARE: f32 = 0.6;
@@ -96,6 +96,7 @@ pub enum ShellAction {
     Mixer(MixerAction),
     Launcher(LauncherAction),
     Status(StatusAction),
+    Pin(PinAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -270,8 +271,9 @@ impl Ui {
             self.status_bar(layout.status, &view.status)
                 .map(ShellAction::Status),
         );
-        let chosen = self.menu_strip(layout.strip, &view.strip, &mut state.strip);
+        let (chosen, pins) = self.menu_strip(layout.strip, &view.strip, &mut state.strip);
         actions.extend(chosen.map(|(menu, item)| ShellAction::Menu { menu, item }));
+        actions.extend(pins.into_iter().map(ShellAction::Pin));
         ShellOutput {
             actions,
             arrangement: page_output,
