@@ -47,6 +47,11 @@ pub struct MenuResponse {
     pub dismissed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuOptions {
+    pub keep_open: bool,
+}
+
 struct Popup {
     rect: Rect,
     tops: Vec<f32>,
@@ -129,6 +134,17 @@ impl Ui {
         items: &[MenuItem],
         state: &mut MenuState,
     ) -> MenuResponse {
+        self.menu_with(id, items, state, MenuOptions::default())
+    }
+
+    /// Like `menu`; with `keep_open` a chosen row is reported but the menu stays open on it.
+    pub fn menu_with(
+        &mut self,
+        id: WidgetId,
+        items: &[MenuItem],
+        state: &mut MenuState,
+        options: MenuOptions,
+    ) -> MenuResponse {
         if !state.open {
             state.highlighted = None;
             if self.has_focus(id) {
@@ -205,10 +221,11 @@ impl Ui {
                 modal.escapes = modal.escapes.saturating_sub(1);
             }
         }
-        if response == MenuResponse::default() {
-            state.highlighted = highlighted;
+        let stays_open = !response.dismissed && (response.chosen.is_none() || options.keep_open);
+        if stays_open {
+            state.highlighted = response.chosen.or(highlighted);
             self.focus(id);
-            self.draw_popup(items, &popup, highlighted);
+            self.draw_popup(items, &popup, state.highlighted);
         } else {
             state.open = false;
             state.highlighted = None;

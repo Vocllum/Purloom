@@ -21,7 +21,7 @@ mod modal;
 mod scrollbar;
 mod toast;
 pub use controls::ButtonKind;
-pub use menu::{place_popup, MenuItem, MenuResponse, MenuState, MAX_MENU_ITEMS};
+pub use menu::{place_popup, MenuItem, MenuOptions, MenuResponse, MenuState, MAX_MENU_ITEMS};
 pub(crate) use modal::Dismissal;
 mod text_field;
 pub use scrollbar::{offset_at, thumb_span, wheel_offset, Axis, Scroll, SCROLL_LINE_PIXELS};

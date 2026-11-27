@@ -16,7 +16,8 @@ pub use text_edit::{Preedit, TextEdit};
 pub use ui::{CursorIcon, ImeRequest, Interaction, Ui};
 pub use widgets::{
     dial_angle, meter_fraction, offset_at, place_popup, thumb_span, wheel_offset, Align, Axis,
-    ButtonKind, Fader, FieldResponse, Icon, Knob, Material, MenuItem, MenuResponse, MenuState,
-    Response, Scroll, Slider, TextField, ToastKind, Toasts, FINE_WHEEL_STEP, KNOB_DRAG_PIXELS,
-    MAX_MENU_ITEMS, METER_CEILING_DB, METER_FLOOR_DB, SCROLL_LINE_PIXELS, WHEEL_STEP,
+    ButtonKind, Fader, FieldResponse, Icon, Knob, Material, MenuItem, MenuOptions, MenuResponse,
+    MenuState, Response, Scroll, Slider, TextField, ToastKind, Toasts, FINE_WHEEL_STEP,
+    KNOB_DRAG_PIXELS, MAX_MENU_ITEMS, METER_CEILING_DB, METER_FLOOR_DB, SCROLL_LINE_PIXELS,
+    WHEEL_STEP,
 };
