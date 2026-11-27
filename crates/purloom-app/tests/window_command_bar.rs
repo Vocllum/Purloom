@@ -8,14 +8,14 @@ mod window_rig;
 
 use std::fs;
 
-use ask_rig::{solid, tap, text_at};
+use ask_rig::{solid, tap, text_at, visible_masks};
 use playback_sim::sim::lock;
 use purloom_app::{AppAction, Dialog, Keymap, SHORTCUT_COMMANDS};
 use purloom_core::{ClipId, TrackId};
-use purloom_gfx::{Color, Point, Scene};
+use purloom_gfx::{Color, Command, Point, Scene};
 use purloom_ui::theme::{
-    MODAL_SCRIM, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    MODAL_SCRIM, SHELL_BASE, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{graph_geometry, DeviceAction, GraphAction};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers, TextStyle, TextSystem, WidgetId};
@@ -30,6 +30,7 @@ const GRAPH_ADD_MENU: WidgetId = WidgetId::new("graph").child(3);
 const GRAPH_ASSET_MENU: WidgetId = WidgetId::new("graph").child(7);
 const NO_SCOPE: &str = "Select a track, clip, range or device to ask about.";
 const NO_SERVICE: &str = "No assistant is set up yet.";
+const SUBPIXEL_PHASES: u32 = 2048;
 
 fn draw(window: &mut Window, events: &[Event]) -> Scene {
     window.now += 1.0 / 60.0;
@@ -47,8 +48,47 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
     }
 }
 
+fn text_at_any_subpixel(
+    scene: &Scene,
+    fonts: &mut TextSystem,
+    text: &str,
+    style: TextStyle,
+    color: Color,
+) -> Option<Point> {
+    let scale = scene.scale();
+    let layout = fonts.layout(text, style, None);
+    let actual = visible_masks(scene, color);
+    (0..SUBPIXEL_PHASES).find_map(|step| {
+        let phase = step as f32 / SUBPIXEL_PHASES as f32 / scale;
+        let mut expected = Scene::with_scale(scene.width(), scene.height(), scale, SHELL_BASE);
+        fonts.draw(&mut expected, &layout, Point::new(phase, 0.0), color);
+        let wanted: Vec<_> = expected
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Mask { x, y, mask, .. } => Some((*x, *y, mask.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let &(left, top, _) = wanted.first()?;
+        actual.windows(wanted.len()).find_map(|window| {
+            let (x, y, _, _) = window[0];
+            window
+                .iter()
+                .zip(&wanted)
+                .all(|(&(ax, ay, a, whole), &(bx, by, b))| {
+                    whole && (ax - x, ay - y, a) == (bx - left, by - top, b)
+                })
+                .then_some(Point::new(
+                    (x - left) as f32 / scale,
+                    (y - top) as f32 / scale,
+                ))
+        })
+    })
+}
+
 fn label(scene: &Scene, text: &str, style: TextStyle, color: Color) -> Point {
-    text_at(scene, &mut TextSystem::bundled(), text, style, color, None)
+    text_at_any_subpixel(scene, &mut TextSystem::bundled(), text, style, color)
         .unwrap_or_else(|| panic!("missing {text:?}"))
 }
 
@@ -639,13 +679,12 @@ fn the_ask_entries_show_the_same_privacy_panel_and_refuse_every_send_click() {
             label(&scene, name, TEXT_12, TEXT_PRIMARY);
         }
         for private in ["tone-44100.wav", asset.as_str(), "Private project"] {
-            assert!(text_at(
+            assert!(text_at_any_subpixel(
                 &scene,
                 &mut TextSystem::bundled(),
                 private,
                 TEXT_12,
-                TEXT_PRIMARY,
-                None
+                TEXT_PRIMARY
             )
             .is_none());
         }
