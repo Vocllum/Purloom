@@ -6,7 +6,8 @@ use purloom_core::{
 };
 use purloom_ui::timeline::{fit_scale, snap, GridMode, SnapSettings, Viewport, MAX_SCALE};
 use purloom_ui::views::{
-    ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotePlacement, NotesTool, NotesTools,
+    ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotePlacement, NotesTool,
+    NotesToolSet, NotesTools,
 };
 use purloom_ui::Modifiers;
 
@@ -182,6 +183,7 @@ impl NoteEditor {
             tool: self.tool,
             snap_enabled,
             default_length: self.default_length,
+            shown: NotesToolSet::ALL,
         }
     }
 

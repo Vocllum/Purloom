@@ -4,7 +4,8 @@ use chrome_rig::{at, Rig};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::timeline::{MeterEntry, Viewport};
 use purloom_ui::views::{
-    notes_layout, NoteAction, NotesState, NotesTool, NotesTools, NotesView, KEY_COUNT, KEY_ROW,
+    notes_layout, NoteAction, NotesState, NotesTool, NotesToolSet, NotesTools, NotesView,
+    KEY_COUNT, KEY_ROW,
 };
 use purloom_ui::{thumb_span, Button, Event, Modifiers, WidgetId};
 
@@ -56,6 +57,7 @@ impl Editor {
                 tool: NotesTool::Select,
                 snap_enabled: true,
                 default_length: None,
+                shown: NotesToolSet::ALL,
             },
         };
         let over = self.over();

@@ -58,7 +58,7 @@ pub use notes::{
     key_name, notes_layout, NoteAction, NoteLook, NotesLayout, NotesOutput, NotesState, NotesView,
     KEY_COUNT, KEY_ROW,
 };
-pub use notes::{NotePlacement, NotesTool, NotesTools};
+pub use notes::{NotePlacement, NotesTool, NotesToolSet, NotesTools};
 pub use shell::BrowserAsk;
 pub use shell::{
     browser_preview_rect, browser_volume_rect, dock_body, pin_capacity, preview_volume_db,

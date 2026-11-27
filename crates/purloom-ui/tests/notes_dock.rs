@@ -9,9 +9,9 @@ use purloom_ui::theme::{
 use purloom_ui::timeline::Viewport;
 use purloom_ui::views::{
     shell_layout_for, ArrangementState, AutomationView, DeviceMode, DevicesView, DockAction,
-    DockBody, DockView, NoteAction, NotesTool, NotesTools, NotesView, PageView, PagesView,
-    ShellAction, ShellOutput, ShellParts, ShellState, ShellView, StartView, StatusView, StripView,
-    TransportView, WaveLook,
+    DockBody, DockView, NoteAction, NotesTool, NotesToolSet, NotesTools, NotesView, PageView,
+    PagesView, ShellAction, ShellOutput, ShellParts, ShellState, ShellView, StartView, StatusView,
+    StripView, TransportView, WaveLook,
 };
 use purloom_ui::{Align, Event, Icon, Modifiers, TextSystem, Ui, WidgetId};
 
@@ -19,6 +19,10 @@ const AREA: Rect = Rect::new(0.0, 0.0, 368.0, 400.0);
 const TITLE: &str = "Notes - Synth";
 
 fn notes(tool: NotesTool) -> DockBody<'static> {
+    notes_with(tool, NotesToolSet::ALL)
+}
+
+fn notes_with(tool: NotesTool, shown: NotesToolSet) -> DockBody<'static> {
     DockBody::Notes(NotesView {
         notes: &[],
         clip: (0, 3_840),
@@ -36,11 +40,16 @@ fn notes(tool: NotesTool) -> DockBody<'static> {
             tool,
             snap_enabled: true,
             default_length: None,
+            shown,
         },
     })
 }
 
 fn shell_view(body: DockBody<'_>) -> ShellView<'_> {
+    shell_view_titled(TITLE, body)
+}
+
+fn shell_view_titled<'a>(title: &'a str, body: DockBody<'a>) -> ShellView<'a> {
     ShellView {
         strip: StripView {
             menus: &[],
@@ -57,7 +66,7 @@ fn shell_view(body: DockBody<'_>) -> ShellView<'_> {
         browser: None,
         transport: None,
         dock: Some(DockView {
-            title: TITLE,
+            title,
             color: TRACK_INSTRUMENTS,
             body,
             height: 220.0,
@@ -219,6 +228,177 @@ fn the_narrow_notes_dock_draws_and_switches_tools_and_uses_the_hovered_tool_as_i
         let output = rig.click(button.center(), |ui| shell(ui, &mut state, notes(active)));
         assert_eq!(output.actions, [ShellAction::Dock(action)]);
     }
+}
+
+const LONG_TITLE: &str = "Notes - A Very Long Instrument Track Name For The Dock Header";
+const TOOL_ICONS: [Icon; 3] = [Icon::Pointer, Icon::Pencil, Icon::Eraser];
+
+fn only(tools: &[NotesTool]) -> NotesToolSet {
+    tools
+        .iter()
+        .fold(NotesToolSet::NONE, |set, tool| set.with(*tool, true))
+}
+
+fn strip_of(count: usize, y: f32) -> Rect {
+    let width = 28.0 * count as f32 - 4.0;
+    Rect::new(300.0 - width, y, width, 24.0)
+}
+
+#[test]
+fn the_tool_set_records_tools_by_their_place_in_the_fixed_list() {
+    assert_eq!(
+        NotesTool::ALL,
+        [NotesTool::Select, NotesTool::Draw, NotesTool::Erase]
+    );
+    assert_eq!(
+        NotesTool::ALL.map(NotesTool::name),
+        ["Select", "Draw", "Erase"]
+    );
+    assert_eq!(
+        (NotesToolSet::NONE.count(), NotesToolSet::ALL.count()),
+        (0, 3)
+    );
+    for (index, tool) in NotesTool::ALL.into_iter().enumerate() {
+        assert_eq!(tool as usize, index);
+    }
+    for tool in NotesTool::ALL {
+        assert!(NotesToolSet::ALL.contains(tool));
+        assert!(!NotesToolSet::NONE.contains(tool));
+        let one = only(&[tool]);
+        assert_eq!(one.count(), 1);
+        assert!(one.contains(tool));
+        assert_eq!(one.with(tool, true), one);
+        assert_eq!(one.with(tool, false), NotesToolSet::NONE);
+    }
+    assert_eq!(only(&NotesTool::ALL), NotesToolSet::ALL);
+    let without_draw = NotesToolSet::ALL.with(NotesTool::Draw, false);
+    assert_eq!(without_draw.count(), 2);
+    assert!(!without_draw.contains(NotesTool::Draw));
+    assert!(without_draw.contains(NotesTool::Select) && without_draw.contains(NotesTool::Erase));
+}
+
+#[test]
+fn the_strip_draws_the_shown_tools_and_the_current_one_in_their_fixed_order() {
+    use NotesTool::{Draw, Erase, Select};
+    let cases = [
+        (Draw, NotesToolSet::ALL, vec![Select, Draw, Erase]),
+        (Select, only(&[Draw]), vec![Select, Draw]),
+        (Erase, NotesToolSet::NONE, vec![Erase]),
+        (Draw, only(&[Erase]), vec![Draw, Erase]),
+        (Draw, only(&[Select, Draw]), vec![Select, Draw]),
+        (Draw, only(&[Select, Erase]), vec![Select, Draw, Erase]),
+        (Select, only(&[Select]), vec![Select]),
+        (Erase, only(&[Select]), vec![Select, Erase]),
+    ];
+    let mut labels = Rig::sized((368, 400));
+    let mut icons = Rig::sized((368, 400));
+    let mut reference_title = |width: f32, y: f32| {
+        let title = Rect::new(26.0, y, width, 24.0);
+        let (_, scene) = labels.frame(&[], |ui| {
+            ui.label(
+                title,
+                LONG_TITLE,
+                TEXT_13.medium(),
+                TEXT_PRIMARY,
+                Align::Start,
+            )
+        });
+        title_masks(&scene, title)
+    };
+    let widths: Vec<_> = [1.0, 2.0, 3.0]
+        .map(|count| 368.0 - 98.0 - 28.0 * count)
+        .to_vec();
+    let cut: Vec<_> = widths
+        .iter()
+        .map(|width| reference_title(*width, 8.0))
+        .collect();
+    assert!(cut[0] != cut[1] && cut[1] != cut[2] && cut[0] != cut[2]);
+
+    for (current, shown, drawn) in cases {
+        let mut rig = Rig::sized((368, 400));
+        let mut state = ShellState::default();
+        let body = notes_with(current, shown);
+        let (output, scene) = rig.frame(&[], |ui| {
+            ui.shell(
+                AREA,
+                &shell_view_titled(LONG_TITLE, body),
+                &mut state,
+                &mut ArrangementState::default(),
+            )
+        });
+        let y = output.layout.dock.y + 8.0;
+        let count = drawn.len();
+        let first = 304.0 - 28.0 * count as f32;
+        let mut expected: Vec<Rect> = (0..count)
+            .map(|index| Rect::new(first + 28.0 * index as f32, y, 24.0, 24.0))
+            .collect();
+        let tools = expected.clone();
+        expected.extend([
+            Rect::new(304.0, y, 24.0, 24.0),
+            Rect::new(332.0, y, 24.0, 24.0),
+        ]);
+        let found = buttons(&scene, y);
+        assert_eq!(
+            found.iter().map(|(rect, _)| *rect).collect::<Vec<_>>(),
+            expected,
+            "{current:?} {drawn:?}"
+        );
+        let lit: Vec<_> = found[..count]
+            .iter()
+            .map(|(_, bottom)| bottom.b > bottom.r)
+            .collect();
+        assert_eq!(
+            lit,
+            drawn
+                .iter()
+                .map(|tool| *tool == current)
+                .collect::<Vec<_>>(),
+            "{current:?} {drawn:?}"
+        );
+        for (rect, tool) in tools.iter().zip(&drawn) {
+            let icon = TOOL_ICONS[NotesTool::ALL.iter().position(|t| t == tool).unwrap()];
+            let (_, reference) = icons.frame(&[], |ui| {
+                ui.icon_toggle(WidgetId::new("test.icon"), *rect, icon, *tool == current)
+            });
+            let paths = icon_paths(&scene, *rect);
+            assert!(!paths.is_empty());
+            assert_eq!(paths, icon_paths(&reference, *rect), "{tool:?}");
+        }
+        assert_eq!(
+            title_masks(&scene, Rect::new(26.0, y, widths[count - 1], 24.0)),
+            reference_title(widths[count - 1], y),
+            "{current:?} {drawn:?}"
+        );
+        let strip = output.notes.expect("the notes output").tools_strip;
+        assert_eq!(strip, strip_of(count, y), "{current:?} {drawn:?}");
+        assert_eq!(strip.x, tools[0].x);
+        assert_eq!(strip.right(), tools[count - 1].right());
+    }
+}
+
+#[test]
+fn a_tool_button_that_appears_this_frame_is_not_pressed_until_it_has_been_drawn() {
+    let mut rig = Rig::sized((368, 400));
+    let mut state = ShellState::default();
+    let hidden = notes_with(NotesTool::Erase, NotesToolSet::NONE);
+    let (output, _) = rig.frame(&[], |ui| shell(ui, &mut state, hidden));
+    let at = Point::new(232.0, output.layout.dock.y + 20.0);
+    let events = [
+        Event::PointerPressed {
+            at,
+            modifiers: Modifiers::default(),
+        },
+        Event::PointerReleased { at },
+    ];
+    let (first, _) = rig.frame(&events, |ui| shell(ui, &mut state, notes(NotesTool::Erase)));
+    assert!(first.actions.is_empty());
+    let (second, _) = rig.frame(&events, |ui| shell(ui, &mut state, notes(NotesTool::Erase)));
+    assert_eq!(
+        second.actions,
+        [ShellAction::Dock(DockAction::Notes(NoteAction::SetTool {
+            tool: NotesTool::Select
+        }))]
+    );
 }
 
 #[test]

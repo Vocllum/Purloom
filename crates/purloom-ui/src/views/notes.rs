@@ -55,11 +55,52 @@ pub enum NotesTool {
     Erase,
 }
 
+impl NotesTool {
+    pub const ALL: [NotesTool; 3] = [NotesTool::Select, NotesTool::Draw, NotesTool::Erase];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NotesTool::Select => "Select",
+            NotesTool::Draw => "Draw",
+            NotesTool::Erase => "Erase",
+        }
+    }
+
+    fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotesToolSet(u32);
+
+impl NotesToolSet {
+    pub const ALL: Self = Self((1 << NotesTool::ALL.len()) - 1);
+    pub const NONE: Self = Self(0);
+
+    pub fn contains(self, tool: NotesTool) -> bool {
+        self.0 & tool.bit() != 0
+    }
+
+    pub fn with(self, tool: NotesTool, shown: bool) -> Self {
+        if shown {
+            Self(self.0 | tool.bit())
+        } else {
+            Self(self.0 & !tool.bit())
+        }
+    }
+
+    pub fn count(self) -> usize {
+        self.0.count_ones() as usize
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotesTools {
     pub tool: NotesTool,
     pub snap_enabled: bool,
     pub default_length: Option<i64>,
+    pub shown: NotesToolSet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -271,6 +312,7 @@ pub struct NotesOutput {
     pub actions: Vec<NoteAction>,
     pub layout: NotesLayout,
     pub notes: Vec<(u64, Rect)>,
+    pub tools_strip: Rect,
 }
 
 pub fn notes_layout(rect: Rect) -> NotesLayout {
@@ -480,6 +522,7 @@ impl Ui {
             actions,
             layout,
             notes: listed,
+            tools_strip: Rect::new(0.0, 0.0, 0.0, 0.0),
         }
     }
 

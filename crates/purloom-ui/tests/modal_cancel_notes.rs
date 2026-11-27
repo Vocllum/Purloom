@@ -8,7 +8,7 @@ use purloom_ui::theme::{MARQUEE_FILL, TRACK_INSTRUMENTS};
 use purloom_ui::timeline::{MeterEntry, Viewport};
 use purloom_ui::views::{
     notes_layout, ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotesState, NotesTool,
-    NotesTools, NotesView, KEY_COUNT, KEY_ROW,
+    NotesToolSet, NotesTools, NotesView, KEY_COUNT, KEY_ROW,
 };
 use purloom_ui::{thumb_span, Event};
 
@@ -78,6 +78,7 @@ impl Notes {
                 tool: *tool,
                 snap_enabled: true,
                 default_length: None,
+                shown: NotesToolSet::ALL,
             },
         };
         let (output, scene) = frame(rig, events, open, |ui| {

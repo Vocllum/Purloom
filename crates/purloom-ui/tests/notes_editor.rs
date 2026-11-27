@@ -5,7 +5,7 @@ use purloom_gfx::{Command, Point, Rect, Scene};
 use purloom_ui::timeline::{snap, MeterEntry, SnapSettings, Viewport};
 use purloom_ui::views::{
     key_name, notes_layout, ClipEdge, ControlPhase, DragPhase, NoteAction, NoteLook, NotePlacement,
-    NotesLayout, NotesState, NotesTool, NotesTools, NotesView, KEY_ROW,
+    NotesLayout, NotesState, NotesTool, NotesToolSet, NotesTools, NotesView, KEY_ROW,
 };
 use purloom_ui::{Button, Event, Modifiers};
 
@@ -54,6 +54,7 @@ impl Editor {
                 tool: NotesTool::Select,
                 snap_enabled: true,
                 default_length: None,
+                shown: NotesToolSet::ALL,
             },
         };
         editor.state.scroll.offset = 56.0 * KEY_ROW;
