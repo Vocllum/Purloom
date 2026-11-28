@@ -137,6 +137,8 @@ pub const TOAST_MIN_WIDTH: f32 = 24.0;
 pub const TOAST_MAX_WIDTH: f32 = 420.0;
 pub const TOAST_EDGE: f32 = 2.0;
 pub const TOAST_BOTTOM_CLEARANCE: f32 = SPACE_4 + CONTROL_COMPACT;
+pub const TOAST_MAX_LINES: usize = 3;
+pub const TOAST_MAX_TOTAL_LINES: usize = 5;
 
 pub const MENU_STRIP_HEIGHT: f32 = 30.0;
 pub const TRANSPORT_HEIGHT: f32 = 52.0;

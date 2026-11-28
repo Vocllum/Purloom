@@ -3,15 +3,16 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use super::{one_line, reach, window_rect};
 use crate::theme::{
     ACCENT_RECORD, BORDER_STRONG, RADIUS_CONTROL, SPACE_2, SPACE_3, SPACE_4, SURFACE_RAISED,
-    TEXT_13, TEXT_PRIMARY, TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT, TOAST_MAX_WIDTH,
-    TOAST_MIN_WIDTH,
+    TEXT_13, TEXT_PRIMARY, TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT, TOAST_MAX_LINES,
+    TOAST_MAX_TOTAL_LINES, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
 };
-use crate::{Ui, WidgetId};
+use crate::{TextLayout, Ui, WidgetId};
 
 const TOAST: WidgetId = WidgetId::new("purloom.toast");
 const MAX_TOASTS: usize = 3;
 const INFO_SECONDS: f64 = 4.0;
 const ERROR_SECONDS: f64 = 8.0;
+const LINE_SECONDS: f64 = 2.0;
 const FADE_SECONDS: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +60,24 @@ impl Toasts {
     }
 }
 
-fn lifetime(kind: ToastKind) -> f64 {
-    match kind {
+fn lifetime(kind: ToastKind, lines: usize) -> f64 {
+    let base = match kind {
         ToastKind::Info => INFO_SECONDS,
         ToastKind::Error => ERROR_SECONDS,
-    }
+    };
+    base + LINE_SECONDS * lines.saturating_sub(1) as f64
+}
+
+fn rows(layout: &TextLayout) -> usize {
+    layout.line_count().max(1)
+}
+
+fn lines_in(shown: &[(Toast, TextLayout)]) -> usize {
+    shown.iter().map(|(_, layout)| rows(layout)).sum()
 }
 
 impl Ui {
-    /// Draws the toasts at the bottom right in an overlay above what was drawn before it and drops the expired and the clicked ones.
+    /// Draws the toasts at the bottom right in an overlay above what was drawn before it and drops the expired, the clicked and the over-budget ones.
     pub fn toasts(&mut self, toasts: &mut Toasts) {
         let right = window_rect(self).right();
         self.toasts_to(toasts, right);
@@ -84,10 +94,6 @@ impl Ui {
                 }
             }
         }
-        let age = |toast: &Toast| if ticking { now - toast.born } else { 0.0 };
-        toasts
-            .items
-            .retain(|toast| age(toast) < lifetime(toast.kind));
         if toasts.items.is_empty() {
             return;
         }
@@ -97,30 +103,40 @@ impl Ui {
         } else {
             window.right()
         };
-        let layouts: Vec<_> = toasts
-            .items
-            .iter()
-            .map(|toast| {
-                self.text()
-                    .truncated(&toast.text, TEXT_13, TOAST_MAX_WIDTH - 2.0 * SPACE_3)
-            })
-            .collect();
+        let max_width = (right - SPACE_4 - window.x).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
+        let wrap = (max_width - 2.0 * SPACE_3).max(1.0);
+        let age = |toast: &Toast| if ticking { now - toast.born } else { 0.0 };
+        let mut shown: Vec<(Toast, TextLayout)> = Vec::new();
+        for toast in std::mem::take(&mut toasts.items) {
+            let layout = self
+                .text()
+                .clamped(&toast.text, TEXT_13, wrap, TOAST_MAX_LINES);
+            if age(&toast) < lifetime(toast.kind, rows(&layout)) {
+                shown.push((toast, layout));
+            }
+        }
+        while shown.len() > 1 && lines_in(&shown) > TOAST_MAX_TOTAL_LINES {
+            let oldest_info = shown
+                .iter()
+                .position(|(toast, _)| toast.kind == ToastKind::Info);
+            shown.remove(oldest_info.unwrap_or(0));
+        }
+        if shown.is_empty() {
+            return;
+        }
         self.begin_overlay();
         let mut clicked = Vec::new();
         let mut bottom = window.bottom() - TOAST_BOTTOM_CLEARANCE;
-        for (toast, layout) in toasts.items.iter().zip(&layouts).rev() {
-            let width = (layout.width() + 2.0 * SPACE_3).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
-            let rect = Rect::new(
-                right - SPACE_4 - width,
-                bottom - TOAST_HEIGHT,
-                width,
-                TOAST_HEIGHT,
-            );
+        for (toast, layout) in shown.iter().rev() {
+            let lines = rows(layout);
+            let height = TOAST_HEIGHT + TEXT_13.line_height * (lines - 1) as f32;
+            let width = (layout.width() + 2.0 * SPACE_3).clamp(TOAST_MIN_WIDTH, max_width);
+            let rect = Rect::new(right - SPACE_4 - width, bottom - height, width, height);
             bottom = rect.y - SPACE_2;
             if self.interact(TOAST.child(toast.serial), rect).clicked {
                 clicked.push(toast.serial);
             }
-            let remaining = lifetime(toast.kind) - age(toast);
+            let remaining = lifetime(toast.kind, lines) - age(toast);
             let alpha = (remaining / FADE_SECONDS).clamp(0.0, 1.0) as f32;
             let fade = |color: Color| color.with_alpha(color.a * alpha);
             let (scene, system) = self.parts();
@@ -147,8 +163,10 @@ impl Ui {
             system.draw(scene, layout, origin, fade(TEXT_PRIMARY));
         }
         self.end_overlay();
-        toasts
-            .items
-            .retain(|toast| !clicked.contains(&toast.serial));
+        toasts.items = shown
+            .into_iter()
+            .map(|(toast, _)| toast)
+            .filter(|toast| !clicked.contains(&toast.serial))
+            .collect();
     }
 }
