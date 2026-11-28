@@ -33,7 +33,8 @@ use purloom_ui::timeline::GridMode;
 use purloom_ui::{Button, Event, ImeEvent, Key, Modifiers, TextSystem, WidgetId};
 use studio_e2e_support::device::Devices;
 use window_rig::{primary, Window, SIZE, WATCHDOG};
-use winit::event::WindowEvent;
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceId, ElementState, Ime, MouseButton, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey, SmolStr};
 
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
@@ -1072,7 +1073,7 @@ fn a_drop_beyond_the_chunk_budget_behind_the_enter_is_reported_as_a_lost_file() 
 }
 
 #[test]
-fn drops_lost_from_the_frame_and_from_the_backlog_are_reported_once_and_only_when_not_empty() {
+fn drops_lost_from_the_frame_and_the_backlog_show_one_visible_prompt_only_when_not_empty() {
     for (in_frame, in_backlog) in [(true, true), (true, false), (false, true), (false, false)] {
         let label = format!("drop in the frame: {in_frame}, in the backlog: {in_backlog}");
         let mut window = clean_project_window("new-enter-two-drops");
@@ -1092,13 +1093,25 @@ fn drops_lost_from_the_frame_and_from_the_backlog_are_reported_once_and_only_whe
         assert_eq!(
             crossing.frame.note.as_deref() == Some(DROPPED_FILE_NOTE),
             in_frame || in_backlog,
-            "{label}"
+            "one visible prompt, and only for a non-empty drop ({label})"
         );
-        assert_eq!(window.wb().toast_count(), 0, "{label}");
+        assert_eq!(
+            window.wb().toast_count(),
+            0,
+            "no second visible prompt ({label})"
+        );
         window.wait(30.0);
-        assert_eq!(window.wb().status_message(), None, "{label}");
+        assert_eq!(
+            window.wb().status_message(),
+            None,
+            "the visible prompt did not expire ({label})"
+        );
         window.frame(&[]);
-        assert_eq!(window.wb().status_message(), None, "{label}");
+        assert_eq!(
+            window.wb().status_message(),
+            None,
+            "the visible prompt returned ({label})"
+        );
     }
 }
 
@@ -1558,4 +1571,211 @@ fn an_empty_drop_behind_the_enter_that_creates_a_project_is_not_reported_as_a_lo
     assert_ne!(crossing.frame.note.as_deref(), Some(DROPPED_FILE_NOTE));
     assert_eq!(crossing.frame.importing, 0);
     assert_eq!(crossing.settled.media, (0, 0, 0, false));
+}
+
+const DEVICE: DeviceId = DeviceId::dummy();
+
+fn key_up(key: Key) -> Event {
+    Event::Key {
+        key,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    }
+}
+
+fn native_mouse(state: ElementState) -> Native {
+    Native::Window(WindowEvent::MouseInput {
+        device_id: DEVICE,
+        state,
+        button: MouseButton::Left,
+    })
+}
+
+fn native_click(at: Point) -> [Native; 3] {
+    [
+        Native::Window(WindowEvent::CursorMoved {
+            device_id: DEVICE,
+            position: PhysicalPosition::new(f64::from(at.x), f64::from(at.y)),
+        }),
+        native_mouse(ElementState::Pressed),
+        native_mouse(ElementState::Released),
+    ]
+}
+
+fn native_composition(text: &str) -> [Native; 3] {
+    [
+        Native::Window(WindowEvent::Ime(Ime::Enabled)),
+        Native::Window(WindowEvent::Ime(Ime::Preedit(
+            text.to_owned(),
+            Some((0, text.len())),
+        ))),
+        Native::Window(WindowEvent::Ime(Ime::Commit(text.to_owned()))),
+    ]
+}
+
+fn bytes_under(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn collect(base: &Path, dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                collect(base, &path, found);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.push((path.strip_prefix(base).unwrap().to_owned(), bytes));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(root, root, &mut found);
+    found
+}
+
+fn window_asking_before_new_project(tag: &str) -> Window {
+    let mut window = dirty_project_window(tag);
+    ask_before_new_project(&mut window, "B");
+    window
+}
+
+#[test]
+fn discard_answer_isolates_mixed_native_input_and_preserves_both_project_files() {
+    let mut reference = window_asking_before_new_project("discard-mixed-reference");
+    reference.frame(&from_window(letter_key("d", KeyCode::KeyD)));
+    reference.settle();
+    let untouched = observe(&mut reference);
+    let untouched_snap = snap_enabled(&mut reference);
+    let untouched_files = bytes_under(reference.wb().folder());
+    assert_eq!(untouched.folder, "B");
+    assert_eq!(untouched.media, (0, 0, 0, false));
+    assert!(!untouched_files.is_empty());
+
+    let mut window = window_asking_before_new_project("discard-mixed");
+    let wav = wav_in(&window, "old.wav", 42);
+    let snap = snap_center(&mut window);
+    let asking = observe(&mut window);
+    let folder_a = window.wb().folder().to_path_buf();
+    let folder_b = window.temp.join("B");
+    let original_a = bytes_under(&folder_a);
+    assert_eq!(asking.folder, "A");
+    assert_eq!(asking.dialog, Dialog::Question);
+
+    let mut batch = from_window(
+        letter_key("d", KeyCode::KeyD)
+            .into_iter()
+            .chain([dropped(&wav)])
+            .chain(slash_key())
+            .chain(native_click(snap)),
+    );
+    batch.push(key_down(Key::K, primary()));
+    batch.extend(from_window(native_composition("old")));
+    let carries = |wanted: fn(&Event) -> bool| batch.iter().any(wanted);
+    assert!(carries(|event| {
+        matches!(event, Event::FilesDropped(paths) if !paths.is_empty())
+    }));
+    assert!(carries(|event| {
+        matches!(
+            event,
+            Event::Key {
+                key: Key::Slash,
+                pressed: true,
+                ..
+            }
+        )
+    }));
+    assert!(carries(|event| {
+        matches!(event, Event::PointerReleased { .. })
+    }));
+    assert!(carries(|event| {
+        matches!(event, Event::Ime(ImeEvent::Preedit { text, .. }) if text == "old")
+    }));
+
+    window.frame(&batch);
+    let frame = observe(&mut window);
+    assert_ne!(
+        frame.generation, asking.generation,
+        "the Don't save answer did not replace the project inside the frame"
+    );
+    assert_eq!(window.wb().folder(), folder_b);
+    assert_eq!(frame.importing, 0, "{CROSSED}");
+    assert_eq!(
+        frame.note.as_deref(),
+        Some(DROPPED_FILE_NOTE),
+        "the lost drop was not reported"
+    );
+    assert_eq!(frame.grid, GridMode::DEFAULT, "{CROSSED}");
+    assert_eq!(snap_enabled(&mut window), untouched_snap, "{CROSSED}");
+    assert_ne!(window.ui.focused(), Some(QUERY), "{CROSSED}");
+    assert!(
+        !window.ui.events().iter().any(|event| {
+            matches!(event, Event::Ime(ImeEvent::Preedit { text, .. }) | Event::Text(text) if text == "old")
+        }),
+        "{CROSSED}"
+    );
+    assert_eq!(bytes_under(&folder_b), untouched_files, "{CROSSED}");
+
+    window.settle();
+    let settled = observe(&mut window);
+    assert_eq!(settled.media, (0, 0, 0, false), "{CROSSED}");
+    assert_eq!(settled.redo, 0, "{CROSSED}");
+    assert_eq!(window.wb().project(), reference.wb().project(), "{CROSSED}");
+    assert!(!folder_b.join(MEDIA_DIR).exists(), "{CROSSED}");
+    assert_eq!(bytes_under(&folder_b), untouched_files, "{CROSSED}");
+    assert_eq!(bytes_under(&folder_a), original_a);
+    fresh_drop_imports(&mut window, &wav);
+}
+
+#[test]
+fn old_release_and_empty_preedit_keep_order_without_editing_the_new_project() {
+    for secondary in [false, true] {
+        let mut window = clean_project_window("ordered-cleanup");
+        let folder_b = window.temp.join("B");
+        let at = snap_center(&mut window);
+        let untouched_snap = snap_enabled(&mut window);
+        name_new_project(&mut window, "B");
+
+        let release = if secondary {
+            Event::ButtonReleased {
+                button: Button::Secondary,
+                at,
+            }
+        } else {
+            Event::PointerReleased { at }
+        };
+        let cleanup = [
+            Event::PointerMoved(at),
+            key_up(Key::Slash),
+            preedit(""),
+            release,
+        ];
+        let mut batch = vec![
+            key_down(Key::Enter, Modifiers::default()),
+            press(at),
+            preedit("old"),
+        ];
+        batch.extend(cleanup.iter().cloned());
+        window.frame(&batch);
+
+        assert_eq!(
+            window.wb().folder(),
+            folder_b,
+            "the Enter did not create the new project (secondary release: {secondary})"
+        );
+        assert_eq!(
+            window.ui.events(),
+            cleanup,
+            "the cleanup did not arrive whole and in order (secondary release: {secondary})"
+        );
+        assert_eq!(
+            snap_enabled(&mut window),
+            untouched_snap,
+            "{CROSSED} (secondary release: {secondary})"
+        );
+        assert_eq!(window.wb().history().undo_len(), 0, "{CROSSED}");
+        assert_eq!(window.wb().history().redo_len(), 0, "{CROSSED}");
+        assert!(!window.wb().studio().is_dirty(), "{CROSSED}");
+    }
 }
