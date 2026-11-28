@@ -248,3 +248,27 @@ fn a_cached_layout_draws_what_a_fresh_one_draws_and_truncation_runs_on_the_cache
     assert_eq!(shape(&first), shape(&second));
     assert_eq!(shape(&first), shape(&plain));
 }
+
+#[test]
+fn clamped_runs_on_the_layout_cache() {
+    let text = "Could not save the project because the disk is full, so nothing was written. Free some space or choose another folder and try Save As again.";
+    let ink = |system: &mut TextSystem, layout: &TextLayout| {
+        let mut scene = Scene::new(300, 80, Color::rgb(0, 0, 0));
+        let at = Point::new(3.0, 3.0);
+        system.draw(&mut scene, layout, at, Color::rgb(255, 255, 255));
+        scene.commands().to_vec()
+    };
+    let mut cached = TextSystem::bundled();
+    cached.begin_frame();
+    let first = cached.clamped(text, TEXT_13, 120.0, 3);
+    let shaped = cached.stats().shaped;
+    let second = cached.clamped(text, TEXT_13, 120.0, 3);
+    assert_eq!(cached.stats().shaped, shaped);
+    let mut fresh = TextSystem::bundled();
+    let plain = fresh.clamped(text, TEXT_13, 120.0, 3);
+    assert_eq!(shape(&first), shape(&second));
+    assert_eq!(shape(&first), shape(&plain));
+    assert_eq!(ink(&mut cached, &second), ink(&mut fresh, &plain));
+    let whole = cached.layout(text, TEXT_13, Some(120.0));
+    assert!(first.line_count() <= 3 && whole.line_count() > 3);
+}

@@ -1,6 +1,6 @@
-use purloom_gfx::{rasterize, Color, Point, Scene};
+use purloom_gfx::{rasterize, Color, Command, Point, Scene};
 use purloom_ui::theme::{TEXT_10, TEXT_12, TEXT_13, TEXT_18};
-use purloom_ui::{TextStyle, TextSystem};
+use purloom_ui::{TextLayout, TextStyle, TextSystem};
 
 const BACKGROUND: Color = Color::rgb(0, 0, 0);
 const INK: Color = Color::rgb(255, 255, 255);
@@ -144,6 +144,144 @@ fn truncation_fits_the_width_and_leaves_short_text_alone() {
     assert!(mixed.width() <= 40.0);
 }
 
+const LONG: &str = "Could not save the project because the disk is full, so nothing was written. Free some space or choose another folder and try Save As again; your changes are still open and nothing in memory was lost, but the window should stay open until the file has been written.";
+
+fn drawn(system: &mut TextSystem, layout: &TextLayout) -> Vec<Command> {
+    let mut scene = Scene::new(400, 300, BACKGROUND);
+    system.draw(&mut scene, layout, Point::new(4.0, 4.0), INK);
+    scene.commands().to_vec()
+}
+
+fn longest_fit(system: &mut TextSystem, text: &str, width: f32, cap: usize) -> TextLayout {
+    let whole = system.layout(text, TEXT_13, Some(width));
+    if whole.line_count() <= cap {
+        return whole;
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    ends.iter()
+        .rev()
+        .map(|&end| format!("{}\u{2026}", text[..end].trim_end()))
+        .map(|cut| system.layout(&cut, TEXT_13, Some(width)))
+        .find(|layout| layout.line_count() <= cap)
+        .expect("an ellipsis alone is one line")
+}
+
+fn of_lines(system: &mut TextSystem, base: &str, width: f32, lines: usize) -> String {
+    let ends: Vec<usize> = base.char_indices().map(|(at, _)| at).collect();
+    let (mut fits, mut too_long) = (0, ends.len());
+    while too_long - fits > 1 {
+        let middle = (fits + too_long) / 2;
+        let text = base[..ends[middle]].trim_end();
+        if system.layout(text, TEXT_13, Some(width)).line_count() <= lines {
+            fits = middle;
+        } else {
+            too_long = middle;
+        }
+    }
+    let text = base[..ends[fits]].trim_end().to_owned();
+    assert_eq!(
+        system.layout(&text, TEXT_13, Some(width)).line_count(),
+        lines
+    );
+    text
+}
+
+#[test]
+fn clamped_wraps_within_the_width_and_the_line_cap_and_ends_with_an_ellipsis() {
+    let (mut system, mut scan) = (TextSystem::bundled(), TextSystem::bundled());
+    let mut cut_cases = 0;
+    for text in [LONG, MIXED] {
+        for width in [100.0, 200.0, 396.0] {
+            let plain = system.layout(text, TEXT_13, Some(width));
+            for cap in 1..=3 {
+                let got = system.clamped(text, TEXT_13, width, cap);
+                let want = longest_fit(&mut scan, text, width, cap);
+                let case = format!("{width} px, {cap} lines, {} chars", text.chars().count());
+                assert!(got.line_count() <= cap && got.width() <= width, "{case}");
+                assert_eq!(drawn(&mut system, &got), drawn(&mut scan, &want), "{case}");
+                if plain.line_count() > cap {
+                    cut_cases += 1;
+                    let whole = drawn(&mut system, &plain);
+                    assert_ne!(drawn(&mut system, &got), whole, "{case}");
+                }
+            }
+        }
+    }
+    assert!(cut_cases >= 9, "{cut_cases}");
+}
+
+#[test]
+fn clamped_returns_the_plain_wrapped_layout_when_the_text_fits() {
+    let mut system = TextSystem::bundled();
+    let three = of_lines(&mut system, LONG, 200.0, 3);
+    for (text, cap) in [
+        ("", 1),
+        ("Saved", 1),
+        (three.as_str(), 3),
+        (three.as_str(), 8),
+    ] {
+        let plain = system.layout(text, TEXT_13, Some(200.0));
+        let got = system.clamped(text, TEXT_13, 200.0, cap);
+        let case = format!("{text:?} in {cap} lines");
+        assert_eq!(got.line_count(), plain.line_count(), "{case}");
+        let measures =
+            |layout: &TextLayout| (layout.width(), layout.height(), layout.glyph_count());
+        assert_eq!(measures(&got), measures(&plain), "{case}");
+        assert_eq!(
+            drawn(&mut system, &got),
+            drawn(&mut system, &plain),
+            "{case}"
+        );
+    }
+    let cut = system.clamped(&three, TEXT_13, 200.0, 2);
+    let plain = system.layout(&three, TEXT_13, Some(200.0));
+    assert!(cut.line_count() <= 2 && cut.glyph_count() < plain.glyph_count());
+}
+
+#[test]
+fn clamped_breaks_a_token_wider_than_the_line_and_still_ends_with_an_ellipsis() {
+    let token = "abcdefghij".repeat(8);
+    let (mut system, mut scan) = (TextSystem::bundled(), TextSystem::bundled());
+    let plain = system.layout(&token, TEXT_13, Some(100.0));
+    assert!(plain.line_count() > 3);
+    let got = system.clamped(&token, TEXT_13, 100.0, 3);
+    let want = longest_fit(&mut scan, &token, 100.0, 3);
+    assert_eq!(got.line_count(), 3);
+    assert!(got.width() <= 100.0 && got.glyph_count() < plain.glyph_count());
+    assert_eq!(drawn(&mut system, &got), drawn(&mut scan, &want));
+}
+
+#[test]
+fn clamped_accepts_any_width_and_any_line_cap() {
+    let mut system = TextSystem::bundled();
+    let widths = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -1.0,
+        0.0,
+        1.0e12,
+        3.4e38,
+    ];
+    for text in ["", "Saved", LONG] {
+        for width in widths {
+            for cap in [0, 1, usize::MAX] {
+                let got = system.clamped(text, TEXT_13, width, cap);
+                let case = format!("{} chars, {width} px, {cap} lines", text.len());
+                assert!(
+                    got.width().is_finite() && got.height().is_finite(),
+                    "{case}"
+                );
+                if cap == 0 {
+                    let one = system.clamped(text, TEXT_13, width, 1);
+                    assert!(got.line_count() <= 1, "{case}");
+                    assert_eq!(drawn(&mut system, &got), drawn(&mut system, &one), "{case}");
+                }
+            }
+        }
+    }
+}
+
 fn ink_extent(scale: f32) -> (u32, u32) {
     let mut system = TextSystem::bundled();
     let layout = system.layout("Wavetable", TEXT_13, None);
@@ -177,4 +315,30 @@ fn text_is_rasterized_at_the_scene_scale() {
     );
     assert!((1.85..=2.15).contains(&ratio.0), "{single:?} {double:?}");
     assert!((1.7..=2.3).contains(&ratio.1), "{single:?} {double:?}");
+}
+
+const SENTENCE: &str = "Could not save the project because the disk is full, so nothing was written. Free some space or choose another folder and try Save As again; your changes are still open and nothing in memory was lost.";
+const MIXED: &str = "保存失败：磁盘已满 (disk full)，文件没有写入。请释放空间后再试 Save As，或者选择另一个文件夹 and try again。你的更改仍然保留在内存中，没有丢失，请放心 Retry 之后即可继续编辑 the project。";
+const PATH: &str =
+    "/Users/example/Music/Projects/Night-Session-2026-11-28/audio/take-03_final-mix.v2.wav";
+
+#[test]
+fn prefix_line_counts_never_decrease_as_the_text_grows() {
+    let unbroken = "abcdefghijklmnopqrstuvwxyz".repeat(5);
+    let mut system = TextSystem::bundled();
+    for text in [SENTENCE, MIXED, PATH, unbroken.as_str()] {
+        for width in [60.0, 100.0, 328.0, 396.0] {
+            let mut shorter = 0;
+            let ends = text.char_indices().map(|(at, _)| at).chain([text.len()]);
+            for end in ends {
+                let cut = format!("{}\u{2026}", text[..end].trim_end());
+                let lines = system.layout(&cut, TEXT_13, Some(width)).line_count();
+                assert!(
+                    lines >= shorter,
+                    "{width} px: {lines} lines for {cut:?} after {shorter}"
+                );
+                shorter = lines;
+            }
+        }
+    }
 }

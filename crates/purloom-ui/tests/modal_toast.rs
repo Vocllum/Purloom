@@ -2,11 +2,12 @@ use purloom_gfx::{Color, Command, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_RECORD, BORDER_STRONG, RADIUS_CONTROL, SHELL_BASE, SURFACE_RAISED, TEXT_13, TEXT_PRIMARY,
 };
-use purloom_ui::{Event, Interaction, TextSystem, ToastKind, Toasts, WidgetId};
+use purloom_ui::views::{shell_layout_for, ShellParts};
+use purloom_ui::{Event, Interaction, TextLayout, TextSystem, ToastKind, Toasts, WidgetId};
 
 mod common;
 mod shell_rig;
-use shell_rig::{fill, numbers, p, r, script, Rig};
+use shell_rig::{fill, finite, numbers, p, r, script, Rig};
 
 const WINDOW: (u32, u32) = (400, 300);
 const DIALOG: WidgetId = WidgetId::new("dialog");
@@ -302,25 +303,108 @@ fn a_stack_keeps_to_the_left_of_a_given_edge_and_cuts_the_edge_to_the_window() {
     }
 }
 
+const LONG: [&str; 3] = [
+    "Could not save the project because the disk is full, so nothing was written. Free some space or choose another folder and try Save As again; your changes are still open and nothing in memory was lost, but the window should stay open until the file has been written.",
+    "The audio device stopped responding while the file was being exported, so the rendering was cancelled before it finished. Plug the interface in again or pick another output in the settings and start the export once more; the partial file was removed to avoid a broken take.",
+    "That shortcut is already used by another command in your shortcuts file, so the new binding was ignored. Choose a different key combination for this command or remove the older assignment first to free the keys up, then reload the file from the menu to apply the change.",
+];
+
+fn wrapped(system: &mut TextSystem, text: &str, width: f32) -> TextLayout {
+    let whole = system.layout(text, TEXT_13, Some(width));
+    if whole.line_count() <= 3 {
+        return whole;
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    ends.iter()
+        .rev()
+        .map(|&end| format!("{}\u{2026}", text[..end].trim_end()))
+        .map(|cut| system.layout(&cut, TEXT_13, Some(width)))
+        .find(|layout| layout.line_count() <= 3)
+        .expect("an ellipsis alone is one line")
+}
+
+fn of_lines(system: &mut TextSystem, base: &str, width: f32, lines: usize) -> String {
+    let ends: Vec<usize> = base.char_indices().map(|(at, _)| at).collect();
+    let (mut fits, mut too_long) = (0, ends.len());
+    while too_long - fits > 1 {
+        let middle = (fits + too_long) / 2;
+        let text = base[..ends[middle]].trim_end();
+        if system.layout(text, TEXT_13, Some(width)).line_count() <= lines {
+            fits = middle;
+        } else {
+            too_long = middle;
+        }
+    }
+    let text = base[..ends[fits]].trim_end().to_owned();
+    assert_eq!(
+        system.layout(&text, TEXT_13, Some(width)).line_count(),
+        lines
+    );
+    text
+}
+
+fn just_under(system: &mut TextSystem, limit: f32) -> String {
+    for heavy in 0..=40 {
+        for light in 0..=150 {
+            let text = format!("{}{}", "m".repeat(heavy), "i".repeat(light));
+            let width = system.layout(&text, TEXT_13, None).width();
+            if width > limit {
+                break;
+            }
+            if width > limit - 0.8 && width < limit - 0.2 {
+                return text;
+            }
+        }
+    }
+    panic!("no run of letters is just under {limit} px wide");
+}
+
+fn drawn(system: &mut TextSystem, layout: &TextLayout, origin: Point) -> Vec<Command> {
+    let mut scene = Scene::new(400, 300, SHELL_BASE);
+    system.draw(&mut scene, layout, origin, TEXT_PRIMARY);
+    scene.commands().to_vec()
+}
+
+fn shows(rig: &Rig, wanted: &[Command]) -> bool {
+    !wanted.is_empty() && rig.commands.windows(wanted.len()).any(|w| w == wanted)
+}
+
+fn text_origin(card: Rect) -> Point {
+    p((card.x + 12.).round(), (card.y + 8.).round())
+}
+
+fn tall(card: Rect) -> f32 {
+    (card.height - 16.) / 18.
+}
+
+fn card_with_edge(rig: &Rig, card: Rect) -> bool {
+    rig.commands
+        .contains(&fill(r(card.x, card.y, 2., card.height), 0., ACCENT_RECORD))
+}
+
 #[test]
-fn widths_follow_the_text_between_24_and_420_and_long_text_is_truncated() {
-    let long = "A toast text that is far too long to fit into four hundred and twenty pixels of width, so it is cut";
-    let mut system = TextSystem::bundled();
-    let cut = system.truncated(long, TEXT_13, 396.);
-    assert!(cut.width() <= 396. && cut.width() > 380. && cut.glyph_count() < long.len());
+fn a_long_toast_wraps_to_three_lines_and_ends_with_an_ellipsis() {
     let mut rig = Rig::new(WINDOW);
-    for (text, width) in [("", 24.), ("OK", width_of("OK")), (long, cut.width() + 24.)] {
+    for (text, width) in [("", 24.), ("OK", width_of("OK"))] {
         let mut toasts = Toasts::default();
         toasts.push(text, ToastKind::Info, 0.);
         toasts_at(&mut rig, 1., &mut toasts);
         let widths: Vec<f32> = bodies(&rig.commands).iter().map(|b| b.0.width).collect();
         assert_eq!(widths, [width], "{text:?}");
     }
-    let mut scene = Scene::new(400, 300, SHELL_BASE);
-    let origin = p((372. - cut.width()).round(), 234.);
-    system.draw(&mut scene, &cut, origin, TEXT_PRIMARY);
-    let want = scene.commands();
-    assert!(!want.is_empty() && rig.commands.windows(want.len()).any(|w| w == want));
+    let mut system = TextSystem::bundled();
+    assert!(system.layout(LONG[0], TEXT_13, Some(360.)).line_count() > 3);
+    let cut = wrapped(&mut system, LONG[0], 360.);
+    assert_eq!(cut.line_count(), 3);
+    let mut toasts = Toasts::default();
+    toasts.push(LONG[0], ToastKind::Info, 0.);
+    toasts_at(&mut rig, 1., &mut toasts);
+    let card = bodies(&rig.commands)[0].0;
+    assert_eq!(card.height, 70.);
+    assert!((card.right() - 384.).abs() < 1e-3 && card.width <= 420.);
+    assert_eq!(card.width, (cut.width() + 24.).clamp(24., 384.));
+    let want = drawn(&mut system, &cut, text_origin(card));
+    assert!(shows(&rig, &want));
 }
 
 #[test]
@@ -485,4 +569,314 @@ fn toasts_are_an_overlay_above_the_widgets_and_the_drawing_that_follow_them() {
     let click = format!("click@{},{}", body.center().x, body.center().y);
     let seen = late(&mut rig, 0.2, &script(&click, &at)[0]);
     assert!(!seen.pressed && !seen.clicked);
+}
+
+#[test]
+fn a_toast_is_as_high_as_its_lines() {
+    let mut system = TextSystem::bundled();
+    for (kind, lines, height) in [
+        (ToastKind::Info, 0, 34.),
+        (ToastKind::Info, 1, 34.),
+        (ToastKind::Info, 2, 52.),
+        (ToastKind::Info, 3, 70.),
+        (ToastKind::Error, 1, 34.),
+        (ToastKind::Error, 2, 52.),
+        (ToastKind::Error, 3, 70.),
+    ] {
+        let text = match lines {
+            0 => String::new(),
+            _ => of_lines(&mut system, LONG[1], 360., lines),
+        };
+        let (mut rig, mut toasts) = (Rig::new(WINDOW), Toasts::default());
+        toasts.push(&text, kind, 0.);
+        toasts_at(&mut rig, 1., &mut toasts);
+        let card = bodies(&rig.commands)[0].0;
+        let case = format!("{kind:?} with {lines} lines");
+        assert_eq!((card.height, card.bottom()), (height, 260.), "{case}");
+        assert_eq!(
+            card_with_edge(&rig, card),
+            kind == ToastKind::Error,
+            "{case}"
+        );
+        if lines > 0 {
+            let layout = system.layout(&text, TEXT_13, Some(360.));
+            assert_eq!(layout.line_count(), lines, "{case}");
+            let want = drawn(&mut system, &layout, text_origin(card));
+            assert!(shows(&rig, &want), "{case}");
+        }
+    }
+}
+
+#[test]
+fn toasts_of_different_heights_stack_from_the_bottom_with_an_8_px_gap() {
+    let mut system = TextSystem::bundled();
+    let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
+    for (index, lines) in [2, 1, 2].into_iter().enumerate() {
+        let text = of_lines(&mut system, LONG[index], 396., lines);
+        toasts.push(&text, ToastKind::Info, 0.);
+    }
+    toasts_at(&mut rig, 1., &mut toasts);
+    let stack: Vec<(f32, f32)> = bodies(&rig.commands)
+        .iter()
+        .map(|body| (body.0.y, body.0.height))
+        .collect();
+    assert_eq!(stack, [(308., 52.), (266., 34.), (206., 52.)]);
+    assert_eq!(toasts.len(), 3);
+}
+
+#[test]
+fn the_whole_card_stays_inside_a_narrow_page() {
+    let mut system = TextSystem::bundled();
+    for (edge, wrap, right, widest) in [
+        (368f32, 328f32, 352f32, 352f32),
+        (640f32, 396f32, 624f32, 420f32),
+    ] {
+        let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
+        toasts.push(LONG[0], ToastKind::Info, 0.);
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, edge));
+        let card = bodies(&rig.commands)[0].0;
+        let cut = wrapped(&mut system, LONG[0], wrap);
+        assert!(card.x >= 0. && card.width <= widest, "{edge}: {card:?}");
+        assert!((card.right() - right).abs() < 1e-3, "{edge}: {card:?}");
+        assert_eq!(card.height, 16. + 18. * cut.line_count() as f32, "{edge}");
+        let want = drawn(&mut system, &cut, text_origin(card));
+        assert!(shows(&rig, &want), "{edge}");
+    }
+    for edge in [30f32, 16., 0., -5.] {
+        let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
+        toasts.push(LONG[0], ToastKind::Error, 0.);
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, edge));
+        let card = bodies(&rig.commands)[0].0;
+        assert_eq!(card.width, 24., "{edge}");
+        assert!((card.right() - (edge.max(0.) - 16.)).abs() < 1e-3, "{edge}");
+        assert!(rig.commands.iter().all(finite), "{edge}");
+    }
+}
+
+fn lives(kind: ToastKind, seconds: [f64; 3]) {
+    let mut system = TextSystem::bundled();
+    for (index, life) in seconds.into_iter().enumerate() {
+        let text = of_lines(&mut system, LONG[2], 360., index + 1);
+        let (mut rig, mut toasts) = (Rig::new(WINDOW), Toasts::default());
+        toasts.push(&text, kind, 10.);
+        toasts_at(&mut rig, 10. + life - 0.1, &mut toasts);
+        let case = format!("{kind:?} of {} lines", index + 1);
+        assert_eq!(
+            (toasts.len(), bodies(&rig.commands).len()),
+            (1, 1),
+            "{case}"
+        );
+        toasts_at(&mut rig, 10. + life, &mut toasts);
+        assert_eq!(
+            (toasts.len(), bodies(&rig.commands).len()),
+            (0, 0),
+            "{case}"
+        );
+    }
+    let text = of_lines(&mut system, LONG[2], 360., 2);
+    let (mut rig, mut toasts) = (Rig::new(WINDOW), Toasts::default());
+    toasts.push(&text, kind, 10.);
+    toasts_at(&mut rig, 10. + seconds[1] - 1., &mut toasts);
+    assert_eq!(toasts.len(), 1, "{kind:?} first drawn late");
+    toasts_at(&mut rig, 10. + seconds[1], &mut toasts);
+    assert!(toasts.is_empty(), "{kind:?} first drawn late");
+}
+
+#[test]
+fn an_info_toast_lives_4_6_or_8_seconds_by_its_lines() {
+    lives(ToastKind::Info, [4., 6., 8.]);
+}
+
+#[test]
+fn an_error_toast_lives_8_10_or_12_seconds_by_its_lines() {
+    lives(ToastKind::Error, [8., 10., 12.]);
+}
+
+#[test]
+fn the_fade_runs_over_the_last_quarter_second_of_the_toast_own_life() {
+    let tint = |command: &Command| match command {
+        Command::Rect { color, .. } | Command::Mask { color, .. } => Some(color.a),
+        Command::Outline { color, .. } => Some(color.a),
+        _ => None,
+    };
+    let text = of_lines(&mut TextSystem::bundled(), LONG[2], 360., 2);
+    for (kind, life) in [(ToastKind::Info, 6.), (ToastKind::Error, 10.)] {
+        let (mut rig, mut toasts) = (Rig::new(WINDOW), Toasts::default());
+        toasts.push(&text, kind, 10.);
+        for (left, want) in [(1., 1.), (0.25, 1.), (0.125, 0.5), (0.01, 0.04)] {
+            toasts_at(&mut rig, 10. + life - left, &mut toasts);
+            let alphas: Vec<f32> = rig.commands.iter().filter_map(tint).collect();
+            let fits = alphas.iter().all(|a| (a - want).abs() < 1e-4);
+            assert!(!alphas.is_empty() && fits, "{kind:?} {left}");
+        }
+    }
+}
+
+#[test]
+fn over_five_lines_the_earliest_info_goes_first_then_the_earliest_error() {
+    let table = [
+        "two infos, then an error: I3 I3 E3 => 2",
+        "three errors: E3 E3 E3 => 2",
+        "exactly five lines: I2 I2 I1 => 0 1 2",
+        "the older info goes: I3 E2 I3 => 1 2",
+        "the older info of two: I2 E3 I2 => 1 2",
+        "a middle info, not the oldest error: E2 I2 I2 => 0 2",
+        "the new info goes at once: E3 I3 => 0",
+    ];
+    let mut system = TextSystem::bundled();
+    for row in table {
+        let (name, body) = row.split_once(": ").unwrap();
+        let (pushed, kept) = body.split_once(" => ").unwrap();
+        let pushes: Vec<(ToastKind, usize)> = pushed
+            .split(' ')
+            .map(|word| match word.split_at(1) {
+                ("E", lines) => (ToastKind::Error, lines.parse().unwrap()),
+                (_, lines) => (ToastKind::Info, lines.parse().unwrap()),
+            })
+            .collect();
+        let kept: Vec<usize> = kept.split(' ').map(|word| word.parse().unwrap()).collect();
+        let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
+        let mut texts = Vec::new();
+        for (index, &(kind, lines)) in pushes.iter().enumerate() {
+            let text = of_lines(&mut system, LONG[index], 396., lines);
+            toasts.push(&text, kind, 0.);
+            texts.push(text);
+        }
+        toasts_at(&mut rig, 1., &mut toasts);
+        let cards: Vec<Rect> = bodies(&rig.commands).iter().map(|body| body.0).collect();
+        let shown: Vec<(f32, bool)> = cards
+            .iter()
+            .map(|&card| (tall(card), card_with_edge(&rig, card)))
+            .collect();
+        let wanted: Vec<(f32, bool)> = kept
+            .iter()
+            .rev()
+            .map(|&at| (pushes[at].1 as f32, pushes[at].0 == ToastKind::Error))
+            .collect();
+        assert_eq!(shown, wanted, "{name}");
+        assert_eq!(toasts.len(), kept.len(), "{name}");
+        for (&at, &card) in kept.iter().rev().zip(&cards) {
+            let layout = system.layout(&texts[at], TEXT_13, Some(396.));
+            let want = drawn(&mut system, &layout, text_origin(card));
+            assert!(shows(&rig, &want), "{name}: text {at}");
+        }
+    }
+}
+
+#[test]
+fn three_toasts_of_three_lines_at_640x400_with_the_library_open_stay_inside_and_cover_no_strip() {
+    use purloom_ui::ToastKind::{Error as E, Info as I};
+    let parts = ShellParts {
+        transport: true,
+        pages: true,
+        inspector: true,
+        browser: true,
+        dock: Some(188.),
+        full: false,
+    };
+    let layout = shell_layout_for(r(0., 0., 640., 400.), parts);
+    assert_eq!(layout.page.right(), 368.);
+    let covered = [layout.strip, layout.transport, layout.pages, layout.status];
+    let apart = |a: Rect, b: Rect| {
+        a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y
+    };
+    let mut system = TextSystem::bundled();
+    for (name, pushes, kept, errors) in [
+        ("three of three lines", [(I, 3), (I, 3), (E, 3)], 1, 1),
+        ("two, one and two lines", [(I, 2), (I, 1), (I, 2)], 3, 0),
+    ] {
+        let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
+        for (index, (kind, lines)) in pushes.into_iter().enumerate() {
+            let text = of_lines(&mut system, LONG[index], 328., lines);
+            toasts.push(&text, kind, 0.);
+        }
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, layout.page.right()));
+        let cards: Vec<Rect> = bodies(&rig.commands).iter().map(|body| body.0).collect();
+        let lines: f32 = cards.iter().map(|&card| tall(card)).sum();
+        assert_eq!((cards.len(), toasts.len()), (kept, kept), "{name}");
+        assert!(lines <= 5., "{name}: {lines} lines");
+        let edged = cards
+            .iter()
+            .filter(|&&card| card_with_edge(&rig, card))
+            .count();
+        assert_eq!(edged, errors, "{name}");
+        for card in cards {
+            let inside = card.x >= 0. && card.right() <= 640. && card.y >= 206.;
+            assert!(inside && card.bottom() <= 360., "{name}: {card:?}");
+            for strip in covered {
+                assert!(apart(card, strip), "{name}: {card:?} covers {strip:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_card_width_follows_the_room_at_the_library_edge_cases() {
+    let mut system = TextSystem::bundled();
+    let edge = just_under(&mut system, 396.);
+    for (width, library, right, wrap, text) in [
+        (640, false, 640., 396., LONG[0]),
+        (707, true, 435., 395., edge.as_str()),
+        (708, true, 436., 396., edge.as_str()),
+    ] {
+        let parts = ShellParts {
+            transport: true,
+            pages: true,
+            inspector: true,
+            browser: library,
+            dock: Some(188.),
+            full: false,
+        };
+        let layout = shell_layout_for(r(0., 0., width as f32, 400.), parts);
+        assert_eq!(layout.page.right(), right, "{width}");
+        let (mut rig, mut toasts) = (Rig::new((width, 400)), Toasts::default());
+        toasts.push(text, ToastKind::Info, 0.);
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, layout.page.right()));
+        let card = bodies(&rig.commands)[0].0;
+        let cut = wrapped(&mut system, text, wrap);
+        let room = (right - 16.).min(420.);
+        assert!(card.x >= 0. && card.width <= room, "{width}: {card:?}");
+        assert_eq!(card.height, 16. + 18. * cut.line_count() as f32, "{width}");
+        let want = drawn(&mut system, &cut, text_origin(card));
+        assert!(shows(&rig, &want), "{width}");
+    }
+}
+
+fn aimed(name: &str, card: Rect) -> Point {
+    match name {
+        "top left corner" => p(card.x, card.y),
+        "centre" => card.center(),
+        "bottom right corner" => p(card.right() - 0.5, card.bottom() - 0.5),
+        "one pixel above" => p(card.center().x, card.y - 1.),
+        "left of the card" => p(card.x - 1., card.center().y),
+        "right of the card" => p(card.right(), card.center().y),
+        _ => p(card.center().x, card.bottom()),
+    }
+}
+
+#[test]
+fn a_click_anywhere_on_a_tall_card_dismisses_it() {
+    let mut system = TextSystem::bundled();
+    let text = of_lines(&mut system, LONG[2], 360., 3);
+    let table = [
+        ("top left corner", 0),
+        ("centre", 0),
+        ("bottom right corner", 0),
+        ("one pixel above", 1),
+        ("left of the card", 1),
+        ("right of the card", 1),
+        ("below the card", 1),
+    ];
+    for (name, left) in table {
+        let (mut rig, mut toasts) = (Rig::new(WINDOW), Toasts::default());
+        toasts.push(&text, ToastKind::Info, 0.);
+        toasts_at(&mut rig, 0.1, &mut toasts);
+        toasts_at(&mut rig, 0.2, &mut toasts);
+        let card = bodies(&rig.commands)[0].0;
+        assert_eq!(card.height, 70., "{name}");
+        let spot = aimed(name, card);
+        let click = script(&format!("click@{},{}", spot.x, spot.y), &at).remove(0);
+        rig.frame_at(0.3, &click, |ui| ui.toasts(&mut toasts));
+        assert_eq!(toasts.len(), left, "{name} at {spot:?}");
+    }
 }
