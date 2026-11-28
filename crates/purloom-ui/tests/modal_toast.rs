@@ -754,6 +754,8 @@ fn over_five_lines_the_earliest_info_goes_first_then_the_earliest_error() {
             .map(|&at| (pushes[at].1 as f32, pushes[at].0 == ToastKind::Error))
             .collect();
         assert_eq!(shown, wanted, "{name}");
+        let total: f32 = shown.iter().map(|row| row.0).sum();
+        assert!(total <= 5., "{name}: {total} lines");
         assert_eq!(toasts.len(), kept.len(), "{name}");
         for (&at, &card) in kept.iter().rev().zip(&cards) {
             let layout = system.layout(&texts[at], TEXT_13, Some(396.));
@@ -781,9 +783,9 @@ fn three_toasts_of_three_lines_at_640x400_with_the_library_open_stay_inside_and_
         a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y
     };
     let mut system = TextSystem::bundled();
-    for (name, pushes, kept, errors) in [
-        ("three of three lines", [(I, 3), (I, 3), (E, 3)], 1, 1),
-        ("two, one and two lines", [(I, 2), (I, 1), (I, 2)], 3, 0),
+    for (name, pushes, kept, errors, total) in [
+        ("three of three lines", [(I, 3), (I, 3), (E, 3)], 1, 1, 3.),
+        ("two, one and two lines", [(I, 2), (I, 1), (I, 2)], 3, 0, 5.),
     ] {
         let (mut rig, mut toasts) = (Rig::new((640, 400)), Toasts::default());
         for (index, (kind, lines)) in pushes.into_iter().enumerate() {
@@ -795,6 +797,7 @@ fn three_toasts_of_three_lines_at_640x400_with_the_library_open_stay_inside_and_
         let lines: f32 = cards.iter().map(|&card| tall(card)).sum();
         assert_eq!((cards.len(), toasts.len()), (kept, kept), "{name}");
         assert!(lines <= 5., "{name}: {lines} lines");
+        assert_eq!(lines, total, "{name}");
         let edged = cards
             .iter()
             .filter(|&&card| card_with_edge(&rig, card))
