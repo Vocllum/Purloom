@@ -782,7 +782,9 @@ fn step_6_save_cleans_the_project_unless_it_changed_meanwhile_and_open_returns_i
 fn step_9_a_deleted_media_file_is_reported_on_reopen_and_the_rest_still_plays(
     session: &mut Session,
 ) {
-    let folder = session.studio.folder().unwrap().to_path_buf();
+    let source = session.studio.folder().unwrap().to_path_buf();
+    let folder = session.path("media-lost");
+    copy_tree(&source, &folder);
     let project = session.studio.project().snapshot();
     let missing = *project.assets().keys().nth(1).unwrap();
     fs::remove_file(folder.join(&project.assets()[&missing].rel_path)).unwrap();
@@ -1025,6 +1027,15 @@ fn add_track(session: &mut Session, name: &str) {
 fn a_copy_of(folder: &Path, temp: &Temp, name: &str) -> PathBuf {
     let copy = temp.join(name);
     copy_tree(folder, &copy);
+    let opened = open_project(&project_file(&copy)).unwrap();
+    assert!(
+        opened
+            .asset_statuses
+            .values()
+            .all(|status| *status == AssetStatus::Ok),
+        "the copy {name} is not whole: {:?}",
+        opened.asset_statuses
+    );
     copy
 }
 
