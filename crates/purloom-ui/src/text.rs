@@ -347,6 +347,35 @@ impl TextSystem {
         self.layout(&format!("{}{ELLIPSIS}", prefix.trim_end()), style, None)
     }
 
+    /// Wraps within `max_width` and ends the last allowed line with an ellipsis when the text needs more than `max_lines` lines.
+    pub fn clamped(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+        max_width: f32,
+        max_lines: usize,
+    ) -> TextLayout {
+        let max_lines = max_lines.max(1);
+        let full = self.layout(text, style, Some(max_width));
+        if full.line_count() <= max_lines {
+            return full;
+        }
+        let boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        let (mut fits, mut too_long) = (0, boundaries.len());
+        while too_long - fits > 1 {
+            let middle = (fits + too_long) / 2;
+            let candidate = format!("{}{ELLIPSIS}", text[..boundaries[middle]].trim_end());
+            if self.layout(&candidate, style, Some(max_width)).line_count() <= max_lines {
+                fits = middle;
+            } else {
+                too_long = middle;
+            }
+        }
+        let prefix = &text[..boundaries[fits]];
+        let cut = format!("{}{ELLIPSIS}", prefix.trim_end());
+        self.layout(&cut, style, Some(max_width))
+    }
+
     /// Draws glyphs using the scene's scale; `origin` is in logical pixels.
     pub fn draw(&mut self, scene: &mut Scene, layout: &TextLayout, origin: Point, color: Color) {
         let scale = scene.scale();
