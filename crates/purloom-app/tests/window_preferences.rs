@@ -6,6 +6,7 @@ mod window_rig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
@@ -16,25 +17,33 @@ use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{AssetId, Project};
 use purloom_gfx::{Color, Command as Draw, Mask, Point, Rect, Scene};
-use purloom_ui::theme::{CONTROL_STANDARD, SPACE_2, TEXT_11, TEXT_SECONDARY};
+use purloom_ui::layout::{inset, split_left, split_right};
+use purloom_ui::theme::{
+    ACCENT_PLAYHEAD, ACCENT_RECORD, BORDER_STRONG, CONTROL_STANDARD, RADIUS_CONTROL, SPACE_2,
+    SPACE_3, SPACE_4, TEXT_11, TEXT_12, TEXT_13, TEXT_PRIMARY, TEXT_SECONDARY,
+    TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
+};
 use purloom_ui::views::{browser_preview_rect, browser_volume_rect};
-use purloom_ui::{Event, Key, Modifiers, TextSystem};
+use purloom_ui::{Event, Key, Modifiers, TextStyle, TextSystem};
 use serde_json::{json, Value};
 use window_rig::{primary, Window, SIZE, WATCHDOG};
 
-const INTERFACE: &str = "Some interface settings were not understood. Using defaults for them.";
+const INTERFACE: &str = "Some interface settings were not understood. Using defaults.";
 const VOLUME: &str = "Preview volume setting is invalid. Using the default.";
 const INVALID: &str = "Preferences are invalid. Using defaults.";
 const NEWER: &str = "Preferences are from a newer version. Using defaults.";
 const SHORTCUTS: &[u8] = br#"{"version":1,"bindings":[]}"#;
 #[cfg(unix)]
-const SAVE_FAILED: &str =
-    "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
+const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
 #[cfg(unix)]
-const BACKUPS_FULL: &str = "Could not save preferences. There are too many old backup copies (preferences.json.bad) in the preferences folder. Delete some of them.";
+const BACKUPS_FULL: &str = "Preferences not saved. Delete preferences.json.bad files.";
 const TONE: &str = "preferences-tone.wav";
 const RATE: u32 = 48_000;
 const AMPLITUDE: f32 = 0.25;
+const NARROWEST: (u32, u32) = (640, 400);
+const CHIP: &str = "Audio 48 kHz";
+const TOAST_FIT: f32 = TOAST_MAX_WIDTH - 2.0 * SPACE_3;
+const STATUS_FIT: f32 = 347.0;
 
 fn config(window: &Window) -> PathBuf {
     window.temp.join("config")
@@ -95,6 +104,203 @@ fn idle(window: &mut Window, seconds: u32) {
         window.poll();
         window.frame(&[]);
     }
+}
+
+type Glyph = (i32, i32, Arc<Mask>);
+type Run = Vec<Glyph>;
+
+fn narrow_scene(window: &mut Window) -> Scene {
+    window.now += 1.0 / 60.0;
+    window
+        .content
+        .frame(&mut window.ui, NARROWEST, 1.0, window.now, &[])
+}
+
+fn masks(commands: &[Draw], ink: Color) -> Run {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Draw::Mask { x, y, mask, color } if *color == ink => Some((*x, *y, mask.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn inside(run: Run, region: Rect) -> Run {
+    run.into_iter()
+        .filter(|(x, y, _)| region.contains(Point::new(*x as f32, *y as f32)))
+        .collect()
+}
+
+fn drawn(system: &mut TextSystem, text: &str, style: TextStyle, origin: Point, ink: Color) -> Run {
+    let layout = system.layout(text, style, None);
+    let mut scene = Scene::new(NARROWEST.0, NARROWEST.1, Color::rgb(0, 0, 0));
+    system.draw(&mut scene, &layout, origin, ink);
+    masks(scene.commands(), ink)
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.0e-3
+}
+
+fn difference(seen: &[Glyph], wanted: &[Glyph]) -> String {
+    match seen.iter().zip(wanted).position(|(a, b)| a != b) {
+        Some(at) => format!(
+            "glyph {at} differs: seen at ({}, {}), wanted at ({}, {})",
+            seen[at].0, seen[at].1, wanted[at].0, wanted[at].1
+        ),
+        None => format!("{} glyphs seen, {} wanted", seen.len(), wanted.len()),
+    }
+}
+
+fn centred(cell: Rect, height: f32) -> f32 {
+    (cell.y + (cell.height - height) / 2.0).round()
+}
+
+fn status_cells(status: Rect, chip_width: f32) -> (Rect, Rect) {
+    let inner = inset(status, SPACE_3, 0.0);
+    let (chip, rest) = split_right(inner, chip_width.ceil() + 2.0);
+    let free = Rect::new(rest.x, rest.y, (rest.width - SPACE_4).max(0.0), rest.height);
+    let (_, rest) = split_left(free, (free.width * 0.3).floor());
+    let message = Rect::new(
+        rest.x + SPACE_4,
+        rest.y,
+        (rest.width - SPACE_4).max(0.0),
+        rest.height,
+    );
+    (chip, message)
+}
+
+fn toast_box(commands: &[Draw]) -> Option<Rect> {
+    commands.iter().rev().find_map(|command| match command {
+        Draw::Outline {
+            rect,
+            radius,
+            color,
+            ..
+        } if rect.height == TOAST_HEIGHT
+            && *radius == RADIUS_CONTROL
+            && *color == BORDER_STRONG =>
+        {
+            Some(*rect)
+        }
+        _ => None,
+    })
+}
+
+fn has_error_edge(commands: &[Draw], toast: Rect) -> bool {
+    let edge = Rect::new(toast.x, toast.y, TOAST_EDGE, toast.height);
+    commands.iter().any(|command| {
+        matches!(command, Draw::Rect { rect, color, .. } if *rect == edge && *color == ACCENT_RECORD)
+    })
+}
+
+fn toast_run(commands: &[Draw], toast: Rect) -> Run {
+    let Some(at) = commands
+        .iter()
+        .position(|command| matches!(command, Draw::Outline { rect, .. } if *rect == toast))
+    else {
+        return Vec::new();
+    };
+    commands[at + 1..]
+        .iter()
+        .skip_while(|command| !matches!(command, Draw::Mask { .. }))
+        .map_while(|command| match command {
+            Draw::Mask { x, y, mask, color } if *color == TEXT_PRIMARY => {
+                Some((*x, *y, mask.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_the_notice_fits_the_narrowest_window(window: &mut Window) {
+    let text = window.wb().status_message().expect("a notice is on show");
+    let scene = narrow_scene(window);
+    let layout = window.layout();
+    let commands = scene.commands();
+    let mut system = TextSystem::bundled();
+
+    let chip = system.layout(CHIP, TEXT_11.mono(), None);
+    let (chip_cell, cell) = status_cells(layout.status, chip.width());
+    assert!(
+        cell.width >= STATUS_FIT,
+        "the status message cell is {} px wide, not {STATUS_FIT}",
+        cell.width
+    );
+    let chip_origin = Point::new(
+        (chip_cell.right() - chip.width()).round(),
+        centred(chip_cell, chip.height()),
+    );
+    let wanted_chip = drawn(
+        &mut system,
+        CHIP,
+        TEXT_11.mono(),
+        chip_origin,
+        TEXT_SECONDARY,
+    );
+    let seen_chip = inside(masks(commands, TEXT_SECONDARY), layout.status);
+    assert!(
+        !wanted_chip.is_empty() && seen_chip == wanted_chip,
+        "the {CHIP} chip is not where the status bar puts it: {}",
+        difference(&seen_chip, &wanted_chip)
+    );
+    let seen_message = inside(masks(commands, ACCENT_PLAYHEAD), layout.status);
+    assert!(
+        !seen_message.is_empty(),
+        "the notice is not in the warning ink"
+    );
+    let toast = toast_box(commands).expect("the toast is drawn");
+    assert!(
+        near(toast.right(), layout.page.right() - SPACE_4)
+            && near(toast.bottom(), NARROWEST.1 as f32 - TOAST_BOTTOM_CLEARANCE),
+        "the toast is not at the bottom right of the page: {toast:?}"
+    );
+    assert!(
+        has_error_edge(commands, toast),
+        "the toast has no error edge"
+    );
+    println!("J47 controls hold: {CHIP} chip, warning ink, toast at the bottom right with its error edge");
+
+    let toast_layout = system.layout(&text, TEXT_13, None);
+    let status_layout = system.layout(&text, TEXT_12, None);
+    let toast_width =
+        (toast_layout.width() + 2.0 * SPACE_3).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
+    let toast_origin = Point::new(
+        (toast.x + SPACE_3).round(),
+        (toast.y + (TOAST_HEIGHT - TEXT_13.line_height) / 2.0).round(),
+    );
+    let wanted_toast = drawn(&mut system, &text, TEXT_13, toast_origin, TEXT_PRIMARY);
+    let seen_toast = toast_run(commands, toast);
+    let message_origin = Point::new(cell.x.round(), centred(cell, status_layout.height()));
+    let wanted_message = drawn(&mut system, &text, TEXT_12, message_origin, ACCENT_PLAYHEAD);
+    let toast_whole = near(toast.width, toast_width) && seen_toast == wanted_toast;
+    let status_whole = seen_message == wanted_message;
+    println!(
+        "J47 {text:?}: toast {:.3} px of {TOAST_FIT} (box {:.3}, {}/{} glyphs), status {:.3} px of {STATUS_FIT} ({}/{} glyphs)",
+        toast_layout.width(),
+        toast.width,
+        seen_toast.len(),
+        wanted_toast.len(),
+        status_layout.width(),
+        seen_message.len(),
+        wanted_message.len(),
+    );
+    assert!(
+        toast_layout.width() <= TOAST_FIT
+            && status_layout.width() <= STATUS_FIT
+            && toast_whole
+            && status_whole,
+        "{text:?} does not fit the narrowest window: toast {} px of {TOAST_FIT} drawn {}/{} glyphs ({}), status {} px of {STATUS_FIT} drawn {}/{} glyphs ({})",
+        toast_layout.width(),
+        seen_toast.len(),
+        wanted_toast.len(),
+        difference(&seen_toast, &wanted_toast),
+        status_layout.width(),
+        seen_message.len(),
+        wanted_message.len(),
+        difference(&seen_message, &wanted_message),
+    );
 }
 
 #[test]
@@ -189,11 +395,13 @@ fn a_bad_volume_gives_the_default_with_its_own_notice_and_leaves_the_file_alone(
 
 #[test]
 fn interface_settings_that_are_not_understood_give_one_notice_and_the_file_is_kept() {
-    let mut window = Window::new("prefs-interface-notice");
+    let mut window = opened("prefs-interface-notice");
+    window.audio_ready();
     let source = r#"{"version":1,"preview_volume":{"db":-6.0,"off":false},"ui_locations":{"top_bar":5,"piano_toolbar":{"hidden":[7]}}}"#;
     let path = place(&window, source.as_bytes());
     let before = directory_state(window.temp.path());
     start(&mut window, &path);
+    assert_the_notice_fits_the_narrowest_window(&mut window);
     assert_eq!(window.wb().status_message().as_deref(), Some(INTERFACE));
     assert_eq!(window.wb().toast_count(), 1);
     assert_eq!(volume_db(&mut window), -6.0);
@@ -588,12 +796,14 @@ impl Drop for LockedDirectory {
 #[test]
 fn a_failed_save_says_what_to_check_once_and_the_next_change_tries_again() {
     let (mut window, path) = started("prefs-failure", None);
+    window.audio_ready();
     let Some(locked) = lock(&config(&window)) else {
         return;
     };
     window.plain(Key::Q);
     rest(&mut window, 0.6);
     window.frame(&[]);
+    assert_the_notice_fits_the_narrowest_window(&mut window);
     assert_eq!(window.wb().status_message().as_deref(), Some(SAVE_FAILED));
     assert_eq!(window.wb().toast_count(), 1);
     assert!(!path.exists());
@@ -642,6 +852,7 @@ fn a_failed_save_says_what_to_check_once_and_the_next_change_tries_again() {
 #[test]
 fn a_different_failure_is_announced_even_inside_a_streak() {
     let (mut window, path) = started("prefs-two-failures", None);
+    window.audio_ready();
     let Some(locked) = lock(&config(&window)) else {
         return;
     };
@@ -666,6 +877,7 @@ fn a_different_failure_is_announced_even_inside_a_streak() {
     window.plain(Key::Q);
     rest(&mut window, 0.6);
     window.frame(&[]);
+    assert_the_notice_fits_the_narrowest_window(&mut window);
     assert_eq!(window.wb().status_message().as_deref(), Some(BACKUPS_FULL));
     assert_eq!(window.wb().toast_count(), 1);
     assert_eq!(directory_state(&config(&window)), before);

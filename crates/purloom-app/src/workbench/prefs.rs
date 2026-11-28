@@ -7,8 +7,7 @@ use super::Workbench;
 use crate::preferences::{Preferences, PreviewVolumePreference};
 use crate::studio::PreviewVolumeAction;
 
-const INTERFACE_NOTICE: &str =
-    "Some interface settings were not understood. Using defaults for them.";
+const INTERFACE_NOTICE: &str = "Some interface settings were not understood. Using defaults.";
 const VOLUME_SAVE_DELAY: f64 = 0.5;
 
 #[derive(Default)]
@@ -160,8 +159,8 @@ mod tests {
     use super::*;
     use crate::studio::Services;
 
-    const SAVE_FAILED: &str = "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
-    const INTERFACE: &str = "Some interface settings were not understood. Using defaults for them.";
+    const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
+    const INTERFACE: &str = "Some interface settings were not understood. Using defaults.";
     const VOLUME: &str = "Preview volume setting is invalid. Using the default.";
 
     fn ids(list: &[&str]) -> Vec<String> {

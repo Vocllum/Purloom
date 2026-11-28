@@ -10,9 +10,8 @@ use serde_json::{json, Value};
 use workbench_common::Scratch;
 
 const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
-const SAVE_FAILED: &str =
-    "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
-const BACKUPS_FULL: &str = "Could not save preferences. There are too many old backup copies (preferences.json.bad) in the preferences folder. Delete some of them.";
+const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
+const BACKUPS_FULL: &str = "Preferences not saved. Delete preferences.json.bad files.";
 
 fn write_fixture(path: &Path, data: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();

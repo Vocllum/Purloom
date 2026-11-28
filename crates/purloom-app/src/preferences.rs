@@ -18,13 +18,12 @@ const READ_FAILED: &str = "Could not read preferences. Using defaults.";
 const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
 const TOP_BAR_INVALID: &str = "The top bar setting is not a list of command names.";
 const PIANO_TOOLBAR_INVALID: &str = "The piano roll tools setting is not a list of command names.";
-const SAVE_FAILED: &str =
-    "Could not save preferences. Check that the folder with your shortcuts file can be written to.";
+const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
 const SAVE_CHANGED: &str = "Preferences changed on disk, not saved.";
 const SAVE_INVALID_VOLUME: &str =
     "Could not save preferences. Preview volume must be between -48 and 0 dB.";
 const SAVE_TOO_LARGE: &str = "Could not save preferences. The file exceeds 64 KiB.";
-const BACKUP_FULL: &str = "Could not save preferences. There are too many old backup copies (preferences.json.bad) in the preferences folder. Delete some of them.";
+const BACKUP_FULL: &str = "Preferences not saved. Delete preferences.json.bad files.";
 const BACKUP_FAILED: &str = "Could not save preferences. Could not back up the original file.";
 
 type JsonFields = BTreeMap<String, String>;
