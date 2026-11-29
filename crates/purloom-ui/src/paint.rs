@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
 
 use crate::layout::inset;
 use crate::theme::{
     BORDER_SUBTLE, HIGHLIGHT, PIXEL_GAP, PIXEL_OFF, PIXEL_ON, PIXEL_SIZE, RADIUS_CONTROL, SHADOW,
-    STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB, TWILL_RIB_PX, TWILL_TILE,
+    STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB_PX, TWILL_TILE,
 };
 use crate::Ui;
 
@@ -13,6 +13,7 @@ const MAX_DASHES_PER_SIDE: usize = 4096;
 
 const SHADOW_REACH: f32 = 1.2;
 
+#[allow(dead_code)]
 pub(crate) fn soft_shadow(
     scene: &mut Scene,
     rect: Rect,
@@ -20,6 +21,18 @@ pub(crate) fn soft_shadow(
     lift: f32,
     layers: u32,
     strength: f32,
+) {
+    soft_shadow_colored(scene, rect, radius, lift, layers, strength, SHADOW);
+}
+
+pub(crate) fn soft_shadow_colored(
+    scene: &mut Scene,
+    rect: Rect,
+    radius: f32,
+    lift: f32,
+    layers: u32,
+    strength: f32,
+    shadow_color: Color,
 ) {
     let step = lift.max(1.0) * SHADOW_REACH / layers.max(1) as f32;
     let alpha = strength / layers.max(1) as f32;
@@ -33,31 +46,102 @@ pub(crate) fn soft_shadow(
                 rect.height + 2.0 * spread,
             ),
             radius: radius + spread,
-            color: SHADOW.with_alpha(alpha),
+            color: shadow_color.with_alpha(alpha),
         });
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn raised(scene: &mut Scene, rect: Rect, top: Color, bottom: Color) {
-    soft_shadow(scene, rect, RADIUS_CONTROL, 1.0, 1, 0.18);
+    raised_styled(
+        scene,
+        rect,
+        RADIUS_CONTROL,
+        top,
+        bottom,
+        HIGHLIGHT,
+        BORDER_SUBTLE,
+        SHADOW,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn raised_styled(
+    scene: &mut Scene,
+    rect: Rect,
+    radius: f32,
+    top: Color,
+    bottom: Color,
+    highlight: Color,
+    border: Color,
+    shadow: Color,
+) {
+    soft_shadow_colored(scene, rect, radius, 1.0, 1, 0.18, shadow);
     scene.push(Command::Gradient {
         rect,
-        radius: RADIUS_CONTROL,
+        radius,
         top,
         bottom,
     });
     let edge = Rect::new(rect.x, rect.y + 1.0, rect.width, 1.0);
     scene.push(Command::Rect {
-        rect: inset(edge, RADIUS_CONTROL, 0.0),
+        rect: inset(edge, radius, 0.0),
         radius: 0.0,
-        color: HIGHLIGHT.with_alpha(0.8),
+        color: highlight.with_alpha(0.8),
     });
     scene.push(Command::Outline {
         rect,
-        radius: RADIUS_CONTROL,
+        radius,
         width: 1.0,
-        color: BORDER_SUBTLE,
+        color: border,
     });
+}
+
+/// Draws a dashed outline around `rect` using short line segments along all four edges.
+pub(crate) fn dashed_rect(
+    scene: &mut Scene,
+    rect: Rect,
+    dash_len: f32,
+    gap_len: f32,
+    width: f32,
+    color: Color,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 || width <= 0.0 {
+        return;
+    }
+    let dash_len = dash_len.max(1.0);
+    let period = dash_len + gap_len.max(1.0);
+    let draw_edge = |scene: &mut Scene, fixed: f32, start: f32, end: f32, horizontal: bool| {
+        let mut cursor = start;
+        let mut count = 0;
+        while cursor < end && count < MAX_DASHES_PER_SIDE {
+            let stop = (cursor + dash_len).min(end);
+            if stop - cursor >= 0.5 {
+                let (from, to) = if horizontal {
+                    (Point::new(cursor, fixed), Point::new(stop, fixed))
+                } else {
+                    (Point::new(fixed, cursor), Point::new(fixed, stop))
+                };
+                scene.push(Command::Line {
+                    from,
+                    to,
+                    width,
+                    color,
+                });
+            }
+            cursor += period;
+            count += 1;
+        }
+    };
+    let half = width * 0.5;
+    let left = rect.x + half;
+    let right = (rect.right() - half).max(left);
+    let top = rect.y + half;
+    let bottom = (rect.bottom() - half).max(top);
+    draw_edge(scene, top, left, right, true);
+    draw_edge(scene, bottom, left, right, true);
+    draw_edge(scene, left, top, bottom, false);
+    draw_edge(scene, right, top, bottom, false);
 }
 
 fn dash(scene: &mut Scene, from: Point, to: Point, color: Color) {
@@ -125,7 +209,18 @@ pub(crate) fn stitch(scene: &mut Scene, rect: Rect, visible: Rect, color: Color)
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn pixel_loader(scene: &mut Scene, origin: Point, seconds: f64) {
+    pixel_loader_colored(scene, origin, seconds, PIXEL_ON, PIXEL_OFF);
+}
+
+pub(crate) fn pixel_loader_colored(
+    scene: &mut Scene,
+    origin: Point,
+    seconds: f64,
+    on: Color,
+    off: Color,
+) {
     let cell = PIXEL_SIZE + PIXEL_GAP;
     let sweep = ((seconds * 4.0).rem_euclid(7.0)) as f32 - 0.5;
     for row in 0..3_u8 {
@@ -140,7 +235,7 @@ pub(crate) fn pixel_loader(scene: &mut Scene, origin: Point, seconds: f64) {
                     PIXEL_SIZE,
                 ),
                 radius: 1.0,
-                color: PIXEL_OFF.mix(PIXEL_ON, level),
+                color: off.mix(on, level),
             });
         }
     }
@@ -245,19 +340,24 @@ pub(crate) fn speaker(scene: &mut Scene, center: Point, side: f32, color: Color,
     }
 }
 
-fn twill_tile() -> Option<Arc<Mask>> {
-    let side = TWILL_TILE;
-    let coverage = (0..side * side)
-        .map(|index| {
-            let (x, y) = (index % side, index / side);
-            if (x + y) % side < TWILL_RIB_PX {
-                255
-            } else {
-                0
-            }
+fn twill_tile() -> Arc<Mask> {
+    static TWILL_MASK: OnceLock<Arc<Mask>> = OnceLock::new();
+    TWILL_MASK
+        .get_or_init(|| {
+            let side = TWILL_TILE;
+            let coverage = (0..side * side)
+                .map(|index| {
+                    let (x, y) = (index % side, index / side);
+                    if (x + y) % side < TWILL_RIB_PX {
+                        255
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            Arc::new(Mask::new(side, side, coverage).expect("TWILL_TILE mask is valid"))
         })
-        .collect();
-    Mask::new(side, side, coverage).map(Arc::new)
+        .clone()
 }
 
 impl Ui {
@@ -265,12 +365,12 @@ impl Ui {
         if area.width <= 0.0 || area.height <= 0.0 {
             return;
         }
-        if let Some(mask) = twill_tile() {
-            self.scene().push(Command::Tile {
-                rect: area,
-                mask,
-                color: TWILL_RIB,
-            });
-        }
+        let color = self.theme().palette.twill_rib;
+        let mask = twill_tile();
+        self.scene().push(Command::Tile {
+            rect: area,
+            mask,
+            color,
+        });
     }
 }

@@ -39,7 +39,7 @@ impl Session {
     }
 
     pub(super) fn flush_midi_arm(&mut self) {
-        if self.state == SessionState::Running {
+        if self.state() == SessionState::Running {
             if let Some(host) = self.host.as_mut() {
                 host.flush_arm(self.midi_arm);
             }
@@ -50,7 +50,7 @@ impl Session {
         let host = self
             .host
             .as_ref()
-            .filter(|_| self.state == SessionState::Running);
+            .filter(|_| self.state() == SessionState::Running);
         let Some(wanted) = self.midi_arm else {
             return if host.is_some_and(|host| host.armed.is_some()) {
                 MidiRouting::Pending
@@ -66,7 +66,7 @@ impl Session {
             }
             Some(_) => MidiRouting::NoInstrument,
             None if matches!(
-                self.state,
+                self.state(),
                 SessionState::Starting | SessionState::Rebuilding
             ) =>
             {

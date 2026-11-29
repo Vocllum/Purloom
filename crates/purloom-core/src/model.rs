@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::asset_path::{path_key, validate_rel_path};
+use crate::clip_pool::{ClipPool, ClipPoolId, ContainerClip, ContainerId, TakeLane};
 use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
 use crate::lanes::Lane;
@@ -13,7 +14,7 @@ use crate::suite_index::{device_entries, IdIndex, Place, Slot};
 use crate::time::{MeterMap, RateMap, TempoMap, Tick, MAX_TIME};
 use crate::{
     validate_track_name, Error, InvariantViolation, LaneId, LauncherClip, LauncherSlot, ModuleKind,
-    ParamKey, Result,
+    ParamKey, Result, MAX_GROUP_DEPTH, MAX_SENDS_PER_TRACK,
 };
 
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
@@ -139,12 +140,70 @@ impl Device {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackKind {
+    #[default]
+    AudioOrInstrument,
+    Group,
+    Return,
+    Master,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SendTap {
+    PreFader,
+    #[default]
+    PostFader,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendSpec {
+    pub target: TrackId,
+    pub gain: f32,
+    pub tap: SendTap,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CueRouting {
+    pub output_bus: Option<TrackId>,
+    pub gain: f32,
+    pub mute: bool,
+    pub solo_exclusive: bool,
+    pub cued_tracks: BTreeSet<TrackId>,
+}
+
+impl Default for CueRouting {
+    fn default() -> Self {
+        Self {
+            output_bus: None,
+            gain: 1.0,
+            mute: false,
+            solo_exclusive: false,
+            cued_tracks: BTreeSet::new(),
+        }
+    }
+}
+
+impl CueRouting {
+    pub fn is_default(&self) -> bool {
+        self.output_bus.is_none()
+            && self.gain == 1.0
+            && !self.mute
+            && !self.solo_exclusive
+            && self.cued_tracks.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub id: TrackId,
     pub name: String,
     pub mix: TrackMix,
     pub devices: Vec<Device>,
+    pub kind: TrackKind,
+    pub parent_group: Option<TrackId>,
+    pub sends: Vec<SendSpec>,
 }
 
 #[derive(Debug)]
@@ -162,6 +221,11 @@ pub struct Project {
     pub(crate) lanes: BTreeMap<LaneId, Lane>,
     pub(crate) launcher_slots: BTreeMap<LauncherSlot, LauncherClip>,
     pub(crate) launcher_ids: BTreeSet<u64>,
+    pub(crate) clip_pools: BTreeMap<ClipPoolId, ClipPool>,
+    pub(crate) clip_links: BTreeMap<ClipId, ClipPoolId>,
+    pub(crate) containers: BTreeMap<ContainerId, ContainerClip>,
+    pub(crate) take_lanes: BTreeMap<LaneId, TakeLane>,
+    pub(crate) cue_routing: CueRouting,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
     pub(crate) ids: IdIndex,
@@ -184,6 +248,11 @@ impl PartialEq for Project {
             lanes,
             launcher_slots,
             launcher_ids: _,
+            clip_pools,
+            clip_links,
+            containers,
+            take_lanes,
+            cue_routing,
             index: _,
             asset_refs: _,
             ids: _,
@@ -201,6 +270,11 @@ impl PartialEq for Project {
             && *note_clips == other.note_clips
             && *lanes == other.lanes
             && *launcher_slots == other.launcher_slots
+            && *clip_pools == other.clip_pools
+            && *clip_links == other.clip_links
+            && *containers == other.containers
+            && *take_lanes == other.take_lanes
+            && *cue_routing == other.cue_routing
     }
 }
 
@@ -220,6 +294,11 @@ impl Default for Project {
             lanes: BTreeMap::new(),
             launcher_slots: BTreeMap::new(),
             launcher_ids: BTreeSet::new(),
+            clip_pools: BTreeMap::new(),
+            clip_links: BTreeMap::new(),
+            containers: BTreeMap::new(),
+            take_lanes: BTreeMap::new(),
+            cue_routing: CueRouting::default(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
             ids: IdIndex::default(),
@@ -344,12 +423,47 @@ pub(crate) fn validate_device_params(device: &Device) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_send_specs(sends: &[SendSpec]) -> Result<Vec<SendSpec>> {
+    if sends.len() > MAX_SENDS_PER_TRACK {
+        return Err(Error::LimitExceeded("sends per track"));
+    }
+    let mut normalized = Vec::with_capacity(sends.len());
+    for send in sends {
+        if !(0.0..=MAX_GAIN).contains(&send.gain) {
+            return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+        }
+        normalized.push(SendSpec {
+            gain: normalize_f32(send.gain),
+            ..*send
+        });
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn validate_cue_routing_fields(cue: &CueRouting) -> Result<CueRouting> {
+    if !(0.0..=MAX_GAIN).contains(&cue.gain) {
+        return Err(Error::InvariantViolation(InvariantViolation::CueRouting));
+    }
+    Ok(CueRouting {
+        gain: normalize_f32(cue.gain),
+        ..cue.clone()
+    })
+}
+
 pub(crate) fn validate_track_contents(track: &Track) -> Result<()> {
     let mix = validate_mix(track.mix)?;
     if mix.gain.to_bits() != track.mix.gain.to_bits()
         || mix.pan.to_bits() != track.mix.pan.to_bits()
     {
         return Err(Error::InvariantViolation(InvariantViolation::MixGain));
+    }
+    let sends = validate_send_specs(&track.sends)?;
+    if sends
+        .iter()
+        .zip(&track.sends)
+        .any(|(norm, raw)| norm.gain.to_bits() != raw.gain.to_bits())
+    {
+        return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
     }
     if track.devices.len() > MAX_DEVICES_PER_TRACK {
         return Err(Error::InvariantViolation(InvariantViolation::DeviceCount));
@@ -468,6 +582,11 @@ impl Project {
             lanes: self.lanes.clone(),
             launcher_slots: self.launcher_slots.clone(),
             launcher_ids: self.launcher_ids.clone(),
+            clip_pools: self.clip_pools.clone(),
+            clip_links: self.clip_links.clone(),
+            containers: self.containers.clone(),
+            take_lanes: self.take_lanes.clone(),
+            cue_routing: self.cue_routing.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
             ids: self.ids.clone(),
@@ -523,6 +642,15 @@ impl Project {
     }
 
     pub fn add_track(&mut self, name: impl Into<String>) -> Result<TrackId> {
+        self.add_track_with_kind(name, TrackKind::AudioOrInstrument, None)
+    }
+
+    pub fn add_track_with_kind(
+        &mut self,
+        name: impl Into<String>,
+        kind: TrackKind,
+        parent_group: Option<TrackId>,
+    ) -> Result<TrackId> {
         let name = name.into();
         validate_track_name(&name)?;
         within_cap(
@@ -530,15 +658,58 @@ impl Project {
             MAX_TRACKS,
             InvariantViolation::TrackCount,
         )?;
+        if kind == TrackKind::Master
+            && self
+                .tracks
+                .iter()
+                .any(|track| track.kind == TrackKind::Master)
+        {
+            return Err(Error::InvariantViolation(
+                InvariantViolation::MasterTrackCount,
+            ));
+        }
+        if let Some(pid) = parent_group {
+            if matches!(kind, TrackKind::Return | TrackKind::Master) {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackKind));
+            }
+            let parent = self.track(pid).ok_or(Error::MissingTrack(pid))?;
+            if parent.kind != TrackKind::Group {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackKind));
+            }
+            if self.group_depth(pid)? + 1 > MAX_GROUP_DEPTH {
+                return Err(Error::LimitExceeded("track group nesting depth"));
+            }
+        }
         let id = TrackId(self.allocate_id()?);
         self.tracks.push(Track {
             id,
             name,
             mix: TrackMix::default(),
             devices: Vec::new(),
+            kind,
+            parent_group,
+            sends: Vec::new(),
         });
         self.index.insert(id, TrackIndex::default());
         Ok(id)
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.id == id)
+    }
+
+    pub fn child_tracks(&self, group: TrackId) -> impl Iterator<Item = &Track> {
+        self.tracks
+            .iter()
+            .filter(move |track| track.parent_group == Some(group))
+    }
+
+    pub fn cue_routing(&self) -> &CueRouting {
+        &self.cue_routing
+    }
+
+    pub fn topological_mix_order(&self) -> Result<Vec<TrackId>> {
+        validate_tracks_routing_slice(&self.tracks)
     }
 
     pub fn add_clip(
@@ -731,6 +902,21 @@ impl Project {
         if self.index.get(&id).is_some_and(|index| !index.is_empty())
             || self.note_clips.values().any(|clip| clip.track == id)
             || self.launcher_on_track(id).next().is_some()
+            || self
+                .containers
+                .values()
+                .any(|container| container.track == id)
+            || self.take_lanes.values().any(|lane| lane.track == id)
+            || self
+                .tracks
+                .iter()
+                .any(|track| track.parent_group == Some(id))
+            || self
+                .tracks
+                .iter()
+                .any(|track| track.sends.iter().any(|send| send.target == id))
+            || self.cue_routing.output_bus == Some(id)
+            || self.cue_routing.cued_tracks.contains(&id)
         {
             return Err(Error::TrackInUse(id));
         }
@@ -772,6 +958,16 @@ impl Project {
         )?;
         self.validate_restore_id(track.id.0)?;
         validate_track_contents(&track)?;
+        if track.kind == TrackKind::Master
+            && self
+                .tracks
+                .iter()
+                .any(|existing| existing.kind == TrackKind::Master)
+        {
+            return Err(Error::InvariantViolation(
+                InvariantViolation::MasterTrackCount,
+            ));
+        }
         track
             .devices
             .iter()
@@ -779,6 +975,9 @@ impl Project {
         if position > self.tracks.len() {
             return Err(Error::InvariantViolation(InvariantViolation::TrackOrder));
         }
+        let mut candidate = self.tracks.clone();
+        candidate.insert(position, track.clone());
+        validate_tracks_routing_slice(&candidate)?;
         let mut entries = Vec::new();
         for device in &track.devices {
             device_entries(device, Place::Track(track.id), &mut entries);
@@ -824,6 +1023,81 @@ impl Project {
         let mix = validate_mix(mix)?;
         let position = self.track_position(id)?;
         Ok(std::mem::replace(&mut self.tracks[position].mix, mix))
+    }
+
+    pub(crate) fn set_track_kind(&mut self, id: TrackId, kind: TrackKind) -> Result<TrackKind> {
+        let position = self.track_position(id)?;
+        let old = self.tracks[position].kind;
+        if old == kind {
+            return Ok(old);
+        }
+        let mut candidate = self.tracks.clone();
+        candidate[position].kind = kind;
+        validate_tracks_routing_slice(&candidate)?;
+        self.tracks[position].kind = kind;
+        Ok(old)
+    }
+
+    pub(crate) fn set_track_parent(
+        &mut self,
+        id: TrackId,
+        parent: Option<TrackId>,
+    ) -> Result<Option<TrackId>> {
+        let position = self.track_position(id)?;
+        let old = self.tracks[position].parent_group;
+        if old == parent {
+            return Ok(old);
+        }
+        let mut candidate = self.tracks.clone();
+        candidate[position].parent_group = parent;
+        validate_tracks_routing_slice(&candidate)?;
+        self.tracks[position].parent_group = parent;
+        Ok(old)
+    }
+
+    pub(crate) fn set_track_sends(
+        &mut self,
+        id: TrackId,
+        sends: Vec<SendSpec>,
+    ) -> Result<Vec<SendSpec>> {
+        let sends = validate_send_specs(&sends)?;
+        let position = self.track_position(id)?;
+        let mut candidate = self.tracks.clone();
+        candidate[position].sends = sends.clone();
+        validate_tracks_routing_slice(&candidate)?;
+        Ok(std::mem::replace(&mut self.tracks[position].sends, sends))
+    }
+
+    pub(crate) fn set_cue_routing(&mut self, cue: CueRouting) -> Result<CueRouting> {
+        let cue = validate_cue_routing_fields(&cue)?;
+        if let Some(bus) = cue.output_bus {
+            let _ = self.track_position(bus)?;
+        }
+        for &track in &cue.cued_tracks {
+            let _ = self.track_position(track)?;
+        }
+        Ok(std::mem::replace(&mut self.cue_routing, cue))
+    }
+
+    pub(crate) fn group_depth(&self, mut id: TrackId) -> Result<usize> {
+        let mut depth = 0_usize;
+        let mut visited = BTreeSet::new();
+        loop {
+            if !visited.insert(id) {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::TrackGroupCycle,
+                ));
+            }
+            depth += 1;
+            if depth > MAX_GROUP_DEPTH {
+                return Err(Error::LimitExceeded("track group nesting depth"));
+            }
+            let track = self.track(id).ok_or(Error::MissingTrack(id))?;
+            match track.parent_group {
+                Some(parent) => id = parent,
+                None => return Ok(depth),
+            }
+        }
     }
 
     pub(crate) fn set_tempo_map(&mut self, tempo_map: TempoMap) -> Result<TempoMap> {
@@ -1184,4 +1458,132 @@ fn check_device_slot(devices: &[Device], position: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_tracks_routing_slice(tracks: &[Track]) -> Result<Vec<TrackId>> {
+    let mut index_by_id = BTreeMap::new();
+    let mut master_count = 0_usize;
+    for (idx, track) in tracks.iter().enumerate() {
+        index_by_id.insert(track.id, idx);
+        if track.kind == TrackKind::Master {
+            master_count += 1;
+        }
+    }
+    if master_count > 1 {
+        return Err(Error::InvariantViolation(
+            InvariantViolation::MasterTrackCount,
+        ));
+    }
+
+    // Validate parent_group & sends per track.
+    for track in tracks {
+        if let Some(pid) = track.parent_group {
+            if matches!(track.kind, TrackKind::Return | TrackKind::Master) {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackKind));
+            }
+            if pid == track.id {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::TrackGroupCycle,
+                ));
+            }
+            let Some(&p_idx) = index_by_id.get(&pid) else {
+                return Err(Error::MissingTrack(pid));
+            };
+            if tracks[p_idx].kind != TrackKind::Group {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackKind));
+            }
+        }
+
+        if track.kind == TrackKind::Master && !track.sends.is_empty() {
+            return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+        }
+        let sends = validate_send_specs(&track.sends)?;
+        if sends
+            .iter()
+            .zip(&track.sends)
+            .any(|(norm, raw)| norm.gain.to_bits() != raw.gain.to_bits())
+        {
+            return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+        }
+        let mut seen_targets = BTreeSet::new();
+        for send in &track.sends {
+            if send.target == track.id {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::TrackRoutingCycle,
+                ));
+            }
+            let Some(&t_idx) = index_by_id.get(&send.target) else {
+                return Err(Error::MissingTrack(send.target));
+            };
+            if tracks[t_idx].kind != TrackKind::Return {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+            }
+            if !seen_targets.insert(send.target) {
+                return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+            }
+        }
+    }
+
+    // Validate parent_group acyclicity and depth <= MAX_GROUP_DEPTH.
+    for track in tracks {
+        let mut cur = track.parent_group;
+        let mut depth = 0_usize;
+        let mut visited = BTreeSet::from([track.id]);
+        while let Some(pid) = cur {
+            if !visited.insert(pid) {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::TrackGroupCycle,
+                ));
+            }
+            depth += 1;
+            if depth > MAX_GROUP_DEPTH {
+                return Err(Error::LimitExceeded("track group nesting depth"));
+            }
+            cur = tracks[index_by_id[&pid]].parent_group;
+        }
+    }
+
+    // Topological sort over unified routing graph (track -> parent_group, track -> send.target, non-master -> master).
+    let n = tracks.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let master_idx = tracks.iter().position(|t| t.kind == TrackKind::Master);
+
+    for (u, track) in tracks.iter().enumerate() {
+        let mut targets = BTreeSet::new();
+        if let Some(pid) = track.parent_group {
+            targets.insert(index_by_id[&pid]);
+        }
+        for send in &track.sends {
+            targets.insert(index_by_id[&send.target]);
+        }
+        if let Some(m) = master_idx {
+            if u != m {
+                targets.insert(m);
+            }
+        }
+        for v in targets {
+            adj[u].push(v);
+            in_degree[v] += 1;
+        }
+    }
+
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = ready.pop_first() {
+        order.push(tracks[u].id);
+        for &v in &adj[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    if order.len() != n {
+        return Err(Error::InvariantViolation(
+            InvariantViolation::TrackRoutingCycle,
+        ));
+    }
+    Ok(order)
 }

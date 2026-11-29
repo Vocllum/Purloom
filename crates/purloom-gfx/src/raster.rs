@@ -1,14 +1,19 @@
 use std::fmt;
 
 use tiny_skia::{
-    FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Mask as ClipMask, Paint, Path,
-    PathBuilder, Pattern, Pixmap, PixmapPaint, PremultipliedColorU8, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Mask as ClipMask,
+    Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, PremultipliedColorU8,
+    SpreadMode, Stroke, StrokeDash, Transform,
 };
 
-use crate::{Color, Command, Mask, Point, Rect, RibbonPoint, Scene};
+use crate::{
+    Backdrop, Bitmap, Color, Command, DeviceDamage, IRect, ImageFilter, LineCapStyle,
+    LineJoinStyle, Mask, PathData, PathVerb, Point, Rect, RibbonPoint, Scene, StrokeStyle,
+};
 
 const QUARTER_CIRCLE_HANDLE: f32 = 0.552_284_8;
 const MAX_DECODED_PIXELS: u64 = 1 << 24;
+const MAX_BLUR_RADIUS_PX: f32 = 96.0;
 
 fn claimed_pixels(png: &[u8]) -> Option<u64> {
     let be = |at: usize| -> Option<u32> {
@@ -23,6 +28,7 @@ pub enum RasterError {
     Size,
     Encode(String),
     Decode(String),
+    Backend(String),
 }
 
 impl fmt::Display for RasterError {
@@ -31,23 +37,53 @@ impl fmt::Display for RasterError {
             Self::Size => f.write_str("image width and height must be positive"),
             Self::Encode(reason) => write!(f, "PNG encoding failed: {reason}"),
             Self::Decode(reason) => write!(f, "PNG decoding failed: {reason}"),
+            Self::Backend(reason) => write!(f, "graphics backend failed: {reason}"),
         }
     }
 }
 
 impl std::error::Error for RasterError {}
 
+#[derive(Clone)]
 pub struct Image {
     pixmap: Pixmap,
 }
 
 impl Image {
+    pub(crate) fn from_pixmap(pixmap: Pixmap) -> Self {
+        Self { pixmap }
+    }
+
+    pub(crate) fn into_pixmap(self) -> Pixmap {
+        self.pixmap
+    }
+
+    pub(crate) fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
+    }
+
+    pub(crate) fn pixmap_mut(&mut self) -> &mut Pixmap {
+        &mut self.pixmap
+    }
+
     pub fn width(&self) -> u32 {
         self.pixmap.width()
     }
 
     pub fn height(&self) -> u32 {
         self.pixmap.height()
+    }
+
+    /// Raw premultiplied RGBA8 pixel bytes, row-major.
+    pub fn as_raw_premul(&self) -> &[u8] {
+        self.pixmap.data()
+    }
+
+    /// True when both images have identical dimensions and identical premultiplied RGBA bytes.
+    pub fn pixels_equal(&self, other: &Self) -> bool {
+        self.width() == other.width()
+            && self.height() == other.height()
+            && self.pixmap.data() == other.pixmap.data()
     }
 
     /// Straight-alpha RGBA, or `None` outside the image.
@@ -66,6 +102,56 @@ impl Image {
             *word = (u32::from(color.red()) << 16)
                 | (u32::from(color.green()) << 8)
                 | u32::from(color.blue());
+        }
+    }
+
+    /// Writes `0x00RRGGBB` words only for pixels inside `damage` into a destination buffer whose
+    /// row pitch is `stride` words.
+    pub fn write_xrgb_dirty(&self, damage: &DeviceDamage, out: &mut [u32], stride: usize) {
+        if stride == 0 || damage.is_empty() {
+            return;
+        }
+        let width = self.width();
+        let height = self.height();
+        let src_stride = width as usize;
+        let pixels = self.pixmap.pixels();
+        for rect in damage.rects() {
+            let clipped = rect.clamp_to_size(width, height);
+            if clipped.is_empty() {
+                continue;
+            }
+            let x0 = clipped.x as usize;
+            let x1 = (x0 + clipped.width as usize).min(stride);
+            if x0 >= x1 {
+                continue;
+            }
+            let y0 = clipped.y as usize;
+            let y1 = y0 + clipped.height as usize;
+            for y in y0..y1 {
+                let Some(row_base) = y.checked_mul(stride) else {
+                    break;
+                };
+                let Some(dst_start) = row_base.checked_add(x0) else {
+                    break;
+                };
+                if dst_start >= out.len() {
+                    break;
+                }
+                let dst_end = row_base.saturating_add(x1).min(out.len());
+                let count = dst_end.saturating_sub(dst_start);
+                if count == 0 {
+                    continue;
+                }
+                let src_start = y * src_stride + x0;
+                let src_slice = &pixels[src_start..src_start + count];
+                let dst_slice = &mut out[dst_start..dst_start + count];
+                for (word, pixel) in dst_slice.iter_mut().zip(src_slice) {
+                    let color = pixel.demultiply();
+                    *word = (u32::from(color.red()) << 16)
+                        | (u32::from(color.green()) << 8)
+                        | u32::from(color.blue());
+                }
+            }
         }
     }
 
@@ -91,29 +177,370 @@ impl Image {
 pub fn rasterize(scene: &Scene) -> Result<Image, RasterError> {
     let mut pixmap = Pixmap::new(scene.width(), scene.height()).ok_or(RasterError::Size)?;
     pixmap.fill(skia_color(scene.background()));
-    let mut painter = Painter {
-        pixmap,
-        transform: Transform::from_scale(scene.scale(), scene.scale()),
-        clips: Vec::new(),
-        clip_mask: None,
-    };
-    for command in scene.commands() {
-        painter.draw(command);
-    }
+    let mut painter = Painter::new(pixmap, scene.scale(), (0, 0), None, None, true);
+    painter.draw_commands(scene.commands());
     Ok(Image {
-        pixmap: painter.pixmap,
+        pixmap: painter.finish(),
     })
+}
+
+/// Paints `commands` onto a reusable `Pixmap` starting from its current contents, optionally
+/// restricted to `root_device_clip`.
+pub(crate) fn paint_commands_into_pixmap(
+    pixmap: Pixmap,
+    scale: f32,
+    commands: &[Command],
+    root_device_clip: Option<IRect>,
+    backdrop_blur_enabled: bool,
+) -> Pixmap {
+    let mut painter = Painter::new(
+        pixmap,
+        scale,
+        (0, 0),
+        None,
+        root_device_clip,
+        backdrop_blur_enabled,
+    );
+    painter.draw_commands(commands);
+    painter.finish()
+}
+
+/// Rasterizes a retained layer into a transparent-backed surface aligned to `dev_rect`, preserving
+/// exact logical-to-device pixel alignment with the full viewport.
+pub(crate) fn rasterize_layer_commands(
+    bounds: Rect,
+    dev_rect: IRect,
+    scale: f32,
+    commands: &[Command],
+    backdrop_blur_enabled: bool,
+    recycled: Option<Image>,
+) -> Result<Image, RasterError> {
+    let mut pixmap = match recycled {
+        Some(image) if image.width() == dev_rect.width && image.height() == dev_rect.height => {
+            let mut pixmap = image.into_pixmap();
+            pixmap.data_mut().fill(0);
+            pixmap
+        }
+        _ => Pixmap::new(dev_rect.width, dev_rect.height).ok_or(RasterError::Size)?,
+    };
+    let scale = sanitize_scale(scale);
+    let base_logical_clip = Some(bounds);
+    let mut painter = Painter::new(
+        pixmap,
+        scale,
+        (dev_rect.x, dev_rect.y),
+        base_logical_clip,
+        None,
+        backdrop_blur_enabled,
+    );
+    painter.draw_commands(commands);
+    pixmap = painter.finish();
+    Ok(Image::from_pixmap(pixmap))
+}
+
+/// Clones `static_image` and paints `commands` on top at `scale`.
+pub(crate) fn composite_commands_onto(
+    static_image: &Image,
+    scale: f32,
+    commands: &[Command],
+) -> Result<Image, RasterError> {
+    if static_image.width() == 0 || static_image.height() == 0 {
+        return Err(RasterError::Size);
+    }
+    let pixmap = paint_commands_into_pixmap(
+        static_image.pixmap().clone(),
+        sanitize_scale(scale),
+        commands,
+        None,
+        true,
+    );
+    Ok(Image::from_pixmap(pixmap))
+}
+
+/// Fills an integer device rectangle in `pixmap` with `color`.
+pub(crate) fn fill_device_rect(pixmap: &mut Pixmap, rect: IRect, color: Color) {
+    let clipped = rect.clamp_to_size(pixmap.width(), pixmap.height());
+    if clipped.is_empty() {
+        return;
+    }
+    let premul = skia_color(color).premultiply().to_color_u8();
+    let stride = pixmap.width() as usize;
+    let pixels = pixmap.pixels_mut();
+    let x0 = clipped.x as usize;
+    let x1 = x0 + clipped.width as usize;
+    let y0 = clipped.y as usize;
+    let y1 = y0 + clipped.height as usize;
+    for y in y0..y1 {
+        let row = &mut pixels[y * stride + x0..y * stride + x1];
+        row.fill(premul);
+    }
+}
+
+/// Copies pixels inside `rect` from `src` into `dst` (both must have identical dimensions).
+pub(crate) fn copy_device_rect(src: &Pixmap, dst: &mut Pixmap, rect: IRect) {
+    debug_assert_eq!(src.width(), dst.width());
+    debug_assert_eq!(src.height(), dst.height());
+    let clipped = rect.clamp_to_size(dst.width(), dst.height());
+    if clipped.is_empty() {
+        return;
+    }
+    let stride = dst.width() as usize;
+    let src_pixels = src.pixels();
+    let dst_pixels = dst.pixels_mut();
+    let x0 = clipped.x as usize;
+    let x1 = x0 + clipped.width as usize;
+    let y0 = clipped.y as usize;
+    let y1 = y0 + clipped.height as usize;
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        dst_pixels[start..end].copy_from_slice(&src_pixels[start..end]);
+    }
+}
+
+/// Alpha-composites a device-aligned layer `Pixmap` (`layer_rect`) onto `dst`, restricted to
+/// `clip_rect` (`SourceOver` in premultiplied RGBA8).
+pub(crate) fn composite_layer_pixmap_clipped(
+    layer: &Pixmap,
+    layer_rect: IRect,
+    dst: &mut Pixmap,
+    clip_rect: IRect,
+) {
+    let overlap = layer_rect
+        .intersect(clip_rect)
+        .clamp_to_size(dst.width(), dst.height());
+    if overlap.is_empty() {
+        return;
+    }
+    let dst_stride = dst.width() as usize;
+    let src_stride = layer.width() as usize;
+    let src_pixels = layer.pixels();
+    let dst_pixels = dst.pixels_mut();
+    let x0 = overlap.x as usize;
+    let x1 = x0 + overlap.width as usize;
+    let y0 = overlap.y as usize;
+    let y1 = y0 + overlap.height as usize;
+    let src_ox = (i64::from(overlap.x) - i64::from(layer_rect.x)) as usize;
+    let src_oy = (i64::from(overlap.y) - i64::from(layer_rect.y)) as usize;
+    if src_ox + (x1 - x0) > src_stride || src_oy + (y1 - y0) > layer.height() as usize {
+        return;
+    }
+
+    for (row_offset, dy) in (y0..y1).enumerate() {
+        let sy = src_oy + row_offset;
+        let src_row = &src_pixels[sy * src_stride + src_ox..sy * src_stride + src_ox + (x1 - x0)];
+        let dst_row = &mut dst_pixels[dy * dst_stride + x0..dy * dst_stride + x1];
+        for (dst_px, &src_px) in dst_row.iter_mut().zip(src_row) {
+            let sa = src_px.alpha();
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                *dst_px = src_px;
+            } else {
+                *dst_px = blend_source_over(src_px, *dst_px);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipEntry {
+    rect: Rect,
+    radius: f32,
+}
+
+enum SavedLayer {
+    Passthrough,
+    Discard,
+    Isolated {
+        parent_pixmap: Pixmap,
+        parent_origin: (i32, i32),
+        parent_clips: Vec<ClipEntry>,
+        parent_base_clip: Option<Rect>,
+        parent_root_clip: Option<IRect>,
+        parent_clip_mask: Option<ClipMask>,
+        parent_clip_active: bool,
+        opacity: f32,
+        dev_origin: (i32, i32),
+    },
 }
 
 struct Painter {
     pixmap: Pixmap,
+    scale: f32,
+    origin: (i32, i32),
     transform: Transform,
-    clips: Vec<Rect>,
-    clip_mask: Option<ClipMask>,
+    clips: Vec<ClipEntry>,
+    base_logical_clip: Option<Rect>,
+    root_device_clip: Option<IRect>,
+    clip_mask_buf: Option<ClipMask>,
+    clip_active: bool,
+    backdrop_blur_enabled: bool,
+    layers: Vec<SavedLayer>,
+    discard_depth: usize,
 }
 
 impl Painter {
+    fn new(
+        pixmap: Pixmap,
+        scale: f32,
+        origin: (i32, i32),
+        base_logical_clip: Option<Rect>,
+        root_device_clip: Option<IRect>,
+        backdrop_blur_enabled: bool,
+    ) -> Self {
+        let scale = sanitize_scale(scale);
+        let transform = Self::build_transform(scale, origin);
+        let mut painter = Self {
+            pixmap,
+            scale,
+            origin,
+            transform,
+            clips: Vec::new(),
+            base_logical_clip,
+            root_device_clip,
+            clip_mask_buf: None,
+            clip_active: false,
+            backdrop_blur_enabled,
+            layers: Vec::new(),
+            discard_depth: 0,
+        };
+        painter.update_clip_mask();
+        painter
+    }
+
+    fn build_transform(scale: f32, origin: (i32, i32)) -> Transform {
+        if origin == (0, 0) {
+            Transform::from_scale(scale, scale)
+        } else {
+            Transform::from_scale(scale, scale)
+                .post_translate(-(origin.0 as f32), -(origin.1 as f32))
+        }
+    }
+
+    fn draw_commands(&mut self, commands: &[Command]) {
+        for command in commands {
+            self.draw(command);
+        }
+    }
+
+    fn finish(mut self) -> Pixmap {
+        while !self.layers.is_empty() {
+            self.pop_layer();
+        }
+        self.pixmap
+    }
+
+    fn active_clip_mask(&self) -> Option<&ClipMask> {
+        self.clip_active
+            .then_some(self.clip_mask_buf.as_ref())
+            .flatten()
+    }
+
+    fn active_cull_rect(&self) -> Rect {
+        let mut rect = Rect::new(
+            self.origin.0 as f32 / self.scale,
+            self.origin.1 as f32 / self.scale,
+            self.pixmap.width() as f32 / self.scale,
+            self.pixmap.height() as f32 / self.scale,
+        );
+        if let Some(root) = self.root_device_clip {
+            let root_logical = Rect::new(
+                (i64::from(root.x) + i64::from(self.origin.0)) as f32 / self.scale,
+                (i64::from(root.y) + i64::from(self.origin.1)) as f32 / self.scale,
+                root.width as f32 / self.scale,
+                root.height as f32 / self.scale,
+            );
+            rect = rect.clamp_to(root_logical);
+        }
+        if let Some(base) = self.base_logical_clip {
+            rect = rect.clamp_to(base);
+        }
+        for entry in &self.clips {
+            rect = rect.clamp_to(entry.rect);
+        }
+        if rect.is_empty() {
+            Rect::ZERO
+        } else {
+            rect.inflate(2.0 / self.scale.max(1e-6))
+        }
+    }
+
+    fn should_cull(&self, command: &Command) -> bool {
+        let Some(bounds) = command.bounds(self.scale) else {
+            return false;
+        };
+        let cull = self.active_cull_rect();
+        if cull.is_empty() {
+            return true;
+        }
+        !bounds.overlaps_or_touches(cull)
+    }
+
     fn draw(&mut self, command: &Command) {
+        match command {
+            Command::PushLayer {
+                bounds,
+                opacity,
+                backdrop,
+            } => {
+                self.push_layer(*bounds, *opacity, *backdrop);
+                return;
+            }
+            Command::PopLayer => {
+                self.pop_layer();
+                return;
+            }
+            _ => {}
+        }
+
+        if self.discard_depth > 0 {
+            return;
+        }
+
+        match command {
+            Command::PushClip(rect) => {
+                let clip = match self.clips.last() {
+                    Some(outer) => outer.rect.intersect(*rect),
+                    None => *rect,
+                };
+                self.clips.push(ClipEntry {
+                    rect: clip,
+                    radius: 0.0,
+                });
+                self.update_clip_mask();
+                return;
+            }
+            Command::PushRoundedClip { rect, radius } => {
+                let clip = match self.clips.last() {
+                    Some(outer) => outer.rect.intersect(*rect),
+                    None => *rect,
+                };
+                self.clips.push(ClipEntry {
+                    rect: clip,
+                    radius: if radius.is_finite() {
+                        radius.max(0.0)
+                    } else {
+                        0.0
+                    },
+                });
+                self.update_clip_mask();
+                return;
+            }
+            Command::PopClip => {
+                if self.clips.pop().is_some() {
+                    self.update_clip_mask();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if self.should_cull(command) {
+            return;
+        }
+
         match command {
             Command::Rect {
                 rect,
@@ -169,41 +596,125 @@ impl Painter {
             Command::Polygon { points, color } => self.fill(polygon(points), &paint(*color)),
             Command::Mask { x, y, mask, color } => self.mask(*x, *y, mask, *color),
             Command::Tile { rect, mask, color } => self.tile(*rect, mask, *color),
-            Command::PushClip(rect) => {
-                let clip = match self.clips.last() {
-                    Some(outer) => outer.intersect(*rect),
-                    None => *rect,
-                };
-                self.clips.push(clip);
-                self.update_clip_mask();
+            Command::Shadow {
+                rect,
+                radius,
+                blur,
+                spread,
+                offset,
+                color,
+            } => self.shadow(*rect, *radius, *blur, *spread, *offset, *color),
+            Command::LinearGradient {
+                rect,
+                radius,
+                from,
+                to,
+                stops,
+            } => self.linear_gradient(*rect, *radius, *from, *to, stops),
+            Command::Path { path, fill, stroke } => {
+                self.draw_path(path, *fill, stroke.as_ref());
             }
-            Command::PopClip => {
-                if self.clips.pop().is_some() {
-                    self.update_clip_mask();
-                }
-            }
+            Command::Image {
+                rect,
+                image,
+                filter,
+            } => self.draw_image(*rect, image, *filter),
+            Command::PushClip(_)
+            | Command::PushRoundedClip { .. }
+            | Command::PopClip
+            | Command::PushLayer { .. }
+            | Command::PopLayer => {}
         }
     }
 
     fn update_clip_mask(&mut self) {
-        self.clip_mask = self.clips.last().and_then(|clip| {
-            let mut mask = ClipMask::new(self.pixmap.width(), self.pixmap.height())?;
-            if let Some(path) = rounded_rect(*clip, 0.0) {
-                mask.fill_path(&path, FillRule::Winding, true, self.transform);
+        let has_logical_clip = !self.clips.is_empty() || self.base_logical_clip.is_some();
+        let has_root_clip = self.root_device_clip.is_some();
+        if !has_logical_clip && !has_root_clip {
+            self.clip_active = false;
+            return;
+        }
+
+        let pw = self.pixmap.width();
+        let ph = self.pixmap.height();
+        let mask = match self.clip_mask_buf.as_mut() {
+            Some(buf) if buf.width() == pw && buf.height() == ph => {
+                buf.data_mut().fill(0);
+                buf
             }
-            Some(mask)
-        });
+            _ => {
+                self.clip_mask_buf = ClipMask::new(pw, ph);
+                let Some(buf) = self.clip_mask_buf.as_mut() else {
+                    self.clip_active = false;
+                    return;
+                };
+                buf
+            }
+        };
+
+        if !has_logical_clip {
+            if let Some(root) = self.root_device_clip {
+                fill_mask_device_rect(mask, root);
+            }
+            self.clip_active = true;
+            return;
+        }
+
+        let any_rounded = self.clips.iter().any(|entry| entry.radius > 0.0);
+        if !any_rounded {
+            let mut rect = self.base_logical_clip;
+            if let Some(last) = self.clips.last() {
+                rect = Some(match rect {
+                    Some(base) => base.intersect(last.rect),
+                    None => last.rect,
+                });
+            }
+            if let Some(rect) = rect {
+                if !rect.is_empty() {
+                    if let Some(exact_dev) = exact_local_device_rect(rect, self.scale, self.origin)
+                    {
+                        fill_mask_device_rect(mask, exact_dev);
+                    } else if let Some(path) = rounded_rect(rect, 0.0) {
+                        mask.fill_path(&path, FillRule::Winding, true, self.transform);
+                    }
+                }
+            }
+        } else {
+            let mut initialized = false;
+            if let Some(base) = self.base_logical_clip {
+                if let Some(path) = rounded_rect(base, 0.0) {
+                    mask.fill_path(&path, FillRule::Winding, true, self.transform);
+                    initialized = true;
+                }
+            }
+            for entry in &self.clips {
+                let Some(path) = rounded_rect(entry.rect, entry.radius) else {
+                    mask.data_mut().fill(0);
+                    break;
+                };
+                if !initialized {
+                    mask.fill_path(&path, FillRule::Winding, true, self.transform);
+                    initialized = true;
+                } else {
+                    mask.intersect_path(&path, FillRule::Winding, true, self.transform);
+                }
+            }
+        }
+
+        if let Some(root) = self.root_device_clip {
+            restrict_mask_to_device_rect(mask, root);
+        }
+        self.clip_active = true;
     }
 
     fn fill(&mut self, path: Option<Path>, paint: &Paint) {
         if let Some(path) = path {
-            self.pixmap.fill_path(
-                &path,
-                paint,
-                FillRule::Winding,
-                self.transform,
-                self.clip_mask.as_ref(),
-            );
+            let clip_mask = self
+                .clip_active
+                .then_some(self.clip_mask_buf.as_ref())
+                .flatten();
+            self.pixmap
+                .fill_path(&path, paint, FillRule::Winding, self.transform, clip_mask);
         }
     }
 
@@ -214,13 +725,12 @@ impl Painter {
                 line_cap,
                 ..Stroke::default()
             };
-            self.pixmap.stroke_path(
-                &path,
-                &paint(color),
-                &stroke,
-                self.transform,
-                self.clip_mask.as_ref(),
-            );
+            let clip_mask = self
+                .clip_active
+                .then_some(self.clip_mask_buf.as_ref())
+                .flatten();
+            self.pixmap
+                .stroke_path(&path, &paint(color), &stroke, self.transform, clip_mask);
         }
     }
 
@@ -269,6 +779,421 @@ impl Painter {
         self.fill(rounded_rect(rect, radius), &paint);
     }
 
+    fn linear_gradient(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        from: Point,
+        to: Point,
+        stops: &[(f32, Color)],
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 {
+            return self.fill(rounded_rect(rect, radius), &paint(stops[0].1));
+        }
+        let skia_stops: Vec<GradientStop> = stops
+            .iter()
+            .map(|&(pos, color)| {
+                let pos = if pos.is_finite() {
+                    pos.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                GradientStop::new(pos, skia_color(color))
+            })
+            .collect();
+        let shader = LinearGradient::new(
+            tiny_skia::Point::from_xy(from.x, from.y),
+            tiny_skia::Point::from_xy(to.x, to.y),
+            skia_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        let Some(shader) = shader else {
+            return self.fill(rounded_rect(rect, radius), &paint(stops[0].1));
+        };
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.fill(rounded_rect(rect, radius), &paint);
+    }
+
+    fn draw_path(&mut self, data: &PathData, fill: Option<Color>, stroke: Option<&StrokeStyle>) {
+        let Some(path) = build_skia_path(data) else {
+            return;
+        };
+        if let Some(color) = fill {
+            self.fill(Some(path.clone()), &paint(color));
+        }
+        if let Some(style) = stroke {
+            if positive(style.width) {
+                let dash = style.dash.as_ref().and_then(|intervals| {
+                    let clean: Vec<f32> = intervals
+                        .iter()
+                        .copied()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .collect();
+                    if clean.len() >= 2 && clean.iter().any(|&v| v > 0.0) {
+                        StrokeDash::new(clean, 0.0)
+                    } else {
+                        None
+                    }
+                });
+                let skia_stroke = Stroke {
+                    width: style.width,
+                    miter_limit: crate::scene::DEFAULT_MITER_LIMIT,
+                    line_cap: match style.cap {
+                        LineCapStyle::Butt => LineCap::Butt,
+                        LineCapStyle::Round => LineCap::Round,
+                        LineCapStyle::Square => LineCap::Square,
+                    },
+                    line_join: match style.join {
+                        LineJoinStyle::Miter => LineJoin::Miter,
+                        LineJoinStyle::Round => LineJoin::Round,
+                        LineJoinStyle::Bevel => LineJoin::Bevel,
+                    },
+                    dash,
+                };
+                let clip_mask = self
+                    .clip_active
+                    .then_some(self.clip_mask_buf.as_ref())
+                    .flatten();
+                self.pixmap.stroke_path(
+                    &path,
+                    &paint(style.color),
+                    &skia_stroke,
+                    self.transform,
+                    clip_mask,
+                );
+            }
+        }
+    }
+
+    fn draw_image(&mut self, rect: Rect, bitmap: &Bitmap, filter: ImageFilter) {
+        if rect.is_empty() {
+            return;
+        }
+        let Some(src) =
+            PixmapRef::from_bytes(bitmap.rgba_premul(), bitmap.width(), bitmap.height())
+        else {
+            return;
+        };
+        let Some(path) = rounded_rect(rect, 0.0) else {
+            return;
+        };
+        let sx = rect.width / bitmap.width() as f32;
+        let sy = rect.height / bitmap.height() as f32;
+        let quality = match filter {
+            ImageFilter::Nearest => FilterQuality::Nearest,
+            ImageFilter::Bilinear => FilterQuality::Bilinear,
+        };
+        let pattern = Pattern::new(
+            src,
+            SpreadMode::Pad,
+            quality,
+            1.0,
+            Transform::from_row(sx, 0.0, 0.0, sy, rect.x, rect.y),
+        );
+        let paint = Paint {
+            shader: pattern,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.fill(Some(path), &paint);
+    }
+
+    fn shadow(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        spread: f32,
+        offset: Point,
+        color: Color,
+    ) {
+        if rect.is_empty()
+            || !offset.x.is_finite()
+            || !offset.y.is_finite()
+            || !blur.is_finite()
+            || !spread.is_finite()
+        {
+            return;
+        }
+        let shifted = rect.translate(offset.x, offset.y).inflate(spread);
+        if shifted.is_empty() {
+            return;
+        }
+        let blur_px = (blur.max(0.0) * self.scale).min(MAX_BLUR_RADIUS_PX);
+        let shadow_radius = if radius.is_finite() {
+            (radius + spread).max(0.0)
+        } else {
+            spread.max(0.0)
+        };
+        if blur_px < 0.5 {
+            self.fill(rounded_rect(shifted, shadow_radius), &paint(color));
+            return;
+        }
+        let pad_px = (blur_px * 3.0).ceil() as i64;
+        let base_dev = shifted.to_device(self.scale);
+        if base_dev.is_empty() {
+            return;
+        }
+        let shadow_x0 = i64::from(base_dev.x) - pad_px;
+        let shadow_y0 = i64::from(base_dev.y) - pad_px;
+        let shadow_x1 = base_dev.right() + pad_px;
+        let shadow_y1 = base_dev.bottom() + pad_px;
+
+        let origin_x = i64::from(self.origin.0);
+        let origin_y = i64::from(self.origin.1);
+        let mut vis_x0 = origin_x;
+        let mut vis_y0 = origin_y;
+        let mut vis_x1 = origin_x + i64::from(self.pixmap.width());
+        let mut vis_y1 = origin_y + i64::from(self.pixmap.height());
+        if let Some(root) = self.root_device_clip {
+            vis_x0 = vis_x0.max(origin_x + i64::from(root.x));
+            vis_y0 = vis_y0.max(origin_y + i64::from(root.y));
+            vis_x1 = vis_x1.min(origin_x + root.right());
+            vis_y1 = vis_y1.min(origin_y + root.bottom());
+        }
+        if vis_x1 <= vis_x0
+            || vis_y1 <= vis_y0
+            || shadow_x1 <= vis_x0
+            || shadow_x0 >= vis_x1
+            || shadow_y1 <= vis_y0
+            || shadow_y0 >= vis_y1
+        {
+            return;
+        }
+
+        let mask_x0 = shadow_x0.max(vis_x0 - pad_px);
+        let mask_y0 = shadow_y0.max(vis_y0 - pad_px);
+        let mask_x1 = shadow_x1.min(vis_x1 + pad_px);
+        let mask_y1 = shadow_y1.min(vis_y1 + pad_px);
+        if mask_x1 <= mask_x0 || mask_y1 <= mask_y0 {
+            return;
+        }
+        let (Ok(mask_w), Ok(mask_h)) = (
+            u32::try_from(mask_x1 - mask_x0),
+            u32::try_from(mask_y1 - mask_y0),
+        ) else {
+            return;
+        };
+        let Some(mut alpha_mask) = ClipMask::new(mask_w, mask_h) else {
+            return;
+        };
+        let clamped_shifted = clamp_shadow_shape_to_mask(
+            shifted,
+            shadow_radius,
+            (mask_x0, mask_y0, mask_x1, mask_y1),
+            self.scale,
+        );
+        let Some(path) = rounded_rect(clamped_shifted, shadow_radius) else {
+            return;
+        };
+        let local_transform = Transform::from_scale(self.scale, self.scale)
+            .post_translate(-(mask_x0 as f32), -(mask_y0 as f32));
+        alpha_mask.fill_path(&path, FillRule::Winding, true, local_transform);
+        box_blur_alpha_3pass(
+            alpha_mask.data_mut(),
+            mask_w as usize,
+            mask_h as usize,
+            blur_px,
+        );
+        self.blend_coverage_direct(
+            mask_x0 - origin_x,
+            mask_y0 - origin_y,
+            mask_w,
+            mask_h,
+            alpha_mask.data(),
+            color,
+        );
+    }
+
+    fn push_layer(&mut self, bounds: Rect, opacity: f32, backdrop: Option<Backdrop>) {
+        if self.discard_depth > 0 {
+            self.discard_depth += 1;
+            self.layers.push(SavedLayer::Discard);
+            return;
+        }
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if opacity <= 0.0 {
+            self.discard_depth += 1;
+            self.layers.push(SavedLayer::Discard);
+            return;
+        }
+        let dev_bounds = bounds.to_device(self.scale);
+        let local_dev = local_device_rect(
+            dev_bounds,
+            self.origin,
+            (self.pixmap.width(), self.pixmap.height()),
+        );
+        if let Some(Backdrop::Blur { radius }) = backdrop {
+            if self.backdrop_blur_enabled && positive(radius) && !local_dev.is_empty() {
+                self.apply_backdrop_blur(bounds, radius);
+            }
+        }
+        if opacity >= 1.0 {
+            self.layers.push(SavedLayer::Passthrough);
+            return;
+        }
+        if local_dev.is_empty() {
+            self.discard_depth += 1;
+            self.layers.push(SavedLayer::Discard);
+            return;
+        }
+        let Some(child_pixmap) = Pixmap::new(local_dev.width, local_dev.height) else {
+            self.discard_depth += 1;
+            self.layers.push(SavedLayer::Discard);
+            return;
+        };
+        let child_origin = (
+            self.origin.0.saturating_add(local_dev.x),
+            self.origin.1.saturating_add(local_dev.y),
+        );
+        let parent_pixmap = std::mem::replace(&mut self.pixmap, child_pixmap);
+        let parent_origin = std::mem::replace(&mut self.origin, child_origin);
+        let parent_clips = std::mem::take(&mut self.clips);
+        let parent_base_clip = self.base_logical_clip.take();
+        let parent_root_clip = self.root_device_clip.take();
+        let parent_clip_mask = self.clip_mask_buf.take();
+        let parent_clip_active = std::mem::replace(&mut self.clip_active, false);
+        self.transform = Self::build_transform(self.scale, self.origin);
+        self.layers.push(SavedLayer::Isolated {
+            parent_pixmap,
+            parent_origin,
+            parent_clips,
+            parent_base_clip,
+            parent_root_clip,
+            parent_clip_mask,
+            parent_clip_active,
+            opacity,
+            dev_origin: (local_dev.x, local_dev.y),
+        });
+    }
+
+    fn pop_layer(&mut self) {
+        let Some(saved) = self.layers.pop() else {
+            return;
+        };
+        match saved {
+            SavedLayer::Passthrough => {}
+            SavedLayer::Discard => {
+                self.discard_depth = self.discard_depth.saturating_sub(1);
+            }
+            SavedLayer::Isolated {
+                parent_pixmap,
+                parent_origin,
+                parent_clips,
+                parent_base_clip,
+                parent_root_clip,
+                parent_clip_mask,
+                parent_clip_active,
+                opacity,
+                dev_origin,
+            } => {
+                let child_pixmap = std::mem::replace(&mut self.pixmap, parent_pixmap);
+                self.origin = parent_origin;
+                self.clips = parent_clips;
+                self.base_logical_clip = parent_base_clip;
+                self.root_device_clip = parent_root_clip;
+                self.clip_mask_buf = parent_clip_mask;
+                self.clip_active = parent_clip_active;
+                self.transform = Self::build_transform(self.scale, self.origin);
+                if opacity > 0.0 {
+                    let clip_mask = self
+                        .clip_active
+                        .then_some(self.clip_mask_buf.as_ref())
+                        .flatten();
+                    let paint = PixmapPaint {
+                        opacity,
+                        ..PixmapPaint::default()
+                    };
+                    self.pixmap.draw_pixmap(
+                        dev_origin.0,
+                        dev_origin.1,
+                        child_pixmap.as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        clip_mask,
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_backdrop_blur(&mut self, bounds: Rect, radius: f32) {
+        let blur_px = (radius * self.scale).min(MAX_BLUR_RADIUS_PX);
+        if blur_px < 0.5 {
+            return;
+        }
+        let dev_bounds = bounds.to_device(self.scale);
+        let local = local_device_rect(
+            dev_bounds,
+            self.origin,
+            (self.pixmap.width(), self.pixmap.height()),
+        );
+        if local.is_empty() {
+            return;
+        }
+        if let Some(root) = self.root_device_clip {
+            if local.intersect(root).is_empty() {
+                return;
+            }
+        }
+        let rw = local.width as usize;
+        let rh = local.height as usize;
+        let pw = self.pixmap.width() as usize;
+        let mut region = vec![0_u8; rw * rh * 4];
+        {
+            let data = self.pixmap.data();
+            let x0 = local.x as usize;
+            let y0 = local.y as usize;
+            for row in 0..rh {
+                let src_start = ((y0 + row) * pw + x0) * 4;
+                let dst_start = row * rw * 4;
+                region[dst_start..dst_start + rw * 4]
+                    .copy_from_slice(&data[src_start..src_start + rw * 4]);
+            }
+        }
+        box_blur_rgba_3pass(&mut region, rw, rh, blur_px);
+        let clip_data = self.active_clip_mask().map(|m| m.data().to_vec());
+        let data = self.pixmap.data_mut();
+        let x0 = local.x as usize;
+        let y0 = local.y as usize;
+        for row in 0..rh {
+            let py = y0 + row;
+            for col in 0..rw {
+                let px = x0 + col;
+                let cov = clip_data.as_ref().map_or(255_u8, |mask| mask[py * pw + px]);
+                if cov == 0 {
+                    continue;
+                }
+                let src_i = (row * rw + col) * 4;
+                let dst_i = (py * pw + px) * 4;
+                if cov == 255 {
+                    data[dst_i..dst_i + 4].copy_from_slice(&region[src_i..src_i + 4]);
+                } else {
+                    let c = u16::from(cov);
+                    let inv = 255 - c;
+                    for ch in 0..4 {
+                        data[dst_i + ch] = ((u16::from(region[src_i + ch]) * c
+                            + u16::from(data[dst_i + ch]) * inv
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     fn tinted(mask: &Mask, color: Color) -> Option<Pixmap> {
         let mut tinted = Pixmap::new(mask.width(), mask.height())?;
         let color = skia_color(color);
@@ -288,11 +1213,13 @@ impl Painter {
     }
 
     fn tile(&mut self, rect: Rect, mask: &Mask, color: Color) {
-        let scale = self.transform.sx;
-        let (left, top) = ((rect.x * scale).round(), (rect.y * scale).round());
+        let scale = self.scale;
+        let ox = self.origin.0 as f32;
+        let oy = self.origin.1 as f32;
+        let (left, top) = ((rect.x * scale).round() - ox, (rect.y * scale).round() - oy);
         let (right, bottom) = (
-            ((rect.x + rect.width) * scale).round(),
-            ((rect.y + rect.height) * scale).round(),
+            ((rect.x + rect.width) * scale).round() - ox,
+            ((rect.y + rect.height) * scale).round() - oy,
         );
         if right <= left || bottom <= top {
             return;
@@ -314,26 +1241,396 @@ impl Painter {
             anti_alias: false,
             ..Paint::default()
         };
+        let clip_mask = self
+            .clip_active
+            .then_some(self.clip_mask_buf.as_ref())
+            .flatten();
         self.pixmap
-            .fill_rect(area, &paint, Transform::identity(), self.clip_mask.as_ref());
+            .fill_rect(area, &paint, Transform::identity(), clip_mask);
     }
 
+    /// Blends glyph coverage directly into `self.pixmap` with zero per-glyph heap allocation.
     fn mask(&mut self, x: i32, y: i32, mask: &Mask, color: Color) {
-        let Some(tinted) = Self::tinted(mask, color) else {
-            return;
-        };
-        self.pixmap.draw_pixmap(
-            x,
-            y,
-            tinted.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            self.clip_mask.as_ref(),
+        self.blend_coverage_direct(
+            i64::from(x) - i64::from(self.origin.0),
+            i64::from(y) - i64::from(self.origin.1),
+            mask.width(),
+            mask.height(),
+            mask.coverage(),
+            color,
         );
+    }
+
+    fn blend_coverage_direct(
+        &mut self,
+        dst_x: i64,
+        dst_y: i64,
+        mask_w: u32,
+        mask_h: u32,
+        coverage: &[u8],
+        color: Color,
+    ) {
+        let pw = i64::from(self.pixmap.width());
+        let ph = i64::from(self.pixmap.height());
+        let mut x0 = dst_x.max(0);
+        let mut y0 = dst_y.max(0);
+        let mut x1 = dst_x.saturating_add(i64::from(mask_w)).min(pw);
+        let mut y1 = dst_y.saturating_add(i64::from(mask_h)).min(ph);
+        if let Some(root) = self.root_device_clip {
+            x0 = x0.max(i64::from(root.x));
+            y0 = y0.max(i64::from(root.y));
+            x1 = x1.min(root.right().min(pw));
+            y1 = y1.min(root.bottom().min(ph));
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let expected_len = (mask_w as usize).saturating_mul(mask_h as usize);
+        if coverage.len() < expected_len {
+            return;
+        }
+        let color = skia_color(color);
+        if color.alpha() <= 0.0 {
+            return;
+        }
+        let pw_usize = self.pixmap.width() as usize;
+        let mw_usize = mask_w as usize;
+        let clip_data = self
+            .clip_active
+            .then(|| self.clip_mask_buf.as_ref().map(|mask| mask.data()))
+            .flatten();
+        let pixels = self.pixmap.pixels_mut();
+
+        for py in y0..y1 {
+            let my = (py - dst_y) as usize;
+            let py_row = py as usize * pw_usize;
+            let my_row = my * mw_usize;
+            for px in x0..x1 {
+                let mx = (px - dst_x) as usize;
+                let cov = coverage[my_row + mx];
+                if cov == 0 {
+                    continue;
+                }
+                let clip_cov = clip_data.map_or(255_u8, |data| data[py_row + px as usize]);
+                if clip_cov == 0 {
+                    continue;
+                }
+                let eff_cov = if clip_cov == 255 {
+                    f32::from(cov) / 255.0
+                } else {
+                    (f32::from(cov) * f32::from(clip_cov)) / (255.0 * 255.0)
+                };
+                let alpha = color.alpha() * eff_cov;
+                let sa = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                if sa == 0 {
+                    continue;
+                }
+                let sr = ((color.red() * alpha * 255.0).round().clamp(0.0, 255.0) as u8).min(sa);
+                let sg = ((color.green() * alpha * 255.0).round().clamp(0.0, 255.0) as u8).min(sa);
+                let sb = ((color.blue() * alpha * 255.0).round().clamp(0.0, 255.0) as u8).min(sa);
+                let Some(src_px) = PremultipliedColorU8::from_rgba(sr, sg, sb, sa) else {
+                    continue;
+                };
+                let dst_px = &mut pixels[py_row + px as usize];
+                if sa == 255 {
+                    *dst_px = src_px;
+                } else {
+                    *dst_px = blend_source_over(src_px, *dst_px);
+                }
+            }
+        }
     }
 }
 
-fn skia_color(color: Color) -> tiny_skia::Color {
+#[inline]
+fn blend_source_over(src: PremultipliedColorU8, dst: PremultipliedColorU8) -> PremultipliedColorU8 {
+    let sa = src.alpha();
+    let inv_sa = 255 - u16::from(sa);
+    let mix = |s: u8, d: u8| -> u8 {
+        (u16::from(s) + (u16::from(d) * inv_sa + 127) / 255).min(255) as u8
+    };
+    let out_a = mix(sa, dst.alpha());
+    let out_r = mix(src.red(), dst.red()).min(out_a);
+    let out_g = mix(src.green(), dst.green()).min(out_a);
+    let out_b = mix(src.blue(), dst.blue()).min(out_a);
+    PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a).unwrap_or(dst)
+}
+
+fn fill_mask_device_rect(mask: &mut ClipMask, rect: IRect) {
+    let clipped = rect.clamp_to_size(mask.width(), mask.height());
+    if clipped.is_empty() {
+        return;
+    }
+    let stride = mask.width() as usize;
+    let data = mask.data_mut();
+    let x0 = clipped.x as usize;
+    let x1 = x0 + clipped.width as usize;
+    let y0 = clipped.y as usize;
+    let y1 = y0 + clipped.height as usize;
+    for y in y0..y1 {
+        data[y * stride + x0..y * stride + x1].fill(255);
+    }
+}
+
+fn restrict_mask_to_device_rect(mask: &mut ClipMask, rect: IRect) {
+    let width = mask.width();
+    let height = mask.height();
+    let clipped = rect.clamp_to_size(width, height);
+    let stride = width as usize;
+    let data = mask.data_mut();
+    if clipped.is_empty() {
+        data.fill(0);
+        return;
+    }
+    let x0 = clipped.x as usize;
+    let x1 = x0 + clipped.width as usize;
+    let y0 = clipped.y as usize;
+    let y1 = y0 + clipped.height as usize;
+    if y0 > 0 {
+        data[..y0 * stride].fill(0);
+    }
+    if y1 < height as usize {
+        data[y1 * stride..].fill(0);
+    }
+    if x0 > 0 || x1 < stride {
+        for y in y0..y1 {
+            let row = &mut data[y * stride..(y + 1) * stride];
+            if x0 > 0 {
+                row[..x0].fill(0);
+            }
+            if x1 < stride {
+                row[x1..].fill(0);
+            }
+        }
+    }
+}
+
+fn local_device_rect(dev_bounds: IRect, origin: (i32, i32), size: (u32, u32)) -> IRect {
+    if dev_bounds.is_empty() || size.0 == 0 || size.1 == 0 {
+        return IRect::ZERO;
+    }
+    let ox = i64::from(origin.0);
+    let oy = i64::from(origin.1);
+    let x0 = (i64::from(dev_bounds.x) - ox).max(0);
+    let y0 = (i64::from(dev_bounds.y) - oy).max(0);
+    let x1 = (dev_bounds.right() - ox).min(i64::from(size.0));
+    let y1 = (dev_bounds.bottom() - oy).min(i64::from(size.1));
+    if x1 <= x0 || y1 <= y0 {
+        return IRect::ZERO;
+    }
+    IRect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+fn clamp_shadow_shape_to_mask(
+    shifted: Rect,
+    radius: f32,
+    mask_bounds: (i64, i64, i64, i64),
+    scale: f32,
+) -> Rect {
+    let eff_r = if radius.is_finite() {
+        radius.clamp(0.0, shifted.width.min(shifted.height) * 0.5)
+    } else {
+        0.0
+    };
+    if eff_r > 16_384.0 {
+        return shifted;
+    }
+    let inv_scale = 1.0 / f64::from(scale.max(1e-6));
+    let margin = f64::from(eff_r) * 2.0 + 4.0 * inv_scale;
+    let clip_l = (mask_bounds.0 as f64) * inv_scale - margin;
+    let clip_t = (mask_bounds.1 as f64) * inv_scale - margin;
+    let clip_r = (mask_bounds.2 as f64) * inv_scale + margin;
+    let clip_b = (mask_bounds.3 as f64) * inv_scale + margin;
+
+    let l = f64::from(shifted.x).max(clip_l);
+    let t = f64::from(shifted.y).max(clip_t);
+    let r = (f64::from(shifted.x) + f64::from(shifted.width)).min(clip_r);
+    let b = (f64::from(shifted.y) + f64::from(shifted.height)).min(clip_b);
+    if !l.is_finite() || !t.is_finite() || !r.is_finite() || !b.is_finite() || r <= l || b <= t {
+        return Rect::ZERO;
+    }
+    Rect::new(l as f32, t as f32, (r - l) as f32, (b - t) as f32)
+}
+
+fn exact_local_device_rect(rect: Rect, scale: f32, origin: (i32, i32)) -> Option<IRect> {
+    if rect.is_empty() {
+        return None;
+    }
+    let l = f64::from(rect.x) * f64::from(scale) - f64::from(origin.0);
+    let t = f64::from(rect.y) * f64::from(scale) - f64::from(origin.1);
+    let r = f64::from(rect.right()) * f64::from(scale) - f64::from(origin.0);
+    let b = f64::from(rect.bottom()) * f64::from(scale) - f64::from(origin.1);
+    let is_int = |v: f64| v.is_finite() && (v - v.round()).abs() <= 1e-4;
+    if is_int(l) && is_int(t) && is_int(r) && is_int(b) {
+        let to_i32 = |v: f64| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        Some(IRect::from_ltrb(to_i32(l), to_i32(t), to_i32(r), to_i32(b)))
+    } else {
+        None
+    }
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn box_blur_radii_3pass(sigma: f32) -> [usize; 3] {
+    let w_ideal = ((12.0 * sigma * sigma / 3.0) + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if wl % 2 == 0 {
+        wl = wl.saturating_sub(1);
+    }
+    wl = wl.max(1);
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma - (3 * wl * wl) as f32 - (12 * wl) as f32 - 9.0)
+        / (-4.0 * wl as f32 - 4.0);
+    let m = m_ideal.round().clamp(0.0, 3.0) as usize;
+    let mut out = [0usize; 3];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let width = if idx < m { wl } else { wu };
+        *slot = width / 2;
+    }
+    out
+}
+
+fn box_blur_alpha_3pass(data: &mut [u8], width: usize, height: usize, sigma: f32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let radii = box_blur_radii_3pass(sigma);
+    let mut scratch = vec![0_u8; width * height];
+    for r in radii {
+        if r == 0 {
+            continue;
+        }
+        box_blur_alpha_h(data, &mut scratch, width, height, r);
+        box_blur_alpha_v(&scratch, data, width, height, r);
+    }
+}
+
+fn box_blur_alpha_h(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let window = (radius * 2 + 1) as u32;
+    let half = window / 2;
+    for y in 0..height {
+        let row = y * width;
+        let first = u32::from(src[row]);
+        let last = u32::from(src[row + width - 1]);
+        let mut acc = first * (radius as u32 + 1);
+        for x in 0..radius {
+            acc += u32::from(src[row + x.min(width - 1)]);
+        }
+        for x in 0..width {
+            acc += if x + radius < width {
+                u32::from(src[row + x + radius])
+            } else {
+                last
+            };
+            if x > radius {
+                acc -= u32::from(src[row + x - radius - 1]);
+            } else {
+                acc -= first;
+            }
+            dst[row + x] = ((acc + half) / window).min(255) as u8;
+        }
+    }
+}
+
+fn box_blur_alpha_v(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let window = (radius * 2 + 1) as u32;
+    let half = window / 2;
+    for x in 0..width {
+        let first = u32::from(src[x]);
+        let last = u32::from(src[(height - 1) * width + x]);
+        let mut acc = first * (radius as u32 + 1);
+        for y in 0..radius {
+            acc += u32::from(src[y.min(height - 1) * width + x]);
+        }
+        for y in 0..height {
+            acc += if y + radius < height {
+                u32::from(src[(y + radius) * width + x])
+            } else {
+                last
+            };
+            if y > radius {
+                acc -= u32::from(src[(y - radius - 1) * width + x]);
+            } else {
+                acc -= first;
+            }
+            dst[y * width + x] = ((acc + half) / window).min(255) as u8;
+        }
+    }
+}
+
+fn box_blur_rgba_3pass(data: &mut [u8], width: usize, height: usize, sigma: f32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut channel = vec![0_u8; width * height];
+    for ch in 0..4 {
+        for (i, slot) in channel.iter_mut().enumerate() {
+            *slot = data[i * 4 + ch];
+        }
+        box_blur_alpha_3pass(&mut channel, width, height, sigma);
+        for (i, &val) in channel.iter().enumerate() {
+            data[i * 4 + ch] = val;
+        }
+    }
+    // Enforce premultiplied invariant (r, g, b <= a) after independent channel blurring.
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3];
+        px[0] = px[0].min(a);
+        px[1] = px[1].min(a);
+        px[2] = px[2].min(a);
+    }
+}
+
+fn build_skia_path(data: &PathData) -> Option<Path> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut builder = PathBuilder::new();
+    for &verb in data.verbs() {
+        match verb {
+            PathVerb::MoveTo(p) => {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                builder.move_to(p.x, p.y);
+            }
+            PathVerb::LineTo(p) => {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                builder.line_to(p.x, p.y);
+            }
+            PathVerb::QuadTo(c, p) => {
+                if !c.x.is_finite() || !c.y.is_finite() || !p.x.is_finite() || !p.y.is_finite() {
+                    return None;
+                }
+                builder.quad_to(c.x, c.y, p.x, p.y);
+            }
+            PathVerb::CubicTo(c1, c2, p) => {
+                if !c1.x.is_finite()
+                    || !c1.y.is_finite()
+                    || !c2.x.is_finite()
+                    || !c2.y.is_finite()
+                    || !p.x.is_finite()
+                    || !p.y.is_finite()
+                {
+                    return None;
+                }
+                builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+            }
+            PathVerb::Close => builder.close(),
+        }
+    }
+    builder.finish()
+}
+
+pub(crate) fn skia_color(color: Color) -> tiny_skia::Color {
     let unit = |value: f32| {
         if value.is_nan() {
             0.0

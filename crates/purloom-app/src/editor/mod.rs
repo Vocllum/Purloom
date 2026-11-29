@@ -9,6 +9,7 @@ mod loops;
 mod mix;
 mod navigate;
 mod params;
+pub mod registry;
 mod selection;
 mod tracks;
 mod trim;
@@ -35,6 +36,13 @@ pub use keymap::{
 pub(crate) use keymap::{DIGITS, LETTERS};
 use loops::LoopDrag;
 use mix::Control;
+#[allow(unused_imports)]
+pub use registry::{
+    ActionAvailability, ActionChord, ActionContext, ActionDescriptor, ActionHandlerKind, ActionId,
+    ActionKey, ActionQuery, ActionRegistry, ActionScope, ActionTrigger, ArrangementTool,
+    EscapeStep, MenuPath, MouseButton, RegistryError, TriggerConflict, TriggerParseError,
+    WorkbenchAction,
+};
 pub use selection::Selection;
 use trim::Trim;
 

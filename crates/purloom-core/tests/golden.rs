@@ -18,6 +18,8 @@ use serde_json::Value;
 
 const V1_FULL: &str = include_str!("golden/v1_full.purloom");
 const V7_EDGE_FADES: &str = include_str!("golden/v7_edge_fades.purloom");
+const V8_SHARING: &str = include_str!("golden/v8_clip_sharing_containers.purloom");
+const V9_HIERARCHY: &str = include_str!("golden/v9_mixing_hierarchy.purloom");
 
 #[test]
 fn the_full_project_saves_exactly_the_checked_in_golden_bytes() {
@@ -99,7 +101,26 @@ fn every_released_version_keeps_a_golden_file_that_names_its_own_version_and_loa
         versions.insert(from_name);
     }
     assert!(
-        [0, 1, 7].iter().all(|version| versions.contains(version)),
+        [0, 1, 7, 8, 9]
+            .iter()
+            .all(|version| versions.contains(version)),
         "{versions:?}"
+    );
+}
+
+#[test]
+fn the_v8_and_v9_goldens_require_their_readers_and_roundtrip_unchanged() {
+    let loaded_v8 = open_from_string(V8_SHARING).unwrap();
+    assert_eq!(required_reader(&loaded_v8), 8);
+    assert_eq!(
+        save_to_string(&loaded_v8.snapshot()).as_bytes(),
+        V8_SHARING.as_bytes()
+    );
+
+    let loaded_v9 = open_from_string(V9_HIERARCHY).unwrap();
+    assert_eq!(required_reader(&loaded_v9), 9);
+    assert_eq!(
+        save_to_string(&loaded_v9.snapshot()).as_bytes(),
+        V9_HIERARCHY.as_bytes()
     );
 }

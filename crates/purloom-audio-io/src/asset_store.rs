@@ -6,8 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use purloom_core::{hash_file, Asset};
+use purloom_core::{hash_file, Asset, AssetId};
 
+use crate::durability::hash_regular_file_bounded;
 use crate::stretch::StretchCache;
 use crate::{
     resample_channels, resampled_frames, Error, Pcm, StretchFailure, StretchMap, WavReader,
@@ -18,6 +19,21 @@ pub const DEFAULT_BUDGET_BYTES: u64 = 1 << 30;
 const SAMPLE_BYTES: u64 = 4;
 const MAX_KEPT_CHANNELS: u16 = 2;
 const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_PROBE_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssetIntegrity {
+    Ok { bytes: u64 },
+    Missing,
+    HashMismatch { expected: String, actual: String },
+    HeaderMismatch,
+    Unreadable(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssetProbeReport {
+    pub results: BTreeMap<AssetId, AssetIntegrity>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetFailure {
@@ -191,6 +207,59 @@ impl AssetStore {
     pub fn forget_failures(&mut self) {
         self.failures.clear();
         self.verification_failures.clear();
+    }
+
+    pub fn probe_asset(&self, asset: &Asset) -> AssetIntegrity {
+        if asset.sample_rate == 0 {
+            return AssetIntegrity::Unreadable(
+                "the asset record has a zero sample rate".to_owned(),
+            );
+        }
+        if asset.frames < 0 {
+            return AssetIntegrity::Unreadable("the asset record has a negative length".to_owned());
+        }
+        let path = match resolve(&self.media_root, &asset.rel_path) {
+            Ok(path) => path,
+            Err(AssetFailure::Unreadable(reason)) => return AssetIntegrity::Unreadable(reason),
+            Err(other) => return AssetIntegrity::Unreadable(other.to_string()),
+        };
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return AssetIntegrity::Missing,
+            Err(error) => return AssetIntegrity::Unreadable(error.to_string()),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return AssetIntegrity::Unreadable("not a regular non-symlink file".to_owned());
+        }
+        let (bytes, actual_hash) = match hash_regular_file_bounded(&path, MAX_PROBE_ASSET_BYTES) {
+            Ok(result) => result,
+            Err(error) if error.kind() == ErrorKind::NotFound => return AssetIntegrity::Missing,
+            Err(error) => return AssetIntegrity::Unreadable(error.to_string()),
+        };
+        if !actual_hash.eq_ignore_ascii_case(&asset.content_hash) {
+            return AssetIntegrity::HashMismatch {
+                expected: asset.content_hash.to_ascii_lowercase(),
+                actual: actual_hash,
+            };
+        }
+        match open_checked(&path, asset) {
+            Ok(_) => AssetIntegrity::Ok { bytes },
+            Err(AssetFailure::Changed) => AssetIntegrity::HeaderMismatch,
+            Err(AssetFailure::Missing) => AssetIntegrity::Missing,
+            Err(AssetFailure::Unreadable(reason)) => AssetIntegrity::Unreadable(reason),
+            Err(other) => AssetIntegrity::Unreadable(other.to_string()),
+        }
+    }
+
+    pub fn probe_assets<'a>(
+        &self,
+        assets: impl IntoIterator<Item = &'a Asset>,
+    ) -> AssetProbeReport {
+        let mut results = BTreeMap::new();
+        for asset in assets {
+            results.insert(asset.id, self.probe_asset(asset));
+        }
+        AssetProbeReport { results }
     }
 
     fn tick(&self) -> u64 {
@@ -542,6 +611,7 @@ mod tests {
         (folder, asset)
     }
 
+    #[cfg(unix)]
     fn cancelled_failure() -> AssetFailure {
         io_failure(&io::ErrorKind::ConnectionAborted.into())
     }

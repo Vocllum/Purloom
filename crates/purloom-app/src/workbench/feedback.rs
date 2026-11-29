@@ -105,8 +105,19 @@ impl TrackMeters {
         self.meters.get(&track).map(Meter::levels)
     }
 
+    pub(super) fn moving(&self) -> bool {
+        self.meters.values().any(Meter::moving)
+    }
+
     pub(super) fn active(&self) -> bool {
-        self.live || self.meters.values().any(Meter::moving)
+        self.live || self.moving()
+    }
+
+    pub(super) fn all_levels(&self) -> Vec<(TrackId, [f32; 2])> {
+        self.meters
+            .iter()
+            .map(|(track, meter)| (*track, meter.levels()))
+            .collect()
     }
 
     pub(super) fn watch(

@@ -32,8 +32,9 @@ use std::sync::Arc;
 
 use purloom_audio_io::RecordingWav;
 use purloom_core::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
-use purloom_engine::{capture_queue, negotiate, CaptureReader, CaptureSpec, Preference};
+use purloom_engine::{capture_queue, CaptureReader, CaptureSpec, Preference};
 
+use super::negotiate::negotiate_with_fallback;
 use super::{driver_bits, BackendEvent};
 use crate::studio::{InputChannels, InputRoute, RecordingError};
 
@@ -209,23 +210,94 @@ fn input_choice(
         rate: Some(preferred_rate),
         ..Preference::default()
     };
-    let choice = negotiate(&caps, &preference)
-        .or_else(|error| {
-            let rate = caps
-                .ranges
-                .iter()
-                .map(|range| range.rate_min)
-                .min()
-                .ok_or(error)?;
-            negotiate(
-                &caps,
-                &Preference {
-                    rate: Some(rate),
-                    ..preference
-                },
-            )
-        })
+    let choice = negotiate_with_fallback(&caps, &preference, &[])
         .map_err(|_| RecordingError::InvalidInput)?;
     let spec = CaptureSpec::new(choice.channels, channels).ok_or(RecordingError::InvalidInput)?;
     Ok((choice, spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_engine::{BufferCaps, BufferChoice, CapRange, DeviceFormat};
+
+    use super::*;
+
+    struct MockInputBackend {
+        caps: Result<DeviceCaps, BackendError>,
+    }
+
+    impl InputBackend for MockInputBackend {
+        fn devices(&mut self) -> DeviceListing {
+            DeviceListing::Devices(Vec::new())
+        }
+
+        fn probe_input(&mut self, _device_id: &str) -> Result<DeviceCaps, BackendError> {
+            self.caps.clone()
+        }
+
+        fn open_input(
+            &mut self,
+            _device_id: &str,
+            _choice: &Choice,
+            _input: CaptureInput,
+            _events: EventSink,
+        ) -> Result<Box<dyn RunningStream>, BackendError> {
+            Err(BackendError::UnsupportedConfig)
+        }
+    }
+
+    #[test]
+    fn input_choice_falls_back_on_nonstandard_rates_and_rejects_inverted_ranges() {
+        let mut backend = MockInputBackend {
+            caps: Ok(DeviceCaps {
+                default_rate: None,
+                ranges: vec![
+                    // Inverted range (rate_min > rate_max) must be filtered out cleanly.
+                    CapRange {
+                        channels: 2,
+                        rate_min: 96_000,
+                        rate_max: 44_100,
+                        format: Some(DeviceFormat::F32),
+                        buffer: BufferCaps::Range { min: 64, max: 4096 },
+                    },
+                    // Non-standard valid range 24_000..=32_000.
+                    CapRange {
+                        channels: 2,
+                        rate_min: 24_000,
+                        rate_max: 32_000,
+                        format: Some(DeviceFormat::F32),
+                        buffer: BufferCaps::Range { min: 64, max: 4096 },
+                    },
+                ],
+            }),
+        };
+        let route = InputRoute {
+            device_id: "mic-1".to_owned(),
+            channels: InputChannels::Stereo([0, 1]),
+        };
+        let (choice, spec) = input_choice(&mut backend, &route, 48_000).unwrap();
+        assert_eq!(choice.rate, 32_000);
+        assert_eq!(choice.channels, 2);
+        assert_eq!(choice.format, DeviceFormat::F32);
+        assert_eq!(choice.buffer, BufferChoice::Fixed(512));
+        assert_eq!(spec.channels(), 2);
+
+        // Only inverted rate_min > rate_max ranges -> RecordingError::InvalidInput without panic.
+        let mut inverted_only = MockInputBackend {
+            caps: Ok(DeviceCaps {
+                default_rate: None,
+                ranges: vec![CapRange {
+                    channels: 2,
+                    rate_min: 48_000,
+                    rate_max: 44_100,
+                    format: Some(DeviceFormat::F32),
+                    buffer: BufferCaps::Range { min: 64, max: 4096 },
+                }],
+            }),
+        };
+        assert_eq!(
+            input_choice(&mut inverted_only, &route, 48_000).err(),
+            Some(RecordingError::InvalidInput)
+        );
+    }
 }

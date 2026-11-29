@@ -4,16 +4,20 @@ use std::sync::Arc;
 
 use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
 use purloom_core::{
-    Asset, AssetId, Clip, Device, DeviceId, EdgeFadeMode, EdgeFades, LauncherClip, Project,
-    RateMap, Target, Track, TrackId,
+    Asset, AssetId, Clip, ClipId, ClipPoolId, Device, DeviceId, EdgeFadeMode, EdgeFades,
+    LauncherClip, Project, RateMap, Target, Tick, Track, TrackId, TrackKind,
 };
 use purloom_devices::ModuleRegistry;
 
+use crate::bus::BusState;
+use crate::cue::CuePlan;
 use crate::graph::{GraphDiag, LaneTable, LiveHandle};
 use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
 use crate::mix::{audible, bus_target};
+use crate::pdc_delay::PdcDelay;
 use crate::plan::{
-    BusLanes, EventTable, PlanBus, PlanClip, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE,
+    BusLanes, BusMixRoute, CompiledSend, EventTable, MixDest, MixPlan, PlanBus, PlanClip,
+    MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE, MIX_BLOCK_FRAMES,
 };
 use crate::RenderPlan;
 
@@ -25,6 +29,7 @@ mod flatten;
 mod graph;
 mod lanes;
 mod overlap;
+pub(crate) mod pdc;
 mod seam;
 mod stretch;
 mod time;
@@ -35,8 +40,10 @@ pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 use events::MAX_TABLE_EVENTS;
 pub use events::{compile_events, compile_events_within};
 pub use flatten::flatten;
+use flatten::BypassLatency;
 pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
+use pdc::{BusCompileSummary, BypassPolicy, GraphCompileSummary};
 use stretch::{Stretch, StretchPass};
 pub use time::{place_clip, Placement};
 pub use upgrade::{
@@ -136,6 +143,13 @@ pub struct Compiled {
     pub costs: BTreeMap<u64, u64>,
     pub content_end: i64,
     pub tail_frames: u64,
+    pub(crate) summary: GraphCompileSummary,
+}
+
+impl Compiled {
+    pub fn summary(&self) -> &GraphCompileSummary {
+        &self.summary
+    }
 }
 
 #[derive(Debug)]
@@ -149,6 +163,14 @@ pub struct TrackBuild {
     pub cost: u64,
     /// `end` and `tail` count toward the project's content end and tail only for a heard track.
     pub heard: bool,
+    pub(crate) bypass_chain_latency: u32,
+    pub(crate) summary: GraphCompileSummary,
+}
+
+impl TrackBuild {
+    pub fn summary(&self) -> &GraphCompileSummary {
+        &self.summary
+    }
 }
 
 /// Prepares clip and device audio together so that loading one cannot evict another.
@@ -246,7 +268,33 @@ pub fn compile(
     registry: &ModuleRegistry,
     rate: u32,
 ) -> Result<Compiled, CompileError> {
-    compile_with_event_limit(project, store, registry, rate, MAX_TABLE_EVENTS)
+    compile_with_policy(
+        project,
+        store,
+        registry,
+        rate,
+        BypassPolicy::LatencyPreservingBypass,
+    )
+}
+
+/// Compiles a render plan using an explicit PDC `BypassPolicy`.
+pub fn compile_with_policy(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    bypass_policy: BypassPolicy,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        false,
+        bypass_policy,
+    )
 }
 
 pub fn compile_live(
@@ -264,6 +312,7 @@ pub fn compile_live(
         ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
         true,
+        BypassPolicy::LatencyPreservingBypass,
     )
 }
 
@@ -283,6 +332,7 @@ pub fn compile_with_edge_fade(
         ClipFades::OverrideMs(edge_fade_ms),
         MAX_TABLE_EVENTS,
         false,
+        BypassPolicy::LatencyPreservingBypass,
     )
 }
 
@@ -302,9 +352,11 @@ pub fn compile_with_event_limit(
         ClipFades::Project(project.edge_fades()),
         event_limit,
         false,
+        BypassPolicy::LatencyPreservingBypass,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_limited(
     project: &Project,
     store: &AssetStore,
@@ -313,13 +365,27 @@ fn compile_limited(
     edge_fades: ClipFades,
     event_limit: usize,
     launcher: bool,
+    bypass_policy: BypassPolicy,
 ) -> Result<Compiled, CompileError> {
-    let mut pass = Pass::new(project, store, registry, rate, edge_fades, event_limit)?;
+    let mut pass = Pass::new(
+        project,
+        store,
+        registry,
+        rate,
+        edge_fades,
+        event_limit,
+        bypass_policy,
+    )?;
     let mut diagnostics = Vec::new();
     let mut buses = Vec::with_capacity(project.tracks().len());
+    let mut bypass_latencies = Vec::with_capacity(project.tracks().len());
     let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
     let mut budget = Budget::new();
     let (mut content_end, mut tail) = (0_i64, 0_u64);
+    let mut project_summary = GraphCompileSummary {
+        bypass_policy,
+        ..GraphCompileSummary::default()
+    };
     for track in project.tracks() {
         let built = pass.build(track, &mut budget);
         if built.heard {
@@ -330,7 +396,42 @@ fn compile_limited(
             live.insert(track.id.0, handle);
             costs.insert(track.id.0, built.cost);
         }
+        project_summary.has_audio_rate_subgraphs |= built.summary.has_audio_rate_subgraphs;
+        project_summary.feedback_scc_count = project_summary
+            .feedback_scc_count
+            .saturating_add(built.summary.feedback_scc_count);
+        project_summary
+            .feedback_pairs
+            .extend(built.summary.feedback_pairs.iter().copied());
+        project_summary
+            .nodes
+            .extend(built.summary.nodes.iter().map(|(&k, v)| (k, v.clone())));
+        let feedback_cut_frames = built
+            .summary
+            .feedback_pairs
+            .iter()
+            .map(|p| match p.domain {
+                purloom_devices::FeedbackDomain::BlockCut { period_frames } => period_frames,
+                purloom_devices::FeedbackDomain::SampleCut { .. } => 1,
+            })
+            .max()
+            .unwrap_or(0);
+        project_summary.buses.insert(
+            track.id.0,
+            BusCompileSummary {
+                bus_id: track.id.0,
+                intrinsic_latency_frames: built.summary.total_latency_frames,
+                pdc_compensation_frames: 0,
+                total_path_latency_frames: built.summary.total_latency_frames,
+                feedback_cut_frames,
+                send_delays: Vec::new(),
+            },
+        );
         diagnostics.extend(built.diagnostics);
+        bypass_latencies.push(BypassLatency {
+            wire_latencies: BTreeMap::new(),
+            chain_latency_frames: built.bypass_chain_latency,
+        });
         buses.push(built.bus);
     }
     if launcher {
@@ -338,10 +439,173 @@ fn compile_limited(
             bus.launcher = pass.build_launcher(track.id, &mut diagnostics);
         }
     }
+
+    let mixer_pdc = pdc::solve_mixer_pdc(
+        project,
+        &buses,
+        &bypass_latencies,
+        bypass_policy,
+        &mut budget,
+        &mut project_summary,
+        &mut diagnostics,
+    );
+
+    let cue_routing = project.cue_routing();
+    let id_to_idx: BTreeMap<u64, u32> = buses
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i as u32))
+        .collect();
+    let mut cued_flags = vec![false; buses.len()];
+    let mut cued_bus_indices = Vec::new();
+    for track_id in &cue_routing.cued_tracks {
+        if let Some(&idx) = id_to_idx.get(&track_id.0) {
+            cued_flags[idx as usize] = true;
+            cued_bus_indices.push(idx);
+        }
+    }
+    let cue_output_pair = cue_routing
+        .output_bus
+        .and_then(|id| id_to_idx.get(&id.0).map(|_| 1u16));
+    let cue_plan = (!cue_routing.is_default() || !cued_bus_indices.is_empty()).then(|| CuePlan {
+        gain: cue_routing.gain,
+        mute: cue_routing.mute,
+        solo_exclusive: cue_routing.solo_exclusive,
+        output_pair: cue_output_pair,
+        cued_bus_indices: cued_bus_indices.into_boxed_slice(),
+        cued_flags: cued_flags.into_boxed_slice(),
+    });
+
+    let has_hierarchy = project.tracks().iter().any(|t| {
+        t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
+    });
+    let needs_mix_plan =
+        has_hierarchy || mixer_pdc.delay_plan.has_delays() || !cue_routing.cued_tracks.is_empty();
+    let mix_plan = if needs_mix_plan && !buses.is_empty() {
+        let topo_ids = project
+            .topological_mix_order()
+            .unwrap_or_else(|_| project.tracks().iter().map(|t| t.id).collect());
+        let topo_order: Box<[u32]> = topo_ids
+            .iter()
+            .filter_map(|id| id_to_idx.get(&id.0).copied())
+            .collect();
+        let master_idx = project
+            .tracks()
+            .iter()
+            .position(|t| t.kind == TrackKind::Master)
+            .map(|i| i as u32);
+        let mut receives = vec![false; buses.len()];
+        let mut routes = Vec::with_capacity(buses.len());
+        for (i, track) in project.tracks().iter().enumerate() {
+            let dest = if Some(i as u32) == master_idx {
+                MixDest::Output
+            } else if let Some(parent_idx) = track
+                .parent_group
+                .and_then(|id| id_to_idx.get(&id.0).copied())
+            {
+                receives[parent_idx as usize] = true;
+                MixDest::Bus(parent_idx)
+            } else if let Some(m) = master_idx {
+                receives[m as usize] = true;
+                MixDest::Bus(m)
+            } else {
+                MixDest::Output
+            };
+            let mut compiled_sends = Vec::new();
+            for (s_i, send) in track.sends.iter().enumerate() {
+                if let Some(&target_idx) = id_to_idx.get(&send.target.0) {
+                    if send.enabled {
+                        receives[target_idx as usize] = true;
+                    }
+                    let delay_frames = mixer_pdc.send_delays[i]
+                        .iter()
+                        .find(|&&(idx, _)| idx == s_i)
+                        .map_or(0, |&(_, d)| d);
+                    compiled_sends.push(CompiledSend {
+                        target_bus: target_idx,
+                        target_id: send.target.0,
+                        gain: send.gain,
+                        tap: match send.tap {
+                            purloom_core::SendTap::PreFader => crate::plan::MixSendTap::PreFader,
+                            purloom_core::SendTap::PostFader => crate::plan::MixSendTap::PostFader,
+                        },
+                        enabled: send.enabled,
+                        delay: (delay_frames > 0).then(|| PdcDelay::new(delay_frames)),
+                    });
+                }
+            }
+            let solo_safe = matches!(
+                track.kind,
+                TrackKind::Master | TrackKind::Return | TrackKind::Group
+            );
+            let solo_safe_target = bus_target(
+                f64::from(track.mix.gain),
+                f64::from(track.mix.pan),
+                !track.mix.mute,
+            );
+            routes.push(BusMixRoute {
+                id: track.id.0,
+                dest,
+                solo_safe,
+                track_muted: track.mix.mute,
+                soloed: track.mix.solo,
+                solo_safe_state: solo_safe.then(|| BusState::new(solo_safe_target)),
+                solo_safe_target,
+                root_delay: (mixer_pdc.root_delays[i] > 0)
+                    .then(|| PdcDelay::new(mixer_pdc.root_delays[i])),
+                edge_delay: (mixer_pdc.edge_delays[i] > 0)
+                    .then(|| PdcDelay::new(mixer_pdc.edge_delays[i])),
+                sends: compiled_sends.into_boxed_slice(),
+            });
+        }
+        let accum_left: Box<[Box<[f32]>]> = receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let accum_right: Box<[Box<[f32]>]> = receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let cue_buf_len = if cue_routing.cued_tracks.is_empty() {
+            0
+        } else {
+            MIX_BLOCK_FRAMES
+        };
+        Some(Box::new(MixPlan {
+            topo_order,
+            routes: routes.into_boxed_slice(),
+            accum_left,
+            accum_right,
+            post_left: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+            post_right: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+            cue_left: vec![0.0; cue_buf_len].into_boxed_slice(),
+            cue_right: vec![0.0; cue_buf_len].into_boxed_slice(),
+            any_solo: pass.any_solo,
+        }))
+    } else {
+        None
+    };
+
     let mut plan = RenderPlan::empty()
         .with_buses(rate, buses)
         .expect("the rate was checked and every track gives one bus with its own id")
         .with_beats(graph::beat_map(project, &pass.view));
+    plan.delay_plan = mixer_pdc.delay_plan;
+    plan.summary = project_summary.clone();
+    plan.cue_plan = cue_plan;
+    plan.mix_plan = mix_plan;
     if launcher {
         plan.launcher_grid = Some(LaunchGrid {
             rate: pass.view,
@@ -350,13 +614,17 @@ fn compile_limited(
     }
     report_dangling_lanes(project, &mut diagnostics);
     diagnostics::sort(&mut diagnostics);
+    let tail_frames = tail
+        .min(MAX_TAIL_SECONDS * u64::from(rate))
+        .saturating_add(u64::from(project_summary.total_latency_frames));
     Ok(Compiled {
         plan,
         diagnostics,
         live,
         costs,
         content_end,
-        tail_frames: tail.min(MAX_TAIL_SECONDS * u64::from(rate)),
+        tail_frames,
+        summary: project_summary,
     })
 }
 
@@ -376,6 +644,7 @@ pub fn compile_track(
         rate,
         ClipFades::Project(project.edge_fades()),
         MAX_TABLE_EVENTS,
+        BypassPolicy::LatencyPreservingBypass,
     )?;
     let track = project
         .tracks()
@@ -391,6 +660,7 @@ struct Pass<'a> {
     edge_fades: ClipFades,
     view: RateMap,
     any_solo: bool,
+    bypass_policy: BypassPolicy,
     dangling: BTreeMap<TrackId, BTreeSet<DeviceId>>,
     lane_owners: BTreeMap<TrackId, Vec<lanes::Owned<'a>>>,
     event_limit: usize,
@@ -405,6 +675,7 @@ impl<'a> Pass<'a> {
         rate: u32,
         edge_fades: ClipFades,
         event_limit: usize,
+        bypass_policy: BypassPolicy,
     ) -> Result<Self, CompileError> {
         check_rate(rate)?;
         let view = project
@@ -417,6 +688,7 @@ impl<'a> Pass<'a> {
             edge_fades,
             view,
             any_solo: project.tracks().iter().any(|track| track.mix.solo),
+            bypass_policy,
             dangling: graph::dangling(project),
             lane_owners: lanes::by_owner(project),
             event_limit,
@@ -426,6 +698,7 @@ impl<'a> Pass<'a> {
                 rate,
                 resolved: BTreeMap::new(),
                 stretches: StretchPass::default(),
+                pool_cache: BTreeMap::new(),
             },
         })
     }
@@ -445,6 +718,7 @@ impl<'a> Pass<'a> {
             self.registry,
             &self.sources,
             budget,
+            self.bypass_policy,
             &mut diagnostics,
         );
         let owned = self
@@ -495,6 +769,8 @@ impl<'a> Pass<'a> {
             tail: effects.tail,
             cost: effects.cost,
             heard,
+            bypass_chain_latency: effects.bypass_chain_latency,
+            summary: effects.summary,
         }
     }
 
@@ -582,12 +858,19 @@ struct Source<'a> {
     pcm: Arc<Pcm>,
 }
 
+struct CachedPoolClip {
+    pcm: Arc<Pcm>,
+    pcm_start: u64,
+    frames: u64,
+}
+
 struct Sources<'a> {
     project: &'a Project,
     store: &'a AssetStore,
     rate: u32,
     resolved: BTreeMap<AssetId, Option<Source<'a>>>,
     stretches: StretchPass<'a>,
+    pool_cache: BTreeMap<(ClipPoolId, u64, i64, i64), CachedPoolClip>,
 }
 
 impl<'a> Sources<'a> {
@@ -631,6 +914,33 @@ impl<'a> Sources<'a> {
         clip: &Clip,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Option<(Arc<Pcm>, Placement)>, DiagnosticKind> {
+        if clip.stretch_length.is_none() {
+            if let purloom_core::ShareMode::Linked(pool_id) = self.project.share_mode(clip.id) {
+                let key = (
+                    pool_id,
+                    clip.asset.0,
+                    clip.source_offset,
+                    clip.source_frames,
+                );
+                if let Some(cached) = self.pool_cache.get(&key) {
+                    let start = view.frame_at(clip.start);
+                    if start < 0
+                        || i128::from(start) + i128::from(cached.frames)
+                            > i128::from(MAX_PLAN_FRAMES)
+                    {
+                        return Err(DiagnosticKind::ClipOutOfRange);
+                    }
+                    return Ok(Some((
+                        Arc::clone(&cached.pcm),
+                        Placement {
+                            start,
+                            pcm_start: cached.pcm_start,
+                            frames: cached.frames,
+                        },
+                    )));
+                }
+            }
+        }
         let stretch = clip
             .stretch_length
             .zip(self.project.assets().get(&clip.asset))
@@ -644,6 +954,22 @@ impl<'a> Sources<'a> {
         let (asset, pcm) = (source.asset, Arc::clone(&source.pcm));
         let Some(Stretch { mut slice, map }) = stretch else {
             let slice = place_clip(view, clip, asset.sample_rate, pcm.available_frames())?;
+            if let purloom_core::ShareMode::Linked(pool_id) = self.project.share_mode(clip.id) {
+                let key = (
+                    pool_id,
+                    clip.asset.0,
+                    clip.source_offset,
+                    clip.source_frames,
+                );
+                self.pool_cache.insert(
+                    key,
+                    CachedPoolClip {
+                        pcm: Arc::clone(&pcm),
+                        pcm_start: slice.pcm_start,
+                        frames: slice.frames,
+                    },
+                );
+            }
             return Ok(Some((pcm, slice)));
         };
         if map.is_identity() {
@@ -705,6 +1031,12 @@ fn place_track(
     diagnostics: &mut Vec<Diagnostic>,
     edge_fades: ClipFades,
 ) -> Placed {
+    let take_ranges: Vec<(Tick, Tick, ClipId)> = project
+        .take_lanes()
+        .values()
+        .filter(|lane| lane.track == track.id)
+        .flat_map(|lane| lane.active_ranges.iter().copied())
+        .collect();
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
         clips: Vec::new(),
@@ -722,6 +1054,45 @@ fn place_track(
         let Some(audio) = sources.plan_clip(view, clip, diagnostics, edge_fades) else {
             continue;
         };
+        if take_ranges.iter().any(|&(_, _, id)| id == clip.id) {
+            for &(r_start, r_end, r_clip) in &take_ranges {
+                if r_clip != clip.id || r_end <= r_start {
+                    continue;
+                }
+                let f_start = view.frame_at(r_start).max(audio.start);
+                let f_end = view.frame_at(r_end).min(audio.end());
+                if f_end <= f_start {
+                    continue;
+                }
+                let delta = (f_start - audio.start) as u64;
+                let frames = (f_end - f_start) as u64;
+                let slice = Placement {
+                    start: f_start,
+                    pcm_start: audio.pcm_start + delta,
+                    frames,
+                };
+                let (fade_in, fade_out) = edge_fades.for_slice(view.rate(), &audio.pcm, slice);
+                let comp_clip = PlanClip {
+                    pcm: Arc::clone(&audio.pcm),
+                    start: f_start,
+                    pcm_start: audio.pcm_start + delta,
+                    frames,
+                    fade_in,
+                    fade_out,
+                };
+                let end = comp_clip.end();
+                if !layers.admit(comp_clip.start, end) {
+                    diagnostics.push(Diagnostic::new(
+                        subject,
+                        DiagnosticKind::OverlapDepthExceeded,
+                    ));
+                    continue;
+                }
+                placed.end = placed.end.max(end);
+                placed.clips.push(comp_clip);
+            }
+            continue;
+        }
         let end = audio.end();
         if !layers.admit(audio.start, end) {
             diagnostics.push(Diagnostic::new(

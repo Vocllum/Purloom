@@ -2,8 +2,11 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
 
+use purloom_ui::Ui;
+
+use crate::content::Content;
 use crate::preferences::{preferences_path, Preferences};
-use crate::shell::run_window;
+use crate::shell::{run_window, HeadlessShellHost};
 use crate::{shortcut_path, Keymap};
 
 pub const WINDOW_USAGE: &str =
@@ -15,6 +18,15 @@ pub struct WindowArgs {
     pub device_chain: bool,
     pub frames: Option<u32>,
     pub exit: bool,
+}
+
+impl WindowArgs {
+    /// Opens a headless multi-window-ready shell host using the same `Rc<RefCell<StudioHost>>`,
+    /// `WindowId`-keyed `WindowShell` table, `CpuSkiaBackend` retained compositor, and dirty-rect
+    /// surface blitting path as `run_window`.
+    pub fn open_headless_host(&self, content: Content, ui: Ui) -> HeadlessShellHost {
+        HeadlessShellHost::new(content, ui, self)
+    }
 }
 
 fn once(flag: &mut bool, token: &str) -> Result<(), String> {

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dto::{prune_all, retain_keys};
-use crate::project_file::{excerpt, read_source, refuse_newer, save_text_atomic, Header};
+use crate::project_file::{
+    excerpt, read_source, refuse_newer, save_text_atomic_unlocked, with_save_lock, Header,
+};
 use crate::suite::{IdMode, Suite, SuiteInit, SUITE_KIND};
 use crate::suite_check::{check_blobs, validate_device_full, validate_name, validate_suite};
 use crate::suite_dto::{build_suite, prune_suite, suite_dto, SuiteDto};
@@ -290,13 +292,15 @@ pub fn save_suite(def: &SuiteDef, path: &Path) -> Result<()> {
     if text.len() as u64 > MAX_SUITE_FILE_BYTES {
         return Err(Error::LimitExceeded("suite file bytes"));
     }
-    refuse_newer(path, MAX_SUITE_FILE_BYTES, |bytes, header| {
-        header.format == FORMAT
-            && header.required_version() > FILE_VERSION
-            && !is_known_position_format(bytes, header)
+    with_save_lock(path, || {
+        refuse_newer(path, MAX_SUITE_FILE_BYTES, |bytes, header| {
+            header.format == FORMAT
+                && header.required_version() > FILE_VERSION
+                && !is_known_position_format(bytes, header)
+        })
+        .map_err(size_error)?;
+        save_text_atomic_unlocked(&text, path)
     })
-    .map_err(size_error)?;
-    save_text_atomic(&text, path)
 }
 
 fn is_known_position_format(bytes: &[u8], header: &Header) -> bool {

@@ -1,19 +1,31 @@
 use std::path::PathBuf;
 
-use purloom_ui::views::Tone;
-use purloom_ui::ToastKind;
+use purloom_gfx::Color;
+use purloom_ui::theme::{
+    ClipPaletteBank, ControlStyle, LchAdjust, MaterialPolicy, Theme, ThemeOverrides, ThemePreset,
+};
+use purloom_ui::views::{
+    DockNodeSnapshot as UiDockNodeSnapshot, DockSnapshot as UiDockSnapshot, DockTree, PaneId,
+    PaneKind, PeekId, SplitSize, Tone,
+};
+use purloom_ui::{Axis, ToastKind, Ui};
 
 use super::Workbench;
-use crate::preferences::{Preferences, PreviewVolumePreference};
+use crate::preferences::{
+    ControlStylePreference, DockAxisPreference, DockLayoutSnapshot, DockNodeSnapshot,
+    DockSplitSizePreference, LchAdjustPreference, MaterialPolicyPreference, Preferences,
+    PreviewVolumePreference, ThemePreferences, ThemePresetPreference,
+};
 use crate::studio::PreviewVolumeAction;
 
 const INTERFACE_NOTICE: &str = "Some interface settings were not understood. Using defaults.";
 const VOLUME_SAVE_DELAY: f64 = 0.5;
 
-#[derive(Default)]
 pub(super) struct PreferenceState {
     path: Option<PathBuf>,
     preferences: Preferences,
+    active_theme: Theme,
+    clip_bank: ClipPaletteBank,
     notices: Vec<String>,
     edited: bool,
     unsaved: bool,
@@ -21,6 +33,303 @@ pub(super) struct PreferenceState {
     failure: Option<String>,
     #[cfg(test)]
     saves: usize,
+}
+
+impl Default for PreferenceState {
+    fn default() -> Self {
+        Self {
+            path: None,
+            preferences: Preferences::default(),
+            active_theme: Theme::day(),
+            clip_bank: ClipPaletteBank::Primary8,
+            notices: Vec::new(),
+            edited: false,
+            unsaved: false,
+            volume_changed: None,
+            failure: None,
+            #[cfg(test)]
+            saves: 0,
+        }
+    }
+}
+
+pub(super) fn preset_to_ui(preset: ThemePresetPreference) -> ThemePreset {
+    match preset {
+        ThemePresetPreference::Day => ThemePreset::Day,
+        ThemePresetPreference::Night => ThemePreset::Night,
+        ThemePresetPreference::Meadow => ThemePreset::Meadow,
+        ThemePresetPreference::Tide => ThemePreset::Tide,
+    }
+}
+
+pub(super) fn preset_from_ui(preset: ThemePreset) -> ThemePresetPreference {
+    match preset {
+        ThemePreset::Day => ThemePresetPreference::Day,
+        ThemePreset::Night => ThemePresetPreference::Night,
+        ThemePreset::Meadow => ThemePresetPreference::Meadow,
+        ThemePreset::Tide => ThemePresetPreference::Tide,
+    }
+}
+
+pub(super) fn control_style_to_ui(style: ControlStylePreference) -> ControlStyle {
+    match style {
+        ControlStylePreference::Paper => ControlStyle::Paper,
+        ControlStylePreference::Moonlit => ControlStyle::Moonlit,
+        ControlStylePreference::Meadow => ControlStyle::Meadow,
+        ControlStylePreference::Tide => ControlStyle::Tide,
+    }
+}
+
+pub(super) fn control_style_from_ui(style: ControlStyle) -> ControlStylePreference {
+    match style {
+        ControlStyle::Paper => ControlStylePreference::Paper,
+        ControlStyle::Moonlit => ControlStylePreference::Moonlit,
+        ControlStyle::Meadow => ControlStylePreference::Meadow,
+        ControlStyle::Tide => ControlStylePreference::Tide,
+    }
+}
+
+fn parse_hex_color(raw: &str) -> Option<Color> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::rgb(r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::rgb(r, g, b).with_alpha(f32::from(a) / 255.0))
+        }
+        _ => None,
+    }
+}
+
+fn overrides_from_preferences(prefs: &ThemePreferences) -> Option<ThemeOverrides> {
+    if prefs.token_overrides.is_empty() {
+        return None;
+    }
+    let mut overrides = ThemeOverrides::default();
+    let mut any = false;
+    for (key, value) in &prefs.token_overrides {
+        let Some(color) = parse_hex_color(value) else {
+            continue;
+        };
+        let slot = match key.as_str() {
+            "control/fill" | "control_fill" => Some(&mut overrides.control_fill),
+            "control/fill_hover" | "control_fill_hover" => Some(&mut overrides.control_fill_hover),
+            "control/fill_on" | "control_fill_on" => Some(&mut overrides.control_fill_on),
+            "control/ink" | "control_ink" => Some(&mut overrides.control_ink),
+            "control/border" | "control_border" => Some(&mut overrides.control_border),
+            "footer/bg" | "footer_bg" => Some(&mut overrides.footer_bg),
+            "footer/text" | "footer_text" => Some(&mut overrides.footer_text),
+            "footer/hint" | "footer_hint" => Some(&mut overrides.footer_hint),
+            "footer/divider" | "footer_divider" => Some(&mut overrides.footer_divider),
+            "meter/low" | "meter_low" => Some(&mut overrides.meter_low),
+            "meter/mid" | "meter_mid" => Some(&mut overrides.meter_mid),
+            "meter/high" | "meter_high" => Some(&mut overrides.meter_high),
+            "meter/clip" | "meter_clip" => Some(&mut overrides.meter_clip),
+            _ => None,
+        };
+        if let Some(target) = slot {
+            *target = Some(color);
+            any = true;
+        }
+    }
+    any.then_some(overrides)
+}
+
+/// Converts persisted `ThemePreferences` into a runtime `Theme`.
+///
+/// Default preferences (`Day`, `Paper`, identity LCH, opaque material, radius_scale 1.0,
+/// no overrides) return `Theme::day()` directly to preserve bit-for-bit golden stability.
+pub(super) fn theme_from_preferences(
+    prefs: &ThemePreferences,
+    clip_bank: ClipPaletteBank,
+) -> Theme {
+    let default_theme = ThemePreferences::default();
+    if prefs == &default_theme && clip_bank == ClipPaletteBank::Primary8 {
+        return Theme::day();
+    }
+    let mut theme = Theme::from_preset(preset_to_ui(prefs.preset))
+        .with_control_style(control_style_to_ui(prefs.control_style));
+    let lch = LchAdjust {
+        lightness_delta: prefs.lch_adjust.lightness_delta,
+        chroma_scale: prefs.lch_adjust.chroma_scale,
+        hue_shift_deg: prefs.lch_adjust.hue_shift_deg,
+    };
+    if !lch.is_identity() {
+        theme = theme.with_lch(lch);
+    }
+    let material = MaterialPolicy {
+        allow_glass_blur: prefs.material_policy.allow_glass_blur,
+        blur_radius: prefs.material_policy.blur_radius,
+        paper_grain: prefs.material_policy.paper_grain,
+        radius_scale: prefs.radius_scale,
+    };
+    if material != MaterialPolicy::opaque() {
+        theme = theme.with_material(material);
+    }
+    if let Some(overrides) = overrides_from_preferences(prefs) {
+        theme = theme.with_overrides(&overrides);
+    }
+    if clip_bank != ClipPaletteBank::Primary8 {
+        theme = theme.with_clip_bank(clip_bank);
+    }
+    theme
+}
+
+fn pane_to_token(pane: PaneId) -> String {
+    let base = match pane.kind {
+        PaneKind::Inspector => "inspector".to_owned(),
+        PaneKind::Library => "library".to_owned(),
+        PaneKind::Assistant => "assistant".to_owned(),
+        PaneKind::Detail => "detail".to_owned(),
+        PaneKind::LauncherDetached => "launcher_detached".to_owned(),
+        PaneKind::MixerDock => "mixer_dock".to_owned(),
+        PaneKind::Peek(id) => format!("peek:{}", id.0),
+        PaneKind::Extension(id) => format!("ext:{id}"),
+    };
+    if pane.instance == 0 {
+        base
+    } else {
+        format!("{base}#{}", pane.instance)
+    }
+}
+
+fn pane_from_token(token: &str) -> Option<PaneId> {
+    let (base, instance) = match token.split_once('#') {
+        Some((head, tail)) => (head, tail.parse::<u16>().ok()?),
+        None => (token, 0),
+    };
+    let kind = match base {
+        "inspector" => PaneKind::Inspector,
+        "library" | "browser" => PaneKind::Library,
+        "assistant" => PaneKind::Assistant,
+        "detail" => PaneKind::Detail,
+        "launcher_detached" | "launcher" => PaneKind::LauncherDetached,
+        "mixer_dock" | "mixer" => PaneKind::MixerDock,
+        other => {
+            if let Some(id) = other.strip_prefix("peek:") {
+                PaneKind::Peek(PeekId(id.parse::<u64>().ok()?))
+            } else if let Some(id) = other.strip_prefix("ext:") {
+                PaneKind::Extension(id.parse::<u32>().ok()?)
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(PaneId::with_instance(kind, instance))
+}
+
+fn dock_node_to_pref(node: &UiDockNodeSnapshot) -> DockNodeSnapshot {
+    match node {
+        UiDockNodeSnapshot::Center { id } => DockNodeSnapshot::Center { id: *id },
+        UiDockNodeSnapshot::Leaf {
+            id,
+            tabs,
+            active,
+            min,
+            collapsed,
+        } => DockNodeSnapshot::Leaf {
+            id: *id,
+            tabs: tabs.iter().copied().map(pane_to_token).collect(),
+            active: *active,
+            min_width: min.0,
+            min_height: min.1,
+            collapsed: *collapsed,
+        },
+        UiDockNodeSnapshot::Split {
+            id,
+            axis,
+            size,
+            first,
+            second,
+            ..
+        } => DockNodeSnapshot::Split {
+            id: *id,
+            axis: match axis {
+                Axis::Horizontal => DockAxisPreference::Horizontal,
+                Axis::Vertical => DockAxisPreference::Vertical,
+            },
+            size: match *size {
+                SplitSize::FixedFirst(px) => DockSplitSizePreference::FixedFirst(px),
+                SplitSize::FixedSecond(px) => DockSplitSizePreference::FixedSecond(px),
+                SplitSize::Ratio(ratio) => DockSplitSizePreference::Ratio(ratio),
+            },
+            first: Box::new(dock_node_to_pref(first)),
+            second: Box::new(dock_node_to_pref(second)),
+        },
+    }
+}
+
+fn dock_node_from_pref(node: &DockNodeSnapshot) -> Option<UiDockNodeSnapshot> {
+    match node {
+        DockNodeSnapshot::Center { id } => Some(UiDockNodeSnapshot::Center { id: *id }),
+        DockNodeSnapshot::Leaf {
+            id,
+            tabs,
+            active,
+            min_width,
+            min_height,
+            collapsed,
+        } => {
+            let parsed_tabs: Vec<PaneId> = tabs.iter().filter_map(|t| pane_from_token(t)).collect();
+            if parsed_tabs.is_empty() {
+                return None;
+            }
+            Some(UiDockNodeSnapshot::Leaf {
+                id: *id,
+                active: (*active).min(parsed_tabs.len() - 1),
+                tabs: parsed_tabs,
+                min: (*min_width, *min_height),
+                collapsed: *collapsed,
+            })
+        }
+        DockNodeSnapshot::Split {
+            id,
+            axis,
+            size,
+            first,
+            second,
+        } => Some(UiDockNodeSnapshot::Split {
+            id: *id,
+            axis: match axis {
+                DockAxisPreference::Horizontal => Axis::Horizontal,
+                DockAxisPreference::Vertical => Axis::Vertical,
+            },
+            size: match *size {
+                DockSplitSizePreference::FixedFirst(px) => SplitSize::FixedFirst(px),
+                DockSplitSizePreference::FixedSecond(px) => SplitSize::FixedSecond(px),
+                DockSplitSizePreference::Ratio(ratio) => SplitSize::Ratio(ratio),
+            },
+            min_ratio: 0.15,
+            max_ratio: 0.85,
+            first: Box::new(dock_node_from_pref(first)?),
+            second: Box::new(dock_node_from_pref(second)?),
+        }),
+    }
+}
+
+pub(super) fn dock_tree_to_snapshot(tree: &DockTree) -> DockLayoutSnapshot {
+    let snap = tree.snapshot();
+    DockLayoutSnapshot {
+        version: snap.version,
+        root: Some(dock_node_to_pref(&snap.root)),
+    }
+}
+
+pub(super) fn dock_tree_from_snapshot(snapshot: &DockLayoutSnapshot) -> Option<DockTree> {
+    let root = dock_node_from_pref(snapshot.root.as_ref()?)?;
+    DockTree::restore(&UiDockSnapshot {
+        version: snapshot.version,
+        root,
+    })
+    .ok()
 }
 
 impl Workbench {
@@ -39,27 +348,127 @@ impl Workbench {
         if loaded.notes_tools_hidden().is_err() || loaded.top_bar_pins().is_err() {
             notices.push(INTERFACE_NOTICE.to_owned());
         }
+        let active_theme = theme_from_preferences(&loaded.theme, ClipPaletteBank::Primary8);
+        self.nav.shell_nav.edit_layout = loaded.dock.edit_layout;
+        if let Some(tree) = loaded
+            .dock
+            .layout
+            .as_ref()
+            .and_then(dock_tree_from_snapshot)
+        {
+            self.nav.shell_nav.dock = tree;
+            self.sync_flags_from_dock();
+        }
         self.prefs = PreferenceState {
             path,
             preferences: loaded,
+            active_theme,
+            clip_bank: ClipPaletteBank::Primary8,
             notices,
             ..PreferenceState::default()
         };
+        self.frame_state.touched += 1;
     }
 
-    #[allow(dead_code)]
+    pub fn theme(&self) -> &Theme {
+        &self.prefs.active_theme
+    }
+
+    pub fn theme_preferences(&self) -> &ThemePreferences {
+        &self.prefs.preferences.theme
+    }
+
+    pub fn preferences_snapshot(&self) -> &Preferences {
+        &self.prefs.preferences
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        let style = control_style_from_ui(preset.default_control_style());
+        let preset_pref = preset_from_ui(preset);
+        self.edit_preferences(|preferences| {
+            preferences.theme.preset = preset_pref;
+            preferences.theme.control_style = style;
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub fn set_theme_preferences(&mut self, theme: ThemePreferences) {
+        self.edit_preferences(|preferences| {
+            preferences.set_theme(theme);
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub(super) fn set_theme_control_style(&mut self, style: ControlStyle) {
+        let pref = control_style_from_ui(style);
+        self.edit_preferences(|preferences| {
+            preferences.theme.control_style = pref;
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub(super) fn set_theme_lch(&mut self, lch: LchAdjust) {
+        let clamped = lch.clamped();
+        self.edit_preferences(|preferences| {
+            preferences.theme.lch_adjust = LchAdjustPreference {
+                lightness_delta: clamped.lightness_delta,
+                chroma_scale: clamped.chroma_scale,
+                hue_shift_deg: clamped.hue_shift_deg,
+            };
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub(super) fn set_theme_material(&mut self, material: MaterialPolicy) {
+        let clamped = material.clamped();
+        self.edit_preferences(|preferences| {
+            preferences.theme.radius_scale = clamped.radius_scale;
+            preferences.theme.material_policy = MaterialPolicyPreference {
+                allow_glass_blur: clamped.allow_glass_blur,
+                blur_radius: clamped.blur_radius,
+                paper_grain: clamped.paper_grain,
+            };
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub(super) fn set_clip_bank(&mut self, bank: ClipPaletteBank) {
+        if self.prefs.clip_bank != bank {
+            self.prefs.clip_bank = bank;
+            self.prefs.active_theme =
+                theme_from_preferences(&self.prefs.preferences.theme, self.prefs.clip_bank);
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub(crate) fn sync_ui_theme(&self, ui: &mut Ui) {
+        ui.set_theme(self.prefs.active_theme.clone());
+    }
+
     pub(super) fn preferences(&self) -> &Preferences {
         &self.prefs.preferences
     }
 
-    #[allow(dead_code)]
     pub(super) fn edit_preferences(&mut self, edit: impl FnOnce(&mut Preferences)) {
         let before = self.prefs.preferences.clone();
         edit(&mut self.prefs.preferences);
         if self.prefs.preferences != before {
+            if self.prefs.preferences.theme != before.theme {
+                self.prefs.active_theme =
+                    theme_from_preferences(&self.prefs.preferences.theme, self.prefs.clip_bank);
+            }
             self.prefs.edited = true;
             self.prefs.unsaved = true;
         }
+    }
+
+    pub(super) fn persist_dock_preferences(&mut self) {
+        let edit_layout = self.nav.shell_nav.edit_layout;
+        let snapshot = dock_tree_to_snapshot(&self.nav.shell_nav.dock);
+        self.edit_preferences(|preferences| {
+            preferences.dock.edit_layout = edit_layout;
+            preferences.dock.layout = Some(snapshot);
+        });
     }
 
     pub(super) fn show_preference_notices(&mut self) {
@@ -110,7 +519,7 @@ impl Workbench {
         }
         self.prefs.preferences.preview_volume = volume;
         if self.prefs.path.is_some() {
-            self.prefs.volume_changed = Some(self.now);
+            self.prefs.volume_changed = Some(self.frame_state.now);
             self.prefs.unsaved = true;
         }
     }
@@ -141,8 +550,10 @@ impl Workbench {
     }
 
     fn warn(&mut self, text: String) {
-        self.feedback.toast(&text, ToastKind::Error, self.now);
-        self.feedback.note(text, Tone::Warning, self.now);
+        self.feedback
+            .toast(&text, ToastKind::Error, self.frame_state.now);
+        self.feedback
+            .note(text, Tone::Warning, self.frame_state.now);
     }
 }
 
@@ -159,6 +570,7 @@ mod tests {
     use super::*;
     use crate::studio::Services;
 
+    #[cfg(unix)]
     const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
     const INTERFACE: &str = "Some interface settings were not understood. Using defaults.";
     const VOLUME: &str = "Preview volume setting is invalid. Using the default.";

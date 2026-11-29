@@ -72,9 +72,10 @@ fn bars(project: &Project, start: Tick, end: Tick) -> String {
 impl Workbench {
     fn selected_ask_target(&self) -> Option<Target> {
         let project = self.project();
-        if self.focus_dock {
-            if self.tab == Some(Tab::Devices) {
+        if self.nav.focus_dock {
+            if self.nav.tab == Some(Tab::Devices) {
                 if let Some(id) = self
+                    .detail
                     .devices
                     .active
                     .filter(|id| project.device(*id).is_some())
@@ -82,18 +83,18 @@ impl Workbench {
                     return Some(Target::Device(id));
                 }
             } else if self.dock_is_notes() {
-                let clip = self.dock.and_then(|id| project.note_clip(id))?;
+                let clip = self.nav.dock.and_then(|id| project.note_clip(id))?;
                 if clip
                     .notes()
                     .iter()
-                    .any(|note| self.note_editor.selection.contains(&note.id))
+                    .any(|note| self.detail.note_editor.selection.contains(&note.id))
                 {
                     return Some(Target::Clip(clip.id));
                 }
             }
         }
         let selection = self.editor().selection();
-        if !selection.clips.is_empty() || !self.note_clips.is_clear() {
+        if !selection.clips.is_empty() || !self.detail.note_clips.is_clear() {
             return self.single_selected_clip().map(Target::Clip);
         }
         if !selection.tracks.is_empty() {

@@ -155,11 +155,32 @@ impl Fixture {
 
 pub(crate) fn verify_sha256(directory: &Path, name: &str, bytes: &[u8], expected: &str) {
     fs::write(directory.join(name), bytes).unwrap();
-    let result = ProcessCommand::new("shasum")
+    let result = match ProcessCommand::new("shasum")
         .args(["-a", "256", name])
         .current_dir(directory)
         .output()
-        .unwrap();
+    {
+        Ok(output) => Ok((output, false)),
+        Err(err) if cfg!(windows) && err.kind() == std::io::ErrorKind::NotFound => {
+            match ProcessCommand::new("sha256sum")
+                .arg(name)
+                .current_dir(directory)
+                .output()
+            {
+                Ok(output) => Ok((output, false)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    ProcessCommand::new("certutil")
+                        .args(["-hashfile", name, "SHA256"])
+                        .current_dir(directory)
+                        .output()
+                        .map(|output| (output, true))
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    };
+    let (result, is_certutil) = result.unwrap();
     fs::write(
         directory.join(format!("{name}.shasum.stdout")),
         &result.stdout,
@@ -176,13 +197,20 @@ pub(crate) fn verify_sha256(directory: &Path, name: &str, bytes: &[u8], expected
     )
     .unwrap();
     assert!(result.status.success());
-    assert_eq!(
-        std::str::from_utf8(&result.stdout)
-            .unwrap()
+    let stdout = std::str::from_utf8(&result.stdout).unwrap();
+    let actual = if is_certutil {
+        stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+    } else {
+        stdout
             .split_whitespace()
-            .next(),
-        Some(expected)
-    );
+            .next()
+            .map(|token| token.trim_start_matches('\\').to_ascii_lowercase())
+    };
+    assert_eq!(actual.as_deref(), Some(expected));
 }
 
 fn settings(format: OutputFormat, range: ExportRange) -> ExportSettings {

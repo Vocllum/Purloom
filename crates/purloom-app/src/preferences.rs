@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 
 const VERSION: u64 = 1;
 const LIMIT: usize = 64 * 1024;
@@ -16,15 +17,34 @@ const INVALID_FILE: &str = "Preferences are invalid. Using defaults.";
 const NEWER_FILE: &str = "Preferences are from a newer version. Using defaults.";
 const READ_FAILED: &str = "Could not read preferences. Using defaults.";
 const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
+const THEME_FALLBACK: &str = "Theme settings are invalid. Using defaults.";
+const DOCK_FALLBACK: &str = "Dock layout settings are invalid. Using defaults.";
+const EXTENSIONS_FALLBACK: &str = "Extension settings are invalid. Using defaults.";
 const TOP_BAR_INVALID: &str = "The top bar setting is not a list of command names.";
 const PIANO_TOOLBAR_INVALID: &str = "The piano roll tools setting is not a list of command names.";
 const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writable.";
 const SAVE_CHANGED: &str = "Preferences changed on disk, not saved.";
 const SAVE_INVALID_VOLUME: &str =
     "Could not save preferences. Preview volume must be between -48 and 0 dB.";
+const SAVE_INVALID_THEME: &str =
+    "Could not save preferences. Theme settings contain invalid values.";
+const SAVE_INVALID_DOCK: &str =
+    "Could not save preferences. Dock layout settings contain invalid values.";
 const SAVE_TOO_LARGE: &str = "Could not save preferences. The file exceeds 64 KiB.";
 const BACKUP_FULL: &str = "Preferences not saved. Delete preferences.json.bad files.";
 const BACKUP_FAILED: &str = "Could not save preferences. Could not back up the original file.";
+
+const THEME_KNOWN_KEYS: &[&str] = &[
+    "preset",
+    "control_style",
+    "lch_adjust",
+    "radius_scale",
+    "material_policy",
+    "custom_theme_id",
+    "token_overrides",
+];
+const DOCK_KNOWN_KEYS: &[&str] = &["layout", "edit_layout", "pinned_toolbar_actions"];
+const EXTENSION_KNOWN_KEYS: &[&str] = &["auto_reload", "entries"];
 
 type JsonFields = BTreeMap<String, String>;
 
@@ -58,26 +78,294 @@ impl Default for PreviewVolumePreference {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePresetPreference {
+    #[default]
+    Day,
+    Night,
+    Meadow,
+    Tide,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlStylePreference {
+    #[default]
+    Paper,
+    Moonlit,
+    Meadow,
+    Tide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LchAdjustPreference {
+    pub lightness_delta: f32,
+    pub chroma_scale: f32,
+    pub hue_shift_deg: f32,
+}
+
+impl Default for LchAdjustPreference {
+    fn default() -> Self {
+        Self {
+            lightness_delta: 0.0,
+            chroma_scale: 1.0,
+            hue_shift_deg: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialPolicyPreference {
+    /// D29: theme-scoped glass/blur; opaque by default (`false`).
+    pub allow_glass_blur: bool,
+    pub blur_radius: f32,
+    pub paper_grain: f32,
+}
+
+impl Default for MaterialPolicyPreference {
+    fn default() -> Self {
+        Self {
+            allow_glass_blur: false,
+            blur_radius: 0.0,
+            paper_grain: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemePreferences {
+    pub preset: ThemePresetPreference,
+    pub control_style: ControlStylePreference,
+    pub lch_adjust: LchAdjustPreference,
+    /// D33: corner radius multiplier, default `1.0`.
+    pub radius_scale: f32,
+    /// D29: material policy, opaque by default.
+    pub material_policy: MaterialPolicyPreference,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_theme_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_overrides: BTreeMap<String, String>,
+}
+
+impl Default for ThemePreferences {
+    fn default() -> Self {
+        Self {
+            preset: ThemePresetPreference::Day,
+            control_style: ControlStylePreference::Paper,
+            lch_adjust: LchAdjustPreference::default(),
+            radius_scale: 1.0,
+            material_policy: MaterialPolicyPreference::default(),
+            custom_theme_id: None,
+            token_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockAxisPreference {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSplitSizePreference {
+    FixedFirst(f32),
+    FixedSecond(f32),
+    Ratio(f32),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DockNodeSnapshot {
+    Center {
+        id: u32,
+    },
+    Leaf {
+        id: u32,
+        #[serde(default)]
+        tabs: Vec<String>,
+        #[serde(default)]
+        active: usize,
+        #[serde(default)]
+        min_width: f32,
+        #[serde(default)]
+        min_height: f32,
+        #[serde(default)]
+        collapsed: bool,
+    },
+    Split {
+        id: u32,
+        axis: DockAxisPreference,
+        size: DockSplitSizePreference,
+        first: Box<DockNodeSnapshot>,
+        second: Box<DockNodeSnapshot>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockLayoutSnapshot {
+    pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<DockNodeSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockPreferences {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<DockLayoutSnapshot>,
+    pub edit_layout: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pinned_toolbar_actions: Vec<String>,
+}
+
+impl DockPreferences {
+    pub fn deduped_pinned_actions(&self) -> Vec<String> {
+        first_occurrences(self.pinned_toolbar_actions.clone())
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionTier {
+    #[default]
+    ThemeData,
+    SandboxedUi,
+    Trusted,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionTrustGrant {
+    pub granted_tier: ExtensionTier,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub capabilities: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionEntryPreference {
+    pub enabled: bool,
+    pub tier: ExtensionTier,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<ExtensionTrustGrant>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionPreferences {
+    pub auto_reload: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, ExtensionEntryPreference>,
+}
+
+impl ExtensionPreferences {
+    pub fn is_enabled(&self, ext_id: &str) -> bool {
+        self.entries.get(ext_id).is_some_and(|entry| entry.enabled)
+    }
+
+    pub fn set_enabled(&mut self, ext_id: impl Into<String>, enabled: bool) {
+        self.entries.entry(ext_id.into()).or_default().enabled = enabled;
+    }
+
+    pub fn grant_trust(&mut self, ext_id: impl Into<String>, grant: ExtensionTrustGrant) {
+        self.entries.entry(ext_id.into()).or_default().trust = Some(grant);
+    }
+
+    pub fn revoke_trust(&mut self, ext_id: &str) {
+        if let Some(entry) = self.entries.get_mut(ext_id) {
+            entry.trust = None;
+        }
+    }
+
+    pub fn enabled_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter_map(|(id, entry)| entry.enabled.then_some(id.as_str()))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SectionPreservation<T> {
+    unknown: JsonFields,
+    pristine: Option<(T, String)>,
+}
+
+impl<T> Default for SectionPreservation<T> {
+    fn default() -> Self {
+        Self {
+            unknown: JsonFields::new(),
+            pristine: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Preferences {
     pub preview_volume: PreviewVolumePreference,
+    pub theme: ThemePreferences,
+    pub dock: DockPreferences,
+    pub extensions: ExtensionPreferences,
     preview_fields: JsonFields,
+    theme_section: SectionPreservation<ThemePreferences>,
+    dock_section: SectionPreservation<DockPreferences>,
+    extensions_section: SectionPreservation<ExtensionPreferences>,
     ui_locations: JsonFields,
     unknown_fields: JsonFields,
+}
+
+impl PartialEq for Preferences {
+    fn eq(&self, other: &Self) -> bool {
+        self.preview_volume == other.preview_volume
+            && self.theme == other.theme
+            && self.dock == other.dock
+            && self.extensions == other.extensions
+            && self.preview_fields == other.preview_fields
+            && self.theme_section.unknown == other.theme_section.unknown
+            && self.dock_section.unknown == other.dock_section.unknown
+            && self.extensions_section.unknown == other.extensions_section.unknown
+            && self.ui_locations == other.ui_locations
+            && self.unknown_fields == other.unknown_fields
+    }
 }
 
 struct Decoded {
     preferences: Preferences,
     volume_fallback: bool,
+    theme_fallback: bool,
+    dock_fallback: bool,
+    extensions_fallback: bool,
 }
 
 impl Decoded {
     fn into_loaded(self) -> (Preferences, Vec<String>) {
-        let notices = if self.volume_fallback {
-            vec![VOLUME_FALLBACK.to_owned()]
-        } else {
-            Vec::new()
-        };
+        let mut notices = Vec::new();
+        if self.volume_fallback {
+            notices.push(VOLUME_FALLBACK.to_owned());
+        }
+        if self.theme_fallback {
+            notices.push(THEME_FALLBACK.to_owned());
+        }
+        if self.dock_fallback {
+            notices.push(DOCK_FALLBACK.to_owned());
+        }
+        if self.extensions_fallback {
+            notices.push(EXTENSIONS_FALLBACK.to_owned());
+        }
         (self.preferences, notices)
     }
 }
@@ -98,6 +386,30 @@ impl Preferences {
             }
             Err(error) => (Self::default(), vec![error.notice()]),
         }
+    }
+
+    pub fn theme(&self) -> &ThemePreferences {
+        &self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: ThemePreferences) {
+        self.theme = theme;
+    }
+
+    pub fn dock(&self) -> &DockPreferences {
+        &self.dock
+    }
+
+    pub fn set_dock(&mut self, dock: DockPreferences) {
+        self.dock = dock;
+    }
+
+    pub fn extensions(&self) -> &ExtensionPreferences {
+        &self.extensions
+    }
+
+    pub fn set_extensions(&mut self, extensions: ExtensionPreferences) {
+        self.extensions = extensions;
     }
 
     pub fn notes_tools_hidden(&self) -> Result<Vec<String>, String> {
@@ -154,14 +466,37 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
 
     let ui_locations = take_object(&mut unknown_fields, "ui_locations")?;
     let (preview_volume, preview_fields, volume_fallback) = take_volume(&mut unknown_fields);
+    let (theme, theme_section, theme_fallback) = take_section(
+        &mut unknown_fields,
+        "theme",
+        THEME_KNOWN_KEYS,
+        sanitize_theme,
+    );
+    let (dock, dock_section, dock_fallback) =
+        take_section(&mut unknown_fields, "dock", DOCK_KNOWN_KEYS, sanitize_dock);
+    let (extensions, extensions_section, extensions_fallback) = take_section(
+        &mut unknown_fields,
+        "extensions",
+        EXTENSION_KNOWN_KEYS,
+        sanitize_extensions,
+    );
     Ok(Decoded {
         preferences: Preferences {
             preview_volume,
+            theme,
+            dock,
+            extensions,
             preview_fields,
+            theme_section,
+            dock_section,
+            extensions_section,
             ui_locations,
             unknown_fields,
         },
         volume_fallback,
+        theme_fallback,
+        dock_fallback,
+        extensions_fallback,
     })
 }
 
@@ -237,6 +572,189 @@ fn clamped_preview_db(db: f64) -> Option<f32> {
         .then(|| db.clamp(-48.0, 0.0) as f32 + 0.0)
 }
 
+fn take_section<T: DeserializeOwned + Default + Clone>(
+    fields: &mut JsonFields,
+    key: &str,
+    known_keys: &[&str],
+    sanitize: fn(&T) -> Option<T>,
+) -> (T, SectionPreservation<T>, bool) {
+    let Some(raw) = fields.remove(key) else {
+        return (T::default(), SectionPreservation::default(), false);
+    };
+    let Ok(mut members) = parse_object(&raw) else {
+        return (T::default(), SectionPreservation::default(), true);
+    };
+    let mut known = JsonFields::new();
+    for &known_key in known_keys {
+        if let Some(value) = members.remove(known_key) {
+            known.insert(known_key.to_owned(), value);
+        }
+    }
+    let decoded = encode_object(&[], &known)
+        .ok()
+        .and_then(|json| serde_json::from_str::<T>(&json).ok())
+        .and_then(|value| sanitize(&value));
+    match decoded {
+        Some(value) => (
+            value.clone(),
+            SectionPreservation {
+                unknown: members,
+                pristine: Some((value, raw)),
+            },
+            false,
+        ),
+        None => (
+            T::default(),
+            SectionPreservation {
+                unknown: members,
+                pristine: None,
+            },
+            true,
+        ),
+    }
+}
+
+fn encode_section<T: Serialize + Default + PartialEq>(
+    value: &T,
+    section: &SectionPreservation<T>,
+    sanitize: fn(&T) -> Option<T>,
+    invalid_error: &'static str,
+) -> Result<Option<String>, &'static str> {
+    let sanitized = sanitize(value).ok_or(invalid_error)?;
+    if let Some((decoded, raw)) = &section.pristine {
+        if &sanitized == decoded {
+            return Ok(Some(raw.clone()));
+        }
+    }
+    if sanitized == T::default() && section.unknown.is_empty() {
+        return Ok(None);
+    }
+    let serialized = serde_json::to_string(&sanitized).map_err(|_| SAVE_FAILED)?;
+    let known = parse_object(&serialized).map_err(|_| SAVE_FAILED)?;
+    let pairs: Vec<(&str, &str)> = known
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    encode_object(&pairs, &section.unknown).map(Some)
+}
+
+fn sanitize_finite_in_range(value: f32, min: f32, max: f32) -> Option<f32> {
+    (value.is_finite() && (min..=max).contains(&value)).then_some(value + 0.0)
+}
+
+fn sanitize_theme(theme: &ThemePreferences) -> Option<ThemePreferences> {
+    Some(ThemePreferences {
+        preset: theme.preset,
+        control_style: theme.control_style,
+        lch_adjust: LchAdjustPreference {
+            lightness_delta: sanitize_finite_in_range(
+                theme.lch_adjust.lightness_delta,
+                -0.25,
+                0.25,
+            )?,
+            chroma_scale: sanitize_finite_in_range(theme.lch_adjust.chroma_scale, 0.0, 1.5)?,
+            hue_shift_deg: sanitize_finite_in_range(theme.lch_adjust.hue_shift_deg, -180.0, 180.0)?,
+        },
+        radius_scale: sanitize_finite_in_range(theme.radius_scale, 0.0, 2.0)?,
+        material_policy: MaterialPolicyPreference {
+            allow_glass_blur: theme.material_policy.allow_glass_blur,
+            blur_radius: sanitize_finite_in_range(theme.material_policy.blur_radius, 0.0, 64.0)?,
+            paper_grain: sanitize_finite_in_range(theme.material_policy.paper_grain, 0.0, 1.0)?,
+        },
+        custom_theme_id: theme.custom_theme_id.clone(),
+        token_overrides: theme.token_overrides.clone(),
+    })
+}
+
+fn sanitize_dock_node(node: &DockNodeSnapshot, depth: usize) -> Option<DockNodeSnapshot> {
+    const MAX_DOCK_DEPTH: usize = 64;
+    if depth > MAX_DOCK_DEPTH {
+        return None;
+    }
+    match node {
+        DockNodeSnapshot::Center { id } => Some(DockNodeSnapshot::Center { id: *id }),
+        DockNodeSnapshot::Leaf {
+            id,
+            tabs,
+            active,
+            min_width,
+            min_height,
+            collapsed,
+        } => {
+            if !min_width.is_finite()
+                || *min_width < 0.0
+                || !min_height.is_finite()
+                || *min_height < 0.0
+            {
+                return None;
+            }
+            Some(DockNodeSnapshot::Leaf {
+                id: *id,
+                tabs: tabs.clone(),
+                active: *active,
+                min_width: *min_width + 0.0,
+                min_height: *min_height + 0.0,
+                collapsed: *collapsed,
+            })
+        }
+        DockNodeSnapshot::Split {
+            id,
+            axis,
+            size,
+            first,
+            second,
+        } => {
+            let size = match *size {
+                DockSplitSizePreference::FixedFirst(px) => {
+                    if !px.is_finite() || px < 0.0 {
+                        return None;
+                    }
+                    DockSplitSizePreference::FixedFirst(px + 0.0)
+                }
+                DockSplitSizePreference::FixedSecond(px) => {
+                    if !px.is_finite() || px < 0.0 {
+                        return None;
+                    }
+                    DockSplitSizePreference::FixedSecond(px + 0.0)
+                }
+                DockSplitSizePreference::Ratio(ratio) => {
+                    DockSplitSizePreference::Ratio(sanitize_finite_in_range(ratio, 0.0, 1.0)?)
+                }
+            };
+            Some(DockNodeSnapshot::Split {
+                id: *id,
+                axis: *axis,
+                size,
+                first: Box::new(sanitize_dock_node(first, depth + 1)?),
+                second: Box::new(sanitize_dock_node(second, depth + 1)?),
+            })
+        }
+    }
+}
+
+fn sanitize_dock(dock: &DockPreferences) -> Option<DockPreferences> {
+    let layout = match &dock.layout {
+        Some(snapshot) => Some(DockLayoutSnapshot {
+            version: snapshot.version,
+            root: match &snapshot.root {
+                Some(root) => Some(sanitize_dock_node(root, 0)?),
+                None => None,
+            },
+        }),
+        None => None,
+    };
+    Some(DockPreferences {
+        layout,
+        edit_layout: dock.edit_layout,
+        pinned_toolbar_actions: dock.pinned_toolbar_actions.clone(),
+    })
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn sanitize_extensions(extensions: &ExtensionPreferences) -> Option<ExtensionPreferences> {
+    Some(extensions.clone())
+}
+
 fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str> {
     let (db, off) = match preferences.preview_volume {
         PreviewVolumePreference::Db(db) => (
@@ -248,15 +766,40 @@ fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str>
     let db = serde_json::to_string(&db).map_err(|_| SAVE_FAILED)?;
     let preview = encode_object(&[("db", &db), ("off", off)], &preferences.preview_fields)?;
     let locations = encode_object(&[], &preferences.ui_locations)?;
-    let version = VERSION.to_string();
-    let data = encode_object(
-        &[
-            ("version", &version),
-            ("preview_volume", &preview),
-            ("ui_locations", &locations),
-        ],
-        &preferences.unknown_fields,
+    let theme = encode_section(
+        &preferences.theme,
+        &preferences.theme_section,
+        sanitize_theme,
+        SAVE_INVALID_THEME,
     )?;
+    let dock = encode_section(
+        &preferences.dock,
+        &preferences.dock_section,
+        sanitize_dock,
+        SAVE_INVALID_DOCK,
+    )?;
+    let extensions = encode_section(
+        &preferences.extensions,
+        &preferences.extensions_section,
+        sanitize_extensions,
+        SAVE_FAILED,
+    )?;
+    let version = VERSION.to_string();
+    let mut known: Vec<(&str, &str)> = vec![
+        ("version", &version),
+        ("preview_volume", &preview),
+        ("ui_locations", &locations),
+    ];
+    if let Some(theme) = theme.as_deref() {
+        known.push(("theme", theme));
+    }
+    if let Some(dock) = dock.as_deref() {
+        known.push(("dock", dock));
+    }
+    if let Some(extensions) = extensions.as_deref() {
+        known.push(("extensions", extensions));
+    }
+    let data = encode_object(&known, &preferences.unknown_fields)?;
     if data.len() > LIMIT {
         return Err(SAVE_TOO_LARGE);
     }
@@ -665,5 +1208,274 @@ mod tests {
         let encoded = encode_preferences(&preferences).unwrap();
         assert!(encoded.contains(&format!(r#""unknown":{unknown}"#)));
         assert_eq!(decoded(encoded.as_bytes()), Ok(preferences));
+    }
+
+    #[test]
+    fn serde_default_populates_theme_dock_and_extension_schemas_from_empty_json() {
+        let theme: ThemePreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(theme, ThemePreferences::default());
+        assert_eq!(theme.preset, ThemePresetPreference::Day);
+        assert_eq!(theme.control_style, ControlStylePreference::Paper);
+        assert_eq!(theme.radius_scale, 1.0);
+        assert!(!theme.material_policy.allow_glass_blur);
+        assert_eq!(theme.material_policy.blur_radius, 0.0);
+
+        let dock: DockPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(dock, DockPreferences::default());
+        assert!(!dock.edit_layout);
+        assert!(dock.layout.is_none());
+        assert!(dock.pinned_toolbar_actions.is_empty());
+
+        let ext: ExtensionPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(ext, ExtensionPreferences::default());
+        assert!(!ext.auto_reload);
+        assert!(ext.entries.is_empty());
+
+        // Partial objects fill omitted fields via #[serde(default)].
+        let partial_theme: ThemePreferences =
+            serde_json::from_str(r#"{"preset":"night","lch_adjust":{"lightness_delta":0.1}}"#)
+                .unwrap();
+        assert_eq!(partial_theme.preset, ThemePresetPreference::Night);
+        assert_eq!(partial_theme.lch_adjust.lightness_delta, 0.1);
+        assert_eq!(partial_theme.lch_adjust.chroma_scale, 1.0);
+        assert_eq!(partial_theme.radius_scale, 1.0);
+        assert!(!partial_theme.material_policy.allow_glass_blur);
+    }
+
+    #[test]
+    fn known_key_tables_match_all_serialized_fields_of_r2_schemas() {
+        let mut token_overrides = BTreeMap::new();
+        token_overrides.insert("control/fill".to_owned(), "#112233".to_owned());
+        let full_theme = ThemePreferences {
+            preset: ThemePresetPreference::Tide,
+            control_style: ControlStylePreference::Tide,
+            lch_adjust: LchAdjustPreference {
+                lightness_delta: -0.05,
+                chroma_scale: 1.1,
+                hue_shift_deg: 15.0,
+            },
+            radius_scale: 1.25,
+            material_policy: MaterialPolicyPreference {
+                allow_glass_blur: true,
+                blur_radius: 12.0,
+                paper_grain: 0.2,
+            },
+            custom_theme_id: Some("custom.ocean".to_owned()),
+            token_overrides,
+        };
+        let theme_fields = parse_object(&serde_json::to_string(&full_theme).unwrap()).unwrap();
+        for key in theme_fields.keys() {
+            assert!(
+                THEME_KNOWN_KEYS.contains(&key.as_str()),
+                "missing theme key {key}"
+            );
+        }
+
+        let full_dock = DockPreferences {
+            layout: Some(DockLayoutSnapshot {
+                version: 1,
+                root: Some(DockNodeSnapshot::Center { id: 1 }),
+            }),
+            edit_layout: true,
+            pinned_toolbar_actions: vec!["save_project".to_owned()],
+        };
+        let dock_fields = parse_object(&serde_json::to_string(&full_dock).unwrap()).unwrap();
+        for key in dock_fields.keys() {
+            assert!(
+                DOCK_KNOWN_KEYS.contains(&key.as_str()),
+                "missing dock key {key}"
+            );
+        }
+
+        let mut full_ext = ExtensionPreferences {
+            auto_reload: true,
+            entries: BTreeMap::new(),
+        };
+        full_ext.set_enabled("acme.meters", true);
+        let ext_fields = parse_object(&serde_json::to_string(&full_ext).unwrap()).unwrap();
+        for key in ext_fields.keys() {
+            assert!(
+                EXTENSION_KNOWN_KEYS.contains(&key.as_str()),
+                "missing extension key {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn r2_theme_dock_and_extension_preferences_round_trip_losslessly() {
+        let mut prefs = Preferences::default();
+        prefs.set_theme(ThemePreferences {
+            preset: ThemePresetPreference::Meadow,
+            control_style: ControlStylePreference::Meadow,
+            lch_adjust: LchAdjustPreference {
+                lightness_delta: 0.05,
+                chroma_scale: 0.9,
+                hue_shift_deg: -12.0,
+            },
+            radius_scale: 1.15,
+            material_policy: MaterialPolicyPreference {
+                allow_glass_blur: true,
+                blur_radius: 10.0,
+                paper_grain: 0.15,
+            },
+            custom_theme_id: Some("ext.studio.meadow_plus".to_owned()),
+            token_overrides: BTreeMap::from([("footer/bg".to_owned(), "#ECE8DF".to_owned())]),
+        });
+        prefs.set_dock(DockPreferences {
+            layout: Some(DockLayoutSnapshot {
+                version: 1,
+                root: Some(DockNodeSnapshot::Split {
+                    id: 1,
+                    axis: DockAxisPreference::Horizontal,
+                    size: DockSplitSizePreference::FixedFirst(272.0),
+                    first: Box::new(DockNodeSnapshot::Leaf {
+                        id: 2,
+                        tabs: vec!["inspector".to_owned()],
+                        active: 0,
+                        min_width: 200.0,
+                        min_height: 120.0,
+                        collapsed: false,
+                    }),
+                    second: Box::new(DockNodeSnapshot::Center { id: 3 }),
+                }),
+            }),
+            edit_layout: true,
+            pinned_toolbar_actions: vec![
+                "save_project".to_owned(),
+                "toggle_edit_layout".to_owned(),
+                "open_preferences".to_owned(),
+            ],
+        });
+        let mut ext = ExtensionPreferences {
+            auto_reload: true,
+            entries: BTreeMap::new(),
+        };
+        ext.entries.insert(
+            "acme.theme_pack".to_owned(),
+            ExtensionEntryPreference {
+                enabled: true,
+                tier: ExtensionTier::ThemeData,
+                source_path: None,
+                trust: None,
+            },
+        );
+        ext.entries.insert(
+            "acme.meter_bridge".to_owned(),
+            ExtensionEntryPreference {
+                enabled: true,
+                tier: ExtensionTier::SandboxedUi,
+                source_path: Some("/opt/exts/meter".to_owned()),
+                trust: Some(ExtensionTrustGrant {
+                    granted_tier: ExtensionTier::SandboxedUi,
+                    capabilities: BTreeSet::from([
+                        "ui.widgets".to_owned(),
+                        "ui.commands".to_owned(),
+                    ]),
+                    verified_digest: Some("sha256:abcdef".to_owned()),
+                }),
+            },
+        );
+        ext.entries.insert(
+            "local.dev_panel".to_owned(),
+            ExtensionEntryPreference {
+                enabled: false,
+                tier: ExtensionTier::Trusted,
+                source_path: Some("/tmp/dev_panel".to_owned()),
+                trust: Some(ExtensionTrustGrant {
+                    granted_tier: ExtensionTier::Trusted,
+                    capabilities: BTreeSet::from(["fs.local_reload".to_owned()]),
+                    verified_digest: None,
+                }),
+            },
+        );
+        assert!(ext.is_enabled("acme.meter_bridge"));
+        assert!(!ext.is_enabled("local.dev_panel"));
+        assert_eq!(ext.enabled_ids().count(), 2);
+        prefs.set_extensions(ext);
+
+        let encoded = encode_preferences(&prefs).unwrap();
+        let reloaded = decode_preferences(encoded.as_bytes()).unwrap();
+        assert!(!reloaded.volume_fallback);
+        assert!(!reloaded.theme_fallback);
+        assert!(!reloaded.dock_fallback);
+        assert!(!reloaded.extensions_fallback);
+        assert_eq!(reloaded.preferences, prefs);
+        // Re-encoding loaded preferences produces stable bytes.
+        assert_eq!(encode_preferences(&reloaded.preferences).unwrap(), encoded);
+    }
+
+    #[test]
+    fn preserves_legacy_unknown_theme_keys_before_and_after_theme_edits() {
+        let input = br#"{"version":1,"theme":{"accent": "\u0061", "contrast": 1.234567890123456789},"preview_volume":{"db":-15.0,"off":false}}"#;
+        let loaded = decode_preferences(input).unwrap();
+        assert!(!loaded.theme_fallback);
+        assert_eq!(loaded.preferences.theme, ThemePreferences::default());
+
+        // Editing only preview_volume keeps raw theme JSON verbatim.
+        let mut untouched_theme = loaded.preferences.clone();
+        untouched_theme.preview_volume = PreviewVolumePreference::Db(-6.0);
+        let encoded_untouched = encode_preferences(&untouched_theme).unwrap();
+        assert!(encoded_untouched
+            .contains(r#""theme":{"accent": "\u0061", "contrast": 1.234567890123456789}"#));
+
+        // Editing theme.preset still preserves unknown subkeys without rounding or unescaping.
+        let mut edited_theme = loaded.preferences;
+        edited_theme.theme.preset = ThemePresetPreference::Night;
+        edited_theme.theme.control_style = ControlStylePreference::Moonlit;
+        let encoded_edited = encode_preferences(&edited_theme).unwrap();
+        assert!(encoded_edited.contains(r#""preset":"night""#));
+        assert!(encoded_edited.contains(r#""accent":"\u0061""#));
+        assert!(encoded_edited.contains(r#""contrast":1.234567890123456789"#));
+        assert_eq!(decoded(encoded_edited.as_bytes()), Ok(edited_theme));
+    }
+
+    #[test]
+    fn invalid_theme_dock_or_extension_sections_fall_back_independently() {
+        let input = br##"{"version":1,"preview_volume":{"db":-9.0,"off":false},"theme":{"preset":"unknown_preset","future_color":"#123"},"dock":42,"extensions":["bad"],"extra":99}"##;
+        let loaded = decode_preferences(input).unwrap();
+        assert!(!loaded.volume_fallback);
+        assert!(loaded.theme_fallback);
+        assert!(loaded.dock_fallback);
+        assert!(loaded.extensions_fallback);
+        assert_eq!(
+            loaded.preferences.preview_volume,
+            PreviewVolumePreference::Db(-9.0)
+        );
+        assert_eq!(loaded.preferences.theme, ThemePreferences::default());
+        assert_eq!(loaded.preferences.dock, DockPreferences::default());
+        assert_eq!(
+            loaded.preferences.extensions,
+            ExtensionPreferences::default()
+        );
+        assert!(loaded.preferences.unknown_fields.contains_key("extra"));
+        assert!(loaded
+            .preferences
+            .theme_section
+            .unknown
+            .contains_key("future_color"));
+
+        let (_, notices) = loaded.into_loaded();
+        assert_eq!(
+            notices,
+            vec![THEME_FALLBACK, DOCK_FALLBACK, EXTENSIONS_FALLBACK]
+        );
+
+        // Out-of-range or NaN values are rejected on save.
+        let mut bad_theme = Preferences::default();
+        bad_theme.theme.radius_scale = f32::NAN;
+        assert_eq!(encode_preferences(&bad_theme), Err(SAVE_INVALID_THEME));
+
+        let mut bad_dock = Preferences::default();
+        bad_dock.dock.layout = Some(DockLayoutSnapshot {
+            version: 1,
+            root: Some(DockNodeSnapshot::Split {
+                id: 1,
+                axis: DockAxisPreference::Horizontal,
+                size: DockSplitSizePreference::Ratio(1.5),
+                first: Box::new(DockNodeSnapshot::Center { id: 2 }),
+                second: Box::new(DockNodeSnapshot::Center { id: 3 }),
+            }),
+        });
+        assert_eq!(encode_preferences(&bad_dock), Err(SAVE_INVALID_DOCK));
     }
 }

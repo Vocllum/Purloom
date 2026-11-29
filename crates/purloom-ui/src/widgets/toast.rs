@@ -2,9 +2,8 @@ use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::{one_line, reach, window_rect};
 use crate::theme::{
-    ACCENT_RECORD, BORDER_STRONG, RADIUS_CONTROL, SPACE_2, SPACE_3, SPACE_4, SURFACE_RAISED,
-    TEXT_13, TEXT_PRIMARY, TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT, TOAST_MAX_LINES,
-    TOAST_MAX_TOTAL_LINES, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
+    SPACE_2, SPACE_3, SPACE_4, TEXT_13, TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT,
+    TOAST_MAX_LINES, TOAST_MAX_TOTAL_LINES, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
 };
 use crate::{TextLayout, Ui, WidgetId};
 
@@ -139,28 +138,30 @@ impl Ui {
             let remaining = lifetime(toast.kind, lines) - age(toast);
             let alpha = (remaining / FADE_SECONDS).clamp(0.0, 1.0) as f32;
             let fade = |color: Color| color.with_alpha(color.a * alpha);
+            let p = self.theme().palette;
+            let r_ctrl = self.theme().radius(self.theme().radii.control);
             let (scene, system) = self.parts();
             scene.push(Command::Rect {
                 rect,
-                radius: RADIUS_CONTROL,
-                color: fade(SURFACE_RAISED),
+                radius: r_ctrl,
+                color: fade(p.surface_raised),
             });
             scene.push(Command::Outline {
                 rect,
-                radius: RADIUS_CONTROL,
+                radius: r_ctrl,
                 width: 1.0,
-                color: fade(BORDER_STRONG),
+                color: fade(p.border_strong),
             });
             if toast.kind == ToastKind::Error {
                 scene.push(Command::Rect {
                     rect: Rect::new(rect.x, rect.y, TOAST_EDGE, rect.height),
                     radius: 0.0,
-                    color: fade(ACCENT_RECORD),
+                    color: fade(p.accent_record),
                 });
             }
             let y = rect.y + (TOAST_HEIGHT - TEXT_13.line_height) / 2.0;
             let origin = Point::new(reach(rect.x + SPACE_3), reach(y));
-            system.draw(scene, layout, origin, fade(TEXT_PRIMARY));
+            system.draw(scene, layout, origin, fade(p.text_primary));
         }
         self.end_overlay();
         toasts.items = shown

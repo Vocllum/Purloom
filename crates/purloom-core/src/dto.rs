@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::clip_pool::{ClipPool, ClipPoolId, ClipPoolKind, ContainerClip, ContainerId, TakeLane};
 use crate::lanes_dto::{
     build_lanes, check_lane_dto_counts, lane_dtos, lane_ids, prune_lanes, LaneDto,
 };
@@ -11,20 +12,25 @@ use crate::launcher_dto::{
     LAUNCHER_READER_VERSION,
 };
 use crate::model::{
-    validate_mix, validate_param_value, validate_params, within_cap, MAX_DEVICES_PER_TRACK,
+    validate_mix, validate_param_value, validate_params, within_cap, CueRouting, SendSpec, SendTap,
+    TrackKind, MAX_DEVICES_PER_TRACK,
 };
 use crate::notes::check_note_lens;
 use crate::notes_dto::{
     build_note_clips, note_clip_dtos, note_dto_len, note_ids, prune_note_clips, NoteClipDto,
 };
-use crate::project_file::{FADES_READER_VERSION, NODE_POSITIONS_READER_VERSION};
+use crate::project_file::{
+    FADES_READER_VERSION, MIXING_HIERARCHY_READER_VERSION, NODE_POSITIONS_READER_VERSION,
+    SHARING_CONTAINER_READER_VERSION,
+};
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
 use crate::validate::{check_ids, validate_entities};
 use crate::{
     Asset, AssetId, Clip, ClipId, Device, DeviceId, EdgeFadeMode, EdgeFades, Error,
-    InvariantViolation, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Result, Tempo,
-    TempoMap, Tick, Track, TrackId, TrackMix, MAX_ASSETS, MAX_CLIPS, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    InvariantViolation, LaneId, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project, Result,
+    Tempo, TempoMap, Tick, Track, TrackId, TrackMix, MAX_ASSETS, MAX_CLIPS, MAX_TEMPO_CHANGES,
+    MAX_TRACKS,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -50,6 +56,16 @@ pub(crate) struct FileV1 {
     pub(crate) lanes: Vec<LaneDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) launcher_slots: Vec<LauncherSlotDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cue_routing: Option<CueRoutingDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) clip_pools: Vec<ClipPoolDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) clip_links: Vec<ClipLinkDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) containers: Vec<ContainerClipDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) take_lanes: Vec<TakeLaneDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,6 +146,98 @@ pub(crate) struct AssetDto {
     pub(crate) frames: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrackKindDto {
+    #[default]
+    AudioOrInstrument,
+    Group,
+    Return,
+    Master,
+}
+
+fn is_default_track_kind(kind: &TrackKindDto) -> bool {
+    *kind == TrackKindDto::AudioOrInstrument
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SendTapDto {
+    PreFader,
+    PostFader,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendSpecDto {
+    pub(crate) target: u64,
+    pub(crate) gain: f32,
+    pub(crate) tap: SendTapDto,
+    pub(crate) enabled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CueRoutingDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) output_bus: Option<u64>,
+    pub(crate) gain: f32,
+    pub(crate) mute: bool,
+    pub(crate) solo_exclusive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cued_tracks: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ClipPoolKindDto {
+    Audio,
+    Notes,
+    Container,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClipPoolDto {
+    pub(crate) id: u64,
+    pub(crate) kind: ClipPoolKindDto,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClipLinkDto {
+    pub(crate) clip: u64,
+    pub(crate) pool: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerClipDto {
+    pub(crate) id: u64,
+    pub(crate) track: u64,
+    pub(crate) start: i64,
+    pub(crate) length: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) children: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sub_containers: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) link: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TakeLaneDto {
+    pub(crate) id: u64,
+    pub(crate) track: u64,
+    pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) active_ranges: Vec<CompRangeRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct CompRangeRow(pub(crate) i64, pub(crate) i64, pub(crate) u64);
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TrackDto {
@@ -137,6 +245,12 @@ pub(crate) struct TrackDto {
     pub(crate) name: String,
     pub(crate) mix: MixDto,
     pub(crate) devices: Vec<DeviceDto>,
+    #[serde(default, skip_serializing_if = "is_default_track_kind")]
+    pub(crate) kind: TrackKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_group: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sends: Vec<SendSpecDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -181,7 +295,7 @@ pub(crate) struct ClipDto {
     pub(crate) stretch_length: Option<i64>,
 }
 
-const ROOT_KEYS: [&str; 15] = [
+const ROOT_KEYS: [&str; 20] = [
     "format",
     "version",
     "min_reader",
@@ -197,6 +311,11 @@ const ROOT_KEYS: [&str; 15] = [
     "note_clips",
     "lanes",
     "launcher_slots",
+    "cue_routing",
+    "clip_pools",
+    "clip_links",
+    "containers",
+    "take_lanes",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -211,7 +330,36 @@ const ASSET_KEYS: [&str; 6] = [
     "sample_rate",
     "frames",
 ];
-const TRACK_KEYS: [&str; 4] = ["id", "name", "mix", "devices"];
+const TRACK_KEYS: [&str; 7] = [
+    "id",
+    "name",
+    "mix",
+    "devices",
+    "kind",
+    "parent_group",
+    "sends",
+];
+const SEND_KEYS: [&str; 4] = ["target", "gain", "tap", "enabled"];
+const CUE_ROUTING_KEYS: [&str; 5] = [
+    "output_bus",
+    "gain",
+    "mute",
+    "solo_exclusive",
+    "cued_tracks",
+];
+const CLIP_POOL_KEYS: [&str; 2] = ["id", "kind"];
+const CLIP_LINK_KEYS: [&str; 2] = ["clip", "pool"];
+const CONTAINER_KEYS: [&str; 7] = [
+    "id",
+    "track",
+    "start",
+    "length",
+    "children",
+    "sub_containers",
+    "link",
+];
+const TAKE_LANE_KEYS: [&str; 4] = ["id", "track", "name", "active_ranges"];
+const COMP_RANGE_COLUMNS: usize = 3;
 const MIX_KEYS: [&str; 4] = ["gain", "pan", "mute", "solo"];
 const DEVICE_KEYS: [&str; 8] = [
     "id",
@@ -286,12 +434,28 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
             for device in items(track.get_mut("devices")) {
                 prune_device(device);
             }
+            prune_all(track.get_mut("sends"), &SEND_KEYS);
         }
     }
     prune_all(root.get_mut("clips"), &CLIP_KEYS);
     prune_note_clips(root.get_mut("note_clips"));
     prune_lanes(root.get_mut("lanes"));
     prune_launcher_slots(root.get_mut("launcher_slots"));
+    if let Some(cue) = root.get_mut("cue_routing") {
+        retain_keys(cue, &CUE_ROUTING_KEYS);
+    }
+    prune_all(root.get_mut("clip_pools"), &CLIP_POOL_KEYS);
+    prune_all(root.get_mut("clip_links"), &CLIP_LINK_KEYS);
+    prune_all(root.get_mut("containers"), &CONTAINER_KEYS);
+    for lane in items(root.get_mut("take_lanes")) {
+        if let Some(map) = retain_keys(lane, &TAKE_LANE_KEYS) {
+            for row in items(map.get_mut("active_ranges")) {
+                if let Some(cols) = row.as_array_mut() {
+                    cols.truncate(COMP_RANGE_COLUMNS);
+                }
+            }
+        }
+    }
 }
 
 impl FileV1 {
@@ -336,6 +500,65 @@ impl FileV1 {
             note_clips: note_clip_dtos(project),
             lanes: lane_dtos(project),
             launcher_slots: launcher_dtos(project),
+            cue_routing: (!project.cue_routing.is_default()).then(|| CueRoutingDto {
+                output_bus: project.cue_routing.output_bus.map(|id| id.0),
+                gain: project.cue_routing.gain,
+                mute: project.cue_routing.mute,
+                solo_exclusive: project.cue_routing.solo_exclusive,
+                cued_tracks: project
+                    .cue_routing
+                    .cued_tracks
+                    .iter()
+                    .map(|id| id.0)
+                    .collect(),
+            }),
+            clip_pools: project
+                .clip_pools
+                .values()
+                .map(|pool| ClipPoolDto {
+                    id: pool.id.0,
+                    kind: match pool.kind {
+                        ClipPoolKind::Audio => ClipPoolKindDto::Audio,
+                        ClipPoolKind::Notes => ClipPoolKindDto::Notes,
+                        ClipPoolKind::Container => ClipPoolKindDto::Container,
+                    },
+                })
+                .collect(),
+            clip_links: project
+                .clip_links
+                .iter()
+                .map(|(clip, pool)| ClipLinkDto {
+                    clip: clip.0,
+                    pool: pool.0,
+                })
+                .collect(),
+            containers: project
+                .containers
+                .values()
+                .map(|c| ContainerClipDto {
+                    id: c.id.0,
+                    track: c.track.0,
+                    start: c.start.0,
+                    length: c.length.0,
+                    children: c.children.iter().map(|id| id.0).collect(),
+                    sub_containers: c.sub_containers.iter().map(|id| id.0).collect(),
+                    link: c.link.map(|id| id.0),
+                })
+                .collect(),
+            take_lanes: project
+                .take_lanes
+                .values()
+                .map(|lane| TakeLaneDto {
+                    id: lane.id.0,
+                    track: lane.track.0,
+                    name: lane.name.clone(),
+                    active_ranges: lane
+                        .active_ranges
+                        .iter()
+                        .map(|&(s, e, cid)| CompRangeRow(s.0, e.0, cid.0))
+                        .collect(),
+                })
+                .collect(),
         }
     }
 
@@ -348,6 +571,28 @@ impl FileV1 {
             .as_ref()
             .map_or(EdgeFades::LEGACY, EdgeFades::from);
         if edge_fades != EdgeFades::LEGACY && self.min_reader < FADES_READER_VERSION {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        let cue_routing = self
+            .cue_routing
+            .as_ref()
+            .map(build_cue_routing)
+            .transpose()?
+            .unwrap_or_default();
+        let has_mixing_hierarchy = !cue_routing.is_default()
+            || self.tracks.iter().any(|track| {
+                track.kind != TrackKindDto::AudioOrInstrument
+                    || track.parent_group.is_some()
+                    || !track.sends.is_empty()
+            });
+        if has_mixing_hierarchy && self.min_reader < MIXING_HIERARCHY_READER_VERSION {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        let has_sharing_or_containers = !self.clip_pools.is_empty()
+            || !self.clip_links.is_empty()
+            || !self.containers.is_empty()
+            || !self.take_lanes.is_empty();
+        if has_sharing_or_containers && self.min_reader < SHARING_CONTAINER_READER_VERSION {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         within_cap(
@@ -423,6 +668,69 @@ impl FileV1 {
             .values()
             .flat_map(crate::LauncherClip::ids)
             .collect();
+        let clip_pools = self
+            .clip_pools
+            .into_iter()
+            .map(|dto| {
+                let id = ClipPoolId(dto.id);
+                let kind = match dto.kind {
+                    ClipPoolKindDto::Audio => ClipPoolKind::Audio,
+                    ClipPoolKindDto::Notes => ClipPoolKind::Notes,
+                    ClipPoolKindDto::Container => ClipPoolKind::Container,
+                };
+                (id, ClipPool { id, kind })
+            })
+            .collect();
+        let mut clip_links = BTreeMap::new();
+        for dto in self.clip_links {
+            if clip_links
+                .insert(ClipId(dto.clip), ClipPoolId(dto.pool))
+                .is_some()
+            {
+                return Err(Error::InvariantViolation(
+                    InvariantViolation::ClipPoolMismatch,
+                ));
+            }
+        }
+        let containers = self
+            .containers
+            .into_iter()
+            .map(|dto| {
+                let id = ContainerId(dto.id);
+                (
+                    id,
+                    ContainerClip {
+                        id,
+                        track: TrackId(dto.track),
+                        start: Tick(dto.start),
+                        length: Tick(dto.length),
+                        children: dto.children.into_iter().map(ClipId).collect(),
+                        sub_containers: dto.sub_containers.into_iter().map(ContainerId).collect(),
+                        link: dto.link.map(ClipPoolId),
+                    },
+                )
+            })
+            .collect();
+        let take_lanes = self
+            .take_lanes
+            .into_iter()
+            .map(|dto| {
+                let id = LaneId(dto.id);
+                (
+                    id,
+                    TakeLane {
+                        id,
+                        track: TrackId(dto.track),
+                        name: dto.name,
+                        active_ranges: dto
+                            .active_ranges
+                            .into_iter()
+                            .map(|CompRangeRow(s, e, c)| (Tick(s), Tick(e), ClipId(c)))
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
         let mut project = Project {
             preferred_sample_rate: self.preferred_sample_rate,
             next_id: self.next_id,
@@ -444,6 +752,11 @@ impl FileV1 {
             lanes: build_lanes(self.lanes)?,
             launcher_slots,
             launcher_ids,
+            clip_pools,
+            clip_links,
+            containers,
+            take_lanes,
+            cue_routing,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -495,7 +808,10 @@ fn check_file_ids(file: &FileV1) -> Result<()> {
         )
         .chain(file.clips.iter().map(|clip| clip.id))
         .chain(note_ids(&file.note_clips))
-        .chain(lane_ids(&file.lanes));
+        .chain(lane_ids(&file.lanes))
+        .chain(file.clip_pools.iter().map(|pool| pool.id))
+        .chain(file.containers.iter().map(|container| container.id))
+        .chain(file.take_lanes.iter().map(|lane| lane.id));
     check_ids(ids, file.next_id)
 }
 
@@ -542,6 +858,21 @@ fn build_meter_map(entries: &[MeterChangeDto]) -> Result<MeterMap> {
     MeterMap::new(&entries)
 }
 
+fn build_cue_routing(dto: &CueRoutingDto) -> Result<CueRouting> {
+    let cue = CueRouting {
+        output_bus: dto.output_bus.map(TrackId),
+        gain: dto.gain,
+        mute: dto.mute,
+        solo_exclusive: dto.solo_exclusive,
+        cued_tracks: dto.cued_tracks.iter().copied().map(TrackId).collect(),
+    };
+    let normalized = crate::model::validate_cue_routing_fields(&cue)?;
+    if normalized.gain.to_bits() != dto.gain.to_bits() {
+        return Err(Error::InvariantViolation(InvariantViolation::CueRouting));
+    }
+    Ok(cue)
+}
+
 fn track_dto(track: &Track) -> TrackDto {
     TrackDto {
         id: track.id.0,
@@ -553,6 +884,26 @@ fn track_dto(track: &Track) -> TrackDto {
             solo: track.mix.solo,
         },
         devices: track.devices.iter().map(device_dto).collect(),
+        kind: match track.kind {
+            TrackKind::AudioOrInstrument => TrackKindDto::AudioOrInstrument,
+            TrackKind::Group => TrackKindDto::Group,
+            TrackKind::Return => TrackKindDto::Return,
+            TrackKind::Master => TrackKindDto::Master,
+        },
+        parent_group: track.parent_group.map(|id| id.0),
+        sends: track
+            .sends
+            .iter()
+            .map(|send| SendSpecDto {
+                target: send.target.0,
+                gain: send.gain,
+                tap: match send.tap {
+                    SendTap::PreFader => SendTapDto::PreFader,
+                    SendTap::PostFader => SendTapDto::PostFader,
+                },
+                enabled: send.enabled,
+            })
+            .collect(),
     }
 }
 
@@ -595,11 +946,41 @@ fn build_track(dto: TrackDto) -> Result<Track> {
         .into_iter()
         .map(|device| build_device_at(device, 0))
         .collect::<Result<Vec<_>>>()?;
+    let kind = match dto.kind {
+        TrackKindDto::AudioOrInstrument => TrackKind::AudioOrInstrument,
+        TrackKindDto::Group => TrackKind::Group,
+        TrackKindDto::Return => TrackKind::Return,
+        TrackKindDto::Master => TrackKind::Master,
+    };
+    let sends = dto
+        .sends
+        .into_iter()
+        .map(|send| SendSpec {
+            target: TrackId(send.target),
+            gain: send.gain,
+            tap: match send.tap {
+                SendTapDto::PreFader => SendTap::PreFader,
+                SendTapDto::PostFader => SendTap::PostFader,
+            },
+            enabled: send.enabled,
+        })
+        .collect::<Vec<_>>();
+    let normalized_sends = crate::model::validate_send_specs(&sends)?;
+    if normalized_sends
+        .iter()
+        .zip(&sends)
+        .any(|(norm, raw)| norm.gain.to_bits() != raw.gain.to_bits())
+    {
+        return Err(Error::InvariantViolation(InvariantViolation::TrackSend));
+    }
     Ok(Track {
         id: TrackId(dto.id),
         name: dto.name,
         mix,
         devices,
+        kind,
+        parent_group: dto.parent_group.map(TrackId),
+        sends,
     })
 }
 
@@ -773,6 +1154,27 @@ mod tests {
         value["launcher_slots"] = serde_json::json!([]);
         value["edge_fades"] = serde_json::to_value(EdgeFadesDto::from(EdgeFades::LEGACY)).unwrap();
         value["clips"][0]["stretch_length"] = serde_json::json!(240);
+        value["tracks"][0]["kind"] = serde_json::json!("audio_or_instrument");
+        value["tracks"][0]["parent_group"] = serde_json::json!(null);
+        value["tracks"][0]["sends"] = serde_json::json!([{
+            "target": 2, "gain": 0.5, "tap": "post_fader", "enabled": true
+        }]);
+        value["cue_routing"] = serde_json::json!({
+            "output_bus": null,
+            "gain": 1.0,
+            "mute": false,
+            "solo_exclusive": false,
+            "cued_tracks": []
+        });
+        value["clip_pools"] = serde_json::json!([{ "id": 99, "kind": "audio" }]);
+        value["clip_links"] = serde_json::json!([{ "clip": 3, "pool": 99 }]);
+        value["containers"] = serde_json::json!([{
+            "id": 100, "track": 2, "start": 0, "length": 10,
+            "children": [3], "sub_containers": [], "link": null
+        }]);
+        value["take_lanes"] = serde_json::json!([{
+            "id": 101, "track": 2, "name": "Comp", "active_ranges": [[0, 10, 3]]
+        }]);
         expect(&value, &ROOT_KEYS);
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
@@ -782,7 +1184,13 @@ mod tests {
         expect(&value["assets"][0], &ASSET_KEYS);
         expect(&value["tracks"][0], &TRACK_KEYS);
         expect(&value["tracks"][0]["mix"], &MIX_KEYS);
+        expect(&value["tracks"][0]["sends"][0], &SEND_KEYS);
         expect(&value["clips"][0], &CLIP_KEYS);
+        expect(&value["cue_routing"], &CUE_ROUTING_KEYS);
+        expect(&value["clip_pools"][0], &CLIP_POOL_KEYS);
+        expect(&value["clip_links"][0], &CLIP_LINK_KEYS);
+        expect(&value["containers"][0], &CONTAINER_KEYS);
+        expect(&value["take_lanes"][0], &TAKE_LANE_KEYS);
         expect(&value["note_clips"][0], &NOTE_CLIP_KEYS);
         let row = value["note_clips"][0]["notes"][0].as_array().unwrap();
         assert_eq!(row.len(), NOTE_COLUMNS);

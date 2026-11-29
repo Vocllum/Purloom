@@ -1,10 +1,7 @@
 use purloom_gfx::Rect;
 
 use crate::layout::{column, inset, row, split_left, Size};
-use crate::theme::{
-    BORDER_SUBTLE, CONTROL_COMPACT, SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_PANEL,
-    TEXT_13, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
-};
+use crate::theme::{CONTROL_COMPACT, SPACE_1, SPACE_2, SPACE_3, TEXT_13};
 use crate::{Align, Slider, Ui, WidgetId};
 
 use super::controls::{Param, Reports};
@@ -74,13 +71,14 @@ fn cell(
     track: &TrackView,
     reports: &mut Reports,
 ) {
+    let p = ui.theme().palette;
     let background = if track.selected {
-        SURFACE_ACTIVE
+        p.surface_active
     } else {
-        SURFACE_PANEL
+        p.surface_panel
     };
     fill(ui, cell, background);
-    fill(ui, bottom_line(cell), BORDER_SUBTLE);
+    fill(ui, bottom_line(cell), p.border_subtle);
     let (bar, _) = split_left(cell, COLOR_BAR);
     fill(
         ui,
@@ -117,11 +115,14 @@ fn cell(
     reports.slider((index, track), Param::Pan, pan_reply);
     let name = one_line(&track.name);
     let (text, color) = if held_gain {
-        (format!("Volume {}", gain_text(gain_shown)), TEXT_SECONDARY)
+        (
+            format!("Volume {}", gain_text(gain_shown)),
+            p.text_secondary,
+        )
     } else if held_pan {
-        (format!("Pan {}", pan_text(pan_shown)), TEXT_SECONDARY)
+        (format!("Pan {}", pan_text(pan_shown)), p.text_secondary)
     } else {
-        (name, TEXT_PRIMARY)
+        (name, p.text_primary)
     };
     ui.label(parts.name, &text, TEXT_13.medium(), color, Align::Start);
 }
@@ -164,7 +165,12 @@ pub(super) fn draw(
     if !f.tracks.is_empty() {
         ui.push_clip(Rect::new(headers.x, f.area.y, headers.width, f.area.height));
         for index in f.tracks.clone() {
-            let rect = Rect::new(headers.x, f.row_top(index), headers.width, TRACK_ROW_HEIGHT);
+            let rect = Rect::new(
+                headers.x,
+                f.row_top(index),
+                headers.width,
+                f.row_height(index),
+            );
             let parts = Parts::of(rect);
             if f.text {
                 cell(ui, rect, &parts, index, &f.view.tracks[index], &mut reports);

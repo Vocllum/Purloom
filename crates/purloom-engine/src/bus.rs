@@ -6,6 +6,7 @@ use crate::arm::{stage, LIVE_NOTE_BIT};
 use crate::graph::{RunAt, EVENT_CAP_GLOBAL};
 use crate::launcher::Content;
 use crate::mix::bus_target;
+use crate::pdc_delay::PdcDelay;
 use crate::plan::{
     BusLanes, EventTable, PlanBus, PlanClip, PlanError, PlanNoteEvent, MAX_OVERLAP, MAX_PLAN_FRAMES,
 };
@@ -206,6 +207,57 @@ impl BusState {
             self.peaks = peaks;
         }
     }
+
+    fn accumulate_split<const METER: bool>(
+        &mut self,
+        dst_left: &mut [f32],
+        dst_right: &mut [f32],
+        left: &[f32],
+        right: &[f32],
+    ) {
+        let mut peaks = self.peaks;
+        let mut frames = dst_left
+            .iter_mut()
+            .zip(dst_right.iter_mut())
+            .zip(left.iter().zip(right.iter()));
+        for ((dl, dr), (&l, &r)) in frames.by_ref().take(self.remaining as usize) {
+            let [gl, gr] = self.next_frame();
+            let cl = l * gl;
+            let cr = r * gr;
+            *dl = cl;
+            *dr = cr;
+            if METER {
+                if cl.is_finite() {
+                    peaks[0] = peaks[0].max(cl.abs());
+                }
+                if cr.is_finite() {
+                    peaks[1] = peaks[1].max(cr.abs());
+                }
+            }
+        }
+        let [gl, gr] = self.value;
+        for ((dl, dr), (&l, &r)) in frames {
+            let cl = l * gl;
+            let cr = r * gr;
+            *dl = cl;
+            *dr = cr;
+            if METER {
+                if cl.is_finite() {
+                    peaks[0] = peaks[0].max(cl.abs());
+                }
+                if cr.is_finite() {
+                    peaks[1] = peaks[1].max(cr.abs());
+                }
+            }
+        }
+        if METER {
+            self.peaks = peaks;
+        }
+    }
+
+    pub(crate) fn current_gains(&self) -> [f32; 2] {
+        self.value
+    }
 }
 
 #[inline]
@@ -294,6 +346,127 @@ pub(crate) fn render<const METER: bool>(
     match &bus.lanes {
         Some(lanes) => accumulate_lanes::<METER>(state, lanes, &time.run, out, left, right),
         None => state.accumulate::<METER>(out, left, right),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_pre_fader(
+    bus: &mut PlanBus,
+    time: BusAt<'_>,
+    left: &mut [f32],
+    right: &mut [f32],
+    accum_left: &[f32],
+    accum_right: &[f32],
+    root_delay: Option<&mut PdcDelay>,
+    stats: &mut ProcessStats,
+) {
+    left.fill(0.0);
+    right.fill(0.0);
+    let mut at = time.run;
+    let in_arranger = bus.launcher.is_arranger();
+    if let Some(frame) = bus.launcher.graph_frame(time.rendered) {
+        at.anchor_end = frame.saturating_add(at.anchor_end.saturating_sub(at.frame));
+        at.frame = frame;
+        at.restart &= in_arranger;
+    }
+    let current = bus.launcher.current();
+    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
+    let content = current.map(|clip| &clip.content);
+    if at.playing {
+        if in_arranger {
+            sum_clips(bus, at.timeline, left, right, stats);
+        } else if let Some(Content::Audio(clip)) = content {
+            add_clip(clip, local, left, right);
+        }
+    }
+    if let Some(delay) = root_delay {
+        delay.process_stereo_in_place(left, right);
+    }
+    for (l, &al) in left.iter_mut().zip(accum_left.iter()) {
+        *l += al;
+    }
+    for (r, &ar) in right.iter_mut().zip(accum_right.iter()) {
+        *r += ar;
+    }
+    match bus.graph.as_deref_mut() {
+        Some(graph) => {
+            let (events, time) = if in_arranger {
+                (Some(&bus.events), at)
+            } else if let Some(Content::Notes(events)) = content {
+                (
+                    Some(events),
+                    RunAt {
+                        timeline: local,
+                        ..at
+                    },
+                )
+            } else {
+                (None, at)
+            };
+            let dropped = fill_feed_from(
+                events,
+                &mut bus.feed,
+                &mut bus.staged,
+                &time,
+                left.len(),
+                &mut stats.feed_steps,
+            );
+            stats.feed_dropped += dropped;
+            graph.count_dropped(dropped);
+            graph.run(at, &bus.feed, left, right);
+        }
+        None => {
+            for effect in &mut bus.chain {
+                effect.process(left, right);
+                flush(left);
+                flush(right);
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_fader_split<const METER: bool>(
+    bus: &PlanBus,
+    state: &mut BusState,
+    at: &RunAt<'_>,
+    post_left: &mut [f32],
+    post_right: &mut [f32],
+    left: &[f32],
+    right: &[f32],
+) {
+    match &bus.lanes {
+        Some(lanes) => {
+            let frames = left
+                .len()
+                .min(right.len())
+                .min(post_left.len())
+                .min(post_right.len());
+            let mut done = 0;
+            while done < frames {
+                let frame = at.frame.saturating_add(done as i64);
+                let length = control_period_frames(frame, at.anchor_end);
+                let timeline = if at.playing {
+                    at.timeline
+                        .saturating_add((done as i64).saturating_add(length))
+                } else {
+                    at.timeline
+                };
+                state.follow(lane_target(lanes, timeline));
+                let end =
+                    frames.min(done.saturating_add(usize::try_from(length).unwrap_or(usize::MAX)));
+                let (Some(dl), Some(dr), Some(sl), Some(sr)) = (
+                    post_left.get_mut(done..end),
+                    post_right.get_mut(done..end),
+                    left.get(done..end),
+                    right.get(done..end),
+                ) else {
+                    return;
+                };
+                state.accumulate_split::<METER>(dl, dr, sl, sr);
+                done = end;
+            }
+        }
+        None => state.accumulate_split::<METER>(post_left, post_right, left, right),
     }
 }
 

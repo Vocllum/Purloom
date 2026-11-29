@@ -53,6 +53,9 @@ pub struct Oracle {
     pub failed_undos: usize,
     pub failed_redos: usize,
     pub partial_failures: usize,
+    pub evictions: usize,
+    pub oldest_retained_save_points_hit: usize,
+    pub evicted_save_points_verified: usize,
 }
 
 impl Oracle {
@@ -71,6 +74,9 @@ impl Oracle {
             failed_undos: 0,
             failed_redos: 0,
             partial_failures: 0,
+            evictions: 0,
+            oldest_retained_save_points_hit: 0,
+            evicted_save_points_verified: 0,
         }
     }
 
@@ -80,6 +86,9 @@ impl Oracle {
         fresh.failed_undos = self.failed_undos;
         fresh.failed_redos = self.failed_redos;
         fresh.partial_failures = self.partial_failures;
+        fresh.evictions = self.evictions;
+        fresh.oldest_retained_save_points_hit = self.oldest_retained_save_points_hit;
+        fresh.evicted_save_points_verified = self.evicted_save_points_verified;
         fresh
     }
 
@@ -155,6 +164,7 @@ impl Oracle {
         self.undo.push(entry);
         while self.undo.len() > self.limit {
             self.undo.remove(0);
+            self.evictions += 1;
         }
     }
 
@@ -199,6 +209,13 @@ impl Oracle {
             self.assert_matches_snapshot(&entry.before, "undo");
         }
         self.position = entry.before_position;
+        if self.undo.is_empty() && self.evictions > 0 {
+            if self.saved == Some(self.position) {
+                self.oldest_retained_save_points_hit += 1;
+            } else if self.saved.is_some_and(|saved| saved < self.position) {
+                self.evicted_save_points_verified += 1;
+            }
+        }
         self.redo.push(entry);
         Ok(true)
     }
@@ -307,11 +324,24 @@ impl Oracle {
 
     #[track_caller]
     pub fn check(&self, project: &Project, history: &History, context: &str) {
-        assert_eq!(
-            save_to_string(project),
-            self.model.render(),
-            "{context}: bytes differ"
-        );
+        self.check_step(project, history, context, true);
+    }
+
+    #[track_caller]
+    pub fn check_step(
+        &self,
+        project: &Project,
+        history: &History,
+        context: &str,
+        compare_bytes: bool,
+    ) {
+        if compare_bytes {
+            assert_eq!(
+                save_to_string(project),
+                self.model.render(),
+                "{context}: bytes differ"
+            );
+        }
         if let Err(problem) = project.check_index() {
             panic!("{context}: index invariant violated: {problem}");
         }

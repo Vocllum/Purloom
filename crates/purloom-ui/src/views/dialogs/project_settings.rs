@@ -2,9 +2,8 @@ use purloom_gfx::{Command, Rect};
 
 use crate::layout::{inset, row, split_bottom, split_right, split_top, tidy, Size};
 use crate::theme::{
-    ACCENT_RECORD, BORDER_SUBTLE, CONTROL_COMPACT, CONTROL_PRIMARY, CONTROL_STANDARD,
-    MODAL_TITLE_HEIGHT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_11, TEXT_12, TEXT_13,
-    TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    CONTROL_COMPACT, CONTROL_PRIMARY, CONTROL_STANDARD, MODAL_TITLE_HEIGHT, SPACE_1, SPACE_2,
+    SPACE_3, SPACE_4, TEXT_11, TEXT_12, TEXT_13,
 };
 use crate::{
     Align, ButtonKind, Event, FieldResponse, Icon, Key, Material, TextField, Ui, WidgetId,
@@ -160,11 +159,12 @@ impl Ui {
         }
         let (footer, rest) = split_bottom(content, FOOTER);
         let (gap, body) = split_top(rest, SPACE_2 + 1.0);
+        let border = self.theme().palette.border_subtle;
         for y in [gap.bottom() - 1.0, footer.y] {
             self.scene().push(Command::Rect {
                 rect: Rect::new(content.x - SPACE_4, y, content.width + 2.0 * SPACE_4, 1.0),
                 radius: 0.0,
-                color: BORDER_SUBTLE,
+                color: border,
             });
         }
         let body = inset(body, INDENT, SPACE_2);
@@ -247,12 +247,13 @@ impl Ui {
         view: &ProjectSettingsView,
         state: &mut ProjectSettingsState,
     ) -> (FieldResponse, Option<ProjectSettingsAction>) {
+        let p = self.theme().palette;
         let mut action = None;
         self.label(
             rows.section,
             "Fades",
             TEXT_12.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         if self
@@ -267,12 +268,12 @@ impl Ui {
             action = Some(ProjectSettingsAction::Fades(!view.fades_on));
         }
         if let (Some(rect), Some(text)) = (rows.legacy, view.legacy) {
-            self.label(rect, text, TEXT_11, TEXT_MUTED, Align::Start);
+            self.label(rect, text, TEXT_11, p.text_muted, Align::Start);
         }
         let ink = if view.fades_on {
-            TEXT_SECONDARY
+            p.text_secondary
         } else {
-            TEXT_DISABLED
+            p.text_disabled
         };
         self.label(
             rows.label,
@@ -292,7 +293,7 @@ impl Ui {
             self.static_length(id, rows.field, state);
         }
         if let Some(text) = view.problem {
-            self.label(rows.problem, text, TEXT_12, ACCENT_RECORD, Align::Start);
+            self.label(rows.problem, text, TEXT_12, p.accent_record, Align::Start);
         }
         if view.fades_on {
             if self
@@ -311,17 +312,17 @@ impl Ui {
                 inset(rows.skip, SPACE_3, 0.0),
                 "Skip fades on silent edges",
                 TEXT_12.medium(),
-                TEXT_DISABLED,
+                p.text_disabled,
                 Align::Start,
             );
         }
         let help = if view.fades_on {
-            TEXT_MUTED
+            p.text_muted
         } else {
-            TEXT_DISABLED
+            p.text_disabled
         };
         self.paragraph(rows.skip_help, SKIP_HELP, TEXT_11, help);
-        self.paragraph(rows.scope_help, SCOPE_HELP, TEXT_11, TEXT_MUTED);
+        self.paragraph(rows.scope_help, SCOPE_HELP, TEXT_11, p.text_muted);
         (reply, action)
     }
 
@@ -331,12 +332,13 @@ impl Ui {
         }
         state.length.edit.focus_lost();
         state.wheel = 0.0;
+        let disabled = self.theme().palette.text_disabled;
         self.panel(field, Material::Recessed);
         self.label(
             inset(field, SPACE_2, 0.0),
             "0.0",
             TEXT_13,
-            TEXT_DISABLED,
+            disabled,
             Align::Start,
         );
     }

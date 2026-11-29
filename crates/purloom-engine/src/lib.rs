@@ -2,6 +2,7 @@ mod arm;
 mod bus;
 mod bus_peaks;
 mod compile;
+mod cue;
 mod engine;
 mod export;
 mod graph;
@@ -10,6 +11,8 @@ mod live;
 mod midi;
 mod mix;
 mod offline;
+mod pdc;
+mod pdc_delay;
 mod plan;
 mod processor;
 mod voice;
@@ -22,15 +25,16 @@ pub use bus::ClipMap;
 pub use compile::compile as compile_with_project_fades;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
-    compile_track, compile_with_edge_fade, compile_with_event_limit, flatten, place_clip,
-    prepare_assets, Budget, CompileError, Compiled, Diagnostic, DiagnosticKind, LanePlan,
-    Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
+    compile_track, compile_with_edge_fade, compile_with_event_limit, compile_with_policy, flatten,
+    place_clip, prepare_assets, Budget, CompileError, Compiled, Diagnostic, DiagnosticKind,
+    LanePlan, Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
 };
 pub use compile::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
     plan_upgrade_report, plan_upgrade_to, plan_upgrade_with, template_def, Dropped, Planned,
     UpgradeError,
 };
+pub use cue::CueMix;
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
     audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,
@@ -50,6 +54,10 @@ pub use midi::{
 };
 pub use mix::{audible, bus_target, pan_gains, BusMix};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
+pub use pdc::{
+    BusCompileSummary, BusDelayEntry, BypassPolicy, DelayPlan, EdgeDelaySummary,
+    GraphCompileSummary, NodeCompileSummary, SendDelayEntry, MAX_PDC_FRAMES,
+};
 pub use plan::{
     BusLanes, EventTable, Instrument, LaneSlot, PlanBus, PlanClip, PlanError, PlanNote,
     PlanNoteEvent, PlanTrack, RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES,

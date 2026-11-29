@@ -69,6 +69,10 @@ impl Studio {
         self.export.as_ref().map(ExportJob::progress)
     }
 
+    pub(super) fn isolated_export_project(&self) -> purloom_core::Project {
+        self.project.snapshot()
+    }
+
     fn launch_export(
         &mut self,
         file: PathBuf,
@@ -84,7 +88,7 @@ impl Studio {
         }
         let wake = Arc::clone(&self.exec.wake);
         let job = ExportJob::start_with_options(
-            self.project.snapshot(),
+            self.isolated_export_project(),
             file,
             request,
             wake,

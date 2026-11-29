@@ -2,11 +2,11 @@ use std::ops::Range;
 
 use purloom_gfx::{Color, Command, Rect};
 
-use crate::layout::coordinate;
 use crate::theme::TRACK_ROW_HEIGHT;
 use crate::timeline::{Viewport, MAX_SCALE, MIN_SCALE};
 use crate::Ui;
 
+use super::bands::TrackBands;
 use super::layout::ArrangementLayout;
 use super::model::ArrangementView;
 
@@ -18,6 +18,7 @@ const PARAGRAPH_SEPARATOR: char = '\u{2029}';
 pub(super) struct Frame<'a> {
     pub view: &'a ArrangementView,
     pub layout: ArrangementLayout,
+    pub bands: TrackBands,
     pub scale: f64,
     pub top: f32,
     pub tracks: Range<usize>,
@@ -42,7 +43,7 @@ pub(super) fn pixels(value: f64) -> f32 {
 }
 
 pub(super) fn content_height(tracks: usize) -> f32 {
-    (tracks as f64 * f64::from(TRACK_ROW_HEIGHT)) as f32
+    TrackBands::uniform_count(tracks, TRACK_ROW_HEIGHT).total()
 }
 
 pub(super) fn bottom_line(rect: Rect) -> Rect {
@@ -86,13 +87,12 @@ impl<'a> Frame<'a> {
             rows.width.min(MAX_DRAWN_PX),
             rows.height.min(MAX_DRAWN_PX),
         );
-        let row = f64::from(TRACK_ROW_HEIGHT);
-        let first = (f64::from(top) / row).floor().max(0.0) as usize;
-        let end = ((f64::from(top) + f64::from(area.height)) / row).ceil() as usize;
-        let tracks = first.min(view.tracks.len())..end.min(view.tracks.len());
+        let bands = TrackBands::uniform_count(view.tracks.len(), TRACK_ROW_HEIGHT);
+        let tracks = bands.visible(top, area.height);
         Self {
             view,
             layout,
+            bands,
             scale: sane_scale(view.viewport),
             top,
             tracks,
@@ -107,8 +107,11 @@ impl<'a> Frame<'a> {
     }
 
     pub fn row_top(&self, index: usize) -> f32 {
-        let offset = index as f64 * f64::from(TRACK_ROW_HEIGHT) - f64::from(self.top);
-        coordinate(self.area.y + offset as f32)
+        self.bands.band_top(index, self.top, self.area.y)
+    }
+
+    pub fn row_height(&self, index: usize) -> f32 {
+        self.bands.band_height(index)
     }
 
     pub fn x(&self, tick: i64) -> f32 {

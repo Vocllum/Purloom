@@ -30,9 +30,13 @@ impl Workbench {
             return;
         };
         let ctx = self.context(width);
-        let applied = match self.note_clips.perform(&mut self.studio, action, &ctx) {
+        let applied = match self
+            .detail
+            .note_clips
+            .perform(&mut self.studio, action, &ctx)
+        {
             Some(applied) => {
-                self.touched += 1;
+                self.frame_state.touched += 1;
                 applied
             }
             None => self.perform(action, ctx),

@@ -3,10 +3,8 @@ use purloom_gfx::{Command, Rect};
 use super::ask::{AskQuestion, AskUnavailable, AskView, SEARCH_PLACEHOLDER};
 use crate::layout::{coordinate, inset, split_left, split_right, split_top};
 use crate::theme::{
-    ACCENT_SELECTION, COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, ICON_SIZE,
-    MODAL_SCRIM, RADIUS_CONTROL, SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6,
-    SURFACE_ACTIVE, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, ICON_SIZE, RADIUS_CONTROL,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
 };
 use crate::{Align, Event, FieldResponse, Icon, Key, Material, TextField, TextStyle, Ui, WidgetId};
 
@@ -139,10 +137,11 @@ impl Ui {
         self.keep_focus(SCRIM);
         self.keep_focus(PANEL);
         let outside_pressed = self.interact(SCRIM, window).pressed;
+        let p = self.theme().palette;
         self.scene().push(Command::Rect {
             rect: window,
             radius: 0.0,
-            color: MODAL_SCRIM,
+            color: p.modal_scrim,
         });
 
         let body_height = match view {
@@ -207,11 +206,12 @@ impl Ui {
     ) -> FieldResponse {
         let field = self.text_field(QUERY, inset(head, SPACE_3, SPACE_2), query);
         if query.edit.text().is_empty() && query.edit.preedit().is_none() {
+            let muted = self.theme().palette.text_muted;
             self.label(
                 inset(head, 2.0 * SPACE_3, 0.0),
                 placeholder,
                 TEXT_13,
-                TEXT_MUTED,
+                muted,
                 Align::Start,
             );
         }
@@ -269,7 +269,8 @@ impl Ui {
             (CommandListMode::Run, None) => RUN_FOOTER,
             (CommandListMode::Pin, _) => PIN_FOOTER,
         };
-        self.label(rest, footer, TEXT_11, TEXT_MUTED, Align::Center);
+        let muted = self.theme().palette.text_muted;
+        self.label(rest, footer, TEXT_11, muted, Align::Center);
         rows
     }
 
@@ -326,12 +327,13 @@ impl Ui {
     }
 
     fn pin_mark(&mut self, cell: Rect, pinned: bool, look: RowLook) {
+        let p = self.theme().palette;
         let lit = look.selected || look.hovered;
         let (icon, ink) = match (pinned, lit) {
-            (true, _) if look.pin_hovered => (Icon::PinFilled, TEXT_PRIMARY),
-            (true, _) => (Icon::PinFilled, ACCENT_SELECTION),
-            (false, true) if look.pin_hovered => (Icon::Pin, TEXT_PRIMARY),
-            (false, true) => (Icon::Pin, TEXT_MUTED),
+            (true, _) if look.pin_hovered => (Icon::PinFilled, p.text_primary),
+            (true, _) => (Icon::PinFilled, p.accent_selection),
+            (false, true) if look.pin_hovered => (Icon::Pin, p.text_primary),
+            (false, true) => (Icon::Pin, p.text_muted),
             (false, false) => return,
         };
         let inner = (cell.width - ICON_SIZE) / 2.0;
@@ -339,28 +341,29 @@ impl Ui {
     }
 
     fn command_suggestion(&mut self, row: Rect, result: CommandSuggestion<'_>, look: RowLook) {
+        let p = self.theme().palette;
         if look.selected {
             self.scene().push(Command::Rect {
                 rect: row,
                 radius: RADIUS_CONTROL,
-                color: SURFACE_ACTIVE,
+                color: p.surface_active,
             });
             let (edge, _) = split_left(inset(row, 0.0, SPACE_1), 2.0);
             self.scene().push(Command::Rect {
                 rect: edge,
                 radius: 1.0,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
         }
         let (reason, ink) = match result.availability {
-            CommandAvailability::Available => (None, TEXT_PRIMARY),
+            CommandAvailability::Available => (None, p.text_primary),
             CommandAvailability::Unavailable(reason) => (
                 Some(
                     reason
                         .filter(|reason| !reason.is_empty())
                         .unwrap_or("Not available right now."),
                 ),
-                TEXT_DISABLED,
+                p.text_disabled,
             ),
         };
         let mut text = inset(row, SPACE_2, 0.0);
@@ -375,13 +378,13 @@ impl Ui {
             self.scene().push(Command::Rect {
                 rect: cap,
                 radius: RADIUS_CONTROL,
-                color: SHELL_INSET,
+                color: p.shell_inset,
             });
             self.label(
                 inset(cap, SPACE_1, 0.0),
                 shortcut,
                 TEXT_10.medium(),
-                TEXT_SECONDARY,
+                p.text_secondary,
                 Align::Center,
             );
             text = split_right(rest, SPACE_2).1;
@@ -389,7 +392,7 @@ impl Ui {
         if let Some(group) = result.group {
             let width = self.measure(group, TEXT_11);
             let (slot, rest) = split_right(text, width.min(text.width / 3.0));
-            self.label(slot, group, TEXT_11, TEXT_MUTED, Align::End);
+            self.label(slot, group, TEXT_11, p.text_muted, Align::End);
             text = split_right(rest, SPACE_2).1;
         }
         if let Some(icon) = result.icon {
@@ -399,7 +402,7 @@ impl Ui {
         }
         let title = if let Some(reason) = reason {
             let (title, detail) = split_top(text, TEXT_12.line_height);
-            self.label(detail, reason, TEXT_11, TEXT_MUTED, Align::Start);
+            self.label(detail, reason, TEXT_11, p.text_muted, Align::Start);
             title
         } else {
             text

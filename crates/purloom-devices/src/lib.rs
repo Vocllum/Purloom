@@ -1,4 +1,5 @@
 mod builtin;
+mod descriptor;
 mod effect;
 mod error;
 pub mod factory;
@@ -16,6 +17,11 @@ mod spec;
 mod wire;
 
 pub use builtin::EffectModule;
+pub use descriptor::{
+    aggregate_voices, BoundaryPolicy, FeedbackDomain, FeedbackPair, ModTier, ModuleDescriptor,
+    ModuleOrigin, ModuleVersionId, PortSchema, RateCapability, SignalDomain, SignalRate,
+    SignalUnit, TransferCurve, VoiceAggregation,
+};
 pub use effect::StereoEffect;
 pub use error::ParameterError;
 pub use module::{
@@ -33,7 +39,10 @@ pub use runtime::{
     MAX_MODULE_PORTS,
 };
 pub use spec::{Curve, ParameterSpec};
-pub use wire::{check_wire, check_wire_keys, Conversion, WireError};
+pub use wire::{
+    check_descriptor_wire_keys, check_port_wire, check_wire, check_wire_keys, Conversion,
+    SignalConversion, WireCompatibility, WireError,
+};
 
 /// Test support for engine and devices tests; nothing here is registered in `ModuleRegistry::builtin()`.
 pub mod testing {

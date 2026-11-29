@@ -1,0 +1,43 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.audio-rate-fm","suite_version":1,"name":"Audio-Rate FM",
+"suite":{
+"name":"Audio-Rate FM",
+"nodes":[
+{"id":1,"kind":"purloom.note","module_version":1,"enabled":true,"params":{"voices":0.1111111119389534},"def":1},
+{"id":2,"kind":"purloom.osc","module_version":1,"enabled":true,"params":{"wave":0.0,"tune":0.75},"def":2},
+{"id":3,"kind":"purloom.adsr","module_version":1,"enabled":true,"params":{"attack":0.05,"decay":0.4,"sustain":0.2,"release":0.3},"def":3},
+{"id":4,"kind":"purloom.vca","module_version":1,"enabled":true,"params":{},"def":4},
+{"id":5,"kind":"purloom.audio-math","module_version":1,"enabled":true,"params":{"op":0.4,"b":0.53125,"scale":0.515625,"clamp_mode":0.0},"def":5},
+{"id":6,"kind":"purloom.osc","module_version":1,"enabled":true,"params":{"wave":0.0},"def":6},
+{"id":7,"kind":"purloom.adsr","module_version":1,"enabled":true,"params":{"attack":0.1,"decay":0.5,"sustain":0.7,"release":0.5},"def":7},
+{"id":8,"kind":"purloom.vca","module_version":1,"enabled":true,"params":{},"def":8},
+{"id":9,"kind":"purloom.voice-sum","module_version":1,"enabled":true,"params":{},"def":9}
+],
+"wires":[
+{"id":10,"from":{"key":"notes"},"to":{"node":1,"key":"events"},"amount":1.0},
+{"id":11,"from":{"node":1,"key":"pitch"},"to":{"node":2,"key":"pitch"},"amount":1.0},
+{"id":12,"from":{"node":1,"key":"pitch"},"to":{"node":6,"key":"pitch"},"amount":1.0},
+{"id":13,"from":{"node":1,"key":"gate"},"to":{"node":3,"key":"gate"},"amount":1.0},
+{"id":14,"from":{"node":1,"key":"gate"},"to":{"node":7,"key":"gate"},"amount":1.0},
+{"id":15,"from":{"node":2,"key":"out"},"to":{"node":4,"key":"in"},"amount":1.0},
+{"id":16,"from":{"node":3,"key":"env"},"to":{"node":4,"key":"gain"},"amount":1.0},
+{"id":17,"from":{"node":4,"key":"out"},"to":{"node":5,"key":"a"},"amount":1.0},
+{"id":18,"from":{"node":5,"key":"out"},"to":{"node":6,"key":"pitch"},"amount":0.25},
+{"id":19,"from":{"node":6,"key":"out"},"to":{"node":8,"key":"in"},"amount":1.0},
+{"id":20,"from":{"node":7,"key":"env"},"to":{"node":8,"key":"gain"},"amount":1.0},
+{"id":21,"from":{"node":8,"key":"out"},"to":{"node":9,"key":"in"},"amount":1.0},
+{"id":22,"from":{"node":9,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"fm_index","name":"FM Index","node":5,"target":"scale"},
+{"key":"mod_tune","name":"Mod Tune","node":2,"target":"tune"},
+{"key":"release","name":"Release","node":7,"target":"release"}
+],
+"panels":[{"id":23,"name":"FM","schema":1,"bindings":[{"control":"fm_index","exposed":"fm_index"},{"control":"mod_tune","exposed":"mod_tune"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
+"presets":[{"id":24,"name":"Init","values":{"fm_index":0.515625,"mod_tune":0.75,"release":0.5}}],
+"origin":{"kind":"purloom.audio-rate-fm","version":1}
+},
+"renames":[]
+}

@@ -1,11 +1,6 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use crate::theme::{
-    ACCENT_PLAYHEAD, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE, GRID_LINE, LOOP_EDGE,
-    LOOP_EDGE_OFF, LOOP_FILL, LOOP_FILL_OFF, LOOP_PREVIEW_EDGE_PX, PLAYHEAD_GLOW, PLAY_START_MARK,
-    RULER_BACKGROUND, SHELL_BASE, SHELL_INSET, SURFACE_CANVAS, SURFACE_PANEL, TEXT_10, TEXT_11,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY, TRACK_ROW_HEIGHT,
-};
+use crate::theme::{LOOP_PREVIEW_EDGE_PX, TEXT_10, TEXT_11, TEXT_13};
 use crate::timeline::{RulerLevel, RulerMark};
 use crate::{Align, Ui};
 
@@ -17,21 +12,23 @@ const NEAR_MARK_PX: f32 = 2.0;
 const PLAY_START_GLYPH: &str = "\u{25BC}";
 
 pub(super) fn backgrounds(ui: &mut Ui, f: &Frame) {
+    let p = ui.theme().palette;
     let l = &f.layout;
-    fill(ui, l.rows, SURFACE_CANVAS);
-    fill(ui, l.corner, SHELL_BASE);
-    fill(ui, l.headers, SURFACE_PANEL);
-    fill(ui, l.ruler, RULER_BACKGROUND);
-    fill(ui, l.loop_bar, SHELL_INSET);
-    fill(ui, right_line(l.headers), BORDER_SUBTLE);
-    fill(ui, bottom_line(l.ruler), BORDER_SUBTLE);
-    fill(ui, bottom_line(l.loop_bar), BORDER_STRONG);
+    fill(ui, l.rows, p.surface_canvas);
+    fill(ui, l.corner, p.shell_base);
+    fill(ui, l.headers, p.surface_panel);
+    fill(ui, l.ruler, p.ruler_background);
+    fill(ui, l.loop_bar, p.shell_inset);
+    fill(ui, right_line(l.headers), p.border_subtle);
+    fill(ui, bottom_line(l.ruler), p.border_subtle);
+    fill(ui, bottom_line(l.loop_bar), p.border_strong);
 }
 
 pub(super) fn empty_hint(ui: &mut Ui, f: &Frame) {
     if f.text {
+        let muted = ui.theme().palette.text_muted;
         ui.twill(f.area);
-        ui.label(f.area, EMPTY_HINT, TEXT_13, TEXT_MUTED, Align::Center);
+        ui.label(f.area, EMPTY_HINT, TEXT_13, muted, Align::Center);
     }
 }
 
@@ -56,6 +53,7 @@ fn step_ticks(f: &Frame) -> Vec<i64> {
 }
 
 pub(super) fn grid(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
+    let p = ui.theme().palette;
     let area = f.area;
     let mark_x: Vec<f32> = marks.iter().map(|mark| f.x(mark.tick)).collect();
     let mut lines: Vec<(f32, Color)> = marks
@@ -63,9 +61,9 @@ pub(super) fn grid(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
         .zip(&mark_x)
         .map(|(mark, &x)| {
             let color = if mark.level == RulerLevel::Bar {
-                GRID_BAR_LINE
+                p.grid_bar_line
             } else {
-                GRID_LINE
+                p.grid_line
             };
             (x, color)
         })
@@ -77,7 +75,7 @@ pub(super) fn grid(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
             .get(nearest)
             .is_some_and(|&mark| mark < x + NEAR_MARK_PX)
         {
-            lines.push((x, GRID_LINE));
+            lines.push((x, p.grid_line));
         }
     }
     for (x, color) in lines {
@@ -86,21 +84,22 @@ pub(super) fn grid(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
         }
     }
     for index in f.tracks.clone() {
-        let row = Rect::new(area.x, f.row_top(index), area.width, TRACK_ROW_HEIGHT);
-        fill(ui, bottom_line(row).intersect(area), BORDER_SUBTLE);
+        let row = Rect::new(area.x, f.row_top(index), area.width, f.row_height(index));
+        fill(ui, bottom_line(row).intersect(area), p.border_subtle);
     }
 }
 
 pub(super) fn ruler_band(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
+    let p = ui.theme().palette;
     let band = f.layout.ruler;
     for mark in marks {
         let Some(x) = f.column(f.x(mark.tick)) else {
             continue;
         };
         let (height, color) = match mark.level {
-            RulerLevel::Bar => (band.height, TEXT_DISABLED),
-            RulerLevel::Beat => ((band.height / 2.0).floor(), BORDER_STRONG),
-            RulerLevel::Tick => ((band.height / 3.0).floor(), BORDER_STRONG),
+            RulerLevel::Bar => (band.height, p.text_disabled),
+            RulerLevel::Beat => ((band.height / 2.0).floor(), p.border_strong),
+            RulerLevel::Tick => ((band.height / 3.0).floor(), p.border_strong),
         };
         let tick = Rect::new(x, band.bottom() - height, 1.0, height);
         fill(ui, tick.intersect(band), color);
@@ -109,7 +108,7 @@ pub(super) fn ruler_band(ui: &mut Ui, f: &Frame, marks: &[RulerMark]) {
             let layout = system.layout(text, TEXT_10, None);
             if x + 4.0 + layout.width() <= f.area.right() {
                 let at = Point::new(x + 3.0, band.y + 1.0);
-                system.draw(scene, &layout, at, TEXT_SECONDARY);
+                system.draw(scene, &layout, at, p.text_secondary);
             }
         }
     }
@@ -121,6 +120,7 @@ pub(super) fn loop_band(ui: &mut Ui, f: &Frame) {
 }
 
 fn band(ui: &mut Ui, f: &Frame, range: Option<(i64, i64)>, edge_px: f32) {
+    let p = ui.theme().palette;
     let strip = f.layout.loop_bar;
     let Some((a, b)) = range else {
         return;
@@ -131,9 +131,9 @@ fn band(ui: &mut Ui, f: &Frame, range: Option<(i64, i64)>, edge_px: f32) {
     }
     let (x0, x1) = (f.x(start).round(), f.x(end).round());
     let (fill_color, edge_color) = if f.view.loop_enabled {
-        (LOOP_FILL, LOOP_EDGE)
+        (p.loop_fill, p.loop_edge)
     } else {
-        (LOOP_FILL_OFF, LOOP_EDGE_OFF)
+        (p.loop_fill_off, p.loop_edge_off)
     };
     let timeline = Rect::new(f.area.x, strip.y, f.area.width, strip.height);
     fill(
@@ -161,6 +161,7 @@ fn vertical_line(
 }
 
 pub(super) fn markers(ui: &mut Ui, f: &Frame, empty: bool) {
+    let p = ui.theme().palette;
     let l = &f.layout;
     let bottom = if empty {
         l.loop_bar.bottom()
@@ -173,7 +174,7 @@ pub(super) fn markers(ui: &mut Ui, f: &Frame, empty: bool) {
         f.view.play_start,
         l.ruler.bottom(),
         bottom,
-        PLAY_START_MARK,
+        p.play_start_mark,
     );
     if let Some(x) = start.filter(|_| f.text) {
         let (scene, system) = ui.parts();
@@ -182,15 +183,15 @@ pub(super) fn markers(ui: &mut Ui, f: &Frame, empty: bool) {
             (x + 0.5 - glyph.width() / 2.0).round(),
             l.ruler.bottom() - glyph.height() + 1.0,
         );
-        system.draw(scene, &glyph, at, PLAY_START_MARK);
+        system.draw(scene, &glyph, at, p.play_start_mark);
     }
     if let Some(tick) = f.view.playhead {
         let glow = f.column(f.x(tick) - 1.0);
         if let Some(x) = glow {
             let band = Rect::new(x, l.ruler.y, 3.0, bottom - l.ruler.y);
-            fill(ui, band.intersect(f.area_with_ruler()), PLAYHEAD_GLOW);
+            fill(ui, band.intersect(f.area_with_ruler()), p.playhead_glow);
         }
-        let x = vertical_line(ui, f, tick, l.ruler.y, bottom, ACCENT_PLAYHEAD);
+        let x = vertical_line(ui, f, tick, l.ruler.y, bottom, p.accent_playhead);
         if let Some(x) = x.filter(|_| f.text) {
             let head = [
                 Point::new(x - 5.0, l.ruler.y),
@@ -199,7 +200,7 @@ pub(super) fn markers(ui: &mut Ui, f: &Frame, empty: bool) {
             ];
             ui.scene().push(Command::Polygon {
                 points: head.to_vec(),
-                color: ACCENT_PLAYHEAD,
+                color: p.accent_playhead,
             });
         }
     }

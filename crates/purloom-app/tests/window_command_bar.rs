@@ -271,6 +271,7 @@ fn suggestions_filter_and_run_the_existing_menu_actions() {
         .status_message()
         .unwrap()
         .contains("shortcuts.json"));
+    window.plain(Key::Escape);
 
     let tools = [
         ("notes_tool_select", "Tool: Select"),

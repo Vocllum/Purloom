@@ -73,6 +73,7 @@ pub struct Telemetry {
     pub(crate) midi_unsupported: AtomicU64,
     pub(crate) midi_invalid: AtomicU64,
     pub(crate) peak: [AtomicU32; 2],
+    pub(crate) cue_peak: [AtomicU32; 2],
     pub(crate) faulted: AtomicBool,
     pub(crate) muted: AtomicBool,
     pub(crate) seek_pending: AtomicBool,
@@ -180,8 +181,19 @@ impl Telemetry {
         [0, 1].map(|side| f32::from_bits(self.peak[side].swap(0, Ordering::Relaxed)))
     }
 
+    /// Largest absolute left and right sample on the decoupled `CueBus` since the previous call, which resets both to zero.
+    pub fn take_cue_peaks(&self) -> [f32; 2] {
+        [0, 1].map(|side| f32::from_bits(self.cue_peak[side].swap(0, Ordering::Relaxed)))
+    }
+
     pub(crate) fn raise_peaks(&self, peaks: [f32; 2]) {
         for (cell, peak) in self.peak.iter().zip(peaks) {
+            cell.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn raise_cue_peaks(&self, peaks: [f32; 2]) {
+        for (cell, peak) in self.cue_peak.iter().zip(peaks) {
             cell.fetch_max(peak.to_bits(), Ordering::Relaxed);
         }
     }

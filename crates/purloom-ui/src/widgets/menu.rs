@@ -3,9 +3,8 @@ use purloom_gfx::{Command, Point, Rect};
 use super::{one_line, snapped, window_rect, Material};
 use crate::layout::{extent, inset, tidy};
 use crate::theme::{
-    BORDER_SUBTLE, MENU_CHECK_RADIUS, MENU_MAX_WIDTH, MENU_MIN_WIDTH, MENU_ROW_HEIGHT,
-    MENU_SEPARATOR_HEIGHT, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SURFACE_ACTIVE,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY,
+    MENU_CHECK_RADIUS, MENU_MAX_WIDTH, MENU_MIN_WIDTH, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_6, TEXT_13,
 };
 use crate::{Button, Event, Key, TextLayout, Ui, WidgetId};
 
@@ -14,7 +13,7 @@ const SCRIM: u64 = 0;
 const PANEL: u64 = 1;
 const FIRST_ROW: u64 = 2;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuItem {
     pub label: String,
     pub shortcut: Option<String>,
@@ -29,6 +28,15 @@ pub struct MenuState {
     pub open: bool,
     pub anchor: Rect,
     pub highlighted: Option<usize>,
+}
+
+impl MenuState {
+    /// Opens the menu anchored at pointer position `at` (ideal for right-click context menus).
+    pub fn open_at(&mut self, at: Point) {
+        self.open = true;
+        self.anchor = Rect::new(at.x, at.y, 0.0, 0.0);
+        self.highlighted = None;
+    }
 }
 
 impl Default for MenuState {
@@ -281,21 +289,23 @@ impl Ui {
 
     fn draw_popup(&mut self, items: &[MenuItem], popup: &Popup, highlighted: Option<usize>) {
         let rect = popup.rect;
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         self.panel(rect, Material::Floating);
         self.push_clip(rect);
         let (scene, system) = self.parts();
         for (index, item) in items.iter().enumerate().take(popup.shown) {
             let row = row_rect(rect, popup.tops[index]);
             let (text, muted) = if item.enabled {
-                (TEXT_PRIMARY, TEXT_MUTED)
+                (p.text_primary, p.text_muted)
             } else {
-                (TEXT_DISABLED, TEXT_DISABLED)
+                (p.text_disabled, p.text_disabled)
             };
             if highlighted == Some(index) {
                 scene.push(Command::Rect {
                     rect: inset(row, SPACE_1, 0.0),
-                    radius: RADIUS_CONTROL,
-                    color: SURFACE_ACTIVE,
+                    radius: r_ctrl,
+                    color: p.surface_active,
                 });
             }
             if item.checked == Some(true) {
@@ -331,7 +341,7 @@ impl Ui {
                         1.0,
                     ),
                     radius: 0.0,
-                    color: BORDER_SUBTLE,
+                    color: p.border_subtle,
                 });
             }
         }

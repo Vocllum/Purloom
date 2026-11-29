@@ -4,10 +4,7 @@ use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::{snapped, Material, GLYPH_REACH};
 use crate::layout::{inset, tidy};
-use crate::theme::{
-    ACCENT_SELECTION, BORDER_STRONG, FIELD_SELECTION, RADIUS_CONTROL, SPACE_2, TEXT_13,
-    TEXT_PRIMARY,
-};
+use crate::theme::{SPACE_2, TEXT_13};
 use crate::{
     CursorIcon, Event, ImeRequest, Interaction, Key, Modifiers, Preedit, TextEdit, Ui, WidgetId,
 };
@@ -226,37 +223,39 @@ impl Ui {
             radius: 0.0,
             color,
         };
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         self.panel(rect, Material::Recessed);
         self.scene().push(Command::Outline {
             rect: snapped(rect),
-            radius: RADIUS_CONTROL,
+            radius: r_ctrl,
             width: 1.0,
             color: if focused {
-                ACCENT_SELECTION
+                p.border_focus
             } else {
-                BORDER_STRONG
+                p.border_strong
             },
         });
         self.push_clip(inner);
         if let Some(range) = field.edit.selection().filter(|_| focused) {
             let (from, to) = (layout.caret_x(range.start), layout.caret_x(range.end));
             self.scene()
-                .push(fill(from, to, top, line, FIELD_SELECTION));
+                .push(fill(from, to, top, line, p.field_selection));
         }
         let (scene, system) = self.parts();
-        system.draw(scene, &layout, Point::new(left, top), TEXT_PRIMARY);
+        system.draw(scene, &layout, Point::new(left, top), p.text_primary);
         if !preedit.is_empty() {
             let (from, to) = (layout.caret_x(preedit.start), layout.caret_x(preedit.end));
             let y = top + line - PREEDIT_LINE;
             self.scene()
-                .push(fill(from, to, y, PREEDIT_LINE, TEXT_PRIMARY));
+                .push(fill(from, to, y, PREEDIT_LINE, p.text_primary));
             let clause = field.edit.preedit().and_then(Preedit::caret_range);
             if let Some(clause) = clause.filter(|clause| !clause.is_empty()) {
                 let from = layout.caret_x(preedit.start + clause.start);
                 let to = layout.caret_x(preedit.start + clause.end);
                 let y = top + line - CLAUSE_LINE;
                 self.scene()
-                    .push(fill(from, to, y, CLAUSE_LINE, TEXT_PRIMARY));
+                    .push(fill(from, to, y, CLAUSE_LINE, p.text_primary));
             }
         }
         if focused {
@@ -268,7 +267,7 @@ impl Ui {
             self.scene().push(Command::Rect {
                 rect: area,
                 radius: 0.0,
-                color: TEXT_PRIMARY,
+                color: p.text_primary,
             });
             self.request_ime(ImeRequest { area, field: id });
         }

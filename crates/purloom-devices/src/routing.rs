@@ -136,6 +136,7 @@ impl std::error::Error for GatherError {}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoutingBuilder {
     nodes: Vec<Scope>,
+    cycle_cut: Vec<bool>,
     outputs: Vec<Scope>,
     routes: Vec<Route>,
 }
@@ -151,7 +152,22 @@ impl RoutingBuilder {
         }
         let id = NodeId(self.nodes.len() as u16);
         self.nodes.push(scope);
+        self.cycle_cut.push(false);
         Ok(id)
+    }
+
+    pub fn add_cycle_cut_node(&mut self, scope: Scope) -> Result<NodeId, RoutingError> {
+        if self.nodes.len() >= MAX_NODES {
+            return Err(RoutingError::TooManyNodes);
+        }
+        let id = NodeId(self.nodes.len() as u16);
+        self.nodes.push(scope);
+        self.cycle_cut.push(true);
+        Ok(id)
+    }
+
+    pub fn is_cycle_cut_node(&self, node: NodeId) -> bool {
+        self.cycle_cut.get(node.index()).copied().unwrap_or(false)
     }
 
     pub fn add_output(&mut self, scope: Scope) -> Result<OutputId, RoutingError> {
@@ -231,10 +247,15 @@ impl RoutingBuilder {
 
         let mut successors = vec![0u64; node_count];
         let mut predecessors = vec![0u64; node_count];
+        let mut temporal_edge_count = 0usize;
         for route in &enabled {
             if let Target::Node(target, _) = route.target {
-                successors[route.source.index()] |= 1u64 << target.index();
-                predecessors[target.index()] |= 1u64 << route.source.index();
+                if self.cycle_cut[target.index()] {
+                    temporal_edge_count += 1;
+                } else {
+                    successors[route.source.index()] |= 1u64 << target.index();
+                    predecessors[target.index()] |= 1u64 << route.source.index();
+                }
             }
         }
         if let Some(path) = find_cycle(&successors) {
@@ -276,6 +297,8 @@ impl RoutingBuilder {
 
         Ok(RoutingPlan {
             scopes: self.nodes.clone(),
+            cycle_cut: self.cycle_cut.clone(),
+            temporal_edge_count,
             output_count: self.outputs.len(),
             order,
             global_order,
@@ -412,6 +435,8 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoutingPlan {
     scopes: Vec<Scope>,
+    cycle_cut: Vec<bool>,
+    temporal_edge_count: usize,
     output_count: usize,
     order: Vec<NodeId>,
     global_order: Vec<NodeId>,
@@ -423,6 +448,14 @@ pub struct RoutingPlan {
 impl RoutingPlan {
     pub fn node_count(&self) -> usize {
         self.scopes.len()
+    }
+
+    pub fn is_cycle_cut(&self, node: NodeId) -> bool {
+        self.cycle_cut.get(node.index()).copied().unwrap_or(false)
+    }
+
+    pub fn temporal_edge_count(&self) -> usize {
+        self.temporal_edge_count
     }
 
     pub fn output_count(&self) -> usize {

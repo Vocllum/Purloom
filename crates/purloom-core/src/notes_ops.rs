@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::command::{Command, Edit, Step};
 use crate::notes::{check_clip_span, check_note_counts, check_rows, NewNote, Note, NoteClip};
 use crate::{
-    ClipId, Error, NoteId, Project, Result, Tick, TrackId, MAX_NOTES_PER_CLIP, MAX_NOTE_CLIPS,
+    ClipId, Error, LauncherClip, NoteId, Project, Result, Tick, TrackId, MAX_NOTES_PER_CLIP,
+    MAX_NOTE_CLIPS,
 };
 
 impl Project {
@@ -95,8 +96,7 @@ impl Project {
     }
 
     fn note_clip_len(&self, clip: ClipId) -> Result<usize> {
-        self.note_clips
-            .get(&clip)
+        self.any_note_clip(clip)
             .map(|clip| clip.notes.len())
             .ok_or(Error::MissingNoteClip(clip))
     }
@@ -152,7 +152,9 @@ impl Project {
                 }
             }
             Edit::ResizeNoteClip { id, length } => {
-                let clip = self.note_clip_mut(*id)?;
+                let (_, clip) = self
+                    .any_note_clip_mut(*id)
+                    .ok_or(Error::MissingNoteClip(*id))?;
                 check_clip_span(clip.start, *length)?;
                 Edit::ResizeNoteClip {
                     id: *id,
@@ -213,14 +215,23 @@ impl Project {
         if !fresh {
             self.check_new_note_ids(rows, None, None)?;
         }
-        let target = self.note_clip_mut(clip)?;
+        let (in_launcher, target) = self
+            .any_note_clip_mut(clip)
+            .ok_or(Error::MissingNoteClip(clip))?;
         target.notes.extend_from_slice(rows);
         target.notes.sort_by_key(Note::order);
+        if in_launcher.is_some() {
+            for note in rows {
+                self.launcher_ids.insert(note.id.0);
+            }
+        }
         Ok(())
     }
 
     fn remove_notes(&mut self, clip: ClipId, ids: &[NoteId]) -> Result<Vec<Note>> {
-        let target = self.note_clip_mut(clip)?;
+        let (in_launcher, target) = self
+            .any_note_clip_mut(clip)
+            .ok_or(Error::MissingNoteClip(clip))?;
         let wanted: BTreeSet<NoteId> = ids.iter().copied().collect();
         let mut present: BTreeSet<NoteId> = target
             .notes
@@ -235,6 +246,11 @@ impl Project {
             .into_iter()
             .partition(|note| wanted.contains(&note.id));
         target.notes = kept;
+        if in_launcher.is_some() {
+            for note in &removed {
+                self.launcher_ids.remove(&note.id.0);
+            }
+        }
         Ok(removed)
     }
 
@@ -245,14 +261,25 @@ impl Project {
         if !fresh {
             self.check_new_note_ids(rows, Some(clip), None)?;
         }
-        Ok(std::mem::replace(
-            &mut self.note_clip_mut(clip)?.notes,
-            rows.to_vec(),
-        ))
+        let (in_launcher, target) = self
+            .any_note_clip_mut(clip)
+            .ok_or(Error::MissingNoteClip(clip))?;
+        let previous = std::mem::replace(&mut target.notes, rows.to_vec());
+        if in_launcher.is_some() {
+            for note in &previous {
+                self.launcher_ids.remove(&note.id.0);
+            }
+            for note in rows {
+                self.launcher_ids.insert(note.id.0);
+            }
+        }
+        Ok(previous)
     }
 
     fn edit_notes(&mut self, clip: ClipId, rows: &[Note]) -> Result<Vec<Note>> {
-        let target = self.note_clip_mut(clip)?;
+        let (_, target) = self
+            .any_note_clip_mut(clip)
+            .ok_or(Error::MissingNoteClip(clip))?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -319,6 +346,10 @@ impl Project {
         for clip in self
             .note_clips
             .values()
+            .chain(self.launcher_slots.values().filter_map(|lc| match lc {
+                LauncherClip::Notes(nc) => Some(nc),
+                LauncherClip::Audio(_) => None,
+            }))
             .filter(|clip| Some(clip.id) != replaced)
         {
             if let Some(note) = clip

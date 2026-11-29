@@ -1,8 +1,9 @@
 use std::fmt;
 
 use crate::{
-    AssetId, ClipId, DeviceId, LaneId, LauncherSlot, NoteId, PanelId, PresetId, TrackId, WireId,
-    MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES, MAX_TEMPO_CHANGES, MAX_TRACKS,
+    AssetId, ClipId, ClipPoolId, ContainerId, DeviceId, LaneId, LauncherSlot, NoteId, PanelId,
+    PresetId, TrackId, WireId, MAX_ASSETS, MAX_ASSET_RATES, MAX_CLIPS, MAX_PROJECT_FILE_BYTES,
+    MAX_TEMPO_CHANGES, MAX_TRACKS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,18 @@ pub enum InvariantViolation {
     LaneOrder,
     LaneShape,
     LauncherSlot,
+    ClipPoolKind,
+    ClipPoolMismatch,
+    ContainerBounds,
+    ContainerCycle,
+    ContainerNesting,
+    TakeLaneRange,
+    TrackKind,
+    TrackGroupCycle,
+    TrackSend,
+    TrackRoutingCycle,
+    MasterTrackCount,
+    CueRouting,
 }
 
 #[derive(Debug)]
@@ -82,6 +95,11 @@ pub enum Error {
     MissingLauncherSlot(LauncherSlot),
     MissingNote(NoteId),
     MissingLane(LaneId),
+    MissingClipPool(ClipPoolId),
+    MissingContainer(ContainerId),
+    MissingTakeLane(LaneId),
+    ClipInContainer(ClipId),
+    ContainerInContainer(ContainerId),
     LimitExceeded(&'static str),
     TrackInUse(TrackId),
     AssetInUse(AssetId),
@@ -160,6 +178,13 @@ impl fmt::Display for Error {
             Self::MissingNoteClip(id) => write!(f, "missing note clip: {}", id.0),
             Self::MissingNote(id) => write!(f, "missing note: {}", id.0),
             Self::MissingLane(id) => write!(f, "missing lane: {}", id.0),
+            Self::MissingClipPool(id) => write!(f, "missing clip pool: {}", id.0),
+            Self::MissingContainer(id) => write!(f, "missing container clip: {}", id.0),
+            Self::MissingTakeLane(id) => write!(f, "missing take lane: {}", id.0),
+            Self::ClipInContainer(id) => write!(f, "clip belongs to a container: {}", id.0),
+            Self::ContainerInContainer(id) => {
+                write!(f, "container belongs to a parent container: {}", id.0)
+            }
             Self::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Self::TrackInUse(id) => write!(f, "track is referenced by a clip: {}", id.0),
             Self::AssetInUse(id) => write!(f, "asset is referenced by a clip or device: {}", id.0),

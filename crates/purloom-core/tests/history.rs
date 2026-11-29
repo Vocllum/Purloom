@@ -743,29 +743,35 @@ fn differential_run(track_count: usize) {
         let mut outcomes = [[0_usize; 2]; KIND_NAMES.len()];
         for operation in 0..3_000 {
             let mut context = format!("tracks={track_count}, operation={operation}");
+            let mut boundary_step = false;
             match random.choose(12) {
                 0 if !oracle.grouping => {
                     history.begin_group().unwrap();
                     oracle.begin_group();
                     counts[3] += 1;
+                    boundary_step = true;
                 }
                 1 if oracle.grouping => {
                     history.end_group().unwrap();
                     oracle.end_group();
                     counts[4] += 1;
+                    boundary_step = true;
                 }
                 2..=3 if !oracle.grouping => {
                     assert_eq!(history.undo(&mut project).unwrap(), oracle.undo().unwrap());
                     counts[1] += 1;
+                    boundary_step = true;
                 }
                 4..=5 if !oracle.grouping => {
                     assert_eq!(history.redo(&mut project).unwrap(), oracle.redo().unwrap());
                     counts[2] += 1;
+                    boundary_step = true;
                 }
                 6 => {
                     history.mark_saved();
                     oracle.mark_saved();
                     counts[5] += 1;
+                    boundary_step = true;
                 }
                 _ => {
                     let command = random_command(&project, &mut random, 0);
@@ -776,7 +782,12 @@ fn differential_run(track_count: usize) {
                     counts[0] += 1;
                 }
             }
-            oracle.check(&project, &history, &context);
+            oracle.check_step(
+                &project,
+                &history,
+                &context,
+                boundary_step || operation % 16 == 0 || operation + 1 == 3_000,
+            );
         }
         assert!(
             counts.into_iter().all(|count| count > 0),
@@ -807,6 +818,119 @@ fn differential_run(track_count: usize) {
             assert_eq!(history.redo(&mut project).unwrap(), oracle.redo().unwrap());
             oracle.check(&project, &history, "replaying all redo entries");
         }
+
+        // Issue #12: exercise the retained save-point boundary and single-entry eviction
+        // under randomized commands (beyond the 3,000-op coverage run above).
+        exercise_retained_save_point_boundary(
+            &mut project,
+            &mut history,
+            &mut oracle,
+            &mut random,
+            17,
+        );
+        assert!(
+            oracle.oldest_retained_save_points_hit > 0,
+            "tracks={track_count}: oldest retained save point was never hit"
+        );
+        assert!(
+            oracle.evicted_save_points_verified > 0,
+            "tracks={track_count}: evicted save point dirty check was never hit"
+        );
+    }
+}
+
+fn push_random_valid_entry(
+    project: &mut Project,
+    history: &mut History,
+    oracle: &mut Oracle,
+    random: &mut SplitMix64,
+    allow_group: bool,
+) {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        assert!(attempts < 10_000, "failed to generate valid history entry");
+        if allow_group && random.choose(4) == 0 {
+            history.begin_group().unwrap();
+            oracle.begin_group();
+            let mut pushed = false;
+            for _ in 0..3 {
+                let cmd = random_command(project, random, 0);
+                let applied = history.do_(project, cmd.clone()).is_ok();
+                assert_eq!(applied, oracle.do_(&cmd));
+                pushed |= applied;
+            }
+            history.end_group().unwrap();
+            oracle.end_group();
+            if pushed {
+                return;
+            }
+            continue;
+        }
+        let cmd = random_command(project, random, 0);
+        let applied = history.do_(project, cmd.clone()).is_ok();
+        assert_eq!(applied, oracle.do_(&cmd));
+        if applied {
+            return;
+        }
+    }
+}
+
+fn exercise_retained_save_point_boundary(
+    project: &mut Project,
+    history: &mut History,
+    oracle: &mut Oracle,
+    random: &mut SplitMix64,
+    limit: usize,
+) {
+    while oracle.evictions == 0 {
+        push_random_valid_entry(project, history, oracle, random, false);
+    }
+    history.mark_saved();
+    oracle.mark_saved();
+    oracle.check(project, history, "save point before retained window");
+
+    for step in 0..limit {
+        push_random_valid_entry(project, history, oracle, random, true);
+        oracle.check_step(project, history, "retained window push", step + 1 == limit);
+    }
+
+    while oracle.has_undo() {
+        assert_eq!(history.undo(project).unwrap(), oracle.undo().unwrap());
+        oracle.check(project, history, "unwinding to oldest retained save point");
+    }
+    assert!(!history.is_dirty());
+
+    while oracle.has_redo() {
+        assert_eq!(history.redo(project).unwrap(), oracle.redo().unwrap());
+        oracle.check(project, history, "replaying to boundary before eviction");
+    }
+
+    push_random_valid_entry(project, history, oracle, random, true);
+    oracle.check(project, history, "evicting save point by one entry");
+    while oracle.has_undo() {
+        assert_eq!(history.undo(project).unwrap(), oracle.undo().unwrap());
+        oracle.check(project, history, "unwinding past evicted save point");
+    }
+    assert!(history.is_dirty());
+}
+
+#[test]
+fn save_point_at_oldest_retained_entry_and_single_eviction_across_limits() {
+    for limit in [1_usize, 2, 5, 17] {
+        let (mut project, _, _, _) = fixture(2);
+        let mut history = History::with_limit(limit);
+        let mut oracle = Oracle::new(Model::from_project(&project), limit);
+        let mut random = SplitMix64(0x5a7e_b01d_0000_0000 ^ limit as u64);
+        exercise_retained_save_point_boundary(
+            &mut project,
+            &mut history,
+            &mut oracle,
+            &mut random,
+            limit,
+        );
+        assert!(oracle.oldest_retained_save_points_hit > 0, "limit={limit}");
+        assert!(oracle.evicted_save_points_verified > 0, "limit={limit}");
     }
 }
 

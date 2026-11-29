@@ -1,9 +1,7 @@
 use purloom_gfx::{Color, Command, Rect};
 
 use crate::layout::{inset, split_left, split_right, split_top, tidy};
-use crate::theme::{
-    BORDER_SUBTLE, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, TEXT_13, TEXT_PRIMARY,
-};
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_13};
 use crate::views::{
     AudioAction, AudioState, AudioView, AutomationAction, AutomationState, AutomationView,
     DeviceAction, DevicesState, DevicesView, NoteAction, NotesOutput, NotesState, NotesTool,
@@ -106,16 +104,17 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return (actions, shown);
         }
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, rect.width, 1.0),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.push_clip(rect);
         let body = inset(rect, SPACE_3, SPACE_2);
@@ -190,11 +189,12 @@ impl Ui {
             (DockBody::Notes(notes), Some(tool)) => Some(tool_title(tool, notes.tool_keys)),
             _ => None,
         };
+        let ink = self.theme().palette.text_primary;
         self.label(
             title,
             hovered.as_deref().unwrap_or(view.title),
             TEXT_13.medium(),
-            TEXT_PRIMARY,
+            ink,
             Align::Start,
         );
         let icon = if view.expanded {

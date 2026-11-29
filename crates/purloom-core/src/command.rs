@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::changes::ChangeSet;
+use crate::clip_pool::{
+    ClipCopyMode, ClipPool, ClipPoolId, ContainerChild, ContainerClip, ContainerId, TakeLane,
+};
 use crate::lanes::{Lane, LanePoint};
-use crate::model::{validate_mix, validate_param_value};
+use crate::model::{validate_mix, validate_param_value, CueRouting, SendSpec, TrackKind};
 use crate::notes::{NewNote, Note, NoteClip};
 use crate::replace::Instance;
 use crate::stretch::AudioRange;
@@ -261,6 +264,84 @@ pub enum Command {
     ClearLauncherSlot {
         slot: LauncherSlot,
     },
+    DuplicateClipLinked {
+        id: ClipId,
+        track: TrackId,
+        start: Tick,
+    },
+    LinkClips {
+        source: ClipId,
+        target: ClipId,
+    },
+    MakeClipUnique {
+        id: ClipId,
+    },
+    CopyToLauncherMode {
+        clip: ClipId,
+        slot: LauncherSlot,
+        mode: ClipCopyMode,
+    },
+    CopyToArrangerMode {
+        slot: LauncherSlot,
+        track: TrackId,
+        start: Tick,
+        mode: ClipCopyMode,
+    },
+    NestClipsToContainer {
+        track: TrackId,
+        children: Vec<ClipId>,
+    },
+    AddContainerChild {
+        container: ContainerId,
+        child: ContainerChild,
+    },
+    RemoveContainerChild {
+        container: ContainerId,
+        child: ContainerChild,
+    },
+    MoveContainer {
+        id: ContainerId,
+        track: TrackId,
+        start: Tick,
+    },
+    ResizeContainer {
+        id: ContainerId,
+        length: Tick,
+    },
+    UnpackContainer {
+        id: ContainerId,
+    },
+    AddTakeLane {
+        track: TrackId,
+        name: String,
+    },
+    SetCompRegion {
+        take_lane: LaneId,
+        active_ranges: Vec<(Tick, Tick, ClipId)>,
+    },
+    RemoveTakeLane {
+        id: LaneId,
+    },
+    AddTrackWithKind {
+        name: String,
+        kind: TrackKind,
+        parent_group: Option<TrackId>,
+    },
+    SetTrackKind {
+        id: TrackId,
+        kind: TrackKind,
+    },
+    SetTrackParent {
+        id: TrackId,
+        parent: Option<TrackId>,
+    },
+    SetTrackSends {
+        id: TrackId,
+        sends: Vec<SendSpec>,
+    },
+    SetCueRouting {
+        cue: CueRouting,
+    },
     Batch(Vec<Command>),
 }
 
@@ -471,9 +552,64 @@ pub(crate) enum Edit {
         remove: Range<usize>,
         insert: Vec<LanePoint>,
     },
+    RestoreClipPool {
+        pool: ClipPool,
+    },
+    RemoveClipPool {
+        id: ClipPoolId,
+    },
+    SetClipPoolLink {
+        clip: ClipId,
+        pool: Option<ClipPoolId>,
+    },
+    SetAudioContent {
+        id: ClipId,
+        asset: AssetId,
+        source_offset: i64,
+        source_frames: i64,
+        stretch_length: Option<Tick>,
+    },
+    RestoreContainer {
+        container: ContainerClip,
+    },
+    RemoveContainer {
+        id: ContainerId,
+    },
+    SetContainer {
+        container: ContainerClip,
+    },
+    RestoreTakeLane {
+        lane: TakeLane,
+    },
+    RemoveTakeLane {
+        id: LaneId,
+    },
+    SetCompRegion {
+        id: LaneId,
+        active_ranges: Vec<(Tick, Tick, ClipId)>,
+    },
+    SetTrackKind {
+        id: TrackId,
+        kind: TrackKind,
+    },
+    SetTrackParent {
+        id: TrackId,
+        parent: Option<TrackId>,
+    },
+    SetTrackSends {
+        id: TrackId,
+        sends: Vec<SendSpec>,
+    },
+    SetCueRouting {
+        cue: CueRouting,
+    },
 }
 
 impl Applied {
+    pub(crate) fn into_steps(self) -> Vec<Step> {
+        self.steps
+    }
+
     pub(crate) fn has_steps(&self) -> bool {
         !self.steps.is_empty()
     }
@@ -740,11 +876,36 @@ impl Edit {
             | Self::RemoveLane { .. }
             | Self::RetargetLane { .. }
             | Self::SpliceLane { .. } => project.apply_lane_edit(self, false)?,
+            Self::RestoreClipPool { .. }
+            | Self::RemoveClipPool { .. }
+            | Self::SetClipPoolLink { .. }
+            | Self::SetAudioContent { .. }
+            | Self::RestoreContainer { .. }
+            | Self::RemoveContainer { .. }
+            | Self::SetContainer { .. }
+            | Self::RestoreTakeLane { .. }
+            | Self::RemoveTakeLane { .. }
+            | Self::SetCompRegion { .. } => project.apply_clip_pool_edit(self)?,
+            Self::SetTrackKind { id, kind } => Self::SetTrackKind {
+                id: *id,
+                kind: project.set_track_kind(*id, *kind)?,
+            },
+            Self::SetTrackParent { id, parent } => Self::SetTrackParent {
+                id: *id,
+                parent: project.set_track_parent(*id, *parent)?,
+            },
+            Self::SetTrackSends { id, sends } => Self::SetTrackSends {
+                id: *id,
+                sends: project.set_track_sends(*id, sends.clone())?,
+            },
+            Self::SetCueRouting { cue } => Self::SetCueRouting {
+                cue: project.set_cue_routing(cue.clone())?,
+            },
         })
     }
 }
 
-fn step(forward: Edit, inverse: Edit) -> Step {
+pub(crate) fn step(forward: Edit, inverse: Edit) -> Step {
     Step {
         forward,
         inverse,
@@ -768,9 +929,43 @@ impl Project {
     pub fn apply(&mut self, command: Command) -> Result<Applied> {
         match command {
             Command::Batch(commands) => self.apply_batch(commands),
-            Command::CopyToArranger { slot, track, start } => {
-                self.apply(self.arranger_copy(slot, track, start)?)
-            }
+            Command::CopyToArranger { slot, track, start } => Ok(Applied {
+                steps: self.apply_copy_to_arranger_mode(slot, track, start, ClipCopyMode::Copy)?,
+                key: None,
+            }),
+            Command::CopyToArrangerMode {
+                slot,
+                track,
+                start,
+                mode,
+            } => Ok(Applied {
+                steps: self.apply_copy_to_arranger_mode(slot, track, start, mode)?,
+                key: None,
+            }),
+            Command::CopyToLauncher { clip, slot } => Ok(Applied {
+                steps: self.apply_copy_to_launcher_mode(clip, slot, ClipCopyMode::Copy)?,
+                key: None,
+            }),
+            Command::CopyToLauncherMode { clip, slot, mode } => Ok(Applied {
+                steps: self.apply_copy_to_launcher_mode(clip, slot, mode)?,
+                key: None,
+            }),
+            Command::ClearLauncherSlot { slot } => Ok(Applied {
+                steps: self.apply_clear_launcher_slot_with_pool(slot)?,
+                key: None,
+            }),
+            Command::DuplicateClipLinked { id, track, start } => Ok(Applied {
+                steps: self.apply_duplicate_clip_linked(id, track, start)?,
+                key: None,
+            }),
+            Command::LinkClips { source, target } => Ok(Applied {
+                steps: self.apply_link_clips(source, target)?,
+                key: None,
+            }),
+            Command::MakeClipUnique { id } => Ok(Applied {
+                steps: self.apply_make_clip_unique(id)?,
+                key: None,
+            }),
             Command::DuplicateDevice {
                 id,
                 track,
@@ -780,16 +975,58 @@ impl Project {
                 steps: self.duplicate_device(id, track, position, with_lanes)?,
                 key: None,
             }),
+            Command::RemoveClip { id } => Ok(Applied {
+                steps: self.apply_remove_clip_with_pool(id)?,
+                key: None,
+            }),
+            Command::TrimClip {
+                id,
+                start,
+                source_offset,
+                source_frames,
+            } => Ok(Applied {
+                steps: self.apply_trim_clip_with_pool(id, start, source_offset, source_frames)?,
+                key: None,
+            }),
             Command::SplitStretchedClip { id, at } => Ok(Applied {
-                steps: self.split_stretched(id, at)?,
+                steps: self.apply_split_stretched_with_pool(id, at)?,
                 key: None,
             }),
             Command::SetClipStretch { id, length } => Ok(Applied {
-                steps: self.set_stretch(id, length)?.into_iter().collect(),
+                steps: self.apply_set_stretch_with_pool(id, length)?,
                 key: None,
             }),
             Command::CropStretchedClip { id, start, end } => Ok(Applied {
-                steps: self.crop_stretched(id, start, end)?.into_iter().collect(),
+                steps: self.apply_crop_stretched_with_pool(id, start, end)?,
+                key: None,
+            }),
+            command @ (Command::MoveNoteClip { .. }
+            | Command::MoveNoteClipTo { .. }
+            | Command::ResizeNoteClip { .. }
+            | Command::RemoveNoteClip { .. }
+            | Command::AddNotes { .. }
+            | Command::RemoveNotes { .. }
+            | Command::SetNotes { .. }
+            | Command::EditNotes { .. }) => {
+                let key = MergeKey::of(&command);
+                Ok(Applied {
+                    steps: self.apply_note_command_with_pool(command)?,
+                    key,
+                })
+            }
+            command @ (Command::NestClipsToContainer { .. }
+            | Command::AddContainerChild { .. }
+            | Command::RemoveContainerChild { .. }
+            | Command::MoveContainer { .. }
+            | Command::ResizeContainer { .. }
+            | Command::UnpackContainer { .. }) => Ok(Applied {
+                steps: self.apply_container_command(command)?,
+                key: None,
+            }),
+            command @ (Command::AddTakeLane { .. }
+            | Command::SetCompRegion { .. }
+            | Command::RemoveTakeLane { .. }) => Ok(Applied {
+                steps: self.apply_take_lane_command(command)?,
                 key: None,
             }),
             Command::SetNodePosition {
@@ -841,12 +1078,6 @@ impl Project {
 
     fn apply_single(&mut self, command: Command) -> Result<Step> {
         Ok(match command {
-            Command::CopyToLauncher { clip, slot } => self.copy_to_launcher(clip, slot)?,
-            Command::ClearLauncherSlot { slot } => owned_step(
-                slot.track,
-                Edit::LauncherSlot { slot, clip: None },
-                self.apply_launcher_edit(slot, None)?,
-            ),
             Command::AddTrack { name } => {
                 let id = self.add_track(name)?;
                 let position = self.tracks.len() - 1;
@@ -856,6 +1087,58 @@ impl Project {
                         position,
                     },
                     Edit::RemoveTrack { id },
+                )
+            }
+            Command::AddTrackWithKind {
+                name,
+                kind,
+                parent_group,
+            } => {
+                let id = self.add_track_with_kind(name, kind, parent_group)?;
+                let position = self.tracks.len() - 1;
+                step(
+                    Edit::RestoreTrack {
+                        track: self.tracks[position].clone(),
+                        position,
+                    },
+                    Edit::RemoveTrack { id },
+                )
+            }
+            Command::SetTrackKind { id, kind } => {
+                let old = self.set_track_kind(id, kind)?;
+                step(
+                    Edit::SetTrackKind { id, kind },
+                    Edit::SetTrackKind { id, kind: old },
+                )
+            }
+            Command::SetTrackParent { id, parent } => {
+                let old = self.set_track_parent(id, parent)?;
+                step(
+                    Edit::SetTrackParent { id, parent },
+                    Edit::SetTrackParent { id, parent: old },
+                )
+            }
+            Command::SetTrackSends { id, sends } => {
+                let old = self.set_track_sends(id, sends)?;
+                let new_sends = self
+                    .track(id)
+                    .expect("track existence validated")
+                    .sends
+                    .clone();
+                step(
+                    Edit::SetTrackSends {
+                        id,
+                        sends: new_sends,
+                    },
+                    Edit::SetTrackSends { id, sends: old },
+                )
+            }
+            Command::SetCueRouting { cue } => {
+                let old = self.set_cue_routing(cue)?;
+                let new_cue = self.cue_routing.clone();
+                step(
+                    Edit::SetCueRouting { cue: new_cue },
+                    Edit::SetCueRouting { cue: old },
                 )
             }
             Command::RemoveTrack { id } => {
@@ -924,16 +1207,18 @@ impl Project {
             Command::DuplicateAudioClip { id, track, start } => {
                 self.duplicate_audio(id, track, start)?
             }
-            Command::RemoveClip { id } => {
-                let clip = self.remove_clip(id)?;
-                owned_step(
-                    clip.track,
-                    Edit::RemoveClip { id },
-                    Edit::RestoreClip { clip },
-                )
-            }
             Command::MoveClip { id, track, start } => {
                 let old = self.clip(id)?;
+                if self.container_of_clip(id).is_some() {
+                    let preview = Clip {
+                        track,
+                        start,
+                        ..old
+                    };
+                    let end =
+                        self.checked_end(&preview, &mut crate::model::RateViews::default())?;
+                    self.check_clip_container_bounds(id, track, start, end)?;
+                }
                 self.set_clip_position(id, track, start)?;
                 owned_step(
                     old.track,
@@ -942,30 +1227,6 @@ impl Project {
                         id,
                         track: old.track,
                         start: old.start,
-                    },
-                )
-            }
-            Command::TrimClip {
-                id,
-                start,
-                source_offset,
-                source_frames,
-            } => {
-                let old = self.clip(id)?;
-                self.set_clip_trim(id, start, source_offset, source_frames)?;
-                owned_step(
-                    old.track,
-                    Edit::TrimClip {
-                        id,
-                        start,
-                        source_offset,
-                        source_frames,
-                    },
-                    Edit::TrimClip {
-                        id,
-                        start: old.start,
-                        source_offset: old.source_offset,
-                        source_frames: old.source_frames,
                     },
                 )
             }
@@ -1122,8 +1383,27 @@ impl Project {
                 };
                 self.apply_replace(id, instance)?
             }
-            command @ (Command::AddNoteClip { .. }
-            | Command::DuplicateNoteClip { .. }
+            Command::AddNoteClip { .. } | Command::DuplicateNoteClip { .. } => {
+                self.apply_note_command(command)?
+            }
+            command @ (Command::AddLane { .. }
+            | Command::RemoveLane { .. }
+            | Command::RetargetLane { .. }
+            | Command::EditLane { .. }) => self.apply_lane_command(command)?,
+            Command::CopyToArranger { .. }
+            | Command::CopyToArrangerMode { .. }
+            | Command::CopyToLauncher { .. }
+            | Command::CopyToLauncherMode { .. }
+            | Command::ClearLauncherSlot { .. }
+            | Command::DuplicateClipLinked { .. }
+            | Command::LinkClips { .. }
+            | Command::MakeClipUnique { .. }
+            | Command::DuplicateDevice { .. }
+            | Command::RemoveClip { .. }
+            | Command::TrimClip { .. }
+            | Command::SplitStretchedClip { .. }
+            | Command::SetClipStretch { .. }
+            | Command::CropStretchedClip { .. }
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
@@ -1131,16 +1411,16 @@ impl Project {
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
             | Command::SetNotes { .. }
-            | Command::EditNotes { .. }) => self.apply_note_command(command)?,
-            command @ (Command::AddLane { .. }
-            | Command::RemoveLane { .. }
-            | Command::RetargetLane { .. }
-            | Command::EditLane { .. }) => self.apply_lane_command(command)?,
-            Command::CopyToArranger { .. }
-            | Command::DuplicateDevice { .. }
-            | Command::SplitStretchedClip { .. }
-            | Command::SetClipStretch { .. }
-            | Command::CropStretchedClip { .. }
+            | Command::EditNotes { .. }
+            | Command::NestClipsToContainer { .. }
+            | Command::AddContainerChild { .. }
+            | Command::RemoveContainerChild { .. }
+            | Command::MoveContainer { .. }
+            | Command::ResizeContainer { .. }
+            | Command::UnpackContainer { .. }
+            | Command::AddTakeLane { .. }
+            | Command::SetCompRegion { .. }
+            | Command::RemoveTakeLane { .. }
             | Command::SetNodePosition { .. }
             | Command::Batch(_) => {
                 unreachable!("this command is applied directly")

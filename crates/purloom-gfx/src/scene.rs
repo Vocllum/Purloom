@@ -1,6 +1,12 @@
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
-use crate::{Color, Point, Rect};
+use crate::{Color, DamageRegionSet, Image, Point, RasterError, Rect};
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Default stroke miter limit matching `tiny_skia::Stroke::default().miter_limit`.
+pub(crate) const DEFAULT_MITER_LIMIT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RibbonPoint {
@@ -37,6 +43,176 @@ impl Mask {
     pub fn coverage(&self) -> &[u8] {
         &self.coverage
     }
+}
+
+/// Premultiplied RGBA8 bitmap for `Command::Image`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bitmap {
+    width: u32,
+    height: u32,
+    rgba_premul: Vec<u8>,
+}
+
+impl Bitmap {
+    pub fn new(width: u32, height: u32, rgba_premul: Vec<u8>) -> Option<Self> {
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
+        (width > 0 && height > 0 && rgba_premul.len() == expected).then_some(Self {
+            width,
+            height,
+            rgba_premul,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn rgba_premul(&self) -> &[u8] {
+        &self.rgba_premul
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageFilter {
+    Nearest,
+    #[default]
+    Bilinear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathVerb {
+    MoveTo(Point),
+    LineTo(Point),
+    QuadTo(Point, Point),
+    CubicTo(Point, Point, Point),
+    Close,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PathData {
+    verbs: Vec<PathVerb>,
+}
+
+impl PathData {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn move_to(&mut self, point: Point) -> &mut Self {
+        self.verbs.push(PathVerb::MoveTo(point));
+        self
+    }
+
+    pub fn line_to(&mut self, point: Point) -> &mut Self {
+        self.verbs.push(PathVerb::LineTo(point));
+        self
+    }
+
+    pub fn quad_to(&mut self, control: Point, to: Point) -> &mut Self {
+        self.verbs.push(PathVerb::QuadTo(control, to));
+        self
+    }
+
+    pub fn cubic_to(&mut self, control1: Point, control2: Point, to: Point) -> &mut Self {
+        self.verbs.push(PathVerb::CubicTo(control1, control2, to));
+        self
+    }
+
+    pub fn close(&mut self) -> &mut Self {
+        self.verbs.push(PathVerb::Close);
+        self
+    }
+
+    pub fn verbs(&self) -> &[PathVerb] {
+        &self.verbs
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.verbs.is_empty()
+    }
+
+    /// Conservative axis-aligned bounding box over all control and anchor points.
+    pub fn bounds(&self) -> Option<Rect> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut include = |p: Point| {
+            if p.x.is_finite() && p.y.is_finite() {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+        };
+        for &verb in &self.verbs {
+            match verb {
+                PathVerb::MoveTo(p) | PathVerb::LineTo(p) => include(p),
+                PathVerb::QuadTo(c, p) => {
+                    include(c);
+                    include(p);
+                }
+                PathVerb::CubicTo(c1, c2, p) => {
+                    include(c1);
+                    include(c2);
+                    include(p);
+                }
+                PathVerb::Close => {}
+            }
+        }
+        if min_x.is_finite() && max_x.is_finite() {
+            Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineCapStyle {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineJoinStyle {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeStyle {
+    pub width: f32,
+    pub cap: LineCapStyle,
+    pub join: LineJoinStyle,
+    pub dash: Option<Arc<[f32]>>,
+    pub color: Color,
+}
+
+impl StrokeStyle {
+    pub fn new(width: f32, color: Color) -> Self {
+        Self {
+            width,
+            cap: LineCapStyle::Butt,
+            join: LineJoinStyle::Miter,
+            dash: None,
+            color,
+        }
+    }
+}
+
+/// Optional backdrop effect applied beneath a pushed compositing layer (D29).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Backdrop {
+    Blur { radius: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +279,228 @@ pub enum Command {
     /// Restricts later commands to the intersection of all pushed rectangles.
     PushClip(Rect),
     PopClip,
+    /// Soft analytic shadow cast around a rounded rectangle.
+    Shadow {
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        spread: f32,
+        offset: Point,
+        color: Color,
+    },
+    /// Arbitrary-axis multi-stop linear gradient inside a rounded rectangle.
+    LinearGradient {
+        rect: Rect,
+        radius: f32,
+        from: Point,
+        to: Point,
+        stops: Arc<[(f32, Color)]>,
+    },
+    /// General vector path (lines, quadratic/cubic Béziers) with optional fill and dashed stroke.
+    Path {
+        path: Arc<PathData>,
+        fill: Option<Color>,
+        stroke: Option<StrokeStyle>,
+    },
+    /// Premultiplied RGBA bitmap scaled to `rect`.
+    Image {
+        rect: Rect,
+        image: Arc<Bitmap>,
+        filter: ImageFilter,
+    },
+    /// Restricts later commands to the intersection of all clips, with rounded corners.
+    PushRoundedClip {
+        rect: Rect,
+        radius: f32,
+    },
+    /// Starts an isolated compositing group with optional opacity and D29 backdrop blur.
+    PushLayer {
+        bounds: Rect,
+        opacity: f32,
+        backdrop: Option<Backdrop>,
+    },
+    PopLayer,
+}
+
+impl Command {
+    /// Conservative logical bounding rectangle of this command for culling and damage tracking.
+    ///
+    /// Returns `None` for clip/layer stack control markers and degenerate empty primitives.
+    pub fn bounds(&self, scale: f32) -> Option<Rect> {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        match self {
+            Self::Rect { rect, .. }
+            | Self::Outline { rect, .. }
+            | Self::Gradient { rect, .. }
+            | Self::LinearGradient { rect, .. }
+            | Self::Tile { rect, .. }
+            | Self::Image { rect, .. } => (!rect.is_empty()).then_some(*rect),
+            Self::Line {
+                from, to, width, ..
+            } => {
+                if !from.x.is_finite()
+                    || !from.y.is_finite()
+                    || !to.x.is_finite()
+                    || !to.y.is_finite()
+                    || !width.is_finite()
+                    || *width <= 0.0
+                {
+                    return None;
+                }
+                let pad = *width * 0.5;
+                let min_x = from.x.min(to.x) - pad;
+                let min_y = from.y.min(to.y) - pad;
+                let max_x = from.x.max(to.x) + pad;
+                let max_y = from.y.max(to.y) + pad;
+                Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+            }
+            Self::Circle { center, radius, .. } => {
+                if !center.x.is_finite()
+                    || !center.y.is_finite()
+                    || !radius.is_finite()
+                    || *radius <= 0.0
+                {
+                    return None;
+                }
+                Some(Rect::new(
+                    center.x - *radius,
+                    center.y - *radius,
+                    *radius * 2.0,
+                    *radius * 2.0,
+                ))
+            }
+            Self::Arc {
+                center,
+                radius,
+                width,
+                sweep,
+                ..
+            } => {
+                if !center.x.is_finite()
+                    || !center.y.is_finite()
+                    || !radius.is_finite()
+                    || *radius <= 0.0
+                    || !width.is_finite()
+                    || *width <= 0.0
+                    || !sweep.is_finite()
+                    || *sweep == 0.0
+                {
+                    return None;
+                }
+                let outer = *radius + *width * 0.5;
+                Some(Rect::new(
+                    center.x - outer,
+                    center.y - outer,
+                    outer * 2.0,
+                    outer * 2.0,
+                ))
+            }
+            Self::Ribbon { points, .. } => {
+                let mut bounds: Option<Rect> = None;
+                for point in points {
+                    if !point.at.x.is_finite()
+                        || !point.at.y.is_finite()
+                        || !point.width.is_finite()
+                    {
+                        continue;
+                    }
+                    let half = point.width.max(0.0) * 0.5;
+                    let rect = Rect::new(
+                        point.at.x - half,
+                        point.at.y - half,
+                        (half * 2.0).max(f32::EPSILON),
+                        (half * 2.0).max(f32::EPSILON),
+                    );
+                    bounds = Some(match bounds {
+                        Some(acc) => acc.union(rect),
+                        None => rect,
+                    });
+                }
+                bounds
+            }
+            Self::Polygon { points, .. } => {
+                if points.len() < 3
+                    || points
+                        .iter()
+                        .any(|point| !point.x.is_finite() || !point.y.is_finite())
+                {
+                    return None;
+                }
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for point in points {
+                    min_x = min_x.min(point.x);
+                    min_y = min_y.min(point.y);
+                    max_x = max_x.max(point.x);
+                    max_y = max_y.max(point.y);
+                }
+                let rect = Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+                (!rect.is_empty()).then_some(rect)
+            }
+            Self::Mask { x, y, mask, .. } => Some(Rect::new(
+                *x as f32 / scale,
+                *y as f32 / scale,
+                mask.width() as f32 / scale,
+                mask.height() as f32 / scale,
+            )),
+            Self::Shadow {
+                rect,
+                blur,
+                spread,
+                offset,
+                ..
+            } => {
+                if rect.is_empty()
+                    || !offset.x.is_finite()
+                    || !offset.y.is_finite()
+                    || !blur.is_finite()
+                    || !spread.is_finite()
+                {
+                    return None;
+                }
+                let margin = spread.max(0.0) + blur.max(0.0) * 3.0;
+                let shifted = rect.translate(offset.x, offset.y).inflate(margin);
+                (!shifted.is_empty()).then_some(shifted)
+            }
+            Self::Path { path, fill, stroke } => {
+                if fill.is_none() && stroke.is_none() {
+                    return None;
+                }
+                let raw = path.bounds()?;
+                let pad = stroke
+                    .as_ref()
+                    .filter(|style| style.width.is_finite() && style.width > 0.0)
+                    .map_or(0.0, |style| {
+                        let join_factor = match style.join {
+                            LineJoinStyle::Miter => DEFAULT_MITER_LIMIT,
+                            LineJoinStyle::Round | LineJoinStyle::Bevel => 1.0,
+                        };
+                        let cap_factor = match style.cap {
+                            LineCapStyle::Square => std::f32::consts::SQRT_2,
+                            LineCapStyle::Butt | LineCapStyle::Round => 1.0,
+                        };
+                        style.width * 0.5 * join_factor.max(cap_factor)
+                    });
+                let padded = Rect::new(
+                    raw.x - pad,
+                    raw.y - pad,
+                    (raw.width + pad * 2.0).max(f32::EPSILON),
+                    (raw.height + pad * 2.0).max(f32::EPSILON),
+                );
+                (!padded.is_empty()).then_some(padded)
+            }
+            Self::PushLayer { bounds, .. } => (!bounds.is_empty()).then_some(*bounds),
+            Self::PushClip(_) | Self::PushRoundedClip { .. } | Self::PopClip | Self::PopLayer => {
+                None
+            }
+        }
+    }
 }
 
 /// Drawing commands in logical pixels, painted in order over the background.
@@ -156,7 +554,856 @@ impl Scene {
         &self.commands
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
     pub fn push(&mut self, command: Command) {
         self.commands.push(command);
+    }
+
+    pub fn extend(&mut self, commands: impl IntoIterator<Item = Command>) {
+        self.commands.extend(commands);
+    }
+
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+
+    /// Logical viewport bounds `(0, 0, width / scale, height / scale)`.
+    pub fn logical_bounds(&self) -> Rect {
+        Rect::new(
+            0.0,
+            0.0,
+            self.width as f32 / self.scale,
+            self.height as f32 / self.scale,
+        )
+    }
+
+    /// Deterministic canonical 64-bit hash of scene metadata and all commands.
+    pub fn content_hash(&self) -> u64 {
+        hash_scene(self)
+    }
+}
+
+/// Stable identifier for a retained visual layer (track lane, ruler, waveform tile, chrome band).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerId(pub u64);
+
+impl LayerId {
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Deterministically derives a collision-resistant layer ID from a namespace and stable key.
+    pub fn keyed(namespace: u64, key: u64) -> Self {
+        let mut h = FnvHasher::new();
+        h.write_u64(namespace);
+        h.write_u64(key);
+        Self(h.finish())
+    }
+}
+
+/// Caller-supplied validity revision key for a retained layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LayerKey(pub u64);
+
+impl LayerKey {
+    pub const fn new(key: u64) -> Self {
+        Self(key)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub fn mix(self, extra: u64) -> Self {
+        let mut h = FnvHasher::new();
+        h.write_u64(self.0);
+        h.write_u64(extra);
+        Self(h.finish())
+    }
+}
+
+/// Explicit z-order band for layered UI composition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ZBand {
+    #[default]
+    Base,
+    Content,
+    Chrome,
+    Overlay,
+    Popup,
+    Modal,
+    Tooltip,
+}
+
+/// Cached static/semi-static vector layer composited onto the base framebuffer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetainedLayer {
+    pub id: LayerId,
+    pub bounds: Rect,
+    pub content_hash: u64,
+    pub commands: Vec<Command>,
+}
+
+impl RetainedLayer {
+    pub fn new(id: LayerId, bounds: Rect, content_hash: u64, commands: Vec<Command>) -> Self {
+        Self {
+            id,
+            bounds,
+            content_hash,
+            commands,
+        }
+    }
+
+    /// Constructs a retained layer and derives a deterministic `content_hash` from `commands`.
+    pub fn from_commands(id: LayerId, bounds: Rect, commands: Vec<Command>) -> Self {
+        let content_hash = hash_commands(&commands);
+        Self {
+            id,
+            bounds,
+            content_hash,
+            commands,
+        }
+    }
+
+    pub fn empty(id: LayerId, bounds: Rect) -> Self {
+        Self {
+            id,
+            bounds,
+            content_hash: hash_commands(&[]),
+            commands: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    pub fn push(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    pub fn recompute_hash(&mut self) -> u64 {
+        self.content_hash = hash_commands(&self.commands);
+        self.content_hash
+    }
+}
+
+/// High-frequency transient overlay channel (playheads, peak meters, drag ghosts) decoupled from
+/// static layout and retained layer rasterization.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HighFreqOverlay {
+    pub playheads: Vec<Rect>,
+    pub meter_bars: Vec<(Rect, Color)>,
+    pub drag_ghosts: Vec<Command>,
+}
+
+impl HighFreqOverlay {
+    /// Default playhead accent matching Purloom's Day theme (`ACCENT_PLAYHEAD`).
+    pub const DEFAULT_PLAYHEAD_COLOR: Color = Color::rgb(0xA0, 0x7A, 0x2A);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.playheads.is_empty() && self.meter_bars.is_empty() && self.drag_ghosts.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.playheads.clear();
+        self.meter_bars.clear();
+        self.drag_ghosts.clear();
+    }
+
+    pub fn push_playhead(&mut self, rect: Rect) {
+        self.playheads.push(rect);
+    }
+
+    pub fn push_meter_bar(&mut self, rect: Rect, color: Color) {
+        self.meter_bars.push((rect, color));
+    }
+
+    pub fn push_ghost(&mut self, command: Command) {
+        self.drag_ghosts.push(command);
+    }
+
+    pub fn extend_ghosts(&mut self, commands: impl IntoIterator<Item = Command>) {
+        self.drag_ghosts.extend(commands);
+    }
+
+    /// Appends a clockwise progress or live-modulation ring arc into the overlay ghost channel.
+    pub fn push_ring(&mut self, rect: Rect, fraction: f32, width: f32, color: Color) {
+        if rect.is_empty() || !fraction.is_finite() || !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let clamped = fraction.clamp(0.0, 1.0);
+        if clamped <= 0.0 {
+            return;
+        }
+        let radius = (rect.width.min(rect.height) - width) * 0.5;
+        if radius <= 0.0 {
+            return;
+        }
+        self.drag_ghosts.push(Command::Arc {
+            center: rect.center(),
+            radius,
+            start: -FRAC_PI_2,
+            sweep: clamped * TAU,
+            width,
+            color,
+        });
+    }
+
+    /// Appends a hover or selection highlight rectangle into the overlay channel.
+    pub fn push_highlight(&mut self, rect: Rect, radius: f32, color: Color) {
+        if !rect.is_empty() {
+            self.drag_ghosts.push(Command::Rect {
+                rect,
+                radius,
+                color,
+            });
+        }
+    }
+
+    pub fn to_commands(&self, playhead_color: Color) -> Vec<Command> {
+        let mut out = Vec::with_capacity(
+            self.playheads.len() + self.meter_bars.len() + self.drag_ghosts.len(),
+        );
+        for &rect in &self.playheads {
+            out.push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color: playhead_color,
+            });
+        }
+        for &(rect, color) in &self.meter_bars {
+            out.push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color,
+            });
+        }
+        out.extend(self.drag_ghosts.iter().cloned());
+        out
+    }
+
+    pub fn to_overlay_scene(&self, playhead_color: Color) -> OverlayScene {
+        OverlayScene::from_high_freq(self, playhead_color)
+    }
+
+    /// Computes a conservative logical damage set covering all overlay primitives.
+    pub fn damage_region(&self, scale: f32) -> DamageRegionSet {
+        self.to_overlay_scene(Self::DEFAULT_PLAYHEAD_COLOR)
+            .damage_region(scale)
+    }
+}
+
+/// Standalone high-frequency overlay scene for playheads, real-time telemetry meters, drag ghosts,
+/// modulation rings, hover highlights, and spring-animated presentation overlays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayScene {
+    pub playheads: Vec<(Rect, Color)>,
+    pub meter_bars: Vec<(Rect, Color)>,
+    pub commands: Vec<Command>,
+}
+
+impl OverlayScene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_high_freq(overlay: &HighFreqOverlay, playhead_color: Color) -> Self {
+        Self {
+            playheads: overlay
+                .playheads
+                .iter()
+                .copied()
+                .map(|rect| (rect, playhead_color))
+                .collect(),
+            meter_bars: overlay.meter_bars.clone(),
+            commands: overlay.drag_ghosts.clone(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.playheads.is_empty() && self.meter_bars.is_empty() && self.commands.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.playheads.clear();
+        self.meter_bars.clear();
+        self.commands.clear();
+    }
+
+    pub fn push_playhead(&mut self, rect: Rect, color: Color) {
+        self.playheads.push((rect, color));
+    }
+
+    pub fn push_meter_bar(&mut self, rect: Rect, color: Color) {
+        self.meter_bars.push((rect, color));
+    }
+
+    pub fn push_ring(&mut self, rect: Rect, fraction: f32, width: f32, color: Color) {
+        if rect.is_empty() || !fraction.is_finite() || !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        let clamped = fraction.clamp(0.0, 1.0);
+        if clamped <= 0.0 {
+            return;
+        }
+        let radius = (rect.width.min(rect.height) - width) * 0.5;
+        if radius <= 0.0 {
+            return;
+        }
+        self.commands.push(Command::Arc {
+            center: rect.center(),
+            radius,
+            start: -FRAC_PI_2,
+            sweep: clamped * TAU,
+            width,
+            color,
+        });
+    }
+
+    pub fn push_highlight(&mut self, rect: Rect, radius: f32, color: Color) {
+        if !rect.is_empty() {
+            self.commands.push(Command::Rect {
+                rect,
+                radius,
+                color,
+            });
+        }
+    }
+
+    pub fn push_command(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    pub fn extend_commands(&mut self, commands: impl IntoIterator<Item = Command>) {
+        self.commands.extend(commands);
+    }
+
+    pub fn to_commands(&self) -> Vec<Command> {
+        let mut out =
+            Vec::with_capacity(self.playheads.len() + self.meter_bars.len() + self.commands.len());
+        for &(rect, color) in &self.playheads {
+            out.push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color,
+            });
+        }
+        for &(rect, color) in &self.meter_bars {
+            out.push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color,
+            });
+        }
+        out.extend(self.commands.iter().cloned());
+        out
+    }
+
+    /// Conservative logical damage covering every overlay primitive (including anti-aliasing margin).
+    pub fn damage_region(&self, scale: f32) -> DamageRegionSet {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let aa_pad = 1.5 / scale.max(1e-6);
+        let mut damage = DamageRegionSet::new();
+        for &(rect, _) in &self.playheads {
+            if !rect.is_empty() {
+                damage.add(rect.inflate(aa_pad));
+            }
+        }
+        for &(rect, _) in &self.meter_bars {
+            if !rect.is_empty() {
+                damage.add(rect.inflate(aa_pad));
+            }
+        }
+        let mut clip_stack: Vec<Rect> = Vec::new();
+        for command in &self.commands {
+            match command {
+                Command::PushClip(rect) | Command::PushRoundedClip { rect, .. } => {
+                    let next = clip_stack
+                        .last()
+                        .map_or(*rect, |outer| outer.intersect(*rect));
+                    clip_stack.push(next);
+                }
+                Command::PopClip => {
+                    clip_stack.pop();
+                }
+                Command::PopLayer => {}
+                other => {
+                    if let Some(mut bounds) = other.bounds(scale) {
+                        bounds = bounds.inflate(aa_pad);
+                        if let Some(&clip) = clip_stack.last() {
+                            bounds = bounds.clamp_to(clip.inflate(aa_pad));
+                        }
+                        if !bounds.is_empty() {
+                            damage.add(bounds);
+                        }
+                    }
+                }
+            }
+        }
+        damage
+    }
+
+    /// Composites this overlay directly onto a static `Image` without rebuilding static layers.
+    pub fn composite_onto(&self, static_image: &Image, scale: f32) -> Result<Image, RasterError> {
+        let commands = self.to_commands();
+        crate::raster::composite_commands_onto(static_image, scale, &commands)
+    }
+}
+
+impl From<&HighFreqOverlay> for OverlayScene {
+    fn from(overlay: &HighFreqOverlay) -> Self {
+        Self::from_high_freq(overlay, HighFreqOverlay::DEFAULT_PLAYHEAD_COLOR)
+    }
+}
+
+/// Complete layered frame submitted to a `GfxBackend` or `Compositor`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameScene {
+    pub base: Scene,
+    pub layers: Vec<RetainedLayer>,
+    pub dirty_rects: Vec<Rect>,
+    pub overlay: HighFreqOverlay,
+}
+
+impl FrameScene {
+    pub fn new(base: Scene) -> Self {
+        Self {
+            base,
+            layers: Vec::new(),
+            dirty_rects: Vec::new(),
+            overlay: HighFreqOverlay::default(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.base.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.base.height()
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.base.scale()
+    }
+
+    pub fn push_layer(&mut self, layer: RetainedLayer) {
+        self.layers.push(layer);
+    }
+
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        if !rect.is_empty() {
+            self.dirty_rects.push(rect);
+        }
+    }
+
+    /// Flattens `base`, clipped `layers`, and `overlay` into a single `Scene` for reference
+    /// rasterization, CI golden PNGs, and `purloom-mcp` snapshots.
+    pub fn flatten(&self, playhead_color: Color) -> Scene {
+        let mut flat = Scene::with_scale(
+            self.base.width(),
+            self.base.height(),
+            self.base.scale(),
+            self.base.background(),
+        );
+        push_balanced(&mut flat, self.base.commands());
+        for layer in &self.layers {
+            if layer.bounds.is_empty() {
+                continue;
+            }
+            flat.push(Command::PushClip(layer.bounds));
+            push_balanced(&mut flat, &layer.commands);
+            flat.push(Command::PopClip);
+        }
+        push_balanced(&mut flat, &self.overlay.to_commands(playhead_color));
+        flat
+    }
+}
+
+impl From<Scene> for FrameScene {
+    fn from(base: Scene) -> Self {
+        Self::new(base)
+    }
+}
+
+fn push_balanced(scene: &mut Scene, commands: &[Command]) {
+    let mut clip_depth = 0usize;
+    let mut layer_depth = 0usize;
+    for command in commands {
+        match command {
+            Command::PushClip(_) | Command::PushRoundedClip { .. } => clip_depth += 1,
+            Command::PopClip => {
+                if clip_depth == 0 {
+                    continue;
+                }
+                clip_depth -= 1;
+            }
+            Command::PushLayer { .. } => layer_depth += 1,
+            Command::PopLayer => {
+                if layer_depth == 0 {
+                    continue;
+                }
+                layer_depth -= 1;
+            }
+            _ => {}
+        }
+        scene.push(command.clone());
+    }
+    for _ in 0..layer_depth {
+        scene.push(Command::PopLayer);
+    }
+    for _ in 0..clip_depth {
+        scene.push(Command::PopClip);
+    }
+}
+
+/// Deterministic canonical 64-bit hash of a command slice.
+pub fn hash_commands(commands: &[Command]) -> u64 {
+    let mut h = FnvHasher::new();
+    h.write_u64(commands.len() as u64);
+    for command in commands {
+        hash_command(&mut h, command);
+    }
+    h.finish()
+}
+
+/// Deterministic canonical 64-bit hash of a `Scene`.
+pub fn hash_scene(scene: &Scene) -> u64 {
+    let mut h = FnvHasher::new();
+    h.write_u32(scene.width());
+    h.write_u32(scene.height());
+    h.write_f32(scene.scale());
+    hash_color(&mut h, scene.background());
+    h.write_u64(scene.commands().len() as u64);
+    for command in scene.commands() {
+        hash_command(&mut h, command);
+    }
+    h.finish()
+}
+
+pub(crate) fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+pub(crate) struct FnvHasher(u64);
+
+impl FnvHasher {
+    pub(crate) const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    pub(crate) fn write_u8(&mut self, value: u8) {
+        self.write_bytes(&[value]);
+    }
+
+    pub(crate) fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn write_i32(&mut self, value: i32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    pub(crate) fn write_f32(&mut self, value: f32) {
+        self.write_u32(canonical_f32_bits(value));
+    }
+
+    pub(crate) const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn hash_color(h: &mut FnvHasher, color: Color) {
+    h.write_f32(color.r);
+    h.write_f32(color.g);
+    h.write_f32(color.b);
+    h.write_f32(color.a);
+}
+
+fn hash_point(h: &mut FnvHasher, point: Point) {
+    h.write_f32(point.x);
+    h.write_f32(point.y);
+}
+
+pub(crate) fn hash_rect(h: &mut FnvHasher, rect: Rect) {
+    h.write_f32(rect.x);
+    h.write_f32(rect.y);
+    h.write_f32(rect.width);
+    h.write_f32(rect.height);
+}
+
+fn hash_command(h: &mut FnvHasher, command: &Command) {
+    match command {
+        Command::Rect {
+            rect,
+            radius,
+            color,
+        } => {
+            h.write_u8(1);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            hash_color(h, *color);
+        }
+        Command::Outline {
+            rect,
+            radius,
+            width,
+            color,
+        } => {
+            h.write_u8(2);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            h.write_f32(*width);
+            hash_color(h, *color);
+        }
+        Command::Gradient {
+            rect,
+            radius,
+            top,
+            bottom,
+        } => {
+            h.write_u8(3);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            hash_color(h, *top);
+            hash_color(h, *bottom);
+        }
+        Command::Line {
+            from,
+            to,
+            width,
+            color,
+        } => {
+            h.write_u8(4);
+            hash_point(h, *from);
+            hash_point(h, *to);
+            h.write_f32(*width);
+            hash_color(h, *color);
+        }
+        Command::Circle {
+            center,
+            radius,
+            color,
+        } => {
+            h.write_u8(5);
+            hash_point(h, *center);
+            h.write_f32(*radius);
+            hash_color(h, *color);
+        }
+        Command::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+            width,
+            color,
+        } => {
+            h.write_u8(6);
+            hash_point(h, *center);
+            h.write_f32(*radius);
+            h.write_f32(*start);
+            h.write_f32(*sweep);
+            h.write_f32(*width);
+            hash_color(h, *color);
+        }
+        Command::Ribbon { points, color } => {
+            h.write_u8(7);
+            h.write_u64(points.len() as u64);
+            for point in points {
+                hash_point(h, point.at);
+                h.write_f32(point.width);
+            }
+            hash_color(h, *color);
+        }
+        Command::Polygon { points, color } => {
+            h.write_u8(8);
+            h.write_u64(points.len() as u64);
+            for &point in points {
+                hash_point(h, point);
+            }
+            hash_color(h, *color);
+        }
+        Command::Mask { x, y, mask, color } => {
+            h.write_u8(9);
+            h.write_i32(*x);
+            h.write_i32(*y);
+            h.write_u32(mask.width());
+            h.write_u32(mask.height());
+            h.write_bytes(mask.coverage());
+            hash_color(h, *color);
+        }
+        Command::Tile { rect, mask, color } => {
+            h.write_u8(10);
+            hash_rect(h, *rect);
+            h.write_u32(mask.width());
+            h.write_u32(mask.height());
+            h.write_bytes(mask.coverage());
+            hash_color(h, *color);
+        }
+        Command::PushClip(rect) => {
+            h.write_u8(11);
+            hash_rect(h, *rect);
+        }
+        Command::PopClip => {
+            h.write_u8(12);
+        }
+        Command::Shadow {
+            rect,
+            radius,
+            blur,
+            spread,
+            offset,
+            color,
+        } => {
+            h.write_u8(13);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            h.write_f32(*blur);
+            h.write_f32(*spread);
+            hash_point(h, *offset);
+            hash_color(h, *color);
+        }
+        Command::LinearGradient {
+            rect,
+            radius,
+            from,
+            to,
+            stops,
+        } => {
+            h.write_u8(14);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            hash_point(h, *from);
+            hash_point(h, *to);
+            h.write_u64(stops.len() as u64);
+            for &(pos, color) in stops.iter() {
+                h.write_f32(pos);
+                hash_color(h, color);
+            }
+        }
+        Command::Path { path, fill, stroke } => {
+            h.write_u8(15);
+            h.write_u64(path.verbs().len() as u64);
+            for &verb in path.verbs() {
+                match verb {
+                    PathVerb::MoveTo(p) => {
+                        h.write_u8(1);
+                        hash_point(h, p);
+                    }
+                    PathVerb::LineTo(p) => {
+                        h.write_u8(2);
+                        hash_point(h, p);
+                    }
+                    PathVerb::QuadTo(c, p) => {
+                        h.write_u8(3);
+                        hash_point(h, c);
+                        hash_point(h, p);
+                    }
+                    PathVerb::CubicTo(c1, c2, p) => {
+                        h.write_u8(4);
+                        hash_point(h, c1);
+                        hash_point(h, c2);
+                        hash_point(h, p);
+                    }
+                    PathVerb::Close => h.write_u8(5),
+                }
+            }
+            match fill {
+                Some(color) => {
+                    h.write_u8(1);
+                    hash_color(h, *color);
+                }
+                None => h.write_u8(0),
+            }
+            match stroke {
+                Some(style) => {
+                    h.write_u8(1);
+                    h.write_f32(style.width);
+                    h.write_u8(style.cap as u8);
+                    h.write_u8(style.join as u8);
+                    match &style.dash {
+                        Some(dash) => {
+                            h.write_u8(1);
+                            h.write_u64(dash.len() as u64);
+                            for &seg in dash.iter() {
+                                h.write_f32(seg);
+                            }
+                        }
+                        None => h.write_u8(0),
+                    }
+                    hash_color(h, style.color);
+                }
+                None => h.write_u8(0),
+            }
+        }
+        Command::Image {
+            rect,
+            image,
+            filter,
+        } => {
+            h.write_u8(16);
+            hash_rect(h, *rect);
+            h.write_u32(image.width());
+            h.write_u32(image.height());
+            h.write_bytes(image.rgba_premul());
+            h.write_u8(*filter as u8);
+        }
+        Command::PushRoundedClip { rect, radius } => {
+            h.write_u8(17);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+        }
+        Command::PushLayer {
+            bounds,
+            opacity,
+            backdrop,
+        } => {
+            h.write_u8(18);
+            hash_rect(h, *bounds);
+            h.write_f32(*opacity);
+            match backdrop {
+                Some(Backdrop::Blur { radius }) => {
+                    h.write_u8(1);
+                    h.write_f32(*radius);
+                }
+                None => h.write_u8(0),
+            }
+        }
+        Command::PopLayer => {
+            h.write_u8(19);
+        }
     }
 }

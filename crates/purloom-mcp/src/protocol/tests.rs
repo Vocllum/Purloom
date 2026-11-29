@@ -1,39 +1,36 @@
-use std::fs;
-use std::io::{BufReader, BufWriter};
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
-
-use crate::fixtures::{support::Directory, verify_sha256};
-use crate::{session, sha256};
-
 use super::*;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pressure;
 
-static INPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
-static PREVIEW_READS: AtomicUsize = AtomicUsize::new(0);
-
-fn guarded_services() -> Services {
-    let mut services = session::headless();
-    assert!(services.playback.is_none());
-    services.input = Some(Box::new(|| {
-        INPUT_CALLS.fetch_add(1, Ordering::Relaxed);
-        Err("unexpected input factory call".into())
-    }));
-    services.preview = Some(Box::new(|_| {
-        PREVIEW_READS.fetch_add(1, Ordering::Relaxed);
-        Err("unexpected preview media read".into())
-    }));
-    services
-}
-
 #[cfg(unix)]
 mod live {
+    use std::fs;
+    use std::io::{BufReader, BufWriter};
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
-    use super::*;
+    use crate::fixtures::{support::Directory, verify_sha256};
+    use crate::{session, sha256};
+
+    static INPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PREVIEW_READS: AtomicUsize = AtomicUsize::new(0);
+
+    fn guarded_services() -> Services {
+        let mut services = session::headless();
+        assert!(services.playback.is_none());
+        services.input = Some(Box::new(|| {
+            INPUT_CALLS.fetch_add(1, Ordering::Relaxed);
+            Err("unexpected input factory call".into())
+        }));
+        services.preview = Some(Box::new(|_| {
+            PREVIEW_READS.fetch_add(1, Ordering::Relaxed);
+            Err("unexpected preview media read".into())
+        }));
+        services
+    }
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -267,5 +264,188 @@ mod live {
         client.eof();
         release.send(()).unwrap();
         assert!(stopped.recv_timeout(WAIT).unwrap());
+    }
+
+    #[test]
+    fn cleanroom_verify_runs_without_session_and_supports_cancel_and_timeout() {
+        for code in ["CANCELLED", "TIMEOUT"] {
+            let (started, entered) = mpsc::channel();
+            let (finished, stopped) = mpsc::channel();
+            let runner = Arc::new(move |_: Job, cancel: &AtomicBool| {
+                let (release, wait) = mpsc::channel();
+                started.send(release).unwrap();
+                wait.recv_timeout(WAIT * 3).unwrap();
+                finished.send(cancel.load(Ordering::Acquire)).unwrap();
+                Ok(Artifact {
+                    bytes: Vec::new(),
+                    fields: json!({"status": "clean"}),
+                    fault: None,
+                })
+            });
+            let (client_sock, server_sock) = UnixStream::pair().unwrap();
+            client_sock.set_read_timeout(Some(WAIT)).unwrap();
+            let server_reader = server_sock.try_clone().unwrap();
+            let (finished_srv, done) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = finished_srv.send(serve_with(
+                    server_reader,
+                    server_sock,
+                    Roots::default(),
+                    session::headless,
+                    runner,
+                ));
+            });
+            let mut client = Client {
+                input: BufReader::new(client_sock.try_clone().unwrap()),
+                output: BufWriter::new(client_sock),
+                done,
+            };
+            client.request(
+                1,
+                "initialize",
+                json!({"protocolVersion": VERSION, "capabilities": {},
+                "clientInfo": {"name": "cleanroom-cancel", "version": "1"}}),
+            );
+            assert_eq!(client.receive(1)["result"]["protocolVersion"], VERSION);
+            client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+            let timeout = if code == "TIMEOUT" { 100 } else { 30_000 };
+            client.tool(
+                2,
+                "verify_cleanroom_manifest",
+                json!({"timeout_ms": timeout}),
+            );
+            let release = entered.recv_timeout(WAIT).unwrap();
+            if code == "CANCELLED" {
+                client.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}}));
+            }
+            client.error(2, code);
+            release.send(()).unwrap();
+            assert!(stopped.recv_timeout(WAIT).unwrap());
+            client.eof();
+        }
+    }
+}
+
+#[test]
+fn cross_platform_cleanroom_verify_supports_cancel_and_timeout_without_session() {
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
+    use std::time::Duration;
+
+    use crate::session;
+
+    struct ChanRead {
+        rx: Receiver<Vec<u8>>,
+        buf: Cursor<Vec<u8>>,
+    }
+
+    impl Read for ChanRead {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let n = self.buf.read(out)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                match self.rx.recv() {
+                    Ok(chunk) if !chunk.is_empty() => {
+                        self.buf = Cursor::new(chunk);
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return Ok(0),
+                }
+            }
+        }
+    }
+
+    struct ChanWrite(mpsc::Sender<Vec<u8>>);
+
+    impl Write for ChanWrite {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0
+                .send(data.to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
+    for code in ["CANCELLED", "TIMEOUT"] {
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let (started, entered) = mpsc::channel();
+        let (finished, stopped) = mpsc::channel();
+        let runner = Arc::new(move |_: Job, cancel: &AtomicBool| {
+            let (release, wait) = mpsc::channel();
+            started.send(release).unwrap();
+            wait.recv_timeout(WAIT * 3).unwrap();
+            finished.send(cancel.load(Ordering::Acquire)).unwrap();
+            Ok(Artifact {
+                bytes: Vec::new(),
+                fields: json!({"status": "clean"}),
+                fault: None,
+            })
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(serve_with(
+                ChanRead {
+                    rx: in_rx,
+                    buf: Cursor::new(Vec::new()),
+                },
+                ChanWrite(out_tx),
+                Roots::default(),
+                session::headless,
+                runner,
+            ));
+        });
+
+        let mut reader = BufReader::new(ChanRead {
+            rx: out_rx,
+            buf: Cursor::new(Vec::new()),
+        });
+        let send = |v: Value| {
+            let mut bytes = serde_json::to_vec(&v).unwrap();
+            bytes.push(b'\n');
+            in_tx.send(bytes).unwrap();
+        };
+        let mut recv_json = || {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+
+        send(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": VERSION, "capabilities": {}, "clientInfo": {"name": "win-test", "version": "1"}}
+        }));
+        assert_eq!(recv_json()["result"]["protocolVersion"], VERSION);
+        send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+
+        let timeout = if code == "TIMEOUT" { 100 } else { 30_000 };
+        send(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "verify_cleanroom_manifest", "arguments": {"timeout_ms": timeout}}
+        }));
+        let release = entered.recv_timeout(WAIT).unwrap();
+        if code == "CANCELLED" {
+            send(
+                json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}}),
+            );
+        }
+        let reply = recv_json();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["structuredContent"]["error"]["code"], code);
+        release.send(()).unwrap();
+        assert!(stopped.recv_timeout(WAIT).unwrap());
+        drop(in_tx);
+        done_rx.recv_timeout(WAIT).unwrap().unwrap();
     }
 }

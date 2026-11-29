@@ -5,11 +5,13 @@ use std::process::Command;
 
 use common::TestDirectory;
 use purloom_core::{
-    Addr, Applied, Asset, AssetId, Binding, Clip, ClipId, Command as EditCommand, Dangling,
-    DanglingItem, Device, DeviceId, End, Exposed, IdMap, IdMode, IndexStats, LoopRange, Meter,
-    MeterMap, ModuleKind, NewNote, Note, NoteClip, NoteId, OpenedProject, Panel, PanelId, ParamKey,
-    PortDir, PortDomain, Preset, PresetId, Project, Suite, SuiteInit, SuitePort, SuiteRef, Target,
-    Tempo, TempoMap, Tick, Track, TrackId, TrackMix, Wire, WireId,
+    Addr, Applied, Asset, AssetId, Binding, Clip, ClipCopyMode, ClipId, ClipPool, ClipPoolId,
+    ClipPoolKind, Command as EditCommand, ContainerChild, ContainerClip, ContainerId, CueRouting,
+    Dangling, DanglingItem, Device, DeviceId, End, Exposed, IdMap, IdMode, IndexStats, LoopRange,
+    Meter, MeterMap, ModuleKind, NewNote, Note, NoteClip, NoteId, OpenedProject, Panel, PanelId,
+    ParamKey, PortDir, PortDomain, Preset, PresetId, Project, SendSpec, SendTap, ShareMode, Suite,
+    SuiteInit, SuitePort, SuiteRef, TakeLane, Target, Tempo, TempoMap, Tick, Track, TrackId,
+    TrackKind, TrackMix, Wire, WireId,
 };
 use purloom_core::{DanglingLane, Lane, LaneId, LanePoint, Shape};
 
@@ -80,6 +82,19 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         LanePoint,
         Shape,
         DanglingLane,
+        ClipPoolId,
+        ShareMode,
+        ClipCopyMode,
+        ClipPoolKind,
+        ClipPool,
+        ContainerId,
+        ContainerChild,
+        ContainerClip,
+        TakeLane,
+        TrackKind,
+        SendTap,
+        SendSpec,
+        CueRouting,
     );
 }
 

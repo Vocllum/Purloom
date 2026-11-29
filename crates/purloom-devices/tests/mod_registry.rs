@@ -97,9 +97,10 @@ fn every_description_is_the_contract_table() {
         ("b", Control, In, true),
         ("out", Control, Out, false),
     ];
-    let (op, mix) = (
+    let (op, mix, clamp_mode) = (
         ("op", 0.0, 5.0, 0.0, Curve::Stepped { levels: 6 }),
         ("mix", 0.0, 1.0, 0.5, Curve::Linear),
+        ("clamp_mode", 0.0, 2.0, 0.0, Curve::Stepped { levels: 3 }),
     );
     let params = [
         linear("a", 0.0),
@@ -108,6 +109,7 @@ fn every_description_is_the_contract_table() {
         linear("scale", 1.0),
         linear("offset", 0.0),
         mix,
+        clamp_mode,
     ];
     table("purloom.math", Either, &math, &params);
     let range = [("in", Control, In, false), ("out", Control, Out, false)];
@@ -154,6 +156,8 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
         "purloom.keyfilter",
         "purloom.sampler",
         "purloom.stereo-voice-sum",
+        "purloom.audio-math",
+        "purloom.feedback_delay",
     ];
     assert_eq!(registry.entries().len(), 2);
     for kind in legacy {

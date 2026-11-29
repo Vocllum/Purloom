@@ -1,0 +1,629 @@
+mod graph_common;
+
+use std::collections::BTreeMap;
+
+use graph_common::{flat, node, silence, wire, Host, RATE, ROOT};
+use purloom_audio_io::{AssetStore, DEFAULT_BUDGET_BYTES};
+use purloom_core::{
+    Command, DeviceId, History, ModuleKind, Project, SendSpec, SendTap, TrackId, TrackKind,
+};
+use purloom_devices::{
+    Build, Caps, Curve, Dir, Domain, Io, ModuleDef, ModuleDescription, ModuleRegistry,
+    ModuleRuntime, ParameterDefinition, ParameterId, ParameterSet, ParameterSpec, PortDesc,
+    ScopeCap, Unit,
+};
+use purloom_engine::{
+    compile, compile_with_policy, render_offline, BypassPolicy, EngineConfig, FlatGraph, GraphDiag,
+    GraphPlan, MAX_PDC_FRAMES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
+};
+
+struct FixedLatencyDelay {
+    delay: usize,
+    pos: usize,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+}
+
+impl FixedLatencyDelay {
+    fn new(delay: usize) -> Self {
+        let len = delay.max(1);
+        Self {
+            delay,
+            pos: 0,
+            buf_l: vec![0.0; len],
+            buf_r: vec![0.0; len],
+        }
+    }
+}
+
+impl ModuleRuntime for FixedLatencyDelay {
+    fn process(&mut self, io: &mut Io<'_>) {
+        let frames = io.frames();
+        if self.delay == 0 {
+            for ch in 0..2 {
+                let input = io.audio_in(0, ch);
+                let out = io.audio_out(1, ch);
+                for (o, i) in out.iter_mut().zip(input.iter()) {
+                    *o = *i;
+                }
+            }
+            return;
+        }
+        let in_l = io.audio_in(0, 0);
+        let in_r = io.audio_in(0, 1);
+        let [out_l, out_r] = io.stereo_out(1);
+        for i in 0..frames {
+            let xl = in_l.get(i).copied().unwrap_or(0.0);
+            let xr = in_r.get(i).copied().unwrap_or(xl);
+            let dl = self.buf_l[self.pos];
+            let dr = self.buf_r[self.pos];
+            self.buf_l[self.pos] = xl;
+            self.buf_r[self.pos] = xr;
+            self.pos = (self.pos + 1) % self.delay;
+            if let Some(o) = out_l.get_mut(i) {
+                *o = dl;
+            }
+            if let Some(o) = out_r.get_mut(i) {
+                *o = dr;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pos = 0;
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.delay as u32
+    }
+}
+
+struct ImpulseGen {
+    sent: bool,
+    amp: f32,
+}
+
+impl ModuleRuntime for ImpulseGen {
+    fn process(&mut self, io: &mut Io<'_>) {
+        let [out_l, out_r] = io.stereo_out(0);
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        if !self.sent && !out_l.is_empty() {
+            out_l[0] = self.amp;
+            out_r[0] = self.amp;
+            self.sent = true;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sent = false;
+    }
+}
+
+struct InvertPass;
+
+impl ModuleRuntime for InvertPass {
+    fn process(&mut self, io: &mut Io<'_>) {
+        for ch in 0..2 {
+            let input = io.audio_in(0, ch);
+            for (o, x) in io.audio_out(1, ch).iter_mut().zip(input) {
+                *o = -*x;
+            }
+        }
+    }
+
+    fn reset(&mut self) {}
+}
+
+fn audio_port(id: &str, dir: Dir, channels: u8) -> PortDesc {
+    PortDesc {
+        id: ParameterId::new(id).unwrap(),
+        name: id.into(),
+        domain: Domain::Audio,
+        dir,
+        unit: Unit::Unitless,
+        channels,
+        fallback: false,
+    }
+}
+
+fn latency_def(
+    kind: &'static str,
+    latency_frames: u32,
+    build: fn(&Build<'_>) -> Box<dyn ModuleRuntime>,
+) -> ModuleDef {
+    let ports = vec![audio_port("in", Dir::In, 2), audio_port("out", Dir::Out, 2)];
+    let caps = Caps {
+        scope: ScopeCap::Global,
+        latency_frames,
+        cost: 1,
+        state_bytes: 1024,
+    };
+    let description =
+        ModuleDescription::new(kind, 1, ports, ParameterSet::new(vec![]).unwrap(), caps).unwrap();
+    ModuleDef { description, build }
+}
+
+fn pdc_registry() -> ModuleRegistry {
+    let mut reg = ModuleRegistry::builtin();
+    reg.register_module(latency_def("test.lat64", 64, |_| {
+        Box::new(FixedLatencyDelay::new(64))
+    }))
+    .unwrap();
+    reg.register_module(latency_def("test.lat128", 128, |_| {
+        Box::new(FixedLatencyDelay::new(128))
+    }))
+    .unwrap();
+    reg.register_module(latency_def("test.lat256", 256, |_| {
+        Box::new(FixedLatencyDelay::new(256))
+    }))
+    .unwrap();
+    reg.register_module(latency_def("test.lat4096", 4096, |_| {
+        Box::new(FixedLatencyDelay::new(4096))
+    }))
+    .unwrap();
+    reg.register_module(latency_def("test.lat_over", MAX_PDC_FRAMES + 1, |_| {
+        Box::new(FixedLatencyDelay::new(0))
+    }))
+    .unwrap();
+    reg.register_module(latency_def("test.invert", 0, |_| Box::new(InvertPass)))
+        .unwrap();
+    reg.register_module(ModuleDef {
+        description: ModuleDescription::new(
+            "test.impulse",
+            1,
+            vec![audio_port("out", Dir::Out, 2)],
+            ParameterSet::new(vec![ParameterDefinition::new(
+                ParameterId::new("amp").unwrap(),
+                "Amp",
+                Unit::Unitless,
+                ParameterSpec::new(-2.0, 2.0, 1.0, Curve::Linear, true).unwrap(),
+            )
+            .unwrap()])
+            .unwrap(),
+            Caps {
+                scope: ScopeCap::Global,
+                latency_frames: 0,
+                cost: 1,
+                state_bytes: 64,
+            },
+        )
+        .unwrap(),
+        build: |b| {
+            Box::new(ImpulseGen {
+                sent: false,
+                amp: b.values.first().copied().unwrap_or(1.0),
+            })
+        },
+    })
+    .unwrap();
+    reg
+}
+
+#[test]
+fn intra_graph_parallel_branch_pdc_cancels_dry_and_delayed_branches() {
+    let reg = pdc_registry();
+    // ROOT_AUDIO_IN -> lat128 -> ROOT_AUDIO_OUT
+    // ROOT_AUDIO_IN -> invert -> ROOT_AUDIO_OUT
+    let graph: FlatGraph = flat(
+        vec![node(1, "test.lat128"), node(2, "test.invert")],
+        vec![
+            wire(1, (ROOT, ROOT_AUDIO_IN), (Some(1), "in"), 1.0),
+            wire(2, (Some(1), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+            wire(3, (ROOT, ROOT_AUDIO_IN), (Some(2), "in"), 1.0),
+            wire(4, (Some(2), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+        ],
+    );
+    let built = GraphPlan::build(&graph, &reg, RATE);
+    assert!(built.diagnostics.is_empty(), "{:?}", built.diagnostics);
+    assert_eq!(built.plan.latency_samples(), 128);
+    assert_eq!(built.plan.summary().total_latency_frames, 128);
+
+    let mut input = vec![[0.0_f32; 2]; 512];
+    for (i, frame) in input.iter_mut().enumerate() {
+        let s = ((i as f32) * 0.13).sin();
+        *frame = [s, s * 0.5];
+    }
+    let out = Host::new(built.plan, RATE).render(&input, &[], &[64, 100, 348]);
+    for (i, frame) in out.iter().enumerate().skip(128) {
+        assert!(
+            frame[0].abs() < 1e-6 && frame[1].abs() < 1e-6,
+            "frame {i} did not cancel: {frame:?}"
+        );
+    }
+}
+
+#[test]
+fn intra_graph_fan_in_two_roots_aligns_without_double_compensation() {
+    let reg = pdc_registry();
+    // Root 1 (id 1): impulse(1.0) -> lat64 -> ROOT_AUDIO_OUT AND impulse(1.0) -> invert -> ROOT_AUDIO_OUT (cancels!)
+    // Root 2 (id 4): impulse(0.5) -> ROOT_AUDIO_OUT (aligned by +64 frames, outputting 0.5 at frame 64)
+    let mut gen2 = node(4, "test.impulse");
+    gen2.params.push(("amp".to_owned(), 0.625)); // normalized 0.625 in [-2, 2] => +0.5
+    let graph = flat(
+        vec![
+            node(1, "test.impulse"),
+            node(2, "test.lat64"),
+            node(3, "test.invert"),
+            gen2,
+        ],
+        vec![
+            wire(1, (Some(1), "out"), (Some(2), "in"), 1.0),
+            wire(2, (Some(2), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+            wire(3, (Some(1), "out"), (Some(3), "in"), 1.0),
+            wire(4, (Some(3), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+            wire(5, (Some(4), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+        ],
+    );
+    let built = GraphPlan::build(&graph, &reg, RATE);
+    assert!(built.diagnostics.is_empty(), "{:?}", built.diagnostics);
+    assert_eq!(built.plan.latency_samples(), 64);
+
+    let out = Host::new(built.plan, RATE).render(&silence(160), &[], &[160]);
+    for (i, frame) in out.iter().enumerate() {
+        if i == 64 {
+            assert!(
+                (frame[0] - 0.5).abs() < 1e-6,
+                "expected 0.5 at aligned frame 64, got {frame:?}"
+            );
+        } else {
+            assert!(
+                frame[0].abs() < 1e-6,
+                "unexpected energy at frame {i}: {frame:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disconnected_orphan_and_unrouted_return_do_not_inflate_pdc() {
+    let reg = pdc_registry();
+    // 1. Disconnected high-latency node in GraphPlan
+    let graph = flat(
+        vec![node(1, "test.lat4096"), node(2, "test.invert")],
+        vec![
+            wire(1, (ROOT, ROOT_AUDIO_IN), (Some(2), "in"), 1.0),
+            wire(2, (Some(2), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+        ],
+    );
+    let built = GraphPlan::build(&graph, &reg, RATE);
+    assert_eq!(built.plan.latency_samples(), 0);
+    assert_eq!(built.plan.summary().total_latency_frames, 0);
+
+    // 2. Unrouted Return track with L=4096 device in Project
+    let mut project = Project::new();
+    let mut history = History::new();
+    let _t1 = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Track 1".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let ret = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: ret,
+                position: 0,
+                kind: ModuleKind::new("test.lat4096").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let compiled = compile(&project, &store, &reg, RATE).unwrap();
+    assert_eq!(compiled.summary().total_latency_frames, 0);
+    assert_eq!(compiled.plan.delay_plan().total_latency_frames, 0);
+}
+
+#[test]
+fn mixer_group_send_return_pdc_aligns_all_paths_to_q_max() {
+    let reg = pdc_registry();
+    let mut project = Project::new();
+    let mut history = History::new();
+
+    let master = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Master".to_owned(),
+                    kind: TrackKind::Master,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let group = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Group".to_owned(),
+                    kind: TrackKind::Group,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let ret = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let track_a = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Track A".to_owned(),
+                    kind: TrackKind::AudioOrInstrument,
+                    parent_group: Some(group),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let track_b = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Track B".to_owned(),
+                    kind: TrackKind::AudioOrInstrument,
+                    parent_group: Some(group),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+
+    // Group L=64, Return L=256, Track B L=128, Track A L=0 + PostFader send to Return
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: group,
+                position: 0,
+                kind: ModuleKind::new("test.lat64").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: ret,
+                position: 0,
+                kind: ModuleKind::new("test.lat256").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: track_b,
+                position: 0,
+                kind: ModuleKind::new("test.lat128").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: track_a,
+                position: 0,
+                kind: ModuleKind::new("test.impulse").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: track_b,
+                position: 0,
+                kind: ModuleKind::new("test.impulse").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetTrackSends {
+                id: track_a,
+                sends: vec![SendSpec {
+                    target: ret,
+                    gain: 0.5,
+                    tap: SendTap::PostFader,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let _ = master;
+
+    let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let compiled = compile(&project, &store, &reg, RATE).unwrap();
+    assert_eq!(compiled.summary().total_latency_frames, 256);
+    assert_eq!(compiled.plan.delay_plan().total_latency_frames, 256);
+
+    let a_delay = &compiled.plan.delay_plan().buses[&track_a.0];
+    let b_delay = &compiled.plan.delay_plan().buses[&track_b.0];
+    assert_eq!(a_delay.root_delay_frames, 0);
+    assert_eq!(a_delay.edge_delay_frames, 192);
+    assert_eq!(b_delay.root_delay_frames, 0);
+    assert_eq!(b_delay.edge_delay_frames, 64);
+
+    let out = render_offline(EngineConfig::new(RATE), compiled.plan, 512).unwrap();
+    for frame in 0..512 {
+        let sample = out[frame * 2];
+        if frame == 256 {
+            // Track A direct (1.0) + Track A send (0.5) + Track B (1.0) = 2.5
+            assert!(
+                (sample - 2.5).abs() < 1e-5,
+                "expected 2.5 aligned at frame 256, got {sample}"
+            );
+        } else {
+            assert!(
+                sample.abs() < 1e-6,
+                "unexpected arrival at frame {frame}: {sample}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bypass_policy_preserving_vs_zero_latency() {
+    let reg = pdc_registry();
+    let mut project = Project::new();
+    let mut history = History::new();
+    let track = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Bypass".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let dev = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddDevice {
+                    track,
+                    position: 0,
+                    kind: ModuleKind::new("test.lat128").unwrap(),
+                    module_version: 1,
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track,
+                position: 0,
+                kind: ModuleKind::new("test.impulse").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetDeviceEnabled {
+                id: dev,
+                enabled: false,
+            },
+        )
+        .unwrap();
+
+    let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let preserving = compile_with_policy(
+        &project,
+        &store,
+        &reg,
+        RATE,
+        BypassPolicy::LatencyPreservingBypass,
+    )
+    .unwrap();
+    assert!(
+        preserving.diagnostics.is_empty(),
+        "{:?}",
+        preserving.diagnostics
+    );
+    assert_eq!(preserving.summary().total_latency_frames, 128);
+    let out_p = render_offline(EngineConfig::new(RATE), preserving.plan, 256).unwrap();
+    assert!((out_p[128 * 2] - 1.0).abs() < 1e-6);
+    assert!(out_p[0].abs() < 1e-6);
+
+    let zero_lat = compile_with_policy(
+        &project,
+        &store,
+        &reg,
+        RATE,
+        BypassPolicy::ZeroLatencyBypass,
+    )
+    .unwrap();
+    assert_eq!(zero_lat.summary().total_latency_frames, 0);
+    let out_z = render_offline(EngineConfig::new(RATE), zero_lat.plan, 256).unwrap();
+    assert!((out_z[0] - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn pdc_exceeding_max_frames_emits_too_large_latency() {
+    let reg = pdc_registry();
+    let graph = flat(
+        vec![node(1, "test.lat_over")],
+        vec![
+            wire(1, (ROOT, ROOT_AUDIO_IN), (Some(1), "in"), 1.0),
+            wire(2, (Some(1), "out"), (ROOT, ROOT_AUDIO_OUT), 1.0),
+        ],
+    );
+    let built = GraphPlan::build(&graph, &reg, RATE);
+    assert!(
+        built.diagnostics.contains(&GraphDiag::TooLarge("latency")),
+        "expected TooLarge(\"latency\"), got {:?}",
+        built.diagnostics
+    );
+}

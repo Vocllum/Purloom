@@ -1,10 +1,7 @@
 use purloom_gfx::Rect;
 
 use crate::layout::{column, inset, split_left, split_right, split_top, Size};
-use crate::theme::{
-    CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13};
 use crate::{Align, ButtonKind, Material, Ui, WidgetId};
 
 pub(super) const SEARCH_PLACEHOLDER: &str = "Search, or ask Assistant…";
@@ -71,35 +68,37 @@ impl AskView<'_> {
 
 impl Ui {
     pub(super) fn ask_question(&mut self, rect: Rect, question: &str) {
+        let p = self.theme().palette;
         let rect = inset(rect, SPACE_3, SPACE_1);
         self.panel(rect, Material::Recessed);
         let style = TEXT_11;
         let inner = inset(rect, SPACE_2, 0.0);
         let visible = split_top(inner, 3.0 * style.line_height).0;
-        self.paragraph(visible, question, style, TEXT_PRIMARY);
+        self.paragraph(visible, question, style, p.text_primary);
     }
 
     pub(super) fn ask_panel(&mut self, id: WidgetId, rect: Rect, view: AskView<'_>) {
+        let p = self.theme().palette;
         let mut heights = BODY_ROWS;
         heights[2] += view.sample_note_height();
         let rows = column(inset(rect, SPACE_3, 0.0), &heights.map(Size::Fixed), 0.0);
 
         let scope = self.ask_value(rows[0], "Scope");
-        self.label(scope, view.scope, TEXT_12, TEXT_PRIMARY, Align::Start);
+        self.label(scope, view.scope, TEXT_12, p.text_primary, Align::Start);
 
         let sends = self.ask_value(rows[1], "Sends");
-        self.paragraph(sends, view.sends, TEXT_12, TEXT_PRIMARY);
+        self.paragraph(sends, view.sends, TEXT_12, p.text_primary);
 
         let (blocked, extra) = split_top(rows[2], BODY_ROWS[2]);
         let never = self.ask_value(blocked, "Never sends");
-        self.paragraph(never, NEVER_SENDS, TEXT_12, TEXT_PRIMARY);
+        self.paragraph(never, NEVER_SENDS, TEXT_12, p.text_primary);
         if view.browser() {
             let (_, note) = split_left(extra, LABEL_WIDTH);
             self.label(
                 note,
                 "Your own samples are never sent.",
                 TEXT_11,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Start,
             );
         }
@@ -110,7 +109,7 @@ impl Ui {
             status,
             "Not configured",
             TEXT_12,
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         self.action_button(
@@ -126,7 +125,7 @@ impl Ui {
             reason,
             view.unavailable.reason(view.browser()),
             TEXT_12,
-            TEXT_MUTED,
+            p.text_muted,
             Align::Start,
         );
 
@@ -143,21 +142,22 @@ impl Ui {
                 split_left(next, SPACE_2).1,
                 "Choose a service to send.",
                 TEXT_11,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Start,
             );
         }
-        self.label(rows[6], PRIVACY, TEXT_12, TEXT_SECONDARY, Align::Start);
+        self.label(rows[6], PRIVACY, TEXT_12, p.text_secondary, Align::Start);
     }
 
     fn ask_value(&mut self, row: Rect, label: &str) -> Rect {
+        let p = self.theme().palette;
         let (heading, value) = split_left(row, LABEL_WIDTH);
         let heading = split_top(heading, TEXT_13.line_height).0;
         self.label(
             heading,
             label,
             TEXT_12.medium(),
-            TEXT_SECONDARY,
+            p.text_secondary,
             Align::Start,
         );
         value

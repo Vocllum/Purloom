@@ -1,4 +1,6 @@
 mod adsr;
+mod audio_math;
+mod feedback_delay;
 mod lowpass;
 mod math;
 mod note;
@@ -29,6 +31,8 @@ pub(crate) fn defs() -> Vec<ModuleDef> {
         vca::def,
         adsr::def,
         math::def,
+        audio_math::def,
+        feedback_delay::def,
         range::def,
         voice_sum::def,
         voice_sum::stereo_def,

@@ -237,7 +237,7 @@ fn load_rejects_wrong_format() {
 
 #[test]
 fn load_rejects_a_file_that_needs_a_newer_reader() {
-    for (version, min_reader) in [(8, 8), (9, 8), (2, 9), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(10, 10), (11, 10), (2, 11), (u64::MAX, u64::MAX)] {
         let mut value = basic_json();
         value["version"] = json!(version);
         value["min_reader"] = json!(min_reader);
@@ -653,4 +653,46 @@ fn save_atomic_does_not_follow_a_preexisting_fixed_temp_symlink() {
         directory_entries(directory.path()),
         ["basic.purloom", "basic.purloom.tmp", "sentinel"].map(std::ffi::OsString::from)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn save_atomic_does_not_follow_a_preexisting_lock_symlink() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("basic.purloom");
+    let sentinel = directory.path().join("sentinel");
+    fs::write(&sentinel, b"untouched").unwrap();
+    let lock = suffixed(&path, ".lock");
+    std::os::unix::fs::symlink(&sentinel, &lock).unwrap();
+
+    let err = save_atomic(&basic_project(), &path).unwrap_err();
+    assert!(
+        matches!(err, Error::Io(_)),
+        "expected Io error, got {err:?}"
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert!(fs::symlink_metadata(&lock).unwrap().is_symlink());
+}
+
+#[test]
+fn concurrent_save_atomic_calls_leave_valid_project_and_no_lock() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("concurrent.purloom");
+    save_atomic(&basic_project(), &path).unwrap();
+
+    std::thread::scope(|scope| {
+        for index in 0..8 {
+            let path = path.clone();
+            scope.spawn(move || {
+                let mut project = basic_project();
+                project.add_track(format!("Worker {index}")).unwrap();
+                save_atomic(&project, &path).unwrap();
+            });
+        }
+    });
+
+    assert!(!suffixed(&path, ".lock").exists());
+    let opened = open_project(&path).unwrap();
+    assert_eq!(opened.project.tracks().len(), 2);
 }

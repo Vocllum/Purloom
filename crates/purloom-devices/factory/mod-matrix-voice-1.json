@@ -1,0 +1,41 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.mod-matrix-voice","suite_version":1,"name":"Mod Matrix Voice",
+"suite":{
+"name":"Mod Matrix Voice",
+"nodes":[
+{"id":1,"kind":"purloom.note","module_version":1,"enabled":true,"params":{"voices":0.1111111119389534},"def":1},
+{"id":2,"kind":"purloom.osc","module_version":1,"enabled":true,"params":{"wave":0.3333333432674408},"def":2},
+{"id":3,"kind":"purloom.lowpass","module_version":1,"enabled":true,"params":{"cutoff":0.5663233399391174,"q":0.32644113380468137},"def":3},
+{"id":4,"kind":"purloom.adsr","module_version":1,"enabled":true,"params":{"attack":0.17474250495433807,"decay":0.5,"sustain":0.7,"release":0.5752574801445007},"def":4},
+{"id":5,"kind":"purloom.vca","module_version":1,"enabled":true,"params":{},"def":5},
+{"id":6,"kind":"purloom.lfo","module_version":1,"enabled":true,"params":{"rate":0.6220731735229492},"def":6},
+{"id":7,"kind":"purloom.step","module_version":1,"enabled":true,"params":{"length":0.1111111119389534,"step1":0.25,"step2":0.75,"step3":0.5,"step4":1.0},"def":7},
+{"id":8,"kind":"purloom.math","module_version":1,"enabled":true,"params":{"op":0.0,"scale":0.515625,"clamp_mode":0.0},"def":8},
+{"id":9,"kind":"purloom.voice-sum","module_version":1,"enabled":true,"params":{},"def":9}
+],
+"wires":[
+{"id":10,"from":{"key":"notes"},"to":{"node":1,"key":"events"},"amount":1.0},
+{"id":11,"from":{"node":1,"key":"pitch"},"to":{"node":2,"key":"pitch"},"amount":1.0},
+{"id":12,"from":{"node":1,"key":"gate"},"to":{"node":4,"key":"gate"},"amount":1.0},
+{"id":13,"from":{"node":2,"key":"out"},"to":{"node":3,"key":"in"},"amount":1.0},
+{"id":14,"from":{"node":3,"key":"out"},"to":{"node":5,"key":"in"},"amount":1.0},
+{"id":15,"from":{"node":4,"key":"env"},"to":{"node":5,"key":"gain"},"amount":1.0},
+{"id":16,"from":{"node":6,"key":"out"},"to":{"node":8,"key":"a"},"amount":1.0},
+{"id":17,"from":{"node":7,"key":"out"},"to":{"node":8,"key":"b"},"amount":1.0},
+{"id":18,"from":{"node":8,"key":"out"},"to":{"node":3,"key":"cutoff"},"amount":0.35},
+{"id":19,"from":{"node":5,"key":"out"},"to":{"node":9,"key":"in"},"amount":1.0},
+{"id":20,"from":{"node":9,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"cutoff","name":"Cutoff","node":3,"target":"cutoff"},
+{"key":"resonance","name":"Resonance","node":3,"target":"q"},
+{"key":"mod_depth","name":"Mod Depth","node":8,"target":"scale"}
+],
+"panels":[{"id":21,"name":"Mod Matrix","schema":1,"bindings":[{"control":"cutoff","exposed":"cutoff"},{"control":"resonance","exposed":"resonance"},{"control":"mod_depth","exposed":"mod_depth"}],"blob":{"layout":"row"}}],
+"presets":[{"id":22,"name":"Init","values":{"cutoff":0.5663233399391174,"resonance":0.32644113380468137,"mod_depth":0.515625}}],
+"origin":{"kind":"purloom.mod-matrix-voice","version":1}
+},
+"renames":[]
+}

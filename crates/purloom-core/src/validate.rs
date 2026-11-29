@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 
+use crate::clip_pool::{validate_clip_pools, validate_containers, validate_take_lanes};
 use crate::index::Placed;
 use crate::lanes::{check_project_lane_counts, validate_lanes};
 use crate::model::{
-    check_unique_paths, validate_asset, validate_loop_range, validate_preferred_rate,
-    validate_track_contents, within_cap, RateViews,
+    check_unique_paths, validate_asset, validate_cue_routing_fields, validate_loop_range,
+    validate_preferred_rate, validate_track_contents, validate_tracks_routing_slice, within_cap,
+    RateViews,
 };
 use crate::notes::{check_project_note_counts, validate_note_clips};
 use crate::suite_index::{device_entries, nested_count, Place};
@@ -77,6 +79,9 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
             std::iter::once(clip.id.0).chain(clip.notes.iter().map(|note| note.id.0))
         }))
         .chain(project.lanes.values().map(|lane| lane.id.0))
+        .chain(project.clip_pools.keys().map(|id| id.0))
+        .chain(project.containers.keys().map(|id| id.0))
+        .chain(project.take_lanes.keys().map(|id| id.0))
         .chain(
             project
                 .launcher_slots()
@@ -118,7 +123,25 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
     for (&slot, clip) in project.launcher_slots() {
         project.validate_launcher_clip(slot, clip)?;
     }
-    validate_lanes(project)
+    validate_lanes(project)?;
+    validate_tracks_routing_slice(&project.tracks)?;
+    let normalized_cue = validate_cue_routing_fields(&project.cue_routing)?;
+    if normalized_cue.gain.to_bits() != project.cue_routing.gain.to_bits() {
+        return Err(Error::InvariantViolation(InvariantViolation::CueRouting));
+    }
+    if let Some(bus) = project.cue_routing.output_bus {
+        if !project.index.contains_key(&bus) {
+            return Err(Error::MissingTrack(bus));
+        }
+    }
+    for &cued in &project.cue_routing.cued_tracks {
+        if !project.index.contains_key(&cued) {
+            return Err(Error::MissingTrack(cued));
+        }
+    }
+    validate_clip_pools(project)?;
+    validate_containers(project)?;
+    validate_take_lanes(project)
 }
 
 /// Checks every invariant a loaded project meets, then that the clip indexes and asset counts match the clips.
@@ -271,7 +294,7 @@ mod tests {
             ("clip offset", |p| first_clip(p).source_offset = -1, "InvariantViolation(SourceOffset)"),
             ("clip range", |p| first_clip(p).source_frames = 2_000, "InvariantViolation(SourceRange)"),
             ("clip end", |p| first_clip(p).start = Tick(MAX_TIME), "InvariantViolation(ClipEnd)"),
-            ("track cap", |p| (0..MAX_TRACKS as u64).for_each(|i| p.tracks.push(Track { id: TrackId(3_000 + i), name: "t".into(), mix: TrackMix::default(), devices: Vec::new() })), "InvariantViolation(TrackCount)"),
+            ("track cap", |p| (0..MAX_TRACKS as u64).for_each(|i| p.tracks.push(Track { id: TrackId(3_000 + i), name: "t".into(), mix: TrackMix::default(), devices: Vec::new(), kind: crate::TrackKind::AudioOrInstrument, parent_group: None, sends: Vec::new() })), "InvariantViolation(TrackCount)"),
             ("asset cap", |p| (0..MAX_ASSETS as u64).for_each(|i| add_asset(p, 10_000 + i, &format!("a/{i}.wav"), 48_000)), "InvariantViolation(AssetCount)"),
             ("note clip id", |p| first_note_clip(p).id = ClipId(p.tracks[0].id.0), "DuplicateId"),
             ("note id", |p| first_note_clip(p).notes[0].id = NoteId(p.tracks[0].id.0), "DuplicateId"),

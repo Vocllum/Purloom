@@ -1,6 +1,7 @@
 mod asset_path;
 mod budget;
 mod changes;
+mod clip_pool;
 mod command;
 mod diagnostics;
 mod dto;
@@ -38,6 +39,10 @@ mod validate;
 
 pub use asset_path::{is_forbidden_character, is_reserved_device_name, path_key};
 pub use changes::ChangeSet;
+pub use clip_pool::{
+    ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ContainerChild, ContainerClip, ContainerId,
+    ShareMode, TakeLane,
+};
 pub use command::{Applied, Command};
 #[doc(hidden)]
 pub use diagnostics::IndexStats;
@@ -48,18 +53,20 @@ pub use lanes::{DanglingLane, Lane, LanePoint, Shape};
 pub use launcher::{LauncherClip, LauncherSlot, MAX_LAUNCHER_SLOTS};
 pub use limits::{
     DEFAULT_HISTORY_BYTES, DEFAULT_HISTORY_ENTRIES, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS,
-    MAX_CLIPS, MAX_COMPONENT_BYTES, MAX_DEVICES_PER_TRACK, MAX_GAIN, MAX_LANES,
-    MAX_LEAF_NODES_PER_DEVICE, MAX_NAME_BYTES, MAX_NESTING, MAX_NODES_PER_PROJECT,
-    MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY, MAX_NOTE_VELOCITY,
-    MAX_PANEL_BINDINGS, MAX_PANEL_BLOB_BYTES, MAX_PANEL_BLOB_DEPTH, MAX_PARAMS_PER_DEVICE,
-    MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES, MAX_SAMPLE_RATE,
-    MAX_SUITE_EXPOSED, MAX_SUITE_FILE_BYTES, MAX_SUITE_NODES, MAX_SUITE_PANELS, MAX_SUITE_PORTS,
-    MAX_SUITE_PRESETS, MAX_SUITE_RENAMES, MAX_SUITE_WIRES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS,
-    MAX_TREE_ESTIMATE_BYTES, MIN_SAMPLE_RATE,
+    MAX_CLIPS, MAX_CLIP_POOLS, MAX_COMPONENT_BYTES, MAX_COMP_REGIONS, MAX_CONTAINERS,
+    MAX_CONTAINER_CHILDREN, MAX_CONTAINER_NESTING, MAX_DEVICES_PER_TRACK, MAX_GAIN,
+    MAX_GROUP_DEPTH, MAX_LANES, MAX_LEAF_NODES_PER_DEVICE, MAX_NAME_BYTES, MAX_NESTING,
+    MAX_NODES_PER_PROJECT, MAX_NOTES_PER_CLIP, MAX_NOTES_PER_PROJECT, MAX_NOTE_CLIPS, MAX_NOTE_KEY,
+    MAX_NOTE_VELOCITY, MAX_PANEL_BINDINGS, MAX_PANEL_BLOB_BYTES, MAX_PANEL_BLOB_DEPTH,
+    MAX_PARAMS_PER_DEVICE, MAX_POINTS_PER_LANE, MAX_POINTS_PER_PROJECT, MAX_PROJECT_FILE_BYTES,
+    MAX_SAMPLE_RATE, MAX_SENDS_PER_TRACK, MAX_SUITE_EXPOSED, MAX_SUITE_FILE_BYTES, MAX_SUITE_NODES,
+    MAX_SUITE_PANELS, MAX_SUITE_PORTS, MAX_SUITE_PRESETS, MAX_SUITE_RENAMES, MAX_SUITE_WIRES,
+    MAX_TAKE_LANES, MAX_TEMPO_CHANGES, MAX_TIME, MAX_TRACKS, MAX_TREE_ESTIMATE_BYTES,
+    MIN_SAMPLE_RATE,
 };
 pub use model::{
-    Asset, AssetId, Clip, ClipId, Device, DeviceId, EdgeFadeMode, EdgeFades, LoopRange, Project,
-    Track, TrackId, TrackMix, DEFAULT_PREFERRED_SAMPLE_RATE,
+    Asset, AssetId, Clip, ClipId, CueRouting, Device, DeviceId, EdgeFadeMode, EdgeFades, LoopRange,
+    Project, SendSpec, SendTap, Track, TrackId, TrackKind, TrackMix, DEFAULT_PREFERRED_SAMPLE_RATE,
 };
 pub use names::{validate_track_name, ModuleKind, ParamKey};
 pub use notes::{NewNote, Note, NoteClip};

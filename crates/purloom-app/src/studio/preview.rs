@@ -64,7 +64,7 @@ impl PreviewVolume {
         }
     }
 
-    fn gain(self) -> f32 {
+    pub(super) fn gain(self) -> f32 {
         if self.muted || self.db == f32::NEG_INFINITY {
             0.0
         } else {
@@ -651,8 +651,9 @@ impl Studio {
     }
 
     pub(super) fn publish_preview_gain(&mut self) {
+        let gain = self.effective_preview_gain();
         if let Some(port) = self.audio.port() {
-            port.set_preview_gain(self.preview.volume.gain());
+            port.set_preview_gain(gain);
         }
     }
 

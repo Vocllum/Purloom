@@ -6,19 +6,26 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{
-    check_wire, Build, Conversion, Dir, Domain, Event, EventBuf, ModuleDef, ModuleRegistry,
-    ModuleRuntime, Normalized, Param, ParameterId, PortDesc, ScopeCap, Slope, Unit, WireError,
-    MAX_MODULE_PORTS,
+    check_port_wire, check_wire, Build, Conversion, Dir, Domain, Event, EventBuf, FeedbackDomain,
+    FeedbackPair, ModuleDef, ModuleDescriptor, ModuleOrigin, ModuleRegistry, ModuleRuntime,
+    Normalized, Param, ParameterId, PortDesc, PortSchema, ScopeCap, SignalConversion, Slope, Unit,
+    WireError, MAX_MODULE_PORTS,
 };
 
 use super::flat::{FlatEnd, FlatGraph, FlatWire, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES};
 use super::params::{LiveHandle, ParamBank, ParamMap, Slot};
-use super::regions::{infer, open_regions, Layout, Site, Wiring};
+use super::regions::{infer, open_regions, Layout, RouteAlloc, Site, Wiring};
+use super::scc::{analyze_cycles, CycleAnalysis};
 use super::voices::{AllocLink, Region, VoiceAt};
 use super::{
     EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
     MAX_PLAN_WIRES,
 };
+use crate::pdc::{
+    solve_dag_pdc, BypassPolicy, DagPdcEdge, GraphCompileSummary, NodeCompileSummary,
+    MAX_PDC_FRAMES,
+};
+use crate::pdc_delay::PdcDelay;
 
 pub(super) const PERIOD: usize = CONTROL_FRAMES as usize;
 const ROOT_ID: u64 = u64::MAX;
@@ -75,6 +82,116 @@ pub(super) struct Route {
     pub conv: Conversion,
     pub amount: f32,
     pub cross: bool,
+    pub audio_rate_mod: bool,
+    pub temporal_block: Option<u32>,
+    pub temporal_sample: Option<u32>,
+    pub pdc_delay: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TemporalTarget {
+    Block(u32),
+    Sample(u32),
+}
+
+pub(super) struct TemporalBlockBuf {
+    pub src_node: u32,
+    pub src_port: u16,
+    pub src_id: u64,
+    pub dst_id: u64,
+    pub is_control: bool,
+    pub read_audio: [[f32; PERIOD]; 2],
+    pub write_audio: [[f32; PERIOD]; 2],
+    pub read_control: f32,
+    pub write_control: f32,
+}
+
+impl TemporalBlockBuf {
+    pub(super) fn new(
+        src_node: u32,
+        src_port: u16,
+        src_id: u64,
+        dst_id: u64,
+        is_control: bool,
+    ) -> Self {
+        Self {
+            src_node,
+            src_port,
+            src_id,
+            dst_id,
+            is_control,
+            read_audio: [[0.0; PERIOD]; 2],
+            write_audio: [[0.0; PERIOD]; 2],
+            read_control: 0.0,
+            write_control: 0.0,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.read_audio = [[0.0; PERIOD]; 2];
+        self.write_audio = [[0.0; PERIOD]; 2];
+        self.read_control = 0.0;
+        self.write_control = 0.0;
+    }
+
+    pub(super) fn adopt(&mut self, previous: &mut Self) -> bool {
+        if self.src_id != previous.src_id
+            || self.dst_id != previous.dst_id
+            || self.src_port != previous.src_port
+        {
+            return false;
+        }
+        self.read_audio = previous.read_audio;
+        self.write_audio = previous.write_audio;
+        self.read_control = previous.read_control;
+        self.write_control = previous.write_control;
+        true
+    }
+}
+
+pub(super) struct TemporalSampleBuf {
+    pub src_node: u32,
+    pub src_port: u16,
+    pub src_id: u64,
+    pub dst_id: u64,
+    pub prev_audio: [f32; 2],
+    pub prev_control: f32,
+}
+
+impl TemporalSampleBuf {
+    pub(super) fn new(src_node: u32, src_port: u16, src_id: u64, dst_id: u64) -> Self {
+        Self {
+            src_node,
+            src_port,
+            src_id,
+            dst_id,
+            prev_audio: [0.0; 2],
+            prev_control: 0.0,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.prev_audio = [0.0; 2];
+        self.prev_control = 0.0;
+    }
+
+    pub(super) fn adopt(&mut self, previous: &mut Self) -> bool {
+        if self.src_id != previous.src_id
+            || self.dst_id != previous.dst_id
+            || self.src_port != previous.src_port
+        {
+            return false;
+        }
+        self.prev_audio = previous.prev_audio;
+        self.prev_control = previous.prev_control;
+        true
+    }
+}
+
+pub(super) enum ExecUnit {
+    Block { node: usize },
+    SampleNode { node: usize },
+    SampleScc { nodes: Box<[usize]> },
 }
 
 pub(super) struct Link {
@@ -113,17 +230,20 @@ pub(super) struct Node {
     pub version: u32,
     pub module: Option<Box<dyn ModuleRuntime>>,
     pub audio: bool,
+    pub audio_rate_mod: bool,
     pub reduce: Option<(u16, u16)>,
     pub voice: Option<VoiceAt>,
     pub ports: Box<[PortInfo]>,
     pub inputs: Box<[InPort; MAX_MODULE_PORTS]>,
     pub outputs: Box<[OutPort; MAX_MODULE_PORTS]>,
     pub params: Box<[Slope]>,
+    pub period_params: Box<[Slope]>,
     pub slot0: usize,
     pub routes: Box<[Route]>,
     pub route_spans: [(usize, usize); MAX_MODULE_PORTS],
     pub sinks: Box<[Route]>,
     pub sink_spans: Box<[(usize, usize)]>,
+    pub temporal_writes: Box<[(u16, TemporalTarget)]>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +267,15 @@ pub struct GraphPlan {
     pub(super) watch: Box<[(u32, u16)]>,
     pub(super) regions: Box<[Region]>,
     pub(super) alloc: Box<[AllocLink]>,
+    pub(super) exec_units: Box<[ExecUnit]>,
+    pub(super) has_sample_exec: bool,
+    pub(super) temporal_blocks: Box<[TemporalBlockBuf]>,
+    pub(super) temporal_samples: Box<[TemporalSampleBuf]>,
+    pub(super) pdc_delays: Box<[PdcDelay]>,
+    pub(super) pdc_keys: Box<[(u64, u64, u32)]>,
+    pub(super) root_in_delay: Option<PdcDelay>,
+    pub(super) pdc_latency_frames: u32,
+    pub(super) summary: GraphCompileSummary,
     pub(super) batch: Vec<Event>,
     pub(super) release_due: bool,
     pub(super) cursor: i64,
@@ -189,6 +318,14 @@ impl GraphPlan {
         !self.notes.is_empty() || self.regions.iter().any(|region| region.root)
     }
 
+    pub fn latency_samples(&self) -> u32 {
+        self.pdc_latency_frames
+    }
+
+    pub fn summary(&self) -> &GraphCompileSummary {
+        &self.summary
+    }
+
     fn assemble(rate: u32, nodes: Vec<Node>, slots: Vec<Slot>, sink: Vec<Route>) -> Self {
         Self {
             rate,
@@ -202,6 +339,15 @@ impl GraphPlan {
             watch: Box::default(),
             regions: Box::default(),
             alloc: Box::default(),
+            exec_units: Box::default(),
+            has_sample_exec: false,
+            temporal_blocks: Box::default(),
+            temporal_samples: Box::default(),
+            pdc_delays: Box::default(),
+            pdc_keys: Box::default(),
+            root_in_delay: None,
+            pdc_latency_frames: 0,
+            summary: GraphCompileSummary::default(),
             batch: Vec::with_capacity(EVENT_CAP_GLOBAL),
             release_due: false,
             cursor: 0,
@@ -223,6 +369,10 @@ impl GraphPlan {
             conv: Conversion::Direct,
             amount: 1.0,
             cross: false,
+            audio_rate_mod: false,
+            temporal_block: None,
+            temporal_sample: None,
+            pdc_delay: None,
         };
         let plan = Self::assemble(rate, Vec::new(), Vec::new(), vec![route]);
         Built {
@@ -258,19 +408,26 @@ enum Loc {
 pub(super) struct Edge {
     pub wire: u64,
     pub src: Source,
+    pub src_node_id: u64,
     pub dst: usize,
     target: Target,
     key: String,
     pub conv: Conversion,
     pub amount: f32,
     pub audio: bool,
+    pub audio_rate_mod: bool,
+    pub temporal: Option<FeedbackDomain>,
+    pub bypass_latency: u32,
+    pub pdc_delay: u32,
     edited: bool,
 }
 
 pub(super) struct Proto<'r> {
     pub id: u64,
     pub def: &'r ModuleDef,
+    pub descriptor: ModuleDescriptor,
     pub params: Vec<Param>,
+    pub is_sample_cut: bool,
 }
 
 struct Resolver<'r> {
@@ -333,24 +490,38 @@ impl<'r> Resolver<'r> {
                     }),
                 }
             }
+            let descriptor = def.description.descriptor(ModuleOrigin::BuiltinModule);
+            let is_sample_cut = descriptor.is_cycle_cut()
+                && params
+                    .first()
+                    .is_some_and(|p| p.spec().denormalize(p.normalized()) < 0.5);
             resolver.index.insert(node.id, resolver.protos.len());
             resolver.protos.push(Proto {
                 id: node.id,
                 def,
+                descriptor,
                 params,
+                is_sample_cut,
             });
         }
         resolver
     }
 
-    fn locate(&self, end: &FlatEnd, wire: u64) -> Result<(PortDesc, Loc), Option<GraphDiag>> {
+    fn locate(
+        &self,
+        end: &FlatEnd,
+        wire: u64,
+    ) -> Result<(PortDesc, PortSchema, Loc), Option<GraphDiag>> {
         let Some(id) = end.node else {
             let error = GraphDiag::BadWire {
                 wire,
                 error: WireError::UnknownPort,
             };
             return root_port(&end.key)
-                .map(|port| (port, Loc::Root))
+                .map(|port| {
+                    let schema = PortSchema::from_desc(&port);
+                    (port, schema, Loc::Root)
+                })
                 .ok_or(Some(error));
         };
         let Some(&at) = self.index.get(&id) else {
@@ -360,7 +531,8 @@ impl<'r> Resolver<'r> {
                 key: end.key.clone(),
             }));
         };
-        let description = &self.protos[at].def.description;
+        let proto = &self.protos[at];
+        let description = &proto.def.description;
         let unknown = || {
             Some(GraphDiag::UnknownKey {
                 node: id,
@@ -368,6 +540,10 @@ impl<'r> Resolver<'r> {
             })
         };
         let port = description.port(&end.key).ok_or_else(unknown)?;
+        let schema = proto
+            .descriptor
+            .port(&end.key)
+            .unwrap_or_else(|| PortSchema::from_desc(&port));
         let mut explicit = description.ports.iter().take(MAX_MODULE_PORTS);
         let loc = match explicit.position(|p| p.id.as_str() == end.key) {
             Some(index) => Loc::Port(at, index as u16),
@@ -378,7 +554,7 @@ impl<'r> Resolver<'r> {
                 Loc::Param(at, index.ok_or_else(unknown)? as u16)
             }
         };
-        Ok((port, loc))
+        Ok((port, schema, loc))
     }
 }
 
@@ -387,12 +563,13 @@ fn resolve_wire(
     resolver: &Resolver<'_>,
     diag: &mut Vec<GraphDiag>,
     edited: bool,
+    bypass_latency: u32,
 ) -> Option<Edge> {
     let ends = (
         resolver.locate(&wire.from, wire.id),
         resolver.locate(&wire.to, wire.id),
     );
-    let ((from, from_loc), (to, to_loc)) = match ends {
+    let ((from, from_schema, from_loc), (to, to_schema, to_loc)) = match ends {
         (Ok(from), Ok(to)) => (from, to),
         (from, to) => {
             diag.extend(from.err().flatten());
@@ -410,6 +587,8 @@ fn resolve_wire(
             return None;
         }
     };
+    let audio_rate_mod = check_port_wire(&from_schema, &to_schema)
+        .is_ok_and(|compat| compat.conversion == SignalConversion::AudioRateMod);
     if units_clash(from.unit, to.unit) {
         diag.push(GraphDiag::UnitMismatch { wire: wire.id });
     }
@@ -432,12 +611,17 @@ fn resolve_wire(
     Some(Edge {
         wire: wire.id,
         src,
+        src_node_id: wire.from.node.unwrap_or(ROOT_ID),
         dst,
         target,
         key: wire.to.key.clone(),
         conv,
         amount,
         audio: from.domain == Domain::Audio && to.domain == Domain::Audio,
+        audio_rate_mod,
+        temporal: None,
+        bypass_latency,
+        pdc_delay: 0,
         edited,
     })
 }
@@ -483,8 +667,69 @@ fn dependency(edge: &Edge) -> Option<(usize, usize)> {
     }
 }
 
-fn between(edges: &[Edge]) -> Vec<(usize, usize)> {
-    edges.iter().filter_map(dependency).collect()
+fn between_acyclic(edges: &[Edge]) -> Vec<(usize, usize)> {
+    edges
+        .iter()
+        .filter(|edge| edge.temporal.is_none())
+        .filter_map(dependency)
+        .collect()
+}
+
+fn condensed_kahn(
+    ids: &[u64],
+    alive: &[bool],
+    acyclic_links: &[(usize, usize)],
+    node_scc: &[Option<u16>],
+    sample_sccs: &[Vec<usize>],
+) -> Vec<usize> {
+    if sample_sccs.is_empty() {
+        return kahn(ids, alive, acyclic_links);
+    }
+    let n = ids.len();
+    let mut unit_of = vec![usize::MAX; n];
+    let mut unit_keys = Vec::new();
+    let mut unit_members: Vec<Vec<usize>> = Vec::new();
+
+    for (scc_id, members) in sample_sccs.iter().enumerate() {
+        let alive_members: Vec<usize> = members.iter().copied().filter(|&u| alive[u]).collect();
+        if alive_members.is_empty() {
+            continue;
+        }
+        let unit_idx = unit_keys.len();
+        let min_key = alive_members.iter().map(|&u| ids[u]).min().unwrap_or(0);
+        for &u in &alive_members {
+            unit_of[u] = unit_idx;
+        }
+        unit_keys.push(min_key);
+        unit_members.push(alive_members);
+        let _ = scc_id;
+    }
+    for u in 0..n {
+        if alive[u] && node_scc[u].is_none() && unit_of[u] == usize::MAX {
+            let unit_idx = unit_keys.len();
+            unit_of[u] = unit_idx;
+            unit_keys.push(ids[u]);
+            unit_members.push(vec![u]);
+        }
+    }
+
+    let mut unit_links = Vec::new();
+    for &(from, to) in acyclic_links {
+        if alive[from] && alive[to] {
+            let uf = unit_of[from];
+            let ut = unit_of[to];
+            if uf != ut && uf != usize::MAX && ut != usize::MAX && !unit_links.contains(&(uf, ut)) {
+                unit_links.push((uf, ut));
+            }
+        }
+    }
+    let unit_alive = vec![true; unit_keys.len()];
+    let unit_order = kahn(&unit_keys, &unit_alive, &unit_links);
+    let mut order = Vec::with_capacity(n);
+    for unit_idx in unit_order {
+        order.extend_from_slice(&unit_members[unit_idx]);
+    }
+    order
 }
 
 pub(crate) fn reaches<N: Copy + Ord>(
@@ -530,47 +775,15 @@ pub(super) fn kahn(ids: &[u64], alive: &[bool], links: &[(usize, usize)]) -> Vec
     order
 }
 
-fn plan_order(
-    ids: &[u64],
-    links: &[(usize, usize)],
-    diag: &mut Vec<GraphDiag>,
-) -> (Vec<usize>, Vec<bool>) {
-    let mut alive = vec![true; ids.len()];
-    let order = kahn(ids, &alive, links);
-    if order.len() == ids.len() {
-        return (order, alive);
-    }
-    let mut stuck: Vec<bool> = (0..ids.len()).map(|n| !order.contains(&n)).collect();
-    loop {
-        let sinks: Vec<usize> = (0..ids.len())
-            .filter(|&n| stuck[n] && !links.iter().any(|&(from, to)| from == n && stuck[to]))
-            .collect();
-        if sinks.is_empty() {
-            break;
-        }
-        for n in sinks {
-            stuck[n] = false;
-        }
-    }
-    let mut cycle: Vec<u64> = (0..ids.len())
-        .filter(|&n| stuck[n])
-        .map(|n| ids[n])
-        .collect();
-    cycle.sort_unstable();
-    diag.push(GraphDiag::Cycle(cycle));
-    for (flag, &gone) in alive.iter_mut().zip(&stuck) {
-        *flag = !gone;
-    }
-    (kahn(ids, &alive, links), alive)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn make_node(
     proto: &Proto<'_>,
-    rate: u32,
+    module: Option<Box<dyn ModuleRuntime>>,
+    reduce: Option<(u16, u16)>,
     site: &Site<'_>,
     edges: &[&Edge],
     wiring: &mut Wiring,
-    assets: &[(&'static str, Arc<Pcm>)],
+    alloc: &mut RouteAlloc,
 ) -> Node {
     let Site {
         at,
@@ -609,57 +822,48 @@ fn make_node(
         .iter()
         .map(|param| param.spec().denormalize(param.normalized()))
         .collect();
-    let first_audio = |dir: Dir| {
-        let mut audio = description.ports.iter().take(MAX_MODULE_PORTS);
-        audio.position(|port| port.dir == dir && port.domain == Domain::Audio)
-    };
-    let reduce = (description.caps.scope == ScopeCap::Reduce)
-        .then(|| first_audio(Dir::In).zip(first_audio(Dir::Out)))
-        .flatten()
-        .map(|(input, output)| (input as u16, output as u16));
-    let build = Build {
-        rate,
-        values: &actual,
-        instance: proto.id,
-        voice: voice.map_or(0, |voice| voice.voice),
-        assets,
-    };
-    let module = reduce.is_none().then(|| (proto.def.build)(&build));
     let audio = description.ports.iter().any(|p| p.domain == Domain::Audio);
     let limit = event_limit(voice.is_some());
     let (mut routes, mut sinks) = (Vec::new(), Vec::new());
     let mut route_spans = [(0, 0); MAX_MODULE_PORTS];
     let mut sink_spans = vec![(0, 0); actual.len()];
+    let mut audio_rate_mod = false;
     for edge in edges {
-        let (spans, list) = match edge.target {
-            Target::Param(index) => (sink_spans.get_mut(usize::from(index)), &mut sinks),
+        audio_rate_mod |= edge.audio_rate_mod;
+        let (spans, list, is_control) = match edge.target {
+            Target::Param(index) => (sink_spans.get_mut(usize::from(index)), &mut sinks, true),
             Target::Port(port) => {
-                let events =
-                    ports.get(usize::from(port)).map(|info| info.domain) == Some(Domain::Event);
-                if events {
+                let domain = ports.get(usize::from(port)).map(|info| info.domain);
+                if domain == Some(Domain::Event) {
                     site.wire_events(edge, port, wiring);
                     if audio && wiring.watch.last() != Some(&(at as u32, port)) {
                         wiring.watch.push((at as u32, port));
                     }
                     continue;
                 }
-                (route_spans.get_mut(usize::from(port)), &mut routes)
+                (
+                    route_spans.get_mut(usize::from(port)),
+                    &mut routes,
+                    domain == Some(Domain::Control),
+                )
             }
         };
         if let Some(span) = spans {
             if span.0 == span.1 {
                 span.0 = list.len();
             }
-            layout.routes(edge, pos, voice, list);
+            layout.routes(edge, pos, voice, (proto.id, is_control), list, alloc);
             span.1 = list.len();
         }
     }
+    let initial_slopes: Box<[Slope]> = actual.iter().map(|&to| Slope { from: to, to }).collect();
     Node {
         id: proto.id,
         kind: description.kind,
         version: description.version,
         module,
         audio,
+        audio_rate_mod,
         reduce,
         voice,
         inputs: Box::new(std::array::from_fn(|i| {
@@ -673,13 +877,105 @@ fn make_node(
             )
         })),
         ports,
-        params: actual.iter().map(|&to| Slope { from: to, to }).collect(),
+        params: initial_slopes.clone(),
+        period_params: initial_slopes,
         slot0,
         routes: routes.into_boxed_slice(),
         route_spans,
         sinks: sinks.into_boxed_slice(),
         sink_spans: sink_spans.into_boxed_slice(),
+        temporal_writes: Box::default(),
     }
+}
+
+fn solve_graph_pdc(
+    proto_count: usize,
+    alive: &[bool],
+    intrinsic_proto: &[u32],
+    edges: &mut [Edge],
+) -> (u32, u32, Vec<u32>, Vec<u32>, bool) {
+    let root_in = proto_count;
+    let mut intrinsic = vec![0u32; proto_count + 1];
+    for p in 0..proto_count {
+        if alive[p] {
+            intrinsic[p] = intrinsic_proto[p];
+        }
+    }
+    let sink = proto_count + 1;
+    let mut pdc_edges = Vec::new();
+    let mut edge_indices = Vec::new();
+    for (idx, edge) in edges.iter().enumerate() {
+        if edge.temporal.is_some() {
+            continue;
+        }
+        let include = edge.audio
+            || (edge.dst == ROOT && matches!(edge.src, Source::Node(..)))
+            || edge.bypass_latency > 0;
+        if !include {
+            continue;
+        }
+        let from = match edge.src {
+            Source::Node(p, _) if alive[p] => p,
+            Source::RootAudio => root_in,
+            _ => continue,
+        };
+        let to = if edge.dst == ROOT {
+            sink
+        } else if alive[edge.dst] {
+            edge.dst
+        } else {
+            continue;
+        };
+        edge_indices.push(idx);
+        pdc_edges.push(DagPdcEdge {
+            from,
+            to,
+            extra_latency: edge.bypass_latency,
+        });
+    }
+    if pdc_edges.is_empty() {
+        for edge in edges.iter_mut() {
+            edge.pdc_delay = 0;
+        }
+        return (0, 0, vec![0; proto_count], vec![0; proto_count], false);
+    }
+    let mut can_be_root = vec![false; proto_count + 1];
+    can_be_root[..proto_count].copy_from_slice(alive);
+    can_be_root[root_in] = true;
+    let solved = solve_dag_pdc(proto_count + 1, &intrinsic, &pdc_edges, &can_be_root);
+    let mut exceeded = solved.exceeded;
+    let mut proto_pdc_delay = vec![0u32; proto_count];
+    for (pdc_idx, &edge_idx) in edge_indices.iter().enumerate() {
+        let edge = &mut edges[edge_idx];
+        let align = match edge.src {
+            Source::Node(p, _) => solved.root_align[p],
+            Source::RootAudio => 0,
+            _ => 0,
+        };
+        let d = align.saturating_add(solved.edge_delays[pdc_idx]);
+        if d > MAX_PDC_FRAMES {
+            exceeded = true;
+        }
+        edge.pdc_delay = d;
+        if let Source::Node(p, _) = edge.src {
+            proto_pdc_delay[p] = proto_pdc_delay[p].max(d);
+        }
+    }
+    for (dst, &align) in proto_pdc_delay
+        .iter_mut()
+        .zip(&solved.root_align[..proto_count])
+    {
+        *dst = (*dst).max(align);
+    }
+    let root_in_align = solved.root_align[root_in];
+    let downstream = solved.downstream[..proto_count].to_vec();
+    (
+        solved.total_latency,
+        root_in_align,
+        proto_pdc_delay,
+        downstream,
+        exceeded,
+    )
 }
 
 pub(crate) struct PreparedGraph<'a> {
@@ -692,6 +988,26 @@ pub(crate) struct PreparedGraph<'a> {
     pos: Vec<usize>,
     total: usize,
     state_bytes: u64,
+    alive: Vec<bool>,
+    ids: Vec<u64>,
+    analysis: CycleAnalysis,
+    bypass_policy: BypassPolicy,
+    root_in_align: u32,
+}
+
+fn run_cycle_analysis(resolver: &Resolver<'_>, ids: &[u64], edges: &mut [Edge]) -> CycleAnalysis {
+    let links: Vec<Option<(usize, usize)>> = edges.iter().map(dependency).collect();
+    let analysis = analyze_cycles(
+        ids,
+        &links,
+        |p| resolver.protos[p].descriptor.is_cycle_cut(),
+        |p| resolver.protos[p].is_sample_cut,
+        |e| edges[e].audio_rate_mod,
+    );
+    for (edge, &temporal) in edges.iter_mut().zip(&analysis.edge_temporal) {
+        edge.temporal = temporal;
+    }
+    analysis
 }
 
 impl GraphPlan {
@@ -709,7 +1025,7 @@ impl GraphPlan {
         for (index, wire) in graph.wires.iter().enumerate() {
             let edited = edited.binary_search(&index).is_ok();
             diagnostics.clear();
-            let edge = resolve_wire(wire, &resolver, &mut diagnostics, edited);
+            let edge = resolve_wire(wire, &resolver, &mut diagnostics, edited, 0);
             if edited && edge.is_none() {
                 return Err(diagnostics.pop().unwrap_or(GraphDiag::BadWire {
                     wire: wire.id,
@@ -719,23 +1035,24 @@ impl GraphPlan {
             edges.extend(edge);
         }
         let ids: Vec<u64> = resolver.protos.iter().map(|proto| proto.id).collect();
-        let (edges, rejected) = cap_fan_in(edges, &ids, &mut diagnostics);
+        let (mut edges, rejected) = cap_fan_in(edges, &ids, &mut diagnostics);
         if let Some(rejected) = rejected {
             return Err(rejected);
         }
-        let links = between(&edges);
-        diagnostics.clear();
-        let (_, alive) = plan_order(&ids, &links, &mut diagnostics);
-        let Some(cycle) = diagnostics.pop() else {
+        let analysis = run_cycle_analysis(&resolver, &ids, &mut edges);
+        if analysis.uncut_cycle_ids.is_empty() {
             return Ok(());
-        };
+        }
+        let cycle = GraphDiag::Cycle(analysis.uncut_cycle_ids);
+        let alive = &analysis.alive;
+        let links = between_acyclic(&edges);
         let mut outgoing = vec![Vec::new(); ids.len()];
         for (from, to) in links {
             outgoing[from].push(to);
         }
         for (from, to) in edges
             .iter()
-            .filter(|edge| edge.edited)
+            .filter(|edge| edge.edited && edge.temporal.is_none())
             .filter_map(dependency)
         {
             if !alive[from]
@@ -759,6 +1076,21 @@ impl GraphPlan {
         graph: &'a FlatGraph,
         registry: &'a ModuleRegistry,
     ) -> Result<PreparedGraph<'a>, &'static str> {
+        static EMPTY: BTreeMap<u64, u32> = BTreeMap::new();
+        Self::prepare_build_with_policy(
+            graph,
+            registry,
+            &EMPTY,
+            BypassPolicy::LatencyPreservingBypass,
+        )
+    }
+
+    pub(crate) fn prepare_build_with_policy<'a>(
+        graph: &'a FlatGraph,
+        registry: &'a ModuleRegistry,
+        bypass_latencies: &BTreeMap<u64, u32>,
+        bypass_policy: BypassPolicy,
+    ) -> Result<PreparedGraph<'a>, &'static str> {
         if graph.nodes.len() > MAX_PLAN_NODES {
             return Err("nodes");
         }
@@ -777,16 +1109,36 @@ impl GraphPlan {
         let edges = graph
             .wires
             .iter()
-            .filter_map(|wire| resolve_wire(wire, &resolver, &mut diagnostics, false))
+            .filter_map(|wire| {
+                let lat = if bypass_policy == BypassPolicy::LatencyPreservingBypass {
+                    bypass_latencies.get(&wire.id).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                resolve_wire(wire, &resolver, &mut diagnostics, false, lat)
+            })
             .collect();
-        let (edges, _) = cap_fan_in(edges, &ids, &mut diagnostics);
-        let (_, alive) = plan_order(&ids, &between(&edges), &mut diagnostics);
+        let (mut edges, _) = cap_fan_in(edges, &ids, &mut diagnostics);
+        let mut analysis = run_cycle_analysis(&resolver, &ids, &mut edges);
+        if !analysis.uncut_cycle_ids.is_empty() {
+            diagnostics.push(GraphDiag::Cycle(std::mem::take(
+                &mut analysis.uncut_cycle_ids,
+            )));
+        }
+        let alive = analysis.alive.clone();
         let edges: Vec<Edge> = (edges.into_iter())
             .filter(|edge| edge.dst == ROOT || alive[edge.dst])
             .filter(|edge| !matches!(edge.src, Source::Node(from, _) if !alive[from]))
             .collect();
-        let (layout, edges) = infer(&resolver.protos, &alive, edges, &mut diagnostics);
-        let order = kahn(&ids, &alive, &between(&edges));
+        let (layout, mut edges) = infer(&resolver.protos, &alive, edges, &mut diagnostics);
+        let acyclic_links = between_acyclic(&edges);
+        let order = condensed_kahn(
+            &ids,
+            &alive,
+            &acyclic_links,
+            &analysis.node_scc,
+            &analysis.sample_sccs,
+        );
         let mut pos = vec![usize::MAX; ids.len()];
         let (mut total, mut expanded_state_bytes) = (0, 0u64);
         for &proto in &order {
@@ -802,6 +1154,16 @@ impl GraphPlan {
         if expanded_state_bytes > MAX_PLAN_BYTES {
             return Err("bytes");
         }
+        let intrinsic_proto: Vec<u32> = resolver
+            .protos
+            .iter()
+            .map(|proto| proto.descriptor.latency_samples)
+            .collect();
+        let (_, root_in_align, _, _, exceeded) =
+            solve_graph_pdc(ids.len(), &alive, &intrinsic_proto, &mut edges);
+        if exceeded {
+            return Err("latency");
+        }
         Ok(PreparedGraph {
             graph,
             resolver,
@@ -812,6 +1174,11 @@ impl GraphPlan {
             pos,
             total,
             state_bytes: expanded_state_bytes,
+            alive,
+            ids,
+            analysis,
+            bypass_policy,
+            root_in_align,
         })
     }
 }
@@ -839,20 +1206,101 @@ impl PreparedGraph<'_> {
             resolver,
             mut diagnostics,
             layout,
-            edges,
+            mut edges,
             order,
             pos,
             total,
+            state_bytes,
+            alive,
+            ids,
+            analysis,
+            bypass_policy,
             ..
         } = self;
+
+        // Build module runtimes first so runtime latency_samples() participates in PDC.
+        type BuiltModuleSlot = (Option<Box<dyn ModuleRuntime>>, Option<(u16, u16)>);
+        let mut built_modules: Vec<Vec<BuiltModuleSlot>> =
+            (0..resolver.protos.len()).map(|_| Vec::new()).collect();
+        let mut runtime_proto_latency: Vec<u32> = resolver
+            .protos
+            .iter()
+            .map(|proto| proto.descriptor.latency_samples)
+            .collect();
+        for &index in &order {
+            let proto = &resolver.protos[index];
+            let description = &proto.def.description;
+            let bound = assets.get(&proto.id).map_or(&[][..], Vec::as_slice);
+            let actual: Vec<f32> = proto
+                .params
+                .iter()
+                .map(|param| param.spec().denormalize(param.normalized()))
+                .collect();
+            let first_audio = |dir: Dir| {
+                let mut audio = description.ports.iter().take(MAX_MODULE_PORTS);
+                audio.position(|port| port.dir == dir && port.domain == Domain::Audio)
+            };
+            let reduce = (description.caps.scope == ScopeCap::Reduce)
+                .then(|| first_audio(Dir::In).zip(first_audio(Dir::Out)))
+                .flatten()
+                .map(|(input, output)| (input as u16, output as u16));
+            let count = layout.count(index);
+            let mut instances = Vec::with_capacity(count);
+            for voice in 0..count {
+                let build = Build {
+                    rate,
+                    values: &actual,
+                    instance: proto.id,
+                    voice: if layout.region_of(index).is_some() {
+                        voice as u16
+                    } else {
+                        0
+                    },
+                    assets: bound,
+                };
+                let module = reduce.is_none().then(|| (proto.def.build)(&build));
+                if let Some(m) = module.as_ref() {
+                    runtime_proto_latency[index] =
+                        runtime_proto_latency[index].max(m.latency_samples());
+                }
+                instances.push((module, reduce));
+            }
+            built_modules[index] = instances;
+        }
+
+        let (pdc_total, root_in_align, proto_pdc_delay, proto_downstream, pdc_exceeded) =
+            solve_graph_pdc(ids.len(), &alive, &runtime_proto_latency, &mut edges);
+        let mut pdc_bytes = PdcDelay::estimate_bytes(root_in_align);
+        for edge in &edges {
+            if edge.pdc_delay > 0 {
+                let copies = if edge.dst == ROOT {
+                    match edge.src {
+                        Source::Node(from, _) => layout.count(from),
+                        _ => 1,
+                    }
+                } else {
+                    layout.count(edge.dst)
+                };
+                pdc_bytes = pdc_bytes
+                    .saturating_add(copies as u64 * PdcDelay::estimate_bytes(edge.pdc_delay));
+            }
+        }
+        if pdc_exceeded || state_bytes.saturating_add(pdc_bytes) > MAX_PLAN_BYTES {
+            let mut pt = GraphPlan::pass_through(rate, "latency");
+            diagnostics.extend(pt.diagnostics);
+            pt.diagnostics = diagnostics;
+            return pt;
+        }
+
         let (mut nodes, mut slots) = (Vec::with_capacity(total), Vec::new());
         let mut wiring = Wiring::default();
+        let mut route_alloc = RouteAlloc::default();
         for &index in &order {
             let mine: Vec<&Edge> = edges.iter().filter(|edge| edge.dst == index).collect();
             let proto = &resolver.protos[index];
-            let bound = assets.get(&proto.id).map_or(&[][..], Vec::as_slice);
             let region = layout.region_of(index);
-            for voice in 0..layout.count(index) {
+            let instances = std::mem::take(&mut built_modules[index]);
+            for (voice, (module, reduce)) in instances.into_iter().enumerate() {
                 let site = Site {
                     at: nodes.len(),
                     slot0: slots.len(),
@@ -863,14 +1311,141 @@ impl PreparedGraph<'_> {
                     pos: &pos,
                     layout: &layout,
                 };
-                nodes.push(make_node(proto, rate, &site, &mine, &mut wiring, bound));
+                nodes.push(make_node(
+                    proto,
+                    module,
+                    reduce,
+                    &site,
+                    &mine,
+                    &mut wiring,
+                    &mut route_alloc,
+                ));
             }
             slots.extend(proto.params.iter().map(|&param| Slot::new(param)));
         }
         let mut sink = Vec::new();
         for edge in edges.iter().filter(|edge| edge.dst == ROOT) {
-            layout.routes(edge, &pos, None, &mut sink);
+            layout.routes(
+                edge,
+                &pos,
+                None,
+                (ROOT_ID, false),
+                &mut sink,
+                &mut route_alloc,
+            );
         }
+
+        // Attach temporal write targets to source nodes.
+        let mut temporal_write_lists: Vec<Vec<(u16, TemporalTarget)>> =
+            vec![Vec::new(); nodes.len()];
+        for (idx, tb) in route_alloc.temporal_blocks.iter().enumerate() {
+            if let Some(list) = temporal_write_lists.get_mut(tb.src_node as usize) {
+                list.push((tb.src_port, TemporalTarget::Block(idx as u32)));
+            }
+        }
+        for (idx, ts) in route_alloc.temporal_samples.iter().enumerate() {
+            if let Some(list) = temporal_write_lists.get_mut(ts.src_node as usize) {
+                list.push((ts.src_port, TemporalTarget::Sample(idx as u32)));
+            }
+        }
+        for (node, writes) in nodes.iter_mut().zip(temporal_write_lists) {
+            node.temporal_writes = writes.into_boxed_slice();
+        }
+
+        // Build ExecUnit schedule over compiled nodes.
+        let mut exec_units = Vec::with_capacity(nodes.len());
+        let mut emitted_scc = vec![false; analysis.sample_sccs.len()];
+        for &proto_idx in &order {
+            if let Some(scc_id) = analysis.node_scc[proto_idx] {
+                let scc_slot = usize::from(scc_id);
+                if emitted_scc[scc_slot] {
+                    continue;
+                }
+                emitted_scc[scc_slot] = true;
+                let members = &analysis.sample_sccs[scc_slot];
+                let first_region = members.first().and_then(|&p| layout.region_of(p));
+                let uniform_region = first_region.is_some()
+                    && members.iter().all(|&p| layout.region_of(p) == first_region);
+                if uniform_region {
+                    let count = layout.count(members[0]);
+                    for voice in 0..count {
+                        let scc_nodes: Box<[usize]> =
+                            members.iter().map(|&p| pos[p] + voice).collect();
+                        exec_units.push(ExecUnit::SampleScc { nodes: scc_nodes });
+                    }
+                } else {
+                    let mut scc_nodes = Vec::new();
+                    for &p in members {
+                        for voice in 0..layout.count(p) {
+                            scc_nodes.push(pos[p] + voice);
+                        }
+                    }
+                    exec_units.push(ExecUnit::SampleScc {
+                        nodes: scc_nodes.into_boxed_slice(),
+                    });
+                }
+            } else {
+                for voice in 0..layout.count(proto_idx) {
+                    let node_idx = pos[proto_idx] + voice;
+                    if nodes[node_idx].audio_rate_mod {
+                        exec_units.push(ExecUnit::SampleNode { node: node_idx });
+                    } else {
+                        exec_units.push(ExecUnit::Block { node: node_idx });
+                    }
+                }
+            }
+        }
+        let has_sample_exec = exec_units
+            .iter()
+            .any(|u| !matches!(u, ExecUnit::Block { .. }));
+
+        // Populate GraphCompileSummary.
+        let mut node_summaries = BTreeMap::new();
+        let feedback_pairs: Vec<FeedbackPair> = analysis
+            .feedback_pairs
+            .iter()
+            .map(|pair| FeedbackPair {
+                write_id: ids[pair.write_id as usize] as u32,
+                read_id: ids[pair.read_id as usize] as u32,
+                domain: pair.domain,
+            })
+            .collect();
+        for &p in &order {
+            let domain = analysis.node_scc[p]
+                .map(|scc_id| FeedbackDomain::SampleCut { scc_id })
+                .or_else(|| {
+                    analysis
+                        .feedback_pairs
+                        .iter()
+                        .find(|pair| pair.write_id as usize == p || pair.read_id as usize == p)
+                        .map(|pair| pair.domain)
+                });
+            let audio_rate = nodes
+                .get(pos[p])
+                .is_some_and(|n| n.audio_rate_mod || analysis.node_scc[p].is_some());
+            node_summaries.insert(
+                ids[p],
+                NodeCompileSummary {
+                    node_id: ids[p],
+                    intrinsic_latency_frames: runtime_proto_latency[p],
+                    pdc_delay_frames: proto_pdc_delay[p],
+                    feedback_domain: domain,
+                    audio_rate,
+                },
+            );
+        }
+        let _ = proto_downstream;
+        let summary = GraphCompileSummary {
+            total_latency_frames: pdc_total,
+            bypass_policy,
+            has_audio_rate_subgraphs: has_sample_exec,
+            feedback_scc_count: analysis.feedback_scc_count,
+            feedback_pairs,
+            buses: BTreeMap::new(),
+            nodes: node_summaries,
+            edge_delays: Vec::new(),
+        };
+
         let mut entries = Vec::new();
         for &index in &order {
             let Some(node) = nodes.get(pos[index]) else {
@@ -916,6 +1491,15 @@ impl PreparedGraph<'_> {
         plan.watch = wiring.watch.into_boxed_slice();
         plan.alloc = wiring.alloc.into_boxed_slice();
         plan.regions = regions.into_boxed_slice();
+        plan.exec_units = exec_units.into_boxed_slice();
+        plan.has_sample_exec = has_sample_exec;
+        plan.temporal_blocks = route_alloc.temporal_blocks.into_boxed_slice();
+        plan.temporal_samples = route_alloc.temporal_samples.into_boxed_slice();
+        plan.pdc_delays = route_alloc.pdc_delays.into_boxed_slice();
+        plan.pdc_keys = route_alloc.pdc_keys.into_boxed_slice();
+        plan.root_in_delay = (root_in_align > 0).then(|| PdcDelay::new(root_in_align));
+        plan.pdc_latency_frames = pdc_total;
+        plan.summary = summary;
         Built {
             live: LiveHandle {
                 map: ParamMap::new(entries),

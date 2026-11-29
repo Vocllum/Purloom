@@ -613,7 +613,26 @@ impl Model {
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }
             | Command::EditLane { .. }
-            | Command::RemovePanel { .. } => {
+            | Command::RemovePanel { .. }
+            | Command::DuplicateClipLinked { .. }
+            | Command::LinkClips { .. }
+            | Command::MakeClipUnique { .. }
+            | Command::CopyToLauncherMode { .. }
+            | Command::CopyToArrangerMode { .. }
+            | Command::NestClipsToContainer { .. }
+            | Command::AddContainerChild { .. }
+            | Command::RemoveContainerChild { .. }
+            | Command::MoveContainer { .. }
+            | Command::ResizeContainer { .. }
+            | Command::UnpackContainer { .. }
+            | Command::AddTakeLane { .. }
+            | Command::SetCompRegion { .. }
+            | Command::RemoveTakeLane { .. }
+            | Command::AddTrackWithKind { .. }
+            | Command::SetTrackKind { .. }
+            | Command::SetTrackParent { .. }
+            | Command::SetTrackSends { .. }
+            | Command::SetCueRouting { .. } => {
                 unreachable!("the suite commands are modelled in tests/suite_stream.rs")
             }
         }
@@ -1220,7 +1239,26 @@ impl Model {
             | Command::RemoveLane { .. }
             | Command::RetargetLane { .. }
             | Command::EditLane { .. }
-            | Command::RemovePanel { .. } => return None,
+            | Command::RemovePanel { .. }
+            | Command::DuplicateClipLinked { .. }
+            | Command::LinkClips { .. }
+            | Command::MakeClipUnique { .. }
+            | Command::CopyToLauncherMode { .. }
+            | Command::CopyToArrangerMode { .. }
+            | Command::NestClipsToContainer { .. }
+            | Command::AddContainerChild { .. }
+            | Command::RemoveContainerChild { .. }
+            | Command::MoveContainer { .. }
+            | Command::ResizeContainer { .. }
+            | Command::UnpackContainer { .. }
+            | Command::AddTakeLane { .. }
+            | Command::SetCompRegion { .. }
+            | Command::RemoveTakeLane { .. }
+            | Command::AddTrackWithKind { .. }
+            | Command::SetTrackKind { .. }
+            | Command::SetTrackParent { .. }
+            | Command::SetTrackSends { .. }
+            | Command::SetCueRouting { .. } => return None,
         }
         Some(())
     }

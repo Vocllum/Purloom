@@ -285,3 +285,106 @@ fn an_asset_that_cannot_be_read_does_not_make_the_project_unopenable() {
         AssetStatus::Unreadable(_) | AssetStatus::Missing
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinks_escaping_the_project_directory_are_refused_as_unreadable() {
+    use std::os::unix::fs::symlink;
+
+    let directory = TestDirectory::new();
+    let proj_dir = directory.path().join("proj");
+    let sibling_dir = directory.path().join("proj_evil");
+    let outside_dir = directory.path().join("outside");
+    fs::create_dir_all(proj_dir.join("media")).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_file = outside_dir.join("secret.wav");
+    fs::write(&outside_file, b"abc").unwrap();
+    let sibling_file = sibling_dir.join("secret.wav");
+    fs::write(&sibling_file, b"abc").unwrap();
+    let inside_file = proj_dir.join("media/real.wav");
+    fs::write(&inside_file, b"abc").unwrap();
+
+    let matching_hash = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85";
+    symlink(&outside_file, proj_dir.join("media/escape.wav")).unwrap();
+    symlink(&outside_dir, proj_dir.join("media/sub")).unwrap();
+    symlink(&sibling_file, proj_dir.join("media/prefix.wav")).unwrap();
+    symlink(
+        outside_dir.join("missing.wav"),
+        proj_dir.join("media/broken.wav"),
+    )
+    .unwrap();
+    symlink("real.wav", proj_dir.join("media/internal.wav")).unwrap();
+
+    let mut project = Project::new();
+    let escape = project
+        .add_asset("media/escape.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+    let wrong_hash = project
+        .add_asset("media/sub/secret.wav", "0".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let prefix = project
+        .add_asset("media/prefix.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+    let broken = project
+        .add_asset("media/broken.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+    let internal = project
+        .add_asset("media/internal.wav", matching_hash, 1, 48_000, 100)
+        .unwrap();
+
+    let project_path = proj_dir.join("project.purloom");
+    project.save_atomic(&project_path).unwrap();
+
+    let opened = open_project(&project_path).unwrap();
+    assert_eq!(opened.asset_statuses[&internal], AssetStatus::Ok);
+    for id in [escape, wrong_hash, prefix] {
+        assert!(
+            matches!(opened.asset_statuses[&id], AssetStatus::Unreadable(_)),
+            "expected Unreadable for {id:?}, got {:?}",
+            opened.asset_statuses[&id]
+        );
+    }
+    assert_eq!(opened.asset_statuses[&broken], AssetStatus::Missing);
+
+    // Symlinked project file itself still opens and resolves assets inside its parent directory.
+    let linked_dir = directory.path().join("linked");
+    fs::create_dir_all(&linked_dir).unwrap();
+    let linked_project = linked_dir.join("project.purloom");
+    symlink(&project_path, &linked_project).unwrap();
+    let opened_link = open_project(&linked_project).unwrap();
+    assert!(matches!(
+        opened_link.asset_statuses[&escape],
+        AssetStatus::Unreadable(_)
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn symlinks_escaping_the_project_directory_are_refused_as_unreadable_when_permitted() {
+    use std::os::windows::fs::symlink_file;
+
+    let directory = TestDirectory::new();
+    let proj_dir = directory.path().join("proj");
+    fs::create_dir_all(proj_dir.join("media")).unwrap();
+    let outside = directory.path().join("secret.wav");
+    fs::write(&outside, b"abc").unwrap();
+
+    if symlink_file(&outside, proj_dir.join("media/escape.wav")).is_err() {
+        return;
+    }
+
+    let mut project = Project::new();
+    let escape = project
+        .add_asset("media/escape.wav", "0".repeat(64), 1, 48_000, 100)
+        .unwrap();
+    let project_path = proj_dir.join("project.purloom");
+    project.save_atomic(&project_path).unwrap();
+
+    let opened = open_project(&project_path).unwrap();
+    assert!(matches!(
+        opened.asset_statuses[&escape],
+        AssetStatus::Unreadable(_)
+    ));
+}

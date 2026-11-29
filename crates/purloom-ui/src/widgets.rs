@@ -4,26 +4,45 @@ use std::f32::consts::PI;
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{extent, inset, split_bottom, split_top, tidy};
-use crate::paint::{loop_arrow, raised, redo_arrow, soft_shadow, speaker, undo_arrow};
+use crate::paint::{
+    loop_arrow, raised_styled, redo_arrow, soft_shadow_colored, speaker, undo_arrow,
+};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE,
-    HIGHLIGHT, HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_MARK,
-    RADIUS_PANEL, RAISED_BOTTOM, RAISED_TOP, SHADOW, SHELL_INSET, SLIDER_SLOT,
-    SLIDER_THUMB_BREADTH, SLIDER_THUMB_LENGTH, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL,
-    SURFACE_RAISED, TEXT_11, TEXT_12, TEXT_15, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
+    HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, SLIDER_SLOT, SLIDER_THUMB_BREADTH,
+    SLIDER_THUMB_LENGTH, TEXT_11, TEXT_12, TEXT_15,
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
 
+mod chrome;
 mod controls;
+mod daw_knob;
+mod db_fader;
+mod level_meter;
 mod menu;
 mod menu_bar;
 mod modal;
 mod scrollbar;
-mod toast;
-pub use controls::ButtonKind;
-pub use menu::{place_popup, MenuItem, MenuOptions, MenuResponse, MenuState, MAX_MENU_ITEMS};
-pub(crate) use modal::Dismissal;
 mod text_field;
+mod timeline_paint;
+mod toast;
+
+pub use chrome::{
+    Badge, BadgeKind, ClipShareBadge, PanelHeader, PanelHeaderResponse, ScrubResponse, ScrubSpec,
+    SplitterResponse, SplitterState, TabItem, TabStripResponse, ToggleKeyKind,
+};
+pub use controls::ButtonKind;
+pub use daw_knob::{knob_modulation_range, AutoState, KnobResponse, KnobSpec, ModRoute};
+pub use db_fader::{
+    db_to_fader_unit, fader_unit_to_db, fader_unit_to_linear_gain, format_db_readout,
+    linear_gain_to_fader_unit, FaderResponse, FaderSpec, FADER_MAX_DB, FADER_MIN_DB,
+    FADER_SEGMENTS, FADER_ZERO_DB_UNIT,
+};
+pub use level_meter::{
+    ChannelMeterReading, LevelMeterResponse, LevelMeterSpec, MeterOrientation, MeterReading,
+};
+pub use menu::{place_popup, MenuItem, MenuOptions, MenuResponse, MenuState, MAX_MENU_ITEMS};
+pub use modal::Backdrop;
+pub(crate) use modal::Dismissal;
 pub use scrollbar::{offset_at, thumb_span, wheel_offset, Axis, Scroll, SCROLL_LINE_PIXELS};
 pub use text_field::{FieldResponse, TextField};
 pub use toast::{ToastKind, Toasts};
@@ -241,53 +260,65 @@ fn adjust(
 impl Ui {
     pub fn panel(&mut self, rect: Rect, material: Material) {
         let rect = snapped(rect);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let r_panel = self.theme().radius(self.theme().radii.panel);
         let scene = self.scene();
         match material {
             Material::Recessed => {
                 scene.push(Command::Rect {
                     rect,
-                    radius: RADIUS_CONTROL,
-                    color: SHELL_INSET,
+                    radius: r_ctrl,
+                    color: p.shell_inset,
                 });
                 let (top, _) = split_top(rect, 1.0);
                 let (bottom, _) = split_bottom(rect, 1.0);
                 scene.push(Command::Rect {
-                    rect: inset(top, RADIUS_CONTROL, 0.0),
+                    rect: inset(top, r_ctrl, 0.0),
                     radius: 0.0,
-                    color: SHADOW.with_alpha(0.16),
+                    color: p.shadow.with_alpha(0.16),
                 });
                 scene.push(Command::Rect {
-                    rect: inset(bottom, RADIUS_CONTROL, 0.0),
+                    rect: inset(bottom, r_ctrl, 0.0),
                     radius: 0.0,
-                    color: HIGHLIGHT.with_alpha(0.7),
+                    color: p.highlight.with_alpha(0.7),
                 });
             }
             Material::Base => {
                 scene.push(Command::Rect {
                     rect,
-                    radius: RADIUS_PANEL,
-                    color: SURFACE_PANEL,
+                    radius: r_panel,
+                    color: p.surface_panel,
                 });
                 scene.push(Command::Outline {
                     rect,
-                    radius: RADIUS_PANEL,
+                    radius: r_panel,
                     width: 1.0,
-                    color: BORDER_SUBTLE,
+                    color: p.border_subtle,
                 });
             }
-            Material::Raised => raised(scene, rect, RAISED_TOP, RAISED_BOTTOM),
+            Material::Raised => raised_styled(
+                scene,
+                rect,
+                r_ctrl,
+                p.raised_top,
+                p.raised_bottom,
+                p.highlight,
+                p.border_subtle,
+                p.shadow,
+            ),
             Material::Floating => {
-                soft_shadow(scene, rect, RADIUS_PANEL, 14.0, 8, 0.30);
+                soft_shadow_colored(scene, rect, r_panel, 14.0, 8, 0.30, p.shadow);
                 scene.push(Command::Rect {
                     rect,
-                    radius: RADIUS_PANEL,
-                    color: SURFACE_RAISED,
+                    radius: r_panel,
+                    color: p.surface_floating,
                 });
                 scene.push(Command::Outline {
                     rect,
-                    radius: RADIUS_PANEL,
+                    radius: r_panel,
                     width: 1.0,
-                    color: BORDER_STRONG,
+                    color: p.border_strong,
                 });
             }
         }
@@ -310,19 +341,32 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let rect = snapped(rect);
-        let top = RAISED_TOP
-            .mix(SURFACE_HOVER, hover)
-            .mix(SURFACE_ACTIVE, 0.7 * press);
-        let bottom = RAISED_BOTTOM
-            .mix(SURFACE_HOVER, hover)
-            .mix(SURFACE_ACTIVE, 0.7 * press);
-        raised(self.scene(), rect, top, bottom);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let top = p
+            .raised_top
+            .mix(p.surface_hover, hover)
+            .mix(p.surface_active, 0.7 * press);
+        let bottom = p
+            .raised_bottom
+            .mix(p.surface_hover, hover)
+            .mix(p.surface_active, 0.7 * press);
+        raised_styled(
+            self.scene(),
+            rect,
+            r_ctrl,
+            top,
+            bottom,
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
+        );
         let content = Rect::new(rect.x, rect.y + press.round(), rect.width, rect.height);
         self.label(
             inset(content, 8.0, 0.0),
             label,
             TEXT_12.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Center,
         );
         Response::from(interaction)
@@ -349,33 +393,49 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let rect = snapped(rect);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let recording = icon == Icon::Record;
         let accent = if recording {
-            ACCENT_RECORD
+            p.accent_record
         } else {
-            ACCENT_SELECTION
+            p.accent_selection
         };
         let (top, bottom, ink) = if on {
             let lit = |color: Color| {
                 color
-                    .mix(HIGHLIGHT, 0.14 * hover)
-                    .mix(TEXT_PRIMARY, 0.2 * press)
+                    .mix(p.highlight, 0.14 * hover)
+                    .mix(p.text_primary, 0.2 * press)
             };
-            (lit(accent.mix(HIGHLIGHT, 0.14)), lit(accent), HIGHLIGHT)
+            let on_ink = if recording {
+                p.highlight
+            } else {
+                p.text_on_selection
+            };
+            (lit(accent.mix(p.highlight, 0.14)), lit(accent), on_ink)
         } else {
             let shade = |color: Color| {
                 color
-                    .mix(SURFACE_HOVER, hover)
-                    .mix(SURFACE_ACTIVE, 0.7 * press)
+                    .mix(p.surface_hover, hover)
+                    .mix(p.surface_active, 0.7 * press)
             };
             let ink = if recording {
-                ACCENT_RECORD
+                p.accent_record
             } else {
-                TEXT_PRIMARY
+                p.text_primary
             };
-            (shade(RAISED_TOP), shade(RAISED_BOTTOM), ink)
+            (shade(p.raised_top), shade(p.raised_bottom), ink)
         };
-        raised(self.scene(), rect, top, bottom);
+        raised_styled(
+            self.scene(),
+            rect,
+            r_ctrl,
+            top,
+            bottom,
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
+        );
         let side = ICON_SIZE.min(rect.width).min(rect.height);
         let sink = press.round().min(rect.height - side);
         let square = Rect::new(
@@ -392,21 +452,27 @@ impl Ui {
         let interaction = self.interact(id, rect);
         let (hover, press) = self.feedback(id, &interaction);
         let rect = snapped(rect);
-        let base = if on { SURFACE_ACTIVE } else { RAISED_BOTTOM };
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let base = if on {
+            p.surface_active
+        } else {
+            p.raised_bottom
+        };
         let fill = base
-            .mix(SURFACE_HOVER, hover)
-            .mix(SHELL_INSET, 0.25 * press);
+            .mix(p.surface_hover, hover)
+            .mix(p.shell_inset, 0.25 * press);
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
-            radius: RADIUS_CONTROL,
+            radius: r_ctrl,
             color: fill,
         });
         scene.push(Command::Outline {
             rect,
-            radius: RADIUS_CONTROL,
+            radius: r_ctrl,
             width: 1.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         if on {
             scene.push(Command::Rect {
@@ -417,10 +483,10 @@ impl Ui {
                     (rect.height - 12.0).max(0.0),
                 ),
                 radius: 1.5,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
         }
-        let color = if on { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        let color = if on { p.text_primary } else { p.text_secondary };
         let margin = TOGGLE_MARGIN.min(rect.width / 4.0);
         self.label(
             inset(rect, margin, 0.0),
@@ -444,6 +510,8 @@ impl Ui {
             knob.default,
         );
         let value = response.changed.unwrap_or(knob.value);
+        let p = self.theme().palette;
+        let c = self.theme().components;
 
         let line = TEXT_11.line_height;
         let (text, dial_area) = split_bottom(rect, 2.0 * line);
@@ -460,7 +528,7 @@ impl Ui {
             start: DIAL_START,
             sweep: DIAL_SWEEP,
             width: 3.0,
-            color: BORDER_STRONG,
+            color: p.border_strong,
         });
         let origin = if knob.bipolar { 0.5 } else { 0.0 };
         scene.push(Command::Arc {
@@ -485,12 +553,12 @@ impl Ui {
         scene.push(Command::Circle {
             center,
             radius: body,
-            color: BORDER_SUBTLE.mix(BORDER_STRONG, hover),
+            color: c.control_border.mix(p.border_strong, hover),
         });
         scene.push(Command::Circle {
             center,
             radius: (body - 1.0).max(0.0),
-            color: SURFACE_RAISED.mix(SURFACE_HOVER, hover),
+            color: c.control_fill.mix(c.control_fill_hover, hover),
         });
         let angle = dial_angle(value);
         let reach = (body - 3.0).max(0.0);
@@ -504,20 +572,20 @@ impl Ui {
                 center.y + angle.sin() * reach,
             ),
             width: 2.0,
-            color: TEXT_PRIMARY,
+            color: c.control_ink,
         });
 
         let (label_row, value_row) = split_top(text, line);
         let emphasis = if response.hovered || response.active {
-            TEXT_PRIMARY
+            p.text_primary
         } else {
-            TEXT_SECONDARY
+            p.text_secondary
         };
         self.label(
             label_row,
             knob.label,
             TEXT_11,
-            TEXT_SECONDARY,
+            p.text_secondary,
             Align::Center,
         );
         self.label(
@@ -544,6 +612,8 @@ impl Ui {
             fader.default,
         );
         let value = response.changed.unwrap_or(fader.value);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let slot = snapped(Rect::new(
             track_area.center().x - 2.0,
             track_area.y,
@@ -555,7 +625,7 @@ impl Ui {
         scene.push(Command::Rect {
             rect: slot,
             radius: 2.0,
-            color: SHELL_INSET,
+            color: p.shell_inset,
         });
         scene.push(Command::Rect {
             rect: Rect::new(slot.x, level_y, slot.width, slot.bottom() - level_y),
@@ -568,11 +638,15 @@ impl Ui {
             22.0,
             10.0,
         ));
-        raised(
+        raised_styled(
             scene,
             thumb,
-            RAISED_TOP.mix(SURFACE_HOVER, hover),
-            RAISED_BOTTOM.mix(SURFACE_HOVER, hover),
+            r_ctrl,
+            p.raised_top.mix(p.surface_hover, hover),
+            p.raised_bottom.mix(p.surface_hover, hover),
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
         );
         scene.push(Command::Rect {
             rect: Rect::new(
@@ -582,13 +656,13 @@ impl Ui {
                 1.0,
             ),
             radius: 0.0,
-            color: TEXT_SECONDARY,
+            color: p.text_secondary,
         });
         self.label(
             value_row,
             fader.display,
             TEXT_11.mono(),
-            TEXT_SECONDARY,
+            p.text_secondary,
             Align::Center,
         );
         response
@@ -616,11 +690,14 @@ impl Ui {
         let shown = response.changed.unwrap_or(value);
         let level = slot.x + shown * slot.width;
         let origin = slot.x + f32::from(slider.bipolar) * slot.width / 2.0;
+        let p = self.theme().palette;
+        let r_mark = self.theme().radius(self.theme().radii.mark);
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let scene = self.scene();
         scene.push(Command::Rect {
             rect: slot,
-            radius: RADIUS_MARK,
-            color: SHELL_INSET,
+            radius: r_mark,
+            color: p.shell_inset,
         });
         scene.push(Command::Rect {
             rect: Rect::new(
@@ -629,7 +706,7 @@ impl Ui {
                 (level - origin).abs(),
                 slot.height,
             ),
-            radius: RADIUS_MARK,
+            radius: r_mark,
             color: slider.color,
         });
         let breadth = SLIDER_THUMB_BREADTH.min(rect.height);
@@ -639,11 +716,15 @@ impl Ui {
             thumb_length,
             breadth,
         ));
-        raised(
+        raised_styled(
             scene,
             thumb,
-            RAISED_TOP.mix(SURFACE_HOVER, hover),
-            RAISED_BOTTOM.mix(SURFACE_HOVER, hover),
+            r_ctrl,
+            p.raised_top.mix(p.surface_hover, hover),
+            p.raised_bottom.mix(p.surface_hover, hover),
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
         );
         scene.push(Command::Rect {
             rect: Rect::new(
@@ -653,7 +734,7 @@ impl Ui {
                 (thumb.height - thumb.width).max(0.0),
             ),
             radius: 0.0,
-            color: TEXT_SECONDARY,
+            color: p.text_secondary,
         });
         response
     }
@@ -665,18 +746,20 @@ impl Ui {
 
     /// Stereo peak meter; levels in dBFS.
     pub fn meter(&mut self, rect: Rect, levels_db: [f32; 2]) {
+        let p = self.theme().palette;
+        let c = self.theme().components;
         let scene = self.scene();
         for (bar, level) in meter_bars(rect).into_iter().zip(levels_db) {
             scene.push(Command::Rect {
                 rect: bar,
                 radius: 1.0,
-                color: SHELL_INSET,
+                color: p.shell_inset,
             });
             let mut drawn = 0.0;
             for (until_db, color) in [
-                (-6.0, ACCENT_RUN),
-                (0.0, ACCENT_PLAYHEAD),
-                (METER_CEILING_DB, ACCENT_RECORD),
+                (-6.0, c.meter_low),
+                (0.0, c.meter_mid),
+                (METER_CEILING_DB, c.meter_high),
             ] {
                 let top = meter_fraction(level.min(until_db));
                 if top > drawn {
@@ -695,13 +778,14 @@ impl Ui {
 
     /// Two outlined empty slots where a meter would be: there is no reading, which is not silence.
     pub fn meter_idle(&mut self, rect: Rect) {
+        let border = self.theme().palette.border_subtle;
         let scene = self.scene();
         for bar in meter_bars(rect) {
             scene.push(Command::Outline {
                 rect: bar,
                 radius: 1.0,
                 width: 1.0,
-                color: BORDER_SUBTLE,
+                color: border,
             });
         }
     }
@@ -717,11 +801,14 @@ impl Ui {
             Icon::ArrowDown => self.glyph_icon(center, "\u{2193}", ink),
             Icon::ArrowLeft => self.glyph_icon(center, "\u{2190}", ink),
             Icon::ArrowRight => self.glyph_icon(center, "\u{2192}", ink),
-            Icon::Stop => self.scene().push(Command::Rect {
-                rect: square,
-                radius: RADIUS_MARK,
-                color: ink,
-            }),
+            Icon::Stop => {
+                let r_mark = self.theme().radius(self.theme().radii.mark);
+                self.scene().push(Command::Rect {
+                    rect: square,
+                    radius: r_mark,
+                    color: ink,
+                });
+            }
             Icon::Record => self.scene().push(Command::Circle {
                 center,
                 radius: side / 2.0,
@@ -868,17 +955,19 @@ impl Ui {
 
     pub fn icon_disabled(&mut self, rect: Rect, icon: Icon) {
         let rect = snapped(tidy(rect));
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
-            radius: RADIUS_CONTROL,
-            color: SURFACE_PANEL,
+            radius: r_ctrl,
+            color: p.surface_panel,
         });
         scene.push(Command::Outline {
             rect,
-            radius: RADIUS_CONTROL,
+            radius: r_ctrl,
             width: 1.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         let side = ICON_SIZE.min(rect.width).min(rect.height);
         let square = Rect::new(
@@ -887,7 +976,7 @@ impl Ui {
             side,
             side,
         );
-        self.draw_icon(icon, square, TEXT_DISABLED);
+        self.draw_icon(icon, square, p.text_disabled);
     }
 
     fn glyph_icon(&mut self, center: Point, glyph: &str, ink: Color) {

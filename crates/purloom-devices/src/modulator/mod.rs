@@ -17,7 +17,7 @@ pub use follower::FollowerSource;
 pub use key::KeySource;
 pub use lfo::{LfoSource, LfoWave};
 pub use macro_source::MacroSource;
-pub use math::{MathOp, MathSource};
+pub use math::{MathMode, MathOp, MathSource};
 pub use random::{RandomMode, RandomSource};
 pub use step::StepSource;
 pub use velocity::VelocitySource;

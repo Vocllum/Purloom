@@ -1,0 +1,469 @@
+mod common;
+#[path = "common/open.rs"]
+mod open;
+
+use open::open_from_string;
+use purloom_core::{
+    required_reader, save_to_string, validate_project, ClipCopyMode, ClipId, Command,
+    ContainerChild, ContainerId, Error, History, InvariantViolation, LaneId, LauncherSlot, NewNote,
+    Note, NoteId, Project, ShareMode, Tick, TrackId,
+};
+use serde_json::{json, Value};
+
+#[test]
+fn audio_clip_sharing_propagates_content_detaches_on_split_and_unique_and_undoes() {
+    let mut project = Project::new();
+    let mut history = History::new();
+    let asset = project
+        .add_asset("audio/loop.wav", "a".repeat(64), 2, 48_000, 96_000)
+        .unwrap();
+    let t1 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T1".into() })
+            .unwrap()
+            .created[0],
+    );
+    let t2 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T2".into() })
+            .unwrap()
+            .created[0],
+    );
+    let c1 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddClip {
+                    track: t1,
+                    asset,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: 48_000,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    assert_eq!(project.share_mode(c1), ShareMode::Independent);
+    assert_eq!(required_reader(&project), 1);
+
+    // Duplicate linked to track 2
+    let dup = history
+        .do_changes(
+            &mut project,
+            Command::DuplicateClipLinked {
+                id: c1,
+                track: t2,
+                start: Tick(1_920),
+            },
+        )
+        .unwrap();
+    let c2 = ClipId(dup.created[0]);
+    let pool = match project.share_mode(c1) {
+        ShareMode::Linked(p) => p,
+        ShareMode::Independent => panic!("expected c1 to be linked"),
+    };
+    assert_eq!(project.share_mode(c2), ShareMode::Linked(pool));
+    assert_eq!(project.pool_members(pool), vec![c1, c2]);
+    assert_eq!(required_reader(&project), 8);
+
+    // Copy to launcher linked
+    let slot = LauncherSlot {
+        track: t1,
+        scene: 0,
+    };
+    let lch = history
+        .do_changes(
+            &mut project,
+            Command::CopyToLauncherMode {
+                clip: c1,
+                slot,
+                mode: ClipCopyMode::Link,
+            },
+        )
+        .unwrap();
+    let c_launcher = ClipId(lch.created[0]);
+    assert_eq!(project.share_mode(c_launcher), ShareMode::Linked(pool));
+
+    // Trim c1 -> propagates source_offset & source_frames to c2 & c_launcher, preserving their start
+    history
+        .do_(
+            &mut project,
+            Command::TrimClip {
+                id: c1,
+                start: Tick(240),
+                source_offset: 1_000,
+                source_frames: 24_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(project.audio_clip(c1).unwrap().start, Tick(240));
+    assert_eq!(project.audio_clip(c2).unwrap().start, Tick(1_920));
+    assert_eq!(project.audio_clip(c2).unwrap().source_offset, 1_000);
+    assert_eq!(project.audio_clip(c2).unwrap().source_frames, 24_000);
+    assert_eq!(project.audio_clip(c_launcher).unwrap().start, Tick::ZERO);
+    assert_eq!(project.audio_clip(c_launcher).unwrap().source_offset, 1_000);
+
+    // Stretch propagates to all 3
+    history
+        .do_(
+            &mut project,
+            Command::SetClipStretch {
+                id: c2,
+                length: Some(Tick(1_920)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        project.audio_clip(c1).unwrap().stretch_length,
+        Some(Tick(1_920))
+    );
+    assert_eq!(
+        project.audio_clip(c_launcher).unwrap().stretch_length,
+        Some(Tick(1_920))
+    );
+
+    // Split c1 -> detaches c1 from pool, leaves c2 & c_launcher linked!
+    history
+        .do_(
+            &mut project,
+            Command::SplitStretchedClip {
+                id: c1,
+                at: Tick(1_200),
+            },
+        )
+        .unwrap();
+    assert_eq!(project.share_mode(c1), ShareMode::Independent);
+    assert_eq!(project.share_mode(c2), ShareMode::Linked(pool));
+    assert_eq!(project.share_mode(c_launcher), ShareMode::Linked(pool));
+    assert_eq!(
+        project.audio_clip(c2).unwrap().stretch_length,
+        Some(Tick(1_920))
+    );
+
+    // MakeClipUnique on c2 -> detaches c2
+    history
+        .do_(&mut project, Command::MakeClipUnique { id: c2 })
+        .unwrap();
+    assert_eq!(project.share_mode(c2), ShareMode::Independent);
+    assert_eq!(project.share_mode(c_launcher), ShareMode::Linked(pool));
+
+    validate_project(&project).unwrap();
+    let saved = save_to_string(&project);
+    let loaded = open_from_string(&saved).unwrap();
+    assert_eq!(loaded, project);
+
+    // Undo everything back to c1 independent
+    while history.undo(&mut project).unwrap() {}
+    assert!(project.clip_pools().is_empty());
+    assert!(project.clips().is_empty());
+    while history.redo(&mut project).unwrap() {}
+    assert_eq!(save_to_string(&project), saved);
+}
+
+#[test]
+fn note_clip_sharing_cross_mode_and_edit_sync_and_undo() {
+    let mut project = Project::new();
+    let mut history = History::new();
+    let track = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "MIDI".into(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let n1 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track,
+                    start: Tick(0),
+                    length: Tick(1_920),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let slot = LauncherSlot { track, scene: 0 };
+    let n_launcher = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::CopyToLauncherMode {
+                    clip: n1,
+                    slot,
+                    mode: ClipCopyMode::Link,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let n2 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::CopyToArrangerMode {
+                    slot,
+                    track,
+                    start: Tick(3_840),
+                    mode: ClipCopyMode::Link,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+
+    history
+        .do_(
+            &mut project,
+            Command::AddNotes {
+                clip: n1,
+                notes: vec![
+                    NewNote {
+                        start: Tick(0),
+                        length: Tick(480),
+                        key: 60,
+                        velocity: 100,
+                    },
+                    NewNote {
+                        start: Tick(480),
+                        length: Tick(480),
+                        key: 64,
+                        velocity: 90,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    assert_eq!(project.note_clip(n2).unwrap().notes().len(), 2);
+    assert_eq!(project.note_clip(n2).unwrap().notes()[1].key, 64);
+
+    // EditNotes on n1 propagates to n_launcher & n2 preserving their own NoteIds
+    let n1_note0 = project.note_clip(n1).unwrap().notes()[0];
+    let n2_note0_id = project.note_clip(n2).unwrap().notes()[0].id;
+    history
+        .do_(
+            &mut project,
+            Command::EditNotes {
+                clip: n1,
+                notes: vec![Note {
+                    key: 67,
+                    ..n1_note0
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(project.note_clip(n2).unwrap().notes()[0].key, 67);
+    assert_eq!(project.note_clip(n2).unwrap().notes()[0].id, n2_note0_id);
+
+    // ResizeNoteClip propagates length across all 3
+    history
+        .do_(
+            &mut project,
+            Command::ResizeNoteClip {
+                id: n_launcher,
+                length: Tick(960),
+            },
+        )
+        .unwrap();
+    assert_eq!(project.note_clip(n1).unwrap().length, Tick(960));
+    assert_eq!(project.note_clip(n2).unwrap().length, Tick(960));
+
+    // RemoveNotes propagates
+    history
+        .do_(
+            &mut project,
+            Command::RemoveNotes {
+                clip: n1,
+                ids: vec![n1_note0.id],
+            },
+        )
+        .unwrap();
+    assert_eq!(project.note_clip(n2).unwrap().notes().len(), 1);
+    assert_eq!(project.note_clip(n2).unwrap().notes()[0].key, 64);
+
+    validate_project(&project).unwrap();
+    let saved = save_to_string(&project);
+    assert_eq!(open_from_string(&saved).unwrap(), project);
+
+    // Undo and redo full cycle
+    let snap = project.snapshot();
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.note_clip(n2).unwrap().notes().len(), 2);
+    assert!(history.redo(&mut project).unwrap());
+    assert_eq!(project, snap);
+}
+
+#[test]
+fn container_nesting_bounds_move_unpack_and_validation_refusals() {
+    let mut project = Project::new();
+    let mut history = History::new();
+    let t1 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T1".into() })
+            .unwrap()
+            .created[0],
+    );
+    let t2 = TrackId(
+        history
+            .do_changes(&mut project, Command::AddTrack { name: "T2".into() })
+            .unwrap()
+            .created[0],
+    );
+    let c1 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track: t1,
+                    start: Tick(100),
+                    length: Tick(200),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let c2 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track: t1,
+                    start: Tick(400),
+                    length: Tick(300),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let c3 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track: t1,
+                    start: Tick(50),
+                    length: Tick(700),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+
+    let cont_a = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track: t1,
+                    children: vec![c1, c2],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    assert_eq!(project.container(cont_a).unwrap().start, Tick(100));
+    assert_eq!(project.container(cont_a).unwrap().length, Tick(600));
+
+    // Cannot remove clip while inside container
+    assert!(matches!(
+        history.do_(&mut project, Command::RemoveNoteClip { id: c1 }),
+        Err(Error::ClipInContainer(id)) if id == c1
+    ));
+
+    // Cannot move child outside container bounds
+    assert!(matches!(
+        history.do_(
+            &mut project,
+            Command::MoveNoteClip {
+                id: c1,
+                start: Tick(50)
+            }
+        ),
+        Err(Error::InvariantViolation(
+            InvariantViolation::ContainerBounds
+        ))
+    ));
+
+    // Nest container A inside outer container B
+    let cont_b = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track: t1,
+                    children: vec![c3],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddContainerChild {
+                container: cont_b,
+                child: ContainerChild::Container(cont_a),
+            },
+        )
+        .unwrap();
+
+    // Cyclic nesting (adding cont_b into cont_a) must be refused
+    assert!(matches!(
+        history.do_(
+            &mut project,
+            Command::AddContainerChild {
+                container: cont_a,
+                child: ContainerChild::Container(cont_b),
+            }
+        ),
+        Err(Error::InvariantViolation(
+            InvariantViolation::ContainerCycle
+        ))
+    ));
+
+    // Moving outer container B to t2 shifts both cont_b, cont_a, and all descendant clips!
+    history
+        .do_(
+            &mut project,
+            Command::MoveContainer {
+                id: cont_b,
+                track: t2,
+                start: Tick(1_050),
+            },
+        )
+        .unwrap();
+    assert_eq!(project.container(cont_b).unwrap().track, t2);
+    assert_eq!(project.container(cont_a).unwrap().start, Tick(1_100));
+    assert_eq!(project.note_clip(c1).unwrap().track, t2);
+    assert_eq!(project.note_clip(c1).unwrap().start, Tick(1_100));
+    assert_eq!(project.note_clip(c2).unwrap().start, Tick(1_400));
+
+    // Deserialization rejects cycle & min_reader < 8
+    let saved = save_to_string(&project);
+    let mut bad_reader: Value = serde_json::from_str(&saved).unwrap();
+    bad_reader["min_reader"] = json!(7);
+    assert!(matches!(
+        open_from_string(&bad_reader.to_string()),
+        Err(Error::InvariantViolation(InvariantViolation::MinReader))
+    ));
+
+    // Unpack container A moves children up into container B
+    history
+        .do_(&mut project, Command::UnpackContainer { id: cont_a })
+        .unwrap();
+    assert!(project.container(cont_a).is_none());
+    assert_eq!(project.container_of_clip(c1), Some(cont_b));
+
+    // Undo unpack restores cont_a
+    assert!(history.undo(&mut project).unwrap());
+    assert_eq!(project.container_of_clip(c1), Some(cont_a));
+
+    validate_project(&project).unwrap();
+    let _ = (LaneId(0), NoteId(0));
+}

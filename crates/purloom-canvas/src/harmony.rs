@@ -65,18 +65,21 @@ impl Harmony {
     /// Degree of the highest scale tone at or below `pitch`; degree 0 is the root's lowest MIDI pitch.
     pub fn degree_at_or_below(self, pitch: i32) -> i32 {
         let intervals = self.scale.intervals();
-        let relative = pitch - i32::from(self.root);
-        let class = relative.rem_euclid(12);
+        let relative = i64::from(pitch) - i64::from(self.root);
+        let class = relative.rem_euclid(12) as i32;
         let index = intervals.partition_point(|&interval| interval <= class) - 1;
-        relative.div_euclid(12) * intervals.len() as i32 + index as i32
+        let degree = relative.div_euclid(12) * intervals.len() as i64 + index as i64;
+        degree.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     pub fn pitch_of_degree(self, degree: i32) -> i32 {
         let intervals = self.scale.intervals();
-        let count = intervals.len() as i32;
-        i32::from(self.root)
+        let count = intervals.len() as i64;
+        let degree = i64::from(degree);
+        let pitch = i64::from(self.root)
             + degree.div_euclid(count) * 12
-            + intervals[degree.rem_euclid(count) as usize]
+            + i64::from(intervals[degree.rem_euclid(count) as usize]);
+        pitch.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 
     /// Nearest scale tone within MIDI range; ties round up and non-finite input starts from middle C.

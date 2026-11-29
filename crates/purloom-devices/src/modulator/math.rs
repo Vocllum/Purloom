@@ -1,5 +1,7 @@
 use super::Polarity;
 
+const SUBNORMAL_FLOOR: f32 = 1e-30;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MathOp {
     Add,
@@ -9,10 +11,17 @@ pub enum MathOp {
     Crossfade,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathMode {
+    Bounded,
+    Unclamped,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MathSource {
     op: MathOp,
     polarity: Polarity,
+    mode: MathMode,
     mix: f32,
     output: f32,
 }
@@ -25,11 +34,24 @@ fn sanitise(value: f32) -> f32 {
     }
 }
 
+fn sanitise_unclamped(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() < SUBNORMAL_FLOOR {
+        0.0
+    } else {
+        value
+    }
+}
+
 impl MathSource {
     pub fn new(op: MathOp, polarity: Polarity) -> Self {
+        Self::with_mode(op, polarity, MathMode::Bounded)
+    }
+
+    pub fn with_mode(op: MathOp, polarity: Polarity, mode: MathMode) -> Self {
         Self {
             op,
             polarity,
+            mode,
             mix: 0.5,
             output: 0.0,
         }
@@ -47,6 +69,10 @@ impl MathSource {
         self.op
     }
 
+    pub fn mode(&self) -> MathMode {
+        self.mode
+    }
+
     pub fn mix(&self) -> f32 {
         self.mix
     }
@@ -57,7 +83,16 @@ impl MathSource {
 
     pub fn set_polarity(&mut self, polarity: Polarity) {
         self.polarity = polarity;
-        self.output = polarity.clamp(self.output);
+        if self.mode == MathMode::Bounded {
+            self.output = polarity.clamp(self.output);
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: MathMode) {
+        self.mode = mode;
+        if self.mode == MathMode::Bounded {
+            self.output = self.polarity.clamp(self.output);
+        }
     }
 
     pub fn set_mix(&mut self, mix: f32) {
@@ -67,16 +102,32 @@ impl MathSource {
     }
 
     pub fn combine(&mut self, a: f32, b: f32) -> f32 {
-        let a = sanitise(a);
-        let b = sanitise(b);
-        let result = match self.op {
-            MathOp::Add => a + b,
-            MathOp::Multiply => a * b,
-            MathOp::Min => a.min(b),
-            MathOp::Max => a.max(b),
-            MathOp::Crossfade => a * (1.0 - self.mix) + b * self.mix,
-        };
-        self.output = self.polarity.clamp(result);
+        match self.mode {
+            MathMode::Bounded => {
+                let a = sanitise(a);
+                let b = sanitise(b);
+                let result = match self.op {
+                    MathOp::Add => a + b,
+                    MathOp::Multiply => a * b,
+                    MathOp::Min => a.min(b),
+                    MathOp::Max => a.max(b),
+                    MathOp::Crossfade => a * (1.0 - self.mix) + b * self.mix,
+                };
+                self.output = self.polarity.clamp(result);
+            }
+            MathMode::Unclamped => {
+                let a = sanitise_unclamped(a);
+                let b = sanitise_unclamped(b);
+                let result = match self.op {
+                    MathOp::Add => a + b,
+                    MathOp::Multiply => a * b,
+                    MathOp::Min => a.min(b),
+                    MathOp::Max => a.max(b),
+                    MathOp::Crossfade => a * (1.0 - self.mix) + b * self.mix,
+                };
+                self.output = sanitise_unclamped(result);
+            }
+        }
         self.output
     }
 

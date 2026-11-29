@@ -7,6 +7,11 @@ pub trait StereoEffect: Send {
         0
     }
 
+    /// Intrinsic processing lookahead latency in samples.
+    fn latency_samples(&self) -> u32 {
+        0
+    }
+
     /// Applies actual parameter values in definition order; coefficients change, state is kept.
     fn set_params(&mut self, _actual: &[f32]) {}
 

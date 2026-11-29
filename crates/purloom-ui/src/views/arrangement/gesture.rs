@@ -1,6 +1,6 @@
 use purloom_gfx::{Point, Rect};
 
-use crate::theme::{DRAG_THRESHOLD_PX, EDGE_HANDLE_PX, TRACK_ROW_HEIGHT};
+use crate::theme::{DRAG_THRESHOLD_PX, EDGE_HANDLE_PX};
 use crate::{Button, CursorIcon, Event, Modifiers, Ui};
 
 use super::frame::Frame;
@@ -76,18 +76,12 @@ fn content_y(f: &Frame, y: f32) -> f64 {
     f64::from(y) - f64::from(f.area.y) + f64::from(f.top)
 }
 
-fn row(content_y: f64) -> f64 {
-    (content_y / f64::from(TRACK_ROW_HEIGHT)).floor()
-}
-
 fn track_at(f: &Frame, content_y: f64) -> Option<usize> {
-    let row = row(content_y);
-    (row >= 0.0 && row < f.view.tracks.len() as f64).then_some(row as usize)
+    f.bands.row_at_f64(content_y).map(|(band, _)| band)
 }
 
 fn clamped_row(f: &Frame, content_y: f64) -> usize {
-    let last = f.view.tracks.len().saturating_sub(1);
-    row(content_y).clamp(0.0, last as f64) as usize
+    f.bands.clamped_band_at_f64(content_y).unwrap_or(0)
 }
 
 fn pick(shown: &[Shown], at: Point) -> Grab {
@@ -284,7 +278,7 @@ impl Press {
     ) -> Option<ArrangementAction> {
         let y = content_y(f, at.y);
         let tracks = f.view.tracks.len();
-        if tracks == 0 || row(self.y.min(y)) >= tracks as f64 {
+        if tracks == 0 || self.y.min(y) >= f.bands.total_f64() {
             return None;
         }
         let here = tick(f, at.x);

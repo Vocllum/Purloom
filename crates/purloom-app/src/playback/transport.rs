@@ -108,7 +108,5 @@ impl Wanted {
 }
 
 fn loop_frames(time: &TimeMap, range: LoopRange) -> Option<Range<i64>> {
-    let start = time.frame_at(range.start)?.clamp(0, MAX_PLAN_FRAMES);
-    let end = time.frame_at(range.end)?.clamp(0, MAX_PLAN_FRAMES);
-    (start < end).then_some(start..end)
+    time.loop_frame_range(range)
 }

@@ -1,11 +1,9 @@
 use purloom_gfx::{Command, Point, Rect};
 
-use crate::paint::{pixel_loader, pixel_loader_size, stitch};
+use crate::paint::{pixel_loader_colored, pixel_loader_size, stitch};
 use crate::theme::{
-    ACCENT_SELECTION, BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA,
-    HATCH_LINE, HATCH_SPACING, MIN_CLIP_LABEL_PX, MISSING_FILL, SHELL_BASE, SPACE_1, SPACE_2,
-    STITCH_LINE, TEXT_11, TEXT_DISABLED, TEXT_PRIMARY, THREAD_LIGHT, THREAD_PERIOD,
-    TRACK_ROW_HEIGHT, WAVE_MIX,
+    BASELINE_ALPHA, CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA, HATCH_SPACING,
+    MIN_CLIP_LABEL_PX, SPACE_1, SPACE_2, TEXT_11, THREAD_PERIOD, WAVE_MIX,
 };
 use crate::Ui;
 
@@ -44,7 +42,7 @@ fn tone(color: purloom_gfx::Color, dimmed: bool) -> purloom_gfx::Color {
 pub(super) fn span(f: &Frame, track: usize, start: i64, end: i64) -> Rect {
     let left = f.x(start).round();
     let right = f.x(end).round().max(left + 1.0);
-    let height = TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET;
+    let height = (f.row_height(track) - 2.0 * CLIP_INSET).max(1.0);
     Rect::new(left, f.row_top(track) + CLIP_INSET, right - left, height)
 }
 
@@ -78,8 +76,15 @@ fn wave(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, color: purloom_gfx:
             let side = pixel_loader_size();
             let spot = Rect::new(inner.x + SPACE_2, (mid - side / 2.0).round(), side, side);
             if inner.width >= side + 2.0 * SPACE_2 && spot == spot.intersect(area) {
+                let p = ui.theme().palette;
                 let seconds = ui.now();
-                pixel_loader(ui.scene(), Point::new(spot.x, spot.y), seconds);
+                pixel_loader_colored(
+                    ui.scene(),
+                    Point::new(spot.x, spot.y),
+                    seconds,
+                    p.pixel_on,
+                    p.pixel_off,
+                );
             }
         }
         WaveLook::Columns { first, values } => {
@@ -152,6 +157,7 @@ fn thread_light(
     (mid, half): (f32, f32),
     values: &[Option<(f32, f32)>],
 ) {
+    let light = ui.theme().palette.thread_light;
     let period = THREAD_PERIOD as i64;
     let mut column = from + (period - from.rem_euclid(period)).rem_euclid(period);
     while column < to {
@@ -160,14 +166,14 @@ fn thread_light(
             let top = (mid - high * half).round();
             let bottom = (mid - low * half).round().max(top + 1.0);
             let bar = Rect::new(area.x + column as f32, top, 1.0, bottom - top);
-            fill(ui, bar.intersect(area), THREAD_LIGHT);
+            fill(ui, bar.intersect(area), light);
         }
         column += period;
     }
 }
 
 fn label(ui: &mut Ui, f: &Frame, clip: &ClipView, rect: Rect, visible: Rect) {
-    let ink = tone(TEXT_PRIMARY, clip.dimmed);
+    let ink = tone(ui.theme().palette.text_primary, clip.dimmed);
     if visible.width < MIN_CLIP_LABEL_PX || !f.text {
         return;
     }
@@ -192,6 +198,7 @@ pub(super) fn draw(
     output: &mut ArrangementOutput,
     shown: &mut Vec<Shown>,
 ) {
+    let p = ui.theme().palette;
     for clip in &f.view.clips {
         if !is_drawn(clip, f.view.tracks.len()) || !f.tracks.contains(&clip.track) {
             continue;
@@ -203,19 +210,19 @@ pub(super) fn draw(
             continue;
         }
         let (body, edge) = match clip.look {
-            ClipLook::Normal => (SHELL_BASE.mix(color, CLIP_FILL_MIX), color),
-            ClipLook::Missing => (MISSING_FILL, TEXT_DISABLED),
+            ClipLook::Normal => (p.shell_base.mix(color, CLIP_FILL_MIX), color),
+            ClipLook::Missing => (p.missing_fill, p.text_disabled),
         };
         fill(ui, visible, tone(body, clip.dimmed));
         if clip.look == ClipLook::Normal {
-            let ink = color.mix(TEXT_PRIMARY, WAVE_MIX);
+            let ink = color.mix(p.text_primary, WAVE_MIX);
             wave(ui, f, clip, rect, tone(ink, clip.dimmed));
         }
         if clip.selected {
-            let outline = tone(ACCENT_SELECTION, clip.dimmed);
+            let outline = tone(p.accent_selection, clip.dimmed);
             border(ui, rect, f.area, SELECTED_BORDER, outline);
             if !clip.dimmed {
-                stitch(ui.scene(), rect, visible, STITCH_LINE);
+                stitch(ui.scene(), rect, visible, p.stitch_line);
             }
         } else {
             border(ui, rect, f.area, 1.0, tone(edge, clip.dimmed));
@@ -238,7 +245,7 @@ pub(super) fn draw(
             left,
             f.row_top(track) + CLIP_INSET,
             right - left,
-            TRACK_ROW_HEIGHT - 2.0 * CLIP_INSET,
+            (f.row_height(track) - 2.0 * CLIP_INSET).max(1.0),
         );
         hatch(ui, row.intersect(f.area));
     }
@@ -248,6 +255,7 @@ fn hatch(ui: &mut Ui, span: Rect) {
     if span.width < MIN_HATCH_PX || span.height <= 0.0 {
         return;
     }
+    let color = ui.theme().palette.hatch_line;
     ui.push_clip(span);
     let lines = ((span.width + span.height) / HATCH_SPACING).ceil() as usize + 1;
     for index in 0..lines {
@@ -256,7 +264,7 @@ fn hatch(ui: &mut Ui, span: Rect) {
             from: Point::new(x, span.bottom()),
             to: Point::new(x + span.height, span.y),
             width: 1.0,
-            color: HATCH_LINE,
+            color,
         });
     }
     ui.pop_clip();

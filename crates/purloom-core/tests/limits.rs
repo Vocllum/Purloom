@@ -31,6 +31,10 @@ fn every_limit_has_the_type_and_the_number_the_contract_gives() {
         MAX_POINTS_PER_PROJECT: usize = 4_000_000; MAX_NOTE_KEY: u8 = 127;
         MAX_NOTE_VELOCITY: u8 = 127; DEFAULT_HISTORY_ENTRIES: usize = 1_000;
         DEFAULT_HISTORY_BYTES: usize = 67_108_864; MAX_TREE_ESTIMATE_BYTES: u64 = 1_073_741_824;
+        MAX_CLIP_POOLS: usize = 65_536; MAX_CONTAINERS: usize = 65_536;
+        MAX_CONTAINER_CHILDREN: usize = 4_096; MAX_CONTAINER_NESTING: usize = 16;
+        MAX_TAKE_LANES: usize = 16_384; MAX_COMP_REGIONS: usize = 4_096;
+        MAX_SENDS_PER_TRACK: usize = 32; MAX_GROUP_DEPTH: usize = 32;
     };
     for (name, actual, expected) in rows {
         assert_eq!(actual, expected, "{name}");

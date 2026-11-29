@@ -205,7 +205,7 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
 
 #[test]
 fn a_file_needing_a_newer_reader_is_refused_before_its_structure_is_looked_at() {
-    for (version, min_reader) in [(9, 8), (8, 8), (1, 8), (2, 9), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(11, 10), (10, 10), (1, 10), (2, 11), (u64::MAX, u64::MAX)] {
         let mut value = future(version, min_reader);
         value["assets"] = json!("not even a list any more");
         value["clips"] = Value::Null;
@@ -278,7 +278,7 @@ fn newer_file_text() -> String {
 
 #[test]
 fn save_atomic_refuses_to_replace_a_file_from_a_newer_version() {
-    for (version, min_reader, required) in [(2, 1, 2), (2, 2, 2), (9, 9, 9), (3, 5, 5)] {
+    for (version, min_reader, required) in [(2, 1, 2), (2, 2, 2), (11, 11, 11), (3, 5, 5)] {
         let directory = TestDirectory::new();
         let path = directory.path().join("project.purloom");
         let mut value = with_unknown_fields(future(version, min_reader));

@@ -28,4 +28,19 @@ pub const TEMPLATES: &[Template] = &[
         version: 1,
         json: include_str!("../factory/drum-kit-1.json"),
     },
+    Template {
+        kind: "purloom.mod-matrix-voice",
+        version: 1,
+        json: include_str!("../factory/mod-matrix-voice-1.json"),
+    },
+    Template {
+        kind: "purloom.feedback-echo",
+        version: 1,
+        json: include_str!("../factory/feedback-echo-1.json"),
+    },
+    Template {
+        kind: "purloom.audio-rate-fm",
+        version: 1,
+        json: include_str!("../factory/audio-rate-fm-1.json"),
+    },
 ];

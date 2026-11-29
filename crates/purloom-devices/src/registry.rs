@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::builtin;
+use crate::descriptor::{ModuleDescriptor, ModuleOrigin};
 use crate::{ModuleDef, ModuleMigration, Normalized, Param, ParameterSet, StereoEffect};
 
 #[derive(Clone, Debug)]
@@ -145,6 +146,30 @@ impl ModuleRegistry {
         &self.defs
     }
 
+    pub fn descriptor(&self, kind: &str, version: u32) -> Option<ModuleDescriptor> {
+        if let Some(def) = self.module(kind, version) {
+            return Some(def.description.descriptor(origin_for_kind(kind)));
+        }
+        self.get(kind, version).map(ModuleDescriptor::from_entry)
+    }
+
+    pub fn descriptors(&self) -> Vec<ModuleDescriptor> {
+        let mut out: Vec<ModuleDescriptor> = self
+            .defs
+            .iter()
+            .map(|def| {
+                def.description
+                    .descriptor(origin_for_kind(def.description.kind))
+            })
+            .collect();
+        for entry in &self.entries {
+            if self.module(entry.kind, entry.version).is_none() {
+                out.push(ModuleDescriptor::from_entry(entry));
+            }
+        }
+        out
+    }
+
     /// A repeat of a kind, from and to is ignored: the first migration stays.
     pub fn register_migration(
         &mut self,
@@ -190,5 +215,16 @@ impl ModuleRegistry {
 
     fn is_registered(&self, kind: &str, version: u32) -> bool {
         self.get(kind, version).is_some() || self.module(kind, version).is_some()
+    }
+}
+
+fn origin_for_kind(kind: &str) -> ModuleOrigin {
+    if matches!(
+        kind,
+        "purloom.lfo" | "purloom.random" | "purloom.step" | "purloom.macro" | "purloom.follower"
+    ) {
+        ModuleOrigin::ModulatorWrapper
+    } else {
+        ModuleOrigin::BuiltinModule
     }
 }

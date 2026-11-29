@@ -1,6 +1,8 @@
 use purloom_devices::{Domain, Event, EventKind, Slope};
 
-use super::build::{GraphPlan, GraphStats, Node};
+use super::build::{
+    GraphPlan, GraphStats, Node, TemporalBlockBuf, TemporalSampleBuf, TemporalTarget,
+};
 use super::run::push_sorted;
 use super::STEAL_FADE_FRAMES;
 
@@ -101,7 +103,11 @@ impl Region {
     }
 }
 
-fn restart(node: &mut Node) {
+fn restart(
+    node: &mut Node,
+    temporal_blocks: &mut [TemporalBlockBuf],
+    temporal_samples: &mut [TemporalSampleBuf],
+) {
     if let Some(module) = node.module.as_mut() {
         module.reset();
     }
@@ -115,6 +121,20 @@ fn restart(node: &mut Node) {
         out.slope = Slope::default();
         out.last = 0.0;
         out.events.clear();
+    }
+    for &(_, target) in node.temporal_writes.iter() {
+        match target {
+            TemporalTarget::Block(idx) => {
+                if let Some(buf) = temporal_blocks.get_mut(idx as usize) {
+                    buf.reset();
+                }
+            }
+            TemporalTarget::Sample(idx) => {
+                if let Some(buf) = temporal_samples.get_mut(idx as usize) {
+                    buf.reset();
+                }
+            }
+        }
     }
 }
 
@@ -159,6 +179,8 @@ impl Starts {
 struct Ctx<'a> {
     region: &'a mut Region,
     nodes: &'a mut [Node],
+    temporal_blocks: &'a mut [TemporalBlockBuf],
+    temporal_samples: &'a mut [TemporalSampleBuf],
     stats: &'a mut GraphStats,
     now: i64,
 }
@@ -191,7 +213,7 @@ impl Ctx<'_> {
         self.region.set_state(voice, State::Held);
         for &first in self.region.members.iter() {
             if let Some(node) = self.nodes.get_mut(first as usize + voice) {
-                restart(node);
+                restart(node, self.temporal_blocks, self.temporal_samples);
             }
         }
         self.send(voice, event);
@@ -440,12 +462,16 @@ impl GraphPlan {
         let Self {
             regions,
             nodes,
+            temporal_blocks,
+            temporal_samples,
             stats,
             ..
         } = self;
         Some(Ctx {
             region: regions.get_mut(region)?,
             nodes,
+            temporal_blocks,
+            temporal_samples,
             stats,
             now,
         })

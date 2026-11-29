@@ -14,11 +14,135 @@ use purloom_ui::waveform::PeakSource;
 pub struct AssetPeaks(pub Arc<WaveformPyramid>);
 
 impl AssetPeaks {
+    pub const MAX_QUERY_COLUMNS: usize = 65_536;
+    pub const MAX_BUCKETS_PER_QUERY: usize = 4_096;
+
     fn level(&self, level: usize) -> &[Peak] {
         (level < self.0.level_count())
             .then(|| self.0.level(level))
             .unwrap_or_default()
     }
+
+    pub fn level_for(&self, frames_per_pixel: f64) -> usize {
+        let levels = self.levels();
+        if levels == 0 || frames_per_pixel.is_nan() || frames_per_pixel <= 0.0 {
+            return 0;
+        }
+        if frames_per_pixel == f64::INFINITY {
+            return levels - 1;
+        }
+        (0..levels)
+            .rev()
+            .find(|&level| {
+                let bf = self.bucket_frames(level);
+                bf > 0 && (bf as f64) <= frames_per_pixel
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn query_level(&self, level: usize, from_frame: i64, to_frame: i64) -> Option<(f32, f32)> {
+        let total_frames = self.frames();
+        let channels = self.channels();
+        if total_frames <= 0 || channels == 0 || level >= self.levels() {
+            return None;
+        }
+        let low = from_frame.max(0);
+        let high = to_frame.min(total_frames);
+        if low >= high {
+            return None;
+        }
+        let bucket_frames = self.bucket_frames(level);
+        if bucket_frames <= 0 {
+            return None;
+        }
+        let max_bucket = self.buckets(level).checked_sub(1)?;
+        let first = usize::try_from(low / bucket_frames).ok()?.min(max_bucket);
+        let last = usize::try_from((high - 1) / bucket_frames)
+            .ok()?
+            .min(max_bucket);
+        if first > last {
+            return None;
+        }
+
+        let span = last - first + 1;
+        let step = span.div_ceil(Self::MAX_BUCKETS_PER_QUERY).max(1);
+        let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut bucket = first;
+        loop {
+            for channel in 0..channels {
+                let (pmin, pmax) = self.peak(level, bucket, channel);
+                min = min.min(pmin);
+                max = max.max(pmax);
+            }
+            if bucket == last {
+                break;
+            }
+            bucket = bucket.saturating_add(step).min(last);
+        }
+        Some((min.clamp(-1.0, 1.0), max.clamp(-1.0, 1.0)))
+    }
+
+    pub fn query_range(&self, from_frame: i64, to_frame: i64) -> Option<(f32, f32)> {
+        if from_frame >= to_frame {
+            return None;
+        }
+        let low = from_frame.max(0);
+        let high = to_frame.min(self.frames());
+        if low >= high {
+            return None;
+        }
+        let span = (high as f64) - (low as f64);
+        let level = self.level_for(span);
+        self.query_level(level, low, high)
+    }
+
+    pub fn sample_columns(
+        &self,
+        from_frame: i64,
+        to_frame: i64,
+        width_px: f64,
+    ) -> Vec<Option<(f32, f32)>> {
+        if width_px.is_nan() || width_px <= 0.0 {
+            return Vec::new();
+        }
+        let cols = (width_px.min(Self::MAX_QUERY_COLUMNS as f64).ceil() as usize)
+            .min(Self::MAX_QUERY_COLUMNS);
+        if cols == 0 {
+            return Vec::new();
+        }
+        if from_frame >= to_frame
+            || self.frames() <= 0
+            || self.channels() == 0
+            || self.levels() == 0
+        {
+            return vec![None; cols];
+        }
+        let from_i128 = i128::from(from_frame);
+        let to_i128 = i128::from(to_frame);
+        let span = to_i128 - from_i128;
+        let cols_i128 = cols as i128;
+        let min_i64 = i128::from(i64::MIN);
+        let max_i64 = i128::from(i64::MAX);
+        let mut columns = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let col_i128 = col as i128;
+            let c_from = (from_i128 + (span * col_i128) / cols_i128).clamp(min_i64, max_i64) as i64;
+            let num = span * (col_i128 + 1);
+            let c_to_i128 = from_i128 + (num + cols_i128 - 1) / cols_i128;
+            let mut c_to = c_to_i128.clamp(min_i64, max_i64) as i64;
+            if c_from < to_frame && c_to <= c_from {
+                c_to = c_from.saturating_add(1);
+            }
+            columns.push(self.query_range(c_from, c_to));
+        }
+        columns
+    }
+}
+
+fn sanitize_peak(peak: Peak) -> (f32, f32) {
+    let min = if peak.min.is_finite() { peak.min } else { 0.0 };
+    let max = if peak.max.is_finite() { peak.max } else { 0.0 };
+    (min.min(max), min.max(max))
 }
 
 impl PeakSource for AssetPeaks {
@@ -50,7 +174,7 @@ impl PeakSource for AssetPeaks {
             .and_then(|b| b.checked_add(channel));
         let peak = index.filter(|_| channel < channels);
         let peak = peak.and_then(|index| self.level(level).get(index));
-        peak.map_or((0.0, 0.0), |peak| (peak.min, peak.max))
+        peak.map_or((0.0, 0.0), |peak| sanitize_peak(*peak))
     }
 }
 
@@ -212,7 +336,9 @@ impl PyramidWorker {
             Err(error) => PyramidState::Failed(error.to_string()),
         };
         if let Some(slot) = self.states.get_mut(&done.asset) {
-            *slot = state;
+            if matches!(slot, PyramidState::Loading) {
+                *slot = state;
+            }
         }
     }
 }
@@ -229,6 +355,8 @@ impl Drop for PyramidWorker {
 
 #[cfg(test)]
 mod tests {
+    use purloom_audio_io::PyramidBuilder;
+
     use super::*;
 
     fn request(asset: u64) -> PyramidRequest {
@@ -236,6 +364,15 @@ mod tests {
             asset: AssetId(asset),
             path: PathBuf::new(),
         }
+    }
+
+    fn build_sine_pyramid(channels: u16, frames: usize) -> AssetPeaks {
+        let mut builder = PyramidBuilder::new(channels);
+        let samples: Vec<f32> = (0..frames * usize::from(channels))
+            .map(|i| ((i as f32) * 0.05).sin() * 0.8)
+            .collect();
+        builder.push(&samples);
+        AssetPeaks(Arc::new(builder.finish()))
     }
 
     #[test]
@@ -262,5 +399,95 @@ mod tests {
         log.recv().unwrap();
         drop(worker);
         assert_eq!(log.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn sanitize_peak_fixes_non_finite_and_inverted_bounds() {
+        assert_eq!(
+            sanitize_peak(Peak {
+                min: f32::NAN,
+                max: 0.4
+            }),
+            (0.0, 0.4)
+        );
+        assert_eq!(
+            sanitize_peak(Peak {
+                min: f32::NEG_INFINITY,
+                max: f32::INFINITY
+            }),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            sanitize_peak(Peak {
+                min: 0.5,
+                max: -0.25
+            }),
+            (-0.25, 0.5)
+        );
+    }
+
+    #[test]
+    fn zero_length_and_invalid_ranges_are_non_blocking_and_bounded() {
+        let empty = AssetPeaks(Arc::new(PyramidBuilder::new(2).finish()));
+        assert_eq!(empty.frames(), 0);
+        assert_eq!(empty.levels(), 0);
+        assert_eq!(empty.level_for(1000.0), 0);
+        assert_eq!(empty.query_range(0, 100), None);
+        assert_eq!(empty.sample_columns(0, 100, 10.0), vec![None; 10]);
+
+        let peaks = build_sine_pyramid(2, 10_000);
+        assert_eq!(peaks.query_range(500, 500), None);
+        assert_eq!(peaks.query_range(600, 500), None);
+        assert_eq!(peaks.query_range(-500, 0), None);
+        assert_eq!(peaks.query_range(10_000, 20_000), None);
+        assert!(peaks.query_range(i64::MIN, i64::MAX).is_some());
+        assert!(peaks.query_range(10, 20).is_some());
+        assert!(peaks.sample_columns(0, 10_000, f64::NAN).is_empty());
+        assert!(peaks.sample_columns(0, 10_000, -5.0).is_empty());
+        assert_eq!(
+            peaks.sample_columns(0, 10_000, 1e9).len(),
+            AssetPeaks::MAX_QUERY_COLUMNS
+        );
+    }
+
+    #[test]
+    fn sub_bucket_and_extreme_zoom_in_columns_remain_populated() {
+        let peaks = build_sine_pyramid(1, 200);
+        let cols = peaks.sample_columns(10, 20, 1_000.0);
+        assert_eq!(cols.len(), 1_000);
+        assert!(cols.iter().all(|c| c.is_some()));
+        assert_eq!(peaks.level_for(f64::NAN), 0);
+        assert_eq!(peaks.level_for(f64::NEG_INFINITY), 0);
+        assert_eq!(peaks.level_for(f64::INFINITY), peaks.levels() - 1);
+    }
+
+    #[test]
+    fn inserted_ready_pyramid_is_not_overwritten_by_stale_in_flight_completion() {
+        let (started, log) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let mut worker = PyramidWorker::with_builder(move |_| {
+            started.send(()).unwrap();
+            gate.recv().unwrap();
+            Err(PyramidError::Empty)
+        });
+        worker.open(vec![request(1)]);
+        log.recv().unwrap();
+        worker.insert(AssetId(1), PyramidBuilder::new(1).finish());
+        release.send(()).unwrap();
+        worker.wait();
+        assert!(matches!(
+            worker.state(AssetId(1)),
+            Some(PyramidState::Ready(_))
+        ));
+    }
+
+    #[test]
+    fn sample_columns_preserves_exact_bounds_from_i64_min() {
+        let peaks = build_sine_pyramid(1, 1_000);
+        let expected = peaks.query_range(i64::MIN, 100);
+        assert!(expected.is_some());
+        let cols = peaks.sample_columns(i64::MIN, 100, 10.0);
+        assert_eq!(cols.len(), 10);
+        assert_eq!(cols.last().copied().flatten(), expected);
     }
 }

@@ -3,8 +3,8 @@ use purloom_gfx::{Color, Command, Rect};
 use super::Tone;
 use crate::layout::{column, inset, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
-    BORDER_SUBTLE, CONTROL_COMPACT, CONTROL_STANDARD, SPACE_2, SPACE_3, SPACE_4, SURFACE_PANEL,
-    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    CONTROL_COMPACT, CONTROL_STANDARD, SPACE_2, SPACE_3, SPACE_4, TEXT_10, TEXT_11, TEXT_12,
+    TEXT_13,
 };
 use crate::{Align, ButtonKind, Icon, Material, MenuItem, MenuState, Ui, WidgetId};
 
@@ -102,16 +102,17 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
         }
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.right() - 1.0, rect.y, 1.0, rect.height),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.push_clip(rect);
         let body = inset(rect, SPACE_3, 0.0);
@@ -121,7 +122,7 @@ impl Ui {
             title,
             "Inspector",
             TEXT_13.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         let close = Rect::new(
@@ -136,7 +137,7 @@ impl Ui {
         self.scene().push(Command::Rect {
             rect: Rect::new(rect.x, head.bottom() - 1.0, rect.width - 1.0, 1.0),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         let mut flow = Flow {
             area: rest,
@@ -148,12 +149,13 @@ impl Ui {
             self.input_section(&mut flow, input, state, &mut actions);
         }
         let note = flow.rest();
-        self.paragraph(note, view.note, TEXT_12, view.tone.ink());
+        self.paragraph(note, view.note, TEXT_12, view.tone.ink(&p));
         self.pop_clip();
         actions
     }
 
     fn selection_card(&mut self, card: Rect, view: &SelectionView) {
+        let p = self.theme().palette;
         self.panel(card, Material::Recessed);
         let mut text = inset(card, SPACE_3, 0.0);
         if let Some(color) = view.swatch {
@@ -187,10 +189,16 @@ impl Ui {
             lines[0],
             view.title,
             TEXT_13.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
-        self.label(lines[1], view.detail, TEXT_11, TEXT_SECONDARY, Align::Start);
+        self.label(
+            lines[1],
+            view.detail,
+            TEXT_11,
+            p.text_secondary,
+            Align::Start,
+        );
     }
 
     fn input_section(
@@ -200,12 +208,13 @@ impl Ui {
         state: &mut InspectorPanelState,
         actions: &mut Vec<InspectorPanelAction>,
     ) {
+        let p = self.theme().palette;
         let (refresh, title) = split_right(flow.take(CONTROL_COMPACT), REFRESH_WIDTH);
         self.label(
             title,
             "RECORDING INPUT",
             TEXT_10.medium(),
-            TEXT_MUTED,
+            p.text_muted,
             Align::Start,
         );
         if self
@@ -243,8 +252,9 @@ impl Ui {
         choice: &Choice,
         state: &mut MenuState,
     ) -> Option<usize> {
+        let p = self.theme().palette;
         let (name, field) = split_left(flow.take(CONTROL_STANDARD), LABEL_WIDTH);
-        self.label(name, choice.label, TEXT_12, TEXT_SECONDARY, Align::Start);
+        self.label(name, choice.label, TEXT_12, p.text_secondary, Align::Start);
         if choice.items.is_empty() {
             state.open = false;
             self.panel(field, Material::Recessed);
@@ -252,7 +262,7 @@ impl Ui {
                 inset(field, SPACE_2, 0.0),
                 choice.current,
                 TEXT_12,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Start,
             );
             return None;

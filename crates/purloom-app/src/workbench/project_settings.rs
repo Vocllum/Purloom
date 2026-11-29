@@ -137,9 +137,10 @@ impl ProjectSettingsDraft {
 
 impl Workbench {
     pub(super) fn begin_project_settings(&mut self) {
-        self.touched += 1;
+        self.frame_state.touched += 1;
         if let Some(reason) = self.studio.project_settings_blocked() {
-            self.feedback.note(reason, Tone::Warning, self.now);
+            self.feedback
+                .note(reason, Tone::Warning, self.frame_state.now);
             return;
         }
         if self.dialog() != Dialog::None {
@@ -147,7 +148,8 @@ impl Workbench {
         }
         let draft =
             ProjectSettingsDraft::new(self.studio.generation(), self.studio.project().edge_fades());
-        self.overlays
+        self.modals
+            .overlays
             .push(Overlay::ProjectSettings(Box::new(draft)));
     }
 
@@ -163,7 +165,7 @@ impl Workbench {
         match action {
             None => {}
             Some(ProjectSettingsAction::Cancel) => {
-                self.touched += 1;
+                self.frame_state.touched += 1;
                 return;
             }
             Some(ProjectSettingsAction::Fades(on)) => draft.set_fades(on),
@@ -175,8 +177,8 @@ impl Workbench {
                 }
             }
         }
-        self.touched += 1;
-        self.overlays.push(Overlay::ProjectSettings(draft));
+        self.frame_state.touched += 1;
+        self.modals.overlays.push(Overlay::ProjectSettings(draft));
     }
 
     fn apply_project_settings(&mut self, draft: &mut ProjectSettingsDraft) -> bool {
@@ -211,12 +213,13 @@ impl Workbench {
         } else {
             CHANGED
         };
-        self.feedback.note(done, Tone::Info, self.now);
+        self.feedback.note(done, Tone::Info, self.frame_state.now);
         true
     }
 
     fn refuse_project_settings(&mut self, draft: &mut ProjectSettingsDraft, text: String) {
-        self.feedback.note(text.clone(), Tone::Warning, self.now);
+        self.feedback
+            .note(text.clone(), Tone::Warning, self.frame_state.now);
         draft.reject(text);
     }
 }
@@ -537,7 +540,7 @@ mod tests {
     fn a_closed_window_refuses_to_open_or_apply_with_the_reason() {
         let mut wb = Workbench::blank(Services::headless());
         wb.begin_project_settings();
-        assert!(wb.overlays.is_empty());
+        assert!(wb.modals.overlays.is_empty());
         assert_eq!(wb.dialog(), Dialog::None);
         let reason = "Open a project before changing project settings.";
         assert_eq!(wb.status_message().as_deref(), Some(reason));
@@ -552,12 +555,12 @@ mod tests {
         let mut wb = workbench();
         wb.begin_project_settings();
         wb.begin_project_settings();
-        assert_eq!(wb.overlays.len(), 1);
+        assert_eq!(wb.modals.overlays.len(), 1);
         assert_eq!(wb.dialog(), Dialog::ProjectSettings);
-        wb.overlays.clear();
+        wb.modals.overlays.clear();
         wb.commit(Command::SetEdgeFades(THREE_MS));
         wb.begin_project_settings();
-        let Some(Overlay::ProjectSettings(draft)) = wb.overlays.last() else {
+        let Some(Overlay::ProjectSettings(draft)) = wb.modals.overlays.last() else {
             panic!("the panel is open");
         };
         assert_eq!(draft.ui.length.edit.text(), "3.0");

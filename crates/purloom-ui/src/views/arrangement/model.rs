@@ -1,13 +1,17 @@
 use purloom_gfx::{Color, Point, Rect};
 
 use crate::timeline::{MeterEntry, Viewport};
+use crate::views::launcher::DockedLauncherState;
 use crate::{Modifiers, Scroll};
 
 use super::controls::Grip;
+use super::docked::DockedGestureState;
 use super::gesture::{Press, Shown};
 use super::layout::ArrangementLayout;
 use super::loops::{Band, BarPress};
+use super::nav_motion::NavMotion;
 use super::ruler_press::RulerPress;
+use super::tools::ArrangeTool;
 use super::tracks::{Cell, HeaderPress};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +109,10 @@ pub struct ArrangementState {
     pub(super) header: Option<HeaderPress>,
     pub(super) cells: Vec<Cell>,
     pub(super) grip: Option<Grip>,
+    pub(super) launcher: DockedLauncherState,
+    pub(super) tool: ArrangeTool,
+    pub(super) nav_motion: NavMotion,
+    pub(super) docked_gesture: DockedGestureState,
 }
 
 impl ArrangementState {
@@ -120,6 +128,36 @@ impl ArrangementState {
         } else {
             0.0
         };
+    }
+
+    #[allow(dead_code)]
+    pub fn tool(&self) -> ArrangeTool {
+        self.tool
+    }
+
+    #[allow(dead_code)]
+    pub fn set_tool(&mut self, tool: ArrangeTool) {
+        self.tool = tool;
+    }
+
+    #[allow(dead_code)]
+    pub fn launcher(&self) -> &DockedLauncherState {
+        &self.launcher
+    }
+
+    #[allow(dead_code)]
+    pub fn launcher_mut(&mut self) -> &mut DockedLauncherState {
+        &mut self.launcher
+    }
+
+    #[allow(dead_code)]
+    pub fn nav_motion(&self) -> &NavMotion {
+        &self.nav_motion
+    }
+
+    #[allow(dead_code)]
+    pub fn nav_motion_mut(&mut self) -> &mut NavMotion {
+        &mut self.nav_motion
     }
 }
 

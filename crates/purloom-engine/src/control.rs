@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
+use crate::cue::{CueMix, CueShared};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender, PreviewStream};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
@@ -26,6 +27,7 @@ pub struct HostControl {
     telemetry: Arc<Telemetry>,
     bus_peaks: Option<BusPeakReader>,
     preview: PreviewSender,
+    cue_shared: Arc<CueShared>,
     sent: u64,
     last_seek: u64,
 }
@@ -67,6 +69,17 @@ impl HostControl {
 
     pub fn previews_in_flight(&self) -> usize {
         self.preview.in_flight()
+    }
+
+    pub fn set_cue_mix(&self, mix: CueMix) {
+        self.cue_shared.set(mix);
+    }
+
+    pub fn cue_peaks(&self) -> [f32; 2] {
+        if self.telemetry.state() == HostState::Faulted {
+            return [0.0, 0.0];
+        }
+        self.telemetry.take_cue_peaks()
     }
 
     pub fn play(&mut self) -> Result<(), EngineError> {
@@ -231,9 +244,11 @@ fn assemble(
     let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
     let (preview, voice) = preview_channel();
+    let cue_shared = CueShared::new();
     let pump = Pump::new(processor, engine.sample_rate, pump_config, clock)?
         .with_transport(receiver)
-        .with_preview(voice);
+        .with_preview(voice)
+        .with_cue_shared(Arc::clone(&cue_shared));
     let control = HostControl {
         stream: None,
         transport: sender,
@@ -241,6 +256,7 @@ fn assemble(
         telemetry: pump.telemetry(),
         bus_peaks,
         preview,
+        cue_shared,
         sent: 0,
         last_seek: 0,
     };

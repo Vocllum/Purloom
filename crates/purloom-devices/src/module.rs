@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
 
+use crate::descriptor::{ModuleDescriptor, ModuleOrigin, RateCapability, SignalRate};
 use crate::runtime::{ModuleRuntime, MAX_MODULE_PORTS};
 use crate::{ParameterId, ParameterSet, Unit};
 
@@ -45,6 +46,13 @@ impl PortDesc {
             _ => self.channels == 1,
         }
     }
+
+    pub fn signal_rate(&self) -> SignalRate {
+        match self.domain {
+            Domain::Audio => SignalRate::AudioRate,
+            Domain::Control | Domain::Event => SignalRate::ControlBlock,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +61,12 @@ pub struct Caps {
     pub latency_frames: u32,
     pub cost: u32,
     pub state_bytes: u32,
+}
+
+impl Caps {
+    pub fn latency_samples(&self) -> u32 {
+        self.latency_frames
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +160,26 @@ impl ModuleDescription {
             channels: 1,
             fallback: false,
         })
+    }
+
+    pub fn latency_samples(&self) -> u32 {
+        self.caps.latency_frames
+    }
+
+    pub fn rate_capability(&self) -> RateCapability {
+        if self.ports.iter().any(|port| port.domain == Domain::Audio) {
+            RateCapability::AudioRate
+        } else {
+            RateCapability::ControlRate
+        }
+    }
+
+    pub fn is_cycle_cut(&self) -> bool {
+        self.kind == "purloom.feedback_delay"
+    }
+
+    pub fn descriptor(&self, origin: ModuleOrigin) -> ModuleDescriptor {
+        ModuleDescriptor::from_description(self, origin)
     }
 }
 

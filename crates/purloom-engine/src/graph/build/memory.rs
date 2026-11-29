@@ -9,6 +9,7 @@ use super::super::EVENT_CAP_GLOBAL;
 use super::{
     event_limit, GraphPlan, InPort, Link, Node, OutPort, PortInfo, PreparedGraph, Route, Source,
 };
+use crate::pdc_delay::PdcDelay;
 
 const NODE_ARENA_BYTES: u64 = 12 << 10;
 
@@ -80,7 +81,14 @@ impl PreparedGraph<'_> {
                 _ => 1,
             };
             total += (sources * self.layout.count(edge.dst)) as u64 * wire_bytes;
+            if edge.pdc_delay > 0 {
+                total = total.saturating_add(
+                    (sources * self.layout.count(edge.dst)) as u64
+                        * PdcDelay::estimate_bytes(edge.pdc_delay),
+                );
+            }
         }
+        total = total.saturating_add(PdcDelay::estimate_bytes(self.root_in_align));
         total
     }
 }

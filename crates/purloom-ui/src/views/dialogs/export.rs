@@ -2,8 +2,8 @@ use purloom_gfx::{Command, Rect};
 
 use crate::layout::{inset, row, split_bottom, split_left, split_right, split_top, Size};
 use crate::theme::{
-    ACCENT_RECORD, BORDER_SUBTLE, CONTROL_PRIMARY, CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3,
-    SPACE_4, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    CONTROL_PRIMARY, CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_10, TEXT_11,
+    TEXT_12, TEXT_13,
 };
 use crate::{Align, ButtonKind, Event, Key, MenuItem, MenuState, TextField, Ui, WidgetId};
 
@@ -136,16 +136,17 @@ impl Ui {
             self.focus(path_id);
             state.path.edit.select_all();
         }
+        let p = self.theme().palette;
         let mut action = None;
         let (subtitle, rest) = split_top(content, SUBTITLE);
-        self.label(subtitle, view.subtitle, TEXT_12, TEXT_MUTED, Align::Start);
+        self.label(subtitle, view.subtitle, TEXT_12, p.text_muted, Align::Start);
         let (footer, rest) = split_bottom(rest, FOOTER);
         let (gap, body) = split_top(rest, SPACE_2 + 1.0);
         for y in [gap.bottom() - 1.0, footer.y] {
             self.scene().push(Command::Rect {
                 rect: Rect::new(content.x - SPACE_4, y, content.width + 2.0 * SPACE_4, 1.0),
                 radius: 0.0,
-                color: BORDER_SUBTLE,
+                color: p.border_subtle,
             });
         }
         let columns = row(
@@ -168,8 +169,8 @@ impl Ui {
                 TEXT_11.line_height,
             ),
         ];
-        self.label(lines[0], view.footer, TEXT_12, TEXT_PRIMARY, Align::Start);
-        self.label(lines[1], SAFETY_NOTE, TEXT_11, TEXT_MUTED, Align::Start);
+        self.label(lines[0], view.footer, TEXT_12, p.text_primary, Align::Start);
+        self.label(lines[1], SAFETY_NOTE, TEXT_11, p.text_muted, Align::Start);
         let cells = row(
             buttons,
             &[Size::Fixed(BUTTON_WIDTH), Size::Fixed(BUTTON_WIDTH)],
@@ -259,6 +260,7 @@ impl Ui {
         view: &ExportView,
         state: &mut ExportState,
     ) {
+        let p = self.theme().palette;
         let mut column = Column { area, y: area.y };
         self.section_label(column.take(SECTION), "SOURCE");
         column.gap(SPACE_2);
@@ -267,7 +269,7 @@ impl Ui {
             column.take(TEXT_11.line_height),
             "Every track after its devices and mix settings",
             TEXT_11,
-            TEXT_MUTED,
+            p.text_muted,
             Align::Start,
         );
         column.gap(SPACE_4 + SPACE_2);
@@ -287,7 +289,7 @@ impl Ui {
             area.width,
             (area.bottom() - column.y).max(0.0),
         );
-        self.paragraph(rest, view.summary, TEXT_11, TEXT_MUTED);
+        self.paragraph(rest, view.summary, TEXT_11, p.text_muted);
     }
 
     fn format_column(
@@ -298,24 +300,31 @@ impl Ui {
         state: &mut ExportState,
         opening: bool,
     ) -> Option<ExportAction> {
+        let p = self.theme().palette;
         let mut action = None;
         let mut column = Column { area, y: area.y };
         let heading = column.take(SECTION);
         self.section_label(heading, "FORMAT");
-        self.label(heading, "WAV", TEXT_11, TEXT_MUTED, Align::End);
+        self.label(heading, "WAV", TEXT_11, p.text_muted, Align::End);
         column.gap(SPACE_2);
         let (label, field) = split_left(column.take(CONTROL_STANDARD), LABEL_WIDTH);
-        self.label(label, "Sample rate", TEXT_12, TEXT_SECONDARY, Align::Start);
+        self.label(
+            label,
+            "Sample rate",
+            TEXT_12,
+            p.text_secondary,
+            Align::Start,
+        );
         let current = view.rates.get(view.rate).copied().unwrap_or_default();
         self.dropdown_button(id.child(RATE), field, current, &mut state.rate_menu);
         column.gap(SPACE_2);
         let (label, field) = split_left(column.take(CONTROL_STANDARD), LABEL_WIDTH);
-        self.label(label, "Bit depth", TEXT_12, TEXT_SECONDARY, Align::Start);
+        self.label(label, "Bit depth", TEXT_12, p.text_secondary, Align::Start);
         let current = view.depths.get(view.depth).copied().unwrap_or_default();
         self.dropdown_button(id.child(DEPTH), field, current, &mut state.depth_menu);
         column.gap(SPACE_2);
         let (label, field) = split_left(column.take(CONTROL_STANDARD), LABEL_WIDTH);
-        self.label(label, "Dither", TEXT_12, TEXT_SECONDARY, Align::Start);
+        self.label(label, "Dither", TEXT_12, p.text_secondary, Align::Start);
         let toggle = Rect::new(field.x, field.y, VALUE_WIDTH.min(field.width), field.height);
         if view.dither_enabled {
             if self
@@ -329,7 +338,7 @@ impl Ui {
                 field,
                 "Not needed at this depth",
                 TEXT_12,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Start,
             );
         }
@@ -369,7 +378,7 @@ impl Ui {
                 column.take(TEXT_12.line_height),
                 text,
                 TEXT_12,
-                ACCENT_RECORD,
+                p.accent_record,
                 Align::Start,
             );
         }
@@ -377,10 +386,12 @@ impl Ui {
     }
 
     fn section_label(&mut self, rect: Rect, text: &str) {
-        self.label(rect, text, TEXT_10.medium(), TEXT_MUTED, Align::Start);
+        let muted = self.theme().palette.text_muted;
+        self.label(rect, text, TEXT_10.medium(), muted, Align::Start);
     }
 
     fn value_line(&mut self, rect: Rect, text: &str) {
-        self.label(rect, text, TEXT_13.medium(), TEXT_PRIMARY, Align::Start);
+        let primary = self.theme().palette.text_primary;
+        self.label(rect, text, TEXT_13.medium(), primary, Align::Start);
     }
 }

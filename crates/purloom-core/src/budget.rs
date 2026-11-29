@@ -8,8 +8,8 @@ use crate::lanes::Lane;
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
-    AssetId, Device, DeviceId, LanePoint, ModuleKind, NodePosition, Note, NoteId, ParamKey, Target,
-    Tempo, Tick, Track,
+    AssetId, ClipId, ContainerId, Device, DeviceId, LanePoint, ModuleKind, NodePosition, Note,
+    NoteId, ParamKey, SendSpec, Target, Tempo, Tick, Track, TrackId,
 };
 
 const MAP_ENTRY_OVERHEAD: usize = 32;
@@ -114,7 +114,10 @@ fn lane_bytes(lane: &Lane) -> usize {
 
 fn track_bytes(track: &Track) -> usize {
     let devices: usize = track.devices.iter().map(device_bytes).sum();
-    track.name.len() + track.devices.capacity() * size_of::<Device>() + devices
+    track.name.len()
+        + track.devices.capacity() * size_of::<Device>()
+        + devices
+        + track.sends.capacity() * size_of::<SendSpec>()
 }
 
 impl Edit {
@@ -165,6 +168,20 @@ impl Edit {
             Self::RestoreLane { lane } => lane_bytes(lane),
             Self::RetargetLane { target, .. } => target_bytes(target),
             Self::SpliceLane { insert, .. } => insert.capacity() * size_of::<LanePoint>(),
+            Self::RestoreContainer { container } | Self::SetContainer { container } => {
+                container.children.capacity() * size_of::<ClipId>()
+                    + container.sub_containers.capacity() * size_of::<ContainerId>()
+            }
+            Self::RestoreTakeLane { lane } => {
+                lane.name.len() + lane.active_ranges.capacity() * size_of::<(Tick, Tick, ClipId)>()
+            }
+            Self::SetCompRegion { active_ranges, .. } => {
+                active_ranges.capacity() * size_of::<(Tick, Tick, ClipId)>()
+            }
+            Self::SetTrackSends { sends, .. } => sends.capacity() * size_of::<SendSpec>(),
+            Self::SetCueRouting { cue } => {
+                cue.cued_tracks.len() * (size_of::<TrackId>() + MAP_ENTRY_OVERHEAD)
+            }
             Self::RemoveLane { .. }
             | Self::RemoveNoteClip { .. }
             | Self::MoveNoteClip { .. }
@@ -183,7 +200,15 @@ impl Edit {
             | Self::SetEdgeFades(_)
             | Self::RemoveDevice { .. }
             | Self::MoveDevice { .. }
-            | Self::SetDeviceEnabled { .. } => 0,
+            | Self::SetDeviceEnabled { .. }
+            | Self::RestoreClipPool { .. }
+            | Self::RemoveClipPool { .. }
+            | Self::SetClipPoolLink { .. }
+            | Self::SetAudioContent { .. }
+            | Self::RemoveContainer { .. }
+            | Self::RemoveTakeLane { .. }
+            | Self::SetTrackKind { .. }
+            | Self::SetTrackParent { .. } => 0,
         }
     }
 }

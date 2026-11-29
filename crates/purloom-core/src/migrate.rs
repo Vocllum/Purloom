@@ -1,12 +1,14 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::dto::{AssetDto, ClipDto, FileV1, MeterChangeDto, MixDto, TempoMapDto, TrackDto};
+use crate::dto::{
+    AssetDto, ClipDto, FileV1, MeterChangeDto, MixDto, TempoMapDto, TrackDto, TrackKindDto,
+};
 use crate::model::within_cap;
 use crate::{tree_cost, Error, InvariantViolation, Result, MAX_ASSETS, MAX_CLIPS, MAX_TRACKS, PPQ};
 
 pub(crate) const CURRENT_VERSION: u64 = 1;
-pub(crate) const READER_VERSION: u64 = 7;
+pub(crate) const READER_VERSION: u64 = 9;
 
 const V0_SAMPLE_RATE: u32 = 48_000;
 const V0_MILLI_BPM: u32 = 120_000;
@@ -141,6 +143,9 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
                     solo: false,
                 },
                 devices: Vec::new(),
+                kind: TrackKindDto::AudioOrInstrument,
+                parent_group: None,
+                sends: Vec::new(),
             })
             .collect(),
         clips: file
@@ -159,6 +164,11 @@ pub(crate) fn v0_to_v1(value: Value) -> Result<Value> {
         note_clips: Vec::new(),
         lanes: Vec::new(),
         launcher_slots: Vec::new(),
+        cue_routing: None,
+        clip_pools: Vec::new(),
+        clip_links: Vec::new(),
+        containers: Vec::new(),
+        take_lanes: Vec::new(),
     };
     tree_cost::check_migration(&serde_json::to_string(&migrated)?, 0)?;
     Ok(serde_json::to_value(migrated)?)

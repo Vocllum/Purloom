@@ -3,11 +3,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use purloom_core::{Device, DeviceId, End, PortDir, PortDomain, Suite, Track, Wire, MAX_NESTING};
 use purloom_devices::{Dir, Domain, ModuleDef, ModuleRegistry};
 
+use super::pdc::{solve_dag_pdc, BypassPolicy, DagPdcEdge};
 use super::{Diagnostic, DiagnosticKind, Subject};
 use crate::graph::{
     reaches, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag, MAX_PLAN_NODES,
     MAX_PLAN_WIRES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,
 };
+
+type FlattenedWires = (Vec<FlatWire>, Vec<usize>, BTreeMap<u64, u32>);
+pub(super) type FlattenedGraph = (FlatGraph, Vec<usize>, BTreeMap<u64, u32>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BypassLatency {
+    #[allow(dead_code)]
+    pub wire_latencies: BTreeMap<u64, u32>,
+    pub chain_latency_frames: u32,
+}
 
 const SYNTHETIC: u64 = 1 << 63;
 const MAX_STEPS: usize = 1 << 16;
@@ -25,6 +36,7 @@ struct Raw {
     to: Point,
     amount: f64,
     edited: bool,
+    bypass_latency: u32,
 }
 
 #[derive(Default)]
@@ -67,6 +79,7 @@ impl Iface {
 struct Flattener<'a> {
     registry: &'a ModuleRegistry,
     diagnostics: &'a mut Vec<Diagnostic>,
+    bypass_policy: BypassPolicy,
     nodes: Vec<FlatNode>,
     wires: Vec<Raw>,
     aliases: Vec<(FlatKey, FlatKey)>,
@@ -74,6 +87,65 @@ struct Flattener<'a> {
     spare: u64,
     connection: Option<(DeviceId, &'a Wire)>,
     parents: Vec<DeviceId>,
+}
+
+fn suite_declared_latency(suite: &Suite, registry: &ModuleRegistry, depth: usize) -> u32 {
+    if depth >= MAX_NESTING || suite.nodes.is_empty() {
+        return 0;
+    }
+    let n = suite.nodes.len();
+    let mut id_map = BTreeMap::new();
+    let mut intrinsic = vec![0u32; n];
+    for (idx, node) in suite.nodes.iter().enumerate() {
+        id_map.insert(node.id.0, idx);
+        if !node.enabled {
+            intrinsic[idx] = if let Some(inner) = node.inner.as_deref() {
+                suite_declared_latency(inner, registry, depth + 1)
+            } else {
+                registry
+                    .module(node.kind.as_str(), node.module_version)
+                    .map_or(0, |def| def.description.latency_samples())
+            };
+        } else if let Some(inner) = node.inner.as_deref() {
+            intrinsic[idx] = suite_declared_latency(inner, registry, depth + 1);
+        } else if let Some(def) = registry.module(node.kind.as_str(), node.module_version) {
+            intrinsic[idx] = def.description.latency_samples();
+        }
+    }
+    let root_in = n;
+    let sink = n + 1;
+    let mut lat_with_root = vec![0u32; n + 1];
+    lat_with_root[..n].copy_from_slice(&intrinsic);
+    let mut edges = Vec::new();
+    for wire in &suite.wires {
+        let from = match wire.from.node {
+            Some(id) => match id_map.get(&id.0) {
+                Some(&idx) => idx,
+                None => continue,
+            },
+            None => root_in,
+        };
+        let to = match wire.to.node {
+            Some(id) => match id_map.get(&id.0) {
+                Some(&idx) => idx,
+                None => continue,
+            },
+            None => sink,
+        };
+        if from != to {
+            edges.push(DagPdcEdge {
+                from,
+                to,
+                extra_latency: 0,
+            });
+        }
+    }
+    if edges.is_empty() {
+        return intrinsic.into_iter().max().unwrap_or(0);
+    }
+    let mut can_be_root = vec![true; n + 1];
+    can_be_root[root_in] = true;
+    solve_dag_pdc(n + 1, &lat_with_root, &edges, &can_be_root).total_latency
 }
 
 impl<'a> Flattener<'a> {
@@ -91,6 +163,10 @@ impl<'a> Flattener<'a> {
     }
 
     fn link(&mut self, from: Point, to: Point) {
+        self.link_with_latency(from, to, 0);
+    }
+
+    fn link_with_latency(&mut self, from: Point, to: Point, bypass_latency: u32) {
         let id = SYNTHETIC + self.spare;
         self.spare += 1;
         self.wires.push(Raw {
@@ -99,14 +175,21 @@ impl<'a> Flattener<'a> {
             to,
             amount: 1.0,
             edited: false,
+            bypass_latency,
         });
     }
 
-    fn bypass(&mut self, node: u64, iface: &Iface) {
+    fn bypass(&mut self, node: u64, iface: &Iface, latency: u32) {
+        let bypass_latency = if self.bypass_policy == BypassPolicy::LatencyPreservingBypass {
+            latency
+        } else {
+            0
+        };
         if let ([from], [to]) = (iface.audio_in.as_slice(), iface.audio_out.as_slice()) {
-            self.link(
+            self.link_with_latency(
                 Point::Joint(node, from.clone()),
                 Point::Joint(node, to.clone()),
+                bypass_latency,
             );
         }
     }
@@ -117,12 +200,17 @@ impl<'a> Flattener<'a> {
         };
         let iface = Iface::of_suite(inner);
         if !device.enabled && !self.parents.contains(&device.id) {
-            self.bypass(device.id.0, &iface);
+            let lat = if self.bypass_policy == BypassPolicy::LatencyPreservingBypass {
+                suite_declared_latency(inner, self.registry, level)
+            } else {
+                0
+            };
+            self.bypass(device.id.0, &iface, lat);
             return None;
         }
         if level >= MAX_NESTING {
             self.report(device, DiagnosticKind::TooDeep);
-            self.bypass(device.id.0, &iface);
+            self.bypass(device.id.0, &iface, 0);
             return None;
         }
         self.expand(device.id.0, inner, level + 1);
@@ -134,7 +222,11 @@ impl<'a> Flattener<'a> {
         let def = registry.module(device.kind.as_str(), device.module_version);
         if !device.enabled {
             if let Some(def) = def {
-                self.bypass(device.id.0, &Iface::of_module(def));
+                self.bypass(
+                    device.id.0,
+                    &Iface::of_module(def),
+                    def.description.latency_samples(),
+                );
             }
             return None;
         }
@@ -169,11 +261,44 @@ impl<'a> Flattener<'a> {
         Some(Iface::of_module(def))
     }
 
+    fn disabled_bypass_iface(&self, device: &Device) -> Option<Iface> {
+        if device.enabled || self.bypass_policy != BypassPolicy::LatencyPreservingBypass {
+            return None;
+        }
+        let (iface, lat) = if let Some(inner) = device.inner.as_deref() {
+            (
+                Iface::of_suite(inner),
+                suite_declared_latency(inner, self.registry, 0),
+            )
+        } else {
+            let def = self
+                .registry
+                .module(device.kind.as_str(), device.module_version)?;
+            (Iface::of_module(def), def.description.latency_samples())
+        };
+        if lat > 0 && iface.audio_in.len() == 1 && iface.audio_out.len() == 1 {
+            Some(iface)
+        } else {
+            None
+        }
+    }
+
     fn chain(&mut self, track: &Track) {
         let mut signals = vec![Point::Root(ROOT_AUDIO_IN)];
         for device in &track.devices {
-            let Some(iface) = self.device(device, 0) else {
-                continue;
+            let iface = match self.device(device, 0) {
+                Some(iface) => iface,
+                None => {
+                    if let Some(bypass_iface) = self.disabled_bypass_iface(device) {
+                        let id = device.id.0;
+                        let to = Point::Joint(id, bypass_iface.audio_in[0].clone());
+                        for from in signals {
+                            self.link(from, to.clone());
+                        }
+                        signals = vec![Point::Joint(id, bypass_iface.audio_out[0].clone())];
+                    }
+                    continue;
+                }
             };
             let id = device.id.0;
             if let Some(input) = iface.audio_in.first() {
@@ -217,6 +342,7 @@ impl<'a> Flattener<'a> {
                     to,
                     amount: wire.amount,
                     edited: added.is_some_and(|new| std::ptr::eq(new, wire)),
+                    bypass_latency: 0,
                 });
             }
         }
@@ -259,6 +385,7 @@ struct Frame<'w> {
     amount: f64,
     next: usize,
     edited: bool,
+    bypass_latency: u32,
 }
 
 struct Walk<'w> {
@@ -268,6 +395,7 @@ struct Walk<'w> {
     stack: Vec<Frame<'w>>,
     flat: Vec<FlatWire>,
     edited: Vec<usize>,
+    bypass_latencies: BTreeMap<u64, u32>,
     steps: usize,
 }
 
@@ -286,11 +414,12 @@ impl<'w> Walk<'w> {
             stack: Vec::new(),
             flat: Vec::new(),
             edited: Vec::new(),
+            bypass_latencies: BTreeMap::new(),
             steps: 0,
         }
     }
 
-    fn run(mut self) -> Result<(Vec<FlatWire>, Vec<usize>), GraphDiag> {
+    fn run(mut self) -> Result<FlattenedWires, GraphDiag> {
         if let Some(wire) = self.wires.iter().find(|wire| wire.edited) {
             if let (Point::Joint(from, _), Point::Joint(to, _)) = (&wire.from, &wire.to) {
                 if reaches(&wire.to, &wire.from, |at, next| {
@@ -317,14 +446,14 @@ impl<'w> Walk<'w> {
             self.follow(&raw.from, raw)
                 .ok_or(GraphDiag::TooLarge("wires"))?;
         }
-        Ok((self.flat, self.edited))
+        Ok((self.flat, self.edited, self.bypass_latencies))
     }
 
     fn follow(&mut self, source: &'w Point, first: &'w Raw) -> Option<()> {
         let wires = self.wires;
-        let mut hop = Some((first, first.amount, false));
+        let mut hop = Some((first, first.amount, false, first.bypass_latency));
         loop {
-            if let Some((wire, amount, edited)) = hop.take() {
+            if let Some((wire, amount, edited, bypass_latency)) = hop.take() {
                 self.steps += 1;
                 if self.steps > MAX_STEPS {
                     return None;
@@ -338,6 +467,12 @@ impl<'w> Walk<'w> {
                     if edited {
                         self.edited.push(self.flat.len());
                     }
+                    if bypass_latency > 0 {
+                        self.bypass_latencies
+                            .entry(wire.id)
+                            .and_modify(|prev| *prev = (*prev).max(bypass_latency))
+                            .or_insert(bypass_latency);
+                    }
                     self.flat.push(FlatWire {
                         id: wire.id,
                         from: end_of(source),
@@ -350,6 +485,7 @@ impl<'w> Walk<'w> {
                         amount,
                         next: 0,
                         edited,
+                        bypass_latency,
                     });
                 }
             }
@@ -361,7 +497,12 @@ impl<'w> Walk<'w> {
                 Some(&index) => {
                     frame.next += 1;
                     let wire = &wires[index];
-                    hop = Some((wire, frame.amount * wire.amount, frame.edited));
+                    hop = Some((
+                        wire,
+                        frame.amount * wire.amount,
+                        frame.edited,
+                        frame.bypass_latency.saturating_add(wire.bypass_latency),
+                    ));
                 }
                 None => {
                     self.trail.remove(frame.at);
@@ -404,14 +545,29 @@ pub fn flatten(
     registry: &ModuleRegistry,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> FlatGraph {
-    match flatten_with(track, registry, diagnostics, None) {
-        Ok((flat, _)) => flat,
+    flatten_with_policy(
+        track,
+        registry,
+        diagnostics,
+        BypassPolicy::LatencyPreservingBypass,
+    )
+    .0
+}
+
+pub(super) fn flatten_with_policy(
+    track: &Track,
+    registry: &ModuleRegistry,
+    diagnostics: &mut Vec<Diagnostic>,
+    bypass_policy: BypassPolicy,
+) -> (FlatGraph, BTreeMap<u64, u32>) {
+    match flatten_with(track, registry, diagnostics, None, bypass_policy) {
+        Ok((flat, _, bypass_latencies)) => (flat, bypass_latencies),
         Err(diag) => {
             diagnostics.push(Diagnostic::new(
                 Subject::Track(track.id),
                 DiagnosticKind::Graph(diag),
             ));
-            pass_through()
+            (pass_through(), BTreeMap::new())
         }
     }
 }
@@ -435,7 +591,8 @@ pub(super) fn flatten_with(
     registry: &ModuleRegistry,
     diagnostics: &mut Vec<Diagnostic>,
     connection: Option<(DeviceId, &Wire)>,
-) -> Result<(FlatGraph, Vec<usize>), GraphDiag> {
+    bypass_policy: BypassPolicy,
+) -> Result<FlattenedGraph, GraphDiag> {
     let mut parents = Vec::new();
     if let Some((owner, _)) = connection {
         owner_path(&track.devices, owner, &mut parents);
@@ -443,6 +600,7 @@ pub(super) fn flatten_with(
     let mut flattener = Flattener {
         registry,
         diagnostics,
+        bypass_policy,
         nodes: Vec::new(),
         wires: Vec::new(),
         aliases: Vec::new(),
@@ -461,7 +619,7 @@ pub(super) fn flatten_with(
     if nodes.len() > MAX_PLAN_NODES {
         return Err(GraphDiag::TooLarge("nodes"));
     }
-    let (wires, edited) = Walk::new(&wires).run()?;
+    let (wires, edited, bypass_latencies) = Walk::new(&wires).run()?;
     Ok((
         FlatGraph {
             nodes,
@@ -469,5 +627,6 @@ pub(super) fn flatten_with(
             aliases,
         },
         edited,
+        bypass_latencies,
     ))
 }

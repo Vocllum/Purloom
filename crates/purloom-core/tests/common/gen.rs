@@ -130,7 +130,26 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::RemoveLane { .. }
         | Command::RetargetLane { .. }
         | Command::EditLane { .. }
-        | Command::RemovePanel { .. } => {
+        | Command::RemovePanel { .. }
+        | Command::DuplicateClipLinked { .. }
+        | Command::LinkClips { .. }
+        | Command::MakeClipUnique { .. }
+        | Command::CopyToLauncherMode { .. }
+        | Command::CopyToArrangerMode { .. }
+        | Command::NestClipsToContainer { .. }
+        | Command::AddContainerChild { .. }
+        | Command::RemoveContainerChild { .. }
+        | Command::MoveContainer { .. }
+        | Command::ResizeContainer { .. }
+        | Command::UnpackContainer { .. }
+        | Command::AddTakeLane { .. }
+        | Command::SetCompRegion { .. }
+        | Command::RemoveTakeLane { .. }
+        | Command::AddTrackWithKind { .. }
+        | Command::SetTrackKind { .. }
+        | Command::SetTrackParent { .. }
+        | Command::SetTrackSends { .. }
+        | Command::SetCueRouting { .. } => {
             unreachable!("the legacy generator does not produce this command")
         }
     }

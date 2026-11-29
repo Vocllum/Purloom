@@ -1,10 +1,13 @@
 mod automation;
 mod capabilities;
 mod catalog;
+mod clips;
+mod cue;
 mod document;
 mod events;
 mod exec;
 mod export;
+mod graph_summary;
 mod imports;
 mod lifecycle;
 mod peaks;
@@ -12,6 +15,8 @@ mod playback;
 mod preview;
 mod recording;
 mod replacement;
+mod routing;
+mod suggestions;
 mod suites;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,8 +41,17 @@ use crate::workbench::{locate, WorkbenchError};
 pub use crate::lifecycle::DeviceAssetImport;
 pub use automation::AutomationTarget;
 pub use catalog::{BrowserEntry, BrowserId};
+pub use clips::{
+    ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ClipPoolSummary, ContainerChild,
+    ContainerClip, ContainerId, ShareMode, TakeLane,
+};
+pub use cue::{CueBusState, CueMix, CueRouting, PreviewCueIsolation};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
+pub use graph_summary::{
+    BusCompileSummary, BypassPolicy, DelayPlan, EdgeDelaySummary, GraphCompileSummary,
+    NodeCompileSummary, TrackCompileSummary,
+};
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use playback::{PlaybackFactory, Polled};
 pub use preview::{
@@ -48,6 +62,10 @@ pub use purloom_devices::ModuleDescription;
 pub use recording::{
     InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
     RecordingInputChoice, RecordingInputChoices, RecordingPhase, RecordingStatus,
+};
+pub use routing::{SendSpec, SendTap, TrackGroupSummary, TrackKind};
+pub use suggestions::{
+    AskTarget, SuggestionAudition, SuggestionError, SuggestionId, SuggestionProposal,
 };
 pub use suites::SuiteInsertTarget;
 
@@ -113,6 +131,8 @@ pub struct Studio {
     waves: Option<PyramidWorker>,
     export: Option<ExportJob>,
     file_ahead: Option<Generation>,
+    revision: u64,
+    suggestion_audition: Option<SuggestionAudition>,
 }
 
 fn refused() -> Applied {
@@ -152,6 +172,8 @@ impl Studio {
             waves: None,
             export: None,
             file_ahead: None,
+            revision: 0,
+            suggestion_audition: None,
         };
         studio.bind_audio();
         studio
@@ -161,6 +183,7 @@ impl Studio {
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
             self.sync_loop();
+            self.publish_preview_gain();
         }
     }
 
@@ -229,6 +252,10 @@ impl Studio {
 
     pub fn generation(&self) -> Generation {
         self.lifecycle.generation()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn question(&self) -> Option<Question> {
@@ -390,9 +417,12 @@ impl Studio {
             self.prune_selections();
             self.check_recording_target();
             self.lifecycle.step(Input::Edited);
+            self.revision = self.revision.saturating_add(1);
+            self.clear_suggestion_audition();
             if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
                 self.set_midi_arm(None);
             }
+            self.publish_preview_gain();
             self.audio.project_changed(&self.project, &applied.changes);
         }
         self.sync_loop();

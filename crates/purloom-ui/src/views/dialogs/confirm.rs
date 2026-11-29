@@ -1,7 +1,7 @@
 use purloom_gfx::Rect;
 
 use crate::layout::split_bottom;
-use crate::theme::{MODAL_TITLE_HEIGHT, SPACE_2, SPACE_4, TEXT_13, TEXT_SECONDARY};
+use crate::theme::{MODAL_TITLE_HEIGHT, SPACE_2, SPACE_4, TEXT_13};
 use crate::{ButtonKind, Event, Key, Ui, WidgetId};
 
 const WIDTH: f32 = 460.0;
@@ -43,7 +43,8 @@ impl Ui {
         });
         let content = self.begin_modal(id, view.title, (WIDTH, height));
         let (footer, rest) = split_bottom(content, BUTTON_HEIGHT);
-        self.paragraph(rest, view.body, TEXT_13, TEXT_SECONDARY);
+        let secondary = self.theme().palette.text_secondary;
+        self.paragraph(rest, view.body, TEXT_13, secondary);
         let count = view.buttons.len() as f32;
         let used = count * BUTTON_WIDTH + (count - 1.0).max(0.0) * SPACE_2;
         let mut x = (footer.right() - used).max(footer.x);

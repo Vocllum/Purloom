@@ -2,6 +2,7 @@ use purloom_core::{DeviceId, End, PortDir, PortDomain, Project, Suite, Wire};
 use purloom_devices::{check_wire, Dir, Domain, ModuleRegistry, ParameterId, PortDesc, Unit};
 
 use super::flatten::flatten_with;
+use super::pdc::BypassPolicy;
 use crate::graph::{GraphDiag, GraphPlan};
 
 fn port(suite: &Suite, end: &End, registry: &ModuleRegistry) -> Option<PortDesc> {
@@ -78,6 +79,12 @@ pub fn check_connection(
     else {
         return Ok(());
     };
-    let (flat, edited) = flatten_with(track, registry, &mut Vec::new(), Some((owner, wire)))?;
+    let (flat, edited, _) = flatten_with(
+        track,
+        registry,
+        &mut Vec::new(),
+        Some((owner, wire)),
+        BypassPolicy::LatencyPreservingBypass,
+    )?;
     GraphPlan::check_wires(&flat, registry, &edited)
 }

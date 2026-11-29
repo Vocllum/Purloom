@@ -25,15 +25,30 @@ pub(crate) fn interpret(stroke: &Stroke, harmony: Harmony) -> Vec<NoteEvent> {
     notes
 }
 
+fn snap_tick_safe(tick: Tick, step: Tick) -> Tick {
+    let step128 = i128::from(step.0);
+    let snapped = (i128::from(tick.0) + step128 / 2).div_euclid(step128) * step128;
+    if snapped > i128::from(i64::MAX) {
+        Tick((i128::from(tick.0).div_euclid(step128) * step128) as i64)
+    } else {
+        Tick(snapped as i64)
+    }
+}
+
 fn grid_steps(gesture: &Gesture, step: Tick) -> impl Iterator<Item = Tick> {
-    let first = gesture.start().snap(step);
+    let first = snap_tick_safe(gesture.start(), step);
     let last = gesture.end();
     let count = if first > last {
-        1
+        1_i128
     } else {
-        (last.0 - first.0) / step.0 + 1
+        (i128::from(last.0) - i128::from(first.0)) / i128::from(step.0) + 1
     };
-    (0..count).map(move |index| Tick(first.0 + index * step.0))
+    let step128 = i128::from(step.0);
+    let first128 = i128::from(first.0);
+    (0..count).filter_map(move |index| {
+        let tick = first128 + index * step128;
+        i64::try_from(tick).ok().map(Tick)
+    })
 }
 
 fn velocity(pressure: f32) -> f32 {
@@ -44,6 +59,9 @@ fn articulation(beats_per_second: Option<f32>) -> f32 {
     let Some(speed) = beats_per_second else {
         return 1.0;
     };
+    if !speed.is_finite() {
+        return 1.0;
+    }
     let t = ((speed - LEGATO_BEATS_PER_SECOND)
         / (STACCATO_BEATS_PER_SECOND - LEGATO_BEATS_PER_SECOND))
         .clamp(0.0, 1.0);
@@ -52,7 +70,13 @@ fn articulation(beats_per_second: Option<f32>) -> f32 {
 }
 
 fn gate_length(step: Tick, gate: f32, sample: &GestureSample) -> Tick {
-    let length = (step.0 as f32 * gate * articulation(sample.beats_per_second)).round() as i64;
+    let raw = (step.0 as f64 * f64::from(gate) * f64::from(articulation(sample.beats_per_second)))
+        .round();
+    let length = if raw.is_finite() {
+        raw.clamp(1.0, i64::MAX as f64) as i64
+    } else {
+        step.0.max(1)
+    };
     Tick(length.max(step.0 / 8).max(1))
 }
 
@@ -68,7 +92,12 @@ fn melody(gesture: &Gesture, harmony: Harmony, step: Tick, gate: f32) -> Vec<Not
         previous_pressure = Some(sample.pressure);
         match notes.last_mut() {
             Some(held) if held.pitch == pitch && !reattack => {
-                held.length = time - held.start + length;
+                held.length = Tick(
+                    time.0
+                        .saturating_sub(held.start.0)
+                        .saturating_add(length.0)
+                        .max(1),
+                );
             }
             _ => notes.push(NoteEvent {
                 start: time,
@@ -93,11 +122,12 @@ fn chords(gesture: &Gesture, harmony: Harmony, step: Tick, voices: u8) -> Vec<No
     for time in grid_steps(gesture, step) {
         let sample = gesture.sample(time);
         let root = harmony.snap(sample.pitch);
+        let next_end = Tick(time.0.saturating_add(step.0));
         match runs.last_mut() {
-            Some(run) if run.root == root => run.end = time + step,
+            Some(run) if run.root == root => run.end = next_end,
             _ => runs.push(ChordRun {
                 start: time,
-                end: time + step,
+                end: next_end,
                 root,
                 velocity: velocity(sample.pressure) * CHORD_VELOCITY,
             }),
@@ -105,12 +135,13 @@ fn chords(gesture: &Gesture, harmony: Harmony, step: Tick, voices: u8) -> Vec<No
     }
     runs.iter()
         .flat_map(|run| {
+            let length = Tick(run.end.0.saturating_sub(run.start.0).max(1));
             harmony
                 .chord(run.root, voices)
                 .into_iter()
                 .map(move |pitch| NoteEvent {
                     start: run.start,
-                    length: run.end - run.start,
+                    length,
                     pitch,
                     velocity: run.velocity,
                 })
@@ -143,7 +174,10 @@ fn scatter(
                 velocity: velocity(sample.pressure * (0.6 + 0.4 * accent)),
             });
         }
-        time = time + slot;
+        let Some(next) = time.0.checked_add(slot.0) else {
+            break;
+        };
+        time = Tick(next);
     }
     notes
 }

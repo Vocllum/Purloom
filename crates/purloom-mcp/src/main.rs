@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod bridge;
+mod cleanroom;
 mod evidence;
 #[cfg(test)]
 mod fixtures;

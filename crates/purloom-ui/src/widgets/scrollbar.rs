@@ -2,10 +2,7 @@ use purloom_gfx::{Command, Rect};
 
 use super::{snapped, Response};
 use crate::layout::{coordinate, extent, inset, tidy};
-use crate::theme::{
-    BORDER_STRONG, RADIUS_CONTROL, SCROLLBAR_INSET, SCROLLBAR_MIN_THUMB, SHELL_INSET,
-    TEXT_DISABLED, TEXT_MUTED,
-};
+use crate::theme::{SCROLLBAR_INSET, SCROLLBAR_MIN_THUMB};
 use crate::{Interaction, Ui, WidgetId};
 
 pub const SCROLL_LINE_PIXELS: f32 = 40.0;
@@ -104,10 +101,12 @@ impl Ui {
                 Rect::new(rect.x, rect.y + from, rect.width, length)
             }
         };
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         self.scene().push(Command::Rect {
             rect: snapped(rect),
-            radius: RADIUS_CONTROL,
-            color: SHELL_INSET,
+            radius: r_ctrl,
+            color: p.shell_inset,
         });
         let limit = range(content, viewport);
         scroll.offset = extent(scroll.offset).min(limit);
@@ -165,10 +164,11 @@ impl Ui {
         };
         self.scene().push(Command::Rect {
             rect: snapped(inset(part(start, length), x, y)),
-            radius: RADIUS_CONTROL,
-            color: BORDER_STRONG
-                .mix(TEXT_DISABLED, hover)
-                .mix(TEXT_MUTED, press),
+            radius: r_ctrl,
+            color: p
+                .border_strong
+                .mix(p.text_disabled, hover)
+                .mix(p.text_muted, press),
         });
         let mut response = Response::from(thumb);
         response.hovered |= before.hovered || after.hovered;

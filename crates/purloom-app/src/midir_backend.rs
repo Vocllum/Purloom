@@ -3,12 +3,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use purloom_engine::MidiSender;
 
-use crate::midi_inputs::{MidiBackend, MidiConnection, MidiError, PortInfo};
+use crate::midi_inputs::{MidiBackend, MidiConnection, MidiError, MidiStreamDecoder, PortInfo};
 
 const CLIENT_NAME: &str = "Purloom Studio";
 const CONNECTION_NAME: &str = "purloom input";
 
-type SharedSender = Arc<Mutex<Option<MidiSender>>>;
+struct CallbackState {
+    sender: Option<MidiSender>,
+    decoder: MidiStreamDecoder,
+}
+
+type SharedSender = Arc<Mutex<CallbackState>>;
 
 pub struct MidirBackend {
     listing: MidiInput,
@@ -30,15 +35,21 @@ fn reclaim(shared: &SharedSender) -> MidiSender {
     shared
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .sender
         .take()
         .expect("the sender is taken back once, after the callback has stopped")
 }
 
 fn on_message(_stamp_us: u64, bytes: &[u8], shared: &mut SharedSender) {
     if let Ok(mut slot) = shared.try_lock() {
-        if let Some(sender) = slot.as_mut() {
-            sender.push_raw(bytes);
-        }
+        let CallbackState {
+            sender: Some(sender),
+            decoder,
+        } = &mut *slot
+        else {
+            return;
+        };
+        decoder.feed(bytes, |msg| sender.push_raw(msg));
     }
 }
 
@@ -70,7 +81,10 @@ impl MidiBackend for MidirBackend {
         let Some(port) = input.find_port_by_id(id) else {
             return Err((MidiError(format!("the MIDI input {id} is gone")), sender));
         };
-        let shared: SharedSender = Arc::new(Mutex::new(Some(sender)));
+        let shared: SharedSender = Arc::new(Mutex::new(CallbackState {
+            sender: Some(sender),
+            decoder: MidiStreamDecoder::default(),
+        }));
         match input.connect(&port, CONNECTION_NAME, on_message, Arc::clone(&shared)) {
             Ok(connection) => Ok(Box::new(MidirConnection { connection, shared })),
             Err(error) => Err((MidiError(error.to_string()), reclaim(&shared))),
@@ -88,5 +102,39 @@ impl MidiConnection for MidirConnection {
         let Self { connection, shared } = *self;
         drop(connection.close());
         reclaim(&shared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_engine::{ManualClock, MidiPorts, Telemetry};
+
+    use super::*;
+
+    #[test]
+    fn on_message_normalizes_running_status_realtime_and_common_reset() {
+        let clock = Arc::new(ManualClock::new(0));
+        let telemetry = Arc::new(Telemetry::new());
+        let (mut ports, _consumers) = MidiPorts::new(clock, Arc::clone(&telemetry));
+        let sender = ports.take_sender(0).unwrap();
+        let mut shared: SharedSender = Arc::new(Mutex::new(CallbackState {
+            sender: Some(sender),
+            decoder: MidiStreamDecoder::default(),
+        }));
+
+        // Note On + running status second note + interleaved 0xF8 realtime.
+        on_message(10, &[0x90, 60, 100, 0xF8, 64, 90], &mut shared);
+        assert_eq!(telemetry.midi_accepted(), 2);
+        assert_eq!(telemetry.midi_unsupported(), 1);
+        assert_eq!(telemetry.midi_invalid(), 0);
+
+        // Tune Request (0xF6) clears running status, so trailing data byte is invalid.
+        on_message(20, &[0xF6, 60], &mut shared);
+        assert_eq!(telemetry.midi_unsupported(), 2);
+        assert_eq!(telemetry.midi_invalid(), 1);
+
+        let reclaimed = reclaim(&shared);
+        assert_eq!(reclaimed.slot(), 0);
+        assert!(ports.return_sender(0, reclaimed).is_ok());
     }
 }

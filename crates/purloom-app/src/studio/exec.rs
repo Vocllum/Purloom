@@ -395,8 +395,10 @@ impl Studio {
             Act::Exit => {
                 self.stop_export();
                 self.stop_preview();
+                self.clear_suggestion_audition();
                 self.end_recording(RecordingError::TargetChanged);
                 self.set_midi_arm(None);
+                self.revision = self.revision.saturating_add(1);
                 self.exec.exit = true;
                 self.exec.held.clear();
                 self.asset_imports.clear();

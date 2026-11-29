@@ -15,7 +15,7 @@ pub struct NoteEvent {
 
 impl NoteEvent {
     pub fn end(&self) -> Tick {
-        self.start + self.length
+        Tick(self.start.0.saturating_add(self.length.0))
     }
 }
 
@@ -45,6 +45,14 @@ impl Stroke {
 
     pub fn gesture(&self) -> &Gesture {
         &self.gesture
+    }
+
+    pub fn tick_span(&self) -> (Tick, Tick) {
+        self.gesture.tick_span()
+    }
+
+    pub fn pitch_range(&self) -> (f32, f32) {
+        self.gesture.pitch_range()
     }
 
     pub fn with_brush(&self, brush: Brush) -> Result<Self, CanvasError> {

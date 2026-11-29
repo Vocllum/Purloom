@@ -189,7 +189,7 @@ fn send_lane(
 impl Session {
     pub(crate) fn tables_open(&self) -> bool {
         self.tables.reported.is_some()
-            && self.state == SessionState::Running
+            && self.state() == SessionState::Running
             && self.building.is_none()
             && self.version == self.answered
             && self.refused_swap.is_none()
@@ -290,7 +290,7 @@ impl Session {
         self.tables.outstanding = self.tables.outstanding.saturating_sub(1);
         let rate = self.host.as_ref().map(|host| host.choice.rate);
         let current = done.generation == self.tables.generation
-            && self.state == SessionState::Running
+            && self.state() == SessionState::Running
             && rate == Some(done.rate);
         if !current {
             self.counters.table_dropped += 1;

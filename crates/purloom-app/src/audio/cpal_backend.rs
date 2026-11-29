@@ -200,7 +200,7 @@ fn render<T: DeviceSample + SizedSample + Send + 'static>(
     move |out, info| match lent.get_mut() {
         Some(pump) => {
             let stamp = info.timestamp();
-            pump.render_with_output_delay(out, nanos(stamp.playback - stamp.callback));
+            pump.render_with_output_delay(out, output_delay_ns(stamp.callback, stamp.playback));
         }
         None => out.fill(T::EQUILIBRIUM),
     }
@@ -254,8 +254,8 @@ impl InputClock {
     }
 }
 
-fn nanos(duration: std::time::Duration) -> u64 {
-    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+fn output_delay_ns(callback: StreamInstant, playback: StreamInstant) -> u64 {
+    u64::try_from(playback.as_nanos().saturating_sub(callback.as_nanos())).unwrap_or(u64::MAX)
 }
 
 fn caps_of_input(device: &cpal::Device) -> Result<DeviceCaps, BackendError> {

@@ -1,18 +1,20 @@
 use purloom_core::Track;
 use purloom_devices::{ModuleRegistry, StereoEffect};
 
+use super::pdc::BypassPolicy;
 use super::{Diagnostic, DiagnosticKind, Subject};
 
 pub(super) struct Chain {
     pub effects: Vec<Box<dyn StereoEffect>>,
     pub tail: u64,
+    pub latency: u32,
+    pub bypass_latency: u32,
 }
 
 pub(super) fn needs_chain(track: &Track, registry: &ModuleRegistry) -> bool {
     track.devices.iter().any(|device| {
         let (kind, version) = (device.kind.as_str(), device.module_version);
-        device.enabled
-            && device.inner.is_none()
+        device.inner.is_none()
             && registry.module(kind, version).is_none()
             && registry.get(kind, version).is_some()
     })
@@ -22,16 +24,21 @@ pub(super) fn build(
     track: &Track,
     registry: &ModuleRegistry,
     rate: u32,
+    bypass_policy: BypassPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Chain {
     let mut chain = Chain {
         effects: Vec::new(),
         tail: 0,
+        latency: 0,
+        bypass_latency: 0,
     };
-    for device in track.devices.iter().filter(|device| device.enabled) {
+    for device in &track.devices {
         let subject = Subject::Device(device.id);
         let Some(entry) = registry.get(device.kind.as_str(), device.module_version) else {
-            diagnostics.push(Diagnostic::new(subject, DiagnosticKind::UnknownModule));
+            if device.enabled {
+                diagnostics.push(Diagnostic::new(subject, DiagnosticKind::UnknownModule));
+            }
             continue;
         };
         let actual = entry.actual_values(
@@ -40,12 +47,21 @@ pub(super) fn build(
                 .iter()
                 .map(|(key, value)| (key.as_str(), *value)),
         );
-        for key in actual.unknown {
-            diagnostics.push(Diagnostic::new(subject, DiagnosticKind::UnknownParam(key)));
+        if device.enabled {
+            for key in actual.unknown {
+                diagnostics.push(Diagnostic::new(subject, DiagnosticKind::UnknownParam(key)));
+            }
+            let effect = (entry.build)(&actual.values, rate);
+            chain.tail = chain.tail.saturating_add(effect.tail_frames());
+            chain.latency = chain.latency.saturating_add(effect.latency_samples());
+            chain.effects.push(effect);
+        } else if bypass_policy == BypassPolicy::LatencyPreservingBypass {
+            let effect = (entry.build)(&actual.values, rate);
+            let lat = effect.latency_samples();
+            if lat > 0 {
+                chain.bypass_latency = chain.bypass_latency.saturating_add(lat);
+            }
         }
-        let effect = (entry.build)(&actual.values, rate);
-        chain.tail = chain.tail.saturating_add(effect.tail_frames());
-        chain.effects.push(effect);
     }
     chain
 }

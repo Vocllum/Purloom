@@ -13,11 +13,20 @@ mod widgets;
 pub use input::{frame_chunks, Button, Event, ImeEvent, Key, Modifiers, WidgetId};
 pub use text::{FontRole, TextLayout, TextStats, TextStyle, TextSystem, Weight};
 pub use text_edit::{Preedit, TextEdit};
-pub use ui::{CursorIcon, ImeRequest, Interaction, PressOutcome, PrimaryPress, Ui};
+pub use ui::{
+    ActionRef, CursorIcon, ImeRequest, Interaction, PressOutcome, PrimaryPress, RegisteredSlot,
+    SlotId, TelemetrySlotKind, Ui,
+};
 pub use widgets::{
-    dial_angle, meter_fraction, offset_at, place_popup, thumb_span, wheel_offset, Align, Axis,
-    ButtonKind, Fader, FieldResponse, Icon, Knob, Material, MenuItem, MenuOptions, MenuResponse,
-    MenuState, Response, Scroll, Slider, TextField, ToastKind, Toasts, FINE_WHEEL_STEP,
+    db_to_fader_unit, dial_angle, fader_unit_to_db, fader_unit_to_linear_gain, format_db_readout,
+    knob_modulation_range, linear_gain_to_fader_unit, meter_fraction, offset_at, place_popup,
+    thumb_span, wheel_offset, Align, AutoState, Axis, Backdrop, Badge, BadgeKind, ButtonKind,
+    ChannelMeterReading, ClipShareBadge, Fader, FaderResponse, FaderSpec, FieldResponse, Icon,
+    Knob, KnobResponse, KnobSpec, LevelMeterResponse, LevelMeterSpec, Material, MenuItem,
+    MenuOptions, MenuResponse, MenuState, MeterOrientation, MeterReading, ModRoute, PanelHeader,
+    PanelHeaderResponse, Response, Scroll, ScrubResponse, ScrubSpec, Slider, SplitterResponse,
+    SplitterState, TabItem, TabStripResponse, TextField, ToastKind, Toasts, ToggleKeyKind,
+    FADER_MAX_DB, FADER_MIN_DB, FADER_SEGMENTS, FADER_ZERO_DB_UNIT, FINE_WHEEL_STEP,
     KNOB_DRAG_PIXELS, MAX_MENU_ITEMS, METER_CEILING_DB, METER_FLOOR_DB, SCROLL_LINE_PIXELS,
     WHEEL_STEP,
 };

@@ -1,0 +1,27 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.feedback-echo","suite_version":1,"name":"Feedback Echo",
+"suite":{
+"name":"Feedback Echo",
+"nodes":[
+{"id":1,"kind":"purloom.feedback_delay","module_version":1,"enabled":true,"params":{"mode":1.0,"delay":0.25,"gain":0.8,"dry_wet":0.5},"def":1},
+{"id":2,"kind":"purloom.lowpass","module_version":1,"enabled":true,"params":{"cutoff":0.65,"q":0.25},"def":2}
+],
+"wires":[
+{"id":3,"from":{"key":"audio_in"},"to":{"node":1,"key":"in"},"amount":1.0},
+{"id":4,"from":{"node":1,"key":"out"},"to":{"node":2,"key":"in"},"amount":1.0},
+{"id":5,"from":{"node":2,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"delay","name":"Delay","node":1,"target":"delay"},
+{"key":"feedback","name":"Feedback","node":1,"target":"gain"},
+{"key":"mix","name":"Mix","node":1,"target":"dry_wet"},
+{"key":"tone","name":"Tone","node":2,"target":"cutoff"}
+],
+"panels":[{"id":6,"name":"Echo","schema":1,"bindings":[{"control":"delay","exposed":"delay"},{"control":"feedback","exposed":"feedback"},{"control":"mix","exposed":"mix"},{"control":"tone","exposed":"tone"}],"blob":{"layout":"row"}}],
+"presets":[{"id":7,"name":"Init","values":{"delay":0.25,"feedback":0.8,"mix":0.5,"tone":0.65}}],
+"origin":{"kind":"purloom.feedback-echo","version":1}
+},
+"renames":[]
+}

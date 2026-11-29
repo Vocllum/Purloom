@@ -1,11 +1,9 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use super::{raised, reach, snapped};
+use super::{reach, snapped};
 use crate::layout::{inset, tidy};
-use crate::theme::{
-    DROPDOWN_ARROW_WIDTH, RADIUS_CONTROL, RAISED_BOTTOM, RAISED_TOP, SHELL_INSET, SPACE_1, SPACE_2,
-    SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, TEXT_10, TEXT_12, TEXT_13, TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::paint::raised_styled;
+use crate::theme::{DROPDOWN_ARROW_WIDTH, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_12, TEXT_13};
 use crate::{Event, MenuItem, MenuState, Ui, WidgetId};
 
 const ARROW: &str = "\u{25BC}";
@@ -60,27 +58,29 @@ impl Ui {
                 .position(|cell| cell.intersect(rect).contains(at));
             *open = under.or(*open);
         }
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         self.push_clip(rect);
         let (scene, system) = self.parts();
         for (index, (cell, title)) in cells.iter().zip(titles).enumerate() {
             let fill = if *open == Some(index) {
-                Some(SURFACE_ACTIVE)
+                Some(p.surface_active)
             } else if hovered == Some(index) {
-                Some(SURFACE_HOVER)
+                Some(p.surface_hover)
             } else {
                 None
             };
             if let Some(color) = fill {
                 scene.push(Command::Rect {
                     rect: inset(*cell, 0.0, SPACE_1),
-                    radius: RADIUS_CONTROL,
+                    radius: r_ctrl,
                     color,
                 });
             }
             let y = cell.y + (cell.height - TEXT_13.line_height) / 2.0;
             let origin = Point::new(reach(cell.x + SPACE_3), reach(y));
             let layout = system.layout(title, TEXT_13, None);
-            system.draw(scene, &layout, origin, TEXT_PRIMARY);
+            system.draw(scene, &layout, origin, p.text_primary);
         }
         self.pop_clip();
         open.map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |index| cells[index])
@@ -116,11 +116,22 @@ impl Ui {
         let (hover, press) = self.feedback(id, &hit);
         let hover = if state.open { 1.0 } else { hover };
         let shape = snapped(rect);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let shade = |base: Color| {
-            base.mix(SURFACE_HOVER, hover)
-                .mix(SHELL_INSET, 0.03 * press)
+            base.mix(p.surface_hover, hover)
+                .mix(p.shell_inset, 0.03 * press)
         };
-        raised(self.scene(), shape, shade(RAISED_TOP), shade(RAISED_BOTTOM));
+        raised_styled(
+            self.scene(),
+            shape,
+            r_ctrl,
+            shade(p.raised_top),
+            shade(p.raised_bottom),
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
+        );
         self.push_clip(shape);
         let (scene, system) = self.parts();
         let arrow = system.layout(ARROW, TEXT_10, None);
@@ -128,10 +139,10 @@ impl Ui {
         let label = system.truncated(current, TEXT_12.medium(), room);
         let middle = |height: f32| reach(shape.y + (shape.height - height) / 2.0);
         let origin = Point::new(reach(shape.x + SPACE_2), middle(label.height()));
-        system.draw(scene, &label, origin, TEXT_PRIMARY);
+        system.draw(scene, &label, origin, p.text_primary);
         let arrow_x = shape.right() - (DROPDOWN_ARROW_WIDTH + arrow.width()) / 2.0;
         let origin = Point::new(reach(arrow_x), middle(arrow.height()));
-        system.draw(scene, &arrow, origin, TEXT_MUTED);
+        system.draw(scene, &arrow, origin, p.text_muted);
         self.pop_clip();
     }
 }

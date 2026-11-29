@@ -11,14 +11,17 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, negotiate, BusMix, Choice, Clock, DriverEvent, EngineConfig, EngineError,
+    host_with_midi, BusMix, Choice, Clock, DeviceCaps, DriverEvent, EngineConfig, EngineError,
     HostControl, LaunchTiming, LauncherAction, LauncherState, Preference, PreviewError,
     PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
 use super::banks::{Accepted, Banks, Built, MixUpdates};
+use super::negotiate::{caps_equal, negotiate_with_fallback};
+use super::recovery::{AttemptOutcome, RecoveryMachine, RecoveryPolicy};
 use super::selector::DeviceSelector;
+use super::telemetry::CallbackTelemetry;
 use crate::midi_inputs::{MidiBackend, MidiInputs};
 pub use midi_arm::MidiRouting;
 use tables::Tables;
@@ -163,6 +166,13 @@ struct Host {
     swap_limit: usize,
     armed: Option<u64>,
     arm_refused_at: Option<u64>,
+    prev_deadline_misses: u64,
+    prev_late_callbacks: u64,
+}
+
+enum ProbeOrNegotiateError {
+    Fatal(BackendError),
+    Retryable(String),
 }
 
 struct Intent {
@@ -185,12 +195,11 @@ pub struct Session {
     midi_arm: Option<u64>,
     worker: Option<Worker>,
     host: Option<Host>,
-    state: SessionState,
+    recovery: RecoveryMachine,
     building: Option<Choice>,
-    retry_at: Option<u64>,
-    attempts: u32,
-    spacing_ns: u64,
-    recovering: bool,
+    last_attempted_choice: Option<Choice>,
+    rejected_configs: Vec<Choice>,
+    rejected_caps: Option<DeviceCaps>,
     opened_before: bool,
     version: u64,
     answered: u64,
@@ -200,6 +209,7 @@ pub struct Session {
     tables: Tables,
     intent: Intent,
     counters: SessionCounters,
+    callback_telemetry: Arc<CallbackTelemetry>,
     notices: Vec<String>,
     notices_total: u64,
 }
@@ -236,12 +246,11 @@ impl Session {
             midi_arm: None,
             worker: None,
             host: None,
-            state: SessionState::Starting,
+            recovery: RecoveryMachine::new(RecoveryPolicy::default()),
             building: None,
-            retry_at: None,
-            attempts: 0,
-            spacing_ns: 0,
-            recovering: false,
+            last_attempted_choice: None,
+            rejected_configs: Vec::new(),
+            rejected_caps: None,
             opened_before: false,
             version: 0,
             answered: 0,
@@ -257,6 +266,7 @@ impl Session {
                 muted,
             },
             counters: SessionCounters::default(),
+            callback_telemetry: Arc::new(CallbackTelemetry::new()),
             notices: Vec::new(),
             notices_total: 0,
         };
@@ -268,6 +278,40 @@ impl Session {
             Err(error) => session.fail(format!("cannot start the compile thread: {error}")),
         }
         session
+    }
+
+    pub fn with_reopen_backoff(
+        mut self,
+        initial_delay_ns: u64,
+        max_delay_ns: u64,
+        max_reopens: u32,
+    ) -> Self {
+        self.recovery.set_policy(RecoveryPolicy::exponential(
+            initial_delay_ns,
+            max_delay_ns,
+            max_reopens,
+        ));
+        self
+    }
+
+    pub fn backoff_delay_ns(&self) -> u64 {
+        self.recovery.current_delay_ns()
+    }
+
+    pub fn xrun_events_total(&self) -> u64 {
+        self.callback_telemetry.driver_xrun_events()
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.callback_telemetry.underruns()
+    }
+
+    pub fn overrun_count(&self) -> u64 {
+        self.callback_telemetry.overruns()
+    }
+
+    pub fn max_callback_ns_peak(&self) -> u64 {
+        self.callback_telemetry.max_callback_ns_lifetime()
     }
 
     pub fn play(&mut self) -> Result<(), EngineError> {
@@ -312,7 +356,7 @@ impl Session {
     }
 
     pub(crate) fn launcher_pending(&self) -> bool {
-        self.state != SessionState::Running
+        self.recovery.state() != SessionState::Running
             || self.version > self.answered
             || self.pending_retry().is_some()
             || self
@@ -364,7 +408,7 @@ impl Session {
     }
 
     pub fn preview_output(&self) -> Result<PreviewOutput, String> {
-        match (self.state, self.host.as_ref()) {
+        match (self.recovery.state(), self.host.as_ref()) {
             (SessionState::Running, Some(host)) => Ok(PreviewOutput {
                 rate: host.choice.rate,
                 epoch: self.output_epoch,
@@ -399,7 +443,7 @@ impl Session {
         output: PreviewOutput,
         start: impl FnOnce(&mut HostControl) -> Result<(), PreviewError>,
     ) -> Result<(), String> {
-        let state = self.state;
+        let state = self.state();
         let current = self.output_epoch == output.epoch;
         match self.host.as_mut() {
             Some(host)
@@ -428,14 +472,14 @@ impl Session {
 
     /// `Gone` for a request the open device never saw, and for any request once the stream is lost or faulted.
     pub fn preview_phase(&self, request: u64) -> PreviewPhase {
-        match (self.state, self.host.as_ref()) {
+        match (self.state(), self.host.as_ref()) {
             (SessionState::Running, Some(host)) => host.control.preview_phase(request),
             _ => PreviewPhase::Gone,
         }
     }
 
     pub(crate) fn preview_ran_dry(&self, request: u64) -> bool {
-        match (self.state, self.host.as_ref()) {
+        match (self.state(), self.host.as_ref()) {
             (SessionState::Running, Some(host)) => host.control.preview_ran_dry(request),
             _ => false,
         }
@@ -482,7 +526,7 @@ impl Session {
     }
 
     pub(crate) fn bus_peaks(&self) -> Vec<(u64, [f32; 2])> {
-        if self.state != SessionState::Running {
+        if self.state() != SessionState::Running {
             return Vec::new();
         }
         self.host
@@ -494,7 +538,7 @@ impl Session {
         let host = self
             .host
             .as_ref()
-            .filter(|_| self.state == SessionState::Running)?;
+            .filter(|_| self.state() == SessionState::Running)?;
         let anchors = host
             .telemetry
             .output_anchors()
@@ -510,8 +554,12 @@ impl Session {
     }
 
     pub fn status(&self) -> SessionStatus {
+        let state = self.state();
         let (rate, snapshot) = match self.host.as_ref() {
-            Some(host) => (Some(host.choice.rate), snapshot_of(host)),
+            Some(host) => (
+                Some(host.choice.rate),
+                snapshot_of(host, &self.callback_telemetry),
+            ),
             None => (
                 None,
                 Snapshot {
@@ -522,14 +570,14 @@ impl Session {
             ),
         };
         SessionStatus {
-            state: self.state,
+            state,
             rate,
             device: self.selector.to_string(),
             muted: self.intent.muted,
             plan_version: self.plan_version,
             compiling: self.version > self.answered
                 || self.pending_retry().is_some()
-                || (self.state != SessionState::Faulted && self.tables.busy()),
+                || (state != SessionState::Faulted && self.tables.busy()),
             snapshot,
             counters: self.counters,
             midi_ports: self
@@ -551,7 +599,7 @@ impl Session {
         self.drain_results();
         self.retry_refused_swap();
         self.send_tables();
-        if self.retry_at.is_some_and(|at| self.clock.now_ns() >= at) {
+        if self.recovery.due(self.clock.now_ns()) {
             self.begin_attempt();
         }
         if self.host.is_some() {
@@ -567,8 +615,14 @@ impl Session {
         self.close();
     }
 
+    fn state(&self) -> SessionState {
+        self.recovery.state()
+    }
+
     fn close(&mut self) {
         self.close_host();
+        self.rejected_configs.clear();
+        self.rejected_caps = None;
         if let Some(mut worker) = self.worker.take() {
             drop(worker.requests.take());
             if let Some(handle) = worker.handle.take() {
@@ -600,9 +654,8 @@ impl Session {
 
     fn fail(&mut self, message: String) {
         self.building = None;
-        self.retry_at = None;
-        if self.state != SessionState::Failed {
-            self.state = SessionState::Failed;
+        self.last_attempted_choice = None;
+        if self.recovery.on_fatal_error() {
             self.note(message);
         }
     }
@@ -623,50 +676,52 @@ impl Session {
         }
     }
 
-    fn negotiated(&mut self) -> Result<Choice, String> {
-        let caps = self
-            .backend
-            .probe(&self.selector)
-            .map_err(|error| error.to_string())?;
-        negotiate(&caps, &self.preference).map_err(|error| error.to_string())
+    fn negotiated(&mut self) -> Result<Choice, ProbeOrNegotiateError> {
+        let caps = match self.backend.probe(&self.selector) {
+            Ok(caps) => caps,
+            Err(error @ (BackendError::HostUnavailable | BackendError::Permission)) => {
+                return Err(ProbeOrNegotiateError::Fatal(error));
+            }
+            Err(error) => return Err(ProbeOrNegotiateError::Retryable(error.to_string())),
+        };
+        if self
+            .rejected_caps
+            .as_ref()
+            .is_some_and(|prev| !caps_equal(prev, &caps))
+        {
+            self.rejected_configs.clear();
+        }
+        self.rejected_caps = Some(caps.clone());
+        negotiate_with_fallback(&caps, &self.preference, &self.rejected_configs)
+            .map_err(|error| ProbeOrNegotiateError::Retryable(error.to_string()))
     }
 
     fn begin_attempt(&mut self) {
-        self.retry_at = None;
-        if self.recovering {
+        if self.recovery.begin_attempt() {
             self.counters.reopen_attempts += 1;
         }
         match self.negotiated() {
             Ok(choice) => self.build(choice),
-            Err(error) => self.attempt_failed(error),
+            Err(ProbeOrNegotiateError::Fatal(error)) => self.fail(error.to_string()),
+            Err(ProbeOrNegotiateError::Retryable(error)) => self.attempt_failed(error),
         }
     }
 
     fn build(&mut self, choice: Choice) {
         self.building = Some(choice);
+        self.last_attempted_choice = Some(choice);
         self.request(choice.rate);
     }
 
     fn attempt_failed(&mut self, error: String) {
-        self.attempts += 1;
         self.building = None;
-        let allowed = if self.recovering {
-            MAX_REOPENS
-        } else {
-            1 + MAX_RENEGOTIATIONS
-        };
-        if self.attempts >= allowed {
-            self.retry_at = None;
-            if self.recovering {
-                self.state = SessionState::Silent;
-            } else {
-                self.state = SessionState::Failed;
+        match self.recovery.on_attempt_failed(self.clock.now_ns()) {
+            AttemptOutcome::GiveUp { allowed, .. } => {
+                self.note(format!("giving up after {allowed} attempts: {error}"));
             }
-            self.note(format!("giving up after {allowed} attempts: {error}"));
-        } else {
-            let attempt = self.attempts;
-            self.note(format!("attempt {attempt} failed: {error}"));
-            self.retry_at = Some(self.clock.now_ns().saturating_add(self.spacing_ns));
+            AttemptOutcome::Retry { attempt } => {
+                self.note(format!("attempt {attempt} failed: {error}"));
+            }
         }
     }
 
@@ -733,7 +788,7 @@ impl Session {
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
                 if let Some(diagnostics) =
-                    diagnostics.filter(|_| self.state == SessionState::Running)
+                    diagnostics.filter(|_| self.state() == SessionState::Running)
                 {
                     diagnostics.publish();
                 }
@@ -761,7 +816,7 @@ impl Session {
 
     fn pending_retry(&self) -> Option<u64> {
         self.refused_swap
-            .filter(|_| self.state != SessionState::Faulted)
+            .filter(|_| self.state() != SessionState::Faulted)
     }
 
     fn retry_refused_swap(&mut self) {
@@ -803,19 +858,22 @@ impl Session {
         let reported = Arc::clone(&telemetry);
         let realtime_denied = Arc::new(AtomicBool::new(false));
         let denied = Arc::clone(&realtime_denied);
-        let sink: EventSink = Arc::new(move |event| match driver_bits(event) {
-            Some(bits) => reported.report(bits),
-            None => denied.store(true, Ordering::Relaxed),
+        let cb_tel = Arc::clone(&self.callback_telemetry);
+        let cb_clock = Arc::clone(&self.clock);
+        let sink: EventSink = Arc::new(move |event| {
+            cb_tel.record_backend_event(event, cb_clock.now_ns());
+            match driver_bits(event) {
+                Some(bits) => reported.report(bits),
+                None => denied.store(true, Ordering::Relaxed),
+            }
         });
         match self.backend.open(&self.selector, &choice, pump, sink) {
             Ok(stream) => {
                 self.counters.rebuilds += u64::from(self.opened_before);
                 self.opened_before = true;
-                self.attempts = 0;
-                self.recovering = false;
-                self.retry_at = None;
+                self.last_attempted_choice = None;
+                self.recovery.on_open_ok();
                 self.plan_version = version;
-                self.state = SessionState::Running;
                 self.output_epoch += 1;
                 self.host = Some(Host {
                     control,
@@ -827,6 +885,8 @@ impl Session {
                     swap_limit,
                     armed: None,
                     arm_refused_at: None,
+                    prev_deadline_misses: 0,
+                    prev_late_callbacks: 0,
                 });
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
@@ -844,6 +904,13 @@ impl Session {
 
     fn open_failed(&mut self, error: &BackendError) {
         self.counters.open_failures += 1;
+        if *error == BackendError::UnsupportedConfig {
+            if let Some(choice) = self.last_attempted_choice.take() {
+                if !self.rejected_configs.contains(&choice) {
+                    self.rejected_configs.push(choice);
+                }
+            }
+        }
         if matches!(
             error,
             BackendError::HostUnavailable | BackendError::Permission
@@ -903,22 +970,32 @@ impl Session {
     }
 
     fn poll_host(&mut self) {
-        if self.state == SessionState::Faulted {
+        if self.state() == SessionState::Faulted {
             return;
         }
-        let (report, released, denied) = match self.host.as_mut() {
-            Some(host) => (
-                host.control.poll(),
-                host.stream.released(),
-                host.realtime_denied.swap(false, Ordering::Relaxed),
-            ),
+        let (report, released, denied, max_cb, dl, late) = match self.host.as_mut() {
+            Some(host) => {
+                let report = host.control.poll();
+                let released = host.stream.released();
+                let denied = host.realtime_denied.swap(false, Ordering::Relaxed);
+                let max_cb = host.telemetry.max_callback_ns();
+                let dl = host.telemetry.deadline_misses();
+                let late = host.telemetry.late_callbacks();
+                let dl_delta = dl.saturating_sub(host.prev_deadline_misses);
+                let late_delta = late.saturating_sub(host.prev_late_callbacks);
+                host.prev_deadline_misses = dl;
+                host.prev_late_callbacks = late;
+                (report, released, denied, max_cb, dl_delta, late_delta)
+            }
             None => return,
         };
+        self.callback_telemetry
+            .fold_engine_metrics(max_cb, dl, late, self.clock.now_ns());
         if denied {
             self.note("the driver refused real-time priority to the audio thread".to_owned());
         }
         if report.faulted {
-            self.state = SessionState::Faulted;
+            self.recovery.on_faulted();
             self.note("the audio callback failed and stays silent".to_owned());
             return;
         }
@@ -933,7 +1010,7 @@ impl Session {
         if events & DriverEvent::LOST != 0 {
             self.lost();
         } else if events & DriverEvent::REBUILD != 0 {
-            self.recover("the stream was invalidated", REOPEN_INTERVAL_NS);
+            self.recover("the stream was invalidated", None);
         } else if events & DriverEvent::REROUTED != 0 {
             self.rerouted();
         }
@@ -942,40 +1019,51 @@ impl Session {
     fn lost(&mut self) {
         if matches!(self.selector, DeviceSelector::Id(_)) {
             self.close_host();
-            self.state = SessionState::Silent;
+            self.recovery.on_lost(false, self.clock.now_ns());
             let message = format!(
                 "the output device {} was lost; staying silent",
                 self.selector
             );
             self.note(message);
         } else {
-            self.recover("the default output device was lost", REOPEN_INTERVAL_NS);
+            self.recover("the default output device was lost", None);
         }
     }
 
     fn rerouted(&mut self) {
         self.output_epoch += 1;
-        let Some(current) = self.host.as_ref().map(|host| host.choice.rate) else {
+        let Some(current) = self.host.as_ref().map(|host| host.choice) else {
             return;
         };
         match self.negotiated() {
-            Ok(choice) if choice.rate != current => {
-                self.recover("the device sample rate changed", 0);
+            Ok(choice) if choice.rate != current.rate => {
+                self.recover("the device sample rate changed", Some(0));
+            }
+            Ok(choice)
+                if choice.channels != current.channels || choice.format != current.format =>
+            {
+                self.recover("the device configuration changed", Some(0));
             }
             Ok(_) => {}
-            Err(_) => self.lost(),
+            Err(ProbeOrNegotiateError::Fatal(error)) => {
+                self.close_host();
+                self.fail(error.to_string());
+            }
+            Err(ProbeOrNegotiateError::Retryable(_)) => self.lost(),
         }
     }
 
-    fn recover(&mut self, reason: &str, wait_ns: u64) {
+    fn recover(&mut self, reason: &str, wait_ns: Option<u64>) {
         self.close_host();
-        self.state = SessionState::Rebuilding;
-        self.recovering = true;
-        self.attempts = 0;
-        self.spacing_ns = REOPEN_INTERVAL_NS;
         self.building = None;
-        self.retry_at = Some(self.clock.now_ns().saturating_add(wait_ns));
-        self.note(format!("{reason}; reopening"));
+        self.rejected_configs.clear();
+        self.rejected_caps = None;
+        self.last_attempted_choice = None;
+        if self.recovery.on_recover(self.clock.now_ns(), wait_ns) {
+            self.note(format!("{reason}; reopening"));
+        } else {
+            self.note(format!("{reason}; staying silent"));
+        }
     }
 }
 
@@ -985,9 +1073,11 @@ impl Drop for Session {
     }
 }
 
-fn snapshot_of(host: &Host) -> Snapshot {
+fn snapshot_of(host: &Host, callback_telemetry: &CallbackTelemetry) -> Snapshot {
     let telemetry = &host.telemetry;
     let seek_unapplied = host.control.seek_unapplied();
+    let max_callback_ns = telemetry.take_max_callback_ns();
+    callback_telemetry.observe_max_callback_ns(max_callback_ns);
     Snapshot {
         position: telemetry.position(),
         playing: telemetry.is_playing(),
@@ -996,7 +1086,7 @@ fn snapshot_of(host: &Host) -> Snapshot {
         clipped: telemetry.clipped(),
         deadline_misses: telemetry.deadline_misses(),
         late_callbacks: telemetry.late_callbacks(),
-        max_callback_ns: telemetry.take_max_callback_ns(),
+        max_callback_ns,
         midi_accepted: telemetry.midi_accepted(),
         midi_dropped: telemetry.midi_dropped(),
         seek_unapplied,

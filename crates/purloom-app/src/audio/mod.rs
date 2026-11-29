@@ -5,9 +5,12 @@ mod cpal_backend;
 mod diagnostics;
 mod input;
 mod listing;
+mod negotiate;
+mod recovery;
 mod selector;
 mod session;
 mod stream;
+mod telemetry;
 
 pub use backend::{driver_bits, Backend, BackendError, BackendEvent, EventSink, RunningStream};
 pub use banks::Built;

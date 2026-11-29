@@ -30,25 +30,50 @@ fn hash_regular_file(path: &Path) -> io::Result<String> {
             "not a regular file",
         ));
     }
+    hash_open_regular_file(path)
+}
+
+fn hash_open_regular_file(path: &Path) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn hash_contained_regular_file(canonical_dir: &Path, candidate: &Path) -> io::Result<String> {
+    let canonical = fs::canonicalize(candidate)?;
+    if !fs::metadata(&canonical)?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if canonical == canonical_dir || !canonical.starts_with(canonical_dir) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "asset path escapes project directory",
+        ));
+    }
+    hash_open_regular_file(&canonical)
+}
+
 pub fn open_project(path: &Path) -> Result<OpenedProject> {
     let project = load_from_str(&read_project_source(path)?)?;
-    let project_dir = path
+    let canonical_path = fs::canonicalize(path)?;
+    let canonical_dir = canonical_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
     let mut asset_statuses = BTreeMap::new();
     for asset in project.assets().values() {
-        let status = match hash_regular_file(&project_dir.join(&asset.rel_path)) {
-            Ok(hash) if hash == asset.content_hash => AssetStatus::Ok,
-            Ok(_) => AssetStatus::HashMismatch,
-            Err(error) if names_no_existing_file(&error) => AssetStatus::Missing,
-            Err(error) => AssetStatus::Unreadable(error.to_string()),
-        };
+        let status =
+            match hash_contained_regular_file(&canonical_dir, &canonical_dir.join(&asset.rel_path))
+            {
+                Ok(hash) if hash == asset.content_hash => AssetStatus::Ok,
+                Ok(_) => AssetStatus::HashMismatch,
+                Err(error) if names_no_existing_file(&error) => AssetStatus::Missing,
+                Err(error) => AssetStatus::Unreadable(error.to_string()),
+            };
         asset_statuses.insert(asset.id, status);
     }
     Ok(OpenedProject {

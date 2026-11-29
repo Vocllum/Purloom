@@ -1,0 +1,35 @@
+/// Cleanroom Clap and VST3 plugin host with worker generation fencing and Crashed recovery.
+pub mod clap;
+pub mod editor;
+pub mod lifecycle;
+pub mod mock;
+pub mod types;
+pub mod vst3;
+pub mod worker;
+
+pub use clap::{ClapHostBackend, ClapLibrary, ClapPluginInstance};
+pub use editor::{
+    CoordinateSpace, EditorLifecycle, EditorPlan, EditorSurface, EmbeddingMode, PlatformKind,
+    ResizeRecursionGuard,
+};
+pub use lifecycle::{FlushOutcome, LatencyNotifyOutcome, LifecycleMachine, PluginLifecycleState};
+pub use mock::{
+    make_mock_descriptor, EditorCall, MockPluginBackend, MockPluginControl, MockPluginInstance,
+    SimulatedPlatform,
+};
+pub use types::{
+    sort_combined_events, sort_descriptors, sort_events_in_place, EditorSize, Event, EventKind,
+    HiDpiScale, ParamModEvent, PluginDescriptor, PluginError, PluginFormat, PluginHostBackend,
+    PluginId, PluginInstance, PluginParamInfo, PluginStatus, RawWindowHandle, SortedPluginEvent,
+    WorkerGeneration,
+};
+pub use vst3::{
+    merge_vst3_param_points, restore_vst3_state, Vst3EditDisposition, Vst3EditEvent, Vst3EditGuard,
+    Vst3Endpoint, Vst3HostBackend, Vst3HostCallback, Vst3ParamPoint, Vst3StateEnvelope,
+    Vst3StateTarget,
+};
+pub use worker::{
+    BypassOnFaultPolicy, ControlCommand, ControlResponse, FaultReason, HostedPluginSlot,
+    PluginHostControl, PluginOpaqueState, PluginProcessorNode, RestoreDisposition, RtProcessHeader,
+    StateRestoreCoalescer, WorkerFence,
+};

@@ -204,6 +204,42 @@ impl Edit {
                 )),
                 (_, None) => out.touch(track),
             },
+            Self::RestoreClipPool { .. }
+            | Self::RemoveClipPool { .. }
+            | Self::SetClipPoolLink { .. }
+            | Self::SetTrackKind { .. }
+            | Self::SetTrackParent { .. }
+            | Self::SetTrackSends { .. }
+            | Self::SetCueRouting { .. } => {
+                out.global |= self != before;
+            }
+            Self::SetAudioContent { .. } => {
+                if self != before {
+                    out.touch(track);
+                    out.global = true;
+                }
+            }
+            Self::RestoreContainer { container } => {
+                out.tracks.insert(container.track);
+            }
+            Self::RemoveContainer { .. } => out.touch(track),
+            Self::SetContainer { container } => {
+                if self != before {
+                    out.tracks.insert(container.track);
+                    if let Self::SetContainer { container: old } = before {
+                        out.tracks.insert(old.track);
+                    }
+                }
+            }
+            Self::RestoreTakeLane { lane } => {
+                out.tracks.insert(lane.track);
+            }
+            Self::RemoveTakeLane { .. } | Self::SetCompRegion { .. } => {
+                if self != before {
+                    out.touch(track);
+                    out.global = true;
+                }
+            }
         }
     }
 
@@ -256,6 +292,8 @@ impl Edit {
             Self::RestoreNoteClip { clip } => vec![clip.id.0],
             Self::RestoreNotes { notes, .. } => sorted_ids(notes.iter()),
             Self::RestoreLane { lane } => vec![lane.id.0],
+            Self::RestoreContainer { container } => vec![container.id.0],
+            Self::RestoreTakeLane { lane } => vec![lane.id.0],
             Self::ReplaceNotes { notes, .. } => match before {
                 Self::ReplaceNotes { notes: old, .. } => {
                     let known: BTreeSet<NoteId> = old.iter().map(|note| note.id).collect();
@@ -293,7 +331,19 @@ impl Edit {
             | Self::MoveDevice { .. }
             | Self::SetDeviceEnabled { .. }
             | Self::SetDeviceAsset { .. }
-            | Self::SetDeviceParam { .. } => Vec::new(),
+            | Self::SetDeviceParam { .. }
+            | Self::RestoreClipPool { .. }
+            | Self::RemoveClipPool { .. }
+            | Self::SetClipPoolLink { .. }
+            | Self::SetAudioContent { .. }
+            | Self::RemoveContainer { .. }
+            | Self::SetContainer { .. }
+            | Self::RemoveTakeLane { .. }
+            | Self::SetCompRegion { .. }
+            | Self::SetTrackKind { .. }
+            | Self::SetTrackParent { .. }
+            | Self::SetTrackSends { .. }
+            | Self::SetCueRouting { .. } => Vec::new(),
         }
     }
 }

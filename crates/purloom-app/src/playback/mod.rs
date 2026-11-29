@@ -23,6 +23,11 @@ pub(crate) use real::real_playback;
 pub use route::stored_value;
 pub use source::{compile_published, live_compile, Published};
 pub use time_map::TimeMap;
+#[allow(unused_imports)]
+pub(crate) use time_map::{
+    BlockTimeSlice, ExactBeatProjection, ExactBeatSegment, TimeCursor, TimeDiscontinuity,
+    TimedSlice, GRAPH_PERIOD_FRAMES,
+};
 pub use transport::{stop_play_start, Step, Wanted};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

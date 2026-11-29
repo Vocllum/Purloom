@@ -1,8 +1,11 @@
-use purloom_devices::ScopeCap;
+use purloom_devices::{FeedbackDomain, ScopeCap};
 
-use super::build::{kahn, Edge, Link, Proto, Route, Source, Src};
+use super::build::{
+    kahn, Edge, Link, Proto, Route, Source, Src, TemporalBlockBuf, TemporalSampleBuf,
+};
 use super::voices::{AllocLink, Region, State, VoiceAt, VoiceSlot};
 use super::{GraphDiag, MAX_VOICES};
+use crate::pdc_delay::PdcDelay;
 
 const DEFAULT_VOICES: usize = 8;
 const VOICES_KEY: &str = "voices";
@@ -89,6 +92,14 @@ impl Site<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RouteAlloc {
+    pub temporal_blocks: Vec<TemporalBlockBuf>,
+    pub temporal_samples: Vec<TemporalSampleBuf>,
+    pub pdc_delays: Vec<PdcDelay>,
+    pub pdc_keys: Vec<(u64, u64, u32)>,
+}
+
 impl Layout {
     pub(super) fn region_of(&self, proto: usize) -> Option<u16> {
         self.region.get(proto).copied().flatten()
@@ -111,28 +122,69 @@ impl Layout {
         edge: &Edge,
         pos: &[usize],
         voice: Option<VoiceAt>,
+        (dst_id, dst_is_control): (u64, bool),
         into: &mut Vec<Route>,
+        alloc: &mut RouteAlloc,
     ) {
-        let route = |src: Src, cross: bool| Route {
-            src,
-            conv: edge.conv,
-            amount: edge.amount,
-            cross,
+        let mut push_route = |src: Src, cross: bool, src_id: u64| {
+            let mut temporal_block = None;
+            let mut temporal_sample = None;
+            if let (Some(domain), Src::Node(src_node, src_port)) = (edge.temporal, src) {
+                match domain {
+                    FeedbackDomain::BlockCut { .. } => {
+                        let idx = alloc.temporal_blocks.len() as u32;
+                        alloc.temporal_blocks.push(TemporalBlockBuf::new(
+                            src_node,
+                            src_port,
+                            src_id,
+                            dst_id,
+                            dst_is_control,
+                        ));
+                        temporal_block = Some(idx);
+                    }
+                    FeedbackDomain::SampleCut { .. } => {
+                        let idx = alloc.temporal_samples.len() as u32;
+                        alloc
+                            .temporal_samples
+                            .push(TemporalSampleBuf::new(src_node, src_port, src_id, dst_id));
+                        temporal_sample = Some(idx);
+                    }
+                }
+            }
+            let pdc_delay = if edge.pdc_delay > 0 {
+                let idx = alloc.pdc_delays.len() as u32;
+                alloc.pdc_delays.push(PdcDelay::new(edge.pdc_delay));
+                alloc.pdc_keys.push((src_id, dst_id, edge.pdc_delay));
+                Some(idx)
+            } else {
+                None
+            };
+            into.push(Route {
+                src,
+                conv: edge.conv,
+                amount: edge.amount,
+                cross,
+                audio_rate_mod: edge.audio_rate_mod,
+                temporal_block,
+                temporal_sample,
+                pdc_delay,
+            });
         };
         let Source::Node(node, port) = edge.src else {
-            into.push(route(Src::RootAudio, false));
+            push_route(Src::RootAudio, false, u64::MAX);
             return;
         };
         let first = pos[node];
+        let src_id = edge.src_node_id;
         match (self.region_of(node), voice) {
-            (None, _) => into.push(route(Src::Node(first as u32, port), false)),
+            (None, _) => push_route(Src::Node(first as u32, port), false, src_id),
             (Some(region), Some(at)) if at.region == region => {
                 let own = Src::Node((first + usize::from(at.voice)) as u32, port);
-                into.push(route(own, false));
+                push_route(own, false, src_id);
             }
             (Some(region), _) => {
                 for voice in 0..self.size(region) {
-                    into.push(route(Src::Node((first + voice) as u32, port), true));
+                    push_route(Src::Node((first + voice) as u32, port), true, src_id);
                 }
             }
         }
@@ -179,6 +231,7 @@ pub(super) fn infer(
 ) -> (Layout, Vec<Edge>) {
     let ids: Vec<u64> = protos.iter().map(|proto| proto.id).collect();
     let links: Vec<(usize, usize)> = (edges.iter())
+        .filter(|edge| edge.temporal.is_none())
         .filter_map(|edge| match edge.src {
             Source::Node(from, _) if edge.dst < protos.len() => Some((from, edge.dst)),
             _ => None,

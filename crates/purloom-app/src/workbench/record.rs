@@ -442,15 +442,22 @@ fn selection_texts(
     }
 }
 
+#[derive(Default)]
+pub(super) struct RecordingState {
+    pub(super) input: Input,
+    pub(super) failure: Option<Failure>,
+    pub(super) gate: Option<Gate>,
+}
+
 impl Workbench {
     pub(super) fn inspector_data(&mut self, open: bool) -> Option<InspectorData> {
         self.settle_target_refusal();
-        if !(open && self.inspector_open) {
+        if !(open && self.nav.inspector_open) {
             return None;
         }
         let selected = self.single_selected_track();
-        if selected.is_some() && !self.input.loaded() {
-            self.input.refresh(&mut self.studio);
+        if selected.is_some() && !self.recording.input.loaded() {
+            self.recording.input.refresh(&mut self.studio);
         }
         let project = self.studio.project();
         let count = self.studio.editor().selection().tracks.len();
@@ -461,7 +468,7 @@ impl Workbench {
             title,
             detail,
             swatch,
-            input: selected.map(|_| self.input.shown()),
+            input: selected.map(|_| self.recording.input.shown()),
             note,
             tone,
         })
@@ -478,9 +485,9 @@ impl Workbench {
     }
 
     fn settle_target_refusal(&mut self) {
-        if self.recording_failure == Some(Failure::Target) && self.single_selected_track().is_some()
+        if self.recording.failure == Some(Failure::Target) && self.single_selected_track().is_some()
         {
-            self.recording_failure = None;
+            self.recording.failure = None;
         }
     }
 
@@ -508,12 +515,12 @@ impl Workbench {
             }
             RecordingActivity::Idle => {}
         }
-        match &self.recording_failure {
+        match &self.recording.failure {
             Some(Failure::Text(text)) => return (text.clone(), Tone::Error),
             Some(Failure::Target) => return (NO_TARGET.to_owned(), Tone::Error),
             Some(Failure::Input) => {
-                if let Err(refusal) = self.input.route() {
-                    return (refusal.text(self.inspector_reach), Tone::Error);
+                if let Err(refusal) = self.recording.input.route() {
+                    return (refusal.text(self.nav.inspector_reach), Tone::Error);
                 }
             }
             None => {}
@@ -526,21 +533,21 @@ impl Workbench {
             let text = "Turn off the Arranger Loop to record audio.";
             return (text.to_owned(), Tone::Warning);
         }
-        match self.input.route() {
+        match self.recording.input.route() {
             Ok(_) => {
-                let device = self.input.device_name().unwrap_or_default();
-                let wiring = self.input.wiring_label().unwrap_or_default();
+                let device = self.recording.input.device_name().unwrap_or_default();
+                let wiring = self.recording.input.wiring_label().unwrap_or_default();
                 let target = track_name(&track.name);
                 let text =
                     format!("Ready. Record adds a take to {target} from {device}, {wiring}.");
                 (text, Tone::Info)
             }
-            Err(refusal) => (refusal.text(self.inspector_reach), Tone::Warning),
+            Err(refusal) => (refusal.text(self.nav.inspector_reach), Tone::Warning),
         }
     }
 
     pub(super) fn reach_of(&self, area: Rect, open: bool) -> Reach {
-        let parts = self.shell_parts(open, self.tab.is_some());
+        let parts = self.shell_parts(open, self.nav.tab.is_some());
         let fits = |browser: bool| {
             let wanted = ShellParts {
                 inspector: true,
@@ -551,7 +558,7 @@ impl Workbench {
         };
         let shown = parts.inspector && shell_layout_for(area, parts).inspector.width > 0.0;
         let browser_helps = parts.browser && fits(false);
-        match (self.inspector_open, shown) {
+        match (self.nav.inspector_open, shown) {
             (true, true) => Reach::Shown,
             (true, false) if browser_helps => Reach::CloseBrowser,
             (true, false) => Reach::Widen,
@@ -573,7 +580,7 @@ impl Workbench {
     }
 
     pub fn recording_input_text(&self) -> (String, String) {
-        let shown = self.input.shown();
+        let shown = self.recording.input.shown();
         (shown.device, shown.channels)
     }
 
@@ -587,18 +594,18 @@ impl Workbench {
     }
 
     pub(super) fn inspector_action(&mut self, action: InspectorPanelAction) {
-        self.touched += 1;
-        self.recording_failure = None;
+        self.frame_state.touched += 1;
+        self.recording.failure = None;
         match action {
-            InspectorPanelAction::Close => self.inspector_open = false,
-            InspectorPanelAction::Device(index) => self.input.pick_device(index),
-            InspectorPanelAction::Channels(index) => self.input.pick_wiring(index),
-            InspectorPanelAction::Refresh => self.input.refresh(&mut self.studio),
+            InspectorPanelAction::Close => self.nav.inspector_open = false,
+            InspectorPanelAction::Device(index) => self.recording.input.pick_device(index),
+            InspectorPanelAction::Channels(index) => self.recording.input.pick_wiring(index),
+            InspectorPanelAction::Refresh => self.recording.input.refresh(&mut self.studio),
         }
     }
 
     pub(super) fn toggle_recording(&mut self) {
-        self.touched += 1;
+        self.frame_state.touched += 1;
         match self.studio.recording_activity() {
             RecordingActivity::Idle => self.start_recording_from_inspector(),
             RecordingActivity::Active(status) => {
@@ -611,7 +618,7 @@ impl Workbench {
             }
             RecordingActivity::Discarding => {
                 let text = "The discarded take is still being removed.";
-                self.feedback.note(text, Tone::Info, self.now);
+                self.feedback.note(text, Tone::Info, self.frame_state.now);
             }
         }
     }
@@ -621,16 +628,16 @@ impl Workbench {
     }
 
     fn start_recording_from_inspector(&mut self) {
-        self.recording_failure = None;
+        self.recording.failure = None;
         let Some(track) = self.single_selected_track() else {
-            self.recording_failure = Some(Failure::Target);
+            self.recording.failure = Some(Failure::Target);
             self.refusal_shown(NO_TARGET.to_owned());
             return;
         };
-        if !self.input.loaded() {
-            self.input.refresh(&mut self.studio);
+        if !self.recording.input.loaded() {
+            self.recording.input.refresh(&mut self.studio);
         }
-        let route = match self.input.route() {
+        let route = match self.recording.input.route() {
             Ok(route) => route,
             Err(refusal) => {
                 self.input_refused(&refusal);
@@ -645,26 +652,28 @@ impl Workbench {
             );
             self.recording_refused(&format!("Recording did not start: {error}."));
             if stale {
-                self.input.refresh(&mut self.studio);
+                self.recording.input.refresh(&mut self.studio);
             }
         }
     }
 
     fn recording_refused(&mut self, text: &str) {
         let text = display_text(text);
-        self.recording_failure = Some(Failure::Text(text.clone()));
+        self.recording.failure = Some(Failure::Text(text.clone()));
         self.refusal_shown(text);
     }
 
     fn input_refused(&mut self, refusal: &Refusal) {
-        let text = display_text(&refusal.text(self.inspector_reach));
-        self.recording_failure = Some(Failure::Input);
+        let text = display_text(&refusal.text(self.nav.inspector_reach));
+        self.recording.failure = Some(Failure::Input);
         self.refusal_shown(text);
     }
 
     fn refusal_shown(&mut self, text: String) {
-        self.feedback.toast(&text, ToastKind::Error, self.now);
-        self.feedback.note(text, Tone::Warning, self.now);
+        self.feedback
+            .toast(&text, ToastKind::Error, self.frame_state.now);
+        self.feedback
+            .note(text, Tone::Warning, self.frame_state.now);
     }
 
     pub(super) fn recording_events(&mut self, events: &[StudioEvent]) {
@@ -680,26 +689,29 @@ impl Workbench {
             if *generation != self.studio.generation() {
                 continue;
             }
-            self.touched += 1;
+            self.frame_state.touched += 1;
             match result {
                 Ok(clip) => {
                     let seconds = clip.frames as f64 / f64::from(clip.sample_rate.max(1));
                     let text = format!("Recorded {seconds:.1} s on {}", self.track_label(*track));
-                    self.recording_failure = None;
-                    self.feedback.toast(&text, ToastKind::Info, self.now);
-                    self.feedback.note(text, Tone::Info, self.now);
+                    self.recording.failure = None;
+                    self.feedback
+                        .toast(&text, ToastKind::Info, self.frame_state.now);
+                    self.feedback.note(text, Tone::Info, self.frame_state.now);
                 }
                 Err(RecordingError::Cancelled) => {
-                    self.recording_failure = None;
+                    self.recording.failure = None;
                     let text = "Recording discarded";
-                    self.feedback.toast(text, ToastKind::Info, self.now);
-                    self.feedback.note(text, Tone::Info, self.now);
+                    self.feedback
+                        .toast(text, ToastKind::Info, self.frame_state.now);
+                    self.feedback.note(text, Tone::Info, self.frame_state.now);
                 }
                 Err(error) => {
                     let text = display_text(&format!("Recording failed: {error}."));
-                    self.recording_failure = Some(Failure::Text(text.clone()));
-                    self.feedback.toast(&text, ToastKind::Error, self.now);
-                    self.feedback.note(text, Tone::Error, self.now);
+                    self.recording.failure = Some(Failure::Text(text.clone()));
+                    self.feedback
+                        .toast(&text, ToastKind::Error, self.frame_state.now);
+                    self.feedback.note(text, Tone::Error, self.frame_state.now);
                 }
             }
         }
@@ -710,32 +722,35 @@ impl Workbench {
         if activity == RecordingActivity::Idle {
             return false;
         }
-        self.touched += 1;
-        if self.gate.is_some() {
+        self.frame_state.touched += 1;
+        if self.recording.gate.is_some() {
             let text = "Finish the recording first.";
-            self.feedback.note(text, Tone::Info, self.now);
+            self.feedback.note(text, Tone::Info, self.frame_state.now);
             return true;
         }
         let stage = if matches!(activity, RecordingActivity::Active(_)) {
-            self.overlays.push(Overlay::Recording);
+            self.modals.overlays.push(Overlay::Recording);
             Stage::Asking
         } else {
             Stage::Waiting
         };
-        self.gate = Some(Gate { then, stage });
+        self.recording.gate = Some(Gate { then, stage });
         true
     }
 
     pub(super) fn advance_gate(&mut self) -> bool {
-        if self.gate.is_none() || self.studio.recording_activity() != RecordingActivity::Idle {
+        if self.recording.gate.is_none()
+            || self.studio.recording_activity() != RecordingActivity::Idle
+        {
             return false;
         }
-        self.overlays
+        self.modals
+            .overlays
             .retain(|overlay| !matches!(overlay, Overlay::Recording));
-        let Some(gate) = self.gate.take() else {
+        let Some(gate) = self.recording.gate.take() else {
             return false;
         };
-        self.touched += 1;
+        self.frame_state.touched += 1;
         match gate.then {
             Then::Need(need) => self.begin(need),
             Then::Request(request) => {
@@ -750,6 +765,7 @@ impl Workbench {
 
     pub(super) fn recording_prompt(&mut self, ui: &mut Ui) {
         let Some(gate) = self
+            .recording
             .gate
             .as_ref()
             .filter(|gate| gate.stage == Stage::Asking)
@@ -778,10 +794,10 @@ impl Workbench {
             cancel: 2,
         };
         let Some(chosen) = ui.confirm(DIALOG, &view) else {
-            self.overlays.push(Overlay::Recording);
+            self.modals.overlays.push(Overlay::Recording);
             return;
         };
-        self.touched += 1;
+        self.frame_state.touched += 1;
         match chosen {
             0 => {
                 let _ = self.stop_recording();
@@ -790,15 +806,15 @@ impl Workbench {
                 self.cancel_recording();
             }
             _ => {
-                self.gate = None;
+                self.recording.gate = None;
                 return;
             }
         }
-        if let Some(gate) = &mut self.gate {
+        if let Some(gate) = &mut self.recording.gate {
             gate.stage = Stage::Waiting;
         }
         let text = "Finishing the recording first.";
-        self.feedback.note(text, Tone::Info, self.now);
+        self.feedback.note(text, Tone::Info, self.frame_state.now);
     }
 }
 

@@ -4,6 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use crate::cue::{CueBus, CueShared};
 use crate::midi::{take_events, MidiConsumers, MidiIntake, Window};
 use crate::plan::{MAX_ENGINE_RATE, MIN_ENGINE_RATE};
 use crate::preview::{Preview, PreviewReceiver};
@@ -160,6 +161,8 @@ struct Rendered {
 pub struct Pump {
     processor: Processor,
     stage: Box<[f32]>,
+    cue_stage: Box<[f32]>,
+    cue_bus: CueBus,
     telemetry: Arc<Telemetry>,
     clock: Arc<dyn Clock>,
     declick: Declick,
@@ -193,6 +196,8 @@ impl Pump {
         Ok(Self {
             processor,
             stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
+            cue_stage: vec![0.0; config.stage_frames * 2].into_boxed_slice(),
+            cue_bus: CueBus::new(CueShared::new()),
             telemetry: Arc::new(Telemetry::new()),
             clock,
             declick: Declick::new(sample_rate, config.declick),
@@ -205,6 +210,11 @@ impl Pump {
             midi: None,
             preview: None,
         })
+    }
+
+    pub(crate) fn with_cue_shared(mut self, shared: Arc<CueShared>) -> Self {
+        self.cue_bus = CueBus::new(shared);
+        self
     }
 
     /// Takes the consumer ends made together with this pump's clock and telemetry by `MidiPorts::new`.
@@ -330,12 +340,61 @@ impl Pump {
     fn render_direct(&mut self, out: &mut [f32]) -> Exit {
         let (body, tail) = out.split_at_mut(out.len() / 2 * 2);
         tail.fill(0.0);
+        let has_cued = self
+            .processor
+            .cue_plan()
+            .is_some_and(|c| !c.cued_bus_indices.is_empty());
+        if has_cued {
+            let frames = body.len() / 2;
+            let mut exit = Exit::default();
+            let mut done = 0;
+            let mut taken = 0;
+            while done < frames {
+                let piece = (frames - done).min(self.cue_stage.len() / 2);
+                let slice = &mut body[done * 2..(done + piece) * 2];
+                let cue_slice = &mut self.cue_stage[..piece * 2];
+                let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
+                let batch = take_events(events, &mut taken, done, piece);
+                self.declick.process_with_cue(
+                    &mut self.processor,
+                    slice,
+                    Some(cue_slice),
+                    batch,
+                    &self.telemetry,
+                );
+                exit.merge(clamp_stereo(slice));
+                if let Some(preview) = self.preview.as_mut() {
+                    preview.mix(cue_slice);
+                }
+                let cue_mix = self.cue_bus.current_mix(self.processor.cue_plan());
+                let cue_peaks = self.cue_bus.process(cue_slice, cue_mix);
+                self.telemetry.raise_cue_peaks(cue_peaks);
+                if cue_mix.output_pair.is_none() && cue_peaks != [0.0, 0.0] {
+                    mix_cue_into(slice, cue_slice);
+                }
+                done += piece;
+            }
+            return exit;
+        }
         let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
         self.declick
             .process(&mut self.processor, body, events, &self.telemetry);
         let exit = clamp_stereo(body);
-        if let Some(preview) = self.preview.as_mut() {
-            preview.mix(body);
+        if self.preview.is_some() {
+            let cue_cap = self.cue_stage.len();
+            let cue_mix = self.cue_bus.current_mix(self.processor.cue_plan());
+            for chunk in body.chunks_mut(cue_cap) {
+                let cue_slice = &mut self.cue_stage[..chunk.len()];
+                cue_slice.fill(0.0);
+                if let Some(preview) = self.preview.as_mut() {
+                    preview.mix(cue_slice);
+                }
+                let cue_peaks = self.cue_bus.process(cue_slice, cue_mix);
+                self.telemetry.raise_cue_peaks(cue_peaks);
+                if cue_mix.output_pair.is_none() && cue_peaks != [0.0, 0.0] {
+                    mix_cue_into(chunk, cue_slice);
+                }
+            }
         }
         exit
     }
@@ -345,26 +404,62 @@ impl Pump {
         let frames = out.len() / channels;
         let (body, tail) = out.split_at_mut(frames * channels);
         tail.fill(T::SILENCE);
+        let has_cued = self
+            .processor
+            .cue_plan()
+            .is_some_and(|c| !c.cued_bus_indices.is_empty());
         let mut exit = Exit::default();
         let mut done = 0;
         let mut taken = 0;
         while done < frames {
             let piece = (frames - done).min(self.stage.len() / 2);
             let stage = &mut self.stage[..piece * 2];
+            let cue_stage = &mut self.cue_stage[..piece * 2];
             let events = self.midi.as_mut().map_or(&mut [][..], MidiIntake::staged);
             let batch = take_events(events, &mut taken, done, piece);
-            self.declick
-                .process(&mut self.processor, stage, batch, &self.telemetry);
+            if has_cued {
+                self.declick.process_with_cue(
+                    &mut self.processor,
+                    stage,
+                    Some(cue_stage),
+                    batch,
+                    &self.telemetry,
+                );
+            } else {
+                self.declick
+                    .process(&mut self.processor, stage, batch, &self.telemetry);
+                cue_stage.fill(0.0);
+            }
             exit.merge(clamp_stereo(stage));
             if let Some(preview) = self.preview.as_mut() {
-                preview.mix(stage);
+                preview.mix(cue_stage);
             }
-            convert(
-                stage,
-                &mut body[done * channels..(done + piece) * channels],
-                channels,
-                self.output_frames + done as u64,
-            );
+            let cue_mix = self.cue_bus.current_mix(self.processor.cue_plan());
+            let cue_peaks = self.cue_bus.process(cue_stage, cue_mix);
+            self.telemetry.raise_cue_peaks(cue_peaks);
+            if let Some(pair) = cue_mix
+                .output_pair
+                .filter(|&p| channels >= (usize::from(p) + 1) * 2)
+            {
+                convert_with_cue(
+                    stage,
+                    cue_stage,
+                    &mut body[done * channels..(done + piece) * channels],
+                    channels,
+                    pair,
+                    self.output_frames + done as u64,
+                );
+            } else {
+                if cue_peaks != [0.0, 0.0] {
+                    mix_cue_into(stage, cue_stage);
+                }
+                convert(
+                    stage,
+                    &mut body[done * channels..(done + piece) * channels],
+                    channels,
+                    self.output_frames + done as u64,
+                );
+            }
             done += piece;
         }
         exit
@@ -434,6 +529,12 @@ fn clamp_stereo(block: &mut [f32]) -> Exit {
     exit
 }
 
+fn mix_cue_into(master: &mut [f32], cue: &[f32]) {
+    for (m, &c) in master.iter_mut().zip(cue.iter()) {
+        *m = (*m + c).clamp(-1.0, 1.0);
+    }
+}
+
 // Real-time: audio thread; no allocation, bounded by the block length.
 fn convert<T: DeviceSample>(stage: &[f32], out: &mut [T], channels: usize, first_frame: u64) {
     let frames = stage.chunks_exact(2).zip(out.chunks_exact_mut(channels));
@@ -448,6 +549,41 @@ fn convert<T: DeviceSample>(stage: &[f32], out: &mut [T], channels: usize, first
             device[0] = T::quantise(pair[0], dither::<T>(frame, 0, channels));
             device[1] = T::quantise(pair[1], dither::<T>(frame, 1, channels));
             device[2..].fill(T::SILENCE);
+        }
+    }
+}
+
+fn convert_with_cue<T: DeviceSample>(
+    master: &[f32],
+    cue: &[f32],
+    out: &mut [T],
+    channels: usize,
+    cue_pair: u16,
+    first_frame: u64,
+) {
+    let cue_ch0 = usize::from(cue_pair) * 2;
+    let cue_ch1 = cue_ch0 + 1;
+    let frames = master
+        .chunks_exact(2)
+        .zip(cue.chunks_exact(2))
+        .zip(out.chunks_exact_mut(channels));
+    for (index, ((m_pair, c_pair), device)) in frames.enumerate() {
+        let frame = first_frame + index as u64;
+        device.fill(T::SILENCE);
+        if cue_ch0 == 0 {
+            device[0] = T::quantise(
+                (m_pair[0] + c_pair[0]).clamp(-1.0, 1.0),
+                dither::<T>(frame, 0, channels),
+            );
+            device[1] = T::quantise(
+                (m_pair[1] + c_pair[1]).clamp(-1.0, 1.0),
+                dither::<T>(frame, 1, channels),
+            );
+        } else {
+            device[0] = T::quantise(m_pair[0], dither::<T>(frame, 0, channels));
+            device[1] = T::quantise(m_pair[1], dither::<T>(frame, 1, channels));
+            device[cue_ch0] = T::quantise(c_pair[0], dither::<T>(frame, cue_ch0, channels));
+            device[cue_ch1] = T::quantise(c_pair[1], dither::<T>(frame, cue_ch1, channels));
         }
     }
 }

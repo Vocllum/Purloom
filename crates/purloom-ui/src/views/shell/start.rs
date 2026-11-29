@@ -1,11 +1,8 @@
 use purloom_gfx::{Command, Point, Rect};
 
 use crate::layout::{column, inset, row, tidy, Size};
-use crate::paint::{pixel_loader, pixel_loader_size, soft_shadow};
-use crate::theme::{
-    BORDER_SUBTLE, RADIUS_PANEL, SHELL_BASE, SPACE_2, SPACE_3, SURFACE_RAISED, TEXT_11, TEXT_13,
-    TEXT_28, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::paint::{pixel_loader_colored, pixel_loader_size, soft_shadow_colored};
+use crate::theme::{RADIUS_PANEL, SPACE_2, SPACE_3, TEXT_11, TEXT_13, TEXT_28};
 use crate::{Align, ButtonKind, Ui, WidgetId};
 
 const START: WidgetId = WidgetId::new("shell.start");
@@ -43,10 +40,11 @@ fn centered(area: Rect, width: f32, height: f32) -> Rect {
 impl Ui {
     pub(super) fn start_page(&mut self, rect: Rect, view: &StartView) -> Option<StartAction> {
         let rect = tidy(rect);
+        let p = self.theme().palette;
         self.scene().push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SHELL_BASE,
+            color: p.shell_base,
         });
         self.twill(rect);
         let card = centered(rect, CARD_WIDTH, CARD_HEIGHT);
@@ -54,17 +52,17 @@ impl Ui {
             return None;
         }
         let scene = self.scene();
-        soft_shadow(scene, card, RADIUS_PANEL, 10.0, 6, 0.22);
+        soft_shadow_colored(scene, card, RADIUS_PANEL, 10.0, 6, 0.22, p.shadow);
         scene.push(Command::Rect {
             rect: card,
             radius: RADIUS_PANEL,
-            color: SURFACE_RAISED,
+            color: p.surface_raised,
         });
         scene.push(Command::Outline {
             rect: card,
             radius: RADIUS_PANEL,
             width: 1.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         let body = inset(card, CARD_PAD, CARD_PAD);
         let lines = column(
@@ -82,7 +80,7 @@ impl Ui {
             lines[0],
             "Purloom",
             TEXT_28.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         if let Some(folder) = view.opening {
@@ -93,7 +91,7 @@ impl Ui {
             lines[1],
             "Start a project, or open one you already have.",
             TEXT_13,
-            TEXT_SECONDARY,
+            p.text_secondary,
             Align::Start,
         );
         let buttons = row(lines[3], &[Size::Fill(1.0), Size::Fill(1.0)], SPACE_3);
@@ -123,16 +121,17 @@ impl Ui {
             action = Some(StartAction::Open);
         }
         let hint = format!("{0}+N starts a project, {0}+O opens one.", view.primary_key);
-        self.label(lines[4], &hint, TEXT_11, TEXT_MUTED, Align::Start);
+        self.label(lines[4], &hint, TEXT_11, p.text_muted, Align::Start);
         action
     }
 
     fn opening_row(&mut self, subtitle: Rect, row_rect: Rect, folder: &str) {
+        let p = self.theme().palette;
         let text = format!("Opening {folder}\u{2026}");
-        self.label(subtitle, &text, TEXT_13, TEXT_SECONDARY, Align::Start);
+        self.label(subtitle, &text, TEXT_13, p.text_secondary, Align::Start);
         let side = pixel_loader_size();
         let origin = Point::new(row_rect.x, (row_rect.center().y - side / 2.0).round());
         let seconds = self.now();
-        pixel_loader(self.scene(), origin, seconds);
+        pixel_loader_colored(self.scene(), origin, seconds, p.pixel_on, p.pixel_off);
     }
 }

@@ -1,11 +1,8 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{inset, split_left, split_right, tidy};
-use crate::paint::{pixel_loader, pixel_loader_size};
-use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, BORDER_SUBTLE, SPACE_2, SPACE_3, SPACE_4,
-    SURFACE_PANEL, TEXT_11, TEXT_12, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::paint::{pixel_loader_colored, pixel_loader_size};
+use crate::theme::{SemanticPalette, SPACE_2, SPACE_3, SPACE_4, TEXT_11, TEXT_12};
 use crate::{Align, ButtonKind, Ui, WidgetId};
 
 const STATUS: WidgetId = WidgetId::new("shell.status");
@@ -24,11 +21,11 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub(super) fn ink(self) -> Color {
+    pub(super) fn ink(self, palette: &SemanticPalette) -> Color {
         match self {
-            Self::Info => TEXT_SECONDARY,
-            Self::Warning => ACCENT_PLAYHEAD,
-            Self::Error => ACCENT_RECORD,
+            Self::Info => palette.text_secondary,
+            Self::Warning => palette.accent_playhead,
+            Self::Error => palette.accent_record,
         }
     }
 }
@@ -57,16 +54,17 @@ pub enum StatusAction {
 impl Ui {
     pub(super) fn status_bar(&mut self, rect: Rect, view: &StatusView) -> Option<StatusAction> {
         let rect = tidy(rect);
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, rect.width, 1.0),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.push_clip(rect);
         let inner = inset(rect, SPACE_3, 0.0);
@@ -91,7 +89,7 @@ impl Ui {
                 right,
                 chip.text,
                 TEXT_11.mono(),
-                chip.tone.ink(),
+                chip.tone.ink(&p),
                 Align::End,
             );
             free = Rect::new(rest.x, rest.y, (rest.width - SPACE_4).max(0.0), rest.height);
@@ -102,7 +100,7 @@ impl Ui {
             name,
             view.project,
             TEXT_12.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         let rest = Rect::new(
@@ -114,18 +112,19 @@ impl Ui {
         if let Some(job) = view.busy {
             action = self.job_row(rest, job, view);
         } else if let Some((text, tone)) = view.message {
-            self.label(rest, text, TEXT_12, tone.ink(), Align::Start);
+            self.label(rest, text, TEXT_12, tone.ink(&p), Align::Start);
         }
         self.pop_clip();
         action
     }
 
     fn job_row(&mut self, rect: Rect, job: &str, view: &StatusView) -> Option<StatusAction> {
+        let p = self.theme().palette;
         let side = pixel_loader_size();
         let seconds = self.now();
         let origin = Point::new(rect.x, (rect.center().y - side / 2.0).round());
         if rect.width >= side {
-            pixel_loader(self.scene(), origin, seconds);
+            pixel_loader_colored(self.scene(), origin, seconds, p.pixel_on, p.pixel_off);
         }
         let mut free = Rect::new(
             rect.x + side + SPACE_2,
@@ -171,7 +170,7 @@ impl Ui {
             free,
             job,
             TEXT_12,
-            ACCENT_RUN.mix(TEXT_PRIMARY, 0.5),
+            p.accent_run.mix(p.text_primary, 0.5),
             Align::Start,
         );
         action

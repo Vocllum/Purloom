@@ -1,5 +1,4 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -25,35 +24,98 @@ const DECODED_SHORTER: u64 = 320;
 
 struct CountingAllocator;
 
-thread_local! {
-    static LIVE: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
+#[cfg(not(windows))]
+mod tracking {
+    use std::cell::Cell;
 
-fn track(delta: isize) {
-    let live = LIVE.get().wrapping_add(delta);
-    LIVE.set(live);
-    if live > PEAK.get() {
-        PEAK.set(live);
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn track(delta: isize) {
+        let live = LIVE.get().wrapping_add(delta);
+        LIVE.set(live);
+        if live > PEAK.get() {
+            PEAK.set(live);
+        }
+    }
+
+    pub(super) fn peak_during<T>(work: impl FnOnce() -> T) -> (u64, T) {
+        let base = LIVE.get();
+        PEAK.set(base);
+        let output = work();
+        ((PEAK.get() - base) as u64, output)
     }
 }
 
-// SAFETY: every method forwards unchanged to System after updating thread-local counters that never allocate.
+#[cfg(windows)]
+mod tracking {
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    // On x86_64-pc-windows-gnu, `std::thread_local!` uses OS TLS backed by
+    // `Box::new` on first access per thread, which recurses infinitely when
+    // called from `#[global_allocator]`. Track the active test thread via
+    // allocation-free Win32 `GetCurrentThreadId` + `Mutex` instead.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    static PEAK_LOCK: Mutex<()> = Mutex::new(());
+    static ACTIVE_TID: AtomicU32 = AtomicU32::new(0);
+    static LIVE: AtomicIsize = AtomicIsize::new(0);
+    static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+    fn current_tid() -> u32 {
+        // SAFETY: `GetCurrentThreadId` takes no pointers and reads the calling thread's TEB ID.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    pub(super) fn track(delta: isize) {
+        let active = ACTIVE_TID.load(Ordering::Relaxed);
+        if active != 0 && active == current_tid() {
+            let live = LIVE.fetch_add(delta, Ordering::Relaxed).wrapping_add(delta);
+            PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn peak_during<T>(work: impl FnOnce() -> T) -> (u64, T) {
+        struct ResetTid;
+        impl Drop for ResetTid {
+            fn drop(&mut self) {
+                ACTIVE_TID.store(0, Ordering::Release);
+            }
+        }
+
+        let _guard = PEAK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        LIVE.store(0, Ordering::Relaxed);
+        PEAK.store(0, Ordering::Relaxed);
+        ACTIVE_TID.store(current_tid(), Ordering::Release);
+        let reset = ResetTid;
+        let output = work();
+        drop(reset);
+        (PEAK.load(Ordering::Acquire).max(0) as u64, output)
+    }
+}
+
+// SAFETY: every method forwards unchanged to System after updating counters that never allocate.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        track(layout.size() as isize);
+        tracking::track(layout.size() as isize);
         // SAFETY: the caller upholds the contract of `GlobalAlloc::alloc`, which `System` shares.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        track(-(layout.size() as isize));
+        tracking::track(-(layout.size() as isize));
         // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        track(new_size as isize - layout.size() as isize);
+        tracking::track(new_size as isize - layout.size() as isize);
         // SAFETY: the pointer and layout come from this allocator and the caller upholds the contract of `realloc`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -63,10 +125,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn peak_during<T>(work: impl FnOnce() -> T) -> (u64, T) {
-    let base = LIVE.get();
-    PEAK.set(base);
-    let output = work();
-    ((PEAK.get() - base) as u64, output)
+    tracking::peak_during(work)
 }
 
 fn tree_peak(text: &str) -> u64 {

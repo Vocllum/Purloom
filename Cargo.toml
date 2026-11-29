@@ -10,6 +10,8 @@ members = [
     "crates/purloom-ui",
     "crates/purloom-app",
     "crates/purloom-mcp",
+    "crates/purloom-plugin-host",
+    "crates/purloom-interchange",
 ]
 resolver = "2"
 

@@ -1,14 +1,51 @@
-use purloom_gfx::{Color, Command, Rect};
+mod layout;
+mod master;
+mod model;
+mod strip;
+mod taper;
+#[cfg(test)]
+mod tests;
 
-use super::grip::{grip_steps, Held};
-use super::{gain_text, pan_text, ControlPhase};
-use crate::layout::{inset, split_bottom, split_left, split_top, tidy};
-use crate::theme::{
-    ACCENT_RECORD, ACCENT_SELECTION, SHELL_BASE, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
-    TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_MASTER,
+use purloom_gfx::{Command, Point, Rect};
+
+use super::grip::grip_steps;
+use super::{gain_text, pan_text};
+use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
+use crate::theme::{SPACE_2, TEXT_10, TEXT_11, TEXT_12, TEXT_13};
+use crate::{Align, Axis, Fader, Material, Slider, Ui, WidgetId};
+
+use layout::{
+    LEGACY_BAR_HEIGHT, LEGACY_DEVICE_ROW, LEGACY_HEADER, LEGACY_MASTER_WIDTH,
+    LEGACY_MAX_DEVICE_ROWS, LEGACY_STRIP_WIDTH,
 };
-use crate::widgets::fader_track;
-use crate::{Align, Axis, Fader, Material, Modifiers, Scroll, Slider, Ui, WidgetId};
+use master::{draw_cue_strip, draw_legacy_master_strip, draw_master_strip};
+use model::LegacyControl;
+use strip::{draw_channel_strip, draw_pill_toggle, latest_press_modifiers, snapped_rect, CONSOLE};
+
+pub use layout::{mixer_strip_rect, page_strip_rect, strip_geometry};
+pub use model::{MixStrip, MixerAction, MixerState, MixerView, StripGeometry};
+pub use taper::{fader_gain, fader_unit};
+
+#[allow(unused_imports)]
+pub use layout::{
+    channel_strip_layout, console_layout, cue_strip_layout, master_strip_layout,
+    visible_console_strips, ChannelStripLayout, ConsoleLayout, ConsoleStripSlot, CueStripLayout,
+    GroupBracketSpan, InsertSlotLayout, MasterStripLayout, SendRowLayout,
+};
+#[allow(unused_imports)]
+pub use model::{
+    ChannelStripView, CueStripView, InsertSlotView, MasterStripView, MeterTelemetry,
+    MixerConsoleAction, MixerConsoleState, MixerConsoleView, MixerDeviceKey, MixerSection,
+    MixerTrackKey, MonitorMode, PdcLatency, SectionVisibility, SendSlotView, SendTap, StripDensity,
+    StripKind, PEAK_HOLD_DECAY_DB_PER_SEC, PEAK_HOLD_SECONDS,
+};
+#[allow(unused_imports)]
+pub use taper::{
+    format_db_readout, format_gain_db_short, format_gain_db_tabular, format_lufs_readout,
+    format_pdc_badge, format_pdc_detail, format_stereo_width, segmented_db_to_unit,
+    segmented_gain_to_unit, segmented_unit_to_db, segmented_unit_to_gain, FADER_MAX_DB,
+    FADER_MIN_DB, FADER_SCALE_MARKS_DB, FADER_UNITY_DB, FADER_UNITY_UNIT,
+};
 
 const MIXER: WidgetId = WidgetId::new("mixer");
 const BAR: WidgetId = MIXER.child(1);
@@ -19,181 +56,13 @@ const ARM: u64 = 400;
 const PAN: u64 = 500;
 const FADER: u64 = 600;
 const DEVICES: u64 = 700;
-const MAX_GAIN: f32 = 4.0;
-const STRIP_WIDTH: f32 = 116.0;
-const MASTER_WIDTH: f32 = 96.0;
-const BAR_HEIGHT: f32 = 12.0;
-const HEADER: f32 = 24.0;
-const TOGGLE: f32 = 26.0;
-const SLIDER: f32 = 24.0;
-const DEVICE_ROW: f32 = 16.0;
-const MAX_DEVICE_ROWS: usize = 3;
-const METER_WIDTH: f32 = 14.0;
 
-pub fn fader_unit(gain: f32) -> f32 {
-    if gain.is_nan() {
-        return 0.0;
-    }
-    (gain.clamp(0.0, MAX_GAIN) / MAX_GAIN).cbrt()
-}
-
-pub fn fader_gain(unit: f32) -> f32 {
-    if unit.is_nan() {
-        return 0.0;
-    }
-    MAX_GAIN * unit.clamp(0.0, 1.0).powi(3)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct MixStrip {
-    pub name: String,
-    pub color: Color,
-    pub selected: bool,
-    pub gain: f32,
-    pub pan: f32,
-    pub mute: bool,
-    pub solo: bool,
-    pub armed: bool,
-    pub can_arm: bool,
-    pub arm_note: Option<String>,
-    pub devices: Vec<String>,
-    pub level_db: Option<[f32; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MixerView<'a> {
-    pub strips: &'a [MixStrip],
-    pub master: Option<[f32; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MixerAction {
-    Select {
-        track: usize,
-        modifiers: Modifiers,
-    },
-    Gain {
-        track: usize,
-        gain: f32,
-        phase: ControlPhase,
-    },
-    Pan {
-        track: usize,
-        pan: f32,
-        phase: ControlPhase,
-    },
-    Mute(usize),
-    Solo {
-        track: usize,
-        modifiers: Modifiers,
-    },
-    Arm(usize),
-    Devices(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Control {
-    Gain(usize),
-    Pan(usize),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MixerState {
-    held: Option<Held<Control>>,
-    pub scroll: Scroll,
-}
-
-pub fn mixer_strip_rect(area: Rect, index: usize, scroll: f32) -> Rect {
-    let area = tidy(area);
-    let body = Rect::new(
-        area.x,
-        area.y,
-        area.width,
-        (area.height - BAR_HEIGHT).max(0.0),
-    );
-    Rect::new(
-        body.x + SPACE_2 + index as f32 * (STRIP_WIDTH + SPACE_2) - scroll,
-        body.y + SPACE_2,
-        STRIP_WIDTH,
-        (body.height - 2.0 * SPACE_2).max(0.0),
-    )
-}
-
-pub fn page_strip_rect(area: Rect, index: usize, scroll: f32) -> Rect {
-    let area = tidy(area);
-    let (_, body) = split_bottom(area, BAR_HEIGHT);
-    let (_, strips) = crate::layout::split_right(body, MASTER_WIDTH + SPACE_2);
-    mixer_strip_rect(
-        Rect::new(strips.x, strips.y, strips.width, strips.height + BAR_HEIGHT),
-        index,
-        scroll,
-    )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StripGeometry {
-    pub name: Rect,
-    pub mute: Rect,
-    pub solo: Rect,
-    pub arm: Rect,
-    pub note: Rect,
-    pub pan: Rect,
-    pub pan_text: Rect,
-    pub devices: Rect,
-    pub fader: Rect,
-    pub meter: Rect,
-}
-
-fn strip_meter(fader: Rect) -> Rect {
-    let track = fader_track(fader);
-    Rect::new(
-        fader.right() - METER_WIDTH,
-        track.y,
-        METER_WIDTH,
-        track.height,
-    )
-}
-
-pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
-    let inner = inset(rect, SPACE_2, SPACE_2);
-    let (head, rest) = split_top(inner, HEADER);
-    let (_, name) = split_left(head, 6.0);
-    let name = Rect::new(
-        name.x + SPACE_2,
-        name.y,
-        (name.width - SPACE_2).max(0.0),
-        name.height,
-    );
-    let (toggles, rest) = split_top(inset(rest, 0.0, SPACE_1), TOGGLE);
-    let cell = |index: f32| {
-        Rect::new(
-            toggles.x + index * (TOGGLE + SPACE_1),
-            toggles.y,
-            TOGGLE,
-            TOGGLE,
-        )
-    };
-    let (note, rest) = split_top(rest, TEXT_10.line_height + 2.0);
-    let (pan, rest) = split_top(inset(rest, 0.0, SPACE_1), SLIDER);
-    let (pan_text, rest) = split_top(rest, TEXT_11.line_height);
-    let rows = devices.clamp(1, MAX_DEVICE_ROWS) as f32;
-    let (list, fader_area) = split_bottom(rest, rows * DEVICE_ROW + SPACE_1);
-    let fader = inset(fader_area, SPACE_3, 0.0);
-    StripGeometry {
-        name,
-        mute: cell(0.0),
-        solo: cell(1.0),
-        arm: cell(2.0),
-        note,
-        pan,
-        pan_text,
-        devices: list,
-        fader,
-        meter: strip_meter(fader),
-    }
-}
+const CONSOLE_SCROLLBAR: WidgetId = CONSOLE.child(10);
+const CONSOLE_DENSITY: WidgetId = CONSOLE.child(11);
+const CONSOLE_SECTION_BASE: u64 = 20;
 
 impl Ui {
+    /// Legacy mixer page entry point preserved 100% compatible with existing callers and tests.
     pub fn mixer_page(
         &mut self,
         area: Rect,
@@ -205,17 +74,15 @@ impl Ui {
         if area.width <= 0.0 || area.height <= 0.0 {
             return actions;
         }
+        let p = self.theme().palette;
         self.scene().push(Command::Rect {
             rect: area,
             radius: 0.0,
-            color: SHELL_BASE,
+            color: p.shell_base,
         });
-        let (bar, body) = split_bottom(area, BAR_HEIGHT);
-        let (master_area, strips_area) = {
-            let (master, rest) = crate::layout::split_right(body, MASTER_WIDTH + SPACE_2);
-            (master, rest)
-        };
-        let content = view.strips.len() as f32 * (STRIP_WIDTH + SPACE_2) + SPACE_2;
+        let (bar, body) = split_bottom(area, LEGACY_BAR_HEIGHT);
+        let (master_area, strips_area) = split_right(body, LEGACY_MASTER_WIDTH + SPACE_2);
+        let content = view.strips.len() as f32 * (LEGACY_STRIP_WIDTH + SPACE_2) + SPACE_2;
         let wheel = self.wheel_over(strips_area);
         if wheel != 0.0 {
             state.scroll.offset =
@@ -223,7 +90,7 @@ impl Ui {
         }
         self.scrollbar(
             BAR,
-            Rect::new(strips_area.x, bar.y, strips_area.width, BAR_HEIGHT),
+            Rect::new(strips_area.x, bar.y, strips_area.width, LEGACY_BAR_HEIGHT),
             Axis::Horizontal,
             content,
             strips_area.width,
@@ -236,7 +103,7 @@ impl Ui {
                     strips_area.x,
                     strips_area.y,
                     strips_area.width,
-                    strips_area.height + BAR_HEIGHT,
+                    strips_area.height + LEGACY_BAR_HEIGHT,
                 ),
                 index,
                 state.scroll.offset,
@@ -244,25 +111,25 @@ impl Ui {
             if rect.right() < strips_area.x || rect.x > strips_area.right() {
                 continue;
             }
-            self.mixer_strip(rect, index, strip, state, &mut actions);
+            self.legacy_mixer_strip(rect, index, strip, state, &mut actions);
         }
         if view.strips.is_empty() {
             self.label(
                 strips_area,
                 "Add a track to see its channel strip",
                 TEXT_12,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Center,
             );
         }
         self.pop_clip();
         if let Some(levels) = view.master {
-            self.master_strip(master_area, levels);
+            draw_legacy_master_strip(self, master_area, levels);
         }
         actions
     }
 
-    fn mixer_strip(
+    fn legacy_mixer_strip(
         &mut self,
         rect: Rect,
         index: usize,
@@ -270,6 +137,7 @@ impl Ui {
         state: &mut MixerState,
         actions: &mut Vec<MixerAction>,
     ) {
+        let p = self.theme().palette;
         let id = |base: u64| MIXER.child(base + index as u64);
         self.panel(rect, Material::Raised);
         if strip.selected {
@@ -277,12 +145,12 @@ impl Ui {
                 rect,
                 radius: crate::theme::RADIUS_PANEL,
                 width: 2.0,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
         }
         let g = strip_geometry(rect, strip.devices.len());
         let inner = inset(rect, SPACE_2, SPACE_2);
-        let (head, _) = split_top(inner, HEADER);
+        let (head, _) = split_top(inner, LEGACY_HEADER);
         self.scene().push(Command::Rect {
             rect: Rect::new(head.x, head.y + 3.0, 6.0, head.height - 6.0),
             radius: 2.0,
@@ -293,7 +161,7 @@ impl Ui {
             g.name,
             &strip.name,
             TEXT_13.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         if hit.clicked {
@@ -310,7 +178,7 @@ impl Ui {
         if solo.clicked {
             actions.push(MixerAction::Solo {
                 track: index,
-                modifiers: solo_modifiers(&*self),
+                modifiers: latest_press_modifiers(self),
             });
         }
         if strip.can_arm {
@@ -319,13 +187,13 @@ impl Ui {
                 actions.push(MixerAction::Arm(index));
             }
         } else {
-            self.label(g.arm, "R", TEXT_11, TEXT_DISABLED, Align::Center);
+            self.label(g.arm, "R", TEXT_11, p.text_disabled, Align::Center);
         }
         if let Some(text) = &strip.arm_note {
             let ink = if strip.armed {
-                ACCENT_RECORD
+                p.accent_record
             } else {
-                TEXT_MUTED
+                p.text_muted
             };
             self.label(g.note, text, TEXT_10, ink, Align::Start);
         }
@@ -342,7 +210,7 @@ impl Ui {
         );
         for (phase, unit) in grip_steps(
             &mut state.held,
-            Control::Pan(index),
+            LegacyControl::Pan(index),
             (shown_pan + 1.0) / 2.0,
             &pan,
         ) {
@@ -357,7 +225,7 @@ impl Ui {
             g.pan_text,
             &pan_text(shown),
             TEXT_11.mono(),
-            TEXT_SECONDARY,
+            p.text_secondary,
             Align::Center,
         );
         let unit = fader_unit(strip.gain);
@@ -371,7 +239,8 @@ impl Ui {
                 color: strip.color,
             },
         );
-        for (phase, value) in grip_steps(&mut state.held, Control::Gain(index), unit, &fader) {
+        for (phase, value) in grip_steps(&mut state.held, LegacyControl::Gain(index), unit, &fader)
+        {
             actions.push(MixerAction::Gain {
                 track: index,
                 gain: fader_gain(value),
@@ -384,84 +253,295 @@ impl Ui {
                 None => self.meter_idle(g.meter),
             }
         }
-        self.device_list(g.devices, index, strip, actions);
+        self.legacy_device_list(g.devices, index, strip, actions);
     }
 
-    fn device_list(
+    fn legacy_device_list(
         &mut self,
         list: Rect,
         index: usize,
         strip: &MixStrip,
         actions: &mut Vec<MixerAction>,
     ) {
+        let p = self.theme().palette;
         if strip.devices.is_empty() {
-            self.label(list, "No devices", TEXT_10, TEXT_DISABLED, Align::Start);
+            self.label(list, "No devices", TEXT_10, p.text_disabled, Align::Start);
             return;
         }
         let hit = self.interact(MIXER.child(DEVICES + index as u64), list);
         if hit.clicked {
             actions.push(MixerAction::Devices(index));
         }
-        for (row, name) in strip.devices.iter().take(MAX_DEVICE_ROWS).enumerate() {
+        for (row, name) in strip
+            .devices
+            .iter()
+            .take(LEGACY_MAX_DEVICE_ROWS)
+            .enumerate()
+        {
             let line = Rect::new(
                 list.x,
-                list.y + row as f32 * DEVICE_ROW,
+                list.y + row as f32 * LEGACY_DEVICE_ROW,
                 list.width,
-                DEVICE_ROW,
+                LEGACY_DEVICE_ROW,
             );
-            let more = row + 1 == MAX_DEVICE_ROWS && strip.devices.len() > MAX_DEVICE_ROWS;
+            let more =
+                row + 1 == LEGACY_MAX_DEVICE_ROWS && strip.devices.len() > LEGACY_MAX_DEVICE_ROWS;
             let text = if more {
-                format!("{name} +{}", strip.devices.len() - MAX_DEVICE_ROWS)
+                format!("{name} +{}", strip.devices.len() - LEGACY_MAX_DEVICE_ROWS)
             } else {
                 name.clone()
             };
-            self.label(line, &text, TEXT_10, TEXT_SECONDARY, Align::Start);
+            self.label(line, &text, TEXT_10, p.text_secondary, Align::Start);
         }
     }
 
-    fn master_strip(&mut self, area: Rect, levels: [f32; 2]) {
-        let rect = Rect::new(
-            area.x + SPACE_2,
-            area.y + SPACE_2,
-            (area.width - SPACE_2).max(0.0),
-            (area.height - 2.0 * SPACE_2).max(0.0),
-        );
-        self.panel(rect, Material::Raised);
-        let inner = inset(rect, SPACE_2, SPACE_2);
-        let (head, rest) = split_top(inner, HEADER);
-        self.scene().push(Command::Rect {
-            rect: Rect::new(head.x, head.y + 3.0, 6.0, head.height - 6.0),
-            radius: 2.0,
-            color: TRACK_MASTER,
-        });
-        let title = Rect::new(head.x + 14.0, head.y, head.width - 14.0, head.height);
-        self.label(
-            title,
-            "Master",
-            TEXT_13.medium(),
-            TEXT_PRIMARY,
-            Align::Start,
-        );
-        let (text, meter) = split_bottom(rest, TEXT_11.line_height + SPACE_2);
-        self.meter(inset(meter, 26.0, SPACE_1), levels);
-        let peak = levels[0].max(levels[1]);
-        let shown = if peak.is_nan() || peak <= -60.0 {
-            "-inf".to_owned()
-        } else {
-            format!("{peak:.1} dB")
-        };
-        self.label(text, &shown, TEXT_11.mono(), TEXT_SECONDARY, Align::Center);
-    }
-}
+    /// Commercial-grade DAW Mixer Console page:
+    /// - Dual `StripDensity::{Normal (100px / Master 124px), Compact (72px / Master 96px)}`
+    /// - Structured channel strips (top 3px bar, header + fold + kind badge + PDC chip, inserts rack
+    ///   with bypass strikethrough + `+`, dynamic N-sends with pre/post tap + level bar + `+`,
+    ///   Pan + Stereo Width, segmented dB fader `-60/-24/-6/0/+6 dB`, real-telemetry stereo Peak+RMS+Clip meter,
+    ///   Footer M/S/R/Mon/Cue)
+    /// - Group folder hierarchy (brackets + child tint + transitive collapse)
+    /// - Separated Return / FX Bus bank, optional pinned Cue Bus strip, and full pinned Master strip
+    ///   with real fader, stereo Peak/RMS/LUFS readout, master inserts, PDC, and Cue/Audition control.
+    pub fn mixer_console_page(
+        &mut self,
+        area: Rect,
+        view: &MixerConsoleView,
+        state: &mut MixerConsoleState,
+    ) -> Vec<MixerConsoleAction> {
+        let area = tidy(area);
+        let mut actions = Vec::new();
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return actions;
+        }
 
-fn solo_modifiers(ui: &Ui) -> Modifiers {
-    ui.events()
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            crate::Event::PointerPressed { modifiers, .. } => Some(*modifiers),
-            crate::Event::ButtonPressed { modifiers, .. } => Some(*modifiers),
-            _ => None,
-        })
-        .unwrap_or_default()
+        let p = self.theme().palette;
+        self.scene().push(Command::Rect {
+            rect: area,
+            radius: 0.0,
+            color: p.shell_base,
+        });
+
+        let density = view.density.unwrap_or(state.density);
+        let sections = view.sections.unwrap_or(state.sections);
+        let layout = console_layout(area, view, density, state.scroll.offset);
+
+        if layout.toolbar.height > 0.0 {
+            self.draw_console_toolbar(&layout, view, density, sections, state, &mut actions);
+        }
+
+        let wheel = self.wheel_over(layout.strips_viewport);
+        if wheel != 0.0 {
+            state.scroll.offset = crate::wheel_offset(
+                layout.content_width,
+                layout.strips_viewport.width,
+                state.scroll.offset,
+                wheel,
+            );
+        }
+        self.scrollbar(
+            CONSOLE_SCROLLBAR,
+            layout.scrollbar,
+            Axis::Horizontal,
+            layout.content_width,
+            layout.strips_viewport.width,
+            &mut state.scroll,
+        );
+
+        // Recompute strip x positions after wheel/scrollbar scroll update so rendering is crisp
+        let layout = console_layout(area, view, density, state.scroll.offset);
+
+        self.push_clip(layout.strips_viewport);
+
+        for bracket in &layout.group_brackets {
+            if bracket.rect.right() < layout.strips_viewport.x
+                || bracket.rect.x > layout.strips_viewport.right()
+            {
+                continue;
+            }
+            let r = snapped_rect(bracket.rect);
+            self.scene().push(Command::Rect {
+                rect: r,
+                radius: 1.5,
+                color: bracket.color.with_alpha(0.75),
+            });
+            for tick_x in [r.x, (r.right() - 2.0).max(r.x)] {
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(tick_x, r.y, 2.0, r.height + 2.0),
+                    radius: 0.0,
+                    color: bracket.color,
+                });
+            }
+        }
+
+        let (regular, return_strips) = visible_console_strips(view.strips, view.returns);
+        let ordered: Vec<&ChannelStripView> = regular.into_iter().chain(return_strips).collect();
+
+        for (slot, strip) in layout.visible_strips.iter().zip(ordered.iter()) {
+            if slot.rect.right() < layout.strips_viewport.x
+                || slot.rect.x > layout.strips_viewport.right()
+            {
+                continue;
+            }
+            draw_channel_strip(
+                self,
+                slot.rect,
+                strip,
+                density,
+                sections,
+                state,
+                &mut actions,
+            );
+        }
+
+        if let Some(sep) = layout.returns_separator {
+            if sep.right() >= layout.strips_viewport.x && sep.x <= layout.strips_viewport.right() {
+                let cx = sep.center().x.round();
+                self.scene().push(Command::Line {
+                    from: Point::new(cx, sep.y + 8.0),
+                    to: Point::new(cx, (sep.bottom() - 8.0).max(sep.y + 8.0)),
+                    width: 1.5,
+                    color: p.border_strong,
+                });
+            }
+        }
+
+        if layout.visible_strips.is_empty() {
+            self.label(
+                layout.strips_viewport,
+                "Add a track to see its channel strip",
+                TEXT_12,
+                p.text_muted,
+                Align::Center,
+            );
+        }
+        self.pop_clip();
+
+        if let (Some(cue_rect), Some(cue)) = (layout.cue_rect, view.cue) {
+            draw_cue_strip(self, cue_rect, cue, density, state, &mut actions);
+        }
+
+        let div_x = layout.master_divider.center().x.round();
+        self.scene().push(Command::Line {
+            from: Point::new(div_x, layout.master_divider.y),
+            to: Point::new(div_x, layout.master_divider.bottom()),
+            width: 1.5,
+            color: p.border_strong,
+        });
+        draw_master_strip(
+            self,
+            layout.master_rect,
+            view.master,
+            density,
+            sections,
+            state,
+            &mut actions,
+        );
+
+        actions
+    }
+
+    fn draw_console_toolbar(
+        &mut self,
+        layout: &ConsoleLayout,
+        view: &MixerConsoleView,
+        density: StripDensity,
+        sections: SectionVisibility,
+        state: &mut MixerConsoleState,
+        actions: &mut Vec<MixerConsoleAction>,
+    ) {
+        let p = self.theme().palette;
+        let bar = snapped_rect(layout.toolbar);
+        self.scene().push(Command::Rect {
+            rect: bar,
+            radius: 0.0,
+            color: p.surface_panel,
+        });
+        self.scene().push(Command::Line {
+            from: Point::new(bar.x, bar.bottom() - 0.5),
+            to: Point::new(bar.right(), bar.bottom() - 0.5),
+            width: 1.0,
+            color: p.border_subtle,
+        });
+
+        if layout.density_toggle.width >= 48.0 {
+            let (left_half, right_half) =
+                split_left(layout.density_toggle, layout.density_toggle.width * 0.5);
+            let norm_hit = draw_pill_toggle(
+                self,
+                CONSOLE_DENSITY.child(0),
+                left_half,
+                StripDensity::Normal.label(),
+                density == StripDensity::Normal,
+                true,
+                p.accent_selection,
+                false,
+            );
+            let comp_hit = draw_pill_toggle(
+                self,
+                CONSOLE_DENSITY.child(1),
+                right_half,
+                StripDensity::Compact.label(),
+                density == StripDensity::Compact,
+                true,
+                p.accent_selection,
+                false,
+            );
+            if norm_hit.clicked && density != StripDensity::Normal {
+                state.density = StripDensity::Normal;
+                actions.push(MixerConsoleAction::SetDensity(StripDensity::Normal));
+            } else if comp_hit.clicked && density != StripDensity::Compact {
+                state.density = StripDensity::Compact;
+                actions.push(MixerConsoleAction::SetDensity(StripDensity::Compact));
+            }
+        }
+
+        for (idx, &(section, rect)) in layout.section_toggles.iter().enumerate() {
+            if rect.width < 18.0 {
+                continue;
+            }
+            let on = sections.is_visible(section);
+            let hit = draw_pill_toggle(
+                self,
+                CONSOLE.child(CONSOLE_SECTION_BASE + idx as u64),
+                rect,
+                section.label(),
+                on,
+                true,
+                p.accent_info,
+                false,
+            );
+            if hit.clicked {
+                state.sections.toggle(section);
+                actions.push(MixerConsoleAction::ToggleSection(section));
+            }
+        }
+
+        if layout.total_pdc_rect.width >= 48.0 {
+            let pdc_text = match view.master.latency.as_ref() {
+                Some(lat) if !lat.is_zero() => {
+                    format!("PDC {}", format_pdc_badge(lat, false).unwrap_or_default())
+                }
+                _ => "PDC 0.0 ms".to_owned(),
+            };
+            let ink = if view
+                .master
+                .latency
+                .as_ref()
+                .is_some_and(|lat| lat.constrained)
+            {
+                p.latency_warn
+            } else {
+                p.text_muted
+            };
+            self.label(
+                layout.total_pdc_rect,
+                &pdc_text,
+                TEXT_10.mono().tabular(),
+                ink,
+                Align::End,
+            );
+        }
+    }
 }

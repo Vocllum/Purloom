@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use purloom_engine::{open_with_default_fallback, Choice, Pump};
@@ -10,19 +11,29 @@ type Parked<T> = Arc<Mutex<Option<T>>>;
 pub struct Lent<T> {
     value: Option<T>,
     parked: Parked<T>,
+    parked_flag: Arc<AtomicBool>,
 }
 
 pub struct Claim<T> {
     parked: Parked<T>,
+    parked_flag: Arc<AtomicBool>,
 }
 
 pub fn lend<T>(value: T) -> (Lent<T>, Claim<T>) {
     let parked = Arc::new(Mutex::new(None));
+    let parked_flag = Arc::new(AtomicBool::new(false));
     let lent = Lent {
         value: Some(value),
         parked: Arc::clone(&parked),
+        parked_flag: Arc::clone(&parked_flag),
     };
-    (lent, Claim { parked })
+    (
+        lent,
+        Claim {
+            parked,
+            parked_flag,
+        },
+    )
 }
 
 impl<T> Lent<T> {
@@ -34,24 +45,25 @@ impl<T> Lent<T> {
 impl<T> Drop for Lent<T> {
     fn drop(&mut self) {
         if let Some(value) = self.value.take() {
-            *self.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+            let mut guard = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(value);
+            self.parked_flag.store(true, Ordering::Release);
         }
     }
 }
 
 impl<T> Claim<T> {
     pub fn is_parked(&self) -> bool {
-        self.parked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.parked_flag.load(Ordering::Acquire)
     }
 
     pub fn take(&self) -> Option<T> {
-        self.parked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        let mut guard = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        let value = guard.take();
+        if value.is_some() {
+            self.parked_flag.store(false, Ordering::Release);
+        }
+        value
     }
 }
 
@@ -104,4 +116,52 @@ pub(super) fn open_with_lent<S, T>(
         |error| *error == BackendError::UnsupportedConfig,
     )?;
     Ok(Running { stream, claim })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn claim_parked_detection_is_lock_free_and_tracks_drop_across_threads() {
+        let (lent, claim) = lend(42_u64);
+        assert!(!claim.is_parked());
+        let worker = thread::spawn(move || {
+            let mut lent = lent;
+            assert_eq!(lent.get_mut(), Some(&mut 42_u64));
+            drop(lent);
+        });
+        worker.join().unwrap();
+        assert!(claim.is_parked());
+        assert_eq!(claim.take(), Some(42));
+        assert!(!claim.is_parked());
+        assert_eq!(claim.take(), None);
+    }
+
+    #[test]
+    fn concurrent_lent_drop_and_claim_take_never_leaves_is_parked_stuck_true() {
+        for iter in 0..4_000_usize {
+            let (lent, claim) = lend(iter);
+            let worker = thread::spawn(move || {
+                drop(lent);
+            });
+            let mut taken = None;
+            while taken.is_none() {
+                if let Some(val) = claim.take() {
+                    taken = Some(val);
+                    break;
+                }
+                thread::yield_now();
+            }
+            worker.join().unwrap();
+            assert_eq!(taken, Some(iter));
+            assert!(
+                !claim.is_parked(),
+                "is_parked() stayed true after take() returned Some({iter})"
+            );
+            assert_eq!(claim.take(), None);
+        }
+    }
 }

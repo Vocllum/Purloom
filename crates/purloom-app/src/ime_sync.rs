@@ -34,6 +34,15 @@ fn physical(area: Rect, scale: f64) -> (i32, i32, u32, u32) {
 }
 
 impl ImeSync {
+    pub fn is_allowed(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// Disables the input method when a window loses focus or is torn down.
+    pub fn reset(&mut self) -> Option<ImeCall> {
+        self.shown.take().map(|_| ImeCall::Allow(false))
+    }
+
     pub fn step(&mut self, next: Option<ImeRequest>, scale: f64) -> Vec<ImeCall> {
         let next = next.map(|request| (request.field, physical(request.area, scale)));
         let owner = |placed: Option<Placed>| placed.map(|(field, _)| field);

@@ -3,29 +3,114 @@ mod route_support;
 mod table_support;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 
 use playback_sim::MS;
 use purloom_app::PlaybackPort;
 use purloom_core::{Command, Target, TrackMix};
 use table_support::{note, point, Bench, Tally};
 
-struct CountingAllocator;
+#[cfg(not(all(windows, target_env = "gnu")))]
+mod counter {
+    use std::cell::Cell;
 
-thread_local! {
-    static HEAP_EVENTS: Cell<usize> = const { Cell::new(0) };
+    thread_local! {
+        static HEAP_EVENTS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn record_event() {
+        let _ = HEAP_EVENTS.try_with(|events| {
+            if let Some(count) = events.get() {
+                events.set(Some(count + 1));
+            }
+        });
+    }
+
+    pub fn heap_events<R>(work: impl FnOnce() -> R) -> (usize, R) {
+        HEAP_EVENTS.set(Some(0));
+        let result = work();
+        let events = HEAP_EVENTS.replace(None).unwrap_or(0);
+        (events, result)
+    }
 }
+
+#[cfg(all(windows, target_env = "gnu"))]
+mod counter {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const SLOTS: usize = 256;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO_SLOT: AtomicU64 = AtomicU64::new(0);
+    static TABLE: [AtomicU64; SLOTS] = [ZERO_SLOT; SLOTS];
+
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    fn current_tid() -> u64 {
+        // SAFETY: kernel32 GetCurrentThreadId reads the current thread ID from the TEB without allocating.
+        u64::from(unsafe { GetCurrentThreadId() })
+    }
+
+    pub fn record_event() {
+        if ACTIVE.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let tid = current_tid();
+        for slot in &TABLE {
+            let val = slot.load(Ordering::Relaxed);
+            if (val >> 32) == tid {
+                slot.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    struct SlotGuard(usize);
+
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            TABLE[self.0].store(0, Ordering::Release);
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn heap_events<R>(work: impl FnOnce() -> R) -> (usize, R) {
+        let tid = current_tid();
+        let start = (tid as usize) % SLOTS;
+        let mut claimed = None;
+        for offset in 0..SLOTS {
+            let idx = (start + offset) % SLOTS;
+            if TABLE[idx]
+                .compare_exchange(0, tid << 32, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                claimed = Some(idx);
+                break;
+            }
+        }
+        let idx = claimed.expect("heap_events concurrent thread slot table exhausted");
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        let guard = SlotGuard(idx);
+        let result = work();
+        let raw = TABLE[guard.0].load(Ordering::Acquire);
+        drop(guard);
+        ((raw & 0xffff_ffff) as usize, result)
+    }
+}
+
+struct CountingAllocator;
 
 // SAFETY: allocation and deallocation forward unchanged to System after counting the call.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP_EVENTS.with(|events| events.set(events.get() + 1));
+        counter::record_event();
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HEAP_EVENTS.with(|events| events.set(events.get() + 1));
+        counter::record_event();
         // SAFETY: every pointer this allocator hands out comes from `System` with this layout.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -35,9 +120,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn heap_events_during(bench: &Bench) -> usize {
-    let before = HEAP_EVENTS.with(Cell::get);
-    let out = bench.pb.sim.render(512);
-    let events = HEAP_EVENTS.with(Cell::get) - before;
+    let (events, out) = counter::heap_events(|| bench.pb.sim.render(512));
     drop(out);
     events
 }

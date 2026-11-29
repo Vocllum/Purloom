@@ -57,12 +57,34 @@ impl Gesture {
         &self.points
     }
 
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
     pub fn start(&self) -> Tick {
         self.points[0].tick
     }
 
     pub fn end(&self) -> Tick {
         self.points[self.points.len() - 1].tick
+    }
+
+    pub fn tick_span(&self) -> (Tick, Tick) {
+        (self.start(), self.end())
+    }
+
+    pub fn pitch_range(&self) -> (f32, f32) {
+        let first = self.points[0].pitch;
+        self.points
+            .iter()
+            .skip(1)
+            .fold((first, first), |(lo, hi), point| {
+                (lo.min(point.pitch), hi.max(point.pitch))
+            })
     }
 
     /// Interpolates between neighbouring points and holds the end values outside the stroke.
@@ -84,7 +106,12 @@ impl Gesture {
         }
         let before = &points[next - 1];
         let after = &points[next];
-        let fraction = (tick.0 - before.tick.0) as f32 / (after.tick.0 - before.tick.0) as f32;
+        let span = after.tick.0.abs_diff(before.tick.0);
+        let fraction = if span == 0 {
+            0.0
+        } else {
+            (tick.0.abs_diff(before.tick.0) as f64 / span as f64).clamp(0.0, 1.0) as f32
+        };
         GestureSample {
             pitch: before.pitch + (after.pitch - before.pitch) * fraction,
             pressure: before.pressure + (after.pressure - before.pressure) * fraction,
@@ -98,6 +125,7 @@ fn hand_speed(from: &GesturePoint, to: &GesturePoint) -> Option<f32> {
     if millis == 0 {
         return None;
     }
-    let beats = (to.tick.0 - from.tick.0).abs() as f32 / PPQ as f32;
-    Some(beats * 1_000.0 / millis as f32)
+    let beats = to.tick.0.abs_diff(from.tick.0) as f64 / PPQ as f64;
+    let speed = (beats * 1_000.0 / f64::from(millis)) as f32;
+    speed.is_finite().then_some(speed)
 }

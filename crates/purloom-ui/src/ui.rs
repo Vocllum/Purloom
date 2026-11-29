@@ -1,10 +1,80 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
 use purloom_gfx::{Command, Point, Rect, Scene};
 
-use crate::theme::SHELL_BASE;
-use crate::{Button, Event, Modifiers, TextSystem, WidgetId};
+use crate::theme::Theme;
+use crate::{Button, Event, Key, Modifiers, TextSystem, WidgetId};
+
+/// Stable action identifier usable for both built-in (`'static`) and extension (owned) commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ActionRef(pub Cow<'static, str>);
+
+impl ActionRef {
+    pub const fn from_static(id: &'static str) -> Self {
+        Self(Cow::Borrowed(id))
+    }
+
+    pub fn from_owned(id: String) -> Self {
+        Self(Cow::Owned(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl From<&'static str> for ActionRef {
+    fn from(value: &'static str) -> Self {
+        Self::from_static(value)
+    }
+}
+
+impl From<String> for ActionRef {
+    fn from(value: String) -> Self {
+        Self::from_owned(value)
+    }
+}
+
+/// Stable identifier for a high-frequency telemetry slot (playhead, meter, live mod dot, readout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlotId(pub u64);
+
+impl SlotId {
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelemetrySlotKind {
+    Playhead,
+    MeterVertical,
+    MeterHorizontal,
+    ModDot,
+    ProgressRing,
+    Readout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegisteredSlot {
+    pub id: SlotId,
+    pub rect: Rect,
+    pub kind: TelemetrySlotKind,
+}
+
+impl WidgetId {
+    /// Stable child ID derived from a domain key (e.g. `TrackId`, `ClipId`, `ParamKey` hash).
+    pub const fn keyed(self, key: u64) -> Self {
+        self.child(key)
+    }
+
+    /// Stable child ID derived from a pair of domain keys (e.g. `(track_id, scene)`).
+    pub const fn keyed_pair(self, primary: u64, secondary: u64) -> Self {
+        self.child(primary).child(secondary)
+    }
+}
 
 const DOUBLE_CLICK_SECONDS: f64 = 0.4;
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
@@ -107,6 +177,8 @@ enum ModalScope {
 
 /// Resolves input against the previous frame's hit regions.
 pub struct Ui {
+    theme: Theme,
+    theme_epoch: u64,
     text: TextSystem,
     scene: Scene,
     scale: f32,
@@ -118,6 +190,9 @@ pub struct Ui {
     modifiers: Modifiers,
     frame_modifiers: Modifiers,
     focus: Option<WidgetId>,
+    focus_visible: bool,
+    focus_order_prev: Vec<WidgetId>,
+    focus_order_building: Vec<WidgetId>,
     blurred: bool,
     space_spent: bool,
     handoff: Option<(usize, Option<WidgetId>)>,
@@ -137,6 +212,9 @@ pub struct Ui {
     overlay_depth: usize,
     modal_input: ModalInput,
     pub(crate) modals: Vec<crate::widgets::Dismissal>,
+    pub(crate) popovers: Vec<crate::widgets::Dismissal>,
+    hint: Option<String>,
+    telemetry_slots: Vec<RegisteredSlot>,
     cursor: CursorIcon,
     ime: Option<ImeRequest>,
     clipboard: Option<String>,
@@ -152,9 +230,13 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(text: TextSystem) -> Self {
+        let theme = Theme::day();
+        let bg = theme.palette.shell_base;
         Self {
+            theme,
+            theme_epoch: 1,
             text,
-            scene: Scene::new(1, 1, SHELL_BASE),
+            scene: Scene::new(1, 1, bg),
             scale: 1.0,
             size: (0, 0),
             now: None,
@@ -164,6 +246,9 @@ impl Ui {
             modifiers: Modifiers::default(),
             frame_modifiers: Modifiers::default(),
             focus: None,
+            focus_visible: false,
+            focus_order_prev: Vec::new(),
+            focus_order_building: Vec::new(),
             blurred: false,
             space_spent: false,
             handoff: None,
@@ -180,13 +265,16 @@ impl Ui {
             last_press: None,
             clips: Vec::new(),
             parked: Layer {
-                scene: Scene::new(1, 1, SHELL_BASE),
+                scene: Scene::new(1, 1, bg),
                 regions: Vec::new(),
                 clips: Vec::new(),
             },
             overlay_depth: 0,
             modal_input: ModalInput::default(),
             modals: Vec::new(),
+            popovers: Vec::new(),
+            hint: None,
+            telemetry_slots: Vec::new(),
             cursor: CursorIcon::Default,
             ime: None,
             clipboard: None,
@@ -201,6 +289,52 @@ impl Ui {
         }
     }
 
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Replaces the active runtime theme and increments `theme_epoch()` when changed.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme != theme {
+            self.theme = theme;
+            self.theme_epoch = self.theme_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn theme_epoch(&self) -> u64 {
+        self.theme_epoch
+    }
+
+    /// Sets the contextual footer hint for the current frame (last writer wins).
+    pub fn hint(&mut self, text: &str) {
+        self.hint = Some(text.to_owned());
+    }
+
+    pub fn current_hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Registers a focusable control in Tab traversal order for the next frame.
+    pub fn focusable(&mut self, id: WidgetId) {
+        if !self.focus_order_building.contains(&id) {
+            self.focus_order_building.push(id);
+        }
+    }
+
+    /// True when `id` is focused and keyboard focus navigation (e.g. Tab) should highlight it.
+    pub fn focus_visible(&self, id: WidgetId) -> bool {
+        self.focus_visible && self.has_focus(id)
+    }
+
+    /// Registers a high-frequency telemetry slot (playhead, meter, live mod dot, readout) for this frame.
+    pub fn register_telemetry_slot(&mut self, id: SlotId, rect: Rect, kind: TelemetrySlotKind) {
+        self.telemetry_slots.push(RegisteredSlot { id, rect, kind });
+    }
+
+    pub fn telemetry_slots(&self) -> &[RegisteredSlot] {
+        &self.telemetry_slots
+    }
+
     /// Device pixels per logical pixel for later frames; events stay in logical pixels.
     pub fn set_scale(&mut self, scale: f32) {
         if scale.is_finite() && scale > 0.0 {
@@ -213,12 +347,17 @@ impl Ui {
         self.text.begin_frame();
         self.blurred = false;
         self.ime = None;
+        self.hint = None;
+        self.telemetry_slots.clear();
+        self.focus_order_building.clear();
+        let bg = self.theme.palette.shell_base;
         let device = |logical: u32| (logical as f32 * self.scale).ceil() as u32;
-        let fresh = || Scene::with_scale(device(width), device(height), self.scale, SHELL_BASE);
+        let fresh = || Scene::with_scale(device(width), device(height), self.scale, bg);
         self.scene = fresh();
         self.parked.scene = fresh();
         self.size = (width, height);
         self.modals.clear();
+        self.popovers.clear();
         self.elapsed = self
             .now
             .map_or(0.0, |previous| (now - previous).max(0.0) as f32);
@@ -338,13 +477,15 @@ impl Ui {
         let base = self.building.len();
         self.modal_input.shown = (base + modal.start)..(base + modal.end);
         self.building.append(&mut self.parked.regions);
-        let overlay = std::mem::replace(&mut self.parked.scene, Scene::new(1, 1, SHELL_BASE));
+        let bg = self.theme.palette.shell_base;
+        let overlay = std::mem::replace(&mut self.parked.scene, Scene::new(1, 1, bg));
         for command in overlay.commands() {
             self.scene.push(command.clone());
         }
         std::mem::swap(&mut self.shown, &mut self.building);
         std::mem::swap(&mut self.kept, &mut self.keepers);
-        std::mem::replace(&mut self.scene, Scene::new(1, 1, SHELL_BASE))
+        std::mem::swap(&mut self.focus_order_prev, &mut self.focus_order_building);
+        std::mem::replace(&mut self.scene, Scene::new(1, 1, bg))
     }
 
     /// Logical size of the current frame; zero before the first `begin_frame`.
@@ -607,6 +748,74 @@ impl Ui {
         self.interact_button(id, rect, Button::Primary)
     }
 
+    /// Registers a hit region expanded around `visual.center()` to at least `min_hit × min_hit` px.
+    /// Empty, non-finite, or completely clipped visuals never expand into invisible ghost targets.
+    pub fn interact_with_slop(&mut self, id: WidgetId, visual: Rect, min_hit: f32) -> Interaction {
+        if visual.is_empty()
+            || self
+                .clips
+                .last()
+                .is_some_and(|clip| visual.intersect(*clip).is_empty())
+        {
+            return self.interact_button(id, Rect::ZERO, Button::Primary);
+        }
+        let min_hit = if min_hit.is_finite() {
+            min_hit.max(0.0)
+        } else {
+            0.0
+        };
+        let width = visual.width.max(min_hit);
+        let height = visual.height.max(min_hit);
+        let center = visual.center();
+        let expanded = Rect::new(
+            center.x - width * 0.5,
+            center.y - height * 0.5,
+            width,
+            height,
+        );
+        self.interact_button(id, expanded, Button::Primary)
+    }
+
+    /// Cycles keyboard focus through widgets registered via `focusable` on Tab / Shift+Tab.
+    pub fn handle_tab_navigation(&mut self) -> Option<WidgetId> {
+        if self.focus_order_prev.is_empty() || self.modal_blocks_input() {
+            return None;
+        }
+        let tab = self.events().iter().find_map(|event| match event {
+            Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            } if !modifiers.control && !modifiers.alt && !modifiers.meta => Some(modifiers.shift),
+            _ => None,
+        })?;
+        let len = self.focus_order_prev.len();
+        let next = match self
+            .focus
+            .and_then(|cur| self.focus_order_prev.iter().position(|id| *id == cur))
+        {
+            Some(index) => {
+                if tab {
+                    (index + len - 1) % len
+                } else {
+                    (index + 1) % len
+                }
+            }
+            None => {
+                if tab {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let target = self.focus_order_prev[next];
+        self.focus = Some(target);
+        self.focus_visible = true;
+        Some(target)
+    }
+
     pub fn interact_button(&mut self, id: WidgetId, rect: Rect, button: Button) -> Interaction {
         let shape = self.clips.last().map_or(rect, |clip| rect.intersect(*clip));
         self.building.push((id, shape));
@@ -733,6 +942,7 @@ impl Ui {
     }
 
     fn press(&mut self, button: Button, at: Point, modifiers: Modifiers) {
+        self.focus_visible = false;
         self.modifiers = modifiers;
         self.move_to(at);
         if self.active.is_some_and(|capture| capture.button != button) {

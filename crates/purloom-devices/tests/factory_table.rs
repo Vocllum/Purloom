@@ -74,6 +74,45 @@ fn the_basic_synth_is_in_the_table_with_nine_registered_nodes() {
 }
 
 #[test]
+fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions() {
+    assert_eq!(TEMPLATES.len(), 7);
+    assert_eq!(
+        TEMPLATES[..4].iter().map(|t| t.kind).collect::<Vec<_>>(),
+        [
+            "purloom.basic-synth",
+            "purloom.gain-effect",
+            "purloom.peak-eq",
+            "purloom.drum-kit",
+        ]
+    );
+    let added: Vec<_> = TEMPLATES[4..].iter().map(|t| t.kind).collect();
+    assert_eq!(
+        added,
+        [
+            "purloom.mod-matrix-voice",
+            "purloom.feedback-echo",
+            "purloom.audio-rate-fm",
+        ]
+    );
+    for template in &TEMPLATES[4..] {
+        let lower = template.json.to_ascii_lowercase();
+        for forbidden in [
+            "\"name\":\"gain",
+            "\"name\":\"peak",
+            "\"name\":\"basic",
+            "synth",
+            "drum",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{} should not contain {forbidden}",
+                template.kind
+            );
+        }
+    }
+}
+
+#[test]
 fn the_node_scan_reads_every_node_whatever_the_order_of_its_keys_and_the_spacing() {
     let json = r#"{"kind":"purloom.suite-file","suite_version":1,"suite":{"nodes":[
         {"id":1,"kind":"purloom.note","module_version":1,"params":{"voices":0.5},"def":1},

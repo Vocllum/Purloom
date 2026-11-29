@@ -1,7 +1,7 @@
 use purloom_gfx::{Command, Rect};
 
 use crate::layout::{inset, split_left, split_right, tidy};
-use crate::theme::{BORDER_SUBTLE, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, TEXT_13};
+use crate::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_13};
 use crate::{Align, ButtonKind, Ui, WidgetId};
 
 const PAGES: WidgetId = WidgetId::new("shell.pages");
@@ -44,16 +44,17 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
         }
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.push_clip(rect);
         let band = inset(
@@ -72,7 +73,7 @@ impl Ui {
                 inset(left, SPACE_2, 0.0),
                 name,
                 TEXT_13.medium(),
-                crate::theme::TEXT_PRIMARY,
+                p.text_primary,
                 Align::Start,
             );
         }

@@ -1,4 +1,4 @@
-use purloom_core::{NoteClip, Project, RateMap, Tick, TrackId};
+use purloom_core::{ClipId, NoteClip, Project, RateMap, Tick, TrackId};
 use purloom_devices::EventKind;
 
 use crate::arm::LIVE_NOTE_BIT;
@@ -26,9 +26,23 @@ pub fn compile_events_within(
     track: TrackId,
     limit: usize,
 ) -> (EventTable, bool) {
+    let take_ranges: Vec<(Tick, Tick, ClipId)> = project
+        .take_lanes()
+        .values()
+        .filter(|lane| lane.track == track)
+        .flat_map(|lane| lane.active_ranges.iter().copied())
+        .collect();
     let mut gates = Vec::new();
     for clip in project.track_note_clips(track) {
-        extend_gates(&mut gates, rates, clip);
+        if take_ranges.iter().any(|&(_, _, id)| id == clip.id) {
+            for &(r_start, r_end, r_clip) in &take_ranges {
+                if r_clip == clip.id && r_end > r_start {
+                    extend_gates_range(&mut gates, rates, clip, r_start, r_end);
+                }
+            }
+        } else {
+            extend_gates(&mut gates, rates, clip);
+        }
     }
     event_table(gates, limit)
 }
@@ -79,6 +93,17 @@ fn event_table(mut gates: Vec<Gate>, limit: usize) -> (EventTable, bool) {
 
 fn extend_gates(gates: &mut Vec<Gate>, rates: &RateMap, clip: &NoteClip) {
     let clip_end = clip.start.0.saturating_add(clip.length.0);
+    extend_gates_range(gates, rates, clip, clip.start, Tick(clip_end));
+}
+
+fn extend_gates_range(
+    gates: &mut Vec<Gate>,
+    rates: &RateMap,
+    clip: &NoteClip,
+    window_start: Tick,
+    window_end: Tick,
+) {
+    let clip_end = clip.start.0.saturating_add(clip.length.0).min(window_end.0);
     let inside = clip
         .notes()
         .iter()
@@ -86,6 +111,10 @@ fn extend_gates(gates: &mut Vec<Gate>, rates: &RateMap, clip: &NoteClip) {
     for note in inside.filter(|note| note.id.0 & LIVE_NOTE_BIT == 0) {
         let start = clip.start.0.saturating_add(note.start.0);
         let stop = start.saturating_add(note.length.0).min(clip_end);
+        let start = start.max(window_start.0);
+        if stop <= start {
+            continue;
+        }
         let on = rates.frame_at(Tick(start));
         if on >= MAX_PLAN_FRAMES {
             continue;

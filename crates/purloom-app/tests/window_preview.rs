@@ -312,6 +312,11 @@ fn a_preview_that_fails_tells_the_user_and_returns_the_row_to_preview_and_the_wi
     let folder = window.wb().studio().folder().unwrap().to_path_buf();
     fs::remove_file(folder.join(&record.rel_path)).unwrap();
 
+    focus_search(&mut window);
+    window.text("tone-96000");
+    let browser = window.layout().browser;
+    window.click(Point::new(browser.x + 20.0, browser.y + 12.0));
+
     let button = preview_button(&mut window, name);
     window.click(button);
     until(&mut window, "the preview fails", |window| {
@@ -345,6 +350,11 @@ fn a_damaged_file_also_tells_the_user_what_to_do() {
         .unwrap();
     let folder = window.wb().studio().folder().unwrap().to_path_buf();
     fs::write(folder.join(&record.rel_path), b"not audio any more").unwrap();
+
+    focus_search(&mut window);
+    window.text("tone-96000");
+    let browser = window.layout().browser;
+    window.click(Point::new(browser.x + 20.0, browser.y + 12.0));
 
     let button = preview_button(&mut window, name);
     window.click(button);

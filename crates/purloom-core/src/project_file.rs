@@ -12,7 +12,7 @@ use crate::launcher_dto::LAUNCHER_READER_VERSION;
 use crate::migrate::{migrate, CURRENT_VERSION, READER_VERSION};
 use crate::{
     tree_cost, Clip, ClipId, EdgeFades, Error, InvariantViolation, LauncherClip, LauncherSlot,
-    Project, Result, Suite,
+    Project, Result, Suite, TrackKind,
 };
 
 const FORMAT: &str = "purloom-project";
@@ -20,6 +20,8 @@ const SAMPLER_READER_VERSION: u64 = 3;
 pub(crate) const NODE_POSITIONS_READER_VERSION: u64 = 5;
 pub(crate) const STRETCH_READER_VERSION: u64 = 6;
 pub(crate) const FADES_READER_VERSION: u64 = 7;
+pub(crate) const SHARING_CONTAINER_READER_VERSION: u64 = 8;
+pub(crate) const MIXING_HIERARCHY_READER_VERSION: u64 = 9;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -89,6 +91,21 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if project.tracks().iter().any(|track| {
+        track.kind != TrackKind::AudioOrInstrument
+            || track.parent_group.is_some()
+            || !track.sends.is_empty()
+    }) || !project.cue_routing().is_default()
+    {
+        return MIXING_HIERARCHY_READER_VERSION;
+    }
+    if !project.clip_pools().is_empty()
+        || !project.clip_links().is_empty()
+        || !project.containers().is_empty()
+        || !project.take_lanes().is_empty()
+    {
+        return SHARING_CONTAINER_READER_VERSION;
+    }
     if project.edge_fades() != EdgeFades::LEGACY {
         return FADES_READER_VERSION;
     }
@@ -191,16 +208,24 @@ fn load_with_reader(source: &str, reader_version: u64) -> Result<Project> {
 
 /// Saves through a synced temporary file, backing up an existing target; refuses a newer target and a file over the size cap.
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
-    refuse_newer_target(path.as_ref())?;
-    atomic_save::save_atomic(project, path.as_ref())
+    let path = path.as_ref();
+    atomic_save::with_save_lock(path, || {
+        refuse_newer_target(path)?;
+        atomic_save::save_atomic_unlocked(project, path)
+    })
 }
 
 pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) -> Result<()> {
-    atomic_save::save_atomic(project, path.as_ref())
+    let path = path.as_ref();
+    atomic_save::with_save_lock(path, || atomic_save::save_atomic_unlocked(project, path))
 }
 
-pub(crate) fn save_text_atomic(text: &str, path: &Path) -> Result<()> {
-    atomic_save::save_text(text, path)
+pub(crate) fn save_text_atomic_unlocked(text: &str, path: &Path) -> Result<()> {
+    atomic_save::save_text_unlocked(text, path)
+}
+
+pub(crate) fn with_save_lock<T>(path: &Path, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    atomic_save::with_save_lock(path, action)
 }
 
 fn refuse_newer_target(path: &Path) -> Result<()> {

@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use purloom_audio_io::{Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
@@ -41,6 +42,14 @@ pub struct ExportProgress {
     pub total: Option<u64>,
 }
 
+impl ExportProgress {
+    pub fn fraction(&self) -> Option<f64> {
+        self.total
+            .filter(|&total| total > 0)
+            .map(|total| (self.written as f64 / total as f64).clamp(0.0, 1.0))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportSummary {
     pub path: PathBuf,
@@ -54,12 +63,55 @@ pub struct ExportSummary {
     pub audible_errors: usize,
 }
 
+impl ExportSummary {
+    pub fn peak_db(&self) -> Option<f64> {
+        (self.peak > 0.0 && self.peak.is_finite()).then(|| 20.0 * f64::from(self.peak).log10())
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "path": self.path.display().to_string(),
+            "rate": self.rate,
+            "frames": self.frames,
+            "seconds": self.seconds,
+            "peak": self.peak,
+            "peak_db": self.peak_db(),
+            "clipped": self.clipped,
+            "sanitized": self.sanitized,
+            "notes": self.notes,
+            "audible_errors": self.audible_errors,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExportEnd {
     Finished(ExportSummary),
     Cancelled,
     /// The message first, then the lines that explain a silent project.
     Failed(Vec<String>),
+}
+
+impl ExportEnd {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Finished(summary) => serde_json::json!({
+                "status": if summary.audible_errors > 0 {
+                    "audible_errors"
+                } else {
+                    "ok"
+                },
+                "summary": summary.to_json(),
+            }),
+            Self::Cancelled => serde_json::json!({
+                "status": "cancelled",
+            }),
+            Self::Failed(errors) => serde_json::json!({
+                "status": "failed",
+                "errors": errors,
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -87,6 +139,26 @@ impl ExportJob {
         )
     }
 
+    pub fn start_configured(
+        project: Project,
+        project_file: PathBuf,
+        request: ExportRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        asset_budget_bytes: u64,
+        allow_unavailable: bool,
+    ) -> Result<Self, String> {
+        Self::launch(
+            project,
+            project_file,
+            request,
+            wake,
+            asset_budget_bytes,
+            ExportPublication::Replace,
+            allow_unavailable,
+            run_export,
+        )
+    }
+
     pub(crate) fn start_with_options(
         project: Project,
         project_file: PathBuf,
@@ -102,10 +174,12 @@ impl ExportJob {
             wake,
             asset_budget_bytes,
             publication,
+            false,
             run_export,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         project: Project,
         project_file: PathBuf,
@@ -113,6 +187,7 @@ impl ExportJob {
         wake: Arc<dyn Fn() + Send + Sync>,
         asset_budget_bytes: u64,
         publication: ExportPublication,
+        allow_unavailable: bool,
         run: Run,
     ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
@@ -136,6 +211,7 @@ impl ExportJob {
                     &project_file,
                     &request,
                     asset_budget_bytes,
+                    allow_unavailable,
                     pending,
                     pace,
                     run,
@@ -165,6 +241,10 @@ impl ExportJob {
         self.gauge.cancel();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.gauge.is_cancelled()
+    }
+
     /// Returns the end once; `None` before it and after.
     pub fn poll(&mut self) -> Option<ExportEnd> {
         if self.delivered {
@@ -174,6 +254,35 @@ impl ExportJob {
             Ok(end) => end,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
+                ExportEnd::Failed(vec!["the export stopped without a result".to_owned()])
+            }
+        };
+        self.delivered = true;
+        Some(end)
+    }
+
+    /// Blocks until the export completes and returns the end once.
+    pub fn wait(&mut self) -> Option<ExportEnd> {
+        if self.delivered {
+            return None;
+        }
+        let end = match self.ends.recv() {
+            Ok(end) => end,
+            Err(_) => ExportEnd::Failed(vec!["the export stopped without a result".to_owned()]),
+        };
+        self.delivered = true;
+        Some(end)
+    }
+
+    /// Waits up to `timeout` for completion; returns `None` on timeout or if already delivered.
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<ExportEnd> {
+        if self.delivered {
+            return None;
+        }
+        let end = match self.ends.recv_timeout(timeout) {
+            Ok(end) => end,
+            Err(RecvTimeoutError::Timeout) => return None,
+            Err(RecvTimeoutError::Disconnected) => {
                 ExportEnd::Failed(vec!["the export stopped without a result".to_owned()])
             }
         };
@@ -191,11 +300,13 @@ impl Drop for ExportJob {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(
     project: &Project,
     project_file: &Path,
     request: &ExportRequest,
     asset_budget_bytes: u64,
+    allow_unavailable: bool,
     pending: PendingFile,
     pace: Pace<'_>,
     run: Run,
@@ -209,7 +320,7 @@ fn render(
     let media_root = project_folder(project_file);
     let assets = ExportAssets {
         budget_bytes: asset_budget_bytes,
-        allow_unavailable: false,
+        allow_unavailable,
     };
     end_of(run_guarded(|| {
         Ok(run(
@@ -358,6 +469,7 @@ mod tests {
             &file,
             &request,
             DEFAULT_BUDGET_BYTES,
+            false,
             pending,
             quiet(&gauge),
             run_export,
@@ -380,6 +492,7 @@ mod tests {
             &file,
             &request,
             DEFAULT_BUDGET_BYTES,
+            false,
             pending,
             quiet(&gauge),
             exploding,
@@ -403,6 +516,7 @@ mod tests {
             &file,
             &request,
             DEFAULT_BUDGET_BYTES,
+            false,
             pending,
             pace,
             cancelled_after_the_commit,
@@ -438,6 +552,7 @@ mod tests {
             Arc::clone(&wake),
             DEFAULT_BUDGET_BYTES,
             ExportPublication::Replace,
+            false,
             exploding,
         )
         .unwrap();
@@ -458,6 +573,7 @@ mod tests {
             wake,
             DEFAULT_BUDGET_BYTES,
             ExportPublication::Replace,
+            false,
             run_export,
         )
         .unwrap();
@@ -493,6 +609,7 @@ mod tests {
             wake,
             DEFAULT_BUDGET_BYTES,
             ExportPublication::Replace,
+            false,
             spy,
         )
         .unwrap();
@@ -540,5 +657,101 @@ mod tests {
         };
         assert!(matches!(job.poll(), Some(ExportEnd::Failed(lines)) if lines.len() == 1));
         assert_eq!(job.poll(), None);
+    }
+
+    #[test]
+    fn wait_and_wait_timeout_deliver_once_and_cancel_reports_state() {
+        let dir = scratch("wait");
+        let project = audible_project(&dir.0);
+        let file = dir.0.join("song.purloom");
+        let (wake, _) = waking();
+        let mut job = ExportJob::start_configured(
+            project,
+            file,
+            request_in(&dir),
+            wake,
+            DEFAULT_BUDGET_BYTES,
+            false,
+        )
+        .unwrap();
+        assert!(!job.is_cancelled());
+        let end = job.wait().expect("blocking wait returns result once");
+        assert!(matches!(end, ExportEnd::Finished(_)));
+        assert_eq!(job.wait(), None);
+        assert_eq!(job.wait_timeout(Duration::from_millis(1)), None);
+
+        let (sender, ends) = mpsc::channel();
+        let mut timed = ExportJob {
+            gauge: Arc::new(Gauge::default()),
+            ends,
+            thread: None,
+            delivered: false,
+        };
+        assert_eq!(timed.wait_timeout(Duration::from_millis(5)), None);
+        timed.cancel();
+        assert!(timed.is_cancelled());
+        sender.send(ExportEnd::Cancelled).unwrap();
+        assert_eq!(
+            timed.wait_timeout(Duration::from_millis(50)),
+            Some(ExportEnd::Cancelled)
+        );
+        assert_eq!(timed.wait(), None);
+    }
+
+    #[test]
+    fn progress_fraction_and_summary_json_helpers_format_cleanly() {
+        assert_eq!(
+            ExportProgress {
+                written: 0,
+                total: None
+            }
+            .fraction(),
+            None
+        );
+        assert_eq!(
+            ExportProgress {
+                written: 50,
+                total: Some(0)
+            }
+            .fraction(),
+            None
+        );
+        assert_eq!(
+            ExportProgress {
+                written: 50,
+                total: Some(200)
+            }
+            .fraction(),
+            Some(0.25)
+        );
+        assert_eq!(
+            ExportProgress {
+                written: 300,
+                total: Some(200)
+            }
+            .fraction(),
+            Some(1.0)
+        );
+
+        let summary = ExportSummary {
+            path: PathBuf::from("out.wav"),
+            rate: 48_000,
+            frames: 48_000,
+            seconds: 1.0,
+            peak: 0.5,
+            clipped: 0,
+            sanitized: 0,
+            notes: vec![],
+            audible_errors: 0,
+        };
+        assert!(summary.peak_db().unwrap() < -6.0);
+        let json = ExportEnd::Finished(summary).to_json();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["summary"]["rate"], 48_000);
+        assert_eq!(
+            ExportEnd::Failed(vec!["boom".to_owned()]).to_json()["status"],
+            "failed"
+        );
+        assert_eq!(ExportEnd::Cancelled.to_json()["status"], "cancelled");
     }
 }

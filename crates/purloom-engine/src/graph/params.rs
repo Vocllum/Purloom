@@ -116,6 +116,7 @@ const SLEW_SECONDS: f64 = 0.01;
 
 pub(super) struct Slot {
     param: Param,
+    prev_base: f32,
     target: f32,
     lane: Option<Box<LaneTable>>,
     pub(super) changed: bool,
@@ -123,8 +124,10 @@ pub(super) struct Slot {
 
 impl Slot {
     pub(super) fn new(param: Param) -> Self {
+        let base = param.normalized().value();
         Self {
-            target: param.normalized().value(),
+            prev_base: base,
+            target: base,
             param,
             lane: None,
             changed: false,
@@ -138,6 +141,7 @@ impl Slot {
     pub(super) fn jump_to(&mut self, normalized: f32) {
         if let Ok(value) = Normalized::new(normalized) {
             self.param.set_normalized(value);
+            self.prev_base = self.param.normalized().value();
         }
     }
 
@@ -160,7 +164,9 @@ impl Slot {
             .and_then(|value| self.quantized(value));
         if let Some(value) = lane {
             self.target = value;
-            self.jump_to(value);
+            if let Ok(norm) = Normalized::new(value) {
+                self.param.set_normalized(norm);
+            }
         } else {
             let step = f64::from(frames) / (f64::from(rate.max(1)) * SLEW_SECONDS);
             let (current, target) = (f64::from(before), f64::from(self.target));
@@ -170,8 +176,11 @@ impl Slot {
             } else {
                 current + step.copysign(target - current)
             };
-            self.jump_to(next as f32);
+            if let Ok(norm) = Normalized::new(next as f32) {
+                self.param.set_normalized(norm);
+            }
         }
+        self.prev_base = before;
         self.changed = self.current() != before;
     }
 
@@ -179,6 +188,18 @@ impl Slot {
         self.param
             .spec()
             .denormalize(self.param.effective_normalized(routes))
+    }
+
+    pub(super) fn actual_at_sample(&self, offset: u32, length: u32, routes: &[Modulation]) -> f32 {
+        let length = u64::from(length.max(1));
+        let step = (u64::from(offset) + 1).min(length);
+        let (from, to) = (f64::from(self.prev_base), f64::from(self.current()));
+        let base_norm = (from + (to - from) * step as f64 / length as f64) as f32;
+        let mut param = self.param;
+        if let Ok(norm) = Normalized::new(base_norm) {
+            param.set_normalized(norm);
+        }
+        param.spec().denormalize(param.effective_normalized(routes))
     }
 
     fn quantized(&self, normalized: f32) -> Option<f32> {

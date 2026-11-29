@@ -4,6 +4,7 @@ mod flat;
 mod params;
 mod regions;
 mod run;
+mod scc;
 mod voices;
 
 pub use beats::{BeatMap, BeatSegment};

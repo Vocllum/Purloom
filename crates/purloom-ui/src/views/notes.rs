@@ -6,12 +6,10 @@ use super::touch::{finite, OrderedStroke, Pad, Stroke, TapPress};
 use super::{ClipEdge, ControlPhase, DragPhase};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, BORDER_STRONG, BORDER_SUBTLE, GRID_BAR_LINE,
-    GRID_LINE, HIGHLIGHT, MARQUEE_BORDER, MARQUEE_FILL, MISSING_FILL, RULER_BACKGROUND, SHELL_BASE,
-    SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_PANEL, SURFACE_RAISED, TEXT_10, TEXT_11,
-    TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    best_text_on, composite_over, RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, SPACE_3, TEXT_10,
+    TEXT_11,
 };
-use crate::timeline::{ruler, snap, MeterEntry, RulerLevel, SnapSettings, Viewport};
+use crate::timeline::{ruler, snap, MeterEntry, RulerLevel, SnapSettings, Viewport, MAX_TICK};
 use crate::{Align, Axis, CursorIcon, Modifiers, Scroll, Ui, WidgetId};
 
 const ROOT: WidgetId = WidgetId::new("notes");
@@ -19,22 +17,42 @@ const GRID: WidgetId = ROOT.child(1);
 const STEMS: WidgetId = ROOT.child(2);
 const VBAR: WidgetId = ROOT.child(3);
 const HBAR: WidgetId = ROOT.child(4);
+const LANE_CYCLE: WidgetId = ROOT.child(5);
+const LANE_TAB_BASE: u64 = 100;
+const LAYER_PILL_BASE: u64 = 200;
+const LAYER_EYE_BASE: u64 = 300;
+const LAYER_LOCK_BASE: u64 = 400;
+const FOLD_BUTTON: WidgetId = ROOT.child(500);
+const FOLLOW_BUTTON: WidgetId = ROOT.child(501);
 
 pub const KEY_ROW: f32 = 14.0;
+pub const KEY_ROW_MIN: f32 = 6.0;
+pub const KEY_ROW_MAX: f32 = 32.0;
 pub const KEY_COUNT: i32 = 128;
+pub const NOTE_LABEL_MIN_HEIGHT: f32 = 12.0;
+pub const NOTE_LABEL_MIN_WIDTH: f32 = 24.0;
+
 const KEYS_WIDTH: f32 = 52.0;
 const RULER_HEIGHT: f32 = 22.0;
 const LANE_HEIGHT: f32 = 44.0;
+const LAYER_BAR_HEIGHT: f32 = 24.0;
+const EXPR_TAB_BAR_HEIGHT: f32 = 22.0;
 const BAR: f32 = 12.0;
 const HANDLE_PX: f32 = 6.0;
 const MIN_HANDLED_PX: f32 = 12.0;
 const STEM_WIDTH: f32 = 6.0;
 const STEM_REACH: f32 = 3.0;
 const WHEEL_ZOOM: f64 = 1.2;
+const KEY_WHEEL_ZOOM: f32 = 1.12;
 const LIMIT: f64 = 1.0e12;
 const NEW_NOTE_VELOCITY: u8 = 100;
 const DRAW_DOUBLE_CLICK_SECONDS: f64 = 0.4;
 const DRAW_DOUBLE_CLICK_DISTANCE: f32 = 4.0;
+const SCALE_IN_TINT_ALPHA: f32 = 0.05;
+const SCALE_ROOT_TINT_ALPHA: f32 = 0.10;
+const SCALE_OUT_SHADE_ALPHA: f32 = 0.16;
+const GHOST_NOTE_ALPHA: f32 = 0.40;
+const PITCH_BEND_DISPLAY_SEMITONES: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoteLook {
@@ -204,6 +222,656 @@ pub struct NotesLayout {
     pub hbar: Rect,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyFoldMode {
+    #[default]
+    None,
+    Used,
+    Scale,
+}
+
+impl KeyFoldMode {
+    pub const ALL: [Self; 3] = [Self::None, Self::Used, Self::Scale];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "All Keys",
+            Self::Used => "Fold Used",
+            Self::Scale => "Fold Scale",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "All",
+            Self::Used => "Used",
+            Self::Scale => "Scale",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::None => Self::Used,
+            Self::Used => Self::Scale,
+            Self::Scale => Self::None,
+        }
+    }
+}
+
+/// Musical scale definition represented by root pitch class (`0..12`, where `0 = C`)
+/// and a 12-bit pitch-class mask relative to `root`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScaleSpec {
+    pub root: u8,
+    pub mask: u16,
+    pub name: &'static str,
+}
+
+impl ScaleSpec {
+    pub const fn new(root: u8, mask: u16, name: &'static str) -> Self {
+        Self {
+            root: root % 12,
+            mask: mask & 0x0FFF,
+            name,
+        }
+    }
+
+    pub const fn major(root: u8) -> Self {
+        Self::new(root, 0b1010_1011_0101, "Major")
+    }
+
+    pub const fn natural_minor(root: u8) -> Self {
+        Self::new(root, 0b0101_1010_1101, "Minor")
+    }
+
+    pub const fn harmonic_minor(root: u8) -> Self {
+        Self::new(root, 0b1001_1010_1101, "Harmonic Minor")
+    }
+
+    pub const fn dorian(root: u8) -> Self {
+        Self::new(root, 0b0110_1010_1101, "Dorian")
+    }
+
+    pub const fn pentatonic_major(root: u8) -> Self {
+        Self::new(root, 0b0010_1001_0101, "Major Pentatonic")
+    }
+
+    pub const fn pentatonic_minor(root: u8) -> Self {
+        Self::new(root, 0b0100_1010_1001, "Minor Pentatonic")
+    }
+
+    pub const fn chromatic(root: u8) -> Self {
+        Self::new(root, 0x0FFF, "Chromatic")
+    }
+
+    pub const fn contains(self, key: u8) -> bool {
+        let degree = ((key % 12) + 12 - (self.root % 12)) % 12;
+        (self.mask & (1_u16 << degree)) != 0
+    }
+
+    pub const fn is_root(self, key: u8) -> bool {
+        (key % 12) == (self.root % 12)
+    }
+}
+
+/// Vertical pitch axis mapper supporting smooth vertical zoom (`6..=32 px`),
+/// `Fold-to-Used`, `Fold-to-Scale`, and scale highlighting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyAxis {
+    row_px: f32,
+    fold: KeyFoldMode,
+    scale: Option<ScaleSpec>,
+    /// Descending MIDI pitch list (`[high, ..., low]`) when folded; empty means direct 128-key mode.
+    folded_rows: Vec<u8>,
+    folded_active: bool,
+}
+
+impl Default for KeyAxis {
+    fn default() -> Self {
+        Self {
+            row_px: KEY_ROW,
+            fold: KeyFoldMode::None,
+            scale: None,
+            folded_rows: Vec::new(),
+            folded_active: false,
+        }
+    }
+}
+
+pub fn clamp_key_row_height(height: f32) -> f32 {
+    if height.is_finite() {
+        height.clamp(KEY_ROW_MIN, KEY_ROW_MAX)
+    } else {
+        KEY_ROW
+    }
+}
+
+impl KeyAxis {
+    pub fn build(
+        row_px: f32,
+        fold: KeyFoldMode,
+        scale: Option<ScaleSpec>,
+        used_keys: impl IntoIterator<Item = u8>,
+    ) -> Self {
+        let row_px = clamp_key_row_height(row_px);
+        match fold {
+            KeyFoldMode::None => Self {
+                row_px,
+                fold,
+                scale,
+                folded_rows: Vec::new(),
+                folded_active: false,
+            },
+            KeyFoldMode::Scale => {
+                if let Some(spec) = scale {
+                    let folded_rows: Vec<u8> = (0..=127_u8)
+                        .rev()
+                        .filter(|&key| spec.contains(key))
+                        .collect();
+                    Self {
+                        row_px,
+                        fold,
+                        scale,
+                        folded_rows,
+                        folded_active: true,
+                    }
+                } else {
+                    Self {
+                        row_px,
+                        fold,
+                        scale,
+                        folded_rows: Vec::new(),
+                        folded_active: false,
+                    }
+                }
+            }
+            KeyFoldMode::Used => {
+                let unique: BTreeSet<u8> = used_keys.into_iter().map(|k| k.min(127)).collect();
+                let folded_rows: Vec<u8> = unique.into_iter().rev().collect();
+                Self {
+                    row_px,
+                    fold,
+                    scale,
+                    folded_rows,
+                    folded_active: true,
+                }
+            }
+        }
+    }
+
+    pub fn row_px(&self) -> f32 {
+        self.row_px
+    }
+
+    #[allow(dead_code)]
+    pub fn fold(&self) -> KeyFoldMode {
+        self.fold
+    }
+
+    pub fn scale(&self) -> Option<ScaleSpec> {
+        self.scale
+    }
+
+    pub fn is_folded(&self) -> bool {
+        self.folded_active
+    }
+
+    pub fn row_count(&self) -> usize {
+        if self.folded_active {
+            self.folded_rows.len()
+        } else {
+            KEY_COUNT as usize
+        }
+    }
+
+    pub fn total_height(&self) -> f32 {
+        self.row_count() as f32 * self.row_px
+    }
+
+    pub fn key_of_row(&self, row: usize) -> Option<u8> {
+        if self.folded_active {
+            self.folded_rows.get(row).copied()
+        } else if row < KEY_COUNT as usize {
+            Some((127 - row) as u8)
+        } else {
+            None
+        }
+    }
+
+    pub fn row_of_key(&self, key: u8) -> Option<usize> {
+        let clamped = key.min(127);
+        if self.folded_active {
+            // `folded_rows` is strictly descending.
+            self.folded_rows
+                .binary_search_by(|probe| clamped.cmp(probe))
+                .ok()
+        } else {
+            Some(usize::from(127 - clamped))
+        }
+    }
+
+    pub fn row_top(&self, grid_y: f32, scroll: f32, row: usize) -> f32 {
+        grid_y + row as f32 * self.row_px - scroll
+    }
+
+    pub fn key_top(&self, grid_y: f32, scroll: f32, key: u8) -> Option<f32> {
+        let row = self.row_of_key(key)?;
+        Some(self.row_top(grid_y, scroll, row))
+    }
+
+    pub fn row_at_y(&self, grid_y: f32, scroll: f32, y: f32) -> i32 {
+        let row = ((f64::from(y) - f64::from(grid_y) + f64::from(scroll)) / f64::from(self.row_px))
+            .floor();
+        sane(row).clamp(i32::MIN as f64 / 2.0, i32::MAX as f64 / 2.0) as i32
+    }
+
+    pub fn key_at_y(&self, grid_y: f32, scroll: f32, y: f32) -> i32 {
+        if !self.folded_active {
+            let row = ((f64::from(y) - f64::from(grid_y) + f64::from(scroll))
+                / f64::from(self.row_px))
+            .floor();
+            return (127.0 - sane(row)) as i32;
+        }
+        if self.folded_rows.is_empty() {
+            return 60;
+        }
+        let max_idx = (self.folded_rows.len() - 1) as i32;
+        let idx = self.row_at_y(grid_y, scroll, y).clamp(0, max_idx) as usize;
+        i32::from(self.folded_rows[idx])
+    }
+
+    pub fn visible_rows(&self, grid: Rect, scroll: f32) -> std::ops::Range<usize> {
+        let count = self.row_count();
+        if count == 0 || grid.height <= 0.0 {
+            return 0..0;
+        }
+        let first = self.row_at_y(grid.y, scroll, grid.y).clamp(0, count as i32) as usize;
+        let last_inclusive = self
+            .row_at_y(grid.y, scroll, grid.bottom())
+            .clamp(0, (count - 1) as i32) as usize;
+        if first > last_inclusive {
+            0..0
+        } else {
+            first..(last_inclusive + 1)
+        }
+    }
+}
+
+/// Computes the visible `[start, end]` tick window for a viewport with small pixel padding
+/// so thin notes right on the viewport boundary are never prematurely culled.
+pub fn visible_tick_window(viewport: Viewport, width_px: f32) -> (i64, i64) {
+    let width = if width_px.is_finite() && width_px > 0.0 {
+        f64::from(width_px)
+    } else {
+        0.0
+    };
+    let left_raw = viewport.px_to_tick(0.0);
+    let right_raw = viewport.px_to_tick(width);
+    let scale = if viewport.scale.is_finite() && viewport.scale > 0.0 {
+        viewport.scale
+    } else {
+        1.0
+    };
+    let pad = (4.0 / scale).clamp(0.0, MAX_TICK as f64);
+    let lo = (left_raw - pad).floor().clamp(0.0, MAX_TICK as f64) as i64;
+    let hi = (right_raw + pad).ceil().clamp(0.0, MAX_TICK as f64) as i64;
+    (lo.min(hi), lo.max(hi))
+}
+
+/// True when a note span `[start, end]` intersects `[visible_start, visible_end]`.
+pub fn note_in_tick_window(start: i64, end: i64, visible_start: i64, visible_end: i64) -> bool {
+    let effective_end = end.max(start);
+    effective_end >= visible_start && start <= visible_end
+}
+
+/// O(log N) binary-search range culling over notes sorted ascending by `start`.
+///
+/// `max_duration` is an upper bound on `note.end - note.start` within `notes`; every note that
+/// can possibly intersect `[visible_start, visible_end]` is guaranteed to lie inside the
+/// returned slice range.
+pub fn cull_sorted_notes(
+    notes: &[NoteLook],
+    visible_start: i64,
+    visible_end: i64,
+    max_duration: i64,
+) -> std::ops::Range<usize> {
+    if notes.is_empty() || visible_start > visible_end {
+        return 0..0;
+    }
+    let hi = notes.partition_point(|note| note.start <= visible_end);
+    let earliest_start = visible_start.saturating_sub(max_duration.max(0));
+    let lo = notes[..hi].partition_point(|note| note.start < earliest_start);
+    lo..hi
+}
+
+/// Per-note MPE / Expression lane kinds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExprLaneKind {
+    #[default]
+    Velocity,
+    ReleaseVelocity,
+    PitchBend,
+    Timbre,
+    Pressure,
+    Gain,
+    Pan,
+    Chance,
+}
+
+impl ExprLaneKind {
+    pub const ALL: [Self; 8] = [
+        Self::Velocity,
+        Self::ReleaseVelocity,
+        Self::PitchBend,
+        Self::Timbre,
+        Self::Pressure,
+        Self::Gain,
+        Self::Pan,
+        Self::Chance,
+    ];
+
+    pub const fn bit(self) -> u8 {
+        1_u8 << (self as u8)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Velocity => "Velocity",
+            Self::ReleaseVelocity => "Release Velocity",
+            Self::PitchBend => "Pitch Bend",
+            Self::Timbre => "Timbre",
+            Self::Pressure => "Pressure",
+            Self::Gain => "Gain",
+            Self::Pan => "Pan",
+            Self::Chance => "Chance",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Velocity => "Vel.",
+            Self::ReleaseVelocity => "Rel.",
+            Self::PitchBend => "Pitch",
+            Self::Timbre => "Timb.",
+            Self::Pressure => "Pres.",
+            Self::Gain => "Gain",
+            Self::Pan => "Pan",
+            Self::Chance => "Chnc.",
+        }
+    }
+
+    pub const fn is_bipolar(self) -> bool {
+        matches!(self, Self::PitchBend | Self::Gain | Self::Pan)
+    }
+
+    pub const fn is_continuous_curve(self) -> bool {
+        matches!(self, Self::PitchBend | Self::Timbre | Self::Pressure)
+    }
+
+    pub const fn default_normalized(self) -> f32 {
+        match self {
+            Self::Velocity => 100.0 / 127.0,
+            Self::ReleaseVelocity => 64.0 / 127.0,
+            Self::PitchBend | Self::Gain | Self::Pan => 0.0,
+            Self::Timbre | Self::Pressure => 0.0,
+            Self::Chance => 1.0,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Velocity => Self::ReleaseVelocity,
+            Self::ReleaseVelocity => Self::PitchBend,
+            Self::PitchBend => Self::Timbre,
+            Self::Timbre => Self::Pressure,
+            Self::Pressure => Self::Gain,
+            Self::Gain => Self::Pan,
+            Self::Pan => Self::Chance,
+            Self::Chance => Self::Velocity,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExprLaneAvailability {
+    Available,
+    Unavailable(&'static str),
+}
+
+impl ExprLaneAvailability {
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ExprSegShape {
+    Hold,
+    #[default]
+    Linear,
+    Curve {
+        tension: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExprPoint {
+    pub offset_ticks: i64,
+    pub value: f32,
+    pub shape: ExprSegShape,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteExprData {
+    pub note_id: u64,
+    pub release_velocity: Option<u8>,
+    pub pitch_bend: Vec<ExprPoint>,
+    pub timbre: Vec<ExprPoint>,
+    pub pressure: Vec<ExprPoint>,
+    pub gain: Option<f32>,
+    pub pan: Option<f32>,
+    pub chance: Option<f32>,
+}
+
+impl NoteExprData {
+    pub fn has_lane(&self, kind: ExprLaneKind) -> bool {
+        match kind {
+            ExprLaneKind::Velocity => true,
+            ExprLaneKind::ReleaseVelocity => self.release_velocity.is_some(),
+            ExprLaneKind::PitchBend => !self.pitch_bend.is_empty(),
+            ExprLaneKind::Timbre => !self.timbre.is_empty(),
+            ExprLaneKind::Pressure => !self.pressure.is_empty(),
+            ExprLaneKind::Gain => self.gain.is_some(),
+            ExprLaneKind::Pan => self.pan.is_some(),
+            ExprLaneKind::Chance => self.chance.is_some(),
+        }
+    }
+
+    pub fn curve_points(&self, kind: ExprLaneKind) -> &[ExprPoint] {
+        match kind {
+            ExprLaneKind::PitchBend => &self.pitch_bend,
+            ExprLaneKind::Timbre => &self.timbre,
+            ExprLaneKind::Pressure => &self.pressure,
+            _ => &[],
+        }
+    }
+}
+
+/// Evaluates whether a given MPE / per-note expression lane is backed by core data or
+/// should display a graceful-degradation status badge.
+pub fn expr_lane_availability(
+    kind: ExprLaneKind,
+    exprs: &[NoteExprData],
+    supported_mask: u8,
+) -> ExprLaneAvailability {
+    if kind == ExprLaneKind::Velocity
+        || (supported_mask & kind.bit()) != 0
+        || exprs.iter().any(|entry| entry.has_lane(kind))
+    {
+        return ExprLaneAvailability::Available;
+    }
+    ExprLaneAvailability::Unavailable(match kind {
+        ExprLaneKind::Velocity => "",
+        ExprLaneKind::ReleaseVelocity => "Release Velocity unavailable (core MPE data absent)",
+        ExprLaneKind::PitchBend => "Per-note Pitch Bend unavailable (core MPE data absent)",
+        ExprLaneKind::Timbre => "Per-note Timbre unavailable (core MPE data absent)",
+        ExprLaneKind::Pressure => "Per-note Pressure unavailable (core MPE data absent)",
+        ExprLaneKind::Gain => "Per-note Gain unavailable (core MPE data absent)",
+        ExprLaneKind::Pan => "Per-note Pan unavailable (core MPE data absent)",
+        ExprLaneKind::Chance => "Per-note Chance unavailable (core MPE data absent)",
+    })
+}
+
+/// Ramer-Douglas-Peucker simplification for freehand MPE expression curves.
+#[allow(dead_code)]
+pub fn simplify_expr_points(
+    points: &[ExprPoint],
+    epsilon_ticks: f64,
+    epsilon_value: f32,
+) -> Vec<ExprPoint> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let eps_t = if epsilon_ticks.is_finite() && epsilon_ticks > 0.0 {
+        epsilon_ticks
+    } else {
+        1.0
+    };
+    let eps_v = if epsilon_value.is_finite() && epsilon_value > 0.0 {
+        f64::from(epsilon_value)
+    } else {
+        0.01
+    };
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    rdp_mark(points, 0, points.len() - 1, eps_t, eps_v, &mut keep);
+    points
+        .iter()
+        .zip(keep)
+        .filter_map(|(pt, kept)| kept.then_some(*pt))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn rdp_mark(
+    points: &[ExprPoint],
+    first: usize,
+    last: usize,
+    eps_t: f64,
+    eps_v: f64,
+    keep: &mut [bool],
+) {
+    if last <= first + 1 {
+        return;
+    }
+    let a = points[first];
+    let b = points[last];
+    let ax = a.offset_ticks as f64 / eps_t;
+    let ay = f64::from(a.value) / eps_v;
+    let bx = b.offset_ticks as f64 / eps_t;
+    let by = f64::from(b.value) / eps_v;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+
+    let mut best_index = None;
+    let mut best_dist = 1.0_f64; // normalized threshold = 1.0
+    for (idx, pt) in points.iter().enumerate().take(last).skip(first + 1) {
+        let px = pt.offset_ticks as f64 / eps_t;
+        let py = f64::from(pt.value) / eps_v;
+        let dist = if len_sq <= 1.0e-12 {
+            (px - ax).hypot(py - ay)
+        } else {
+            let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
+            let proj_x = ax + t * dx;
+            let proj_y = ay + t * dy;
+            (px - proj_x).hypot(py - proj_y)
+        };
+        if dist > best_dist {
+            best_dist = dist;
+            best_index = Some(idx);
+        }
+    }
+    if let Some(split) = best_index {
+        keep[split] = true;
+        rdp_mark(points, first, split, eps_t, eps_v, keep);
+        rdp_mark(points, split, last, eps_t, eps_v, keep);
+    }
+}
+
+/// Multi-clip layer descriptor displayed in the Piano Roll Layer Pill Bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteLayer {
+    pub clip_id: u64,
+    pub track_name: String,
+    pub clip_name: String,
+    pub color: Color,
+    pub active: bool,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+/// A ghost note from another visible clip/track layer, tinted in its own track color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GhostNoteLook {
+    pub clip_id: u64,
+    pub id: u64,
+    pub start: i64,
+    pub end: i64,
+    pub key: u8,
+    pub velocity: u8,
+    pub color: Color,
+}
+
+/// Commercial multi-track layered Piano Roll + MPE view model (additive companion to `NotesView`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PianoRollView<'a> {
+    pub base: NotesView<'a>,
+    /// True when `base.notes` is sorted ascending by `start`, enabling O(log N) binary culling.
+    pub notes_sorted: bool,
+    /// Upper bound on active note duration in ticks when `notes_sorted` is true.
+    pub max_note_duration: i64,
+    pub layers: &'a [NoteLayer],
+    pub ghost_notes: &'a [GhostNoteLook],
+    pub follow_selection: bool,
+    pub expressions: &'a [NoteExprData],
+    /// Bitmask of `ExprLaneKind::bit()` lanes backed by the core engine.
+    pub supported_expr_lanes: u8,
+    pub scale: Option<ScaleSpec>,
+    pub fold: KeyFoldMode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PianoRollAction {
+    Note(NoteAction),
+    SetFold(KeyFoldMode),
+    SetKeyRowHeight(f32),
+    SelectExprLane(ExprLaneKind),
+    EditExprValue {
+        note: u64,
+        kind: ExprLaneKind,
+        value: f32,
+        phase: ControlPhase,
+    },
+    PromoteLayer(u64),
+    ToggleLayerVisible(u64),
+    ToggleLayerLock(u64),
+    ToggleFollowSelection,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PianoRollOutput {
+    pub actions: Vec<PianoRollAction>,
+    pub layout: NotesLayout,
+    pub notes: Vec<(u64, Rect)>,
+    pub tools_strip: Rect,
+    pub layer_bar: Rect,
+    pub expr_tabs: Rect,
+    pub culled_active_count: usize,
+    pub culled_ghost_count: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grab {
     Body(u64),
@@ -261,6 +929,12 @@ struct Shown {
     visible: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GhostShown {
+    clip_id: u64,
+    visible: Rect,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct DrawClick {
     press: TapPress,
@@ -297,7 +971,7 @@ impl DrawClick {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NotesState {
     pub scroll: Scroll,
     horizontal: Scroll,
@@ -309,6 +983,87 @@ pub struct NotesState {
     velocity_note: Option<u64>,
     shown: Vec<Shown>,
     stems: Vec<Shown>,
+    ghost_shown: Vec<GhostShown>,
+    key_row_height: f32,
+    fold_mode: KeyFoldMode,
+    scale: Option<ScaleSpec>,
+    active_expr_lane: ExprLaneKind,
+    focused_note: Option<u64>,
+}
+
+impl Default for NotesState {
+    fn default() -> Self {
+        Self {
+            scroll: Scroll::default(),
+            horizontal: Scroll::default(),
+            pad: Pad::default(),
+            lane: Pad::default(),
+            drag: None,
+            draw_click: None,
+            erase_pending: None,
+            velocity_note: None,
+            shown: Vec::new(),
+            stems: Vec::new(),
+            ghost_shown: Vec::new(),
+            key_row_height: KEY_ROW,
+            fold_mode: KeyFoldMode::None,
+            scale: None,
+            active_expr_lane: ExprLaneKind::Velocity,
+            focused_note: None,
+        }
+    }
+}
+
+impl NotesState {
+    pub fn key_row_height(&self) -> f32 {
+        clamp_key_row_height(self.key_row_height)
+    }
+
+    pub fn set_key_row_height(&mut self, height: f32) {
+        self.key_row_height = clamp_key_row_height(height);
+    }
+
+    pub fn zoom_keys(&mut self, factor: f32) -> f32 {
+        let factor = if factor.is_finite() && factor > 0.0 {
+            factor
+        } else {
+            1.0
+        };
+        self.key_row_height = clamp_key_row_height(self.key_row_height() * factor);
+        self.key_row_height
+    }
+
+    pub fn fold_mode(&self) -> KeyFoldMode {
+        self.fold_mode
+    }
+
+    pub fn set_fold_mode(&mut self, mode: KeyFoldMode) {
+        self.fold_mode = mode;
+    }
+
+    pub fn scale(&self) -> Option<ScaleSpec> {
+        self.scale
+    }
+
+    pub fn set_scale(&mut self, scale: Option<ScaleSpec>) {
+        self.scale = scale;
+    }
+
+    pub fn active_expr_lane(&self) -> ExprLaneKind {
+        self.active_expr_lane
+    }
+
+    pub fn set_active_expr_lane(&mut self, lane: ExprLaneKind) {
+        self.active_expr_lane = lane;
+    }
+
+    pub fn focused_note(&self) -> Option<u64> {
+        self.focused_note
+    }
+
+    pub fn set_focused_note(&mut self, note: Option<u64>) {
+        self.focused_note = note;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -377,6 +1132,52 @@ fn outline(ui: &mut Ui, rect: Rect, width: f32, color: Color) {
     }
 }
 
+const MAX_DASHES_PER_SIDE: usize = 4096;
+
+fn dashed_outline(ui: &mut Ui, rect: Rect, color: Color) {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !rect.right().is_finite()
+        || !rect.bottom().is_finite()
+        || rect.width <= 1.0
+        || rect.height <= 1.0
+    {
+        return;
+    }
+    let dash = 4.0_f32;
+    let step = 7.0_f32;
+    let right = rect.right();
+    let bottom = rect.bottom();
+    let mut x = rect.x;
+    let mut count = 0_usize;
+    while x < right && count < MAX_DASHES_PER_SIDE {
+        let w = dash.min(right - x);
+        fill(ui, Rect::new(x, rect.y, w, 1.0), color);
+        fill(ui, Rect::new(x, bottom - 1.0, w, 1.0), color);
+        let next = x + step;
+        if next <= x {
+            break;
+        }
+        x = next;
+        count += 1;
+    }
+    let mut y = rect.y;
+    count = 0;
+    while y < bottom && count < MAX_DASHES_PER_SIDE {
+        let h = dash.min(bottom - y);
+        fill(ui, Rect::new(rect.x, y, 1.0, h), color);
+        fill(ui, Rect::new(right - 1.0, y, 1.0, h), color);
+        let next = y + step;
+        if next <= y {
+            break;
+        }
+        y = next;
+        count += 1;
+    }
+}
+
 fn sane(value: f64) -> f64 {
     if value.is_nan() {
         0.0
@@ -389,6 +1190,9 @@ struct Frame<'a> {
     view: &'a NotesView<'a>,
     layout: NotesLayout,
     scroll: f32,
+    axis: KeyAxis,
+    visible_ticks: (i64, i64),
+    active_lane: ExprLaneKind,
 }
 
 impl Frame<'_> {
@@ -396,8 +1200,8 @@ impl Frame<'_> {
         self.layout.grid.x + self.view.viewport.tick_to_px(tick as f64)
     }
 
-    fn row_top(&self, key: u8) -> f32 {
-        self.layout.grid.y + f32::from(127 - key) * KEY_ROW - self.scroll
+    fn row_top(&self, row: usize) -> f32 {
+        self.axis.row_top(self.layout.grid.y, self.scroll, row)
     }
 
     fn tick_at(&self, x: f32) -> f64 {
@@ -407,28 +1211,20 @@ impl Frame<'_> {
     }
 
     fn key_at(&self, y: f32) -> i32 {
-        let row = ((f64::from(y) - f64::from(self.layout.grid.y) + f64::from(self.scroll))
-            / f64::from(KEY_ROW))
-        .floor();
-        (127.0 - sane(row)) as i32
+        self.axis.key_at_y(self.layout.grid.y, self.scroll, y)
     }
 
-    fn visible_keys(&self) -> std::ops::RangeInclusive<u8> {
-        let grid = self.layout.grid;
-        let high = self.key_at(grid.y).clamp(0, 127) as u8;
-        let low = self.key_at(grid.bottom()).clamp(0, 127) as u8;
-        low..=high
-    }
-
-    fn note_rect(&self, start: i64, end: i64, key: u8) -> Rect {
+    fn note_rect(&self, start: i64, end: i64, key: u8) -> Option<Rect> {
+        let top = self.axis.key_top(self.layout.grid.y, self.scroll, key)?;
         let left = self.x(start).round();
         let right = self.x(end).round();
-        Rect::new(
+        let row_px = self.axis.row_px();
+        Some(Rect::new(
             left,
-            self.row_top(key.min(127)) + 1.0,
+            top + 1.0,
             (right - left).max(2.0),
-            KEY_ROW - 2.0,
-        )
+            (row_px - 2.0).max(2.0),
+        ))
     }
 
     fn placement(&self, at: Point, modifiers: Modifiers) -> (NotePlacement, bool) {
@@ -467,6 +1263,17 @@ impl Frame<'_> {
         let fraction = f64::from(lane.bottom() - y) / f64::from(lane.height.max(1.0));
         (sane(fraction) * 127.0).round().clamp(1.0, 127.0) as u8
     }
+
+    fn expr_value_of(&self, y: f32, kind: ExprLaneKind) -> f32 {
+        let lane = inset(self.layout.lane, 0.0, 4.0);
+        let fraction = f64::from(lane.bottom() - y) / f64::from(lane.height.max(1.0));
+        let unit = sane(fraction).clamp(0.0, 1.0) as f32;
+        if kind.is_bipolar() {
+            unit * 2.0 - 1.0
+        } else {
+            unit
+        }
+    }
 }
 
 fn pick(shown: &[Shown], at: Point) -> Option<Grab> {
@@ -493,6 +1300,36 @@ fn pick_stem(stems: &[Shown], at: Point) -> Option<u64> {
         .map(|stem| stem.id)
 }
 
+fn pick_ghost(ghosts: &[GhostShown], at: Point) -> Option<u64> {
+    ghosts
+        .iter()
+        .rev()
+        .find(|ghost| ghost.visible.contains(at))
+        .map(|ghost| ghost.clip_id)
+}
+
+struct DrawExtras<'a> {
+    notes_sorted: bool,
+    max_note_duration: i64,
+    ghost_notes: &'a [GhostNoteLook],
+    expressions: &'a [NoteExprData],
+    supported_expr_lanes: u8,
+    focused_note: Option<u64>,
+}
+
+impl Default for DrawExtras<'_> {
+    fn default() -> Self {
+        Self {
+            notes_sorted: false,
+            max_note_duration: 0,
+            ghost_notes: &[],
+            expressions: &[],
+            supported_expr_lanes: ExprLaneKind::Velocity.bit(),
+            focused_note: None,
+        }
+    }
+}
+
 impl Ui {
     pub fn notes_editor(
         &mut self,
@@ -501,32 +1338,173 @@ impl Ui {
         state: &mut NotesState,
     ) -> NotesOutput {
         let layout = notes_layout(rect);
-        let content_rows = KEY_COUNT as f32 * KEY_ROW;
-        state.scroll.offset = state
-            .scroll
-            .offset
-            .clamp(0.0, (content_rows - layout.grid.height).max(0.0));
+        let axis = KeyAxis::build(
+            state.key_row_height(),
+            state.fold_mode,
+            state.scale,
+            view.notes.iter().map(|note| note.key),
+        );
+        let content_rows = axis.total_height();
+        let clamped_offset = if state.scroll.offset.is_finite() {
+            state
+                .scroll
+                .offset
+                .clamp(0.0, (content_rows - layout.grid.height).max(0.0))
+        } else {
+            0.0
+        };
+        state.scroll.offset = clamped_offset;
         let frame = Frame {
             view,
             layout,
             scroll: state.scroll.offset,
+            axis,
+            visible_ticks: visible_tick_window(view.viewport, layout.grid.width),
+            active_lane: state.active_expr_lane,
         };
         let mut actions = Vec::new();
-        self.notes_backdrop(&frame);
+        self.notes_backdrop(&frame, state);
         let mut shown = Vec::new();
         let mut stems = Vec::new();
-        self.notes_draw(&frame, &mut shown, &mut stems);
+        let mut ghost_shown = Vec::new();
+        let extras = DrawExtras {
+            focused_note: state.focused_note,
+            ..DrawExtras::default()
+        };
+        let _ = self.notes_draw(&frame, &extras, &mut shown, &mut stems, &mut ghost_shown);
         self.notes_navigation(&frame, state, &mut actions);
         self.notes_input(&frame, state, &shown, &mut actions);
         self.notes_overlay(&frame, state, &shown);
         let listed = shown.iter().map(|note| (note.id, note.rect)).collect();
         state.shown = shown;
         state.stems = stems;
+        state.ghost_shown = ghost_shown;
         NotesOutput {
             actions,
             layout,
             notes: listed,
             tools_strip: Rect::new(0.0, 0.0, 0.0, 0.0),
+        }
+    }
+
+    /// Commercial multi-track layered Piano Roll + MPE expression editor.
+    pub fn piano_roll(
+        &mut self,
+        rect: Rect,
+        view: &PianoRollView,
+        state: &mut NotesState,
+    ) -> PianoRollOutput {
+        let mut work = tidy(rect);
+        let mut out_actions = Vec::new();
+
+        state.scale = view.scale;
+        state.fold_mode = view.fold;
+
+        let layer_bar = if !view.layers.is_empty() || view.fold != KeyFoldMode::None {
+            let (bar, rest) = split_top(work, LAYER_BAR_HEIGHT.min(work.height));
+            work = rest;
+            self.draw_layer_bar(bar, view, &mut out_actions);
+            bar
+        } else {
+            Rect::new(work.x, work.y, work.width, 0.0)
+        };
+
+        let (expr_tabs, body_rect) = if work.height >= 120.0 {
+            let (tabs, rest) = split_bottom(work, EXPR_TAB_BAR_HEIGHT);
+            (tabs, rest)
+        } else {
+            (Rect::new(work.x, work.bottom(), work.width, 0.0), work)
+        };
+
+        let layout = notes_layout(body_rect);
+        let axis = KeyAxis::build(
+            state.key_row_height(),
+            view.fold,
+            view.scale,
+            view.base
+                .notes
+                .iter()
+                .map(|n| n.key)
+                .chain(view.ghost_notes.iter().map(|g| g.key)),
+        );
+        let content_rows = axis.total_height();
+        state.scroll.offset = if state.scroll.offset.is_finite() {
+            state
+                .scroll
+                .offset
+                .clamp(0.0, (content_rows - layout.grid.height).max(0.0))
+        } else {
+            0.0
+        };
+        let frame = Frame {
+            view: &view.base,
+            layout,
+            scroll: state.scroll.offset,
+            axis,
+            visible_ticks: visible_tick_window(view.base.viewport, layout.grid.width),
+            active_lane: state.active_expr_lane,
+        };
+
+        let prev_row_px = state.key_row_height();
+        let prev_lane = state.active_expr_lane;
+        let mut base_actions = Vec::new();
+        self.notes_backdrop(&frame, state);
+        let mut shown = Vec::new();
+        let mut stems = Vec::new();
+        let mut ghost_shown = Vec::new();
+        let extras = DrawExtras {
+            notes_sorted: view.notes_sorted,
+            max_note_duration: view.max_note_duration,
+            ghost_notes: view.ghost_notes,
+            expressions: view.expressions,
+            supported_expr_lanes: view.supported_expr_lanes | ExprLaneKind::Velocity.bit(),
+            focused_note: state.focused_note,
+        };
+        let (culled_active_count, culled_ghost_count) =
+            self.notes_draw(&frame, &extras, &mut shown, &mut stems, &mut ghost_shown);
+        self.notes_navigation(&frame, state, &mut base_actions);
+        self.notes_input_with_expr(
+            &frame,
+            state,
+            &shown,
+            &extras,
+            &mut base_actions,
+            &mut out_actions,
+        );
+        self.notes_overlay(&frame, state, &shown);
+
+        if expr_tabs.height > 0.0 {
+            self.draw_expr_tabs(expr_tabs, state, &extras);
+        }
+
+        if (state.key_row_height() - prev_row_px).abs() > 1.0e-4 {
+            out_actions.push(PianoRollAction::SetKeyRowHeight(state.key_row_height()));
+        }
+        if state.active_expr_lane != prev_lane {
+            out_actions.push(PianoRollAction::SelectExprLane(state.active_expr_lane));
+        }
+
+        for act in &base_actions {
+            if let NoteAction::Tap { note, .. } = act {
+                state.focused_note = *note;
+            }
+        }
+        out_actions.extend(base_actions.into_iter().map(PianoRollAction::Note));
+
+        let listed = shown.iter().map(|note| (note.id, note.rect)).collect();
+        state.shown = shown;
+        state.stems = stems;
+        state.ghost_shown = ghost_shown;
+
+        PianoRollOutput {
+            actions: out_actions,
+            layout,
+            notes: listed,
+            tools_strip: Rect::new(0.0, 0.0, 0.0, 0.0),
+            layer_bar,
+            expr_tabs,
+            culled_active_count,
+            culled_ghost_count,
         }
     }
 
@@ -542,80 +1520,420 @@ impl Ui {
             || (self.notes_dock_drawn() && self.dock_header_has_capture())
     }
 
-    fn notes_backdrop(&mut self, f: &Frame) {
+    fn draw_layer_bar(
+        &mut self,
+        bar: Rect,
+        view: &PianoRollView,
+        actions: &mut Vec<PianoRollAction>,
+    ) {
+        let p = self.theme().palette;
+        fill(self, bar, p.surface_panel);
+        fill(
+            self,
+            Rect::new(bar.x, bar.bottom() - 1.0, bar.width, 1.0),
+            p.border_subtle,
+        );
+        self.push_clip(bar);
+        let mut cursor_x = bar.x + SPACE_2;
+
+        let fold_w = 64.0_f32.min((bar.right() - cursor_x).max(0.0));
+        if fold_w >= 36.0 {
+            let fold_rect = Rect::new(cursor_x, bar.y + 3.0, fold_w, (bar.height - 6.0).max(0.0));
+            let hit = self.interact(FOLD_BUTTON, fold_rect);
+            let bg = if view.fold != KeyFoldMode::None {
+                p.surface_active
+            } else if hit.hovered {
+                p.surface_hover
+            } else {
+                p.surface_raised
+            };
+            self.scene().push(Command::Rect {
+                rect: fold_rect,
+                radius: RADIUS_MARK,
+                color: bg,
+            });
+            outline(self, fold_rect, 1.0, p.border_subtle);
+            self.label(
+                inset(fold_rect, 4.0, 0.0),
+                view.fold.short_label(),
+                TEXT_10,
+                p.text_primary,
+                Align::Center,
+            );
+            if hit.clicked {
+                actions.push(PianoRollAction::SetFold(view.fold.next()));
+            }
+            cursor_x += fold_w + SPACE_1;
+        }
+
+        if let Some(scale) = view.scale {
+            let root_name = key_name(scale.root + 60);
+            let root_short = root_name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+            let text = format!("{root_short} {}", scale.name);
+            let w = (self.text().layout(&text, TEXT_10, None).width() + 12.0).min(110.0);
+            if cursor_x + w <= bar.right() {
+                let chip = Rect::new(cursor_x, bar.y + 3.0, w, (bar.height - 6.0).max(0.0));
+                self.scene().push(Command::Rect {
+                    rect: chip,
+                    radius: RADIUS_MARK,
+                    color: p.accent_selection.with_alpha(0.14),
+                });
+                self.label(
+                    inset(chip, 4.0, 0.0),
+                    &text,
+                    TEXT_10,
+                    p.text_primary,
+                    Align::Center,
+                );
+                cursor_x += w + SPACE_1;
+            }
+        }
+
+        for (idx, layer) in view.layers.iter().enumerate() {
+            let title = if layer.active {
+                format!("{} [Active]", layer.clip_name)
+            } else {
+                layer.clip_name.clone()
+            };
+            let text_w = self.text().layout(&title, TEXT_10, None).width();
+            let pill_w = (text_w + 48.0).clamp(72.0, 180.0);
+            if cursor_x + pill_w > bar.right() - 62.0 {
+                break;
+            }
+            let pill = Rect::new(cursor_x, bar.y + 3.0, pill_w, (bar.height - 6.0).max(0.0));
+            let bg = if layer.active {
+                layer.color.with_alpha(0.22)
+            } else {
+                p.surface_raised
+            };
+            self.scene().push(Command::Rect {
+                rect: pill,
+                radius: RADIUS_CONTROL,
+                color: bg,
+            });
+            outline(
+                self,
+                pill,
+                1.0,
+                if layer.active {
+                    layer.color
+                } else {
+                    p.border_subtle
+                },
+            );
+            fill(
+                self,
+                Rect::new(
+                    pill.x + 3.0,
+                    pill.y + 3.0,
+                    4.0,
+                    (pill.height - 6.0).max(1.0),
+                ),
+                layer.color,
+            );
+            let lock_rect = Rect::new(pill.right() - 16.0, pill.y, 16.0, pill.height);
+            let eye_rect = Rect::new(lock_rect.x - 16.0, pill.y, 16.0, pill.height);
+            let body_rect = Rect::new(
+                pill.x + 8.0,
+                pill.y,
+                (eye_rect.x - (pill.x + 8.0)).max(0.0),
+                pill.height,
+            );
+            let body_hit = self.interact(ROOT.child(LAYER_PILL_BASE + idx as u64), body_rect);
+            let eye_hit = self.interact(ROOT.child(LAYER_EYE_BASE + idx as u64), eye_rect);
+            let lock_hit = self.interact(ROOT.child(LAYER_LOCK_BASE + idx as u64), lock_rect);
+
+            self.label(
+                body_rect,
+                &title,
+                TEXT_10,
+                if layer.visible {
+                    p.text_primary
+                } else {
+                    p.text_disabled
+                },
+                Align::Start,
+            );
+            self.label(
+                eye_rect,
+                if layer.visible { "V" } else { "-" },
+                TEXT_10,
+                if layer.visible {
+                    p.text_secondary
+                } else {
+                    p.text_disabled
+                },
+                Align::Center,
+            );
+            self.label(
+                lock_rect,
+                if layer.locked { "L" } else { "." },
+                TEXT_10,
+                if layer.locked {
+                    p.state_warn
+                } else {
+                    p.text_muted
+                },
+                Align::Center,
+            );
+
+            if body_hit.clicked && !layer.active {
+                actions.push(PianoRollAction::PromoteLayer(layer.clip_id));
+            }
+            if eye_hit.clicked {
+                actions.push(PianoRollAction::ToggleLayerVisible(layer.clip_id));
+            }
+            if lock_hit.clicked {
+                actions.push(PianoRollAction::ToggleLayerLock(layer.clip_id));
+            }
+            cursor_x += pill_w + SPACE_1;
+        }
+
+        let follow_w = 56.0_f32;
+        if bar.width >= follow_w + SPACE_2 {
+            let follow_rect = Rect::new(
+                bar.right() - follow_w - SPACE_1,
+                bar.y + 3.0,
+                follow_w,
+                (bar.height - 6.0).max(0.0),
+            );
+            let hit = self.interact(FOLLOW_BUTTON, follow_rect);
+            self.scene().push(Command::Rect {
+                rect: follow_rect,
+                radius: RADIUS_MARK,
+                color: if view.follow_selection {
+                    p.surface_active
+                } else {
+                    p.surface_raised
+                },
+            });
+            outline(self, follow_rect, 1.0, p.border_subtle);
+            self.label(
+                follow_rect,
+                if view.follow_selection {
+                    "Follow"
+                } else {
+                    "Pinned"
+                },
+                TEXT_10,
+                p.text_primary,
+                Align::Center,
+            );
+            if hit.clicked {
+                actions.push(PianoRollAction::ToggleFollowSelection);
+            }
+        }
+
+        self.pop_clip();
+    }
+
+    fn draw_expr_tabs(&mut self, bar: Rect, state: &mut NotesState, extras: &DrawExtras) {
+        let p = self.theme().palette;
+        fill(self, bar, p.surface_panel);
+        fill(
+            self,
+            Rect::new(bar.x, bar.y, bar.width, 1.0),
+            p.border_subtle,
+        );
+        self.push_clip(bar);
+        let mut x = bar.x + SPACE_1;
+        for (idx, kind) in ExprLaneKind::ALL.into_iter().enumerate() {
+            let avail =
+                expr_lane_availability(kind, extras.expressions, extras.supported_expr_lanes);
+            let label = kind.short_label();
+            let w = (self.text().layout(label, TEXT_10, None).width() + 14.0).max(40.0);
+            if x + w > bar.right() {
+                break;
+            }
+            let tab = Rect::new(x, bar.y + 2.0, w, (bar.height - 4.0).max(0.0));
+            let hit = self.interact(ROOT.child(LANE_TAB_BASE + idx as u64), tab);
+            let selected = state.active_expr_lane == kind;
+            let bg = if selected {
+                p.surface_active
+            } else if hit.hovered {
+                p.surface_hover
+            } else {
+                p.surface_panel
+            };
+            self.scene().push(Command::Rect {
+                rect: tab,
+                radius: RADIUS_MARK,
+                color: bg,
+            });
+            if selected {
+                fill(
+                    self,
+                    Rect::new(
+                        tab.x + 3.0,
+                        tab.bottom() - 2.0,
+                        (tab.width - 6.0).max(0.0),
+                        2.0,
+                    ),
+                    p.accent_selection,
+                );
+            }
+            let ink = if selected {
+                p.text_primary
+            } else if avail.is_available() {
+                p.text_secondary
+            } else {
+                p.text_disabled
+            };
+            self.label(tab, label, TEXT_10, ink, Align::Center);
+            if hit.clicked && state.active_expr_lane != kind {
+                state.active_expr_lane = kind;
+            }
+            x += w + 2.0;
+        }
+        self.pop_clip();
+    }
+
+    fn notes_backdrop(&mut self, f: &Frame, state: &mut NotesState) {
         let l = f.layout;
-        fill(self, l.grid, SURFACE_RAISED);
-        fill(self, l.ruler, RULER_BACKGROUND);
-        fill(self, l.corner, RULER_BACKGROUND);
-        fill(self, l.keys, SURFACE_PANEL);
-        fill(self, l.label, SURFACE_PANEL);
-        fill(self, l.lane, SHELL_INSET);
-        fill(self, l.vbar, SHELL_BASE);
-        fill(self, l.hbar, SHELL_BASE);
+        let p = self.theme().palette;
+        let row_px = f.axis.row_px();
+        fill(self, l.grid, p.surface_raised);
+        fill(self, l.ruler, p.ruler_background);
+        fill(self, l.corner, p.ruler_background);
+        fill(self, l.keys, p.surface_panel);
+        fill(self, l.label, p.surface_panel);
+        fill(self, l.lane, p.shell_inset);
+        fill(self, l.vbar, p.shell_base);
+        fill(self, l.hbar, p.shell_base);
         fill(
             self,
             Rect::new(l.ruler.x, l.ruler.bottom() - 1.0, l.grid.width, 1.0),
-            BORDER_SUBTLE,
+            p.border_subtle,
         );
         fill(
             self,
             Rect::new(l.keys.right() - 1.0, l.keys.y, 1.0, l.keys.height),
-            BORDER_SUBTLE,
+            p.border_subtle,
         );
+
+        let lane_hit = self.interact(LANE_CYCLE, l.label);
+        if lane_hit.hovered {
+            fill(self, inset(l.label, 2.0, 2.0), p.surface_hover);
+        }
+        if lane_hit.clicked {
+            state.active_expr_lane = state.active_expr_lane.next();
+        }
         self.label(
             inset(l.label, 8.0, 0.0),
-            "Vel.",
+            state.active_expr_lane.short_label(),
             TEXT_11,
-            TEXT_MUTED,
+            p.text_muted,
             Align::Start,
         );
+
+        let visible_rows = f.axis.visible_rows(l.grid, f.scroll);
+        let scale = f.axis.scale();
+
         self.push_clip(l.keys);
-        for key in f.visible_keys() {
-            let row = Rect::new(l.keys.x, f.row_top(key), l.keys.width - 1.0, KEY_ROW);
+        for row_idx in visible_rows.clone() {
+            let Some(key) = f.axis.key_of_row(row_idx) else {
+                continue;
+            };
+            let row = Rect::new(l.keys.x, f.row_top(row_idx), l.keys.width - 1.0, row_px);
+            if let Some(spec) = scale {
+                if spec.is_root(key) {
+                    fill(
+                        self,
+                        row,
+                        p.accent_selection.with_alpha(SCALE_ROOT_TINT_ALPHA),
+                    );
+                } else if spec.contains(key) {
+                    fill(
+                        self,
+                        row,
+                        p.accent_selection.with_alpha(SCALE_IN_TINT_ALPHA),
+                    );
+                } else {
+                    fill(self, row, p.shadow.with_alpha(SCALE_OUT_SHADE_ALPHA));
+                }
+            }
             if is_black(key) {
                 let short = Rect::new(
                     row.x,
                     row.y + 1.0,
                     (row.width * 0.62).round(),
-                    KEY_ROW - 2.0,
+                    (row_px - 2.0).max(1.0),
                 );
-                fill(self, short, TEXT_PRIMARY.mix(SURFACE_PANEL, 0.12));
+                fill(self, short, p.text_primary.mix(p.surface_panel, 0.12));
             }
             fill(
                 self,
                 Rect::new(row.x, row.bottom() - 1.0, row.width, 1.0),
-                BORDER_SUBTLE,
+                p.border_subtle,
             );
-            if key % 12 == 0 {
+            let show_label = if f.axis.is_folded() {
+                row_px >= 10.0
+            } else {
+                key % 12 == 0 || (row_px >= 20.0 && scale.is_some_and(|s| s.is_root(key)))
+            };
+            if show_label {
+                let text_rect = if f.axis.is_folded() && !is_black(key) {
+                    Rect::new(row.x + 6.0, row.y, row.width - 8.0, row_px)
+                } else {
+                    Rect::new(row.x + row.width * 0.64, row.y, row.width * 0.36, row_px)
+                };
                 self.label(
-                    Rect::new(row.x + row.width * 0.64, row.y, row.width * 0.36, KEY_ROW),
+                    text_rect,
                     &key_name(key),
                     TEXT_10,
-                    TEXT_SECONDARY,
+                    p.text_secondary,
                     Align::Start,
                 );
             }
         }
         self.pop_clip();
+
         self.push_clip(l.grid);
-        for key in f.visible_keys() {
-            let row = Rect::new(l.grid.x, f.row_top(key), l.grid.width, KEY_ROW);
-            if is_black(key) {
-                fill(self, row, SHELL_BASE.with_alpha(0.55));
+        for row_idx in visible_rows {
+            let Some(key) = f.axis.key_of_row(row_idx) else {
+                continue;
+            };
+            let row = Rect::new(l.grid.x, f.row_top(row_idx), l.grid.width, row_px);
+            if let Some(spec) = scale {
+                if spec.is_root(key) {
+                    fill(
+                        self,
+                        row,
+                        p.accent_selection.with_alpha(SCALE_ROOT_TINT_ALPHA),
+                    );
+                } else if spec.contains(key) {
+                    fill(
+                        self,
+                        row,
+                        p.accent_selection.with_alpha(SCALE_IN_TINT_ALPHA),
+                    );
+                } else {
+                    fill(self, row, p.shadow.with_alpha(SCALE_OUT_SHADE_ALPHA));
+                }
+            } else if is_black(key) {
+                fill(self, row, p.shell_base.with_alpha(0.55));
             }
             let line = if key % 12 == 0 {
-                GRID_BAR_LINE
+                p.grid_bar_line
             } else {
-                GRID_LINE
+                p.grid_line
             };
             fill(self, Rect::new(row.x, row.y - 1.0, row.width, 1.0), line);
         }
         self.pop_clip();
     }
 
-    fn notes_draw(&mut self, f: &Frame, shown: &mut Vec<Shown>, stems: &mut Vec<Shown>) {
+    fn notes_draw(
+        &mut self,
+        f: &Frame,
+        extras: &DrawExtras,
+        shown: &mut Vec<Shown>,
+        stems: &mut Vec<Shown>,
+        ghost_shown: &mut Vec<GhostShown>,
+    ) -> (usize, usize) {
         let l = f.layout;
         let view = f.view;
+        let p = self.theme().palette;
         let marks = ruler(view.viewport, f64::from(l.grid.width), view.meters);
         self.push_clip(Rect::new(
             l.ruler.x,
@@ -626,9 +1944,9 @@ impl Ui {
         for mark in &marks {
             let x = f.x(mark.tick).round();
             let (height, color) = match mark.level {
-                RulerLevel::Bar => (l.ruler.height, TEXT_DISABLED),
-                RulerLevel::Beat => ((l.ruler.height / 2.0).floor(), BORDER_STRONG),
-                RulerLevel::Tick => ((l.ruler.height / 3.0).floor(), BORDER_STRONG),
+                RulerLevel::Bar => (l.ruler.height, p.text_disabled),
+                RulerLevel::Beat => ((l.ruler.height / 2.0).floor(), p.border_strong),
+                RulerLevel::Tick => ((l.ruler.height / 3.0).floor(), p.border_strong),
             };
             fill(
                 self,
@@ -640,7 +1958,7 @@ impl Ui {
                     Rect::new(x + 3.0, l.ruler.y + 1.0, 80.0, 14.0),
                     text,
                     TEXT_10,
-                    TEXT_SECONDARY,
+                    p.text_secondary,
                     Align::Start,
                 );
             }
@@ -656,9 +1974,9 @@ impl Ui {
         for mark in &marks {
             let x = f.x(mark.tick).round();
             let color = if mark.level == RulerLevel::Bar {
-                GRID_BAR_LINE
+                p.grid_bar_line
             } else {
-                GRID_LINE
+                p.grid_line
             };
             fill(self, Rect::new(x, span.y, 1.0, span.height), color);
             fill(self, Rect::new(x, l.lane.y, 1.0, l.lane.height), color);
@@ -674,13 +1992,13 @@ impl Ui {
                 fill(
                     self,
                     Rect::new(x, span.y, 1.0, span.height),
-                    GRID_LINE.with_alpha(0.4),
+                    p.grid_line.with_alpha(0.4),
                 );
             }
         }
         let (start, end) = view.clip;
         let (x0, x1) = (f.x(start).round(), f.x(end).round());
-        let shade = SHELL_BASE.with_alpha(0.72);
+        let shade = p.shell_base.with_alpha(0.72);
         fill(
             self,
             Rect::new(
@@ -714,14 +2032,57 @@ impl Ui {
             );
         }
         self.pop_clip();
+
+        let (vis_start, vis_end) = f.visible_ticks;
+        let active_range = if extras.notes_sorted {
+            cull_sorted_notes(view.notes, vis_start, vis_end, extras.max_note_duration)
+        } else {
+            0..view.notes.len()
+        };
+        let active_slice = &view.notes[active_range];
+        let mut culled_active_count = view.notes.len() - active_slice.len();
+        let mut culled_ghost_count = 0_usize;
+
         self.push_clip(l.grid);
-        for note in view.notes {
-            let rect = f.note_rect(note.start, note.end, note.key);
-            let visible = rect.intersect(l.grid);
-            if visible.width <= 0.0 || visible.height <= 0.0 {
+
+        for ghost in extras.ghost_notes {
+            if !note_in_tick_window(ghost.start, ghost.end, vis_start, vis_end) {
+                culled_ghost_count += 1;
                 continue;
             }
-            self.draw_note(view.color, note, rect);
+            let Some(rect) = f.note_rect(ghost.start, ghost.end, ghost.key) else {
+                continue;
+            };
+            let visible = rect.intersect(l.grid);
+            if visible.width <= 0.0 || visible.height <= 0.0 {
+                culled_ghost_count += 1;
+                continue;
+            }
+            self.draw_ghost_layer_note(ghost, visible);
+            ghost_shown.push(GhostShown {
+                clip_id: ghost.clip_id,
+                visible,
+            });
+        }
+
+        for note in active_slice {
+            if !note_in_tick_window(note.start, note.end, vis_start, vis_end) {
+                culled_active_count += 1;
+                continue;
+            }
+            let Some(rect) = f.note_rect(note.start, note.end, note.key) else {
+                continue;
+            };
+            let visible = rect.intersect(l.grid);
+            if visible.width <= 0.0 || visible.height <= 0.0 {
+                culled_active_count += 1;
+                continue;
+            }
+            let expr = extras
+                .expressions
+                .iter()
+                .find(|entry| entry.note_id == note.id);
+            self.draw_note(view.color, note, rect, visible, expr, f);
             if !note.ghost {
                 shown.push(Shown {
                     id: note.id,
@@ -731,38 +2092,9 @@ impl Ui {
             }
         }
         self.pop_clip();
-        self.push_clip(l.lane);
-        let inner = inset(l.lane, 0.0, 4.0);
-        for note in view.notes {
-            let x = f.x(note.start).round();
-            let top = inner.bottom() - f32::from(note.velocity.min(127)) / 127.0 * inner.height;
-            let stem = Rect::new(
-                x,
-                top.round(),
-                STEM_WIDTH,
-                (inner.bottom() - top).round().max(1.0),
-            );
-            let color = match (note.selected, note.ghost) {
-                (_, true) => view.color.with_alpha(0.4),
-                (true, _) => ACCENT_SELECTION,
-                _ => view.color.mix(TEXT_PRIMARY, 0.3),
-            };
-            fill(self, stem, color);
-            if !note.ghost {
-                let reach = Rect::new(
-                    x - STEM_REACH,
-                    inner.y,
-                    STEM_WIDTH + 2.0 * STEM_REACH,
-                    inner.height,
-                );
-                stems.push(Shown {
-                    id: note.id,
-                    rect: stem,
-                    visible: reach.intersect(l.lane),
-                });
-            }
-        }
-        self.pop_clip();
+
+        self.draw_expression_lane(f, extras, active_slice, stems);
+
         if let Some(tick) = view.playhead {
             let x = f.x(tick).round();
             let band = Rect::new(
@@ -775,7 +2107,7 @@ impl Ui {
             fill(
                 self,
                 Rect::new(x, band.y, 2.0, band.height),
-                ACCENT_PLAYHEAD,
+                p.accent_playhead,
             );
             self.pop_clip();
         }
@@ -788,20 +2120,241 @@ impl Ui {
                 width + 20.0,
                 TEXT_11.line_height + 10.0,
             );
-            fill(self, plate, SURFACE_PANEL.with_alpha(0.94));
-            outline(self, plate, 1.0, BORDER_STRONG);
+            fill(self, plate, p.surface_panel.with_alpha(0.94));
+            outline(self, plate, 1.0, p.border_strong);
             self.label(
                 inset(plate, 10.0, 0.0),
                 text,
                 TEXT_11,
-                TEXT_PRIMARY,
+                p.text_primary,
                 Align::Start,
             );
             self.pop_clip();
         }
+        (culled_active_count, culled_ghost_count)
+    }
+
+    fn draw_expression_lane(
+        &mut self,
+        f: &Frame,
+        extras: &DrawExtras,
+        visible_notes: &[NoteLook],
+        stems: &mut Vec<Shown>,
+    ) {
+        let l = f.layout;
+        let view = f.view;
+        let p = self.theme().palette;
+        let (vis_start, vis_end) = f.visible_ticks;
+        let kind = f.active_lane;
+        let availability =
+            expr_lane_availability(kind, extras.expressions, extras.supported_expr_lanes);
+
+        self.push_clip(l.lane);
+        let inner = inset(l.lane, 0.0, 4.0);
+
+        if kind.is_bipolar() && inner.height > 0.0 {
+            let mid_y = inner.center().y.round();
+            fill(
+                self,
+                Rect::new(inner.x, mid_y, inner.width, 1.0),
+                p.border_strong.with_alpha(0.6),
+            );
+        }
+
+        match availability {
+            ExprLaneAvailability::Unavailable(reason) => {
+                // Honest graceful-degradation badge (never faked MPE curves/values).
+                let badge_w = (self.text().layout(reason, TEXT_10, None).width() + 20.0)
+                    .min((l.lane.width - 16.0).max(0.0));
+                let badge_h = 20.0_f32.min((l.lane.height - 4.0).max(0.0));
+                if badge_w > 12.0 && badge_h > 8.0 {
+                    let badge = Rect::new(
+                        (l.lane.center().x - badge_w / 2.0).round(),
+                        (l.lane.center().y - badge_h / 2.0).round(),
+                        badge_w,
+                        badge_h,
+                    );
+                    self.scene().push(Command::Rect {
+                        rect: badge,
+                        radius: RADIUS_CONTROL,
+                        color: p.surface_panel.with_alpha(0.88),
+                    });
+                    outline(self, badge, 1.0, p.border_subtle);
+                    self.label(
+                        inset(badge, 6.0, 0.0),
+                        reason,
+                        TEXT_10,
+                        p.text_muted,
+                        Align::Center,
+                    );
+                }
+            }
+            ExprLaneAvailability::Available => {
+                if kind == ExprLaneKind::Velocity {
+                    for note in visible_notes {
+                        if !note_in_tick_window(note.start, note.end, vis_start, vis_end) {
+                            continue;
+                        }
+                        let x = f.x(note.start).round();
+                        let top = inner.bottom()
+                            - f32::from(note.velocity.min(127)) / 127.0 * inner.height;
+                        let stem = Rect::new(
+                            x,
+                            top.round(),
+                            STEM_WIDTH,
+                            (inner.bottom() - top).round().max(1.0),
+                        );
+                        let color = match (note.selected, note.ghost) {
+                            (_, true) => view.color.with_alpha(0.4),
+                            (true, _) => p.accent_selection,
+                            _ => view.color.mix(p.text_primary, 0.3),
+                        };
+                        fill(self, stem, color);
+                        if !note.ghost {
+                            let reach = Rect::new(
+                                x - STEM_REACH,
+                                inner.y,
+                                STEM_WIDTH + 2.0 * STEM_REACH,
+                                inner.height,
+                            );
+                            stems.push(Shown {
+                                id: note.id,
+                                rect: stem,
+                                visible: reach.intersect(l.lane),
+                            });
+                        }
+                    }
+                } else if kind.is_continuous_curve() {
+                    // Per-note continuous expression curves (PitchBend, Timbre, Pressure).
+                    // Focused note renders at full opacity; non-focused notes ghost at 30%.
+                    for note in visible_notes {
+                        if !note_in_tick_window(note.start, note.end, vis_start, vis_end) {
+                            continue;
+                        }
+                        let Some(data) = extras.expressions.iter().find(|e| e.note_id == note.id)
+                        else {
+                            continue;
+                        };
+                        let pts = data.curve_points(kind);
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        let focused = extras.focused_note.is_none_or(|id| id == note.id);
+                        let alpha = if note.ghost {
+                            0.25
+                        } else if focused {
+                            1.0
+                        } else {
+                            0.30
+                        };
+                        let stroke_color = if note.selected {
+                            p.accent_selection.with_alpha(alpha)
+                        } else {
+                            p.accent_modulation.with_alpha(alpha)
+                        };
+                        let map_pt = |pt: &ExprPoint| {
+                            let x = f.x(note.start.saturating_add(pt.offset_ticks));
+                            let norm = if kind.is_bipolar() {
+                                let clamped = if kind == ExprLaneKind::PitchBend {
+                                    (pt.value / PITCH_BEND_DISPLAY_SEMITONES).clamp(-1.0, 1.0)
+                                } else {
+                                    pt.value.clamp(-1.0, 1.0)
+                                };
+                                (clamped + 1.0) * 0.5
+                            } else {
+                                pt.value.clamp(0.0, 1.0)
+                            };
+                            Point::new(x, inner.bottom() - norm * inner.height)
+                        };
+                        let mapped: Vec<Point> = pts.iter().map(map_pt).collect();
+                        for seg in mapped.windows(2) {
+                            self.scene().push(Command::Line {
+                                from: seg[0],
+                                to: seg[1],
+                                width: if focused { 1.75 } else { 1.0 },
+                                color: stroke_color,
+                            });
+                        }
+                        if focused {
+                            for &pt in &mapped {
+                                self.scene().push(Command::Circle {
+                                    center: pt,
+                                    radius: 3.0,
+                                    color: stroke_color,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    for note in visible_notes {
+                        if !note_in_tick_window(note.start, note.end, vis_start, vis_end) {
+                            continue;
+                        }
+                        let data = extras.expressions.iter().find(|e| e.note_id == note.id);
+                        let raw = match kind {
+                            ExprLaneKind::ReleaseVelocity => data
+                                .and_then(|d| d.release_velocity)
+                                .map_or(kind.default_normalized(), |v| {
+                                    f32::from(v.min(127)) / 127.0
+                                }),
+                            ExprLaneKind::Gain => {
+                                data.and_then(|d| d.gain).unwrap_or(0.0).clamp(-1.0, 1.0)
+                            }
+                            ExprLaneKind::Pan => {
+                                data.and_then(|d| d.pan).unwrap_or(0.0).clamp(-1.0, 1.0)
+                            }
+                            ExprLaneKind::Chance => {
+                                data.and_then(|d| d.chance).unwrap_or(1.0).clamp(0.0, 1.0)
+                            }
+                            _ => kind.default_normalized(),
+                        };
+                        let x = f.x(note.start).round();
+                        let stem = if kind.is_bipolar() {
+                            let mid = inner.center().y;
+                            let target = mid - raw * (inner.height * 0.5);
+                            Rect::new(
+                                x,
+                                target.min(mid).round(),
+                                STEM_WIDTH,
+                                (target - mid).abs().round().max(1.0),
+                            )
+                        } else {
+                            let top = inner.bottom() - raw.clamp(0.0, 1.0) * inner.height;
+                            Rect::new(
+                                x,
+                                top.round(),
+                                STEM_WIDTH,
+                                (inner.bottom() - top).round().max(1.0),
+                            )
+                        };
+                        let color = match (note.selected, note.ghost) {
+                            (_, true) => view.color.with_alpha(0.4),
+                            (true, _) => p.accent_selection,
+                            _ => p.accent_modulation,
+                        };
+                        fill(self, stem, color);
+                        if !note.ghost {
+                            let reach = Rect::new(
+                                x - STEM_REACH,
+                                inner.y,
+                                STEM_WIDTH + 2.0 * STEM_REACH,
+                                inner.height,
+                            );
+                            stems.push(Shown {
+                                id: note.id,
+                                rect: stem,
+                                visible: reach.intersect(l.lane),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.pop_clip();
     }
 
     pub(super) fn notes_tool_hint(&mut self, layout: NotesLayout, tool: NotesTool) {
+        let p = self.theme().palette;
         let grid = layout.grid;
         let text = match tool {
             NotesTool::Draw => {
@@ -839,31 +2392,130 @@ impl Ui {
             height,
         );
         self.push_clip(area);
-        fill(self, plate, SURFACE_PANEL.with_alpha(0.94));
-        outline(self, plate, 1.0, BORDER_STRONG);
+        fill(self, plate, p.surface_panel.with_alpha(0.94));
+        outline(self, plate, 1.0, p.border_strong);
         let origin = Point::new(plate.x + SPACE_2, plate.y + SPACE_1);
         let (scene, system) = self.parts();
-        system.draw(scene, &help, origin, TEXT_PRIMARY);
+        system.draw(scene, &help, origin, p.text_primary);
         if let Some(line) = &snap_help {
             let origin = Point::new(origin.x, origin.y + help.height());
-            system.draw(scene, line, origin, TEXT_SECONDARY);
+            system.draw(scene, line, origin, p.text_secondary);
         }
         self.pop_clip();
     }
 
-    fn draw_note(&mut self, color: Color, note: &NoteLook, rect: Rect) {
+    fn draw_ghost_layer_note(&mut self, ghost: &GhostNoteLook, rect: Rect) {
+        let p = self.theme().palette;
+        let body = ghost.color.mix(p.surface_raised, 0.25);
+        fill(self, rect, body.with_alpha(GHOST_NOTE_ALPHA));
+        dashed_outline(self, rect, ghost.color.with_alpha(0.70));
+    }
+
+    fn draw_note(
+        &mut self,
+        color: Color,
+        note: &NoteLook,
+        rect: Rect,
+        visible: Rect,
+        expr: Option<&NoteExprData>,
+        f: &Frame,
+    ) {
+        let p = self.theme().palette;
         let strength = f32::from(note.velocity.min(127)) / 127.0;
         let body = color
-            .mix(TEXT_PRIMARY, 0.18)
-            .mix(SURFACE_RAISED, 0.5 * (1.0 - strength));
+            .mix(p.text_primary, 0.18)
+            .mix(p.surface_raised, 0.5 * (1.0 - strength));
         let (face, edge) = if note.selected {
-            (ACCENT_SELECTION.mix(HIGHLIGHT, 0.12), TEXT_PRIMARY)
+            (p.accent_selection.mix(p.highlight, 0.12), p.text_primary)
         } else {
-            (body, color.mix(TEXT_PRIMARY, 0.6))
+            (body, color.mix(p.text_primary, 0.6))
         };
-        let alpha = if note.ghost { 0.45 } else { 1.0 };
+        let pressure_boost = expr
+            .and_then(|e| e.pressure.first())
+            .map_or(1.0, |pt| 0.72 + 0.28 * pt.value.clamp(0.0, 1.0));
+        let alpha = if note.ghost {
+            0.45
+        } else {
+            pressure_boost.clamp(0.5, 1.0)
+        };
         fill(self, rect, face.with_alpha(alpha));
-        outline(self, rect, 1.0, edge.with_alpha(alpha));
+        if note.ghost {
+            dashed_outline(self, visible, edge.with_alpha(0.65));
+        } else {
+            outline(self, rect, 1.0, edge.with_alpha(alpha));
+        }
+
+        // Pitch label inside tall, wide notes, clamped strictly to visible grid bounds so
+        // huge/off-screen note coordinates never overflow glyph layout.
+        if !note.ghost
+            && visible.height >= NOTE_LABEL_MIN_HEIGHT
+            && visible.width >= NOTE_LABEL_MIN_WIDTH
+            && visible.x.is_finite()
+            && visible.y.is_finite()
+            && visible.width.is_finite()
+        {
+            let composited = composite_over(face.with_alpha(alpha), p.surface_raised);
+            let ink = best_text_on(
+                composited,
+                Color::rgb(0xFF, 0xFF, 0xFF),
+                Color::rgb(0x11, 0x14, 0x18),
+            );
+            let label_rect = Rect::new(
+                visible.x + 3.0,
+                visible.y,
+                (visible.width - 5.0).max(0.0),
+                visible.height,
+            );
+            self.label(label_rect, &key_name(note.key), TEXT_10, ink, Align::Start);
+        }
+
+        if let Some(expr) = expr {
+            if expr.timbre.len() >= 2 {
+                let inner_h = (rect.height - 4.0).max(1.0);
+                let pts: Vec<Point> = expr
+                    .timbre
+                    .iter()
+                    .map(|pt| {
+                        let x = f
+                            .x(note.start.saturating_add(pt.offset_ticks))
+                            .clamp(rect.x, rect.right());
+                        let y = rect.bottom() - 2.0 - pt.value.clamp(0.0, 1.0) * inner_h;
+                        Point::new(x, y)
+                    })
+                    .collect();
+                for seg in pts.windows(2) {
+                    self.scene().push(Command::Line {
+                        from: seg[0],
+                        to: seg[1],
+                        width: 1.0,
+                        color: p.highlight.with_alpha(0.75),
+                    });
+                }
+            }
+            if expr.pitch_bend.len() >= 2 {
+                let row_px = f.axis.row_px();
+                let center_y = rect.center().y;
+                let pts: Vec<Point> = expr
+                    .pitch_bend
+                    .iter()
+                    .map(|pt| {
+                        let x = f.x(note.start.saturating_add(pt.offset_ticks));
+                        let semi = pt
+                            .value
+                            .clamp(-PITCH_BEND_DISPLAY_SEMITONES, PITCH_BEND_DISPLAY_SEMITONES);
+                        Point::new(x, center_y - semi * row_px)
+                    })
+                    .collect();
+                for seg in pts.windows(2) {
+                    self.scene().push(Command::Line {
+                        from: seg[0],
+                        to: seg[1],
+                        width: 1.5,
+                        color: p.accent_modulation,
+                    });
+                }
+            }
+        }
     }
 
     fn notes_navigation(
@@ -873,7 +2525,7 @@ impl Ui {
         actions: &mut Vec<NoteAction>,
     ) {
         let l = f.layout;
-        let content_rows = KEY_COUNT as f32 * KEY_ROW;
+        let content_rows = f.axis.total_height();
         self.scrollbar(
             VBAR,
             l.vbar,
@@ -908,6 +2560,20 @@ impl Ui {
         shown: &[Shown],
         actions: &mut Vec<NoteAction>,
     ) {
+        let mut unused_roll = Vec::new();
+        let extras = DrawExtras::default();
+        self.notes_input_with_expr(f, state, shown, &extras, actions, &mut unused_roll);
+    }
+
+    fn notes_input_with_expr(
+        &mut self,
+        f: &Frame,
+        state: &mut NotesState,
+        shown: &[Shown],
+        extras: &DrawExtras,
+        actions: &mut Vec<NoteAction>,
+        roll_actions: &mut Vec<PianoRollAction>,
+    ) {
         let l = f.layout;
         let tool = f.view.tools.tool;
         if tool != NotesTool::Erase {
@@ -926,7 +2592,7 @@ impl Ui {
         let held = state.pad.modifiers();
         if wheel.y != 0.0 || wheel.x != 0.0 {
             let line = f64::from(crate::SCROLL_LINE_PIXELS);
-            if held.control && held.alt {
+            if held.control {
                 let anchor = self
                     .pointer()
                     .map_or(l.grid.width / 2.0, |at| (at.x - l.grid.x).max(0.0));
@@ -935,6 +2601,19 @@ impl Ui {
                     anchor_px: anchor,
                     factor,
                 });
+            } else if held.alt {
+                let old_row = state.key_row_height();
+                let factor = KEY_WHEEL_ZOOM.powf(wheel.y.clamp(-8.0, 8.0));
+                let new_row = state.zoom_keys(factor);
+                if old_row > 0.0 && (new_row - old_row).abs() > 1.0e-5 {
+                    let anchor_y = self
+                        .pointer()
+                        .map_or(l.grid.height / 2.0, |at| (at.y - l.grid.y).max(0.0));
+                    let row_at_cursor = (state.scroll.offset + anchor_y) / old_row;
+                    let max_scroll = (f.axis.row_count() as f32 * new_row - l.grid.height).max(0.0);
+                    state.scroll.offset =
+                        (row_at_cursor * new_row - anchor_y).clamp(0.0, max_scroll);
+                }
             } else if held.shift || wheel.x != 0.0 {
                 let scale = f.view.viewport.scale.max(f64::MIN_POSITIVE);
                 let pan = f64::from(wheel.x) + if held.shift { f64::from(wheel.y) } else { 0.0 };
@@ -947,6 +2626,20 @@ impl Ui {
             }
         }
         for stroke in strokes {
+            // Alt+Click or Double-click on a ghost-layer note promotes that clip layer.
+            if let Stroke::Tap {
+                at,
+                double,
+                modifiers,
+            } = stroke
+            {
+                if (modifiers.alt || double) && pick(&state.shown, at).is_none() {
+                    if let Some(clip_id) = pick_ghost(&state.ghost_shown, at) {
+                        roll_actions.push(PianoRollAction::PromoteLayer(clip_id));
+                        continue;
+                    }
+                }
+            }
             grid_stroke(f, state, shown, stroke, actions);
         }
         for stroke in ordered {
@@ -957,6 +2650,12 @@ impl Ui {
                     press,
                     modifiers,
                 } if tool == NotesTool::Draw => {
+                    if modifiers.alt && pick(shown, at).is_none() {
+                        if let Some(clip_id) = pick_ghost(&state.ghost_shown, at) {
+                            roll_actions.push(PianoRollAction::PromoteLayer(clip_id));
+                            continue;
+                        }
+                    }
                     actions.extend(draw_tap(
                         f,
                         &mut state.draw_click,
@@ -983,8 +2682,20 @@ impl Ui {
             }
         }
         let lane = state.lane.run(self, STEMS, l.lane);
-        for stroke in lane {
-            lane_stroke(f, state, stroke, actions);
+        let lane_available = expr_lane_availability(
+            f.active_lane,
+            extras.expressions,
+            extras.supported_expr_lanes,
+        )
+        .is_available();
+        if lane_available {
+            for stroke in lane {
+                if f.active_lane == ExprLaneKind::Velocity {
+                    lane_stroke(f, state, stroke, actions);
+                } else {
+                    expr_lane_stroke(f, state, stroke, roll_actions);
+                }
+            }
         }
         let pointer = self.pointer().and_then(finite);
         let idle = !self.is_dragging();
@@ -1006,6 +2717,7 @@ impl Ui {
     }
 
     fn notes_overlay(&mut self, f: &Frame, state: &NotesState, shown: &[Shown]) {
+        let p = self.theme().palette;
         let Some(pointer) = self.pointer().and_then(finite) else {
             return;
         };
@@ -1019,8 +2731,8 @@ impl Ui {
                     (from.y - pointer.y).abs(),
                 );
                 self.push_clip(f.layout.grid);
-                fill(self, area, MARQUEE_FILL);
-                outline(self, area, 1.0, MARQUEE_BORDER);
+                fill(self, area, p.marquee_fill);
+                outline(self, area, 1.0, p.marquee_border);
                 self.pop_clip();
             }
             return;
@@ -1042,7 +2754,11 @@ impl Ui {
             _ => return,
         };
         let (note, allowed) = f.placement(at, modifiers);
-        let mut rect = f.note_rect(note.start, note.start.saturating_add(note.length), note.key);
+        let Some(mut rect) =
+            f.note_rect(note.start, note.start.saturating_add(note.length), note.key)
+        else {
+            return;
+        };
         let grid = f.layout.grid;
         if rect.right() <= grid.x || rect.x >= grid.right() {
             rect.width = rect.width.min(grid.width);
@@ -1053,10 +2769,10 @@ impl Ui {
         let (face, border) = if allowed {
             (
                 f.view.color.with_alpha(0.45),
-                f.view.color.mix(TEXT_PRIMARY, 0.6).with_alpha(0.45),
+                f.view.color.mix(p.text_primary, 0.6).with_alpha(0.45),
             )
         } else {
-            (MISSING_FILL, ACCENT_RECORD.with_alpha(0.62))
+            (p.missing_fill, p.accent_record.with_alpha(0.62))
         };
         self.push_clip(grid);
         fill(self, rect, face);
@@ -1413,5 +3129,555 @@ fn lane_stroke(f: &Frame, state: &mut NotesState, stroke: Stroke, actions: &mut 
             velocity: at.map_or(64, |at| f.velocity_of(at.y)),
             phase,
         });
+    }
+}
+
+fn expr_lane_stroke(
+    f: &Frame,
+    state: &mut NotesState,
+    stroke: Stroke,
+    actions: &mut Vec<PianoRollAction>,
+) {
+    let kind = f.active_lane;
+    let (phase, at) = match stroke {
+        Stroke::Tap { at, .. } => {
+            if let Some(note) = pick_stem(&state.stems, at) {
+                actions.push(PianoRollAction::EditExprValue {
+                    note,
+                    kind,
+                    value: f.expr_value_of(at.y, kind),
+                    phase: ControlPhase::Instant,
+                });
+            }
+            return;
+        }
+        Stroke::Begin { from, at, .. } => {
+            state.velocity_note = pick_stem(&state.stems, from);
+            (ControlPhase::Begin, Some(at))
+        }
+        Stroke::Update { at, .. } => (ControlPhase::Update, Some(at)),
+        Stroke::End { at, .. } => (ControlPhase::End, Some(at)),
+        Stroke::Cancel { .. } => (ControlPhase::Cancel, None),
+        Stroke::Menu { .. } => return,
+    };
+    let closing = matches!(phase, ControlPhase::End | ControlPhase::Cancel);
+    let note = if closing {
+        state.velocity_note.take()
+    } else {
+        state.velocity_note
+    };
+    if let Some(note) = note {
+        actions.push(PianoRollAction::EditExprValue {
+            note,
+            kind,
+            value: at.map_or(kind.default_normalized(), |pt| f.expr_value_of(pt.y, kind)),
+            phase,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{TRACK_DRUMS, TRACK_INSTRUMENTS};
+    use crate::{Event, TextSystem};
+
+    fn make_note(id: u64, start: i64, end: i64, key: u8) -> NoteLook {
+        NoteLook {
+            id,
+            start,
+            end,
+            key,
+            velocity: 100,
+            selected: false,
+            ghost: false,
+        }
+    }
+
+    #[test]
+    fn notes_state_default_preserves_legacy_key_row_and_velocity_lane() {
+        let state = NotesState::default();
+        assert_eq!(state.key_row_height(), KEY_ROW);
+        assert_eq!(state.fold_mode(), KeyFoldMode::None);
+        assert_eq!(state.scale(), None);
+        assert_eq!(state.active_expr_lane(), ExprLaneKind::Velocity);
+    }
+
+    #[test]
+    fn key_row_height_clamps_smoothly_and_handles_nan() {
+        let mut state = NotesState::default();
+        state.set_key_row_height(2.0);
+        assert_eq!(state.key_row_height(), KEY_ROW_MIN);
+        state.set_key_row_height(99.0);
+        assert_eq!(state.key_row_height(), KEY_ROW_MAX);
+        state.set_key_row_height(f32::NAN);
+        assert_eq!(state.key_row_height(), KEY_ROW);
+
+        state.set_key_row_height(14.0);
+        let bigger = state.zoom_keys(1.5);
+        assert!((bigger - 21.0).abs() < 1.0e-4);
+        assert_eq!(state.zoom_keys(10.0), KEY_ROW_MAX);
+        assert_eq!(state.zoom_keys(0.01), KEY_ROW_MIN);
+    }
+
+    #[test]
+    fn fold_to_used_maps_only_present_pitches_descending() {
+        let axis = KeyAxis::build(18.0, KeyFoldMode::Used, None, [60, 67, 64, 60, 72]);
+        assert!(axis.is_folded());
+        assert_eq!(axis.row_count(), 4);
+        assert_eq!(axis.key_of_row(0), Some(72));
+        assert_eq!(axis.key_of_row(1), Some(67));
+        assert_eq!(axis.key_of_row(2), Some(64));
+        assert_eq!(axis.key_of_row(3), Some(60));
+        assert_eq!(axis.row_of_key(67), Some(1));
+        assert_eq!(axis.row_of_key(61), None);
+        assert_eq!(axis.total_height(), 4.0 * 18.0);
+        assert_eq!(axis.key_at_y(10.0, 0.0, 10.0 + 18.0 * 2.5), 64);
+    }
+
+    #[test]
+    fn fold_to_scale_includes_only_in_scale_notes_and_highlights_roots() {
+        let c_major = ScaleSpec::major(0);
+        assert!(c_major.contains(60)); // C
+        assert!(!c_major.contains(61)); // C#
+        assert!(c_major.contains(62)); // D
+        assert!(c_major.contains(64)); // E
+        assert!(c_major.contains(65)); // F
+        assert!(c_major.contains(67)); // G
+        assert!(c_major.contains(69)); // A
+        assert!(c_major.contains(71)); // B
+        assert!(c_major.is_root(60));
+        assert!(!c_major.is_root(67));
+
+        let axis = KeyAxis::build(16.0, KeyFoldMode::Scale, Some(c_major), []);
+        assert!(axis.is_folded());
+        // 10 full octaves (0..120 -> 70 notes) + C8, D8, E8, F8, G8 (5 notes) = 75 notes.
+        assert_eq!(axis.row_count(), 75);
+        assert!(axis.row_of_key(60).is_some());
+        assert!(axis.row_of_key(61).is_none());
+    }
+
+    #[test]
+    fn time_range_culling_skips_offscreen_notes_in_o_log_n() {
+        let notes: Vec<NoteLook> = (0..10_000_i64)
+            .map(|i| make_note(i as u64, i * 240, i * 240 + 180, (48 + (i % 24)) as u8))
+            .collect();
+        let range = cull_sorted_notes(&notes, 100_000, 102_000, 240);
+        assert!(range.len() < 20, "range should be tiny: {range:?}");
+        for note in &notes[..range.start] {
+            assert!(note.end < 100_000, "missed left note {note:?}");
+        }
+        for note in &notes[range.end..] {
+            assert!(note.start > 102_000, "missed right note {note:?}");
+        }
+        assert!(notes[range.clone()]
+            .iter()
+            .any(|n| note_in_tick_window(n.start, n.end, 100_000, 102_000)));
+    }
+
+    #[test]
+    fn mpe_lane_availability_and_graceful_degradation_cover_all_eight_lanes() {
+        assert_eq!(ExprLaneKind::ALL.len(), 8);
+        // With no core MPE data, only Velocity is available; all 7 MPE lanes degrade gracefully.
+        for kind in ExprLaneKind::ALL {
+            let avail = expr_lane_availability(kind, &[], 0);
+            if kind == ExprLaneKind::Velocity {
+                assert!(avail.is_available());
+            } else {
+                assert!(!avail.is_available(), "{kind:?} should be unavailable");
+                if let ExprLaneAvailability::Unavailable(msg) = avail {
+                    assert!(!msg.is_empty());
+                }
+            }
+        }
+        // Providing timbre points unlocks Timbre without faking Pressure.
+        let expr = vec![NoteExprData {
+            note_id: 1,
+            timbre: vec![ExprPoint {
+                offset_ticks: 0,
+                value: 0.5,
+                shape: ExprSegShape::Linear,
+            }],
+            ..NoteExprData::default()
+        }];
+        assert!(expr_lane_availability(ExprLaneKind::Timbre, &expr, 0).is_available());
+        assert!(!expr_lane_availability(ExprLaneKind::Pressure, &expr, 0).is_available());
+    }
+
+    #[test]
+    fn rdp_simplification_collapses_collinear_mpe_points_while_keeping_corners() {
+        let points = vec![
+            ExprPoint {
+                offset_ticks: 0,
+                value: 0.0,
+                shape: ExprSegShape::Linear,
+            },
+            ExprPoint {
+                offset_ticks: 100,
+                value: 0.3,
+                shape: ExprSegShape::Linear,
+            },
+            ExprPoint {
+                offset_ticks: 200,
+                value: 0.6,
+                shape: ExprSegShape::Linear,
+            },
+            ExprPoint {
+                offset_ticks: 300,
+                value: 0.9,
+                shape: ExprSegShape::Linear,
+            },
+            ExprPoint {
+                offset_ticks: 400,
+                value: 0.4,
+                shape: ExprSegShape::Linear,
+            },
+        ];
+        let simplified = simplify_expr_points(&points, 10.0, 0.05);
+        assert_eq!(simplified.len(), 3, "{simplified:?}");
+        assert_eq!(simplified[0].offset_ticks, 0);
+        assert_eq!(simplified[1].offset_ticks, 300);
+        assert_eq!(simplified[2].offset_ticks, 400);
+    }
+
+    #[test]
+    fn piano_roll_renders_scale_tint_ghost_layers_culling_and_mpe_degradation_badge() {
+        let mut ui = Ui::new(TextSystem::bundled());
+        let mut state = NotesState::default();
+        state.set_key_row_height(18.0);
+        state.set_active_expr_lane(ExprLaneKind::Timbre);
+        state.scroll.offset = 56.0 * 18.0;
+
+        let notes = vec![
+            make_note(1, 0, 480, 60),
+            make_note(2, 480, 960, 64),
+            make_note(3, 80_000, 80_480, 67), // far off-screen -> culled!
+        ];
+        let ghosts = vec![
+            GhostNoteLook {
+                clip_id: 42,
+                id: 10,
+                start: 240,
+                end: 720,
+                key: 62,
+                velocity: 90,
+                color: TRACK_DRUMS,
+            },
+            GhostNoteLook {
+                clip_id: 42,
+                id: 11,
+                start: 90_000,
+                end: 90_480,
+                key: 62,
+                velocity: 90,
+                color: TRACK_DRUMS,
+            },
+        ];
+        let layers = vec![
+            NoteLayer {
+                clip_id: 1,
+                track_name: "Synth".into(),
+                clip_name: "Lead".into(),
+                color: TRACK_INSTRUMENTS,
+                active: true,
+                visible: true,
+                locked: false,
+            },
+            NoteLayer {
+                clip_id: 42,
+                track_name: "Drums".into(),
+                clip_name: "Groove".into(),
+                color: TRACK_DRUMS,
+                active: false,
+                visible: true,
+                locked: false,
+            },
+        ];
+        let meters = [MeterEntry {
+            start: 0,
+            beats_per_bar: 4,
+            beat_ticks: 960,
+        }];
+        let view = PianoRollView {
+            base: NotesView {
+                notes: &notes,
+                clip: (0, 3_840),
+                viewport: Viewport {
+                    left: 0.0,
+                    scale: 0.1,
+                },
+                content_ticks: 100_000.0,
+                meters: &meters,
+                grid_step: 240,
+                playhead: Some(240),
+                color: TRACK_INSTRUMENTS,
+                hint: None,
+                tools: NotesTools {
+                    tool: NotesTool::Select,
+                    snap_enabled: true,
+                    default_length: None,
+                    shown: NotesToolSet::ALL,
+                },
+                tool_keys: &[],
+            },
+            notes_sorted: true,
+            max_note_duration: 480,
+            layers: &layers,
+            ghost_notes: &ghosts,
+            follow_selection: true,
+            expressions: &[],
+            supported_expr_lanes: 0,
+            scale: Some(ScaleSpec::major(0)),
+            fold: KeyFoldMode::None,
+        };
+        let area = Rect::new(0.0, 0.0, 900.0, 420.0);
+        ui.begin_frame(900, 420, 0.0, &[]);
+        let output = ui.piano_roll(area, &view, &mut state);
+        let scene = ui.end_frame();
+
+        assert_eq!(output.culled_active_count, 1);
+        assert_eq!(output.culled_ghost_count, 1);
+        assert_eq!(output.notes.len(), 2);
+        // Scale 5% accent tint present in scene.
+        let expected_tint = ui
+            .theme()
+            .palette
+            .accent_selection
+            .with_alpha(SCALE_IN_TINT_ALPHA);
+        assert!(scene.commands().iter().any(|cmd| matches!(
+            cmd,
+            Command::Rect { color, .. } if *color == expected_tint
+        )));
+        // Ghost note fill present in scene.
+        let expected_ghost = TRACK_DRUMS
+            .mix(ui.theme().palette.surface_raised, 0.25)
+            .with_alpha(GHOST_NOTE_ALPHA);
+        assert!(scene.commands().iter().any(|cmd| matches!(
+            cmd,
+            Command::Rect { color, .. } if *color == expected_ghost
+        )));
+        // Graceful degradation badge plate present for unavailable Timbre lane.
+        let badge_bg = ui.theme().palette.surface_panel.with_alpha(0.88);
+        assert!(scene.commands().iter().any(|cmd| matches!(
+            cmd,
+            Command::Rect { color, .. } if *color == badge_bg
+        )));
+    }
+
+    #[test]
+    fn alt_wheel_zooms_key_row_height_in_notes_editor() {
+        let mut ui = Ui::new(TextSystem::bundled());
+        let mut state = NotesState::default();
+        let meters = [MeterEntry {
+            start: 0,
+            beats_per_bar: 4,
+            beat_ticks: 960,
+        }];
+        let view = NotesView {
+            notes: &[],
+            clip: (0, 3_840),
+            viewport: Viewport {
+                left: 0.0,
+                scale: 0.1,
+            },
+            content_ticks: 10_000.0,
+            meters: &meters,
+            grid_step: 240,
+            playhead: None,
+            color: TRACK_INSTRUMENTS,
+            hint: None,
+            tools: NotesTools {
+                tool: NotesTool::Select,
+                snap_enabled: true,
+                default_length: None,
+                shown: NotesToolSet::ALL,
+            },
+            tool_keys: &[],
+        };
+        let area = Rect::new(0.0, 0.0, 900.0, 360.0);
+        ui.begin_frame(900, 360, 0.0, &[]);
+        let out = ui.notes_editor(area, &view, &mut state);
+        ui.end_frame();
+
+        let center = out.layout.grid.center();
+        let before = state.key_row_height();
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        ui.begin_frame(
+            900,
+            360,
+            0.016,
+            &[
+                Event::PointerMoved(center),
+                Event::Wheel {
+                    at: center,
+                    dx: 0.0,
+                    dy: 2.0,
+                    modifiers: alt,
+                },
+            ],
+        );
+        ui.notes_editor(area, &view, &mut state);
+        ui.end_frame();
+        assert!(state.key_row_height() > before);
+    }
+
+    #[test]
+    fn dashed_outline_clips_huge_and_non_finite_ghost_notes_without_hanging() {
+        let mut ui = Ui::new(TextSystem::bundled());
+        let mut state = NotesState::default();
+        // Extreme ghost note spanning 1e12 ticks at high zoom (would stall f32 loop unclipped).
+        let notes = vec![NoteLook {
+            id: 1,
+            start: 0,
+            end: 1_000_000_000_000,
+            key: 60,
+            velocity: 100,
+            selected: false,
+            ghost: true,
+        }];
+        let ghosts = vec![GhostNoteLook {
+            id: 99,
+            clip_id: 99,
+            start: 0,
+            end: 1_000_000_000_000,
+            key: 62,
+            velocity: 90,
+            color: TRACK_DRUMS,
+        }];
+        let meters = [MeterEntry {
+            start: 0,
+            beats_per_bar: 4,
+            beat_ticks: 960,
+        }];
+        let view = PianoRollView {
+            base: NotesView {
+                notes: &notes,
+                clip: (0, 1_000_000_000_000),
+                viewport: Viewport {
+                    left: 0.0,
+                    scale: 2.0,
+                },
+                content_ticks: 1_000_000_000_000.0,
+                meters: &meters,
+                grid_step: 240,
+                playhead: None,
+                color: TRACK_INSTRUMENTS,
+                hint: None,
+                tools: NotesTools {
+                    tool: NotesTool::Select,
+                    snap_enabled: true,
+                    default_length: None,
+                    shown: NotesToolSet::ALL,
+                },
+                tool_keys: &[],
+            },
+            notes_sorted: false,
+            max_note_duration: 1_000_000_000_000,
+            layers: &[],
+            ghost_notes: &ghosts,
+            follow_selection: false,
+            expressions: &[],
+            supported_expr_lanes: 0,
+            scale: None,
+            fold: KeyFoldMode::None,
+        };
+        let area = Rect::new(0.0, 0.0, 900.0, 420.0);
+        ui.begin_frame(900, 420, 0.0, &[]);
+        let _ = ui.piano_roll(area, &view, &mut state);
+        // Direct hostile non-finite & huge calls into dashed_outline must terminate cleanly.
+        dashed_outline(&mut ui, Rect::new(f32::NAN, 0.0, 100.0, 20.0), TRACK_DRUMS);
+        dashed_outline(
+            &mut ui,
+            Rect::new(0.0, 0.0, f32::INFINITY, 20.0),
+            TRACK_DRUMS,
+        );
+        dashed_outline(&mut ui, Rect::new(1.0e9, 0.0, 1.0e9, 20.0), TRACK_DRUMS);
+        let scene = ui.end_frame();
+        assert!(
+            scene.commands().len() < 40_000,
+            "dashed_outline command count exploded: {}",
+            scene.commands().len()
+        );
+    }
+
+    #[test]
+    fn piano_roll_expr_tab_click_emits_single_select_expr_lane() {
+        let mut ui = Ui::new(TextSystem::bundled());
+        let mut state = NotesState::default();
+        let meters = [MeterEntry {
+            start: 0,
+            beats_per_bar: 4,
+            beat_ticks: 960,
+        }];
+        let view = PianoRollView {
+            base: NotesView {
+                notes: &[],
+                clip: (0, 3_840),
+                viewport: Viewport {
+                    left: 0.0,
+                    scale: 0.1,
+                },
+                content_ticks: 10_000.0,
+                meters: &meters,
+                grid_step: 240,
+                playhead: None,
+                color: TRACK_INSTRUMENTS,
+                hint: None,
+                tools: NotesTools {
+                    tool: NotesTool::Select,
+                    snap_enabled: true,
+                    default_length: None,
+                    shown: NotesToolSet::ALL,
+                },
+                tool_keys: &[],
+            },
+            notes_sorted: true,
+            max_note_duration: 480,
+            layers: &[],
+            ghost_notes: &[],
+            follow_selection: false,
+            expressions: &[],
+            supported_expr_lanes: ExprLaneKind::Timbre.bit(),
+            scale: None,
+            fold: KeyFoldMode::None,
+        };
+        let area = Rect::new(0.0, 0.0, 900.0, 420.0);
+        ui.begin_frame(900, 420, 0.0, &[]);
+        let first = ui.piano_roll(area, &view, &mut state);
+        ui.end_frame();
+
+        // Click second tab (PitchBend) inside expr_tabs bar.
+        let tab_pt = Point::new(first.expr_tabs.x + 60.0, first.expr_tabs.center().y);
+        ui.begin_frame(
+            900,
+            420,
+            0.05,
+            &[
+                Event::PointerMoved(tab_pt),
+                Event::PointerPressed {
+                    at: tab_pt,
+                    modifiers: Modifiers::default(),
+                },
+                Event::PointerReleased { at: tab_pt },
+            ],
+        );
+        let second = ui.piano_roll(area, &view, &mut state);
+        ui.end_frame();
+        let selects: Vec<ExprLaneKind> = second
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                PianoRollAction::SelectExprLane(k) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            selects.len(),
+            1,
+            "expected exactly one SelectExprLane on tab click, got {selects:?}"
+        );
     }
 }

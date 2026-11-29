@@ -392,6 +392,7 @@ pub(super) enum Pick {
     ReplaceDevice(super::devices::Replacement),
     Ask(Option<super::ask::Target>),
     ToolShown(NotesTool),
+    Unpin(String),
 }
 
 impl Pick {

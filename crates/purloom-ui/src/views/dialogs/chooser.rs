@@ -2,9 +2,8 @@ use purloom_gfx::{Command, Rect};
 
 use crate::layout::{column, inset, row, split_left, split_right, Size};
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_SELECTION, CONTROL_STANDARD, RADIUS_CONTROL,
-    SHELL_INSET, SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS, TRACK_TEXTURE,
+    CONTROL_STANDARD, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TRACK_DRUMS,
+    TRACK_TEXTURE,
 };
 use crate::{
     Align, Axis, ButtonKind, Event, Icon, Key, Modifiers, Scroll, TextField, Ui, WidgetId,
@@ -74,30 +73,31 @@ pub enum ChooserAction {
 
 fn glyph(ui: &mut Ui, slot: Rect, kind: EntryKind) {
     let center = slot.center();
+    let p = ui.theme().palette;
     let scene = ui.scene();
     match kind {
         EntryKind::Folder => {
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 8.0, center.y - 5.0, 7.0, 3.0),
                 radius: 1.0,
-                color: ACCENT_PLAYHEAD.mix(TEXT_PRIMARY, 0.1),
+                color: p.accent_playhead.mix(p.text_primary, 0.1),
             });
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 10.0),
                 radius: 2.0,
-                color: ACCENT_PLAYHEAD,
+                color: p.accent_playhead,
             });
         }
         EntryKind::Project => {
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 7.0, center.y - 7.0, 14.0, 14.0),
                 radius: 3.0,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 3.0, center.y - 3.0, 6.0, 6.0),
                 radius: 1.0,
-                color: crate::theme::HIGHLIGHT,
+                color: p.highlight,
             });
         }
         EntryKind::Audio => {
@@ -118,7 +118,7 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: EntryKind) {
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 7.0, center.y - 7.0, 11.0, 11.0),
                 radius: 2.0,
-                color: TRACK_TEXTURE.mix(TEXT_PRIMARY, 0.1),
+                color: TRACK_TEXTURE.mix(p.text_primary, 0.1),
             });
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 3.0, center.y - 3.0, 11.0, 11.0),
@@ -130,7 +130,7 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: EntryKind) {
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 5.0, center.y - 7.0, 10.0, 14.0),
                 radius: 2.0,
-                color: TEXT_DISABLED,
+                color: p.text_disabled,
             });
         }
     }
@@ -190,17 +190,18 @@ impl Ui {
         if let Some(chosen) = self.entry_list(list_id, rows[1], view, state) {
             action = Some(chosen);
         }
-        self.label(rows[2], view.hint, TEXT_12, TEXT_MUTED, Align::Start);
+        let p = self.theme().palette;
+        self.label(rows[2], view.hint, TEXT_12, p.text_muted, Align::Start);
         if let Some(name) = view.name_label {
             let (label, field) = split_left(rows[3], NAME_LABEL);
-            self.label(label, name, TEXT_13, TEXT_SECONDARY, Align::Start);
+            self.label(label, name, TEXT_13, p.text_secondary, Align::Start);
             let reply = self.text_field(id.child(NAME), field, &mut state.name);
             if reply.submitted && view.confirm_enabled && !opening {
                 action = Some(ChooserAction::Confirm);
             }
         }
         if let Some(problem) = view.problem {
-            self.label(rows[4], problem, TEXT_12, ACCENT_RECORD, Align::Start);
+            self.label(rows[4], problem, TEXT_12, p.accent_record, Align::Start);
         }
         let cells = row(
             rows[5],
@@ -275,10 +276,12 @@ impl Ui {
     ) -> Option<ChooserAction> {
         let (bar, well) = split_right(area, BAR_WIDTH);
         let well = Rect::new(well.x, well.y, (well.width - SPACE_1).max(0.0), well.height);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         self.scene().push(Command::Rect {
             rect: area,
-            radius: RADIUS_CONTROL,
-            color: SHELL_INSET,
+            radius: r_ctrl,
+            color: p.shell_inset,
         });
         let content = view.entries.len() as f32 * ROW_HEIGHT;
         let mut wheel = 0.0;
@@ -319,7 +322,7 @@ impl Ui {
                 well,
                 "This folder has nothing to choose",
                 TEXT_12,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Center,
             );
         }
@@ -339,16 +342,18 @@ impl Ui {
     }
 
     fn entry_row(&mut self, rect: Rect, entry: &ChooserEntry, selected: bool, hovered: bool) {
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let face = inset(rect, SPACE_1, 1.0);
         if selected || hovered {
             let color = if selected {
-                SURFACE_ACTIVE
+                p.surface_active
             } else {
-                SURFACE_HOVER
+                p.surface_hover
             };
             self.scene().push(Command::Rect {
                 rect: face,
-                radius: RADIUS_CONTROL - 1.0,
+                radius: (r_ctrl - 1.0).max(0.0),
                 color,
             });
         }
@@ -356,16 +361,16 @@ impl Ui {
             self.scene().push(Command::Rect {
                 rect: Rect::new(face.x, face.y + 4.0, 3.0, (face.height - 8.0).max(0.0)),
                 radius: 1.5,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
         }
         let (slot, rest) = split_left(inset(rect, SPACE_2, 0.0), ICON_SLOT);
         glyph(self, slot, entry.kind);
         let dim = entry.kind == EntryKind::Other;
-        let ink = if dim { TEXT_DISABLED } else { TEXT_PRIMARY };
+        let ink = if dim { p.text_disabled } else { p.text_primary };
         let detail_width = self.text().layout(&entry.detail, TEXT_11, None).width();
         let (detail, name) = split_right(rest, detail_width + SPACE_2);
         self.label(name, &entry.name, TEXT_13, ink, Align::Start);
-        self.label(detail, &entry.detail, TEXT_11, TEXT_SECONDARY, Align::End);
+        self.label(detail, &entry.detail, TEXT_11, p.text_secondary, Align::End);
     }
 }

@@ -1,3 +1,4 @@
+use crate::descriptor::BoundaryPolicy;
 use crate::{Normalized, ParameterError, ParameterSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,5 +72,32 @@ impl Param {
     pub fn effective_value(&self, modulations: &[Modulation]) -> f32 {
         self.spec
             .denormalize(self.effective_normalized(modulations))
+    }
+
+    /// Sums finite modulation routes without clamping individual route terms, applying `policy` at the boundary.
+    pub fn effective_normalized_with_policy(
+        &self,
+        modulations: &[Modulation],
+        policy: BoundaryPolicy,
+    ) -> Normalized {
+        if !self.spec.is_modulatable() {
+            return self.base;
+        }
+        let mut sum = f64::from(self.base.value());
+        for modulation in modulations {
+            if modulation.source.is_finite() && modulation.amount.is_finite() {
+                sum += f64::from(modulation.source) * f64::from(modulation.amount);
+            }
+        }
+        policy.apply_f64(sum)
+    }
+
+    pub fn effective_value_with_policy(
+        &self,
+        modulations: &[Modulation],
+        policy: BoundaryPolicy,
+    ) -> f32 {
+        self.spec
+            .denormalize(self.effective_normalized_with_policy(modulations, policy))
     }
 }

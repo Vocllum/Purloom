@@ -7,9 +7,14 @@ use purloom_devices::{Event, EventKind, StereoEffect};
 
 use crate::bus::{carry_staged, lane_target, release_unheld, steady_target, BusState, ClipMap};
 use crate::bus_peaks::BusPeakWriter;
+use crate::cue::CuePlan;
 use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
 use crate::mix::BusMix;
+use crate::pdc::{DelayPlan, GraphCompileSummary};
+use crate::pdc_delay::PdcDelay;
+
+pub(crate) const MIX_BLOCK_FRAMES: usize = 1024;
 
 pub const MAX_PLAN_FRAMES: i64 = 1 << 40;
 pub const MAX_OVERLAP: usize = 16;
@@ -233,6 +238,55 @@ impl fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MixDest {
+    Output,
+    Bus(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MixSendTap {
+    PreFader,
+    PostFader,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompiledSend {
+    pub(crate) target_bus: u32,
+    pub(crate) target_id: u64,
+    pub(crate) gain: f32,
+    pub(crate) tap: MixSendTap,
+    pub(crate) enabled: bool,
+    pub(crate) delay: Option<PdcDelay>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BusMixRoute {
+    pub(crate) id: u64,
+    pub(crate) dest: MixDest,
+    pub(crate) solo_safe: bool,
+    pub(crate) track_muted: bool,
+    pub(crate) soloed: bool,
+    pub(crate) solo_safe_state: Option<BusState>,
+    pub(crate) solo_safe_target: [f32; 2],
+    pub(crate) root_delay: Option<PdcDelay>,
+    pub(crate) edge_delay: Option<PdcDelay>,
+    pub(crate) sends: Box<[CompiledSend]>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MixPlan {
+    pub(crate) topo_order: Box<[u32]>,
+    pub(crate) routes: Box<[BusMixRoute]>,
+    pub(crate) accum_left: Box<[Box<[f32]>]>,
+    pub(crate) accum_right: Box<[Box<[f32]>]>,
+    pub(crate) post_left: Box<[f32]>,
+    pub(crate) post_right: Box<[f32]>,
+    pub(crate) cue_left: Box<[f32]>,
+    pub(crate) cue_right: Box<[f32]>,
+    pub(crate) any_solo: bool,
+}
+
 /// Per-track notes in sample frames, sorted by start, and audio buses.
 #[derive(Debug)]
 pub struct RenderPlan {
@@ -244,6 +298,10 @@ pub struct RenderPlan {
     pub(crate) beats: BeatMap,
     pub(crate) launcher_grid: Option<LaunchGrid>,
     pub(crate) rate: Option<u32>,
+    pub(crate) delay_plan: DelayPlan,
+    pub(crate) summary: GraphCompileSummary,
+    pub(crate) cue_plan: Option<CuePlan>,
+    pub(crate) mix_plan: Option<Box<MixPlan>>,
 }
 
 #[derive(Debug)]
@@ -279,7 +337,19 @@ impl RenderPlan {
             beats: BeatMap::new(Vec::new()),
             launcher_grid: None,
             rate: None,
+            delay_plan: DelayPlan::default(),
+            summary: GraphCompileSummary::default(),
+            cue_plan: None,
+            mix_plan: None,
         }
+    }
+
+    pub fn delay_plan(&self) -> &DelayPlan {
+        &self.delay_plan
+    }
+
+    pub fn summary(&self) -> &GraphCompileSummary {
+        &self.summary
     }
 
     pub fn with_beats(mut self, beats: BeatMap) -> Self {
@@ -377,6 +447,48 @@ impl RenderPlan {
                     carried.staged_lost = carried.staged_lost.saturating_add(moved.staged_lost);
                     old += 1;
                     new += 1;
+                }
+            }
+        }
+        if let (Some(new_mix), Some(old_mix)) = (
+            self.mix_plan.as_deref_mut(),
+            previous.mix_plan.as_deref_mut(),
+        ) {
+            for new_route in new_mix.routes.iter_mut() {
+                let Some(old_route) = old_mix.routes.iter_mut().find(|r| r.id == new_route.id)
+                else {
+                    continue;
+                };
+                if let (Some(to), Some(from)) =
+                    (new_route.root_delay.as_mut(), old_route.root_delay.as_mut())
+                {
+                    to.adopt(from);
+                }
+                if let (Some(to), Some(from)) =
+                    (new_route.edge_delay.as_mut(), old_route.edge_delay.as_mut())
+                {
+                    to.adopt(from);
+                }
+                for send in new_route.sends.iter_mut() {
+                    if let Some(old_send) = old_route
+                        .sends
+                        .iter_mut()
+                        .find(|s| s.target_id == send.target_id)
+                    {
+                        if let (Some(to), Some(from)) =
+                            (send.delay.as_mut(), old_send.delay.as_mut())
+                        {
+                            to.adopt(from);
+                        }
+                    }
+                }
+                if let (Some(to_state), Some(old_state)) = (
+                    new_route.solo_safe_state.as_mut(),
+                    old_route.solo_safe_state,
+                ) {
+                    let mut st = old_state;
+                    st.retarget(new_route.solo_safe_target, fade_frames);
+                    *to_state = st;
                 }
             }
         }
@@ -495,6 +607,24 @@ impl RenderPlan {
             }
         } else {
             self.bus_runtime.state[at].retarget(bus.target, fade_frames);
+        }
+        if let Some(mix_plan) = self.mix_plan.as_deref_mut() {
+            if let Some(route) = mix_plan.routes.get_mut(at) {
+                if route.solo_safe {
+                    if !mix_plan.any_solo {
+                        route.track_muted = !mix.audible;
+                    }
+                    let target = crate::mix::bus_target(
+                        f64::from(mix.gain),
+                        f64::from(mix.pan),
+                        !route.track_muted,
+                    );
+                    route.solo_safe_target = target;
+                    if let Some(state) = route.solo_safe_state.as_mut() {
+                        state.retarget(target, fade_frames);
+                    }
+                }
+            }
         }
         true
     }

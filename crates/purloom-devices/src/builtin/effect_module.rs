@@ -80,6 +80,10 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
         self.effect.tail_frames()
     }
 
+    fn latency_samples(&self) -> u32 {
+        self.effect.latency_samples()
+    }
+
     fn adopt(&mut self, previous: &mut dyn ModuleRuntime) -> bool {
         let Some(previous) = previous.as_any_mut().downcast_mut::<Self>() else {
             return false;

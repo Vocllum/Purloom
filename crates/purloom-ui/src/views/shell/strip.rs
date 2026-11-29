@@ -1,11 +1,9 @@
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{inset, split_bottom, split_right, tidy};
-use crate::paint::raised;
+use crate::paint::raised_styled;
 use crate::theme::{
-    ACCENT_PLAYHEAD, ACCENT_SELECTION, BORDER_SUBTLE, HIGHLIGHT, HOVER_SECONDS, PRESS_SECONDS,
-    RADIUS_CONTROL, RAISED_BOTTOM, RAISED_TOP, SPACE_3, SPACE_4, SURFACE_ACTIVE, SURFACE_HOVER,
-    SURFACE_PANEL, TEXT_10, TEXT_12, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
+    HOVER_SECONDS, PRESS_SECONDS, RADIUS_CONTROL, SPACE_3, SPACE_4, TEXT_10, TEXT_12,
 };
 use crate::{Align, Button, Icon, MenuItem, MenuState, Ui, WidgetId};
 
@@ -107,16 +105,17 @@ impl Ui {
     ) -> (Option<(usize, usize)>, Vec<PinAction>) {
         let rect = tidy(rect);
         let (edge, _) = split_bottom(rect, 1.0);
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: edge,
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         let titles: Vec<&str> = view.menus.iter().map(|menu| menu.label.as_str()).collect();
         let anchor = self.menu_bar(BAR, rect, &titles, &mut state.open);
@@ -222,7 +221,8 @@ impl Ui {
         if name_width >= NAME_MIN {
             let block = Rect::new(name_right - name_width, rect.y, name_width, rect.height);
             if let Some(hint) = hint {
-                self.label(block, &hint, TEXT_12.medium(), TEXT_SECONDARY, Align::End);
+                let ink = self.theme().palette.text_secondary;
+                self.label(block, &hint, TEXT_12.medium(), ink, Align::End);
             } else if project_open {
                 let dot = if view.dirty { SPACE_3 } else { 0.0 };
                 let text = Rect::new(block.x + dot, block.y, block.width - dot, block.height);
@@ -287,26 +287,37 @@ impl Ui {
         let target = |reached: bool| if reached { 1.0 } else { 0.0 };
         let hover = self.ease(id, HOVER_CHANNEL, target(hit.hovered), HOVER_SECONDS);
         let press = self.ease(id, PRESS_CHANNEL, target(hit.active), PRESS_SECONDS);
+        let p = self.theme().palette;
+        let r_ctrl = self.theme().radius(self.theme().radii.control);
         let (top, bottom, ink) = if on {
             let lit = |color: Color| {
                 color
-                    .mix(HIGHLIGHT, 0.14 * hover)
-                    .mix(TEXT_PRIMARY, 0.2 * press)
+                    .mix(p.highlight, 0.14 * hover)
+                    .mix(p.text_primary, 0.2 * press)
             };
             (
-                lit(ACCENT_SELECTION.mix(HIGHLIGHT, 0.14)),
-                lit(ACCENT_SELECTION),
-                HIGHLIGHT,
+                lit(p.accent_selection.mix(p.highlight, 0.14)),
+                lit(p.accent_selection),
+                p.text_on_selection,
             )
         } else {
             let shade = |color: Color| {
                 color
-                    .mix(SURFACE_HOVER, hover)
-                    .mix(SURFACE_ACTIVE, 0.7 * press)
+                    .mix(p.surface_hover, hover)
+                    .mix(p.surface_active, 0.7 * press)
             };
-            (shade(RAISED_TOP), shade(RAISED_BOTTOM), TEXT_PRIMARY)
+            (shade(p.raised_top), shade(p.raised_bottom), p.text_primary)
         };
-        raised(self.scene(), rect, top, bottom);
+        raised_styled(
+            self.scene(),
+            rect,
+            r_ctrl,
+            top,
+            bottom,
+            p.highlight,
+            p.border_subtle,
+            p.shadow,
+        );
         let face = Rect::new(rect.x, rect.y + press.round(), rect.width, rect.height);
         self.label(
             inset(face, 2.0, 0.0),
@@ -319,37 +330,39 @@ impl Ui {
     }
 
     fn text_pin_disabled(&mut self, rect: Rect, text: &str) {
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: RADIUS_CONTROL,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Outline {
             rect,
             radius: RADIUS_CONTROL,
             width: 1.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.label(
             inset(rect, 2.0, 0.0),
             text,
             TEXT_10.medium(),
-            TEXT_DISABLED,
+            p.text_disabled,
             Align::Center,
         );
     }
 
     fn project_name(&mut self, area: Rect, dot_floor: f32, project: &str, dirty: bool) {
+        let p = self.theme().palette;
         let style = TEXT_12.medium();
         let width = self.text().truncated(project, style, area.width).width();
-        self.label(area, project, style, TEXT_SECONDARY, Align::End);
+        self.label(area, project, style, p.text_secondary, Align::End);
         if dirty {
             let x = area.right() - width - SPACE_3 + DIRTY_RADIUS;
             self.scene().push(Command::Circle {
                 center: Point::new(x.max(dot_floor), area.center().y),
                 radius: DIRTY_RADIUS,
-                color: ACCENT_PLAYHEAD,
+                color: p.accent_playhead,
             });
         }
     }

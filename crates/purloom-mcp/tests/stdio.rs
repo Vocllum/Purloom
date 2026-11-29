@@ -206,11 +206,26 @@ fn child_stdio_sample_is_read_only_and_fileless() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["open_session", "inspect", "render_export", "snapshot_ui"]
+        [
+            "open_session",
+            "inspect",
+            "render_export",
+            "snapshot_ui",
+            "inspect_routing",
+            "inspect_device_catalog",
+            "inspect_timeline",
+            "verify_cleanroom_manifest",
+        ]
     );
     assert!(tools
         .iter()
         .all(|tool| tool["annotations"]["readOnlyHint"] == true));
+    assert!(tools
+        .iter()
+        .all(|tool| tool["annotations"]["openWorldHint"] == false));
+    assert!(tools
+        .iter()
+        .all(|tool| tool["inputSchema"]["additionalProperties"] == false));
 
     let opened = client.success("open_session", json!({"sample": "builtin"}));
     assert_eq!(

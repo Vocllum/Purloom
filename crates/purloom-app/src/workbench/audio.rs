@@ -152,38 +152,39 @@ fn splits_at(project: &Project, found: &Clip, at: Tick) -> bool {
 
 impl Workbench {
     pub fn audio_viewport(&self) -> Viewport {
-        self.audio.viewport
+        self.detail.audio.viewport
     }
 
     pub fn audio_open(&self) -> bool {
-        self.tab == Some(Tab::Clip)
+        self.nav.tab == Some(Tab::Clip)
             && self
+                .nav
                 .dock
                 .is_some_and(|id| self.studio.project().clips().contains_key(&id))
     }
 
     pub fn audio_gesture(&self) -> bool {
-        self.audio.gesture.is_some()
+        self.detail.audio.gesture.is_some()
     }
 
     pub fn audio_facts(&self) -> &[(String, String)] {
-        &self.audio.shown.facts
+        &self.detail.audio.shown.facts
     }
 
     pub fn audio_can_split(&self) -> bool {
-        self.audio.shown.can_split
+        self.detail.audio.shown.can_split
     }
 
     pub fn audio_missing(&self) -> bool {
-        self.audio.shown.missing
+        self.detail.audio.shown.missing
     }
 
     pub fn audio_preview_span(&self) -> Option<(i64, i64)> {
-        self.audio.shown.preview
+        self.detail.audio.shown.preview
     }
 
     pub fn audio_context_columns(&self) -> (usize, usize) {
-        self.audio.shown.context
+        self.detail.audio.shown.context
     }
 
     pub(super) fn audio_dock(
@@ -192,16 +193,16 @@ impl Workbench {
         layout: &ShellLayout,
         full: bool,
     ) -> Option<AudioDock> {
-        self.audio.shown = Shown::default();
+        self.detail.audio.shown = Shown::default();
         let id = dock?;
         let found = *self.studio.project().clips().get(&id)?;
         let room = if full { layout.page } else { layout.dock };
         let wave = audio_layout(dock_body(room)).wave;
-        self.audio.follow(id);
-        self.audio.width = f64::from(wave.width);
+        self.detail.audio.follow(id);
+        self.detail.audio.width = f64::from(wave.width);
         let project = self.studio.project();
-        self.audio.fit(project, &found);
-        let viewport = self.audio.viewport;
+        self.detail.audio.fit(project, &found);
+        let viewport = self.detail.audio.viewport;
         let mut waves = Waves {
             studio: &self.studio,
             cache: &mut self.cache,
@@ -211,14 +212,14 @@ impl Workbench {
             self.studio.statuses(),
             id,
             viewport,
-            self.audio.width,
+            self.detail.audio.width,
             &mut waves,
         )?;
         let meter = left_meter(project, viewport);
         let idle = !self.studio.editor().busy();
         let play_start = self.studio.editor().play_start();
         let can_split = idle && splits_at(project, &found, play_start);
-        self.audio.shown = Shown {
+        self.detail.audio.shown = Shown {
             facts: data.facts.clone(),
             can_split,
             missing: data.missing,
@@ -242,13 +243,13 @@ impl Workbench {
     }
 
     pub(super) fn audio_preview(&mut self, arrangement: &ArrangementView) -> Preview {
-        let running = self.audio.gesture.is_some();
+        let running = self.detail.audio.gesture.is_some();
         let span = arrangement
             .ghosts
             .first()
             .filter(|_| running)
             .map(|ghost| (ghost.start, ghost.end));
-        self.audio.shown.preview = span;
+        self.detail.audio.shown.preview = span;
         Preview {
             span,
             guide: arrangement.guide.filter(|_| running),
@@ -257,19 +258,19 @@ impl Workbench {
 
     fn audio_context(&self) -> ViewContext {
         ViewContext {
-            viewport: self.audio.viewport,
-            width_px: self.audio.width,
+            viewport: self.detail.audio.viewport,
+            width_px: self.detail.audio.width,
             grid: self.view.grid,
             mac: cfg!(target_os = "macos"),
         }
     }
 
     pub(super) fn audio_action(&mut self, action: AudioAction) {
-        let Some(id) = self.dock.filter(|_| self.audio_open()) else {
+        let Some(id) = self.nav.dock.filter(|_| self.audio_open()) else {
             return;
         };
         let ctx = self.audio_context();
-        self.touched += 1;
+        self.frame_state.touched += 1;
         let applied = match action {
             AudioAction::Trim {
                 edge,
@@ -286,7 +287,7 @@ impl Workbench {
                 };
                 let applied = self.apply(trim, ctx);
                 let running = matches!(phase, DragPhase::Begin | DragPhase::Update);
-                self.audio.gesture = running.then_some((id, edge));
+                self.detail.audio.gesture = running.then_some((id, edge));
                 applied
             }
             AudioAction::SetPlayStart { tick } => {
@@ -294,18 +295,18 @@ impl Workbench {
             }
             AudioAction::Split => self.split_dock_clip(id),
             AudioAction::Fit => {
-                self.audio.fitted = false;
+                self.detail.audio.fitted = false;
                 Applied::default()
             }
             AudioAction::Zoom { anchor_px, factor } => {
                 if let Some(content) = self.audio_content(id) {
-                    let zoomed = self.audio.viewport.zoom_at(
+                    let zoomed = self.detail.audio.viewport.zoom_at(
                         f64::from(anchor_px),
                         factor,
                         content,
-                        self.audio.width,
+                        self.detail.audio.width,
                     );
-                    self.audio.viewport = zoomed;
+                    self.detail.audio.viewport = zoomed;
                 }
                 Applied::default()
             }
@@ -313,9 +314,9 @@ impl Workbench {
                 if let Some(content) = self.audio_content(id) {
                     let moved = Viewport {
                         left: left_ticks,
-                        scale: self.audio.viewport.scale,
+                        scale: self.detail.audio.viewport.scale,
                     };
-                    self.audio.viewport = moved.clamped(content, self.audio.width);
+                    self.detail.audio.viewport = moved.clamped(content, self.detail.audio.width);
                 }
                 Applied::default()
             }
@@ -345,21 +346,22 @@ impl Workbench {
     }
 
     pub(super) fn audio_keys(&mut self, action: AppAction) -> Option<Applied> {
-        let id = self.dock.filter(|_| self.audio_open())?;
-        (action == AppAction::SplitAtPlayStart && self.focus_dock).then(|| self.split_dock_clip(id))
+        let id = self.nav.dock.filter(|_| self.audio_open())?;
+        (action == AppAction::SplitAtPlayStart && self.nav.focus_dock)
+            .then(|| self.split_dock_clip(id))
     }
 
     pub(super) fn guard_audio(&mut self, open: bool, layout: &ShellLayout) {
         if !self.studio.editor().busy() {
-            self.audio.gesture = None;
+            self.detail.audio.gesture = None;
         }
-        let Some((clip, edge)) = self.audio.gesture else {
+        let Some((clip, edge)) = self.detail.audio.gesture else {
             return;
         };
-        let full = open && self.tab.is_some() && self.full;
+        let full = open && self.nav.tab.is_some() && self.nav.full;
         let room = if full { layout.page } else { layout.dock };
         let drawn = room.width > 0.0 && room.height > 0.0;
-        if open && drawn && self.audio_open() && self.dock == Some(clip) {
+        if open && drawn && self.audio_open() && self.nav.dock == Some(clip) {
             return;
         }
         let cancel = ArrangementAction::Trim {
@@ -371,7 +373,7 @@ impl Workbench {
         };
         let ctx = self.audio_context();
         let applied = self.apply(cancel, ctx);
-        self.audio.gesture = None;
+        self.detail.audio.gesture = None;
         self.shell.audio = AudioState::default();
         self.after(applied);
     }

@@ -5,10 +5,8 @@ use purloom_gfx::{Color, Command, Rect};
 use super::ask::{NO_SERVICE, SEARCH_PLACEHOLDER};
 use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
 use crate::theme::{
-    ACCENT_RECORD, ACCENT_SELECTION, BORDER_SUBTLE, CONTROL_STANDARD, RADIUS_CONTROL, SHELL_INSET,
-    SPACE_1, SPACE_2, SPACE_3, SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_PANEL, TEXT_11, TEXT_12,
-    TEXT_13, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TRACK_DRUMS,
-    TRACK_INSTRUMENTS, TRACK_TEXTURE,
+    CONTROL_STANDARD, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13,
+    TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
 use crate::{
     Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, FINE_WHEEL_STEP,
@@ -225,6 +223,12 @@ fn kind_color(kind: RowKind) -> Color {
 fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
     let center = slot.center();
     let color = kind_color(kind);
+    let p = ui.theme().palette;
+    let black_key = if ui.theme().preset.is_dark() {
+        p.shell_inset
+    } else {
+        p.text_primary
+    };
     let scene = ui.scene();
     match kind {
         RowKind::Audio => {
@@ -245,7 +249,7 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
             scene.push(Command::Rect {
                 rect: Rect::new(center.x - 9.0, center.y - 7.0, 18.0, 14.0),
                 radius: 2.0,
-                color: color.mix(TEXT_PRIMARY, 0.1),
+                color: color.mix(p.text_primary, 0.1),
             });
             for step in 0..4 {
                 scene.push(Command::Rect {
@@ -256,14 +260,14 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
                         12.0,
                     ),
                     radius: 1.0,
-                    color: crate::theme::HIGHLIGHT,
+                    color: p.highlight,
                 });
             }
             for step in [0.0_f32, 1.0, 3.0] {
                 scene.push(Command::Rect {
                     rect: Rect::new(center.x - 5.5 + step * 4.5, center.y - 6.0, 3.0, 7.0),
                     radius: 1.0,
-                    color: TEXT_PRIMARY,
+                    color: black_key,
                 });
             }
         }
@@ -271,13 +275,13 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
             scene.push(Command::Circle {
                 center,
                 radius: 8.0,
-                color: color.mix(TEXT_PRIMARY, 0.1),
+                color: color.mix(p.text_primary, 0.1),
             });
             scene.push(Command::Line {
                 from: center,
                 to: purloom_gfx::Point::new(center.x + 4.0, center.y - 5.0),
                 width: 2.0,
-                color: crate::theme::HIGHLIGHT,
+                color: p.highlight,
             });
         }
     }
@@ -301,16 +305,17 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
         }
+        let p = self.theme().palette;
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_PANEL,
+            color: p.surface_panel,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         self.push_clip(rect);
         let rows = panel_rows(rect, view.volume.is_some());
@@ -319,7 +324,7 @@ impl Ui {
             title,
             "Browser",
             TEXT_13.medium(),
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         let file = Rect::new(suite.x, suite.y - 4.0, suite.width, suite.height + 8.0);
@@ -347,7 +352,7 @@ impl Ui {
                     "Search instruments, effects, audio"
                 },
                 TEXT_12,
-                TEXT_MUTED,
+                p.text_muted,
                 Align::Start,
             );
         }
@@ -386,12 +391,12 @@ impl Ui {
         });
         let note = ask_hint.or(view.message).unwrap_or(view.target);
         let ink = if ask_hint.is_none() && view.message.is_some() {
-            ACCENT_RECORD
+            p.accent_record
         } else {
-            TEXT_SECONDARY
+            p.text_secondary
         };
         match hint {
-            Some(text) => self.label(note_row, &text, TEXT_11, TEXT_SECONDARY, Align::Start),
+            Some(text) => self.label(note_row, &text, TEXT_11, p.text_secondary, Align::Start),
             None => self.label(note_row, note, TEXT_11, ink, Align::Start),
         }
         let (insert, rest) = split_right(button_row, 96.0);
@@ -445,14 +450,15 @@ impl Ui {
         let position = stored_position
             .filter(|&position| preview_volume_db(position) == volume.db)
             .unwrap_or_else(|| preview_volume_position(volume.db));
+        let p = self.theme().palette;
         let slider = Slider {
             value: position,
             default: 1.0,
             bipolar: false,
             color: if volume.muted {
-                TEXT_DISABLED
+                p.text_disabled
             } else {
-                ACCENT_SELECTION
+                p.accent_selection
             },
         };
         let reply = self.slider_keeping_focus(VOLUME_LEVEL, level, &slider);
@@ -472,7 +478,7 @@ impl Ui {
             volume.db
         };
         let text = preview_volume_text(shown, volume.muted);
-        self.label(value, &text, TEXT_11.mono(), TEXT_SECONDARY, Align::End);
+        self.label(value, &text, TEXT_11.mono(), p.text_secondary, Align::End);
         if reply.active {
             Some(Cow::Owned(format!("Preview volume {text}")))
         } else if reply.hovered {
@@ -488,11 +494,12 @@ impl Ui {
         view: &BrowserView,
         state: &mut BrowserState,
     ) -> Option<BrowserAction> {
+        let p = self.theme().palette;
         let (well, bar) = split_left(area, (area.width - BAR_WIDTH).max(0.0));
         self.scene().push(Command::Rect {
             rect: area,
             radius: RADIUS_CONTROL,
-            color: SHELL_INSET,
+            color: p.shell_inset,
         });
         let content = view.rows.len() as f32 * ROW_HEIGHT;
         let touch = self.interact(LIST, well);
@@ -530,7 +537,7 @@ impl Ui {
             } else {
                 "Nothing matches"
             };
-            self.label(well, empty, TEXT_12, TEXT_MUTED, Align::Center);
+            self.label(well, empty, TEXT_12, p.text_muted, Align::Center);
         }
         if wheel != 0.0 {
             state.scroll.offset =
@@ -554,6 +561,7 @@ impl Ui {
         row: &BrowserRow,
         hovered: bool,
     ) -> Option<BrowserAction> {
+        let p = self.theme().palette;
         let face = inset(rect, SPACE_1, 1.0);
         let button = row.preview.map(|_| preview_slot(rect));
         let over_button = button.is_some_and(|button| {
@@ -563,9 +571,9 @@ impl Ui {
         let hovered = hovered || over_button;
         if row.selected || hovered {
             let color = if row.selected {
-                SURFACE_ACTIVE
+                p.surface_active
             } else {
-                SURFACE_HOVER
+                p.surface_hover
             };
             self.scene().push(Command::Rect {
                 rect: face,
@@ -577,7 +585,7 @@ impl Ui {
             self.scene().push(Command::Rect {
                 rect: Rect::new(face.x, face.y + 5.0, 3.0, (face.height - 10.0).max(0.0)),
                 radius: 1.5,
-                color: ACCENT_SELECTION,
+                color: p.accent_selection,
             });
         }
         let (slot, rest) = split_left(inset(rect, SPACE_2, 0.0), ICON_SLOT);
@@ -588,10 +596,10 @@ impl Ui {
             None => rest,
         };
         let (title, detail) = split_top(rest, TEXT_13.line_height + 1.0);
-        self.label(title, &row.name, TEXT_13, TEXT_PRIMARY, Align::Start);
+        self.label(title, &row.name, TEXT_13, p.text_primary, Align::Start);
         match &row.warning {
-            Some(warning) => self.label(detail, warning, TEXT_11, ACCENT_RECORD, Align::Start),
-            None => self.label(detail, &row.detail, TEXT_11, TEXT_SECONDARY, Align::Start),
+            Some(warning) => self.label(detail, warning, TEXT_11, p.accent_record, Align::Start),
+            None => self.label(detail, &row.detail, TEXT_11, p.text_secondary, Align::Start),
         }
         let (preview, button) = row.preview.zip(button)?;
         let mark = preview.mark;

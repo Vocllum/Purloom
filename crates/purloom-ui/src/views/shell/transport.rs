@@ -2,9 +2,7 @@ use purloom_gfx::{Command, Rect};
 
 use crate::layout::{inset, split_left, split_right, tidy};
 use crate::theme::{
-    ACCENT_RECORD, ACCENT_RUN, BORDER_SUBTLE, SPACE_1, SPACE_2, SPACE_3, SURFACE_HOVER,
-    SURFACE_RAISED, TEXT_10, TEXT_12, TEXT_13, TEXT_18, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    TRANSPORT_BUTTON,
+    SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_12, TEXT_13, TEXT_18, TRANSPORT_BUTTON,
 };
 use crate::{Align, ButtonKind, Icon, Material, TextField, Ui, WidgetId};
 
@@ -227,23 +225,24 @@ impl Ui {
     ) -> Vec<TransportAction> {
         let rect = tidy(rect);
         let mut actions = Vec::new();
+        let p = self.theme().palette;
         let scene = self.scene();
         for (spread, alpha) in [(3.0, 0.05), (2.0, 0.06), (1.0, 0.08)] {
             scene.push(Command::Rect {
                 rect: Rect::new(rect.x, rect.bottom(), rect.width, spread),
                 radius: 0.0,
-                color: crate::theme::SHADOW.with_alpha(alpha),
+                color: p.shadow.with_alpha(alpha),
             });
         }
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: SURFACE_RAISED,
+            color: p.surface_raised,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
             radius: 0.0,
-            color: BORDER_SUBTLE,
+            color: p.border_subtle,
         });
         let inner = inset(rect, SIDE_PAD, 0.0);
         let plan = Plan::fitting(inner.width, view.record.phase != RecordPhase::Idle);
@@ -291,7 +290,7 @@ impl Ui {
             }
         }
         if plan.meter {
-            self.level_meter(rect, inner, view);
+            self.transport_level_meter(rect, inner, view);
         }
         self.pop_clip();
         actions
@@ -380,13 +379,14 @@ impl Ui {
         view: &TransportView,
         actions: &mut Vec<TransportAction>,
     ) {
+        let p = self.theme().palette;
         let well = cursor.take(CHIP_WIDTH, TRANSPORT_BUTTON);
         self.panel(well, Material::Recessed);
         let (dot, text) = split_left(inset(well, SPACE_2, 0.0), CHIP_DOT_SLOT);
         self.scene().push(Command::Circle {
             center: dot.center(),
             radius: CHIP_DOT_RADIUS,
-            color: ACCENT_RECORD,
+            color: p.accent_record,
         });
         let style = if view.record.phase == RecordPhase::Recording {
             TEXT_13.mono().medium().tabular()
@@ -397,7 +397,7 @@ impl Ui {
             text,
             view.record.chip_text(),
             style,
-            TEXT_PRIMARY,
+            p.text_primary,
             Align::Start,
         );
         cursor.gap(SPACE_1);
@@ -412,13 +412,14 @@ impl Ui {
     }
 
     fn position_readout(&mut self, cursor: &mut Cursor, view: &TransportView) {
+        let ink = self.theme().palette.text_primary;
         let well = cursor.take(POSITION_WIDTH, TRANSPORT_BUTTON);
         self.panel(well, Material::Recessed);
         self.label(
             inset(well, SPACE_3, 0.0),
             view.position,
             TEXT_18.mono().medium().tabular(),
-            TEXT_PRIMARY,
+            ink,
             Align::Center,
         );
     }
@@ -465,11 +466,12 @@ impl Ui {
                 });
             }
         }
+        let muted = self.theme().palette.text_muted;
         self.label(
             inset(unit, SPACE_1, 0.0),
             "BPM",
             TEXT_12,
-            TEXT_MUTED,
+            muted,
             Align::Start,
         );
     }
@@ -491,11 +493,12 @@ impl Ui {
         let field = cursor.take(SIGNATURE_FIELD, SMALL);
         if !view.signature_editable {
             self.release_signature(state);
+            let ink = self.theme().palette.text_secondary;
             self.label(
                 inset(field, SPACE_2, 0.0),
                 view.signature,
                 TEXT_13,
-                TEXT_SECONDARY,
+                ink,
                 Align::Start,
             );
             return;
@@ -564,11 +567,12 @@ impl Ui {
         if hit.clicked {
             actions.push(TransportAction::ToggleAdaptiveGrid);
         }
+        let p = self.theme().palette;
         if hit.hovered {
             self.scene().push(Command::Rect {
                 rect: text,
                 radius: crate::theme::RADIUS_CONTROL,
-                color: SURFACE_HOVER,
+                color: p.surface_hover,
             });
         }
         let label = if view.grid_auto {
@@ -577,9 +581,9 @@ impl Ui {
             view.grid.to_owned()
         };
         let ink = if view.grid_auto {
-            TEXT_SECONDARY
+            p.text_secondary
         } else {
-            TEXT_PRIMARY
+            p.text_primary
         };
         self.label(
             inset(text, SPACE_1, 0.0),
@@ -590,10 +594,11 @@ impl Ui {
         );
     }
 
-    fn level_meter(&mut self, strip: Rect, inner: Rect, view: &TransportView) {
+    fn transport_level_meter(&mut self, strip: Rect, inner: Rect, view: &TransportView) {
         let Some(levels) = view.level_db else {
             return;
         };
+        let p = self.theme().palette;
         let (right, _) = split_right(inner, METER_WIDTH + READOUT_WIDTH);
         let (bars, readout) = split_left(right, METER_WIDTH);
         let bars = Rect::new(
@@ -605,11 +610,11 @@ impl Ui {
         self.hmeter(bars, levels);
         let peak = levels[0].max(levels[1]);
         let (text, ink) = if peak.is_nan() || peak <= -60.0 {
-            ("-inf".to_owned(), TEXT_MUTED)
+            ("-inf".to_owned(), p.text_muted)
         } else if peak > 0.0 {
-            (format!("{peak:+.1}"), ACCENT_RECORD)
+            (format!("{peak:+.1}"), p.accent_record)
         } else {
-            (format!("{peak:.1}"), ACCENT_RUN.mix(TEXT_PRIMARY, 0.45))
+            (format!("{peak:.1}"), p.accent_run.mix(p.text_primary, 0.45))
         };
         self.label(
             inset(readout, SPACE_2, 0.0),

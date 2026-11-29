@@ -2,19 +2,29 @@ mod ask;
 mod browser;
 mod command_bar;
 mod dock;
+#[allow(dead_code)]
+mod dock_tree;
 mod inspector;
+#[allow(dead_code)]
+mod page_stack;
 mod pages;
+#[allow(dead_code)]
+mod peek;
 mod start;
 mod status;
 mod strip;
+#[allow(dead_code)]
+mod toolbar_fit;
 mod transport;
+#[allow(dead_code)]
+mod window;
 
 use purloom_gfx::{Command, Rect};
 
 use crate::layout::{split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    ACCENT_SELECTION, BROWSER_WIDTH, DOCK_HEIGHT, INSPECTOR_WIDTH, MENU_STRIP_HEIGHT,
-    MIN_PAGE_WIDTH, PAGES_HEIGHT, SPACE_3, STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
+    BROWSER_WIDTH, DOCK_HEIGHT, INSPECTOR_WIDTH, MENU_STRIP_HEIGHT, MIN_PAGE_WIDTH, PAGES_HEIGHT,
+    SPACE_3, STATUS_HEIGHT, TEXT_15, TRANSPORT_HEIGHT,
 };
 use crate::views::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, AudioState,
@@ -43,6 +53,39 @@ pub use start::{StartAction, StartView};
 pub use status::{AudioChip, StatusAction, StatusView, Tone};
 pub use strip::{pin_capacity, MenuTitle, PinAction, PinButton, PinGlyph, StripState, StripView};
 pub use transport::{RecordPhase, RecordView, TransportAction, TransportState, TransportView};
+
+#[allow(unused_imports)]
+pub use dock_tree::{
+    DockEdge, DockError, DockLayout, DockNode, DockNodeId, DockNodeSnapshot, DockOp, DockSnapshot,
+    DockTree, DropTarget, PaneId, PaneKind, SolvedLeaf, SplitSize, SplitterHandle,
+};
+#[allow(unused_imports)]
+pub use page_stack::{
+    plan_breadcrumb_slots, resolve_page_nav, resolve_page_nav_event, BreadcrumbAction,
+    BreadcrumbSlot, CrumbView, NavMouseButton, PageCrumb, PageNavCommand, PageNavKey,
+    PageNavTrigger, PageStack, MAX_PAGE_HISTORY,
+};
+#[allow(unused_imports)]
+pub use peek::{
+    clamp_peek_rect, should_open_peek, should_open_peek_from_event, DockedPeekRecord, PeekAnchor,
+    PeekCard, PeekCardAction, PeekCardState, PeekError, PeekId, PeekStack, PeekTarget,
+    PeekTriggerInput, MAX_FLOATING_PEEKS, PEEK_ALT_CLICK_MAX_TRAVEL, PEEK_DEFAULT_HEIGHT,
+    PEEK_DEFAULT_WIDTH, PEEK_HEADER_HEIGHT, PEEK_MIN_HEIGHT, PEEK_MIN_WIDTH,
+};
+#[allow(unused_imports)]
+pub use toolbar_fit::{
+    footer_fit_ids, footer_toolbar_fit, strip_pins_fit, transport_fit_ids, transport_toolbar_fit,
+    FittedItem, ResponsiveShellPlan, ToolbarFit, ToolbarFitResult, ToolbarItem, ViewportBreakpoint,
+    BREAKPOINT_COMPACT, BREAKPOINT_STANDARD, BREAKPOINT_WIDE, INSPECTOR_DEFAULT_WIDTH,
+    INSPECTOR_STANDARD_WIDTH, LIBRARY_DEFAULT_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+};
+#[allow(unused_imports)]
+pub use window::{
+    dock_node_widget_id, ChromeAction, EngineInfoView, FooterAction, FooterExtensionSlot,
+    FooterPanelToggles, FooterView, NavAction, PaneHeader, PaneHost, ShellChrome, ShellFrameLayout,
+    ShellNavOutput, ShellNavState, WindowId,
+};
 
 const DOCK_SHARE: f32 = 0.6;
 const MIN_DOCK_PAGE: f32 = 120.0;
@@ -288,21 +331,16 @@ impl Ui {
             return;
         }
         self.begin_overlay();
+        let accent = self.theme().palette.accent_selection;
         let frame = crate::layout::inset(area, SPACE_3, SPACE_3);
         let scene = self.scene();
         scene.push(Command::Rect {
             rect: area,
             radius: 0.0,
-            color: ACCENT_SELECTION.with_alpha(0.10),
+            color: accent.with_alpha(0.10),
         });
-        crate::paint::stitch(scene, frame, area, ACCENT_SELECTION);
-        self.label(
-            area,
-            text,
-            TEXT_15.medium(),
-            ACCENT_SELECTION,
-            Align::Center,
-        );
+        crate::paint::stitch(scene, frame, area, accent);
+        self.label(area, text, TEXT_15.medium(), accent, Align::Center);
         self.end_overlay();
     }
 }

@@ -257,6 +257,17 @@ impl Declick {
         events: &mut [(usize, LiveEvent)],
         telemetry: &Telemetry,
     ) {
+        self.process_with_cue(processor, block, None, events, telemetry);
+    }
+
+    pub(crate) fn process_with_cue(
+        &mut self,
+        processor: &mut Processor,
+        block: &mut [f32],
+        mut cue_block: Option<&mut [f32]>,
+        events: &mut [(usize, LiveEvent)],
+        telemetry: &Telemetry,
+    ) {
         let frames = block.len() / 2;
         let mut done = 0;
         let mut taken = 0;
@@ -264,14 +275,24 @@ impl Declick {
             match self.phase {
                 Phase::Steady => {
                     let rest = take_events(events, &mut taken, done, frames - done);
-                    processor.render::<true>(&mut block[done * 2..frames * 2], rest);
+                    let cue_piece = cue_block
+                        .as_deref_mut()
+                        .map(|c| &mut c[done * 2..frames * 2]);
+                    processor.render_with_cue::<true>(
+                        &mut block[done * 2..frames * 2],
+                        cue_piece,
+                        rest,
+                    );
                     return;
                 }
                 Phase::Down => {
                     let span = (frames - done).min(self.level as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
+                    let cue_piece = cue_block
+                        .as_deref_mut()
+                        .map(|c| &mut c[done * 2..(done + span) * 2]);
                     let batch = take_events(events, &mut taken, done, span);
-                    processor.render::<true>(piece, batch);
+                    processor.render_with_cue::<true>(piece, cue_piece, batch);
                     self.fade_down(piece);
                     telemetry
                         .ramped_frames
@@ -284,8 +305,11 @@ impl Declick {
                 Phase::Up => {
                     let span = (frames - done).min((self.ramp - self.level) as usize);
                     let piece = &mut block[done * 2..(done + span) * 2];
+                    let cue_piece = cue_block
+                        .as_deref_mut()
+                        .map(|c| &mut c[done * 2..(done + span) * 2]);
                     let batch = take_events(events, &mut taken, done, span);
-                    processor.render::<true>(piece, batch);
+                    processor.render_with_cue::<true>(piece, cue_piece, batch);
                     self.fade_up(piece);
                     telemetry
                         .ramped_frames

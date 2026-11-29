@@ -16,8 +16,8 @@ use purloom_app::studio::Services;
 use serde_json::{json, Value};
 
 use crate::evidence::{Artifact, Error, CANCELLED};
-use crate::session::Session;
-use tools::{Job, Tool, Work};
+use crate::session::{self, Session};
+use tools::{Job, Operation, Tool, Work};
 
 const VERSION: &str = "2025-11-25";
 const MODE: &str = "R";
@@ -89,7 +89,7 @@ enum Connection {
 
 struct Delivery {
     id: Value,
-    revision: u64,
+    revision: Option<u64>,
     deadline: Instant,
 }
 
@@ -319,10 +319,39 @@ impl Server {
                 Some(session) => self.tool_reply(id, session.inspect(), None),
                 None => self.no_session(id),
             },
-            Work::Evidence(operation, timeout) => {
-                let Some(session) = &self.session else {
+            Work::InspectRouting => match &self.session {
+                Some(session) => self.tool_reply(id, session.inspect_routing(), None),
+                None => self.no_session(id),
+            },
+            Work::InspectDeviceCatalog {
+                kind,
+                include_ports,
+                include_session_devices,
+            } => {
+                if include_session_devices && self.session.is_none() {
                     return self.no_session(id);
+                }
+                let session = if include_session_devices {
+                    self.session.as_ref()
+                } else {
+                    None
                 };
+                let fields =
+                    session::inspect_device_catalog(kind.as_deref(), include_ports, session);
+                self.tool_reply(id, fields, None)
+            }
+            Work::InspectTimeline { sample_rate } => match &self.session {
+                Some(session) => match session.inspect_timeline(sample_rate) {
+                    Ok(fields) => self.tool_reply(id, fields, None),
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                },
+                None => self.no_session(id),
+            },
+            Work::Evidence(operation, timeout) => {
+                let requires_session = !matches!(operation, Operation::CleanroomVerify { .. });
+                if requires_session && self.session.is_none() {
+                    return self.no_session(id);
+                }
                 if self.running.is_some() {
                     return self.tool_reply(
                         id,
@@ -332,11 +361,17 @@ impl Server {
                 }
                 let delivery = Delivery {
                     id,
-                    revision: session.revision(),
+                    revision: self.session.as_ref().map(Session::revision),
                     deadline: Instant::now() + timeout,
                 };
                 let job = Job {
-                    project: session.project().snapshot(),
+                    project: if requires_session {
+                        self.session
+                            .as_ref()
+                            .map(|session| session.project().snapshot())
+                    } else {
+                        None
+                    },
                     operation,
                     services: self.services,
                 };
@@ -408,7 +443,7 @@ impl Server {
         let Some(delivery) = self.running.take().and_then(|job| job.delivery) else {
             return Ok(());
         };
-        if self.session.as_ref().map(Session::revision) != Some(delivery.revision) {
+        if self.session.as_ref().map(Session::revision) != delivery.revision {
             return self.tool_reply(delivery.id, json!({}), Some(CANCELLED));
         }
         if Instant::now() >= delivery.deadline {

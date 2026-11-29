@@ -245,6 +245,10 @@ pub trait ModuleRuntime: Send + AsAnyMut {
         0
     }
 
+    fn latency_samples(&self) -> u32 {
+        0
+    }
+
     fn active(&self) -> bool {
         false
     }

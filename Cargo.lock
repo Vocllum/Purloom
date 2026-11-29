@@ -1722,6 +1722,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "purloom-interchange"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crc32fast",
+ "flate2",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "purloom-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1732,6 +1743,15 @@ dependencies = [
  "purloom-engine",
  "purloom-gfx",
  "serde_json",
+]
+
+[[package]]
+name = "purloom-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libloading 0.8.9",
+ "serde",
 ]
 
 [[package]]

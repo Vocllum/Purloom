@@ -15,6 +15,7 @@ impl Studio {
     pub(super) fn replace(&mut self, replacement: Replacement) {
         self.stop_export();
         self.stop_preview();
+        self.clear_suggestion_audition();
         self.end_recording(RecordingError::TargetChanged);
         let (project, statuses, folder, notices) = match replacement {
             Replacement::Created { folder } => {
@@ -40,6 +41,7 @@ impl Studio {
         };
         self.set_midi_arm(None);
         self.project = project;
+        self.revision = self.revision.saturating_add(1);
         self.asset_imports.clear();
         self.history = History::new();
         self.editor = Editor::default();

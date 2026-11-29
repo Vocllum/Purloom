@@ -5,7 +5,8 @@ use purloom_audio_io::{channels_dropped, AssetFailure};
 use purloom_core::{DeviceId, Project, RateMap, Track, TrackId, PPQ};
 use purloom_devices::{Event, ModuleRegistry, StereoEffect};
 
-use super::flatten::flatten;
+use super::flatten::flatten_with_policy;
+use super::pdc::{BypassPolicy, GraphCompileSummary};
 use super::{chain, Diagnostic, DiagnosticKind, Sources, Subject};
 use crate::graph::{
     AssetBindings, BeatMap, BeatSegment, FlatGraph, GraphDiag, GraphPlan, LiveHandle,
@@ -20,15 +21,22 @@ pub(super) struct Effects {
     pub graph: Option<(Box<GraphPlan>, LiveHandle)>,
     pub tail: u64,
     pub cost: u64,
+    pub bypass_chain_latency: u32,
+    pub summary: GraphCompileSummary,
 }
 
 impl Effects {
-    fn bypass() -> Self {
+    fn bypass(bypass_policy: BypassPolicy) -> Self {
         Self {
             chain: Vec::new(),
             graph: None,
             tail: 0,
             cost: 0,
+            bypass_chain_latency: 0,
+            summary: GraphCompileSummary {
+                bypass_policy,
+                ..GraphCompileSummary::default()
+            },
         }
     }
 }
@@ -53,6 +61,10 @@ impl Budget {
         Self(MAX_PLAN_BYTES.saturating_sub(spent))
     }
 
+    pub(crate) fn admit_bytes(&mut self, cost: u64) -> Result<(), &'static str> {
+        self.admit(cost)
+    }
+
     fn admit(&mut self, cost: u64) -> Result<(), &'static str> {
         self.0 = self.0.checked_sub(cost).ok_or("project")?;
         Ok(())
@@ -64,32 +76,41 @@ pub(super) fn effects(
     registry: &ModuleRegistry,
     sources: &Sources<'_>,
     budget: &mut Budget,
+    bypass_policy: BypassPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Effects {
     let rate = sources.rate;
     if chain::needs_chain(track, registry) {
-        let built = chain::build(track, registry, rate, diagnostics);
+        let built = chain::build(track, registry, rate, bypass_policy, diagnostics);
         return Effects {
             chain: built.effects,
             graph: None,
             tail: built.tail,
             cost: 0,
+            bypass_chain_latency: built.bypass_latency,
+            summary: GraphCompileSummary {
+                total_latency_frames: built.latency.saturating_add(built.bypass_latency),
+                bypass_policy,
+                ..GraphCompileSummary::default()
+            },
         };
     }
-    let flat = flatten(track, registry, diagnostics);
-    if is_identity(&flat) {
-        return Effects::bypass();
+    let (flat, bypass_latencies) = flatten_with_policy(track, registry, diagnostics, bypass_policy);
+    if is_identity(&flat, &bypass_latencies) {
+        return Effects::bypass(bypass_policy);
     }
-    let admitted = GraphPlan::prepare_build(&flat, registry).and_then(|prepared| {
-        let cost = prepared.estimated_runtime_bytes() + BUS_EVENT_BYTES;
-        budget.admit(cost)?;
-        Ok((prepared, cost))
-    });
+    let admitted =
+        GraphPlan::prepare_build_with_policy(&flat, registry, &bypass_latencies, bypass_policy)
+            .and_then(|prepared| {
+                let cost = prepared.estimated_runtime_bytes() + BUS_EVENT_BYTES;
+                budget.admit(cost)?;
+                Ok((prepared, cost))
+            });
     let (prepared, cost) = match admitted {
         Ok(admitted) => admitted,
         Err(reason) => {
             diagnostics.push(report(track.id, GraphDiag::TooLarge(reason)));
-            return Effects::bypass();
+            return Effects::bypass(bypass_policy);
         }
     };
     let assets = bind_assets(sources, prepared.asset_slots(), diagnostics);
@@ -101,11 +122,14 @@ pub(super) fn effects(
             .map(|diag| report(track.id, diag)),
     );
     let tail = built.plan.tail_frames();
+    let summary = built.plan.summary().clone();
     Effects {
         chain: Vec::new(),
         graph: Some((Box::new(built.plan), built.live)),
         tail,
         cost,
+        bypass_chain_latency: 0,
+        summary,
     }
 }
 
@@ -154,10 +178,13 @@ fn bind_assets(
     assets
 }
 
-fn is_identity(flat: &FlatGraph) -> bool {
+fn is_identity(flat: &FlatGraph, bypass_latencies: &BTreeMap<u64, u32>) -> bool {
     let [wire] = flat.wires.as_slice() else {
         return false;
     };
+    if bypass_latencies.get(&wire.id).copied().unwrap_or(0) > 0 {
+        return false;
+    }
     let ends = (
         (wire.from.node, wire.from.key.as_str()),
         (wire.to.node, wire.to.key.as_str()),

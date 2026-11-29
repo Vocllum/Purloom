@@ -1,11 +1,16 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use purloom_gfx::{rasterize, Scene};
+use purloom_gfx::{
+    hash_commands, BackendStats, Color, CpuSkiaBackend, DeviceDamage, FrameScene, HighFreqOverlay,
+    IRect, Image, OverlayScene, Rect, RetainedLayer, Scene,
+};
 use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -17,20 +22,24 @@ use crate::content::{open_content_with, Content};
 use crate::ime_sync::{ImeCall, ImeSync};
 use crate::lifecycle::Generation;
 use crate::preferences::Preferences;
-use crate::shell_events::{blit, cursor_icon, logical_size, pace, poll_instant, xrgb};
-use crate::shell_events::{KeyInput, Translator};
+use crate::shell_events::{
+    blit_image_dirty, blit_image_full, cursor_icon, logical_size, pace, poll_instant, xrgb,
+    ExtendedEvent, InputQueue, KeyInput, NavButton, Translator,
+};
 use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
 use crate::Keymap;
 
-const ANIMATION_WINDOW: Duration = Duration::from_millis(300);
 const WINDOW_WIDTH: u32 = 1_280;
 const WINDOW_HEIGHT: u32 = 720;
 const MIN_WIDTH: u32 = 640;
 const MIN_HEIGHT: u32 = 400;
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 #[derive(Debug)]
-pub(crate) struct ShellError(String);
+pub struct ShellError(String);
 
 impl fmt::Display for ShellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -58,6 +67,105 @@ fn apply_ime(window: &Window, call: ImeCall) {
     }
 }
 
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0.0_f32.to_bits()
+    } else if value.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_f32(&mut self, value: f32) {
+        self.write_u32(canonical_f32_bits(value));
+    }
+
+    fn write_rect(&mut self, rect: Rect) {
+        self.write_f32(rect.x);
+        self.write_f32(rect.y);
+        self.write_f32(rect.width);
+        self.write_f32(rect.height);
+    }
+
+    fn write_color(&mut self, color: Color) {
+        self.write_f32(color.r);
+        self.write_f32(color.g);
+        self.write_f32(color.b);
+        self.write_f32(color.a);
+    }
+
+    const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn compute_scene_signature(base_hash: u64, layers: &[RetainedLayer]) -> u64 {
+    let mut h = Fnv64::new();
+    h.write_u64(base_hash);
+    h.write_u64(layers.len() as u64);
+    for layer in layers {
+        h.write_u64(layer.id.raw());
+        h.write_u64(layer.content_hash);
+        h.write_rect(layer.bounds);
+    }
+    h.finish()
+}
+
+fn hash_high_freq_overlay(overlay: &HighFreqOverlay, playhead_color: Color) -> u64 {
+    let mut h = Fnv64::new();
+    h.write_u64(overlay.playheads.len() as u64);
+    for &rect in &overlay.playheads {
+        h.write_rect(rect);
+        h.write_color(playhead_color);
+    }
+    h.write_u64(overlay.meter_bars.len() as u64);
+    for &(rect, color) in &overlay.meter_bars {
+        h.write_rect(rect);
+        h.write_color(color);
+    }
+    h.write_u64(hash_commands(&overlay.drag_ghosts));
+    h.finish()
+}
+
+fn hash_overlay_scene(overlay: &OverlayScene) -> u64 {
+    let mut h = Fnv64::new();
+    h.write_u64(overlay.playheads.len() as u64);
+    for &(rect, color) in &overlay.playheads {
+        h.write_rect(rect);
+        h.write_color(color);
+    }
+    h.write_u64(overlay.meter_bars.len() as u64);
+    for &(rect, color) in &overlay.meter_bars {
+        h.write_rect(rect);
+        h.write_color(color);
+    }
+    h.write_u64(hash_commands(&overlay.commands));
+    h.finish()
+}
+
 struct Surface {
     window: Rc<Window>,
     _context: softbuffer::Context<Rc<Window>>,
@@ -83,77 +191,296 @@ impl Surface {
     }
 }
 
-struct Shell {
-    surface: Option<Surface>,
-    ui: Ui,
-    content: Content,
-    translator: Translator,
-    ime: ImeSync,
-    events: Vec<Event>,
-    image: Vec<u32>,
-    image_size: (u32, u32),
-    fill: u32,
-    buffer_size: (u32, u32),
-    cursor: CursorIcon,
-    title: String,
-    dirty: bool,
-    started: Instant,
-    last_input: Instant,
-    next_frame: Instant,
-    frames_left: u32,
-    drawn: u32,
-    exit_when_done: bool,
-    error: Option<ShellError>,
+/// Counters tracking retained compositor execution and surface presentation strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PresenterStats {
+    pub rasterized_frames: u64,
+    pub skipped_frames: u64,
+    pub partial_presents: u64,
+    pub full_presents: u64,
+    pub empty_presents: u64,
 }
 
-impl Shell {
-    fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PresentPlan {
+    Full,
+    Partial(Vec<IRect>),
+    RepaintCached,
+    Empty,
+}
+
+impl PresentPlan {
+    const fn mode_name(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial(_) => "partial",
+            Self::RepaintCached => "repaint_cached",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+/// Persistent retained GFX compositor and damage-aware surface presenter backed by
+/// `purloom_gfx::CpuSkiaBackend`.
+pub(crate) struct FramePresenter {
+    backend: CpuSkiaBackend,
+    fill: u32,
+    image_size: (u32, u32),
+    last_scene_sig: Option<u64>,
+    last_overlay_sig: Option<u64>,
+    last_theme_epoch: u64,
+    last_size: (u32, u32),
+    last_scale_bits: u32,
+    pending_damage: DeviceDamage,
+    surface_needs_full_copy: bool,
+    stats: PresenterStats,
+}
+
+impl Default for FramePresenter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePresenter {
+    pub(crate) fn new() -> Self {
         Self {
-            surface: None,
-            ui,
-            content,
-            translator: Translator::new(),
-            ime: ImeSync::default(),
-            events: Vec::new(),
-            image: Vec::new(),
-            image_size: (0, 0),
+            backend: CpuSkiaBackend::new(),
             fill: 0,
-            buffer_size: (0, 0),
-            cursor: CursorIcon::Default,
-            title: String::new(),
-            dirty: true,
+            image_size: (0, 0),
+            last_scene_sig: None,
+            last_overlay_sig: None,
+            last_theme_epoch: 0,
+            last_size: (0, 0),
+            last_scale_bits: canonical_f32_bits(1.0),
+            pending_damage: DeviceDamage::new(),
+            surface_needs_full_copy: true,
+            stats: PresenterStats::default(),
+        }
+    }
+
+    pub(crate) fn mark_surface_dirty(&mut self) {
+        self.surface_needs_full_copy = true;
+    }
+
+    pub(crate) fn image(&self) -> Option<&Image> {
+        self.backend.image()
+    }
+
+    pub(crate) fn stats(&self) -> PresenterStats {
+        self.stats
+    }
+
+    pub(crate) fn backend_stats(&self) -> BackendStats {
+        self.backend.stats()
+    }
+
+    pub(crate) fn submit_scene(
+        &mut self,
+        scene: Scene,
+        theme_epoch: u64,
+    ) -> Result<bool, ShellError> {
+        let size = (scene.width(), scene.height());
+        let scale_bits = canonical_f32_bits(scene.scale());
+        let fill = xrgb(scene.background());
+        let scene_sig = compute_scene_signature(scene.content_hash(), &[]);
+        let overlay_sig = hash_high_freq_overlay(
+            &HighFreqOverlay::default(),
+            self.backend.compositor().playhead_color(),
+        );
+        if self.backend.image().is_some()
+            && self.last_size == size
+            && self.last_scale_bits == scale_bits
+            && self.last_theme_epoch == theme_epoch
+            && self.fill == fill
+            && self.last_scene_sig == Some(scene_sig)
+            && self.last_overlay_sig == Some(overlay_sig)
+        {
+            self.stats.skipped_frames = self.stats.skipped_frames.saturating_add(1);
+            return Ok(false);
+        }
+        let frame = FrameScene::new(scene);
+        self.submit_frame_with_sigs(&frame, theme_epoch, scene_sig, overlay_sig)
+    }
+
+    pub(crate) fn submit_frame(
+        &mut self,
+        frame: &FrameScene,
+        theme_epoch: u64,
+    ) -> Result<bool, ShellError> {
+        let scene_sig = compute_scene_signature(frame.base.content_hash(), &frame.layers);
+        let overlay_sig =
+            hash_high_freq_overlay(&frame.overlay, self.backend.compositor().playhead_color());
+        self.submit_frame_with_sigs(frame, theme_epoch, scene_sig, overlay_sig)
+    }
+
+    fn submit_frame_with_sigs(
+        &mut self,
+        frame: &FrameScene,
+        theme_epoch: u64,
+        scene_sig: u64,
+        overlay_sig: u64,
+    ) -> Result<bool, ShellError> {
+        let size = (frame.width(), frame.height());
+        let scale = frame.scale();
+        let scale_bits = canonical_f32_bits(scale);
+        let fill = xrgb(frame.base.background());
+        if self.backend.image().is_some()
+            && frame.dirty_rects.is_empty()
+            && self.last_size == size
+            && self.last_scale_bits == scale_bits
+            && self.last_theme_epoch == theme_epoch
+            && self.fill == fill
+            && self.last_scene_sig == Some(scene_sig)
+            && self.last_overlay_sig == Some(overlay_sig)
+        {
+            self.stats.skipped_frames = self.stats.skipped_frames.saturating_add(1);
+            return Ok(false);
+        }
+        let size_or_scale_changed = self.last_size != size || self.last_scale_bits != scale_bits;
+        if size_or_scale_changed || self.fill != fill {
+            self.surface_needs_full_copy = true;
+        }
+        if size_or_scale_changed && size.0 > 0 && size.1 > 0 {
+            self.backend.resize(size.0, size.1, scale);
+        }
+        self.backend.set_theme_id(theme_epoch);
+        let damage = self.backend.render(frame).map_err(failure)?;
+        self.fill = fill;
+        self.image_size = self
+            .backend
+            .image()
+            .map_or((0, 0), |image| (image.width(), image.height()));
+        self.last_scene_sig = Some(scene_sig);
+        self.last_overlay_sig = Some(overlay_sig);
+        self.last_theme_epoch = theme_epoch;
+        self.last_size = size;
+        self.last_scale_bits = scale_bits;
+        self.accumulate_damage(&damage);
+        self.stats.rasterized_frames = self.stats.rasterized_frames.saturating_add(1);
+        Ok(true)
+    }
+
+    pub(crate) fn submit_overlay(&mut self, overlay: &OverlayScene) -> Result<bool, ShellError> {
+        let overlay_sig = hash_overlay_scene(overlay);
+        if self.backend.image().is_some() && self.last_overlay_sig == Some(overlay_sig) {
+            self.stats.skipped_frames = self.stats.skipped_frames.saturating_add(1);
+            return Ok(false);
+        }
+        let damage = self.backend.present_overlay(overlay).map_err(failure)?;
+        self.last_overlay_sig = Some(overlay_sig);
+        self.accumulate_damage(&damage);
+        self.stats.rasterized_frames = self.stats.rasterized_frames.saturating_add(1);
+        Ok(true)
+    }
+
+    fn accumulate_damage(&mut self, damage: &DeviceDamage) {
+        if damage.is_full(self.image_size) {
+            self.pending_damage.mark_full(self.image_size);
+        } else {
+            for &rect in damage.rects() {
+                self.pending_damage.add(rect);
+            }
+        }
+    }
+
+    /// Writes either the full retained framebuffer (on `buffer_age != 1`, resize, background change,
+    /// or full damage) or only the coalesced dirty rectangles (`write_xrgb_dirty`) directly into
+    /// `dst`. Returns the chosen presentation plan and softbuffer damage rectangle list.
+    fn present_into_buffer(
+        &mut self,
+        dst: &mut [u32],
+        physical: (u32, u32),
+        buffer_age: u8,
+        force_present_all: bool,
+    ) -> (PresentPlan, Vec<softbuffer::Rect>) {
+        if physical.0 == 0 || physical.1 == 0 {
+            self.pending_damage.clear();
+            return (PresentPlan::Empty, Vec::new());
+        }
+        let Some(image) = self.backend.image() else {
+            dst.fill(self.fill);
+            self.pending_damage.clear();
+            self.surface_needs_full_copy = false;
+            self.stats.full_presents = self.stats.full_presents.saturating_add(1);
+            return (PresentPlan::Full, Vec::new());
+        };
+        let img_size = (image.width(), image.height());
+        let full_copy = buffer_age != 1
+            || self.surface_needs_full_copy
+            || self.pending_damage.is_full(img_size)
+            || self.pending_damage.is_full(physical);
+        if full_copy {
+            blit_image_full(image, dst, physical, self.fill);
+            self.pending_damage.clear();
+            self.surface_needs_full_copy = false;
+            self.stats.full_presents = self.stats.full_presents.saturating_add(1);
+            return (PresentPlan::Full, Vec::new());
+        }
+        if !self.pending_damage.is_empty() {
+            let sb_rects = blit_image_dirty(image, &self.pending_damage, dst, physical);
+            self.pending_damage.clear();
+            if sb_rects.is_empty() {
+                if force_present_all {
+                    self.stats.full_presents = self.stats.full_presents.saturating_add(1);
+                    return (PresentPlan::RepaintCached, Vec::new());
+                }
+                self.stats.empty_presents = self.stats.empty_presents.saturating_add(1);
+                return (PresentPlan::Empty, Vec::new());
+            }
+            let irects = sb_rects
+                .iter()
+                .map(|rect| {
+                    IRect::new(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width.get(),
+                        rect.height.get(),
+                    )
+                })
+                .collect();
+            self.stats.partial_presents = self.stats.partial_presents.saturating_add(1);
+            return (PresentPlan::Partial(irects), sb_rects);
+        }
+        if force_present_all {
+            self.stats.full_presents = self.stats.full_presents.saturating_add(1);
+            (PresentPlan::RepaintCached, Vec::new())
+        } else {
+            self.stats.empty_presents = self.stats.empty_presents.saturating_add(1);
+            (PresentPlan::Empty, Vec::new())
+        }
+    }
+}
+
+/// Shared single-thread studio host owned behind `Rc<RefCell<StudioHost>>` across all windows on
+/// the winit UI thread (per `fe-shell-blueprint.md` §5 & G5).
+pub struct StudioHost {
+    content: Content,
+    started: Instant,
+}
+
+impl StudioHost {
+    pub fn new(content: Content) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            content,
             started: Instant::now(),
-            last_input: Instant::now(),
-            next_frame: Instant::now(),
-            frames_left: args.frames.unwrap_or(0),
-            drawn: 0,
-            exit_when_done: args.exit,
-            error: None,
-        }
+        }))
     }
 
-    fn pull_input(&mut self) {
-        let queued = self.events.len();
-        self.translator.flush(&mut self.events);
-        if self.events.len() > queued {
-            self.last_input = Instant::now();
-            self.dirty = true;
-        }
+    pub fn content(&self) -> &Content {
+        &self.content
     }
 
-    fn poll_content(&mut self) -> Polled {
-        self.pull_input();
-        let generation = self.project_generation();
-        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
-        self.discard_replaced_input(generation);
-        polled
+    pub fn content_mut(&mut self) -> &mut Content {
+        &mut self.content
     }
 
-    fn close_content(&mut self) -> bool {
-        let generation = self.project_generation();
-        let exit = self.content.close_requested();
-        self.discard_replaced_input(generation);
-        exit
+    pub fn title(&self) -> String {
+        self.content.title()
+    }
+
+    pub fn wants_frame(&self) -> bool {
+        self.content.wants_frame()
     }
 
     fn project_generation(&self) -> Option<Generation> {
@@ -163,51 +490,139 @@ impl Shell {
         }
     }
 
-    fn discard_replaced_input(&mut self, previous: Option<Generation>) {
-        if self.project_generation() == previous {
-            return;
-        }
-        self.pull_input();
+    fn poll(&mut self) -> Polled {
+        self.content.poll(self.started.elapsed().as_secs_f64())
+    }
+
+    fn close_requested(&mut self) -> bool {
+        self.content.close_requested()
+    }
+
+    fn discard_shell_input(&mut self, events: &mut Vec<Event>) {
         if let Content::Workbench(workbench) = &mut self.content {
-            workbench.discard_shell_input(&mut self.events);
+            workbench.discard_shell_input(events);
         }
-        self.dirty = true;
     }
 
-    fn wants_frame(&self) -> bool {
-        self.dirty
-            || self.frames_left > 0
-            || self.ui.needs_frame()
-            || self.content.wants_frame()
-            || self.last_input.elapsed() < ANIMATION_WINDOW
+    fn dispatch_extended(&mut self, events: &[ExtendedEvent]) {
+        let Content::Workbench(workbench) = &mut self.content else {
+            return;
+        };
+        for event in events {
+            if let ExtendedEvent::NavButton {
+                button,
+                pressed: true,
+                ..
+            } = event
+            {
+                if workbench.dialog() == crate::Dialog::None && !workbench.command_bar_open() {
+                    let action_id = match button {
+                        NavButton::Back => "page_back",
+                        NavButton::Forward => "page_forward",
+                    };
+                    let _ = workbench.run_action_id(action_id);
+                }
+            }
+        }
     }
 
-    fn compose(&mut self, geometry: &Geometry) -> Scene {
-        let events = std::mem::take(&mut self.events);
+    fn compose(&mut self, ui: &mut Ui, geometry: &Geometry, events: &[Event]) -> Scene {
         let now = self.started.elapsed().as_secs_f64();
-        self.content.frame(
-            &mut self.ui,
-            geometry.logical,
-            geometry.scale as f32,
-            now,
-            &events,
-        )
+        self.content
+            .frame(ui, geometry.logical, geometry.scale as f32, now, events)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowRole {
+    Primary,
+    Secondary,
+}
+
+struct WindowShell {
+    role: WindowRole,
+    surface: Option<Surface>,
+    ui: Ui,
+    translator: Translator,
+    ime: ImeSync,
+    presenter: FramePresenter,
+    events: Vec<Event>,
+    extended_events: Vec<ExtendedEvent>,
+    buffer_size: (u32, u32),
+    cursor: CursorIcon,
+    title: String,
+    dirty: bool,
+    next_frame: Instant,
+    frames_left: u32,
+    drawn: u32,
+    exit_when_done: bool,
+}
+
+impl WindowShell {
+    fn new(role: WindowRole, ui: Ui, args: &WindowArgs) -> Self {
+        let (frames_left, exit_when_done) = match role {
+            WindowRole::Primary => (args.frames.unwrap_or(0), args.exit),
+            WindowRole::Secondary => (0, false),
+        };
+        Self {
+            role,
+            surface: None,
+            ui,
+            translator: Translator::new(),
+            ime: ImeSync::default(),
+            presenter: FramePresenter::new(),
+            events: Vec::new(),
+            extended_events: Vec::new(),
+            buffer_size: (0, 0),
+            cursor: CursorIcon::Default,
+            title: String::new(),
+            dirty: true,
+            next_frame: Instant::now(),
+            frames_left,
+            drawn: 0,
+            exit_when_done,
+        }
     }
 
-    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
-        let scene = self.compose(geometry);
+    fn pull_input(&mut self) {
+        let queued_events = self.events.len();
+        let queued_extended = self.extended_events.len();
+        self.translator.flush(&mut self.events);
+        self.translator.flush_extended(&mut self.extended_events);
+        if self.events.len() > queued_events || self.extended_events.len() > queued_extended {
+            self.dirty = true;
+        }
+    }
+
+    fn wants_frame_with(&self, host_wants: bool) -> bool {
+        self.dirty || self.frames_left > 0 || self.ui.needs_frame() || host_wants
+    }
+
+    fn wants_frame(&self, host: &StudioHost) -> bool {
+        self.wants_frame_with(host.wants_frame())
+    }
+
+    fn render(
+        &mut self,
+        geometry: &Geometry,
+        host: &Rc<RefCell<StudioHost>>,
+    ) -> Result<bool, ShellError> {
+        let events = std::mem::take(&mut self.events);
+        let extended = std::mem::take(&mut self.extended_events);
+        let scene = {
+            let mut host_mut = host.borrow_mut();
+            if !extended.is_empty() {
+                host_mut.dispatch_extended(&extended);
+            }
+            host_mut.compose(&mut self.ui, geometry, &events)
+        };
         let calls = self.ime.step(self.ui.ime_request(), geometry.scale);
         if let Some(surface) = &self.surface {
             calls
                 .into_iter()
                 .for_each(|call| apply_ime(&surface.window, call));
         }
-        self.fill = xrgb(scene.background());
-        let image = rasterize(&scene).map_err(failure)?;
-        self.image_size = (image.width(), image.height());
-        self.image
-            .resize(image.width() as usize * image.height() as usize, 0);
-        image.write_xrgb(&mut self.image);
+        let rasterized = self.presenter.submit_scene(scene, self.ui.theme_epoch())?;
         self.dirty = false;
         let icon = self.ui.cursor();
         if icon != self.cursor {
@@ -216,10 +631,10 @@ impl Shell {
             }
             self.cursor = icon;
         }
-        Ok(())
+        Ok(rasterized)
     }
 
-    fn redraw(&mut self) -> Result<(), ShellError> {
+    fn redraw(&mut self, host: &Rc<RefCell<StudioHost>>) -> Result<(), ShellError> {
         self.pull_input();
         let Some(geometry) = self.surface.as_ref().and_then(Surface::geometry) else {
             return Ok(());
@@ -230,59 +645,183 @@ impl Shell {
         else {
             return Ok(());
         };
-        if self.wants_frame() {
-            self.render(&geometry)?;
-        }
+        let rendered_this_redraw = if self.wants_frame(&host.borrow()) {
+            let _ = self.render(&geometry, host)?;
+            true
+        } else {
+            false
+        };
         let Some(surface) = self.surface.as_mut() else {
             return Ok(());
         };
         if self.buffer_size != physical {
             surface.target.resize(width, height).map_err(failure)?;
             self.buffer_size = physical;
+            self.presenter.mark_surface_dirty();
         }
         let mut buffer = surface.target.buffer_mut().map_err(failure)?;
-        blit(
-            &mut buffer,
-            physical,
-            &self.image,
-            self.image_size,
-            self.fill,
-        );
-        buffer.present().map_err(failure)?;
+        let age = buffer.age();
+        let (plan, sb_damage) =
+            self.presenter
+                .present_into_buffer(&mut buffer, physical, age, !rendered_this_redraw);
+        match plan {
+            PresentPlan::Full | PresentPlan::RepaintCached => {
+                buffer.present().map_err(failure)?;
+            }
+            PresentPlan::Partial(_) => {
+                buffer.present_with_damage(&sb_damage).map_err(failure)?;
+            }
+            PresentPlan::Empty => {
+                buffer.present_with_damage(&[]).map_err(failure)?;
+            }
+        }
         self.drawn = self.drawn.saturating_add(1);
         self.frames_left = self.frames_left.saturating_sub(1);
         Ok(())
     }
 }
 
-impl ApplicationHandler<UserEvent> for Shell {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.surface.is_some() {
-            return;
+/// Multi-window-ready winit `ApplicationHandler` holding one shared `Rc<RefCell<StudioHost>>` and
+/// a `WindowId`-keyed map of independent `WindowShell` instances.
+struct ShellApp {
+    host: Rc<RefCell<StudioHost>>,
+    windows: HashMap<WindowId, WindowShell>,
+    primary_window: Option<WindowId>,
+    pending_primary: Option<WindowShell>,
+    primary_drawn: u32,
+    error: Option<ShellError>,
+}
+
+impl ShellApp {
+    fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+        let host = StudioHost::new(content);
+        let primary = WindowShell::new(WindowRole::Primary, ui, args);
+        Self {
+            host,
+            windows: HashMap::new(),
+            primary_window: None,
+            pending_primary: Some(primary),
+            primary_drawn: 0,
+            error: None,
         }
-        self.title = self.content.title();
+    }
+
+    fn create_surface(
+        event_loop: &ActiveEventLoop,
+        title: String,
+    ) -> Result<(WindowId, Surface), ShellError> {
         let attributes = Window::default_attributes()
-            .with_title(self.title.clone())
+            .with_title(title)
             .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
-        let created = event_loop
-            .create_window(attributes)
-            .map_err(failure)
-            .and_then(|window| {
-                let window = Rc::new(window);
-                let context = softbuffer::Context::new(window.clone()).map_err(failure)?;
-                let target = softbuffer::Surface::new(&context, window.clone()).map_err(failure)?;
-                Ok(Surface {
-                    window,
-                    _context: context,
-                    target,
-                })
-            });
-        match created {
-            Ok(surface) => {
-                self.translator.set_scale(surface.window.scale_factor());
+        let window = event_loop.create_window(attributes).map_err(failure)?;
+        let window_id = window.id();
+        let window = Rc::new(window);
+        let context = softbuffer::Context::new(window.clone()).map_err(failure)?;
+        let target = softbuffer::Surface::new(&context, window.clone()).map_err(failure)?;
+        Ok((
+            window_id,
+            Surface {
+                window,
+                _context: context,
+                target,
+            },
+        ))
+    }
+
+    #[allow(dead_code)]
+    fn open_secondary_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        ui: Ui,
+    ) -> Result<WindowId, ShellError> {
+        let title = self.host.borrow().title();
+        let (window_id, surface) = Self::create_surface(event_loop, title.clone())?;
+        let args = WindowArgs {
+            folder: None,
+            device_chain: false,
+            frames: None,
+            exit: false,
+        };
+        let mut window = WindowShell::new(WindowRole::Secondary, ui, &args);
+        window.title = title;
+        window.translator.set_scale(surface.window.scale_factor());
+        surface.window.request_redraw();
+        window.surface = Some(surface);
+        self.windows.insert(window_id, window);
+        Ok(window_id)
+    }
+
+    fn pull_all_input(&mut self) {
+        for window in self.windows.values_mut() {
+            window.pull_input();
+        }
+    }
+
+    fn discard_replaced_input_all(&mut self, previous: Option<Generation>) {
+        if self.host.borrow().project_generation() == previous {
+            return;
+        }
+        self.pull_all_input();
+        let mut host = self.host.borrow_mut();
+        for window in self.windows.values_mut() {
+            host.discard_shell_input(&mut window.events);
+            InputQueue::Shell.discard_extended_after_replacement(&mut window.extended_events);
+            window.dirty = true;
+        }
+    }
+
+    fn poll_content(&mut self) -> Polled {
+        self.pull_all_input();
+        let generation = self.host.borrow().project_generation();
+        let polled = self.host.borrow_mut().poll();
+        self.discard_replaced_input_all(generation);
+        polled
+    }
+
+    fn close_window(&mut self, window_id: WindowId) -> bool {
+        let Some(role) = self.windows.get(&window_id).map(|window| window.role) else {
+            return false;
+        };
+        match role {
+            WindowRole::Secondary => {
+                if let Some(mut removed) = self.windows.remove(&window_id) {
+                    if let (Some(surface), Some(call)) = (&removed.surface, removed.ime.reset()) {
+                        apply_ime(&surface.window, call);
+                    }
+                }
+                false
+            }
+            WindowRole::Primary => {
+                let generation = self.host.borrow().project_generation();
+                let exit = self.host.borrow_mut().close_requested();
+                self.discard_replaced_input_all(generation);
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.dirty = true;
+                }
+                exit
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for ShellApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.primary_window.is_some() {
+            return;
+        }
+        let Some(mut primary) = self.pending_primary.take() else {
+            return;
+        };
+        let title = self.host.borrow().title();
+        primary.title.clone_from(&title);
+        match Self::create_surface(event_loop, title) {
+            Ok((window_id, surface)) => {
+                primary.translator.set_scale(surface.window.scale_factor());
                 surface.window.request_redraw();
-                self.surface = Some(surface);
+                primary.surface = Some(surface);
+                self.primary_window = Some(window_id);
+                self.windows.insert(window_id, primary);
             }
             Err(error) => {
                 self.error = Some(error);
@@ -294,41 +833,82 @@ impl ApplicationHandler<UserEvent> for Shell {
     fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wake => {
-                self.dirty = true;
-                if let Some(surface) = &self.surface {
-                    surface.window.request_redraw();
+                for window in self.windows.values_mut() {
+                    window.dirty = true;
+                    if let Some(surface) = &window.surface {
+                        surface.window.request_redraw();
+                    }
                 }
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
         match &event {
             WindowEvent::CloseRequested => {
-                if self.close_content() {
+                if self.close_window(window_id) {
                     event_loop.exit();
                 }
-                self.dirty = true;
             }
-            WindowEvent::RedrawRequested => match self.redraw() {
-                Ok(()) if self.exit_when_done && self.frames_left == 0 => event_loop.exit(),
-                Ok(()) => {}
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
+            WindowEvent::RedrawRequested => {
+                let Some(window) = self.windows.get_mut(&window_id) else {
+                    return;
+                };
+                match window.redraw(&self.host) {
+                    Ok(()) => {
+                        if window.role == WindowRole::Primary {
+                            self.primary_drawn = window.drawn;
+                            if window.exit_when_done && window.frames_left == 0 {
+                                event_loop.exit();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        event_loop.exit();
+                    }
                 }
-            },
-            WindowEvent::Resized(_) => self.dirty = true,
+            }
+            WindowEvent::Resized(_) => {
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.dirty = true;
+                    window.presenter.mark_surface_dirty();
+                }
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.translator.set_scale(*scale_factor);
-                self.dirty = true;
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.translator.set_scale(*scale_factor);
+                    window.dirty = true;
+                    window.presenter.mark_surface_dirty();
+                }
+            }
+            WindowEvent::Focused(false) => {
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    if let (Some(surface), Some(call)) = (&window.surface, window.ime.reset()) {
+                        apply_ime(&surface.window, call);
+                    }
+                    window.translator.window_event(&event);
+                }
             }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
                 ..
-            } => self.translator.key(&KeyInput::from(event), *is_synthetic),
-            other => self.translator.window_event(other),
+            } => {
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.translator.key(&KeyInput::from(event), *is_synthetic);
+                }
+            }
+            other => {
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.translator.window_event(other);
+                }
+            }
         }
     }
 
@@ -338,30 +918,332 @@ impl ApplicationHandler<UserEvent> for Shell {
             event_loop.exit();
             return;
         }
-        let title = self.content.title();
-        if title != self.title {
-            if let Some(surface) = &self.surface {
-                surface.window.set_title(&title);
-            }
-            self.title = title;
-            self.dirty = true;
-        }
-        let usable = self
-            .surface
-            .as_ref()
-            .is_some_and(|surface| surface.geometry().is_some());
-        let polling = poll_instant(self.started, polled.wake_at);
+        let (title, started, host_wants) = {
+            let host = self.host.borrow();
+            (host.title(), host.started, host.wants_frame())
+        };
+        let polling = poll_instant(started, polled.wake_at);
         let now = Instant::now();
-        let pacing = pace(now, self.next_frame, self.wants_frame(), usable, polling);
-        self.next_frame = pacing.next_frame;
-        if let Some(surface) = self.surface.as_ref().filter(|_| pacing.redraw) {
-            surface.window.request_redraw();
+        let mut earliest_wake = polling;
+        for window in self.windows.values_mut() {
+            if title != window.title {
+                if let Some(surface) = &window.surface {
+                    surface.window.set_title(&title);
+                }
+                window.title.clone_from(&title);
+                window.dirty = true;
+            }
+            let usable = window
+                .surface
+                .as_ref()
+                .is_some_and(|surface| surface.geometry().is_some());
+            let wanted = window.wants_frame_with(host_wants);
+            let pacing = pace(now, window.next_frame, wanted, usable, polling);
+            window.next_frame = pacing.next_frame;
+            if let Some(surface) = window.surface.as_ref().filter(|_| pacing.redraw) {
+                surface.window.request_redraw();
+            }
+            if let Some(wake) = pacing.wake_at {
+                earliest_wake = Some(earliest_wake.map_or(wake, |current| current.min(wake)));
+            }
         }
-        event_loop.set_control_flow(
-            pacing
-                .wake_at
-                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
-        );
+        event_loop
+            .set_control_flow(earliest_wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+/// Summary of one headless frame compose/render/present pass executed by `HeadlessShellHost`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadlessPresentReport {
+    pub rendered: bool,
+    pub rasterized: bool,
+    pub present_mode: &'static str,
+    pub damage_rects: Vec<IRect>,
+    pub presenter_stats: PresenterStats,
+    pub backend_stats: BackendStats,
+}
+
+/// Headless driver wrapping the exact same `Rc<RefCell<StudioHost>>`, `WindowId`-keyed
+/// `WindowShell` table, `CpuSkiaBackend`, and damage-aware surface presenter as `run_window`.
+pub struct HeadlessShellHost {
+    app: ShellApp,
+}
+
+impl HeadlessShellHost {
+    pub(crate) fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+        let mut app = ShellApp::new(content, ui, args);
+        let primary_id = WindowId::from(1_u64);
+        if let Some(mut primary) = app.pending_primary.take() {
+            primary.title = app.host.borrow().title();
+            app.primary_window = Some(primary_id);
+            app.windows.insert(primary_id, primary);
+        }
+        Self { app }
+    }
+
+    pub fn host(&self) -> &Rc<RefCell<StudioHost>> {
+        &self.app.host
+    }
+
+    pub fn host_strong_count(&self) -> usize {
+        Rc::strong_count(&self.app.host)
+    }
+
+    pub fn primary_window_id(&self) -> WindowId {
+        self.app
+            .primary_window
+            .expect("headless host always registers a primary window")
+    }
+
+    pub fn open_secondary_window(&mut self, id: WindowId, ui: Ui) -> bool {
+        if self.app.windows.contains_key(&id) {
+            return false;
+        }
+        let args = WindowArgs {
+            folder: None,
+            device_chain: false,
+            frames: None,
+            exit: false,
+        };
+        let mut window = WindowShell::new(WindowRole::Secondary, ui, &args);
+        window.title = self.app.host.borrow().title();
+        self.app.windows.insert(id, window);
+        true
+    }
+
+    pub fn window_count(&self) -> usize {
+        self.app.windows.len()
+    }
+
+    pub fn has_window(&self, id: WindowId) -> bool {
+        self.app.windows.contains_key(&id)
+    }
+
+    pub fn close_window(&mut self, id: WindowId) -> bool {
+        self.app.close_window(id)
+    }
+
+    pub fn set_window_scale(&mut self, id: WindowId, scale: f64) {
+        if let Some(window) = self.app.windows.get_mut(&id) {
+            window.translator.set_scale(scale);
+            window.dirty = true;
+            window.presenter.mark_surface_dirty();
+        }
+    }
+
+    pub fn mark_window_resized(&mut self, id: WindowId) {
+        if let Some(window) = self.app.windows.get_mut(&id) {
+            window.dirty = true;
+            window.presenter.mark_surface_dirty();
+        }
+    }
+
+    pub fn mark_window_dirty(&mut self, id: WindowId) {
+        if let Some(window) = self.app.windows.get_mut(&id) {
+            window.dirty = true;
+        }
+    }
+
+    pub fn push_window_event(&mut self, id: WindowId, event: &WindowEvent) {
+        if let Some(window) = self.app.windows.get_mut(&id) {
+            match event {
+                WindowEvent::Resized(_) => {
+                    window.dirty = true;
+                    window.presenter.mark_surface_dirty();
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    window.translator.set_scale(*scale_factor);
+                    window.dirty = true;
+                    window.presenter.mark_surface_dirty();
+                }
+                WindowEvent::Focused(false) => {
+                    let _ = window.ime.reset();
+                    window.translator.window_event(event);
+                }
+                other => window.translator.window_event(other),
+            }
+        }
+    }
+
+    pub fn push_key_input(&mut self, id: WindowId, input: &KeyInput, is_synthetic: bool) {
+        if let Some(window) = self.app.windows.get_mut(&id) {
+            window.translator.key(input, is_synthetic);
+        }
+    }
+
+    pub fn take_window_extended_events(&mut self, id: WindowId) -> Vec<ExtendedEvent> {
+        let Some(window) = self.app.windows.get_mut(&id) else {
+            return Vec::new();
+        };
+        window.pull_input();
+        std::mem::take(&mut window.extended_events)
+    }
+
+    pub fn window_wants_frame(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.app.windows.get_mut(&id) else {
+            return false;
+        };
+        window.pull_input();
+        window.wants_frame(&self.app.host.borrow())
+    }
+
+    pub fn poll_host(&mut self) -> Polled {
+        self.app.poll_content()
+    }
+
+    /// Runs one full redraw pass (`pull_input` -> `wants_frame` -> `render` -> `present_into_buffer`)
+    /// into a caller-supplied pixel buffer with simulated softbuffer `buffer_age`.
+    pub fn redraw_window(
+        &mut self,
+        id: WindowId,
+        physical: (u32, u32),
+        scale: f64,
+        dst: &mut [u32],
+        buffer_age: u8,
+    ) -> Result<HeadlessPresentReport, ShellError> {
+        let window = self
+            .app
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| failure("unknown window id"))?;
+        window.pull_input();
+        let logical = logical_size(physical, scale);
+        let geometry = Geometry {
+            physical: PhysicalSize::new(physical.0, physical.1),
+            scale,
+            logical,
+        };
+        let (rendered, rasterized) = if window.wants_frame(&self.app.host.borrow()) {
+            let rasterized = window.render(&geometry, &self.app.host)?;
+            (true, rasterized)
+        } else {
+            (false, false)
+        };
+        if window.buffer_size != physical {
+            window.buffer_size = physical;
+            window.presenter.mark_surface_dirty();
+        }
+        let (plan, _) = window
+            .presenter
+            .present_into_buffer(dst, physical, buffer_age, !rendered);
+        window.drawn = window.drawn.saturating_add(1);
+        window.frames_left = window.frames_left.saturating_sub(1);
+        if window.role == WindowRole::Primary {
+            self.app.primary_drawn = window.drawn;
+        }
+        let present_mode = plan.mode_name();
+        let damage_rects = match plan {
+            PresentPlan::Partial(rects) => rects,
+            _ => Vec::new(),
+        };
+        Ok(HeadlessPresentReport {
+            rendered,
+            rasterized,
+            present_mode,
+            damage_rects,
+            presenter_stats: window.presenter.stats(),
+            backend_stats: window.presenter.backend_stats(),
+        })
+    }
+
+    /// Submits a layered `FrameScene` directly through `WindowShell`'s `FramePresenter` and blits
+    /// into `dst` according to `buffer_age`.
+    pub fn present_frame_scene(
+        &mut self,
+        id: WindowId,
+        frame: &FrameScene,
+        dst: &mut [u32],
+        physical: (u32, u32),
+        buffer_age: u8,
+    ) -> Result<HeadlessPresentReport, ShellError> {
+        let window = self
+            .app
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| failure("unknown window id"))?;
+        let theme_epoch = window.ui.theme_epoch();
+        let rasterized = window.presenter.submit_frame(frame, theme_epoch)?;
+        if window.buffer_size != physical {
+            window.buffer_size = physical;
+            window.presenter.mark_surface_dirty();
+        }
+        let (plan, _) = window
+            .presenter
+            .present_into_buffer(dst, physical, buffer_age, false);
+        let present_mode = plan.mode_name();
+        let damage_rects = match plan {
+            PresentPlan::Partial(rects) => rects,
+            _ => Vec::new(),
+        };
+        Ok(HeadlessPresentReport {
+            rendered: true,
+            rasterized,
+            present_mode,
+            damage_rects,
+            presenter_stats: window.presenter.stats(),
+            backend_stats: window.presenter.backend_stats(),
+        })
+    }
+
+    /// Submits a high-frequency `OverlayScene` (playhead/meters) through `WindowShell`'s
+    /// `FramePresenter` without rebuilding static layers, then blits dirty rects into `dst`.
+    pub fn present_overlay(
+        &mut self,
+        id: WindowId,
+        overlay: &OverlayScene,
+        dst: &mut [u32],
+        physical: (u32, u32),
+        buffer_age: u8,
+    ) -> Result<HeadlessPresentReport, ShellError> {
+        let window = self
+            .app
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| failure("unknown window id"))?;
+        let rasterized = window.presenter.submit_overlay(overlay)?;
+        if window.buffer_size != physical {
+            window.buffer_size = physical;
+            window.presenter.mark_surface_dirty();
+        }
+        let (plan, _) = window
+            .presenter
+            .present_into_buffer(dst, physical, buffer_age, false);
+        let present_mode = plan.mode_name();
+        let damage_rects = match plan {
+            PresentPlan::Partial(rects) => rects,
+            _ => Vec::new(),
+        };
+        Ok(HeadlessPresentReport {
+            rendered: true,
+            rasterized,
+            present_mode,
+            damage_rects,
+            presenter_stats: window.presenter.stats(),
+            backend_stats: window.presenter.backend_stats(),
+        })
+    }
+
+    pub fn window_image(&self, id: WindowId) -> Option<&Image> {
+        self.app.windows.get(&id)?.presenter.image()
+    }
+
+    pub fn window_presenter_stats(&self, id: WindowId) -> Option<PresenterStats> {
+        Some(self.app.windows.get(&id)?.presenter.stats())
+    }
+
+    pub fn window_backend_stats(&self, id: WindowId) -> Option<BackendStats> {
+        Some(self.app.windows.get(&id)?.presenter.backend_stats())
+    }
+
+    pub fn window_ime_allowed(&self, id: WindowId) -> bool {
+        self.app
+            .windows
+            .get(&id)
+            .is_some_and(|window| window.ime.is_allowed())
+    }
+
+    pub fn window_drawn(&self, id: WindowId) -> u32 {
+        self.app.windows.get(&id).map_or(0, |window| window.drawn)
     }
 }
 
@@ -399,9 +1281,111 @@ pub(crate) fn run_window(
         workbench.set_preferences(preferences_file, preferences, notices);
     }
     let event_loop = looped?;
-    let mut shell = Shell::new(content, Ui::new(TextSystem::with_system_fonts()), args);
-    event_loop.run_app(&mut shell).map_err(failure)?;
-    shell.error.map_or(Ok(shell.drawn), Err)
+    let mut app = ShellApp::new(content, Ui::new(TextSystem::with_system_fonts()), args);
+    event_loop.run_app(&mut app).map_err(failure)?;
+    app.error.map_or(Ok(app.primary_drawn), Err)
+}
+
+#[cfg(test)]
+struct Shell {
+    ui: Ui,
+    content: Content,
+    translator: Translator,
+    ime: ImeSync,
+    presenter: FramePresenter,
+    events: Vec<Event>,
+    extended_events: Vec<ExtendedEvent>,
+    dirty: bool,
+    started: Instant,
+    frames_left: u32,
+}
+
+#[cfg(test)]
+impl Shell {
+    fn new(content: Content, ui: Ui, args: &WindowArgs) -> Self {
+        Self {
+            ui,
+            content,
+            translator: Translator::new(),
+            ime: ImeSync::default(),
+            presenter: FramePresenter::new(),
+            events: Vec::new(),
+            extended_events: Vec::new(),
+            dirty: true,
+            started: Instant::now(),
+            frames_left: args.frames.unwrap_or(0),
+        }
+    }
+
+    fn pull_input(&mut self) {
+        let queued = self.events.len();
+        let queued_ext = self.extended_events.len();
+        self.translator.flush(&mut self.events);
+        self.translator.flush_extended(&mut self.extended_events);
+        if self.events.len() > queued || self.extended_events.len() > queued_ext {
+            self.dirty = true;
+        }
+    }
+
+    fn poll_content(&mut self) -> Polled {
+        self.pull_input();
+        let generation = self.project_generation();
+        let polled = self.content.poll(self.started.elapsed().as_secs_f64());
+        self.discard_replaced_input(generation);
+        polled
+    }
+
+    fn close_content(&mut self) -> bool {
+        let generation = self.project_generation();
+        let exit = self.content.close_requested();
+        self.discard_replaced_input(generation);
+        exit
+    }
+
+    fn project_generation(&self) -> Option<Generation> {
+        match &self.content {
+            Content::Workbench(workbench) => Some(workbench.studio().generation()),
+            Content::DeviceChain(_) => None,
+        }
+    }
+
+    fn discard_replaced_input(&mut self, previous: Option<Generation>) {
+        if self.project_generation() == previous {
+            return;
+        }
+        self.pull_input();
+        if let Content::Workbench(workbench) = &mut self.content {
+            workbench.discard_shell_input(&mut self.events);
+        }
+        InputQueue::Shell.discard_extended_after_replacement(&mut self.extended_events);
+        self.dirty = true;
+    }
+
+    #[allow(dead_code)]
+    fn wants_frame(&self) -> bool {
+        self.dirty || self.frames_left > 0 || self.ui.needs_frame() || self.content.wants_frame()
+    }
+
+    fn compose(&mut self, geometry: &Geometry) -> Scene {
+        let events = std::mem::take(&mut self.events);
+        self.extended_events.clear();
+        let now = self.started.elapsed().as_secs_f64();
+        self.content.frame(
+            &mut self.ui,
+            geometry.logical,
+            geometry.scale as f32,
+            now,
+            &events,
+        )
+    }
+
+    fn render(&mut self, geometry: &Geometry) -> Result<(), ShellError> {
+        let scene = self.compose(geometry);
+        let _ = self.ime.step(self.ui.ime_request(), geometry.scale);
+        let _ = self.presenter.submit_scene(scene, self.ui.theme_epoch())?;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 mod allpass;
+mod audio_rate_interp;
 mod biquad;
 mod comb;
 mod compressor;
@@ -8,21 +9,33 @@ mod envelope;
 mod eq;
 mod filter;
 mod lfo;
+mod limiter;
+mod mid_side;
 mod mix;
 mod oscillator;
+mod pdc_delay;
 mod reverb;
 pub mod sample_rate;
+mod saturation;
 mod smooth;
 mod units;
 
+pub use audio_rate_interp::{
+    catmull_rom, cubic_hermite, render_slope, AudioRateCubic, AudioRateRamp, AudioRateSmoother,
+    LinearSlope,
+};
 pub use compressor::Compressor;
 pub use delay::DelayLine;
 pub use envelope::{Adsr, AdsrStage};
 pub use eq::PeakingEq;
 pub use filter::{Svf, SvfOutput};
 pub use lfo::{Lfo, LfoShape};
+pub use limiter::TruePeakLimiter;
+pub use mid_side::{ms_decode, ms_encode, MidSide};
 pub use oscillator::{Oscillator, Waveform};
+pub use pdc_delay::{DryWetMix, LatencyMatchedBypass, PdcDelayLine, StereoPdcDelayLine};
 pub use reverb::Reverb;
+pub use saturation::{Oversampling, SaturationCurve, Saturator, StereoSaturator};
 pub use smooth::{OnePole, Ramp};
 pub use units::{db_to_gain, equal_power_pan, gain_to_db, midi_to_hz, SILENCE_DB};
 

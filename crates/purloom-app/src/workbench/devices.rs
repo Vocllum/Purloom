@@ -719,7 +719,11 @@ impl Workbench {
         if !self.studio.is_open() || !self.devices_open() || self.current_track() != Some(track) {
             return false;
         }
-        let area = if self.full { layout.page } else { layout.dock };
+        let area = if self.nav.full {
+            layout.page
+        } else {
+            layout.dock
+        };
         self.project()
             .tracks()
             .iter()
@@ -767,7 +771,7 @@ impl Workbench {
             device,
             selection,
         };
-        self.context = Some(ContextMenu {
+        self.modals.context = Some(ContextMenu {
             state: MenuState {
                 open: true,
                 anchor: Rect::new(at.x, at.y, 0.0, 0.0),
@@ -783,13 +787,13 @@ impl Workbench {
             picks: vec![Pick::ReplaceDevice(request)],
             keep_open: false,
         });
-        self.touched += 1;
+        self.frame_state.touched += 1;
     }
 
     pub(super) fn replace_device(&mut self, request: &Replacement, layout: ShellLayout) {
         let old_name = self.project().device(request.device).map(device_name);
         let result = self.apply_replacement(request, layout);
-        self.touched += 1;
+        self.frame_state.touched += 1;
         match result {
             Ok((applied, kept_lanes)) => {
                 self.after(applied);
@@ -805,7 +809,7 @@ impl Workbench {
                         1 => format!("{note} Kept 1 automation lane."),
                         count => format!("{note} Kept {count} automation lanes."),
                     };
-                    self.feedback.note(note, Tone::Info, self.now);
+                    self.feedback.note(note, Tone::Info, self.frame_state.now);
                 }
             }
             Err(lines) => {
@@ -813,7 +817,7 @@ impl Workbench {
                     title: "Device replacement refused".to_owned(),
                     lines: lines.iter().map(|line| display_text(line)).collect(),
                 };
-                self.overlays.push(Overlay::ReplacementReport {
+                self.modals.overlays.push(Overlay::ReplacementReport {
                     report,
                     scroll: Scroll::default(),
                 });
