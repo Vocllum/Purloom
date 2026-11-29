@@ -2,6 +2,7 @@ mod automation;
 mod capabilities;
 mod catalog;
 mod clips;
+pub mod comping;
 mod cue;
 mod document;
 mod events;
@@ -47,6 +48,10 @@ pub use catalog::{BrowserEntry, BrowserId};
 pub use clips::{
     ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ClipPoolSummary, ContainerChild,
     ContainerClip, ContainerId, ShareMode, TakeLane,
+};
+pub use comping::{
+    CompAuditionState, CompSegment, CompSwipeReport, CompingError, FlattenCompReport,
+    FlattenedCompClip, TakePassInfo, TakePassReport,
 };
 pub use cue::{CueBusState, CueMix, CueRouting, PreviewCueIsolation};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
@@ -157,6 +162,7 @@ pub struct Studio {
     file_ahead: Option<Generation>,
     revision: u64,
     suggestion_audition: Option<SuggestionAudition>,
+    comp_audition: CompAuditionState,
 }
 
 fn refused() -> Applied {
@@ -198,6 +204,7 @@ impl Studio {
             file_ahead: None,
             revision: 0,
             suggestion_audition: None,
+            comp_audition: CompAuditionState::default(),
         };
         studio.bind_audio();
         studio
