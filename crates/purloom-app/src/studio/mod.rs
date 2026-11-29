@@ -3,6 +3,7 @@ mod automation;
 mod capabilities;
 mod catalog;
 mod clips;
+pub mod comping;
 mod cue;
 mod document;
 mod events;
@@ -59,6 +60,10 @@ pub use catalog::{BrowserEntry, BrowserId};
 pub use clips::{
     ClipCopyMode, ClipPool, ClipPoolId, ClipPoolKind, ClipPoolSummary, ContainerChild,
     ContainerClip, ContainerId, ShareMode, TakeLane,
+};
+pub use comping::{
+    CompAuditionState, CompSegment, CompSwipeReport, CompingError, FlattenCompReport,
+    FlattenedCompClip, TakePassInfo, TakePassReport,
 };
 pub use cue::{CueBusState, CueMix, CueRouting, PreviewCueIsolation};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
@@ -191,6 +196,7 @@ pub struct Studio {
     plugin_monitors: BTreeMap<u64, Arc<HostedPluginMonitor>>,
     plugin_states: BTreeMap<u64, PluginOpaqueState>,
     frozen_tracks: BTreeMap<TrackId, FrozenTrackRecord>,
+    comp_audition: CompAuditionState,
 }
 
 fn refused() -> Applied {
@@ -241,6 +247,7 @@ impl Studio {
             plugin_monitors: BTreeMap::new(),
             plugin_states: BTreeMap::new(),
             frozen_tracks: BTreeMap::new(),
+            comp_audition: CompAuditionState::default(),
         };
         studio.bind_audio();
         studio
