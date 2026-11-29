@@ -1,6 +1,8 @@
+pub mod backdrop;
+pub mod icons;
 mod input;
 pub mod layout;
-mod paint;
+pub mod paint;
 mod text;
 mod text_edit;
 pub mod theme;

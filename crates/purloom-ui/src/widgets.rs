@@ -4,12 +4,10 @@ use std::f32::consts::PI;
 use purloom_gfx::{Color, Command, Point, Rect};
 
 use crate::layout::{extent, inset, split_bottom, split_top, tidy};
-use crate::paint::{
-    loop_arrow, raised_styled, redo_arrow, soft_shadow_colored, speaker, undo_arrow,
-};
+use crate::paint::{raised_styled, soft_shadow_colored};
 use crate::theme::{
-    HOVER_SECONDS, ICON_SIZE, ICON_STROKE, PRESS_SECONDS, SLIDER_SLOT, SLIDER_THUMB_BREADTH,
-    SLIDER_THUMB_LENGTH, TEXT_11, TEXT_12, TEXT_15,
+    HOVER_SECONDS, ICON_SIZE, PRESS_SECONDS, SLIDER_SLOT, SLIDER_THUMB_BREADTH,
+    SLIDER_THUMB_LENGTH, TEXT_11, TEXT_12,
 };
 use crate::{Interaction, TextStyle, Ui, WidgetId};
 
@@ -58,17 +56,6 @@ const GLYPH_REACH: f32 = 1.0e6;
 const TOGGLE_MARGIN: f32 = 12.0;
 const HOVER_CHANNEL: u8 = 0;
 const PRESS_CHANNEL: u8 = 1;
-const PIN_VIEW: f32 = 12.0;
-const PIN_STROKE: f32 = 1.3;
-const PIN_HEAD: [(f32, f32); 6] = [
-    (4.4, 1.8),
-    (7.6, 1.8),
-    (7.1, 4.7),
-    (8.6, 6.2),
-    (3.4, 6.2),
-    (4.9, 4.7),
-];
-const PIN_NEEDLE: [(f32, f32); 2] = [(6.0, 6.4), (6.0, 10.4)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
@@ -137,6 +124,8 @@ pub enum Icon {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    ChevronLeft,
+    ChevronRight,
     Loop,
     Undo,
     Redo,
@@ -152,6 +141,28 @@ pub enum Icon {
     Import,
     AddTrack,
     ZoomFit,
+    Range,
+    Slice,
+    Sliders,
+    Grid,
+    Waveform,
+    Piano,
+    Automation,
+    GraphNodes,
+    Sparkle,
+    Expand,
+    Collapse,
+    Search,
+    Folder,
+    Settings,
+    PanelLeft,
+    PanelBottom,
+    PanelRight,
+    Snowflake,
+    Snap,
+    Follow,
+    Waves,
+    Command,
 }
 
 pub fn dial_angle(value: f32) -> f32 {
@@ -599,166 +610,7 @@ impl Ui {
     }
 
     pub(crate) fn draw_icon(&mut self, icon: Icon, square: Rect, ink: Color) {
-        let side = square.width;
-        let center = square.center();
-        let width = ICON_STROKE.min(side);
-        let reach = (side - width) / 2.0;
-        match icon {
-            Icon::Play => self.glyph_icon(center, "\u{25B6}", ink),
-            Icon::ArrowUp => self.glyph_icon(center, "\u{2191}", ink),
-            Icon::ArrowDown => self.glyph_icon(center, "\u{2193}", ink),
-            Icon::ArrowLeft => self.glyph_icon(center, "\u{2190}", ink),
-            Icon::ArrowRight => self.glyph_icon(center, "\u{2192}", ink),
-            Icon::Stop => {
-                let r_mark = self.theme().radius(self.theme().radii.mark);
-                self.scene().push(Command::Rect {
-                    rect: square,
-                    radius: r_mark,
-                    color: ink,
-                });
-            }
-            Icon::Record => self.scene().push(Command::Circle {
-                center,
-                radius: side / 2.0,
-                color: ink,
-            }),
-            Icon::Loop => loop_arrow(self.scene(), center, side, width, ink),
-            Icon::Undo => undo_arrow(self.scene(), center, side, width, ink),
-            Icon::Redo => redo_arrow(self.scene(), center, side, width, ink),
-            Icon::Speaker => speaker(self.scene(), center, side, ink, false),
-            Icon::SpeakerMuted => speaker(self.scene(), center, side, ink, true),
-            Icon::Pointer | Icon::Pencil => {
-                let points: &[(f32, f32)] = if icon == Icon::Pointer {
-                    &[
-                        (-0.4, -0.5),
-                        (0.4, 0.09),
-                        (0.01, 0.11),
-                        (0.16, 0.43),
-                        (-0.01, 0.5),
-                        (-0.16, 0.18),
-                        (-0.4, 0.45),
-                    ]
-                } else {
-                    &[
-                        (-0.47, 0.47),
-                        (-0.37, 0.09),
-                        (0.23, -0.5),
-                        (0.5, -0.23),
-                        (-0.09, 0.37),
-                    ]
-                };
-                self.scene().push(Command::Polygon {
-                    points: points
-                        .iter()
-                        .map(|&(x, y)| Point::new(center.x + x * side, center.y + y * side))
-                        .collect(),
-                    color: ink,
-                });
-            }
-            Icon::Eraser => {
-                let q = reach / 2.0;
-                let outline = [
-                    (-reach, q),
-                    (q, -reach),
-                    (reach, -q),
-                    (0.0, reach),
-                    (-q, reach),
-                ];
-                let scene = self.scene();
-                for (from, to) in outline.into_iter().zip(outline.into_iter().cycle().skip(1)) {
-                    scene.push(stroke(center, width, from, to, ink));
-                }
-                scene.push(stroke(center, width, (-q, 0.0), (q, reach / 4.0), ink));
-            }
-            Icon::Pin => {
-                for command in pin_commands(center, side, ink, false) {
-                    self.scene().push(command);
-                }
-            }
-            Icon::PinFilled => {
-                for command in pin_commands(center, side, ink, true) {
-                    self.scene().push(command);
-                }
-            }
-            Icon::Plus => {
-                let scene = self.scene();
-                scene.push(stroke(center, width, (-reach, 0.0), (reach, 0.0), ink));
-                scene.push(stroke(center, width, (0.0, -reach), (0.0, reach), ink));
-            }
-            Icon::Minus => {
-                let line = stroke(center, width, (-reach, 0.0), (reach, 0.0), ink);
-                self.scene().push(line);
-            }
-            Icon::Close => {
-                let scene = self.scene();
-                scene.push(stroke(center, width, (-reach, -reach), (reach, reach), ink));
-                scene.push(stroke(center, width, (-reach, reach), (reach, -reach), ink));
-            }
-            Icon::More => self.glyph_icon(center, "\u{2026}", ink),
-            Icon::Save => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                scene.push(Command::Outline {
-                    rect: Rect::new(
-                        center.x - 5.0 * unit,
-                        center.y - 5.0 * unit,
-                        10.0 * unit,
-                        10.0 * unit,
-                    ),
-                    radius: unit,
-                    width: unit,
-                    color: ink,
-                });
-                scene.push(block(center, unit, [-3.0, -5.0, 2.0, -2.0], ink));
-                scene.push(block(center, unit, [-3.0, 1.0, 3.0, 5.0], ink));
-            }
-            Icon::Import => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                for bar in [
-                    [-5.0, 1.0, -3.0, 6.0],
-                    [3.0, 1.0, 5.0, 6.0],
-                    [-5.0, 4.0, 5.0, 6.0],
-                    [-1.0, -6.0, 1.0, 0.0],
-                ] {
-                    scene.push(block(center, unit, bar, ink));
-                }
-                scene.push(Command::Polygon {
-                    points: [(-3.5, -1.0), (3.5, -1.0), (0.0, 3.5)]
-                        .map(|(x, y)| Point::new(center.x + x * unit, center.y + y * unit))
-                        .to_vec(),
-                    color: ink,
-                });
-            }
-            Icon::AddTrack => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                for bar in [
-                    [-6.0, -6.0, 6.0, -4.0],
-                    [-6.0, -3.0, 6.0, -1.0],
-                    [-1.0, 2.0, 5.0, 4.0],
-                    [1.0, 0.0, 3.0, 6.0],
-                ] {
-                    scene.push(block(center, unit, bar, ink));
-                }
-            }
-            Icon::ZoomFit => {
-                let unit = side / ICON_SIZE;
-                let scene = self.scene();
-                for bar in [
-                    [-6.0, -6.0, -2.0, -4.0],
-                    [-6.0, -6.0, -4.0, -2.0],
-                    [2.0, -6.0, 6.0, -4.0],
-                    [4.0, -6.0, 6.0, -2.0],
-                    [-6.0, 4.0, -2.0, 6.0],
-                    [-6.0, 2.0, -4.0, 6.0],
-                    [2.0, 4.0, 6.0, 6.0],
-                    [4.0, 2.0, 6.0, 6.0],
-                ] {
-                    scene.push(block(center, unit, bar, ink));
-                }
-            }
-        }
+        crate::icons::draw_icon(self.scene(), icon, square, ink);
     }
 
     pub fn icon_disabled(&mut self, rect: Rect, icon: Icon) {
@@ -787,16 +639,6 @@ impl Ui {
         self.draw_icon(icon, square, p.text_disabled);
     }
 
-    fn glyph_icon(&mut self, center: Point, glyph: &str, ink: Color) {
-        let (scene, system) = self.parts();
-        let layout = system.layout(glyph, TEXT_15, None);
-        let origin = Point::new(
-            reach(center.x - layout.width() / 2.0),
-            reach(center.y - layout.height() / 2.0),
-        );
-        system.draw(scene, &layout, origin, ink);
-    }
-
     fn feedback(&mut self, id: WidgetId, interaction: &Interaction) -> (f32, f32) {
         let hover_target = if interaction.hovered { 1.0 } else { 0.0 };
         let press_target = if interaction.active { 1.0 } else { 0.0 };
@@ -804,49 +646,5 @@ impl Ui {
             self.ease(id, HOVER_CHANNEL, hover_target, HOVER_SECONDS),
             self.ease(id, PRESS_CHANNEL, press_target, PRESS_SECONDS),
         )
-    }
-}
-
-fn block(center: Point, unit: f32, [left, top, right, bottom]: [f32; 4], color: Color) -> Command {
-    Command::Rect {
-        rect: Rect::new(
-            center.x + left * unit,
-            center.y + top * unit,
-            (right - left) * unit,
-            (bottom - top) * unit,
-        ),
-        radius: 0.0,
-        color,
-    }
-}
-
-fn pin_commands(center: Point, side: f32, ink: Color, filled: bool) -> Vec<Command> {
-    let offset = |(x, y): (f32, f32)| ((x / PIN_VIEW - 0.5) * side, (y / PIN_VIEW - 0.5) * side);
-    let width = PIN_STROKE * side / PIN_VIEW;
-    let head = PIN_HEAD.map(offset);
-    let mut commands = Vec::new();
-    if filled {
-        commands.push(Command::Polygon {
-            points: head
-                .iter()
-                .map(|&(x, y)| Point::new(center.x + x, center.y + y))
-                .collect(),
-            color: ink,
-        });
-    }
-    for (&from, &to) in head.iter().zip(head.iter().cycle().skip(1)) {
-        commands.push(stroke(center, width, from, to, ink));
-    }
-    let [from, to] = PIN_NEEDLE.map(offset);
-    commands.push(stroke(center, width, from, to, ink));
-    commands
-}
-
-fn stroke(center: Point, width: f32, from: (f32, f32), to: (f32, f32), color: Color) -> Command {
-    Command::Line {
-        from: Point::new(center.x + from.0, center.y + from.1),
-        to: Point::new(center.x + to.0, center.y + to.1),
-        width,
-        color,
     }
 }

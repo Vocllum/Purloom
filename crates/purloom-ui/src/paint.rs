@@ -1,11 +1,11 @@
 use std::sync::{Arc, OnceLock};
 
-use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
+use purloom_gfx::{Backdrop as GfxBackdrop, Color, Command, Mask, Point, Rect, Scene};
 
 use crate::layout::inset;
 use crate::theme::{
-    BORDER_SUBTLE, HIGHLIGHT, PIXEL_GAP, PIXEL_OFF, PIXEL_ON, PIXEL_SIZE, RADIUS_CONTROL, SHADOW,
-    STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB_PX, TWILL_TILE,
+    ControlCraft, Theme, BORDER_SUBTLE, HIGHLIGHT, PIXEL_GAP, PIXEL_OFF, PIXEL_ON, PIXEL_SIZE,
+    RADIUS_CONTROL, SHADOW, STITCH_DASH, STITCH_GAP, STITCH_WIDTH, TWILL_RIB_PX, TWILL_TILE,
 };
 use crate::Ui;
 
@@ -245,6 +245,7 @@ pub(crate) fn pixel_loader_size() -> f32 {
     3.0 * PIXEL_SIZE + 2.0 * PIXEL_GAP
 }
 
+#[allow(dead_code)]
 pub(crate) fn arrow_arc(
     scene: &mut Scene,
     center: Point,
@@ -284,21 +285,25 @@ pub(crate) fn arrow_arc(
     });
 }
 
+#[allow(dead_code)]
 pub(crate) fn loop_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let (start, sweep) = (-0.35 * std::f32::consts::PI, 1.5 * std::f32::consts::PI);
     arrow_arc(scene, center, side, width, color, (start, sweep));
 }
 
+#[allow(dead_code)]
 pub(crate) fn undo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let pi = std::f32::consts::PI;
     arrow_arc(scene, center, side, width, color, (0.2 * pi, -1.2 * pi));
 }
 
+#[allow(dead_code)]
 pub(crate) fn redo_arrow(scene: &mut Scene, center: Point, side: f32, width: f32, color: Color) {
     let pi = std::f32::consts::PI;
     arrow_arc(scene, center, side, width, color, (0.8 * pi, 1.2 * pi));
 }
 
+#[allow(dead_code)]
 pub(crate) fn speaker(scene: &mut Scene, center: Point, side: f32, color: Color, muted: bool) {
     let unit = side / 12.0;
     let at = |x: f32, y: f32| Point::new(center.x + x * unit, center.y + y * unit);
@@ -373,4 +378,215 @@ impl Ui {
             color,
         });
     }
+}
+
+/// Paints a Dia-style floating studio island with soft analytic shadow, theme-craft surface,
+/// subtle top-edge light catch, and whisper hairline border (eliminating harsh 1px wireframes).
+pub fn floating_island(scene: &mut Scene, rect: Rect, radius: f32, theme: &Theme) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let p = &theme.palette;
+    let dark = theme.is_dark();
+    let r = theme.radius(radius);
+
+    scene.push(Command::Shadow {
+        rect,
+        radius: r,
+        blur: if dark { 14.0 } else { 10.0 },
+        spread: 0.0,
+        offset: Point::new(0.0, if dark { 3.0 } else { 2.0 }),
+        color: p.shadow.with_alpha(if dark { 0.42 } else { 0.07 }),
+    });
+
+    let fill = match theme.craft {
+        ControlCraft::SeaGlass => p.surface_panel.with_alpha(0.92),
+        ControlCraft::MoonlitGlass => p.surface_panel.with_alpha(0.96),
+        ControlCraft::AnodizedAluminum => p.surface_panel,
+        ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => p.surface_panel,
+    };
+    scene.push(Command::Rect {
+        rect,
+        radius: r,
+        color: fill,
+    });
+
+    // Subtle top specular light catch across island top rim.
+    let rim_alpha = match theme.craft {
+        ControlCraft::SeaGlass => 0.14,
+        ControlCraft::MoonlitGlass => 0.08,
+        ControlCraft::AnodizedAluminum => 0.22,
+        ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => 0.65,
+    };
+    if rect.width > r * 2.0 + 4.0 {
+        scene.push(Command::Rect {
+            rect: Rect::new(rect.x + r, rect.y + 0.5, rect.width - r * 2.0, 1.0),
+            radius: 0.0,
+            color: p.highlight.with_alpha(rim_alpha),
+        });
+    }
+
+    let edge_alpha = if dark { 0.55 } else { 0.65 };
+    scene.push(Command::Outline {
+        rect,
+        radius: r,
+        width: 1.0,
+        color: p.border_subtle.with_alpha(edge_alpha),
+    });
+}
+
+/// Paints a tactile interactive pill / control button shaped by `theme.craft`.
+pub fn tactile_pill(
+    scene: &mut Scene,
+    rect: Rect,
+    radius: f32,
+    active: bool,
+    hovered: f32,
+    theme: &Theme,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let p = &theme.palette;
+    let dark = theme.is_dark();
+    let r = theme.radius(radius);
+    let hover = hovered.clamp(0.0, 1.0);
+
+    let (top, bottom, border) = if active {
+        match theme.craft {
+            ControlCraft::SeaGlass => (
+                p.accent_selection.with_alpha(0.28),
+                p.accent_selection.with_alpha(0.16),
+                p.accent_selection.with_alpha(0.70),
+            ),
+            ControlCraft::MoonlitGlass => (
+                p.surface_active.mix(p.accent_selection, 0.18),
+                p.surface_active,
+                p.accent_selection.with_alpha(0.55),
+            ),
+            ControlCraft::AnodizedAluminum => (
+                p.raised_top.mix(p.accent_selection, 0.20),
+                p.raised_bottom.mix(p.accent_selection, 0.12),
+                p.border_strong,
+            ),
+            ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                (p.accent_primary, p.accent_primary, p.accent_primary)
+            }
+        }
+    } else {
+        let base_top = p.raised_top.mix(p.surface_hover, hover * 0.65);
+        let base_bot = p.raised_bottom.mix(p.surface_hover, hover * 0.55);
+        let edge = p
+            .border_subtle
+            .mix(p.border_strong, hover * 0.65)
+            .with_alpha(if dark { 0.65 } else { 0.78 });
+        (base_top, base_bot, edge)
+    };
+
+    if !dark && !active {
+        scene.push(Command::Shadow {
+            rect,
+            radius: r,
+            blur: 3.0,
+            spread: 0.0,
+            offset: Point::new(0.0, 1.0),
+            color: p.shadow.with_alpha(0.06),
+        });
+    }
+    scene.push(Command::Gradient {
+        rect,
+        radius: r,
+        top,
+        bottom,
+    });
+    if rect.width > r * 2.0 + 2.0 {
+        let catch_alpha = if active && !dark {
+            0.16
+        } else if dark {
+            0.09
+        } else {
+            0.75
+        };
+        scene.push(Command::Rect {
+            rect: Rect::new(rect.x + r, rect.y + 0.5, rect.width - r * 2.0, 1.0),
+            radius: 0.0,
+            color: p.highlight.with_alpha(catch_alpha),
+        });
+    }
+    scene.push(Command::Outline {
+        rect,
+        radius: r,
+        width: 1.0,
+        color: border,
+    });
+}
+
+/// Paints a D29 restrained translucent popover/card surface (CommandBar, Peek, ContextMenu),
+/// automatically falling back to an opaque elevated surface under `reduced_transparency`.
+pub fn frosted_surface(
+    scene: &mut Scene,
+    rect: Rect,
+    radius: f32,
+    theme: &Theme,
+    reduced_transparency: bool,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let p = &theme.palette;
+    let dark = theme.is_dark();
+    let r = theme.radius(radius);
+
+    scene.push(Command::Shadow {
+        rect,
+        radius: r,
+        blur: if dark { 22.0 } else { 18.0 },
+        spread: 0.0,
+        offset: Point::new(0.0, 6.0),
+        color: p.shadow.with_alpha(if dark { 0.55 } else { 0.14 }),
+    });
+
+    let allow_blur = theme.material.allow_glass_blur
+        && !(reduced_transparency && theme.focus_guard.solid_popovers_on_reduced_transparency);
+    let blur_radius = theme.material.effective_blur_radius();
+
+    if allow_blur && blur_radius > 0.5 {
+        scene.push(Command::PushRoundedClip { rect, radius: r });
+        scene.push(Command::PushLayer {
+            bounds: rect,
+            opacity: 1.0,
+            backdrop: Some(GfxBackdrop::Blur {
+                radius: blur_radius.min(16.0),
+            }),
+        });
+        scene.push(Command::Rect {
+            rect,
+            radius: r,
+            color: p
+                .surface_floating
+                .with_alpha(if dark { 0.80 } else { 0.84 }),
+        });
+        scene.push(Command::PopLayer);
+        scene.push(Command::PopClip);
+    } else {
+        scene.push(Command::Rect {
+            rect,
+            radius: r,
+            color: p.surface_floating,
+        });
+    }
+
+    if rect.width > r * 2.0 + 4.0 {
+        scene.push(Command::Rect {
+            rect: Rect::new(rect.x + r, rect.y + 0.5, rect.width - r * 2.0, 1.0),
+            radius: 0.0,
+            color: p.highlight.with_alpha(if dark { 0.14 } else { 0.80 }),
+        });
+    }
+    scene.push(Command::Outline {
+        rect,
+        radius: r,
+        width: 1.0,
+        color: p.border_strong.with_alpha(if dark { 0.55 } else { 0.60 }),
+    });
 }

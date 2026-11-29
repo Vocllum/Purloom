@@ -2,30 +2,30 @@ use purloom_gfx::Color;
 
 use crate::{FontRole, TextStyle, Weight};
 
-pub const SHELL_BASE: Color = Color::rgb(0xE8, 0xE5, 0xDE);
-pub const SHELL_INSET: Color = Color::rgb(0xEF, 0xEC, 0xE5);
-pub const SURFACE_PANEL: Color = Color::rgb(0xF9, 0xF7, 0xF2);
-pub const SURFACE_CANVAS: Color = Color::rgb(0xFC, 0xFB, 0xF8);
+pub const SHELL_BASE: Color = Color::rgb(0xEA, 0xEE, 0xF3);
+pub const SHELL_INSET: Color = Color::rgb(0xE2, 0xE7, 0xEE);
+pub const SURFACE_PANEL: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+pub const SURFACE_CANVAS: Color = Color::rgb(0xF7, 0xF9, 0xFB);
 pub const SURFACE_RAISED: Color = Color::rgb(0xFF, 0xFF, 0xFF);
-pub const SURFACE_HOVER: Color = Color::rgb(0xF3, 0xF1, 0xEB);
-pub const SURFACE_ACTIVE: Color = Color::rgb(0xEE, 0xEB, 0xE4);
-pub const BORDER_SUBTLE: Color = Color::rgb(0xDE, 0xDA, 0xD2);
-pub const BORDER_STRONG: Color = Color::rgb(0xC6, 0xC1, 0xB7);
-pub const TEXT_PRIMARY: Color = Color::rgb(0x1D, 0x20, 0x26);
-pub const TEXT_SECONDARY: Color = Color::rgb(0x3D, 0x42, 0x4B);
-pub const TEXT_MUTED: Color = Color::rgb(0x5C, 0x61, 0x6B);
-pub const TEXT_DISABLED: Color = Color::rgb(0xA3, 0xA7, 0xAE);
-pub const ACCENT_SELECTION: Color = Color::rgb(0x2C, 0x6A, 0x82);
-pub const ACCENT_PRIMARY: Color = Color::rgb(0xA4, 0x4D, 0x37);
-pub const ACCENT_RUN: Color = Color::rgb(0x55, 0x7A, 0x3A);
-pub const TEXT_ON_PRIMARY: Color = Color::rgb(0xFD, 0xFC, 0xF9);
-pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xA0, 0x7A, 0x2A);
-pub const ACCENT_RECORD: Color = Color::rgb(0xC2, 0x44, 0x2E);
-pub const ACCENT_INFO: Color = Color::rgb(0x4D, 0x6A, 0x85);
+pub const SURFACE_HOVER: Color = Color::rgb(0xF0, 0xF3, 0xF7);
+pub const SURFACE_ACTIVE: Color = Color::rgb(0xE4, 0xE9, 0xF1);
+pub const BORDER_SUBTLE: Color = Color::rgb(0xD9, 0xDF, 0xE8);
+pub const BORDER_STRONG: Color = Color::rgb(0xBA, 0xC3, 0xD0);
+pub const TEXT_PRIMARY: Color = Color::rgb(0x11, 0x14, 0x1B);
+pub const TEXT_SECONDARY: Color = Color::rgb(0x3B, 0x42, 0x52);
+pub const TEXT_MUTED: Color = Color::rgb(0x52, 0x5B, 0x6B);
+pub const TEXT_DISABLED: Color = Color::rgb(0x98, 0xA2, 0xB3);
+pub const ACCENT_SELECTION: Color = Color::rgb(0x25, 0x63, 0xEB);
+pub const ACCENT_PRIMARY: Color = Color::rgb(0x18, 0x1C, 0x24);
+pub const ACCENT_RUN: Color = Color::rgb(0x0F, 0x9D, 0x68);
+pub const TEXT_ON_PRIMARY: Color = Color::rgb(0xF8, 0xFA, 0xFC);
+pub const ACCENT_PLAYHEAD: Color = Color::rgb(0xC9, 0x7A, 0x12);
+pub const ACCENT_RECORD: Color = Color::rgb(0xDC, 0x38, 0x48);
+pub const ACCENT_INFO: Color = Color::rgb(0x2B, 0x6C, 0xB0);
 pub const RAISED_TOP: Color = Color::rgb(0xFF, 0xFF, 0xFF);
-pub const RAISED_BOTTOM: Color = Color::rgb(0xF8, 0xF6, 0xF1);
+pub const RAISED_BOTTOM: Color = Color::rgb(0xF4, 0xF6, 0xFA);
 pub const HIGHLIGHT: Color = Color::rgb(0xFF, 0xFF, 0xFF);
-pub const SHADOW: Color = Color::rgb(0x26, 0x2B, 0x35);
+pub const SHADOW: Color = Color::rgb(0x0F, 0x17, 0x2A);
 pub const INK: Color = TEXT_PRIMARY;
 pub const MODAL_SCRIM: Color = Color {
     a: 0.42,
@@ -53,10 +53,12 @@ pub const SPACE_4: f32 = 16.0;
 pub const SPACE_6: f32 = 24.0;
 
 pub const RADIUS_MARK: f32 = 2.0;
-pub const RADIUS_CONTROL: f32 = 4.0;
-pub const RADIUS_PANEL: f32 = 8.0;
+pub const RADIUS_CONTROL: f32 = 6.0;
+pub const RADIUS_PANEL: f32 = 10.0;
 pub const RADIUS_WINDOW: f32 = 12.0;
 pub const RADIUS_PILL: f32 = 999.0;
+pub const ISLAND_GAP: f32 = 8.0;
+pub const ISLAND_RADIUS: f32 = 12.0;
 
 pub const CONTROL_COMPACT: f32 = 24.0;
 pub const CONTROL_STANDARD: f32 = 28.0;
@@ -235,6 +237,154 @@ impl ControlStyle {
             Self::Moonlit => "Moonlit",
             Self::Meadow => "Meadow",
             Self::Tide => "Tide",
+        }
+    }
+
+    pub const fn to_craft(self) -> ControlCraft {
+        match self {
+            Self::Paper => ControlCraft::ArchitecturalPaper,
+            Self::Moonlit => ControlCraft::MoonlitGlass,
+            Self::Meadow => ControlCraft::OrganicBotanical,
+            Self::Tide => ControlCraft::SeaGlass,
+        }
+    }
+}
+
+/// Focus-safe ambient backdrop motion mode (user-configurable in Preferences -> Theme).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AmbientBackdropMode {
+    Off,
+    #[default]
+    Static,
+    Calm,
+}
+
+impl AmbientBackdropMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Static, Self::Calm];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Static => "Static",
+            Self::Calm => "Calm",
+        }
+    }
+}
+
+/// Theme-driven atmospheric backdrop motif painted strictly in outer shell gutters and welcome space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackdropKind {
+    #[default]
+    PaperGrain,
+    LunarHalo,
+    BotanicalMist,
+    OceanWaves,
+    /// Opt-in brushed hardware sheen reserved for future Anodized Aluminum themes (never default).
+    BrushedMetal,
+}
+
+/// Controlled ambient backdrop specification (Axis 1 of the 3-axis theme material system).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropSpec {
+    pub kind: BackdropKind,
+    pub mode: AmbientBackdropMode,
+    pub primary: Color,
+    pub secondary: Color,
+    pub accent_glint: Color,
+    pub intensity: f32,
+    pub focus_dim: f32,
+}
+
+impl BackdropSpec {
+    pub const fn for_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::Day => Self {
+                kind: BackdropKind::PaperGrain,
+                mode: AmbientBackdropMode::Static,
+                primary: Color::rgb(0xF2, 0xF5, 0xF9),
+                secondary: Color::rgb(0xE3, 0xE8, 0xF0),
+                accent_glint: Color::rgb(0xFF, 0xFF, 0xFF),
+                intensity: 0.75,
+                focus_dim: 0.65,
+            },
+            ThemePreset::Night => Self {
+                kind: BackdropKind::LunarHalo,
+                mode: AmbientBackdropMode::Static,
+                primary: Color::rgb(0x0D, 0x11, 0x1A),
+                secondary: Color::rgb(0x08, 0x0A, 0x0F),
+                accent_glint: Color::rgb(0x60, 0xA5, 0xFA),
+                intensity: 0.85,
+                focus_dim: 0.55,
+            },
+            ThemePreset::Meadow => Self {
+                kind: BackdropKind::BotanicalMist,
+                mode: AmbientBackdropMode::Static,
+                primary: Color::rgb(0xEB, 0xF2, 0xED),
+                secondary: Color::rgb(0xD8, 0xE5, 0xDC),
+                accent_glint: Color::rgb(0x14, 0x78, 0x57),
+                intensity: 0.80,
+                focus_dim: 0.55,
+            },
+            ThemePreset::Tide => Self {
+                kind: BackdropKind::OceanWaves,
+                mode: AmbientBackdropMode::Calm,
+                primary: Color::rgb(0x0A, 0x1E, 0x2E),
+                secondary: Color::rgb(0x04, 0x0E, 0x17),
+                accent_glint: Color::rgb(0x38, 0xBD, 0xF8),
+                intensity: 0.92,
+                focus_dim: 0.45,
+            },
+        }
+    }
+}
+
+/// Theme-specific tactile widget craft personality (Axis 2 of the 3-axis theme material system).
+/// Includes an extensible `AnodizedAluminum` slot for future opt-in hardware theme packs (never default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ControlCraft {
+    #[default]
+    ArchitecturalPaper,
+    MoonlitGlass,
+    OrganicBotanical,
+    SeaGlass,
+    AnodizedAluminum,
+}
+
+impl ControlCraft {
+    pub const fn for_preset(preset: ThemePreset) -> Self {
+        match preset {
+            ThemePreset::Day => Self::ArchitecturalPaper,
+            ThemePreset::Night => Self::MoonlitGlass,
+            ThemePreset::Meadow => Self::OrganicBotanical,
+            ThemePreset::Tide => Self::SeaGlass,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ArchitecturalPaper => "Architectural Paper",
+            Self::MoonlitGlass => "Moonlit Glass",
+            Self::OrganicBotanical => "Organic Botanical",
+            Self::SeaGlass => "Sea Glass",
+            Self::AnodizedAluminum => "Anodized Aluminum",
+        }
+    }
+}
+
+/// Work-focus protection guardrails for ambient backdrops and translucent overlays (Axis 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusGuard {
+    pub dim_ambient_while_editing: bool,
+    pub pause_motion_on_reduced_motion: bool,
+    pub solid_popovers_on_reduced_transparency: bool,
+}
+
+impl Default for FocusGuard {
+    fn default() -> Self {
+        Self {
+            dim_ambient_while_editing: true,
+            pause_motion_on_reduced_motion: true,
+            solid_popovers_on_reduced_transparency: true,
         }
     }
 }
@@ -551,29 +701,29 @@ impl SemanticPalette {
     }
 
     pub const fn night() -> Self {
-        let shell_base = Color::rgb(0x13, 0x18, 0x20);
-        let shell_inset = Color::rgb(0x0E, 0x13, 0x1A);
-        let surface_panel = Color::rgb(0x19, 0x20, 0x2B);
-        let surface_canvas = Color::rgb(0x15, 0x1B, 0x24);
-        let surface_raised = Color::rgb(0x22, 0x2B, 0x39);
-        let surface_floating = Color::rgb(0x25, 0x30, 0x40);
-        let surface_hover = Color::rgb(0x2A, 0x35, 0x46);
-        let surface_active = Color::rgb(0x31, 0x3E, 0x52);
-        let border_subtle = Color::rgb(0x2E, 0x3A, 0x4D);
-        let border_strong = Color::rgb(0x45, 0x54, 0x6C);
-        let text_primary = Color::rgb(0xEC, 0xF1, 0xF8);
-        let text_secondary = Color::rgb(0xC1, 0xCC, 0xDC);
-        let text_muted = Color::rgb(0x9F, 0xB0, 0xC7);
-        let text_disabled = Color::rgb(0x63, 0x72, 0x87);
-        let accent_selection = Color::rgb(0x5B, 0xA8, 0xE6);
-        let accent_primary = Color::rgb(0xD8, 0x7A, 0x61);
-        let accent_run = Color::rgb(0x6C, 0xC0, 0x88);
-        let accent_playhead = Color::rgb(0xE4, 0xBE, 0x5E);
-        let accent_record = Color::rgb(0xE5, 0x6B, 0x6F);
-        let accent_info = Color::rgb(0x6E, 0xA8, 0xD8);
-        let accent_modulation = Color::rgb(0x67, 0xC6, 0xC0);
-        let highlight = Color::rgb(0xE6, 0xEE, 0xFA);
-        let shadow = Color::rgb(0x05, 0x07, 0x0B);
+        let shell_base = Color::rgb(0x0B, 0x0E, 0x14);
+        let shell_inset = Color::rgb(0x07, 0x0A, 0x0F);
+        let surface_panel = Color::rgb(0x13, 0x18, 0x22);
+        let surface_canvas = Color::rgb(0x0E, 0x12, 0x1A);
+        let surface_raised = Color::rgb(0x1B, 0x22, 0x30);
+        let surface_floating = Color::rgb(0x1F, 0x27, 0x37);
+        let surface_hover = Color::rgb(0x23, 0x2C, 0x3E);
+        let surface_active = Color::rgb(0x2C, 0x37, 0x4D);
+        let border_subtle = Color::rgb(0x22, 0x2B, 0x3B);
+        let border_strong = Color::rgb(0x36, 0x43, 0x59);
+        let text_primary = Color::rgb(0xF3, 0xF6, 0xFA);
+        let text_secondary = Color::rgb(0xBD, 0xC7, 0xD6);
+        let text_muted = Color::rgb(0x95, 0xA3, 0xB8);
+        let text_disabled = Color::rgb(0x5E, 0x6B, 0x80);
+        let accent_selection = Color::rgb(0x60, 0xA5, 0xFA);
+        let accent_primary = Color::rgb(0xE8, 0xEE, 0xF7);
+        let accent_run = Color::rgb(0x34, 0xD3, 0x99);
+        let accent_playhead = Color::rgb(0xFB, 0xBF, 0x24);
+        let accent_record = Color::rgb(0xF8, 0x71, 0x71);
+        let accent_info = Color::rgb(0x60, 0xA5, 0xFA);
+        let accent_modulation = Color::rgb(0x5E, 0xEA, 0xD4);
+        let highlight = Color::rgb(0xF0, 0xF5, 0xFF);
+        let shadow = Color::rgb(0x02, 0x04, 0x08);
         Self {
             shell_base,
             shell_inset,
@@ -583,14 +733,14 @@ impl SemanticPalette {
             surface_floating,
             surface_hover,
             surface_active,
-            raised_top: Color::rgb(0x27, 0x32, 0x42),
-            raised_bottom: Color::rgb(0x1E, 0x27, 0x35),
+            raised_top: Color::rgb(0x22, 0x2B, 0x3C),
+            raised_bottom: Color::rgb(0x17, 0x1E, 0x2B),
             border_subtle,
             border_strong,
             border_focus: accent_selection,
             highlight,
             shadow,
-            modal_scrim: translucent(shadow, 0.56),
+            modal_scrim: translucent(shadow, 0.58),
             field_selection: translucent(accent_selection, 0.30),
             text_primary,
             text_secondary,
@@ -617,56 +767,56 @@ impl SemanticPalette {
             scrim_override: translucent(shell_base, 0.35),
             latency_ok: text_secondary,
             latency_warn: accent_playhead,
-            signal_audio: Color::rgb(0x74, 0xB3, 0xE6),
-            signal_control: Color::rgb(0xE4, 0xBE, 0x5E),
-            signal_event: Color::rgb(0xB3, 0x94, 0xE8),
+            signal_audio: Color::rgb(0x60, 0xA5, 0xFA),
+            signal_control: Color::rgb(0xFB, 0xBF, 0x24),
+            signal_event: Color::rgb(0xC0, 0x84, 0xFC),
             signal_audio_rate_mod: accent_modulation,
-            grid_line: translucent(border_subtle, 0.8),
-            grid_bar_line: translucent(border_strong, 0.9),
+            grid_line: translucent(border_subtle, 0.65),
+            grid_bar_line: translucent(border_strong, 0.78),
             ruler_background: surface_panel,
-            loop_fill: translucent(accent_info, 0.24),
+            loop_fill: translucent(accent_info, 0.22),
             loop_edge: accent_info,
-            loop_fill_off: translucent(text_disabled, 0.24),
+            loop_fill_off: translucent(text_disabled, 0.22),
             loop_edge_off: text_disabled,
-            hatch_line: translucent(text_primary, 0.24),
-            missing_fill: translucent(accent_record, 0.20),
+            hatch_line: translucent(text_primary, 0.22),
+            missing_fill: translucent(accent_record, 0.18),
             play_start_mark: text_primary,
-            playhead_glow: translucent(accent_playhead, 0.18),
+            playhead_glow: translucent(accent_playhead, 0.20),
             guide_line: translucent(accent_selection, 0.55),
-            marquee_fill: translucent(accent_selection, 0.18),
+            marquee_fill: translucent(accent_selection, 0.16),
             marquee_border: accent_selection,
-            stitch_line: translucent(highlight, 0.75),
-            thread_light: translucent(highlight, 0.20),
-            twill_rib: translucent(highlight, 0.045),
+            stitch_line: translucent(highlight, 0.72),
+            thread_light: translucent(highlight, 0.18),
+            twill_rib: translucent(highlight, 0.04),
             pixel_on: accent_selection,
             pixel_off: translucent(highlight, 0.14),
         }
     }
 
     pub const fn meadow() -> Self {
-        let shell_base = Color::rgb(0xDF, 0xE5, 0xDC);
-        let shell_inset = Color::rgb(0xE6, 0xEC, 0xE3);
-        let surface_panel = Color::rgb(0xF3, 0xF6, 0xF0);
-        let surface_canvas = Color::rgb(0xF8, 0xFA, 0xF6);
-        let surface_raised = Color::rgb(0xFC, 0xFD, 0xFB);
+        let shell_base = Color::rgb(0xE3, 0xEB, 0xE5);
+        let shell_inset = Color::rgb(0xDA, 0xE5, 0xDD);
+        let surface_panel = Color::rgb(0xFA, 0xFC, 0xFA);
+        let surface_canvas = Color::rgb(0xF2, 0xF6, 0xF3);
+        let surface_raised = Color::rgb(0xFF, 0xFF, 0xFF);
         let surface_floating = Color::rgb(0xFF, 0xFF, 0xFF);
-        let surface_hover = Color::rgb(0xEA, 0xEF, 0xE7);
-        let surface_active = Color::rgb(0xE1, 0xE8, 0xDD);
-        let border_subtle = Color::rgb(0xCD, 0xD7, 0xC8);
-        let border_strong = Color::rgb(0xAE, 0xBB, 0xA8);
-        let text_primary = Color::rgb(0x18, 0x24, 0x1D);
-        let text_secondary = Color::rgb(0x33, 0x45, 0x3A);
-        let text_muted = Color::rgb(0x49, 0x5C, 0x50);
-        let text_disabled = Color::rgb(0x8F, 0xA0, 0x94);
-        let accent_selection = Color::rgb(0x25, 0x68, 0x6B);
-        let accent_primary = Color::rgb(0xA3, 0x4D, 0x2E);
-        let accent_run = Color::rgb(0x3F, 0x7D, 0x4A);
-        let accent_playhead = Color::rgb(0x9A, 0x74, 0x22);
-        let accent_record = Color::rgb(0xBD, 0x43, 0x35);
-        let accent_info = Color::rgb(0x3E, 0x6B, 0x84);
-        let accent_modulation = Color::rgb(0x27, 0x7C, 0x68);
+        let surface_hover = Color::rgb(0xEC, 0xF2, 0xEE);
+        let surface_active = Color::rgb(0xE1, 0xEA, 0xE4);
+        let border_subtle = Color::rgb(0xCE, 0xDA, 0xD2);
+        let border_strong = Color::rgb(0xAD, 0xBE, 0xB3);
+        let text_primary = Color::rgb(0x13, 0x21, 0x18);
+        let text_secondary = Color::rgb(0x31, 0x45, 0x38);
+        let text_muted = Color::rgb(0x44, 0x59, 0x4B);
+        let text_disabled = Color::rgb(0x8A, 0x9E, 0x91);
+        let accent_selection = Color::rgb(0x14, 0x78, 0x57);
+        let accent_primary = Color::rgb(0x1C, 0x3F, 0x2D);
+        let accent_run = Color::rgb(0x16, 0x8F, 0x59);
+        let accent_playhead = Color::rgb(0xB4, 0x76, 0x16);
+        let accent_record = Color::rgb(0xCF, 0x3E, 0x44);
+        let accent_info = Color::rgb(0x28, 0x6F, 0x8A);
+        let accent_modulation = Color::rgb(0x14, 0x84, 0x72);
         let highlight = Color::rgb(0xFF, 0xFF, 0xFF);
-        let shadow = Color::rgb(0x1D, 0x2B, 0x22);
+        let shadow = Color::rgb(0x11, 0x24, 0x19);
         Self {
             shell_base,
             shell_inset,
@@ -676,21 +826,21 @@ impl SemanticPalette {
             surface_floating,
             surface_hover,
             surface_active,
-            raised_top: Color::rgb(0xFC, 0xFD, 0xFB),
-            raised_bottom: Color::rgb(0xEF, 0xF3, 0xEC),
+            raised_top: Color::rgb(0xFF, 0xFF, 0xFF),
+            raised_bottom: Color::rgb(0xF1, 0xF6, 0xF2),
             border_subtle,
             border_strong,
             border_focus: accent_selection,
             highlight,
             shadow,
-            modal_scrim: translucent(shadow, 0.40),
-            field_selection: translucent(accent_selection, 0.26),
+            modal_scrim: translucent(shadow, 0.38),
+            field_selection: translucent(accent_selection, 0.24),
             text_primary,
             text_secondary,
             text_muted,
             text_disabled,
-            text_on_primary: Color::rgb(0xFD, 0xFC, 0xF9),
-            text_on_selection: Color::rgb(0xF8, 0xFA, 0xF6),
+            text_on_primary: Color::rgb(0xF8, 0xFC, 0xF9),
+            text_on_selection: Color::rgb(0xFF, 0xFF, 0xFF),
             accent_selection,
             accent_primary,
             accent_run,
@@ -710,56 +860,56 @@ impl SemanticPalette {
             scrim_override: translucent(shell_base, 0.35),
             latency_ok: text_secondary,
             latency_warn: accent_playhead,
-            signal_audio: Color::rgb(0x35, 0x66, 0x7B),
-            signal_control: Color::rgb(0x8D, 0x69, 0x22),
-            signal_event: Color::rgb(0x6E, 0x52, 0x8F),
+            signal_audio: Color::rgb(0x28, 0x6F, 0x8A),
+            signal_control: Color::rgb(0xB4, 0x76, 0x16),
+            signal_event: Color::rgb(0x6D, 0x52, 0x99),
             signal_audio_rate_mod: accent_modulation,
-            grid_line: translucent(border_subtle, 0.72),
-            grid_bar_line: translucent(border_strong, 0.9),
+            grid_line: translucent(border_subtle, 0.65),
+            grid_bar_line: translucent(border_strong, 0.80),
             ruler_background: surface_raised,
-            loop_fill: translucent(accent_info, 0.28),
+            loop_fill: translucent(accent_info, 0.24),
             loop_edge: accent_info,
-            loop_fill_off: translucent(text_disabled, 0.28),
+            loop_fill_off: translucent(text_disabled, 0.24),
             loop_edge_off: text_disabled,
-            hatch_line: translucent(text_primary, 0.30),
+            hatch_line: translucent(text_primary, 0.26),
             missing_fill: translucent(accent_record, 0.16),
             play_start_mark: text_primary,
             playhead_glow: translucent(accent_playhead, 0.16),
             guide_line: translucent(accent_selection, 0.5),
-            marquee_fill: translucent(accent_selection, 0.15),
+            marquee_fill: translucent(accent_selection, 0.14),
             marquee_border: accent_selection,
             stitch_line: translucent(highlight, 0.90),
             thread_light: translucent(highlight, 0.26),
-            twill_rib: translucent(shadow, 0.05),
+            twill_rib: translucent(shadow, 0.045),
             pixel_on: accent_selection,
             pixel_off: translucent(shadow, 0.14),
         }
     }
 
     pub const fn tide() -> Self {
-        let shell_base = Color::rgb(0x0F, 0x1C, 0x22);
-        let shell_inset = Color::rgb(0x0B, 0x15, 0x1A);
-        let surface_panel = Color::rgb(0x15, 0x25, 0x2D);
-        let surface_canvas = Color::rgb(0x12, 0x20, 0x27);
-        let surface_raised = Color::rgb(0x1D, 0x31, 0x3B);
-        let surface_floating = Color::rgb(0x20, 0x37, 0x42);
-        let surface_hover = Color::rgb(0x24, 0x3B, 0x47);
-        let surface_active = Color::rgb(0x2B, 0x46, 0x54);
-        let border_subtle = Color::rgb(0x28, 0x42, 0x4F);
-        let border_strong = Color::rgb(0x3E, 0x5E, 0x6E);
-        let text_primary = Color::rgb(0xE6, 0xF3, 0xF6);
-        let text_secondary = Color::rgb(0xB9, 0xD2, 0xD9);
-        let text_muted = Color::rgb(0x9E, 0xC0, 0xCA);
-        let text_disabled = Color::rgb(0x5C, 0x7A, 0x85);
-        let accent_selection = Color::rgb(0x4C, 0xC3, 0xD9);
-        let accent_primary = Color::rgb(0xE0, 0x86, 0x64);
-        let accent_run = Color::rgb(0x63, 0xC9, 0x95);
-        let accent_playhead = Color::rgb(0xE7, 0xC2, 0x61);
-        let accent_record = Color::rgb(0xEB, 0x6E, 0x6C);
-        let accent_info = Color::rgb(0x66, 0xB5, 0xDB);
-        let accent_modulation = Color::rgb(0x5E, 0xD3, 0xC5);
-        let highlight = Color::rgb(0xE0, 0xF4, 0xF8);
-        let shadow = Color::rgb(0x04, 0x0A, 0x0D);
+        let shell_base = Color::rgb(0x07, 0x14, 0x1E);
+        let shell_inset = Color::rgb(0x05, 0x0E, 0x16);
+        let surface_panel = Color::rgb(0x0E, 0x22, 0x31);
+        let surface_canvas = Color::rgb(0x0A, 0x19, 0x25);
+        let surface_raised = Color::rgb(0x15, 0x31, 0x45);
+        let surface_floating = Color::rgb(0x18, 0x38, 0x4E);
+        let surface_hover = Color::rgb(0x1C, 0x3F, 0x56);
+        let surface_active = Color::rgb(0x22, 0x4B, 0x65);
+        let border_subtle = Color::rgb(0x1E, 0x41, 0x58);
+        let border_strong = Color::rgb(0x2F, 0x5D, 0x7A);
+        let text_primary = Color::rgb(0xEB, 0xF7, 0xFC);
+        let text_secondary = Color::rgb(0xB8, 0xD7, 0xE4);
+        let text_muted = Color::rgb(0x8E, 0xBB, 0xD0);
+        let text_disabled = Color::rgb(0x52, 0x77, 0x8A);
+        let accent_selection = Color::rgb(0x38, 0xBD, 0xF8);
+        let accent_primary = Color::rgb(0xB8, 0xED, 0xFF);
+        let accent_run = Color::rgb(0x34, 0xD3, 0x99);
+        let accent_playhead = Color::rgb(0xFB, 0xBF, 0x24);
+        let accent_record = Color::rgb(0xFB, 0x71, 0x85);
+        let accent_info = Color::rgb(0x38, 0xBD, 0xF8);
+        let accent_modulation = Color::rgb(0x2D, 0xD4, 0xBF);
+        let highlight = Color::rgb(0xE0, 0xF7, 0xFF);
+        let shadow = Color::rgb(0x02, 0x08, 0x0D);
         Self {
             shell_base,
             shell_inset,
@@ -769,8 +919,8 @@ impl SemanticPalette {
             surface_floating,
             surface_hover,
             surface_active,
-            raised_top: Color::rgb(0x22, 0x38, 0x43),
-            raised_bottom: Color::rgb(0x19, 0x2C, 0x36),
+            raised_top: Color::rgb(0x1A, 0x3A, 0x50),
+            raised_bottom: Color::rgb(0x11, 0x28, 0x39),
             border_subtle,
             border_strong,
             border_focus: accent_selection,
@@ -803,21 +953,21 @@ impl SemanticPalette {
             scrim_override: translucent(shell_base, 0.35),
             latency_ok: text_secondary,
             latency_warn: accent_playhead,
-            signal_audio: Color::rgb(0x66, 0xB5, 0xDB),
-            signal_control: Color::rgb(0xE7, 0xC2, 0x61),
-            signal_event: Color::rgb(0xAE, 0x97, 0xE6),
+            signal_audio: Color::rgb(0x38, 0xBD, 0xF8),
+            signal_control: Color::rgb(0xFB, 0xBF, 0x24),
+            signal_event: Color::rgb(0xC0, 0x84, 0xFC),
             signal_audio_rate_mod: accent_modulation,
-            grid_line: translucent(border_subtle, 0.8),
-            grid_bar_line: translucent(border_strong, 0.9),
+            grid_line: translucent(border_subtle, 0.65),
+            grid_bar_line: translucent(border_strong, 0.78),
             ruler_background: surface_panel,
             loop_fill: translucent(accent_info, 0.24),
             loop_edge: accent_info,
             loop_fill_off: translucent(text_disabled, 0.24),
             loop_edge_off: text_disabled,
-            hatch_line: translucent(text_primary, 0.24),
-            missing_fill: translucent(accent_record, 0.20),
+            hatch_line: translucent(text_primary, 0.22),
+            missing_fill: translucent(accent_record, 0.18),
             play_start_mark: text_primary,
-            playhead_glow: translucent(accent_playhead, 0.18),
+            playhead_glow: translucent(accent_playhead, 0.20),
             guide_line: translucent(accent_selection, 0.55),
             marquee_fill: translucent(accent_selection, 0.18),
             marquee_border: accent_selection,
@@ -1480,6 +1630,9 @@ pub fn best_text_on(background: Color, light: Color, dark: Color) -> Color {
 pub struct Theme {
     pub preset: ThemePreset,
     pub control_style: ControlStyle,
+    pub craft: ControlCraft,
+    pub backdrop: BackdropSpec,
+    pub focus_guard: FocusGuard,
     pub lch: LchAdjust,
     pub material: MaterialPolicy,
     pub palette: SemanticPalette,
@@ -1499,6 +1652,9 @@ impl Theme {
         Self {
             preset,
             control_style: preset.default_control_style(),
+            craft: ControlCraft::for_preset(preset),
+            backdrop: BackdropSpec::for_preset(preset),
+            focus_guard: FocusGuard::default(),
             lch: LchAdjust::IDENTITY,
             material: MaterialPolicy::opaque(),
             palette,
@@ -1546,6 +1702,35 @@ impl Theme {
     pub fn with_control_style(&self, control_style: ControlStyle) -> Self {
         Self {
             control_style,
+            craft: control_style.to_craft(),
+            ..self.clone()
+        }
+    }
+
+    pub fn with_craft(&self, craft: ControlCraft) -> Self {
+        let mut backdrop = self.backdrop;
+        if craft == ControlCraft::AnodizedAluminum {
+            backdrop.kind = BackdropKind::BrushedMetal;
+        }
+        Self {
+            craft,
+            backdrop,
+            ..self.clone()
+        }
+    }
+
+    pub fn with_ambient_mode(&self, mode: AmbientBackdropMode) -> Self {
+        let mut backdrop = self.backdrop;
+        backdrop.mode = mode;
+        Self {
+            backdrop,
+            ..self.clone()
+        }
+    }
+
+    pub fn with_focus_guard(&self, focus_guard: FocusGuard) -> Self {
+        Self {
+            focus_guard,
             ..self.clone()
         }
     }
