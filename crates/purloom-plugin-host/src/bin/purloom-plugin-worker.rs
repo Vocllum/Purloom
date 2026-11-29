@@ -517,9 +517,56 @@ fn suppress_crash_dialogs() {
     }
 }
 
+fn try_run_probe_cli() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let mut probe_path: Option<std::path::PathBuf> = None;
+    let mut simulate_crash = false;
+    let mut simulate_hang_ms: Option<u64> = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "--probe-clap" {
+            let Some(path) = args.next() else {
+                return Some(2);
+            };
+            probe_path = Some(std::path::PathBuf::from(path));
+        } else if arg == "--probe-simulate-crash" {
+            simulate_crash = true;
+        } else if arg == "--probe-simulate-hang-ms" {
+            let Some(ms) = args
+                .next()
+                .and_then(|val| val.to_str().and_then(|s| s.parse::<u64>().ok()))
+            else {
+                return Some(2);
+            };
+            simulate_hang_ms = Some(ms);
+        }
+    }
+
+    let path = probe_path?;
+    if simulate_crash {
+        std::process::abort();
+    }
+    if let Some(ms) = simulate_hang_ms {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    let outcome = purloom_plugin_host::scanner::run_in_worker_clap_probe(&path);
+    let frame = purloom_plugin_host::scanner::encode_probe_wire_output(&outcome);
+    let mut stdout = io::stdout().lock();
+    if io::Write::write_all(&mut stdout, &frame).is_err() || io::Write::flush(&mut stdout).is_err()
+    {
+        return Some(3);
+    }
+    Some(0)
+}
+
 fn main() {
     #[cfg(windows)]
     suppress_crash_dialogs();
+
+    if let Some(code) = try_run_probe_cli() {
+        std::process::exit(code);
+    }
 
     if run_worker().is_err() {
         std::process::exit(2);
