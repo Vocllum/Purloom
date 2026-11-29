@@ -165,6 +165,9 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
         "purloom.stereo-voice-sum",
         "purloom.audio-math",
         "purloom.feedback_delay",
+        "purloom.wavetable-osc",
+        "purloom.fm-voice",
+        "purloom.drum-pad-bank",
     ];
     assert_eq!(registry.entries().len(), legacy.len());
     for kind in legacy {

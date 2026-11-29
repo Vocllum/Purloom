@@ -63,4 +63,19 @@ pub const TEMPLATES: &[Template] = &[
         version: 1,
         json: include_str!("../factory/chorus-1.json"),
     },
+    Template {
+        kind: "purloom.wavetable-synth",
+        version: 1,
+        json: include_str!("../factory/wavetable-synth-1.json"),
+    },
+    Template {
+        kind: "purloom.fm-synth",
+        version: 1,
+        json: include_str!("../factory/fm-synth-1.json"),
+    },
+    Template {
+        kind: "purloom.drum-machine",
+        version: 1,
+        json: include_str!("../factory/drum-machine-1.json"),
+    },
 ];

@@ -54,3 +54,14 @@ pub use biquad::{Biquad, BiquadCoefficients};
 pub use comb::Comb;
 pub use dynamics::{GainComputer, PeakFollower};
 pub use mix::{apply_gain, WetDry};
+
+mod drum_machine;
+mod fm_synth;
+mod wavetable;
+
+pub use drum_machine::{DrumMachine, DrumPad, DrumPadParams, DRUM_BASE_NOTE, DRUM_PADS};
+pub use fm_synth::{FmAlgorithm, FmOperatorParams, FmVoice, FM_OPERATORS};
+pub use wavetable::{
+    WavetableBank, WavetableOsc, WAVETABLE_FRAMES_PER_BANK, WAVETABLE_MAX_UNISON,
+    WAVETABLE_MIP_LEVELS, WAVETABLE_SIZE,
+};
