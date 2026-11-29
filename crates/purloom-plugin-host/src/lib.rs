@@ -4,6 +4,7 @@ pub mod editor;
 pub mod ipc;
 pub mod lifecycle;
 pub mod mock;
+pub mod scanner;
 pub mod supervisor;
 pub mod types;
 pub mod vst3;
@@ -22,6 +23,13 @@ pub use lifecycle::{FlushOutcome, LatencyNotifyOutcome, LifecycleMachine, Plugin
 pub use mock::{
     make_mock_descriptor, EditorCall, MockPluginBackend, MockPluginControl, MockPluginInstance,
     SimulatedPlatform,
+};
+pub use scanner::{
+    default_clap_search_paths, default_clap_search_paths_for_target, discover_clap_candidates,
+    fingerprint_clap_candidate, plugin_format_status, CacheEntry, FileFingerprint,
+    OutOfProcessWorkerProbe, PluginFormatStatus, PluginProbeBackend, PluginScanCache,
+    PluginScanRecord, PluginScanner, ProbeOutcome, QuarantineReason, QuarantinedPlugin, ScanError,
+    ScanReport, ScannerConfig, DEFAULT_PROBE_TIMEOUT,
 };
 pub use supervisor::{
     resolve_worker_binary, PluginWorkerSupervisor, ProcessOutcome, SupervisorConfig,
