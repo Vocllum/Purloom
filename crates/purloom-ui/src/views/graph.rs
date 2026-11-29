@@ -1,4 +1,8 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use super::device_chain::{DeviceKey, ModAction, ParamKeyView};
 use super::devices::{CompileStateView, LatencyView};
@@ -6,11 +10,11 @@ use super::graph_move::{
     sanitize_position, GraphCamera, GraphLod, MarqueeRect, MultiCarry, MultiCarryEntry,
 };
 use super::grip::{grip_steps, Held};
-use super::touch::{Pad, Stroke};
+use super::touch::{finite, Pad, Stroke};
 use super::{ControlPhase, ControlView};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
+    RADIUS_CONTROL, RADIUS_PANEL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
     TEXT_12, TEXT_13,
 };
 use crate::{
@@ -730,6 +734,40 @@ fn signal_color(ui: &Ui, signal: Signal, audio_rate_mod: bool) -> Color {
     }
 }
 
+fn node_category_color(ui: &Ui, node: &NodeView) -> Color {
+    let palette = ui.theme().palette;
+    if node.audio_rate || node.sample_and_hold {
+        return palette.accent_modulation;
+    }
+    match node.kind {
+        GraphNodeKind::Suite | GraphNodeKind::Rack => palette.signal_event,
+        GraphNodeKind::Sum | GraphNodeKind::Split => palette.signal_audio,
+        GraphNodeKind::FeedbackDelay => palette.signal_control,
+        GraphNodeKind::Source | GraphNodeKind::Sink | GraphNodeKind::Module => {
+            let mut has_audio = false;
+            let mut has_event = false;
+            let mut has_control = false;
+            for port in node.outputs.iter().chain(node.inputs.iter()) {
+                match port.signal {
+                    Signal::Audio => has_audio = true,
+                    Signal::Event => has_event = true,
+                    Signal::Control => has_control = true,
+                }
+            }
+            if has_audio {
+                palette.signal_audio
+            } else if has_event {
+                palette.signal_event
+            } else if has_control {
+                palette.signal_control
+            } else {
+                palette.accent_modulation
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn kind_color(ui: &Ui, kind: GraphNodeKind) -> Color {
     let palette = ui.theme().palette;
     match kind {
@@ -882,6 +920,7 @@ fn clip_segment_to_rect(a: Point, b: Point, bounds: Rect) -> Option<(Point, Poin
 }
 
 /// Emits a polyline as solid, dashed (`[7, 5]` for MIDI/Event), or dotted (`[2, 5]` for Modulation).
+#[allow(dead_code)]
 fn push_styled_polyline(
     ui: &mut Ui,
     line: &[Point],
@@ -1012,6 +1051,7 @@ fn distance(point: Point, a: Point, b: Point) -> f64 {
     (px - (ax + t * dx)).hypot(py - (ay + t * dy))
 }
 
+#[allow(dead_code)]
 fn rotated_square_points(center: Point, radius: f32) -> Vec<Point> {
     vec![
         Point::new(center.x, center.y - radius),
@@ -1126,10 +1166,17 @@ impl Ui {
 
         self.graph_toolbar(toolbar, canvas, view, state, &mut actions);
 
+        let canvas_r = self.theme().radius(RADIUS_PANEL);
         self.scene().push(Command::Rect {
             rect: canvas,
-            radius: RADIUS_CONTROL,
-            color: palette.shell_inset,
+            radius: canvas_r,
+            color: palette.surface_canvas,
+        });
+        self.scene().push(Command::Outline {
+            rect: canvas,
+            radius: canvas_r,
+            width: 1.0,
+            color: palette.border_subtle.with_alpha(0.75),
         });
 
         let stale = state.epoch != view.epoch || state.device != Some(view.device);
@@ -1358,22 +1405,39 @@ impl Ui {
                     }
                     _ => palette.accent_selection,
                 };
-                let line = bezier(src_hit.center, target_pt);
-                push_styled_polyline(self, &line, 2.0, color, None, canvas);
+                push_bezier_cable(
+                    self,
+                    src_hit.center,
+                    target_pt,
+                    2.2,
+                    color,
+                    None,
+                    true,
+                    canvas,
+                );
                 if let Some(preview) = current_preview {
                     let ghost_screen = state
                         .camera
                         .world_to_screen(canvas, preview.ghost_world_pos);
                     let ghost_rect =
                         Rect::new(ghost_screen.x - 58.0, ghost_screen.y - 16.0, 116.0, 32.0);
+                    let gr = self.theme().radius(RADIUS_CONTROL);
+                    self.scene().push(Command::Shadow {
+                        rect: ghost_rect,
+                        radius: gr,
+                        offset: Point::new(0.0, 2.0),
+                        blur: 8.0,
+                        spread: 0.0,
+                        color: palette.state_run.with_alpha(0.28),
+                    });
                     self.scene().push(Command::Rect {
                         rect: ghost_rect,
-                        radius: RADIUS_CONTROL,
-                        color: palette.state_run.with_alpha(0.22),
+                        radius: gr,
+                        color: palette.surface_panel.mix(palette.state_run, 0.20),
                     });
                     self.scene().push(Command::Outline {
                         rect: ghost_rect,
-                        radius: RADIUS_CONTROL,
+                        radius: gr,
                         width: 1.5,
                         color: palette.state_run,
                     });
@@ -1394,14 +1458,15 @@ impl Ui {
 
         let marquee_rect = state.marquee_rect();
         if let Some(m) = marquee_rect {
+            let m_r = self.theme().radius(4.0);
             self.scene().push(Command::Rect {
                 rect: m,
-                radius: 2.0,
+                radius: m_r,
                 color: palette.marquee_fill,
             });
             self.scene().push(Command::Outline {
                 rect: m,
-                radius: 2.0,
+                radius: m_r,
                 width: 1.0,
                 color: palette.marquee_border,
             });
@@ -1898,8 +1963,14 @@ impl Ui {
             };
             self.scene().push(Command::Rect {
                 rect: chip,
-                radius: RADIUS_MARK,
+                radius: RADIUS_PILL,
                 color: col.with_alpha(0.16),
+            });
+            self.scene().push(Command::Outline {
+                rect: chip,
+                radius: RADIUS_PILL,
+                width: 1.0,
+                color: col.with_alpha(0.45),
             });
             self.label(chip, &text, TEXT_10.mono(), col, Align::Center);
             if dirty && self.interact(SWAP_BTN, chip).clicked {
@@ -1945,7 +2016,7 @@ impl Ui {
         }
         const MAX_GRID_DOTS: usize = 1200;
         let zoom = GraphCamera::clamped_zoom(camera.zoom);
-        let mut spacing = (20.0 * zoom).max(10.0);
+        let mut spacing = (20.0 * zoom).max(12.0);
         while ((canvas.width / spacing).ceil() + 1.0) * ((canvas.height / spacing).ceil() + 1.0)
             > MAX_GRID_DOTS as f32
         {
@@ -1955,7 +2026,10 @@ impl Ui {
             }
         }
         let palette = self.theme().palette;
-        let dot_color = palette.border_subtle.with_alpha(0.55);
+        let dark = self.theme().is_dark();
+        let dot_color = palette
+            .border_strong
+            .with_alpha(if dark { 0.34 } else { 0.44 });
         let origin = camera.origin(canvas);
         let start_x = canvas.x + (origin.x - canvas.x).rem_euclid(spacing);
         let start_y = canvas.y + (origin.y - canvas.y).rem_euclid(spacing);
@@ -1965,9 +2039,9 @@ impl Ui {
         while y < canvas.bottom() && count < MAX_GRID_DOTS {
             let mut x = start_x;
             while x < canvas.right() && count < MAX_GRID_DOTS {
-                scene.push(Command::Rect {
-                    rect: Rect::new(x - 0.5, y - 0.5, 1.5, 1.5),
-                    radius: 0.75,
+                scene.push(Command::Circle {
+                    center: Point::new(x, y),
+                    radius: 1.0,
                     color: dot_color,
                 });
                 x += spacing;
@@ -2408,22 +2482,24 @@ impl Ui {
         canvas: Rect,
     ) -> Option<Rect> {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let is_ar_mod = wire.conversion == Some(ConversionBadge::AudioRateMod)
             || (wire.signal == Signal::Control && wire.rate == RateView::AudioRate);
         let color = signal_color(self, wire.signal, is_ar_mod);
-        let base_w = if wire.selected { 2.5 } else { 1.8 } * if is_ar_mod { 1.5 } else { 1.0 };
-        let width = (base_w * zoom.sqrt()).clamp(1.2, 5.0);
-        if wire.selected {
-            push_styled_polyline(
+        let base_w = if wire.selected { 2.6 } else { 2.0 } * if is_ar_mod { 1.4 } else { 1.0 };
+        let width = (base_w * zoom.sqrt()).clamp(1.4, 5.0);
+        if let (Some(&from), Some(&to)) = (line.first(), line.last()) {
+            push_bezier_cable(
                 self,
-                line,
-                width + 3.0,
-                palette.accent_selection.with_alpha(0.32),
-                None,
+                from,
+                to,
+                width,
+                color,
+                wire_pattern(wire.signal),
+                wire.selected,
                 canvas,
             );
         }
-        push_styled_polyline(self, line, width, color, wire_pattern(wire.signal), canvas);
 
         if lod == GraphLod::ChipOnly {
             return None;
@@ -2442,24 +2518,32 @@ impl Ui {
         };
         let text_w = self.text().layout(&label, TEXT_10.mono(), None).width();
         let pill = Rect::new(
-            mid.x - text_w / 2.0 - 5.0,
-            mid.y - 8.0,
-            (text_w + 10.0).max(28.0),
-            16.0,
+            mid.x - text_w / 2.0 - 7.0,
+            mid.y - 8.5,
+            (text_w + 14.0).max(34.0),
+            17.0,
         );
+        self.scene().push(Command::Shadow {
+            rect: pill,
+            radius: RADIUS_PILL,
+            offset: Point::new(0.0, 1.5),
+            blur: 5.0,
+            spread: 0.0,
+            color: palette.shadow.with_alpha(if dark { 0.34 } else { 0.12 }),
+        });
         self.scene().push(Command::Rect {
             rect: pill,
-            radius: RADIUS_MARK,
-            color: palette.surface_panel,
+            radius: RADIUS_PILL,
+            color: palette.surface_panel.with_alpha(0.96),
         });
         self.scene().push(Command::Outline {
             rect: pill,
-            radius: RADIUS_MARK,
+            radius: RADIUS_PILL,
             width: if wire.selected { 1.5 } else { 1.0 },
             color: if wire.selected {
                 palette.accent_selection
             } else {
-                color
+                color.with_alpha(0.80)
             },
         });
         self.label(
@@ -2474,43 +2558,102 @@ impl Ui {
 
     fn draw_node(&mut self, rect: Rect, node: &NodeView, lod: GraphLod, zoom: f32) {
         let palette = self.theme().palette;
-        let accent = kind_color(self, node.kind);
+        let dark = self.theme().is_dark();
+        let accent = node_category_color(self, node);
+        let card_r = self
+            .theme()
+            .radius(RADIUS_PANEL)
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
         let header_h = if lod == GraphLod::ChipOnly {
             rect.height
         } else {
             (HEADER * zoom).min(rect.height)
         };
-        let scene = self.scene();
-        scene.push(Command::Rect {
+
+        // Soft ambient floating card shadow + luminous selection halo.
+        self.scene().push(Command::Shadow {
             rect,
-            radius: RADIUS_PANEL,
-            color: palette.surface_raised,
+            radius: card_r,
+            offset: Point::new(0.0, 3.0),
+            blur: 10.0,
+            spread: 0.0,
+            color: palette.shadow.with_alpha(if dark { 0.34 } else { 0.09 }),
         });
-        scene.push(Command::Rect {
-            rect: Rect::new(rect.x, rect.y, rect.width, header_h),
-            radius: RADIUS_PANEL,
-            color: palette.shell_base.mix(accent, 0.45),
-        });
-        if node.kind.is_nestable() {
-            scene.push(Command::Outline {
-                rect: inset(rect, 2.0, 2.0),
-                radius: (RADIUS_PANEL - 2.0).max(2.0),
-                width: 1.0,
-                color: accent.with_alpha(0.6),
+        if node.selected {
+            self.scene().push(Command::Shadow {
+                rect,
+                radius: card_r,
+                offset: Point::new(0.0, 0.0),
+                blur: 9.0,
+                spread: 1.0,
+                color: palette
+                    .accent_selection
+                    .with_alpha(if dark { 0.38 } else { 0.24 }),
             });
         }
-        scene.push(Command::Outline {
+
+        // Clipped card interior: clean body, subtle translucent header tint, 2.5px category accent strip.
+        self.scene().push(Command::PushRoundedClip {
             rect,
-            radius: RADIUS_PANEL,
+            radius: card_r,
+        });
+        self.scene().push(Command::Rect {
+            rect,
+            radius: 0.0,
+            color: palette.surface_panel,
+        });
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y, rect.width, header_h),
+            radius: 0.0,
+            color: accent.with_alpha(if dark { 0.14 } else { 0.10 }),
+        });
+        if lod != GraphLod::ChipOnly {
+            self.scene().push(Command::Rect {
+                rect: Rect::new(rect.x, rect.y + header_h - 1.0, rect.width, 1.0),
+                radius: 0.0,
+                color: palette
+                    .border_subtle
+                    .with_alpha(if dark { 0.55 } else { 0.72 }),
+            });
+        }
+        // Crisp 2.5px category-colored top accent strip.
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y, rect.width, 2.5),
+            radius: 0.0,
+            color: accent.with_alpha(if node.enabled { 0.95 } else { 0.40 }),
+        });
+        // Delicate specular highlight just below the accent strip.
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y + 2.5, rect.width, 1.0),
+            radius: 0.0,
+            color: palette.highlight.with_alpha(if dark { 0.08 } else { 0.38 }),
+        });
+        self.scene().push(Command::PopClip);
+
+        if node.kind.is_nestable() {
+            self.scene().push(Command::Outline {
+                rect: inset(rect, 2.5, 2.5),
+                radius: (card_r - 2.5).max(2.0),
+                width: 1.0,
+                color: accent.with_alpha(0.45),
+            });
+        }
+        self.scene().push(Command::Outline {
+            rect,
+            radius: card_r,
             width: if node.selected { 2.0 } else { 1.0 },
             color: if node.selected {
                 palette.accent_selection
             } else if node.diagnostic.is_some() {
                 palette.accent_record
             } else {
-                palette.border_strong
+                palette
+                    .border_subtle
+                    .with_alpha(if dark { 0.85 } else { 0.95 })
             },
         });
+
         let ink = if node.enabled {
             palette.text_primary
         } else {
@@ -2519,26 +2662,26 @@ impl Ui {
         let mut title_x = rect.x + SPACE_2;
         if node.kind.is_nestable() && rect.width >= 36.0 && header_h >= 12.0 {
             let icon = 8.0_f32.min((header_h - 4.0).max(4.0));
-            let icon_rect = Rect::new(title_x, rect.y + (header_h - icon) * 0.5, icon, icon);
+            let icon_rect = Rect::new(title_x, rect.y + (header_h - icon) * 0.5 + 1.0, icon, icon);
             self.scene().push(Command::Outline {
                 rect: icon_rect,
-                radius: 1.0,
+                radius: 2.0,
                 width: 1.0,
-                color: ink,
+                color: accent,
             });
             self.scene().push(Command::Rect {
                 rect: inset(icon_rect, 2.5, 2.5),
                 radius: 0.5,
-                color: ink,
+                color: accent,
             });
             title_x += icon + SPACE_1;
         }
         self.label(
             Rect::new(
                 title_x,
-                rect.y,
+                rect.y + 1.5,
                 (rect.right() - SPACE_2 - title_x).max(0.0),
-                header_h,
+                (header_h - 1.5).max(0.0),
             ),
             &node.name,
             TEXT_12.medium(),
@@ -2549,11 +2692,11 @@ impl Ui {
         if lod != GraphLod::Full || !has_node_badges(node) {
             return;
         }
-        let badge_y = rect.bottom() - 16.0;
-        let mut bx = rect.x + 4.0;
+        let badge_y = rect.bottom() - 16.5;
+        let mut bx = rect.x + 6.0;
         let mut push_badge = |ui: &mut Ui, text: &str, color: Color| {
-            let w = (ui.text().layout(text, TEXT_10.mono(), None).width() + 6.0).max(18.0);
-            let avail = (rect.right() - 4.0 - bx).max(0.0);
+            let w = (ui.text().layout(text, TEXT_10.mono(), None).width() + 8.0).max(20.0);
+            let avail = (rect.right() - 6.0 - bx).max(0.0);
             if avail < 14.0 {
                 return;
             }
@@ -2561,8 +2704,14 @@ impl Ui {
             bx += chip.width + 3.0;
             ui.scene().push(Command::Rect {
                 rect: chip,
-                radius: RADIUS_MARK,
-                color: color.with_alpha(0.18),
+                radius: RADIUS_PILL,
+                color: color.with_alpha(0.16),
+            });
+            ui.scene().push(Command::Outline {
+                rect: chip,
+                radius: RADIUS_PILL,
+                width: 1.0,
+                color: color.with_alpha(0.38),
             });
             ui.label(chip, text, TEXT_10.mono(), color, Align::Center);
         };
@@ -2602,39 +2751,52 @@ impl Ui {
         zoom: f32,
     ) {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let color = signal_color(
             self,
             port.signal,
             port.rate == RateView::AudioRate && port.signal == Signal::Control,
         );
-        let r = (PORT_RADIUS * zoom).clamp(2.5, 7.0);
+        let r = (PORT_RADIUS * zoom).clamp(2.8, 7.0);
         let connected = port.connected_count > 0;
-        // Signal port shape grammar: input = circle, output = rotated square (diamond).
-        if output {
-            self.scene().push(Command::Polygon {
-                points: rotated_square_points(center, r + 0.5),
-                color,
-            });
-            if !connected {
-                self.scene().push(Command::Polygon {
-                    points: rotated_square_points(center, (r - 1.4).max(1.0)),
-                    color: palette.surface_raised,
-                });
-            }
-        } else {
+        let reach = (PORT_REACH * zoom).max(7.0);
+        let hovered = self.pointer().and_then(finite).is_some_and(|at| {
+            f64::from(center.x - at.x).hypot(f64::from(center.y - at.y)) <= f64::from(reach)
+        });
+
+        // Crisp circular input & output ports with luminous outer hover glow ring.
+        if hovered {
             self.scene().push(Command::Circle {
                 center,
-                radius: r,
-                color,
+                radius: r + 4.5,
+                color: color.with_alpha(if dark { 0.34 } else { 0.24 }),
             });
-            if !connected {
-                self.scene().push(Command::Circle {
-                    center,
-                    radius: (r - 1.5).max(1.0),
-                    color: palette.surface_raised,
-                });
-            }
         }
+        // Subtle ring backing so port separates cleanly from card edge.
+        self.scene().push(Command::Circle {
+            center,
+            radius: r + 1.5,
+            color: palette.surface_panel,
+        });
+        self.scene().push(Command::Circle {
+            center,
+            radius: r,
+            color,
+        });
+        if !connected {
+            self.scene().push(Command::Circle {
+                center,
+                radius: (r - 1.6).max(1.2),
+                color: palette.surface_canvas,
+            });
+        } else if output {
+            self.scene().push(Command::Circle {
+                center,
+                radius: (r * 0.42).max(1.2),
+                color: palette.highlight.with_alpha(0.75),
+            });
+        }
+
         if lod != GraphLod::Full {
             return;
         }
@@ -2650,8 +2812,87 @@ impl Ui {
             Rect::new(center.x + 10.0, center.y - 7.0, width, 14.0)
         };
         let align = if output { Align::End } else { Align::Start };
-        self.label(label, &text, TEXT_10, palette.text_secondary, align);
+        self.label(
+            label,
+            &text,
+            TEXT_10,
+            if hovered {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+            align,
+        );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_bezier_cable(
+    ui: &mut Ui,
+    from: Point,
+    to: Point,
+    width: f32,
+    color: Color,
+    pattern: Option<(f32, f32)>,
+    selected: bool,
+    canvas: Rect,
+) {
+    if !from.x.is_finite()
+        || !from.y.is_finite()
+        || !to.x.is_finite()
+        || !to.y.is_finite()
+        || !width.is_finite()
+        || width <= 0.0
+    {
+        return;
+    }
+    let reach = ((to.x - from.x).abs() * 0.5).clamp(40.0, 220.0);
+    let c1 = Point::new(from.x + reach, from.y);
+    let c2 = Point::new(to.x - reach, to.y);
+    let min_x = from.x.min(to.x).min(c1.x).min(c2.x);
+    let max_x = from.x.max(to.x).max(c1.x).max(c2.x);
+    let min_y = from.y.min(to.y).min(c1.y).min(c2.y);
+    let max_y = from.y.max(to.y).max(c1.y).max(c2.y);
+    let pad = width + 8.0;
+    if max_x < canvas.x - pad
+        || min_x > canvas.right() + pad
+        || max_y < canvas.y - pad
+        || min_y > canvas.bottom() + pad
+    {
+        return;
+    }
+    let mut path = PathData::new();
+    path.move_to(from);
+    path.cubic_to(c1, c2, to);
+    let arc_path = Arc::new(path);
+    let halo_color = if selected {
+        ui.theme().palette.accent_selection.with_alpha(0.32)
+    } else {
+        color.with_alpha(0.18)
+    };
+    let scene = ui.scene();
+    scene.push(Command::Path {
+        path: Arc::clone(&arc_path),
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width: width + 4.0,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: None,
+            color: halo_color,
+        }),
+    });
+    scene.push(Command::Path {
+        path: arc_path,
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: pattern.map(|(d, g)| Arc::from([d, g])),
+            color,
+        }),
+    });
 }
 
 #[cfg(test)]
@@ -3501,27 +3742,25 @@ mod tests {
         let out = ui.graph_editor(area, &view, &mut state);
         let scene = ui.end_frame();
 
-        let dot_rects: Vec<Rect> = scene
+        let dot_centers: Vec<Point> = scene
             .commands()
             .iter()
             .filter_map(|cmd| match cmd {
-                Command::Rect { rect, .. }
-                    if (rect.width - 1.5).abs() < 1e-3 && (rect.height - 1.5).abs() < 1e-3 =>
-                {
-                    Some(*rect)
+                Command::Circle { center, radius, .. } if (radius - 1.0).abs() < 1e-3 => {
+                    Some(*center)
                 }
                 _ => None,
             })
             .collect();
-        assert!(!dot_rects.is_empty());
-        assert!(dot_rects.len() <= 1200);
-        let max_y = dot_rects
+        assert!(!dot_centers.is_empty());
+        assert!(dot_centers.len() <= 1200);
+        let max_y = dot_centers
             .iter()
-            .map(|r| r.y)
+            .map(|p| p.y)
             .fold(f32::NEG_INFINITY, f32::max);
-        let max_x = dot_rects
+        let max_x = dot_centers
             .iter()
-            .map(|r| r.x)
+            .map(|p| p.x)
             .fold(f32::NEG_INFINITY, f32::max);
         assert!(
             max_y > out.geometry.canvas.bottom() - 80.0,

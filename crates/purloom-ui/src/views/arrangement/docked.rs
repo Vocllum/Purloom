@@ -1,13 +1,18 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use purloom_gfx::{Color, Point, Rect};
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
+use crate::icons::draw_icon;
 use crate::layout::split_top;
 use crate::theme::{
-    CLIP_FILL_MIX, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA, DRAG_THRESHOLD_PX,
-    MIN_CLIP_LABEL_PX, MIN_HIT_SLOP, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_13, WAVE_MIX,
+    best_text_on, composite_over, CLIP_INSET, CLIP_NAME_HEIGHT, DIMMED_ALPHA, DRAG_THRESHOLD_PX,
+    MIN_CLIP_LABEL_PX, MIN_HIT_SLOP, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, TEXT_10,
+    TEXT_11, TEXT_13, WAVE_MIX,
 };
 use crate::timeline::{ruler, MeterEntry, RulerLevel, Viewport};
 use crate::ui::{SlotId, TelemetrySlotKind};
@@ -15,7 +20,9 @@ use crate::views::launcher::{
     DockedLauncherAction, DockedLauncherOutput, DockedLauncherView, DockedTrackInfo,
     LauncherDockMode, SceneColumn, TrackPlaybackArbitration, DOCKED_SCENE_WIDTH, DOCKED_STOP_WIDTH,
 };
-use crate::{Align, Axis, Button, CursorIcon, Event, Interaction, Key, Modifiers, Ui, WidgetId};
+use crate::{
+    Align, Axis, Button, CursorIcon, Event, Icon, Interaction, Key, Modifiers, Ui, WidgetId,
+};
 
 use super::badges::{
     draw_back_to_arranger_pill, draw_container_frame, draw_fade_overlays, draw_gain_strip,
@@ -26,7 +33,6 @@ use super::badges::{
 use super::bands::{
     LaneKind, TrackBand, TrackBands, TrackKey, TrackKindView, DEFAULT_TRACK_HEIGHT,
 };
-use super::clips::border;
 use super::frame::{bottom_line, fill, one_line, right_line};
 use super::gesture::{finite, travel};
 use super::layout::{docked_arrangement_layout, DockedArrangementLayout};
@@ -757,17 +763,27 @@ impl Ui {
         let scroll_y = state.scroll_rows().round();
         let visible_bands = bands.visible(scroll_y, layout.rows.height);
 
+        let dark = self.theme().is_dark();
         fill(self, layout.headers, palette.surface_panel);
         fill(self, layout.rows, palette.surface_canvas);
         fill(self, layout.ruler, palette.ruler_background);
-        fill(self, layout.loop_bar, palette.shell_inset);
+        fill(
+            self,
+            layout.loop_bar,
+            palette
+                .shell_inset
+                .with_alpha(if dark { 0.85 } else { 0.72 }),
+        );
         if let Some((a, b)) = view.loop_range {
             let (start, end) = (a.min(b), a.max(b));
             if start != end && !layout.loop_bar.is_empty() {
                 let x0 = (layout.rows.x + view.viewport.tick_to_px(start as f64)).round();
                 let x1 = (layout.rows.x + view.viewport.tick_to_px(end as f64)).round();
                 let (fill_color, edge_color) = if view.loop_enabled {
-                    (palette.loop_fill, palette.loop_edge)
+                    (
+                        palette.loop_edge.with_alpha(if dark { 0.28 } else { 0.24 }),
+                        palette.loop_edge,
+                    )
                 } else {
                     (palette.loop_fill_off, palette.loop_edge_off)
                 };
@@ -777,26 +793,69 @@ impl Ui {
                     layout.rows.width,
                     layout.loop_bar.height,
                 );
-                fill(
-                    self,
-                    Rect::new(x0, layout.loop_bar.y, x1 - x0, layout.loop_bar.height)
-                        .intersect(bar_clip),
-                    fill_color,
+                let brace = Rect::new(
+                    x0,
+                    layout.loop_bar.y + 1.5,
+                    (x1 - x0).max(2.0),
+                    (layout.loop_bar.height - 3.0).max(4.0),
                 );
-                for x in [x0, x1 - 1.0] {
-                    fill(
-                        self,
-                        Rect::new(x, layout.loop_bar.y, 1.0, layout.loop_bar.height)
-                            .intersect(bar_clip),
-                        edge_color,
-                    );
+                if !brace.intersect(bar_clip).is_empty() {
+                    self.push_clip(bar_clip);
+                    let br = (brace.height * 0.5).min(4.0);
+                    self.scene().push(Command::Rect {
+                        rect: brace,
+                        radius: br,
+                        color: fill_color,
+                    });
+                    if brace.width > 8.0 {
+                        self.scene().push(Command::Rect {
+                            rect: Rect::new(
+                                brace.x + br,
+                                brace.y + 0.5,
+                                (brace.width - 2.0 * br).max(0.0),
+                                1.0,
+                            ),
+                            radius: 0.0,
+                            color: palette.highlight.with_alpha(if dark { 0.16 } else { 0.55 }),
+                        });
+                    }
+                    self.scene().push(Command::Outline {
+                        rect: brace,
+                        radius: br,
+                        width: 1.0,
+                        color: edge_color.with_alpha(0.85),
+                    });
+                    for cap_x in [brace.x, (brace.right() - 2.5).max(brace.x)] {
+                        self.scene().push(Command::Rect {
+                            rect: Rect::new(cap_x, brace.y, 2.5_f32.min(brace.width), brace.height),
+                            radius: 1.25,
+                            color: edge_color,
+                        });
+                    }
+                    self.pop_clip();
                 }
             }
         }
-        fill(self, layout.corner, palette.shell_base);
-        fill(self, right_line(layout.headers), palette.border_subtle);
-        fill(self, bottom_line(layout.ruler), palette.border_subtle);
-        fill(self, bottom_line(layout.loop_bar), palette.border_strong);
+        fill(self, layout.corner, palette.ruler_background);
+        fill(
+            self,
+            right_line(layout.headers),
+            palette
+                .border_subtle
+                .with_alpha(if dark { 0.55 } else { 0.65 }),
+        );
+        fill(
+            self,
+            bottom_line(layout.ruler),
+            palette.border_subtle.with_alpha(0.45),
+        );
+        fill(
+            self,
+            bottom_line(layout.loop_bar),
+            palette
+                .border_subtle
+                .with_alpha(if dark { 0.72 } else { 0.80 }),
+        );
 
         if !layout.loop_bar.is_empty() {
             let loop_ctx = super::loops::LoopBarContext {
@@ -826,18 +885,27 @@ impl Ui {
         }
 
         if !layout.splitter.is_empty() {
-            fill(self, layout.splitter, palette.shell_base);
-            let grip_x = layout.splitter.center().x.round();
             fill(
                 self,
-                Rect::new(
-                    grip_x,
-                    layout.splitter.y + 8.0,
-                    1.0,
-                    (layout.splitter.height - 16.0).max(0.0),
-                ),
-                palette.border_strong,
+                layout.splitter,
+                palette
+                    .shell_base
+                    .with_alpha(if dark { 0.85 } else { 0.75 }),
             );
+            let grip_h = 28.0_f32.min((layout.splitter.height - 16.0).max(0.0));
+            if grip_h >= 6.0 {
+                let grip = Rect::new(
+                    (layout.splitter.center().x - 1.5).round(),
+                    (layout.splitter.center().y - grip_h * 0.5).round(),
+                    3.0,
+                    grip_h,
+                );
+                self.scene().push(Command::Rect {
+                    rect: grip,
+                    radius: RADIUS_PILL,
+                    color: palette.border_strong.with_alpha(0.55),
+                });
+            }
         }
 
         let track_map: HashMap<TrackKey, &DockedTrackView> =
@@ -1035,13 +1103,18 @@ impl Ui {
 
         if !layout.rows.is_empty() {
             self.push_clip(layout.rows);
+            draw_alternating_bars(self, layout.rows, view.viewport, view.meters, &marks);
+            let bar_line_color = palette
+                .grid_bar_line
+                .with_alpha(if dark { 0.42 } else { 0.44 });
+            let beat_line_color = palette.grid_line.with_alpha(if dark { 0.22 } else { 0.26 });
             for mark in &marks {
                 let x = (layout.rows.x + view.viewport.tick_to_px(mark.tick as f64)).round();
                 if x >= layout.rows.x && x + 1.0 <= layout.rows.right() {
                     let color = if mark.level == RulerLevel::Bar {
-                        palette.grid_bar_line
+                        bar_line_color
                     } else {
-                        palette.grid_line
+                        beat_line_color
                     };
                     fill(
                         self,
@@ -1050,6 +1123,9 @@ impl Ui {
                     );
                 }
             }
+            let row_sep = palette
+                .border_subtle
+                .with_alpha(if dark { 0.36 } else { 0.48 });
             for band_idx in visible_bands.clone() {
                 let Some(metric) = bands.metrics_at(band_idx) else {
                     continue;
@@ -1061,7 +1137,7 @@ impl Ui {
                     scroll_y,
                     layout.rows.y,
                 );
-                fill(self, bottom_line(main_rect), palette.border_subtle);
+                fill(self, bottom_line(main_rect), row_sep);
                 if let Some(track) = track_map.get(&metric.track_id) {
                     for (lane_idx, &(lane_kind, _)) in track.lanes.iter().enumerate() {
                         if let Some(l_rect) = bands.lane_rect(
@@ -1072,8 +1148,8 @@ impl Ui {
                             scroll_y,
                             layout.rows.y,
                         ) {
-                            fill(self, l_rect, palette.shell_inset.with_alpha(0.45));
-                            fill(self, bottom_line(l_rect), palette.border_subtle);
+                            fill(self, l_rect, palette.shell_inset.with_alpha(0.38));
+                            fill(self, bottom_line(l_rect), row_sep);
                             lane_rects.push((track.key, lane_kind, l_rect));
                             if let LaneKind::Take(take_id) = lane_kind {
                                 if let Some(take) =
@@ -1094,7 +1170,20 @@ impl Ui {
                                     )
                                     .intersect(l_rect);
                                     if !full_bar.is_empty() {
-                                        fill(self, full_bar, take.color.with_alpha(0.24));
+                                        let tr = 4.0_f32
+                                            .min(full_bar.height * 0.4)
+                                            .min(full_bar.width * 0.5);
+                                        self.scene().push(Command::Rect {
+                                            rect: full_bar,
+                                            radius: tr,
+                                            color: take.color.with_alpha(0.18),
+                                        });
+                                        self.scene().push(Command::Outline {
+                                            rect: full_bar,
+                                            radius: tr,
+                                            width: 1.0,
+                                            color: take.color.with_alpha(0.36),
+                                        });
                                     }
                                     for &(seg_s, seg_e) in &take.active_ranges {
                                         let sx0 = (layout.rows.x
@@ -1112,7 +1201,30 @@ impl Ui {
                                         )
                                         .intersect(l_rect);
                                         if !seg_r.is_empty() {
-                                            fill(self, seg_r, take.color.with_alpha(0.75));
+                                            let sr = 4.0_f32
+                                                .min(seg_r.height * 0.4)
+                                                .min(seg_r.width * 0.5);
+                                            self.scene().push(Command::Rect {
+                                                rect: seg_r,
+                                                radius: sr,
+                                                color: take.color.with_alpha(0.68),
+                                            });
+                                            self.scene().push(Command::Rect {
+                                                rect: Rect::new(
+                                                    seg_r.x + 1.0,
+                                                    seg_r.y,
+                                                    (seg_r.width - 2.0).max(0.0),
+                                                    2.0,
+                                                ),
+                                                radius: 1.0,
+                                                color: take.color,
+                                            });
+                                            self.scene().push(Command::Outline {
+                                                rect: seg_r,
+                                                radius: sr,
+                                                width: 1.0,
+                                                color: palette.highlight.with_alpha(0.42),
+                                            });
                                         }
                                     }
                                     drawn_take_lanes.push(DrawnTakeLaneHit {
@@ -1183,59 +1295,114 @@ impl Ui {
                     .get(&clip.track)
                     .is_some_and(|t| t.arbitration.is_overridden());
                 let effective_dim = clip.dimmed || track_overridden;
+                let dim_mul = if effective_dim { DIMMED_ALPHA } else { 1.0 };
                 let base_color = if clip.muted {
                     clip.color.mix(palette.shell_base, 0.55)
                 } else {
                     clip.color
                 };
-                let body = match clip.look {
-                    ClipLook::Normal => palette.shell_base.mix(base_color, CLIP_FILL_MIX),
-                    ClipLook::Missing => palette.missing_fill,
+                let clip_radius = self
+                    .theme()
+                    .radius(RADIUS_CONTROL)
+                    .min(clip_rect.width * 0.5)
+                    .min(clip_rect.height * 0.5);
+
+                if clip.selected && !effective_dim && clip_rect.width >= 6.0 {
+                    self.scene().push(Command::Shadow {
+                        rect: clip_rect,
+                        radius: clip_radius,
+                        blur: 7.0,
+                        spread: 1.0,
+                        offset: Point::new(0.0, 0.0),
+                        color: palette
+                            .accent_selection
+                            .with_alpha(if dark { 0.36 } else { 0.24 }),
+                    });
+                } else if clip.look == ClipLook::Normal && !effective_dim && clip_rect.width >= 6.0
+                {
+                    self.scene().push(Command::Shadow {
+                        rect: clip_rect,
+                        radius: clip_radius,
+                        blur: 3.0,
+                        spread: 0.0,
+                        offset: Point::new(0.0, 1.0),
+                        color: palette.shadow.with_alpha(if dark { 0.26 } else { 0.06 }),
+                    });
+                }
+
+                let (body_fill, header_top, header_bot) = match clip.look {
+                    ClipLook::Normal => (
+                        base_color.with_alpha(0.18 * dim_mul),
+                        base_color.with_alpha((if dark { 0.40 } else { 0.38 }) * dim_mul),
+                        base_color.with_alpha((if dark { 0.30 } else { 0.28 }) * dim_mul),
+                    ),
+                    ClipLook::Missing => (
+                        palette
+                            .missing_fill
+                            .with_alpha(palette.missing_fill.a * dim_mul),
+                        palette.missing_fill.with_alpha(0.32 * dim_mul),
+                        palette.missing_fill.with_alpha(0.22 * dim_mul),
+                    ),
                 };
-                let body = if effective_dim {
-                    body.with_alpha(body.a * DIMMED_ALPHA)
-                } else {
-                    body
-                };
-                fill(self, visible, body);
+
+                self.scene().push(Command::PushRoundedClip {
+                    rect: clip_rect,
+                    radius: clip_radius,
+                });
+
+                if clip.look == ClipLook::Normal {
+                    self.scene().push(Command::Rect {
+                        rect: visible,
+                        radius: 0.0,
+                        color: palette
+                            .surface_panel
+                            .with_alpha((if dark { 0.52 } else { 0.62 }) * dim_mul),
+                    });
+                }
+                fill(self, visible, body_fill);
+
+                if clip.container.is_none() {
+                    let header_h = CLIP_NAME_HEIGHT.min(clip_rect.height);
+                    let header_bar = Rect::new(clip_rect.x, clip_rect.y, clip_rect.width, header_h);
+                    if !header_bar.intersect(visible).is_empty() {
+                        self.scene().push(Command::Gradient {
+                            rect: header_bar,
+                            radius: 0.0,
+                            top: header_top,
+                            bottom: header_bot,
+                        });
+                        fill(
+                            self,
+                            Rect::new(visible.x, clip_rect.y + header_h - 1.0, visible.width, 1.0)
+                                .intersect(visible),
+                            base_color.with_alpha(0.24 * dim_mul),
+                        );
+                    }
+                    if clip_rect.width >= 6.0 {
+                        let strip = Rect::new(clip_rect.x, clip_rect.y, 3.0, clip_rect.height)
+                            .intersect(visible);
+                        fill(self, strip, base_color.with_alpha(0.92 * dim_mul));
+                    }
+                    if visible.width > 4.0 {
+                        fill(
+                            self,
+                            Rect::new(visible.x, clip_rect.y + 0.5, visible.width, 1.0),
+                            palette
+                                .highlight
+                                .with_alpha((if dark { 0.14 } else { 0.48 }) * dim_mul),
+                        );
+                    }
+                }
 
                 if let Some(container) = &clip.container {
                     draw_container_frame(self, clip_rect, visible, container, clip.selected);
-                } else {
-                    if clip.look == ClipLook::Normal && show_detail {
-                        let ink = base_color.mix(palette.text_primary, WAVE_MIX);
-                        let ink = if effective_dim {
-                            ink.with_alpha(ink.a * DIMMED_ALPHA)
-                        } else {
-                            ink
-                        };
-                        self.draw_docked_clip_wave(
-                            layout.rows,
-                            clip,
-                            clip_rect,
-                            view.viewport,
-                            ink,
-                        );
-                    }
-                    let edge = if clip.selected {
-                        palette.accent_selection
-                    } else if clip.look == ClipLook::Missing {
-                        palette.text_disabled
-                    } else {
-                        base_color
-                    };
-                    let edge = if effective_dim {
-                        edge.with_alpha(edge.a * DIMMED_ALPHA)
-                    } else {
-                        edge
-                    };
-                    border(
-                        self,
-                        clip_rect,
-                        layout.rows,
-                        if clip.selected { 2.0 } else { 1.0 },
-                        edge,
+                } else if clip.look == ClipLook::Normal && show_detail {
+                    let ink = base_color.mix(
+                        palette.text_primary,
+                        if dark { 0.24 } else { WAVE_MIX * 0.85 },
                     );
+                    let ink = ink.with_alpha(ink.a * dim_mul);
+                    self.draw_docked_clip_wave(layout.rows, clip, clip_rect, view.viewport, ink);
                 }
 
                 if show_detail {
@@ -1257,6 +1424,24 @@ impl Ui {
                         hovered || clip.selected,
                     );
                     draw_gain_strip(self, clip_rect, visible, clip.gain_db, false);
+                }
+
+                self.scene().push(Command::PopClip);
+
+                if clip.container.is_none() {
+                    let edge = if clip.selected {
+                        palette.accent_selection
+                    } else if clip.look == ClipLook::Missing {
+                        palette.text_disabled
+                    } else {
+                        base_color.with_alpha(if dark { 0.56 } else { 0.50 })
+                    };
+                    self.scene().push(Command::Outline {
+                        rect: clip_rect,
+                        radius: clip_radius,
+                        width: if clip.selected { 2.0 } else { 1.0 },
+                        color: edge.with_alpha(edge.a * dim_mul),
+                    });
                 }
 
                 let alias_highlighted =
@@ -1282,21 +1467,31 @@ impl Ui {
                     if let Some(container) = &clip.container {
                         title = format!("{title} ({})", container.child_count);
                     }
+                    let left_pad = if visible.x <= clip_rect.x + 1.0 {
+                        SPACE_1 + 3.0
+                    } else {
+                        SPACE_1
+                    };
                     let usable_w = visible.width.min(exposed_w);
-                    let label_w = (usable_w - 2.0 * SPACE_1 - badge_w).max(0.0);
+                    let label_w = (usable_w - left_pad - SPACE_1 - badge_w).max(0.0);
                     if label_w >= 24.0 {
                         let label_rect = Rect::new(
-                            visible.x + SPACE_1,
+                            visible.x + left_pad,
                             clip_rect.y + 1.0,
                             label_w,
                             CLIP_NAME_HEIGHT - 1.0,
                         )
                         .intersect(visible);
-                        let ink = if effective_dim {
-                            palette.text_primary.with_alpha(DIMMED_ALPHA)
-                        } else {
-                            palette.text_primary
-                        };
+                        let header_bg = composite_over(
+                            header_top,
+                            composite_over(body_fill, palette.surface_canvas),
+                        );
+                        let base_ink = best_text_on(
+                            header_bg,
+                            Color::rgb(0xFF, 0xFF, 0xFF),
+                            Color::rgb(0x11, 0x14, 0x18),
+                        );
+                        let ink = base_ink.with_alpha(dim_mul);
                         self.label(label_rect, &title, TEXT_11.medium(), ink, Align::Start);
                     }
                 }
@@ -1369,12 +1564,24 @@ impl Ui {
                         let overridden = track_map
                             .get(&metric.track_id)
                             .is_some_and(|t| t.arbitration.is_overridden());
+                        if !overridden {
+                            let outer_glow =
+                                Rect::new(x - 2.0, lane.y, 5.0, lane.height).intersect(layout.rows);
+                            fill(self, outer_glow, palette.playhead_glow.with_alpha(0.11));
+                            let inner_glow =
+                                Rect::new(x - 1.0, lane.y, 3.0, lane.height).intersect(layout.rows);
+                            fill(self, inner_glow, palette.playhead_glow);
+                        }
                         let color = if overridden {
                             palette.accent_playhead.with_alpha(0.32)
                         } else {
                             palette.accent_playhead
                         };
-                        fill(self, lane.intersect(layout.rows), color);
+                        fill(
+                            self,
+                            Rect::new(x, lane.y, 1.5, lane.height).intersect(layout.rows),
+                            color,
+                        );
                     }
                 }
             }
@@ -1545,13 +1752,7 @@ impl Ui {
         actions: &mut Vec<DockedArrangementAction>,
     ) -> Option<Rect> {
         let palette = self.theme().palette;
-        let bg = if track.selected {
-            palette.surface_active
-        } else {
-            palette.surface_panel
-        };
-        fill(self, rect, bg);
-        fill(self, bottom_line(rect), palette.border_subtle);
+        let dark = self.theme().is_dark();
 
         // Register outer header hit first so Fold / M / S / R / Back-to-Arranger sit ON TOP.
         let header_id = DOCKED_HEADER_ROOT.keyed(track.key.0);
@@ -1573,43 +1774,105 @@ impl Ui {
             });
         }
 
-        let indent = self.theme().group_indent(metric.group_depth);
-        let bar = Rect::new(
-            rect.x + indent,
-            rect.y,
-            COLOR_RAIL_WIDTH,
-            (rect.height - 1.0).max(0.0),
+        fill(self, rect, palette.surface_panel);
+        let card = Rect::new(
+            rect.x + 2.0,
+            rect.y + 2.0,
+            (rect.width - 5.0).max(0.0),
+            (rect.height - 4.0).max(0.0),
         );
-        fill(self, bar, track.color);
+        if track.selected && card.width > 4.0 && card.height > 4.0 {
+            let sel_bg = palette
+                .surface_active
+                .mix(track.color, if dark { 0.12 } else { 0.08 });
+            self.scene().push(Command::Rect {
+                rect: card,
+                radius: RADIUS_CONTROL,
+                color: sel_bg,
+            });
+            self.scene().push(Command::Outline {
+                rect: card,
+                radius: RADIUS_CONTROL,
+                width: 1.0,
+                color: track.color.with_alpha(if dark { 0.40 } else { 0.34 }),
+            });
+        } else if hdr_hit.hovered && card.width > 4.0 && card.height > 4.0 {
+            self.scene().push(Command::Rect {
+                rect: card,
+                radius: RADIUS_CONTROL,
+                color: palette
+                    .surface_hover
+                    .with_alpha(if dark { 0.72 } else { 0.80 }),
+            });
+        }
+        fill(
+            self,
+            bottom_line(rect),
+            palette
+                .border_subtle
+                .with_alpha(if dark { 0.36 } else { 0.48 }),
+        );
 
-        let body_x = rect.x + indent + COLOR_RAIL_WIDTH + SPACE_1;
-        let body_w = (rect.right() - body_x - SPACE_1).max(0.0);
+        let indent = self.theme().group_indent(metric.group_depth);
+        let pill_h = (rect.height - 10.0).max(8.0);
+        let bar = Rect::new(
+            rect.x + indent + 4.0,
+            rect.y + ((rect.height - pill_h) * 0.5).round(),
+            COLOR_RAIL_WIDTH,
+            pill_h,
+        );
+        self.scene().push(Command::Rect {
+            rect: bar,
+            radius: 2.0,
+            color: track.color,
+        });
+
+        let body_x = rect.x + indent + COLOR_RAIL_WIDTH + 9.0;
+        let body_w = (rect.right() - body_x - 10.0).max(0.0);
 
         let mut title_x = body_x;
         if track.kind.is_group() {
-            let chev_rect = Rect::new(body_x, rect.y + 4.0, 18.0, 18.0);
+            let chev_rect = Rect::new(body_x, rect.y + 5.0, 16.0, 16.0);
             let hit = self.interact_with_slop(
                 DOCKED_FOLD_ROOT.keyed(track.key.0),
                 chev_rect,
                 MIN_HIT_SLOP,
             );
-            let glyph = if track.folded { "\u{25B6}" } else { "\u{25BC}" };
-            self.label(
-                chev_rect,
-                glyph,
-                TEXT_10,
-                palette.text_secondary,
-                Align::Center,
-            );
+            let chev_color = if hit.hovered {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            if track.folded {
+                draw_icon(self.scene(), Icon::ChevronRight, chev_rect, chev_color);
+            } else {
+                let mut p = PathData::new();
+                let cx = chev_rect.center().x;
+                let cy = chev_rect.center().y;
+                p.move_to(Point::new(cx - 3.6, cy - 1.8));
+                p.line_to(Point::new(cx, cy + 2.2));
+                p.line_to(Point::new(cx + 3.6, cy - 1.8));
+                self.scene().push(Command::Path {
+                    path: Arc::new(p),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 1.5,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: chev_color,
+                    }),
+                });
+            }
             if hit.clicked {
                 actions.push(DockedArrangementAction::ToggleFoldGroup { track: track.key });
             }
-            title_x += 20.0;
+            title_x += 18.0;
         }
 
         let btn_w = 22.0;
         let toggles_w = 3.0 * btn_w + 2.0 * 2.0;
-        let name_w = (rect.right() - title_x - toggles_w - SPACE_2).max(0.0);
+        let name_w = (rect.right() - title_x - toggles_w - SPACE_2 - 4.0).max(0.0);
         let name_rect = Rect::new(title_x, rect.y + 4.0, name_w, 20.0);
         if self.double_click_released(header_id)
             && self.pointer().is_some_and(|at| name_rect.contains(at))
@@ -1624,34 +1887,53 @@ impl Ui {
             Align::Start,
         );
 
-        let tx0 = (rect.right() - toggles_w - SPACE_1).max(title_x);
-        let mute_r = Rect::new(tx0, rect.y + 4.0, btn_w, 20.0);
-        let solo_r = Rect::new(tx0 + btn_w + 2.0, rect.y + 4.0, btn_w, 20.0);
-        let arm_r = Rect::new(tx0 + 2.0 * (btn_w + 2.0), rect.y + 4.0, btn_w, 20.0);
+        let tx0 = (rect.right() - toggles_w - 6.0).max(title_x);
+        let mute_r = Rect::new(tx0, rect.y + 5.0, btn_w, 18.0);
+        let solo_r = Rect::new(tx0 + btn_w + 2.0, rect.y + 5.0, btn_w, 18.0);
+        let arm_r = Rect::new(tx0 + 2.0 * (btn_w + 2.0), rect.y + 5.0, btn_w, 18.0);
 
-        if self
-            .toggle(DOCKED_MUTE_ROOT.keyed(track.key.0), mute_r, "M", track.mute)
-            .clicked
+        if draw_header_msr_pill(
+            self,
+            DOCKED_MUTE_ROOT.keyed(track.key.0),
+            mute_r,
+            "M",
+            track.mute,
+            palette.state_warn,
+        )
+        .clicked
         {
             actions.push(DockedArrangementAction::ToggleMute { track: track.key });
         }
-        let solo_resp = self.toggle(DOCKED_SOLO_ROOT.keyed(track.key.0), solo_r, "S", track.solo);
+        let solo_resp = draw_header_msr_pill(
+            self,
+            DOCKED_SOLO_ROOT.keyed(track.key.0),
+            solo_r,
+            "S",
+            track.solo,
+            palette.accent_selection,
+        );
         if solo_resp.clicked {
             actions.push(DockedArrangementAction::ToggleSolo {
                 track: track.key,
                 modifiers: hdr_hit.modifiers,
             });
         }
-        if self
-            .toggle(DOCKED_ARM_ROOT.keyed(track.key.0), arm_r, "R", track.arm)
-            .clicked
+        if draw_header_msr_pill(
+            self,
+            DOCKED_ARM_ROOT.keyed(track.key.0),
+            arm_r,
+            "R",
+            track.arm,
+            palette.accent_record,
+        )
+        .clicked
         {
             actions.push(DockedArrangementAction::ToggleArm { track: track.key });
         }
 
         let mut back_rect_out = None;
         if rect.height >= 44.0 {
-            let sub_y = rect.y + 28.0;
+            let sub_y = rect.y + 27.0;
             let mut sub_x = body_x;
             if track.arbitration.is_overridden() {
                 let pill_w = 82.0_f32.min(body_w);
@@ -1671,24 +1953,56 @@ impl Ui {
             }
             if let Some(latency) = &track.latency {
                 if latency.is_visible() {
-                    let chip_w = 60.0_f32.min((rect.right() - sub_x - SPACE_1).max(0.0));
+                    let chip_w = 60.0_f32.min((rect.right() - sub_x - 10.0).max(0.0));
                     if chip_w >= 34.0 {
-                        let chip = Rect::new(sub_x, sub_y, chip_w, 16.0);
+                        let chip = Rect::new(sub_x, sub_y + 1.0, chip_w, 16.0);
                         draw_latency_chip(self, chip, latency);
                         sub_x += chip_w + SPACE_1;
                     }
                 }
             }
             if track.frozen {
-                let badge_w = 50.0_f32.min((rect.right() - sub_x - SPACE_1).max(0.0));
+                let badge_w = 64.0_f32.min((rect.right() - sub_x - 10.0).max(0.0));
                 if badge_w >= 36.0 {
-                    let badge = Rect::new(sub_x, sub_y, badge_w, 16.0);
-                    fill(self, badge, palette.accent_info.with_alpha(0.24));
-                    self.label(badge, "FROZEN", TEXT_10, palette.accent_info, Align::Center);
-                    if self
-                        .interact(DOCKED_FREEZE_ROOT.keyed(track.key.0), badge)
-                        .clicked
-                    {
+                    let badge = Rect::new(sub_x, sub_y + 1.0, badge_w, 16.0);
+                    let freeze_hit = self.interact(DOCKED_FREEZE_ROOT.keyed(track.key.0), badge);
+                    let bg = palette.accent_info.with_alpha(if freeze_hit.hovered {
+                        0.28
+                    } else {
+                        0.18
+                    });
+                    self.scene().push(Command::Rect {
+                        rect: badge,
+                        radius: RADIUS_PILL,
+                        color: bg,
+                    });
+                    self.scene().push(Command::Outline {
+                        rect: badge,
+                        radius: RADIUS_PILL,
+                        width: 1.0,
+                        color: palette.accent_info.with_alpha(0.50),
+                    });
+                    let icon_rect = Rect::new(badge.x + 4.0, badge.y + 3.0, 10.0, 10.0);
+                    draw_icon(
+                        self.scene(),
+                        Icon::Snowflake,
+                        icon_rect,
+                        palette.accent_info,
+                    );
+                    let text_rect = Rect::new(
+                        badge.x + 15.0,
+                        badge.y,
+                        (badge.width - 18.0).max(0.0),
+                        badge.height,
+                    );
+                    self.label(
+                        text_rect,
+                        "FROZEN",
+                        TEXT_10.medium(),
+                        palette.accent_info,
+                        Align::Start,
+                    );
+                    if freeze_hit.clicked {
                         actions
                             .push(DockedArrangementAction::ToggleFreezeTrack { track: track.key });
                     }
@@ -1696,9 +2010,9 @@ impl Ui {
                 }
             }
             if !track.take_lanes.is_empty() {
-                let flat_w = 52.0_f32.min((rect.right() - sub_x - SPACE_1).max(0.0));
+                let flat_w = 52.0_f32.min((rect.right() - sub_x - 10.0).max(0.0));
                 if flat_w >= 36.0 {
-                    let flat_r = Rect::new(sub_x, sub_y, flat_w, 16.0);
+                    let flat_r = Rect::new(sub_x, sub_y + 1.0, flat_w, 16.0);
                     if self
                         .action_button(
                             DOCKED_FLATTEN_ROOT.keyed(track.key.0),
@@ -1715,13 +2029,84 @@ impl Ui {
             }
         }
 
+        // Sleek inline horizontal Gain & Pan micro-bars on standard/tall track headers.
+        if rect.height >= 60.0 && body_w >= 96.0 {
+            let micro_y = rect.bottom() - 14.0;
+            let gap = 8.0;
+            let bar_w = ((body_w - gap) * 0.5).floor().max(24.0);
+            let gain_track = Rect::new(body_x, micro_y + 2.0, bar_w, 5.0);
+            let pan_track = Rect::new(body_x + bar_w + gap, micro_y + 2.0, bar_w, 5.0);
+
+            self.scene().push(Command::Rect {
+                rect: gain_track,
+                radius: 2.5,
+                color: palette.shell_inset,
+            });
+            let gain_unit = if track.gain.is_finite() {
+                (track.gain / 4.0).clamp(0.0, 1.0)
+            } else {
+                0.25
+            };
+            let gain_fill_w = (gain_track.width * gain_unit).round();
+            if gain_fill_w >= 1.5 {
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(gain_track.x, gain_track.y, gain_fill_w, gain_track.height),
+                    radius: 2.5,
+                    color: track.color.with_alpha(if track.mute { 0.32 } else { 0.82 }),
+                });
+            }
+            let unity_x = (gain_track.x + gain_track.width * 0.25).round();
+            fill(
+                self,
+                Rect::new(unity_x, gain_track.y - 1.0, 1.0, gain_track.height + 2.0),
+                palette.border_strong.with_alpha(0.65),
+            );
+
+            self.scene().push(Command::Rect {
+                rect: pan_track,
+                radius: 2.5,
+                color: palette.shell_inset,
+            });
+            let pan = if track.pan.is_finite() {
+                track.pan.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let pan_cx = pan_track.center().x;
+            if pan.abs() > 0.02 {
+                let half_w = pan_track.width * 0.5;
+                let span_w = (pan.abs() * half_w).max(2.0);
+                let fill_x = if pan < 0.0 { pan_cx - span_w } else { pan_cx };
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(fill_x, pan_track.y, span_w, pan_track.height),
+                    radius: 2.5,
+                    color: track.color.with_alpha(if track.mute { 0.32 } else { 0.78 }),
+                });
+            }
+            fill(
+                self,
+                Rect::new(
+                    pan_cx.round(),
+                    pan_track.y - 1.0,
+                    1.0,
+                    pan_track.height + 2.0,
+                ),
+                palette.border_strong.with_alpha(0.75),
+            );
+        }
+
         if rect.height >= 40.0 && rect.width >= 80.0 {
             let meter_slot = Rect::new(
                 rect.right() - 8.0,
                 rect.y + 28.0,
-                5.0,
-                (rect.height - 32.0).max(8.0),
+                4.5,
+                (rect.height - 34.0).max(8.0),
             );
+            self.scene().push(Command::Rect {
+                rect: meter_slot,
+                radius: 2.25,
+                color: palette.shell_inset.with_alpha(0.85),
+            });
             self.register_telemetry_slot(
                 SlotId::new(track.key.0),
                 meter_slot,
@@ -1741,14 +2126,15 @@ impl Ui {
         color: Color,
     ) {
         let inner = Rect::new(
-            clip_rect.x + 1.0,
-            clip_rect.y + CLIP_NAME_HEIGHT,
-            (clip_rect.width - 2.0).max(0.0),
-            (clip_rect.height - CLIP_NAME_HEIGHT - 1.0).max(0.0),
+            clip_rect.x + 3.0,
+            clip_rect.y + CLIP_NAME_HEIGHT + 1.0,
+            (clip_rect.width - 4.0).max(0.0),
+            (clip_rect.height - CLIP_NAME_HEIGHT - 2.0).max(0.0),
         );
         if inner.width <= 0.0 || inner.height <= 0.0 {
             return;
         }
+        let palette = self.theme().palette;
         match &clip.wave {
             WaveLook::Absent => {}
             WaveLook::Loading => {
@@ -1756,7 +2142,7 @@ impl Ui {
                 fill(
                     self,
                     Rect::new(inner.x, mid, inner.width, 1.0).intersect(rows_area),
-                    color.with_alpha(color.a * 0.5),
+                    color.with_alpha(color.a * 0.45),
                 );
             }
             WaveLook::Notes(look) => {
@@ -1766,27 +2152,42 @@ impl Ui {
                 let high = look.marks.iter().map(|m| m.key).max().unwrap_or(low);
                 let span = f32::from(high - low) + 1.0;
                 let step = inner.height / span;
-                let h = step.clamp(1.0, 4.0).floor().max(1.0);
+                let h = step.clamp(1.5, 4.5).floor().max(1.5);
                 let area = rows_area.intersect(inner);
                 for mark in &look.marks {
                     let left = (rows_area.x + viewport.tick_to_px(mark.start as f64)).round();
                     let right = (rows_area.x + viewport.tick_to_px(mark.end as f64))
                         .round()
-                        .max(left + 1.0);
+                        .max(left + 2.0);
                     if right < area.x || left > area.right() {
                         continue;
                     }
                     let top =
                         inner.y + (f32::from(high - mark.key) * step).floor() + (step - h) * 0.5;
-                    fill(
-                        self,
-                        Rect::new(left, top.round(), right - left, h).intersect(area),
-                        color,
-                    );
+                    let note_bar = Rect::new(left, top.round(), right - left, h).intersect(area);
+                    if note_bar.width > 0.0 && note_bar.height > 0.0 {
+                        self.scene().push(Command::Rect {
+                            rect: note_bar,
+                            radius: 1.5_f32.min(note_bar.height * 0.5),
+                            color,
+                        });
+                    }
                 }
             }
             WaveLook::Columns { first, values } => {
-                let (mid, half) = (inner.y + inner.height * 0.5, inner.height * 0.5);
+                let (mid, half) = (inner.y + inner.height * 0.5, inner.height * 0.48);
+                fill(
+                    self,
+                    Rect::new(inner.x, mid.round(), inner.width, 1.0).intersect(rows_area),
+                    color.with_alpha(color.a * 0.22),
+                );
+                let peak_color = color.with_alpha(color.a * 0.72);
+                let core_color = color
+                    .mix(
+                        palette.highlight,
+                        if self.theme().is_dark() { 0.16 } else { 0.0 },
+                    )
+                    .with_alpha((color.a * 0.96).min(1.0));
                 let first = i64::from(*first);
                 let from = ((inner.x - rows_area.x).ceil() as i64).max(0).max(first);
                 let to = ((inner.right() - rows_area.x).floor() as i64)
@@ -1798,12 +2199,22 @@ impl Ui {
                         let hi = min.clamp(-1.0, 1.0).max(max.clamp(-1.0, 1.0));
                         let top = (mid - hi * half).round();
                         let bot = (mid - lo * half).round().max(top + 1.0);
+                        let x = rows_area.x + col as f32;
                         fill(
                             self,
-                            Rect::new(rows_area.x + col as f32, top, 1.0, bot - top)
-                                .intersect(rows_area),
-                            color,
+                            Rect::new(x, top, 1.0, bot - top).intersect(rows_area),
+                            peak_color,
                         );
+                        let core_h = ((bot - top) * 0.55).round();
+                        if core_h >= 2.0 {
+                            let ctop = (mid - core_h * 0.5).round().max(top);
+                            let cbot = (ctop + core_h).min(bot);
+                            fill(
+                                self,
+                                Rect::new(x, ctop, 1.0, cbot - ctop).intersect(rows_area),
+                                core_color,
+                            );
+                        }
                     }
                 }
             }
@@ -1828,19 +2239,67 @@ impl Ui {
                 continue;
             }
             let (h, color) = match mark.level {
-                RulerLevel::Bar => (band.height, palette.text_disabled),
-                RulerLevel::Beat => ((band.height * 0.5).floor(), palette.border_strong),
-                RulerLevel::Tick => ((band.height / 3.0).floor(), palette.border_strong),
+                RulerLevel::Bar => (
+                    (band.height * 0.72).floor(),
+                    palette.border_strong.with_alpha(0.70),
+                ),
+                RulerLevel::Beat => (
+                    (band.height * 0.36).floor(),
+                    palette.border_subtle.with_alpha(0.85),
+                ),
+                RulerLevel::Tick => (
+                    (band.height * 0.24).floor(),
+                    palette.border_subtle.with_alpha(0.60),
+                ),
             };
             fill(self, Rect::new(x, band.bottom() - h, 1.0, h), color);
             if let Some(text) = &mark.label {
                 let lbl = Rect::new(
-                    x + 3.0,
-                    band.y + 1.0,
-                    (band.right() - x - 4.0).max(0.0),
-                    band.height,
+                    x + 4.0,
+                    band.y + 3.0,
+                    (band.right() - x - 5.0).max(0.0),
+                    band.height - 4.0,
                 );
-                self.label(lbl, text, TEXT_10, palette.text_secondary, Align::Start);
+                self.label(
+                    lbl,
+                    text,
+                    TEXT_10.mono(),
+                    palette.text_secondary,
+                    Align::Start,
+                );
+            }
+        }
+        if let Some(tick) = view.playhead {
+            let x = (layout.rows.x + view.viewport.tick_to_px(tick as f64)).round();
+            if x >= band.x - 6.0 && x <= band.right() + 6.0 {
+                fill(
+                    self,
+                    Rect::new(x - 1.0, band.y + 8.0, 3.0, (band.height - 8.0).max(0.0)),
+                    palette.playhead_glow,
+                );
+                fill(
+                    self,
+                    Rect::new(x, band.y + 8.0, 1.5, (band.height - 8.0).max(0.0)),
+                    palette.accent_playhead,
+                );
+                let cx = x + 0.75;
+                let mut cap = PathData::new();
+                cap.move_to(Point::new(cx - 5.5, band.y + 1.0));
+                cap.line_to(Point::new(cx + 5.5, band.y + 1.0));
+                cap.line_to(Point::new(cx + 5.5, band.y + 6.0));
+                cap.line_to(Point::new(cx, band.y + 11.5));
+                cap.line_to(Point::new(cx - 5.5, band.y + 6.0));
+                cap.close();
+                self.scene().push(Command::Path {
+                    path: Arc::new(cap),
+                    fill: Some(palette.accent_playhead),
+                    stroke: None,
+                });
+                fill(
+                    self,
+                    Rect::new(cx - 4.0, band.y + 1.5, 8.0, 1.0),
+                    palette.highlight.with_alpha(0.50),
+                );
             }
         }
         self.pop_clip();
@@ -2735,4 +3194,158 @@ fn build_range_selection(
     let b = to_tick.round() as i64;
     let sel = RangeSelection::new(a, b, tracks);
     (!sel.is_empty()).then_some(sel)
+}
+
+fn bar_index_at(tick: i64, meters: &[MeterEntry]) -> i64 {
+    let tick = tick.max(0);
+    let mut bar_idx: i64 = 0;
+    let mut seg_start: i64 = 0;
+    let mut seg_bar: i64 = 3840;
+    for m in meters
+        .iter()
+        .filter(|m| m.beats_per_bar > 0 && m.beat_ticks > 0)
+    {
+        let m_start = m.start.max(0);
+        if m_start > tick {
+            break;
+        }
+        if m_start > seg_start {
+            bar_idx = bar_idx.saturating_add((m_start - seg_start + seg_bar - 1) / seg_bar);
+            seg_start = m_start;
+        }
+        seg_bar = i64::from(m.beats_per_bar)
+            .saturating_mul(m.beat_ticks)
+            .max(1);
+    }
+    bar_idx.saturating_add((tick - seg_start) / seg_bar)
+}
+
+fn draw_alternating_bars(
+    ui: &mut Ui,
+    area: Rect,
+    viewport: Viewport,
+    meters: &[MeterEntry],
+    marks: &[crate::timeline::RulerMark],
+) {
+    if area.is_empty() {
+        return;
+    }
+    let palette = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let odd_bg = palette
+        .surface_canvas
+        .mix(palette.shell_inset, if dark { 0.44 } else { 0.35 });
+    let bar_ticks: Vec<i64> = marks
+        .iter()
+        .filter(|m| m.level == RulerLevel::Bar)
+        .map(|m| m.tick)
+        .collect();
+    if bar_ticks.is_empty() {
+        let left_tick = viewport.left.max(0.0).floor() as i64;
+        if bar_index_at(left_tick, meters).rem_euclid(2) == 1 {
+            fill(ui, area, odd_bg);
+        }
+        return;
+    }
+    let stride = if bar_ticks.len() >= 2 {
+        (bar_index_at(bar_ticks[1], meters) - bar_index_at(bar_ticks[0], meters)).max(1)
+    } else {
+        1
+    };
+    let first_x = (area.x + viewport.tick_to_px(bar_ticks[0] as f64))
+        .round()
+        .min(area.right());
+    if first_x > area.x {
+        let lead_group = (bar_index_at(bar_ticks[0], meters) / stride) - 1;
+        if lead_group.rem_euclid(2) == 1 {
+            fill(
+                ui,
+                Rect::new(area.x, area.y, first_x - area.x, area.height),
+                odd_bg,
+            );
+        }
+    }
+    for (i, &t0) in bar_ticks.iter().enumerate() {
+        let x0 = (area.x + viewport.tick_to_px(t0 as f64))
+            .round()
+            .max(area.x);
+        let x1 = bar_ticks.get(i + 1).map_or(area.right(), |&t1| {
+            (area.x + viewport.tick_to_px(t1 as f64))
+                .round()
+                .min(area.right())
+        });
+        if x1 > x0 && (bar_index_at(t0, meters) / stride).rem_euclid(2) == 1 {
+            fill(ui, Rect::new(x0, area.y, x1 - x0, area.height), odd_bg);
+        }
+    }
+}
+
+fn draw_header_msr_pill(
+    ui: &mut Ui,
+    id: WidgetId,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    active_color: Color,
+) -> Interaction {
+    let hit = ui.interact(id, rect);
+    let palette = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let radius = ui.theme().radius(5.0);
+    if active {
+        ui.scene().push(Command::Shadow {
+            rect,
+            radius,
+            offset: Point::new(0.0, 0.0),
+            blur: 5.0,
+            spread: 0.0,
+            color: active_color.with_alpha(if dark { 0.34 } else { 0.24 }),
+        });
+        let bg = if hit.hovered {
+            active_color.mix(palette.highlight, 0.14)
+        } else {
+            active_color
+        };
+        ui.scene().push(Command::Rect {
+            rect,
+            radius,
+            color: bg,
+        });
+        let ink = best_text_on(
+            bg,
+            Color::rgb(0xFF, 0xFF, 0xFF),
+            Color::rgb(0x11, 0x14, 0x18),
+        );
+        ui.label(rect, label, TEXT_10.medium(), ink, Align::Center);
+    } else {
+        let bg = if hit.hovered {
+            palette.surface_hover
+        } else {
+            palette
+                .surface_raised
+                .with_alpha(if dark { 0.72 } else { 0.86 })
+        };
+        ui.scene().push(Command::Rect {
+            rect,
+            radius,
+            color: bg,
+        });
+        ui.scene().push(Command::Outline {
+            rect,
+            radius,
+            width: 1.0,
+            color: if hit.hovered {
+                palette.border_strong.with_alpha(0.75)
+            } else {
+                palette.border_subtle.with_alpha(0.70)
+            },
+        });
+        let ink = if hit.hovered {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+        ui.label(rect, label, TEXT_10.medium(), ink, Align::Center);
+    }
+    hit
 }

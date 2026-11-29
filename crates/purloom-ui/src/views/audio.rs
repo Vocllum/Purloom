@@ -1,12 +1,17 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use super::touch::{finite, Pad, Stroke};
 use super::{ClipEdge, DragPhase, WaveLook, ZOOM_STEP};
+use crate::icons::draw_icon;
 use crate::layout::{inset, split_bottom, split_right, split_top, tidy};
 use crate::paint::{pixel_loader_colored, pixel_loader_size};
 use crate::theme::{
-    BASELINE_ALPHA, DIMMED_ALPHA, GHOST_BORDER_ALPHA, GHOST_FILL_ALPHA, RADIUS_CONTROL,
-    RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12, WAVE_MIX,
+    DIMMED_ALPHA, GHOST_BORDER_ALPHA, GHOST_FILL_ALPHA, RADIUS_CONTROL, RADIUS_PILL, SPACE_1,
+    SPACE_2, TEXT_10, TEXT_11, TEXT_12, WAVE_MIX,
 };
 use crate::timeline::{ruler, MeterEntry, RulerLevel, RulerMark, Viewport};
 use crate::{Align, Axis, ButtonKind, CursorIcon, Icon, Modifiers, Scroll, Ui, WidgetId};
@@ -660,6 +665,7 @@ fn fill(ui: &mut Ui, rect: Rect, color: Color) {
     }
 }
 
+#[allow(dead_code)]
 fn outline(ui: &mut Ui, rect: Rect, width: f32, color: Color) {
     let edges = [
         Rect::new(rect.x, rect.y, rect.width, width),
@@ -669,6 +675,91 @@ fn outline(ui: &mut Ui, rect: Rect, width: f32, color: Color) {
     ];
     for edge in edges {
         fill(ui, edge, color);
+    }
+}
+
+fn audio_bar_index_at(tick: i64, meters: &[MeterEntry]) -> i64 {
+    let tick = tick.max(0);
+    let mut bar_idx: i64 = 0;
+    let mut seg_start: i64 = 0;
+    let mut seg_bar: i64 = 3840;
+    for m in meters
+        .iter()
+        .filter(|m| m.beats_per_bar > 0 && m.beat_ticks > 0)
+    {
+        let m_start = m.start.max(0);
+        if m_start > tick {
+            break;
+        }
+        if m_start > seg_start {
+            bar_idx = bar_idx.saturating_add((m_start - seg_start + seg_bar - 1) / seg_bar);
+            seg_start = m_start;
+        }
+        seg_bar = i64::from(m.beats_per_bar)
+            .saturating_mul(m.beat_ticks)
+            .max(1);
+    }
+    bar_idx.saturating_add((tick - seg_start) / seg_bar)
+}
+
+fn draw_audio_alternating_bars(
+    ui: &mut Ui,
+    area: Rect,
+    origin_x: f32,
+    viewport: Viewport,
+    meters: &[MeterEntry],
+    marks: &[RulerMark],
+) {
+    if area.is_empty() {
+        return;
+    }
+    let p = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let odd_bg = p
+        .surface_canvas
+        .mix(p.shell_inset, if dark { 0.44 } else { 0.35 });
+    let bar_ticks: Vec<i64> = marks
+        .iter()
+        .filter(|m| m.level == RulerLevel::Bar)
+        .map(|m| m.tick)
+        .collect();
+    if bar_ticks.is_empty() {
+        let left_tick = viewport.left.max(0.0).floor() as i64;
+        if audio_bar_index_at(left_tick, meters).rem_euclid(2) == 1 {
+            fill(ui, area, odd_bg);
+        }
+        return;
+    }
+    let stride = if bar_ticks.len() >= 2 {
+        (audio_bar_index_at(bar_ticks[1], meters) - audio_bar_index_at(bar_ticks[0], meters)).max(1)
+    } else {
+        1
+    };
+    let first_x = (origin_x + viewport.tick_to_px(bar_ticks[0] as f64))
+        .round()
+        .clamp(area.x, area.right());
+    if first_x > area.x {
+        let lead_group = (audio_bar_index_at(bar_ticks[0], meters) / stride) - 1;
+        if lead_group.rem_euclid(2) == 1 {
+            fill(
+                ui,
+                Rect::new(area.x, area.y, first_x - area.x, area.height),
+                odd_bg,
+            );
+        }
+    }
+    for (i, &t0) in bar_ticks.iter().enumerate() {
+        let x0 = (origin_x + viewport.tick_to_px(t0 as f64))
+            .round()
+            .clamp(area.x, area.right());
+        let x1 = bar_ticks.get(i + 1).map_or(area.right(), |&t1| {
+            (origin_x + viewport.tick_to_px(t1 as f64))
+                .round()
+                .clamp(area.x, area.right())
+        });
+        if x1 > x0 && (audio_bar_index_at(t0, meters) / stride).rem_euclid(2) == 1 {
+            fill(ui, Rect::new(x0, area.y, x1 - x0, area.height), odd_bg);
+        }
     }
 }
 
@@ -779,11 +870,12 @@ impl Ui {
         actions: &mut Vec<AudioClipAction>,
     ) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         fill(self, bar, p.surface_panel);
         fill(
             self,
             Rect::new(bar.x, bar.bottom() - 1.0, bar.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.65 } else { 0.85 }),
         );
         self.push_clip(bar);
 
@@ -792,11 +884,12 @@ impl Ui {
             .warp
             .map_or(view.stretch_algorithm, |overlay| overlay.algorithm);
         let mut x = bar.x + SPACE_1;
+        let chip_r = self.theme().radius(RADIUS_CONTROL);
 
         for (idx, algo) in StretchAlgorithm::ALL.into_iter().enumerate() {
             let available = algo.is_available(has_warp_map);
             let label = algo.label();
-            let w = (self.text().layout(label, TEXT_10, None).width() + 12.0).max(34.0);
+            let w = (self.text().layout(label, TEXT_10, None).width() + 14.0).max(36.0);
             if x + w > bar.right() {
                 break;
             }
@@ -808,33 +901,35 @@ impl Ui {
                 None
             };
             let bg = if selected {
-                p.surface_active
+                p.accent_selection
+                    .with_alpha(if dark { 0.24 } else { 0.16 })
             } else if hit.is_some_and(|h| h.hovered) {
                 p.surface_hover
             } else if available {
-                p.surface_raised
+                p.surface_raised.with_alpha(if dark { 0.68 } else { 0.88 })
             } else {
-                p.shell_inset
+                p.shell_inset.with_alpha(0.60)
             };
             self.scene().push(Command::Rect {
                 rect: chip,
-                radius: RADIUS_MARK,
+                radius: chip_r,
                 color: bg,
             });
-            outline(
-                self,
-                chip,
-                1.0,
-                if selected {
-                    p.accent_selection
+            self.scene().push(Command::Outline {
+                rect: chip,
+                radius: chip_r,
+                width: 1.0,
+                color: if selected {
+                    p.accent_selection.with_alpha(0.65)
                 } else {
                     p.border_subtle
+                        .with_alpha(if available { 0.72 } else { 0.42 })
                 },
-            );
+            });
             self.label(
                 chip,
                 label,
-                TEXT_10,
+                if selected { TEXT_10.medium() } else { TEXT_10 },
                 if selected {
                     p.text_primary
                 } else if available {
@@ -855,15 +950,20 @@ impl Ui {
                 .text()
                 .layout(WARP_MAP_UNAVAILABLE_TEXT, TEXT_10, None)
                 .width()
-                + 12.0;
+                + 16.0;
             if x + bw <= bar.right() - 140.0 {
                 let badge = Rect::new(x + 2.0, bar.y + 3.0, bw, (bar.height - 6.0).max(0.0));
                 self.scene().push(Command::Rect {
                     rect: badge,
-                    radius: RADIUS_MARK,
-                    color: p.shell_inset,
+                    radius: RADIUS_PILL,
+                    color: p.shell_inset.with_alpha(0.75),
                 });
-                outline(self, badge, 1.0, p.border_subtle);
+                self.scene().push(Command::Outline {
+                    rect: badge,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: p.border_subtle.with_alpha(0.65),
+                });
                 self.label(
                     badge,
                     WARP_MAP_UNAVAILABLE_TEXT,
@@ -875,9 +975,14 @@ impl Ui {
         } else if let Some(bpm) = view.warp.and_then(|w| w.detected_bpm) {
             if bpm.is_finite() && bpm > 0.0 {
                 let text = format!("{bpm:.1} BPM");
-                let bw = self.text().layout(&text, TEXT_10.mono(), None).width() + 10.0;
+                let bw = self.text().layout(&text, TEXT_10.mono(), None).width() + 14.0;
                 if x + bw <= bar.right() - 140.0 {
                     let badge = Rect::new(x + 2.0, bar.y + 3.0, bw, (bar.height - 6.0).max(0.0));
+                    self.scene().push(Command::Rect {
+                        rect: badge,
+                        radius: RADIUS_PILL,
+                        color: p.shell_inset.with_alpha(0.65),
+                    });
                     self.label(
                         badge,
                         &text,
@@ -902,29 +1007,34 @@ impl Ui {
             let hit = self.interact(REVERSE_BTN, rev_rect);
             self.scene().push(Command::Rect {
                 rect: rev_rect,
-                radius: RADIUS_MARK,
+                radius: chip_r,
                 color: if view.reverse {
-                    p.accent_selection.with_alpha(0.22)
+                    p.accent_selection
+                        .with_alpha(if dark { 0.24 } else { 0.18 })
                 } else if hit.hovered {
                     p.surface_hover
                 } else {
-                    p.surface_raised
+                    p.surface_raised.with_alpha(if dark { 0.68 } else { 0.88 })
                 },
             });
-            outline(
-                self,
-                rev_rect,
-                1.0,
-                if view.reverse {
-                    p.accent_selection
+            self.scene().push(Command::Outline {
+                rect: rev_rect,
+                radius: chip_r,
+                width: 1.0,
+                color: if view.reverse {
+                    p.accent_selection.with_alpha(0.70)
                 } else {
-                    p.border_subtle
+                    p.border_subtle.with_alpha(0.72)
                 },
-            );
+            });
             self.label(
                 rev_rect,
                 "Rev",
-                TEXT_10,
+                if view.reverse {
+                    TEXT_10.medium()
+                } else {
+                    TEXT_10
+                },
                 if view.reverse {
                     p.text_primary
                 } else {
@@ -974,14 +1084,23 @@ impl Ui {
             let hit_mid = self.interact(PITCH_RESET, mid);
             self.scene().push(Command::Rect {
                 rect: pitch_box,
-                radius: RADIUS_MARK,
+                radius: chip_r,
                 color: if pitch_st.abs() >= 0.05 {
-                    p.accent_info.with_alpha(0.18)
+                    p.accent_info.with_alpha(if dark { 0.22 } else { 0.15 })
                 } else {
-                    p.surface_raised
+                    p.surface_raised.with_alpha(if dark { 0.68 } else { 0.88 })
                 },
             });
-            outline(self, pitch_box, 1.0, p.border_subtle);
+            self.scene().push(Command::Outline {
+                rect: pitch_box,
+                radius: chip_r,
+                width: 1.0,
+                color: if pitch_st.abs() >= 0.05 {
+                    p.accent_info.with_alpha(0.50)
+                } else {
+                    p.border_subtle.with_alpha(0.72)
+                },
+            });
             self.label(down, "-", TEXT_10, p.text_secondary, Align::Center);
             self.label(
                 mid,
@@ -1032,7 +1151,7 @@ impl Ui {
             right -= gain_w + SPACE_1;
         }
 
-        let slice_w = 78.0_f32;
+        let slice_w = 88.0_f32;
         if right - slice_w >= x {
             let slice_rect = Rect::new(
                 right - slice_w,
@@ -1040,16 +1159,41 @@ impl Ui {
                 slice_w,
                 (bar.height - 6.0).max(0.0),
             );
-            if self
-                .action_button(
-                    SLICE_MIDI_BTN,
-                    slice_rect,
-                    "Slice->MIDI",
-                    ButtonKind::Plain,
-                    true,
-                )
-                .clicked
-            {
+            let hit = self.interact(SLICE_MIDI_BTN, slice_rect);
+            self.scene().push(Command::Rect {
+                rect: slice_rect,
+                radius: chip_r,
+                color: if hit.hovered {
+                    p.surface_hover
+                } else {
+                    p.surface_raised.with_alpha(if dark { 0.68 } else { 0.88 })
+                },
+            });
+            self.scene().push(Command::Outline {
+                rect: slice_rect,
+                radius: chip_r,
+                width: 1.0,
+                color: p.border_subtle.with_alpha(0.75),
+            });
+            draw_icon(
+                self.scene(),
+                Icon::Slice,
+                Rect::new(slice_rect.x + 5.0, slice_rect.center().y - 4.5, 9.0, 9.0),
+                p.accent_modulation,
+            );
+            self.label(
+                Rect::new(
+                    slice_rect.x + 16.0,
+                    slice_rect.y,
+                    (slice_rect.width - 19.0).max(0.0),
+                    slice_rect.height,
+                ),
+                "Slice MIDI",
+                TEXT_10.medium(),
+                p.text_primary,
+                Align::Start,
+            );
+            if hit.clicked {
                 actions.push(AudioClipAction::SliceTransientsToMidi);
             }
         }
@@ -1059,6 +1203,7 @@ impl Ui {
 
     fn audio_clip_wave(&mut self, f: &Frame, view: &AudioClipView, marks: &[RulerMark]) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let base = f.view;
         let well = f.layout.wave;
         if well.width <= 0.0 || well.height <= 0.0 {
@@ -1073,10 +1218,24 @@ impl Ui {
             (x1.min(well.right()) - x0.max(well.x)).max(0.0),
             well.height,
         );
-        fill(self, inside, p.surface_raised);
+        fill(self, inside, p.surface_canvas);
+        if !inside.is_empty() {
+            draw_audio_alternating_bars(self, inside, well.x, base.viewport, base.meters, marks);
+        }
         self.audio_grid(f, marks);
 
-        let ink = base.color.mix(p.text_primary, WAVE_MIX);
+        // Subtle recessed inner top depth shadow along the waveform canvas ceiling.
+        self.scene().push(Command::Gradient {
+            rect: Rect::new(well.x, well.y, well.width, 6.0_f32.min(well.height)),
+            radius: 0.0,
+            top: p.shadow.with_alpha(if dark { 0.24 } else { 0.07 }),
+            bottom: p.shadow.with_alpha(0.0),
+        });
+
+        let ink = base.color.mix(
+            if dark { p.highlight } else { p.text_primary },
+            if dark { 0.14 } else { WAVE_MIX * 0.72 },
+        );
         let dim = ink.with_alpha(DIMMED_ALPHA);
         let gain_scale = gain_db_to_linear(view.gain_db).clamp(0.05, 4.0);
         self.draw_stereo_rms_wave(well, view.stereo_lead, dim, 1.0);
@@ -1105,19 +1264,19 @@ impl Ui {
         gain_scale: f32,
     ) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
+        let peak_ink = ink.with_alpha(ink.a * if dark { 0.52 } else { 0.58 });
         let rms_ink = ink
-            .mix(p.highlight, 0.22)
-            .with_alpha((ink.a * 1.15).min(1.0));
-        let peak_ink = ink.with_alpha(ink.a * 0.72);
+            .mix(if dark { p.highlight } else { p.text_primary }, 0.18)
+            .with_alpha((ink.a * 0.96).min(1.0));
+        let zero_line = ink
+            .mix(p.border_strong, 0.55)
+            .with_alpha(if dark { 0.34 } else { 0.38 });
         match look {
             StereoWaveLook::Absent | StereoWaveLook::Loading => {}
             StereoWaveLook::Mono { first, columns } => {
                 let mid = well.y + (well.height / 2.0).floor();
-                fill(
-                    self,
-                    Rect::new(well.x, mid, well.width, 1.0),
-                    ink.with_alpha(BASELINE_ALPHA * 0.5),
-                );
+                fill(self, Rect::new(well.x, mid, well.width, 1.0), zero_line);
                 let half = (well.height / 2.0 - SPACE_2).max(1.0);
                 self.draw_rms_channel(
                     well,
@@ -1137,15 +1296,11 @@ impl Ui {
                     fill(
                         self,
                         Rect::new(well.x, split_y, well.width, 1.0),
-                        p.border_subtle,
+                        p.border_subtle.with_alpha(if dark { 0.55 } else { 0.72 }),
                     );
                     for (lane, cols, tag) in [(top_lane, left, "L"), (bot_lane, right, "R")] {
                         let mid = lane.y + (lane.height / 2.0).floor();
-                        fill(
-                            self,
-                            Rect::new(lane.x, mid, lane.width, 1.0),
-                            ink.with_alpha(BASELINE_ALPHA * 0.45),
-                        );
+                        fill(self, Rect::new(lane.x, mid, lane.width, 1.0), zero_line);
                         let half = (lane.height / 2.0 - SPACE_1).max(1.0);
                         self.draw_rms_channel(
                             lane,
@@ -1156,22 +1311,30 @@ impl Ui {
                             (mid, half),
                             gain_scale,
                         );
+                        let tag_pill = Rect::new(lane.x + 5.0, lane.y + 4.0, 16.0, 14.0);
+                        self.scene().push(Command::Rect {
+                            rect: tag_pill,
+                            radius: 4.0,
+                            color: p.surface_panel.with_alpha(if dark { 0.72 } else { 0.84 }),
+                        });
+                        self.scene().push(Command::Outline {
+                            rect: tag_pill,
+                            radius: 4.0,
+                            width: 1.0,
+                            color: p.border_subtle.with_alpha(0.65),
+                        });
                         self.label(
-                            Rect::new(lane.x + 4.0, lane.y + 2.0, 14.0, 12.0),
+                            tag_pill,
                             tag,
-                            TEXT_10,
-                            p.text_muted,
-                            Align::Start,
+                            TEXT_10.mono(),
+                            p.text_secondary,
+                            Align::Center,
                         );
                     }
                 } else {
                     // Compact folded L/R lane for Peek-size heights < 96px.
                     let mid = well.y + (well.height / 2.0).floor();
-                    fill(
-                        self,
-                        Rect::new(well.x, mid, well.width, 1.0),
-                        ink.with_alpha(BASELINE_ALPHA * 0.5),
-                    );
+                    fill(self, Rect::new(well.x, mid, well.width, 1.0), zero_line);
                     let half = (well.height / 2.0 - SPACE_2).max(1.0);
                     let len = left.len().max(right.len());
                     let merged: Vec<Option<WaveSample>> = (0..len)
@@ -1242,24 +1405,30 @@ impl Ui {
 
     fn draw_clip_fades(&mut self, f: &Frame, view: &AudioClipView) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let well = f.layout.wave;
         let (fi, fo) = effective_fade_lengths(f.view.clip, view.fade_in, view.fade_out);
-        let curtain = p.shell_base.with_alpha(0.32);
-        let stroke = p.text_primary.with_alpha(0.85);
-        let steps = 16_usize;
+        let curtain = p.shell_inset.with_alpha(if dark { 0.50 } else { 0.36 });
+        let stroke = p.text_primary.with_alpha(if dark { 0.88 } else { 0.82 });
+        let glow = p.accent_info.with_alpha(if dark { 0.24 } else { 0.16 });
+        let steps = 20_usize;
 
         if fi > 0 {
             let x0 = f.x(f.view.clip.0);
             let x_end = f.x(f.view.clip.0.saturating_add(fi));
             if x_end > x0 + 1.0 {
                 let mut curve_pts = Vec::with_capacity(steps + 1);
+                let mut path = PathData::new();
                 for i in 0..=steps {
                     let t = i as f32 / steps as f32;
                     let gain = eval_fade_gain(t, view.fade_in.curve);
-                    curve_pts.push(Point::new(
-                        x0 + (x_end - x0) * t,
-                        well.bottom() - gain * well.height,
-                    ));
+                    let pt = Point::new(x0 + (x_end - x0) * t, well.bottom() - gain * well.height);
+                    if i == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                    curve_pts.push(pt);
                 }
                 let mut poly = Vec::with_capacity(curve_pts.len() + 2);
                 poly.push(Point::new(x0, well.y));
@@ -1269,14 +1438,29 @@ impl Ui {
                     points: poly,
                     color: curtain,
                 });
-                for seg in curve_pts.windows(2) {
-                    self.scene().push(Command::Line {
-                        from: seg[0],
-                        to: seg[1],
-                        width: 1.75,
+                let arc_path = Arc::new(path);
+                self.scene().push(Command::Path {
+                    path: Arc::clone(&arc_path),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 4.5,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: glow,
+                    }),
+                });
+                self.scene().push(Command::Path {
+                    path: arc_path,
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 2.0,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
                         color: stroke,
-                    });
-                }
+                    }),
+                });
             }
         }
 
@@ -1285,13 +1469,20 @@ impl Ui {
             let x1 = f.x(f.view.clip.1);
             if x1 > x_start + 1.0 {
                 let mut curve_pts = Vec::with_capacity(steps + 1);
+                let mut path = PathData::new();
                 for i in 0..=steps {
                     let t = i as f32 / steps as f32;
                     let gain = eval_fade_gain(1.0 - t, view.fade_out.curve);
-                    curve_pts.push(Point::new(
+                    let pt = Point::new(
                         x_start + (x1 - x_start) * t,
                         well.bottom() - gain * well.height,
-                    ));
+                    );
+                    if i == 0 {
+                        path.move_to(pt);
+                    } else {
+                        path.line_to(pt);
+                    }
+                    curve_pts.push(pt);
                 }
                 let mut poly = Vec::with_capacity(curve_pts.len() + 2);
                 poly.push(Point::new(x_start, well.y));
@@ -1301,14 +1492,29 @@ impl Ui {
                     points: poly,
                     color: curtain,
                 });
-                for seg in curve_pts.windows(2) {
-                    self.scene().push(Command::Line {
-                        from: seg[0],
-                        to: seg[1],
-                        width: 1.75,
+                let arc_path = Arc::new(path);
+                self.scene().push(Command::Path {
+                    path: Arc::clone(&arc_path),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 4.5,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: glow,
+                    }),
+                });
+                self.scene().push(Command::Path {
+                    path: arc_path,
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 2.0,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
                         color: stroke,
-                    });
-                }
+                    }),
+                });
             }
         }
 
@@ -1321,24 +1527,29 @@ impl Ui {
         );
         for handle in [h_in, h_out] {
             if f.shows(handle.x) {
-                let box_rect = Rect::new(
-                    (handle.x - FADE_HANDLE_SIZE / 2.0).round(),
-                    (handle.y - FADE_HANDLE_SIZE / 2.0).round(),
-                    FADE_HANDLE_SIZE,
-                    FADE_HANDLE_SIZE,
-                );
-                self.scene().push(Command::Rect {
-                    rect: box_rect,
-                    radius: RADIUS_MARK,
+                let r = FADE_HANDLE_SIZE * 0.5;
+                self.scene().push(Command::Circle {
+                    center: handle,
+                    radius: r + 1.5,
+                    color: p.shadow.with_alpha(if dark { 0.34 } else { 0.14 }),
+                });
+                self.scene().push(Command::Circle {
+                    center: handle,
+                    radius: r,
                     color: p.surface_raised,
                 });
-                outline(self, box_rect, 1.0, p.text_primary);
+                self.scene().push(Command::Circle {
+                    center: handle,
+                    radius: r - 1.5,
+                    color: p.accent_selection,
+                });
             }
         }
     }
 
     fn draw_clip_gain(&mut self, f: &Frame, view: &AudioClipView, (x0, x1): (f32, f32)) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let well = f.layout.wave;
         let left = x0.max(well.x);
         let right = x1.min(well.right());
@@ -1347,14 +1558,22 @@ impl Ui {
         }
         let gain_db = clamp_clip_gain_db(view.gain_db);
         let y = gain_db_to_y(well, gain_db).round();
-        let line_color = if gain_db.abs() > 0.05 {
+        let active = gain_db.abs() > 0.05;
+        let line_color = if active {
             p.accent_selection.with_alpha(0.85)
         } else {
-            p.text_muted.with_alpha(0.55)
+            p.text_muted.with_alpha(0.45)
         };
+        if active {
+            fill(
+                self,
+                Rect::new(left, y - 1.0, right - left, 3.0),
+                p.accent_selection.with_alpha(0.16),
+            );
+        }
         fill(self, Rect::new(left, y, right - left, 1.0), line_color);
 
-        let pill_w = 46.0_f32;
+        let pill_w = 50.0_f32;
         if right - left >= pill_w + 16.0 {
             let pill = Rect::new(
                 (left + (right - left) * 0.5 - pill_w * 0.5).round(),
@@ -1362,12 +1581,25 @@ impl Ui {
                 pill_w,
                 16.0,
             );
+            self.scene().push(Command::Shadow {
+                rect: pill,
+                radius: RADIUS_PILL,
+                offset: Point::new(0.0, 1.0),
+                blur: 4.0,
+                spread: 0.0,
+                color: p.shadow.with_alpha(if dark { 0.30 } else { 0.10 }),
+            });
             self.scene().push(Command::Rect {
                 rect: pill,
-                radius: RADIUS_CONTROL,
-                color: p.surface_panel.with_alpha(0.90),
+                radius: RADIUS_PILL,
+                color: p.surface_panel.with_alpha(0.92),
             });
-            outline(self, pill, 1.0, line_color);
+            self.scene().push(Command::Outline {
+                rect: pill,
+                radius: RADIUS_PILL,
+                width: 1.0,
+                color: line_color,
+            });
             self.label(
                 pill,
                 &format!("{gain_db:+.1}"),
@@ -1380,6 +1612,7 @@ impl Ui {
 
     fn draw_warp_overlay(&mut self, f: &Frame, overlay: &WarpOverlay) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let well = f.layout.wave;
         let strip = Rect::new(
             well.x,
@@ -1387,7 +1620,11 @@ impl Ui {
             well.width,
             WARP_STRIP_HEIGHT.min(well.height),
         );
-        fill(self, strip, p.surface_panel.with_alpha(0.55));
+        fill(
+            self,
+            strip,
+            p.surface_panel.with_alpha(if dark { 0.64 } else { 0.72 }),
+        );
         fill(
             self,
             Rect::new(strip.x, strip.bottom() - 1.0, strip.width, 1.0),
@@ -1407,7 +1644,7 @@ impl Ui {
                     1.0,
                     (well.height - strip.height).max(0.0),
                 ),
-                p.text_muted.with_alpha(0.28),
+                p.text_muted.with_alpha(if dark { 0.22 } else { 0.26 }),
             );
             self.scene().push(Command::Polygon {
                 points: vec![
@@ -1415,7 +1652,7 @@ impl Ui {
                     Point::new(x + 3.5, strip.y + 3.0),
                     Point::new(x, strip.y + 9.0),
                 ],
-                color: p.text_muted.with_alpha(0.55),
+                color: p.text_muted.with_alpha(0.58),
             });
         }
 
@@ -1429,31 +1666,50 @@ impl Ui {
             } else {
                 p.accent_playhead
             };
+            let stem_h = (well.height - strip.height).max(0.0);
+            // Luminous glow behind warp marker stem.
             fill(
                 self,
-                Rect::new(
-                    x,
-                    strip.bottom(),
-                    1.5,
-                    (well.height - strip.height).max(0.0),
-                ),
-                pin_color,
+                Rect::new(x - 1.5, strip.bottom(), 4.5, stem_h),
+                pin_color.with_alpha(if marker.selected { 0.28 } else { 0.18 }),
             );
+            fill(self, Rect::new(x, strip.bottom(), 1.5, stem_h), pin_color);
             let cy = strip.y + strip.height * 0.5;
+            if marker.selected {
+                self.scene().push(Command::Polygon {
+                    points: vec![
+                        Point::new(x, cy - 7.5),
+                        Point::new(x + 7.5, cy),
+                        Point::new(x, cy + 7.5),
+                        Point::new(x - 7.5, cy),
+                    ],
+                    color: pin_color.with_alpha(0.28),
+                });
+            }
             self.scene().push(Command::Polygon {
                 points: vec![
-                    Point::new(x, cy - 5.0),
-                    Point::new(x + 5.0, cy),
-                    Point::new(x, cy + 5.0),
-                    Point::new(x - 5.0, cy),
+                    Point::new(x, cy - 5.5),
+                    Point::new(x + 5.5, cy),
+                    Point::new(x, cy + 5.5),
+                    Point::new(x - 5.5, cy),
                 ],
                 color: pin_color,
+            });
+            self.scene().push(Command::Polygon {
+                points: vec![
+                    Point::new(x, cy - 2.2),
+                    Point::new(x + 2.2, cy),
+                    Point::new(x, cy + 2.2),
+                    Point::new(x - 2.2, cy),
+                ],
+                color: p.highlight.with_alpha(0.82),
             });
         }
     }
 
     fn audio_clip_notice(&mut self, f: &Frame, view: &AudioClipView) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let well = f.layout.wave;
         let text = if f.view.missing {
             MISSING_TEXT
@@ -1475,21 +1731,29 @@ impl Ui {
         };
         let width = self.text().layout(text, TEXT_12, None).width();
         let plate = Rect::new(
-            (well.center().x - width / 2.0 - 10.0).round(),
+            (well.center().x - width / 2.0 - 12.0).round(),
             (well.center().y - 12.0).round(),
-            width + 20.0,
+            width + 24.0,
             24.0,
         );
+        self.scene().push(Command::Shadow {
+            rect: plate,
+            radius: RADIUS_PILL,
+            offset: Point::new(0.0, 2.0),
+            blur: 8.0,
+            spread: 0.0,
+            color: p.shadow.with_alpha(if dark { 0.34 } else { 0.10 }),
+        });
         self.scene().push(Command::Rect {
             rect: plate,
-            radius: RADIUS_MARK,
+            radius: RADIUS_PILL,
             color: p.surface_panel.with_alpha(0.94),
         });
         self.scene().push(Command::Outline {
             rect: plate,
-            radius: RADIUS_MARK,
+            radius: RADIUS_PILL,
             width: 1.0,
-            color: p.border_strong,
+            color: p.border_subtle,
         });
         self.label(plate, text, TEXT_12, p.text_muted, Align::Center);
     }
@@ -1620,20 +1884,30 @@ impl Ui {
 
     fn audio_ruler(&mut self, f: &Frame, marks: &[RulerMark]) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let l = f.layout;
         fill(self, l.ruler, p.ruler_background);
         fill(
             self,
             Rect::new(l.ruler.x, l.ruler.bottom() - 1.0, l.ruler.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.65 } else { 0.85 }),
         );
         self.push_clip(l.ruler);
         for mark in marks {
             let x = f.x(mark.tick).round();
             let (height, color) = match mark.level {
-                RulerLevel::Bar => (l.ruler.height, p.text_disabled),
-                RulerLevel::Beat => ((l.ruler.height / 2.0).floor(), p.border_strong),
-                RulerLevel::Tick => ((l.ruler.height / 3.0).floor(), p.border_strong),
+                RulerLevel::Bar => (
+                    (l.ruler.height * 0.72).floor(),
+                    p.border_strong.with_alpha(0.72),
+                ),
+                RulerLevel::Beat => (
+                    (l.ruler.height * 0.38).floor(),
+                    p.border_subtle.with_alpha(0.85),
+                ),
+                RulerLevel::Tick => (
+                    (l.ruler.height * 0.24).floor(),
+                    p.border_subtle.with_alpha(0.60),
+                ),
             };
             fill(
                 self,
@@ -1642,9 +1916,9 @@ impl Ui {
             );
             if let Some(text) = &mark.label {
                 self.label(
-                    Rect::new(x + 3.0, l.ruler.y + 1.0, 80.0, 14.0),
+                    Rect::new(x + 4.0, l.ruler.y + 2.0, 80.0, 14.0),
                     text,
-                    TEXT_10,
+                    TEXT_10.mono(),
                     p.text_secondary,
                     Align::Start,
                 );
@@ -1655,13 +1929,16 @@ impl Ui {
 
     fn audio_grid(&mut self, f: &Frame, marks: &[RulerMark]) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let view = f.view;
         let well = f.layout.wave;
+        let bar_col = p.grid_bar_line.with_alpha(if dark { 0.40 } else { 0.42 });
+        let beat_col = p.grid_line.with_alpha(if dark { 0.20 } else { 0.24 });
         for mark in marks {
             let color = if mark.level == RulerLevel::Bar {
-                p.grid_bar_line
+                bar_col
             } else {
-                p.grid_line
+                beat_col
             };
             let x = f.x(mark.tick).round();
             fill(self, Rect::new(x, well.y, 1.0, well.height), color);
@@ -1672,13 +1949,10 @@ impl Ui {
             let right = view.viewport.px_to_tick(f64::from(well.width));
             let first = (left / step as f64).ceil() as i64;
             let last = (right / step as f64).floor() as i64;
+            let sub_col = p.grid_line.with_alpha(if dark { 0.12 } else { 0.15 });
             for index in first..=last.min(first.saturating_add(GRID_LINES)) {
                 let x = f.x(index.saturating_mul(step)).round();
-                fill(
-                    self,
-                    Rect::new(x, well.y, 1.0, well.height),
-                    p.grid_line.with_alpha(0.4),
-                );
+                fill(self, Rect::new(x, well.y, 1.0, well.height), sub_col);
             }
         }
     }
@@ -1741,7 +2015,7 @@ impl Ui {
             );
             self.scene().push(Command::Rect {
                 rect: grip,
-                radius: RADIUS_MARK,
+                radius: RADIUS_PILL,
                 color: f.view.color,
             });
             fill(
@@ -1752,7 +2026,7 @@ impl Ui {
                     1.0,
                     grip.height - 8.0,
                 ),
-                p.highlight.with_alpha(0.6),
+                p.highlight.with_alpha(0.65),
             );
         }
         self.pop_clip();
@@ -1773,7 +2047,7 @@ impl Ui {
             fill(
                 self,
                 Rect::new(x, l.ruler.y, 1.0, band.height),
-                p.play_start_mark,
+                p.play_start_mark.with_alpha(0.80),
             );
             let (scene, system) = self.parts();
             let glyph = system.layout(PLAY_START_GLYPH, TEXT_11, None);
@@ -1787,21 +2061,31 @@ impl Ui {
         if let Some(x) = head.filter(|x| f.shows(*x)) {
             fill(
                 self,
+                Rect::new(x - 2.0, l.ruler.y, 5.0, band.height),
+                p.playhead_glow.with_alpha(p.playhead_glow.a * 0.55),
+            );
+            fill(
+                self,
                 Rect::new(x - 1.0, l.ruler.y, 3.0, band.height),
                 p.playhead_glow,
             );
             fill(
                 self,
-                Rect::new(x, l.ruler.y, 1.0, band.height),
+                Rect::new(x, l.ruler.y, 1.5, band.height),
                 p.accent_playhead,
             );
-            self.scene().push(Command::Polygon {
-                points: vec![
-                    Point::new(x - 5.0, l.ruler.y),
-                    Point::new(x + 6.0, l.ruler.y),
-                    Point::new(x + 0.5, l.ruler.y + 8.0),
-                ],
-                color: p.accent_playhead,
+            let cx = x + 0.75;
+            let mut cap = PathData::new();
+            cap.move_to(Point::new(cx - 5.0, l.ruler.y + 1.0));
+            cap.line_to(Point::new(cx + 5.0, l.ruler.y + 1.0));
+            cap.line_to(Point::new(cx + 5.0, l.ruler.y + 5.5));
+            cap.line_to(Point::new(cx, l.ruler.y + 10.5));
+            cap.line_to(Point::new(cx - 5.0, l.ruler.y + 5.5));
+            cap.close();
+            self.scene().push(Command::Path {
+                path: Arc::new(cap),
+                fill: Some(p.accent_playhead),
+                stroke: None,
             });
         }
         self.pop_clip();

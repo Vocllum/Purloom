@@ -9,8 +9,8 @@ use super::touch::{finite, Pad, Stroke};
 use super::ControlPhase;
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
-    TEXT_12, TEXT_13,
+    RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3, TEXT_10,
+    TEXT_11, TEXT_12, TEXT_13,
 };
 use crate::ui::{SlotId, TelemetrySlotKind};
 use crate::{
@@ -857,13 +857,54 @@ impl Ui {
         actions: &mut Vec<SurfaceAction>,
     ) -> Option<(CellSpan, bool)> {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let grid = geometry.grid;
+        let grid_r = self.theme().radius(RADIUS_PANEL);
+
+        fill(self, grid, grid_r, palette.surface_canvas);
+        self.scene().push(Command::Outline {
+            rect: grid,
+            radius: grid_r,
+            width: 1.0,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.55 } else { 0.72 }),
+        });
 
         if view.mode == DesignerMode::Edit {
+            let cell_r = self.theme().radius(RADIUS_CONTROL);
             for r in 0..geometry.rows {
                 for c in 0..geometry.columns {
-                    let cell = inset(geometry.span_rect(CellSpan::new(c, r, 1, 1)), 2.0, 2.0);
-                    outline(self, cell, 1.0, palette.border_subtle.with_alpha(0.45));
+                    let cell = inset(geometry.span_rect(CellSpan::new(c, r, 1, 1)), 3.0, 3.0);
+                    self.scene().push(Command::Outline {
+                        rect: cell,
+                        radius: cell_r,
+                        width: 1.0,
+                        color: palette
+                            .border_subtle
+                            .with_alpha(if dark { 0.22 } else { 0.28 }),
+                    });
+                }
+            }
+            // Subtle studio dot-matrix grid at cell intersections.
+            let dot_color = palette
+                .border_strong
+                .with_alpha(if dark { 0.42 } else { 0.50 });
+            for r in 0..=geometry.rows {
+                for c in 0..=geometry.columns {
+                    let cx = grid.x + f32::from(c) * geometry.cell_size.0;
+                    let cy = grid.y + f32::from(r) * geometry.cell_size.1;
+                    if cx > grid.x + 1.0
+                        && cx < grid.right() - 1.0
+                        && cy > grid.y + 1.0
+                        && cy < grid.bottom() - 1.0
+                    {
+                        self.scene().push(Command::Circle {
+                            center: Point::new(cx, cy),
+                            radius: 1.2,
+                            color: dot_color,
+                        });
+                    }
                 }
             }
         }
@@ -1044,14 +1085,15 @@ impl Ui {
             self.draw_surface_slot(tile, slot, view, state, selected, lifted, actions);
             if view.mode == DesignerMode::Edit && view.editable {
                 let handle = geometry.resize_handle_rect(slot.span);
+                let h_r = self.theme().radius(RADIUS_MARK);
                 fill(
                     self,
-                    handle,
-                    RADIUS_MARK,
+                    inset(handle, 1.5, 1.5),
+                    h_r,
                     if selected {
                         palette.accent_selection
                     } else {
-                        palette.border_strong
+                        palette.border_strong.with_alpha(0.75)
                     },
                 );
             }
@@ -1126,29 +1168,71 @@ impl Ui {
         actions: &mut Vec<SurfaceAction>,
     ) {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
+        let card_r = self
+            .theme()
+            .radius(RADIUS_PANEL)
+            .min(tile.width * 0.5)
+            .min(tile.height * 0.5);
+        if selected && view.mode == DesignerMode::Edit {
+            self.scene().push(Command::Shadow {
+                rect: tile,
+                radius: card_r,
+                offset: Point::new(0.0, 0.0),
+                blur: 8.0,
+                spread: 0.5,
+                color: palette
+                    .accent_selection
+                    .with_alpha(if dark { 0.36 } else { 0.24 }),
+            });
+        } else if !lifted {
+            self.scene().push(Command::Shadow {
+                rect: tile,
+                radius: card_r,
+                offset: Point::new(0.0, 2.0),
+                blur: 8.0,
+                spread: 0.0,
+                color: palette.shadow.with_alpha(if dark { 0.28 } else { 0.07 }),
+            });
+        }
         let face = if lifted {
-            palette.surface_raised.with_alpha(0.5)
+            palette.surface_panel.with_alpha(0.55)
         } else {
-            palette.surface_raised
+            palette.surface_panel
         };
-        fill(self, tile, RADIUS_PANEL, face);
+        fill(self, tile, card_r, face);
+        if !lifted && tile.width > 12.0 {
+            fill(
+                self,
+                Rect::new(
+                    tile.x + card_r * 0.6,
+                    tile.y + 0.5,
+                    (tile.width - card_r * 1.2).max(0.0),
+                    1.0,
+                ),
+                0.0,
+                palette.highlight.with_alpha(if dark { 0.09 } else { 0.65 }),
+            );
+        }
         let edge = if selected && view.mode == DesignerMode::Edit {
             palette.accent_selection
         } else if slot.available {
-            palette.border_subtle
+            palette
+                .border_subtle
+                .with_alpha(if dark { 0.78 } else { 0.90 })
         } else {
             palette.accent_record
         };
-        outline(
-            self,
-            tile,
-            if selected && view.mode == DesignerMode::Edit {
+        self.scene().push(Command::Outline {
+            rect: tile,
+            radius: card_r,
+            width: if selected && view.mode == DesignerMode::Edit {
                 2.0
             } else {
                 1.0
             },
-            edge,
-        );
+            color: edge,
+        });
 
         self.push_clip(tile);
         let inner = inset(tile, SPACE_1, SPACE_1);
@@ -1380,8 +1464,14 @@ impl Ui {
                     Align::Start,
                 );
                 let pad_rect = inset(pad_area, 2.0, 2.0);
-                fill(self, pad_rect, RADIUS_CONTROL, palette.shell_inset);
-                outline(self, pad_rect, 1.0, palette.border_subtle);
+                let pad_r = self.theme().radius(RADIUS_CONTROL);
+                fill(self, pad_rect, pad_r, palette.surface_canvas);
+                self.scene().push(Command::Outline {
+                    rect: pad_rect,
+                    radius: pad_r,
+                    width: 1.0,
+                    color: palette.border_subtle,
+                });
                 let mut x_val = slot.telemetry.base.clamp(0.0, 1.0);
                 let mut y_val = slot.telemetry.y_base.clamp(0.0, 1.0);
 
@@ -1466,22 +1556,45 @@ impl Ui {
                 let px = pad_rect.x + x_val * pad_rect.width;
                 let py = pad_rect.bottom() - y_val * pad_rect.height;
                 let scene = self.scene();
+                // Subtle center crosshair guides.
+                scene.push(Command::Line {
+                    from: Point::new(pad_rect.x + 2.0, pad_rect.center().y),
+                    to: Point::new(pad_rect.right() - 2.0, pad_rect.center().y),
+                    width: 1.0,
+                    color: palette.border_subtle.with_alpha(0.35),
+                });
+                scene.push(Command::Line {
+                    from: Point::new(pad_rect.center().x, pad_rect.y + 2.0),
+                    to: Point::new(pad_rect.center().x, pad_rect.bottom() - 2.0),
+                    width: 1.0,
+                    color: palette.border_subtle.with_alpha(0.35),
+                });
                 scene.push(Command::Line {
                     from: Point::new(pad_rect.x, py),
                     to: Point::new(pad_rect.right(), py),
                     width: 1.0,
-                    color: view.accent.with_alpha(0.35),
+                    color: view.accent.with_alpha(0.32),
                 });
                 scene.push(Command::Line {
                     from: Point::new(px, pad_rect.y),
                     to: Point::new(px, pad_rect.bottom()),
                     width: 1.0,
-                    color: view.accent.with_alpha(0.35),
+                    color: view.accent.with_alpha(0.32),
+                });
+                scene.push(Command::Circle {
+                    center: Point::new(px, py),
+                    radius: 8.5,
+                    color: view.accent.with_alpha(0.24),
                 });
                 scene.push(Command::Circle {
                     center: Point::new(px, py),
                     radius: 5.0,
                     color: view.accent,
+                });
+                scene.push(Command::Circle {
+                    center: Point::new(px, py),
+                    radius: 2.0,
+                    color: palette.highlight.with_alpha(0.88),
                 });
             }
             SurfaceWidgetKind::Meter => {
@@ -1760,13 +1873,18 @@ impl Ui {
                 };
                 next_rects.push((item.param, kind, visible));
                 out_rects.push((item.param, visible));
-                fill(self, cell, RADIUS_CONTROL, palette.surface_raised);
-                outline(self, cell, 1.0, palette.border_subtle);
+                fill(self, cell, RADIUS_PILL, palette.surface_panel);
+                self.scene().push(Command::Outline {
+                    rect: cell,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: palette.border_subtle,
+                });
                 let text = format!("+ {}", item.label);
                 self.label(
                     inset(cell, SPACE_2, 0.0),
                     &text,
-                    TEXT_12,
+                    TEXT_12.medium(),
                     palette.text_primary,
                     Align::Center,
                 );

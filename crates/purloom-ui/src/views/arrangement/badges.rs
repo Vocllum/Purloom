@@ -1,17 +1,19 @@
 #![allow(dead_code)]
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::Arc;
 
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use crate::paint::dashed_rect;
 use crate::theme::{
-    best_text_on, composite_over, CLIP_NAME_HEIGHT, MIN_HIT_SLOP, RADIUS_CONTROL, RADIUS_MARK,
+    best_text_on, composite_over, CLIP_NAME_HEIGHT, MIN_HIT_SLOP, RADIUS_CONTROL, RADIUS_PANEL,
     RADIUS_PILL, SPACE_1, SPACE_2, TEXT_10, TEXT_11,
 };
 use crate::{Align, ButtonKind, Response, Ui, WidgetId};
 
-use super::clips::border;
 use super::frame::fill;
 use super::model::WaveLook;
 use super::zones::{gain_line_y, FADE_HANDLE_PX};
@@ -224,8 +226,21 @@ pub fn draw_link_decorations(
     let pool_color = badge.pool_color.unwrap_or(fallback_color);
 
     if badge.share.is_linked() {
-        let stripe = Rect::new(clip_rect.x, clip_rect.y, clip_rect.width, LINK_STRIPE_PX);
-        fill(ui, stripe.intersect(visible), pool_color);
+        let inset_x = 4.0_f32.min(clip_rect.width * 0.2);
+        let stripe = Rect::new(
+            clip_rect.x + inset_x,
+            clip_rect.y + 0.5,
+            (clip_rect.width - 2.0 * inset_x).max(0.0),
+            LINK_STRIPE_PX,
+        )
+        .intersect(visible);
+        if stripe.width > 0.0 && stripe.height > 0.0 {
+            ui.scene().push(Command::Rect {
+                rect: stripe,
+                radius: 1.0,
+                color: pool_color,
+            });
+        }
     }
 
     if badge.alias_highlighted {
@@ -250,7 +265,7 @@ pub fn draw_link_decorations(
         return 0.0;
     };
 
-    let badge_w = (text.chars().count() as f32 * 5.8 + 10.0).min((visible.width - 12.0).max(0.0));
+    let badge_w = (text.chars().count() as f32 * 5.8 + 12.0).min((visible.width - 12.0).max(0.0));
     if badge_w < 20.0 {
         return 0.0;
     }
@@ -258,7 +273,7 @@ pub fn draw_link_decorations(
         (visible.right() - badge_w - SPACE_1).round(),
         (clip_rect.y + LINK_STRIPE_PX + 1.0).round(),
         badge_w.round(),
-        (CLIP_NAME_HEIGHT - 3.0).max(11.0),
+        (CLIP_NAME_HEIGHT - 3.0).max(12.0),
     )
     .intersect(visible);
     if pill.width < 16.0 || pill.height < 10.0 {
@@ -266,8 +281,8 @@ pub fn draw_link_decorations(
     }
 
     let fill_color = match badge.share {
-        ShareView::Linked { .. } => pool_color.with_alpha(0.88),
-        ShareView::Unique => palette.surface_raised,
+        ShareView::Linked { .. } => pool_color.with_alpha(0.90),
+        ShareView::Unique => palette.surface_raised.with_alpha(0.92),
         ShareView::Independent => return 0.0,
     };
     let composited = composite_over(fill_color, palette.surface_canvas);
@@ -278,15 +293,15 @@ pub fn draw_link_decorations(
     );
     ui.scene().push(Command::Rect {
         rect: pill,
-        radius: RADIUS_MARK,
+        radius: RADIUS_PILL,
         color: fill_color,
     });
     if matches!(badge.share, ShareView::Unique) {
         ui.scene().push(Command::Outline {
             rect: pill,
-            radius: RADIUS_MARK,
+            radius: RADIUS_PILL,
             width: 1.0,
-            color: palette.border_strong,
+            color: palette.border_strong.with_alpha(0.75),
         });
     }
     ui.label(pill, &text, TEXT_10.medium(), ink, Align::Center);
@@ -304,22 +319,39 @@ pub fn draw_make_unique_banner(
         return Response::default();
     }
     let palette = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let r = ui.theme().radius(RADIUS_PANEL);
     let bar = Rect::new(
         rect.x.round(),
         rect.y.round(),
         rect.width.round(),
         rect.height.max(MIN_HIT_SLOP).round(),
     );
+    ui.scene().push(Command::Shadow {
+        rect: bar,
+        radius: r,
+        blur: if dark { 12.0 } else { 8.0 },
+        spread: 0.0,
+        offset: Point::new(0.0, 2.0),
+        color: palette.shadow.with_alpha(if dark { 0.44 } else { 0.10 }),
+    });
     ui.scene().push(Command::Rect {
         rect: bar,
-        radius: RADIUS_CONTROL,
+        radius: r,
         color: palette.surface_floating,
     });
+    if bar.width > r * 2.0 + 4.0 {
+        ui.scene().push(Command::Rect {
+            rect: Rect::new(bar.x + r, bar.y + 0.5, bar.width - r * 2.0, 1.0),
+            radius: 0.0,
+            color: palette.highlight.with_alpha(if dark { 0.12 } else { 0.72 }),
+        });
+    }
     ui.scene().push(Command::Outline {
         rect: bar,
-        radius: RADIUS_CONTROL,
+        radius: r,
         width: 1.0,
-        color: palette.alias_highlight,
+        color: palette.alias_highlight.with_alpha(0.70),
     });
 
     let btn_w = 96.0_f32.min((bar.width * 0.45).max(60.0));
@@ -358,14 +390,28 @@ pub fn draw_container_frame(
         return;
     }
     let palette = ui.theme().palette;
+    let r = ui
+        .theme()
+        .radius(RADIUS_CONTROL)
+        .min(clip_rect.width * 0.5)
+        .min(clip_rect.height * 0.5);
     let accent = if selected {
         palette.accent_selection
     } else {
         container.color
     };
 
-    // Double-stroke frame: outer stroke + inner nested stroke.
-    border(ui, clip_rect, visible, CONTAINER_OUTER_STROKE, accent);
+    // Double-stroke rounded container frame: outer stroke + inner nested stroke.
+    ui.scene().push(Command::Outline {
+        rect: clip_rect,
+        radius: r,
+        width: if selected {
+            2.0
+        } else {
+            CONTAINER_OUTER_STROKE
+        },
+        color: accent,
+    });
     let inner = Rect::new(
         clip_rect.x + CONTAINER_INNER_INSET,
         clip_rect.y + CONTAINER_INNER_INSET,
@@ -373,7 +419,12 @@ pub fn draw_container_frame(
         (clip_rect.height - 2.0 * CONTAINER_INNER_INSET).max(0.0),
     );
     if inner.width > 4.0 && inner.height > 4.0 {
-        border(ui, inner, visible, 1.0, accent.with_alpha(0.65));
+        ui.scene().push(Command::Outline {
+            rect: inner,
+            radius: (r - CONTAINER_INNER_INSET).max(2.0),
+            width: 1.0,
+            color: accent.with_alpha(0.55),
+        });
     }
 
     // Header band tinted with container color.
@@ -427,8 +478,8 @@ pub fn draw_container_frame(
             if bar.width > 0.0 && bar.height > 0.0 {
                 ui.scene().push(Command::Rect {
                     rect: bar,
-                    radius: 1.5,
-                    color: child.color.with_alpha(0.75),
+                    radius: 2.5_f32.min(bar.height * 0.5),
+                    color: child.color.with_alpha(0.78),
                 });
             }
         }
@@ -449,14 +500,16 @@ pub fn draw_fade_overlays(
         return;
     }
     let palette = ui.theme().palette;
+    let dark = ui.theme().is_dark();
     let body_top = clip_rect.y + CLIP_NAME_HEIGHT;
     let body_h = (clip_rect.bottom() - body_top).max(1.0);
     let max_fade_px = (clip_rect.width * 0.5).max(0.0);
+    let curtain = palette.shadow.with_alpha(if dark { 0.30 } else { 0.10 });
 
     let draw_curve = |ui: &mut Ui, is_in: bool, fade: FadeView| {
         let len_px = ((fade.ticks as f64) * scale).clamp(0.0, f64::from(max_fade_px)) as f32;
         if len_px >= 2.0 {
-            let mut prev: Option<Point> = None;
+            let mut curve_pts = Vec::with_capacity(FADE_CURVE_SEGMENTS + 1);
             for step in 0..=FADE_CURVE_SEGMENTS {
                 let frac = step as f32 / FADE_CURVE_SEGMENTS as f32;
                 let gain = if is_in {
@@ -470,18 +523,45 @@ pub fn draw_fade_overlays(
                     clip_rect.right() - len_px + frac * len_px
                 };
                 let y = clip_rect.bottom() - gain * body_h;
-                let pt = Point::new(x, y);
-                if let Some(from) = prev {
-                    if visible.contains(from) || visible.contains(pt) {
-                        ui.scene().push(Command::Line {
-                            from,
-                            to: pt,
-                            width: 1.5,
-                            color: palette.text_primary.with_alpha(0.75),
-                        });
-                    }
+                curve_pts.push(Point::new(x, y));
+            }
+            if curve_pts.iter().any(|pt| visible.contains(*pt)) {
+                let mut curtain_path = PathData::new();
+                if is_in {
+                    curtain_path.move_to(Point::new(clip_rect.x, body_top));
+                    curtain_path.line_to(Point::new(clip_rect.x + len_px, body_top));
+                } else {
+                    curtain_path.move_to(Point::new(clip_rect.right() - len_px, body_top));
+                    curtain_path.line_to(Point::new(clip_rect.right(), body_top));
                 }
-                prev = Some(pt);
+                for &pt in curve_pts.iter().rev() {
+                    curtain_path.line_to(pt);
+                }
+                curtain_path.close();
+                ui.scene().push(Command::Path {
+                    path: Arc::new(curtain_path),
+                    fill: Some(curtain),
+                    stroke: None,
+                });
+
+                let mut stroke_path = PathData::new();
+                if let Some(&first) = curve_pts.first() {
+                    stroke_path.move_to(first);
+                    for &pt in &curve_pts[1..] {
+                        stroke_path.line_to(pt);
+                    }
+                    ui.scene().push(Command::Path {
+                        path: Arc::new(stroke_path),
+                        fill: None,
+                        stroke: Some(StrokeStyle {
+                            width: 1.5,
+                            cap: LineCapStyle::Round,
+                            join: LineJoinStyle::Round,
+                            dash: None,
+                            color: palette.text_primary.with_alpha(0.80),
+                        }),
+                    });
+                }
             }
         }
         if show_handles {
@@ -492,21 +572,22 @@ pub fn draw_fade_overlays(
             };
             let handle = Rect::new(
                 hx.round(),
-                clip_rect.y.round(),
+                (clip_rect.y + 1.0).round(),
                 FADE_HANDLE_PX,
                 FADE_HANDLE_PX,
             )
             .intersect(visible);
             if handle.width >= 3.0 && handle.height >= 3.0 {
+                let r = (handle.width.min(handle.height) * 0.5).min(4.0);
                 ui.scene().push(Command::Rect {
                     rect: handle,
-                    radius: 1.5,
+                    radius: r,
                     color: palette.surface_raised,
                 });
                 ui.scene().push(Command::Outline {
                     rect: handle,
-                    radius: 1.5,
-                    width: 1.0,
+                    radius: r,
+                    width: 1.25,
                     color: palette.accent_selection,
                 });
             }
@@ -611,15 +692,29 @@ pub fn draw_gain_strip(ui: &mut Ui, clip_rect: Rect, visible: Rect, gain_db: f32
     if dragging && visible.width >= 56.0 {
         let pill = Rect::new(
             (visible.x + SPACE_1).round(),
-            (y - 16.0).max(visible.y + 2.0).round(),
-            52.0,
-            14.0,
+            (y - 17.0).max(visible.y + 2.0).round(),
+            54.0,
+            15.0,
         )
         .intersect(visible);
+        ui.scene().push(Command::Shadow {
+            rect: pill,
+            radius: RADIUS_PILL,
+            blur: 4.0,
+            spread: 0.0,
+            offset: Point::new(0.0, 1.0),
+            color: palette.shadow.with_alpha(0.24),
+        });
         ui.scene().push(Command::Rect {
             rect: pill,
-            radius: RADIUS_MARK,
+            radius: RADIUS_PILL,
             color: palette.surface_floating,
+        });
+        ui.scene().push(Command::Outline {
+            rect: pill,
+            radius: RADIUS_PILL,
+            width: 1.0,
+            color: palette.accent_selection.with_alpha(0.70),
         });
         let label = format!("{gain_db:+.1} dB");
         ui.label(
@@ -805,14 +900,14 @@ pub fn draw_latency_chip(ui: &mut Ui, rect: Rect, latency: &LatencyBadgeView) {
     };
     ui.scene().push(Command::Rect {
         rect,
-        radius: RADIUS_MARK,
+        radius: RADIUS_PILL,
         color: color.with_alpha(0.14),
     });
     ui.scene().push(Command::Outline {
         rect,
-        radius: RADIUS_MARK,
+        radius: RADIUS_PILL,
         width: 1.0,
-        color: color.with_alpha(0.45),
+        color: color.with_alpha(0.40),
     });
     let text = latency.label();
     ui.label(rect, &text, TEXT_10.mono(), color, Align::Center);
