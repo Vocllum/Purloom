@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use super::touch::{finite, Pad, Stroke};
 use super::DragPhase;
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
-use crate::theme::{RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12};
+use crate::theme::{RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12};
 use crate::timeline::{ruler, snap, MeterEntry, RulerLevel, SnapSettings, Viewport, MAX_TICK};
 use crate::{Align, Axis, Scroll, Ui, WidgetId};
 
@@ -33,7 +36,7 @@ const TENSION_PICK_RADIUS: f32 = 9.0;
 const TENSION_HANDLE_RADIUS: f32 = 4.0;
 const TENSION_MIN_SPAN_PX: f32 = 28.0;
 const TENSION_DRAG_PIXELS: f32 = 120.0;
-const AREA_FILL_ALPHA: f32 = 0.08;
+const AREA_FILL_ALPHA: f32 = 0.14;
 const OVERRIDE_DIM_ALPHA: f32 = 0.45;
 const MARGIN: f32 = 12.0;
 const WHEEL_ZOOM: f64 = 1.2;
@@ -509,6 +512,7 @@ fn fill(ui: &mut Ui, rect: Rect, color: Color) {
     }
 }
 
+#[allow(dead_code)]
 fn outline(ui: &mut Ui, rect: Rect, width: f32, color: Color) {
     let edges = [
         Rect::new(rect.x, rect.y, rect.width, width),
@@ -665,6 +669,7 @@ impl Ui {
     ) -> Vec<CurvedAutomationAction> {
         let rect = tidy(rect);
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let mut actions = Vec::new();
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
@@ -686,7 +691,7 @@ impl Ui {
         fill(
             self,
             Rect::new(rect.x, top_row.bottom() - 1.0, rect.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.65 } else { 0.85 }),
         );
 
         let overridden_count = view
@@ -700,15 +705,20 @@ impl Ui {
             let hit = self.interact(REARM_ALL, pill);
             self.scene().push(Command::Rect {
                 rect: pill,
-                radius: RADIUS_MARK,
+                radius: RADIUS_PILL,
                 color: if hit.hovered {
                     p.accent_automation_override.with_alpha(0.28)
                 } else {
                     p.accent_automation_override.with_alpha(0.18)
                 },
             });
-            outline(self, pill, 1.0, p.accent_automation_override);
-            self.label(pill, &text, TEXT_10, p.text_primary, Align::Center);
+            self.scene().push(Command::Outline {
+                rect: pill,
+                radius: RADIUS_PILL,
+                width: 1.0,
+                color: p.accent_automation_override.with_alpha(0.75),
+            });
+            self.label(pill, &text, TEXT_10.medium(), p.text_primary, Align::Center);
             if hit.clicked {
                 actions.push(CurvedAutomationAction::RearmAllOverrides);
             }
@@ -716,7 +726,7 @@ impl Ui {
             self.label(
                 inset(corner, SPACE_2, 0.0),
                 "Automation Lanes",
-                TEXT_11,
+                TEXT_11.medium(),
                 p.text_muted,
                 Align::Start,
             );
@@ -728,9 +738,18 @@ impl Ui {
         for mark in &marks {
             let x = (ruler_rect.x + view.viewport.tick_to_px(mark.tick as f64)).round();
             let (height, color) = match mark.level {
-                RulerLevel::Bar => (ruler_rect.height, p.text_disabled),
-                RulerLevel::Beat => ((ruler_rect.height / 2.0).floor(), p.border_strong),
-                RulerLevel::Tick => ((ruler_rect.height / 3.0).floor(), p.border_strong),
+                RulerLevel::Bar => (
+                    (ruler_rect.height * 0.72).floor(),
+                    p.border_strong.with_alpha(0.72),
+                ),
+                RulerLevel::Beat => (
+                    (ruler_rect.height * 0.38).floor(),
+                    p.border_subtle.with_alpha(0.85),
+                ),
+                RulerLevel::Tick => (
+                    (ruler_rect.height * 0.24).floor(),
+                    p.border_subtle.with_alpha(0.60),
+                ),
             };
             fill(
                 self,
@@ -739,9 +758,9 @@ impl Ui {
             );
             if let Some(text) = &mark.label {
                 self.label(
-                    Rect::new(x + 3.0, ruler_rect.y + 1.0, 80.0, 14.0),
+                    Rect::new(x + 4.0, ruler_rect.y + 2.0, 80.0, 14.0),
                     text,
-                    TEXT_10,
+                    TEXT_10.mono(),
                     p.text_secondary,
                     Align::Start,
                 );
@@ -848,46 +867,69 @@ impl Ui {
         actions: &mut Vec<CurvedAutomationAction>,
     ) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         fill(self, head, p.surface_panel);
-        fill(
-            self,
-            Rect::new(head.x, head.y, 3.0, head.height),
-            lane.color,
-        );
+        let pill_h = (head.height - 8.0).max(8.0);
+        self.scene().push(Command::Rect {
+            rect: Rect::new(head.x + 3.0, head.y + 4.0, 4.0, pill_h),
+            radius: 2.0,
+            color: lane.color,
+        });
         fill(
             self,
             Rect::new(head.right() - 1.0, head.y, 1.0, head.height),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.55 } else { 0.72 }),
         );
 
         let top_line = Rect::new(
-            head.x + 4.0,
+            head.x + 8.0,
             head.y,
-            (head.width - 6.0).max(0.0),
+            (head.width - 10.0).max(0.0),
             STACKED_LANE_HEADER_HEIGHT.min(head.height),
         );
-        let chevron = Rect::new(top_line.x, top_line.y, 24.0, top_line.height);
+        let chevron = Rect::new(top_line.x, top_line.y, 20.0, top_line.height);
         let col_hit = self.interact_with_slop(
             AUTO.child(STACK_LANE_COLLAPSE_BASE + lane.id),
             chevron,
             24.0,
         );
-        self.label(
-            chevron,
-            if lane.collapsed { ">" } else { "v" },
-            TEXT_11,
-            p.text_secondary,
-            Align::Center,
-        );
+        {
+            let c = chevron.center();
+            let mut chev = PathData::new();
+            if lane.collapsed {
+                chev.move_to(Point::new(c.x - 2.0, c.y - 3.5));
+                chev.line_to(Point::new(c.x + 2.5, c.y));
+                chev.line_to(Point::new(c.x - 2.0, c.y + 3.5));
+            } else {
+                chev.move_to(Point::new(c.x - 3.5, c.y - 2.0));
+                chev.line_to(Point::new(c.x, c.y + 2.5));
+                chev.line_to(Point::new(c.x + 3.5, c.y - 2.0));
+            }
+            self.scene().push(Command::Path {
+                path: Arc::new(chev),
+                fill: None,
+                stroke: Some(StrokeStyle {
+                    width: 1.5,
+                    cap: LineCapStyle::Round,
+                    join: LineJoinStyle::Round,
+                    dash: None,
+                    color: if col_hit.hovered {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    },
+                }),
+            });
+        }
         if col_hit.clicked {
             actions.push(CurvedAutomationAction::ToggleLaneCollapse { lane_id: lane.id });
         }
 
         let bypass_rect = Rect::new(
-            (top_line.right() - 24.0).max(chevron.right()),
-            top_line.y + 2.0,
-            22.0_f32.min((top_line.right() - chevron.right()).max(0.0)),
-            (top_line.height - 4.0).max(0.0),
+            (top_line.right() - 26.0).max(chevron.right()),
+            top_line.y + 3.0,
+            24.0_f32.min((top_line.right() - chevron.right()).max(0.0)),
+            (top_line.height - 6.0).max(0.0),
         );
         if bypass_rect.width >= 16.0 {
             let byp_hit = self.interact_with_slop(
@@ -898,21 +940,33 @@ impl Ui {
             let bypassed = lane.override_state == AutomationOverrideState::Bypassed;
             self.scene().push(Command::Rect {
                 rect: bypass_rect,
-                radius: RADIUS_MARK,
+                radius: RADIUS_PILL,
                 color: if bypassed {
-                    p.surface_active
+                    p.shell_inset
+                } else if byp_hit.hovered {
+                    p.surface_hover
                 } else {
-                    p.surface_raised
+                    lane.color.with_alpha(if dark { 0.22 } else { 0.16 })
+                },
+            });
+            self.scene().push(Command::Outline {
+                rect: bypass_rect,
+                radius: RADIUS_PILL,
+                width: 1.0,
+                color: if bypassed {
+                    p.border_subtle.with_alpha(0.65)
+                } else {
+                    lane.color.with_alpha(0.55)
                 },
             });
             self.label(
                 bypass_rect,
                 if bypassed { "Off" } else { "On" },
-                TEXT_10,
+                TEXT_10.medium(),
                 if bypassed {
                     p.text_disabled
                 } else {
-                    p.text_secondary
+                    p.text_primary
                 },
                 Align::Center,
             );
@@ -927,13 +981,19 @@ impl Ui {
             (bypass_rect.x - chevron.right() - 4.0).max(0.0),
             top_line.height,
         );
-        self.label(name_rect, lane.name, TEXT_12, p.text_primary, Align::Start);
+        self.label(
+            name_rect,
+            lane.name,
+            TEXT_12.medium(),
+            p.text_primary,
+            Align::Start,
+        );
 
         if !lane.collapsed && head.height >= STACKED_LANE_HEADER_HEIGHT + 24.0 {
             let sub = Rect::new(
-                head.x + 8.0,
+                head.x + 10.0,
                 top_line.bottom() + 2.0,
-                (head.width - 14.0).max(0.0),
+                (head.width - 16.0).max(0.0),
                 24.0,
             );
             if lane.override_state == AutomationOverrideState::Overridden {
@@ -948,13 +1008,13 @@ impl Ui {
                 if pill_rect.width >= 36.0 {
                     self.scene().push(Command::Rect {
                         rect: pill_rect,
-                        radius: RADIUS_MARK,
+                        radius: RADIUS_PILL,
                         color: p.accent_automation_override.with_alpha(0.16),
                     });
                     self.label(
                         pill_rect,
                         "Overridden",
-                        TEXT_10,
+                        TEXT_10.medium(),
                         p.accent_automation_override,
                         Align::Center,
                     );
@@ -964,20 +1024,26 @@ impl Ui {
                     rearm_rect,
                     24.0,
                 );
+                let rearm_r = self.theme().radius(RADIUS_CONTROL);
                 self.scene().push(Command::Rect {
                     rect: rearm_rect,
-                    radius: RADIUS_CONTROL,
+                    radius: rearm_r,
                     color: if hit.hovered {
                         p.accent_automation_override.with_alpha(0.28)
                     } else {
                         p.accent_automation_override.with_alpha(0.18)
                     },
                 });
-                outline(self, rearm_rect, 1.0, p.accent_automation_override);
+                self.scene().push(Command::Outline {
+                    rect: rearm_rect,
+                    radius: rearm_r,
+                    width: 1.0,
+                    color: p.accent_automation_override.with_alpha(0.75),
+                });
                 self.label(
                     rearm_rect,
                     REARM_LABEL,
-                    TEXT_10,
+                    TEXT_10.medium(),
                     p.text_primary,
                     Align::Center,
                 );
@@ -985,7 +1051,13 @@ impl Ui {
                     actions.push(CurvedAutomationAction::RearmOverride { lane_id: lane.id });
                 }
             } else {
-                self.label(sub, lane.base_text, TEXT_10, p.text_muted, Align::Start);
+                self.label(
+                    sub,
+                    lane.base_text,
+                    TEXT_10.mono(),
+                    p.text_muted,
+                    Align::Start,
+                );
             }
         }
     }
@@ -1000,23 +1072,29 @@ impl Ui {
         actions: &mut Vec<CurvedAutomationAction>,
     ) {
         let p = self.theme().palette;
-        fill(self, canvas, p.surface_raised);
+        let dark = self.theme().is_dark();
+        fill(self, canvas, p.surface_canvas);
+        self.push_clip(canvas);
+        draw_auto_alternating_bars(self, canvas, view.viewport, view.meters, marks);
         let inner = inset(canvas, 0.0, MARGIN);
+        let h_line = p.grid_line.with_alpha(if dark { 0.16 } else { 0.22 });
+        let h_mid = p.grid_bar_line.with_alpha(if dark { 0.24 } else { 0.28 });
         for step in 0..=4 {
             let y = inner.y + inner.height * step as f32 / 4.0;
             fill(
                 self,
                 Rect::new(canvas.x, y.round(), canvas.width, 1.0),
-                p.grid_line,
+                if step == 2 { h_mid } else { h_line },
             );
         }
-        self.push_clip(canvas);
+        let bar_col = p.grid_bar_line.with_alpha(if dark { 0.40 } else { 0.42 });
+        let beat_col = p.grid_line.with_alpha(if dark { 0.20 } else { 0.24 });
         for mark in marks {
             let x = (canvas.x + view.viewport.tick_to_px(mark.tick as f64)).round();
             let color = if mark.level == RulerLevel::Bar {
-                p.grid_bar_line
+                bar_col
             } else {
-                p.grid_line
+                beat_col
             };
             fill(self, Rect::new(x, canvas.y, 1.0, canvas.height), color);
         }
@@ -1038,13 +1116,20 @@ impl Ui {
         let mut tensions = Vec::new();
         if lane.points.is_empty() {
             let y = canvas_y(canvas, lane.base_unit).round();
-            for step in 0..((canvas.width / 10.0) as usize) {
-                fill(
-                    self,
-                    Rect::new(canvas.x + step as f32 * 10.0, y, 5.0, 1.0),
-                    stroke_color,
-                );
-            }
+            let mut dash_path = PathData::new();
+            dash_path.move_to(Point::new(canvas.x, y));
+            dash_path.line_to(Point::new(canvas.right(), y));
+            self.scene().push(Command::Path {
+                path: Arc::new(dash_path),
+                fill: None,
+                stroke: Some(StrokeStyle {
+                    width: 1.5,
+                    cap: LineCapStyle::Round,
+                    join: LineJoinStyle::Round,
+                    dash: Some(Arc::from([5.0, 5.0])),
+                    color: stroke_color.with_alpha(stroke_color.a * 0.72),
+                }),
+            });
         } else {
             let hover_pt = self.pointer().and_then(finite);
             self.draw_curved_points(
@@ -1063,7 +1148,17 @@ impl Ui {
             let x = (canvas.x + view.viewport.tick_to_px(tick as f64)).round();
             fill(
                 self,
-                Rect::new(x, canvas.y, 2.0, canvas.height),
+                Rect::new(x - 2.0, canvas.y, 5.0, canvas.height),
+                p.playhead_glow.with_alpha(p.playhead_glow.a * 0.55),
+            );
+            fill(
+                self,
+                Rect::new(x - 1.0, canvas.y, 3.0, canvas.height),
+                p.playhead_glow,
+            );
+            fill(
+                self,
+                Rect::new(x, canvas.y, 1.5, canvas.height),
                 p.accent_playhead,
             );
         }
@@ -1369,8 +1464,18 @@ impl Ui {
 
         if let Some(AutoDrag::Marquee { from, current }) = lane_state.drag {
             let area = marquee_rect(from, current);
-            fill(self, area, p.marquee_fill);
-            outline(self, area, 1.0, p.marquee_border);
+            let m_r = self.theme().radius(4.0);
+            self.scene().push(Command::Rect {
+                rect: area,
+                radius: m_r,
+                color: p.marquee_fill,
+            });
+            self.scene().push(Command::Outline {
+                rect: area,
+                radius: m_r,
+                width: 1.0,
+                color: p.marquee_border,
+            });
         }
 
         lane_state.shown = shown;
@@ -1391,54 +1496,40 @@ impl Ui {
         tensions: &mut Vec<ShownTension>,
     ) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let x_of = |tick: i64| canvas.x + viewport.tick_to_px(tick as f64);
         let y_of = |unit: f32| canvas_y(canvas, unit);
         let bottom = canvas.bottom();
-        let area_color = color.with_alpha(color.a * AREA_FILL_ALPHA);
 
         let first = &points[0];
         let first_pt = Point::new(x_of(first.tick), y_of(first.unit));
         let lead_start = Point::new(canvas.x, first_pt.y);
-        if first_pt.x > canvas.x {
-            self.scene().push(Command::Polygon {
-                points: vec![
-                    lead_start,
-                    first_pt,
-                    Point::new(first_pt.x, bottom),
-                    Point::new(canvas.x, bottom),
-                ],
-                color: area_color,
-            });
-        }
-        self.scene().push(Command::Line {
-            from: lead_start,
-            to: first_pt,
-            width: 2.0,
-            color,
-        });
 
+        // Build one seamless anti-aliased stroke PathData and one closed wash PathData under the curve.
+        let mut stroke_path = PathData::new();
+        let mut fill_path = PathData::new();
+
+        if first_pt.x > canvas.x {
+            stroke_path.move_to(lead_start);
+            stroke_path.line_to(first_pt);
+            fill_path.move_to(Point::new(canvas.x, bottom));
+            fill_path.line_to(lead_start);
+            fill_path.line_to(first_pt);
+        } else {
+            stroke_path.move_to(first_pt);
+            fill_path.move_to(Point::new(first_pt.x, bottom));
+            fill_path.line_to(first_pt);
+        }
+
+        let mut handle_draws: Vec<(Point, bool, bool)> = Vec::new();
         for pair in points.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             let from = Point::new(x_of(a.tick), y_of(a.unit));
             let to = Point::new(x_of(b.tick), y_of(b.unit));
             let poly_pts = sample_segment_points(from, to, a.curve);
-            if poly_pts.len() >= 2 {
-                let mut fill_poly = Vec::with_capacity(poly_pts.len() + 2);
-                fill_poly.extend_from_slice(&poly_pts);
-                fill_poly.push(Point::new(to.x, bottom));
-                fill_poly.push(Point::new(from.x, bottom));
-                self.scene().push(Command::Polygon {
-                    points: fill_poly,
-                    color: area_color,
-                });
-            }
-            for seg in poly_pts.windows(2) {
-                self.scene().push(Command::Line {
-                    from: seg[0],
-                    to: seg[1],
-                    width: 2.0,
-                    color,
-                });
+            for &pt in poly_pts.iter().skip(1) {
+                stroke_path.line_to(pt);
+                fill_path.line_to(pt);
             }
             if interactive_handles
                 && !matches!(a.curve, SegmentCurve::Hold)
@@ -1449,17 +1540,7 @@ impl Ui {
                     f64::from(pt.x - handle.x).hypot(f64::from(pt.y - handle.y))
                         <= f64::from(TENSION_PICK_RADIUS * 1.5)
                 });
-                if near || a.curve.is_curved() {
-                    let handle_color = if near {
-                        p.accent_selection
-                    } else {
-                        color.mix(p.text_primary, 0.35)
-                    };
-                    self.scene().push(Command::Polygon {
-                        points: diamond(handle, TENSION_HANDLE_RADIUS),
-                        color: handle_color,
-                    });
-                }
+                handle_draws.push((handle, near, a.curve.is_curved()));
                 tensions.push(ShownTension {
                     point_id: a.id,
                     origin_tick: a.tick,
@@ -1475,52 +1556,172 @@ impl Ui {
             let last_pt = Point::new(x_of(last.tick), y_of(last.unit));
             let tail_end = Point::new(canvas.right(), last_pt.y);
             if tail_end.x > last_pt.x {
+                stroke_path.line_to(tail_end);
+                fill_path.line_to(tail_end);
+                fill_path.line_to(Point::new(tail_end.x, bottom));
+            } else {
+                fill_path.line_to(Point::new(last_pt.x, bottom));
+            }
+        }
+        fill_path.close();
+
+        // Translucent layered gradient-style wash beneath the automation curve.
+        let fill_arc = Arc::new(fill_path);
+        self.scene().push(Command::Path {
+            path: fill_arc,
+            fill: Some(color.with_alpha(
+                color.a
+                    * if dark {
+                        AREA_FILL_ALPHA * 1.15
+                    } else {
+                        AREA_FILL_ALPHA
+                    },
+            )),
+            stroke: None,
+        });
+
+        // Soft outer glow + crisp 2px anti-aliased Bezier curve line.
+        let stroke_arc = Arc::new(stroke_path);
+        self.scene().push(Command::Path {
+            path: Arc::clone(&stroke_arc),
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 5.0,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color: color.with_alpha(color.a * if dark { 0.22 } else { 0.16 }),
+            }),
+        });
+        self.scene().push(Command::Path {
+            path: stroke_arc,
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 2.0,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color,
+            }),
+        });
+
+        // Subtle diamond midpoint bend handles (glowing when hovered or curved).
+        for (handle, near, curved) in handle_draws {
+            if near {
                 self.scene().push(Command::Polygon {
-                    points: vec![
-                        last_pt,
-                        tail_end,
-                        Point::new(tail_end.x, bottom),
-                        Point::new(last_pt.x, bottom),
-                    ],
-                    color: area_color,
+                    points: diamond(handle, TENSION_HANDLE_RADIUS + 2.5),
+                    color: p.accent_selection.with_alpha(0.26),
                 });
             }
-            self.scene().push(Command::Line {
-                from: last_pt,
-                to: tail_end,
-                width: 2.0,
-                color,
+            let handle_color = if near {
+                p.accent_selection
+            } else if curved {
+                color.mix(p.text_primary, 0.28).with_alpha(0.86)
+            } else {
+                color.with_alpha(if dark { 0.42 } else { 0.36 })
+            };
+            let radius = if near {
+                TENSION_HANDLE_RADIUS + 0.5
+            } else if curved {
+                TENSION_HANDLE_RADIUS
+            } else {
+                TENSION_HANDLE_RADIUS - 0.8
+            };
+            self.scene().push(Command::Polygon {
+                points: diamond(handle, radius),
+                color: handle_color,
             });
+            if near || curved {
+                self.scene().push(Command::Polygon {
+                    points: diamond(handle, (radius - 1.8).max(1.0)),
+                    color: p.surface_canvas,
+                });
+            }
         }
 
+        // Luminous circular control nodes: hollow ring idle, glowing filled center on hover/select.
         for (index, point) in points.iter().enumerate() {
             let center = Point::new(x_of(point.tick), y_of(point.unit));
-            let radius = if point.selected {
-                POINT_RADIUS + 1.5
+            let hovered = pointer.is_some_and(|pt| {
+                f64::from(pt.x - center.x).hypot(f64::from(pt.y - center.y))
+                    <= f64::from(PICK_RADIUS)
+            });
+            let active = point.selected || hovered;
+            let ring_color = if point.selected {
+                p.accent_selection
             } else {
-                POINT_RADIUS
+                color
             };
+            let outer_r = if point.selected {
+                POINT_RADIUS + 1.0
+            } else if hovered {
+                POINT_RADIUS + 0.5
+            } else {
+                POINT_RADIUS - 0.5
+            };
+            if active {
+                self.scene().push(Command::Circle {
+                    center,
+                    radius: outer_r + 4.0,
+                    color: ring_color.with_alpha(if dark { 0.30 } else { 0.22 }),
+                });
+            }
             self.scene().push(Command::Circle {
                 center,
-                radius: radius + 1.5,
-                color: if point.selected {
-                    p.accent_selection
+                radius: outer_r,
+                color: ring_color,
+            });
+            self.scene().push(Command::Circle {
+                center,
+                radius: (outer_r - 1.8).max(1.5),
+                color: if active {
+                    p.surface_panel
                 } else {
-                    p.text_primary
+                    p.surface_canvas
                 },
             });
-            self.scene().push(Command::Circle {
-                center,
-                radius,
-                color: p.surface_raised,
-            });
-            if point.selected && !point.text.is_empty() {
+            if active {
+                self.scene().push(Command::Circle {
+                    center,
+                    radius: (outer_r - 3.0).max(1.5),
+                    color: ring_color,
+                });
+            }
+            if active && !point.text.is_empty() {
+                let text_w = self
+                    .text()
+                    .layout(&point.text, TEXT_10.mono(), None)
+                    .width();
+                let pill_w = (text_w + 12.0).max(34.0);
+                let pill_x =
+                    (center.x + 8.0).min((canvas.right() - pill_w - 4.0).max(canvas.x + 4.0));
+                let pill_y = (center.y - 22.0).max(canvas.y + 3.0);
+                let pill = Rect::new(pill_x.round(), pill_y.round(), pill_w, 16.0);
+                self.scene().push(Command::Shadow {
+                    rect: pill,
+                    radius: RADIUS_PILL,
+                    offset: Point::new(0.0, 1.0),
+                    blur: 4.0,
+                    spread: 0.0,
+                    color: p.shadow.with_alpha(if dark { 0.34 } else { 0.12 }),
+                });
+                self.scene().push(Command::Rect {
+                    rect: pill,
+                    radius: RADIUS_PILL,
+                    color: p.surface_panel.with_alpha(0.95),
+                });
+                self.scene().push(Command::Outline {
+                    rect: pill,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: ring_color.with_alpha(0.65),
+                });
                 self.label(
-                    Rect::new(center.x + 8.0, center.y - 20.0, 140.0, 14.0),
+                    pill,
                     &point.text,
-                    TEXT_11.mono(),
+                    TEXT_10.mono(),
                     p.text_primary,
-                    Align::Start,
+                    Align::Center,
                 );
             }
             shown.push(ShownPoint {
@@ -1530,6 +1731,90 @@ impl Ui {
                 tick: point.tick,
                 unit: point.unit,
             });
+        }
+    }
+}
+
+fn auto_bar_index_at(tick: i64, meters: &[MeterEntry]) -> i64 {
+    let tick = tick.max(0);
+    let mut bar_idx: i64 = 0;
+    let mut seg_start: i64 = 0;
+    let mut seg_bar: i64 = 3840;
+    for m in meters
+        .iter()
+        .filter(|m| m.beats_per_bar > 0 && m.beat_ticks > 0)
+    {
+        let m_start = m.start.max(0);
+        if m_start > tick {
+            break;
+        }
+        if m_start > seg_start {
+            bar_idx = bar_idx.saturating_add((m_start - seg_start + seg_bar - 1) / seg_bar);
+            seg_start = m_start;
+        }
+        seg_bar = i64::from(m.beats_per_bar)
+            .saturating_mul(m.beat_ticks)
+            .max(1);
+    }
+    bar_idx.saturating_add((tick - seg_start) / seg_bar)
+}
+
+fn draw_auto_alternating_bars(
+    ui: &mut Ui,
+    area: Rect,
+    viewport: Viewport,
+    meters: &[MeterEntry],
+    marks: &[crate::timeline::RulerMark],
+) {
+    if area.is_empty() {
+        return;
+    }
+    let p = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let odd_bg = p
+        .surface_canvas
+        .mix(p.shell_inset, if dark { 0.44 } else { 0.35 });
+    let bar_ticks: Vec<i64> = marks
+        .iter()
+        .filter(|m| m.level == RulerLevel::Bar)
+        .map(|m| m.tick)
+        .collect();
+    if bar_ticks.is_empty() {
+        let left_tick = viewport.left.max(0.0).floor() as i64;
+        if auto_bar_index_at(left_tick, meters).rem_euclid(2) == 1 {
+            fill(ui, area, odd_bg);
+        }
+        return;
+    }
+    let stride = if bar_ticks.len() >= 2 {
+        (auto_bar_index_at(bar_ticks[1], meters) - auto_bar_index_at(bar_ticks[0], meters)).max(1)
+    } else {
+        1
+    };
+    let first_x = (area.x + viewport.tick_to_px(bar_ticks[0] as f64))
+        .round()
+        .min(area.right());
+    if first_x > area.x {
+        let lead_group = (auto_bar_index_at(bar_ticks[0], meters) / stride) - 1;
+        if lead_group.rem_euclid(2) == 1 {
+            fill(
+                ui,
+                Rect::new(area.x, area.y, first_x - area.x, area.height),
+                odd_bg,
+            );
+        }
+    }
+    for (i, &t0) in bar_ticks.iter().enumerate() {
+        let x0 = (area.x + viewport.tick_to_px(t0 as f64))
+            .round()
+            .max(area.x);
+        let x1 = bar_ticks.get(i + 1).map_or(area.right(), |&t1| {
+            (area.x + viewport.tick_to_px(t1 as f64))
+                .round()
+                .min(area.right())
+        });
+        if x1 > x0 && (auto_bar_index_at(t0, meters) / stride).rem_euclid(2) == 1 {
+            fill(ui, Rect::new(x0, area.y, x1 - x0, area.height), odd_bg);
         }
     }
 }

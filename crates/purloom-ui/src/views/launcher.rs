@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 
+use crate::icons::draw_icon;
 use crate::layout::{inset, split_right, tidy};
 use crate::paint::dashed_rect;
 use crate::theme::{
-    best_text_on, ClipAlphas, CLIP_INSET, LAUNCHER_SCENE_WIDTH, MIN_HIT_SLOP, RADIUS_CONTROL,
-    RADIUS_MARK, TEXT_10,
+    best_text_on, composite_over, ClipAlphas, CLIP_INSET, LAUNCHER_SCENE_WIDTH, MIN_HIT_SLOP,
+    RADIUS_CONTROL, RADIUS_PILL, TEXT_10,
 };
-use crate::{Align, Axis, Button, Event, Key, Scroll, Ui, WidgetId, SCROLL_LINE_PIXELS};
+use crate::{Align, Axis, Button, Event, Icon, Key, Scroll, Ui, WidgetId, SCROLL_LINE_PIXELS};
 
 use super::arrangement::{
     draw_global_restore_cue, draw_quantize_ring, ClipLinkBadge, ShareView, TrackBands, TrackKey,
@@ -697,6 +698,7 @@ impl Ui {
         }
 
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let stop_w = DOCKED_STOP_WIDTH.min(rows_area.width);
         let (stop_header, scenes_header) = split_right(header_area, stop_w);
         let (stop_rows, scenes_rows) = split_right(rows_area, stop_w);
@@ -709,12 +711,16 @@ impl Ui {
         self.scene().push(Command::Rect {
             rect: rows_area,
             radius: 0.0,
-            color: palette.shell_inset,
+            color: palette
+                .surface_canvas
+                .mix(palette.shell_inset, if dark { 0.48 } else { 0.42 }),
         });
         self.scene().push(Command::Rect {
             rect: stop_rows,
             radius: 0.0,
-            color: palette.surface_panel,
+            color: palette
+                .surface_panel
+                .with_alpha(if dark { 0.84 } else { 0.90 }),
         });
         self.scene().push(Command::Rect {
             rect: Rect::new(
@@ -724,7 +730,9 @@ impl Ui {
                 1.0,
             ),
             radius: 0.0,
-            color: palette.border_strong,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.65 } else { 0.85 }),
         });
 
         let overridden_count = view
@@ -827,27 +835,43 @@ impl Ui {
             } else {
                 let btn_rect = inset(stop_header, 4.0, 6.0);
                 let hit = self.interact(DOCKED_STOP_ALL, expand_min_hit(btn_rect));
+                let radius = self.theme().radius(RADIUS_CONTROL);
                 let bg = if hit.hovered {
                     palette.surface_hover
                 } else {
-                    palette.surface_panel
+                    palette
+                        .surface_raised
+                        .with_alpha(if dark { 0.78 } else { 0.90 })
                 };
                 self.scene().push(Command::Rect {
                     rect: btn_rect,
-                    radius: RADIUS_CONTROL,
+                    radius,
                     color: bg,
                 });
-                let sq = Rect::new(
-                    btn_rect.center().x - 4.0,
-                    btn_rect.center().y - 4.0,
-                    8.0,
-                    8.0,
-                );
-                self.scene().push(Command::Rect {
-                    rect: sq,
-                    radius: 1.0,
-                    color: palette.text_secondary,
+                self.scene().push(Command::Outline {
+                    rect: btn_rect,
+                    radius,
+                    width: 1.0,
+                    color: palette
+                        .border_subtle
+                        .with_alpha(if hit.hovered { 0.90 } else { 0.65 }),
                 });
+                let icon_rect = Rect::new(
+                    btn_rect.center().x - 5.0,
+                    btn_rect.center().y - 5.0,
+                    10.0,
+                    10.0,
+                );
+                draw_icon(
+                    self.scene(),
+                    Icon::Stop,
+                    icon_rect,
+                    if hit.hovered {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
+                );
                 if hit.clicked {
                     output.actions.push(DockedLauncherAction::StopAll);
                 }
@@ -878,6 +902,9 @@ impl Ui {
 
         if scenes_rows.width > 0.0 && scenes_rows.height > 0.0 {
             self.push_clip(scenes_rows);
+            let row_sep = palette
+                .border_subtle
+                .with_alpha(if dark { 0.36 } else { 0.48 });
 
             for band_idx in visible_bands.clone() {
                 let band_rect = view.bands.band_total_rect(
@@ -895,7 +922,7 @@ impl Ui {
                         1.0,
                     ),
                     radius: 0.0,
-                    color: palette.border_subtle,
+                    color: row_sep,
                 });
             }
 
@@ -943,10 +970,15 @@ impl Ui {
 
         if stop_rows.width > 0.0 && stop_rows.height > 0.0 {
             self.push_clip(stop_rows);
+            let row_sep = palette
+                .border_subtle
+                .with_alpha(if dark { 0.36 } else { 0.48 });
             self.scene().push(Command::Rect {
                 rect: Rect::new(stop_rows.x, stop_rows.y, 1.0, stop_rows.height),
                 radius: 0.0,
-                color: palette.border_subtle,
+                color: palette
+                    .border_subtle
+                    .with_alpha(if dark { 0.50 } else { 0.65 }),
             });
             for band_idx in visible_bands {
                 let Some(metric) = view.bands.metrics_at(band_idx) else {
@@ -975,7 +1007,7 @@ impl Ui {
                         1.0,
                     ),
                     radius: 0.0,
-                    color: palette.border_subtle,
+                    color: row_sep,
                 });
                 let stop_btn = Rect::new(
                     (band_rect.center().x - 10.0).round(),
@@ -989,34 +1021,45 @@ impl Ui {
                     .is_some_and(|t| t.arbitration.is_overridden());
                 let stop_id = DOCKED_STOP_ROOT.keyed(track_id);
                 let hit = self.interact(stop_id, expand_min_hit(stop_btn));
+                let stop_r = self.theme().radius(RADIUS_CONTROL);
                 let bg = if hit.hovered {
                     palette.surface_hover
                 } else if overridden {
                     palette.surface_active
                 } else {
-                    palette.surface_panel
+                    palette
+                        .surface_raised
+                        .with_alpha(if dark { 0.45 } else { 0.72 })
                 };
                 self.scene().push(Command::Rect {
                     rect: stop_btn,
-                    radius: RADIUS_CONTROL,
+                    radius: stop_r,
                     color: bg,
                 });
-                let sq = Rect::new(
-                    stop_btn.center().x - 3.5,
-                    stop_btn.center().y - 3.5,
-                    7.0,
-                    7.0,
+                if hit.hovered || overridden {
+                    self.scene().push(Command::Outline {
+                        rect: stop_btn,
+                        radius: stop_r,
+                        width: 1.0,
+                        color: if overridden {
+                            palette.border_strong.with_alpha(0.65)
+                        } else {
+                            palette.border_subtle
+                        },
+                    });
+                }
+                let icon_rect = Rect::new(
+                    stop_btn.center().x - 4.5,
+                    stop_btn.center().y - 4.5,
+                    9.0,
+                    9.0,
                 );
-                let ink = if overridden {
+                let ink = if overridden || hit.hovered {
                     palette.text_primary
                 } else {
                     palette.text_muted
                 };
-                self.scene().push(Command::Rect {
-                    rect: sq,
-                    radius: 1.0,
-                    color: ink,
-                });
+                draw_icon(self.scene(), Icon::Stop, icon_rect, ink);
                 if hit.clicked {
                     output
                         .actions
@@ -1091,6 +1134,7 @@ impl Ui {
         actions: &mut Vec<DockedLauncherAction>,
     ) {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let id = DOCKED_SCENE_ROOT.keyed(u64::from(scene.scene));
         let hit = self.interact(id, rect);
         let menu = self.interact_button(id, rect, Button::Secondary);
@@ -1098,7 +1142,7 @@ impl Ui {
         let bg = if hit.hovered {
             palette.surface_hover
         } else {
-            palette.surface_panel
+            palette.ruler_background
         };
         self.scene().push(Command::Rect {
             rect: Rect::new(
@@ -1111,32 +1155,36 @@ impl Ui {
             color: bg,
         });
         self.scene().push(Command::Rect {
-            rect: Rect::new(rect.right() - 1.0, rect.y, 1.0, rect.height),
+            rect: Rect::new(
+                rect.right() - 1.0,
+                rect.y + 4.0,
+                1.0,
+                (rect.height - 8.0).max(0.0),
+            ),
             radius: 0.0,
-            color: palette.border_subtle,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.45 } else { 0.65 }),
         });
         if let Some(color) = scene.color {
             self.scene().push(Command::Rect {
-                rect: Rect::new(rect.x, rect.y, (rect.width - 1.0).max(0.0), 3.0),
-                radius: 0.0,
+                rect: Rect::new(rect.x + 3.0, rect.y + 2.0, (rect.width - 7.0).max(0.0), 3.0),
+                radius: 1.5,
                 color,
             });
         }
 
-        let play_cx = rect.x + 10.0;
-        let play_cy = rect.center().y + 1.0;
-        self.scene().push(Command::Polygon {
-            points: vec![
-                Point::new(play_cx - 3.5, play_cy - 4.5),
-                Point::new(play_cx - 3.5, play_cy + 4.5),
-                Point::new(play_cx + 4.5, play_cy),
-            ],
-            color: if hit.hovered {
+        let play_rect = Rect::new(rect.x + 5.0, rect.center().y - 4.5, 10.0, 10.0);
+        draw_icon(
+            self.scene(),
+            Icon::Play,
+            play_rect,
+            if hit.hovered {
                 palette.state_run
             } else {
                 palette.text_secondary
             },
-        });
+        );
         let name_rect = Rect::new(
             rect.x + 18.0,
             rect.y + 3.0,
@@ -1182,6 +1230,7 @@ impl Ui {
         output: &mut DockedLauncherOutput,
     ) {
         let palette = self.theme().palette;
+        let dark = self.theme().is_dark();
         let id = docked_cell_widget_id(track_id, scene);
         let hit = self.interact(id, rect);
         let menu = self.interact_button(id, rect, Button::Secondary);
@@ -1195,29 +1244,41 @@ impl Ui {
             });
         }
 
+        let cell_r = self
+            .theme()
+            .radius(8.0)
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+
         let Some(cell) = cell else {
-            // Empty slot: dashed outline at >= 3:1 contrast (`border_strong`), hover shows "+" or armed record dot.
+            // Whisper-subtle translucent empty slot with crisp dashed outline; hover reveals Plus / Record cue.
             let armed = track_info.is_some_and(|t| t.armed);
             let bg = if hit.hovered {
-                palette.surface_hover
+                palette
+                    .surface_hover
+                    .with_alpha(if dark { 0.72 } else { 0.88 })
             } else {
-                palette.shell_inset
+                palette
+                    .surface_panel
+                    .with_alpha(if dark { 0.24 } else { 0.42 })
             };
             self.scene().push(Command::Rect {
                 rect,
-                radius: RADIUS_CONTROL,
+                radius: cell_r,
                 color: bg,
             });
             dashed_rect(
                 self.scene(),
-                inset(rect, 1.0, 1.0),
+                inset(rect, 1.5, 1.5),
                 4.0,
-                3.0,
+                3.5,
                 1.0,
                 if hit.hovered {
-                    palette.text_secondary
+                    palette.border_strong.with_alpha(0.92)
                 } else {
-                    palette.border_strong
+                    palette
+                        .border_subtle
+                        .with_alpha(if dark { 0.58 } else { 0.76 })
                 },
             );
             if hit.hovered {
@@ -1225,28 +1286,23 @@ impl Ui {
                 if armed {
                     self.scene().push(Command::Circle {
                         center: c,
-                        radius: 4.5,
+                        radius: 6.5,
+                        color: palette.state_rec.with_alpha(0.22),
+                    });
+                    self.scene().push(Command::Circle {
+                        center: c,
+                        radius: 4.0,
                         color: palette.state_rec,
                     });
                 } else {
-                    self.scene().push(Command::Line {
-                        from: Point::new(c.x - 4.0, c.y),
-                        to: Point::new(c.x + 4.0, c.y),
-                        width: 1.5,
-                        color: palette.text_secondary,
-                    });
-                    self.scene().push(Command::Line {
-                        from: Point::new(c.x, c.y - 4.0),
-                        to: Point::new(c.x, c.y + 4.0),
-                        width: 1.5,
-                        color: palette.text_secondary,
-                    });
+                    let plus_rect = Rect::new(c.x - 5.0, c.y - 5.0, 10.0, 10.0);
+                    draw_icon(self.scene(), Icon::Plus, plus_rect, palette.text_secondary);
                 }
             }
             if focused {
                 self.scene().push(Command::Outline {
                     rect,
-                    radius: RADIUS_CONTROL,
+                    radius: cell_r,
                     width: 2.0,
                     color: palette.border_focus,
                 });
@@ -1260,51 +1316,189 @@ impl Ui {
             return;
         };
 
-        // Occupied cell: clip-color body tinted at 18% alpha (D31) and outlined at 55%.
-        let base_body = palette
+        // Occupied cell: soft 8px rounded translucent card with glowing emerald active ring when playing.
+        let panel_back = palette
             .surface_panel
-            .mix(cell.color, ClipAlphas::STANDARD.body);
-        let base_edge = cell.color.with_alpha(ClipAlphas::STANDARD.border);
-        let (face, border_color, border_w) = match cell.state {
-            CellVisualState::Playing => (base_body.mix(palette.state_run, 0.22), cell.color, 2.0),
-            CellVisualState::QueuedPlay => (
-                base_body.mix(palette.state_queued, 0.20),
-                palette.state_queued,
+            .with_alpha(if dark { 0.72 } else { 0.84 });
+        let body_tint = cell.color.with_alpha(if dark {
+            ClipAlphas::STANDARD.body + 0.04
+        } else {
+            ClipAlphas::STANDARD.body
+        });
+        let (state_wash, border_color, border_w, glow_color) = match cell.state {
+            CellVisualState::Playing => (
+                Some(palette.state_run.with_alpha(if dark { 0.16 } else { 0.12 })),
+                palette.state_run,
                 2.0,
+                Some(palette.state_run.with_alpha(if dark { 0.42 } else { 0.28 })),
+            ),
+            CellVisualState::QueuedPlay => (
+                Some(
+                    palette
+                        .state_queued
+                        .with_alpha(if dark { 0.16 } else { 0.12 }),
+                ),
+                palette.state_queued,
+                1.5,
+                Some(
+                    palette
+                        .state_queued
+                        .with_alpha(if dark { 0.28 } else { 0.20 }),
+                ),
             ),
             CellVisualState::QueuedStop | CellVisualState::Stopping => (
-                base_body.mix(palette.state_warn, 0.20),
+                Some(palette.state_warn.with_alpha(0.14)),
                 palette.state_warn,
-                2.0,
+                1.5,
+                None,
             ),
             CellVisualState::Recording | CellVisualState::QueuedRecord => (
-                base_body.mix(palette.state_rec, 0.32),
+                Some(palette.state_rec.with_alpha(if dark { 0.22 } else { 0.16 })),
                 palette.state_rec,
                 2.0,
+                Some(palette.state_rec.with_alpha(if dark { 0.38 } else { 0.26 })),
             ),
-            CellVisualState::Idle | CellVisualState::Empty | CellVisualState::EmptyArmed => {
-                (base_body, base_edge, 1.0)
-            }
-        };
-        let face = if hit.hovered {
-            face.mix(palette.surface_hover, 0.25)
-        } else {
-            face
+            CellVisualState::Idle | CellVisualState::Empty | CellVisualState::EmptyArmed => (
+                None,
+                cell.color.with_alpha(if hit.hovered {
+                    0.72
+                } else {
+                    ClipAlphas::STANDARD.border * 0.85
+                }),
+                1.0,
+                None,
+            ),
         };
 
+        if let Some(glow) = glow_color {
+            self.scene().push(Command::Shadow {
+                rect,
+                radius: cell_r,
+                offset: Point::new(0.0, 0.0),
+                blur: 8.0,
+                spread: 0.5,
+                color: glow,
+            });
+        } else {
+            self.scene().push(Command::Shadow {
+                rect,
+                radius: cell_r,
+                offset: Point::new(0.0, 1.0),
+                blur: 3.0,
+                spread: 0.0,
+                color: palette.shadow.with_alpha(if dark { 0.24 } else { 0.06 }),
+            });
+        }
+
+        self.scene().push(Command::PushRoundedClip {
+            rect,
+            radius: cell_r,
+        });
         self.scene().push(Command::Rect {
             rect,
-            radius: RADIUS_CONTROL,
-            color: face,
+            radius: 0.0,
+            color: panel_back,
+        });
+        self.scene().push(Command::Rect {
+            rect,
+            radius: 0.0,
+            color: body_tint,
+        });
+        if let Some(wash) = state_wash {
+            self.scene().push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color: wash,
+            });
+        }
+        if hit.hovered {
+            self.scene().push(Command::Rect {
+                rect,
+                radius: 0.0,
+                color: palette.highlight.with_alpha(if dark { 0.06 } else { 0.24 }),
+            });
+        }
+        // Crisp 3px left track-color accent strip inside the rounded cell.
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y, 3.0, rect.height),
+            radius: 0.0,
+            color: cell.color.with_alpha(0.92),
+        });
+        // Subtle top specular glint.
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y + 0.5, rect.width, 1.0),
+            radius: 0.0,
+            color: palette.highlight.with_alpha(if dark { 0.14 } else { 0.52 }),
         });
 
-        // LINK 2px pool top stripe + dashed alias highlight when sibling pool is active.
+        // LINK 2px top stripe + rounded compact tag pill.
         if let ShareView::Linked { pool, index, count } = cell.share {
             self.scene().push(Command::Rect {
-                rect: Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.width - 2.0).max(0.0), 2.0),
+                rect: Rect::new(rect.x + 3.0, rect.y, (rect.width - 3.0).max(0.0), 2.0),
                 radius: 0.0,
                 color: cell.color,
             });
+            if rect.height >= 34.0 {
+                let badge = ClipLinkBadge::linked(pool, index, count, Some(cell.color));
+                if let Some(tag) = badge.compact_badge_text() {
+                    let tag_w = (rect.width - 10.0).clamp(0.0, 42.0);
+                    if tag_w >= 24.0 {
+                        let tag_rect = Rect::new(
+                            rect.right() - tag_w - 4.0,
+                            rect.bottom() - 15.0,
+                            tag_w,
+                            11.5,
+                        );
+                        self.scene().push(Command::Rect {
+                            rect: tag_rect,
+                            radius: RADIUS_PILL,
+                            color: palette
+                                .surface_panel
+                                .with_alpha(if dark { 0.65 } else { 0.78 }),
+                        });
+                        self.label(
+                            tag_rect,
+                            &tag,
+                            TEXT_10,
+                            palette.text_secondary,
+                            Align::Center,
+                        );
+                    }
+                }
+            }
+        }
+
+        if cell.state == CellVisualState::Playing {
+            let frac = if cell.progress.is_finite() {
+                cell.progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let track_r = Rect::new(
+                rect.x + 5.0,
+                rect.bottom() - 4.5,
+                (rect.width - 10.0).max(0.0),
+                2.5,
+            );
+            self.scene().push(Command::Rect {
+                rect: track_r,
+                radius: 1.25,
+                color: palette.shell_inset.with_alpha(0.65),
+            });
+            let sweep_w = track_r.width * frac;
+            if sweep_w > 0.5 {
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(track_r.x, track_r.y, sweep_w, track_r.height),
+                    radius: 1.25,
+                    color: palette.state_run,
+                });
+            }
+        }
+
+        self.scene().push(Command::PopClip);
+
+        // Dashed alias highlight around sibling linked cells when pool is active.
+        if let ShareView::Linked { pool, .. } = cell.share {
             if highlighted_pool == Some(pool) {
                 dashed_rect(
                     self.scene(),
@@ -1320,35 +1514,11 @@ impl Ui {
                     palette.alias_highlight,
                 );
             }
-            if rect.height >= 34.0 {
-                let badge = ClipLinkBadge::linked(pool, index, count, Some(cell.color));
-                if let Some(tag) = badge.compact_badge_text() {
-                    let tag_rect =
-                        Rect::new(rect.x + 3.0, rect.bottom() - 14.0, rect.width - 6.0, 11.0);
-                    self.label(tag_rect, &tag, TEXT_10, palette.text_secondary, Align::End);
-                }
-            }
-        }
-
-        if cell.state == CellVisualState::Playing {
-            let frac = if cell.progress.is_finite() {
-                cell.progress.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let sweep_w = (rect.width - 4.0).max(0.0) * frac;
-            if sweep_w > 0.5 {
-                self.scene().push(Command::Rect {
-                    rect: Rect::new(rect.x + 2.0, rect.bottom() - 4.0, sweep_w, 2.5),
-                    radius: 1.0,
-                    color: palette.state_run,
-                });
-            }
         }
 
         // Play/status glyph zone on the left side of the cell (dedicated launch click target).
         let play_zone = Rect::new(
-            rect.x + 2.0,
+            rect.x + 4.0,
             rect.y + 2.0,
             18.0,
             (rect.height - 4.0).max(12.0),
@@ -1356,6 +1526,10 @@ impl Ui {
         let play_id = DOCKED_PLAY_ROOT.keyed_pair(track_id, u64::from(scene));
         let play_hit = self.interact(play_id, expand_min_hit(play_zone).intersect(rect));
         let glyph_c = play_zone.center();
+        let resolved_face = composite_over(
+            body_tint,
+            composite_over(panel_back, palette.surface_canvas),
+        );
 
         match cell.state {
             CellVisualState::QueuedPlay | CellVisualState::QueuedRecord => {
@@ -1376,56 +1550,69 @@ impl Ui {
                 );
             }
             CellVisualState::QueuedStop | CellVisualState::Stopping => {
-                let sq = Rect::new(glyph_c.x - 4.5, glyph_c.y - 4.5, 9.0, 9.0);
-                self.scene().push(Command::Outline {
-                    rect: sq,
-                    radius: RADIUS_MARK,
-                    width: 1.5,
-                    color: palette.state_warn,
-                });
+                let icon_rect = Rect::new(glyph_c.x - 4.5, glyph_c.y - 4.5, 9.0, 9.0);
+                draw_icon(self.scene(), Icon::Stop, icon_rect, palette.state_warn);
             }
             CellVisualState::Recording => {
                 self.scene().push(Command::Circle {
                     center: glyph_c,
-                    radius: 4.5,
+                    radius: 6.5,
+                    color: palette.state_rec.with_alpha(0.24),
+                });
+                self.scene().push(Command::Circle {
+                    center: glyph_c,
+                    radius: 4.0,
                     color: palette.state_rec,
                 });
             }
-            _ => {
-                let ink = if cell.state == CellVisualState::Playing {
-                    palette.state_run
-                } else {
-                    best_text_on(face, palette.text_primary, Color::rgb(0x11, 0x14, 0x18))
-                };
-                self.scene().push(Command::Polygon {
-                    points: vec![
-                        Point::new(glyph_c.x - 3.0, glyph_c.y - 4.5),
-                        Point::new(glyph_c.x - 3.0, glyph_c.y + 4.5),
-                        Point::new(glyph_c.x + 4.5, glyph_c.y),
-                    ],
-                    color: ink,
+            CellVisualState::Playing => {
+                self.scene().push(Command::Circle {
+                    center: glyph_c,
+                    radius: 7.5,
+                    color: palette.state_run.with_alpha(if dark { 0.22 } else { 0.16 }),
                 });
+                let icon_rect = Rect::new(glyph_c.x - 5.0, glyph_c.y - 5.0, 10.0, 10.0);
+                draw_icon(self.scene(), Icon::Play, icon_rect, palette.state_run);
+            }
+            _ => {
+                let ink = if play_hit.hovered {
+                    cell.color.mix(palette.text_primary, 0.35)
+                } else {
+                    best_text_on(
+                        resolved_face,
+                        palette.text_primary,
+                        Color::rgb(0x11, 0x14, 0x18),
+                    )
+                    .with_alpha(0.84)
+                };
+                let icon_rect = Rect::new(glyph_c.x - 5.0, glyph_c.y - 5.0, 10.0, 10.0);
+                draw_icon(self.scene(), Icon::Play, icon_rect, ink);
             }
         }
 
         // Mandatory text label (D31: never rely on color alone).
         let text_rect = Rect::new(
-            rect.x + 20.0,
+            rect.x + 22.0,
             rect.y + 3.0,
-            (rect.width - 23.0).max(0.0),
+            (rect.width - 25.0).max(0.0),
             (rect.height - 8.0).max(12.0),
+        );
+        let text_ink = best_text_on(
+            resolved_face,
+            palette.text_primary,
+            Color::rgb(0x11, 0x14, 0x18),
         );
         self.label(
             text_rect,
             &cell.name,
             TEXT_10.medium(),
-            palette.text_primary,
+            text_ink,
             Align::Start,
         );
 
         self.scene().push(Command::Outline {
             rect,
-            radius: RADIUS_CONTROL,
+            radius: cell_r,
             width: border_w,
             color: border_color,
         });
@@ -1437,7 +1624,7 @@ impl Ui {
                     rect.width + 2.0,
                     rect.height + 2.0,
                 ),
-                radius: RADIUS_CONTROL + 1.0,
+                radius: cell_r + 1.0,
                 width: 2.0,
                 color: palette.border_focus,
             });

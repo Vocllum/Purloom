@@ -1,15 +1,19 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
 
 use super::touch::{finite, OrderedStroke, Pad, Stroke, TapPress};
 use super::{ClipEdge, ControlPhase, DragPhase};
+use crate::icons::draw_icon;
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    best_text_on, composite_over, RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11,
+    best_text_on, composite_over, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, TEXT_10, TEXT_11,
 };
 use crate::timeline::{ruler, snap, MeterEntry, RulerLevel, SnapSettings, Viewport, MAX_TICK};
-use crate::{Align, Axis, Button, ButtonKind, CursorIcon, Modifiers, Scroll, Ui, WidgetId};
+use crate::{Align, Axis, Button, ButtonKind, CursorIcon, Icon, Modifiers, Scroll, Ui, WidgetId};
 
 const ROOT: WidgetId = WidgetId::new("notes");
 const GRID: WidgetId = ROOT.child(1);
@@ -1150,6 +1154,7 @@ fn fill(ui: &mut Ui, rect: Rect, color: Color) {
     }
 }
 
+#[allow(dead_code)]
 fn outline(ui: &mut Ui, rect: Rect, width: f32, color: Color) {
     let edges = [
         Rect::new(rect.x, rect.y, rect.width, width),
@@ -1524,11 +1529,12 @@ impl Ui {
         actions: &mut Vec<PianoRollAction>,
     ) -> (Rect, Option<NotesTool>) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         fill(self, bar, p.surface_panel);
         fill(
             self,
             Rect::new(bar.x, bar.bottom() - 1.0, bar.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.65 } else { 0.85 }),
         );
         self.push_clip(bar);
         let mut cursor_x = bar.x + SPACE_1;
@@ -1544,11 +1550,11 @@ impl Ui {
             let widths: Vec<f32> = shown_tools
                 .iter()
                 .map(|tool| {
-                    (self.text().layout(tool.name(), TEXT_10, None).width() + 18.0).max(50.0)
+                    (self.text().layout(tool.name(), TEXT_10, None).width() + 26.0).max(56.0)
                 })
                 .collect();
-            let gap = 4.0_f32;
-            let pad = 4.0_f32;
+            let gap = 3.0_f32;
+            let pad = 3.0_f32;
             let total_w = 2.0 * pad
                 + widths.iter().sum::<f32>()
                 + gap * widths.len().saturating_sub(1) as f32;
@@ -1560,20 +1566,77 @@ impl Ui {
             );
             let menu_strip_hit = self.interact_button(TOOLS_STRIP_MENU, strip, Button::Secondary);
             let mut right_clicked = menu_strip_hit.pressed;
+            let seg_well = Rect::new(
+                strip.x + 1.0,
+                bar.y + 2.0,
+                (strip.width - 2.0).max(0.0),
+                (bar.height - 4.0).max(0.0),
+            );
+            let well_r = self.theme().radius(RADIUS_CONTROL);
+            self.scene().push(Command::Rect {
+                rect: seg_well,
+                radius: well_r,
+                color: p.shell_inset.with_alpha(if dark { 0.72 } else { 0.80 }),
+            });
             let mut bx = strip.x + pad;
             for (tool, btn_w) in shown_tools.into_iter().zip(widths) {
                 if bx + btn_w > strip.right() {
                     break;
                 }
-                let btn_rect = Rect::new(bx, bar.y + 2.0, btn_w, (bar.height - 4.0).max(0.0));
+                let btn_rect = Rect::new(bx, bar.y + 3.0, btn_w, (bar.height - 6.0).max(0.0));
                 let btn_id = ROOT.child(TOOL_BUTTON_BASE + tool as u64);
-                let kind = if view.base.tools.tool == tool {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Plain
-                };
-                let resp = self.action_button(btn_id, btn_rect, tool.name(), kind, true);
+                let selected = view.base.tools.tool == tool;
+                let resp = self.interact(btn_id, btn_rect);
                 let sec_hit = self.interact_button(btn_id, btn_rect, Button::Secondary);
+                let btn_r = self.theme().radius(5.0);
+                if selected {
+                    self.scene().push(Command::Shadow {
+                        rect: btn_rect,
+                        radius: btn_r,
+                        offset: Point::new(0.0, 0.5),
+                        blur: 4.0,
+                        spread: 0.0,
+                        color: p
+                            .accent_selection
+                            .with_alpha(if dark { 0.30 } else { 0.20 }),
+                    });
+                    self.scene().push(Command::Rect {
+                        rect: btn_rect,
+                        radius: btn_r,
+                        color: p.accent_selection,
+                    });
+                } else if resp.hovered {
+                    self.scene().push(Command::Rect {
+                        rect: btn_rect,
+                        radius: btn_r,
+                        color: p.surface_hover,
+                    });
+                }
+                let ink = if selected {
+                    best_text_on(
+                        p.accent_selection,
+                        Color::rgb(0xFF, 0xFF, 0xFF),
+                        Color::rgb(0x11, 0x14, 0x18),
+                    )
+                } else if resp.hovered {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                let icon = match tool {
+                    NotesTool::Select => Icon::Pointer,
+                    NotesTool::Draw => Icon::Pencil,
+                    NotesTool::Erase => Icon::Eraser,
+                };
+                let icon_rect = Rect::new(btn_rect.x + 5.0, btn_rect.center().y - 5.0, 10.0, 10.0);
+                draw_icon(self.scene(), icon, icon_rect, ink);
+                let text_rect = Rect::new(
+                    btn_rect.x + 17.0,
+                    btn_rect.y,
+                    (btn_rect.width - 21.0).max(0.0),
+                    btn_rect.height,
+                );
+                self.label(text_rect, tool.name(), TEXT_10.medium(), ink, Align::Start);
                 if resp.hovered || sec_hit.hovered {
                     hovered_tool = Some(tool);
                 }
@@ -1598,24 +1661,39 @@ impl Ui {
         if fold_w >= 36.0 {
             let fold_rect = Rect::new(cursor_x, bar.y + 3.0, fold_w, (bar.height - 6.0).max(0.0));
             let hit = self.interact(FOLD_BUTTON, fold_rect);
+            let pill_r = self.theme().radius(RADIUS_CONTROL);
             let bg = if view.fold != KeyFoldMode::None {
-                p.surface_active
+                p.accent_selection
+                    .with_alpha(if dark { 0.24 } else { 0.16 })
             } else if hit.hovered {
                 p.surface_hover
             } else {
-                p.surface_raised
+                p.surface_raised.with_alpha(if dark { 0.72 } else { 0.90 })
             };
             self.scene().push(Command::Rect {
                 rect: fold_rect,
-                radius: RADIUS_MARK,
+                radius: pill_r,
                 color: bg,
             });
-            outline(self, fold_rect, 1.0, p.border_subtle);
+            self.scene().push(Command::Outline {
+                rect: fold_rect,
+                radius: pill_r,
+                width: 1.0,
+                color: if view.fold != KeyFoldMode::None {
+                    p.accent_selection.with_alpha(0.55)
+                } else {
+                    p.border_subtle.with_alpha(0.75)
+                },
+            });
             self.label(
                 inset(fold_rect, 4.0, 0.0),
                 view.fold.short_label(),
-                TEXT_10,
-                p.text_primary,
+                TEXT_10.medium(),
+                if view.fold != KeyFoldMode::None {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
                 Align::Center,
             );
             if hit.clicked {
@@ -1628,18 +1706,26 @@ impl Ui {
             let root_name = key_name(scale.root + 60);
             let root_short = root_name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
             let text = format!("{root_short} {}", scale.name);
-            let w = (self.text().layout(&text, TEXT_10, None).width() + 12.0).min(110.0);
+            let w = (self.text().layout(&text, TEXT_10, None).width() + 16.0).min(114.0);
             if cursor_x + w <= bar.right() {
                 let chip = Rect::new(cursor_x, bar.y + 3.0, w, (bar.height - 6.0).max(0.0));
                 self.scene().push(Command::Rect {
                     rect: chip,
-                    radius: RADIUS_MARK,
-                    color: p.accent_selection.with_alpha(0.14),
+                    radius: RADIUS_PILL,
+                    color: p
+                        .accent_selection
+                        .with_alpha(if dark { 0.20 } else { 0.13 }),
+                });
+                self.scene().push(Command::Outline {
+                    rect: chip,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: p.accent_selection.with_alpha(0.40),
                 });
                 self.label(
-                    inset(chip, 4.0, 0.0),
+                    inset(chip, 6.0, 0.0),
                     &text,
-                    TEXT_10,
+                    TEXT_10.medium(),
                     p.text_primary,
                     Align::Center,
                 );
@@ -1654,47 +1740,48 @@ impl Ui {
                 layer.clip_name.clone()
             };
             let text_w = self.text().layout(&title, TEXT_10, None).width();
-            let pill_w = (text_w + 48.0).clamp(72.0, 180.0);
-            if cursor_x + pill_w > bar.right() - 62.0 {
+            let pill_w = (text_w + 50.0).clamp(76.0, 184.0);
+            if cursor_x + pill_w > bar.right() - 68.0 {
                 break;
             }
             let pill = Rect::new(cursor_x, bar.y + 3.0, pill_w, (bar.height - 6.0).max(0.0));
+            let pill_r = self.theme().radius(RADIUS_CONTROL);
             let bg = if layer.active {
-                layer.color.with_alpha(0.22)
+                layer.color.with_alpha(if dark { 0.22 } else { 0.16 })
             } else {
-                p.surface_raised
+                p.surface_raised.with_alpha(if dark { 0.65 } else { 0.85 })
             };
             self.scene().push(Command::Rect {
                 rect: pill,
-                radius: RADIUS_CONTROL,
+                radius: pill_r,
                 color: bg,
             });
-            outline(
-                self,
-                pill,
-                1.0,
-                if layer.active {
-                    layer.color
+            self.scene().push(Command::Outline {
+                rect: pill,
+                radius: pill_r,
+                width: 1.0,
+                color: if layer.active {
+                    layer.color.with_alpha(0.75)
                 } else {
-                    p.border_subtle
+                    p.border_subtle.with_alpha(0.75)
                 },
-            );
-            fill(
-                self,
-                Rect::new(
+            });
+            self.scene().push(Command::Rect {
+                rect: Rect::new(
                     pill.x + 3.0,
                     pill.y + 3.0,
-                    4.0,
+                    3.5,
                     (pill.height - 6.0).max(1.0),
                 ),
-                layer.color,
-            );
+                radius: 1.75,
+                color: layer.color,
+            });
             let lock_rect = Rect::new(pill.right() - 16.0, pill.y, 16.0, pill.height);
             let eye_rect = Rect::new(lock_rect.x - 16.0, pill.y, 16.0, pill.height);
             let body_rect = Rect::new(
-                pill.x + 8.0,
+                pill.x + 9.0,
                 pill.y,
-                (eye_rect.x - (pill.x + 8.0)).max(0.0),
+                (eye_rect.x - (pill.x + 9.0)).max(0.0),
                 pill.height,
             );
             let body_hit = self.interact(ROOT.child(LAYER_PILL_BASE + idx as u64), body_rect);
@@ -1704,7 +1791,7 @@ impl Ui {
             self.label(
                 body_rect,
                 &title,
-                TEXT_10,
+                TEXT_10.medium(),
                 if layer.visible {
                     p.text_primary
                 } else {
@@ -1712,27 +1799,25 @@ impl Ui {
                 },
                 Align::Start,
             );
-            self.label(
-                eye_rect,
-                if layer.visible { "V" } else { "-" },
-                TEXT_10,
+            draw_layer_eye_glyph(
+                self,
+                eye_rect.center(),
+                layer.visible,
                 if layer.visible {
                     p.text_secondary
                 } else {
                     p.text_disabled
                 },
-                Align::Center,
             );
-            self.label(
-                lock_rect,
-                if layer.locked { "L" } else { "." },
-                TEXT_10,
+            draw_layer_lock_glyph(
+                self,
+                lock_rect.center(),
+                layer.locked,
                 if layer.locked {
                     p.state_warn
                 } else {
-                    p.text_muted
+                    p.text_muted.with_alpha(0.60)
                 },
-                Align::Center,
             );
 
             if body_hit.clicked && !layer.active {
@@ -1748,7 +1833,7 @@ impl Ui {
         }
 
         let mut right_limit = bar.right() - SPACE_1;
-        let follow_w = 56.0_f32;
+        let follow_w = 64.0_f32;
         if bar.width >= follow_w + SPACE_2 {
             let follow_rect = Rect::new(
                 right_limit - follow_w,
@@ -1757,26 +1842,63 @@ impl Ui {
                 (bar.height - 6.0).max(0.0),
             );
             let hit = self.interact(FOLLOW_BUTTON, follow_rect);
+            let pill_r = self.theme().radius(RADIUS_CONTROL);
             self.scene().push(Command::Rect {
                 rect: follow_rect,
-                radius: RADIUS_MARK,
+                radius: pill_r,
                 color: if view.follow_selection {
-                    p.surface_active
+                    p.accent_selection
+                        .with_alpha(if dark { 0.24 } else { 0.16 })
+                } else if hit.hovered {
+                    p.surface_hover
                 } else {
-                    p.surface_raised
+                    p.surface_raised.with_alpha(if dark { 0.72 } else { 0.90 })
                 },
             });
-            outline(self, follow_rect, 1.0, p.border_subtle);
+            self.scene().push(Command::Outline {
+                rect: follow_rect,
+                radius: pill_r,
+                width: 1.0,
+                color: if view.follow_selection {
+                    p.accent_selection.with_alpha(0.55)
+                } else {
+                    p.border_subtle.with_alpha(0.75)
+                },
+            });
+            let f_ink = if view.follow_selection {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            draw_icon(
+                self.scene(),
+                if view.follow_selection {
+                    Icon::Follow
+                } else {
+                    Icon::PinFilled
+                },
+                Rect::new(follow_rect.x + 5.0, follow_rect.center().y - 4.5, 9.0, 9.0),
+                if view.follow_selection {
+                    p.accent_selection
+                } else {
+                    f_ink
+                },
+            );
             self.label(
-                follow_rect,
+                Rect::new(
+                    follow_rect.x + 16.0,
+                    follow_rect.y,
+                    (follow_rect.width - 19.0).max(0.0),
+                    follow_rect.height,
+                ),
                 if view.follow_selection {
                     "Follow"
                 } else {
                     "Pinned"
                 },
-                TEXT_10,
-                p.text_primary,
-                Align::Center,
+                TEXT_10.medium(),
+                f_ink,
+                Align::Start,
             );
             if hit.clicked {
                 actions.push(PianoRollAction::ToggleFollowSelection);
@@ -1784,10 +1906,11 @@ impl Ui {
             right_limit = follow_rect.x - SPACE_1;
         }
 
-        let ops: [(&str, f32, PianoRollAction); 6] = [
+        let ops: [(&str, f32, bool, PianoRollAction); 6] = [
             (
                 "Arp",
-                32.0,
+                36.0,
+                false,
                 PianoRollAction::Arpeggiate {
                     step_ticks: 240,
                     pattern_index: 0,
@@ -1796,17 +1919,24 @@ impl Ui {
             ),
             (
                 "Ramp",
-                38.0,
+                40.0,
+                false,
                 PianoRollAction::VelocityRamp {
                     start_vel: 48,
                     end_vel: 112,
                     curve_tension: 0.0,
                 },
             ),
-            ("Legato", 44.0, PianoRollAction::Legato { gap_ticks: 0 }),
+            (
+                "Legato",
+                46.0,
+                false,
+                PianoRollAction::Legato { gap_ticks: 0 },
+            ),
             (
                 "Scale",
-                40.0,
+                42.0,
+                false,
                 PianoRollAction::ScaleLockTranspose {
                     root_pitch_class: view.scale.map_or(0, |s| s.root),
                     scale_index: 0,
@@ -1815,7 +1945,8 @@ impl Ui {
             ),
             (
                 "Human",
-                46.0,
+                56.0,
+                true,
                 PianoRollAction::Humanize {
                     timing_jitter_ticks: 20,
                     velocity_jitter: 8,
@@ -1823,7 +1954,8 @@ impl Ui {
             ),
             (
                 "Quant",
-                44.0,
+                46.0,
+                false,
                 PianoRollAction::Quantize {
                     grid_ticks: 240,
                     swing_ratio: 0.5,
@@ -1831,12 +1963,46 @@ impl Ui {
                 },
             ),
         ];
-        for (idx, (label, w, op_action)) in ops.into_iter().enumerate() {
+        for (idx, (label, w, sparkle, op_action)) in ops.into_iter().enumerate() {
             if right_limit - w < cursor_x + SPACE_1 {
                 break;
             }
             let r = Rect::new(right_limit - w, bar.y + 3.0, w, (bar.height - 6.0).max(0.0));
-            if self
+            if sparkle {
+                let hit = self.interact(ROOT.child(MIDI_OP_BASE + idx as u64), r);
+                let pill_r = self.theme().radius(RADIUS_CONTROL);
+                self.scene().push(Command::Rect {
+                    rect: r,
+                    radius: pill_r,
+                    color: if hit.hovered {
+                        p.surface_hover
+                    } else {
+                        p.surface_raised.with_alpha(if dark { 0.65 } else { 0.85 })
+                    },
+                });
+                self.scene().push(Command::Outline {
+                    rect: r,
+                    radius: pill_r,
+                    width: 1.0,
+                    color: p.border_subtle.with_alpha(0.75),
+                });
+                draw_icon(
+                    self.scene(),
+                    Icon::Sparkle,
+                    Rect::new(r.x + 4.0, r.center().y - 4.5, 9.0, 9.0),
+                    p.accent_modulation,
+                );
+                self.label(
+                    Rect::new(r.x + 14.0, r.y, (r.width - 16.0).max(0.0), r.height),
+                    label,
+                    TEXT_10,
+                    p.text_primary,
+                    Align::Start,
+                );
+                if hit.clicked {
+                    actions.push(op_action);
+                }
+            } else if self
                 .action_button(
                     ROOT.child(MIDI_OP_BASE + idx as u64),
                     r,
@@ -1857,11 +2023,12 @@ impl Ui {
 
     fn draw_expr_tabs(&mut self, bar: Rect, state: &mut NotesState, extras: &DrawExtras) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         fill(self, bar, p.surface_panel);
         fill(
             self,
             Rect::new(bar.x, bar.y, bar.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.60 } else { 0.80 }),
         );
         self.push_clip(bar);
         let mut x = bar.x + SPACE_1;
@@ -1876,29 +2043,31 @@ impl Ui {
             let tab = Rect::new(x, bar.y + 2.0, w, (bar.height - 4.0).max(0.0));
             let hit = self.interact(ROOT.child(LANE_TAB_BASE + idx as u64), tab);
             let selected = state.active_expr_lane == kind;
-            let bg = if selected {
-                p.surface_active
-            } else if hit.hovered {
-                p.surface_hover
-            } else {
-                p.surface_panel
-            };
-            self.scene().push(Command::Rect {
-                rect: tab,
-                radius: RADIUS_MARK,
-                color: bg,
-            });
+            let tab_r = self.theme().radius(RADIUS_CONTROL);
             if selected {
-                fill(
-                    self,
-                    Rect::new(
-                        tab.x + 3.0,
+                self.scene().push(Command::Rect {
+                    rect: tab,
+                    radius: tab_r,
+                    color: p
+                        .accent_selection
+                        .with_alpha(if dark { 0.22 } else { 0.14 }),
+                });
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(
+                        tab.x + 6.0,
                         tab.bottom() - 2.0,
-                        (tab.width - 6.0).max(0.0),
+                        (tab.width - 12.0).max(0.0),
                         2.0,
                     ),
-                    p.accent_selection,
-                );
+                    radius: 1.0,
+                    color: p.accent_selection,
+                });
+            } else if hit.hovered {
+                self.scene().push(Command::Rect {
+                    rect: tab,
+                    radius: tab_r,
+                    color: p.surface_hover,
+                });
             }
             let ink = if selected {
                 p.text_primary
@@ -1907,7 +2076,13 @@ impl Ui {
             } else {
                 p.text_disabled
             };
-            self.label(tab, label, TEXT_10, ink, Align::Center);
+            self.label(
+                tab,
+                label,
+                if selected { TEXT_10.medium() } else { TEXT_10 },
+                ink,
+                Align::Center,
+            );
             if hit.clicked && state.active_expr_lane != kind {
                 state.active_expr_lane = kind;
             }
@@ -1919,19 +2094,30 @@ impl Ui {
     fn notes_backdrop(&mut self, f: &Frame, state: &mut NotesState) {
         let l = f.layout;
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let row_px = f.axis.row_px();
-        fill(self, l.grid, p.surface_raised);
+        fill(self, l.grid, p.surface_canvas);
         fill(self, l.ruler, p.ruler_background);
         fill(self, l.corner, p.ruler_background);
         fill(self, l.keys, p.surface_panel);
         fill(self, l.label, p.surface_panel);
-        fill(self, l.lane, p.shell_inset);
+        fill(
+            self,
+            l.lane,
+            p.surface_canvas
+                .mix(p.shell_inset, if dark { 0.58 } else { 0.52 }),
+        );
         fill(self, l.vbar, p.shell_base);
         fill(self, l.hbar, p.shell_base);
         fill(
             self,
             Rect::new(l.ruler.x, l.ruler.bottom() - 1.0, l.grid.width, 1.0),
-            p.border_subtle,
+            p.border_subtle.with_alpha(if dark { 0.65 } else { 0.85 }),
+        );
+        fill(
+            self,
+            Rect::new(l.lane.x, l.lane.y, l.lane.width, 1.0),
+            p.border_subtle.with_alpha(if dark { 0.60 } else { 0.80 }),
         );
         fill(
             self,
@@ -1941,7 +2127,12 @@ impl Ui {
 
         let lane_hit = self.interact(LANE_CYCLE, l.label);
         if lane_hit.hovered {
-            fill(self, inset(l.label, 2.0, 2.0), p.surface_hover);
+            let hover_r = self.theme().radius(RADIUS_CONTROL);
+            self.scene().push(Command::Rect {
+                rect: inset(l.label, 3.0, 4.0),
+                radius: hover_r,
+                color: p.surface_hover,
+            });
         }
         if lane_hit.clicked {
             state.active_expr_lane = state.active_expr_lane.next();
@@ -1949,20 +2140,54 @@ impl Ui {
         self.label(
             inset(l.label, 8.0, 0.0),
             state.active_expr_lane.short_label(),
-            TEXT_11,
-            p.text_muted,
+            TEXT_11.medium(),
+            if lane_hit.hovered {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
             Align::Start,
         );
 
         let visible_rows = f.axis.visible_rows(l.grid, f.scroll);
         let scale = f.axis.scale();
 
+        // Sculpted 3D piano keybed.
         self.push_clip(l.keys);
+        let white_left = if dark {
+            p.surface_raised.mix(p.highlight, 0.04)
+        } else {
+            p.surface_panel
+        };
+        let white_right = if dark {
+            p.surface_panel.mix(p.shell_inset, 0.35)
+        } else {
+            p.surface_panel.mix(p.shell_inset, 0.42)
+        };
+        let black_left = if dark {
+            Color::rgb(0x16, 0x1A, 0x22)
+        } else {
+            Color::rgb(0x23, 0x27, 0x31)
+        };
+        let black_right = if dark {
+            Color::rgb(0x28, 0x2E, 0x3A)
+        } else {
+            Color::rgb(0x37, 0x3E, 0x4C)
+        };
+        let white_stops: Arc<[(f32, Color)]> = Arc::from([(0.0, white_left), (1.0, white_right)]);
+        let black_stops: Arc<[(f32, Color)]> = Arc::from([(0.0, black_left), (1.0, black_right)]);
         for row_idx in visible_rows.clone() {
             let Some(key) = f.axis.key_of_row(row_idx) else {
                 continue;
             };
             let row = Rect::new(l.keys.x, f.row_top(row_idx), l.keys.width - 1.0, row_px);
+            self.scene().push(Command::LinearGradient {
+                rect: row,
+                radius: 0.0,
+                from: Point::new(row.x, row.center().y),
+                to: Point::new(row.right(), row.center().y),
+                stops: Arc::clone(&white_stops),
+            });
             if let Some(spec) = scale {
                 if spec.is_root(key) {
                     fill(
@@ -1977,22 +2202,55 @@ impl Ui {
                         p.accent_selection.with_alpha(SCALE_IN_TINT_ALPHA),
                     );
                 } else {
-                    fill(self, row, p.shadow.with_alpha(SCALE_OUT_SHADE_ALPHA));
+                    fill(
+                        self,
+                        row,
+                        p.shadow.with_alpha(if dark { 0.22 } else { 0.07 }),
+                    );
                 }
             }
             if is_black(key) {
-                let short = Rect::new(
-                    row.x,
-                    row.y + 1.0,
-                    (row.width * 0.62).round(),
-                    (row_px - 2.0).max(1.0),
+                let short_w = (row.width * 0.62).round();
+                let short_h = (row_px - 2.0).max(2.0);
+                let short = Rect::new(row.x - 2.0, row.y + 1.0, short_w + 2.0, short_h);
+                let br = 2.5_f32.min(short_h * 0.5);
+                self.scene().push(Command::Shadow {
+                    rect: short,
+                    radius: br,
+                    offset: Point::new(1.5, 1.0),
+                    blur: 2.5,
+                    spread: 0.0,
+                    color: p.shadow.with_alpha(if dark { 0.48 } else { 0.24 }),
+                });
+                self.scene().push(Command::LinearGradient {
+                    rect: short,
+                    radius: br,
+                    from: Point::new(row.x, short.center().y),
+                    to: Point::new(short.right(), short.center().y),
+                    stops: Arc::clone(&black_stops),
+                });
+                // Subtle specular edge catch along top & right face of sculpted black key.
+                fill(
+                    self,
+                    Rect::new(row.x, short.y + 0.5, (short_w - 2.0).max(0.0), 1.0),
+                    p.highlight.with_alpha(if dark { 0.14 } else { 0.18 }),
                 );
-                fill(self, short, p.text_primary.mix(p.surface_panel, 0.12));
             }
+            let sep_alpha = if key % 12 == 0 {
+                if dark {
+                    0.60
+                } else {
+                    0.78
+                }
+            } else if dark {
+                0.34
+            } else {
+                0.48
+            };
             fill(
                 self,
                 Rect::new(row.x, row.bottom() - 1.0, row.width, 1.0),
-                p.border_subtle,
+                p.border_subtle.with_alpha(sep_alpha),
             );
             let show_label = if f.axis.is_folded() {
                 row_px >= 10.0
@@ -2003,20 +2261,27 @@ impl Ui {
                 let text_rect = if f.axis.is_folded() && !is_black(key) {
                     Rect::new(row.x + 6.0, row.y, row.width - 8.0, row_px)
                 } else {
-                    Rect::new(row.x + row.width * 0.64, row.y, row.width * 0.36, row_px)
+                    Rect::new(row.x + row.width * 0.62, row.y, row.width * 0.36, row_px)
                 };
                 self.label(
                     text_rect,
                     &key_name(key),
-                    TEXT_10,
-                    p.text_secondary,
-                    Align::Start,
+                    TEXT_10.mono(),
+                    if key % 12 == 0 {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    },
+                    Align::End,
                 );
             }
         }
         self.pop_clip();
 
+        // Alternating bar shading + gentle scale-row tinting across note grid & lane.
+        let marks = ruler(f.view.viewport, f64::from(l.grid.width), f.view.meters);
         self.push_clip(l.grid);
+        draw_notes_alternating_bars(self, l.grid, f.view.viewport, f.view.meters, &marks);
         for row_idx in visible_rows {
             let Some(key) = f.axis.key_of_row(row_idx) else {
                 continue;
@@ -2036,18 +2301,45 @@ impl Ui {
                         p.accent_selection.with_alpha(SCALE_IN_TINT_ALPHA),
                     );
                 } else {
-                    fill(self, row, p.shadow.with_alpha(SCALE_OUT_SHADE_ALPHA));
+                    fill(
+                        self,
+                        row,
+                        p.shadow.with_alpha(if dark {
+                            SCALE_OUT_SHADE_ALPHA * 0.75
+                        } else {
+                            0.045
+                        }),
+                    );
                 }
             } else if is_black(key) {
-                fill(self, row, p.shell_base.with_alpha(0.55));
+                fill(
+                    self,
+                    row,
+                    p.shell_inset.with_alpha(if dark { 0.36 } else { 0.34 }),
+                );
             }
             let line = if key % 12 == 0 {
-                p.grid_bar_line
+                p.grid_bar_line.with_alpha(if dark { 0.38 } else { 0.42 })
             } else {
-                p.grid_line
+                p.grid_line.with_alpha(if dark { 0.16 } else { 0.22 })
             };
             fill(self, Rect::new(row.x, row.y - 1.0, row.width, 1.0), line);
         }
+        // Subtle right drop shadow cast by the sculpted piano keybed onto the grid.
+        self.scene().push(Command::LinearGradient {
+            rect: Rect::new(l.grid.x, l.grid.y, 7.0_f32.min(l.grid.width), l.grid.height),
+            radius: 0.0,
+            from: Point::new(l.grid.x, l.grid.center().y),
+            to: Point::new(l.grid.x + 7.0, l.grid.center().y),
+            stops: Arc::from([
+                (0.0, p.shadow.with_alpha(if dark { 0.32 } else { 0.09 })),
+                (1.0, p.shadow.with_alpha(0.0)),
+            ]),
+        });
+        self.pop_clip();
+
+        self.push_clip(l.lane);
+        draw_notes_alternating_bars(self, l.lane, f.view.viewport, f.view.meters, &marks);
         self.pop_clip();
     }
 
@@ -2062,6 +2354,7 @@ impl Ui {
         let l = f.layout;
         let view = f.view;
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let marks = ruler(view.viewport, f64::from(l.grid.width), view.meters);
         self.push_clip(Rect::new(
             l.ruler.x,
@@ -2072,9 +2365,18 @@ impl Ui {
         for mark in &marks {
             let x = f.x(mark.tick).round();
             let (height, color) = match mark.level {
-                RulerLevel::Bar => (l.ruler.height, p.text_disabled),
-                RulerLevel::Beat => ((l.ruler.height / 2.0).floor(), p.border_strong),
-                RulerLevel::Tick => ((l.ruler.height / 3.0).floor(), p.border_strong),
+                RulerLevel::Bar => (
+                    (l.ruler.height * 0.72).floor(),
+                    p.border_strong.with_alpha(0.72),
+                ),
+                RulerLevel::Beat => (
+                    (l.ruler.height * 0.38).floor(),
+                    p.border_subtle.with_alpha(0.85),
+                ),
+                RulerLevel::Tick => (
+                    (l.ruler.height * 0.24).floor(),
+                    p.border_subtle.with_alpha(0.60),
+                ),
             };
             fill(
                 self,
@@ -2083,9 +2385,9 @@ impl Ui {
             );
             if let Some(text) = &mark.label {
                 self.label(
-                    Rect::new(x + 3.0, l.ruler.y + 1.0, 80.0, 14.0),
+                    Rect::new(x + 4.0, l.ruler.y + 2.0, 80.0, 14.0),
                     text,
-                    TEXT_10,
+                    TEXT_10.mono(),
                     p.text_secondary,
                     Align::Start,
                 );
@@ -2099,12 +2401,14 @@ impl Ui {
             l.grid.height + l.lane.height,
         ));
         let span = Rect::new(l.grid.x, l.grid.y, l.grid.width, l.grid.height);
+        let bar_col = p.grid_bar_line.with_alpha(if dark { 0.42 } else { 0.44 });
+        let beat_col = p.grid_line.with_alpha(if dark { 0.22 } else { 0.26 });
         for mark in &marks {
             let x = f.x(mark.tick).round();
             let color = if mark.level == RulerLevel::Bar {
-                p.grid_bar_line
+                bar_col
             } else {
-                p.grid_line
+                beat_col
             };
             fill(self, Rect::new(x, span.y, 1.0, span.height), color);
             fill(self, Rect::new(x, l.lane.y, 1.0, l.lane.height), color);
@@ -2115,18 +2419,15 @@ impl Ui {
             let right = view.viewport.px_to_tick(f64::from(l.grid.width));
             let first = (left / step as f64).ceil() as i64;
             let last = (right / step as f64).floor() as i64;
+            let step_col = p.grid_line.with_alpha(if dark { 0.13 } else { 0.16 });
             for index in first..=last.min(first.saturating_add(4_096)) {
                 let x = f.x(index.saturating_mul(step)).round();
-                fill(
-                    self,
-                    Rect::new(x, span.y, 1.0, span.height),
-                    p.grid_line.with_alpha(0.4),
-                );
+                fill(self, Rect::new(x, span.y, 1.0, span.height), step_col);
             }
         }
         let (start, end) = view.clip;
         let (x0, x1) = (f.x(start).round(), f.x(end).round());
-        let shade = p.shell_base.with_alpha(0.72);
+        let shade = p.shell_inset.with_alpha(if dark { 0.56 } else { 0.52 });
         fill(
             self,
             Rect::new(
@@ -2153,10 +2454,10 @@ impl Ui {
                 Rect::new(
                     x,
                     l.ruler.y,
-                    2.0,
+                    1.5,
                     l.ruler.height + l.grid.height + l.lane.height,
                 ),
-                view.color,
+                view.color.with_alpha(0.75),
             );
         }
         self.pop_clip();
@@ -2234,9 +2535,32 @@ impl Ui {
             self.push_clip(band);
             fill(
                 self,
-                Rect::new(x, band.y, 2.0, band.height),
+                Rect::new(x - 2.0, band.y, 5.0, band.height),
+                p.playhead_glow.with_alpha(p.playhead_glow.a * 0.55),
+            );
+            fill(
+                self,
+                Rect::new(x - 1.0, band.y, 3.0, band.height),
+                p.playhead_glow,
+            );
+            fill(
+                self,
+                Rect::new(x, band.y, 1.5, band.height),
                 p.accent_playhead,
             );
+            let cx = x + 0.75;
+            let mut cap = PathData::new();
+            cap.move_to(Point::new(cx - 5.0, l.ruler.y + 1.0));
+            cap.line_to(Point::new(cx + 5.0, l.ruler.y + 1.0));
+            cap.line_to(Point::new(cx + 5.0, l.ruler.y + 5.5));
+            cap.line_to(Point::new(cx, l.ruler.y + 10.5));
+            cap.line_to(Point::new(cx - 5.0, l.ruler.y + 5.5));
+            cap.close();
+            self.scene().push(Command::Path {
+                path: Arc::new(cap),
+                fill: Some(p.accent_playhead),
+                stroke: None,
+            });
             self.pop_clip();
         }
         if let Some(text) = view.hint {
@@ -2248,8 +2572,26 @@ impl Ui {
                 width + 20.0,
                 TEXT_11.line_height + 10.0,
             );
-            fill(self, plate, p.surface_panel.with_alpha(0.94));
-            outline(self, plate, 1.0, p.border_strong);
+            let plate_r = self.theme().radius(RADIUS_CONTROL);
+            self.scene().push(Command::Shadow {
+                rect: plate,
+                radius: plate_r,
+                offset: Point::new(0.0, 2.0),
+                blur: 8.0,
+                spread: 0.0,
+                color: p.shadow.with_alpha(if dark { 0.36 } else { 0.10 }),
+            });
+            self.scene().push(Command::Rect {
+                rect: plate,
+                radius: plate_r,
+                color: p.surface_panel.with_alpha(0.94),
+            });
+            self.scene().push(Command::Outline {
+                rect: plate,
+                radius: plate_r,
+                width: 1.0,
+                color: p.border_subtle,
+            });
             self.label(
                 inset(plate, 10.0, 0.0),
                 text,
@@ -2272,6 +2614,7 @@ impl Ui {
         let l = f.layout;
         let view = f.view;
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let (vis_start, vis_end) = f.visible_ticks;
         let kind = f.active_lane;
         let availability =
@@ -2285,14 +2628,14 @@ impl Ui {
             fill(
                 self,
                 Rect::new(inner.x, mid_y, inner.width, 1.0),
-                p.border_strong.with_alpha(0.6),
+                p.border_strong.with_alpha(0.45),
             );
         }
 
         match availability {
             ExprLaneAvailability::Unavailable(reason) => {
-                // Honest graceful-degradation badge (never faked MPE curves/values).
-                let badge_w = (self.text().layout(reason, TEXT_10, None).width() + 20.0)
+                // Honest graceful-degradation pill (never faked MPE curves/values).
+                let badge_w = (self.text().layout(reason, TEXT_10, None).width() + 22.0)
                     .min((l.lane.width - 16.0).max(0.0));
                 let badge_h = 20.0_f32.min((l.lane.height - 4.0).max(0.0));
                 if badge_w > 12.0 && badge_h > 8.0 {
@@ -2302,14 +2645,27 @@ impl Ui {
                         badge_w,
                         badge_h,
                     );
+                    self.scene().push(Command::Shadow {
+                        rect: badge,
+                        radius: RADIUS_PILL,
+                        offset: Point::new(0.0, 1.0),
+                        blur: 5.0,
+                        spread: 0.0,
+                        color: p.shadow.with_alpha(if dark { 0.30 } else { 0.08 }),
+                    });
                     self.scene().push(Command::Rect {
                         rect: badge,
-                        radius: RADIUS_CONTROL,
+                        radius: RADIUS_PILL,
                         color: p.surface_panel.with_alpha(0.88),
                     });
-                    outline(self, badge, 1.0, p.border_subtle);
+                    self.scene().push(Command::Outline {
+                        rect: badge,
+                        radius: RADIUS_PILL,
+                        width: 1.0,
+                        color: p.border_subtle.with_alpha(0.85),
+                    });
                     self.label(
-                        inset(badge, 6.0, 0.0),
+                        inset(badge, 8.0, 0.0),
                         reason,
                         TEXT_10,
                         p.text_muted,
@@ -2333,11 +2689,36 @@ impl Ui {
                             (inner.bottom() - top).round().max(1.0),
                         );
                         let color = match (note.selected, note.ghost) {
-                            (_, true) => view.color.with_alpha(0.4),
+                            (_, true) => view.color.with_alpha(0.35),
                             (true, _) => p.accent_selection,
-                            _ => view.color.mix(p.text_primary, 0.3),
+                            _ => view
+                                .color
+                                .mix(p.text_primary, if dark { 0.14 } else { 0.24 }),
                         };
-                        fill(self, stem, color);
+                        let stem_bar = Rect::new(
+                            x + 1.5,
+                            top.round(),
+                            3.0,
+                            (inner.bottom() - top).round().max(1.0),
+                        );
+                        self.scene().push(Command::Rect {
+                            rect: stem_bar,
+                            radius: 1.5,
+                            color: color.with_alpha(color.a * 0.65),
+                        });
+                        let head_c = Point::new(x + 3.0, top.round().max(inner.y + 3.0));
+                        if note.selected && !note.ghost {
+                            self.scene().push(Command::Circle {
+                                center: head_c,
+                                radius: 5.0,
+                                color: p.accent_selection.with_alpha(0.28),
+                            });
+                        }
+                        self.scene().push(Command::Circle {
+                            center: head_c,
+                            radius: 3.0,
+                            color,
+                        });
                         if !note.ghost {
                             let reach = Rect::new(
                                 x - STEM_REACH,
@@ -2353,8 +2734,12 @@ impl Ui {
                         }
                     }
                 } else if kind.is_continuous_curve() {
-                    // Per-note continuous expression curves (PitchBend, Timbre, Pressure).
-                    // Focused note renders at full opacity; non-focused notes ghost at 30%.
+                    // Smooth Bezier MPE expression curves with translucent fill wash & luminous nodes.
+                    let baseline_y = if kind.is_bipolar() {
+                        inner.center().y
+                    } else {
+                        inner.bottom()
+                    };
                     for note in visible_notes {
                         if !note_in_tick_window(note.start, note.end, vis_start, vis_end) {
                             continue;
@@ -2394,20 +2779,32 @@ impl Ui {
                             };
                             Point::new(x, inner.bottom() - norm * inner.height)
                         };
-                        let mapped: Vec<Point> = pts.iter().map(map_pt).collect();
-                        for seg in mapped.windows(2) {
-                            self.scene().push(Command::Line {
-                                from: seg[0],
-                                to: seg[1],
-                                width: if focused { 1.75 } else { 1.0 },
-                                color: stroke_color,
-                            });
+                        let mapped: Vec<(Point, ExprSegShape)> =
+                            pts.iter().map(|pt| (map_pt(pt), pt.shape)).collect();
+                        if mapped.len() >= 2 {
+                            push_smooth_expr_curve(
+                                self,
+                                &mapped,
+                                baseline_y,
+                                stroke_color,
+                                focused && !note.ghost,
+                            );
                         }
                         if focused {
-                            for &pt in &mapped {
+                            for &(pt, _) in &mapped {
+                                self.scene().push(Command::Circle {
+                                    center: pt,
+                                    radius: 4.5,
+                                    color: stroke_color.with_alpha(0.22),
+                                });
                                 self.scene().push(Command::Circle {
                                     center: pt,
                                     radius: 3.0,
+                                    color: p.surface_canvas,
+                                });
+                                self.scene().push(Command::Circle {
+                                    center: pt,
+                                    radius: 2.1,
                                     color: stroke_color,
                                 });
                             }
@@ -2437,30 +2834,49 @@ impl Ui {
                             _ => kind.default_normalized(),
                         };
                         let x = f.x(note.start).round();
-                        let stem = if kind.is_bipolar() {
+                        let (stem, tip_y) = if kind.is_bipolar() {
                             let mid = inner.center().y;
                             let target = mid - raw * (inner.height * 0.5);
-                            Rect::new(
-                                x,
-                                target.min(mid).round(),
-                                STEM_WIDTH,
-                                (target - mid).abs().round().max(1.0),
+                            (
+                                Rect::new(
+                                    x,
+                                    target.min(mid).round(),
+                                    STEM_WIDTH,
+                                    (target - mid).abs().round().max(1.0),
+                                ),
+                                target.round(),
                             )
                         } else {
                             let top = inner.bottom() - raw.clamp(0.0, 1.0) * inner.height;
-                            Rect::new(
-                                x,
+                            (
+                                Rect::new(
+                                    x,
+                                    top.round(),
+                                    STEM_WIDTH,
+                                    (inner.bottom() - top).round().max(1.0),
+                                ),
                                 top.round(),
-                                STEM_WIDTH,
-                                (inner.bottom() - top).round().max(1.0),
                             )
                         };
                         let color = match (note.selected, note.ghost) {
-                            (_, true) => view.color.with_alpha(0.4),
+                            (_, true) => view.color.with_alpha(0.35),
                             (true, _) => p.accent_selection,
                             _ => p.accent_modulation,
                         };
-                        fill(self, stem, color);
+                        let bar = Rect::new(x + 1.5, stem.y, 3.0, stem.height);
+                        self.scene().push(Command::Rect {
+                            rect: bar,
+                            radius: 1.5,
+                            color: color.with_alpha(color.a * 0.65),
+                        });
+                        self.scene().push(Command::Circle {
+                            center: Point::new(
+                                x + 3.0,
+                                tip_y.clamp(inner.y + 3.0, inner.bottom() - 3.0),
+                            ),
+                            radius: 3.0,
+                            color,
+                        });
                         if !note.ghost {
                             let reach = Rect::new(
                                 x - STEM_REACH,
@@ -2484,8 +2900,17 @@ impl Ui {
     fn draw_ghost_layer_note(&mut self, ghost: &GhostNoteLook, rect: Rect) {
         let p = self.theme().palette;
         let body = ghost.color.mix(p.surface_raised, 0.25);
-        fill(self, rect, body.with_alpha(GHOST_NOTE_ALPHA));
-        dashed_outline(self, rect, ghost.color.with_alpha(0.70));
+        let note_r = self
+            .theme()
+            .radius(4.0)
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+        self.scene().push(Command::Rect {
+            rect,
+            radius: note_r,
+            color: body.with_alpha(GHOST_NOTE_ALPHA),
+        });
+        dashed_outline(self, rect, ghost.color.with_alpha(0.65));
     }
 
     fn draw_note(
@@ -2498,14 +2923,32 @@ impl Ui {
         f: &Frame,
     ) {
         let p = self.theme().palette;
+        let dark = self.theme().is_dark();
         let strength = f32::from(note.velocity.min(127)) / 127.0;
-        let body = color
-            .mix(p.text_primary, 0.18)
-            .mix(p.surface_raised, 0.5 * (1.0 - strength));
-        let (face, edge) = if note.selected {
-            (p.accent_selection.mix(p.highlight, 0.12), p.text_primary)
+        let body_base = if dark {
+            color
+                .mix(p.surface_panel, 0.44 * (1.0 - strength))
+                .mix(p.highlight, 0.14 * strength)
         } else {
-            (body, color.mix(p.text_primary, 0.6))
+            color
+                .mix(p.text_primary, 0.12 * strength)
+                .mix(p.surface_raised, 0.46 * (1.0 - strength))
+        };
+        let (face_top, face_bot, edge) = if note.selected {
+            let sel = p
+                .accent_selection
+                .mix(p.highlight, if dark { 0.20 } else { 0.12 });
+            (
+                sel.mix(p.highlight, 0.14),
+                p.accent_selection,
+                p.accent_selection.mix(p.highlight, 0.48),
+            )
+        } else {
+            (
+                body_base.mix(p.highlight, if dark { 0.12 } else { 0.16 }),
+                body_base.mix(p.shadow, if dark { 0.18 } else { 0.08 }),
+                color.mix(if dark { p.highlight } else { p.text_primary }, 0.32),
+            )
         };
         let pressure_boost = expr
             .and_then(|e| e.pressure.first())
@@ -2515,11 +2958,66 @@ impl Ui {
         } else {
             pressure_boost.clamp(0.5, 1.0)
         };
-        fill(self, rect, face.with_alpha(alpha));
+        let note_r = self
+            .theme()
+            .radius(4.0)
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
+
+        if note.selected && !note.ghost && visible.width >= 4.0 {
+            self.scene().push(Command::Shadow {
+                rect: visible,
+                radius: note_r,
+                offset: Point::new(0.0, 0.0),
+                blur: 6.0,
+                spread: 0.5,
+                color: p
+                    .accent_selection
+                    .with_alpha(if dark { 0.44 } else { 0.28 }),
+            });
+        }
+
         if note.ghost {
+            self.scene().push(Command::Rect {
+                rect,
+                radius: note_r,
+                color: face_top.with_alpha(alpha),
+            });
             dashed_outline(self, visible, edge.with_alpha(0.65));
         } else {
-            outline(self, rect, 1.0, edge.with_alpha(alpha));
+            self.scene().push(Command::Gradient {
+                rect,
+                radius: note_r,
+                top: face_top.with_alpha(alpha),
+                bottom: face_bot.with_alpha(alpha),
+            });
+            if visible.width >= 6.0 && visible.height >= 5.0 {
+                fill(
+                    self,
+                    Rect::new(
+                        visible.x + 2.0,
+                        visible.y + 0.5,
+                        (visible.width - 4.0).max(0.0),
+                        1.0,
+                    ),
+                    p.highlight
+                        .with_alpha((if dark { 0.24 } else { 0.44 }) * alpha),
+                );
+            }
+            if visible.width >= 8.0 && visible.height >= 5.0 {
+                let vel_h = ((visible.height - 2.0) * (0.28 + 0.72 * strength)).max(2.0);
+                self.scene().push(Command::Rect {
+                    rect: Rect::new(rect.x + 1.0, rect.bottom() - 1.0 - vel_h, 2.0, vel_h),
+                    radius: 1.0,
+                    color: p.highlight.with_alpha(0.45 * alpha),
+                });
+            }
+            self.scene().push(Command::Outline {
+                rect,
+                radius: note_r,
+                width: if note.selected { 1.5 } else { 1.0 },
+                color: edge.with_alpha(if note.selected { 0.96 } else { 0.62 * alpha }),
+            });
         }
 
         // Pitch label inside tall, wide notes, clamped strictly to visible grid bounds so
@@ -2531,66 +3029,88 @@ impl Ui {
             && visible.y.is_finite()
             && visible.width.is_finite()
         {
-            let composited = composite_over(face.with_alpha(alpha), p.surface_raised);
+            let composited = composite_over(face_bot.with_alpha(alpha), p.surface_canvas);
             let ink = best_text_on(
                 composited,
                 Color::rgb(0xFF, 0xFF, 0xFF),
                 Color::rgb(0x11, 0x14, 0x18),
             );
             let label_rect = Rect::new(
-                visible.x + 3.0,
+                visible.x + 5.0,
                 visible.y,
-                (visible.width - 5.0).max(0.0),
+                (visible.width - 7.0).max(0.0),
                 visible.height,
             );
-            self.label(label_rect, &key_name(note.key), TEXT_10, ink, Align::Start);
+            self.label(
+                label_rect,
+                &key_name(note.key),
+                TEXT_10.medium(),
+                ink,
+                Align::Start,
+            );
         }
 
         if let Some(expr) = expr {
             if expr.timbre.len() >= 2 {
                 let inner_h = (rect.height - 4.0).max(1.0);
-                let pts: Vec<Point> = expr
-                    .timbre
-                    .iter()
-                    .map(|pt| {
-                        let x = f
-                            .x(note.start.saturating_add(pt.offset_ticks))
-                            .clamp(rect.x, rect.right());
-                        let y = rect.bottom() - 2.0 - pt.value.clamp(0.0, 1.0) * inner_h;
-                        Point::new(x, y)
-                    })
-                    .collect();
-                for seg in pts.windows(2) {
-                    self.scene().push(Command::Line {
-                        from: seg[0],
-                        to: seg[1],
-                        width: 1.0,
-                        color: p.highlight.with_alpha(0.75),
-                    });
+                let mut path = PathData::new();
+                let mut prev: Option<Point> = None;
+                for pt in &expr.timbre {
+                    let x = f
+                        .x(note.start.saturating_add(pt.offset_ticks))
+                        .clamp(rect.x, rect.right());
+                    let y = rect.bottom() - 2.0 - pt.value.clamp(0.0, 1.0) * inner_h;
+                    let cur = Point::new(x, y);
+                    if let Some(p0) = prev {
+                        let mx = (p0.x + cur.x) * 0.5;
+                        path.cubic_to(Point::new(mx, p0.y), Point::new(mx, cur.y), cur);
+                    } else {
+                        path.move_to(cur);
+                    }
+                    prev = Some(cur);
                 }
+                self.scene().push(Command::Path {
+                    path: Arc::new(path),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 1.25,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: p.highlight.with_alpha(0.78),
+                    }),
+                });
             }
             if expr.pitch_bend.len() >= 2 {
                 let row_px = f.axis.row_px();
                 let center_y = rect.center().y;
-                let pts: Vec<Point> = expr
-                    .pitch_bend
-                    .iter()
-                    .map(|pt| {
-                        let x = f.x(note.start.saturating_add(pt.offset_ticks));
-                        let semi = pt
-                            .value
-                            .clamp(-PITCH_BEND_DISPLAY_SEMITONES, PITCH_BEND_DISPLAY_SEMITONES);
-                        Point::new(x, center_y - semi * row_px)
-                    })
-                    .collect();
-                for seg in pts.windows(2) {
-                    self.scene().push(Command::Line {
-                        from: seg[0],
-                        to: seg[1],
-                        width: 1.5,
-                        color: p.accent_modulation,
-                    });
+                let mut path = PathData::new();
+                let mut prev: Option<Point> = None;
+                for pt in &expr.pitch_bend {
+                    let x = f.x(note.start.saturating_add(pt.offset_ticks));
+                    let semi = pt
+                        .value
+                        .clamp(-PITCH_BEND_DISPLAY_SEMITONES, PITCH_BEND_DISPLAY_SEMITONES);
+                    let cur = Point::new(x, center_y - semi * row_px);
+                    if let Some(p0) = prev {
+                        let mx = (p0.x + cur.x) * 0.5;
+                        path.cubic_to(Point::new(mx, p0.y), Point::new(mx, cur.y), cur);
+                    } else {
+                        path.move_to(cur);
+                    }
+                    prev = Some(cur);
                 }
+                self.scene().push(Command::Path {
+                    path: Arc::new(path),
+                    fill: None,
+                    stroke: Some(StrokeStyle {
+                        width: 1.75,
+                        cap: LineCapStyle::Round,
+                        join: LineJoinStyle::Round,
+                        dash: None,
+                        color: p.accent_modulation,
+                    }),
+                });
             }
         }
     }
@@ -2795,9 +3315,19 @@ impl Ui {
                     (from.x - pointer.x).abs(),
                     (from.y - pointer.y).abs(),
                 );
+                let area_r = self.theme().radius(4.0);
                 self.push_clip(f.layout.grid);
-                fill(self, area, p.marquee_fill);
-                outline(self, area, 1.0, p.marquee_border);
+                self.scene().push(Command::Rect {
+                    rect: area,
+                    radius: area_r,
+                    color: p.marquee_fill,
+                });
+                self.scene().push(Command::Outline {
+                    rect: area,
+                    radius: area_r,
+                    width: 1.0,
+                    color: p.marquee_border,
+                });
                 self.pop_clip();
             }
             return;
@@ -2834,15 +3364,297 @@ impl Ui {
         let (face, border) = if allowed {
             (
                 f.view.color.with_alpha(0.45),
-                f.view.color.mix(p.text_primary, 0.6).with_alpha(0.45),
+                f.view.color.mix(p.text_primary, 0.6).with_alpha(0.55),
             )
         } else {
             (p.missing_fill, p.accent_record.with_alpha(0.62))
         };
+        let r = self
+            .theme()
+            .radius(4.0)
+            .min(rect.width * 0.5)
+            .min(rect.height * 0.5);
         self.push_clip(grid);
-        fill(self, rect, face);
-        outline(self, rect, 1.0, border);
+        self.scene().push(Command::Rect {
+            rect,
+            radius: r,
+            color: face,
+        });
+        self.scene().push(Command::Outline {
+            rect,
+            radius: r,
+            width: 1.0,
+            color: border,
+        });
         self.pop_clip();
+    }
+}
+
+fn draw_layer_eye_glyph(ui: &mut Ui, center: Point, visible: bool, color: Color) {
+    let mut path = PathData::new();
+    let x0 = center.x - 4.2;
+    let x1 = center.x + 4.2;
+    path.move_to(Point::new(x0, center.y));
+    path.quad_to(
+        Point::new(center.x, center.y - 3.6),
+        Point::new(x1, center.y),
+    );
+    path.quad_to(
+        Point::new(center.x, center.y + 3.6),
+        Point::new(x0, center.y),
+    );
+    path.close();
+    ui.scene().push(Command::Path {
+        path: Arc::new(path),
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width: 1.15,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: None,
+            color,
+        }),
+    });
+    if visible {
+        ui.scene().push(Command::Circle {
+            center,
+            radius: 1.4,
+            color,
+        });
+    } else {
+        let mut slash = PathData::new();
+        slash.move_to(Point::new(center.x - 3.6, center.y + 3.2));
+        slash.line_to(Point::new(center.x + 3.6, center.y - 3.2));
+        ui.scene().push(Command::Path {
+            path: Arc::new(slash),
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 1.2,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color,
+            }),
+        });
+    }
+}
+
+fn draw_layer_lock_glyph(ui: &mut Ui, center: Point, locked: bool, color: Color) {
+    let body = Rect::new(center.x - 3.2, center.y - 0.6, 6.4, 4.4);
+    ui.scene().push(Command::Outline {
+        rect: body,
+        radius: 1.2,
+        width: 1.15,
+        color,
+    });
+    let mut shackle = PathData::new();
+    if locked {
+        shackle.move_to(Point::new(center.x - 2.0, center.y - 0.6));
+        shackle.line_to(Point::new(center.x - 2.0, center.y - 2.6));
+        shackle.quad_to(
+            Point::new(center.x, center.y - 4.8),
+            Point::new(center.x + 2.0, center.y - 2.6),
+        );
+        shackle.line_to(Point::new(center.x + 2.0, center.y - 0.6));
+    } else {
+        shackle.move_to(Point::new(center.x - 2.0, center.y - 0.6));
+        shackle.line_to(Point::new(center.x - 2.0, center.y - 2.8));
+        shackle.quad_to(
+            Point::new(center.x + 0.2, center.y - 4.8),
+            Point::new(center.x + 2.2, center.y - 3.2),
+        );
+    }
+    ui.scene().push(Command::Path {
+        path: Arc::new(shackle),
+        fill: None,
+        stroke: Some(StrokeStyle {
+            width: 1.15,
+            cap: LineCapStyle::Round,
+            join: LineJoinStyle::Round,
+            dash: None,
+            color,
+        }),
+    });
+}
+
+fn notes_bar_index_at(tick: i64, meters: &[MeterEntry]) -> i64 {
+    let tick = tick.max(0);
+    let mut bar_idx: i64 = 0;
+    let mut seg_start: i64 = 0;
+    let mut seg_bar: i64 = 3840;
+    for m in meters
+        .iter()
+        .filter(|m| m.beats_per_bar > 0 && m.beat_ticks > 0)
+    {
+        let m_start = m.start.max(0);
+        if m_start > tick {
+            break;
+        }
+        if m_start > seg_start {
+            bar_idx = bar_idx.saturating_add((m_start - seg_start + seg_bar - 1) / seg_bar);
+            seg_start = m_start;
+        }
+        seg_bar = i64::from(m.beats_per_bar)
+            .saturating_mul(m.beat_ticks)
+            .max(1);
+    }
+    bar_idx.saturating_add((tick - seg_start) / seg_bar)
+}
+
+fn draw_notes_alternating_bars(
+    ui: &mut Ui,
+    area: Rect,
+    viewport: Viewport,
+    meters: &[MeterEntry],
+    marks: &[crate::timeline::RulerMark],
+) {
+    if area.is_empty() {
+        return;
+    }
+    let p = ui.theme().palette;
+    let dark = ui.theme().is_dark();
+    let odd_bg = p
+        .surface_canvas
+        .mix(p.shell_inset, if dark { 0.44 } else { 0.35 });
+    let bar_ticks: Vec<i64> = marks
+        .iter()
+        .filter(|m| m.level == RulerLevel::Bar)
+        .map(|m| m.tick)
+        .collect();
+    if bar_ticks.is_empty() {
+        let left_tick = viewport.left.max(0.0).floor() as i64;
+        if notes_bar_index_at(left_tick, meters).rem_euclid(2) == 1 {
+            fill(ui, area, odd_bg);
+        }
+        return;
+    }
+    let stride = if bar_ticks.len() >= 2 {
+        (notes_bar_index_at(bar_ticks[1], meters) - notes_bar_index_at(bar_ticks[0], meters)).max(1)
+    } else {
+        1
+    };
+    let first_x = (area.x + viewport.tick_to_px(bar_ticks[0] as f64))
+        .round()
+        .min(area.right());
+    if first_x > area.x {
+        let lead_group = (notes_bar_index_at(bar_ticks[0], meters) / stride) - 1;
+        if lead_group.rem_euclid(2) == 1 {
+            fill(
+                ui,
+                Rect::new(area.x, area.y, first_x - area.x, area.height),
+                odd_bg,
+            );
+        }
+    }
+    for (i, &t0) in bar_ticks.iter().enumerate() {
+        let x0 = (area.x + viewport.tick_to_px(t0 as f64))
+            .round()
+            .max(area.x);
+        let x1 = bar_ticks.get(i + 1).map_or(area.right(), |&t1| {
+            (area.x + viewport.tick_to_px(t1 as f64))
+                .round()
+                .min(area.right())
+        });
+        if x1 > x0 && (notes_bar_index_at(t0, meters) / stride).rem_euclid(2) == 1 {
+            fill(ui, Rect::new(x0, area.y, x1 - x0, area.height), odd_bg);
+        }
+    }
+}
+
+fn push_smooth_expr_curve(
+    ui: &mut Ui,
+    points: &[(Point, ExprSegShape)],
+    baseline_y: f32,
+    color: Color,
+    focused: bool,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut stroke_path = PathData::new();
+    let mut fill_path = PathData::new();
+    let first = points[0].0;
+    stroke_path.move_to(first);
+    fill_path.move_to(Point::new(first.x, baseline_y));
+    fill_path.line_to(first);
+
+    for seg in points.windows(2) {
+        let (a, shape) = seg[0];
+        let (b, _) = seg[1];
+        match shape {
+            ExprSegShape::Hold => {
+                let corner = Point::new(b.x, a.y);
+                stroke_path.line_to(corner);
+                stroke_path.line_to(b);
+                fill_path.line_to(corner);
+                fill_path.line_to(b);
+            }
+            ExprSegShape::Linear => {
+                let mx = (a.x + b.x) * 0.5;
+                let c1 = Point::new(mx, a.y);
+                let c2 = Point::new(mx, b.y);
+                stroke_path.cubic_to(c1, c2, b);
+                fill_path.cubic_to(c1, c2, b);
+            }
+            ExprSegShape::Curve { tension } => {
+                let t = if tension.is_finite() {
+                    tension.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = a.x + (b.x - a.x) * 0.5;
+                let cy = (a.y + b.y) * 0.5 + (b.y - a.y) * 0.35 * t;
+                let ctrl = Point::new(cx, cy);
+                stroke_path.quad_to(ctrl, b);
+                fill_path.quad_to(ctrl, b);
+            }
+        }
+    }
+    let last = points[points.len() - 1].0;
+    fill_path.line_to(Point::new(last.x, baseline_y));
+    fill_path.close();
+
+    if focused {
+        ui.scene().push(Command::Path {
+            path: Arc::new(fill_path),
+            fill: Some(color.with_alpha(color.a * 0.16)),
+            stroke: None,
+        });
+        let arc_path = Arc::new(stroke_path);
+        ui.scene().push(Command::Path {
+            path: Arc::clone(&arc_path),
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 4.5,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color: color.with_alpha(color.a * 0.22),
+            }),
+        });
+        ui.scene().push(Command::Path {
+            path: arc_path,
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 2.0,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color,
+            }),
+        });
+    } else {
+        ui.scene().push(Command::Path {
+            path: Arc::new(stroke_path),
+            fill: None,
+            stroke: Some(StrokeStyle {
+                width: 1.2,
+                cap: LineCapStyle::Round,
+                join: LineJoinStyle::Round,
+                dash: None,
+                color,
+            }),
+        });
     }
 }
 
