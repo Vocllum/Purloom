@@ -1,0 +1,645 @@
+use std::collections::BTreeMap;
+
+use purloom_core::{Command, LaneId, LanePoint, Project, Shape, Target, Tick, MAX_TIME, PPQ};
+
+use super::{refused, Studio};
+use crate::editor::Applied;
+
+pub const DEFAULT_RDP_EPSILON: f64 = 0.005;
+pub const DEFAULT_TOUCH_RETURN_TICKS: i64 = PPQ / 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutoWriteMode {
+    Off,
+    #[default]
+    Read,
+    Touch,
+    Latch,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoRecordConfig {
+    /// Maximum vertical interpolation error in normalized units preserved by Ramer-Douglas-Peucker.
+    pub rdp_epsilon: f64,
+    /// Duration in ticks for the smooth return ramp after `Touch` release.
+    pub touch_return_ticks: i64,
+}
+
+impl Default for AutoRecordConfig {
+    fn default() -> Self {
+        Self {
+            rdp_epsilon: DEFAULT_RDP_EPSILON,
+            touch_return_ticks: DEFAULT_TOUCH_RETURN_TICKS,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TargetStream {
+    touched: bool,
+    latched: bool,
+    start_tick: Tick,
+    last_tick: Tick,
+    last_value: f64,
+    samples: Vec<(Tick, f64)>,
+}
+
+impl TargetStream {
+    fn new(tick: Tick, value: f64, touched: bool, latched: bool) -> Self {
+        Self {
+            touched,
+            latched,
+            start_tick: tick,
+            last_tick: tick,
+            last_value: value,
+            samples: vec![(tick, value)],
+        }
+    }
+
+    fn push(&mut self, tick: Tick, value: f64) {
+        if tick < self.start_tick {
+            self.start_tick = tick;
+        }
+        if tick >= self.last_tick {
+            self.last_tick = tick;
+            self.last_value = value;
+        }
+        if let Some(last) = self.samples.last_mut() {
+            if last.0 == tick {
+                last.1 = value;
+                return;
+            }
+        }
+        self.samples.push((tick, value));
+    }
+}
+
+fn normalize_f64(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn sanitize_tick(tick: Tick) -> Tick {
+    Tick(tick.0.clamp(0, MAX_TIME))
+}
+
+fn sanitize_unit_value(value: f32) -> Option<f64> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(normalize_f64(f64::from(value).clamp(0.0, 1.0)))
+}
+
+fn dedup_sorted_samples(samples: &[(Tick, f64)]) -> Vec<(Tick, f64)> {
+    let mut ordered: BTreeMap<Tick, f64> = BTreeMap::new();
+    for &(tick, value) in samples {
+        if value.is_finite() {
+            ordered.insert(sanitize_tick(tick), normalize_f64(value));
+        }
+    }
+    ordered.into_iter().collect()
+}
+
+/// Simplifies a `(Tick, f64)` automation stream using iterative Ramer-Douglas-Peucker reduction
+/// measured by exact vertical interpolation error, preserving endpoints and inflection peaks within
+/// `epsilon`.
+pub fn rdp_thin(points: &[(Tick, f64)], epsilon: f64) -> Vec<(Tick, f64)> {
+    let cleaned = dedup_sorted_samples(points);
+    let len = cleaned.len();
+    if len <= 2 {
+        return cleaned;
+    }
+    let eps = if epsilon.is_finite() {
+        epsilon.max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut keep = vec![false; len];
+    keep[0] = true;
+    keep[len - 1] = true;
+
+    let mut stack = vec![(0_usize, len - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let (t0, v0) = cleaned[start];
+        let (t1, v1) = cleaned[end];
+        let dt = (t1.0 - t0.0) as f64;
+
+        let mut max_err = -1.0_f64;
+        let mut max_idx = start;
+        for (idx, &(t, v)) in cleaned.iter().enumerate().take(end).skip(start + 1) {
+            let err = if dt <= 0.0 {
+                (v - v0).abs()
+            } else {
+                let frac = (t.0 - t0.0) as f64 / dt;
+                let interp = v0 + (v1 - v0) * frac;
+                (v - interp).abs()
+            };
+            if err > max_err {
+                max_err = err;
+                max_idx = idx;
+            }
+        }
+
+        if max_err > eps && max_idx > start && max_idx < end {
+            keep[max_idx] = true;
+            stack.push((start, max_idx));
+            stack.push((max_idx, end));
+        }
+    }
+
+    cleaned
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, point)| keep[idx].then_some(point))
+        .collect()
+}
+
+fn leaf_target(project: &Project, target: &Target) -> Option<Target> {
+    match target {
+        Target::Param(addr) => project.resolve(addr).map(Target::Param),
+        Target::Gain(_) | Target::Pan(_) => Some(target.clone()),
+    }
+}
+
+fn lane_for_target(project: &Project, target: &Target) -> Option<LaneId> {
+    let leaf = leaf_target(project, target)?;
+    project
+        .lanes()
+        .keys()
+        .copied()
+        .find(|&id| project.lane_leaf(id).as_ref() == Some(&leaf))
+}
+
+fn underlying_value_at(studio: &Studio, target: &Target, tick: Tick) -> Option<f64> {
+    let project = studio.project();
+    if let Some(lane_id) = lane_for_target(project, target) {
+        if let Some(val) = project.lane(lane_id).and_then(|lane| lane.value_at(tick)) {
+            return Some(normalize_f64(val));
+        }
+    }
+    match target {
+        Target::Gain(track_id) => project
+            .tracks()
+            .iter()
+            .find(|track| track.id == *track_id)
+            .map(|track| normalize_f64(f64::from(track.mix.gain))),
+        Target::Pan(track_id) => project
+            .tracks()
+            .iter()
+            .find(|track| track.id == *track_id)
+            .map(|track| normalize_f64(f64::from(track.mix.pan))),
+        Target::Param(addr) => studio.device_param_value(addr).map(normalize_f64),
+    }
+}
+
+fn build_lane_command(
+    project: &Project,
+    target: Target,
+    splice_start: Tick,
+    splice_end: Tick,
+    points: Vec<(Tick, f64)>,
+) -> Option<Command> {
+    let cleaned = dedup_sorted_samples(&points);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut lane_points: Vec<LanePoint> = cleaned
+        .into_iter()
+        .map(|(tick, value)| LanePoint {
+            tick,
+            value: normalize_f64(value),
+            shape: Shape::Linear,
+        })
+        .collect();
+
+    if let Some(lane_id) = lane_for_target(project, &target) {
+        if let Some(lane) = project.lane(lane_id) {
+            let existing = lane.points();
+            let remove_start = existing.partition_point(|p| p.tick < splice_start);
+            let remove_end = existing.partition_point(|p| p.tick <= splice_end);
+
+            if remove_start > 0 && splice_start.0 > 0 {
+                let anchor_tick = Tick(splice_start.0 - 1);
+                let prev = existing[remove_start - 1];
+                if prev.tick < anchor_tick {
+                    if let Some(base) = lane.value_at(anchor_tick).map(normalize_f64) {
+                        if lane_points
+                            .first()
+                            .is_some_and(|first| (first.value - base).abs() > 1.0e-6)
+                        {
+                            lane_points.insert(
+                                0,
+                                LanePoint {
+                                    tick: anchor_tick,
+                                    value: base,
+                                    shape: Shape::Linear,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            return Some(Command::EditLane {
+                id: lane_id,
+                remove: remove_start..remove_end,
+                insert: lane_points,
+            });
+        }
+    }
+
+    Some(Command::AddLane {
+        target,
+        points: lane_points,
+    })
+}
+
+/// Real-time automation recording session supporting `Off`, `Read`, `Touch`, `Latch`, and `Write`
+/// modes with Ramer-Douglas-Peucker point thinning and single-step undoable commits.
+#[derive(Clone, Debug)]
+pub struct AutoRecordSession {
+    mode: AutoWriteMode,
+    config: AutoRecordConfig,
+    transport_running: bool,
+    transport_start: Option<Tick>,
+    transport_stop: Option<Tick>,
+    current_tick: Tick,
+    armed_targets: BTreeMap<Target, f64>,
+    streams: BTreeMap<Target, TargetStream>,
+}
+
+impl AutoRecordSession {
+    pub fn new(mode: AutoWriteMode) -> Self {
+        Self::with_config(mode, AutoRecordConfig::default())
+    }
+
+    pub fn with_config(mode: AutoWriteMode, config: AutoRecordConfig) -> Self {
+        Self {
+            mode,
+            config: AutoRecordConfig {
+                rdp_epsilon: if config.rdp_epsilon.is_finite() {
+                    config.rdp_epsilon.max(0.0)
+                } else {
+                    DEFAULT_RDP_EPSILON
+                },
+                touch_return_ticks: config.touch_return_ticks.max(0),
+            },
+            transport_running: false,
+            transport_start: None,
+            transport_stop: None,
+            current_tick: Tick::ZERO,
+            armed_targets: BTreeMap::new(),
+            streams: BTreeMap::new(),
+        }
+    }
+
+    pub fn mode(&self) -> AutoWriteMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: AutoWriteMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            if matches!(mode, AutoWriteMode::Off | AutoWriteMode::Read) {
+                self.streams.clear();
+            }
+        }
+    }
+
+    pub fn config(&self) -> AutoRecordConfig {
+        self.config
+    }
+
+    pub fn set_config(&mut self, config: AutoRecordConfig) {
+        self.config = AutoRecordConfig {
+            rdp_epsilon: if config.rdp_epsilon.is_finite() {
+                config.rdp_epsilon.max(0.0)
+            } else {
+                DEFAULT_RDP_EPSILON
+            },
+            touch_return_ticks: config.touch_return_ticks.max(0),
+        };
+    }
+
+    /// Arms `target` with `initial_value` (clamped to `[0.0, 1.0]`) for continuous `Write` capture.
+    pub fn arm_target(&mut self, target: Target, initial_value: f32) {
+        let Some(value) = sanitize_unit_value(initial_value) else {
+            return;
+        };
+        self.armed_targets.insert(target.clone(), value);
+        if self.mode == AutoWriteMode::Write && self.transport_running {
+            let tick = self.current_tick;
+            self.streams
+                .entry(target)
+                .or_insert_with(|| TargetStream::new(tick, value, false, true));
+        }
+    }
+
+    pub fn disarm_target(&mut self, target: &Target) {
+        self.armed_targets.remove(target);
+    }
+
+    pub fn is_armed(&self, target: &Target) -> bool {
+        self.armed_targets.contains_key(target)
+    }
+
+    pub fn is_touched(&self, target: &Target) -> bool {
+        self.streams
+            .get(target)
+            .is_some_and(|stream| stream.touched)
+    }
+
+    pub fn is_latched(&self, target: &Target) -> bool {
+        self.streams
+            .get(target)
+            .is_some_and(|stream| stream.latched)
+    }
+
+    pub fn pending_sample_count(&self, target: &Target) -> usize {
+        self.streams
+            .get(target)
+            .map_or(0, |stream| stream.samples.len())
+    }
+
+    pub fn clear(&mut self) {
+        self.streams.clear();
+        self.transport_running = false;
+        self.transport_start = None;
+        self.transport_stop = None;
+    }
+
+    pub fn start_transport(&mut self, tick: Tick) {
+        let start = sanitize_tick(tick);
+        self.transport_running = true;
+        self.transport_start = Some(start);
+        self.transport_stop = None;
+        self.current_tick = start;
+        if self.mode == AutoWriteMode::Write {
+            for (target, &initial) in &self.armed_targets {
+                self.streams
+                    .entry(target.clone())
+                    .or_insert_with(|| TargetStream::new(start, initial, false, true));
+            }
+        }
+    }
+
+    pub fn advance_transport(&mut self, tick: Tick) {
+        let tick = sanitize_tick(tick);
+        if tick > self.current_tick {
+            self.current_tick = tick;
+        }
+    }
+
+    pub fn stop_transport(&mut self, tick: Tick) {
+        let stop = sanitize_tick(tick);
+        self.transport_running = false;
+        self.transport_stop = Some(stop);
+        if stop > self.current_tick {
+            self.current_tick = stop;
+        }
+    }
+
+    pub fn begin_touch(&mut self, target: Target, tick: Tick, value: f32) {
+        if matches!(self.mode, AutoWriteMode::Off | AutoWriteMode::Read) {
+            return;
+        }
+        let Some(clamped) = sanitize_unit_value(value) else {
+            return;
+        };
+        let tick = sanitize_tick(tick);
+        if tick > self.current_tick {
+            self.current_tick = tick;
+        }
+        let latched = matches!(self.mode, AutoWriteMode::Latch | AutoWriteMode::Write);
+        match self.streams.get_mut(&target) {
+            Some(stream) => {
+                stream.touched = true;
+                stream.latched |= latched;
+                stream.push(tick, clamped);
+            }
+            None => {
+                self.streams
+                    .insert(target, TargetStream::new(tick, clamped, true, latched));
+            }
+        }
+    }
+
+    pub fn record_sample(&mut self, target: Target, tick: Tick, value: f32) {
+        if matches!(self.mode, AutoWriteMode::Off | AutoWriteMode::Read) {
+            return;
+        }
+        let Some(clamped) = sanitize_unit_value(value) else {
+            return;
+        };
+        let tick = sanitize_tick(tick);
+        if tick > self.current_tick {
+            self.current_tick = tick;
+        }
+
+        match self.mode {
+            AutoWriteMode::Off | AutoWriteMode::Read => {}
+            AutoWriteMode::Touch => {
+                if let Some(stream) = self.streams.get_mut(&target) {
+                    if stream.touched {
+                        stream.push(tick, clamped);
+                    }
+                }
+            }
+            AutoWriteMode::Latch => match self.streams.get_mut(&target) {
+                Some(stream) => {
+                    stream.latched = true;
+                    stream.push(tick, clamped);
+                }
+                None => {
+                    self.streams
+                        .insert(target, TargetStream::new(tick, clamped, true, true));
+                }
+            },
+            AutoWriteMode::Write => {
+                if let Some(entry) = self.armed_targets.get_mut(&target) {
+                    *entry = clamped;
+                }
+                match self.streams.get_mut(&target) {
+                    Some(stream) => {
+                        stream.latched = true;
+                        stream.push(tick, clamped);
+                    }
+                    None => {
+                        self.streams
+                            .insert(target, TargetStream::new(tick, clamped, true, true));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends touch on `target` at `tick`.
+    /// - In `Touch` mode, appends a smooth return ramp back to the underlying lane value,
+    ///   runs `rdp_thin`, and commits the gesture as one atomic undoable `Command::Batch`.
+    /// - In `Latch` / `Write` modes, releases touch while holding the last written value until
+    ///   `flush_to_studio`.
+    /// - In `Off` / `Read` modes, performs no mutation.
+    pub fn end_touch(&mut self, studio: &mut Studio, target: &Target, tick: Tick) -> Applied {
+        let tick = sanitize_tick(tick);
+        if tick > self.current_tick {
+            self.current_tick = tick;
+        }
+        match self.mode {
+            AutoWriteMode::Off | AutoWriteMode::Read => Applied::default(),
+            AutoWriteMode::Latch | AutoWriteMode::Write => {
+                if let Some(stream) = self.streams.get_mut(target) {
+                    stream.touched = false;
+                    if tick > stream.last_tick {
+                        stream.push(tick, stream.last_value);
+                    }
+                }
+                Applied::default()
+            }
+            AutoWriteMode::Touch => {
+                let Some(mut stream) = self.streams.remove(target) else {
+                    return Applied::default();
+                };
+                if !studio.is_open() {
+                    return refused();
+                }
+                let end_tick = tick.max(stream.last_tick);
+                if end_tick > stream.last_tick {
+                    stream.push(end_tick, stream.last_value);
+                }
+                let Some(command) =
+                    self.build_touch_command(studio, target.clone(), &stream, end_tick)
+                else {
+                    return Applied::default();
+                };
+                studio.commit(Command::Batch(vec![command]))
+            }
+        }
+    }
+
+    /// Flushes all pending recorded streams (`Latch`, `Write`, or active `Touch`) to `studio`
+    /// as ONE atomic undoable `Command::Batch`.
+    pub fn flush_to_studio(&mut self, studio: &mut Studio) -> Applied {
+        if matches!(self.mode, AutoWriteMode::Off | AutoWriteMode::Read) {
+            self.streams.clear();
+            return Applied::default();
+        }
+        if !studio.is_open() {
+            return refused();
+        }
+
+        let stop_tick = self.effective_stop_tick();
+        if self.mode == AutoWriteMode::Write {
+            if let Some(start_tick) = self.transport_start {
+                for (target, &initial) in &self.armed_targets {
+                    self.streams
+                        .entry(target.clone())
+                        .or_insert_with(|| TargetStream::new(start_tick, initial, false, true));
+                }
+            }
+        }
+
+        let pending = std::mem::take(&mut self.streams);
+        if pending.is_empty() {
+            return Applied::default();
+        }
+
+        let mut commands = Vec::with_capacity(pending.len());
+        for (target, mut stream) in pending {
+            let cmd = match self.mode {
+                AutoWriteMode::Off | AutoWriteMode::Read => None,
+                AutoWriteMode::Touch => {
+                    let end_tick = stop_tick.max(stream.last_tick);
+                    if end_tick > stream.last_tick {
+                        stream.push(end_tick, stream.last_value);
+                    }
+                    self.build_touch_command(studio, target, &stream, end_tick)
+                }
+                AutoWriteMode::Latch | AutoWriteMode::Write => {
+                    let end_tick = stop_tick.max(stream.last_tick);
+                    if end_tick > stream.last_tick {
+                        stream.push(end_tick, stream.last_value);
+                    }
+                    let thinned = rdp_thin(&stream.samples, self.config.rdp_epsilon);
+                    build_lane_command(
+                        studio.project(),
+                        target,
+                        stream.start_tick,
+                        end_tick,
+                        thinned,
+                    )
+                }
+            };
+            if let Some(command) = cmd {
+                commands.push(command);
+            }
+        }
+
+        self.transport_running = false;
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        studio.commit(Command::Batch(commands))
+    }
+
+    fn effective_stop_tick(&self) -> Tick {
+        self.transport_stop
+            .unwrap_or(self.current_tick)
+            .max(self.current_tick)
+    }
+
+    fn build_touch_command(
+        &self,
+        studio: &Studio,
+        target: Target,
+        stream: &TargetStream,
+        end_tick: Tick,
+    ) -> Option<Command> {
+        let mut thinned = rdp_thin(&stream.samples, self.config.rdp_epsilon);
+        if thinned.is_empty() {
+            return None;
+        }
+        let return_tick = Tick(
+            end_tick
+                .0
+                .saturating_add(self.config.touch_return_ticks)
+                .min(MAX_TIME),
+        );
+        let splice_end = if return_tick > end_tick {
+            if let Some(baseline) = underlying_value_at(studio, &target, return_tick) {
+                thinned.push((return_tick, baseline));
+                return_tick
+            } else {
+                end_tick
+            }
+        } else {
+            end_tick
+        };
+        build_lane_command(
+            studio.project(),
+            target,
+            stream.start_tick,
+            splice_end,
+            thinned,
+        )
+    }
+}
+
+impl Studio {
+    /// Creates a new automation recording session in `mode`.
+    pub fn begin_auto_record(&self, mode: AutoWriteMode) -> AutoRecordSession {
+        AutoRecordSession::new(mode)
+    }
+
+    /// Flushes an active `AutoRecordSession` into this studio as one atomic undoable batch.
+    pub fn flush_auto_record(&mut self, session: &mut AutoRecordSession) -> Applied {
+        session.flush_to_studio(self)
+    }
+}
