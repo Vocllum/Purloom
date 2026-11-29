@@ -197,11 +197,45 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
 
 pub fn render_workbench(workbench: &mut Workbench, width: u32, height: u32, scale: f32) -> Scene {
     let mut ui = Ui::new(TextSystem::bundled());
+    if workbench.is_commercial_v2() {
+        ui.set_theme(workbench.theme().clone());
+    }
     ui.set_scale(scale);
     ui.begin_frame(width, height, 0.0, &[]);
     let area = Rect::new(0.0, 0.0, width as f32, height as f32);
     workbench.frame(&mut ui, area, &[]);
     ui.end_frame()
+}
+
+#[allow(dead_code)]
+pub fn render_commercial_v2(
+    workbench: &mut Workbench,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Scene {
+    let prev_mode = workbench.surface_mode();
+    workbench.set_surface_mode(crate::workbench::ShellSurfaceMode::CommercialV2);
+    let scene = render_workbench(workbench, width, height, scale);
+    workbench.set_surface_mode(prev_mode);
+    scene
+}
+
+#[allow(dead_code)]
+pub fn write_commercial_v2_png(
+    workbench: &mut Workbench,
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, DemoError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(DemoError::Io)?;
+    }
+    let scene = render_commercial_v2(workbench, width, height, 1.0);
+    let image = rasterize(&scene).map_err(DemoError::Raster)?;
+    let png = image.encode_png().map_err(DemoError::Raster)?;
+    std::fs::write(path, &png).map_err(DemoError::Io)?;
+    Ok(png)
 }
 
 fn write_workbench_snapshot(dir: &Path, workbench: &mut Workbench) -> Result<PathBuf, DemoError> {

@@ -4,9 +4,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use purloom_audio_io::{Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
+use purloom_audio_io::{AssetFailure, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::Project;
-use purloom_engine::{ExportRange, ExportRate, ExportSettings};
+use purloom_engine::{
+    audible_errors, export_project_with_dag_workers, DiagnosticKind, ExportRange, ExportRate,
+    ExportSettings, ModuleRegistry, MAX_DAG_WORKERS,
+};
 
 use crate::export::{
     absolute, begin_with_publication, check_range, describe, run_export, settings_for,
@@ -167,7 +170,27 @@ impl ExportJob {
         asset_budget_bytes: u64,
         publication: ExportPublication,
     ) -> Result<Self, String> {
-        Self::launch(
+        Self::start_with_options_and_workers(
+            project,
+            project_file,
+            request,
+            wake,
+            asset_budget_bytes,
+            publication,
+            1,
+        )
+    }
+
+    pub(crate) fn start_with_options_and_workers(
+        project: Project,
+        project_file: PathBuf,
+        request: ExportRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        asset_budget_bytes: u64,
+        publication: ExportPublication,
+        dag_workers: usize,
+    ) -> Result<Self, String> {
+        Self::launch_with_workers(
             project,
             project_file,
             request,
@@ -176,6 +199,7 @@ impl ExportJob {
             publication,
             false,
             run_export,
+            dag_workers,
         )
     }
 
@@ -190,12 +214,38 @@ impl ExportJob {
         allow_unavailable: bool,
         run: Run,
     ) -> Result<Self, String> {
+        Self::launch_with_workers(
+            project,
+            project_file,
+            request,
+            wake,
+            asset_budget_bytes,
+            publication,
+            allow_unavailable,
+            run,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with_workers(
+        project: Project,
+        project_file: PathBuf,
+        request: ExportRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        asset_budget_bytes: u64,
+        publication: ExportPublication,
+        allow_unavailable: bool,
+        run: Run,
+        dag_workers: usize,
+    ) -> Result<Self, String> {
         let project_file = absolute(&project_file);
         check_range(&request.range).map_err(|failure| failure.into_lines().join("\n"))?;
         let mut pending =
             begin_with_publication(&request.output, &project_file, &project, publication)
                 .map_err(|failure| failure.into_lines().join("\n"))?;
         pending.pin();
+        let dag_workers = dag_workers.clamp(1, MAX_DAG_WORKERS);
         let gauge = Arc::new(Gauge::default());
         let (sender, ends) = mpsc::channel();
         let worker_gauge = Arc::clone(&gauge);
@@ -206,7 +256,7 @@ impl ExportJob {
                     gauge: &worker_gauge,
                     wake: wake.as_ref(),
                 };
-                let end = render(
+                let end = render_with_workers(
                     &project,
                     &project_file,
                     &request,
@@ -215,6 +265,7 @@ impl ExportJob {
                     pending,
                     pace,
                     run,
+                    dag_workers,
                 );
                 if sender.send(end).is_ok() {
                     pace.ring();
@@ -300,6 +351,7 @@ impl Drop for ExportJob {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render(
     project: &Project,
@@ -310,6 +362,31 @@ fn render(
     pending: PendingFile,
     pace: Pace<'_>,
     run: Run,
+) -> ExportEnd {
+    render_with_workers(
+        project,
+        project_file,
+        request,
+        asset_budget_bytes,
+        allow_unavailable,
+        pending,
+        pace,
+        run,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_with_workers(
+    project: &Project,
+    project_file: &Path,
+    request: &ExportRequest,
+    asset_budget_bytes: u64,
+    allow_unavailable: bool,
+    pending: PendingFile,
+    pace: Pace<'_>,
+    run: Run,
+    dag_workers: usize,
 ) -> ExportEnd {
     let settings = settings_for(
         request.rate,
@@ -322,17 +399,87 @@ fn render(
         budget_bytes: asset_budget_bytes,
         allow_unavailable,
     };
+    if dag_workers <= 1 {
+        return end_of(run_guarded(|| {
+            Ok(run(
+                project,
+                media_root,
+                request.engine_rate,
+                &settings,
+                assets,
+                pending,
+                pace,
+            )
+            .map(|rendered| summarize(project, &request.output, rendered)))
+        }));
+    }
     end_of(run_guarded(|| {
-        Ok(run(
-            project,
-            media_root,
-            request.engine_rate,
-            &settings,
-            assets,
-            pending,
-            pace,
-        )
-        .map(|rendered| summarize(project, &request.output, rendered)))
+        let out: Result<ExportSummary, Failure> = (|| {
+            drop(pending);
+            let target = absolute(&request.output);
+            let temp_path = target.with_extension("wav.tmp");
+            let file = std::fs::File::create(&temp_path).map_err(|err| {
+                Failure::Run(format!("cannot create {}: {err}", temp_path.display()))
+            })?;
+            let mut writer = std::io::BufWriter::new(file);
+            let registry = ModuleRegistry::builtin();
+            let mut store = AssetStore::new(media_root.to_path_buf(), assets.budget_bytes);
+            let report = export_project_with_dag_workers(
+                project,
+                &mut store,
+                &registry,
+                request.engine_rate,
+                &settings,
+                dag_workers,
+                &mut writer,
+            )
+            .map_err(|err| {
+                let _ = std::fs::remove_file(&temp_path);
+                Failure::Run(err.to_string())
+            })?;
+            if pace.gauge.is_cancelled() {
+                drop(writer);
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(Failure::Cancelled);
+            }
+            let heard = audible_errors(project, &report.diagnostics);
+            if !assets.allow_unavailable {
+                let reasons: Vec<_> = heard
+                    .iter()
+                    .filter(|diagnostic| {
+                        matches!(
+                            diagnostic.kind,
+                            DiagnosticKind::AssetUnavailable(AssetFailure::TooLarge { .. })
+                                | DiagnosticKind::SampleUnavailable {
+                                    failure: AssetFailure::TooLarge { .. },
+                                    ..
+                                }
+                        )
+                    })
+                    .map(|diagnostic| describe(project, diagnostic))
+                    .collect();
+                if !reasons.is_empty() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&temp_path);
+                    return Err(Failure::AssetBudget(reasons));
+                }
+            }
+            let inner = writer
+                .into_inner()
+                .map_err(|err| Failure::Run(format!("cannot flush export: {}", err.error())))?;
+            inner
+                .sync_all()
+                .map_err(|err| Failure::Run(format!("cannot sync export: {err}")))?;
+            drop(inner);
+            std::fs::rename(&temp_path, &target)
+                .map_err(|err| Failure::Run(format!("cannot write {}: {err}", target.display())))?;
+            let rendered = Rendered {
+                audible_errors: heard.len(),
+                report,
+            };
+            Ok(summarize(project, &request.output, rendered))
+        })();
+        Ok(out)
     }))
 }
 

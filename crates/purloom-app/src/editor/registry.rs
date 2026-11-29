@@ -980,6 +980,7 @@ pub struct ActionDescriptor {
     pub default_triggers: Vec<ActionTrigger>,
     pub menu_path: Option<MenuPath>,
     pub search_keywords: Vec<Cow<'static, str>>,
+    pub capability: Option<Cow<'static, str>>,
     pub repeatable: bool,
     pub pinnable: bool,
     pub toggle: bool,
@@ -1008,12 +1009,28 @@ impl ActionDescriptor {
             default_triggers: Vec::new(),
             menu_path: None,
             search_keywords: Vec::new(),
+            capability: None,
             repeatable: false,
             pinnable: true,
             toggle: false,
             works_without_project: true,
             works_while_typing: false,
         }
+    }
+
+    pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
+        self.capability = Some(Cow::Owned(capability.into()));
+        self
+    }
+
+    pub fn with_works_without_project(mut self, works_without_project: bool) -> Self {
+        self.works_without_project = works_without_project;
+        self
+    }
+
+    pub fn with_search_keywords(mut self, keywords: Vec<Cow<'static, str>>) -> Self {
+        self.search_keywords = keywords;
+        self
     }
 }
 
@@ -1778,7 +1795,7 @@ fn search_rank(query: &str, desc: &ActionDescriptor) -> Option<u8> {
 
 fn evaluate_availability(desc: &ActionDescriptor, ctx: &ActionContext) -> ActionAvailability {
     if let ActionHandlerKind::Extension { extension_id, .. } = &desc.handler {
-        if !ctx.enabled_extensions.is_empty() && !ctx.enabled_extensions.contains(extension_id) {
+        if !ctx.enabled_extensions.contains(extension_id) {
             return ActionAvailability::Hidden;
         }
     }
@@ -2488,6 +2505,7 @@ impl WorkbenchSpec {
             default_triggers: self.triggers,
             menu_path: self.menu_path,
             search_keywords: self.keywords.iter().copied().map(Cow::Borrowed).collect(),
+            capability: None,
             repeatable: false,
             pinnable: true,
             toggle: self.toggle,
@@ -2520,6 +2538,7 @@ fn build_builtin_descriptors() -> Vec<ActionDescriptor> {
             default_triggers,
             menu_path,
             search_keywords: keywords.iter().copied().map(Cow::Borrowed).collect(),
+            capability: None,
             repeatable: action.repeats(),
             pinnable: true,
             toggle,
@@ -3528,5 +3547,46 @@ mod tests {
         }
         assert!("Primary+Primary+A".parse::<ActionTrigger>().is_err());
         assert!("Other(123)".parse::<ActionTrigger>().is_err());
+    }
+
+    #[test]
+    fn extension_availability_is_hidden_unless_enabled_extensions_contains_id() {
+        let mut registry = ActionRegistry::builtins();
+        let desc = ActionDescriptor::extension(
+            "acme_meters",
+            "reset_peaks",
+            "Reset Peaks",
+            "Meters",
+            ActionScope::Global,
+        )
+        .with_capability("ui.meters");
+        registry
+            .register_extension_action("acme_meters", desc)
+            .unwrap();
+        let id = ActionId::extension("acme_meters", "reset_peaks");
+
+        let empty_ctx = ActionContext::default();
+        assert_eq!(
+            registry.availability(&id, &empty_ctx),
+            ActionAvailability::Hidden
+        );
+
+        let other_ctx = ActionContext {
+            enabled_extensions: BTreeSet::from(["other_ext".to_owned()]),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            registry.availability(&id, &other_ctx),
+            ActionAvailability::Hidden
+        );
+
+        let enabled_ctx = ActionContext {
+            enabled_extensions: BTreeSet::from(["acme_meters".to_owned()]),
+            ..ActionContext::default()
+        };
+        assert_eq!(
+            registry.availability(&id, &enabled_ctx),
+            ActionAvailability::Enabled
+        );
     }
 }

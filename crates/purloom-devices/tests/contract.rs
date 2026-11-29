@@ -145,6 +145,7 @@ fn the_enums_have_exactly_the_contracted_variants() {
     match EventKind::Trigger {
         EventKind::NoteOn | EventKind::NoteOff | EventKind::Sustain => {}
         EventKind::AllNotesOff | EventKind::AllSoundOff | EventKind::Trigger => {}
+        EventKind::PitchBend | EventKind::Timbre | EventKind::Pressure => {}
     }
     match (Conversion::Mean, WireError::UnknownPort) {
         (Conversion::Direct | Conversion::Ramp | Conversion::Sample, _) => {}

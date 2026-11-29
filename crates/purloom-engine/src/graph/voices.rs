@@ -271,7 +271,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn release(&mut self, voice: usize) {
+    fn release(&mut self, voice: usize, release_velocity: f32) {
         let now = self.now;
         let Some(slot) = self.region.voices.get_mut(voice) else {
             return;
@@ -283,7 +283,7 @@ impl Ctx<'_> {
             kind: EventKind::NoteOff,
             note: slot.note,
             key: slot.key,
-            value: 0.0,
+            value: release_velocity,
         };
         self.region.set_state(voice, State::Released);
         self.send(voice, off);
@@ -302,7 +302,7 @@ impl Ctx<'_> {
         } else if slot.state == State::Stealing {
             slot.pending = None;
         } else {
-            self.release(voice);
+            self.release(voice, event.value);
         }
     }
 
@@ -321,7 +321,7 @@ impl Ctx<'_> {
             if slot.state == State::Stealing {
                 self.cancel(voice);
             } else {
-                self.release(voice);
+                self.release(voice, 0.0);
             }
         }
     }
@@ -329,7 +329,7 @@ impl Ctx<'_> {
     fn all_notes_off(&mut self) {
         for voice in 0..self.region.voices.len() {
             match self.region.voices.get(voice).map(|slot| slot.state) {
-                Some(State::Held) => self.release(voice),
+                Some(State::Held) => self.release(voice, 0.0),
                 Some(State::Stealing) => self.cancel(voice),
                 _ => {}
             }
@@ -381,6 +381,7 @@ impl Ctx<'_> {
                 EventKind::AllNotesOff => self.all_notes_off(),
                 EventKind::AllSoundOff => self.all_sound_off(),
                 EventKind::Trigger => self.trigger(*event),
+                EventKind::PitchBend | EventKind::Timbre | EventKind::Pressure => {}
             }
         }
         let mut starts = Starts::new();
@@ -392,6 +393,18 @@ impl Ctx<'_> {
                 }
                 EventKind::NoteOff if starts.has(event.note) => self.note_off(*event),
                 _ => {}
+            }
+        }
+        for event in group {
+            if matches!(
+                event.kind,
+                EventKind::PitchBend | EventKind::Timbre | EventKind::Pressure
+            ) {
+                if let Some(voice) = self.region.holding(event.note) {
+                    if self.region.voices[voice].state == State::Held {
+                        self.send(voice, *event);
+                    }
+                }
             }
         }
     }

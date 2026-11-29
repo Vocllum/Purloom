@@ -16,16 +16,16 @@ use purloom_app::studio::Services;
 use serde_json::{json, Value};
 
 use crate::evidence::{Artifact, Error, CANCELLED};
-use crate::session::{self, Session};
+use crate::session::{self, Mode, Session};
 use tools::{Job, Operation, Tool, Work};
 
 const VERSION: &str = "2025-11-25";
-const MODE: &str = "R";
 const MAX_LINE: usize = 64 * 1024;
 const TIMEOUT: Error = Error("TIMEOUT", "The evidence job reached its deadline");
 
 #[derive(Default)]
 pub(crate) struct Roots {
+    mode: Mode,
     project: Option<PathBuf>,
     export: Option<PathBuf>,
 }
@@ -33,13 +33,30 @@ pub(crate) struct Roots {
 impl Roots {
     pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, &'static str> {
         let mut roots = Self::default();
+        let mut mode_seen = false;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
-            let target = match flag.to_str() {
-                Some("--project-root") => &mut roots.project,
-                Some("--export-root") => &mut roots.export,
-                _ => return Err("usage: purloom-mcp [--project-root DIR] [--export-root DIR]"),
-            };
+            if flag.to_str() == Some("--mode") {
+                if mode_seen {
+                    return Err("mode flag was repeated");
+                }
+                let value = args.next().ok_or("mode flag needs R or P")?;
+                roots.mode = match value.to_str() {
+                    Some("R") => Mode::R,
+                    Some("P") => Mode::P,
+                    _ => return Err("mode must be R or P"),
+                };
+                mode_seen = true;
+                continue;
+            }
+            let target =
+                match flag.to_str() {
+                    Some("--project-root") => &mut roots.project,
+                    Some("--export-root") => &mut roots.export,
+                    _ => return Err(
+                        "usage: purloom-mcp [--mode R|P] [--project-root DIR] [--export-root DIR]",
+                    ),
+                };
             if target.is_some() {
                 return Err("a root flag was repeated");
             }
@@ -56,8 +73,10 @@ impl Roots {
 
     pub(crate) fn startup_message(&self) -> String {
         format!(
-            "purloom-mcp mode={MODE} project_root={:?} export_root={:?}",
-            self.project, self.export
+            "purloom-mcp mode={} project_root={:?} export_root={:?}",
+            self.mode.as_str(),
+            self.project,
+            self.export
         )
     }
 
@@ -266,7 +285,7 @@ impl Server {
             _ if self.connection != Connection::Ready => {
                 self.rpc_error(id, -32002, "Server not initialized")
             }
-            "tools/list" => self.reply(id, json!({"tools": tools::list()})),
+            "tools/list" => self.reply(id, json!({"tools": tools::list(self.roots.mode)})),
             "tools/call" => self.call(id, &params),
             _ => self.rpc_error(id, -32601, "Method not found"),
         }
@@ -295,25 +314,48 @@ impl Server {
         let Some(name) = params["name"].as_str() else {
             return self.rpc_error(id, -32602, "A tool name is required");
         };
-        let tool = match Tool::authorize(name) {
+        let tool = match Tool::authorize(name, self.roots.mode) {
             Ok(tool) => tool,
             Err(error) => return self.tool_reply(id, json!({}), Some(error)),
         };
         let empty = json!({});
         let args = params.get("arguments").unwrap_or(&empty);
-        let work = match tool.parse(args) {
+        let work = match tool.parse(args, self.roots.mode) {
             Ok(work) => work,
             Err(error) => return self.tool_reply(id, json!({}), Some(error)),
         };
         match work {
-            Work::Open => {
-                let revision = self
+            Work::Open(source) => {
+                let next_read_revision = self
                     .session
                     .as_ref()
                     .map_or(1, |session| session.revision() + 1);
                 self.revoke(CANCELLED)?;
-                self.session = Some(Session::sample(revision, self.services));
-                self.tool_reply(id, json!({"sample": "builtin", "mode": MODE, "revision": revision, "roots": self.roots.names()}), None)
+                match Session::open_mode(
+                    self.roots.mode,
+                    self.roots.project.as_deref(),
+                    self.roots.export.as_deref(),
+                    source,
+                    next_read_revision,
+                    self.services,
+                ) {
+                    Ok(session) => {
+                        let rev = session.revision();
+                        let sample = session.source_label();
+                        self.session = Some(session);
+                        self.tool_reply(
+                            id,
+                            json!({
+                                "sample": sample,
+                                "mode": self.roots.mode.as_str(),
+                                "revision": rev,
+                                "roots": self.roots.names()
+                            }),
+                            None,
+                        )
+                    }
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                }
             }
             Work::Inspect => match &self.session {
                 Some(session) => self.tool_reply(id, session.inspect(), None),
@@ -342,6 +384,52 @@ impl Server {
             }
             Work::InspectTimeline { sample_rate } => match &self.session {
                 Some(session) => match session.inspect_timeline(sample_rate) {
+                    Ok(fields) => self.tool_reply(id, fields, None),
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                },
+                None => self.no_session(id),
+            },
+            Work::ProposeCommands {
+                expected_revision,
+                label,
+                commands,
+                operation_id,
+            } => match &mut self.session {
+                Some(session) => {
+                    match session.propose_commands(expected_revision, label, commands, operation_id)
+                    {
+                        Ok(fields) => self.tool_reply(id, fields, None),
+                        Err((fields, error)) => self.tool_reply(id, fields, Some(error)),
+                    }
+                }
+                None => self.no_session(id),
+            },
+            Work::InspectProposal { proposal_id } => match &self.session {
+                Some(session) => match session.inspect_proposal(proposal_id) {
+                    Ok(fields) => self.tool_reply(id, fields, None),
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                },
+                None => self.no_session(id),
+            },
+            Work::ListProposals => match &self.session {
+                Some(session) => match session.list_proposals() {
+                    Ok(fields) => self.tool_reply(id, fields, None),
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                },
+                None => self.no_session(id),
+            },
+            Work::AuditionProposal {
+                proposal_id,
+                duration_secs,
+            } => match &self.session {
+                Some(session) => match session.audition_proposal(proposal_id, duration_secs) {
+                    Ok(fields) => self.tool_reply(id, fields, None),
+                    Err(error) => self.tool_reply(id, json!({}), Some(error)),
+                },
+                None => self.no_session(id),
+            },
+            Work::DiscardProposal { proposal_id } => match &mut self.session {
+                Some(session) => match session.discard_proposal(proposal_id) {
                     Ok(fields) => self.tool_reply(id, fields, None),
                     Err(error) => self.tool_reply(id, json!({}), Some(error)),
                 },

@@ -91,6 +91,11 @@ fn lane(seed: u64) -> Box<LaneTable> {
         frame: i * 40_000,
         value: rng.signal().abs(),
         hold: i % 2 == 0,
+        curve: if i % 2 == 0 {
+            purloom_engine::PlanCurve::Hold
+        } else {
+            purloom_engine::PlanCurve::Linear
+        },
     });
     Box::new(LaneTable {
         points: points.collect(),

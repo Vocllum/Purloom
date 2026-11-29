@@ -47,8 +47,8 @@ pub(super) struct Devices {
     gesture: Option<Addr>,
     abandoned: Option<Addr>,
     sample: Option<(DeviceId, ParamKey)>,
-    session: u64,
-    selection: Selection,
+    pub(super) session: u64,
+    pub(super) selection: Selection,
     model: Option<GraphModel>,
     layout_model: Option<LayoutModel>,
 }
@@ -305,6 +305,12 @@ impl Devices {
         let devices = &project.tracks().iter().find(|t| t.id == track)?.devices;
         let wanted = self.active?;
         devices.iter().position(|device| device.id == wanted)
+    }
+
+    pub(super) fn active_device_id(&self, project: &Project, track: TrackId) -> Option<DeviceId> {
+        let devices = &project.tracks().iter().find(|t| t.id == track)?.devices;
+        let idx = self.active_index(project, track).unwrap_or_default();
+        devices.get(idx).map(|device| device.id)
     }
 
     pub(super) fn shown(&mut self, studio: &Studio, track: Option<TrackId>) -> Shown {

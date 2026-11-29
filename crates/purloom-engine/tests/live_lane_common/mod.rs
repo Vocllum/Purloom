@@ -46,6 +46,11 @@ pub fn table(ticks: &Ticks, rate: u32) -> LaneTable {
         frame,
         value: value as f32,
         hold,
+        curve: if hold {
+            purloom_engine::PlanCurve::Hold
+        } else {
+            purloom_engine::PlanCurve::Linear
+        },
     };
     LaneTable {
         points: frames(ticks, rate).into_iter().map(point).collect(),
@@ -62,6 +67,7 @@ pub fn lane_of(points: &[(i64, f32)]) -> LaneTable {
         frame,
         value,
         hold: false,
+        curve: purloom_engine::PlanCurve::Linear,
     };
     LaneTable {
         points: points.iter().map(point).collect(),

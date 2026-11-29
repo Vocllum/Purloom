@@ -15,6 +15,7 @@ pub mod loom_stage;
 mod peaks;
 mod playback;
 mod preview;
+pub mod production;
 mod recording;
 pub mod recovery;
 mod replacement;
@@ -29,6 +30,10 @@ use std::sync::Arc;
 use purloom_core::{
     open_project, Addr, AssetId, AssetStatus, ClipId, Command, DeviceId, History, NodePosition,
     Project, TrackId,
+};
+use purloom_engine::{
+    HostedPluginMonitor, PluginDescriptor, PluginOpaqueState, WorkerGeneration,
+    WorkerSupervisorBackend,
 };
 use purloom_gfx::Point;
 use purloom_ui::views::{ArrangementAction, ContextTarget, ControlPhase};
@@ -67,7 +72,7 @@ pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use loom_stage::{
     AuditionPair, AutoWeaveSurface, CommitTiming, GraphCommitReport, GraphStageSession,
     LoomCommitReport, LoomStage, LoomStageError, MemberCommitAction, PoolMemberTarget,
-    PoolStageDiff, PoolStageSession, ProposalCommitReport, ProposalDiffSummary,
+    PoolStageDiff, PoolStageSession, ProposalCommitReport, ProposalDiffSummary, ProposalId,
     ProposalStageSession,
 };
 pub use playback::{
@@ -138,6 +143,13 @@ impl Services {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct HostedPluginRecord {
+    pub(super) track_id: TrackId,
+    pub(super) descriptor: PluginDescriptor,
+    pub(super) generation: WorkerGeneration,
+}
+
 pub struct Studio {
     project: Project,
     history: History,
@@ -157,6 +169,14 @@ pub struct Studio {
     file_ahead: Option<Generation>,
     revision: u64,
     suggestion_audition: Option<SuggestionAudition>,
+    pending_proposals: BTreeMap<ProposalId, ProposalStageSession>,
+    next_proposal_id: ProposalId,
+    dag_workers: usize,
+    pending_graph_commits: Vec<loom_stage::PendingGraphCommit>,
+    plugin_backend: WorkerSupervisorBackend,
+    plugin_records: BTreeMap<u64, HostedPluginRecord>,
+    plugin_monitors: BTreeMap<u64, Arc<HostedPluginMonitor>>,
+    plugin_states: BTreeMap<u64, PluginOpaqueState>,
 }
 
 fn refused() -> Applied {
@@ -198,6 +218,14 @@ impl Studio {
             file_ahead: None,
             revision: 0,
             suggestion_audition: None,
+            pending_proposals: BTreeMap::new(),
+            next_proposal_id: 1,
+            dag_workers: 1,
+            pending_graph_commits: Vec::new(),
+            plugin_backend: WorkerSupervisorBackend::default(),
+            plugin_records: BTreeMap::new(),
+            plugin_monitors: BTreeMap::new(),
+            plugin_states: BTreeMap::new(),
         };
         studio.bind_audio();
         studio
@@ -206,6 +234,7 @@ impl Studio {
     fn bind_audio(&mut self) {
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
+            self.audio.set_dag_workers(self.dag_workers);
             self.sync_loop();
             self.publish_preview_gain();
         }

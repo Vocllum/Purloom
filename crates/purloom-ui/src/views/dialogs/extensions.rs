@@ -453,7 +453,7 @@ impl Ui {
                 card.x + SPACE_2,
                 card.bottom(),
                 (card.width - 2.0 * SPACE_2).max(0.0),
-                0.0,
+                1.0,
             ),
             radius: 0.0,
             color: p.border_subtle,

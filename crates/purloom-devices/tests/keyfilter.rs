@@ -472,3 +472,23 @@ fn the_description_is_the_contract_row_and_it_wires_to_the_note_module() {
         assert!(definition.is_live());
     }
 }
+
+#[test]
+fn mpe_events_pass_only_for_held_notes() {
+    use purloom_devices::EventKind::{PitchBend, Pressure, Timbre};
+    let events = [
+        event(1, PitchBend, 42, 60),
+        event(2, NoteOn, 42, 60),
+        event(3, PitchBend, 42, 60),
+        event(4, Timbre, 42, 60),
+        event(5, Pressure, 42, 60),
+        event(6, Pressure, 99, 60),
+        event(7, NoteOff, 42, 60),
+        event(8, PitchBend, 42, 60),
+    ];
+    let pass = run(&events, 32, (48.0, 72.0));
+    assert_eq!(
+        pass.events,
+        [events[1], events[2], events[3], events[4], events[6]]
+    );
+}

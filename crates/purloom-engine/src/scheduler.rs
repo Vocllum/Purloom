@@ -2,8 +2,9 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
 use crate::bus::BusState;
 use crate::plan::{BusMixRoute, PlanBus};
@@ -233,15 +234,14 @@ struct SharedPoolState {
     epoch: AtomicU64,
     shutdown: AtomicBool,
     panicked: AtomicBool,
+    panicked_waves: AtomicU64,
     job_count: AtomicUsize,
     next_job: AtomicUsize,
     workers_done: AtomicUsize,
-    sleeping: AtomicUsize,
+    worker_sleeping: Box<[AtomicBool]>,
     job_fn: AtomicPtr<()>,
     job_ctx: AtomicPtr<()>,
     job_slots: Box<[AtomicUsize]>,
-    wake_lock: Mutex<()>,
-    wake_cv: Condvar,
 }
 
 // SAFETY: `SharedPoolState` coordinates access to `job_fn`, `job_ctx`, and `job_slots`
@@ -249,24 +249,27 @@ struct SharedPoolState {
 unsafe impl Sync for SharedPoolState {}
 
 impl SharedPoolState {
-    fn new(slot_capacity: usize) -> Self {
+    fn new(slot_capacity: usize, bg_workers: usize) -> Self {
         let job_slots: Box<[AtomicUsize]> = (0..slot_capacity)
             .map(|_| AtomicUsize::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let worker_sleeping: Box<[AtomicBool]> = (0..bg_workers)
+            .map(|_| AtomicBool::new(false))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
             epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
+            panicked_waves: AtomicU64::new(0),
             job_count: AtomicUsize::new(0),
             next_job: AtomicUsize::new(0),
             workers_done: AtomicUsize::new(0),
-            sleeping: AtomicUsize::new(0),
+            worker_sleeping,
             job_fn: AtomicPtr::new(std::ptr::null_mut()),
             job_ctx: AtomicPtr::new(std::ptr::null_mut()),
             job_slots,
-            wake_lock: Mutex::new(()),
-            wake_cv: Condvar::new(),
         }
     }
 }
@@ -301,7 +304,7 @@ fn run_wave_jobs(shared: &SharedPoolState) {
     }
 }
 
-fn worker_loop(shared: Arc<SharedPoolState>) {
+fn worker_loop(shared: Arc<SharedPoolState>, worker_id: usize) {
     let _denormal = purloom_dsp::DenormalGuard::enter();
     let mut last_epoch = 0u64;
     loop {
@@ -316,29 +319,32 @@ fn worker_loop(shared: Arc<SharedPoolState>) {
             }
         }
         if observed == last_epoch && !shared.shutdown.load(Ordering::Acquire) {
-            shared.sleeping.fetch_add(1, Ordering::SeqCst);
-            let mut guard = shared
-                .wake_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while shared.epoch.load(Ordering::Acquire) == last_epoch
-                && !shared.shutdown.load(Ordering::Acquire)
+            shared.worker_sleeping[worker_id].store(true, Ordering::SeqCst);
+            if shared.epoch.load(Ordering::SeqCst) == last_epoch
+                && !shared.shutdown.load(Ordering::SeqCst)
             {
-                guard = shared
-                    .wake_cv
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                thread::park_timeout(Duration::from_micros(500));
             }
-            drop(guard);
-            shared.sleeping.fetch_sub(1, Ordering::SeqCst);
+            shared.worker_sleeping[worker_id].store(false, Ordering::Release);
             observed = shared.epoch.load(Ordering::Acquire);
         }
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
+        if observed == last_epoch {
+            continue;
+        }
         last_epoch = observed;
         run_wave_jobs(&shared);
         shared.workers_done.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct DispatchGuard<'a>(&'a AtomicBool);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -369,14 +375,15 @@ impl Drop for WaveBarrierGuard<'_> {
 
 /// Fixed pre-spawned worker thread pool for real-time audio DAG wave execution.
 ///
-/// Uses pre-allocated job slots, an atomic work-stealing cursor, and an epoch/generation
-/// barrier so `execute_wave()` performs zero heap allocations per audio block. All worker
-/// threads are cleanly joined on `Drop`.
+/// Uses pre-allocated job slots, lock-free atomic work stealing, and atomic epoch/park
+/// signaling so `execute_wave()` acquires no mutexes, performs zero heap allocations,
+/// and never panics on the RT audio thread. All worker threads are cleanly joined on `Drop`.
 pub struct DagThreadPool {
     worker_count: usize,
     shared: Arc<SharedPoolState>,
     workers: Vec<JoinHandle<()>>,
-    dispatch_lock: Mutex<()>,
+    worker_threads: Box<[Thread]>,
+    dispatch_active: AtomicBool,
     last_epoch: AtomicU64,
 }
 
@@ -393,22 +400,25 @@ impl DagThreadPool {
     pub fn with_slot_capacity(worker_count: usize, slot_capacity: usize) -> Self {
         let worker_count = worker_count.clamp(1, MAX_DAG_WORKERS);
         let slot_capacity = slot_capacity.clamp(1, 65_536);
-        let shared = Arc::new(SharedPoolState::new(slot_capacity));
         let bg_count = worker_count - 1;
+        let shared = Arc::new(SharedPoolState::new(slot_capacity, bg_count));
         let mut workers = Vec::with_capacity(bg_count);
+        let mut worker_threads = Vec::with_capacity(bg_count);
         for idx in 0..bg_count {
             let state = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name(format!("purloom-dag-{idx}"))
-                .spawn(move || worker_loop(state))
+                .spawn(move || worker_loop(state, idx))
                 .expect("failed to spawn DAG worker thread");
+            worker_threads.push(handle.thread().clone());
             workers.push(handle);
         }
         Self {
             worker_count,
             shared,
             workers,
-            dispatch_lock: Mutex::new(()),
+            worker_threads: worker_threads.into_boxed_slice(),
+            dispatch_active: AtomicBool::new(false),
             last_epoch: AtomicU64::new(0),
         }
     }
@@ -429,10 +439,14 @@ impl DagThreadPool {
         self.last_epoch.load(Ordering::Relaxed)
     }
 
+    pub fn panicked_waves(&self) -> u64 {
+        self.shared.panicked_waves.load(Ordering::Relaxed)
+    }
+
     /// Executes `f(node)` for every `node` in `nodes` across the pre-spawned worker pool.
     ///
-    /// Real-time safe: performs zero heap allocations and waits at the epoch barrier before
-    /// returning so all writes from this wave are visible to downstream waves.
+    /// Real-time safe: performs zero heap allocations, acquires no mutexes, and never panics
+    /// on worker failure. Concurrent re-entrant dispatch falls back deterministically inline.
     pub fn execute_wave<F>(&self, nodes: &[usize], f: F)
     where
         F: Fn(usize) + Sync,
@@ -448,10 +462,17 @@ impl DagThreadPool {
             return;
         }
 
-        let _dispatch = self
-            .dispatch_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .dispatch_active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            for &node in nodes {
+                f(node);
+            }
+            return;
+        }
+        let _dispatch = DispatchGuard(&self.dispatch_active);
         let cap = self.shared.job_slots.len();
         let bg = self.workers.len();
         let fn_ptr = (trampoline::<F> as ErasedJobFn) as *mut ();
@@ -471,13 +492,10 @@ impl DagThreadPool {
             let next_epoch = self.last_epoch.fetch_add(1, Ordering::Relaxed) + 1;
             self.shared.epoch.store(next_epoch, Ordering::SeqCst);
 
-            if self.shared.sleeping.load(Ordering::SeqCst) > 0 {
-                let _wake = self
-                    .shared
-                    .wake_lock
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.shared.wake_cv.notify_all();
+            for (idx, sleeping) in self.shared.worker_sleeping.iter().enumerate() {
+                if sleeping.load(Ordering::SeqCst) {
+                    self.worker_threads[idx].unpark();
+                }
             }
 
             let barrier = WaveBarrierGuard {
@@ -488,7 +506,7 @@ impl DagThreadPool {
             drop(barrier);
 
             if self.shared.panicked.swap(false, Ordering::AcqRel) {
-                panic!("DAG worker panicked during execute_wave");
+                self.shared.panicked_waves.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -510,13 +528,8 @@ impl Drop for DagThreadPool {
             return;
         }
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        {
-            let _wake = self
-                .shared
-                .wake_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.shared.wake_cv.notify_all();
+        for thread in self.worker_threads.iter() {
+            thread.unpark();
         }
         for handle in self.workers.drain(..) {
             let _ = handle.join();

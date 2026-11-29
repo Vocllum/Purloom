@@ -13,6 +13,9 @@ pub enum EventKind {
     AllNotesOff,
     AllSoundOff,
     Trigger,
+    PitchBend,
+    Timbre,
+    Pressure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

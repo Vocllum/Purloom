@@ -43,4 +43,24 @@ pub const TEMPLATES: &[Template] = &[
         version: 1,
         json: include_str!("../factory/audio-rate-fm-1.json"),
     },
+    Template {
+        kind: "purloom.reverb",
+        version: 1,
+        json: include_str!("../factory/reverb-1.json"),
+    },
+    Template {
+        kind: "purloom.delay",
+        version: 1,
+        json: include_str!("../factory/delay-1.json"),
+    },
+    Template {
+        kind: "purloom.compressor",
+        version: 1,
+        json: include_str!("../factory/compressor-1.json"),
+    },
+    Template {
+        kind: "purloom.chorus",
+        version: 1,
+        json: include_str!("../factory/chorus-1.json"),
+    },
 ];

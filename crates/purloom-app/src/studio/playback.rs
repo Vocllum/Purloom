@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
+use purloom_engine::HostedPluginSlot;
 
 use super::{refused, NoticeKind, RecordingActivity, Studio, StudioEvent};
 use crate::audio::{MidiRouting, PreviewOutput};
@@ -187,12 +188,30 @@ impl Audio {
             port.arm_midi(track);
         }
     }
+
+    pub(super) fn set_dag_workers(&mut self, workers: usize) {
+        if let Some(port) = self.port.as_mut() {
+            port.set_dag_workers(workers);
+        }
+    }
+
+    pub(super) fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<HostedPluginSlot>,
+    ) -> Result<(), String> {
+        let Some(port) = self.port.as_mut() else {
+            return Err(NOT_ATTACHED.to_owned());
+        };
+        port.set_bus_plugins(bus, slots)
+    }
 }
 
 impl Studio {
     pub fn attach_playback(&mut self, port: Box<dyn PlaybackPort>) {
         self.interrupt_recording_clock();
         self.audio.attach(port);
+        self.audio.set_dag_workers(self.dag_workers);
         let whole = ChangeSet {
             global: true,
             ..ChangeSet::default()
@@ -532,8 +551,11 @@ impl Studio {
             self.events.push(StudioEvent::Notice { kind, text });
         }
         self.audio.restart_polls = self.audio.restart_polls.saturating_sub(1);
+        let flush_pos = status.position;
+        let flush_playing = status.playing;
         self.audio.status = Some(status);
         self.audio.midi_changed = before_midi != self.midi_routing();
+        self.flush_pending_graph_commits(flush_pos, flush_playing);
     }
 
     pub(super) fn recording_clock(&self) -> Option<PlaybackClock> {

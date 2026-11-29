@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use purloom_core::{Lane, Project, RateMap, Shape, Target, TrackId};
+use purloom_core::{Lane, Project, RateMap, SegmentCurve, Shape, Target, TrackId};
 
 use super::{Diagnostic, DiagnosticKind, Subject};
-use crate::graph::{LaneTable, LiveHandle, PlanPoint};
+use crate::graph::{LaneTable, LiveHandle, PlanCurve, PlanPoint};
 
 #[derive(Debug, Default)]
 pub struct LanePlan {
@@ -39,10 +39,11 @@ pub fn compile_lanes(
 ) -> LanePlan {
     let mut owned = by_owner(project);
     let lanes = owned.remove(&track).unwrap_or_default();
-    compile_owned(rates, track, &lanes, live)
+    compile_owned(project, rates, track, &lanes, live)
 }
 
 pub(super) fn compile_owned(
+    project: &Project,
     rates: &RateMap,
     track: TrackId,
     lanes: &[Owned<'_>],
@@ -58,7 +59,7 @@ pub(super) fn compile_owned(
                     None => DiagnosticKind::LaneNotLive,
                     Some(slot) if params.contains_key(&slot) => DiagnosticKind::LaneConflict,
                     Some(slot) => {
-                        params.insert(slot, table(lane, rates));
+                        params.insert(slot, table(project, lane, rates));
                         continue;
                     }
                 };
@@ -71,7 +72,7 @@ pub(super) fn compile_owned(
                         Diagnostic::new(Subject::Track(track), DiagnosticKind::LaneConflict);
                     plan.diagnostics.push(conflict);
                 } else {
-                    plan.bus[at] = Some(table(lane, rates));
+                    plan.bus[at] = Some(table(project, lane, rates));
                 }
             }
         }
@@ -80,11 +81,29 @@ pub(super) fn compile_owned(
     plan
 }
 
-fn table(lane: &Lane, rates: &RateMap) -> LaneTable {
-    let points = lane.points().iter().map(|point| PlanPoint {
-        frame: rates.frame_at(point.tick),
-        value: point.value as f32,
-        hold: point.shape == Shape::Hold,
+fn plan_curve(curve: SegmentCurve) -> PlanCurve {
+    match curve {
+        SegmentCurve::Linear => PlanCurve::Linear,
+        SegmentCurve::Hold => PlanCurve::Hold,
+        SegmentCurve::Curve { tension } => PlanCurve::Curve { tension },
+        SegmentCurve::SCurve { tension } => PlanCurve::SCurve { tension },
+    }
+}
+
+fn table(project: &Project, lane: &Lane, rates: &RateMap) -> LaneTable {
+    let points = lane.points().iter().map(|point| {
+        let curve = project
+            .segment_curve(&lane.target, point.tick)
+            .unwrap_or(match point.shape {
+                Shape::Linear => SegmentCurve::Linear,
+                Shape::Hold => SegmentCurve::Hold,
+            });
+        PlanPoint {
+            frame: rates.frame_at(point.tick),
+            value: point.value as f32,
+            hold: curve == SegmentCurve::Hold || point.shape == Shape::Hold,
+            curve: plan_curve(curve),
+        }
     });
     LaneTable {
         points: points.collect(),

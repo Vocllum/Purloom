@@ -1,7 +1,11 @@
+mod chorus;
+mod compressor;
+mod delay;
 mod effect_module;
 mod gain;
 mod keyfilter;
 mod peq;
+mod reverb;
 
 pub use effect_module::EffectModule;
 
@@ -11,19 +15,34 @@ use crate::{
 };
 
 pub(crate) fn entries() -> Vec<ModuleEntry> {
-    [gain::entry(), peq::entry()]
-        .into_iter()
-        .flatten()
-        .collect()
+    [
+        gain::entry(),
+        peq::entry(),
+        reverb::entry(),
+        delay::entry(),
+        compressor::entry(),
+        chorus::entry(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 pub(crate) fn defs() -> Vec<ModuleDef> {
-    [gain::def(), peq::def(), keyfilter::def()]
-        .into_iter()
-        .flatten()
-        .chain(crate::modules::defs())
-        .chain(crate::modules::wrappers::defs())
-        .collect()
+    [
+        gain::def(),
+        peq::def(),
+        reverb::def(),
+        delay::def(),
+        compressor::def(),
+        chorus::def(),
+        keyfilter::def(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(crate::modules::defs())
+    .chain(crate::modules::wrappers::defs())
+    .collect()
 }
 
 #[derive(Clone, Copy)]

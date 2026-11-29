@@ -13,7 +13,7 @@ pub use build::{Built, GraphDiag, GraphPlan, GraphStats};
 pub use flat::{
     FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES,
 };
-pub use params::{LaneTable, LiveHandle, ParamBank, ParamMap, PlanPoint};
+pub use params::{LaneTable, LiveHandle, ParamBank, ParamMap, PlanCurve, PlanPoint};
 pub use run::RunAt;
 
 pub const MAX_PLAN_NODES: usize = 256;

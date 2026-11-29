@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LoopRange, Project, Tick, TrackId};
-use purloom_engine::PreviewStream;
+use purloom_engine::{HostedPluginSlot, PreviewStream};
 pub use purloom_engine::{
     LaunchTiming, LauncherAction, LauncherSource, LauncherState, PreviewPhase,
 };
@@ -122,6 +122,10 @@ pub trait PlaybackPort {
         false
     }
     fn arm_midi(&mut self, _track: Option<TrackId>) {}
+    fn set_dag_workers(&mut self, _workers: usize) {}
+    fn set_bus_plugins(&mut self, _bus: u64, _slots: Vec<HostedPluginSlot>) -> Result<(), String> {
+        Err("the playback port does not support external plugins".to_owned())
+    }
     fn midi_routing(&self) -> MidiRouting {
         MidiRouting::Unavailable
     }

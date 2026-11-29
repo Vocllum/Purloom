@@ -2,15 +2,17 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use purloom_app::studio::Services;
+use purloom_app::studio::{ProposalId, Services};
 use purloom_app::{SNAPSHOT_HEIGHT, SNAPSHOT_WIDTH};
 use purloom_audio_io::OutputFormat;
-use purloom_core::{Project, Tick, MAX_SAMPLE_RATE, MAX_TIME, MIN_SAMPLE_RATE};
+use purloom_core::{Command, Project, Tick, MAX_SAMPLE_RATE, MAX_TIME, MIN_SAMPLE_RATE};
 use purloom_engine::{ExportRange, ExportRate, ExportSettings, Tail, EXPORT_RATES};
 use serde_json::{json, Value};
 
 use crate::cleanroom;
 use crate::evidence::{self, Artifact, Error, INVALID_RANGE};
+use crate::proposal;
+use crate::session::{Mode, OpenSource};
 
 const TIMEOUT_MS: u64 = 30_000;
 const MAX_WIDTH: u32 = 1920;
@@ -29,10 +31,15 @@ pub(super) enum Tool {
     InspectDeviceCatalog,
     InspectTimeline,
     VerifyCleanroomManifest,
+    ProposeCommands,
+    InspectProposal,
+    ListProposals,
+    AuditionProposal,
+    DiscardProposal,
 }
 
 pub(super) enum Work {
-    Open,
+    Open(OpenSource),
     Inspect,
     InspectRouting,
     InspectDeviceCatalog {
@@ -44,6 +51,23 @@ pub(super) enum Work {
         sample_rate: Option<u32>,
     },
     Evidence(Operation, Duration),
+    ProposeCommands {
+        expected_revision: u64,
+        label: String,
+        commands: Vec<Command>,
+        operation_id: Option<u64>,
+    },
+    InspectProposal {
+        proposal_id: ProposalId,
+    },
+    ListProposals,
+    AuditionProposal {
+        proposal_id: ProposalId,
+        duration_secs: f32,
+    },
+    DiscardProposal {
+        proposal_id: ProposalId,
+    },
 }
 
 pub(super) enum Operation {
@@ -93,7 +117,7 @@ impl Job {
 }
 
 impl Tool {
-    pub(super) fn authorize(name: &str) -> Result<Self, Error> {
+    pub(super) fn authorize(name: &str, mode: Mode) -> Result<Self, Error> {
         match name {
             "open_session" => Ok(Self::OpenSession),
             "inspect" => Ok(Self::Inspect),
@@ -103,6 +127,16 @@ impl Tool {
             "inspect_device_catalog" => Ok(Self::InspectDeviceCatalog),
             "inspect_timeline" => Ok(Self::InspectTimeline),
             "verify_cleanroom_manifest" => Ok(Self::VerifyCleanroomManifest),
+            "propose_commands" if mode == Mode::P => Ok(Self::ProposeCommands),
+            "inspect_proposal" if mode == Mode::P => Ok(Self::InspectProposal),
+            "list_proposals" if mode == Mode::P => Ok(Self::ListProposals),
+            "audition_proposal" if mode == Mode::P => Ok(Self::AuditionProposal),
+            "discard_proposal" if mode == Mode::P => Ok(Self::DiscardProposal),
+            "propose_commands" | "inspect_proposal" | "list_proposals" | "audition_proposal"
+            | "discard_proposal" => Err(Error(
+                "PERMISSION_DENIED",
+                "Proposal tools are only authorized when running in Mode P",
+            )),
             _ => Err(Error(
                 "PERMISSION_DENIED",
                 "Mode R authorizes only the listed sample tools",
@@ -110,7 +144,7 @@ impl Tool {
         }
     }
 
-    pub(super) fn parse(self, args: &Value) -> Result<Work, Error> {
+    pub(super) fn parse(self, args: &Value, mode: Mode) -> Result<Work, Error> {
         let object = args.as_object().ok_or(INVALID_ARGUMENTS)?;
         if object.contains_key("path") || object.contains_key("out") {
             return Err(Error(
@@ -120,21 +154,29 @@ impl Tool {
         }
         let allowed: &[_] = match self {
             Self::OpenSession => &["sample"],
-            Self::Inspect | Self::InspectRouting => &[],
+            Self::Inspect | Self::InspectRouting | Self::ListProposals => &[],
             Self::RenderExport => &["rate", "format", "range", "timeout_ms"],
             Self::SnapshotUi => &["width", "height", "timeout_ms"],
             Self::InspectDeviceCatalog => &["kind", "include_ports", "include_session_devices"],
             Self::InspectTimeline => &["sample_rate"],
             Self::VerifyCleanroomManifest => &["include_docs_research", "timeout_ms"],
+            Self::ProposeCommands => &["expected_revision", "label", "commands", "operation_id"],
+            Self::InspectProposal | Self::DiscardProposal => &["proposal_id"],
+            Self::AuditionProposal => &["proposal_id", "duration_secs"],
         };
         if object.keys().any(|key| !allowed.contains(&key.as_str())) {
             return Err(INVALID_ARGUMENTS);
         }
         let operation = match self {
-            Self::OpenSession if object.get("sample").is_none_or(|value| value == "builtin") => {
-                return Ok(Work::Open)
+            Self::OpenSession => {
+                let source = match object.get("sample") {
+                    None => OpenSource::Auto,
+                    Some(v) if v == "builtin" => OpenSource::Builtin,
+                    Some(v) if v == "project_root" && mode == Mode::P => OpenSource::ProjectRoot,
+                    _ => return Err(INVALID_ARGUMENTS),
+                };
+                return Ok(Work::Open(source));
             }
-            Self::OpenSession => return Err(INVALID_ARGUMENTS),
             Self::Inspect => return Ok(Work::Inspect),
             Self::InspectRouting => return Ok(Work::InspectRouting),
             Self::InspectDeviceCatalog => {
@@ -151,6 +193,71 @@ impl Tool {
             Self::InspectTimeline => {
                 let sample_rate = optional_sample_rate(args, "sample_rate")?;
                 return Ok(Work::InspectTimeline { sample_rate });
+            }
+            Self::ProposeCommands => {
+                let expected_revision = args
+                    .get("expected_revision")
+                    .and_then(Value::as_u64)
+                    .ok_or(INVALID_ARGUMENTS)?;
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or(INVALID_ARGUMENTS)?;
+                let commands =
+                    proposal::parse_commands(args.get("commands").ok_or(INVALID_ARGUMENTS)?)?;
+                let operation_id = match args.get("operation_id") {
+                    None => None,
+                    Some(v) => Some(v.as_u64().filter(|&id| id > 0).ok_or(INVALID_ARGUMENTS)?),
+                };
+                return Ok(Work::ProposeCommands {
+                    expected_revision,
+                    label,
+                    commands,
+                    operation_id,
+                });
+            }
+            Self::InspectProposal => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_u64)
+                    .filter(|&id| id > 0)
+                    .ok_or(INVALID_ARGUMENTS)?;
+                return Ok(Work::InspectProposal { proposal_id });
+            }
+            Self::ListProposals => return Ok(Work::ListProposals),
+            Self::AuditionProposal => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_u64)
+                    .filter(|&id| id > 0)
+                    .ok_or(INVALID_ARGUMENTS)?;
+                let duration_secs = match args.get("duration_secs") {
+                    None => 1.0_f32,
+                    Some(v) => {
+                        let secs = v
+                            .as_f64()
+                            .filter(|s| s.is_finite())
+                            .ok_or(INVALID_ARGUMENTS)?;
+                        if !(0.01..=10.0).contains(&secs) {
+                            return Err(INVALID_ARGUMENTS);
+                        }
+                        secs as f32
+                    }
+                };
+                return Ok(Work::AuditionProposal {
+                    proposal_id,
+                    duration_secs,
+                });
+            }
+            Self::DiscardProposal => {
+                let proposal_id = args
+                    .get("proposal_id")
+                    .and_then(Value::as_u64)
+                    .filter(|&id| id > 0)
+                    .ok_or(INVALID_ARGUMENTS)?;
+                return Ok(Work::DiscardProposal { proposal_id });
             }
             Self::RenderExport => Operation::Export(export_settings(args)?),
             Self::SnapshotUi => Operation::Snapshot {
@@ -252,24 +359,41 @@ fn dimension(args: &Value, field: &str, default: u32, max: u32) -> Result<u32, E
     Ok(size as u32)
 }
 
-pub(super) fn list() -> Value {
-    fn tool(name: &str, description: &str, properties: Value) -> Value {
+pub(super) fn list(mode: Mode) -> Value {
+    fn tool(name: &str, description: &str, properties: Value, read_only: bool) -> Value {
         json!({"name": name, "description": description,
             "inputSchema": {"type": "object", "properties": properties, "additionalProperties": false},
-            "annotations": {"readOnlyHint": true, "openWorldHint": false}})
+            "annotations": {"readOnlyHint": read_only, "openWorldHint": false}})
+    }
+    fn required_tool(
+        name: &str,
+        description: &str,
+        properties: Value,
+        required: &[&str],
+        read_only: bool,
+    ) -> Value {
+        json!({"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
+            "annotations": {"readOnlyHint": read_only, "openWorldHint": false}})
     }
     let timeout =
         json!({"type": "integer", "minimum": 1, "maximum": TIMEOUT_MS, "default": TIMEOUT_MS});
-    json!([
+    let mut entries = vec![
         tool(
             "open_session",
             "Open a new read-only session with the built-in project",
-            json!({"sample": {"type": "string", "const": "builtin"}})
+            if mode == Mode::P {
+                json!({"sample": {"type": "string", "enum": ["builtin", "project_root"]}})
+            } else {
+                json!({"sample": {"type": "string", "const": "builtin"}})
+            },
+            true,
         ),
         tool(
             "inspect",
             "Read the current project and its revision and history",
-            json!({})
+            json!({}),
+            true,
         ),
         tool(
             "render_export",
@@ -281,7 +405,8 @@ pub(super) fn list() -> Value {
                     "end": {"type": "integer", "minimum": 1, "maximum": MAX_TIME}},
                     "required": ["start", "end"], "additionalProperties": false},
                 "timeout_ms": timeout
-            })
+            }),
+            true,
         ),
         tool(
             "snapshot_ui",
@@ -290,12 +415,14 @@ pub(super) fn list() -> Value {
                 "width": {"type": "integer", "minimum": 1, "maximum": MAX_WIDTH, "default": SNAPSHOT_WIDTH},
                 "height": {"type": "integer", "minimum": 1, "maximum": MAX_HEIGHT, "default": SNAPSHOT_HEIGHT},
                 "timeout_ms": timeout
-            })
+            }),
+            true,
         ),
         tool(
             "inspect_routing",
             "Inspect track mix/bus hierarchy, topological mix order, sends, and cue routing",
-            json!({})
+            json!({}),
+            true,
         ),
         tool(
             "inspect_device_catalog",
@@ -304,14 +431,16 @@ pub(super) fn list() -> Value {
                 "kind": {"type": "string", "minLength": 1},
                 "include_ports": {"type": "boolean", "default": false},
                 "include_session_devices": {"type": "boolean", "default": false}
-            })
+            }),
+            true,
         ),
         tool(
             "inspect_timeline",
             "Inspect tempo/meter segments, loop/fades, object counts, index check, and TimeMap Q96 probe",
             json!({
                 "sample_rate": {"type": "integer", "minimum": MIN_SAMPLE_RATE, "maximum": MAX_SAMPLE_RATE}
-            })
+            }),
+            true,
         ),
         tool(
             "verify_cleanroom_manifest",
@@ -319,7 +448,61 @@ pub(super) fn list() -> Value {
             json!({
                 "include_docs_research": {"type": "boolean", "default": true},
                 "timeout_ms": timeout
-            })
-        )
-    ])
+            }),
+            true,
+        ),
+    ];
+
+    if mode == Mode::P {
+        entries.extend([
+            required_tool(
+                "propose_commands",
+                "Stage a revision-fenced ProposalStageSession in Mode P without mutating live project state",
+                json!({
+                    "expected_revision": {"type": "integer", "minimum": 0},
+                    "label": {"type": "string", "minLength": 1},
+                    "commands": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                    "operation_id": {"type": "integer", "minimum": 1}
+                }),
+                &["expected_revision", "label", "commands"],
+                false,
+            ),
+            required_tool(
+                "inspect_proposal",
+                "Inspect a staged ProposalStageSession diff and scratch project snapshot",
+                json!({
+                    "proposal_id": {"type": "integer", "minimum": 1}
+                }),
+                &["proposal_id"],
+                true,
+            ),
+            tool(
+                "list_proposals",
+                "List all pending staged proposals and whether each is stale against live revision",
+                json!({}),
+                true,
+            ),
+            required_tool(
+                "audition_proposal",
+                "Render A/B original vs staged proposal audio window and report RMS/diff metrics",
+                json!({
+                    "proposal_id": {"type": "integer", "minimum": 1},
+                    "duration_secs": {"type": "number", "minimum": 0.01, "maximum": 10.0, "default": 1.0}
+                }),
+                &["proposal_id"],
+                true,
+            ),
+            required_tool(
+                "discard_proposal",
+                "Discard a staged ProposalStageSession and record a cancelled grant receipt",
+                json!({
+                    "proposal_id": {"type": "integer", "minimum": 1}
+                }),
+                &["proposal_id"],
+                false,
+            ),
+        ]);
+    }
+
+    Value::Array(entries)
 }

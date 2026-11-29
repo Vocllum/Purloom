@@ -264,6 +264,7 @@ fn bank_lane_and_swap_commands_at_multiples_of_3584_frames_keep_the_partitions_e
         frame,
         value,
         hold: false,
+        curve: purloom_engine::PlanCurve::Linear,
     };
     let play = |cut: &Cut, commands: bool| {
         let (mut host, live) = build_live(&control_chain(), 48_000);

@@ -1,3 +1,5 @@
+mod compile_common;
+
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -374,4 +376,66 @@ fn pitch_shift_non_finite_guard_transport_stop_reset_and_processor_bridge() {
     assert!(player.is_playing());
     let resumed = player.render_interleaved(&mut silent);
     assert_eq!(resumed, 128);
+}
+
+#[test]
+fn clip_warp_spec_compiles_into_plan_bus_and_syncs_seek_loop_and_stop_play() {
+    use purloom_core::{ClipWarpSpec, Command, Tick, WarpPin, WarpStretchMode, PPQ};
+    use purloom_devices::ModuleRegistry;
+    use purloom_engine::{compile, prepare_assets};
+
+    let mut studio = compile_common::Studio::new();
+    let track = studio.track();
+    let source_frames = RATE as usize; // 1.0s @ 48 kHz = 2 beats at 120 BPM
+    let mut samples = Vec::with_capacity(source_frames * 2);
+    for i in 0..source_frames {
+        let s = ((i as f64 / f64::from(RATE)) * 220.0 * TAU).sin() as f32 * 0.4;
+        samples.push(s);
+        samples.push(s);
+    }
+    let asset = studio.float("warp.wav", &samples, 2, RATE);
+    let clip_id = studio.clip(track, asset, 0, 0, source_frames as i64);
+    studio.run(Command::SetClipWarpSpec {
+        clip: clip_id,
+        warp: Some(ClipWarpSpec {
+            mode: WarpStretchMode::Beats,
+            pins: vec![
+                WarpPin {
+                    source_frame: 0,
+                    song_tick: Tick(0),
+                    locked: true,
+                },
+                WarpPin {
+                    source_frame: source_frames as u64,
+                    song_tick: Tick(PPQ * 4),
+                    locked: true,
+                },
+            ],
+        }),
+    });
+
+    let mut store = studio.store(64 * 1024 * 1024);
+    prepare_assets(&studio.project, &mut store, RATE).unwrap();
+    let compiled = compile(&studio.project, &store, &ModuleRegistry::builtin(), RATE).unwrap();
+    assert_eq!(compiled.plan.buses()[0].clips[0].frames, RATE as u64 * 2);
+
+    let (mut engine, mut processor) = Engine::new(EngineConfig::new(RATE), compiled.plan).unwrap();
+    engine.set_loop(Some(0..960)).unwrap();
+    engine.play().unwrap();
+
+    let mut block = vec![0.0_f32; 480 * 2];
+    processor.process(&mut block);
+    let peak = block.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    assert!(peak > 0.05, "expected audible warped audio, peak={peak}");
+
+    processor.process(&mut block);
+    assert_eq!(processor.position(), 0);
+    engine.stop().unwrap();
+    processor.process(&mut block);
+    assert!(block.iter().all(|&s| s == 0.0));
+    engine.seek(RATE as i64).unwrap();
+    engine.play().unwrap();
+    processor.process(&mut block);
+    let resumed_peak = block.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    assert!(resumed_peak > 0.05 && block.iter().all(|s| s.is_finite()));
 }

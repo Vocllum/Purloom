@@ -87,13 +87,14 @@ impl Studio {
             return Err(BUSY.to_owned());
         }
         let wake = Arc::clone(&self.exec.wake);
-        let job = ExportJob::start_with_options(
+        let job = ExportJob::start_with_options_and_workers(
             self.isolated_export_project(),
             file,
             request,
             wake,
             asset_budget_bytes,
             publication,
+            self.dag_workers,
         )?;
         self.export = Some(job);
         Ok(())

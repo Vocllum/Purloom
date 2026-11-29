@@ -376,6 +376,12 @@ pub fn audible_plan(rate: u32, pcm: &Arc<Pcm>) -> RenderPlan {
         frames: pcm.frames,
         fade_in: 0,
         fade_out: 0,
+        gain: 1.0,
+        fade_in_curve: 0.0,
+        fade_out_curve: 0.0,
+        reverse: false,
+        loop_frames: None,
+        pitch_semitones: 0.0,
     };
     let bus = PlanBus::new(1, vec![clip], Vec::new(), [0.5, 0.5]).expect("a valid bus");
     RenderPlan::empty()

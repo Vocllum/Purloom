@@ -264,6 +264,12 @@ fn plugin_lifecycle_audio_gain_and_pdc_propagation_into_delay_plan() {
         frames: 256,
         fade_in: 0,
         fade_out: 0,
+        gain: 1.0,
+        fade_in_curve: 0.0,
+        fade_out_curve: 0.0,
+        reverse: false,
+        loop_frames: None,
+        pitch_semitones: 0.0,
     };
     let effect = bridge.take_slot_as_effect(10).unwrap();
     let bus = PlanBus::new(1, vec![clip], vec![effect], [1.0, 1.0]).unwrap();
@@ -755,4 +761,108 @@ fn dynamic_latency_change_produces_bounded_click_free_transitions() {
         swap_max_step < 0.08,
         "expected click-free Engine::swap dynamic PDC crossfade, max_step={swap_max_step}"
     );
+}
+
+#[test]
+fn worker_supervisor_backend_runs_real_subprocess_with_fault_bypass_and_recovery() {
+    use purloom_engine::{
+        PluginDescriptor, PluginId, SupervisorConfig, WorkerPluginSpec, WorkerSupervisorBackend,
+    };
+    use std::time::Duration;
+
+    let worker_bin = purloom_engine::resolve_worker_binary(None);
+    if worker_bin.is_err() {
+        // Build might not have produced worker binary in isolated library-only unit runs; skip gracefully?
+        // Actually cargo builds bin targets alongside test when present, or fail loudly if missing:
+        panic!(
+            "purloom-plugin-worker binary not found: {:?}",
+            worker_bin.err()
+        );
+    }
+
+    let mut cfg = SupervisorConfig::default().with_process_timeout(Duration::from_millis(80));
+    cfg.worker_binary = Some(worker_bin.unwrap());
+
+    let mut backend = WorkerSupervisorBackend::new(cfg)
+        .with_spec_override("test.worker.gain", WorkerPluginSpec::Gain(0.5))
+        .with_spec_override("test.worker.crash", WorkerPluginSpec::CrashOnBlock(1));
+
+    let gain_desc = PluginDescriptor {
+        id: PluginId(101),
+        stable_id: "test.worker.gain".to_owned(),
+        name: "WorkerGain".to_owned(),
+        vendor: "PurloomTest".to_owned(),
+        version: "1.0.0".to_owned(),
+        format: PluginFormat::Clap,
+        path: std::path::PathBuf::from("worker-gain.clap"),
+        audio_inputs: 2,
+        audio_outputs: 2,
+        supports_note_input: false,
+        supports_param_mod: false,
+        has_gui: false,
+        default_latency_frames: 0,
+    };
+
+    let mut bridge = PluginEngineBridge::new(42, RATE, BLOCK as u32);
+    bridge.insert_plugin(1, 1, &mut backend, gain_desc).unwrap();
+    let mut slot = bridge.remove_plugin(1).unwrap();
+
+    // Feed audio blocks through lock-free SPSC bridge to real purloom-plugin-worker OS subprocess.
+    let mut saw_attenuated = false;
+    for b in 0..40 {
+        let mut left = vec![0.8_f32; BLOCK];
+        let mut right = vec![0.4_f32; BLOCK];
+        let status = slot.process_stereo(&mut left, &mut right);
+        assert_eq!(status, PluginStatus::Ready);
+        if b > 0 && (left[0] - 0.4).abs() < 0.05 && (right[0] - 0.2).abs() < 0.05 {
+            saw_attenuated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        saw_attenuated,
+        "expected attenuated audio from real purloom-plugin-worker subprocess"
+    );
+
+    // CrashOnBlock(1) must transition cleanly to auto-bypass on RT without blocking, then recover.
+    let crash_desc = PluginDescriptor {
+        id: PluginId(102),
+        stable_id: "test.worker.crash".to_owned(),
+        name: "WorkerCrash".to_owned(),
+        vendor: "PurloomTest".to_owned(),
+        version: "1.0.0".to_owned(),
+        format: PluginFormat::Clap,
+        path: std::path::PathBuf::from("worker-crash.clap"),
+        audio_inputs: 2,
+        audio_outputs: 2,
+        supports_note_input: false,
+        supports_param_mod: false,
+        has_gui: false,
+        default_latency_frames: 0,
+    };
+    let mut crash_slot =
+        HostedPluginSlot::instantiate(2, 1, 42, &mut backend, crash_desc, RATE, BLOCK as u32)
+            .unwrap();
+    let mut faulted = false;
+    for _ in 0..50 {
+        let mut left = vec![0.5_f32; BLOCK];
+        let mut right = vec![0.5_f32; BLOCK];
+        let status = crash_slot.process_stereo(&mut left, &mut right);
+        if status == PluginStatus::Crashed {
+            faulted = true;
+            assert!(crash_slot.is_auto_bypassed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        faulted,
+        "expected crashed worker subprocess to trigger auto-bypass"
+    );
+
+    backend.set_spec_override("test.worker.crash", WorkerPluginSpec::Gain(0.25));
+    crash_slot.recover(&mut backend).unwrap();
+    assert_eq!(crash_slot.status(), PluginStatus::Ready);
+    assert_eq!(crash_slot.fence().worker_generation, WorkerGeneration(2));
 }

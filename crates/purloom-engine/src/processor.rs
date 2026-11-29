@@ -12,6 +12,7 @@ use crate::plan::{
     BusMixRoute, EventTable, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES,
     MIX_BLOCK_FRAMES,
 };
+use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::ParallelMixWorkspace;
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
@@ -29,6 +30,7 @@ pub(crate) enum Retired {
     Bus(Box<PlanBus>),
     Events(Box<EventTable>),
     Lanes(Option<Box<LaneTable>>),
+    Plugins(Vec<HostedPluginSlot>),
 }
 
 pub(crate) enum Command {
@@ -56,6 +58,10 @@ pub(crate) enum Command {
         bus: u64,
         slot: LaneSlot,
         table: Box<LaneTable>,
+    },
+    BusPlugins {
+        bus: u64,
+        slots: Vec<HostedPluginSlot>,
     },
 }
 
@@ -103,6 +109,9 @@ impl Processor {
         commands: Consumer<Command>,
         retired: Producer<Retired>,
     ) -> Self {
+        let parallel = (config.dag_workers > 1).then(|| {
+            ParallelMixWorkspace::new(config.dag_workers, plan.buses.len(), config.scratch_frames)
+        });
         Self {
             plan,
             commands,
@@ -126,7 +135,7 @@ impl Processor {
             restart: false,
             playing: false,
             looping: None,
-            parallel: None,
+            parallel,
         }
     }
 
@@ -594,12 +603,18 @@ impl Processor {
             Transport::Play => {
                 self.playing = true;
                 self.rewind_cursors();
+                for bus in self.plan.buses.iter_mut() {
+                    bus::sync_warps_play(bus, self.position);
+                }
                 self.release_graphs(false);
                 self.anchor();
             }
             Transport::Stop => {
                 self.playing = false;
                 self.reset_launchers();
+                for bus in self.plan.buses.iter_mut() {
+                    bus::sync_warps_stop(bus);
+                }
                 self.release_all();
                 self.release_graphs(false);
             }
@@ -607,6 +622,9 @@ impl Processor {
                 self.position = frame.clamp(0, MAX_PLAN_FRAMES);
                 self.reset_launchers();
                 self.rewind_cursors();
+                for bus in self.plan.buses.iter_mut() {
+                    bus::sync_warps_seek(bus, self.position);
+                }
                 self.release_all();
                 self.release_graphs(false);
                 self.anchor();
@@ -637,7 +655,12 @@ impl Processor {
                 Command::Play => self.apply_transport(Transport::Play),
                 Command::Stop => self.apply_transport(Transport::Stop),
                 Command::Seek(frame) => self.apply_transport(Transport::Seek(frame)),
-                Command::Loop(range) => self.looping = range,
+                Command::Loop(range) => {
+                    self.looping = range;
+                    for bus in self.plan.buses.iter_mut() {
+                        bus::sync_warps_seek(bus, self.position);
+                    }
+                }
                 Command::Arm(bus) => self.arm_bus(bus),
                 Command::Launcher(action, timing) => self.schedule_launcher(action, timing),
                 Command::Swap(mut plan) => {
@@ -702,6 +725,12 @@ impl Processor {
                     }
                     self.retire(Retired::Lanes(replaced));
                 }
+                Command::BusPlugins { bus, mut slots } => {
+                    if !self.plan.exchange_plugins(bus, &mut slots) {
+                        self.count_stale();
+                    }
+                    self.retire(Retired::Plugins(slots));
+                }
             }
         }
     }
@@ -729,6 +758,9 @@ impl Processor {
             if self.position == range.end {
                 self.position = range.start;
                 self.rewind_cursors();
+                for bus in self.plan.buses.iter_mut() {
+                    bus::sync_warps_seek(bus, self.position);
+                }
                 self.release_graphs(true);
                 self.anchor();
             }

@@ -260,3 +260,49 @@ fn an_exported_clip_rises_from_silence_and_falls_back_to_it() {
         (0.0, 0.25, 0.5, 0.0)
     );
 }
+
+#[test]
+fn clip_mix_props_applies_gain_fade_curves_reverse_loop_and_pitch() {
+    let mut studio = Studio::new();
+    let samples_l: Vec<f32> = (0..1_000).map(|i| (i as f32 + 1.0) / 1_000.0).collect();
+    let samples_r = samples_l.clone();
+    let mut interleaved = Vec::with_capacity(2_000);
+    for (&l, &r) in samples_l.iter().zip(&samples_r) {
+        interleaved.push(l);
+        interleaved.push(r);
+    }
+    let asset = studio.float("mix.wav", &interleaved, 2, RATE);
+    let track = studio.track();
+    let clip_id = studio.clip(track, asset, 0, 0, 1_000);
+    studio.run(purloom_core::Command::SetClipMixProps {
+        clip: clip_id,
+        props: Some(purloom_core::ClipMixProps {
+            fade_in_ticks: purloom_core::Tick(2),
+            fade_out_ticks: purloom_core::Tick(2),
+            fade_in_curve: 0.75,
+            fade_out_curve: -0.5,
+            gain_db: -6.0206,
+            loop_enabled: true,
+            loop_length_ticks: Some(purloom_core::Tick(5)),
+            reverse: true,
+            pitch_semitones: 12.0,
+        }),
+    });
+
+    let mut store = studio.store(1_000_000);
+    let compiled = compile_common::build(&studio.project, &mut store, RATE);
+    let plan_clip = &compiled.plan.buses()[0].clips[0];
+    assert!(plan_clip.reverse);
+    assert!((plan_clip.gain - 0.5).abs() < 1e-3);
+    assert_eq!(plan_clip.fade_in_curve, 0.75);
+    assert_eq!(plan_clip.fade_out_curve, -0.5);
+    assert!(plan_clip.loop_frames.is_some());
+    assert_eq!(plan_clip.pitch_semitones, 12.0);
+
+    let out = render(compiled.plan, 1_000, 128);
+    let ch = left(&out);
+    assert_eq!(ch[0], 0.0);
+    assert_eq!(ch[999], 0.0);
+    let peak = ch.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+    assert!(peak > 0.01 && peak <= 0.51, "unexpected peak {peak}");
+}

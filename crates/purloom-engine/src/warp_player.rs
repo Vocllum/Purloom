@@ -695,3 +695,61 @@ fn sanitize_gain(gain: f32) -> f32 {
         1.0
     }
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClipWarpSource {
+    pub(crate) pcm: Arc<Pcm>,
+    pub(crate) start: u64,
+    pub(crate) frames: u64,
+    pub(crate) reverse: bool,
+}
+
+impl WarpSource for ClipWarpSource {
+    fn channels(&self) -> u8 {
+        self.pcm.channels
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.frames
+    }
+
+    fn frame_stereo(&self, frame: u64) -> (f32, f32) {
+        if frame >= self.frames {
+            return (0.0, 0.0);
+        }
+        let src = if self.reverse {
+            self.start + (self.frames - 1 - frame)
+        } else {
+            self.start + frame
+        };
+        self.pcm.frame_stereo(src)
+    }
+
+    fn read_stereo_range(&self, start_frame: u64, out_l: &mut [f32], out_r: &mut [f32]) {
+        let len = out_l.len().min(out_r.len());
+        if start_frame >= self.frames {
+            out_l[..len].fill(0.0);
+            out_r[..len].fill(0.0);
+            return;
+        }
+        let avail = self.frames - start_frame;
+        let copy = len.min(avail as usize);
+        if !self.reverse {
+            self.pcm.read_stereo_range(
+                self.start + start_frame,
+                &mut out_l[..copy],
+                &mut out_r[..copy],
+            );
+        } else {
+            for i in 0..copy {
+                let (l, r) = self.frame_stereo(start_frame + i as u64);
+                out_l[i] = l;
+                out_r[i] = r;
+            }
+        }
+        if copy < len {
+            out_l[copy..len].fill(0.0);
+            out_r[copy..len].fill(0.0);
+        }
+    }
+}

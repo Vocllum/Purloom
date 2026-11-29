@@ -7,12 +7,19 @@ const WRAPPERS: [&str; 5] = [
     "purloom.macro",
     "purloom.follower",
 ];
-const EARLIER: [&str; 2] = ["purloom.gain", "purloom.peq"];
+const EARLIER: [&str; 6] = [
+    "purloom.gain",
+    "purloom.peq",
+    "purloom.reverb",
+    "purloom.delay",
+    "purloom.compressor",
+    "purloom.chorus",
+];
 
 #[test]
 fn the_builtin_registry_holds_the_wrappers_beside_the_legacy_and_the_m0_entries() {
     let registry = ModuleRegistry::builtin();
-    assert_eq!(registry.entries().len(), 2);
+    assert_eq!(registry.entries().len(), EARLIER.len());
     for kind in WRAPPERS {
         assert!(registry.module(kind, 1).is_some() && registry.get(kind, 1).is_none());
         assert!(registry.module(kind, 2).is_none() && registry.module(kind, 0).is_none());

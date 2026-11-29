@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[cfg(test)]
 mod tests;
 
@@ -901,6 +903,21 @@ impl Grant {
             revision,
             Some(permit.confirmation()),
             OperationResult::Denied(reason),
+        ))
+    }
+
+    pub fn deny(
+        &mut self,
+        permit: OperationPermit,
+        revision: u64,
+        reason: GrantDenial,
+    ) -> OperationReceipt {
+        let final_reason = self.recheck(&permit).err().unwrap_or(reason);
+        self.finish(OperationReceipt::new(
+            permit.operation(),
+            revision,
+            Some(permit.confirmation()),
+            OperationResult::Denied(final_reason),
         ))
     }
 

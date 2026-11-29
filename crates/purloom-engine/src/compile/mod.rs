@@ -2,10 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use purloom_audio_io::{channels_dropped, AssetFailure, AssetStore, Pcm};
+use purloom_audio_io::{
+    channels_dropped, AssetFailure, AssetStore, Pcm, WarpAlgorithm, WarpAnchor, WarpConfig, WarpMap,
+};
 use purloom_core::{
-    Asset, AssetId, Clip, ClipId, ClipPoolId, Device, DeviceId, EdgeFadeMode, EdgeFades,
-    LauncherClip, Project, RateMap, Target, Tick, Track, TrackId, TrackKind,
+    clamp_fade_curve, Asset, AssetId, Clip, ClipId, ClipPoolId, Device, DeviceId, EdgeFadeMode,
+    EdgeFades, LauncherClip, Project, RateMap, Target, Tick, Track, TrackId, TrackKind,
+    WarpStretchMode,
 };
 use purloom_devices::ModuleRegistry;
 
@@ -16,9 +19,10 @@ use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
 use crate::mix::{audible, bus_target};
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
-    BusLanes, BusMixRoute, CompiledSend, EventTable, MixDest, MixPlan, PlanBus, PlanClip,
-    MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE, MIX_BLOCK_FRAMES,
+    BusLanes, BusMixRoute, BusWarpClip, CompiledSend, EventTable, MixDest, MixPlan, PlanBus,
+    PlanClip, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE, MIX_BLOCK_FRAMES,
 };
+use crate::warp_player::{ClipWarpSource, WarpedAudioPlayer, WarpedPlayerConfig};
 use crate::RenderPlan;
 
 mod chain;
@@ -784,7 +788,14 @@ impl<'a> Pass<'a> {
             .lane_owners
             .get(&track.id)
             .map_or(&[][..], Vec::as_slice);
-        let bus_lanes = install_lanes(&self.view, track, owned, &mut effects, &mut diagnostics);
+        let bus_lanes = install_lanes(
+            self.project,
+            &self.view,
+            track,
+            owned,
+            &mut effects,
+            &mut diagnostics,
+        );
         let owners = self.dangling.get(&track.id).into_iter().flatten();
         diagnostics.extend(
             owners.map(|&owner| {
@@ -805,8 +816,14 @@ impl<'a> Pass<'a> {
             .max(events.events.last().map_or(0, |last| last.frame));
         let heard = audible(self.any_solo, track.mix.solo, track.mix.mute);
         let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
-        let bus = PlanBus::new(track.id.0, placed.clips, effects.chain, target)
-            .expect("every clip of the bus was checked against its audio and the timeline");
+        let bus = PlanBus::new_with_warps(
+            track.id.0,
+            placed.clips,
+            placed.warps,
+            effects.chain,
+            target,
+        )
+        .expect("every clip of the bus was checked against its audio and the timeline");
         let (mut bus, live) = match effects.graph {
             Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
             None => (bus, None),
@@ -841,17 +858,22 @@ impl<'a> Pass<'a> {
             .map(|(slot, clip)| {
                 let (length, content) = match clip {
                     LauncherClip::Audio(clip) => {
-                        let audio =
-                            self.sources
-                                .plan_clip(&self.view, clip, diagnostics, edge_fades);
+                        let audio = self
+                            .sources
+                            .plan_clip(&self.view, clip, diagnostics, edge_fades)
+                            .map(|(plan_clip, _)| plan_clip);
                         audio.map_or((1, Content::Silent), |audio| {
                             (audio.frames as i64, Content::Audio(audio))
                         })
                     }
                     LauncherClip::Notes(clip) => {
                         let length = self.view.frame_at(clip.length).clamp(1, MAX_PLAN_FRAMES);
-                        let (events, cut) =
-                            events::compile_launcher_notes(clip, &self.view, self.event_limit);
+                        let (events, cut) = events::compile_launcher_notes(
+                            self.project,
+                            clip,
+                            &self.view,
+                            self.event_limit,
+                        );
                         if cut {
                             let kind =
                                 DiagnosticKind::Graph(GraphDiag::TooLarge("launcher events"));
@@ -886,6 +908,7 @@ fn report_dangling_lanes(project: &Project, diagnostics: &mut Vec<Diagnostic>) {
 }
 
 fn install_lanes(
+    project: &Project,
     view: &RateMap,
     track: &Track,
     owned: &[lanes::Owned<'_>],
@@ -894,7 +917,7 @@ fn install_lanes(
 ) -> [Option<LaneTable>; 2] {
     let empty = LiveHandle::empty();
     let handle = effects.graph.as_ref().map_or(&empty, |(_, handle)| handle);
-    let mut lanes = lanes::compile_owned(view, track.id, owned, handle);
+    let mut lanes = lanes::compile_owned(project, view, track.id, owned, handle);
     if let Some((plan, _)) = effects.graph.as_mut() {
         for (slot, table) in std::mem::take(&mut lanes.params) {
             plan.set_lane(slot, Some(Box::new(table)));
@@ -947,18 +970,152 @@ impl<'a> Sources<'a> {
         clip: &Clip,
         diagnostics: &mut Vec<Diagnostic>,
         edge_fades: ClipFades,
-    ) -> Option<PlanClip> {
+    ) -> Option<(PlanClip, Option<WarpedAudioPlayer<ClipWarpSource>>)> {
         match self.clip_audio(view, clip, diagnostics) {
             Ok(audio) => audio.map(|(pcm, slice)| {
-                let (fade_in, fade_out) = edge_fades.for_slice(view.rate(), &pcm, slice);
-                PlanClip {
-                    pcm,
-                    start: slice.start,
-                    pcm_start: slice.pcm_start,
-                    frames: slice.frames,
-                    fade_in,
-                    fade_out,
+                let mix = self
+                    .project
+                    .clip_mix_props(clip.id)
+                    .copied()
+                    .unwrap_or_default()
+                    .sanitized();
+                let gain = if mix.gain_db == 0.0 {
+                    1.0
+                } else {
+                    10.0_f32.powf(mix.gain_db / 20.0)
+                };
+                let fade_in_curve = clamp_fade_curve(mix.fade_in_curve);
+                let fade_out_curve = clamp_fade_curve(mix.fade_out_curve);
+                let loop_frames = if mix.loop_enabled {
+                    if let Some(len_ticks) = mix.loop_length_ticks {
+                        let loop_end =
+                            view.frame_at(Tick(clip.start.0.saturating_add(len_ticks.0)));
+                        let frames =
+                            u64::try_from(loop_end.saturating_sub(slice.start)).unwrap_or(0);
+                        Some(frames.clamp(1, slice.frames))
+                    } else {
+                        Some(slice.frames)
+                    }
+                } else {
+                    None
+                };
+
+                let mut warped_player = None;
+                let mut timeline_frames = slice.frames;
+                if clip.stretch_length.is_none() {
+                    if let Some(warp_spec) = self
+                        .project
+                        .clip_warp_spec(clip.id)
+                        .filter(|spec| spec.mode != WarpStretchMode::Off)
+                    {
+                        let algo = match warp_spec.mode {
+                            WarpStretchMode::Off => unreachable!(),
+                            WarpStretchMode::Uniform | WarpStretchMode::Polyphonic => {
+                                WarpAlgorithm::Polyphonic
+                            }
+                            WarpStretchMode::RePitch => WarpAlgorithm::RePitch,
+                            WarpStretchMode::Beats => WarpAlgorithm::Beats,
+                            WarpStretchMode::Monophonic => WarpAlgorithm::Monophonic,
+                            WarpStretchMode::Texture => WarpAlgorithm::Texture,
+                        };
+                        let nominal_bpm = self.project.tempo_map().tempo_at(clip.start).bpm();
+                        let asset_rate = self
+                            .project
+                            .assets()
+                            .get(&clip.asset)
+                            .map_or(view.rate(), |asset| asset.sample_rate);
+                        let source = ClipWarpSource {
+                            pcm: Arc::clone(&pcm),
+                            start: slice.pcm_start,
+                            frames: slice.frames,
+                            reverse: mix.reverse,
+                        };
+                        let anchors = build_warp_anchors(
+                            &warp_spec.pins,
+                            clip,
+                            asset_rate,
+                            view.rate(),
+                            slice.frames,
+                        );
+                        let warp_map = if anchors.is_empty() {
+                            WarpMap::new(view.rate(), slice.frames, nominal_bpm)
+                        } else {
+                            WarpMap::from_anchors(view.rate(), slice.frames, nominal_bpm, anchors)
+                                .or_else(|_| WarpMap::new(view.rate(), slice.frames, nominal_bpm))
+                        };
+                        if let Ok(warp_map) = warp_map {
+                            let mut player = WarpedAudioPlayer::new(
+                                source,
+                                warp_map,
+                                algo,
+                                WarpedPlayerConfig {
+                                    warp: WarpConfig {
+                                        playback_bpm: Some(nominal_bpm),
+                                        pitch_semitones: mix.pitch_semitones,
+                                        max_block_size: MIX_BLOCK_FRAMES,
+                                        ..Default::default()
+                                    },
+                                    auto_play: true,
+                                    ..Default::default()
+                                },
+                            );
+                            if !warp_spec.pins.is_empty() {
+                                let max_frames = (MAX_PLAN_FRAMES - slice.start).max(1) as u64;
+                                timeline_frames =
+                                    player.total_timeline_frames().clamp(1, max_frames);
+                            }
+                            if let Some(loop_len) = loop_frames {
+                                player.set_loop_frames(0, loop_len.min(timeline_frames).max(1));
+                            }
+                            warped_player = Some(player);
+                        }
+                    }
                 }
+
+                let (legacy_in, legacy_out) = edge_fades.for_slice(view.rate(), &pcm, slice);
+                let raw_in = if mix.fade_in_ticks.0 > 0 {
+                    let f_end =
+                        view.frame_at(Tick(clip.start.0.saturating_add(mix.fade_in_ticks.0)));
+                    u64::try_from(f_end.saturating_sub(slice.start)).unwrap_or(0)
+                } else {
+                    u64::from(legacy_in)
+                };
+                let raw_out = if mix.fade_out_ticks.0 > 0 {
+                    let clip_end_frame = slice.start.saturating_add(timeline_frames as i64);
+                    let end_tick = view.tick_at(clip_end_frame);
+                    let start_tick = Tick(
+                        end_tick
+                            .0
+                            .saturating_sub(mix.fade_out_ticks.0)
+                            .max(clip.start.0),
+                    );
+                    u64::try_from(clip_end_frame.saturating_sub(view.frame_at(start_tick)))
+                        .unwrap_or(0)
+                } else {
+                    u64::from(legacy_out)
+                };
+                let fade_in = raw_in.min(timeline_frames).min(u64::from(u32::MAX)) as u32;
+                let fade_out = raw_out
+                    .min(timeline_frames.saturating_sub(u64::from(fade_in)))
+                    .min(u64::from(u32::MAX)) as u32;
+
+                (
+                    PlanClip {
+                        pcm,
+                        start: slice.start,
+                        pcm_start: slice.pcm_start,
+                        frames: timeline_frames,
+                        fade_in,
+                        fade_out,
+                        gain,
+                        fade_in_curve,
+                        fade_out_curve,
+                        reverse: mix.reverse,
+                        loop_frames,
+                        pitch_semitones: mix.pitch_semitones,
+                    },
+                    warped_player,
+                )
             }),
             Err(kind) => {
                 diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
@@ -1079,7 +1236,46 @@ fn load<'a>(
 
 struct Placed {
     clips: Vec<PlanClip>,
+    warps: Vec<BusWarpClip>,
     end: i64,
+}
+
+fn build_warp_anchors(
+    pins: &[purloom_core::WarpPin],
+    clip: &Clip,
+    asset_rate: u32,
+    engine_rate: u32,
+    source_frames: u64,
+) -> Vec<WarpAnchor> {
+    if pins.is_empty() || asset_rate == 0 {
+        return Vec::new();
+    }
+    let asset_abs = clip.source_offset > 0
+        && pins
+            .iter()
+            .all(|pin| pin.source_frame >= clip.source_offset as u64);
+    let mut anchors: Vec<WarpAnchor> = Vec::with_capacity(pins.len());
+    for pin in pins {
+        let native_local = if asset_abs {
+            pin.source_frame - clip.source_offset as u64
+        } else {
+            pin.source_frame
+        };
+        let frame = ((u128::from(native_local) * u128::from(engine_rate)
+            + u128::from(asset_rate / 2))
+            / u128::from(asset_rate)) as u64;
+        if frame > source_frames {
+            continue;
+        }
+        let anchor = WarpAnchor::from_ticks(frame, pin.song_tick.0 - clip.start.0);
+        if let Some(prev) = anchors.last() {
+            if anchor.source_frame <= prev.source_frame || anchor.beat <= prev.beat {
+                continue;
+            }
+        }
+        anchors.push(anchor);
+    }
+    anchors
 }
 
 fn place_track(
@@ -1099,6 +1295,7 @@ fn place_track(
     let mut layers = overlap::Layers::new();
     let mut placed = Placed {
         clips: Vec::new(),
+        warps: Vec::new(),
         end: 0,
     };
     for clip in &seam::merged_runs(project, track.id) {
@@ -1110,7 +1307,8 @@ fn place_track(
             ));
             continue;
         }
-        let Some(audio) = sources.plan_clip(view, clip, diagnostics, edge_fades) else {
+        let Some((audio, warp_player)) = sources.plan_clip(view, clip, diagnostics, edge_fades)
+        else {
             continue;
         };
         if take_ranges.iter().any(|&(_, _, id)| id == clip.id) {
@@ -1138,6 +1336,12 @@ fn place_track(
                     frames,
                     fade_in,
                     fade_out,
+                    gain: audio.gain,
+                    fade_in_curve: audio.fade_in_curve,
+                    fade_out_curve: audio.fade_out_curve,
+                    reverse: audio.reverse,
+                    loop_frames: audio.loop_frames.map(|l| l.min(frames)),
+                    pitch_semitones: audio.pitch_semitones,
                 };
                 let end = comp_clip.end();
                 if !layers.admit(comp_clip.start, end) {
@@ -1161,7 +1365,15 @@ fn place_track(
             continue;
         }
         placed.end = placed.end.max(end);
+        let clip_index = placed.clips.len() as u32;
         placed.clips.push(audio);
+        if let Some(player) = warp_player {
+            placed.warps.push(BusWarpClip {
+                clip_index,
+                player,
+                last_timeline: None,
+            });
+        }
     }
     placed
 }

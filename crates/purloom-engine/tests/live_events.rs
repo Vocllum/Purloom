@@ -257,6 +257,7 @@ fn loaded() -> Loaded {
         frame,
         value,
         hold: false,
+        curve: purloom_engine::PlanCurve::Linear,
     };
     let lane = LaneTable {
         points: vec![point(0, 0.25), point(24_000, 0.75), point(96_000, 0.5)].into(),

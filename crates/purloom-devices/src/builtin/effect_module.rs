@@ -72,7 +72,7 @@ impl<E: StereoEffect + Clone + 'static> ModuleRuntime for EffectModule<E> {
     }
 
     fn reset(&mut self) {
-        self.effect = self.fresh.clone();
+        self.effect.clone_from(&self.fresh);
         self.effect.set_params(&self.actual);
     }
 

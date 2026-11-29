@@ -121,6 +121,12 @@ fn build_20_track_flat_plan(frames: usize) -> RenderPlan {
             frames: frames as u64,
             fade_in: 16,
             fade_out: 16,
+            gain: 1.0,
+            fade_in_curve: 0.0,
+            fade_out_curve: 0.0,
+            reverse: false,
+            loop_frames: None,
+            pitch_semitones: 0.0,
         };
         let chain: Vec<Box<dyn StereoEffect>> = vec![Box::new(StatefulResonantDrive::new(i))];
         let pan_l = 0.7 + (i % 3) as f32 * 0.1;
@@ -683,4 +689,13 @@ fn repeated_start_stop_and_drop_shutdown_has_zero_hangs_or_panics() {
         assert_eq!(processor.worker_threads(), workers);
         processor.process(&mut block);
     }
+
+    // Verify EngineConfig::with_dag_workers initializes ParallelMixWorkspace in Processor::new.
+    let plan2 = build_20_track_flat_plan(1024);
+    let (mut engine2, mut processor2) =
+        Engine::new(EngineConfig::new(RATE).with_dag_workers(3), plan2).unwrap();
+    assert_eq!(processor2.worker_threads(), 3);
+    engine2.play().unwrap();
+    processor2.process(&mut block);
+    assert!(block.iter().all(|s| s.is_finite()));
 }

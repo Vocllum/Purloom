@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use purloom_audio_io::Pcm;
 use purloom_core::{ChangeSet, LauncherSlot, LoopRange, Project, Tick, TrackId};
-use purloom_engine::{Clock, EngineError, Preference, PreviewStream, MAX_PLAN_FRAMES};
+use purloom_engine::{
+    Clock, EngineError, HostedPluginSlot, Preference, PreviewStream, MAX_DAG_WORKERS,
+    MAX_PLAN_FRAMES,
+};
 
 use super::route::{route, settle, Routed};
 use super::source::{live_compile, live_position, publish, Published};
@@ -40,6 +43,7 @@ pub struct LiveConfig {
     pub source: Option<SourceFactory>,
     pub throttle_ns: u64,
     pub event_limit: usize,
+    pub dag_workers: usize,
 }
 
 impl LiveConfig {
@@ -54,7 +58,13 @@ impl LiveConfig {
             source: None,
             throttle_ns: DEFAULT_THROTTLE_NS,
             event_limit: EVENT_LIMIT,
+            dag_workers: 1,
         }
+    }
+
+    pub fn with_dag_workers(mut self, workers: usize) -> Self {
+        self.dag_workers = workers.clamp(1, MAX_DAG_WORKERS);
+        self
     }
 }
 
@@ -107,6 +117,7 @@ pub struct LivePlayback {
     fresh: Vec<String>,
     max_callback_ns: u64,
     stats: LiveStats,
+    dag_workers: usize,
 }
 
 impl LivePlayback {
@@ -121,6 +132,7 @@ impl LivePlayback {
             source,
             throttle_ns,
             event_limit,
+            dag_workers,
         } = config;
         let mut live = Self {
             backend,
@@ -151,6 +163,7 @@ impl LivePlayback {
             fresh: Vec::new(),
             max_callback_ns: 0,
             stats: LiveStats::default(),
+            dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
         };
         live.begin();
         live
@@ -191,7 +204,8 @@ impl LivePlayback {
                     position: live_position(Arc::clone(&self.published)),
                     muted: false,
                 };
-                let mut session = Session::start_workbench(inputs, tables);
+                let mut session =
+                    Session::start_workbench(inputs, tables).with_dag_workers(self.dag_workers);
                 session.arm_midi(self.midi_arm.map(|track| track.0));
                 self.session = Some(session);
             }
@@ -553,6 +567,23 @@ impl PlaybackPort for LivePlayback {
         if let Some(session) = self.session.as_mut() {
             session.arm_midi(track.map(|track| track.0));
         }
+    }
+
+    fn set_dag_workers(&mut self, workers: usize) {
+        let clamped = workers.clamp(1, MAX_DAG_WORKERS);
+        self.dag_workers = clamped;
+        if let Some(session) = self.session.as_mut() {
+            session.set_dag_workers(clamped);
+        }
+    }
+
+    fn set_bus_plugins(&mut self, bus: u64, slots: Vec<HostedPluginSlot>) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else {
+            return Err(NO_OUTPUT.to_owned());
+        };
+        session
+            .set_bus_plugins(bus, slots)
+            .map_err(|err| err.to_string())
     }
 
     fn midi_routing(&self) -> MidiRouting {

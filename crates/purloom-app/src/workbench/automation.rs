@@ -150,6 +150,11 @@ impl Automation {
         self.fitted = true;
     }
 
+    pub(super) fn active_target(&self, studio: &Studio, track: TrackId) -> Option<Target> {
+        let targets = studio.automation_targets(track);
+        self.current(&targets).map(|entry| entry.target.clone())
+    }
+
     fn current<'a>(&self, targets: &'a [AutomationTarget]) -> Option<&'a AutomationTarget> {
         let chosen = self
             .target

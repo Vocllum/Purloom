@@ -40,12 +40,12 @@ pub use compile::{
 pub use cue::CueMix;
 pub use engine::{Engine, EngineConfig, EngineError, MAX_SCRATCH_FRAMES};
 pub use export::{
-    audible_errors, export_project, export_project_with_edge_fade, ExportError, ExportRange,
-    ExportRate, ExportReport, ExportSettings, Tail, EXPORT_RATES,
+    audible_errors, export_project, export_project_with_dag_workers, export_project_with_edge_fade,
+    ExportError, ExportRange, ExportRate, ExportReport, ExportSettings, Tail, EXPORT_RATES,
 };
 pub use graph::{
     BeatMap, BeatSegment, Built, FlatEnd, FlatGraph, FlatKey, FlatNode, FlatWire, GraphDiag,
-    GraphPlan, GraphStats, LaneTable, LiveHandle, ParamBank, ParamMap, PlanPoint, RunAt,
+    GraphPlan, GraphStats, LaneTable, LiveHandle, ParamBank, ParamMap, PlanCurve, PlanPoint, RunAt,
     EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
     MAX_PLAN_WIRES, MAX_VOICES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES, STEAL_FADE_FRAMES,
 };
@@ -67,9 +67,10 @@ pub use plan::{
     MIN_ENGINE_RATE,
 };
 pub use plugin_node::{
-    make_mock_descriptor, AudioProcessBuffers, HostedPluginSlot, MockPluginBackend,
-    MockPluginControl, PluginBackend, PluginBusSpec, PluginEngineBridge, PluginFault,
-    PluginFaultEvent,
+    make_mock_descriptor, resolve_worker_binary, AudioProcessBuffers, HostedPluginMonitor,
+    HostedPluginSlot, MockPluginBackend, MockPluginControl, PluginBackend, PluginBusSpec,
+    PluginEngineBridge, PluginFault, PluginFaultEvent, SupervisorConfig, WorkerBridgeInstance,
+    WorkerPluginSpec, WorkerSupervisorBackend,
 };
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;

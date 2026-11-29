@@ -1,9 +1,9 @@
-#[cfg(test)]
 mod bridge;
 mod cleanroom;
 mod evidence;
 #[cfg(test)]
 mod fixtures;
+mod proposal;
 mod protocol;
 mod session;
 mod sha256;

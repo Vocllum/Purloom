@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use arrayvec::ArrayVec;
@@ -20,7 +21,10 @@ use crate::telemetry::Telemetry;
 
 /// Alias for `purloom_plugin_host::PluginHostBackend` exposed at the engine boundary.
 pub use purloom_plugin_host::PluginHostBackend as PluginBackend;
-pub use purloom_plugin_host::{make_mock_descriptor, MockPluginBackend, MockPluginControl};
+pub use purloom_plugin_host::{
+    make_mock_descriptor, resolve_worker_binary, MockPluginBackend, MockPluginControl,
+    SupervisorConfig, WorkerBridgeInstance, WorkerPluginSpec, WorkerSupervisorBackend,
+};
 
 const MAX_STAGED_EVENTS: usize = 64;
 const MAX_FAULT_EVENTS: usize = 64;
@@ -139,6 +143,72 @@ impl AudioProcessBuffers {
     }
 }
 
+/// Lock-free atomic status snapshot shared between a [`HostedPluginSlot`] on the RT audio thread
+/// and control-thread observers such as `Studio`.
+#[derive(Debug)]
+pub struct HostedPluginMonitor {
+    status: AtomicU8,
+    auto_bypassed: AtomicBool,
+    fault_count: AtomicU64,
+    generation: AtomicU64,
+    latency_frames: AtomicU32,
+}
+
+impl HostedPluginMonitor {
+    fn encode_status(status: PluginStatus) -> u8 {
+        match status {
+            PluginStatus::Ready => 0,
+            PluginStatus::Bypassed => 1,
+            PluginStatus::Crashed => 2,
+            PluginStatus::Respawning => 3,
+        }
+    }
+
+    fn decode_status(raw: u8) -> PluginStatus {
+        match raw {
+            0 => PluginStatus::Ready,
+            1 => PluginStatus::Bypassed,
+            2 => PluginStatus::Crashed,
+            _ => PluginStatus::Respawning,
+        }
+    }
+
+    fn new(status: PluginStatus, generation: WorkerGeneration, latency_frames: u32) -> Self {
+        Self {
+            status: AtomicU8::new(Self::encode_status(status)),
+            auto_bypassed: AtomicBool::new(false),
+            fault_count: AtomicU64::new(0),
+            generation: AtomicU64::new(generation.0),
+            latency_frames: AtomicU32::new(latency_frames),
+        }
+    }
+
+    #[must_use]
+    pub fn status(&self) -> PluginStatus {
+        Self::decode_status(self.status.load(Ordering::Acquire))
+    }
+
+    #[must_use]
+    pub fn is_auto_bypassed(&self) -> bool {
+        self.auto_bypassed.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn fault_count(&self) -> u64 {
+        self.fault_count.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> WorkerGeneration {
+        WorkerGeneration(self.generation.load(Ordering::Acquire))
+    }
+
+    #[must_use]
+    pub fn latency_frames(&self) -> u32 {
+        self.latency_frames.load(Ordering::Acquire)
+    }
+}
+
 /// Engine-integrated hosted plugin slot with `WorkerGeneration` fencing, live latency
 /// tracking, click-free raised-cosine fault auto-bypass, and pre-allocated RT buffers.
 pub struct HostedPluginSlot {
@@ -173,6 +243,7 @@ pub struct HostedPluginSlot {
     fault_count: u64,
     last_fault: Option<PluginFaultEvent>,
     telemetry: Option<Arc<Telemetry>>,
+    monitor: Arc<HostedPluginMonitor>,
 }
 
 impl HostedPluginSlot {
@@ -197,6 +268,12 @@ impl HostedPluginSlot {
         )
         .with_bypass_policy(BypassOnFaultPolicy::CleanBypass);
         let max_pdc = initial_latency.max(DEFAULT_MAX_PLUGIN_PDC_FRAMES);
+        let fence = WorkerFence::new(session_id, slot_id);
+        let monitor = Arc::new(HostedPluginMonitor::new(
+            PluginStatus::Ready,
+            fence.worker_generation,
+            initial_latency,
+        ));
         Self {
             slot_id,
             bus_id,
@@ -204,7 +281,7 @@ impl HostedPluginSlot {
             descriptor,
             sample_rate,
             max_frames,
-            fence: WorkerFence::new(session_id, slot_id),
+            fence,
             inner,
             buffers: AudioProcessBuffers::new(max_frames as usize),
             dry_delay: PdcDelay::with_capacity(max_pdc, initial_latency),
@@ -229,6 +306,7 @@ impl HostedPluginSlot {
             fault_count: 0,
             last_fault: None,
             telemetry: None,
+            monitor,
         }
     }
 
@@ -290,6 +368,18 @@ impl HostedPluginSlot {
     #[must_use]
     pub const fn fence(&self) -> WorkerFence {
         self.fence
+    }
+
+    #[must_use]
+    pub fn monitor(&self) -> Arc<HostedPluginMonitor> {
+        Arc::clone(&self.monitor)
+    }
+
+    pub fn set_generation(&mut self, generation: WorkerGeneration) {
+        self.fence.worker_generation = generation;
+        self.monitor
+            .generation
+            .store(generation.0, Ordering::Release);
     }
 
     #[must_use]
@@ -590,6 +680,14 @@ impl HostedPluginSlot {
             PluginFault::Timeout | PluginFault::Crashed => PluginStatus::Crashed,
             PluginFault::BadState => PluginStatus::Bypassed,
         };
+        self.monitor
+            .fault_count
+            .store(self.fault_count, Ordering::Release);
+        self.monitor.auto_bypassed.store(true, Ordering::Release);
+        self.monitor.status.store(
+            HostedPluginMonitor::encode_status(self.status),
+            Ordering::Release,
+        );
         let event = PluginFaultEvent {
             slot_id: self.slot_id,
             bus_id: self.bus_id,

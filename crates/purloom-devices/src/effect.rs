@@ -15,6 +15,8 @@ pub trait StereoEffect: Send {
     /// Applies actual parameter values in definition order; coefficients change, state is kept.
     fn set_params(&mut self, _actual: &[f32]) {}
 
+    fn set_tempo_bpm(&mut self, _bpm: f64) {}
+
     /// The default swaps the whole effect with `previous`.
     fn adopt_memory(&mut self, previous: &mut Self)
     where

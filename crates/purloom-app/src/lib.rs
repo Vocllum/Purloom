@@ -7,6 +7,7 @@ mod device_params;
 mod editor;
 mod export;
 mod export_job;
+pub mod extensions;
 mod ime_sync;
 pub mod lifecycle;
 mod midi_inputs;

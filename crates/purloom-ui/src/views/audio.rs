@@ -25,7 +25,7 @@ const PITCH_RESET: WidgetId = ROOT.child(10);
 const ALGO_BASE: u64 = 100;
 
 pub const STEREO_SPLIT_MIN_HEIGHT: f32 = 96.0;
-pub const CLIP_GAIN_MIN_DB: f32 = -48.0;
+pub const CLIP_GAIN_MIN_DB: f32 = -60.0;
 pub const CLIP_GAIN_MAX_DB: f32 = 24.0;
 pub const WARP_STRIP_HEIGHT: f32 = 16.0;
 pub const WARP_MAP_UNAVAILABLE_TEXT: &str = "WarpMap N/A · Uniform only";
@@ -293,17 +293,21 @@ pub enum StretchAlgorithm {
     #[default]
     Off,
     Uniform,
+    RePitch,
     Beats,
-    Tonal,
+    Monophonic,
+    Polyphonic,
     Texture,
 }
 
 impl StretchAlgorithm {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Off,
         Self::Uniform,
+        Self::RePitch,
         Self::Beats,
-        Self::Tonal,
+        Self::Monophonic,
+        Self::Polyphonic,
         Self::Texture,
     ];
 
@@ -311,14 +315,19 @@ impl StretchAlgorithm {
         match self {
             Self::Off => "Off",
             Self::Uniform => "Uniform",
+            Self::RePitch => "RePitch",
             Self::Beats => "Beats",
-            Self::Tonal => "Tonal",
+            Self::Monophonic => "Monophonic",
+            Self::Polyphonic => "Polyphonic",
             Self::Texture => "Texture",
         }
     }
 
     pub const fn requires_warp_map(self) -> bool {
-        matches!(self, Self::Beats | Self::Tonal | Self::Texture)
+        matches!(
+            self,
+            Self::Beats | Self::Monophonic | Self::Polyphonic | Self::Texture
+        )
     }
 
     pub const fn is_available(self, has_warp_map: bool) -> bool {
@@ -2334,7 +2343,7 @@ mod tests {
         assert_eq!(eval_fade_gain(f32::NAN, f32::NAN), 0.0);
 
         let well = Rect::new(0.0, 50.0, 800.0, 200.0);
-        for db in [-48.0_f32, -24.0, -6.0, 0.0, 6.0, 12.0, 24.0] {
+        for db in [-60.0_f32, -48.0, -24.0, -6.0, 0.0, 6.0, 12.0, 24.0] {
             let y = gain_db_to_y(well, db);
             let round = y_to_gain_db(well, y);
             assert!((round - db).abs() < 1e-3, "db={db}, round={round}");
@@ -2480,8 +2489,10 @@ mod tests {
     fn stretch_algorithm_gracefully_gates_warp_map_modes_when_absent() {
         assert!(StretchAlgorithm::Off.is_available(false));
         assert!(StretchAlgorithm::Uniform.is_available(false));
+        assert!(StretchAlgorithm::RePitch.is_available(false));
         assert!(!StretchAlgorithm::Beats.is_available(false));
-        assert!(!StretchAlgorithm::Tonal.is_available(false));
+        assert!(!StretchAlgorithm::Monophonic.is_available(false));
+        assert!(!StretchAlgorithm::Polyphonic.is_available(false));
         assert!(!StretchAlgorithm::Texture.is_available(false));
         for algo in StretchAlgorithm::ALL {
             assert!(algo.is_available(true));

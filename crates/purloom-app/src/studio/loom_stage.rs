@@ -19,6 +19,8 @@ const MIN_AUDITION_SECS: f32 = 0.01;
 const MAX_AUDITION_SECS: f32 = 10.0;
 const AUDITION_DIFF_EPSILON: f32 = 1e-6;
 
+pub type ProposalId = u64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoomStageError {
     NoProject,
@@ -27,6 +29,7 @@ pub enum LoomStageError {
     MissingPool(ClipPoolId),
     MissingTrack(TrackId),
     MissingDevice(DeviceId),
+    MissingProposal(ProposalId),
     DeviceNotOnTrack { track: TrackId, device: DeviceId },
     MissingPoolMember { pool: ClipPoolId, clip: ClipId },
     NoSyncTarget { pool: ClipPoolId },
@@ -50,6 +53,7 @@ impl fmt::Display for LoomStageError {
             Self::MissingPool(pool) => write!(f, "missing clip pool {pool:?}"),
             Self::MissingTrack(track) => write!(f, "missing track {track:?}"),
             Self::MissingDevice(device) => write!(f, "missing device {device:?}"),
+            Self::MissingProposal(id) => write!(f, "missing staged proposal {id}"),
             Self::DeviceNotOnTrack { track, device } => {
                 write!(f, "device {device:?} does not belong to track {track:?}")
             }
@@ -400,6 +404,12 @@ pub struct GraphCommitReport {
     pub command_count: usize,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingGraphCommit {
+    pub(super) swap_tick: Tick,
+    pub(super) commands: Vec<Command>,
+}
+
 #[derive(Debug)]
 pub struct GraphStageSession {
     track_id: TrackId,
@@ -592,6 +602,18 @@ pub struct ProposalStageSession {
 }
 
 impl ProposalStageSession {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
     pub fn scratch(&self) -> &Project {
         &self.scratch
     }
@@ -817,6 +839,27 @@ impl Studio {
 
         let command_count = commands.len();
         dry_run_batch(&self.project, &commands)?;
+        let should_defer = matches!(timing, CommitTiming::NextBar { .. })
+            && self.play_requested()
+            && self
+                .audio()
+                .is_some_and(|status| status.playing && status.position < swap_tick);
+        if should_defer {
+            self.pending_graph_commits.push(PendingGraphCommit {
+                swap_tick,
+                commands,
+            });
+            return Ok(GraphCommitReport {
+                track_id: session.track_id,
+                device_id: session.device_id,
+                playing_revision: session.playing_revision,
+                new_revision: self.revision,
+                timing,
+                swap_tick,
+                surface_applied,
+                command_count,
+            });
+        }
         let applied = self.commit(Command::Batch(commands));
         if !applied.changed {
             let reason = applied
@@ -835,6 +878,40 @@ impl Studio {
             surface_applied,
             command_count,
         })
+    }
+
+    pub fn pending_graph_commits(&self) -> usize {
+        self.pending_graph_commits.len()
+    }
+
+    pub fn next_pending_graph_swap_tick(&self) -> Option<Tick> {
+        self.pending_graph_commits
+            .iter()
+            .map(|entry| entry.swap_tick)
+            .min()
+    }
+
+    pub(super) fn flush_pending_graph_commits(&mut self, position: Tick, playing: bool) {
+        if self.pending_graph_commits.is_empty() {
+            return;
+        }
+        if !self.is_open() {
+            self.pending_graph_commits.clear();
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for entry in std::mem::take(&mut self.pending_graph_commits) {
+            if !playing || position >= entry.swap_tick {
+                ready.push(entry);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.pending_graph_commits = remaining;
+        for entry in ready {
+            let _ = self.commit(Command::Batch(entry.commands));
+        }
     }
 
     pub fn begin_proposal_stage(
@@ -919,6 +996,50 @@ impl Studio {
             command_count,
             diff: session.diff,
         })
+    }
+
+    pub fn pending_proposals(&self) -> &BTreeMap<ProposalId, ProposalStageSession> {
+        &self.pending_proposals
+    }
+
+    pub fn stage_proposal_at(
+        &mut self,
+        base_revision: u64,
+        label: impl Into<String>,
+        commands: Vec<Command>,
+    ) -> Result<ProposalId, LoomStageError> {
+        let session = self.begin_proposal_stage_at(base_revision, label, commands)?;
+        let id = self.next_proposal_id;
+        self.next_proposal_id = self.next_proposal_id.saturating_add(1);
+        self.pending_proposals.insert(id, session);
+        Ok(id)
+    }
+
+    pub fn accept_proposal(
+        &mut self,
+        id: ProposalId,
+    ) -> Result<ProposalCommitReport, LoomStageError> {
+        self.check_loom_ready()?;
+        let base_revision = self
+            .pending_proposals
+            .get(&id)
+            .ok_or(LoomStageError::MissingProposal(id))?
+            .base_revision;
+        if self.revision != base_revision {
+            return Err(LoomStageError::StaleRevision {
+                expected: base_revision,
+                current: self.revision,
+            });
+        }
+        let session = self
+            .pending_proposals
+            .remove(&id)
+            .ok_or(LoomStageError::MissingProposal(id))?;
+        self.commit_proposal_stage(session)
+    }
+
+    pub fn discard_proposal(&mut self, id: ProposalId) -> Option<ProposalStageSession> {
+        self.pending_proposals.remove(&id)
     }
 }
 
@@ -1668,4 +1789,183 @@ fn buffer_rms(samples: &[f32]) -> f32 {
         })
         .sum();
     (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use purloom_core::{Command, Project};
+
+    use super::*;
+    use crate::studio::Services;
+
+    #[test]
+    fn proposal_inbox_stages_without_mutating_project_and_enforces_revision() {
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("."),
+            Services::headless(),
+        );
+        let base_rev = studio.revision();
+        assert_eq!(studio.project().tracks().len(), 0);
+
+        let id1 = studio
+            .stage_proposal_at(
+                base_rev,
+                "Add Drum Track",
+                vec![Command::AddTrack {
+                    name: "Drums".to_owned(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(studio.revision(), base_rev);
+        assert_eq!(studio.project().tracks().len(), 0);
+        let session = studio.pending_proposals().get(&id1).unwrap();
+        assert_eq!(session.label(), "Add Drum Track");
+        assert_eq!(session.base_revision(), base_rev);
+        assert_eq!(session.commands().len(), 1);
+
+        let id2 = studio
+            .stage_proposal_at(
+                base_rev,
+                "Add Bass Track",
+                vec![Command::AddTrack {
+                    name: "Bass".to_owned(),
+                }],
+            )
+            .unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(studio.pending_proposals().len(), 2);
+
+        let report = studio.accept_proposal(id1).unwrap();
+        assert_eq!(report.label, "Add Drum Track");
+        assert_eq!(report.base_revision, base_rev);
+        assert_eq!(report.new_revision, base_rev + 1);
+        assert_eq!(studio.project().tracks().len(), 1);
+        assert!(!studio.pending_proposals().contains_key(&id1));
+
+        assert_eq!(
+            studio.accept_proposal(id2),
+            Err(LoomStageError::StaleRevision {
+                expected: base_rev,
+                current: base_rev + 1,
+            })
+        );
+        assert!(studio.discard_proposal(id2).is_some());
+        assert!(studio.pending_proposals().is_empty());
+        assert_eq!(
+            studio.accept_proposal(id2),
+            Err(LoomStageError::MissingProposal(id2))
+        );
+    }
+
+    #[test]
+    fn commit_graph_stage_next_bar_defers_while_playing_and_flushes_at_bar_boundary() {
+        use crate::editor::AppAction;
+        use crate::playback::{PlaybackPort, PlaybackState, PlaybackStatus};
+        use purloom_core::{ChangeSet, LoopRange, ModuleKind, PPQ};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        use std::sync::Arc;
+
+        struct SharedPosPort {
+            pos: Arc<AtomicI64>,
+            playing: bool,
+        }
+        impl PlaybackPort for SharedPosPort {
+            fn play_from(&mut self, tick: Tick) {
+                self.playing = true;
+                self.pos.store(tick.0, Ordering::Relaxed);
+            }
+            fn stop(&mut self) -> Tick {
+                self.playing = false;
+                Tick(self.pos.load(Ordering::Relaxed))
+            }
+            fn seek(&mut self, tick: Tick) {
+                self.pos.store(tick.0, Ordering::Relaxed);
+            }
+            fn set_loop(&mut self, _range: Option<LoopRange>) {}
+            fn project_changed(&mut self, _project: &Project, _changes: &ChangeSet) {}
+            fn poll(&mut self) {}
+            fn status(&mut self) -> PlaybackStatus {
+                PlaybackStatus {
+                    state: PlaybackState::Running,
+                    rate: Some(48_000),
+                    playing: self.playing,
+                    compiling: false,
+                    position: Tick(self.pos.load(Ordering::Relaxed)),
+                    deadline_misses: 0,
+                    late_callbacks: 0,
+                    max_callback_ns: 0,
+                    notices: Vec::new(),
+                    banner: None,
+                }
+            }
+            fn take_peaks(&mut self) -> [f32; 2] {
+                [0.0, 0.0]
+            }
+        }
+
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("."),
+            Services::headless(),
+        );
+        let track_id = TrackId(
+            studio
+                .commit(Command::AddTrack {
+                    name: "Synth".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        let device_id = DeviceId(
+            studio
+                .commit(Command::AddDevice {
+                    track: track_id,
+                    position: 0,
+                    kind: ModuleKind::new("test.gain").unwrap(),
+                    module_version: 1,
+                    enabled: true,
+                    params: BTreeMap::new(),
+                })
+                .changes
+                .created[0],
+        );
+        let pos = Arc::new(AtomicI64::new(0));
+        studio.attach_playback(Box::new(SharedPosPort {
+            pos: Arc::clone(&pos),
+            playing: false,
+        }));
+        studio.transport(AppAction::PlayStop);
+        pos.store(1200, Ordering::Relaxed);
+        studio.poll(0.2);
+
+        let mut session = studio.begin_graph_stage(track_id, device_id).unwrap();
+        let surface = session.auto_weave_surface(2).unwrap();
+        let bar_ticks = PPQ * 4;
+        let pre_rev = studio.revision();
+        let report = studio
+            .commit_graph_stage(
+                session,
+                CommitTiming::NextBar {
+                    current_tick: Tick(1200),
+                    bar_ticks,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.swap_tick, Tick(bar_ticks));
+        assert_eq!(studio.pending_graph_commits(), 1);
+        assert_eq!(studio.revision(), pre_rev);
+        assert!(studio.project().device_surface(device_id).is_none());
+
+        pos.store(bar_ticks, Ordering::Relaxed);
+        studio.poll(0.4);
+        assert_eq!(studio.pending_graph_commits(), 0);
+        assert_eq!(studio.revision(), pre_rev + 1);
+        assert_eq!(studio.project().device_surface(device_id), Some(&surface));
+    }
 }

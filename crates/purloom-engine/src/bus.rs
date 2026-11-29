@@ -8,7 +8,8 @@ use crate::launcher::Content;
 use crate::mix::bus_target;
 use crate::pdc_delay::PdcDelay;
 use crate::plan::{
-    BusLanes, EventTable, PlanBus, PlanClip, PlanError, PlanNoteEvent, MAX_OVERLAP, MAX_PLAN_FRAMES,
+    BusLanes, BusWarpClip, EventTable, PlanBus, PlanClip, PlanError, PlanNoteEvent, MAX_OVERLAP,
+    MAX_PLAN_FRAMES,
 };
 use crate::processor::ProcessStats;
 
@@ -25,40 +26,14 @@ pub struct ClipMap {
 
 impl ClipMap {
     pub fn build(clips: &[PlanClip]) -> Result<Self, PlanError> {
-        for clip in clips {
-            check_clip(clip)?;
-        }
-        let count = u32::try_from(clips.len()).map_err(|_| PlanError::ClipRange)?;
-        let mut bounds: Vec<i64> = clips
-            .iter()
-            .flat_map(|clip| [clip.start, clip.end()])
-            .collect();
-        bounds.sort_unstable();
-        bounds.dedup();
-        let mut by_start: Vec<u32> = (0..count).collect();
-        by_start.sort_unstable_by_key(|&index| (clips[index as usize].start, index));
-        let mut upcoming = by_start.into_iter().peekable();
-        let mut live: Vec<u32> = Vec::new();
-        let mut offsets: Vec<u32> = vec![0, 0];
-        let mut active: Vec<u32> = Vec::new();
-        for &bound in &bounds {
-            live.retain(|&index| clips[index as usize].end() > bound);
-            while let Some(index) = upcoming.next_if(|&index| clips[index as usize].start == bound)
-            {
-                live.push(index);
-            }
-            live.sort_unstable();
-            if live.len() > MAX_OVERLAP {
-                return Err(PlanError::BusOverlap);
-            }
-            active.extend_from_slice(&live);
-            offsets.push(u32::try_from(active.len()).map_err(|_| PlanError::ClipRange)?);
-        }
-        Ok(Self {
-            bounds: bounds.into_boxed_slice(),
-            offsets: offsets.into_boxed_slice(),
-            active: active.into_boxed_slice(),
-        })
+        clip_map_alloc::build(clips, &[])
+    }
+
+    pub(crate) fn build_with_warps(
+        clips: &[PlanClip],
+        warps: &[BusWarpClip],
+    ) -> Result<Self, PlanError> {
+        clip_map_alloc::build(clips, warps)
     }
 
     /// Indices into the bus's clips, in summation order, of the clips sounding at `frame`.
@@ -99,17 +74,96 @@ impl ClipMap {
     }
 }
 
-fn check_clip(clip: &PlanClip) -> Result<(), PlanError> {
+mod clip_map_alloc {
+    use super::*;
+
+    pub(super) fn build(clips: &[PlanClip], warps: &[BusWarpClip]) -> Result<ClipMap, PlanError> {
+        for (idx, clip) in clips.iter().enumerate() {
+            let warped = warps
+                .binary_search_by_key(&(idx as u32), |w| w.clip_index)
+                .is_ok();
+            check_clip(clip, warped)?;
+        }
+        let count = u32::try_from(clips.len()).map_err(|_| PlanError::ClipRange)?;
+        let mut bounds: Vec<i64> = clips
+            .iter()
+            .flat_map(|clip| [clip.start, clip.end()])
+            .collect();
+        bounds.sort_unstable();
+        bounds.dedup();
+        let mut by_start: Vec<u32> = (0..count).collect();
+        by_start.sort_unstable_by_key(|&index| (clips[index as usize].start, index));
+        let mut upcoming = by_start.into_iter().peekable();
+        let mut live: Vec<u32> = Vec::new();
+        let mut offsets: Vec<u32> = vec![0, 0];
+        let mut active: Vec<u32> = Vec::new();
+        for &bound in &bounds {
+            live.retain(|&index| clips[index as usize].end() > bound);
+            while let Some(index) = upcoming.next_if(|&index| clips[index as usize].start == bound)
+            {
+                live.push(index);
+            }
+            live.sort_unstable();
+            if live.len() > MAX_OVERLAP {
+                return Err(PlanError::BusOverlap);
+            }
+            active.extend_from_slice(&live);
+            offsets.push(u32::try_from(active.len()).map_err(|_| PlanError::ClipRange)?);
+        }
+        Ok(ClipMap {
+            bounds: bounds.into_boxed_slice(),
+            offsets: offsets.into_boxed_slice(),
+            active: active.into_boxed_slice(),
+        })
+    }
+}
+
+#[inline]
+fn eval_fade_gain(t: f32, curve: f32) -> f32 {
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let k = if curve.is_finite() {
+        curve.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if k.abs() <= 1.0e-6 {
+        return t;
+    }
+    t.powf(2.0_f32.powf(-2.5 * k)).clamp(0.0, 1.0)
+}
+
+fn check_clip(clip: &PlanClip, is_warped: bool) -> Result<(), PlanError> {
     let pcm: &Pcm = &clip.pcm;
     let channels = usize::from(pcm.channels);
     if !matches!(channels, 1 | 2) {
         return Err(PlanError::ClipRange);
     }
+    if !clip.gain.is_finite()
+        || clip.gain < 0.0
+        || !clip.fade_in_curve.is_finite()
+        || !clip.fade_out_curve.is_finite()
+        || !clip.pitch_semitones.is_finite()
+    {
+        return Err(PlanError::ClipRange);
+    }
     let available = pcm.frames.min((pcm.samples.len() / channels) as u64);
-    let inside_audio = clip
-        .pcm_start
-        .checked_add(clip.frames)
-        .is_some_and(|end| end <= available);
+    let inside_audio = if is_warped {
+        clip.pcm_start <= available
+    } else if let Some(loop_len) = clip.loop_frames {
+        loop_len > 0
+            && clip
+                .pcm_start
+                .checked_add(loop_len)
+                .is_some_and(|end| end <= available)
+    } else {
+        clip.pcm_start
+            .checked_add(clip.frames)
+            .is_some_and(|end| end <= available)
+    };
     let inside_timeline = clip.start >= 0
         && clip.frames <= MAX_PLAN_FRAMES as u64
         && clip.start <= MAX_PLAN_FRAMES - clip.frames as i64;
@@ -299,16 +353,29 @@ pub(crate) fn render<const METER: bool>(
         at.frame = frame;
         at.restart &= in_arranger;
     }
-    let current = bus.launcher.current();
-    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
-    let content = current.map(|clip| &clip.content);
+    let current_is_audio = !in_arranger
+        && matches!(
+            bus.launcher.current().map(|c| &c.content),
+            Some(Content::Audio(_))
+        );
     if at.playing {
         if in_arranger {
             sum_clips(bus, at.timeline, left, right, stats);
-        } else if let Some(Content::Audio(clip)) = content {
-            add_clip(clip, local, left, right);
+        } else if current_is_audio {
+            if let Some(Content::Audio(clip)) = bus.launcher.current().map(|c| &c.content) {
+                add_clip(
+                    clip,
+                    bus.launcher
+                        .position(time.launcher_frame, bus.launcher.current().unwrap()),
+                    left,
+                    right,
+                );
+            }
         }
     }
+    let current = bus.launcher.current();
+    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
+    let content = current.map(|clip| &clip.content);
     match bus.graph.as_deref_mut() {
         Some(graph) => {
             let (events, time) = if in_arranger {
@@ -343,6 +410,11 @@ pub(crate) fn render<const METER: bool>(
                 flush(right);
             }
         }
+    }
+    for slot in &mut bus.plugin_slots {
+        let _ = slot.process_stereo(left, right);
+        flush(left);
+        flush(right);
     }
     accumulate_bus::<METER>(bus, state, &time.run, out, left, right);
 }
@@ -381,16 +453,29 @@ pub(crate) fn render_pre_fader(
         at.frame = frame;
         at.restart &= in_arranger;
     }
-    let current = bus.launcher.current();
-    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
-    let content = current.map(|clip| &clip.content);
+    let current_is_audio = !in_arranger
+        && matches!(
+            bus.launcher.current().map(|c| &c.content),
+            Some(Content::Audio(_))
+        );
     if at.playing {
         if in_arranger {
             sum_clips(bus, at.timeline, left, right, stats);
-        } else if let Some(Content::Audio(clip)) = content {
-            add_clip(clip, local, left, right);
+        } else if current_is_audio {
+            if let Some(Content::Audio(clip)) = bus.launcher.current().map(|c| &c.content) {
+                add_clip(
+                    clip,
+                    bus.launcher
+                        .position(time.launcher_frame, bus.launcher.current().unwrap()),
+                    left,
+                    right,
+                );
+            }
         }
     }
+    let current = bus.launcher.current();
+    let local = current.map_or(0, |clip| bus.launcher.position(time.launcher_frame, clip));
+    let content = current.map(|clip| &clip.content);
     if let Some(delay) = root_delay {
         delay.process_stereo_in_place(left, right);
     }
@@ -434,6 +519,11 @@ pub(crate) fn render_pre_fader(
                 flush(right);
             }
         }
+    }
+    for slot in &mut bus.plugin_slots {
+        let _ = slot.process_stereo(left, right);
+        flush(left);
+        flush(right);
     }
 }
 
@@ -753,8 +843,44 @@ fn flush(samples: &mut [f32]) {
     }
 }
 
+pub(crate) fn sync_warps_play(bus: &mut PlanBus, timeline: i64) {
+    for warp in bus.warps.iter_mut() {
+        let Some(clip) = bus.clips.get(warp.clip_index as usize) else {
+            continue;
+        };
+        let rel = timeline
+            .saturating_sub(clip.start)
+            .clamp(0, clip.frames as i64) as u64;
+        if warp.player.position() != rel {
+            warp.player.seek(rel);
+        }
+        warp.player.play();
+        warp.last_timeline = None;
+    }
+}
+
+pub(crate) fn sync_warps_stop(bus: &mut PlanBus) {
+    for warp in bus.warps.iter_mut() {
+        warp.player.stop();
+        warp.last_timeline = None;
+    }
+}
+
+pub(crate) fn sync_warps_seek(bus: &mut PlanBus, timeline: i64) {
+    for warp in bus.warps.iter_mut() {
+        let Some(clip) = bus.clips.get(warp.clip_index as usize) else {
+            continue;
+        };
+        let rel = timeline
+            .saturating_sub(clip.start)
+            .clamp(0, clip.frames as i64) as u64;
+        warp.player.seek(rel);
+        warp.last_timeline = None;
+    }
+}
+
 fn sum_clips(
-    bus: &PlanBus,
+    bus: &mut PlanBus,
     position: i64,
     left: &mut [f32],
     right: &mut [f32],
@@ -767,25 +893,106 @@ fn sum_clips(
     let mut interval = bus.map.locate(position);
     stats.lookups += 1;
     let mut at = position;
+    let mut active_buf = [0_u32; MAX_OVERLAP];
     while at < end {
         let until = bus.map.end_of(interval).map_or(end, |bound| bound.min(end));
         let active = bus.map.active_in(interval);
+        let count = active.len().min(MAX_OVERLAP);
+        active_buf[..count].copy_from_slice(&active[..count]);
         stats.max_active = stats.max_active.max(active.len() as u32);
         let (from, to) = ((at - position) as usize, (until - position) as usize);
-        for &index in active {
-            add_clip(
-                &bus.clips[index as usize],
-                at,
-                &mut left[from..to],
-                &mut right[from..to],
-            );
+        for &index in &active_buf[..count] {
+            if let Ok(warp_idx) = bus
+                .warps
+                .binary_search_by_key(&index, |warp| warp.clip_index)
+            {
+                add_warped_clip(
+                    &bus.clips[index as usize],
+                    &mut bus.warps[warp_idx],
+                    &mut bus.warp_scratch_l,
+                    &mut bus.warp_scratch_r,
+                    at,
+                    &mut left[from..to],
+                    &mut right[from..to],
+                );
+            } else {
+                add_clip(
+                    &bus.clips[index as usize],
+                    at,
+                    &mut left[from..to],
+                    &mut right[from..to],
+                );
+            }
         }
         at = until;
         interval += 1;
     }
 }
 
+fn clip_envelope_gain(clip: &PlanClip, timeline_off: u64) -> f32 {
+    if clip.fade_in > 0 && timeline_off < u64::from(clip.fade_in) {
+        let t = timeline_off as f32 / clip.fade_in as f32;
+        clip.gain * eval_fade_gain(t, clip.fade_in_curve)
+    } else if clip.fade_out > 0 && timeline_off >= clip.frames - u64::from(clip.fade_out) {
+        let rem = clip.frames - 1 - timeline_off;
+        let t = rem as f32 / clip.fade_out as f32;
+        clip.gain * eval_fade_gain(t, clip.fade_out_curve)
+    } else {
+        clip.gain
+    }
+}
+
+fn add_warped_clip(
+    clip: &PlanClip,
+    warp: &mut BusWarpClip,
+    scratch_l: &mut [f32],
+    scratch_r: &mut [f32],
+    at: i64,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let block = left.len();
+    if block == 0 {
+        return;
+    }
+    let rel = (at - clip.start) as u64;
+    if !warp.player.is_playing() {
+        warp.player.play();
+    }
+    if warp.last_timeline != Some(at) && warp.player.position() != rel {
+        warp.player.seek(rel);
+    }
+    let max_chunk = scratch_l.len().min(scratch_r.len()).max(1);
+    let mut done = 0;
+    while done < block {
+        let step = (block - done).min(max_chunk);
+        let sl = &mut scratch_l[..step];
+        let sr = &mut scratch_r[..step];
+        let produced = warp.player.render_block(sl, sr);
+        for i in 0..produced {
+            let env = clip_envelope_gain(clip, rel + done as u64 + i as u64);
+            left[done + i] += sl[i] * env;
+            right[done + i] += sr[i] * env;
+        }
+        done += step;
+    }
+    warp.last_timeline = Some(at.saturating_add(block as i64));
+}
+
+fn is_plain_mix(clip: &PlanClip) -> bool {
+    clip.gain == 1.0
+        && clip.fade_in_curve == 0.0
+        && clip.fade_out_curve == 0.0
+        && !clip.reverse
+        && clip.loop_frames.is_none()
+        && clip.pitch_semitones == 0.0
+}
+
 fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
+    if !is_plain_mix(clip) {
+        add_clip_mixed(clip, at, left, right);
+        return;
+    }
     let offset = (at - clip.start) as u64;
     let block = left.len();
     let rise = u64::from(clip.fade_in)
@@ -823,6 +1030,85 @@ fn add_clip(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
             &mut right[fall..],
             ramp,
         );
+    }
+}
+
+fn read_pcm_frame(pcm: &Pcm, frame: u64) -> (f32, f32) {
+    let idx = frame as usize;
+    if pcm.channels == 1 {
+        let s = pcm.samples[idx];
+        (s, s)
+    } else {
+        let base = idx * 2;
+        (pcm.samples[base], pcm.samples[base + 1])
+    }
+}
+
+fn add_clip_mixed(clip: &PlanClip, at: i64, left: &mut [f32], right: &mut [f32]) {
+    let offset = (at - clip.start) as u64;
+    let block = left.len();
+    let available = clip.pcm.available_frames();
+    let source_span = clip
+        .loop_frames
+        .unwrap_or(clip.frames)
+        .min(available.saturating_sub(clip.pcm_start));
+    if source_span == 0 {
+        return;
+    }
+    let pitch_ratio = if clip.pitch_semitones == 0.0 {
+        1.0_f64
+    } else {
+        2.0_f64.powf(f64::from(clip.pitch_semitones) / 12.0)
+    };
+    for i in 0..block {
+        let timeline_off = offset + i as u64;
+        let env = clip_envelope_gain(clip, timeline_off);
+        if env == 0.0 {
+            continue;
+        }
+        let (sl, sr) = if clip.pitch_semitones == 0.0 {
+            let mut idx = timeline_off;
+            if let Some(loop_len) = clip.loop_frames {
+                idx %= loop_len.min(source_span).max(1);
+            }
+            if idx >= source_span {
+                continue;
+            }
+            if clip.reverse {
+                idx = source_span - 1 - idx;
+            }
+            read_pcm_frame(&clip.pcm, clip.pcm_start + idx)
+        } else {
+            let mut pos = (timeline_off as f64) * pitch_ratio;
+            if let Some(loop_len) = clip.loop_frames {
+                let wrap = loop_len.min(source_span).max(1) as f64;
+                pos = pos.rem_euclid(wrap);
+            } else if pos >= source_span as f64 {
+                continue;
+            }
+            let raw0 = (pos.floor() as u64).min(source_span - 1);
+            let frac = (pos - raw0 as f64) as f32;
+            let raw1 = if clip.loop_frames.is_some() {
+                (raw0 + 1) % source_span
+            } else {
+                (raw0 + 1).min(source_span - 1)
+            };
+            let idx0 = if clip.reverse {
+                source_span - 1 - raw0
+            } else {
+                raw0
+            };
+            let idx1 = if clip.reverse {
+                source_span - 1 - raw1
+            } else {
+                raw1
+            };
+            let (l0, r0) = read_pcm_frame(&clip.pcm, clip.pcm_start + idx0);
+            let (l1, r1) = read_pcm_frame(&clip.pcm, clip.pcm_start + idx1);
+            (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+        };
+        left[i] += sl * env;
+        right[i] += sr * env;
     }
 }
 

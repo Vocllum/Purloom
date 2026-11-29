@@ -13,7 +13,9 @@ use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
 use crate::mix::BusMix;
 use crate::pdc::{DelayPlan, GraphCompileSummary};
 use crate::pdc_delay::{adopt_delay_slot, PdcDelay};
+use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::DagLevels;
+use crate::warp_player::{ClipWarpSource, WarpedAudioPlayer};
 
 pub(crate) const MIX_BLOCK_FRAMES: usize = 1024;
 
@@ -60,6 +62,27 @@ pub struct PlanClip {
     pub frames: u64,
     pub fade_in: u32,
     pub fade_out: u32,
+    pub gain: f32,
+    pub fade_in_curve: f32,
+    pub fade_out_curve: f32,
+    pub reverse: bool,
+    pub loop_frames: Option<u64>,
+    pub pitch_semitones: f32,
+}
+
+pub(crate) struct BusWarpClip {
+    pub(crate) clip_index: u32,
+    pub(crate) player: WarpedAudioPlayer<ClipWarpSource>,
+    pub(crate) last_timeline: Option<i64>,
+}
+
+impl fmt::Debug for BusWarpClip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusWarpClip")
+            .field("clip_index", &self.clip_index)
+            .field("last_timeline", &self.last_timeline)
+            .finish()
+    }
 }
 
 impl PlanClip {
@@ -128,19 +151,46 @@ pub struct PlanBus {
     pub(crate) feed: Vec<Event>,
     pub(crate) staged: Vec<Event>,
     pub(crate) launcher: Launcher,
+    pub(crate) warps: Box<[BusWarpClip]>,
+    pub(crate) warp_scratch_l: Box<[f32]>,
+    pub(crate) warp_scratch_r: Box<[f32]>,
+    pub(crate) plugin_slots: Vec<HostedPluginSlot>,
 }
 
-impl PlanBus {
-    pub fn new(
+mod bus_alloc {
+    use super::*;
+
+    pub(super) fn new(
         id: u64,
         clips: Vec<PlanClip>,
+        warps: Option<Vec<BusWarpClip>>,
         chain: Vec<Box<dyn StereoEffect>>,
         target: [f32; 2],
-    ) -> Result<Self, PlanError> {
+    ) -> Result<PlanBus, PlanError> {
         check_target(target)?;
         let clips = clips.into_boxed_slice();
-        let map = ClipMap::build(&clips)?;
-        Ok(Self {
+        let (warps, map, warp_scratch_l, warp_scratch_r) = match warps {
+            None => (
+                Box::new([]) as Box<[BusWarpClip]>,
+                ClipMap::build(&clips)?,
+                Box::new([]) as Box<[f32]>,
+                Box::new([]) as Box<[f32]>,
+            ),
+            Some(mut warps) => {
+                warps.sort_unstable_by_key(|warp| warp.clip_index);
+                let map = ClipMap::build_with_warps(&clips, &warps)?;
+                let (scratch_l, scratch_r) = if warps.is_empty() {
+                    (Box::new([]) as Box<[f32]>, Box::new([]) as Box<[f32]>)
+                } else {
+                    (
+                        vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+                        vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+                    )
+                };
+                (warps.into_boxed_slice(), map, scratch_l, scratch_r)
+            }
+        };
+        Ok(PlanBus {
             id,
             clips,
             map,
@@ -153,7 +203,32 @@ impl PlanBus {
             feed: Vec::new(),
             staged: Vec::new(),
             launcher: Launcher::default(),
+            warps,
+            warp_scratch_l,
+            warp_scratch_r,
+            plugin_slots: Vec::new(),
         })
+    }
+}
+
+impl PlanBus {
+    pub fn new(
+        id: u64,
+        clips: Vec<PlanClip>,
+        chain: Vec<Box<dyn StereoEffect>>,
+        target: [f32; 2],
+    ) -> Result<Self, PlanError> {
+        bus_alloc::new(id, clips, None, chain, target)
+    }
+
+    pub(crate) fn new_with_warps(
+        id: u64,
+        clips: Vec<PlanClip>,
+        warps: Vec<BusWarpClip>,
+        chain: Vec<Box<dyn StereoEffect>>,
+        target: [f32; 2],
+    ) -> Result<Self, PlanError> {
+        bus_alloc::new(id, clips, Some(warps), chain, target)
     }
 
     pub fn launcher_report(&self) -> Option<&Arc<LauncherReport>> {
@@ -181,7 +256,7 @@ impl PlanBus {
 
     pub(crate) fn validate(&self) -> Result<(), PlanError> {
         check_target(self.target)?;
-        if ClipMap::build(&self.clips)? != self.map {
+        if ClipMap::build_with_warps(&self.clips, &self.warps)? != self.map {
             return Err(PlanError::ClipRange);
         }
         Ok(())
@@ -582,6 +657,14 @@ impl RenderPlan {
         true
     }
 
+    pub(crate) fn exchange_plugins(&mut self, id: u64, slots: &mut Vec<HostedPluginSlot>) -> bool {
+        let Some(at) = self.index_of(id) else {
+            return false;
+        };
+        std::mem::swap(&mut self.buses[at].plugin_slots, slots);
+        true
+    }
+
     pub(crate) fn set_bus_mix(
         &mut self,
         id: u64,
@@ -657,6 +740,9 @@ fn adopt_bus(
     steps: &mut u64,
 ) -> Carried {
     new.launcher.adopt(&old.launcher);
+    if new.plugin_slots.is_empty() && !old.plugin_slots.is_empty() {
+        std::mem::swap(&mut new.plugin_slots, &mut old.plugin_slots);
+    }
     let healed = match (new.graph.as_deref_mut(), old.graph.as_deref_mut()) {
         (Some(new), Some(old)) => {
             let healed = old.stats().sanitized;

@@ -6,10 +6,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use purloom_engine::MAX_DAG_WORKERS;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u64 = 1;
+const DEFAULT_DAG_WORKERS: usize = 1;
 const LIMIT: usize = 64 * 1024;
 const BACKUP_LIMIT: usize = 10;
 const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
@@ -17,6 +19,7 @@ const INVALID_FILE: &str = "Preferences are invalid. Using defaults.";
 const NEWER_FILE: &str = "Preferences are from a newer version. Using defaults.";
 const READ_FAILED: &str = "Could not read preferences. Using defaults.";
 const VOLUME_FALLBACK: &str = "Preview volume setting is invalid. Using the default.";
+const DAG_WORKERS_FALLBACK: &str = "Audio graph worker count is invalid. Using the default.";
 const THEME_FALLBACK: &str = "Theme settings are invalid. Using defaults.";
 const DOCK_FALLBACK: &str = "Dock layout settings are invalid. Using defaults.";
 const EXTENSIONS_FALLBACK: &str = "Extension settings are invalid. Using defaults.";
@@ -26,6 +29,8 @@ const SAVE_FAILED: &str = "Preferences not saved. Make the shortcuts folder writ
 const SAVE_CHANGED: &str = "Preferences changed on disk, not saved.";
 const SAVE_INVALID_VOLUME: &str =
     "Could not save preferences. Preview volume must be between -48 and 0 dB.";
+const SAVE_INVALID_DAG_WORKERS: &str =
+    "Could not save preferences. Audio graph worker count is out of range.";
 const SAVE_INVALID_THEME: &str =
     "Could not save preferences. Theme settings contain invalid values.";
 const SAVE_INVALID_DOCK: &str =
@@ -314,9 +319,10 @@ impl<T> Default for SectionPreservation<T> {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Preferences {
     pub preview_volume: PreviewVolumePreference,
+    pub dag_workers: usize,
     pub theme: ThemePreferences,
     pub dock: DockPreferences,
     pub extensions: ExtensionPreferences,
@@ -328,9 +334,28 @@ pub struct Preferences {
     unknown_fields: JsonFields,
 }
 
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            preview_volume: PreviewVolumePreference::default(),
+            dag_workers: DEFAULT_DAG_WORKERS,
+            theme: ThemePreferences::default(),
+            dock: DockPreferences::default(),
+            extensions: ExtensionPreferences::default(),
+            preview_fields: JsonFields::new(),
+            theme_section: SectionPreservation::default(),
+            dock_section: SectionPreservation::default(),
+            extensions_section: SectionPreservation::default(),
+            ui_locations: JsonFields::new(),
+            unknown_fields: JsonFields::new(),
+        }
+    }
+}
+
 impl PartialEq for Preferences {
     fn eq(&self, other: &Self) -> bool {
         self.preview_volume == other.preview_volume
+            && self.dag_workers == other.dag_workers
             && self.theme == other.theme
             && self.dock == other.dock
             && self.extensions == other.extensions
@@ -346,6 +371,7 @@ impl PartialEq for Preferences {
 struct Decoded {
     preferences: Preferences,
     volume_fallback: bool,
+    dag_workers_fallback: bool,
     theme_fallback: bool,
     dock_fallback: bool,
     extensions_fallback: bool,
@@ -356,6 +382,9 @@ impl Decoded {
         let mut notices = Vec::new();
         if self.volume_fallback {
             notices.push(VOLUME_FALLBACK.to_owned());
+        }
+        if self.dag_workers_fallback {
+            notices.push(DAG_WORKERS_FALLBACK.to_owned());
         }
         if self.theme_fallback {
             notices.push(THEME_FALLBACK.to_owned());
@@ -390,6 +419,16 @@ impl Preferences {
 
     pub fn theme(&self) -> &ThemePreferences {
         &self.theme
+    }
+
+    pub fn dag_workers(&self) -> usize {
+        self.dag_workers.clamp(1, MAX_DAG_WORKERS)
+    }
+
+    pub fn set_dag_workers(&mut self, workers: usize) -> usize {
+        let clamped = workers.clamp(1, MAX_DAG_WORKERS);
+        self.dag_workers = clamped;
+        clamped
     }
 
     pub fn set_theme(&mut self, theme: ThemePreferences) {
@@ -466,6 +505,7 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
 
     let ui_locations = take_object(&mut unknown_fields, "ui_locations")?;
     let (preview_volume, preview_fields, volume_fallback) = take_volume(&mut unknown_fields);
+    let (dag_workers, dag_workers_fallback) = take_dag_workers(&mut unknown_fields);
     let (theme, theme_section, theme_fallback) = take_section(
         &mut unknown_fields,
         "theme",
@@ -483,6 +523,7 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
     Ok(Decoded {
         preferences: Preferences {
             preview_volume,
+            dag_workers,
             theme,
             dock,
             extensions,
@@ -494,6 +535,7 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
             unknown_fields,
         },
         volume_fallback,
+        dag_workers_fallback,
         theme_fallback,
         dock_fallback,
         extensions_fallback,
@@ -545,6 +587,16 @@ fn first_occurrences(ids: Vec<String>) -> Vec<String> {
     ids.into_iter()
         .filter(|id| seen.insert(id.clone()))
         .collect()
+}
+
+fn take_dag_workers(fields: &mut JsonFields) -> (usize, bool) {
+    let Some(raw) = fields.remove("dag_workers") else {
+        return (DEFAULT_DAG_WORKERS, false);
+    };
+    match serde_json::from_str::<usize>(&raw) {
+        Ok(workers) if (1..=MAX_DAG_WORKERS).contains(&workers) => (workers, false),
+        _ => (DEFAULT_DAG_WORKERS, true),
+    }
 }
 
 fn take_volume(fields: &mut JsonFields) -> (PreviewVolumePreference, JsonFields, bool) {
@@ -756,6 +808,9 @@ fn sanitize_extensions(extensions: &ExtensionPreferences) -> Option<ExtensionPre
 }
 
 fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str> {
+    if !(1..=MAX_DAG_WORKERS).contains(&preferences.dag_workers) {
+        return Err(SAVE_INVALID_DAG_WORKERS);
+    }
     let (db, off) = match preferences.preview_volume {
         PreviewVolumePreference::Db(db) => (
             clamped_preview_db(f64::from(db)).ok_or(SAVE_INVALID_VOLUME)?,
@@ -785,11 +840,15 @@ fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str>
         SAVE_FAILED,
     )?;
     let version = VERSION.to_string();
+    let dag_workers_str = preferences.dag_workers.to_string();
     let mut known: Vec<(&str, &str)> = vec![
         ("version", &version),
         ("preview_volume", &preview),
         ("ui_locations", &locations),
     ];
+    if preferences.dag_workers != DEFAULT_DAG_WORKERS {
+        known.push(("dag_workers", &dag_workers_str));
+    }
     if let Some(theme) = theme.as_deref() {
         known.push(("theme", theme));
     }
@@ -1477,5 +1536,33 @@ mod tests {
             }),
         });
         assert_eq!(encode_preferences(&bad_dock), Err(SAVE_INVALID_DOCK));
+    }
+
+    #[test]
+    fn dag_workers_defaults_clamps_round_trips_and_falls_back_on_invalid_json() {
+        let mut prefs = Preferences::default();
+        assert_eq!(prefs.dag_workers(), 1);
+        assert_eq!(prefs.set_dag_workers(0), 1);
+        assert_eq!(prefs.set_dag_workers(MAX_DAG_WORKERS + 8), MAX_DAG_WORKERS);
+        assert_eq!(prefs.set_dag_workers(4), 4);
+        assert_eq!(prefs.dag_workers(), 4);
+
+        let encoded = encode_preferences(&prefs).unwrap();
+        let reloaded = decode_preferences(encoded.as_bytes()).unwrap();
+        assert!(!reloaded.dag_workers_fallback);
+        assert_eq!(reloaded.preferences, prefs);
+
+        let invalid = decode_preferences(br#"{"version":1,"dag_workers":0}"#).unwrap();
+        assert!(invalid.dag_workers_fallback);
+        assert_eq!(invalid.preferences.dag_workers(), 1);
+
+        let bad_range = Preferences {
+            dag_workers: 0,
+            ..Preferences::default()
+        };
+        assert_eq!(
+            encode_preferences(&bad_range),
+            Err(SAVE_INVALID_DAG_WORKERS)
+        );
     }
 }

@@ -500,3 +500,79 @@ fn compile_reports_a_cut_table_once_for_the_graph_track_that_lost_notes() {
     assert!(reports(&whole).is_empty());
     assert_eq!(whole.plan.buses()[0].events.events.len(), 10);
 }
+
+#[test]
+fn note_expression_compiles_gain_chance_release_velocity_and_mpe_envelopes() {
+    use purloom_core::{ExprBreakpoint, NoteExpression};
+
+    let mut studio = Studio::new();
+    let track = studio.track();
+    set_tempo(&mut studio, 120_000, &[]);
+    let clip = note_clip(&mut studio, track, 0, 3_840);
+    let ids = add_notes(&mut studio, clip, &[(0, 960, 60, 64), (960, 960, 64, 100)]);
+
+    // Note 0: deterministic gain_db, release_velocity, static timbre/pressure, and curved pitch envelope.
+    studio.run(Command::SetNoteExpression {
+        note: ids[0],
+        expression: Some(NoteExpression {
+            release_velocity: 95,
+            pitch_bend_cents: 0.0,
+            timbre: 0.4,
+            pressure: 0.75,
+            pan: 0.0,
+            gain_db: 6.0206,
+            chance: 1.0,
+            pitch_envelope: vec![
+                ExprBreakpoint::new(Tick(0), 0.0),
+                ExprBreakpoint::new(Tick(960), 200.0),
+            ],
+            pressure_envelope: Vec::new(),
+            timbre_envelope: Vec::new(),
+        }),
+    });
+    // Note 1: chance == 0.0 must be gated out deterministically.
+    studio.run(Command::SetNoteExpression {
+        note: ids[1],
+        expression: Some(NoteExpression {
+            chance: 0.0,
+            ..Default::default()
+        }),
+    });
+
+    let rates = studio.project.tempo_map().at_rate(RATE).unwrap();
+    let table = compile_events(&studio.project, &rates, track);
+    assert!(table.events.iter().all(|e| e.note == ids[0].0));
+
+    let note_on = table
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::NoteOn)
+        .unwrap();
+    assert!((note_on.velocity - (64.0 / 127.0) * 2.0).abs() < 1e-2);
+
+    let note_off = table
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::NoteOff)
+        .unwrap();
+    assert!((note_off.velocity - 95.0 / 127.0).abs() < 1e-6);
+
+    assert!(table
+        .events
+        .iter()
+        .any(|e| e.kind == EventKind::Timbre && (e.velocity - 0.4).abs() < 1e-6));
+    assert!(table
+        .events
+        .iter()
+        .any(|e| e.kind == EventKind::Pressure && (e.velocity - 0.75).abs() < 1e-6));
+    let pitch_points: Vec<f32> = table
+        .events
+        .iter()
+        .filter(|e| e.kind == EventKind::PitchBend)
+        .map(|e| e.velocity)
+        .collect();
+    assert!(
+        pitch_points.len() >= 4 && pitch_points.last().copied().unwrap_or(0.0) > 150.0,
+        "expected sampled pitch bend envelope breakpoints, got {pitch_points:?}"
+    );
+}

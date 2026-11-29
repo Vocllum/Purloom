@@ -12,8 +12,9 @@ use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
     host_with_midi, BusMix, Choice, Clock, DeviceCaps, DriverEvent, EngineConfig, EngineError,
-    HostControl, LaunchTiming, LauncherAction, LauncherState, Preference, PreviewError,
-    PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_PLAN_FRAMES,
+    HostControl, HostedPluginSlot, LaunchTiming, LauncherAction, LauncherState, Preference,
+    PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS,
+    MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -212,6 +213,8 @@ pub struct Session {
     callback_telemetry: Arc<CallbackTelemetry>,
     notices: Vec<String>,
     notices_total: u64,
+    dag_workers: usize,
+    pending_plugins: Vec<(u64, Vec<HostedPluginSlot>)>,
 }
 
 impl Session {
@@ -269,6 +272,8 @@ impl Session {
             callback_telemetry: Arc::new(CallbackTelemetry::new()),
             notices: Vec::new(),
             notices_total: 0,
+            dag_workers: 1,
+            pending_plugins: Vec::new(),
         };
         match spawn_worker(compile, tables.map(|config| config.build)) {
             Ok(worker) => {
@@ -278,6 +283,41 @@ impl Session {
             Err(error) => session.fail(format!("cannot start the compile thread: {error}")),
         }
         session
+    }
+
+    pub fn with_dag_workers(mut self, workers: usize) -> Self {
+        self.set_dag_workers(workers);
+        self
+    }
+
+    pub fn dag_workers(&self) -> usize {
+        self.dag_workers
+    }
+
+    pub fn set_dag_workers(&mut self, workers: usize) {
+        let clamped = workers.clamp(1, MAX_DAG_WORKERS);
+        if self.dag_workers == clamped {
+            return;
+        }
+        self.dag_workers = clamped;
+        if self.host.is_some() && self.state() != SessionState::Faulted {
+            self.close_host();
+            self.begin_attempt();
+        }
+    }
+
+    pub fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<HostedPluginSlot>,
+    ) -> Result<(), EngineError> {
+        if let Some(host) = self.host.as_mut() {
+            host.control.set_bus_plugins(bus, slots)
+        } else {
+            self.pending_plugins.retain(|(id, _)| *id != bus);
+            self.pending_plugins.push((bus, slots));
+            Ok(())
+        }
     }
 
     pub fn with_reopen_backoff(
@@ -787,6 +827,14 @@ impl Session {
                 self.plan_version = version;
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
+                let pending_plugins = std::mem::take(&mut self.pending_plugins);
+                for (bus, slots) in pending_plugins {
+                    if let Some(host) = self.host.as_mut() {
+                        if let Err(err) = host.control.set_bus_plugins(bus, slots) {
+                            self.note(format!("cannot attach hosted plugin slots: {err}"));
+                        }
+                    }
+                }
                 if let Some(diagnostics) =
                     diagnostics.filter(|_| self.state() == SessionState::Running)
                 {
@@ -840,7 +888,7 @@ impl Session {
             diagnostics,
         } = accepted;
         self.building = None;
-        let engine = EngineConfig::new(choice.rate);
+        let engine = EngineConfig::new(choice.rate).with_dag_workers(self.dag_workers);
         let swap_limit = engine.plans_in_flight;
         let pump_config = PumpConfig::new(choice.format, choice.channels);
         let (mut control, pump, ports) =
@@ -890,6 +938,14 @@ impl Session {
                 });
                 self.flush_midi_arm();
                 self.send_fixes(fixes);
+                let pending_plugins = std::mem::take(&mut self.pending_plugins);
+                for (bus, slots) in pending_plugins {
+                    if let Some(host) = self.host.as_mut() {
+                        if let Err(err) = host.control.set_bus_plugins(bus, slots) {
+                            self.note(format!("cannot attach hosted plugin slots: {err}"));
+                        }
+                    }
+                }
                 if let Some(midi) = self.midi.as_mut() {
                     midi.bind(ports);
                 }

@@ -72,6 +72,11 @@ fn tables_hold_the_frames_values_and_holds_of_the_lane() {
                     frame,
                     value: value as f32,
                     hold,
+                    curve: if hold {
+                        purloom_engine::PlanCurve::Hold
+                    } else {
+                        purloom_engine::PlanCurve::Linear
+                    },
                 })
                 .collect();
             assert_eq!(
@@ -368,4 +373,67 @@ fn a_device_with_a_dangling_binding_and_a_dangling_lane_is_reported_once() {
     assert_eq!(dangling(&built), 1);
     let owner = Diagnostic::new(Subject::Device(probe.suite), DiagnosticKind::DanglingTarget);
     assert!(built.diagnostics.contains(&owner));
+}
+
+#[test]
+fn segment_curve_compiles_and_evaluates_power_and_scurve_segments() {
+    let _serial = serial();
+    let mut studio = Studio::new();
+    let track = studio.track();
+    set_tempo(&mut studio, 120_000, &[]);
+    let probe = math_probe(&mut studio, track);
+    let target = param(probe.math, "a");
+    add_lane(
+        &mut studio,
+        target.clone(),
+        vec![
+            lane_point(0, 0.0, false),
+            lane_point(1_920, 1.0, false),
+            lane_point(3_840, 0.0, false),
+        ],
+    );
+    studio.run(Command::SetSegmentCurve {
+        target: target.clone(),
+        tick: Tick(0),
+        curve: Some(purloom_core::SegmentCurve::Curve { tension: 0.65 }),
+    });
+    studio.run(Command::SetSegmentCurve {
+        target,
+        tick: Tick(1_920),
+        curve: Some(purloom_core::SegmentCurve::SCurve { tension: 0.8 }),
+    });
+
+    let built = compiled(&studio, 48_000);
+    let handle = &built.live[&track.0];
+    let rates = studio.project.tempo_map().at_rate(48_000).unwrap();
+    let plan = compile_lanes(&studio.project, &rates, track, handle);
+    let slot = handle.map.slot(probe.math.0, "a").unwrap();
+    let (_, table) = plan.params.iter().find(|(s, _)| *s == slot).unwrap();
+    assert_eq!(
+        table.points[0].curve,
+        purloom_engine::PlanCurve::Curve { tension: 0.65 }
+    );
+    assert_eq!(
+        table.points[1].curve,
+        purloom_engine::PlanCurve::SCurve { tension: 0.8 }
+    );
+
+    let reader = tap_reader(probe.tap.0, 0).unwrap();
+    samples(built, 48_000, 0, 96_000, 480);
+    let tap_samples = reader.samples();
+    let mid_first_seg = tap_samples
+        .iter()
+        .find(|s| s.grid >= 24_000)
+        .expect("sample at 0.5s");
+    let expected_mid = purloom_core::eval_curve_segment(
+        0.5,
+        0.0,
+        1.0,
+        purloom_core::SegmentCurve::Curve { tension: 0.65 },
+    );
+    assert!(
+        (level(mid_first_seg.to) - expected_mid).abs() < 0.05 && level(mid_first_seg.to) > 0.65,
+        "expected curved midpoint > 0.65, got {}",
+        level(mid_first_seg.to)
+    );
 }

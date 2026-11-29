@@ -655,6 +655,7 @@ fn preferences_dialog_stays_inside_viewport_and_handles_all_tabs_and_extension_a
             reported_latency_ms: Some(5.33),
             preview_volume_db: -6.0,
             preview_muted: false,
+            dag_workers: 1,
             midi_inputs: &midi_ports,
         },
         shortcuts: ShortcutsSettingsView {
@@ -1158,6 +1159,7 @@ fn preferences_general_audio_and_theme_tabs_clip_and_scroll_without_footer_bleed
             reported_latency_ms: Some(5.33),
             preview_volume_db: -6.0,
             preview_muted: false,
+            dag_workers: 1,
             midi_inputs: &midi_ports,
         },
         shortcuts: ShortcutsSettingsView {

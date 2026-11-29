@@ -5,11 +5,10 @@ use purloom_core::{ClipId, DeviceId, TrackId};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
 use purloom_ui::views::{
-    should_open_peek, ArrangeTool, ClipFade, DesignerMode, DeviceMode, DeviceRackState, DockOp,
-    GraphState2, KeyFoldMode, LauncherDockMode, MixerConsoleState, NavAction, PageCrumb, PaneKind,
-    PeekError, PeekId, PeekTarget, PeekTriggerInput, RangeSelection, ScaleSpec, ShellLayout,
-    ShellNavState, ShellParts, StretchAlgorithm, StripDensity, SurfaceDesignerState,
-    PEEK_DEFAULT_HEIGHT, PEEK_DEFAULT_WIDTH,
+    should_open_peek, ArrangeTool, DesignerMode, DeviceMode, DeviceRackState, DockOp, GraphState2,
+    KeyFoldMode, LauncherDockMode, MixerConsoleState, NavAction, PageCrumb, PaneKind, PeekError,
+    PeekId, PeekTarget, PeekTriggerInput, RangeSelection, ScaleSpec, ShellLayout, ShellNavState,
+    ShellParts, StripDensity, SurfaceDesignerState, PEEK_DEFAULT_HEIGHT, PEEK_DEFAULT_WIDTH,
 };
 use purloom_ui::{Button, Event, Ui};
 
@@ -17,7 +16,8 @@ use super::command_bar::opening_key_can_type;
 use super::preferences_modal::action_key_from_ui_key;
 use super::{record, Dialog, Workbench, PROJECT_FILE};
 use crate::editor::{ActionHandlerKind, ActionScope, AppAction, ArrangementTool};
-use crate::studio::Request;
+use crate::lifecycle::Generation;
+use crate::studio::{GraphCompileSummary, GraphStageSession, ProposalId, Request};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShellSurfaceMode {
@@ -53,11 +53,16 @@ pub(super) struct CommercialV2State {
     pub(super) collapsed_devices: BTreeSet<DeviceId>,
     pub(super) collapsed_auto_lanes: BTreeSet<u64>,
     pub(super) bypassed_auto_lanes: BTreeSet<u64>,
-    pub(super) audio_gain_db: BTreeMap<ClipId, f32>,
-    pub(super) audio_fades: BTreeMap<ClipId, (ClipFade, ClipFade)>,
-    pub(super) audio_stretch: BTreeMap<ClipId, StretchAlgorithm>,
-    pub(super) audio_reverse: BTreeSet<ClipId>,
-    pub(super) audio_pitch: BTreeMap<ClipId, f32>,
+    pub(super) hidden_note_layers: BTreeSet<u64>,
+    pub(super) locked_note_layers: BTreeSet<u64>,
+    pub(super) graph_stages: BTreeMap<DeviceId, GraphStageSession>,
+    pub(super) graph_errors: BTreeMap<DeviceId, String>,
+    pub(super) last_swap_tick: BTreeMap<DeviceId, i64>,
+    pub(super) active_proposal_id: Option<ProposalId>,
+    pub(super) proposal_audition: Option<(ProposalId, bool, f32, f32)>,
+    pub(super) proposal_status: Option<String>,
+    pub(super) cached_compile_summary:
+        Option<(Generation, u64, Result<GraphCompileSummary, String>)>,
     pub(super) piano_fold: KeyFoldMode,
     pub(super) piano_scale: Option<ScaleSpec>,
     pub(super) piano_follow_selection: bool,
@@ -83,11 +88,15 @@ impl Default for CommercialV2State {
             collapsed_devices: BTreeSet::new(),
             collapsed_auto_lanes: BTreeSet::new(),
             bypassed_auto_lanes: BTreeSet::new(),
-            audio_gain_db: BTreeMap::new(),
-            audio_fades: BTreeMap::new(),
-            audio_stretch: BTreeMap::new(),
-            audio_reverse: BTreeSet::new(),
-            audio_pitch: BTreeMap::new(),
+            hidden_note_layers: BTreeSet::new(),
+            locked_note_layers: BTreeSet::new(),
+            graph_stages: BTreeMap::new(),
+            graph_errors: BTreeMap::new(),
+            last_swap_tick: BTreeMap::new(),
+            active_proposal_id: None,
+            proposal_audition: None,
+            proposal_status: None,
+            cached_compile_summary: None,
             piano_fold: KeyFoldMode::None,
             piano_scale: None,
             piano_follow_selection: true,

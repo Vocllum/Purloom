@@ -649,7 +649,7 @@ impl GraphModel {
         self.wire_ids.get(index).copied()
     }
 
-    fn end(&self, index: usize, port: usize, output: bool) -> Option<End> {
+    pub(super) fn end(&self, index: usize, port: usize, output: bool) -> Option<End> {
         let keys = if output {
             self.outputs.get(index)?
         } else {

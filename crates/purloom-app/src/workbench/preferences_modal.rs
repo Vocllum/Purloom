@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use purloom_core::{Command, EdgeFadeMode, EdgeFades};
 use purloom_ui::theme::{LchAdjust, ThemeManifest};
@@ -16,7 +17,10 @@ use crate::editor::{
     ActionChord, ActionHandlerKind, ActionId, ActionKey, ActionScope, ActionTrigger, Keymap,
     Shortcut,
 };
-use crate::preferences::{ExtensionTier as PrefExtensionTier, ExtensionTrustGrant};
+use crate::extensions::discover_extension_dirs;
+use crate::preferences::{
+    ExtensionEntryPreference, ExtensionTier as PrefExtensionTier, ExtensionTrustGrant,
+};
 use crate::studio::PreviewVolumeAction;
 
 const PREFERENCES_DIALOG: WidgetId = WidgetId::new("workbench.preferences");
@@ -134,14 +138,17 @@ struct OwnedShortcutRow {
 struct OwnedExtensionRow {
     id: ActionRef,
     name: String,
+    version: String,
+    author: String,
     summary: String,
     tier: UiExtensionTier,
     status: ExtensionStatus,
-    contributions: &'static [ExtensionContribution],
+    contributions: Vec<ExtensionContribution>,
     local_source: bool,
     auto_reload: bool,
     signed: bool,
     consent_granted: bool,
+    error_note: Option<String>,
 }
 
 impl Workbench {
@@ -227,6 +234,9 @@ impl Workbench {
         } else {
             false
         };
+        if modal.state.tab == PreferencesTab::Extensions {
+            self.sync_extensions_from_preferences();
+        }
 
         let action = self.draw_preferences_dialog(ui, &mut modal, mac);
         if let Some(action) = action {
@@ -357,6 +367,7 @@ impl Workbench {
             reported_latency_ms,
             preview_volume_db: preview_db,
             preview_muted: preview_vol.muted(),
+            dag_workers: self.studio.dag_workers(),
             midi_inputs: &midi_ports,
         };
 
@@ -425,28 +436,79 @@ impl Workbench {
         let owned_exts: Vec<OwnedExtensionRow> = ext_prefs
             .entries
             .iter()
-            .map(|(id, entry)| OwnedExtensionRow {
-                id: ActionRef::from_owned(id.clone()),
-                name: id.clone(),
-                summary: entry.source_path.as_ref().map_or_else(
-                    || "Configured extension entry (sandbox runtime not loaded yet).".to_owned(),
-                    |path| format!("Local path: {path}"),
-                ),
-                tier: ui_extension_tier(entry.tier),
-                status: if entry.enabled {
-                    ExtensionStatus::Active
+            .map(|(id, entry)| {
+                if let Some(rec) = self.extension_host.record(id) {
+                    let summary = if !rec.manifest.summary.trim().is_empty() {
+                        rec.manifest.summary.clone()
+                    } else {
+                        format!("Local path: {}", rec.source_dir.display())
+                    };
+                    let signed = rec.digest_verified
+                        || entry
+                            .trust
+                            .as_ref()
+                            .and_then(|grant| grant.verified_digest.as_ref())
+                            .is_some_and(|digest| digest.eq_ignore_ascii_case(&rec.digest));
+                    let consent_granted = rec.manifest.tier != PrefExtensionTier::Trusted
+                        || entry.trust.as_ref().is_some_and(|grant| {
+                            grant.granted_tier == PrefExtensionTier::Trusted
+                                && grant
+                                    .verified_digest
+                                    .as_deref()
+                                    .is_some_and(|d| d.eq_ignore_ascii_case(&rec.digest))
+                                && rec
+                                    .manifest
+                                    .capabilities
+                                    .iter()
+                                    .all(|cap| grant.capabilities.contains(cap))
+                        });
+                    OwnedExtensionRow {
+                        id: ActionRef::from_owned(id.clone()),
+                        name: rec.manifest.name.clone(),
+                        version: rec.manifest.version.clone(),
+                        author: rec.manifest.author.clone(),
+                        summary,
+                        tier: ui_extension_tier(rec.manifest.tier),
+                        status: self.extension_host.status_for(id, entry.enabled),
+                        contributions: self.extension_host.ui_contributions(id, entry.tier),
+                        local_source: entry.source_path.is_some(),
+                        auto_reload: ext_prefs.auto_reload,
+                        signed,
+                        consent_granted,
+                        error_note: self.extension_host.load_error(id).map(str::to_owned),
+                    }
                 } else {
-                    ExtensionStatus::Disabled
-                },
-                contributions: default_contributions(entry.tier),
-                local_source: entry.source_path.is_some(),
-                auto_reload: ext_prefs.auto_reload,
-                signed: entry
-                    .trust
-                    .as_ref()
-                    .and_then(|grant| grant.verified_digest.as_ref())
-                    .is_some(),
-                consent_granted: entry.trust.is_some(),
+                    let error_note = self.extension_host.load_error(id).map(str::to_owned);
+                    let status = if error_note.is_some() {
+                        ExtensionStatus::Error
+                    } else if entry.enabled {
+                        ExtensionStatus::Active
+                    } else {
+                        ExtensionStatus::Disabled
+                    };
+                    OwnedExtensionRow {
+                        id: ActionRef::from_owned(id.clone()),
+                        name: id.clone(),
+                        version: "0.1.0".to_owned(),
+                        author: "Local".to_owned(),
+                        summary: entry.source_path.as_ref().map_or_else(
+                            || "Configured extension entry.".to_owned(),
+                            |path| format!("Local path: {path}"),
+                        ),
+                        tier: ui_extension_tier(entry.tier),
+                        status,
+                        contributions: default_contributions(entry.tier).to_vec(),
+                        local_source: entry.source_path.is_some(),
+                        auto_reload: ext_prefs.auto_reload,
+                        signed: entry
+                            .trust
+                            .as_ref()
+                            .and_then(|grant| grant.verified_digest.as_ref())
+                            .is_some(),
+                        consent_granted: entry.trust.is_some(),
+                        error_note,
+                    }
+                }
             })
             .collect();
         let ext_cards: Vec<ExtensionCardView<'_>> = owned_exts
@@ -454,22 +516,22 @@ impl Workbench {
             .map(|row| ExtensionCardView {
                 id: row.id.clone(),
                 name: &row.name,
-                version: "0.1.0",
-                author: "Local",
+                version: &row.version,
+                author: &row.author,
                 summary: &row.summary,
                 tier: row.tier,
                 status: row.status,
-                contributions: row.contributions,
+                contributions: &row.contributions,
                 local_source: row.local_source,
                 auto_reload: row.auto_reload,
                 signed: row.signed,
                 consent_granted: row.consent_granted,
-                error_note: None,
+                error_note: row.error_note.as_deref(),
             })
             .collect();
         let extensions = ExtensionsSettingsView {
             installed: &ext_cards,
-            sandbox_ready: false,
+            sandbox_ready: true,
             discover_available: false,
         };
 
@@ -543,6 +605,12 @@ impl Workbench {
                         .adjust_preview_volume(PreviewVolumeAction::ToggleMute);
                 }
             }
+            PreferencesAction::SetDagWorkers(workers) => {
+                let clamped = self.studio.set_dag_workers(workers);
+                self.edit_preferences(|prefs| {
+                    prefs.set_dag_workers(clamped);
+                });
+            }
             PreferencesAction::ToggleMidiInput { .. } => {}
             PreferencesAction::SelectShortcutScope(index) => {
                 if index < SCOPE_LABELS.len() {
@@ -601,29 +669,230 @@ impl Workbench {
         false
     }
 
+    pub fn load_extension_folder(&mut self, folder: &Path) -> Result<String, String> {
+        let ext_id = self.extension_host.load_from_dir(folder)?;
+        let record = self
+            .extension_host
+            .record(&ext_id)
+            .ok_or_else(|| format!("extension {ext_id:?} failed to register after load"))?
+            .clone();
+        let existing_pref = self
+            .preferences()
+            .extensions()
+            .entries
+            .get(&ext_id)
+            .cloned();
+        let enabled = existing_pref.as_ref().is_none_or(|p| p.enabled);
+        let trust = existing_pref.and_then(|p| p.trust);
+        self.extension_host.set_enabled(&ext_id, enabled);
+        self.extension_host.set_trust(&ext_id, trust.clone());
+
+        let source_path = record.source_dir.to_string_lossy().into_owned();
+        let tier = record.manifest.tier;
+        self.edit_preferences(|prefs| {
+            prefs.extensions.entries.insert(
+                ext_id.clone(),
+                ExtensionEntryPreference {
+                    enabled,
+                    tier,
+                    source_path: Some(source_path),
+                    trust,
+                },
+            );
+        });
+        self.sync_registry_for_extension(&ext_id, enabled);
+        self.frame_state.touched += 1;
+        Ok(ext_id)
+    }
+
+    pub fn reload_extension(&mut self, ext_id: &str) -> Result<(), String> {
+        let source_path = self
+            .preferences()
+            .extensions()
+            .entries
+            .get(ext_id)
+            .and_then(|e| e.source_path.clone())
+            .map(std::path::PathBuf::from);
+        self.registry.unregister_extension_actions(ext_id);
+        let result = self.extension_host.reload(ext_id, source_path.as_deref());
+        if result.is_ok() {
+            if let Some(rec) = self.extension_host.record(ext_id).cloned() {
+                let enabled = self
+                    .preferences()
+                    .extensions()
+                    .entries
+                    .get(ext_id)
+                    .map_or(rec.enabled, |e| e.enabled);
+                let trust = self
+                    .preferences()
+                    .extensions()
+                    .entries
+                    .get(ext_id)
+                    .and_then(|e| e.trust.clone());
+                self.extension_host.set_enabled(ext_id, enabled);
+                self.extension_host.set_trust(ext_id, trust);
+                self.edit_preferences(|prefs| {
+                    if let Some(entry) = prefs.extensions.entries.get_mut(ext_id) {
+                        entry.tier = rec.manifest.tier;
+                    }
+                });
+                self.sync_registry_for_extension(ext_id, enabled);
+            }
+        }
+        self.frame_state.touched += 1;
+        result
+    }
+
+    pub fn reload_all_extensions(&mut self) -> Vec<(String, Result<(), String>)> {
+        let mut ids: BTreeSet<String> = self
+            .preferences()
+            .extensions()
+            .entries
+            .keys()
+            .cloned()
+            .collect();
+        for id in self.extension_host.loaded_ids() {
+            ids.insert(id);
+        }
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            let has_source = self
+                .preferences()
+                .extensions()
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.source_path.is_some())
+                || self.extension_host.record(&id).is_some();
+            if has_source {
+                let res = self.reload_extension(&id);
+                results.push((id, res));
+            }
+        }
+        results
+    }
+
+    pub fn dispatch_extensions_action(&mut self, action: ExtensionsAction) {
+        self.apply_extensions_action(action);
+        self.frame_state.touched += 1;
+    }
+
+    pub fn sync_extensions_from_preferences(&mut self) {
+        let ext_prefs = self.preferences().extensions().clone();
+        self.extension_host.set_auto_reload(ext_prefs.auto_reload);
+        for (id, entry) in &ext_prefs.entries {
+            self.extension_host.sync_entry_from_pref(id, entry);
+            if self.extension_host.record(id).is_some() {
+                self.sync_registry_for_extension(id, entry.enabled);
+            }
+        }
+    }
+
+    fn sync_registry_for_extension(&mut self, ext_id: &str, enabled: bool) {
+        self.registry.unregister_extension_actions(ext_id);
+        if !enabled {
+            return;
+        }
+        let descriptors = self.extension_host.action_descriptors(ext_id);
+        if !descriptors.is_empty() {
+            let _ = self
+                .registry
+                .register_extension_actions(ext_id, descriptors);
+        }
+    }
+
     fn apply_extensions_action(&mut self, action: ExtensionsAction) {
         match action {
             ExtensionsAction::SelectSubTab(_) => {}
             ExtensionsAction::LoadLocalFolder => {
+                let mut candidates = Vec::new();
+                if let Some(staged) = self.extension_host.staged_local_folder() {
+                    candidates.extend(discover_extension_dirs(staged));
+                } else {
+                    if let Some(folder) = self.studio.folder() {
+                        candidates.extend(discover_extension_dirs(&folder.join("extensions")));
+                    }
+                    if candidates.is_empty() {
+                        if let Some(last) = self.modals.last_dir.as_deref() {
+                            candidates.extend(discover_extension_dirs(last));
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    self.feedback.note(
+                        "No extension manifest (purloom-extension.json) found in local folder.",
+                        Tone::Info,
+                        self.frame_state.now,
+                    );
+                    return;
+                }
+                let mut loaded_count = 0_usize;
+                let mut first_error = None;
+                for dir in candidates {
+                    match self.load_extension_folder(&dir) {
+                        Ok(_) => loaded_count += 1,
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_error {
+                    self.feedback.note(err, Tone::Warning, self.frame_state.now);
+                } else {
+                    self.feedback.note(
+                        format!("Loaded {loaded_count} local UI extension(s) into sandbox."),
+                        Tone::Info,
+                        self.frame_state.now,
+                    );
+                }
+            }
+            ExtensionsAction::ReloadAll => {
+                let results = self.reload_all_extensions();
+                let ok_count = results.iter().filter(|(_, r)| r.is_ok()).count();
+                let err_count = results.len().saturating_sub(ok_count);
+                let tone = if err_count > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                };
                 self.feedback.note(
-                    "UI extension sandbox runtime is not loaded yet; cannot execute local folders.",
-                    Tone::Info,
+                    format!("Reloaded {ok_count} extension(s) ({err_count} failed)."),
+                    tone,
                     self.frame_state.now,
                 );
             }
-            ExtensionsAction::ReloadAll | ExtensionsAction::Reload { .. } => {
-                self.feedback.note(
-                    "Extension reload is unavailable until the UI sandbox runtime is loaded.",
-                    Tone::Info,
-                    self.frame_state.now,
-                );
+            ExtensionsAction::Reload { id } => {
+                let ext_id = id.as_str();
+                match self.reload_extension(ext_id) {
+                    Ok(()) => self.feedback.note(
+                        format!("Reloaded extension {ext_id}."),
+                        Tone::Info,
+                        self.frame_state.now,
+                    ),
+                    Err(err) => self.feedback.note(err, Tone::Warning, self.frame_state.now),
+                }
             }
             ExtensionsAction::ToggleEnabled { id, enabled } => {
                 let ext_id = id.as_str().to_owned();
                 self.edit_preferences(|prefs| {
                     prefs.extensions.set_enabled(ext_id.clone(), enabled);
                 });
-                if !enabled {
+                self.extension_host.set_enabled(&ext_id, enabled);
+                if enabled {
+                    if self.extension_host.record(&ext_id).is_none() {
+                        if let Some(entry) = self
+                            .preferences()
+                            .extensions()
+                            .entries
+                            .get(&ext_id)
+                            .cloned()
+                        {
+                            self.extension_host.sync_entry_from_pref(&ext_id, &entry);
+                        }
+                    }
+                    self.sync_registry_for_extension(&ext_id, true);
+                } else {
                     self.registry.unregister_extension_actions(&ext_id);
                 }
             }
@@ -631,23 +900,57 @@ impl Workbench {
                 self.edit_preferences(|prefs| {
                     prefs.extensions.auto_reload = enabled;
                 });
+                self.extension_host.set_auto_reload(enabled);
             }
             ExtensionsAction::SetTier3Consent { id, granted } => {
                 let ext_id = id.as_str().to_owned();
-                self.edit_preferences(|prefs| {
-                    if granted {
-                        prefs.extensions.grant_trust(
-                            ext_id,
-                            ExtensionTrustGrant {
-                                granted_tier: PrefExtensionTier::Trusted,
-                                capabilities: BTreeSet::new(),
-                                verified_digest: None,
-                            },
-                        );
-                    } else {
-                        prefs.extensions.revoke_trust(&ext_id);
+                if granted {
+                    if self.extension_host.record(&ext_id).is_none() {
+                        if let Some(entry) = self
+                            .preferences()
+                            .extensions()
+                            .entries
+                            .get(&ext_id)
+                            .cloned()
+                        {
+                            self.extension_host.sync_entry_from_pref(&ext_id, &entry);
+                        }
                     }
-                });
+                    let Some(rec) = self.extension_host.record(&ext_id).cloned() else {
+                        self.feedback.note(
+                            format!(
+                                "Load extension {ext_id} manifest before granting Tier 3 consent."
+                            ),
+                            Tone::Warning,
+                            self.frame_state.now,
+                        );
+                        return;
+                    };
+                    if rec.error_note.is_some() {
+                        self.feedback.note(
+                            format!(
+                                "Fix manifest errors on {ext_id} before granting Tier 3 consent."
+                            ),
+                            Tone::Warning,
+                            self.frame_state.now,
+                        );
+                        return;
+                    }
+                    let grant = ExtensionTrustGrant {
+                        granted_tier: PrefExtensionTier::Trusted,
+                        capabilities: rec.manifest.capabilities.clone(),
+                        verified_digest: Some(rec.digest.clone()),
+                    };
+                    self.extension_host.set_trust(&ext_id, Some(grant.clone()));
+                    self.edit_preferences(|prefs| {
+                        prefs.extensions.grant_trust(ext_id, grant);
+                    });
+                } else {
+                    self.extension_host.set_trust(&ext_id, None);
+                    self.edit_preferences(|prefs| {
+                        prefs.extensions.revoke_trust(&ext_id);
+                    });
+                }
             }
             ExtensionsAction::Remove { id } => {
                 let ext_id = id.as_str().to_owned();
@@ -655,6 +958,7 @@ impl Workbench {
                     prefs.extensions.entries.remove(&ext_id);
                 });
                 self.registry.unregister_extension_actions(&ext_id);
+                self.extension_host.remove(&ext_id);
             }
         }
     }

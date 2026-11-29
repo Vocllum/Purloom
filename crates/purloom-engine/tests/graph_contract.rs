@@ -76,6 +76,7 @@ fn the_data_types_of_section_3_3_and_3_4_have_these_fields() {
         frame: 0i64,
         value: 0.0f32,
         hold: false,
+        curve: purloom_engine::PlanCurve::Linear,
     };
     let table = LaneTable {
         points: vec![point].into_boxed_slice(),

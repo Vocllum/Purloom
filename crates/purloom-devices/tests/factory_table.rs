@@ -75,7 +75,7 @@ fn the_basic_synth_is_in_the_table_with_nine_registered_nodes() {
 
 #[test]
 fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions() {
-    assert_eq!(TEMPLATES.len(), 7);
+    assert_eq!(TEMPLATES.len(), 11);
     assert_eq!(
         TEMPLATES[..4].iter().map(|t| t.kind).collect::<Vec<_>>(),
         [
@@ -92,6 +92,10 @@ fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions
             "purloom.mod-matrix-voice",
             "purloom.feedback-echo",
             "purloom.audio-rate-fm",
+            "purloom.reverb",
+            "purloom.delay",
+            "purloom.compressor",
+            "purloom.chorus",
         ]
     );
     for template in &TEMPLATES[4..] {

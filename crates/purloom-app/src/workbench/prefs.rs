@@ -345,6 +345,7 @@ impl Workbench {
         };
         self.studio
             .adjust_preview_volume(PreviewVolumeAction::SetDb(volume));
+        self.studio.set_dag_workers(loaded.dag_workers());
         if loaded.notes_tools_hidden().is_err() || loaded.top_bar_pins().is_err() {
             notices.push(INTERFACE_NOTICE.to_owned());
         }

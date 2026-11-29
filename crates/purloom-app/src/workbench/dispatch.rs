@@ -201,13 +201,28 @@ impl Workbench {
                 extension_id,
                 command,
             } => {
-                self.feedback.note(
-                    format!(
-                        "Extension command {extension_id}.{command} requires the UI sandbox runtime."
-                    ),
-                    Tone::Info,
-                    self.frame_state.now,
-                );
+                match self.extension_host.invoke(
+                    &mut self.studio,
+                    &self.registry,
+                    &extension_id,
+                    &command,
+                ) {
+                    Ok(Some(message)) => {
+                        self.feedback.note(
+                            display_text(&message),
+                            Tone::Info,
+                            self.frame_state.now,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.feedback.note(
+                            display_text(&error),
+                            Tone::Warning,
+                            self.frame_state.now,
+                        );
+                    }
+                }
                 self.frame_state.touched += 1;
             }
         }

@@ -66,6 +66,12 @@ pub fn clip(pcm: &Arc<Pcm>, start: i64, pcm_start: u64, frames: u64) -> PlanClip
         frames,
         fade_in: 0,
         fade_out: 0,
+        gain: 1.0,
+        fade_in_curve: 0.0,
+        fade_out_curve: 0.0,
+        reverse: false,
+        loop_frames: None,
+        pitch_semitones: 0.0,
     }
 }
 

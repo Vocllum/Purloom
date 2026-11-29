@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use purloom_app::studio::{Services, Studio};
+use purloom_app::studio::{LoomStageError, ProposalId, Services, Studio};
 use purloom_app::{TimeMap, Workbench};
 use purloom_core::{
     save_to_string, ClipId, Command, Device, History, ModuleKind, NewNote, Project, SendTap, Tick,
@@ -10,11 +12,77 @@ use purloom_devices::{ModuleOrigin, ModuleRegistry, RateCapability};
 use purloom_engine::{audible, factory_def, factory_definitions};
 use serde_json::{json, Value};
 
+use crate::bridge::grant::{
+    Action, Admission, AllowedFolders, ApprovalPort, ApprovalReadFailed, AuditIntent, AuditPort,
+    AuditWriteFailed, Capability, Confirmation, Grant, GrantDenial, Operation, OperationId,
+    OperationKey, OperationPermit, Permissions, Preset, SessionId,
+};
 use crate::evidence::Error;
+use crate::proposal::{diff_to_json, proposal_summary_json};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Mode {
+    #[default]
+    R,
+    P,
+}
+
+impl Mode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::R => "R",
+            Self::P => "P",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpenSource {
+    #[default]
+    Auto,
+    Builtin,
+    ProjectRoot,
+}
+
+struct McpApprovalPort;
+
+impl ApprovalPort for McpApprovalPort {
+    fn accepted(
+        &self,
+        _key: OperationKey,
+        _confirmation: Confirmation,
+    ) -> Result<bool, ApprovalReadFailed> {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Default)]
+struct McpAuditPort {
+    entries: Arc<Mutex<Vec<(OperationKey, Capability, u64)>>>,
+}
+
+impl AuditPort for McpAuditPort {
+    fn write_intent(&self, plan: &Operation) -> Result<(), AuditWriteFailed> {
+        let mut guard = self.entries.lock().map_err(|_| AuditWriteFailed)?;
+        guard.push((plan.key, plan.capability, plan.expected_revision));
+        Ok(())
+    }
+}
+
+struct ProposalGrantState {
+    grant: Grant,
+    bridge_session: SessionId,
+    next_operation_id: u64,
+    staged_permits: BTreeMap<ProposalId, (OperationPermit, AuditIntent)>,
+    audit: McpAuditPort,
+}
 
 pub(crate) struct Session {
     studio: Studio,
+    mode: Mode,
     revision: u64,
+    source_label: &'static str,
+    proposal_grant: Option<ProposalGrantState>,
 }
 
 pub(crate) fn headless() -> Services {
@@ -25,22 +93,434 @@ impl Session {
     pub(crate) fn sample(revision: u64, services: fn() -> Services) -> Self {
         Self {
             studio: studio(sample(), services),
+            mode: Mode::R,
             revision,
+            source_label: "builtin",
+            proposal_grant: None,
         }
     }
 
+    pub(crate) fn open_mode(
+        mode: Mode,
+        project_root: Option<&Path>,
+        export_root: Option<&Path>,
+        source: OpenSource,
+        next_read_revision: u64,
+        services: fn() -> Services,
+    ) -> Result<Self, Error> {
+        match mode {
+            Mode::R => {
+                if source == OpenSource::ProjectRoot {
+                    return Err(Error(
+                        "UNAVAILABLE",
+                        "Project and export paths are not available in Mode R",
+                    ));
+                }
+                Ok(Self::sample(next_read_revision, services))
+            }
+            Mode::P => {
+                let use_project_root = match source {
+                    OpenSource::Builtin => false,
+                    OpenSource::ProjectRoot => {
+                        if project_root.is_none() {
+                            return Err(Error(
+                                "UNAVAILABLE",
+                                "No --project-root was configured for Mode P",
+                            ));
+                        }
+                        true
+                    }
+                    OpenSource::Auto => {
+                        project_root.is_some_and(|root| root.join("project.purloom").is_file())
+                    }
+                };
+                let (studio_instance, source_label) = if use_project_root {
+                    let root = project_root.ok_or(Error(
+                        "UNAVAILABLE",
+                        "No --project-root was configured for Mode P",
+                    ))?;
+                    let opened = Studio::open_folder(root, services()).map_err(|_| {
+                        Error(
+                            "OPEN_FAILED",
+                            "Could not open the configured --project-root project",
+                        )
+                    })?;
+                    (opened, "project_root")
+                } else {
+                    (studio(sample(), services), "builtin")
+                };
+
+                let folders = AllowedFolders::new(
+                    project_root.map(Path::to_path_buf),
+                    export_root.map(Path::to_path_buf),
+                )
+                .map_err(|_| Error("UNAVAILABLE", "Configured root folders are invalid"))?;
+
+                let audit = McpAuditPort::default();
+                let delivered = [
+                    Capability::ReadProjectState,
+                    Capability::ReadRendersAndSnapshots,
+                    Capability::EditProject,
+                ];
+                let mut grant = Grant::new(
+                    1,
+                    1,
+                    &delivered,
+                    None,
+                    folders,
+                    Box::new(McpApprovalPort),
+                    Box::new(audit.clone()),
+                );
+                grant.set_audit_ready(true);
+                grant.select(Permissions::for_preset(Preset::ReviewEdits));
+                let bridge_session = grant
+                    .approve(&delivered)
+                    .ok_or(Error("UNAVAILABLE", "Could not initialize proposal grant"))?;
+
+                let revision = studio_instance.revision();
+                Ok(Self {
+                    studio: studio_instance,
+                    mode: Mode::P,
+                    revision,
+                    source_label,
+                    proposal_grant: Some(ProposalGrantState {
+                        grant,
+                        bridge_session,
+                        next_operation_id: 1,
+                        staged_permits: BTreeMap::new(),
+                        audit,
+                    }),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn source_label(&self) -> &'static str {
+        self.source_label
+    }
+
     pub(crate) fn revision(&self) -> u64 {
-        self.revision
+        match self.mode {
+            Mode::R => self.revision,
+            Mode::P => self.studio.revision(),
+        }
     }
 
     pub(crate) fn project(&self) -> &Project {
         self.studio.project()
     }
 
+    pub(crate) fn propose_commands(
+        &mut self,
+        expected_revision: u64,
+        label: String,
+        commands: Vec<Command>,
+        operation_id: Option<u64>,
+    ) -> Result<Value, (Value, Error)> {
+        if self.mode != Mode::P {
+            return Err((
+                json!({}),
+                Error(
+                    "PERMISSION_DENIED",
+                    "Proposal staging is only authorized in Mode P",
+                ),
+            ));
+        }
+        let current_revision = self.studio.revision();
+        let grant_state = self.proposal_grant.as_mut().ok_or((
+            json!({}),
+            Error("UNAVAILABLE", "Proposal grant is unavailable"),
+        ))?;
+
+        let op_id = match operation_id {
+            Some(id) => id,
+            None => {
+                let id = grant_state.next_operation_id;
+                grant_state.next_operation_id = grant_state.next_operation_id.saturating_add(1);
+                id
+            }
+        };
+
+        let op = Operation {
+            key: OperationKey {
+                session: grant_state.bridge_session,
+                id: OperationId(op_id),
+            },
+            expected_revision,
+            capability: Capability::EditProject,
+            action: Action::Standard,
+            claimed_preset: Some(Preset::ReviewEdits),
+            destructive_edit: false,
+            files: Vec::new(),
+        };
+
+        let permit = match grant_state.grant.admit(op, current_revision) {
+            Admission::Ready(permit) => permit,
+            Admission::InFlight => {
+                return Err((
+                    json!({
+                        "operation_id": op_id.to_string(),
+                        "current_revision": current_revision,
+                    }),
+                    Error(
+                        "BUSY",
+                        "An operation with this operation_id is already staged",
+                    ),
+                ));
+            }
+            Admission::Finished(receipt) => {
+                let denial = match receipt.result {
+                    crate::bridge::grant::OperationResult::Denied(d) => d.code(),
+                    _ => "ALREADY_FINISHED",
+                };
+                return Err((
+                    json!({
+                        "expected_revision": expected_revision,
+                        "current_revision": current_revision,
+                        "denial": denial,
+                        "receipt": receipt.to_json(),
+                    }),
+                    Error(
+                        "OPERATION_DENIED",
+                        "The proposal operation was denied or already completed",
+                    ),
+                ));
+            }
+        };
+
+        if permit.confirmation() != Confirmation::Preview {
+            let receipt =
+                grant_state
+                    .grant
+                    .deny(permit, current_revision, GrantDenial::ConfirmationRequired);
+            return Err((
+                json!({"receipt": receipt.to_json()}),
+                Error(
+                    "CONFIRMATION_REQUIRED",
+                    "Proposal staging requires PreviewThenAccept confirmation",
+                ),
+            ));
+        }
+
+        let audit_intent = match grant_state.grant.record_audit_intent(&permit) {
+            Ok(intent) => intent,
+            Err(reason) => {
+                let receipt = grant_state.grant.deny(permit, current_revision, reason);
+                return Err((
+                    json!({"receipt": receipt.to_json()}),
+                    Error(
+                        "AUDIT_UNAVAILABLE",
+                        "Could not record proposal audit intent",
+                    ),
+                ));
+            }
+        };
+
+        if expected_revision != current_revision {
+            let receipt =
+                grant_state
+                    .grant
+                    .deny(permit, current_revision, GrantDenial::RevisionConflict);
+            return Err((
+                json!({
+                    "expected_revision": expected_revision,
+                    "current_revision": current_revision,
+                    "denial": GrantDenial::RevisionConflict.code(),
+                    "receipt": receipt.to_json(),
+                }),
+                Error(
+                    "REVISION_CONFLICT",
+                    "expected_revision does not match the current studio revision",
+                ),
+            ));
+        }
+
+        match self
+            .studio
+            .stage_proposal_at(expected_revision, label, commands)
+        {
+            Ok(proposal_id) => {
+                grant_state
+                    .staged_permits
+                    .insert(proposal_id, (permit, audit_intent));
+                let staged = self
+                    .studio
+                    .pending_proposals()
+                    .get(&proposal_id)
+                    .expect("staged proposal must exist immediately after insertion");
+                let audit_count = grant_state.audit.entries.lock().map_or(0, |v| v.len());
+                Ok(json!({
+                    "proposal_id": proposal_id,
+                    "label": staged.label(),
+                    "base_revision": staged.base_revision(),
+                    "current_revision": self.studio.revision(),
+                    "confirmation": "preview",
+                    "status": "staged_pending_acceptance",
+                    "direct_mutation": false,
+                    "operation_id": op_id.to_string(),
+                    "session_id": grant_state.bridge_session.serial().to_string(),
+                    "audit_entries": audit_count,
+                    "diff": diff_to_json(staged.diff_summary(), self.studio.revision()),
+                }))
+            }
+            Err(LoomStageError::StaleRevision { expected, current }) => {
+                let receipt =
+                    grant_state
+                        .grant
+                        .deny(permit, current, GrantDenial::RevisionConflict);
+                Err((
+                    json!({
+                        "expected_revision": expected,
+                        "current_revision": current,
+                        "denial": GrantDenial::RevisionConflict.code(),
+                        "receipt": receipt.to_json(),
+                    }),
+                    Error(
+                        "REVISION_CONFLICT",
+                        "expected_revision does not match the current studio revision",
+                    ),
+                ))
+            }
+            Err(err) => {
+                let receipt =
+                    grant_state
+                        .grant
+                        .deny(permit, current_revision, GrantDenial::ActionNotAllowed);
+                Err((
+                    json!({
+                        "expected_revision": expected_revision,
+                        "current_revision": current_revision,
+                        "reason": err.to_string(),
+                        "receipt": receipt.to_json(),
+                    }),
+                    Error(
+                        "PROPOSAL_REJECTED",
+                        "The staged proposal commands could not be applied to a scratch snapshot",
+                    ),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn inspect_proposal(&self, proposal_id: ProposalId) -> Result<Value, Error> {
+        if self.mode != Mode::P {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Proposal inspection is only authorized in Mode P",
+            ));
+        }
+        let current_revision = self.studio.revision();
+        let staged = self
+            .studio
+            .pending_proposals()
+            .get(&proposal_id)
+            .ok_or(Error(
+                "PROPOSAL_NOT_FOUND",
+                "No staged proposal matches proposal_id",
+            ))?;
+        Ok(json!({
+            "proposal_id": proposal_id,
+            "label": staged.label(),
+            "base_revision": staged.base_revision(),
+            "current_revision": current_revision,
+            "stale": staged.is_stale(current_revision),
+            "command_count": staged.commands().len(),
+            "diff": diff_to_json(staged.diff_summary(), current_revision),
+            "scratch_project_json": save_to_string(staged.scratch()),
+        }))
+    }
+
+    pub(crate) fn list_proposals(&self) -> Result<Value, Error> {
+        if self.mode != Mode::P {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Proposal listing is only authorized in Mode P",
+            ));
+        }
+        let current_revision = self.studio.revision();
+        let proposals: Vec<Value> = self
+            .studio
+            .pending_proposals()
+            .iter()
+            .map(|(&id, staged)| proposal_summary_json(id, staged, current_revision))
+            .collect();
+        Ok(json!({
+            "current_revision": current_revision,
+            "count": proposals.len(),
+            "proposals": proposals,
+        }))
+    }
+
+    pub(crate) fn audition_proposal(
+        &self,
+        proposal_id: ProposalId,
+        duration_secs: f32,
+    ) -> Result<Value, Error> {
+        if self.mode != Mode::P {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Proposal audition is only authorized in Mode P",
+            ));
+        }
+        let current_revision = self.studio.revision();
+        let staged = self
+            .studio
+            .pending_proposals()
+            .get(&proposal_id)
+            .ok_or(Error(
+                "PROPOSAL_NOT_FOUND",
+                "No staged proposal matches proposal_id",
+            ))?;
+        let pair = staged
+            .try_audition_pair(self.studio.project(), duration_secs)
+            .map_err(|_| Error("AUDITION_FAILED", "Could not render proposal audition pair"))?;
+        Ok(json!({
+            "proposal_id": proposal_id,
+            "label": staged.label(),
+            "base_revision": staged.base_revision(),
+            "current_revision": current_revision,
+            "stale": staged.is_stale(current_revision),
+            "sample_rate": pair.sample_rate,
+            "channels": pair.channels,
+            "frames": pair.frames,
+            "rms_original": pair.rms_original,
+            "rms_staged": pair.rms_staged,
+            "max_abs_diff": pair.max_abs_diff,
+            "differs": pair.differs(),
+        }))
+    }
+
+    pub(crate) fn discard_proposal(&mut self, proposal_id: ProposalId) -> Result<Value, Error> {
+        if self.mode != Mode::P {
+            return Err(Error(
+                "PERMISSION_DENIED",
+                "Proposal discard is only authorized in Mode P",
+            ));
+        }
+        let removed = self.studio.discard_proposal(proposal_id).ok_or(Error(
+            "PROPOSAL_NOT_FOUND",
+            "No staged proposal matches proposal_id",
+        ))?;
+        let current_revision = self.studio.revision();
+        let receipt = self.proposal_grant.as_mut().and_then(|grant_state| {
+            grant_state
+                .staged_permits
+                .remove(&proposal_id)
+                .map(|(permit, _)| grant_state.grant.cancel(permit, current_revision).to_json())
+        });
+        Ok(json!({
+            "proposal_id": proposal_id,
+            "label": removed.label(),
+            "discarded": true,
+            "current_revision": current_revision,
+            "receipt": receipt,
+        }))
+    }
+
     pub(crate) fn inspect(&self) -> Value {
         let history = self.studio.history();
         json!({
-            "revision": self.revision,
+            "revision": self.revision(),
             "project_json": save_to_string(self.project()),
             "edits": self.studio.edits(),
             "history": { "undo": history.undo_len(), "redo": history.redo_len(), "dirty": history.is_dirty() }
@@ -98,7 +578,7 @@ impl Session {
             .collect();
         let cue = project.cue_routing();
         json!({
-            "revision": self.revision,
+            "revision": self.revision(),
             "track_count": tracks.len(),
             "has_master": has_master,
             "any_solo": any_solo,
@@ -201,7 +681,7 @@ impl Session {
         });
 
         Ok(json!({
-            "revision": self.revision,
+            "revision": self.revision(),
             "sample_rate": sample_rate,
             "tempo_segments": tempo_segments,
             "meter_segments": meter_segments,

@@ -155,7 +155,15 @@ fn bits(value: f32) -> u32 {
 #[test]
 fn the_builtin_registry_holds_exactly_the_two_documented_modules() {
     let registry = ModuleRegistry::builtin();
-    assert_eq!(registry.entries().len(), 2);
+    assert_eq!(registry.entries().len(), 6);
+    for kind in [
+        "purloom.reverb",
+        "purloom.delay",
+        "purloom.compressor",
+        "purloom.chorus",
+    ] {
+        assert!(registry.get(kind, 1).is_some(), "{kind}");
+    }
     let gain = registry.get("purloom.gain", 1).unwrap();
     assert_eq!((gain.kind, gain.version), ("purloom.gain", 1));
     let described: Vec<_> = gain
@@ -252,7 +260,7 @@ fn a_second_registration_of_the_same_kind_and_version_is_refused_and_changes_not
             version: 1
         })
     );
-    assert_eq!(registry.entries().len(), 2);
+    assert_eq!(registry.entries().len(), 6);
     let kept = registry.get("purloom.gain", 1).unwrap();
     assert_eq!(kept.parameters.definitions()[0].id().as_str(), "gain_db");
     let mut left = [1.0f32, -0.5];
@@ -277,10 +285,14 @@ fn other_versions_and_other_kinds_register_beside_existing_entries() {
     let mut other_kind = clip_entry();
     other_kind.kind = "test.clip-b";
     registry.register(other_kind).unwrap();
-    assert_eq!(registry.entries().len(), 5);
+    assert_eq!(registry.entries().len(), 9);
     for (kind, version) in [
         ("purloom.gain", 1),
         ("purloom.peq", 1),
+        ("purloom.reverb", 1),
+        ("purloom.delay", 1),
+        ("purloom.compressor", 1),
+        ("purloom.chorus", 1),
         ("test.clip", 1),
         ("test.clip", 2),
         ("test.clip-b", 1),
@@ -529,7 +541,7 @@ fn every_builtin_module_passes_the_generic_harness() {
 #[test]
 fn the_harness_also_covers_a_test_only_non_linear_module() {
     let registry = registry_with_clip();
-    assert_eq!(registry.entries().len(), 3);
+    assert_eq!(registry.entries().len(), 7);
     for_every_entry(&registry, check_everything);
 }
 

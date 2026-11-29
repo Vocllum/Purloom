@@ -133,7 +133,37 @@ pub fn export_project<W: Write>(
     settings: &ExportSettings,
     out: W,
 ) -> Result<ExportReport, ExportError> {
-    export(project, store, registry, engine_rate, settings, None, out)
+    export(
+        project,
+        store,
+        registry,
+        engine_rate,
+        settings,
+        None,
+        1,
+        out,
+    )
+}
+
+pub fn export_project_with_dag_workers<W: Write>(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    engine_rate: u32,
+    settings: &ExportSettings,
+    dag_workers: usize,
+    out: W,
+) -> Result<ExportReport, ExportError> {
+    export(
+        project,
+        store,
+        registry,
+        engine_rate,
+        settings,
+        None,
+        dag_workers,
+        out,
+    )
 }
 
 #[doc(hidden)]
@@ -153,10 +183,12 @@ pub fn export_project_with_edge_fade<W: Write>(
         engine_rate,
         settings,
         Some(edge_fade_ms),
+        1,
         out,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export<W: Write>(
     project: &Project,
     store: &mut AssetStore,
@@ -164,6 +196,7 @@ fn export<W: Write>(
     engine_rate: u32,
     settings: &ExportSettings,
     edge_fade_ms: Option<f64>,
+    dag_workers: usize,
     out: W,
 ) -> Result<ExportReport, ExportError> {
     let rate = export_rate(settings.rate, engine_rate)?;
@@ -188,7 +221,7 @@ fn export<W: Write>(
     .with_dither_origin(span.start as u64);
     let config = EngineConfig {
         voices: 1,
-        ..EngineConfig::new(rate)
+        ..EngineConfig::new(rate).with_dag_workers(dag_workers)
     };
     let stats = render_blocks(
         config,

@@ -102,6 +102,9 @@ impl ModuleRuntime for KeyFilter {
                     self.count = 0;
                     true
                 }
+                EventKind::PitchBend | EventKind::Timbre | EventKind::Pressure => {
+                    self.held().contains(&event.note)
+                }
                 EventKind::Trigger => false,
             };
             if pass {

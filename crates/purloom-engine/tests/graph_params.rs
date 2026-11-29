@@ -36,9 +36,16 @@ fn ends(host: &mut Host, count: usize) -> Vec<f32> {
 }
 
 fn lane(points: &[(i64, f32, bool)]) -> Box<LaneTable> {
-    let points = points
-        .iter()
-        .map(|&(frame, value, hold)| PlanPoint { frame, value, hold });
+    let points = points.iter().map(|&(frame, value, hold)| PlanPoint {
+        frame,
+        value,
+        hold,
+        curve: if hold {
+            purloom_engine::PlanCurve::Hold
+        } else {
+            purloom_engine::PlanCurve::Linear
+        },
+    });
     Box::new(LaneTable {
         points: points.collect(),
     })

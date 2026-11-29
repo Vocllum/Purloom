@@ -9,6 +9,7 @@ mod devices;
 mod dispatch;
 mod dock;
 mod export;
+pub mod extension_host;
 mod feedback;
 mod format;
 mod frame;
@@ -110,6 +111,7 @@ pub struct Workbench {
     studio: Studio,
     keymap: Keymap,
     registry: ActionRegistry,
+    pub(crate) extension_host: extension_host::ExtensionHost,
     prefs: prefs::PreferenceState,
     command_bar: command_bar::CommandBar,
     view: ViewState,
@@ -171,6 +173,7 @@ impl Workbench {
             studio,
             keymap: Keymap::default(),
             registry: ActionRegistry::builtins(),
+            extension_host: extension_host::ExtensionHost::default(),
             prefs: prefs::PreferenceState::default(),
             command_bar: command_bar::CommandBar::default(),
             view: ViewState::default(),
@@ -189,5 +192,13 @@ impl Workbench {
 
     pub fn blank(services: Services) -> Self {
         Self::from_studio(Studio::empty(services))
+    }
+
+    pub fn extension_host(&self) -> &extension_host::ExtensionHost {
+        &self.extension_host
+    }
+
+    pub fn extension_host_mut(&mut self) -> &mut extension_host::ExtensionHost {
+        &mut self.extension_host
     }
 }

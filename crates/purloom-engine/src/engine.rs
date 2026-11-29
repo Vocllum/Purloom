@@ -8,6 +8,7 @@ use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::LiveConfig;
 use crate::plan::{check_target, LaneSlot, MAX_ENGINE_RATE, MAX_PLAN_FRAMES, MIN_ENGINE_RATE};
 use crate::processor::{Command, LoopRange, Retired};
+use crate::scheduler::MAX_DAG_WORKERS;
 use crate::{BusMix, EventTable, PlanBus, Processor, RenderPlan};
 
 pub const MAX_SCRATCH_FRAMES: usize = 1 << 16;
@@ -22,6 +23,7 @@ pub struct EngineConfig {
     pub plans_in_flight: usize,
     pub scratch_frames: usize,
     pub live: LiveConfig,
+    pub dag_workers: usize,
 }
 
 impl EngineConfig {
@@ -33,7 +35,13 @@ impl EngineConfig {
             plans_in_flight: 4,
             scratch_frames: 1024,
             live: LiveConfig::default(),
+            dag_workers: 1,
         }
+    }
+
+    pub fn with_dag_workers(mut self, workers: usize) -> Self {
+        self.dag_workers = workers.clamp(1, MAX_DAG_WORKERS);
+        self
     }
 }
 
@@ -182,6 +190,14 @@ impl Engine {
         self.send_retiring(Command::Lanes { bus, slot, table })
     }
 
+    pub fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<crate::HostedPluginSlot>,
+    ) -> Result<(), EngineError> {
+        self.send_retiring(Command::BusPlugins { bus, slots })
+    }
+
     pub fn set_bus_target(&mut self, bus: u64, target: [f32; 2]) -> Result<(), EngineError> {
         check_target(target).map_err(|_| EngineError::BusTarget)?;
         self.send(Command::BusTarget { id: bus, target })
@@ -203,6 +219,7 @@ impl Engine {
                 Retired::Bus(bus) => drop(bus),
                 Retired::Events(table) => drop(table),
                 Retired::Lanes(table) => drop(table),
+                Retired::Plugins(slots) => drop(slots),
             }
             collected += 1;
         }
@@ -236,5 +253,22 @@ fn check_rate(plan: &RenderPlan, sample_rate: u32) -> Result<(), EngineError> {
     match plan.rate {
         Some(rate) if rate != sample_rate => Err(EngineError::PlanRate),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dag_workers_defaults_to_one_and_clamps_to_bounds() {
+        let cfg = EngineConfig::new(48_000);
+        assert_eq!(cfg.dag_workers, 1);
+        assert_eq!(cfg.with_dag_workers(0).dag_workers, 1);
+        assert_eq!(cfg.with_dag_workers(4).dag_workers, 4);
+        assert_eq!(
+            cfg.with_dag_workers(MAX_DAG_WORKERS + 100).dag_workers,
+            MAX_DAG_WORKERS
+        );
     }
 }

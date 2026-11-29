@@ -909,6 +909,12 @@ fn t1_e5_06_plugin_host_lifecycle_and_worker_generation_fencing() {
         frames: 256,
         fade_in: 0,
         fade_out: 0,
+        gain: 1.0,
+        fade_in_curve: 0.0,
+        fade_out_curve: 0.0,
+        reverse: false,
+        loop_frames: None,
+        pitch_semitones: 0.0,
     };
     let effect = bridge.take_slot_as_effect(10).unwrap();
     let bus = PlanBus::new(1, vec![clip], vec![effect], [1.0, 1.0]).unwrap();

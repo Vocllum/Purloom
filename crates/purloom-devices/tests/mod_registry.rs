@@ -151,7 +151,14 @@ fn every_description_is_the_contract_table() {
 #[test]
 fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
     let mut registry = ModuleRegistry::builtin();
-    let legacy = ["purloom.gain", "purloom.peq"];
+    let legacy = [
+        "purloom.gain",
+        "purloom.peq",
+        "purloom.reverb",
+        "purloom.delay",
+        "purloom.compressor",
+        "purloom.chorus",
+    ];
     let additional = [
         "purloom.keyfilter",
         "purloom.sampler",
@@ -159,7 +166,7 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
         "purloom.audio-math",
         "purloom.feedback_delay",
     ];
-    assert_eq!(registry.entries().len(), 2);
+    assert_eq!(registry.entries().len(), legacy.len());
     for kind in legacy {
         assert!(registry.get(kind, 1).is_some() && registry.module(kind, 1).is_some());
     }
@@ -191,7 +198,7 @@ fn builtin_holds_every_new_kind_beside_the_legacy_entries_without_duplicates() {
     next.description.version = 2;
     registry.register_module(next).unwrap();
     assert_eq!(registry.modules().last().unwrap().description.version, 2);
-    assert_eq!(registry.entries().len(), 2);
+    assert_eq!(registry.entries().len(), legacy.len());
     assert!(registry.module("test.tap", 1).is_none());
 }
 

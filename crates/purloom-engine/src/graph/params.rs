@@ -3,11 +3,70 @@ use std::sync::Arc;
 
 use purloom_devices::{Curve, Modulation, Normalized, Param};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PlanCurve {
+    #[default]
+    Linear,
+    Hold,
+    Curve {
+        tension: f32,
+    },
+    SCurve {
+        tension: f32,
+    },
+}
+
+#[inline]
+fn eval_curve_segment(t: f64, y0: f64, y1: f64, curve: PlanCurve) -> f64 {
+    if !t.is_finite() || t <= 0.0 {
+        return y0;
+    }
+    if t >= 1.0 {
+        return y1;
+    }
+    let u = match curve {
+        PlanCurve::Linear => t,
+        PlanCurve::Hold => return y0,
+        PlanCurve::Curve { tension } => {
+            let k = if tension.is_finite() {
+                f64::from(tension.clamp(-1.0, 1.0))
+            } else {
+                0.0
+            };
+            if k.abs() <= 1.0e-6 {
+                t
+            } else {
+                t.powf(2.0_f64.powf(-3.0 * k)).clamp(0.0, 1.0)
+            }
+        }
+        PlanCurve::SCurve { tension } => {
+            let k = if tension.is_finite() {
+                f64::from(tension.clamp(-1.0, 1.0))
+            } else {
+                0.0
+            };
+            if k.abs() <= 1.0e-6 {
+                t
+            } else {
+                let p = 2.0_f64.powf(3.0 * k);
+                if t <= 0.5 {
+                    (0.5 * (2.0 * t).powf(p)).clamp(0.0, 1.0)
+                } else {
+                    (1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)).clamp(0.0, 1.0)
+                }
+            }
+        }
+    };
+    let value = y0 + (y1 - y0) * u;
+    value.clamp(y0.min(y1), y0.max(y1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlanPoint {
     pub frame: i64,
     pub value: f32,
     pub hold: bool,
+    pub curve: PlanCurve,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -24,13 +83,18 @@ impl LaneTable {
             (Some(before), Some(after)) => {
                 let before = self.points.get(before)?;
                 let span = after.frame as f64 - before.frame as f64;
-                if before.hold || span <= 0.0 {
+                if before.hold || before.curve == PlanCurve::Hold || span <= 0.0 {
                     before.value
+                } else if !before.value.is_finite() || !after.value.is_finite() {
+                    return None;
                 } else {
                     let along = (frame as f64 - before.frame as f64) / span;
-                    (f64::from(before.value)
-                        + (f64::from(after.value) - f64::from(before.value)) * along)
-                        as f32
+                    eval_curve_segment(
+                        along,
+                        f64::from(before.value),
+                        f64::from(after.value),
+                        before.curve,
+                    ) as f32
                 }
             }
         };

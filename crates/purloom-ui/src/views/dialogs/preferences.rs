@@ -32,7 +32,9 @@ const AUD_BUF_BASE: u64 = 210;
 const AUD_PREVIEW_VOL: u64 = 220;
 const AUD_PREVIEW_MUTE: u64 = 221;
 const AUD_SCROLL: u64 = 222;
+const AUD_DAG_WORKERS: u64 = 223;
 const AUD_MIDI_BASE: u64 = 240;
+const DAG_WORKER_CHOICES: [usize; 4] = [1, 2, 4, 8];
 
 const KEY_SEARCH: u64 = 300;
 const KEY_SCOPE: u64 = 301;
@@ -127,6 +129,7 @@ pub struct AudioMidiSettingsView<'a> {
     pub reported_latency_ms: Option<f32>,
     pub preview_volume_db: f32,
     pub preview_muted: bool,
+    pub dag_workers: usize,
     pub midi_inputs: &'a [MidiPortView<'a>],
 }
 
@@ -196,6 +199,7 @@ pub enum PreferencesAction {
     SelectBufferSize(usize),
     SetPreviewVolumeDb(f32),
     SetPreviewMuted(bool),
+    SetDagWorkers(usize),
     ToggleMidiInput { index: usize, enabled: bool },
     SelectShortcutScope(usize),
     RebindShortcut(ActionRef),
@@ -579,6 +583,7 @@ impl Ui {
             + 3.0 * (24.0 + SPACE_1)
             + SPACE_2
             + (24.0 + SPACE_2)
+            + (CONTROL_STANDARD + SPACE_2)
             + (CONTROL_STANDARD + SPACE_3)
             + (18.0 + SPACE_2);
         if !view.sample_rates.is_empty() {
@@ -737,6 +742,22 @@ impl Ui {
                     .clicked
                 {
                     action = Some(PreferencesAction::SetPreviewMuted(!view.preview_muted));
+                }
+
+                let dag_row = take(CONTROL_STANDARD, SPACE_2);
+                let (l, v) = split_left(dag_row, 180.0_f32.min(dag_row.width * 0.4));
+                ui.label(l, "DAG workers", TEXT_12, p.text_secondary, Align::Start);
+                let dag_labels = ["1", "2", "4", "8"];
+                let selected_worker = DAG_WORKER_CHOICES
+                    .iter()
+                    .position(|&count| count == view.dag_workers)
+                    .unwrap_or(0);
+                if let Some(chosen) =
+                    ui.segmented(id.child(AUD_DAG_WORKERS), v, &dag_labels, selected_worker)
+                {
+                    if let Some(&workers) = DAG_WORKER_CHOICES.get(chosen) {
+                        action = Some(PreferencesAction::SetDagWorkers(workers));
+                    }
                 }
 
                 ui.label(

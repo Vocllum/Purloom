@@ -166,6 +166,14 @@ impl HostControl {
         self.engine.set_bus_mix(bus, mix)
     }
 
+    pub fn set_bus_plugins(
+        &mut self,
+        bus: u64,
+        slots: Vec<crate::HostedPluginSlot>,
+    ) -> Result<(), EngineError> {
+        self.engine.set_bus_plugins(bus, slots)
+    }
+
     /// Makes the pump write exact zeros from the next callback on; the processor and the meters keep running.
     pub fn set_muted(&self, muted: bool) {
         self.telemetry.set_muted(muted);
