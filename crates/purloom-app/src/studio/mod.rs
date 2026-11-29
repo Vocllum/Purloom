@@ -10,6 +10,7 @@ mod export;
 mod graph_summary;
 mod imports;
 pub mod interchange;
+pub mod library;
 mod lifecycle;
 pub mod loom_stage;
 mod peaks;
@@ -62,6 +63,10 @@ pub use interchange::{
     insert_missing_plugin_placeholder, interchange_to_project, loss_report_to_json,
     missing_plugin_placeholder_records, project_summary_counts, project_to_interchange,
     InterchangeStudioError, NoteTimingMode, PlaceholderRecord, MISSING_PLUGIN_PANEL_NAME,
+};
+pub use library::{
+    DevicePreset, ExternalPluginRef, LibraryCategory, LibraryEntry, LibraryError, LibrarySource,
+    MediaLibraryIndex, RefreshStats, PRESET_EXTENSION, PRESET_SCHEMA_VERSION,
 };
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
 pub use loom_stage::{
