@@ -107,7 +107,6 @@ fn t3_01_e1_x_e2_cleanroom_and_sample_project_export_determinism() {
 }
 
 #[test]
-#[ignore = "R2 target: E1xE3 ThemePreset & UserClipPalette runtime parity"]
 fn t3_02_e1_x_e3_design_correction_tokens_and_runtime_theme() {
     let presets = [
         (ThemePreset::Day, ThemePresetPreference::Day),
@@ -144,7 +143,6 @@ fn t3_02_e1_x_e3_design_correction_tokens_and_runtime_theme() {
 }
 
 #[test]
-#[ignore = "R2 target: E1xE4 cleanroom pattern sharing oracle vs ClipPoolId/MakeClipUnique"]
 fn t3_03_e1_x_e4_cleanroom_pattern_sharing_vs_link_copy_unique() {
     let repo = repo_root();
     cleanroom_scan_crates(&repo).expect("crates cleanroom");
@@ -211,7 +209,6 @@ fn t3_03_e1_x_e4_cleanroom_pattern_sharing_vs_link_copy_unique() {
 }
 
 #[test]
-#[ignore = "R2 target: E1xE5 cleanroom architecture vs MathMode/FeedbackPair/DelayPlan"]
 fn t3_04_e1_x_e5_cleanroom_a08_vs_unclamped_math_and_pdc() {
     let repo = repo_root();
     cleanroom_scan_crates(&repo).expect("crates cleanroom");
@@ -528,7 +525,6 @@ fn t3_07_e2_x_e5_suite_save_reopen_duplicate_device_and_export_parity() {
 }
 
 #[test]
-#[ignore = "R2 target: E3xE4 SceneColumn Launcher + ClipPoolId/MakeClipUnique"]
 fn t3_08_e3_x_e4_hybrid_launcher_and_linked_clip_editing() {
     let mut state = DockedLauncherState::default();
     let col = SceneColumn::new(0, "Scene 1", Vec::new());
@@ -608,7 +604,6 @@ fn t3_08_e3_x_e4_hybrid_launcher_and_linked_clip_editing() {
 }
 
 #[test]
-#[ignore = "R2 target: E3xE5 Preferences live preview during A08 + PluginEngineBridge playback & OverlayScene"]
 fn t3_09_e3_x_e5_settings_live_preview_during_a08_and_plugin_playback() {
     const RATE: u32 = 48_000;
     const BLOCK: usize = 256;
@@ -933,7 +928,6 @@ fn t3_09_e3_x_e5_settings_live_preview_during_a08_and_plugin_playback() {
 }
 
 #[test]
-#[ignore = "R2 target: E4xE5 TrackKind/SendSpec + DelayPlan parallel PDC alignment"]
 fn t3_10_e4_x_e5_groups_sends_and_pdc_parallel_alignment() {
     let mut hs = HeadlessStudio::new("t3-10", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1085,7 +1079,6 @@ fn t3_11_e2_x_e2_tight_asset_budget_with_allow_unavailable_export() {
 }
 
 #[test]
-#[ignore = "R2 target: E3xE3 ThemePreset + DockNode + GFX FrameScene/RetainedLayerCache"]
 fn t3_12_e3_x_e3_theme_dock_tree_and_gfx_damage_cache() {
     let theme = Theme::from_preset(ThemePreset::Meadow);
     let tree = DockTree::default();
@@ -1126,7 +1119,6 @@ fn t3_12_e3_x_e3_theme_dock_tree_and_gfx_damage_cache() {
 }
 
 #[test]
-#[ignore = "R2 target: E4xE4 ClipPoolId + WSOLA + ContainerClip + TakeLane"]
 fn t3_13_e4_x_e4_linked_stretched_automated_container_clip() {
     let mut hs = HeadlessStudio::new("t3-13", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1170,7 +1162,6 @@ fn t3_13_e4_x_e4_linked_stretched_automated_container_clip() {
 }
 
 #[test]
-#[ignore = "R2 target: E5xE5 A05->A07->delay->PDC->Pump==Export parity"]
 fn t3_14_e5_x_e5_unclamped_audio_rate_feedback_pdc_export_parity() {
     let temp = TempDir::new("t3-14");
     let proj_dir = temp.join("proj");
@@ -1516,7 +1507,6 @@ fn t4_w2_live_recording_lifecycle_gate_and_browser_preview() {
 }
 
 #[test]
-#[ignore = "R2 target: T4_W3 CommercialV2 multi-theme DockTree, Alt+Click Peek & DockedLauncher arbitration"]
 fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
     let temp = TempDir::new("t4-w3");
     let sample_dir = temp.join("sample");
@@ -1753,7 +1743,6 @@ fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
 }
 
 #[test]
-#[ignore = "R2 target: T4_W4 ClipPoolId/MakeClipUnique + ContainerClip + TakeLane"]
 fn t4_w4_shared_pattern_composition_link_copy_unique_container() {
     let mut hs = HeadlessStudio::new("t4-w4", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1835,7 +1824,6 @@ fn t4_w4_shared_pattern_composition_link_copy_unique_container() {
 }
 
 #[test]
-#[ignore = "R2 target: T4_W5 TrackKind/SendSpec/CueBus & DelayPlan PDC"]
 fn t4_w5_hierarchical_mixing_groups_sends_cue_and_pdc() {
     let mut hs = HeadlessStudio::new("t4-w5", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1916,7 +1904,6 @@ fn t4_w5_hierarchical_mixing_groups_sends_cue_and_pdc() {
 }
 
 #[test]
-#[ignore = "R2 target: T4_W6 A08 MathMode::Unclamped, AudioRateMod & FeedbackPair"]
 fn t4_w6_modular_sound_design_a08_audio_rate_mod_and_surface() {
     let reg = ModuleRegistry::builtin();
     let graph = FlatGraph {
@@ -2025,7 +2012,6 @@ fn t4_w6_modular_sound_design_a08_audio_rate_mod_and_surface() {
 }
 
 #[test]
-#[ignore = "R2 target: T4_W7 DAWproject/SMF/UMP interchange, D07 placeholder, S2 WAL recovery & cleanroom/fence gate"]
 fn t4_w7_plugin_host_security_hardening_and_cleanroom_gate() {
     let repo = repo_root();
     cleanroom_scan_crates(&repo).expect("crates cleanroom");

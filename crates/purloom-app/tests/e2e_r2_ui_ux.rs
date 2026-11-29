@@ -237,7 +237,6 @@ fn t1_e3_03_browser_audio_preview_pv1_pv2_isolation() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F7 runtime ThemePreset Day/Night/Meadow/Tide & UserClipPalette)"]
 fn t1_e3_04_runtime_theme_switching_and_decoupled_clip_colors() {
     let mut win = HeadlessWindow::new("t1-e3-04", 48_000);
     win.create_project("ThemeRuntime");
@@ -292,7 +291,6 @@ fn t1_e3_04_runtime_theme_switching_and_decoupled_clip_colors() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F8 DockNode/PageStack/PeekCardState & double-click->Dock)"]
 fn t1_e3_05_dock_tree_page_stack_peek_and_double_click_to_dock() {
     let mut win = HeadlessWindow::new("t1-e3-05", 48_000);
     win.create_project("DockTest");
@@ -433,7 +431,6 @@ fn t1_e3_05_dock_tree_page_stack_peek_and_double_click_to_dock() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F9 SceneColumn/DockedLauncherView & F10 ActionRegistry)"]
 fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
     // Part 1: Drive Ui::arrangement_docked & Ui::docked_launcher with SceneColumn + TrackBands 1:1
     let bands_input = vec![
@@ -818,7 +815,6 @@ fn t2_e3_03_preview_streaming_budget_and_mute_floor_edges() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F7 LchAdjust/MaterialPolicy fallback & contrast guard)"]
 fn t2_e3_04_theme_fallback_and_contrast_accessibility() {
     for preset in ThemePreset::ALL {
         let theme = Theme::from_preset(preset);
@@ -878,7 +874,6 @@ fn t2_e3_04_theme_fallback_and_contrast_accessibility() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F8 DockNode degenerate bounds, PeekCardState & X5 MotionPolicy)"]
 fn t2_e3_05_dock_tree_degenerate_splits_and_multi_peek() {
     // 1. DockTree degenerate bounds sweep & snapshot validation
     let tree = DockTree::traditional_default();
@@ -1030,7 +1025,6 @@ fn t2_e3_05_dock_tree_degenerate_splits_and_multi_peek() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F9 SceneColumn & TrackBandMetrics alignment)"]
 fn t2_e3_06_launcher_quantization_and_long_track_names() {
     let mut arb = TrackPlaybackArbitration::arranger();
     arb.queue_launch(2, Some(1_920));
@@ -1123,7 +1117,6 @@ fn t2_e3_06_launcher_quantization_and_long_track_names() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M3 (F10 ActionRegistry & GFX RetainedLayer/DamageRegionSet/CpuSkiaBackend)"]
 fn t2_e3_07_action_registry_duplicates_and_gfx_damage_budget() {
     // Part 1: ActionRegistry conflict & duplicate/unbound checks
     let mut win = HeadlessWindow::new("t2-e3-07", 48_000);

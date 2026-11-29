@@ -181,7 +181,6 @@ fn t1_e5_02_rt_audio_thread_safety_and_playback_equals_export() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 A05 MathMode::Unclamped intermediate math"]
 fn t1_e5_03_a05_unclamped_intermediate_math() {
     let reg = ModuleRegistry::builtin();
     let audio_math = reg
@@ -259,7 +258,6 @@ fn t1_e5_03_a05_unclamped_intermediate_math() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 A07/A08 AudioRateMod & FeedbackPair cycle-cut"]
 fn t1_e5_04_a07_a08_audio_rate_modulation_and_feedback_cycle_cut() {
     let reg = ModuleRegistry::builtin();
     // Audio-rate osc modulating audio-math + delayed feedback loop through feedback_delay.
@@ -388,7 +386,6 @@ fn t1_e5_04_a07_a08_audio_rate_modulation_and_feedback_cycle_cut() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 live graph & bus PDC DelayPlan alignment"]
 fn t1_e5_05_live_graph_and_bus_pdc_latency_propagation() {
     struct FixedLatency {
         delay: usize,
@@ -649,7 +646,6 @@ fn t1_e5_05_live_graph_and_bus_pdc_latency_propagation() {
 }
 
 #[test]
-#[ignore = "R2 target: F14 PluginEngineBridge lifecycle, WorkerGeneration fencing & dynamic PDC crossfade"]
 fn t1_e5_06_plugin_host_lifecycle_and_worker_generation_fencing() {
     const RATE: u32 = 48_000;
     const BLOCK: usize = 64;
@@ -1184,7 +1180,6 @@ fn t2_e5_03_replace_instance_id_span_and_freshness_rules() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 A05 MathMode::Unclamped overflow/NaN/subnormal hygiene"]
 fn t2_e5_04_a05_math_overflow_nan_and_subnormal_hygiene() {
     fn build_poison(_: &Build<'_>) -> Box<dyn ModuleRuntime> {
         struct Poison;
@@ -1318,7 +1313,6 @@ fn t2_e5_04_a05_math_overflow_nan_and_subnormal_hygiene() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 FeedbackPair BlockCut/SampleCut cycle stability"]
 fn t2_e5_05_feedback_cycle_rejection_vs_delayed_cycle_stability() {
     let reg = ModuleRegistry::builtin();
 
@@ -1487,7 +1481,6 @@ fn t2_e5_05_feedback_cycle_rejection_vs_delayed_cycle_stability() {
 }
 
 #[test]
-#[ignore = "R2 target: F13 dynamic PDC DelayPlan & BypassPolicy realignment"]
 fn t2_e5_06_dynamic_pdc_realignment_on_bypass_or_swap() {
     struct Lat32;
     impl ModuleRuntime for Lat32 {
@@ -1695,7 +1688,6 @@ fn t2_e5_06_dynamic_pdc_realignment_on_bypass_or_swap() {
 }
 
 #[test]
-#[ignore = "R2 target: F14 plugin fault injection (timeout/NaN/bad-state/crash), auto-bypass & recovery"]
 fn t2_e5_07_plugin_host_faults_timeout_bad_state_and_crash() {
     const RATE: u32 = 48_000;
     const BLOCK: usize = 64;

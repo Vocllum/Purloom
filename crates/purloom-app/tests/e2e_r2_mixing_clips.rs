@@ -348,7 +348,6 @@ fn t1_e4_03_lane_automation_linear_hold_and_edge_fades() {
 }
 
 #[test]
-#[ignore = "R2 target: F11 ClipPoolId/ShareMode/MakeClipUnique clip sharing"]
 fn t1_e4_04_clip_sharing_link_copy_unique() {
     let mut hs = HeadlessStudio::new("t1-e4-04", 48_000);
     let song_dir = hs.temp.join("song");
@@ -483,7 +482,6 @@ fn t1_e4_04_clip_sharing_link_copy_unique() {
 }
 
 #[test]
-#[ignore = "R2 target: F11 ContainerClip/ContainerId/TakeLane bounds & comping"]
 fn t1_e4_05_container_and_nested_clips() {
     let mut hs = HeadlessStudio::new("t1-e4-05", 48_000);
     let song_dir = hs.temp.join("song");
@@ -575,7 +573,6 @@ fn t1_e4_05_container_and_nested_clips() {
 }
 
 #[test]
-#[ignore = "R2 target: F12 TrackKind, SendSpec/SendTap & CueBus isolation"]
 fn t1_e4_06_track_groups_sends_returns_and_cue_bus() {
     let mut hs = HeadlessStudio::new("t1-e4-06", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1104,7 +1101,6 @@ fn t2_e4_04_dangling_lane_and_lane_conflict_arbitration() {
 }
 
 #[test]
-#[ignore = "R2 target: F11 ClipPoolId/MakeClipUnique cross-mode & multi-undo"]
 fn t2_e4_05_link_copy_unique_cross_mode_and_multi_undo() {
     let mut hs = HeadlessStudio::new("t2-e4-05", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1213,7 +1209,6 @@ fn t2_e4_05_link_copy_unique_cross_mode_and_multi_undo() {
 }
 
 #[test]
-#[ignore = "R2 target: F11 ContainerClip bounds & cyclic nesting refusal"]
 fn t2_e4_06_container_clip_bounds_and_cyclic_nesting_refusal() {
     let mut hs = HeadlessStudio::new("t2-e4-06", 48_000);
     let song_dir = hs.temp.join("song");
@@ -1302,7 +1297,6 @@ fn t2_e4_06_container_clip_bounds_and_cyclic_nesting_refusal() {
 }
 
 #[test]
-#[ignore = "R2 target: F12 TrackKind/SendSpec cycle prevention & CueBus isolation"]
 fn t2_e4_07_group_send_cycle_prevention_and_solo_cue_edge_matrix() {
     let mut proj = Project::new();
     let mut hist = History::new();

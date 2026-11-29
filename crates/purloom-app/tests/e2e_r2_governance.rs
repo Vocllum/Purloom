@@ -137,7 +137,6 @@ fn t1_e1_04_workspace_crate_layering() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M1 (archive/status/design/board reconciliation)"]
 fn t1_e1_05_mirror_archive_and_status_design_sync() {
     let repo = repo_root();
     let board = fs::read_to_string(repo.join("docs/tasks/board.md")).expect("read board.md");
@@ -211,7 +210,6 @@ fn t1_e1_05_mirror_archive_and_status_design_sync() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M1/M2 (DESIGN-CORRECTION-R2.md & F4-F6 distills)"]
 fn t1_e1_06_r2_design_correction_and_cleanroom_distills() {
     let repo = repo_root();
     let correction_path = repo.join("docs/design-project/DESIGN-CORRECTION-R2.md");
@@ -333,7 +331,6 @@ fn t2_e1_03_zero_proprietary_or_legacy_codename_leaks_in_cli() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M1 (archive/2026-11-29-*/MANIFEST.sha256)"]
 fn t2_e1_04_archive_immutability_sha256() {
     let Some(mirror) = mirror_root() else {
         if std::env::var_os("PURLOOM_REQUIRE_MIRROR").is_some() {
@@ -395,7 +392,6 @@ fn t2_e1_04_archive_immutability_sha256() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M1 (DESIGN-CORRECTION-R2.md unconfirmed spec guard)"]
 fn t2_e1_05_unconfirmed_spec_guard() {
     let repo = repo_root();
     let path = repo.join("docs/design-project/DESIGN-CORRECTION-R2.md");
@@ -447,7 +443,6 @@ fn t2_e1_05_unconfirmed_spec_guard() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M2 (frozen research/ immutability check)"]
 fn t2_e1_06_frozen_research_immutability() {
     let repo = repo_root();
     assert!(
@@ -571,7 +566,6 @@ fn t2_e1_06_frozen_research_immutability() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M2 (docs/research/ F4-F6 cleanroom boundary)"]
 fn t2_e1_07_cleanroom_distill_boundary() {
     let repo = repo_root();
     let count = cleanroom_scan_docs_research(&repo).expect("docs/research cleanroom check");
