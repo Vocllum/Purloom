@@ -1,9 +1,10 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{Command, Point, Rect};
 
 use crate::layout::{inset, split_bottom, split_right, tidy};
-use crate::paint::raised_styled;
+use crate::paint::tactile_pill;
 use crate::theme::{
-    HOVER_SECONDS, PRESS_SECONDS, RADIUS_CONTROL, SPACE_3, SPACE_4, TEXT_10, TEXT_12,
+    ControlCraft, HOVER_SECONDS, PRESS_SECONDS, RADIUS_CONTROL, RADIUS_PILL, SPACE_3, SPACE_4,
+    TEXT_10, TEXT_12,
 };
 use crate::{Align, Button, Icon, MenuItem, MenuState, Ui, WidgetId};
 
@@ -105,17 +106,24 @@ impl Ui {
     ) -> (Option<(usize, usize)>, Vec<PinAction>) {
         let rect = tidy(rect);
         let (edge, _) = split_bottom(rect, 1.0);
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let strip_fill = if dark {
+            p.surface_panel.with_alpha(0.88)
+        } else {
+            p.surface_panel
+        };
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: p.surface_panel,
+            color: strip_fill,
         });
         scene.push(Command::Rect {
             rect: edge,
             radius: 0.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(if dark { 0.42 } else { 0.65 }),
         });
         let titles: Vec<&str> = view.menus.iter().map(|menu| menu.label.as_str()).collect();
         let anchor = self.menu_bar(BAR, rect, &titles, &mut state.open);
@@ -287,37 +295,21 @@ impl Ui {
         let target = |reached: bool| if reached { 1.0 } else { 0.0 };
         let hover = self.ease(id, HOVER_CHANNEL, target(hit.hovered), HOVER_SECONDS);
         let press = self.ease(id, PRESS_CHANNEL, target(hit.active), PRESS_SECONDS);
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
-        let (top, bottom, ink) = if on {
-            let lit = |color: Color| {
-                color
-                    .mix(p.highlight, 0.14 * hover)
-                    .mix(p.text_primary, 0.2 * press)
-            };
-            (
-                lit(p.accent_selection.mix(p.highlight, 0.14)),
-                lit(p.accent_selection),
-                p.text_on_selection,
-            )
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let r_ctrl = theme.radius(theme.radii.control);
+        let ink = if on {
+            match theme.craft {
+                ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                    p.text_on_primary
+                }
+                ControlCraft::SeaGlass => p.accent_primary,
+                ControlCraft::MoonlitGlass | ControlCraft::AnodizedAluminum => p.text_primary,
+            }
         } else {
-            let shade = |color: Color| {
-                color
-                    .mix(p.surface_hover, hover)
-                    .mix(p.surface_active, 0.7 * press)
-            };
-            (shade(p.raised_top), shade(p.raised_bottom), p.text_primary)
+            p.text_primary
         };
-        raised_styled(
-            self.scene(),
-            rect,
-            r_ctrl,
-            top,
-            bottom,
-            p.highlight,
-            p.border_subtle,
-            p.shadow,
-        );
+        tactile_pill(self.scene(), rect, r_ctrl, on, hover, &theme);
         let face = Rect::new(rect.x, rect.y + press.round(), rect.width, rect.height);
         self.label(
             inset(face, 2.0, 0.0),
@@ -341,7 +333,7 @@ impl Ui {
             rect,
             radius: RADIUS_CONTROL,
             width: 1.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(0.65),
         });
         self.label(
             inset(rect, 2.0, 0.0),
@@ -353,9 +345,40 @@ impl Ui {
     }
 
     fn project_name(&mut self, area: Rect, dot_floor: f32, project: &str, dirty: bool) {
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let style = TEXT_12.medium();
         let width = self.text().truncated(project, style, area.width).width();
+        if width > 0.0 && area.width >= 20.0 {
+            let dot_x = (area.right() - width - SPACE_3 + DIRTY_RADIUS).max(dot_floor);
+            let pill_left = if dirty {
+                (dot_x - DIRTY_RADIUS - 6.0).max(dot_floor - 4.0)
+            } else {
+                (area.right() - width - 8.0).max(area.x)
+            };
+            let pill_right = (area.right() + 8.0).min(area.right() + SPACE_3 * 0.5);
+            let pill_h = 20.0_f32.min((area.height - 6.0).max(0.0));
+            if pill_right > pill_left + 8.0 && pill_h >= 12.0 {
+                let pill_rect = Rect::new(
+                    pill_left.floor(),
+                    (area.center().y - pill_h * 0.5).round(),
+                    (pill_right - pill_left).ceil(),
+                    pill_h,
+                );
+                self.scene().push(Command::Rect {
+                    rect: pill_rect,
+                    radius: RADIUS_PILL,
+                    color: p.surface_hover.with_alpha(if dark { 0.52 } else { 0.58 }),
+                });
+                self.scene().push(Command::Outline {
+                    rect: pill_rect,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: p.border_subtle.with_alpha(if dark { 0.40 } else { 0.55 }),
+                });
+            }
+        }
         self.label(area, project, style, p.text_secondary, Align::End);
         if dirty {
             let x = area.right() - width - SPACE_3 + DIRTY_RADIUS;

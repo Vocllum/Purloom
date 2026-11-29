@@ -1,8 +1,13 @@
 use purloom_gfx::{Color, Command, Rect};
 
+use crate::icons::draw_icon;
 use crate::layout::{inset, split_left, tidy};
-use crate::theme::{RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3, TEXT_12, TEXT_13};
+use crate::theme::{
+    HOVER_SECONDS, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_12,
+};
 use crate::{Align, Event, Icon, Key, Modifiers, Ui, WidgetId};
+
+const HOVER_CHANNEL: u8 = 0;
 
 /// Maximum history depth retained in `PageStack::back` (`fe-shell-blueprint.md` §4.3).
 pub const MAX_PAGE_HISTORY: usize = 32;
@@ -482,17 +487,23 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
         }
-        let palette = self.theme().palette;
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let dark = theme.is_dark();
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: palette.surface_panel,
+            color: palette
+                .surface_panel
+                .with_alpha(if dark { 0.56 } else { 0.72 }),
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
             radius: 0.0,
-            color: palette.border_subtle,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.30 } else { 0.40 }),
         });
 
         self.push_clip(rect);
@@ -506,31 +517,33 @@ impl Ui {
         let button_y = (inner.y + (inner.height - NAV_BUTTON_SIDE) * 0.5).round();
         let (back_slot, rest) = split_left(inner, NAV_BUTTON_SIDE);
         let back_rect = Rect::new(back_slot.x, button_y, NAV_BUTTON_SIDE, NAV_BUTTON_SIDE);
-        if can_back {
-            let reply = self.icon_button(id.child(1), back_rect, Icon::ArrowLeft);
-            if reply.hovered {
-                self.hint("Back (Ctrl+[ / Mouse Back)");
-            }
-            if reply.clicked {
-                action = Some(BreadcrumbAction::Back);
-            }
-        } else {
-            self.icon_disabled(back_rect, Icon::ArrowLeft);
+        if self
+            .crumb_nav_button(
+                id.child(1),
+                back_rect,
+                Icon::ChevronLeft,
+                can_back,
+                "Back (Ctrl+[ / Mouse Back)",
+            )
+            .clicked
+        {
+            action = Some(BreadcrumbAction::Back);
         }
 
         let (_, rest) = split_left(rest, SPACE_1);
         let (fwd_slot, rest) = split_left(rest, NAV_BUTTON_SIDE);
         let fwd_rect = Rect::new(fwd_slot.x, button_y, NAV_BUTTON_SIDE, NAV_BUTTON_SIDE);
-        if can_forward {
-            let reply = self.icon_button(id.child(2), fwd_rect, Icon::ArrowRight);
-            if reply.hovered {
-                self.hint("Forward (Ctrl+] / Mouse Forward)");
-            }
-            if reply.clicked {
-                action = Some(BreadcrumbAction::Forward);
-            }
-        } else {
-            self.icon_disabled(fwd_rect, Icon::ArrowRight);
+        if self
+            .crumb_nav_button(
+                id.child(2),
+                fwd_rect,
+                Icon::ChevronRight,
+                can_forward,
+                "Forward (Ctrl+] / Mouse Forward)",
+            )
+            .clicked
+        {
+            action = Some(BreadcrumbAction::Forward);
         }
 
         let (_, trail_area) = split_left(rest, SPACE_2);
@@ -540,7 +553,7 @@ impl Ui {
                 .enumerate()
                 .map(|(idx, crumb)| {
                     let style = if idx + 1 == crumbs.len() {
-                        TEXT_13.medium()
+                        TEXT_12.medium()
                     } else {
                         TEXT_12
                     };
@@ -551,7 +564,12 @@ impl Ui {
                         0.0
                     };
                     let badge_w = crumb.badge.map_or(0.0, |badge| {
-                        self.text().layout(badge, TEXT_12, None).width().ceil() + SPACE_2
+                        self.text()
+                            .layout(badge, TEXT_10.medium(), None)
+                            .width()
+                            .ceil()
+                            + SPACE_2
+                            + 6.0
                     });
                     (text_w + swatch_w + badge_w + 2.0 * CHIP_PAD_X).max(32.0)
                 })
@@ -563,13 +581,18 @@ impl Ui {
             let mut x = trail_area.x;
             for (slot_pos, slot) in slots.iter().enumerate() {
                 if slot_pos > 0 {
-                    let sep_rect = Rect::new(x, trail_area.y, SEPARATOR_WIDTH, trail_area.height);
-                    self.label(
-                        sep_rect,
-                        "\u{203A}",
-                        TEXT_12,
-                        palette.text_muted,
-                        Align::Center,
+                    let chev = 10.0_f32;
+                    let sep_box = Rect::new(
+                        (x + (SEPARATOR_WIDTH - chev) * 0.5).round(),
+                        (trail_area.center().y - chev * 0.5).round(),
+                        chev,
+                        chev,
+                    );
+                    draw_icon(
+                        self.scene(),
+                        Icon::ChevronRight,
+                        sep_box,
+                        palette.text_muted.with_alpha(0.75),
                     );
                     x += SEPARATOR_WIDTH;
                 }
@@ -594,7 +617,7 @@ impl Ui {
                         if chip_w <= 4.0 {
                             break;
                         }
-                        let chip_h = (trail_area.height - 6.0).clamp(18.0, 24.0);
+                        let chip_h = (trail_area.height - 8.0).clamp(18.0, 22.0);
                         let chip_rect = Rect::new(
                             x,
                             (trail_area.y + (trail_area.height - chip_h) * 0.5).round(),
@@ -607,12 +630,32 @@ impl Ui {
                         } else {
                             Some(self.interact(chip_id, chip_rect))
                         };
-                        if let Some(hit) = hit {
+                        if is_last {
+                            self.scene().push(Command::Rect {
+                                rect: chip_rect,
+                                radius: RADIUS_PILL,
+                                color: palette.surface_raised.with_alpha(if dark {
+                                    0.85
+                                } else {
+                                    0.94
+                                }),
+                            });
+                            self.scene().push(Command::Outline {
+                                rect: chip_rect,
+                                radius: RADIUS_PILL,
+                                width: 1.0,
+                                color: palette.border_subtle.with_alpha(if dark {
+                                    0.55
+                                } else {
+                                    0.72
+                                }),
+                            });
+                        } else if let Some(hit) = hit {
                             if hit.hovered {
                                 self.scene().push(Command::Rect {
                                     rect: chip_rect,
-                                    radius: RADIUS_CONTROL,
-                                    color: palette.surface_hover,
+                                    radius: RADIUS_PILL,
+                                    color: palette.surface_hover.with_alpha(0.85),
                                 });
                                 self.hint(&format!("Jump to {}", crumb.label));
                             }
@@ -633,8 +676,37 @@ impl Ui {
                             let (_, after) = split_left(content, SWATCH_RADIUS * 2.0 + SPACE_1);
                             content = after;
                         }
+                        if let Some(badge) = crumb.badge {
+                            let badge_w = self
+                                .text()
+                                .layout(badge, TEXT_10.medium(), None)
+                                .width()
+                                .ceil()
+                                + 8.0;
+                            if content.width > badge_w + 16.0 {
+                                let badge_rect = Rect::new(
+                                    content.right() - badge_w,
+                                    (content.center().y - 7.5).round(),
+                                    badge_w,
+                                    15.0,
+                                );
+                                self.scene().push(Command::Rect {
+                                    rect: badge_rect,
+                                    radius: RADIUS_PILL,
+                                    color: palette.shell_inset,
+                                });
+                                self.label(
+                                    inset(badge_rect, 3.0, 0.0),
+                                    badge,
+                                    TEXT_10.medium(),
+                                    palette.text_secondary,
+                                    Align::Center,
+                                );
+                                content.width = (content.width - badge_w - SPACE_1).max(0.0);
+                            }
+                        }
                         let (style, ink) = if is_last {
-                            (TEXT_13.medium(), palette.text_primary)
+                            (TEXT_12.medium(), palette.text_primary)
                         } else {
                             (TEXT_12, palette.text_secondary)
                         };
@@ -647,6 +719,64 @@ impl Ui {
 
         self.pop_clip();
         action
+    }
+
+    fn crumb_nav_button(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        icon: Icon,
+        enabled: bool,
+        hint: &str,
+    ) -> crate::Interaction {
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let hit = if enabled {
+            self.interact(id, rect)
+        } else {
+            crate::Interaction::default()
+        };
+        if hit.hovered {
+            self.hint(hint);
+        }
+        let hover = if enabled {
+            self.ease(
+                id,
+                HOVER_CHANNEL,
+                if hit.hovered || hit.active { 1.0 } else { 0.0 },
+                HOVER_SECONDS,
+            )
+        } else {
+            0.0
+        };
+        if hover > 0.01 {
+            let fill = if hit.active {
+                palette.surface_active
+            } else {
+                palette.surface_hover.with_alpha(hover)
+            };
+            self.scene().push(Command::Rect {
+                rect: inset(rect, 1.0, 1.0),
+                radius: theme.radius(RADIUS_CONTROL),
+                color: fill,
+            });
+        }
+        let side = 12.0_f32;
+        let icon_box = Rect::new(
+            (rect.center().x - side * 0.5).round(),
+            (rect.center().y - side * 0.5).round(),
+            side,
+            side,
+        );
+        let ink = if !enabled {
+            palette.text_disabled
+        } else if hit.hovered || hit.active {
+            palette.text_primary
+        } else {
+            palette.text_secondary
+        };
+        draw_icon(self.scene(), icon, icon_box, ink);
+        hit
     }
 }
 

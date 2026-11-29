@@ -100,6 +100,7 @@ fn theme_switching_persists_and_syncs_scene_background_without_one_frame_lag() {
         },
         custom_theme_id: None,
         token_overrides: BTreeMap::from([("footer/bg".to_owned(), "#123456".to_owned())]),
+        ..ThemePreferences::default()
     };
     window.wb().set_theme_preferences(custom.clone());
     window.frame(&[]);

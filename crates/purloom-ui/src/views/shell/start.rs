@@ -1,8 +1,9 @@
-use purloom_gfx::{Command, Point, Rect};
+use purloom_gfx::{Point, Rect};
 
+use crate::backdrop::draw_shell_backdrop;
 use crate::layout::{column, inset, row, tidy, Size};
-use crate::paint::{pixel_loader_colored, pixel_loader_size, soft_shadow_colored};
-use crate::theme::{RADIUS_PANEL, SPACE_2, SPACE_3, TEXT_11, TEXT_13, TEXT_28};
+use crate::paint::{frosted_surface, pixel_loader_colored, pixel_loader_size};
+use crate::theme::{ISLAND_RADIUS, SPACE_2, SPACE_3, TEXT_11, TEXT_13, TEXT_28};
 use crate::{Align, ButtonKind, Ui, WidgetId};
 
 const START: WidgetId = WidgetId::new("shell.start");
@@ -40,30 +41,24 @@ fn centered(area: Rect, width: f32, height: f32) -> Rect {
 impl Ui {
     pub fn start_page(&mut self, rect: Rect, view: &StartView) -> Option<StartAction> {
         let rect = tidy(rect);
-        let p = self.theme().palette;
-        self.scene().push(Command::Rect {
-            rect,
-            radius: 0.0,
-            color: p.shell_base,
-        });
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let time_sec = self.frame_time();
+        let reduced_motion = self.reduced_motion();
+        let reduced_transparency = self.reduced_transparency();
+        draw_shell_backdrop(self.scene(), rect, &theme, time_sec, reduced_motion, false);
         self.twill(rect);
         let card = centered(rect, CARD_WIDTH, CARD_HEIGHT);
         if card.width <= 0.0 || card.height <= 0.0 {
             return None;
         }
-        let scene = self.scene();
-        soft_shadow_colored(scene, card, RADIUS_PANEL, 10.0, 6, 0.22, p.shadow);
-        scene.push(Command::Rect {
-            rect: card,
-            radius: RADIUS_PANEL,
-            color: p.surface_raised,
-        });
-        scene.push(Command::Outline {
-            rect: card,
-            radius: RADIUS_PANEL,
-            width: 1.0,
-            color: p.border_subtle,
-        });
+        frosted_surface(
+            self.scene(),
+            card,
+            ISLAND_RADIUS,
+            &theme,
+            reduced_transparency,
+        );
         let body = inset(card, CARD_PAD, CARD_PAD);
         let lines = column(
             body,

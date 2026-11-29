@@ -746,6 +746,10 @@ impl Workbench {
                 self.set_theme_control_style(style);
                 self.sync_ui_theme(ui);
             }
+            PreferencesAction::SetAmbientBackdropMode(mode) => {
+                self.set_theme_ambient_backdrop(mode);
+                self.sync_ui_theme(ui);
+            }
             PreferencesAction::SetLchAdjust(lch) => {
                 self.set_theme_lch(lch);
                 self.sync_ui_theme(ui);

@@ -179,6 +179,8 @@ enum ModalScope {
 pub struct Ui {
     theme: Theme,
     theme_epoch: u64,
+    reduced_motion: bool,
+    reduced_transparency: bool,
     text: TextSystem,
     scene: Scene,
     scale: f32,
@@ -234,6 +236,8 @@ impl Ui {
         Self {
             theme,
             theme_epoch: 1,
+            reduced_motion: false,
+            reduced_transparency: false,
             text,
             scene: Scene::new(1, 1, bg),
             scale: 1.0,
@@ -301,6 +305,22 @@ impl Ui {
 
     pub fn theme_epoch(&self) -> u64 {
         self.theme_epoch
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
+    pub fn reduced_transparency(&self) -> bool {
+        self.reduced_transparency
+    }
+
+    pub fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.reduced_transparency = reduced;
     }
 
     /// Sets the contextual footer hint for the current frame (last writer wins).
@@ -494,6 +514,11 @@ impl Ui {
         self.now.unwrap_or_default()
     }
 
+    /// Frame timestamp in seconds (passed to `begin_frame`).
+    pub fn frame_time(&self) -> f64 {
+        self.now()
+    }
+
     /// This scope's input events, with a queued `Focus(false)` from `capture_lost` last.
     pub fn events(&self) -> &[Event] {
         if self.modal_blocks_input() {
@@ -680,6 +705,16 @@ impl Ui {
             .map_or(rect, |outer| outer.intersect(rect));
         self.clips.push(clip);
         self.scene.push(Command::PushClip(rect));
+    }
+
+    /// Clips drawing to a rounded rectangle and hit regions to `rect` until the matching `pop_clip`.
+    pub fn push_rounded_clip(&mut self, rect: Rect, radius: f32) {
+        let clip = self
+            .clips
+            .last()
+            .map_or(rect, |outer| outer.intersect(rect));
+        self.clips.push(clip);
+        self.scene.push(Command::PushRoundedClip { rect, radius });
     }
 
     pub fn pop_clip(&mut self) {
