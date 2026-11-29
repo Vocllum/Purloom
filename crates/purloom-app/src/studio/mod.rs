@@ -8,6 +8,7 @@ mod document;
 mod events;
 mod exec;
 mod export;
+pub mod freeze;
 mod graph_summary;
 mod imports;
 pub mod interchange;
@@ -62,6 +63,11 @@ pub use clips::{
 pub use cue::{CueBusState, CueMix, CueRouting, PreviewCueIsolation};
 pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
+pub use freeze::{
+    BounceReport, BounceTarget, FreezeError, FreezeOptions, FreezeReport, FrozenAudioClip,
+    FrozenDeviceState, FrozenNote, FrozenNoteClip, FrozenTrackRecord, UnfreezeReport,
+    FREEZE_SNAPSHOT_PANEL_NAME,
+};
 pub use graph_summary::{
     BusCompileSummary, BypassPolicy, DelayPlan, EdgeDelaySummary, GraphCompileSummary,
     ModTelemetryBank, ModTelemetryEntry, NodeCompileSummary, TrackCompileSummary,
@@ -184,6 +190,7 @@ pub struct Studio {
     plugin_records: BTreeMap<u64, HostedPluginRecord>,
     plugin_monitors: BTreeMap<u64, Arc<HostedPluginMonitor>>,
     plugin_states: BTreeMap<u64, PluginOpaqueState>,
+    frozen_tracks: BTreeMap<TrackId, FrozenTrackRecord>,
 }
 
 fn refused() -> Applied {
@@ -233,12 +240,14 @@ impl Studio {
             plugin_records: BTreeMap::new(),
             plugin_monitors: BTreeMap::new(),
             plugin_states: BTreeMap::new(),
+            frozen_tracks: BTreeMap::new(),
         };
         studio.bind_audio();
         studio
     }
 
     fn bind_audio(&mut self) {
+        self.refresh_frozen_tracks();
         if let Some(folder) = self.folder.as_deref() {
             self.audio.create(folder, &self.project);
             self.audio.set_dag_workers(self.dag_workers);
@@ -479,6 +488,7 @@ impl Studio {
             self.lifecycle.step(Input::Edited);
             self.revision = self.revision.saturating_add(1);
             self.clear_suggestion_audition();
+            self.refresh_frozen_tracks();
             if self.armed_midi.is_some_and(|id| !self.has_track(id)) {
                 self.set_midi_arm(None);
             }
