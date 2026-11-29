@@ -1,6 +1,8 @@
 mod adsr;
 mod audio_math;
+mod drum_pad_bank;
 mod feedback_delay;
+mod fm_voice;
 mod lowpass;
 mod math;
 mod note;
@@ -10,6 +12,7 @@ mod sampler;
 mod tap;
 mod vca;
 mod voice_sum;
+mod wavetable_osc;
 pub(crate) mod wrappers;
 
 use std::any::Any;
@@ -37,6 +40,9 @@ pub(crate) fn defs() -> Vec<ModuleDef> {
         voice_sum::def,
         voice_sum::stereo_def,
         sampler::def,
+        wavetable_osc::def,
+        fm_voice::def,
+        drum_pad_bank::def,
     ];
     all.iter().filter_map(|def| def()).collect()
 }

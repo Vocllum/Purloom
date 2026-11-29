@@ -75,7 +75,7 @@ fn the_basic_synth_is_in_the_table_with_nine_registered_nodes() {
 
 #[test]
 fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions() {
-    assert_eq!(TEMPLATES.len(), 7);
+    assert_eq!(TEMPLATES.len(), 10);
     assert_eq!(
         TEMPLATES[..4].iter().map(|t| t.kind).collect::<Vec<_>>(),
         [
@@ -85,7 +85,7 @@ fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions
             "purloom.drum-kit",
         ]
     );
-    let added: Vec<_> = TEMPLATES[4..].iter().map(|t| t.kind).collect();
+    let added: Vec<_> = TEMPLATES[4..7].iter().map(|t| t.kind).collect();
     assert_eq!(
         added,
         [
@@ -94,7 +94,7 @@ fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions
             "purloom.audio-rate-fm",
         ]
     );
-    for template in &TEMPLATES[4..] {
+    for template in &TEMPLATES[4..7] {
         let lower = template.json.to_ascii_lowercase();
         for forbidden in [
             "\"name\":\"gain",
@@ -110,6 +110,15 @@ fn expanded_factory_presets_preserve_original_prefix_and_avoid_search_collisions
             );
         }
     }
+    let stock_instruments: Vec<_> = TEMPLATES[7..].iter().map(|t| t.kind).collect();
+    assert_eq!(
+        stock_instruments,
+        [
+            "purloom.wavetable-synth",
+            "purloom.fm-synth",
+            "purloom.drum-machine",
+        ]
+    );
 }
 
 #[test]

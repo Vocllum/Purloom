@@ -1,0 +1,26 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.drum-machine","suite_version":1,"name":"Drum Machine",
+"suite":{
+"name":"Drum Machine",
+"nodes":[
+{"id":1,"kind":"purloom.drum-pad-bank","module_version":1,"enabled":true,"params":{"gain":0.5,"tune":0.5,"decay":0.6666666865348816,"tone":0.5,"drive":0.15},"def":1}
+],
+"wires":[
+{"id":10,"from":{"key":"notes"},"to":{"node":1,"key":"notes"},"amount":1.0},
+{"id":11,"from":{"node":1,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"gain","name":"Gain","node":1,"target":"gain"},
+{"key":"tune","name":"Tune","node":1,"target":"tune"},
+{"key":"decay","name":"Decay","node":1,"target":"decay"},
+{"key":"tone","name":"Tone","node":1,"target":"tone"},
+{"key":"drive","name":"Drive","node":1,"target":"drive"}
+],
+"panels":[{"id":20,"name":"Drum Machine","schema":1,"bindings":[{"control":"gain","exposed":"gain"},{"control":"tune","exposed":"tune"},{"control":"decay","exposed":"decay"},{"control":"tone","exposed":"tone"},{"control":"drive","exposed":"drive"}],"blob":{"layout":"row"}}],
+"presets":[{"id":21,"name":"Init","values":{"gain":0.5,"tune":0.5,"decay":0.6666666865348816,"tone":0.5,"drive":0.15}}],
+"origin":{"kind":"purloom.drum-machine","version":1}
+},
+"renames":[]
+}

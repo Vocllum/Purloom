@@ -1,0 +1,33 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.fm-synth","suite_version":1,"name":"FM Synth",
+"suite":{
+"name":"FM Synth",
+"nodes":[
+{"id":1,"kind":"purloom.note","module_version":1,"enabled":true,"params":{"voices":0.1111111119389534},"def":1},
+{"id":2,"kind":"purloom.fm-voice","module_version":1,"enabled":true,"params":{"algorithm":0.4,"mod_index":0.45,"feedback":0.15,"ratio2":0.2,"ratio3":0.3333333432674408,"ratio4":0.46666666865348816,"attack":0.18899619579315186,"decay":0.6149746775627136,"release":0.5927171111106873},"def":2},
+{"id":3,"kind":"purloom.stereo-voice-sum","module_version":1,"enabled":true,"params":{},"def":3}
+],
+"wires":[
+{"id":10,"from":{"key":"notes"},"to":{"node":1,"key":"events"},"amount":1.0},
+{"id":11,"from":{"node":1,"key":"pitch"},"to":{"node":2,"key":"pitch"},"amount":1.0},
+{"id":12,"from":{"node":1,"key":"gate"},"to":{"node":2,"key":"gate"},"amount":1.0},
+{"id":13,"from":{"node":1,"key":"velocity"},"to":{"node":2,"key":"velocity"},"amount":1.0},
+{"id":14,"from":{"node":2,"key":"out"},"to":{"node":3,"key":"in"},"amount":1.0},
+{"id":15,"from":{"node":3,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"algorithm","name":"Algorithm","node":2,"target":"algorithm"},
+{"key":"mod_index","name":"FM Index","node":2,"target":"mod_index"},
+{"key":"feedback","name":"Feedback","node":2,"target":"feedback"},
+{"key":"ratio2","name":"Op 2 Ratio","node":2,"target":"ratio2"},
+{"key":"attack","name":"Attack","node":2,"target":"attack"},
+{"key":"release","name":"Release","node":2,"target":"release"}
+],
+"panels":[{"id":20,"name":"FM Synth","schema":1,"bindings":[{"control":"algorithm","exposed":"algorithm"},{"control":"mod_index","exposed":"mod_index"},{"control":"feedback","exposed":"feedback"},{"control":"ratio2","exposed":"ratio2"},{"control":"attack","exposed":"attack"},{"control":"release","exposed":"release"}],"blob":{"layout":"row"}}],
+"presets":[{"id":21,"name":"Init","values":{"algorithm":0.4,"mod_index":0.45,"feedback":0.15,"ratio2":0.2,"attack":0.18899619579315186,"release":0.5927171111106873}}],
+"origin":{"kind":"purloom.fm-synth","version":1}
+},
+"renames":[]
+}
