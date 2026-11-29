@@ -467,3 +467,167 @@ fn container_nesting_bounds_move_unpack_and_validation_refusals() {
     validate_project(&project).unwrap();
     let _ = (LaneId(0), NoteId(0));
 }
+
+#[test]
+fn duplicate_clip_linked_midway_failure_rolls_back_pool_and_next_id() {
+    let mut project = Project::new();
+    let asset = project
+        .add_asset("audio/loop.wav", "a".repeat(64), 2, 48_000, 96_000)
+        .unwrap();
+    let track = project.add_track("Main").unwrap();
+    let clip = project.add_clip(track, asset, Tick(0), 0, 48_000).unwrap();
+
+    let before = project.snapshot();
+    let before_bytes = save_to_string(&project);
+    let before_next_id = project.next_id();
+
+    // Missing target track fails after ensure_pool_for_source creates a pool and allocates an ID.
+    assert!(matches!(
+        project.apply(Command::DuplicateClipLinked {
+            id: clip,
+            track: TrackId(999_999),
+            start: Tick(0),
+        }),
+        Err(Error::MissingTrack(TrackId(999_999)))
+    ));
+    assert_eq!(project, before);
+    assert_eq!(project.next_id(), before_next_id);
+    assert_eq!(save_to_string(&project), before_bytes);
+    assert!(project.clip_pools().is_empty());
+    assert!(project.clip_links().is_empty());
+    validate_project(&project).unwrap();
+
+    // Out-of-range start fails mid-way after ensure_pool_for_source as well.
+    for bad_start in [
+        Tick(purloom_core::MAX_TIME + 1),
+        Tick(purloom_core::MAX_TIME),
+    ] {
+        assert!(project
+            .apply(Command::DuplicateClipLinked {
+                id: clip,
+                track,
+                start: bad_start,
+            })
+            .is_err());
+        assert_eq!(project, before);
+        assert_eq!(project.next_id(), before_next_id);
+        assert_eq!(save_to_string(&project), before_bytes);
+        validate_project(&project).unwrap();
+    }
+
+    // Subsequent allocations must not collide with any rolled-back pool ID.
+    let next_track = project.add_track("Second").unwrap();
+    assert_eq!(next_track.0, before_next_id);
+    project
+        .apply(Command::DuplicateClipLinked {
+            id: clip,
+            track: next_track,
+            start: Tick(1_920),
+        })
+        .unwrap();
+    validate_project(&project).unwrap();
+    let saved = save_to_string(&project);
+    assert_eq!(open_from_string(&saved).unwrap(), project);
+}
+
+#[test]
+fn copy_to_launcher_mode_failure_rolls_back_pre_unlink_of_existing_slot() {
+    let mut project = Project::new();
+    let asset = project
+        .add_asset("audio/loop.wav", "a".repeat(64), 2, 48_000, 96_000)
+        .unwrap();
+    let track = project.add_track("Main").unwrap();
+    let clip = project.add_clip(track, asset, Tick(0), 0, 48_000).unwrap();
+    let slot = LauncherSlot { track, scene: 0 };
+
+    project
+        .apply(Command::CopyToLauncherMode {
+            clip,
+            slot,
+            mode: ClipCopyMode::Link,
+        })
+        .unwrap();
+    let before = project.snapshot();
+    let before_bytes = save_to_string(&project);
+    let before_next_id = project.next_id();
+
+    // Missing source clip fails after pre-unlinking the existing linked launcher clip.
+    assert!(matches!(
+        project.apply(Command::CopyToLauncherMode {
+            clip: ClipId(999_999),
+            slot,
+            mode: ClipCopyMode::Link,
+        }),
+        Err(Error::MissingClip(ClipId(999_999)))
+    ));
+    assert_eq!(project, before);
+    assert_eq!(project.next_id(), before_next_id);
+    assert_eq!(save_to_string(&project), before_bytes);
+    validate_project(&project).unwrap();
+}
+
+#[test]
+fn unpack_container_cleans_up_empty_container_pool_and_reloads_cleanly() {
+    let dir = common::TestDirectory::new();
+    let path = dir.path().join("linked-container.purloom");
+
+    let mut project = Project::new();
+    let track = project.add_track("MIDI").unwrap();
+    let mut history = History::new();
+    let c1 = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track,
+                    start: Tick(0),
+                    length: Tick(480),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let cont = ContainerId(
+        history
+            .do_changes(
+                &mut project,
+                Command::NestClipsToContainer {
+                    track,
+                    children: vec![c1],
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+
+    // Attach a container ClipPool in serialized form (valid v8 container pool).
+    let mut value: Value = serde_json::from_str(&save_to_string(&project)).unwrap();
+    let pool_id = value["next_id"].as_u64().unwrap();
+    value["next_id"] = json!(pool_id + 1);
+    value["clip_pools"] = json!([{ "id": pool_id, "kind": "container" }]);
+    value["containers"][0]["link"] = json!(pool_id);
+
+    let mut loaded = open_from_string(&value.to_string()).unwrap();
+    assert_eq!(loaded.clip_pools().len(), 1);
+
+    let mut unpack_history = History::new();
+    let before_unpack = loaded.snapshot();
+    unpack_history
+        .do_(&mut loaded, Command::UnpackContainer { id: cont })
+        .unwrap();
+    assert!(loaded.containers().is_empty());
+    assert!(loaded.clip_pools().is_empty());
+    validate_project(&loaded).unwrap();
+
+    purloom_core::save_atomic(&loaded, &path).unwrap();
+    let reopened = purloom_core::open_project(&path).unwrap().project;
+    assert_eq!(reopened, loaded);
+
+    // Undo and redo preserve the container pool cleanly.
+    assert!(unpack_history.undo(&mut loaded).unwrap());
+    assert_eq!(loaded, before_unpack);
+    validate_project(&loaded).unwrap();
+    assert!(unpack_history.redo(&mut loaded).unwrap());
+    assert!(loaded.clip_pools().is_empty());
+    validate_project(&loaded).unwrap();
+}

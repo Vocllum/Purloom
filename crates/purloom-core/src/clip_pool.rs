@@ -402,11 +402,33 @@ impl Project {
         })
     }
 
-    pub(crate) fn unlink_clip_steps(&mut self, id: ClipId) -> Result<Vec<Step>> {
-        let Some(pool) = self.clip_links.get(&id).copied() else {
-            return Ok(Vec::new());
-        };
+    fn run_atomic_steps(
+        &mut self,
+        op: impl FnOnce(&mut Self, &mut Vec<Step>) -> Result<()>,
+    ) -> Result<Vec<Step>> {
+        let next_id = self.next_id;
         let mut steps = Vec::new();
+        match op(self, &mut steps) {
+            Ok(()) => Ok(steps),
+            Err(err) => {
+                // Undo recorded steps before restoring next_id so Restore* checks see valid IDs.
+                for step in steps.iter().rev() {
+                    step.inverse.apply(self)?;
+                }
+                self.next_id = next_id;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn unlink_clip_steps(&mut self, id: ClipId) -> Result<Vec<Step>> {
+        self.run_atomic_steps(|this, steps| this.unlink_clip_into(id, steps))
+    }
+
+    fn unlink_clip_into(&mut self, id: ClipId, steps: &mut Vec<Step>) -> Result<()> {
+        let Some(pool) = self.clip_links.get(&id).copied() else {
+            return Ok(());
+        };
         steps.push(self.apply_step_checked(
             Edit::SetClipPoolLink {
                 clip: id,
@@ -419,14 +441,15 @@ impl Project {
         if !still_linked {
             steps.push(self.apply_step_checked(Edit::RemoveClipPool { id: pool }, None)?);
         }
-        Ok(steps)
+        Ok(())
     }
 
     fn ensure_pool_for_source(
         &mut self,
         source: ClipId,
         kind: ClipPoolKind,
-    ) -> Result<(ClipPoolId, Vec<Step>)> {
+        steps: &mut Vec<Step>,
+    ) -> Result<ClipPoolId> {
         if let Some(pool) = self.clip_links.get(&source).copied() {
             let entry = self
                 .clip_pools
@@ -435,71 +458,60 @@ impl Project {
             if entry.kind != kind {
                 return Err(Error::InvariantViolation(InvariantViolation::ClipPoolKind));
             }
-            return Ok((pool, Vec::new()));
+            return Ok(pool);
         }
         if self.clip_pools.len() >= MAX_CLIP_POOLS {
             return Err(Error::LimitExceeded("clip pools"));
         }
         let pool_id = ClipPoolId(self.allocate_id()?);
         let pool = ClipPool { id: pool_id, kind };
-        let steps = vec![
-            self.apply_step_checked(Edit::RestoreClipPool { pool }, None)?,
-            self.apply_step_checked(
-                Edit::SetClipPoolLink {
-                    clip: source,
-                    pool: Some(pool_id),
-                },
-                None,
-            )?,
-        ];
-        Ok((pool_id, steps))
+        steps.push(self.apply_step_checked(Edit::RestoreClipPool { pool }, None)?);
+        steps.push(self.apply_step_checked(
+            Edit::SetClipPoolLink {
+                clip: source,
+                pool: Some(pool_id),
+            },
+            None,
+        )?);
+        Ok(pool_id)
     }
 
     pub(crate) fn apply_remove_clip_with_pool(&mut self, id: ClipId) -> Result<Vec<Step>> {
-        if self.container_of_clip(id).is_some() {
-            return Err(Error::ClipInContainer(id));
-        }
-        if !self.clips.contains_key(&id) {
-            return Err(Error::MissingClip(id));
-        }
-        let mut steps = self.unlink_clip_steps(id)?;
-        let clip = self.remove_clip(id)?;
-        steps.push(owned_step(
-            clip.track,
-            Edit::RemoveClip { id },
-            Edit::RestoreClip { clip },
-        ));
-        Ok(steps)
-    }
-
-    pub(crate) fn apply_remove_note_clip_with_pool(&mut self, id: ClipId) -> Result<Vec<Step>> {
-        if self.container_of_clip(id).is_some() {
-            return Err(Error::ClipInContainer(id));
-        }
-        if !self.note_clips.contains_key(&id) {
-            return Err(Error::MissingNoteClip(id));
-        }
-        let mut steps = self.unlink_clip_steps(id)?;
-        steps.push(self.apply_note_command(Command::RemoveNoteClip { id })?);
-        Ok(steps)
+        self.run_atomic_steps(|this, steps| {
+            if this.container_of_clip(id).is_some() {
+                return Err(Error::ClipInContainer(id));
+            }
+            if !this.clips.contains_key(&id) {
+                return Err(Error::MissingClip(id));
+            }
+            this.unlink_clip_into(id, steps)?;
+            let clip = this.remove_clip(id)?;
+            steps.push(owned_step(
+                clip.track,
+                Edit::RemoveClip { id },
+                Edit::RestoreClip { clip },
+            ));
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_clear_launcher_slot_with_pool(
         &mut self,
         slot: LauncherSlot,
     ) -> Result<Vec<Step>> {
-        let mut steps = Vec::new();
-        if let Some(existing) = self.launcher_slots.get(&slot) {
-            let cid = existing.id();
-            steps.extend(self.unlink_clip_steps(cid)?);
-        }
-        let inverse = self.apply_launcher_edit(slot, None)?;
-        steps.push(owned_step(
-            slot.track,
-            Edit::LauncherSlot { slot, clip: None },
-            inverse,
-        ));
-        Ok(steps)
+        self.run_atomic_steps(|this, steps| {
+            if let Some(existing) = this.launcher_slots.get(&slot) {
+                let cid = existing.id();
+                this.unlink_clip_into(cid, steps)?;
+            }
+            let inverse = this.apply_launcher_edit(slot, None)?;
+            steps.push(owned_step(
+                slot.track,
+                Edit::LauncherSlot { slot, clip: None },
+                inverse,
+            ));
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_duplicate_clip_linked(
@@ -508,12 +520,9 @@ impl Project {
         track: TrackId,
         start: Tick,
     ) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.duplicate_clip_linked_inner(id, track, start);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| {
+            this.duplicate_clip_linked_inner(id, track, start, steps)
+        })
     }
 
     fn duplicate_clip_linked_inner(
@@ -521,11 +530,12 @@ impl Project {
         id: ClipId,
         track: TrackId,
         start: Tick,
-    ) -> Result<Vec<Step>> {
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
         match self.any_clip(id) {
             Some(AnyClip::Audio(clip, _)) => {
                 let original = *clip;
-                let (pool_id, mut steps) = self.ensure_pool_for_source(id, ClipPoolKind::Audio)?;
+                let pool_id = self.ensure_pool_for_source(id, ClipPoolKind::Audio, steps)?;
                 let dup_step = self.insert_audio(Clip {
                     track,
                     start,
@@ -543,7 +553,7 @@ impl Project {
                     },
                     None,
                 )?);
-                Ok(steps)
+                Ok(())
             }
             Some(AnyClip::Notes(nc, _)) => {
                 let source = nc.clone();
@@ -556,7 +566,7 @@ impl Project {
                     source.notes().len(),
                     self.note_count() + source.notes().len(),
                 )?;
-                let (pool_id, mut steps) = self.ensure_pool_for_source(id, ClipPoolKind::Notes)?;
+                let pool_id = self.ensure_pool_for_source(id, ClipPoolKind::Notes, steps)?;
                 let copy = self.allocate_note_clip_copy(source, track, start)?;
                 let dup_id = copy.id;
                 let forward = Edit::RestoreNoteClip { clip: copy };
@@ -573,22 +583,22 @@ impl Project {
                     },
                     None,
                 )?);
-                Ok(steps)
+                Ok(())
             }
             None => Err(Error::MissingClip(id)),
         }
     }
 
     pub(crate) fn apply_link_clips(&mut self, source: ClipId, target: ClipId) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.link_clips_inner(source, target);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| this.link_clips_inner(source, target, steps))
     }
 
-    fn link_clips_inner(&mut self, source: ClipId, target: ClipId) -> Result<Vec<Step>> {
+    fn link_clips_inner(
+        &mut self,
+        source: ClipId,
+        target: ClipId,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
         let src_kind = match self.any_clip(source) {
             Some(AnyClip::Audio(..)) => ClipPoolKind::Audio,
             Some(AnyClip::Notes(..)) => ClipPoolKind::Notes,
@@ -603,11 +613,11 @@ impl Project {
             return Err(Error::InvariantViolation(InvariantViolation::ClipPoolKind));
         }
         if source == target {
-            return Ok(Vec::new());
+            return Ok(());
         }
         if let (Some(p1), Some(p2)) = (self.clip_links.get(&source), self.clip_links.get(&target)) {
             if p1 == p2 {
-                return Ok(Vec::new());
+                return Ok(());
             }
         }
 
@@ -658,10 +668,8 @@ impl Project {
             ClipPoolKind::Container => unreachable!(),
         }
 
-        let mut steps = Vec::new();
-        steps.extend(self.unlink_clip_steps(target)?);
-        let (pool_id, pool_steps) = self.ensure_pool_for_source(source, src_kind)?;
-        steps.extend(pool_steps);
+        self.unlink_clip_into(target, steps)?;
+        let pool_id = self.ensure_pool_for_source(source, src_kind, steps)?;
 
         match src_kind {
             ClipPoolKind::Audio => {
@@ -730,7 +738,7 @@ impl Project {
             },
             None,
         )?);
-        Ok(steps)
+        Ok(())
     }
 
     pub(crate) fn apply_make_clip_unique(&mut self, id: ClipId) -> Result<Vec<Step>> {
@@ -746,12 +754,9 @@ impl Project {
         slot: LauncherSlot,
         mode: ClipCopyMode,
     ) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.copy_to_launcher_mode_inner(clip, slot, mode);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| {
+            this.copy_to_launcher_mode_inner(clip, slot, mode, steps)
+        })
     }
 
     fn copy_to_launcher_mode_inner(
@@ -759,11 +764,11 @@ impl Project {
         clip: ClipId,
         slot: LauncherSlot,
         mode: ClipCopyMode,
-    ) -> Result<Vec<Step>> {
-        let mut steps = Vec::new();
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
         if let Some(existing) = self.launcher_slots.get(&slot) {
             let old_id = existing.id();
-            steps.extend(self.unlink_clip_steps(old_id)?);
+            self.unlink_clip_into(old_id, steps)?;
         }
         let step = self.copy_to_launcher(clip, slot)?;
         let new_id = match &step.forward {
@@ -777,8 +782,7 @@ impl Project {
                 Some(AnyClip::Notes(..)) => ClipPoolKind::Notes,
                 None => return Err(Error::MissingClip(clip)),
             };
-            let (pool_id, pool_steps) = self.ensure_pool_for_source(clip, kind)?;
-            steps.extend(pool_steps);
+            let pool_id = self.ensure_pool_for_source(clip, kind, steps)?;
             steps.push(self.apply_step_checked(
                 Edit::SetClipPoolLink {
                     clip: new_id,
@@ -787,7 +791,7 @@ impl Project {
                 None,
             )?);
         }
-        Ok(steps)
+        Ok(())
     }
 
     pub(crate) fn apply_copy_to_arranger_mode(
@@ -797,12 +801,9 @@ impl Project {
         start: Tick,
         mode: ClipCopyMode,
     ) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.copy_to_arranger_mode_inner(slot, track, start, mode);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| {
+            this.copy_to_arranger_mode_inner(slot, track, start, mode, steps)
+        })
     }
 
     fn copy_to_arranger_mode_inner(
@@ -811,7 +812,8 @@ impl Project {
         track: TrackId,
         start: Tick,
         mode: ClipCopyMode,
-    ) -> Result<Vec<Step>> {
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
         let launcher = self
             .launcher_slots
             .get(&slot)
@@ -822,17 +824,17 @@ impl Project {
             LauncherClip::Audio(_) => ClipPoolKind::Audio,
             LauncherClip::Notes(_) => ClipPoolKind::Notes,
         };
-        let mut steps = self
+        let copy_steps = self
             .apply(self.arranger_copy(slot, track, start)?)?
             .into_steps();
+        let new_id = match &copy_steps[0].forward {
+            Edit::RestoreClip { clip } => clip.id,
+            Edit::RestoreNoteClip { clip } => clip.id,
+            _ => unreachable!(),
+        };
+        steps.extend(copy_steps);
         if mode == ClipCopyMode::Link {
-            let new_id = match &steps[0].forward {
-                Edit::RestoreClip { clip } => clip.id,
-                Edit::RestoreNoteClip { clip } => clip.id,
-                _ => unreachable!(),
-            };
-            let (pool_id, pool_steps) = self.ensure_pool_for_source(source_id, kind)?;
-            steps.extend(pool_steps);
+            let pool_id = self.ensure_pool_for_source(source_id, kind, steps)?;
             steps.push(self.apply_step_checked(
                 Edit::SetClipPoolLink {
                     clip: new_id,
@@ -841,7 +843,7 @@ impl Project {
                 None,
             )?);
         }
-        Ok(steps)
+        Ok(())
     }
 
     fn audio_pool_siblings(&self, id: ClipId) -> Vec<ClipId> {
@@ -861,86 +863,88 @@ impl Project {
         source_offset: i64,
         source_frames: i64,
     ) -> Result<Vec<Step>> {
-        let original = *self.clips.get(&id).ok_or(Error::MissingClip(id))?;
-        if original.stretch_length.is_some() {
-            return Err(Error::StretchedClipTrim(id));
-        }
-        let updated = Clip {
-            start,
-            source_offset,
-            source_frames,
-            ..original
-        };
-        let mut views = RateViews::default();
-        let end = self.checked_end(&updated, &mut views)?;
-        self.check_clip_container_bounds(id, updated.track, updated.start, end)?;
-
-        let siblings = self.audio_pool_siblings(id);
-        for &sib in &siblings {
-            let sib_clip = *self.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
-            let sib_updated = Clip {
-                source_offset,
-                source_frames,
-                ..sib_clip
-            };
-            if self.clips.contains_key(&sib) {
-                let sib_end = self.checked_end(&sib_updated, &mut views)?;
-                self.check_clip_container_bounds(
-                    sib,
-                    sib_updated.track,
-                    sib_updated.start,
-                    sib_end,
-                )?;
-            } else {
-                let slot = self
-                    .launcher_slots
-                    .iter()
-                    .find_map(|(&s, lc)| (lc.id() == sib).then_some(s))
-                    .ok_or(Error::MissingClip(sib))?;
-                self.validate_launcher_clip(slot, &LauncherClip::Audio(sib_updated))?;
+        self.run_atomic_steps(|this, steps| {
+            let original = *this.clips.get(&id).ok_or(Error::MissingClip(id))?;
+            if original.stretch_length.is_some() {
+                return Err(Error::StretchedClipTrim(id));
             }
-        }
-
-        self.set_clip_trim(id, start, source_offset, source_frames)?;
-        let mut steps = vec![owned_step(
-            original.track,
-            Edit::TrimClip {
-                id,
+            let updated = Clip {
                 start,
                 source_offset,
                 source_frames,
-            },
-            Edit::TrimClip {
-                id,
-                start: original.start,
-                source_offset: original.source_offset,
-                source_frames: original.source_frames,
-            },
-        )];
-        for sib in siblings {
-            let sib_clip = *self.audio_clip(sib).expect("sibling validated");
-            let new_range = AudioRange::from(Clip {
-                source_offset,
-                source_frames,
-                ..sib_clip
-            });
-            let old_range = AudioRange::from(sib_clip);
-            if new_range != old_range {
-                self.replace_audio_range(sib, new_range)?;
-                steps.push(owned_step(
-                    sib_clip.track,
-                    Edit::SetAudioRange {
-                        id: sib,
-                        range: new_range,
-                    },
-                    Edit::SetAudioRange {
-                        id: sib,
-                        range: old_range,
-                    },
-                ));
+                ..original
+            };
+            let mut views = RateViews::default();
+            let end = this.checked_end(&updated, &mut views)?;
+            this.check_clip_container_bounds(id, updated.track, updated.start, end)?;
+
+            let siblings = this.audio_pool_siblings(id);
+            for &sib in &siblings {
+                let sib_clip = *this.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
+                let sib_updated = Clip {
+                    source_offset,
+                    source_frames,
+                    ..sib_clip
+                };
+                if this.clips.contains_key(&sib) {
+                    let sib_end = this.checked_end(&sib_updated, &mut views)?;
+                    this.check_clip_container_bounds(
+                        sib,
+                        sib_updated.track,
+                        sib_updated.start,
+                        sib_end,
+                    )?;
+                } else {
+                    let slot = this
+                        .launcher_slots
+                        .iter()
+                        .find_map(|(&s, lc)| (lc.id() == sib).then_some(s))
+                        .ok_or(Error::MissingClip(sib))?;
+                    this.validate_launcher_clip(slot, &LauncherClip::Audio(sib_updated))?;
+                }
             }
-        }
-        Ok(steps)
+
+            this.set_clip_trim(id, start, source_offset, source_frames)?;
+            steps.push(owned_step(
+                original.track,
+                Edit::TrimClip {
+                    id,
+                    start,
+                    source_offset,
+                    source_frames,
+                },
+                Edit::TrimClip {
+                    id,
+                    start: original.start,
+                    source_offset: original.source_offset,
+                    source_frames: original.source_frames,
+                },
+            ));
+            for sib in siblings {
+                let sib_clip = *this.audio_clip(sib).expect("sibling validated");
+                let new_range = AudioRange::from(Clip {
+                    source_offset,
+                    source_frames,
+                    ..sib_clip
+                });
+                let old_range = AudioRange::from(sib_clip);
+                if new_range != old_range {
+                    this.replace_audio_range(sib, new_range)?;
+                    steps.push(owned_step(
+                        sib_clip.track,
+                        Edit::SetAudioRange {
+                            id: sib,
+                            range: new_range,
+                        },
+                        Edit::SetAudioRange {
+                            id: sib,
+                            range: old_range,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_set_stretch_with_pool(
@@ -948,52 +952,53 @@ impl Project {
         id: ClipId,
         length: Option<Tick>,
     ) -> Result<Vec<Step>> {
-        let original = *self.audio_clip(id).ok_or(Error::MissingClip(id))?;
-        let new_range = AudioRange::from(Clip {
-            stretch_length: length,
-            ..original
-        });
-        if new_range == AudioRange::from(original) {
-            return Ok(Vec::new());
-        }
-
-        let mut views = RateViews::default();
-        let validate_one = |cid: ClipId, clip: Clip, views: &mut RateViews| -> Result<()> {
-            let updated = Clip {
+        self.run_atomic_steps(|this, steps| {
+            let original = *this.audio_clip(id).ok_or(Error::MissingClip(id))?;
+            let new_range = AudioRange::from(Clip {
                 stretch_length: length,
-                ..clip
-            };
-            if self.clips.contains_key(&cid) {
-                let end = self.checked_end(&updated, views)?;
-                self.check_clip_container_bounds(cid, updated.track, updated.start, end)?;
-            } else {
-                let slot = self
-                    .launcher_slots
-                    .iter()
-                    .find_map(|(&s, lc)| (lc.id() == cid).then_some(s))
-                    .ok_or(Error::MissingClip(cid))?;
-                self.validate_launcher_clip(slot, &LauncherClip::Audio(updated))?;
+                ..original
+            });
+            if new_range == AudioRange::from(original) {
+                return Ok(());
             }
-            Ok(())
-        };
 
-        validate_one(id, original, &mut views)?;
-        let siblings = self.audio_pool_siblings(id);
-        for &sib in &siblings {
-            let sib_clip = *self.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
-            validate_one(sib, sib_clip, &mut views)?;
-        }
+            let mut views = RateViews::default();
+            let validate_one = |cid: ClipId, clip: Clip, views: &mut RateViews| -> Result<()> {
+                let updated = Clip {
+                    stretch_length: length,
+                    ..clip
+                };
+                if this.clips.contains_key(&cid) {
+                    let end = this.checked_end(&updated, views)?;
+                    this.check_clip_container_bounds(cid, updated.track, updated.start, end)?;
+                } else {
+                    let slot = this
+                        .launcher_slots
+                        .iter()
+                        .find_map(|(&s, lc)| (lc.id() == cid).then_some(s))
+                        .ok_or(Error::MissingClip(cid))?;
+                    this.validate_launcher_clip(slot, &LauncherClip::Audio(updated))?;
+                }
+                Ok(())
+            };
 
-        let mut steps = Vec::new();
-        if let Some(step) = self.set_stretch(id, length)? {
-            steps.push(step);
-        }
-        for sib in siblings {
-            if let Some(step) = self.set_stretch(sib, length)? {
+            validate_one(id, original, &mut views)?;
+            let siblings = this.audio_pool_siblings(id);
+            for &sib in &siblings {
+                let sib_clip = *this.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
+                validate_one(sib, sib_clip, &mut views)?;
+            }
+
+            if let Some(step) = this.set_stretch(id, length)? {
                 steps.push(step);
             }
-        }
-        Ok(steps)
+            for sib in siblings {
+                if let Some(step) = this.set_stretch(sib, length)? {
+                    steps.push(step);
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_crop_stretched_with_pool(
@@ -1002,79 +1007,70 @@ impl Project {
         start: Tick,
         end: Tick,
     ) -> Result<Vec<Step>> {
-        let _ = *self.clips.get(&id).ok_or(Error::MissingClip(id))?;
-        let Some(step) = self.crop_stretched(id, start, end)? else {
-            return Ok(Vec::new());
-        };
-        let cropped = *self.clips.get(&id).expect("clip exists");
-        let mut views = RateViews::default();
-        let cropped_end = self.checked_end(&cropped, &mut views)?;
-        if let Err(err) =
-            self.check_clip_container_bounds(id, cropped.track, cropped.start, cropped_end)
-        {
-            let _ = step.inverse.apply(self);
-            return Err(err);
-        }
-
-        let siblings = self.audio_pool_siblings(id);
-        for &sib in &siblings {
-            let sib_clip = *self.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
-            let sib_updated = Clip {
-                source_offset: cropped.source_offset,
-                source_frames: cropped.source_frames,
-                stretch_length: cropped.stretch_length,
-                ..sib_clip
+        self.run_atomic_steps(|this, steps| {
+            let _ = *this.clips.get(&id).ok_or(Error::MissingClip(id))?;
+            let Some(step) = this.crop_stretched(id, start, end)? else {
+                return Ok(());
             };
-            let check = if self.clips.contains_key(&sib) {
-                self.checked_end(&sib_updated, &mut views)
-                    .and_then(|sib_end| {
-                        self.check_clip_container_bounds(
-                            sib,
-                            sib_updated.track,
-                            sib_updated.start,
-                            sib_end,
-                        )
-                    })
-            } else {
-                let slot = self
-                    .launcher_slots
-                    .iter()
-                    .find_map(|(&s, lc)| (lc.id() == sib).then_some(s))
-                    .ok_or(Error::MissingClip(sib))?;
-                self.validate_launcher_clip(slot, &LauncherClip::Audio(sib_updated))
-            };
-            if let Err(err) = check {
-                let _ = step.inverse.apply(self);
-                return Err(err);
-            }
-        }
+            steps.push(step);
+            let cropped = *this.clips.get(&id).expect("clip exists");
+            let mut views = RateViews::default();
+            let cropped_end = this.checked_end(&cropped, &mut views)?;
+            this.check_clip_container_bounds(id, cropped.track, cropped.start, cropped_end)?;
 
-        let mut steps = vec![step];
-        for sib in siblings {
-            let sib_clip = *self.audio_clip(sib).expect("sibling validated");
-            let new_range = AudioRange::from(Clip {
-                source_offset: cropped.source_offset,
-                source_frames: cropped.source_frames,
-                stretch_length: cropped.stretch_length,
-                ..sib_clip
-            });
-            let old_range = AudioRange::from(sib_clip);
-            if new_range != old_range {
-                self.replace_audio_range(sib, new_range)?;
-                steps.push(owned_step(
-                    sib_clip.track,
-                    Edit::SetAudioRange {
-                        id: sib,
-                        range: new_range,
-                    },
-                    Edit::SetAudioRange {
-                        id: sib,
-                        range: old_range,
-                    },
-                ));
+            let siblings = this.audio_pool_siblings(id);
+            for &sib in &siblings {
+                let sib_clip = *this.audio_clip(sib).ok_or(Error::MissingClip(sib))?;
+                let sib_updated = Clip {
+                    source_offset: cropped.source_offset,
+                    source_frames: cropped.source_frames,
+                    stretch_length: cropped.stretch_length,
+                    ..sib_clip
+                };
+                if this.clips.contains_key(&sib) {
+                    let sib_end = this.checked_end(&sib_updated, &mut views)?;
+                    this.check_clip_container_bounds(
+                        sib,
+                        sib_updated.track,
+                        sib_updated.start,
+                        sib_end,
+                    )?;
+                } else {
+                    let slot = this
+                        .launcher_slots
+                        .iter()
+                        .find_map(|(&s, lc)| (lc.id() == sib).then_some(s))
+                        .ok_or(Error::MissingClip(sib))?;
+                    this.validate_launcher_clip(slot, &LauncherClip::Audio(sib_updated))?;
+                }
             }
-        }
-        Ok(steps)
+
+            for sib in siblings {
+                let sib_clip = *this.audio_clip(sib).expect("sibling validated");
+                let new_range = AudioRange::from(Clip {
+                    source_offset: cropped.source_offset,
+                    source_frames: cropped.source_frames,
+                    stretch_length: cropped.stretch_length,
+                    ..sib_clip
+                });
+                let old_range = AudioRange::from(sib_clip);
+                if new_range != old_range {
+                    this.replace_audio_range(sib, new_range)?;
+                    steps.push(owned_step(
+                        sib_clip.track,
+                        Edit::SetAudioRange {
+                            id: sib,
+                            range: new_range,
+                        },
+                        Edit::SetAudioRange {
+                            id: sib,
+                            range: old_range,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_split_stretched_with_pool(
@@ -1082,69 +1078,53 @@ impl Project {
         id: ClipId,
         at: Tick,
     ) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let container_id = self.container_of_clip(id);
-        if let Some(cid) = container_id {
-            let c = &self.containers[&cid];
-            if c.children.len() + c.sub_containers.len() >= MAX_CONTAINER_CHILDREN {
-                return Err(Error::LimitExceeded("container children"));
-            }
-        }
-
-        let mut steps = Vec::new();
-        let original = *self.clips.get(&id).ok_or(Error::MissingClip(id))?;
-        let end = original
-            .checked_stretch_end()?
-            .ok_or(Error::LimitExceeded("split requires a stretched clip"))?;
-        if at <= original.start || at >= end {
-            return Err(Error::LimitExceeded(
-                "stretch crop must retain a positive source range inside the clip",
-            ));
-        }
-
-        let unlink_steps = self.unlink_clip_steps(id)?;
-        steps.extend(unlink_steps);
-        match self.split_stretched(id, at) {
-            Ok(split_steps) => {
-                if let Some(cid) = container_id {
-                    let right_id = split_steps
-                        .iter()
-                        .find_map(|s| match &s.forward {
-                            Edit::RestoreClip { clip } => Some(clip.id),
-                            _ => None,
-                        })
-                        .expect("split produces right clip");
-                    let mut updated = self.containers[&cid].clone();
-                    updated.children.push(right_id);
-                    let container_step =
-                        self.apply_step_checked(Edit::SetContainer { container: updated }, None)?;
-                    steps.extend(split_steps);
-                    steps.push(container_step);
-                } else {
-                    steps.extend(split_steps);
+        self.run_atomic_steps(|this, steps| {
+            let container_id = this.container_of_clip(id);
+            if let Some(cid) = container_id {
+                let c = &this.containers[&cid];
+                if c.children.len() + c.sub_containers.len() >= MAX_CONTAINER_CHILDREN {
+                    return Err(Error::LimitExceeded("container children"));
                 }
-                Ok(steps)
             }
-            Err(err) => {
-                for s in steps.iter().rev() {
-                    let _ = s.inverse.apply(self);
-                }
-                self.next_id = next_id;
-                Err(err)
+
+            let original = *this.clips.get(&id).ok_or(Error::MissingClip(id))?;
+            let end = original
+                .checked_stretch_end()?
+                .ok_or(Error::LimitExceeded("split requires a stretched clip"))?;
+            if at <= original.start || at >= end {
+                return Err(Error::LimitExceeded(
+                    "stretch crop must retain a positive source range inside the clip",
+                ));
             }
-        }
+
+            this.unlink_clip_into(id, steps)?;
+            let split_steps = this.split_stretched(id, at)?;
+            let right_id = split_steps.iter().find_map(|s| match &s.forward {
+                Edit::RestoreClip { clip } => Some(clip.id),
+                _ => None,
+            });
+            steps.extend(split_steps);
+            if let Some(cid) = container_id {
+                let right_id = right_id.expect("split produces right clip");
+                let mut updated = this.containers[&cid].clone();
+                updated.children.push(right_id);
+                let container_step =
+                    this.apply_step_checked(Edit::SetContainer { container: updated }, None)?;
+                steps.push(container_step);
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn apply_note_command_with_pool(&mut self, command: Command) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.note_command_with_pool_inner(command);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| this.note_command_with_pool_inner(command, steps))
     }
 
-    fn note_command_with_pool_inner(&mut self, command: Command) -> Result<Vec<Step>> {
+    fn note_command_with_pool_inner(
+        &mut self,
+        command: Command,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
         match command {
             Command::MoveNoteClip { id, start } => {
                 let nc = self.note_clip(id).ok_or(Error::MissingNoteClip(id))?;
@@ -1157,9 +1137,8 @@ impl Project {
                         Tick(start.0 + nc.length.0),
                     )?;
                 }
-                Ok(vec![
-                    self.apply_note_command(Command::MoveNoteClip { id, start })?
-                ])
+                steps.push(self.apply_note_command(Command::MoveNoteClip { id, start })?);
+                Ok(())
             }
             Command::MoveNoteClipTo { id, track, start } => {
                 let nc = self.note_clip(id).ok_or(Error::MissingNoteClip(id))?;
@@ -1172,13 +1151,24 @@ impl Project {
                         Tick(start.0 + nc.length.0),
                     )?;
                 }
-                Ok(vec![self.apply_note_command(Command::MoveNoteClipTo {
+                steps.push(self.apply_note_command(Command::MoveNoteClipTo {
                     id,
                     track,
                     start,
-                })?])
+                })?);
+                Ok(())
             }
-            Command::RemoveNoteClip { id } => self.apply_remove_note_clip_with_pool(id),
+            Command::RemoveNoteClip { id } => {
+                if self.container_of_clip(id).is_some() {
+                    return Err(Error::ClipInContainer(id));
+                }
+                if !self.note_clips.contains_key(&id) {
+                    return Err(Error::MissingNoteClip(id));
+                }
+                self.unlink_clip_into(id, steps)?;
+                steps.push(self.apply_note_command(Command::RemoveNoteClip { id })?);
+                Ok(())
+            }
             Command::ResizeNoteClip { id, length } => {
                 let target = self.any_note_clip(id).ok_or(Error::MissingNoteClip(id))?;
                 check_clip_span(target.start, length)?;
@@ -1203,7 +1193,6 @@ impl Project {
                         )?;
                     }
                 }
-                let mut steps = Vec::new();
                 for cid in std::iter::once(id).chain(siblings) {
                     let forward = Edit::ResizeNoteClip { id: cid, length };
                     let inverse = self.apply_note_edit(&forward, true)?;
@@ -1213,7 +1202,7 @@ impl Project {
                         track: None,
                     });
                 }
-                Ok(steps)
+                Ok(())
             }
             Command::AddNotes { clip, notes } => {
                 if self.any_note_clip(clip).is_none() {
@@ -1237,7 +1226,6 @@ impl Project {
                     max_per_clip,
                     self.note_count() + notes.len() * total_copies,
                 )?;
-                let mut steps = Vec::new();
                 for cid in std::iter::once(clip).chain(siblings) {
                     let mut rows = Vec::with_capacity(notes.len());
                     for note in &notes {
@@ -1261,7 +1249,7 @@ impl Project {
                         track: None,
                     });
                 }
-                Ok(steps)
+                Ok(())
             }
             Command::RemoveNotes { clip, ids } => {
                 let primary = self
@@ -1280,11 +1268,11 @@ impl Project {
                     ids: ids.clone(),
                 };
                 let primary_inverse = self.apply_note_edit(&primary_forward, true)?;
-                let mut steps = vec![Step {
+                steps.push(Step {
                     forward: primary_forward,
                     inverse: primary_inverse,
                     track: None,
-                }];
+                });
                 let siblings = self.audio_pool_siblings(clip);
                 for sib in siblings {
                     let sib_nc = self.any_note_clip(sib).ok_or(Error::MissingNoteClip(sib))?;
@@ -1315,7 +1303,7 @@ impl Project {
                         track: None,
                     });
                 }
-                Ok(steps)
+                Ok(())
             }
             Command::SetNotes { clip, notes } => {
                 let primary_len = self
@@ -1337,7 +1325,6 @@ impl Project {
                 let net_added = new_total.saturating_sub(old_total);
                 check_note_counts(0, notes.len(), self.note_count() + net_added)?;
 
-                let mut steps = Vec::new();
                 for cid in std::iter::once(clip).chain(siblings) {
                     let mut rows = Vec::with_capacity(notes.len());
                     for note in &notes {
@@ -1361,7 +1348,7 @@ impl Project {
                         track: None,
                     });
                 }
-                Ok(steps)
+                Ok(())
             }
             Command::EditNotes { clip, notes } => {
                 let before_primary = self
@@ -1386,11 +1373,11 @@ impl Project {
                     notes: notes.clone(),
                 };
                 let primary_inverse = self.apply_note_edit(&primary_forward, true)?;
-                let mut steps = vec![Step {
+                steps.push(Step {
                     forward: primary_forward,
                     inverse: primary_inverse,
                     track: None,
-                }];
+                });
 
                 let siblings = self.audio_pool_siblings(clip);
                 for sib in siblings {
@@ -1421,19 +1408,17 @@ impl Project {
                         track: None,
                     });
                 }
-                Ok(steps)
+                Ok(())
             }
-            other => Ok(vec![self.apply_note_command(other)?]),
+            other => {
+                steps.push(self.apply_note_command(other)?);
+                Ok(())
+            }
         }
     }
 
     pub(crate) fn apply_container_command(&mut self, command: Command) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.container_command_inner(command);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| this.container_command_inner(command, steps))
     }
 
     fn container_reaches(&self, root: ContainerId, target: ContainerId) -> bool {
@@ -1480,7 +1465,7 @@ impl Project {
         1 + max_child
     }
 
-    fn container_command_inner(&mut self, command: Command) -> Result<Vec<Step>> {
+    fn container_command_inner(&mut self, command: Command, steps: &mut Vec<Step>) -> Result<()> {
         match command {
             Command::NestClipsToContainer { track, children } => {
                 if !self.index.contains_key(&track) {
@@ -1527,10 +1512,10 @@ impl Project {
                     sub_containers: Vec::new(),
                     link: None,
                 };
-                Ok(vec![self.apply_step_checked(
-                    Edit::RestoreContainer { container },
-                    Some(track),
-                )?])
+                steps.push(
+                    self.apply_step_checked(Edit::RestoreContainer { container }, Some(track))?,
+                );
+                Ok(())
             }
             Command::AddContainerChild { container, child } => {
                 let mut updated = self
@@ -1588,10 +1573,10 @@ impl Project {
                         updated.sub_containers.push(sub_id);
                     }
                 }
-                Ok(vec![self.apply_step_checked(
-                    Edit::SetContainer { container: updated },
-                    None,
-                )?])
+                steps.push(
+                    self.apply_step_checked(Edit::SetContainer { container: updated }, None)?,
+                );
+                Ok(())
             }
             Command::RemoveContainerChild { container, child } => {
                 let mut updated = self
@@ -1617,10 +1602,10 @@ impl Project {
                         updated.sub_containers.remove(pos);
                     }
                 }
-                Ok(vec![self.apply_step_checked(
-                    Edit::SetContainer { container: updated },
-                    None,
-                )?])
+                steps.push(
+                    self.apply_step_checked(Edit::SetContainer { container: updated }, None)?,
+                );
+                Ok(())
             }
             Command::MoveContainer { id, track, start } => {
                 if !self.index.contains_key(&track) {
@@ -1704,7 +1689,6 @@ impl Project {
                     }
                 }
 
-                let mut steps = Vec::new();
                 for c in desc_containers {
                     let new_start = Tick(c.start.0 + delta);
                     let updated = ContainerClip {
@@ -1749,7 +1733,7 @@ impl Project {
                         });
                     }
                 }
-                Ok(steps)
+                Ok(())
             }
             Command::ResizeContainer { id, length } => {
                 let mut updated = self
@@ -1789,10 +1773,10 @@ impl Project {
                     }
                 }
                 updated.length = length;
-                Ok(vec![self.apply_step_checked(
-                    Edit::SetContainer { container: updated },
-                    None,
-                )?])
+                steps.push(
+                    self.apply_step_checked(Edit::SetContainer { container: updated }, None)?,
+                );
+                Ok(())
             }
             Command::UnpackContainer { id } => {
                 let target = self
@@ -1800,7 +1784,6 @@ impl Project {
                     .get(&id)
                     .cloned()
                     .ok_or(Error::MissingContainer(id))?;
-                let mut steps = Vec::new();
                 if let Some(parent_id) = self.container_of_container(id) {
                     let mut parent = self.containers[&parent_id].clone();
                     if let Some(pos) = parent.sub_containers.iter().position(|&x| x == id) {
@@ -1817,22 +1800,26 @@ impl Project {
                     );
                 }
                 steps.push(self.apply_step_checked(Edit::RemoveContainer { id }, None)?);
-                Ok(steps)
+                if let Some(pool) = target.link {
+                    let still_linked = self.clip_links.values().any(|&p| p == pool)
+                        || self.containers.values().any(|c| c.link == Some(pool));
+                    if !still_linked && self.clip_pools.contains_key(&pool) {
+                        steps.push(
+                            self.apply_step_checked(Edit::RemoveClipPool { id: pool }, None)?,
+                        );
+                    }
+                }
+                Ok(())
             }
             _ => unreachable!("only container commands handled here"),
         }
     }
 
     pub(crate) fn apply_take_lane_command(&mut self, command: Command) -> Result<Vec<Step>> {
-        let next_id = self.next_id;
-        let res = self.take_lane_command_inner(command);
-        if res.is_err() {
-            self.next_id = next_id;
-        }
-        res
+        self.run_atomic_steps(|this, steps| this.take_lane_command_inner(command, steps))
     }
 
-    fn take_lane_command_inner(&mut self, command: Command) -> Result<Vec<Step>> {
+    fn take_lane_command_inner(&mut self, command: Command, steps: &mut Vec<Step>) -> Result<()> {
         match command {
             Command::AddTakeLane { track, name } => {
                 if !self.index.contains_key(&track) {
@@ -1849,10 +1836,8 @@ impl Project {
                     name,
                     active_ranges: Vec::new(),
                 };
-                Ok(vec![self.apply_step_checked(
-                    Edit::RestoreTakeLane { lane },
-                    Some(track),
-                )?])
+                steps.push(self.apply_step_checked(Edit::RestoreTakeLane { lane }, Some(track))?);
+                Ok(())
             }
             Command::SetCompRegion {
                 take_lane,
@@ -1863,25 +1848,27 @@ impl Project {
                     .get(&take_lane)
                     .ok_or(Error::MissingTakeLane(take_lane))?;
                 validate_comp_ranges(self, lane.track, &active_ranges)?;
-                Ok(vec![step(
-                    Edit::SetCompRegion {
-                        id: take_lane,
-                        active_ranges: active_ranges.clone(),
-                    },
-                    Edit::SetCompRegion {
-                        id: take_lane,
-                        active_ranges: self.take_lanes[&take_lane].active_ranges.clone(),
-                    },
-                )
-                .apply_and_return(self)?])
+                steps.push(
+                    step(
+                        Edit::SetCompRegion {
+                            id: take_lane,
+                            active_ranges: active_ranges.clone(),
+                        },
+                        Edit::SetCompRegion {
+                            id: take_lane,
+                            active_ranges: self.take_lanes[&take_lane].active_ranges.clone(),
+                        },
+                    )
+                    .apply_and_return(self)?,
+                );
+                Ok(())
             }
             Command::RemoveTakeLane { id } => {
                 if !self.take_lanes.contains_key(&id) {
                     return Err(Error::MissingTakeLane(id));
                 }
-                Ok(vec![
-                    self.apply_step_checked(Edit::RemoveTakeLane { id }, None)?
-                ])
+                steps.push(self.apply_step_checked(Edit::RemoveTakeLane { id }, None)?);
+                Ok(())
             }
             _ => unreachable!("only take lane commands handled here"),
         }

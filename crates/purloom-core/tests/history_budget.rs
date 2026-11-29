@@ -130,15 +130,29 @@ fn filter_with_many_params(track: u64) -> Command {
 }
 
 #[test]
-fn new_has_no_byte_budget_even_beyond_the_default_one() {
-    let (mut project, mut history) = (Project::new(), History::new());
+fn new_and_default_enforce_the_default_byte_budget_while_explicit_budget_can_be_unbounded() {
+    for mut history in [History::new(), History::default()] {
+        let mut project = Project::new();
+        for id in [1, 242] {
+            project.apply(track("T")).unwrap();
+            let add = filter_with_many_params(id);
+            (0..240).for_each(|_| drop(project.apply(add.clone()).unwrap()));
+            let remove = Command::RemoveTrack { id: TrackId(id) };
+            history.do_(&mut project, remove).unwrap();
+        }
+        assert!(history.approx_bytes() <= DEFAULT_HISTORY_BYTES);
+        assert_eq!(history.undo_len(), 1);
+    }
+
+    let (mut project, mut unbounded) =
+        (Project::new(), History::with_byte_budget(1_000, usize::MAX));
     for id in [1, 242] {
         project.apply(track("T")).unwrap();
         let add = filter_with_many_params(id);
         (0..240).for_each(|_| drop(project.apply(add.clone()).unwrap()));
         let remove = Command::RemoveTrack { id: TrackId(id) };
-        history.do_(&mut project, remove).unwrap();
+        unbounded.do_(&mut project, remove).unwrap();
     }
-    assert!(history.approx_bytes() > DEFAULT_HISTORY_BYTES);
-    assert_eq!(history.undo_len(), 2);
+    assert!(unbounded.approx_bytes() > DEFAULT_HISTORY_BYTES);
+    assert_eq!(unbounded.undo_len(), 2);
 }
