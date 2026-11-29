@@ -1,3 +1,4 @@
+pub mod auto_record;
 mod automation;
 mod capabilities;
 mod catalog;
@@ -12,6 +13,7 @@ mod imports;
 pub mod interchange;
 mod lifecycle;
 pub mod loom_stage;
+pub mod midi_ops;
 mod peaks;
 mod playback;
 mod preview;
@@ -42,6 +44,10 @@ use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
 pub use crate::lifecycle::DeviceAssetImport;
+pub use auto_record::{
+    rdp_thin, AutoRecordConfig, AutoRecordSession, AutoWriteMode, DEFAULT_RDP_EPSILON,
+    DEFAULT_TOUCH_RETURN_TICKS,
+};
 pub use automation::AutomationTarget;
 pub use catalog::{BrowserEntry, BrowserId};
 pub use clips::{
@@ -70,6 +76,7 @@ pub use loom_stage::{
     PoolStageDiff, PoolStageSession, ProposalCommitReport, ProposalDiffSummary,
     ProposalStageSession,
 };
+pub use midi_ops::{transient_markers_to_notes, ArpPattern, ScaleKind, TransientSliceSpec};
 pub use playback::{
     ArbitrationOwner, ArbitrationPending, LauncherArbitrationReport, PlaybackFactory, Polled,
     TrackArbitrationSnapshot,
