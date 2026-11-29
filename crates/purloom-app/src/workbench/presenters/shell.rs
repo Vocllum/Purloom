@@ -1,10 +1,14 @@
 use std::path::Path;
 
 use purloom_core::{ClipId, Tick, TrackId};
-use purloom_gfx::{Command as GfxCommand, Rect};
+use purloom_gfx::{Color, Command as GfxCommand, Rect};
+use purloom_ui::backdrop::draw_shell_backdrop;
+use purloom_ui::icons::draw_icon;
 use purloom_ui::layout::{inset, split_left, split_right, split_top};
+use purloom_ui::paint::{frosted_surface, tactile_pill};
 use purloom_ui::theme::{
-    RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_18,
+    ControlCraft, Theme, ISLAND_RADIUS, RADIUS_CONTROL, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3,
+    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TEXT_18,
 };
 use purloom_ui::views::{
     ArrangementAction, ArrangementOutput, ArrangementState, ArrangementView, AudioClipAction,
@@ -220,18 +224,80 @@ pub(super) struct WorkbenchPaneHost<'a> {
     pub(super) actions: FrameActions,
 }
 
+fn presenter_pill_ink(theme: &Theme, active: bool) -> Color {
+    let p = &theme.palette;
+    if active {
+        match theme.craft {
+            ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => p.text_on_primary,
+            ControlCraft::SeaGlass => p.accent_primary,
+            ControlCraft::MoonlitGlass | ControlCraft::AnodizedAluminum => p.text_primary,
+        }
+    } else {
+        p.text_secondary
+    }
+}
+
+fn draw_chrome_pill(
+    ui: &mut Ui,
+    id: WidgetId,
+    rect: Rect,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+) -> purloom_ui::Interaction {
+    let hit = ui.interact(id, rect);
+    let hover = if hit.hovered || hit.active { 1.0 } else { 0.0 };
+    let theme = ui.theme().clone();
+    let p = theme.palette;
+    let face = inset(rect, 0.0, 1.0);
+    if active {
+        tactile_pill(ui.scene(), face, 7.0, true, hover, &theme);
+    } else if hover > 0.0 {
+        ui.scene().push(GfxCommand::Rect {
+            rect: face,
+            radius: theme.radius(7.0),
+            color: if hit.active {
+                p.surface_active
+            } else {
+                p.surface_hover
+            },
+        });
+    }
+    let ink = presenter_pill_ink(&theme, active);
+    if let Some(icon) = icon {
+        let inner = inset(face, 6.0, 0.0);
+        let side = 11.0_f32.min(inner.height - 4.0);
+        let box_r = Rect::new(inner.x, (inner.center().y - side * 0.5).round(), side, side);
+        draw_icon(ui.scene(), icon, box_r, ink);
+        let (_, text_r) = split_left(inner, side + 4.0);
+        ui.label(text_r, label, TEXT_11.medium(), ink, Align::Start);
+    } else {
+        ui.label(
+            inset(face, 5.0, 0.0),
+            label,
+            TEXT_11.medium(),
+            ink,
+            Align::Center,
+        );
+    }
+    hit
+}
+
 impl WorkbenchPaneHost<'_> {
     fn draw_page_switcher(&mut self, ui: &mut Ui, rect: Rect, active_crumb: &PageCrumb) {
-        let p = ui.theme().palette;
+        let theme = ui.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let sep_pad = SPACE_2.min(rect.width * 0.1);
         ui.scene().push(GfxCommand::Rect {
-            rect,
+            rect: Rect::new(
+                rect.x + sep_pad,
+                rect.bottom() - 1.0,
+                (rect.width - sep_pad * 2.0).max(0.0),
+                1.0,
+            ),
             radius: 0.0,
-            color: p.surface_panel,
-        });
-        ui.scene().push(GfxCommand::Rect {
-            rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
-            radius: 0.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(if dark { 0.40 } else { 0.55 }),
         });
         let inner = inset(rect, SPACE_2, 2.0);
         let mut cursor = inner;
@@ -261,23 +327,28 @@ impl WorkbenchPaneHost<'_> {
                 "Full-Page Scene = Column Clip Launcher",
             ),
         ];
+        // Subtle segmented group backdrop for Arrange / Mixer / Launcher.
+        let group_w = (72.0 + 62.0 + 80.0 + SPACE_1 * 2.0 + 4.0).min(cursor.width);
+        if group_w >= 80.0 {
+            ui.scene().push(GfxCommand::Rect {
+                rect: Rect::new(cursor.x - 2.0, cursor.y, group_w, cursor.height),
+                radius: theme.radius(8.0),
+                color: p.shell_inset.with_alpha(if dark { 0.72 } else { 0.65 }),
+            });
+        }
         for (idx, label, width_wanted, active, tip) in pages {
             let w = width_wanted.min(cursor.width);
             if w < 24.0 {
                 break;
             }
             let (slot, rest) = split_left(cursor, w);
-            let kind = if active {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Plain
-            };
-            let reply = ui.action_button(
+            let reply = draw_chrome_pill(
+                ui,
                 SWITCHER_ROOT.child(10 + idx as u64),
                 slot,
+                None,
                 label,
-                kind,
-                true,
+                active,
             );
             if reply.hovered {
                 ui.hint(tip);
@@ -293,16 +364,20 @@ impl WorkbenchPaneHost<'_> {
         if matches!(
             active_crumb,
             PageCrumb::Arrangement | PageCrumb::ContainerClip(_)
-        ) && cursor.width >= 92.0
+        ) && cursor.width >= 96.0
         {
+            let (_, after_sep) = split_left(cursor, SPACE_1);
+            cursor = after_sep;
             let dock_on = self.arrangement_state.launcher().mode != LauncherDockMode::Hidden;
-            let (slot, rest) = split_left(cursor, 88.0);
-            let kind = if dock_on {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Plain
-            };
-            let reply = ui.action_button(SWITCHER_ROOT.child(30), slot, "Clips Dock", kind, true);
+            let (slot, rest) = split_left(cursor, 92.0);
+            let reply = draw_chrome_pill(
+                ui,
+                SWITCHER_ROOT.child(30),
+                slot,
+                Some(Icon::Grid),
+                "Clips Dock",
+                dock_on,
+            );
             if reply.hovered {
                 ui.hint("Toggle Docked Scene = Column Clip Launcher beside Arranger");
             }
@@ -315,14 +390,15 @@ impl WorkbenchPaneHost<'_> {
 
         // Right-aligned Detail tabs + Preferences button
         let mut right = cursor;
-        if right.width >= 60.0 {
-            let (slot, rest) = split_right(right, 56.0);
-            let reply = ui.action_button(
+        if right.width >= 68.0 {
+            let (slot, rest) = split_right(right, 64.0);
+            let reply = draw_chrome_pill(
+                ui,
                 SWITCHER_ROOT.child(40),
                 slot,
+                Some(Icon::Settings),
                 "Prefs",
-                ButtonKind::Plain,
-                true,
+                false,
             );
             if reply.hovered {
                 ui.hint("Open Preferences & Themes");
@@ -335,42 +411,41 @@ impl WorkbenchPaneHost<'_> {
         let details = [
             (
                 2usize,
+                Icon::Automation,
                 "Auto",
-                56.0_f32,
+                64.0_f32,
                 self.active_tab == Some(Tab::Automation),
                 "Toggle Stacked Curved Automation Editor",
             ),
             (
                 1usize,
+                Icon::Sliders,
                 "Devices",
-                76.0_f32,
+                80.0_f32,
                 self.active_tab == Some(Tab::Devices),
                 "Toggle Device Rack / Modular Graph / Surface Designer",
             ),
             (
                 0usize,
+                Icon::Piano,
                 "Clip",
-                54.0_f32,
+                60.0_f32,
                 self.active_tab == Some(Tab::Clip),
                 "Toggle Piano Roll / Audio Clip Editor",
             ),
         ];
-        for (idx, label, w, active, tip) in details {
+        for (idx, icon, label, w, active, tip) in details {
             if right.width < w {
                 break;
             }
             let (slot, rest) = split_right(right, w);
-            let kind = if active {
-                ButtonKind::Selected
-            } else {
-                ButtonKind::Plain
-            };
-            let reply = ui.action_button(
+            let reply = draw_chrome_pill(
+                ui,
                 SWITCHER_ROOT.child(50 + idx as u64),
                 slot,
+                Some(icon),
                 label,
-                kind,
-                true,
+                active,
             );
             if reply.hovered {
                 ui.hint(tip);
@@ -385,32 +460,28 @@ impl WorkbenchPaneHost<'_> {
     }
 
     fn draw_start_screen(&mut self, ui: &mut Ui, rect: Rect) {
-        let p = ui.theme().palette;
-        ui.scene().push(GfxCommand::Rect {
-            rect,
-            radius: 0.0,
-            color: p.surface_canvas,
-        });
-        let card_w = 420.0_f32.min((rect.width - 32.0).max(160.0));
-        let card_h = 180.0_f32.min((rect.height - 32.0).max(120.0));
+        let theme = ui.theme().clone();
+        let p = theme.palette;
+        let time_sec = ui.frame_time();
+        let reduced_motion = ui.reduced_motion();
+        let reduced_transparency = ui.reduced_transparency();
+        draw_shell_backdrop(ui.scene(), rect, &theme, time_sec, reduced_motion, false);
+        let card_w = 440.0_f32.min((rect.width - 32.0).max(160.0));
+        let card_h = 196.0_f32.min((rect.height - 32.0).max(120.0));
         let card = Rect::new(
             (rect.center().x - card_w * 0.5).round(),
             (rect.center().y - card_h * 0.5).round(),
             card_w,
             card_h,
         );
-        ui.scene().push(GfxCommand::Rect {
-            rect: card,
-            radius: RADIUS_PANEL,
-            color: p.surface_panel,
-        });
-        ui.scene().push(GfxCommand::Outline {
-            rect: card,
-            radius: RADIUS_PANEL,
-            width: 1.0,
-            color: p.border_subtle,
-        });
-        let inner = inset(card, SPACE_3, SPACE_3);
+        frosted_surface(
+            ui.scene(),
+            card,
+            ISLAND_RADIUS,
+            &theme,
+            reduced_transparency,
+        );
+        let inner = inset(card, SPACE_3 + 4.0, SPACE_3 + 4.0);
         let (title_r, rest) = split_top(inner, 32.0);
         ui.label(
             title_r,
@@ -431,11 +502,11 @@ impl WorkbenchPaneHost<'_> {
         let (sub_r, rest) = split_top(rest, 28.0);
         ui.label(sub_r, &subtitle, TEXT_12, p.text_secondary, Align::Center);
         let btn_y = (rest.center().y - 16.0).round();
-        let btn_w = 136.0;
+        let btn_w = 144.0;
         let total_w = btn_w * 2.0 + SPACE_2;
         let x0 = (rest.center().x - total_w * 0.5).round();
-        let new_r = Rect::new(x0, btn_y, btn_w, 32.0);
-        let open_r = Rect::new(x0 + btn_w + SPACE_2, btn_y, btn_w, 32.0);
+        let new_r = Rect::new(x0, btn_y, btn_w, 34.0);
+        let open_r = Rect::new(x0 + btn_w + SPACE_2, btn_y, btn_w, 34.0);
         if ui
             .action_button(
                 START_ROOT.child(1),
@@ -528,29 +599,33 @@ impl WorkbenchPaneHost<'_> {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let p = ui.theme().palette;
+        let theme = ui.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let show_bar = self.full || self.active_tab == Some(Tab::Devices);
         let body = if show_bar {
             let (bar, body) = split_top(rect, DETAIL_BAR_HEIGHT);
+            let sep_pad = SPACE_2.min(bar.width * 0.1);
             ui.scene().push(GfxCommand::Rect {
-                rect: bar,
+                rect: Rect::new(
+                    bar.x + sep_pad,
+                    bar.bottom() - 1.0,
+                    (bar.width - sep_pad * 2.0).max(0.0),
+                    1.0,
+                ),
                 radius: 0.0,
-                color: p.surface_panel,
-            });
-            ui.scene().push(GfxCommand::Rect {
-                rect: Rect::new(bar.x, bar.bottom() - 1.0, bar.width, 1.0),
-                radius: 0.0,
-                color: p.border_subtle,
+                color: p.border_subtle.with_alpha(if dark { 0.42 } else { 0.55 }),
             });
             let inner = inset(bar, SPACE_2, 2.0);
             let left_bar = if self.full {
                 let (expand_slot, rest) = split_right(inner, 64.0);
-                let expand_reply = ui.action_button(
+                let expand_reply = draw_chrome_pill(
+                    ui,
                     DETAIL_BAR_ROOT.child(1),
                     expand_slot,
+                    Some(Icon::Collapse),
                     "Dock",
-                    ButtonKind::Plain,
-                    true,
+                    false,
                 );
                 if expand_reply.hovered {
                     ui.hint("Dock detail editor");
@@ -566,31 +641,38 @@ impl WorkbenchPaneHost<'_> {
             if self.active_tab == Some(Tab::Devices) {
                 let mut cursor = left_bar;
                 let modes = [
-                    (DeviceMode::Panel, "Rack", "Horizontal Device Rack"),
-                    (DeviceMode::Graph, "Graph", "Modular Signal Graph Editor"),
+                    (
+                        DeviceMode::Panel,
+                        Icon::Sliders,
+                        "Rack",
+                        "Horizontal Device Rack",
+                    ),
+                    (
+                        DeviceMode::Graph,
+                        Icon::GraphNodes,
+                        "Graph",
+                        "Modular Signal Graph Editor",
+                    ),
                     (
                         DeviceMode::Layout,
+                        Icon::Grid,
                         "Surface",
                         "Declarative Surface Designer",
                     ),
                 ];
-                for (idx, (mode, label, tip)) in modes.into_iter().enumerate() {
-                    let w = 68.0_f32.min(cursor.width);
+                for (idx, (mode, icon, label, tip)) in modes.into_iter().enumerate() {
+                    let w = 72.0_f32.min(cursor.width);
                     if w < 24.0 {
                         break;
                     }
                     let (slot, rest) = split_left(cursor, w);
-                    let kind = if self.device_mode == mode {
-                        ButtonKind::Selected
-                    } else {
-                        ButtonKind::Plain
-                    };
-                    let reply = ui.action_button(
+                    let reply = draw_chrome_pill(
+                        ui,
                         DETAIL_BAR_ROOT.child(10 + idx as u64),
                         slot,
+                        Some(icon),
                         label,
-                        kind,
-                        true,
+                        self.device_mode == mode,
                     );
                     if reply.hovered {
                         ui.hint(tip);
@@ -702,9 +784,25 @@ impl WorkbenchPaneHost<'_> {
         }
     }
     fn draw_inspector_pane(&mut self, ui: &mut Ui, rect: Rect) {
-        let p = ui.theme().palette;
+        let theme = ui.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let inner = inset(rect, SPACE_2, SPACE_2);
-        let (title_r, rest) = split_top(inner, 22.0);
+        let (header_card, mut rest) = split_top(inner, 40.0);
+        let card_r = theme.radius(RADIUS_PANEL);
+        ui.scene().push(GfxCommand::Rect {
+            rect: header_card,
+            radius: card_r,
+            color: p.surface_canvas,
+        });
+        ui.scene().push(GfxCommand::Outline {
+            rect: header_card,
+            radius: card_r,
+            width: 1.0,
+            color: p.border_subtle.with_alpha(if dark { 0.48 } else { 0.65 }),
+        });
+        let card_inner = inset(header_card, SPACE_2, 2.0);
+        let (title_r, sub_r) = split_top(card_inner, 20.0);
         ui.label(
             title_r,
             &self.inspector.heading,
@@ -712,24 +810,37 @@ impl WorkbenchPaneHost<'_> {
             p.text_primary,
             Align::Start,
         );
-        let (sub_r, mut rest) = split_top(rest, 18.0);
         ui.label(
             sub_r,
             &self.inspector.subtitle,
             TEXT_11,
-            p.text_secondary,
+            p.text_muted,
             Align::Start,
         );
         let (_, next) = split_top(rest, SPACE_2);
         rest = next;
-        for (key, val) in &self.inspector.lines {
+        for (idx, (key, val)) in self.inspector.lines.iter().enumerate() {
             if rest.height < 20.0 {
                 break;
             }
             let (row, rem) = split_top(rest, 20.0);
-            let (k_r, v_r) = split_left(row, (row.width * 0.48).floor());
+            if idx % 2 == 0 {
+                ui.scene().push(GfxCommand::Rect {
+                    rect: row,
+                    radius: theme.radius(RADIUS_CONTROL),
+                    color: p.surface_canvas.with_alpha(if dark { 0.55 } else { 0.65 }),
+                });
+            }
+            let row_inner = inset(row, SPACE_1 + 2.0, 0.0);
+            let (k_r, v_r) = split_left(row_inner, (row_inner.width * 0.48).floor());
             ui.label(k_r, key, TEXT_11, p.text_muted, Align::Start);
-            ui.label(v_r, val, TEXT_11.mono(), p.text_primary, Align::End);
+            ui.label(
+                v_r,
+                val,
+                TEXT_11.mono().tabular(),
+                p.text_primary,
+                Align::End,
+            );
             rest = rem;
         }
         if let Some((row, _track_id, mute, solo, arm)) = self.inspector.track {
@@ -738,50 +849,70 @@ impl WorkbenchPaneHost<'_> {
                 let (btn_row, after_btns) = split_top(rem, 24.0);
                 let w = ((btn_row.width - SPACE_1 * 2.0) / 3.0).floor().max(24.0);
                 let mut cur = btn_row;
-                for (i, (label, on, act)) in [
-                    ("M", mute, ArrangementAction::ToggleMute { track: row }),
+                let specs = [
                     (
+                        0u64,
+                        "M",
+                        mute,
+                        p.accent_playhead,
+                        ShellAction::Arrangement(ArrangementAction::ToggleMute { track: row }),
+                    ),
+                    (
+                        1u64,
                         "S",
                         solo,
-                        ArrangementAction::ToggleSolo {
+                        p.accent_selection,
+                        ShellAction::Arrangement(ArrangementAction::ToggleSolo {
                             track: row,
                             modifiers: Modifiers::default(),
-                        },
+                        }),
                     ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                    (
+                        2u64,
+                        "Arm",
+                        arm,
+                        p.accent_record,
+                        ShellAction::Mixer(purloom_ui::views::MixerAction::Arm(row)),
+                    ),
+                ];
+                for (i, label, on, accent, act) in specs {
                     let (slot, next_r) = split_left(cur, w);
-                    let kind = if on {
-                        ButtonKind::Selected
+                    let id = INSPECTOR_ROOT.child(10 + i);
+                    let hit = ui.interact(id, slot);
+                    let r = theme.radius(RADIUS_CONTROL);
+                    if on {
+                        ui.scene().push(GfxCommand::Rect {
+                            rect: slot,
+                            radius: r,
+                            color: accent.with_alpha(if dark { 0.28 } else { 0.18 }),
+                        });
+                        ui.scene().push(GfxCommand::Outline {
+                            rect: slot,
+                            radius: r,
+                            width: 1.0,
+                            color: accent.with_alpha(0.75),
+                        });
                     } else {
-                        ButtonKind::Plain
+                        tactile_pill(
+                            ui.scene(),
+                            slot,
+                            RADIUS_CONTROL,
+                            false,
+                            if hit.hovered { 1.0 } else { 0.0 },
+                            &theme,
+                        );
+                    }
+                    let ink = if on {
+                        accent.mix(p.text_primary, if dark { 0.40 } else { 0.30 })
+                    } else {
+                        p.text_secondary
                     };
-                    if ui
-                        .action_button(INSPECTOR_ROOT.child(10 + i as u64), slot, label, kind, true)
-                        .clicked
-                    {
-                        self.actions
-                            .shell_actions
-                            .push(ShellAction::Arrangement(act));
+                    ui.label(slot, label, TEXT_11.medium(), ink, Align::Center);
+                    if hit.clicked {
+                        self.actions.shell_actions.push(act);
                     }
                     let (_, after) = split_left(next_r, SPACE_1);
                     cur = after;
-                }
-                let (arm_slot, _) = split_left(cur, w);
-                let arm_kind = if arm {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Plain
-                };
-                if ui
-                    .action_button(INSPECTOR_ROOT.child(12), arm_slot, "Arm", arm_kind, true)
-                    .clicked
-                {
-                    self.actions
-                        .shell_actions
-                        .push(ShellAction::Mixer(purloom_ui::views::MixerAction::Arm(row)));
                 }
                 rest = after_btns;
             } else {
@@ -794,13 +925,7 @@ impl WorkbenchPaneHost<'_> {
             if let Some(input) = &inspector_data.input {
                 if rest.height >= 80.0 {
                     let (hdr_r, rem) = split_top(rest, 18.0);
-                    ui.label(
-                        hdr_r,
-                        "Input",
-                        TEXT_11.medium(),
-                        p.text_secondary,
-                        Align::Start,
-                    );
+                    ui.label(hdr_r, "INPUT", TEXT_10.medium(), p.text_muted, Align::Start);
                     let (dev_r, rem) = split_top(rem, 26.0);
                     let (refresh_r, dev_slot) = split_right(dev_r, 58.0);
                     let (_, dev_drop_r) = split_right(dev_slot, SPACE_1);

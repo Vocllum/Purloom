@@ -1,4 +1,4 @@
-use purloom_gfx::{Color, Command, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::dock_tree::{
     DockLayout, DockNodeId, DockOp, DockTree, DropTarget, PaneId, PaneKind, SolvedLeaf,
@@ -11,10 +11,14 @@ use super::strip::{PinAction, StripState, StripView};
 use super::toolbar_fit::{footer_fit_ids, footer_toolbar_fit, ViewportBreakpoint};
 use super::transport::{TransportAction, TransportState, TransportView};
 use super::ShellLayout;
+use crate::backdrop::draw_shell_backdrop;
+use crate::icons::draw_icon;
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
+use crate::paint::{floating_island, tactile_pill};
 use crate::theme::{
-    CONTROL_COMPACT, MENU_STRIP_HEIGHT, PAGES_HEIGHT, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3,
-    STATUS_HEIGHT, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TRANSPORT_HEIGHT,
+    ControlCraft, Theme, CONTROL_COMPACT, HOVER_SECONDS, ISLAND_GAP, ISLAND_RADIUS,
+    MENU_STRIP_HEIGHT, PAGES_HEIGHT, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3,
+    STATUS_HEIGHT, TEXT_10, TEXT_11, TEXT_12, TRANSPORT_HEIGHT,
 };
 use crate::{Align, Axis, CursorIcon, Icon, Ui, WidgetId};
 
@@ -28,9 +32,34 @@ const PEEKS_ID: WidgetId = SHELL.child(5);
 const PANE_HEADER_HEIGHT: f32 = 28.0;
 const TAB_MIN_WIDTH: f32 = 72.0;
 const TAB_MAX_WIDTH: f32 = 144.0;
-const FOOTER_TOGGLE_H: f32 = 18.0;
+const FOOTER_TOGGLE_H: f32 = 19.0;
 const FOOTER_TOGGLE_MIN_W: f32 = 24.0;
 const FOOTER_TOGGLE_PAD_X: f32 = 12.0;
+const FOOTER_ICON_SIDE: f32 = 12.0;
+const FOOTER_ICON_GAP: f32 = 4.0;
+const HOVER_CHANNEL: u8 = 0;
+
+fn island_rect(rect: Rect) -> Rect {
+    let half_gap = ISLAND_GAP * 0.5;
+    if rect.width > ISLAND_GAP + 8.0 && rect.height > ISLAND_GAP + 8.0 {
+        inset(rect, half_gap, half_gap)
+    } else {
+        rect
+    }
+}
+
+fn tactile_pill_ink(theme: &Theme, active: bool) -> Color {
+    let p = &theme.palette;
+    if active {
+        match theme.craft {
+            ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => p.text_on_primary,
+            ControlCraft::SeaGlass => p.accent_primary,
+            ControlCraft::MoonlitGlass | ControlCraft::AnodizedAluminum => p.text_primary,
+        }
+    } else {
+        p.text_secondary
+    }
+}
 
 /// Stable multi-window identifier (`R2-F02` / `WindowShell` isolation).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -382,16 +411,24 @@ impl Ui {
         let theme = self.theme().clone();
         let footer = theme.components;
         let palette = theme.palette;
+        let dark = theme.is_dark();
+        let footer_fill = if dark {
+            footer.footer_bg.with_alpha(0.86)
+        } else {
+            footer.footer_bg.with_alpha(0.94)
+        };
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
             radius: 0.0,
-            color: footer.footer_bg,
+            color: footer_fill,
         });
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, rect.width, 1.0),
             radius: 0.0,
-            color: footer.footer_divider,
+            color: footer
+                .footer_divider
+                .with_alpha(if dark { 0.48 } else { 0.65 }),
         });
 
         self.push_clip(rect);
@@ -418,7 +455,13 @@ impl Ui {
                 footer.footer_text,
                 Align::Start,
             );
-            free = advance_left_with_divider(self, rest, footer.footer_divider);
+            free = advance_left_with_divider(
+                self,
+                rest,
+                footer
+                    .footer_divider
+                    .with_alpha(if dark { 0.45 } else { 0.65 }),
+            );
         }
 
         if fit.is_visible(footer_fit_ids::PANEL_TOGGLES) && free.width >= FOOTER_TOGGLE_MIN_W {
@@ -426,6 +469,7 @@ impl Ui {
             let full_specs = [
                 (
                     1u64,
+                    Icon::PanelLeft,
                     "Inspector",
                     "L",
                     view.panels.left_open,
@@ -434,6 +478,7 @@ impl Ui {
                 ),
                 (
                     2u64,
+                    Icon::PanelBottom,
                     "Detail",
                     "B",
                     view.panels.bottom_open,
@@ -442,6 +487,7 @@ impl Ui {
                 ),
                 (
                     3u64,
+                    Icon::PanelRight,
                     "Library",
                     "R",
                     view.panels.right_open,
@@ -450,6 +496,7 @@ impl Ui {
                 ),
                 (
                     4u64,
+                    Icon::Sliders,
                     "Edit",
                     "Edit",
                     view.panels.edit_layout,
@@ -457,35 +504,47 @@ impl Ui {
                     FooterAction::ToggleEditLayout,
                 ),
             ];
-            let measure_pill = |ui: &mut Ui, text: &str| {
+            let measure_pill = |ui: &mut Ui, text: &str, with_icon: bool| {
+                let icon_w = if with_icon {
+                    FOOTER_ICON_SIDE + FOOTER_ICON_GAP
+                } else {
+                    0.0
+                };
                 (ui.text()
                     .layout(text, TEXT_11.medium(), None)
                     .width()
                     .ceil()
+                    + icon_w
                     + FOOTER_TOGGLE_PAD_X)
                     .max(FOOTER_TOGGLE_MIN_W)
             };
             let full_widths: [f32; 4] =
-                full_specs.map(|(_, long_lbl, _, _, _, _)| measure_pill(self, long_lbl));
+                full_specs.map(|(_, _, long_lbl, _, _, _, _)| measure_pill(self, long_lbl, true));
             let full_total: f32 =
                 full_widths.iter().sum::<f32>() + SPACE_1 * (full_widths.len() as f32 - 1.0);
-            // Use readable panel names when width permits (e.g. 1280+); fall back to measured short pills when tight.
-            let use_long = free.width >= full_total + 160.0;
-            for ((child_id, long_lbl, short_lbl, on, hint_text, act), full_w) in
+            // Use readable icon + panel names when width permits (e.g. 1280+); fall back cleanly when tight.
+            let use_long = free.width >= full_total + 120.0;
+            for ((child_id, icon, long_lbl, short_lbl, on, hint_text, act), full_w) in
                 full_specs.into_iter().zip(full_widths)
             {
                 let label = if use_long { long_lbl } else { short_lbl };
                 let width = if use_long {
                     full_w
                 } else {
-                    measure_pill(self, short_lbl)
+                    measure_pill(self, short_lbl, false)
                 };
                 if free.width < width {
                     break;
                 }
                 let (slot, rest) = split_left(free, width);
                 let btn = Rect::new(slot.x, toggle_y, width, FOOTER_TOGGLE_H);
-                let reply = self.draw_footer_toggle_pill(FOOTER_ID.child(child_id), btn, label, on);
+                let reply = self.draw_footer_toggle_pill(
+                    FOOTER_ID.child(child_id),
+                    btn,
+                    use_long.then_some(icon),
+                    label,
+                    on,
+                );
                 if reply.hovered {
                     self.hint(hint_text);
                 }
@@ -495,7 +554,13 @@ impl Ui {
                 let (_, after_gap) = split_left(rest, SPACE_1);
                 free = after_gap;
             }
-            free = advance_left_with_divider(self, free, footer.footer_divider);
+            free = advance_left_with_divider(
+                self,
+                free,
+                footer
+                    .footer_divider
+                    .with_alpha(if dark { 0.45 } else { 0.65 }),
+            );
         }
 
         if fit.is_visible(footer_fit_ids::ENGINE_INFO) {
@@ -504,14 +569,63 @@ impl Ui {
                 let (slot, rest) = split_right(free, w);
                 let text = format_engine_info(engine);
                 let ink = engine_info_ink(engine, &palette);
-                let hit = self.interact(FOOTER_ID.child(20), slot);
+                let badge_rect = Rect::new(
+                    slot.x,
+                    (slot.y + (slot.height - FOOTER_TOGGLE_H) * 0.5).round(),
+                    slot.width,
+                    FOOTER_TOGGLE_H,
+                );
+                let hit = self.interact(FOOTER_ID.child(20), badge_rect);
                 if hit.hovered {
                     self.hint("Audio engine status");
                 }
                 if hit.clicked {
                     actions.push(FooterAction::EngineInfo);
                 }
-                self.label(slot, &text, TEXT_11.mono().tabular(), ink, Align::End);
+                let pill_bg = if hit.hovered {
+                    palette.surface_hover
+                } else {
+                    palette
+                        .shell_inset
+                        .with_alpha(if dark { 0.72 } else { 0.65 })
+                };
+                self.scene().push(Command::Rect {
+                    rect: badge_rect,
+                    radius: RADIUS_PILL,
+                    color: pill_bg,
+                });
+                self.scene().push(Command::Outline {
+                    rect: badge_rect,
+                    radius: RADIUS_PILL,
+                    width: 1.0,
+                    color: footer
+                        .footer_divider
+                        .with_alpha(if dark { 0.50 } else { 0.65 }),
+                });
+                let dot_color = match engine.tone {
+                    Tone::Info
+                        if engine.buffer_size != "Idle" && engine.sample_rate != "Audio Off" =>
+                    {
+                        palette.accent_run
+                    }
+                    Tone::Info => palette.text_muted,
+                    Tone::Warning => palette.load_warn,
+                    Tone::Error => palette.load_crit,
+                };
+                if badge_rect.width >= 32.0 {
+                    self.scene().push(Command::Circle {
+                        center: Point::new(badge_rect.x + 8.0, badge_rect.center().y),
+                        radius: 2.8,
+                        color: dot_color,
+                    });
+                }
+                let text_rect = Rect::new(
+                    badge_rect.x + 14.0,
+                    badge_rect.y,
+                    (badge_rect.width - 20.0).max(0.0),
+                    badge_rect.height,
+                );
+                self.label(text_rect, &text, TEXT_11.mono().tabular(), ink, Align::End);
                 free = shrink_right(rest, SPACE_3);
             }
         }
@@ -600,6 +714,19 @@ impl Ui {
         host: &mut dyn PaneHost,
     ) -> ShellNavOutput {
         let area = tidy(area);
+        let theme = self.theme().clone();
+        let time_sec = self.frame_time();
+        let reduced_motion = self.reduced_motion();
+        let editing_focus = self.is_dragging() || self.wants_keyboard();
+        draw_shell_backdrop(
+            self.scene(),
+            area,
+            &theme,
+            time_sec,
+            reduced_motion,
+            editing_focus,
+        );
+
         let (strip, rest) = split_top(area, MENU_STRIP_HEIGHT);
         let (transport, rest) = split_top(
             rest,
@@ -643,8 +770,11 @@ impl Ui {
 
         let current_crumb = nav.pages.current().clone();
         if dock_layout.center.width > 0.0 && dock_layout.center.height > 0.0 {
-            self.push_clip(dock_layout.center);
-            host.draw_page(self, &current_crumb, dock_layout.center);
+            let center_island = island_rect(dock_layout.center);
+            let clip_radius = theme.radius(ISLAND_RADIUS);
+            floating_island(self.scene(), center_island, ISLAND_RADIUS, &theme);
+            self.push_rounded_clip(center_island, clip_radius);
+            host.draw_page(self, &current_crumb, center_island);
             self.pop_clip();
         }
 
@@ -747,31 +877,30 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let palette = self.theme().palette;
-        let scene = self.scene();
-        scene.push(Command::Rect {
-            rect,
-            radius: 0.0,
-            color: palette.surface_panel,
-        });
-        scene.push(Command::Outline {
-            rect,
-            radius: 0.0,
-            width: 1.0,
-            color: palette.border_subtle,
-        });
+        let island = island_rect(rect);
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let dark = theme.is_dark();
+        let clip_radius = theme.radius(ISLAND_RADIUS);
 
-        self.push_clip(rect);
-        let (header_rect, body_rect) = split_top(rect, PANE_HEADER_HEIGHT);
+        floating_island(self.scene(), island, ISLAND_RADIUS, &theme);
+        self.push_rounded_clip(island, clip_radius);
+
+        let top_pad = (island.y - rect.y).max(0.0);
+        let header_h = (PANE_HEADER_HEIGHT - top_pad).max(20.0);
+        let (header_rect, body_rect) = split_top(island, header_h);
+        let sep_pad = SPACE_2.min(header_rect.width * 0.2);
         self.scene().push(Command::Rect {
             rect: Rect::new(
-                header_rect.x,
+                header_rect.x + sep_pad,
                 header_rect.bottom() - 1.0,
-                header_rect.width,
+                (header_rect.width - sep_pad * 2.0).max(0.0),
                 1.0,
             ),
             radius: 0.0,
-            color: palette.border_subtle,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.45 } else { 0.55 }),
         });
 
         let active_header = host.header(leaf.active_pane);
@@ -786,7 +915,10 @@ impl Ui {
                 CONTROL_COMPACT,
                 CONTROL_COMPACT,
             );
-            let reply = self.icon_button(leaf_widget.child(1), close_rect, Icon::Close);
+            let reply = self.draw_quiet_header_icon(leaf_widget.child(1), close_rect, Icon::Close);
+            if reply.hovered {
+                self.hint("Close pane");
+            }
             if reply.clicked {
                 if let PaneKind::Peek(peek_id) = leaf.active_pane.kind {
                     nav_actions.push(NavAction::Peek(PeekCardAction::Close(peek_id)));
@@ -811,11 +943,11 @@ impl Ui {
                 CONTROL_COMPACT,
             );
             let icon = if expanded {
-                Icon::ArrowDown
+                Icon::Collapse
             } else {
-                Icon::ArrowUp
+                Icon::Expand
             };
-            let reply = self.icon_button(leaf_widget.child(2), expand_rect, icon);
+            let reply = self.draw_quiet_header_icon(leaf_widget.child(2), expand_rect, icon);
             if reply.hovered {
                 self.hint("Toggle full-page detail editor");
             }
@@ -836,9 +968,9 @@ impl Ui {
                 }
                 let tab_rect = Rect::new(
                     x,
-                    title_area.y + 3.0,
-                    w - 2.0,
-                    (title_area.height - 6.0).max(0.0),
+                    title_area.y + 4.0,
+                    (w - 4.0).max(4.0),
+                    (title_area.height - 8.0).max(0.0),
                 );
                 let is_active = idx == leaf.active;
                 let tab_id = leaf_widget.child(10 + idx as u64);
@@ -849,28 +981,27 @@ impl Ui {
                         index: idx,
                     }));
                 }
-                let fill = if is_active {
-                    palette.surface_active
-                } else if hit.hovered {
-                    palette.surface_hover
-                } else {
-                    palette.surface_panel
-                };
-                self.scene().push(Command::Rect {
-                    rect: tab_rect,
-                    radius: RADIUS_CONTROL,
-                    color: fill,
-                });
+                let hover = self.ease(
+                    tab_id,
+                    HOVER_CHANNEL,
+                    if hit.hovered { 1.0 } else { 0.0 },
+                    HOVER_SECONDS,
+                );
+                if is_active {
+                    tactile_pill(self.scene(), tab_rect, RADIUS_CONTROL, true, hover, &theme);
+                } else if hover > 0.01 {
+                    self.scene().push(Command::Rect {
+                        rect: tab_rect,
+                        radius: theme.radius(RADIUS_CONTROL),
+                        color: palette.surface_hover.with_alpha(hover * 0.85),
+                    });
+                }
                 let tab_title = host.header(pane).title.to_owned();
-                let ink = if is_active {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                };
+                let ink = tactile_pill_ink(&theme, is_active);
                 self.label(
-                    inset(tab_rect, SPACE_1, 0.0),
+                    inset(tab_rect, SPACE_2, 0.0),
                     &tab_title,
-                    TEXT_12.medium(),
+                    TEXT_11.medium(),
                     ink,
                     Align::Start,
                 );
@@ -881,16 +1012,16 @@ impl Ui {
             if let Some((swatch_color, swatch_label)) = active_header.swatch {
                 let bar = Rect::new(
                     cursor.x,
-                    cursor.y + 6.0,
-                    5.0,
-                    (cursor.height - 12.0).max(4.0),
+                    cursor.y + 7.0,
+                    4.0,
+                    (cursor.height - 14.0).max(4.0),
                 );
                 self.scene().push(Command::Rect {
                     rect: bar,
                     radius: 2.0,
                     color: swatch_color,
                 });
-                let (_, rest) = split_left(cursor, 5.0 + SPACE_1);
+                let (_, rest) = split_left(cursor, 4.0 + SPACE_1);
                 let label_w = self
                     .text()
                     .layout(swatch_label, TEXT_10, None)
@@ -907,11 +1038,42 @@ impl Ui {
                 );
                 cursor = rest;
             }
+            if let Some(badge) = active_header.badge {
+                let badge_w = (self
+                    .text()
+                    .layout(badge, TEXT_10.medium(), None)
+                    .width()
+                    .ceil()
+                    + 10.0)
+                    .min(cursor.width * 0.45);
+                if badge_w >= 20.0 {
+                    let (badge_slot, rest) = split_right(cursor, badge_w + SPACE_1);
+                    let badge_rect = Rect::new(
+                        badge_slot.x + SPACE_1,
+                        (badge_slot.y + (badge_slot.height - 16.0) * 0.5).round(),
+                        badge_w,
+                        16.0,
+                    );
+                    self.scene().push(Command::Rect {
+                        rect: badge_rect,
+                        radius: RADIUS_PILL,
+                        color: palette.shell_inset,
+                    });
+                    self.label(
+                        inset(badge_rect, 4.0, 0.0),
+                        badge,
+                        TEXT_10.medium(),
+                        palette.text_secondary,
+                        Align::Center,
+                    );
+                    cursor = rest;
+                }
+            }
             let title_text = active_header.title.to_owned();
             self.label(
                 cursor,
                 &title_text,
-                TEXT_13.medium(),
+                TEXT_12.medium(),
                 palette.text_primary,
                 Align::Start,
             );
@@ -940,57 +1102,99 @@ impl Ui {
         self.pop_clip();
     }
 
-    fn draw_footer_toggle_pill(
+    fn draw_quiet_header_icon(
         &mut self,
         id: WidgetId,
         rect: Rect,
-        label: &str,
-        on: bool,
+        icon: Icon,
     ) -> crate::Interaction {
         let hit = self.interact(id, rect);
-        let p = self.theme().palette;
-        let radius = self.theme().radius(self.theme().radii.control);
-        let (bg, border, ink) = if on {
-            let fill = if hit.hovered {
-                p.accent_selection.mix(p.highlight, 0.12)
-            } else {
-                p.accent_selection
-            };
-            (fill, fill, p.text_on_selection)
-        } else {
-            let fill = if hit.active {
-                p.surface_active
-            } else if hit.hovered {
-                p.surface_hover
-            } else {
-                p.surface_raised
-            };
-            (fill, p.border_subtle, p.text_secondary)
-        };
+        let hover = self.ease(
+            id,
+            HOVER_CHANNEL,
+            if hit.hovered || hit.active { 1.0 } else { 0.0 },
+            HOVER_SECONDS,
+        );
+        let theme = self.theme().clone();
+        let p = theme.palette;
         let shape = Rect::new(
             rect.x.round(),
             rect.y.round(),
             rect.width.round(),
             rect.height.round(),
         );
-        self.scene().push(Command::Rect {
-            rect: shape,
-            radius,
-            color: bg,
-        });
-        self.scene().push(Command::Outline {
-            rect: shape,
-            radius,
-            width: 1.0,
-            color: border,
-        });
-        self.label(
-            inset(shape, 3.0, 0.0),
-            label,
-            TEXT_11.medium(),
-            ink,
-            Align::Center,
+        if hover > 0.01 {
+            let fill = if hit.active {
+                p.surface_active
+            } else {
+                p.surface_hover.with_alpha(hover)
+            };
+            self.scene().push(Command::Rect {
+                rect: inset(shape, 1.0, 1.0),
+                radius: theme.radius(RADIUS_CONTROL),
+                color: fill,
+            });
+        }
+        let icon_side = 12.0_f32.min(shape.width - 4.0).min(shape.height - 4.0);
+        let icon_box = Rect::new(
+            (shape.center().x - icon_side * 0.5).round(),
+            (shape.center().y - icon_side * 0.5).round(),
+            icon_side,
+            icon_side,
         );
+        let ink = if hit.hovered || hit.active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        draw_icon(self.scene(), icon, icon_box, ink);
+        hit
+    }
+
+    fn draw_footer_toggle_pill(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        icon: Option<Icon>,
+        label: &str,
+        on: bool,
+    ) -> crate::Interaction {
+        let hit = self.interact(id, rect);
+        let hover = self.ease(
+            id,
+            HOVER_CHANNEL,
+            if hit.hovered { 1.0 } else { 0.0 },
+            HOVER_SECONDS,
+        );
+        let theme = self.theme().clone();
+        let shape = Rect::new(
+            rect.x.round(),
+            rect.y.round(),
+            rect.width.round(),
+            rect.height.round(),
+        );
+        tactile_pill(self.scene(), shape, RADIUS_CONTROL, on, hover, &theme);
+        let ink = tactile_pill_ink(&theme, on);
+        if let Some(icon) = icon {
+            let inner = inset(shape, 5.0, 0.0);
+            let icon_rect = Rect::new(
+                inner.x,
+                (inner.center().y - FOOTER_ICON_SIDE * 0.5).round(),
+                FOOTER_ICON_SIDE,
+                FOOTER_ICON_SIDE,
+            );
+            draw_icon(self.scene(), icon, icon_rect, ink);
+            let (_, text_slot) = split_left(inner, FOOTER_ICON_SIDE + FOOTER_ICON_GAP);
+            self.label(text_slot, label, TEXT_11.medium(), ink, Align::Start);
+        } else {
+            self.label(
+                inset(shape, 3.0, 0.0),
+                label,
+                TEXT_11.medium(),
+                ink,
+                Align::Center,
+            );
+        }
         hit
     }
 
@@ -1005,14 +1209,46 @@ impl Ui {
             self.request_cursor(CursorIcon::ResizeHorizontal);
             self.hint("Drag to resize pane · Double-click to reset default");
         }
-        let color = if hit.active || hit.hovered {
+        let active_or_hot = hit.active || hit.hovered;
+        let color = if active_or_hot {
             palette.accent_selection
         } else {
-            palette.border_strong
+            palette.border_strong.with_alpha(0.75)
         };
+        let pill = match handle.axis {
+            Axis::Horizontal => {
+                let pill_h = (handle.visual_rect.height * 0.18)
+                    .clamp(28.0, 64.0)
+                    .min(handle.visual_rect.height);
+                Rect::new(
+                    handle.visual_rect.center().x - 1.5,
+                    (handle.visual_rect.center().y - pill_h * 0.5).round(),
+                    3.0,
+                    pill_h,
+                )
+            }
+            Axis::Vertical => {
+                let pill_w = (handle.visual_rect.width * 0.18)
+                    .clamp(28.0, 64.0)
+                    .min(handle.visual_rect.width);
+                Rect::new(
+                    (handle.visual_rect.center().x - pill_w * 0.5).round(),
+                    handle.visual_rect.center().y - 1.5,
+                    pill_w,
+                    3.0,
+                )
+            }
+        };
+        if active_or_hot {
+            self.scene().push(Command::Rect {
+                rect: handle.visual_rect,
+                radius: 1.0,
+                color: palette.accent_selection.with_alpha(0.35),
+            });
+        }
         self.scene().push(Command::Rect {
-            rect: handle.visual_rect,
-            radius: 1.0,
+            rect: pill,
+            radius: 1.5,
             color,
         });
         if hit.double_clicked {
@@ -1350,5 +1586,49 @@ mod tests {
             .nav
             .iter()
             .any(|a| matches!(a, NavAction::Dock(DockOp::ResizeByDelta { .. }))));
+    }
+
+    #[test]
+    fn tide_shell_paints_ocean_backdrop_and_floating_rounded_islands() {
+        let mut ui = Ui::new(TextSystem::bundled());
+        ui.set_theme(Theme::tide());
+        let mut nav = ShellNavState::new(WindowId::PRIMARY);
+        let mut host = DummyHost::new(true);
+        let area = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let chrome = ShellChrome {
+            strip: StripView {
+                menus: &[],
+                project: "OceanSession",
+                dirty: false,
+                pins: &[],
+            },
+            transport: None,
+            show_breadcrumbs: true,
+            footer: None,
+        };
+
+        ui.begin_frame(1440, 900, 1.5, &[]);
+        let _ = ui.shell(area, &chrome, &mut nav, &mut host);
+        let scene = ui.end_frame();
+
+        let has_ocean_wave_paths = scene
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Path { .. }));
+        assert!(
+            has_ocean_wave_paths,
+            "Tide shell backdrop must paint layered OceanWaves cubic-Bezier paths"
+        );
+        let rounded_clips = scene
+            .commands()
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, Command::PushRoundedClip { radius, .. } if (*radius - ISLAND_RADIUS).abs() < 0.01)
+            })
+            .count();
+        assert!(
+            rounded_clips >= 4,
+            "center + inspector + detail + library must render inside rounded floating islands, got {rounded_clips}"
+        );
     }
 }

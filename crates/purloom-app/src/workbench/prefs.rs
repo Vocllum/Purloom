@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use purloom_gfx::Color;
 use purloom_ui::theme::{
-    ClipPaletteBank, ControlStyle, LchAdjust, MaterialPolicy, Theme, ThemeOverrides, ThemePreset,
+    AmbientBackdropMode, BackdropSpec, ClipPaletteBank, ControlStyle, LchAdjust, MaterialPolicy,
+    Theme, ThemeOverrides, ThemePreset,
 };
 use purloom_ui::views::{
     DockNodeSnapshot as UiDockNodeSnapshot, DockSnapshot as UiDockSnapshot, DockTree, PaneId,
@@ -12,9 +13,9 @@ use purloom_ui::{Axis, ToastKind, Ui};
 
 use super::Workbench;
 use crate::preferences::{
-    ControlStylePreference, DockAxisPreference, DockLayoutSnapshot, DockNodeSnapshot,
-    DockSplitSizePreference, LchAdjustPreference, MaterialPolicyPreference, Preferences,
-    PreviewVolumePreference, ThemePreferences, ThemePresetPreference,
+    AmbientBackdropModePreference, ControlStylePreference, DockAxisPreference, DockLayoutSnapshot,
+    DockNodeSnapshot, DockSplitSizePreference, LchAdjustPreference, MaterialPolicyPreference,
+    Preferences, PreviewVolumePreference, ThemePreferences, ThemePresetPreference,
 };
 use crate::studio::PreviewVolumeAction;
 
@@ -89,6 +90,26 @@ pub(super) fn control_style_from_ui(style: ControlStyle) -> ControlStylePreferen
     }
 }
 
+pub(super) fn ambient_mode_to_ui(
+    mode: AmbientBackdropModePreference,
+    preset: ThemePreset,
+) -> AmbientBackdropMode {
+    match mode {
+        AmbientBackdropModePreference::Auto => BackdropSpec::for_preset(preset).mode,
+        AmbientBackdropModePreference::Off => AmbientBackdropMode::Off,
+        AmbientBackdropModePreference::Static => AmbientBackdropMode::Static,
+        AmbientBackdropModePreference::Calm => AmbientBackdropMode::Calm,
+    }
+}
+
+pub(super) fn ambient_mode_from_ui(mode: AmbientBackdropMode) -> AmbientBackdropModePreference {
+    match mode {
+        AmbientBackdropMode::Off => AmbientBackdropModePreference::Off,
+        AmbientBackdropMode::Static => AmbientBackdropModePreference::Static,
+        AmbientBackdropMode::Calm => AmbientBackdropModePreference::Calm,
+    }
+}
+
 fn parse_hex_color(raw: &str) -> Option<Color> {
     let hex = raw.trim().strip_prefix('#')?;
     match hex.len() {
@@ -155,8 +176,13 @@ pub(super) fn theme_from_preferences(
     if prefs == &default_theme && clip_bank == ClipPaletteBank::Primary8 {
         return Theme::day();
     }
-    let mut theme = Theme::from_preset(preset_to_ui(prefs.preset))
-        .with_control_style(control_style_to_ui(prefs.control_style));
+    let preset = preset_to_ui(prefs.preset);
+    let mut theme =
+        Theme::from_preset(preset).with_control_style(control_style_to_ui(prefs.control_style));
+    let ambient = ambient_mode_to_ui(prefs.ambient_backdrop, preset);
+    if theme.backdrop.mode != ambient {
+        theme = theme.with_ambient_mode(ambient);
+    }
     let lch = LchAdjust {
         lightness_delta: prefs.lch_adjust.lightness_delta,
         chroma_scale: prefs.lch_adjust.chroma_scale,
@@ -404,6 +430,14 @@ impl Workbench {
         let pref = control_style_from_ui(style);
         self.edit_preferences(|preferences| {
             preferences.theme.control_style = pref;
+        });
+        self.frame_state.touched += 1;
+    }
+
+    pub fn set_theme_ambient_backdrop(&mut self, mode: AmbientBackdropMode) {
+        let pref = ambient_mode_from_ui(mode);
+        self.edit_preferences(|preferences| {
+            preferences.theme.ambient_backdrop = pref;
         });
         self.frame_state.touched += 1;
     }
@@ -872,5 +906,41 @@ mod tests {
             Some((SAVE_FAILED.to_owned(), Tone::Warning))
         );
         drop(locked);
+    }
+
+    #[test]
+    fn ambient_backdrop_auto_follows_preset_and_explicit_override_persists() {
+        let scratch = Scratch::new("ambient-backdrop");
+        let path = scratch.preferences();
+        let mut rig = Rig::new(Some(path.clone()), Preferences::default(), Vec::new());
+
+        assert_eq!(
+            rig.workbench.theme().backdrop.mode,
+            AmbientBackdropMode::Static
+        );
+
+        rig.workbench.set_theme_preset(ThemePreset::Tide);
+        assert_eq!(
+            rig.workbench.theme().backdrop.mode,
+            AmbientBackdropMode::Calm
+        );
+
+        rig.workbench
+            .set_theme_ambient_backdrop(AmbientBackdropMode::Off);
+        assert_eq!(
+            rig.workbench.theme().backdrop.mode,
+            AmbientBackdropMode::Off
+        );
+        rig.frame(1.0);
+
+        let (reloaded, notices) = Preferences::load(&path);
+        assert!(notices.is_empty());
+        assert_eq!(
+            reloaded.theme.ambient_backdrop,
+            AmbientBackdropModePreference::Off
+        );
+        let theme = theme_from_preferences(&reloaded.theme, ClipPaletteBank::Primary8);
+        assert_eq!(theme.preset, ThemePreset::Tide);
+        assert_eq!(theme.backdrop.mode, AmbientBackdropMode::Off);
     }
 }

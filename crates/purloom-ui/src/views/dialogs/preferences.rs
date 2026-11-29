@@ -1,11 +1,15 @@
 use purloom_gfx::{Command, Rect};
 
 use super::extensions::{ExtensionsAction, ExtensionsPanelState, ExtensionsSettingsView};
+use crate::backdrop::draw_shell_backdrop;
+use crate::icons::draw_icon;
 use crate::layout::{inset, row, split_bottom, split_left, split_right, split_top, Size};
+use crate::paint::tactile_pill;
 use crate::theme::{
-    ClipPaletteBank, ControlStyle, LchAdjust, MaterialPolicy, Theme, ThemeManifest, ThemePreset,
-    CONTROL_COMPACT, CONTROL_PRIMARY, CONTROL_STANDARD, MODAL_TITLE_HEIGHT, PREFERENCES_HEIGHT,
-    PREFERENCES_WIDTH, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_10, TEXT_11, TEXT_12,
+    AmbientBackdropMode, ClipPaletteBank, ControlCraft, ControlStyle, LchAdjust, MaterialPolicy,
+    Theme, ThemeManifest, ThemePreset, CONTROL_COMPACT, CONTROL_PRIMARY, CONTROL_STANDARD,
+    MODAL_TITLE_HEIGHT, PREFERENCES_HEIGHT, PREFERENCES_WIDTH, RADIUS_CONTROL, RADIUS_PILL,
+    SPACE_1, SPACE_2, SPACE_3, SPACE_4, TEXT_10, TEXT_11, TEXT_12,
 };
 use crate::{
     ActionRef, Align, Backdrop, Badge, BadgeKind, ButtonKind, Icon, Material, Scroll, Slider,
@@ -55,6 +59,7 @@ const THM_GLASS_BLUR: u64 = 427;
 const THM_CLIP_BANK: u64 = 428;
 const THM_CLIP_SWATCH: u64 = 429;
 const THM_SCROLL: u64 = 430;
+const THM_AMBIENT_MODE: u64 = 431;
 const THM_MANIFEST_BASE: u64 = 450;
 
 const EXT_SECTION: u64 = 500;
@@ -253,6 +258,7 @@ pub enum PreferencesAction {
     ResetAllShortcuts,
     SelectThemePreset(ThemePreset),
     SelectControlStyle(ControlStyle),
+    SetAmbientBackdropMode(AmbientBackdropMode),
     SetLchAdjust(LchAdjust),
     ResetLch,
     SetMaterialPolicy(MaterialPolicy),
@@ -277,7 +283,10 @@ impl Ui {
             (PREFERENCES_WIDTH, PREFERENCES_HEIGHT),
             Backdrop::Clear,
         );
-        let p = self.theme().palette;
+        let theme_snapshot = self.theme().clone();
+        let p = theme_snapshot.palette;
+        let dark = theme_snapshot.is_dark();
+        let _preview_policy = theme_snapshot.material.behind_preferences_overlay();
         let mut action = None;
 
         let head = Rect::new(
@@ -301,11 +310,12 @@ impl Ui {
 
         let (footer, body_area) = split_bottom(content, FOOTER_HEIGHT);
         let (head_gap, main_area) = split_top(body_area, SPACE_2 + 1.0);
+        let hairline = p.border_subtle.with_alpha(if dark { 0.45 } else { 0.65 });
         for y in [head_gap.bottom() - 1.0, footer.y] {
             self.scene().push(Command::Rect {
                 rect: Rect::new(content.x - SPACE_4, y, content.width + 2.0 * SPACE_4, 1.0),
                 radius: 0.0,
-                color: p.border_subtle,
+                color: hairline,
             });
         }
 
@@ -314,9 +324,10 @@ impl Ui {
             self.scene().push(Command::Rect {
                 rect: Rect::new(nav_col.right() - 1.0, nav_col.y, 1.0, nav_col.height),
                 radius: 0.0,
-                color: p.border_subtle,
+                color: hairline,
             });
             let nav_inner = inset(nav_col, SPACE_2, SPACE_3);
+            let r_pill = theme_snapshot.radius(8.0);
             for (index, tab) in PreferencesTab::ALL.iter().enumerate() {
                 let row_rect = Rect::new(
                     nav_inner.x,
@@ -325,22 +336,61 @@ impl Ui {
                     CONTROL_PRIMARY,
                 );
                 let active = state.tab == *tab;
-                let kind = if active {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Plain
-                };
-                if self
-                    .action_button(
-                        id.child(NAV_BASE + index as u64),
+                let nav_id = id.child(NAV_BASE + index as u64);
+                let hit = self.interact(nav_id, row_rect);
+                if active {
+                    tactile_pill(
+                        self.scene(),
                         row_rect,
-                        tab.label(),
-                        kind,
+                        8.0,
                         true,
-                    )
-                    .clicked
-                    && !active
-                {
+                        if hit.hovered { 1.0 } else { 0.0 },
+                        &theme_snapshot,
+                    );
+                    self.scene().push(Command::Rect {
+                        rect: Rect::new(
+                            row_rect.x + 3.0,
+                            row_rect.y + 7.0,
+                            3.0,
+                            (row_rect.height - 14.0).max(4.0),
+                        ),
+                        radius: 1.5,
+                        color: p.accent_selection,
+                    });
+                } else if hit.hovered || hit.active {
+                    self.scene().push(Command::Rect {
+                        rect: row_rect,
+                        radius: r_pill,
+                        color: if hit.active {
+                            p.surface_active
+                        } else {
+                            p.surface_hover
+                        },
+                    });
+                }
+                let ink = if active {
+                    match theme_snapshot.craft {
+                        ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                            p.text_on_primary
+                        }
+                        ControlCraft::SeaGlass => p.accent_primary,
+                        ControlCraft::MoonlitGlass | ControlCraft::AnodizedAluminum => {
+                            p.text_primary
+                        }
+                    }
+                } else if hit.hovered {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                };
+                self.label(
+                    inset(row_rect, SPACE_3 + 2.0, 0.0),
+                    tab.label(),
+                    if active { TEXT_12.medium() } else { TEXT_12 },
+                    ink,
+                    Align::Start,
+                );
+                if hit.clicked && !active {
                     state.tab = *tab;
                     action = Some(PreferencesAction::SelectTab(*tab));
                 }
@@ -1101,14 +1151,16 @@ impl Ui {
         }
 
         // Exact scrollable content height for Installed Theme settings:
-        // Presets (20 + 64) + ControlStyle (40) + LCH (28 + 30 + 30 + 38)
-        // + MaterialPolicy (108) + UserClipPalette (60) + Declarative Manifests.
+        // Presets (20 + 86) + ControlStyle & Craft (36) + AmbientBackdrop (32 + 28)
+        // + LCH (28 + 30 + 30 + 38) + MaterialPolicy (108) + UserClipPalette (60) + Manifests.
         let manifests_height = if view.manifests.is_empty() {
             0.0
         } else {
             (16.0 + SPACE_1) + view.manifests.len() as f32 * (CONTROL_COMPACT + SPACE_1)
         };
-        let content_height = 84.0 + 40.0 + 126.0 + 108.0 + 60.0 + manifests_height;
+        let content_height = 106.0 + 36.0 + 60.0 + 126.0 + 108.0 + 60.0 + manifests_height;
+        let preview_time = self.frame_time();
+        let preview_reduced_motion = self.reduced_motion();
 
         let scroll_action = self.prefs_scroll_viewport(
             id.child(THM_SCROLL),
@@ -1122,12 +1174,12 @@ impl Ui {
 
                 ui.label(
                     take_row(view_area, &mut y, 16.0, SPACE_1),
-                    "PRESETS",
+                    "PRESETS & STUDIO ATMOSPHERE",
                     TEXT_10.medium(),
                     p.text_muted,
                     Align::Start,
                 );
-                let preset_row = take_row(view_area, &mut y, 52.0, SPACE_3);
+                let preset_row = take_row(view_area, &mut y, 74.0, SPACE_3);
                 let preset_cells = row(preset_row, &[Size::Fill(1.0); 4], SPACE_2);
                 for (index, preset) in ThemePreset::ALL.iter().enumerate() {
                     let cell = preset_cells[index];
@@ -1143,23 +1195,72 @@ impl Ui {
                         radius: r,
                         color: sample.palette.surface_panel,
                     });
+                    // Mini live preview strip of each theme's 3-axis ambient backdrop + floating island silhouette.
+                    let preview_strip = Rect::new(cell.x + 1.0, cell.y + 1.0, (cell.width - 2.0).max(0.0), 26.0);
+                    ui.push_rounded_clip(preview_strip, (r - 1.0).max(0.0));
+                    draw_shell_backdrop(
+                        ui.scene(),
+                        preview_strip,
+                        &sample,
+                        preview_time,
+                        preview_reduced_motion,
+                        false,
+                    );
+                    let mini_island = Rect::new(
+                        preview_strip.x + 8.0,
+                        preview_strip.y + 6.0,
+                        (preview_strip.width - 16.0).max(0.0),
+                        14.0,
+                    );
+                    ui.scene().push(Command::Rect {
+                        rect: mini_island,
+                        radius: 4.0,
+                        color: sample.palette.surface_panel.with_alpha(0.92),
+                    });
+                    ui.scene().push(Command::Rect {
+                        rect: Rect::new(
+                            mini_island.x + 4.0,
+                            mini_island.y + 4.0,
+                            (mini_island.width * 0.35).min(28.0),
+                            6.0,
+                        ),
+                        radius: 2.0,
+                        color: sample.palette.accent_selection,
+                    });
+                    ui.pop_clip();
+
                     ui.scene().push(Command::Outline {
                         rect: cell,
                         radius: r,
                         width: if active { 2.0 } else { 1.0 },
                         color: if active {
                             p.accent_selection
-                        } else {
+                        } else if hit.hovered {
                             p.border_strong
+                        } else {
+                            p.border_subtle
                         },
                     });
-                    let inner = inset(cell, SPACE_2, SPACE_1);
-                    let (name_r, dots_r) = split_top(inner, 20.0);
+                    let meta_area = Rect::new(
+                        cell.x + SPACE_2,
+                        cell.y + 29.0,
+                        (cell.width - 2.0 * SPACE_2).max(0.0),
+                        (cell.height - 32.0).max(0.0),
+                    );
+                    let (name_r, lower_r) = split_top(meta_area, 16.0);
+                    let (craft_r, dots_r) = split_top(lower_r, 14.0);
                     ui.label(
                         name_r,
                         preset.label(),
                         TEXT_12.medium(),
                         sample.palette.text_primary,
+                        Align::Start,
+                    );
+                    ui.label(
+                        craft_r,
+                        sample.craft.label(),
+                        TEXT_10,
+                        sample.palette.text_muted,
                         Align::Start,
                     );
                     for (ci, color) in [
@@ -1173,20 +1274,28 @@ impl Ui {
                     {
                         ui.scene().push(Command::Rect {
                             rect: Rect::new(
-                                dots_r.x + ci as f32 * 18.0,
-                                dots_r.y + 4.0,
-                                14.0,
-                                10.0_f32.min(dots_r.height),
+                                dots_r.x + ci as f32 * 16.0,
+                                dots_r.y + 2.0,
+                                12.0,
+                                7.0_f32.min(dots_r.height),
                             ),
-                            radius: 2.0,
+                            radius: RADIUS_CONTROL * 0.5,
                             color,
                         });
                     }
                 }
 
-                let style_row = take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_3);
-                let (lbl, seg_r) = split_left(style_row, 148.0_f32.min(style_row.width * 0.35));
+                let style_row = take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_2);
+                let (lbl, rest) = split_left(style_row, 148.0_f32.min(style_row.width * 0.30));
                 ui.label(lbl, "Control style", TEXT_12, p.text_secondary, Align::Start);
+                let craft_w = 136.0_f32.min(rest.width * 0.35);
+                let (craft_slot, seg_area) = split_right(rest, craft_w);
+                let seg_r = Rect::new(
+                    seg_area.x,
+                    seg_area.y,
+                    (seg_area.width - SPACE_2).max(0.0),
+                    seg_area.height,
+                );
                 let style_labels = [
                     ControlStyle::Paper.label(),
                     ControlStyle::Moonlit.label(),
@@ -1204,6 +1313,69 @@ impl Ui {
                         ControlStyle::ALL[chosen],
                     ));
                 }
+                let craft_pill = Rect::new(
+                    craft_slot.x,
+                    (craft_slot.y + (craft_slot.height - 20.0) * 0.5).round(),
+                    craft_slot.width,
+                    20.0,
+                );
+                ui.scene().push(Command::Rect {
+                    rect: craft_pill,
+                    radius: RADIUS_PILL,
+                    color: p.shell_inset,
+                });
+                ui.label(
+                    inset(craft_pill, SPACE_2, 0.0),
+                    theme.craft.label(),
+                    TEXT_10.medium(),
+                    p.text_secondary,
+                    Align::Center,
+                );
+
+                let ambient_row = take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_1);
+                let (amb_lbl, amb_seg) =
+                    split_left(ambient_row, 148.0_f32.min(ambient_row.width * 0.35));
+                let wave_icon = Rect::new(
+                    amb_lbl.x,
+                    (amb_lbl.center().y - 6.0).round(),
+                    12.0,
+                    12.0,
+                );
+                draw_icon(ui.scene(), Icon::Waves, wave_icon, p.accent_selection);
+                let (_, amb_text) = split_left(amb_lbl, 16.0);
+                ui.label(
+                    amb_text,
+                    "Ambient backdrop",
+                    TEXT_12,
+                    p.text_secondary,
+                    Align::Start,
+                );
+                let ambient_labels = [
+                    AmbientBackdropMode::Off.label(),
+                    AmbientBackdropMode::Static.label(),
+                    AmbientBackdropMode::Calm.label(),
+                ];
+                let ambient_idx = AmbientBackdropMode::ALL
+                    .iter()
+                    .position(|m| *m == theme.backdrop.mode)
+                    .unwrap_or(1);
+                if let Some(chosen) = ui.segmented(
+                    id.child(THM_AMBIENT_MODE),
+                    amb_seg,
+                    &ambient_labels,
+                    ambient_idx,
+                ) {
+                    inner_action = Some(PreferencesAction::SetAmbientBackdropMode(
+                        AmbientBackdropMode::ALL[chosen],
+                    ));
+                }
+                ui.label(
+                    take_row(view_area, &mut y, 16.0, SPACE_3),
+                    "Outer shell gutters & Welcome only \u{00B7} never behind waveforms or MIDI \u{00B7} pauses on Reduced Motion.",
+                    TEXT_10,
+                    p.text_muted,
+                    Align::Start,
+                );
 
                 let lch_head = take_row(view_area, &mut y, 24.0, SPACE_1);
                 let (reset_r, lch_lbl) = split_right(lch_head, 92.0);

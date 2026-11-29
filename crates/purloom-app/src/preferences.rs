@@ -42,6 +42,7 @@ const BACKUP_FAILED: &str = "Could not save preferences. Could not back up the o
 const THEME_KNOWN_KEYS: &[&str] = &[
     "preset",
     "control_style",
+    "ambient_backdrop",
     "lch_adjust",
     "radius_scale",
     "material_policy",
@@ -105,6 +106,17 @@ pub enum ControlStylePreference {
     Tide,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbientBackdropModePreference {
+    /// Uses each preset's curated default (`Calm` ocean waves on Tide, `Static` on Day/Night/Meadow).
+    #[default]
+    Auto,
+    Off,
+    Static,
+    Calm,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LchAdjustPreference {
@@ -147,6 +159,9 @@ impl Default for MaterialPolicyPreference {
 pub struct ThemePreferences {
     pub preset: ThemePresetPreference,
     pub control_style: ControlStylePreference,
+    /// Outer shell ambient backdrop mode (`Auto` defaults to `Calm` on Tide and `Static` on other presets).
+    #[serde(default)]
+    pub ambient_backdrop: AmbientBackdropModePreference,
     pub lch_adjust: LchAdjustPreference,
     /// D33: corner radius multiplier, default `1.0`.
     pub radius_scale: f32,
@@ -163,6 +178,7 @@ impl Default for ThemePreferences {
         Self {
             preset: ThemePresetPreference::Day,
             control_style: ControlStylePreference::Paper,
+            ambient_backdrop: AmbientBackdropModePreference::Auto,
             lch_adjust: LchAdjustPreference::default(),
             radius_scale: 1.0,
             material_policy: MaterialPolicyPreference::default(),
@@ -744,6 +760,7 @@ fn sanitize_theme(theme: &ThemePreferences) -> Option<ThemePreferences> {
     Some(ThemePreferences {
         preset: theme.preset,
         control_style: theme.control_style,
+        ambient_backdrop: theme.ambient_backdrop,
         lch_adjust: LchAdjustPreference {
             lightness_delta: sanitize_finite_in_range(
                 theme.lch_adjust.lightness_delta,
@@ -1368,6 +1385,7 @@ mod tests {
         let full_theme = ThemePreferences {
             preset: ThemePresetPreference::Tide,
             control_style: ControlStylePreference::Tide,
+            ambient_backdrop: AmbientBackdropModePreference::Calm,
             lch_adjust: LchAdjustPreference {
                 lightness_delta: -0.05,
                 chroma_scale: 1.1,
@@ -1426,6 +1444,7 @@ mod tests {
         prefs.set_theme(ThemePreferences {
             preset: ThemePresetPreference::Meadow,
             control_style: ControlStylePreference::Meadow,
+            ambient_backdrop: AmbientBackdropModePreference::Static,
             lch_adjust: LchAdjustPreference {
                 lightness_delta: 0.05,
                 chroma_scale: 0.9,
@@ -1624,5 +1643,32 @@ mod tests {
             encode_preferences(&bad_range),
             Err(SAVE_INVALID_DAG_WORKERS)
         );
+    }
+
+    #[test]
+    fn ambient_backdrop_defaults_backwards_compatibly_and_round_trips() {
+        let legacy = decode_preferences(
+            br#"{"version":1,"theme":{"preset":"tide","control_style":"tide"}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.theme_fallback);
+        assert_eq!(legacy.preferences.theme.preset, ThemePresetPreference::Tide);
+        assert_eq!(
+            legacy.preferences.theme.ambient_backdrop,
+            AmbientBackdropModePreference::Auto
+        );
+
+        for mode in [
+            AmbientBackdropModePreference::Off,
+            AmbientBackdropModePreference::Static,
+            AmbientBackdropModePreference::Calm,
+        ] {
+            let mut prefs = Preferences::default();
+            prefs.theme.ambient_backdrop = mode;
+            let encoded = encode_preferences(&prefs).unwrap();
+            let reloaded = decode_preferences(encoded.as_bytes()).unwrap();
+            assert!(!reloaded.theme_fallback);
+            assert_eq!(reloaded.preferences.theme.ambient_backdrop, mode);
+        }
     }
 }

@@ -3,12 +3,14 @@ use std::borrow::Cow;
 use purloom_gfx::{Color, Command, Rect};
 
 use super::ask::{NO_SERVICE, SEARCH_PLACEHOLDER};
+use crate::icons::draw_icon;
 use crate::layout::{
     column, inset, row, split_bottom, split_left, split_right, split_top, tidy, Size,
 };
+use crate::paint::tactile_pill;
 use crate::theme::{
-    CONTROL_STANDARD, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13,
-    TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
+    ControlCraft, CONTROL_STANDARD, RADIUS_CONTROL, RADIUS_PILL, SPACE_1, SPACE_2, SPACE_3,
+    TEXT_10, TEXT_11, TEXT_12, TEXT_13, TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
 };
 use crate::{
     Align, Axis, ButtonKind, Icon, Scroll, Slider, TextField, Ui, WidgetId, FINE_WHEEL_STEP,
@@ -370,7 +372,9 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
         }
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let scene = self.scene();
         scene.push(Command::Rect {
             rect,
@@ -380,13 +384,16 @@ impl Ui {
         scene.push(Command::Rect {
             rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
             radius: 0.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(if dark { 0.25 } else { 0.35 }),
         });
         self.push_clip(rect);
         let rows = panel_rows(rect, view.volume.is_some());
         let (suite, title) = split_right(rows[0], 104.0);
+        let search_icon = Rect::new(title.x, (title.center().y - 6.0).round(), 12.0, 12.0);
+        draw_icon(self.scene(), Icon::Search, search_icon, p.text_muted);
+        let (_, title_text) = split_left(title, 16.0);
         self.label(
-            title,
+            title_text,
             "Browser",
             TEXT_13.medium(),
             p.text_primary,
@@ -446,7 +453,7 @@ impl Ui {
         let list_area = if let Some(active_cat) = view.category {
             let mut area = rows[2];
             if area.height > 120.0 {
-                let (cat_bar, upper) = split_bottom(area, 24.0);
+                let (cat_bar, upper) = split_bottom(area, 22.0);
                 let (_, upper) = split_bottom(upper, SPACE_1);
                 area = upper;
                 let mut cx = cat_bar.x;
@@ -457,28 +464,45 @@ impl Ui {
                 for (idx, cat) in BrowserCategoryTab::ALL.iter().enumerate() {
                     let slot = Rect::new(
                         cx,
-                        cat_bar.y,
+                        cat_bar.y + 1.0,
                         tab_w.min((cat_bar.right() - cx).max(0.0)),
-                        cat_bar.height,
+                        (cat_bar.height - 2.0).max(0.0),
                     );
                     if slot.width < 16.0 {
                         break;
                     }
-                    let kind = if *cat == active_cat {
-                        ButtonKind::Selected
+                    let active = *cat == active_cat;
+                    let chip_id = BROWSER.child(CAT_BASE + idx as u64);
+                    let hit = self.interact(chip_id, slot);
+                    tactile_pill(
+                        self.scene(),
+                        slot,
+                        RADIUS_PILL,
+                        active,
+                        if hit.hovered { 1.0 } else { 0.0 },
+                        &theme,
+                    );
+                    let ink = if active {
+                        match theme.craft {
+                            ControlCraft::ArchitecturalPaper | ControlCraft::OrganicBotanical => {
+                                p.text_on_primary
+                            }
+                            ControlCraft::SeaGlass => p.accent_primary,
+                            ControlCraft::MoonlitGlass | ControlCraft::AnodizedAluminum => {
+                                p.text_primary
+                            }
+                        }
                     } else {
-                        ButtonKind::Plain
+                        p.text_secondary
                     };
-                    if self
-                        .action_button(
-                            BROWSER.child(CAT_BASE + idx as u64),
-                            slot,
-                            cat.label(),
-                            kind,
-                            true,
-                        )
-                        .clicked
-                    {
+                    self.label(
+                        inset(slot, 2.0, 0.0),
+                        cat.label(),
+                        TEXT_10.medium(),
+                        ink,
+                        Align::Center,
+                    );
+                    if hit.clicked {
                         actions.push(BrowserAction::SelectCategory(*cat));
                         state.scroll.offset = 0.0;
                     }
@@ -486,7 +510,7 @@ impl Ui {
                 }
             }
             if area.height > 110.0 {
-                let (tools_bar, upper) = split_bottom(area, 22.0);
+                let (tools_bar, upper) = split_bottom(area, 20.0);
                 let (_, upper) = split_bottom(upper, SPACE_1);
                 area = upper;
                 let (scan_btn, tools_rest) = split_left(tools_bar, 88.0);
@@ -558,15 +582,19 @@ impl Ui {
         let (sample, pager) = split_right(inset(rest, SPACE_1, 0.0), 88.0);
         let (earlier, rest) = split_left(pager, PAGER_SIDE);
         let (later, _) = split_left(inset(rest, SPACE_1, 0.0), PAGER_SIDE);
-        if view.earlier && self.icon_button(EARLIER, earlier, Icon::ArrowLeft).clicked {
+        if view.earlier
+            && self
+                .icon_button(EARLIER, earlier, Icon::ChevronLeft)
+                .clicked
+        {
             actions.push(BrowserAction::Earlier);
         } else if !view.earlier {
-            self.icon_disabled(earlier, Icon::ArrowLeft);
+            self.icon_disabled(earlier, Icon::ChevronLeft);
         }
-        if view.later && self.icon_button(LATER, later, Icon::ArrowRight).clicked {
+        if view.later && self.icon_button(LATER, later, Icon::ChevronRight).clicked {
             actions.push(BrowserAction::Later);
         } else if !view.later {
-            self.icon_disabled(later, Icon::ArrowRight);
+            self.icon_disabled(later, Icon::ChevronRight);
         }
         let picked = view.rows.iter().position(|row| row.selected);
         let enabled = view.can_insert && picked.is_some();
@@ -716,7 +744,9 @@ impl Ui {
         row: &BrowserRow,
         hovered: bool,
     ) -> Option<BrowserAction> {
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let face = inset(rect, SPACE_1, 1.0);
         let button = row.preview.map(|_| preview_slot(rect));
         let over_button = button.is_some_and(|button| {
@@ -732,13 +762,24 @@ impl Ui {
             };
             self.scene().push(Command::Rect {
                 rect: face,
-                radius: RADIUS_CONTROL - 1.0,
+                radius: theme.radius(RADIUS_CONTROL),
                 color,
+            });
+        } else if index % 2 == 1 {
+            self.scene().push(Command::Rect {
+                rect: face,
+                radius: theme.radius(RADIUS_CONTROL),
+                color: p.surface_panel.with_alpha(if dark { 0.34 } else { 0.45 }),
             });
         }
         if row.selected {
             self.scene().push(Command::Rect {
-                rect: Rect::new(face.x, face.y + 5.0, 3.0, (face.height - 10.0).max(0.0)),
+                rect: Rect::new(
+                    face.x + 1.0,
+                    face.y + 6.0,
+                    3.0,
+                    (face.height - 12.0).max(0.0),
+                ),
                 radius: 1.5,
                 color: p.accent_selection,
             });
@@ -758,6 +799,24 @@ impl Ui {
         }
         let (preview, button) = row.preview.zip(button)?;
         let mark = preview.mark;
+        if mark != PreviewMark::Idle {
+            let cue_color = if mark == PreviewMark::Playing {
+                p.accent_run
+            } else {
+                p.accent_playhead
+            };
+            self.scene().push(Command::Outline {
+                rect: Rect::new(
+                    button.x - 1.5,
+                    button.y - 1.5,
+                    button.width + 3.0,
+                    button.height + 3.0,
+                ),
+                radius: theme.radius(RADIUS_CONTROL) + 1.5,
+                width: 1.5,
+                color: cue_color.with_alpha(0.85),
+            });
+        }
         let icon = if mark == PreviewMark::Idle {
             Icon::Play
         } else {

@@ -2,11 +2,12 @@ use purloom_gfx::{Command, Rect};
 
 use super::ask::{AskQuestion, AskUnavailable, AskView, SEARCH_PLACEHOLDER};
 use crate::layout::{coordinate, inset, split_left, split_right, split_top};
+use crate::paint::frosted_surface;
 use crate::theme::{
     COMMAND_BAR_INPUT_HEIGHT, COMMAND_BAR_WIDTH, CONTROL_COMPACT, ICON_SIZE, RADIUS_CONTROL,
     SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_6, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
 };
-use crate::{Align, Event, FieldResponse, Icon, Key, Material, TextField, TextStyle, Ui, WidgetId};
+use crate::{Align, Event, FieldResponse, Icon, Key, TextField, TextStyle, Ui, WidgetId};
 
 const BAR: WidgetId = WidgetId::new("shell.command_bar");
 const SCRIM: WidgetId = BAR.child(1);
@@ -158,9 +159,23 @@ impl Ui {
             COMMAND_BAR_INPUT_HEIGHT + body_height,
         );
         self.interact(PANEL, panel);
-        self.panel(panel, Material::Floating);
+        let theme = self.theme().clone();
+        let reduced_transparency = self.reduced_transparency();
+        frosted_surface(self.scene(), panel, 14.0, &theme, reduced_transparency);
         let (head, body) = split_top(panel, COMMAND_BAR_INPUT_HEIGHT);
         self.push_clip(panel);
+        self.scene().push(Command::Rect {
+            rect: Rect::new(
+                head.x + SPACE_3,
+                head.bottom() - 1.0,
+                (head.width - 2.0 * SPACE_3).max(0.0),
+                1.0,
+            ),
+            radius: 0.0,
+            color: p
+                .border_subtle
+                .with_alpha(if theme.is_dark() { 0.45 } else { 0.65 }),
+        });
         let field = if let Some(question) = readonly {
             self.ask_question(head, question);
             FieldResponse::default()
@@ -379,6 +394,12 @@ impl Ui {
                 rect: cap,
                 radius: RADIUS_CONTROL,
                 color: p.shell_inset,
+            });
+            self.scene().push(Command::Outline {
+                rect: cap,
+                radius: RADIUS_CONTROL,
+                width: 1.0,
+                color: p.border_subtle.with_alpha(0.65),
             });
             self.label(
                 inset(cap, SPACE_1, 0.0),

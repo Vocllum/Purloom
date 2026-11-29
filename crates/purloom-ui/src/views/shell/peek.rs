@@ -2,7 +2,7 @@ use purloom_gfx::{Command, Point, Rect};
 
 use super::dock_tree::{DockEdge, DockError, DockOp, DockTree, DropTarget, PaneId};
 use crate::layout::{inset, split_right, split_top, tidy};
-use crate::paint::soft_shadow_colored;
+use crate::paint::frosted_surface;
 use crate::theme::{
     CONTROL_COMPACT, DRAG_THRESHOLD_PX, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13,
 };
@@ -582,8 +582,11 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return actions;
         }
-        let palette = self.theme().palette;
-        let radius = self.theme().radius(PEEK_RADIUS);
+        let theme = self.theme().clone();
+        let palette = theme.palette;
+        let dark = theme.is_dark();
+        let radius = theme.radius(PEEK_RADIUS);
+        let reduced_transparency = self.reduced_transparency();
 
         // Focus capture on press anywhere inside the card.
         let card_hit = self.interact(id.child(0), rect);
@@ -591,33 +594,42 @@ impl Ui {
             actions.push(PeekCardAction::Focus(card.id));
         }
 
-        // E4 elevation shadow & floating surface.
-        soft_shadow_colored(self.scene(), rect, radius, 10.0, 5, 0.24, palette.shadow);
-        self.scene().push(Command::Rect {
+        // D29 restrained frosted floating surface (opaque fallback on ReducedTransparency).
+        frosted_surface(
+            self.scene(),
             rect,
-            radius,
-            color: palette.surface_floating,
-        });
-        let border_color = if card.stale {
-            palette.accent_record
-        } else if card.is_pinned() {
-            palette.accent_selection
-        } else {
-            palette.border_strong
-        };
-        self.scene().push(Command::Outline {
-            rect,
-            radius,
-            width: 1.0,
-            color: border_color,
-        });
+            PEEK_RADIUS,
+            &theme,
+            reduced_transparency,
+        );
+        if card.stale || card.is_pinned() {
+            let accent = if card.stale {
+                palette.accent_record
+            } else {
+                palette.accent_selection
+            };
+            self.scene().push(Command::Outline {
+                rect,
+                radius,
+                width: 1.5,
+                color: accent.with_alpha(0.85),
+            });
+        }
 
-        self.push_clip(rect);
+        self.push_rounded_clip(rect, radius);
         let (header, body) = split_top(rect, PEEK_HEADER_HEIGHT);
+        let sep_pad = SPACE_2.min(header.width * 0.15);
         self.scene().push(Command::Rect {
-            rect: Rect::new(header.x, header.bottom() - 1.0, header.width, 1.0),
+            rect: Rect::new(
+                header.x + sep_pad,
+                header.bottom() - 1.0,
+                (header.width - sep_pad * 2.0).max(0.0),
+                1.0,
+            ),
             radius: 0.0,
-            color: palette.border_subtle,
+            color: palette
+                .border_subtle
+                .with_alpha(if dark { 0.42 } else { 0.58 }),
         });
 
         // Header controls (right-to-left): Close, Expand, Dock Bottom, Pin.
@@ -638,7 +650,7 @@ impl Ui {
         let (expand_slot, rest) = split_right(rest, CONTROL_COMPACT);
         let expand_rect = Rect::new(expand_slot.x, btn_y, CONTROL_COMPACT, CONTROL_COMPACT);
         if !card.stale {
-            let expand_reply = self.icon_button(id.child(2), expand_rect, Icon::ArrowUp);
+            let expand_reply = self.icon_button(id.child(2), expand_rect, Icon::Expand);
             if expand_reply.hovered {
                 self.hint("Open in full page");
             }
@@ -646,13 +658,13 @@ impl Ui {
                 actions.push(PeekCardAction::ExpandToPage(card.id));
             }
         } else {
-            self.icon_disabled(expand_rect, Icon::ArrowUp);
+            self.icon_disabled(expand_rect, Icon::Expand);
         }
 
         let (_, rest) = split_right(rest, SPACE_1);
         let (dock_slot, rest) = split_right(rest, CONTROL_COMPACT);
         let dock_rect = Rect::new(dock_slot.x, btn_y, CONTROL_COMPACT, CONTROL_COMPACT);
-        let dock_reply = self.icon_button(id.child(3), dock_rect, Icon::ArrowDown);
+        let dock_reply = self.icon_button(id.child(3), dock_rect, Icon::PanelBottom);
         if dock_reply.hovered {
             self.hint("Dock Peek into bottom edge");
         }
@@ -729,6 +741,19 @@ impl Ui {
             PEEK_RESIZE_HANDLE,
         );
         let resize_hit = self.interact(id.child(7), resize_rect);
+        let grip_color = if resize_hit.hovered || resize_hit.active {
+            palette.accent_selection
+        } else {
+            palette.text_muted.with_alpha(0.50)
+        };
+        for offset in [4.0_f32, 8.0] {
+            self.scene().push(Command::Line {
+                from: Point::new(rect.right() - offset, rect.bottom() - 3.0),
+                to: Point::new(rect.right() - 3.0, rect.bottom() - offset),
+                width: 1.25,
+                color: grip_color,
+            });
+        }
         if resize_hit.hovered || resize_hit.active {
             self.request_cursor(CursorIcon::ResizeHorizontal);
             self.hint("Drag to resize Peek (min 360x220)");
