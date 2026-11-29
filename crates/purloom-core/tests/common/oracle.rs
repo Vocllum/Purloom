@@ -324,24 +324,11 @@ impl Oracle {
 
     #[track_caller]
     pub fn check(&self, project: &Project, history: &History, context: &str) {
-        self.check_step(project, history, context, true);
-    }
-
-    #[track_caller]
-    pub fn check_step(
-        &self,
-        project: &Project,
-        history: &History,
-        context: &str,
-        compare_bytes: bool,
-    ) {
-        if compare_bytes {
-            assert_eq!(
-                save_to_string(project),
-                self.model.render(),
-                "{context}: bytes differ"
-            );
-        }
+        assert_eq!(
+            save_to_string(project),
+            self.model.render(),
+            "{context}: bytes differ"
+        );
         if let Err(problem) = project.check_index() {
             panic!("{context}: index invariant violated: {problem}");
         }

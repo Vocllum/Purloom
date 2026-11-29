@@ -696,3 +696,46 @@ fn concurrent_save_atomic_calls_leave_valid_project_and_no_lock() {
     let opened = open_project(&path).unwrap();
     assert_eq!(opened.project.tracks().len(), 2);
 }
+
+#[test]
+fn save_atomic_preserves_valid_backup_when_target_is_corrupted_and_rotates_generations() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("project.purloom");
+    let mut project = basic_project();
+
+    let v1 = save_to_string(&project);
+    save_atomic(&project, &path).unwrap();
+
+    project.add_track("Gen 2").unwrap();
+    let v2 = save_to_string(&project);
+    save_atomic(&project, &path).unwrap();
+
+    project.add_track("Gen 3").unwrap();
+    let v3 = save_to_string(&project);
+    save_atomic(&project, &path).unwrap();
+
+    project.add_track("Gen 4").unwrap();
+    let v4 = save_to_string(&project);
+    save_atomic(&project, &path).unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), v4);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak")).unwrap(), v3);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak.1")).unwrap(), v2);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak.2")).unwrap(), v1);
+
+    // Corrupt the current target on disk; saving v5 must NOT overwrite the good .bak generations.
+    fs::write(&path, b"{truncated corrupt\0project").unwrap();
+
+    project.add_track("Gen 5").unwrap();
+    let v5 = save_to_string(&project);
+    save_atomic(&project, &path).unwrap();
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), v5);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak")).unwrap(), v3);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak.1")).unwrap(), v2);
+    assert_eq!(fs::read_to_string(suffixed(&path, ".bak.2")).unwrap(), v1);
+    assert_eq!(open_project(&path).unwrap().project, project);
+    assert!(open_project(&suffixed(&path, ".bak")).is_ok());
+    assert!(open_project(&suffixed(&path, ".bak.1")).is_ok());
+    assert!(open_project(&suffixed(&path, ".bak.2")).is_ok());
+}

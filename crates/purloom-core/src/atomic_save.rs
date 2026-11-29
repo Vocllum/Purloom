@@ -10,6 +10,8 @@ use super::{check_file_len, MAX_PROJECT_FILE_BYTES};
 use crate::{save_to_string, Project, Result};
 
 const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STALE_EMPTY_LOCK_AGE: Duration = Duration::from_secs(60);
+const MAX_STALE_RECLAIMS: usize = 8;
 
 fn in_process_locks() -> &'static (Mutex<BTreeSet<PathBuf>>, Condvar) {
     static LOCKS: OnceLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> = OnceLock::new();
@@ -53,8 +55,121 @@ impl Drop for InProcessLock {
     }
 }
 
+fn lock_token() -> io::Result<String> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let nonce = SERIAL.fetch_add(1, Ordering::Relaxed);
+    Ok(format!(
+        "pid={}\ntime_ns={now_ns}\nnonce={nonce}\n",
+        std::process::id()
+    ))
+}
+
+fn parse_lock_pid(contents: &str) -> Option<u32> {
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("pid=")?.trim().parse::<u32>().ok())
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    type Handle = *mut core::ffi::c_void;
+
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+            -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    // SAFETY: Standard Win32 kernel32 process query calls with a valid output pointer and handle close.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: kill(pid, 0) sends no signal and only checks process existence.
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().kind() == ErrorKind::PermissionDenied
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_process_alive(_pid: u32) -> bool {
+    true
+}
+
+fn try_reclaim_stale_lock(lock_path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "refusing pre-existing save lock symlink",
+        ));
+    }
+    let contents = match fs::read_to_string(lock_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    let is_stale = if let Some(pid) = parse_lock_pid(&contents) {
+        !is_process_alive(pid)
+    } else {
+        meta.modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_EMPTY_LOCK_AGE)
+    };
+    if is_stale {
+        remove_if_present(lock_path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) struct SaveLock {
     lock_path: PathBuf,
+    token: String,
     _in_process: InProcessLock,
 }
 
@@ -64,6 +179,7 @@ impl SaveLock {
         let lock_path = suffixed_path(path, ".lock");
         let start = Instant::now();
         let mut backoff_ms = 1_u64;
+        let mut reclaims = 0_usize;
         loop {
             if let Ok(meta) = fs::symlink_metadata(&lock_path) {
                 if meta.file_type().is_symlink() {
@@ -78,14 +194,26 @@ impl SaveLock {
                 .create_new(true)
                 .open(&lock_path)
             {
-                Ok(file) => {
+                Ok(mut file) => {
+                    let token = lock_token()?;
+                    if let Err(error) = file.write_all(token.as_bytes()).and_then(|()| file.flush())
+                    {
+                        drop(file);
+                        let _ = remove_if_present(&lock_path);
+                        return Err(error);
+                    }
                     drop(file);
                     return Ok(Self {
                         lock_path,
+                        token,
                         _in_process: in_process,
                     });
                 }
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    if reclaims < MAX_STALE_RECLAIMS && try_reclaim_stale_lock(&lock_path)? {
+                        reclaims += 1;
+                        continue;
+                    }
                     let elapsed = start.elapsed();
                     if elapsed >= timeout {
                         return Err(io::Error::new(
@@ -105,7 +233,9 @@ impl SaveLock {
 
 impl Drop for SaveLock {
     fn drop(&mut self) {
-        let _ = remove_if_present(&self.lock_path);
+        if fs::read_to_string(&self.lock_path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = remove_if_present(&self.lock_path);
+        }
     }
 }
 
@@ -171,29 +301,57 @@ impl ParentDirectory {
     }
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn is_absent_or_regular_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file(),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+fn is_valid_project_file(path: &Path) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    let Ok(source) = super::read_project_source(path) else {
+        return false;
+    };
+    matches!(
+        super::load_from_str(&source),
+        Ok(_) | Err(crate::Error::UnsupportedVersion { .. })
+    )
+}
+
 struct SaveTransaction<'a> {
     path: &'a Path,
     backup: PathBuf,
+    protect_valid_backup: bool,
     temporary_paths: Vec<PathBuf>,
     target_existed: bool,
     backup_replaced: bool,
     target_replaced: bool,
     target_hash: Option<[u8; 32]>,
     previous_backup: Option<PathBuf>,
+    rollback_target: Option<PathBuf>,
     directory: ParentDirectory,
 }
 
 impl<'a> SaveTransaction<'a> {
-    fn new(path: &'a Path) -> io::Result<Self> {
+    fn new(path: &'a Path, protect_valid_backup: bool) -> io::Result<Self> {
         Ok(Self {
             path,
             backup: suffixed_path(path, ".bak"),
+            protect_valid_backup,
             temporary_paths: Vec::new(),
             target_existed: false,
             backup_replaced: false,
             target_replaced: false,
             target_hash: None,
             previous_backup: None,
+            rollback_target: None,
             directory: ParentDirectory::open(path)?,
         })
     }
@@ -253,31 +411,50 @@ impl<'a> SaveTransaction<'a> {
 
         self.target_existed = path_exists(self.path)?;
         if self.target_existed {
-            let backup_path = self.stage_copy(
-                self.path,
-                "backup",
-                [
-                    SaveStep::BackupTempCreate,
-                    SaveStep::BackupWrite,
-                    SaveStep::BackupSync,
-                ],
-                steps,
-            )?;
-            if path_exists(&self.backup)? {
-                self.previous_backup = Some(self.stage_copy(
-                    &self.backup.clone(),
-                    "previous-backup",
+            let preserve_good_backup = self.protect_valid_backup
+                && !is_valid_project_file(self.path)
+                && is_valid_project_file(&self.backup);
+            if preserve_good_backup {
+                // Keep a rollback copy of the existing target without clobbering a valid .bak.
+                if let Ok(staged) = self.stage_copy(
+                    self.path,
+                    "target-rollback",
                     [
-                        SaveStep::PreviousBackupTempCreate,
-                        SaveStep::PreviousBackupWrite,
-                        SaveStep::PreviousBackupSync,
+                        SaveStep::BackupTempCreate,
+                        SaveStep::BackupWrite,
+                        SaveStep::BackupSync,
                     ],
                     steps,
-                )?);
+                ) {
+                    self.rollback_target = Some(staged);
+                }
+            } else {
+                let backup_path = self.stage_copy(
+                    self.path,
+                    "backup",
+                    [
+                        SaveStep::BackupTempCreate,
+                        SaveStep::BackupWrite,
+                        SaveStep::BackupSync,
+                    ],
+                    steps,
+                )?;
+                if path_exists(&self.backup)? {
+                    self.previous_backup = Some(self.stage_copy(
+                        &self.backup.clone(),
+                        "previous-backup",
+                        [
+                            SaveStep::PreviousBackupTempCreate,
+                            SaveStep::PreviousBackupWrite,
+                            SaveStep::PreviousBackupSync,
+                        ],
+                        steps,
+                    )?);
+                }
+                steps.before(SaveStep::BackupRename, None)?;
+                fs::rename(&backup_path, &self.backup)?;
+                self.backup_replaced = true;
             }
-            steps.before(SaveStep::BackupRename, None)?;
-            fs::rename(&backup_path, &self.backup)?;
-            self.backup_replaced = true;
         }
         steps.before(SaveStep::TargetRename, None)?;
         let written_hash = *blake3::hash(serialized.as_bytes()).as_bytes();
@@ -290,6 +467,30 @@ impl<'a> SaveTransaction<'a> {
             self.directory.sync()?;
         }
         Ok(())
+    }
+
+    fn rotate_backup_generations(&self) {
+        if !self.backup_replaced {
+            return;
+        }
+        let Some(previous) = &self.previous_backup else {
+            return;
+        };
+        let bak1 = suffixed_path(self.path, ".bak.1");
+        let bak2 = suffixed_path(self.path, ".bak.2");
+        if self.protect_valid_backup
+            && is_valid_project_file(&bak1)
+            && !is_valid_project_file(previous)
+        {
+            return;
+        }
+        if is_regular_file(&bak1) && is_absent_or_regular_file(&bak2) {
+            let _ = fs::rename(&bak1, &bak2);
+        }
+        if is_absent_or_regular_file(&bak1) {
+            let _ = fs::rename(previous, &bak1);
+            let _ = self.directory.sync();
+        }
     }
 
     fn rollback(&mut self) -> io::Result<()> {
@@ -305,7 +506,11 @@ impl<'a> SaveTransaction<'a> {
                 }
             }
             if self.target_existed {
-                fs::rename(&self.backup, self.path)?;
+                if let Some(rollback_target) = &self.rollback_target {
+                    fs::rename(rollback_target, self.path)?;
+                } else {
+                    fs::rename(&self.backup, self.path)?;
+                }
             } else {
                 fs::remove_file(self.path)?;
             }
@@ -346,13 +551,15 @@ fn save_serialized_unlocked(
     serialized: &str,
     limit: u64,
     path: &Path,
+    protect_valid_backup: bool,
     steps: &mut impl SaveSteps,
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
-    let mut transaction = SaveTransaction::new(path)?;
+    let mut transaction = SaveTransaction::new(path, protect_valid_backup)?;
     if let Err(error) = transaction.run(serialized, steps) {
         return Err(transaction.recover(error).into());
     }
+    transaction.rotate_backup_generations();
     if let Err(error) = transaction.cleanup() {
         return Err(transaction.recover(error).into());
     }
@@ -368,12 +575,13 @@ fn save_serialized(
 ) -> Result<()> {
     check_file_len(serialized.len() as u64, limit)?;
     with_save_lock(path, || {
-        save_serialized_unlocked(serialized, limit, path, steps)
+        save_serialized_unlocked(serialized, limit, path, true, steps)
     })
 }
 
 #[cfg(test)]
 fn save_atomic_with(project: &Project, path: &Path, steps: &mut impl SaveSteps) -> Result<()> {
+    crate::validate_project(project)?;
     save_serialized(
         &save_to_string(project),
         MAX_PROJECT_FILE_BYTES,
@@ -387,6 +595,7 @@ pub(super) fn save_atomic_unlocked(project: &Project, path: &Path) -> Result<()>
         &save_to_string(project),
         MAX_PROJECT_FILE_BYTES,
         path,
+        true,
         &mut FileSystemSteps,
     )
 }
@@ -396,6 +605,7 @@ pub(super) fn save_text_unlocked(serialized: &str, path: &Path) -> Result<()> {
         serialized,
         MAX_PROJECT_FILE_BYTES,
         path,
+        false,
         &mut FileSystemSteps,
     )
 }
@@ -712,5 +922,47 @@ mod tests {
         };
         assert!(save_atomic_with(&p2, &path, &mut steps).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), external_bytes);
+    }
+
+    #[test]
+    fn stale_lock_from_dead_pid_is_reclaimed_immediately() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let lock_path = suffixed_path(&path, ".lock");
+
+        // Find a guaranteed-dead PID so this test never collides with a live process.
+        let dead_pid = (999_996_u32..)
+            .step_by(4)
+            .find(|&pid| !is_process_alive(pid))
+            .expect("dead PID available");
+        fs::write(&lock_path, format!("pid={dead_pid}\ntime_ns=1\nnonce=1\n")).unwrap();
+
+        let mut project = Project::new();
+        project.add_track("Recovered").unwrap();
+        let started = Instant::now();
+        save_atomic(&project, &path).unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stale lock took {:?} instead of reclaiming immediately",
+            started.elapsed()
+        );
+        assert!(!lock_path.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), save_to_string(&project));
+    }
+
+    #[test]
+    fn live_pid_lock_is_not_reclaimed_and_times_out_with_would_block() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("project.purloom");
+        let lock_path = suffixed_path(&path, ".lock");
+        let live_token = format!("pid={}\ntime_ns=1\nnonce=1\n", std::process::id());
+        fs::write(&lock_path, &live_token).unwrap();
+
+        let err = SaveLock::acquire(&path, Duration::from_millis(40))
+            .err()
+            .expect("live PID lock must block");
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), live_token);
     }
 }

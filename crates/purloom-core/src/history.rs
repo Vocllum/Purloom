@@ -2,7 +2,10 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::command::{Direction, Reverts};
-use crate::{Applied, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_ENTRIES};
+use crate::{
+    Applied, ChangeSet, Command, Error, Project, Result, DEFAULT_HISTORY_BYTES,
+    DEFAULT_HISTORY_ENTRIES,
+};
 
 #[derive(Clone, Debug)]
 struct Position(Rc<()>);
@@ -52,7 +55,7 @@ pub struct History {
 
 impl Default for History {
     fn default() -> Self {
-        Self::with_limit(DEFAULT_HISTORY_ENTRIES)
+        Self::with_byte_budget(DEFAULT_HISTORY_ENTRIES, DEFAULT_HISTORY_BYTES)
     }
 }
 
@@ -62,7 +65,7 @@ impl History {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        Self::with_byte_budget(limit, usize::MAX)
+        Self::with_byte_budget(limit, DEFAULT_HISTORY_BYTES)
     }
 
     pub fn with_byte_budget(entries: usize, bytes: usize) -> Self {

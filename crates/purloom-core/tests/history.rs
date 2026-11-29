@@ -743,35 +743,29 @@ fn differential_run(track_count: usize) {
         let mut outcomes = [[0_usize; 2]; KIND_NAMES.len()];
         for operation in 0..3_000 {
             let mut context = format!("tracks={track_count}, operation={operation}");
-            let mut boundary_step = false;
             match random.choose(12) {
                 0 if !oracle.grouping => {
                     history.begin_group().unwrap();
                     oracle.begin_group();
                     counts[3] += 1;
-                    boundary_step = true;
                 }
                 1 if oracle.grouping => {
                     history.end_group().unwrap();
                     oracle.end_group();
                     counts[4] += 1;
-                    boundary_step = true;
                 }
                 2..=3 if !oracle.grouping => {
                     assert_eq!(history.undo(&mut project).unwrap(), oracle.undo().unwrap());
                     counts[1] += 1;
-                    boundary_step = true;
                 }
                 4..=5 if !oracle.grouping => {
                     assert_eq!(history.redo(&mut project).unwrap(), oracle.redo().unwrap());
                     counts[2] += 1;
-                    boundary_step = true;
                 }
                 6 => {
                     history.mark_saved();
                     oracle.mark_saved();
                     counts[5] += 1;
-                    boundary_step = true;
                 }
                 _ => {
                     let command = random_command(&project, &mut random, 0);
@@ -782,12 +776,7 @@ fn differential_run(track_count: usize) {
                     counts[0] += 1;
                 }
             }
-            oracle.check_step(
-                &project,
-                &history,
-                &context,
-                boundary_step || operation % 16 == 0 || operation + 1 == 3_000,
-            );
+            oracle.check(&project, &history, &context);
         }
         assert!(
             counts.into_iter().all(|count| count > 0),
@@ -890,9 +879,9 @@ fn exercise_retained_save_point_boundary(
     oracle.mark_saved();
     oracle.check(project, history, "save point before retained window");
 
-    for step in 0..limit {
+    for _ in 0..limit {
         push_random_valid_entry(project, history, oracle, random, true);
-        oracle.check_step(project, history, "retained window push", step + 1 == limit);
+        oracle.check(project, history, "retained window push");
     }
 
     while oracle.has_undo() {

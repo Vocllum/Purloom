@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use purloom_core::{
-    AssetId, ClipId, Command, DeviceId, LoopRange, Meter, MeterMap, ModuleKind, ParamKey, Project,
-    Tempo, TempoMap, Tick, TrackId, TrackMix,
+    AssetId, ClipCopyMode, ClipId, Command, DeviceId, LauncherSlot, LoopRange, Meter, MeterMap,
+    ModuleKind, ParamKey, Project, Tempo, TempoMap, Tick, TrackId, TrackMix,
 };
 
 use crate::naive::MAX_TIME;
@@ -72,6 +72,35 @@ pub const KIND_NAMES: [&str; 20] = [
     "SetLoopRange",
 ];
 
+pub const CLIP_POOL_KIND_NAMES: [&str; 26] = [
+    "AddTrack",
+    "RemoveTrack",
+    "RenameTrack",
+    "MoveTrack",
+    "SetTrackMix",
+    "AddAsset",
+    "RemoveAsset",
+    "AddClip",
+    "RemoveClip",
+    "MoveClip",
+    "TrimClip",
+    "SetTempoMap",
+    "SetMeterMap",
+    "AddDevice",
+    "RemoveDevice",
+    "MoveDevice",
+    "SetDeviceEnabled",
+    "SetDeviceParam",
+    "Batch",
+    "SetLoopRange",
+    "DuplicateClipLinked",
+    "LinkClips",
+    "MakeClipUnique",
+    "CopyToLauncherMode",
+    "CopyToArrangerMode",
+    "ClearLauncherSlot",
+];
+
 pub fn command_kind(command: &Command) -> usize {
     match command {
         Command::AddTrack { .. } => 0,
@@ -94,10 +123,15 @@ pub fn command_kind(command: &Command) -> usize {
         Command::SetDeviceParam { .. } => 17,
         Command::Batch(_) => 18,
         Command::SetLoopRange(_) => 19,
+        Command::DuplicateClipLinked { .. } => 20,
+        Command::LinkClips { .. } => 21,
+        Command::MakeClipUnique { .. } => 22,
+        Command::CopyToLauncherMode { .. } => 23,
+        Command::CopyToArrangerMode { .. } => 24,
+        Command::ClearLauncherSlot { .. } => 25,
         Command::SetEdgeFades(_)
         | Command::CopyToLauncher { .. }
         | Command::CopyToArranger { .. }
-        | Command::ClearLauncherSlot { .. }
         | Command::SetDeviceAsset { .. }
         | Command::AddSuiteDevice { .. }
         | Command::AddNode { .. }
@@ -131,11 +165,6 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::RetargetLane { .. }
         | Command::EditLane { .. }
         | Command::RemovePanel { .. }
-        | Command::DuplicateClipLinked { .. }
-        | Command::LinkClips { .. }
-        | Command::MakeClipUnique { .. }
-        | Command::CopyToLauncherMode { .. }
-        | Command::CopyToArrangerMode { .. }
         | Command::NestClipsToContainer { .. }
         | Command::AddContainerChild { .. }
         | Command::RemoveContainerChild { .. }
@@ -535,5 +564,70 @@ pub fn random_command(project: &Project, random: &mut SplitMix64, depth: u32) ->
         _ => Command::AddTrack {
             name: "Nested".into(),
         },
+    }
+}
+
+pub fn any_clip_id(project: &Project, random: &mut SplitMix64) -> ClipId {
+    let mut ids: Vec<ClipId> = project.clips().keys().copied().collect();
+    ids.extend(project.launcher_slots().values().map(|clip| clip.id()));
+    if ids.is_empty() || random.choose(10) == 0 {
+        ClipId(9_000_000 + random.next() % 100)
+    } else {
+        ids[random.choose(ids.len())]
+    }
+}
+
+pub fn launcher_slot(project: &Project, random: &mut SplitMix64) -> LauncherSlot {
+    let existing: Vec<LauncherSlot> = project.launcher_slots().keys().copied().collect();
+    if !existing.is_empty() && random.choose(2) == 0 {
+        return existing[random.choose(existing.len())];
+    }
+    LauncherSlot {
+        track: track_id(project, random),
+        scene: random.choose(4) as u32,
+    }
+}
+
+pub fn random_command_with_clip_pools(
+    project: &Project,
+    random: &mut SplitMix64,
+    depth: u32,
+) -> Command {
+    match random.choose(139) {
+        109..=114 => Command::DuplicateClipLinked {
+            id: any_clip_id(project, random),
+            track: track_id(project, random),
+            start: random_start(random),
+        },
+        115..=120 => Command::LinkClips {
+            source: any_clip_id(project, random),
+            target: any_clip_id(project, random),
+        },
+        121..=125 => Command::MakeClipUnique {
+            id: any_clip_id(project, random),
+        },
+        126..=130 => Command::CopyToLauncherMode {
+            clip: clip_id(project, random),
+            slot: launcher_slot(project, random),
+            mode: if random.choose(2) == 0 {
+                ClipCopyMode::Link
+            } else {
+                ClipCopyMode::Copy
+            },
+        },
+        131..=135 => Command::CopyToArrangerMode {
+            slot: launcher_slot(project, random),
+            track: track_id(project, random),
+            start: random_start(random),
+            mode: if random.choose(2) == 0 {
+                ClipCopyMode::Link
+            } else {
+                ClipCopyMode::Copy
+            },
+        },
+        136..=138 => Command::ClearLauncherSlot {
+            slot: launcher_slot(project, random),
+        },
+        _ => random_command(project, random, depth),
     }
 }

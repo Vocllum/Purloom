@@ -7,8 +7,13 @@ mod naive;
 use std::path::Path;
 
 use common::TestDirectory;
-use gen::{command_kind, fixture, random_command, SplitMix64, KIND_NAMES};
-use purloom_core::{open_project, save_to_string, validate_project, Command, History, Project};
+use gen::{
+    command_kind, fixture, random_command, random_command_with_clip_pools, SplitMix64,
+    CLIP_POOL_KIND_NAMES, KIND_NAMES,
+};
+use purloom_core::{
+    open_project, save_atomic, save_to_string, validate_project, Command, History, Project,
+};
 
 const SEEDS: [u64; 8] = [
     0x0000_0000_0000_0001,
@@ -71,6 +76,68 @@ fn random_streams_keep_every_invariant_and_survive_save_and_reopen() {
     }
     for (kind, count) in applied.iter().enumerate() {
         assert!(*count > 0, "{} never applied", KIND_NAMES[kind]);
+    }
+    assert!(
+        undone > 100 && redone > 100,
+        "{undone} undos, {redone} redos"
+    );
+}
+
+#[test]
+fn random_streams_with_clip_pools_keep_invariants_after_every_success_and_failure() {
+    let directory = TestDirectory::new();
+    let mut outcomes = [[0_usize; 2]; CLIP_POOL_KIND_NAMES.len()];
+    let (mut undone, mut redone) = (0, 0);
+    for seed in &SEEDS[..4] {
+        let (mut project, ..) = fixture(3);
+        let mut history = History::new();
+        let mut random = SplitMix64(*seed ^ 0xC11F_F001);
+        for step in 0..2_000 {
+            let label = format!("clip-pool seed {seed:#x} step {step}");
+            match random.choose(12) {
+                0 | 1 => undone += usize::from(history.undo(&mut project).unwrap()),
+                2 => redone += usize::from(history.redo(&mut project).unwrap()),
+                _ => {
+                    let command = random_command_with_clip_pools(&project, &mut random, 0);
+                    let kind = command_kind(&command);
+                    let before = project.snapshot();
+                    let before_next_id = project.next_id();
+                    match history.do_(&mut project, command.clone()) {
+                        Ok(()) => outcomes[kind][0] += 1,
+                        Err(_) => {
+                            outcomes[kind][1] += 1;
+                            assert_eq!(
+                                project.next_id(),
+                                before_next_id,
+                                "{label}: failed {command:?} changed next_id"
+                            );
+                            assert_eq!(
+                                project, before,
+                                "{label}: failed {command:?} leaked partial state"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_valid(&project, &label);
+            if step % 200 == 0 {
+                let path = directory.path().join("clip-pool-stream.purloom");
+                save_atomic(&project, &path).unwrap();
+                let reopened = open_project(&path).unwrap().project;
+                assert_eq!(reopened, project, "{label}: reopened differs");
+                assert_valid(&reopened, &format!("{label} reopened"));
+            }
+        }
+    }
+    for (kind, [applied, rejected]) in outcomes.iter().enumerate() {
+        assert!(*applied > 0, "{} never applied", CLIP_POOL_KIND_NAMES[kind]);
+        if kind >= 20 {
+            assert!(
+                *rejected > 0,
+                "{} never rejected",
+                CLIP_POOL_KIND_NAMES[kind]
+            );
+        }
     }
     assert!(
         undone > 100 && redone > 100,

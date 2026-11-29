@@ -210,8 +210,9 @@ fn load_with_reader(source: &str, reader_version: u64) -> Result<Project> {
     file.into_project()
 }
 
-/// Saves through a synced temporary file, backing up an existing target; refuses a newer target and a file over the size cap.
+/// Saves through a synced temporary file, backing up an existing target; refuses invalid projects, a newer target, and a file over the size cap.
 pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
+    crate::validate_project(project)?;
     let path = path.as_ref();
     atomic_save::with_save_lock(path, || {
         refuse_newer_target(path)?;
@@ -220,6 +221,7 @@ pub fn save_atomic(project: &Project, path: impl AsRef<Path>) -> Result<()> {
 }
 
 pub fn save_atomic_overwriting_newer(project: &Project, path: impl AsRef<Path>) -> Result<()> {
+    crate::validate_project(project)?;
     let path = path.as_ref();
     atomic_save::with_save_lock(path, || atomic_save::save_atomic_unlocked(project, path))
 }
@@ -330,5 +332,38 @@ mod tests {
         let mut longer = Cursor::new(vec![b'a'; 1_000]);
         assert!(is_file_size(read_bounded(&mut longer, 0, 10)));
         assert_eq!(longer.position(), 11);
+    }
+
+    #[test]
+    fn save_atomic_refuses_invalid_project_before_writing_to_disk() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "purloom-presave-validate-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("project.purloom");
+
+        let valid = Project::new();
+        save_atomic(&valid, &path).unwrap();
+        let original_bytes = fs::read_to_string(&path).unwrap();
+
+        let mut invalid = Project::new();
+        invalid.add_track("Main").unwrap();
+        invalid.next_id = 1; // violates IdNotBelowNextId
+
+        let err = save_atomic(&invalid, &path).unwrap_err();
+        assert!(matches!(err, Error::IdNotBelowNextId { .. }));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original_bytes);
+
+        let fresh_path = dir.join("never-created.purloom");
+        let err = save_atomic_overwriting_newer(&invalid, &fresh_path).unwrap_err();
+        assert!(matches!(err, Error::IdNotBelowNextId { .. }));
+        assert!(!fresh_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
