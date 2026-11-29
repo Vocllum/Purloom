@@ -271,7 +271,6 @@ impl Compositor {
         }
 
         let mut frame_damage = DamageRegionSet::with_threshold(self.damage_threshold);
-        frame_damage.merge_from(&self.prev_overlay_damage);
 
         // 1. Update base pixmap (full or partial dirty-rect repaint).
         if viewport_changed || (base_changed && frame.dirty_rects.is_empty()) {
@@ -431,6 +430,7 @@ impl Compositor {
 
         // 4. Copy damaged regions static_pixmap -> present_image and paint high-frequency overlay.
         let new_overlay_damage = overlay_scene.damage_region(scale);
+        frame_damage.merge_from(&self.prev_overlay_damage);
         frame_damage.merge_from(&new_overlay_damage);
         frame_damage.clamp_to(viewport_logical);
         let final_dev_damage = frame_damage.to_device((width, height), scale);

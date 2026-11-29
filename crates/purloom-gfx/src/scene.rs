@@ -912,6 +912,11 @@ impl OverlayScene {
     }
 
     /// Conservative logical damage covering every overlay primitive (including anti-aliasing margin).
+    ///
+    /// Keeps semantically distinct overlay channels (playheads, meter banks, modulation/ghost
+    /// commands) spatially clustered so high-density overlays (e.g. 64 stereo meters + 16 mod
+    /// rings + moving playhead) stay bounded below `MAX_DAMAGE_RECTS` without collapsing across
+    /// unrelated viewport panes.
     pub fn damage_region(&self, scale: f32) -> DamageRegionSet {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
@@ -919,17 +924,22 @@ impl OverlayScene {
             1.0
         };
         let aa_pad = 1.5 / scale.max(1e-6);
-        let mut damage = DamageRegionSet::new();
+
+        let mut playhead_rects = Vec::with_capacity(self.playheads.len());
         for &(rect, _) in &self.playheads {
             if !rect.is_empty() {
-                damage.add(rect.inflate(aa_pad));
+                playhead_rects.push(rect.inflate(aa_pad));
             }
         }
+
+        let mut meter_rects = Vec::with_capacity(self.meter_bars.len());
         for &(rect, _) in &self.meter_bars {
             if !rect.is_empty() {
-                damage.add(rect.inflate(aa_pad));
+                meter_rects.push(rect.inflate(aa_pad));
             }
         }
+
+        let mut cmd_rects = Vec::with_capacity(self.commands.len());
         let mut clip_stack: Vec<Rect> = Vec::new();
         for command in &self.commands {
             match command {
@@ -950,12 +960,30 @@ impl OverlayScene {
                             bounds = bounds.clamp_to(clip.inflate(aa_pad));
                         }
                         if !bounds.is_empty() {
-                            damage.add(bounds);
+                            cmd_rects.push(bounds);
                         }
                     }
                 }
             }
         }
+
+        coalesce_touching_rects(&mut playhead_rects);
+        coalesce_touching_rects(&mut meter_rects);
+        coalesce_touching_rects(&mut cmd_rects);
+
+        // Keep total overlay rects <= MAX_DAMAGE_RECTS / 2 (8) so combining previous and current
+        // frame overlay damage in Compositor::compose_overlay_fast never exceeds MAX_DAMAGE_RECTS.
+        let total = playhead_rects.len() + meter_rects.len() + cmd_rects.len();
+        if total > 8 {
+            compact_channel_rects(&mut playhead_rects, 2);
+            compact_channel_rects(&mut meter_rects, 2);
+            compact_channel_rects(&mut cmd_rects, 4);
+        }
+
+        let mut damage = DamageRegionSet::new();
+        damage.extend(playhead_rects);
+        damage.extend(meter_rects);
+        damage.extend(cmd_rects);
         damage
     }
 
@@ -969,6 +997,128 @@ impl OverlayScene {
 impl From<&HighFreqOverlay> for OverlayScene {
     fn from(overlay: &HighFreqOverlay) -> Self {
         Self::from_high_freq(overlay, HighFreqOverlay::DEFAULT_PLAYHEAD_COLOR)
+    }
+}
+
+fn coalesce_touching_rects(rects: &mut Vec<Rect>) {
+    if rects.len() <= 1 {
+        rects.retain(|r| !r.is_empty());
+        return;
+    }
+    let mut out: Vec<Rect> = Vec::with_capacity(rects.len().min(64));
+    for rect in rects.drain(..) {
+        if rect.is_empty() {
+            continue;
+        }
+        let mut candidate = rect;
+        loop {
+            let mut merged = false;
+            let mut idx = 0;
+            while idx < out.len() {
+                if out[idx].overlaps_or_touches(candidate) {
+                    let existing = out.swap_remove(idx);
+                    candidate = candidate.union(existing);
+                    merged = true;
+                } else {
+                    idx += 1;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+        out.push(candidate);
+    }
+    *rects = out;
+}
+
+fn compact_channel_rects(rects: &mut Vec<Rect>, max_rects: usize) {
+    let cap = max_rects.max(1);
+    if rects.len() <= cap {
+        return;
+    }
+
+    // For large banks (e.g. 64 stereo meters), sort along the dominant layout axis and merge
+    // cheapest adjacent pairs first to keep compaction bounded and O(N log N).
+    const PAIRWISE_LIMIT: usize = 32;
+    if rects.len() > PAIRWISE_LIMIT {
+        let bbox = rects.iter().copied().fold(Rect::ZERO, Rect::union);
+        let horizontal = bbox.width >= bbox.height;
+        let band = if horizontal {
+            let avg_h = rects.iter().map(|r| r.height).sum::<f32>() / rects.len() as f32;
+            (avg_h * 2.0).max(1.0)
+        } else {
+            let avg_w = rects.iter().map(|r| r.width).sum::<f32>() / rects.len() as f32;
+            (avg_w * 2.0).max(1.0)
+        };
+        rects.sort_by(|a, b| {
+            let key = |r: &Rect| {
+                let c = r.center();
+                if horizontal {
+                    ((c.y / band).floor() as i64, r.x, r.y)
+                } else {
+                    ((c.x / band).floor() as i64, r.y, r.x)
+                }
+            };
+            let ka = key(a);
+            let kb = key(b);
+            ka.0.cmp(&kb.0)
+                .then_with(|| ka.1.total_cmp(&kb.1))
+                .then_with(|| ka.2.total_cmp(&kb.2))
+        });
+        while rects.len() > PAIRWISE_LIMIT {
+            let mut best_idx = 0usize;
+            let mut best_cost = (f32::INFINITY, f32::INFINITY);
+            for i in 0..rects.len() - 1 {
+                let u = rects[i].union(rects[i + 1]);
+                let waste = (u.area() - rects[i].area() - rects[i + 1].area()).max(0.0);
+                let cost = (waste, u.area());
+                if cost.0 < best_cost.0 || (cost.0 == best_cost.0 && cost.1 < best_cost.1) {
+                    best_cost = cost;
+                    best_idx = i;
+                }
+            }
+            rects[best_idx] = rects[best_idx].union(rects[best_idx + 1]);
+            rects.remove(best_idx + 1);
+        }
+    }
+
+    // Exact minimum-waste pairwise merge down to `cap`.
+    while rects.len() > cap {
+        let mut best_pair = (0usize, 1usize);
+        let mut best_cost = (f32::INFINITY, f32::INFINITY);
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let u = rects[i].union(rects[j]);
+                let waste = (u.area() - rects[i].area() - rects[j].area()).max(0.0);
+                let cost = (waste, u.area());
+                if cost.0 < best_cost.0 || (cost.0 == best_cost.0 && cost.1 < best_cost.1) {
+                    best_cost = cost;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (i, j) = best_pair;
+        let mut target = i;
+        rects[target] = rects[i].union(rects[j]);
+        rects.swap_remove(j);
+        if target == rects.len() {
+            target = j;
+        }
+        // Absorb any remaining rects now overlapping the merged union.
+        let mut k = 0;
+        while k < rects.len() {
+            if k != target && rects[k].overlaps_or_touches(rects[target]) {
+                let other = rects.swap_remove(k);
+                if target == rects.len() {
+                    target = k;
+                }
+                rects[target] = rects[target].union(other);
+                k = 0;
+            } else {
+                k += 1;
+            }
+        }
     }
 }
 

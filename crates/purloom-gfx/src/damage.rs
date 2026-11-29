@@ -71,33 +71,80 @@ impl DamageRegionSet {
         &self.rects
     }
 
-    /// Inserts a dirty rectangle, coalescing overlapping or touching regions to a fixed point.
+    /// Inserts a dirty rectangle, coalescing overlapping or touching regions to a fixed point
+    /// while splitting cross-shaped intersections whose bounding union would inflate area.
     pub fn add(&mut self, rect: Rect) {
         if self.force_full || rect.is_empty() {
             return;
         }
-        let mut candidate = rect;
-        loop {
-            let mut merged = false;
-            let mut index = 0;
-            while index < self.rects.len() {
-                if self.rects[index].overlaps_or_touches(candidate) {
-                    let existing = self.rects.remove(index);
-                    candidate = candidate.union(existing);
-                    merged = true;
-                } else {
-                    index += 1;
+        const MAX_SPLITS: usize = 16;
+        let mut splits = 0usize;
+        let mut pending = vec![rect];
+        while let Some(mut candidate) = pending.pop() {
+            if candidate.is_empty() {
+                continue;
+            }
+            let mut split_into_queue = false;
+            loop {
+                let mut merged = false;
+                let mut index = 0;
+                while index < self.rects.len() {
+                    let existing = self.rects[index];
+                    if !existing.overlaps_or_touches(candidate) {
+                        index += 1;
+                        continue;
+                    }
+                    let union = existing.union(candidate);
+                    let overlap = existing.intersect(candidate);
+                    let overlap_area = overlap.area();
+                    let exact_area = (existing.area() + candidate.area() - overlap_area).max(0.0);
+                    let bloats_union = union.area() > exact_area * 1.5;
+
+                    if !bloats_union
+                        || splits >= MAX_SPLITS
+                        || self.rects.len() + pending.len() + 4 > MAX_DAMAGE_RECTS
+                    {
+                        self.rects.remove(index);
+                        candidate = union;
+                        merged = true;
+                    } else if overlap_area <= 0.0 || overlap.width <= 1e-4 || overlap.height <= 1e-4
+                    {
+                        // Touching along an edge (or f32 rounding sliver) with high L/T-shape
+                        // union waste: keep disjoint without splitting.
+                        index += 1;
+                    } else {
+                        // Cross-shaped overlap (e.g. vertical playhead crossing horizontal track):
+                        // subtract existing from candidate to stay interior-disjoint without bloat.
+                        let pieces = subtract_rect(candidate, existing);
+                        let valid_split =
+                            pieces.iter().flatten().all(|p| p.area() < candidate.area());
+                        if valid_split {
+                            splits += 1;
+                            for piece in pieces.into_iter().flatten() {
+                                if !piece.is_empty() {
+                                    pending.push(piece);
+                                }
+                            }
+                            split_into_queue = true;
+                            break;
+                        }
+                        self.rects.remove(index);
+                        candidate = union;
+                        merged = true;
+                    }
+                }
+                if split_into_queue || !merged {
+                    break;
                 }
             }
-            if !merged {
-                break;
-            }
-        }
-        self.rects.push(candidate);
-        if self.rects.len() > MAX_DAMAGE_RECTS {
-            if let Some(union) = self.bounds() {
-                self.rects.clear();
-                self.rects.push(union);
+            if !split_into_queue && !candidate.is_empty() {
+                self.rects.push(candidate);
+                if self.rects.len() > MAX_DAMAGE_RECTS {
+                    if let Some(union) = self.bounds() {
+                        self.rects.clear();
+                        self.rects.push(union);
+                    }
+                }
             }
         }
     }
@@ -280,28 +327,65 @@ impl DeviceDamage {
         if rect.is_empty() || self.full {
             return;
         }
-        let mut candidate = rect;
-        loop {
-            let mut merged = false;
-            let mut index = 0;
-            while index < self.rects.len() {
-                if self.rects[index].overlaps_or_touches(candidate) {
-                    let existing = self.rects.remove(index);
-                    candidate = candidate.union(existing);
-                    merged = true;
-                } else {
-                    index += 1;
+        const MAX_SPLITS: usize = 16;
+        let mut splits = 0usize;
+        let mut pending = vec![rect];
+        while let Some(mut candidate) = pending.pop() {
+            if candidate.is_empty() {
+                continue;
+            }
+            let mut split_into_queue = false;
+            loop {
+                let mut merged = false;
+                let mut index = 0;
+                while index < self.rects.len() {
+                    let existing = self.rects[index];
+                    if !existing.overlaps_or_touches(candidate) {
+                        index += 1;
+                        continue;
+                    }
+                    let union = existing.union(candidate);
+                    let overlap_area = existing.intersect(candidate).area();
+                    let exact_area = existing
+                        .area()
+                        .saturating_add(candidate.area())
+                        .saturating_sub(overlap_area);
+                    // Avoid > 1.5x bounding-box bloat on cross/T-shaped device damage.
+                    let bloats_union =
+                        union.area().saturating_mul(2) > exact_area.saturating_mul(3);
+
+                    if !bloats_union
+                        || splits >= MAX_SPLITS
+                        || self.rects.len() + pending.len() + 4 > MAX_DAMAGE_RECTS
+                    {
+                        self.rects.remove(index);
+                        candidate = union;
+                        merged = true;
+                    } else if overlap_area == 0 {
+                        index += 1;
+                    } else {
+                        splits += 1;
+                        for piece in subtract_irect(candidate, existing).into_iter().flatten() {
+                            if !piece.is_empty() {
+                                pending.push(piece);
+                            }
+                        }
+                        split_into_queue = true;
+                        break;
+                    }
+                }
+                if split_into_queue || !merged {
+                    break;
                 }
             }
-            if !merged {
-                break;
-            }
-        }
-        self.rects.push(candidate);
-        if self.rects.len() > MAX_DAMAGE_RECTS {
-            if let Some(union) = self.bounds() {
-                self.rects.clear();
-                self.rects.push(union);
+            if !split_into_queue && !candidate.is_empty() {
+                self.rects.push(candidate);
+                if self.rects.len() > MAX_DAMAGE_RECTS {
+                    if let Some(union) = self.bounds() {
+                        self.rects.clear();
+                        self.rects.push(union);
+                    }
+                }
             }
         }
     }
@@ -333,4 +417,63 @@ fn sanitize_threshold(threshold: f32) -> f32 {
     } else {
         DEFAULT_FULL_REDRAW_THRESHOLD
     }
+}
+
+fn subtract_rect(target: Rect, cut: Rect) -> [Option<Rect>; 4] {
+    let inter = target.intersect(cut);
+    if inter.is_empty() {
+        return [Some(target), None, None, None];
+    }
+    let top = (inter.y > target.y)
+        .then(|| Rect::new(target.x, target.y, target.width, inter.y - target.y));
+    let bottom = (target.bottom() > inter.bottom()).then(|| {
+        Rect::new(
+            target.x,
+            inter.bottom(),
+            target.width,
+            target.bottom() - inter.bottom(),
+        )
+    });
+    let left = (inter.x > target.x)
+        .then(|| Rect::new(target.x, inter.y, inter.x - target.x, inter.height));
+    let right = (target.right() > inter.right()).then(|| {
+        Rect::new(
+            inter.right(),
+            inter.y,
+            target.right() - inter.right(),
+            inter.height,
+        )
+    });
+    [top, bottom, left, right]
+}
+
+fn subtract_irect(target: IRect, cut: IRect) -> [Option<IRect>; 4] {
+    let inter = target.intersect(cut);
+    if inter.is_empty() {
+        return [Some(target), None, None, None];
+    }
+    let tx0 = target.x;
+    let ty0 = target.y;
+    let tx1 = target
+        .right()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let ty1 = target
+        .bottom()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let ix0 = inter.x;
+    let iy0 = inter.y;
+    let ix1 = inter
+        .right()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let iy1 = inter
+        .bottom()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+
+    let non_empty = |r: IRect| (!r.is_empty()).then_some(r);
+    [
+        non_empty(IRect::from_ltrb(tx0, ty0, tx1, iy0)),
+        non_empty(IRect::from_ltrb(tx0, iy1, tx1, ty1)),
+        non_empty(IRect::from_ltrb(tx0, iy0, ix0, iy1)),
+        non_empty(IRect::from_ltrb(ix1, iy0, tx1, iy1)),
+    ]
 }
