@@ -269,7 +269,6 @@ fn t1_e2_05_preferences_and_keymap_persistence_roundtrip() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M4 (issues #4 symlink containment & #5 concurrent save rollback fencing)"]
 fn t1_e2_06_open_project_symlink_containment_and_save_guard() {
     // Part 1: Issue #4 — Symlink / Windows NTFS Junction Containment
     let temp = TempDir::new("t1-e2-06");
@@ -669,7 +668,6 @@ fn t2_e2_05_version_guard_and_preferences_bad_backup_exhaustion() {
 }
 
 #[test]
-#[ignore = "R2 target: requires M4 (issue #4 symlink escape variants)"]
 fn t2_e2_06_symlink_escape_variants() {
     let temp = TempDir::new("t2-e2-06");
     let proj_dir = temp.join("proj");
@@ -827,7 +825,6 @@ fn push_prop_command(project: &mut Project, history: &mut History, rng: &mut Spl
 }
 
 #[test]
-#[ignore = "R2 target: requires M4 (issues #12 & #13 history eviction & without_next_id oracle)"]
 fn t2_e2_07_history_property_and_save_point_eviction_matrix() {
     // 1. Differential property loop (260 ops) against History::with_limit(6) + without_next_id oracle
     let mut rng = SplitMix64(0x0121_3e2e_a7b8_c9d0);

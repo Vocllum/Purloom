@@ -16,10 +16,10 @@ usage: scripts/e2e_r2_gate.sh [--r2|--baseline]
 
 Modes:
   (default, --r2)  Full R2 gate: cleanroom scan, zero unwired stub check,
-                   cargo fmt --check, cargo clippy --locked --workspace
-                   --all-targets -- -D warnings, all 44 [R2] + [BASE] E2E
-                   suites (e2e_r2_* -- --include-ignored), purloom-mcp,
-                   purloom-plugin-host, and purloom-interchange tests.
+                   per-crate cargo fmt --check across all 12 workspace crates,
+                   cargo clippy --locked --workspace --all-targets -- -D warnings,
+                   all [R2] + [BASE] E2E suites (e2e_r2_* without --include-ignored),
+                   purloom-mcp, purloom-plugin-host, and purloom-interchange tests.
   --baseline       Baseline verification: cleanroom scan, cargo fmt --check,
                    cargo clippy, and active [BASE] E2E suites only.
 EOF
@@ -140,18 +140,23 @@ if [ -d docs/research ]; then
   fi
 fi
 
-echo "==> [2/4] cargo fmt --check"
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    for pkg in crates/*; do
-      [ -f "$pkg/Cargo.toml" ] || continue
-      cargo fmt -p "$(basename "$pkg")" -- --check
-    done
-    ;;
-  *)
-    cargo fmt --check
-    ;;
-esac
+echo "==> [2/4] cargo fmt --check (per-crate across workspace)"
+for crate in \
+  purloom-core \
+  purloom-audio-io \
+  purloom-dsp \
+  purloom-devices \
+  purloom-engine \
+  purloom-plugin-host \
+  purloom-interchange \
+  purloom-canvas \
+  purloom-gfx \
+  purloom-ui \
+  purloom-app \
+  purloom-mcp
+do
+  cargo fmt --check -p "$crate"
+done
 
 echo "==> [3/4] cargo clippy --locked --workspace --all-targets -- -D warnings"
 # shellcheck disable=SC2086
@@ -164,7 +169,7 @@ if [ "$mode" = "r2" ]; then
     exit 1
   fi
   # shellcheck disable=SC2086
-  cargo test --locked -p purloom-app --test 'e2e_r2_*' $jobs_flag -- --include-ignored
+  cargo test --locked -p purloom-app --test 'e2e_r2_*' $jobs_flag
   # shellcheck disable=SC2086
   cargo test --locked -p purloom-mcp $jobs_flag
   if grep -q "purloom-plugin-host" Cargo.toml; then
