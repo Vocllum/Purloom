@@ -576,6 +576,8 @@ fn compile_limited(
                 f64::from(track.mix.pan),
                 !track.mix.mute,
             );
+            let mut send_order: Vec<u32> = (0..compiled_sends.len() as u32).collect();
+            send_order.sort_unstable_by_key(|&idx| (compiled_sends[idx as usize].target_id, idx));
             routes.push(BusMixRoute {
                 id: track.id.0,
                 dest,
@@ -589,6 +591,7 @@ fn compile_limited(
                 edge_delay: (mixer_pdc.edge_delays[i] > 0)
                     .then(|| PdcDelay::new(mixer_pdc.edge_delays[i])),
                 sends: compiled_sends.into_boxed_slice(),
+                send_order: send_order.into_boxed_slice(),
             });
         }
         let accum_left: Box<[Box<[f32]>]> = receives
@@ -645,10 +648,13 @@ fn compile_limited(
             .into_iter()
             .map(|idx| idx as u32)
             .collect();
+        let mut route_order: Vec<u32> = (0..routes.len() as u32).collect();
+        route_order.sort_unstable_by_key(|&idx| routes[idx as usize].id);
         Some(Box::new(MixPlan {
             topo_order,
             dag_levels,
             routes: routes.into_boxed_slice(),
+            route_order: route_order.into_boxed_slice(),
             accum_left,
             accum_right,
             post_left: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),

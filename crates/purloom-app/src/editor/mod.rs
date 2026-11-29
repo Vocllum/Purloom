@@ -4,13 +4,13 @@ mod connections;
 mod drag;
 mod edits;
 mod geometry;
-mod keymap;
 mod loops;
 mod mix;
 mod navigate;
 mod params;
 pub mod registry;
 mod selection;
+mod shortcuts_config;
 mod tracks;
 mod trim;
 
@@ -29,21 +29,17 @@ use crate::workbench::display_text;
 pub use actions::AppAction;
 use drag::Drag;
 use geometry::whole;
-pub use keymap::{
-    key_actions, resolve, resolve_for, shortcut_path, Binding, Keymap, KeymapError, Shortcut,
-    ShortcutParseError, BINDINGS, SHORTCUT_COMMANDS,
-};
-pub(crate) use keymap::{DIGITS, LETTERS};
 use loops::LoopDrag;
 use mix::Control;
-#[allow(unused_imports)]
 pub use registry::{
-    ActionAvailability, ActionChord, ActionContext, ActionDescriptor, ActionHandlerKind, ActionId,
-    ActionKey, ActionQuery, ActionRegistry, ActionScope, ActionTrigger, ArrangementTool,
-    EscapeStep, MenuPath, MouseButton, RegistryError, TriggerConflict, TriggerParseError,
-    WorkbenchAction,
+    key_actions, resolve, resolve_for, ActionAvailability, ActionChord, ActionContext,
+    ActionDescriptor, ActionHandlerKind, ActionId, ActionKey, ActionRegistry, ActionScope,
+    ActionTrigger, ArrangementTool, DisplacedDefault, MenuPath, MouseButton, RegistryError,
+    TriggerConflict, TriggerParseError, WorkbenchAction,
 };
+pub(crate) use registry::{DIGITS, LETTERS};
 pub use selection::Selection;
+pub use shortcuts_config::{shortcut_path, ShortcutConfigError};
 use trim::Trim;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

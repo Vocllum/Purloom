@@ -1,20 +1,33 @@
-#![allow(dead_code)]
-
 use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
-use super::keymap::{Binding, Keymap, Shortcut, BINDINGS, SHORTCUT_COMMANDS};
 use super::AppAction;
+use crate::studio::AutoWriteMode;
+
+pub(crate) const LETTERS: [Key; 26] = {
+    use Key::*;
+    [
+        A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    ]
+};
+
+pub(crate) const DIGITS: [Key; 10] = {
+    use Key::*;
+    [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ]
+};
 
 /// Stable identifier for any built-in or extension action.
 ///
-/// Built-ins use borrowed `&'static str` IDs (including all 45 legacy `SHORTCUT_COMMANDS` IDs
+/// Built-ins use borrowed `&'static str` IDs (including all 45 built-in `AppAction` IDs
 /// for 100% `shortcuts.json` compatibility). UI extensions use owned `"ext.<ext_id>.<command>"` IDs.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -152,24 +165,6 @@ impl ActionScope {
         }
         chain
     }
-}
-
-/// Ordered Escape-key handling contract (G2 resolution).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum EscapeStep {
-    CancelGesture,
-    CloseMenuOrPeek,
-    ClearSelection,
-    PopPage,
-}
-
-impl EscapeStep {
-    pub const ORDER: [Self; 4] = [
-        Self::CancelGesture,
-        Self::CloseMenuOrPeek,
-        Self::ClearSelection,
-        Self::PopPage,
-    ];
 }
 
 /// R2 Arrangement editing tool set (Bitwig-style 1..5 in `Arrangement` scope).
@@ -582,35 +577,6 @@ impl ActionChord {
         }
     }
 
-    pub fn from_shortcut(shortcut: Shortcut) -> Option<Self> {
-        Some(Self {
-            key: ActionKey::from_ui_key(shortcut.key)?,
-            primary: shortcut.primary,
-            shift: Some(shortcut.shift),
-            alt: shortcut.alt,
-            off_mac: false,
-        })
-    }
-
-    pub fn from_binding(binding: Binding) -> Option<Self> {
-        Some(Self {
-            key: ActionKey::from_ui_key(binding.key)?,
-            primary: binding.primary,
-            shift: binding.shift,
-            alt: binding.alt,
-            off_mac: binding.off_mac,
-        })
-    }
-
-    pub fn to_shortcut(self) -> Option<Shortcut> {
-        Some(Shortcut {
-            key: self.key.to_ui_key()?,
-            primary: self.primary,
-            shift: self.shift == Some(true),
-            alt: self.alt,
-        })
-    }
-
     pub fn matches(&self, key: ActionKey, mac: bool, modifiers: Modifiers) -> bool {
         self.key == key
             && !(self.off_mac && mac)
@@ -711,10 +677,6 @@ impl ActionTrigger {
             shift,
             alt,
         }
-    }
-
-    pub fn from_shortcut(shortcut: Shortcut) -> Option<Self> {
-        ActionChord::from_shortcut(shortcut).map(Self::Key)
     }
 
     pub fn matches_key(&self, key: ActionKey, mac: bool, modifiers: Modifiers) -> bool {
@@ -891,6 +853,29 @@ pub enum WorkbenchAction {
     OpenPreferences,
     OpenThemeSettings,
     OpenExtensions,
+    ScanClapPlugins,
+    OpenPluginPreferences,
+    SaveDevicePreset,
+    LoadDevicePreset,
+    OpenDeviceChooser,
+    ToggleTakeLaneLoopRecording,
+    ToggleAuditionNextTakeLane,
+    FlattenCompToClips,
+    ToggleFreezeTrack,
+    BounceRangeInPlace,
+    MidiQuantize,
+    MidiHumanize,
+    MidiScaleLockTranspose,
+    MidiLegato,
+    MidiVelocityRamp,
+    MidiArpeggiate,
+    SliceTransientsToMidi,
+    CycleAutoWriteMode,
+    SetAutoWriteOff,
+    SetAutoWriteRead,
+    SetAutoWriteTouch,
+    SetAutoWriteLatch,
+    SetAutoWriteWrite,
 }
 
 /// Dispatch target ownership for an action in `ActionRegistry`.
@@ -1070,6 +1055,9 @@ pub struct ActionContext {
     pub inspector_open: bool,
     pub edit_layout: bool,
     pub peek_open: bool,
+    pub take_lane_loop_recording: bool,
+    pub selected_track_frozen: bool,
+    pub auto_write_mode: AutoWriteMode,
     pub active_arrangement_tool: Option<ArrangementTool>,
     pub active_notes_tool: Option<NotesTool>,
     pub enabled_extensions: BTreeSet<String>,
@@ -1126,6 +1114,12 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplacedDefault {
+    pub action_id: ActionId,
+    pub trigger: ActionTrigger,
+}
+
 /// Unified registry driving menus, keyboard/mouse shortcuts, command bar search, toolbar pins,
 /// UI extensions, and MCP action dispatch.
 #[derive(Clone, Debug)]
@@ -1133,6 +1127,9 @@ pub struct ActionRegistry {
     entries: BTreeMap<ActionId, ActionDescriptor>,
     order: Vec<ActionId>,
     user_overrides: BTreeMap<ActionId, Vec<ActionTrigger>>,
+    explicit_overrides: BTreeSet<ActionId>,
+    displaced_defaults: Vec<DisplacedDefault>,
+    deferred_ext_overrides: BTreeMap<ActionId, Vec<ActionTrigger>>,
     extension_index: BTreeMap<String, Vec<ActionId>>,
 }
 
@@ -1143,17 +1140,33 @@ impl Default for ActionRegistry {
 }
 
 impl ActionRegistry {
+    pub fn default_builtins() -> &'static Self {
+        static BUILTINS: OnceLock<ActionRegistry> = OnceLock::new();
+        BUILTINS.get_or_init(Self::builtins)
+    }
+
     pub fn builtins() -> Self {
         let mut registry = Self {
             entries: BTreeMap::new(),
             order: Vec::new(),
             user_overrides: BTreeMap::new(),
+            explicit_overrides: BTreeSet::new(),
+            displaced_defaults: Vec::new(),
+            deferred_ext_overrides: BTreeMap::new(),
             extension_index: BTreeMap::new(),
         };
         for descriptor in build_builtin_descriptors() {
             registry.insert_builtin(descriptor);
         }
         registry
+    }
+
+    pub fn with_shortcut_overrides(
+        overrides: Vec<(ActionId, Vec<ActionTrigger>)>,
+    ) -> Result<Self, RegistryError> {
+        let mut registry = Self::builtins();
+        registry.apply_shortcut_overrides(overrides)?;
+        Ok(registry)
     }
 
     fn insert_builtin(&mut self, descriptor: ActionDescriptor) {
@@ -1216,92 +1229,186 @@ impl ActionRegistry {
             .map(|trigger| trigger.label(mac))
     }
 
-    /// Assign user-customized triggers to an action after verifying no same-scope collision.
+    /// Assign user-customized triggers to an action using the same conflict and displacement
+    /// rules as `apply_shortcut_overrides`, rolling back atomically on error.
     pub fn set_user_triggers(
         &mut self,
         id: &ActionId,
         triggers: Vec<ActionTrigger>,
     ) -> Result<(), RegistryError> {
-        let Some(target) = self.entries.get(id) else {
+        if !self.entries.contains_key(id) {
             return Err(RegistryError::UnknownAction(id.clone()));
-        };
-        let scope = target.scope;
-        validate_trigger_list_unique(scope, id, &triggers)?;
-        for other in self.in_scope(scope) {
-            if &other.id == id {
-                continue;
-            }
-            for trigger in &triggers {
-                if self
-                    .effective_triggers(&other.id)
-                    .iter()
-                    .any(|existing| existing.overlaps(trigger))
-                {
-                    return Err(RegistryError::TriggerConflict(TriggerConflict {
-                        scope,
-                        first: other.id.clone(),
-                        second: id.clone(),
-                        trigger: *trigger,
-                    }));
-                }
-            }
         }
-        self.user_overrides.insert(id.clone(), triggers);
+        let mut overrides = self.collect_explicit_overrides_without(Some(id));
+        overrides.push((id.clone(), triggers));
+        self.apply_shortcut_overrides(overrides)
+    }
+
+    /// Try to reset user-customized triggers for `id`, returning `Err(TriggerConflict)`
+    /// without mutating state if restoring the default would collide with another binding.
+    pub fn try_reset_user_triggers(&mut self, id: &ActionId) -> Result<(), RegistryError> {
+        if self.explicit_overrides.contains(id) {
+            let overrides = self.collect_explicit_overrides_without(Some(id));
+            self.apply_shortcut_overrides(overrides)?;
+        }
+        self.deferred_ext_overrides.remove(id);
         Ok(())
     }
 
     pub fn reset_user_triggers(&mut self, id: &ActionId) {
-        self.user_overrides.remove(id);
+        let _ = self.try_reset_user_triggers(id);
+    }
+
+    pub fn has_explicit_override(&self, id: &ActionId) -> bool {
+        self.explicit_overrides.contains(id)
     }
 
     pub fn reset_all_user_triggers(&mut self) {
         self.user_overrides.clear();
+        self.explicit_overrides.clear();
+        self.displaced_defaults.clear();
+        self.deferred_ext_overrides.clear();
     }
 
-    /// Import overrides from a legacy `Keymap` (`shortcuts.json` v1) atomically.
-    pub fn apply_legacy_keymap(&mut self, keymap: &Keymap) -> Result<(), RegistryError> {
-        let mut next_overrides = self.user_overrides.clone();
-        for displaced in keymap.displaced_defaults() {
-            let Some(id) = ActionId::from_app_action(displaced.action) else {
-                continue;
+    pub fn overrides(&self) -> impl Iterator<Item = (&ActionId, &[ActionTrigger])> {
+        self.explicit_overrides
+            .iter()
+            .filter_map(|id| Some((id, self.user_overrides.get(id)?.as_slice())))
+    }
+
+    pub(crate) fn explicit_override_ids(&self) -> impl Iterator<Item = &ActionId> {
+        self.order
+            .iter()
+            .filter(|id| self.explicit_overrides.contains(*id))
+    }
+
+    pub(crate) fn deferred_extension_overrides(
+        &self,
+    ) -> impl Iterator<Item = (&ActionId, &[ActionTrigger])> {
+        self.deferred_ext_overrides
+            .iter()
+            .map(|(id, triggers)| (id, triggers.as_slice()))
+    }
+
+    pub(crate) fn set_deferred_extension_overrides(
+        &mut self,
+        deferred: BTreeMap<ActionId, Vec<ActionTrigger>>,
+    ) {
+        self.deferred_ext_overrides = deferred;
+    }
+
+    fn collect_explicit_overrides_without(
+        &self,
+        excluded: Option<&ActionId>,
+    ) -> Vec<(ActionId, Vec<ActionTrigger>)> {
+        self.order
+            .iter()
+            .filter(|id| excluded != Some(*id) && self.explicit_overrides.contains(*id))
+            .filter_map(|id| {
+                self.user_overrides
+                    .get(id)
+                    .map(|triggers| (id.clone(), triggers.clone()))
+            })
+            .collect()
+    }
+
+    pub fn displaced_defaults(&self) -> &[DisplacedDefault] {
+        &self.displaced_defaults
+    }
+
+    /// Apply shortcut overrides (from `shortcuts.json` or programmatic config) atomically.
+    /// Non-yielding default triggers that collide with an override fail with `TriggerConflict`;
+    /// yieldable defaults are cleanly displaced and recorded in `displaced_defaults()`.
+    pub fn apply_shortcut_overrides(
+        &mut self,
+        overrides: Vec<(ActionId, Vec<ActionTrigger>)>,
+    ) -> Result<(), RegistryError> {
+        let mut next_overrides = BTreeMap::new();
+        let mut next_explicit = BTreeSet::new();
+        let mut next_displaced = Vec::new();
+
+        for (index, (id, triggers)) in overrides.iter().enumerate() {
+            let Some(desc) = self.entries.get(id) else {
+                return Err(RegistryError::UnknownAction(id.clone()));
             };
-            let Some(displaced_chord) = ActionChord::from_binding(*displaced) else {
-                continue;
-            };
-            let displaced_trigger = ActionTrigger::Key(displaced_chord);
-            let remaining: Vec<ActionTrigger> = next_overrides
-                .get(&id)
-                .map(Vec::as_slice)
-                .or_else(|| {
-                    self.entries
-                        .get(&id)
-                        .map(|desc| desc.default_triggers.as_slice())
-                })
-                .unwrap_or(&[])
-                .iter()
-                .copied()
-                .filter(|trigger| !trigger.overlaps(&displaced_trigger))
-                .collect();
-            next_overrides.insert(id, remaining);
+            if overrides[..index].iter().any(|(earlier, _)| earlier == id) {
+                return Err(RegistryError::DuplicateAction(id.clone()));
+            }
+            validate_trigger_list_unique(desc.scope, id, triggers)?;
+            next_explicit.insert(id.clone());
+            next_overrides.insert(id.clone(), triggers.clone());
         }
-        for (action, shortcuts) in keymap.overrides() {
-            let Some(id) = ActionId::from_app_action(*action) else {
-                return Err(RegistryError::UnknownAction(ActionId::owned(format!(
-                    "{action:?}"
-                ))));
+
+        let assigned: Vec<(ActionScope, ActionId, Vec<ActionTrigger>)> = overrides
+            .iter()
+            .filter_map(|(id, triggers)| {
+                let scope = self.entries.get(id)?.scope;
+                Some((scope, id.clone(), triggers.clone()))
+            })
+            .collect();
+
+        for id in &self.order {
+            if next_explicit.contains(id) {
+                continue;
+            }
+            let Some(desc) = self.entries.get(id) else {
+                continue;
             };
-            let triggers: Vec<ActionTrigger> = shortcuts
+            let scope_assigned: Vec<(ActionScope, &ActionId, &ActionTrigger)> = assigned
                 .iter()
-                .filter_map(|shortcut| ActionTrigger::from_shortcut(*shortcut))
+                .filter(|(scope, _, _)| {
+                    *scope == desc.scope
+                        || (*scope == ActionScope::Global && desc.scope != ActionScope::Modal)
+                })
+                .flat_map(|(scope, other_id, triggers)| {
+                    triggers
+                        .iter()
+                        .map(move |trigger| (*scope, other_id, trigger))
+                })
                 .collect();
-            next_overrides.insert(id, triggers);
+            if scope_assigned.is_empty() {
+                continue;
+            }
+            let mut remaining = Vec::with_capacity(desc.default_triggers.len());
+            let mut displaced_any = false;
+            for trigger in &desc.default_triggers {
+                if let Some(&(culprit_scope, culprit, _)) = scope_assigned
+                    .iter()
+                    .find(|(_, _, assigned_trigger)| trigger.overlaps(assigned_trigger))
+                {
+                    if is_yieldable_default(id, trigger) {
+                        displaced_any = true;
+                        next_displaced.push(DisplacedDefault {
+                            action_id: id.clone(),
+                            trigger: *trigger,
+                        });
+                    } else if culprit_scope == desc.scope {
+                        return Err(RegistryError::TriggerConflict(TriggerConflict {
+                            scope: desc.scope,
+                            first: id.clone(),
+                            second: culprit.clone(),
+                            trigger: *trigger,
+                        }));
+                    } else {
+                        displaced_any = true;
+                    }
+                } else {
+                    remaining.push(*trigger);
+                }
+            }
+            if displaced_any {
+                next_overrides.insert(id.clone(), remaining);
+            }
         }
 
         let conflicts = detect_conflicts_with(&self.entries, &self.order, &next_overrides);
         if let Some(conflict) = conflicts.into_iter().next() {
             return Err(RegistryError::TriggerConflict(conflict));
         }
+
         self.user_overrides = next_overrides;
+        self.explicit_overrides = next_explicit;
+        self.displaced_defaults = next_displaced;
         Ok(())
     }
 
@@ -1316,31 +1423,7 @@ impl ActionRegistry {
         ext_id: &str,
         descriptor: ActionDescriptor,
     ) -> Result<(), RegistryError> {
-        self.validate_extension_descriptor(ext_id, &descriptor)?;
-        for existing in self.in_scope(descriptor.scope) {
-            for trigger in &descriptor.default_triggers {
-                if self
-                    .effective_triggers(&existing.id)
-                    .iter()
-                    .any(|bound| bound.overlaps(trigger))
-                {
-                    return Err(RegistryError::TriggerConflict(TriggerConflict {
-                        scope: descriptor.scope,
-                        first: existing.id.clone(),
-                        second: descriptor.id.clone(),
-                        trigger: *trigger,
-                    }));
-                }
-            }
-        }
-        let id = descriptor.id.clone();
-        self.order.push(id.clone());
-        self.entries.insert(id.clone(), descriptor);
-        self.extension_index
-            .entry(ext_id.to_owned())
-            .or_default()
-            .push(id);
-        Ok(())
+        self.register_extension_actions(ext_id, vec![descriptor])
     }
 
     /// Atomically register a batch of actions contributed by UI extension `ext_id`.
@@ -1351,70 +1434,104 @@ impl ActionRegistry {
     ) -> Result<(), RegistryError> {
         validate_extension_id(ext_id)?;
         let mut seen_ids = BTreeSet::new();
-        for (index, descriptor) in descriptors.iter().enumerate() {
+        for descriptor in &descriptors {
             self.validate_extension_descriptor(ext_id, descriptor)?;
             if !seen_ids.insert(descriptor.id.clone()) {
                 return Err(RegistryError::DuplicateAction(descriptor.id.clone()));
             }
-            for existing in self.in_scope(descriptor.scope) {
-                for trigger in &descriptor.default_triggers {
-                    if self
-                        .effective_triggers(&existing.id)
-                        .iter()
-                        .any(|bound| bound.overlaps(trigger))
-                    {
-                        return Err(RegistryError::TriggerConflict(TriggerConflict {
-                            scope: descriptor.scope,
-                            first: existing.id.clone(),
-                            second: descriptor.id.clone(),
-                            trigger: *trigger,
-                        }));
-                    }
-                }
-            }
-            for earlier in &descriptors[..index] {
-                if earlier.scope != descriptor.scope {
-                    continue;
-                }
-                for trigger in &descriptor.default_triggers {
-                    if earlier
-                        .default_triggers
-                        .iter()
-                        .any(|bound| bound.overlaps(trigger))
-                    {
-                        return Err(RegistryError::TriggerConflict(TriggerConflict {
-                            scope: descriptor.scope,
-                            first: earlier.id.clone(),
-                            second: descriptor.id.clone(),
-                            trigger: *trigger,
-                        }));
-                    }
-                }
-            }
         }
+        if descriptors.is_empty() {
+            return Ok(());
+        }
+
+        let prev_order_len = self.order.len();
+        let prev_ext_len = self.extension_index.get(ext_id).map_or(0, Vec::len);
+        let mut overrides = self.collect_explicit_overrides_without(None);
+        let mut consumed_deferred = Vec::new();
+        let mut inserted_ids = Vec::with_capacity(descriptors.len());
+
         for descriptor in descriptors {
             let id = descriptor.id.clone();
+            if let Some(deferred) = self.deferred_ext_overrides.get(&id) {
+                overrides.push((id.clone(), deferred.clone()));
+                consumed_deferred.push(id.clone());
+            }
             self.order.push(id.clone());
             self.entries.insert(id.clone(), descriptor);
             self.extension_index
                 .entry(ext_id.to_owned())
                 .or_default()
-                .push(id);
+                .push(id.clone());
+            inserted_ids.push(id);
+        }
+
+        if let Err(err) = self.apply_shortcut_overrides(overrides) {
+            for id in &inserted_ids {
+                self.entries.remove(id);
+            }
+            self.order.truncate(prev_order_len);
+            if prev_ext_len == 0 {
+                self.extension_index.remove(ext_id);
+            } else if let Some(list) = self.extension_index.get_mut(ext_id) {
+                list.truncate(prev_ext_len);
+            }
+            return Err(err);
+        }
+
+        for id in consumed_deferred {
+            self.deferred_ext_overrides.remove(&id);
         }
         Ok(())
     }
 
-    /// Immediately remove every action (and any user overrides) belonging to extension `ext_id`.
+    /// Immediately remove every action (and any user overrides, including deferred overrides)
+    /// belonging to extension `ext_id`.
     pub fn unregister_extension_actions(&mut self, ext_id: &str) -> usize {
+        self.unregister_extension_actions_inner(ext_id, false)
+    }
+
+    /// Unregister every action belonging to extension `ext_id` while stashing any active
+    /// `explicit_overrides` back into `deferred_ext_overrides` so temporary disable/reload
+    /// preserves user-customized extension shortcuts.
+    pub fn unregister_extension_actions_preserving_overrides(&mut self, ext_id: &str) -> usize {
+        self.unregister_extension_actions_inner(ext_id, true)
+    }
+
+    fn unregister_extension_actions_inner(
+        &mut self,
+        ext_id: &str,
+        preserve_overrides: bool,
+    ) -> usize {
+        if !preserve_overrides && validate_extension_id(ext_id).is_ok() {
+            let prefix = format!("ext.{ext_id}.");
+            self.deferred_ext_overrides
+                .retain(|id, _| !id.as_str().starts_with(&prefix));
+        }
         let Some(ids) = self.extension_index.remove(ext_id) else {
             return 0;
         };
         let removed: BTreeSet<ActionId> = ids.into_iter().collect();
+        let mut had_explicit = false;
         for id in &removed {
             self.entries.remove(id);
-            self.user_overrides.remove(id);
+            let override_triggers = self.user_overrides.remove(id);
+            if self.explicit_overrides.remove(id) {
+                had_explicit = true;
+                if preserve_overrides {
+                    if let Some(triggers) = override_triggers {
+                        self.deferred_ext_overrides.insert(id.clone(), triggers);
+                    }
+                }
+            }
+            if !preserve_overrides {
+                self.deferred_ext_overrides.remove(id);
+            }
         }
         self.order.retain(|id| !removed.contains(id));
+        if had_explicit {
+            let overrides = self.collect_explicit_overrides_without(None);
+            let _ = self.apply_shortcut_overrides(overrides);
+        }
         removed.len()
     }
 
@@ -1473,6 +1590,7 @@ impl ActionRegistry {
     }
 
     /// Resolve a keyboard press against an ordered slice of active scopes (highest precedence first).
+    /// Explicit user overrides take precedence across active scopes before untouched defaults.
     pub fn resolve_key(
         &self,
         key: ActionKey,
@@ -1481,17 +1599,22 @@ impl ActionRegistry {
         mac: bool,
         text_focus: bool,
     ) -> Option<&ActionId> {
-        for &scope in active_scopes {
-            for desc in self.in_scope(scope) {
-                if text_focus && !desc.works_while_typing {
-                    continue;
-                }
-                if self
-                    .effective_triggers(&desc.id)
-                    .iter()
-                    .any(|trigger| trigger.matches_key(key, mac, modifiers))
-                {
-                    return Some(&desc.id);
+        for override_only in [true, false] {
+            for &scope in active_scopes {
+                for desc in self.in_scope(scope) {
+                    if self.user_overrides.contains_key(&desc.id) != override_only {
+                        continue;
+                    }
+                    if text_focus && !desc.works_while_typing {
+                        continue;
+                    }
+                    if self
+                        .effective_triggers(&desc.id)
+                        .iter()
+                        .any(|trigger| trigger.matches_key(key, mac, modifiers))
+                    {
+                        return Some(&desc.id);
+                    }
                 }
             }
         }
@@ -1507,21 +1630,30 @@ impl ActionRegistry {
         mac: bool,
         text_focus: bool,
     ) -> Option<&ActionId> {
-        for &scope in active_scopes {
-            for desc in self.in_scope(scope) {
-                if text_focus && !desc.works_while_typing {
-                    continue;
-                }
-                if self
-                    .effective_triggers(&desc.id)
-                    .iter()
-                    .any(|trigger| trigger.matches_mouse(button, mac, modifiers))
-                {
-                    return Some(&desc.id);
+        for override_only in [true, false] {
+            for &scope in active_scopes {
+                for desc in self.in_scope(scope) {
+                    if self.user_overrides.contains_key(&desc.id) != override_only {
+                        continue;
+                    }
+                    if text_focus && !desc.works_while_typing {
+                        continue;
+                    }
+                    if self
+                        .effective_triggers(&desc.id)
+                        .iter()
+                        .any(|trigger| trigger.matches_mouse(button, mac, modifiers))
+                    {
+                        return Some(&desc.id);
+                    }
                 }
             }
         }
         None
+    }
+
+    pub fn app_shortcut_label(&self, action: AppAction, mac: bool) -> Option<String> {
+        ActionId::from_app_action(action).and_then(|id| self.primary_shortcut_label(&id, mac))
     }
 
     /// Resolve a normalized `ActionTrigger` directly against active scopes.
@@ -1583,6 +1715,44 @@ impl ActionRegistry {
         }
     }
 
+    pub fn resolve_app_for(
+        &self,
+        mac: bool,
+        key: Key,
+        modifiers: Modifiers,
+        text_focus: bool,
+    ) -> Option<AppAction> {
+        let action_key = ActionKey::from_ui_key(key)?;
+        const APP_SCOPES: [ActionScope; 3] = [
+            ActionScope::PianoRoll,
+            ActionScope::Arrangement,
+            ActionScope::Global,
+        ];
+        for override_only in [true, false] {
+            for scope in APP_SCOPES {
+                for desc in self.in_scope(scope) {
+                    let ActionHandlerKind::App(action) = desc.handler else {
+                        continue;
+                    };
+                    if self.user_overrides.contains_key(&desc.id) != override_only {
+                        continue;
+                    }
+                    if text_focus && !desc.works_while_typing {
+                        continue;
+                    }
+                    if self
+                        .effective_triggers(&desc.id)
+                        .iter()
+                        .any(|trigger| trigger.matches_key(action_key, mac, modifiers))
+                    {
+                        return Some(action);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn availability(&self, id: &ActionId, ctx: &ActionContext) -> ActionAvailability {
         let Some(desc) = self.entries.get(id) else {
             return ActionAvailability::Hidden;
@@ -1628,18 +1798,31 @@ impl ActionRegistry {
         items.into_iter().map(|(_, _, desc)| desc).collect()
     }
 
-    /// Return distinct top-level menu names in registration order.
+    /// Return distinct top-level menu names in canonical order (`File`, `Edit`, `Add`, `View`)
+    /// followed by any extension-defined menu names in registration order.
     pub fn menu_names(&self) -> Vec<&str> {
-        let mut names = Vec::new();
+        const CANONICAL: [&str; 4] = ["File", "Edit", "Add", "View"];
+        let mut present = Vec::new();
         for desc in self.all() {
             if let Some(path) = &desc.menu_path {
                 let name = path.menu.as_ref();
-                if !names.contains(&name) {
-                    names.push(name);
+                if !present.contains(&name) {
+                    present.push(name);
                 }
             }
         }
-        names
+        let mut ordered = Vec::with_capacity(present.len());
+        for canonical in CANONICAL {
+            if present.contains(&canonical) {
+                ordered.push(canonical);
+            }
+        }
+        for name in present {
+            if !ordered.contains(&name) {
+                ordered.push(name);
+            }
+        }
+        ordered
     }
 
     /// Fuzzy/ranked command-bar search over label, stable ID, group, and `search_keywords`.
@@ -1686,7 +1869,17 @@ fn is_valid_command_segment(segment: &str) -> bool {
         && !segment.contains("..")
 }
 
-fn validate_trigger_list_unique(
+pub(crate) fn is_valid_extension_action_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ext.") else {
+        return false;
+    };
+    let Some((ext_id, command)) = rest.split_once('.') else {
+        return false;
+    };
+    validate_extension_id(ext_id).is_ok() && is_valid_command_segment(command)
+}
+
+pub(crate) fn validate_trigger_list_unique(
     scope: ActionScope,
     id: &ActionId,
     triggers: &[ActionTrigger],
@@ -1800,6 +1993,14 @@ fn evaluate_availability(desc: &ActionDescriptor, ctx: &ActionContext) -> Action
         }
     }
     if !desc.works_without_project && !ctx.project_open {
+        if matches!(
+            desc.handler,
+            ActionHandlerKind::App(AppAction::ProjectSettings)
+        ) {
+            return ActionAvailability::disabled(
+                "Open a project before changing project settings.",
+            );
+        }
         return ActionAvailability::disabled("Open a project to use this command.");
     }
     match &desc.handler {
@@ -2059,7 +2260,30 @@ fn evaluate_workbench_availability(wb: WorkbenchAction, ctx: &ActionContext) -> 
         | W::ToggleEditLayout
         | W::OpenPreferences
         | W::OpenThemeSettings
-        | W::OpenExtensions => ActionAvailability::Enabled,
+        | W::OpenExtensions
+        | W::ScanClapPlugins
+        | W::OpenPluginPreferences
+        | W::SaveDevicePreset
+        | W::LoadDevicePreset
+        | W::OpenDeviceChooser
+        | W::ToggleTakeLaneLoopRecording
+        | W::ToggleAuditionNextTakeLane
+        | W::FlattenCompToClips
+        | W::ToggleFreezeTrack
+        | W::BounceRangeInPlace
+        | W::MidiQuantize
+        | W::MidiHumanize
+        | W::MidiScaleLockTranspose
+        | W::MidiLegato
+        | W::MidiVelocityRamp
+        | W::MidiArpeggiate
+        | W::SliceTransientsToMidi
+        | W::CycleAutoWriteMode
+        | W::SetAutoWriteOff
+        | W::SetAutoWriteRead
+        | W::SetAutoWriteTouch
+        | W::SetAutoWriteLatch
+        | W::SetAutoWriteWrite => ActionAvailability::Enabled,
     }
 }
 
@@ -2079,6 +2303,27 @@ fn evaluate_checked(desc: &ActionDescriptor, ctx: &ActionContext) -> Option<bool
         ActionHandlerKind::Workbench(WorkbenchAction::ToggleInspector) => Some(ctx.inspector_open),
         ActionHandlerKind::Workbench(WorkbenchAction::ToggleEditLayout) => Some(ctx.edit_layout),
         ActionHandlerKind::Workbench(WorkbenchAction::TogglePeek) => Some(ctx.peek_open),
+        ActionHandlerKind::Workbench(WorkbenchAction::ToggleTakeLaneLoopRecording) => {
+            Some(ctx.take_lane_loop_recording)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::ToggleFreezeTrack) => {
+            Some(ctx.selected_track_frozen)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::SetAutoWriteOff) => {
+            Some(ctx.auto_write_mode == AutoWriteMode::Off)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::SetAutoWriteRead) => {
+            Some(ctx.auto_write_mode == AutoWriteMode::Read)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::SetAutoWriteTouch) => {
+            Some(ctx.auto_write_mode == AutoWriteMode::Touch)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::SetAutoWriteLatch) => {
+            Some(ctx.auto_write_mode == AutoWriteMode::Latch)
+        }
+        ActionHandlerKind::Workbench(WorkbenchAction::SetAutoWriteWrite) => {
+            Some(ctx.auto_write_mode == AutoWriteMode::Write)
+        }
         ActionHandlerKind::Workbench(WorkbenchAction::SelectToolPointer) => ctx
             .active_arrangement_tool
             .map(|t| t == ArrangementTool::Pointer),
@@ -2098,386 +2343,84 @@ fn evaluate_checked(desc: &ActionDescriptor, ctx: &ActionContext) -> Option<bool
     }
 }
 
-fn legacy_triggers_for(action: AppAction) -> Vec<ActionTrigger> {
-    BINDINGS
-        .iter()
-        .filter(|binding| binding.action == action)
-        .filter_map(|binding| ActionChord::from_binding(*binding).map(ActionTrigger::Key))
-        .collect()
+fn is_yieldable_default(id: &ActionId, trigger: &ActionTrigger) -> bool {
+    let expected = match id.as_str() {
+        "notes_tool_select" => ActionChord::exact(ActionKey::Digit1, false, false, false),
+        "notes_tool_draw" => ActionChord::exact(ActionKey::Digit2, false, false, false),
+        "notes_tool_erase" => ActionChord::exact(ActionKey::Digit3, false, false, false),
+        "open_command_bar" => ActionChord::exact(ActionKey::K, true, false, false),
+        "open_preferences" => ActionChord::exact(ActionKey::Comma, true, false, false),
+        _ => return false,
+    };
+    trigger.overlaps(&ActionTrigger::Key(expected))
 }
 
-fn builtin_app_meta(
+pub fn resolve_for(
+    mac: bool,
+    key: Key,
+    modifiers: Modifiers,
+    text_focus: bool,
+) -> Option<AppAction> {
+    ActionRegistry::default_builtins().resolve_app_for(mac, key, modifiers, text_focus)
+}
+
+pub fn resolve(key: Key, modifiers: Modifiers, text_focus: bool) -> Option<AppAction> {
+    resolve_for(cfg!(target_os = "macos"), key, modifiers, text_focus)
+}
+
+pub fn key_actions(events: &[Event], text_focus: bool) -> impl Iterator<Item = AppAction> + '_ {
+    events.iter().filter_map(move |event| match *event {
+        Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+        } => resolve(key, modifiers, text_focus).filter(|action| !repeat || action.repeats()),
+        _ => None,
+    })
+}
+
+const fn key_trigger(key: ActionKey, primary: bool, shift: bool, alt: bool) -> ActionTrigger {
+    ActionTrigger::Key(ActionChord::exact(key, primary, shift, alt))
+}
+
+const fn any_shift_trigger(key: ActionKey, primary: bool, alt: bool) -> ActionTrigger {
+    ActionTrigger::Key(ActionChord::any_shift(key, primary, alt))
+}
+
+const fn off_mac_trigger(key: ActionKey, primary: bool, shift: bool, alt: bool) -> ActionTrigger {
+    ActionTrigger::Key(ActionChord::off_mac(key, primary, shift, alt))
+}
+
+struct AppSpec {
     action: AppAction,
-) -> (
-    &'static str,
-    &'static str,
-    ActionScope,
-    Option<MenuPath>,
-    &'static [&'static str],
-    bool,
-) {
-    use AppAction as A;
-    match action {
-        A::Undo => (
-            "Undo",
-            "Edit",
-            ActionScope::Global,
-            Some(MenuPath::top("Edit", 10, false)),
-            &["revert", "history"],
-            false,
-        ),
-        A::Redo => (
-            "Redo",
-            "Edit",
-            ActionScope::Global,
-            Some(MenuPath::top("Edit", 20, true)),
-            &["history"],
-            false,
-        ),
-        A::SelectAll => (
-            "Select all",
-            "Edit",
-            ActionScope::Global,
-            Some(MenuPath::top("Edit", 30, false)),
-            &["selection"],
-            false,
-        ),
-        A::Escape => (
-            "Clear selection or cancel edit",
-            "Edit",
-            ActionScope::Global,
-            None,
-            &["cancel", "dismiss", "deselect", "pop"],
-            false,
-        ),
-        A::SelectClipPrev { extend: false } => (
-            "Select previous clip",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate"],
-            false,
-        ),
-        A::SelectClipPrev { extend: true } => (
-            "Extend selection to previous clip",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate", "range"],
-            false,
-        ),
-        A::SelectClipNext { extend: false } => (
-            "Select next clip",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate"],
-            false,
-        ),
-        A::SelectClipNext { extend: true } => (
-            "Extend selection to next clip",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate", "range"],
-            false,
-        ),
-        A::SelectTrackAbove => (
-            "Select track above",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate"],
-            false,
-        ),
-        A::SelectTrackBelow => (
-            "Select track below",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["navigate"],
-            false,
-        ),
-        A::DeleteSelection => (
-            "Delete",
-            "Edit",
-            ActionScope::Global,
-            Some(MenuPath::top("Edit", 60, true)),
-            &["remove", "erase"],
-            false,
-        ),
-        A::DuplicateSelection => (
-            "Duplicate",
-            "Edit",
-            ActionScope::Global,
-            Some(MenuPath::top("Edit", 40, false)),
-            &["copy", "clone"],
-            false,
-        ),
-        A::SplitAtPlayStart => (
-            "Split at start marker",
-            "Edit",
-            ActionScope::Arrangement,
-            Some(MenuPath::top("Edit", 50, false)),
-            &["slice", "cut"],
-            false,
-        ),
-        A::NudgeLeft { fine: false } => (
-            "Nudge left",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["move", "shift"],
-            false,
-        ),
-        A::NudgeLeft { fine: true } => (
-            "Nudge left (fine)",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["move", "shift", "micro"],
-            false,
-        ),
-        A::NudgeRight { fine: false } => (
-            "Nudge right",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["move", "shift"],
-            false,
-        ),
-        A::NudgeRight { fine: true } => (
-            "Nudge right (fine)",
-            "Edit",
-            ActionScope::Arrangement,
-            None,
-            &["move", "shift", "micro"],
-            false,
-        ),
-        A::AddAudioTrack => (
-            "Audio track",
-            "Add",
-            ActionScope::Global,
-            Some(MenuPath::top("Add", 10, false)),
-            &["new track", "create track"],
-            false,
-        ),
-        A::MoveTrackUp => (
-            "Move track up",
-            "Edit",
-            ActionScope::Arrangement,
-            Some(MenuPath::top("Edit", 70, false)),
-            &["reorder"],
-            false,
-        ),
-        A::MoveTrackDown => (
-            "Move track down",
-            "Edit",
-            ActionScope::Arrangement,
-            Some(MenuPath::top("Edit", 80, false)),
-            &["reorder"],
-            false,
-        ),
-        A::PlayStop => (
-            "Play / Stop",
-            "Transport",
-            ActionScope::Global,
-            None,
-            &["playback", "transport", "start", "pause"],
-            false,
-        ),
-        A::StopOrHome => (
-            "Stop or return to start",
-            "Transport",
-            ActionScope::Global,
-            None,
-            &["rewind", "home", "transport"],
-            false,
-        ),
-        A::ToggleLoop => (
-            "Loop",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 100, true)),
-            &["cycle", "repeat", "transport"],
-            true,
-        ),
-        A::ZoomIn => (
-            "Zoom in",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 20, false)),
-            &["magnify", "timeline"],
-            false,
-        ),
-        A::ZoomOut => (
-            "Zoom out",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 30, false)),
-            &["shrink", "timeline"],
-            false,
-        ),
-        A::ZoomFit => (
-            "Zoom to fit",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 40, true)),
-            &["fit", "overview", "timeline"],
-            false,
-        ),
-        A::GridFiner => (
-            "Finer grid",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 50, false)),
-            &["snap", "division"],
-            false,
-        ),
-        A::GridCoarser => (
-            "Coarser grid",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 60, false)),
-            &["snap", "division"],
-            false,
-        ),
-        A::ToggleAdaptiveGrid => (
-            "Adaptive grid",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 70, true)),
-            &["grid", "auto"],
-            true,
-        ),
-        A::ToggleSnap => (
-            "Snap to grid",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 80, false)),
-            &["quantize", "magnet"],
-            true,
-        ),
-        A::NewProject => (
-            "New project\u{2026}",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 10, false)),
-            &["create"],
-            false,
-        ),
-        A::OpenProject => (
-            "Open project\u{2026}",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 20, true)),
-            &["load"],
-            false,
-        ),
-        A::SaveProject => (
-            "Save",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 30, true)),
-            &["write", "persist"],
-            false,
-        ),
-        A::ImportAudio => (
-            "Import audio\u{2026}",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 40, false)),
-            &["wav", "sample"],
-            false,
-        ),
-        A::ExportAudio => (
-            "Export audio\u{2026}",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 50, false)),
-            &["bounce", "render", "mixdown"],
-            false,
-        ),
-        A::ProjectSettings => (
-            "Project Settings\u{2026}",
-            "File",
-            ActionScope::Global,
-            Some(MenuPath::top("File", 70, true)),
-            &["fade", "fades", "edge fade"],
-            false,
-        ),
-        A::PreviewVolumeUp => (
-            "Preview Volume Up",
-            "Browser",
-            ActionScope::Global,
-            None,
-            &["audition", "louder"],
-            false,
-        ),
-        A::PreviewVolumeDown => (
-            "Preview Volume Down",
-            "Browser",
-            ActionScope::Global,
-            None,
-            &["audition", "quieter"],
-            false,
-        ),
-        A::ResetPreviewVolume => (
-            "Reset Preview Volume",
-            "Browser",
-            ActionScope::Global,
-            None,
-            &["audition", "unity"],
-            false,
-        ),
-        A::MutePreview => (
-            "Mute Preview",
-            "Browser",
-            ActionScope::Global,
-            None,
-            &["audition", "silence"],
-            false,
-        ),
-        A::SetNotesTool(NotesTool::Select) => (
-            "Tool: Select",
-            "Piano Roll",
-            ActionScope::PianoRoll,
-            None,
-            &["notes", "pointer"],
-            true,
-        ),
-        A::SetNotesTool(NotesTool::Draw) => (
-            "Tool: Draw",
-            "Piano Roll",
-            ActionScope::PianoRoll,
-            None,
-            &["notes", "pencil", "pen"],
-            true,
-        ),
-        A::SetNotesTool(NotesTool::Erase) => (
-            "Tool: Erase",
-            "Piano Roll",
-            ActionScope::PianoRoll,
-            None,
-            &["notes", "eraser"],
-            true,
-        ),
-        A::OpenCommandBar => (
-            "Command Bar\u{2026}",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 10, true)),
-            &["palette", "search", "commands"],
-            false,
-        ),
-        A::KeyboardShortcuts => (
-            "Keyboard Shortcuts\u{2026}",
-            "View",
-            ActionScope::Global,
-            Some(MenuPath::top("View", 142, false)),
-            &["shortcuts", "keybindings", "hotkeys", "keymap"],
-            false,
-        ),
+    label: &'static str,
+    group: &'static str,
+    scope: ActionScope,
+    triggers: Vec<ActionTrigger>,
+    menu_path: Option<MenuPath>,
+    keywords: &'static [&'static str],
+    toggle: bool,
+}
+
+impl AppSpec {
+    fn into_descriptor(self) -> ActionDescriptor {
+        ActionDescriptor {
+            id: ActionId::builtin(self.action.id()),
+            label: Cow::Borrowed(self.label),
+            group: Cow::Borrowed(self.group),
+            scope: self.scope,
+            handler: ActionHandlerKind::App(self.action),
+            default_triggers: self.triggers,
+            menu_path: self.menu_path,
+            search_keywords: self.keywords.iter().copied().map(Cow::Borrowed).collect(),
+            capability: None,
+            repeatable: self.action.repeats(),
+            pinnable: true,
+            toggle: self.toggle,
+            works_without_project: self.action.works_without_project() || self.action.view_level(),
+            works_while_typing: self.action.works_while_typing(),
+        }
     }
 }
 
@@ -2516,36 +2459,471 @@ impl WorkbenchSpec {
 }
 
 fn build_builtin_descriptors() -> Vec<ActionDescriptor> {
-    let mut list = Vec::with_capacity(SHORTCUT_COMMANDS.len() + 24);
+    use AppAction as A;
+    let app_specs = [
+        AppSpec {
+            action: A::Undo,
+            label: "Undo",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::Z, true, false, false)],
+            menu_path: Some(MenuPath::top("Edit", 10, false)),
+            keywords: &["revert", "history"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::Redo,
+            label: "Redo",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![
+                key_trigger(ActionKey::Z, true, true, false),
+                off_mac_trigger(ActionKey::Y, true, false, false),
+            ],
+            menu_path: Some(MenuPath::top("Edit", 20, true)),
+            keywords: &["history"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectAll,
+            label: "Select all",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::A, true, false, false)],
+            menu_path: Some(MenuPath::top("Edit", 30, false)),
+            keywords: &["selection"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::Escape,
+            label: "Clear selection or cancel edit",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::Escape, false, false, false)],
+            menu_path: None,
+            keywords: &["cancel", "dismiss", "deselect", "pop"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectClipPrev { extend: false },
+            label: "Select previous clip",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Left, false, false, false)],
+            menu_path: None,
+            keywords: &["navigate"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectClipPrev { extend: true },
+            label: "Extend selection to previous clip",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Left, false, true, false)],
+            menu_path: None,
+            keywords: &["navigate", "range"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectClipNext { extend: false },
+            label: "Select next clip",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Right, false, false, false)],
+            menu_path: None,
+            keywords: &["navigate"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectClipNext { extend: true },
+            label: "Extend selection to next clip",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Right, false, true, false)],
+            menu_path: None,
+            keywords: &["navigate", "range"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectTrackAbove,
+            label: "Select track above",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Up, false, false, false)],
+            menu_path: None,
+            keywords: &["navigate"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SelectTrackBelow,
+            label: "Select track below",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Down, false, false, false)],
+            menu_path: None,
+            keywords: &["navigate"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::DeleteSelection,
+            label: "Delete",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![
+                key_trigger(ActionKey::Delete, false, false, false),
+                key_trigger(ActionKey::Backspace, false, false, false),
+            ],
+            menu_path: Some(MenuPath::top("Edit", 60, true)),
+            keywords: &["remove", "erase"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::DuplicateSelection,
+            label: "Duplicate",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::D, true, false, false)],
+            menu_path: Some(MenuPath::top("Edit", 40, false)),
+            keywords: &["copy", "clone"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SplitAtPlayStart,
+            label: "Split at start marker",
+            group: "Edit",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::E, true, false, false)],
+            menu_path: Some(MenuPath::top("Edit", 50, false)),
+            keywords: &["slice", "cut"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::NudgeLeft { fine: false },
+            label: "Nudge left",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Left, false, false, true)],
+            menu_path: None,
+            keywords: &["move", "shift"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::NudgeLeft { fine: true },
+            label: "Nudge left (fine)",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Left, false, true, true)],
+            menu_path: None,
+            keywords: &["move", "shift", "micro"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::NudgeRight { fine: false },
+            label: "Nudge right",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Right, false, false, true)],
+            menu_path: None,
+            keywords: &["move", "shift"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::NudgeRight { fine: true },
+            label: "Nudge right (fine)",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: vec![key_trigger(ActionKey::Right, false, true, true)],
+            menu_path: None,
+            keywords: &["move", "shift", "micro"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::AddAudioTrack,
+            label: "Audio track",
+            group: "Add",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Add", 10, false)),
+            keywords: &["new track", "create track"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::MoveTrackUp,
+            label: "Move track up",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 70, false)),
+            keywords: &["reorder"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::MoveTrackDown,
+            label: "Move track down",
+            group: "Edit",
+            scope: ActionScope::Arrangement,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 80, false)),
+            keywords: &["reorder"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::PlayStop,
+            label: "Play / Stop",
+            group: "Transport",
+            scope: ActionScope::Global,
+            triggers: vec![
+                key_trigger(ActionKey::Space, false, false, false),
+                key_trigger(ActionKey::P, false, false, false),
+            ],
+            menu_path: None,
+            keywords: &["playback", "transport", "start", "pause"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::StopOrHome,
+            label: "Stop or return to start",
+            group: "Transport",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::Home, false, false, false)],
+            menu_path: None,
+            keywords: &["rewind", "home", "transport"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ToggleLoop,
+            label: "Loop",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("View", 100, true)),
+            keywords: &["cycle", "repeat", "transport"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::ZoomIn,
+            label: "Zoom in",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![any_shift_trigger(ActionKey::Plus, false, false)],
+            menu_path: Some(MenuPath::top("View", 20, false)),
+            keywords: &["magnify", "timeline"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ZoomOut,
+            label: "Zoom out",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![any_shift_trigger(ActionKey::Minus, false, false)],
+            menu_path: Some(MenuPath::top("View", 30, false)),
+            keywords: &["shrink", "timeline"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ZoomFit,
+            label: "Zoom to fit",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("View", 40, true)),
+            keywords: &["fit", "overview", "timeline"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::GridFiner,
+            label: "Finer grid",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![any_shift_trigger(ActionKey::Comma, false, false)],
+            menu_path: Some(MenuPath::top("View", 50, false)),
+            keywords: &["snap", "division"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::GridCoarser,
+            label: "Coarser grid",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![any_shift_trigger(ActionKey::Period, false, false)],
+            menu_path: Some(MenuPath::top("View", 60, false)),
+            keywords: &["snap", "division"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ToggleAdaptiveGrid,
+            label: "Adaptive grid",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![any_shift_trigger(ActionKey::Slash, false, false)],
+            menu_path: Some(MenuPath::top("View", 70, true)),
+            keywords: &["grid", "auto"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::ToggleSnap,
+            label: "Snap to grid",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("View", 80, false)),
+            keywords: &["quantize", "magnet"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::NewProject,
+            label: "New project\u{2026}",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::N, true, false, false)],
+            menu_path: Some(MenuPath::top("File", 10, false)),
+            keywords: &["create"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::OpenProject,
+            label: "Open project\u{2026}",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::O, true, false, false)],
+            menu_path: Some(MenuPath::top("File", 20, true)),
+            keywords: &["load"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SaveProject,
+            label: "Save",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::S, true, false, false)],
+            menu_path: Some(MenuPath::top("File", 30, true)),
+            keywords: &["write", "persist"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ImportAudio,
+            label: "Import audio\u{2026}",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("File", 40, false)),
+            keywords: &["wav", "sample"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ExportAudio,
+            label: "Export audio\u{2026}",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("File", 50, false)),
+            keywords: &["bounce", "render", "mixdown"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ProjectSettings,
+            label: "Project Settings\u{2026}",
+            group: "File",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("File", 70, true)),
+            keywords: &["fade", "fades", "edge fade"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::PreviewVolumeUp,
+            label: "Preview Volume Up",
+            group: "Browser",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["audition", "louder"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::PreviewVolumeDown,
+            label: "Preview Volume Down",
+            group: "Browser",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["audition", "quieter"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::ResetPreviewVolume,
+            label: "Reset Preview Volume",
+            group: "Browser",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["audition", "unity"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::MutePreview,
+            label: "Mute Preview",
+            group: "Browser",
+            scope: ActionScope::Global,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["audition", "silence"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::SetNotesTool(NotesTool::Select),
+            label: "Tool: Select",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            triggers: vec![key_trigger(ActionKey::Digit1, false, false, false)],
+            menu_path: None,
+            keywords: &["notes", "pointer"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::SetNotesTool(NotesTool::Draw),
+            label: "Tool: Draw",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            triggers: vec![key_trigger(ActionKey::Digit2, false, false, false)],
+            menu_path: None,
+            keywords: &["notes", "pencil", "pen"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::SetNotesTool(NotesTool::Erase),
+            label: "Tool: Erase",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            triggers: vec![key_trigger(ActionKey::Digit3, false, false, false)],
+            menu_path: None,
+            keywords: &["notes", "eraser"],
+            toggle: true,
+        },
+        AppSpec {
+            action: A::OpenCommandBar,
+            label: "Command Bar\u{2026}",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::K, true, false, false)],
+            menu_path: Some(MenuPath::top("View", 10, true)),
+            keywords: &["palette", "search", "commands"],
+            toggle: false,
+        },
+        AppSpec {
+            action: A::KeyboardShortcuts,
+            label: "Keyboard Shortcuts\u{2026}",
+            group: "View",
+            scope: ActionScope::Global,
+            triggers: vec![key_trigger(ActionKey::K, true, true, false)],
+            menu_path: Some(MenuPath::top("View", 142, false)),
+            keywords: &["shortcuts", "keybindings", "hotkeys", "keymap"],
+            toggle: false,
+        },
+    ];
 
-    for &(action, id) in SHORTCUT_COMMANDS {
-        let (label, group, scope, menu_path, keywords, toggle) = builtin_app_meta(action);
-        let mut default_triggers = legacy_triggers_for(action);
-        if action == AppAction::KeyboardShortcuts && default_triggers.is_empty() {
-            default_triggers.push(ActionTrigger::key(ActionChord::exact(
-                ActionKey::K,
-                true,
-                true,
-                false,
-            )));
-        }
-        list.push(ActionDescriptor {
-            id: ActionId::builtin(id),
-            label: Cow::Borrowed(label),
-            group: Cow::Borrowed(group),
-            scope,
-            handler: ActionHandlerKind::App(action),
-            default_triggers,
-            menu_path,
-            search_keywords: keywords.iter().copied().map(Cow::Borrowed).collect(),
-            capability: None,
-            repeatable: action.repeats(),
-            pinnable: true,
-            toggle,
-            works_without_project: action.works_without_project() || action.view_level(),
-            works_while_typing: action.works_while_typing(),
-        });
-    }
+    let mut list = Vec::with_capacity(app_specs.len() + 24);
+    list.extend(app_specs.into_iter().map(AppSpec::into_descriptor));
 
     let workbench_specs = [
         WorkbenchSpec {
@@ -2897,6 +3275,289 @@ fn build_builtin_descriptors() -> Vec<ActionDescriptor> {
             toggle: false,
             works_without_project: true,
         },
+        WorkbenchSpec {
+            id: "scan_clap_plugins",
+            label: "Scan CLAP Plugins",
+            group: "Browser",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::ScanClapPlugins,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Add", 56, false)),
+            keywords: &["clap", "scan", "plugins", "vst3", "external"],
+            toggle: false,
+            works_without_project: true,
+        },
+        WorkbenchSpec {
+            id: "open_plugin_preferences",
+            label: "Plugin Preferences\u{2026}",
+            group: "Edit",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::OpenPluginPreferences,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 64, false)),
+            keywords: &["plugins", "clap", "vst3", "paths", "preferences"],
+            toggle: false,
+            works_without_project: true,
+        },
+        WorkbenchSpec {
+            id: "save_device_preset",
+            label: "Save Device Preset\u{2026}",
+            group: "Devices",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SaveDevicePreset,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 65, false)),
+            keywords: &["preset", "save", "device", "purloom-preset"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "load_device_preset",
+            label: "Load Device Preset\u{2026}",
+            group: "Devices",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::LoadDevicePreset,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 66, false)),
+            keywords: &["preset", "load", "apply", "device", "purloom-preset"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "open_device_chooser",
+            label: "Add Device to Track\u{2026}",
+            group: "Devices",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::OpenDeviceChooser,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Add", 55, false)),
+            keywords: &[
+                "device",
+                "chooser",
+                "instrument",
+                "effect",
+                "plugin",
+                "template",
+            ],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "toggle_take_lane_loop_recording",
+            label: "Take-Lane Loop Recording",
+            group: "Recording",
+            scope: ActionScope::Arrangement,
+            action: WorkbenchAction::ToggleTakeLaneLoopRecording,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 68, false)),
+            keywords: &["take", "lane", "loop", "recording", "comping"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "audition_next_take_lane",
+            label: "Audition Next Take Lane",
+            group: "Arrangement",
+            scope: ActionScope::Arrangement,
+            action: WorkbenchAction::ToggleAuditionNextTakeLane,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 69, false)),
+            keywords: &["take", "audition", "lane", "comping"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "flatten_comp_to_clips",
+            label: "Flatten Comp to Clips",
+            group: "Arrangement",
+            scope: ActionScope::Arrangement,
+            action: WorkbenchAction::FlattenCompToClips,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 70, false)),
+            keywords: &["flatten", "comp", "take", "lane", "clips"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "toggle_freeze_track",
+            label: "Freeze / Unfreeze Track",
+            group: "Arrangement",
+            scope: ActionScope::Arrangement,
+            action: WorkbenchAction::ToggleFreezeTrack,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 72, false)),
+            keywords: &["freeze", "unfreeze", "track", "render"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "bounce_range_in_place",
+            label: "Bounce Range in Place",
+            group: "Arrangement",
+            scope: ActionScope::Arrangement,
+            action: WorkbenchAction::BounceRangeInPlace,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 73, false)),
+            keywords: &["bounce", "range", "in place", "render"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_quantize",
+            label: "MIDI: Quantize Notes",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiQuantize,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 80, false)),
+            keywords: &["midi", "quantize", "grid", "swing", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_humanize",
+            label: "MIDI: Humanize Notes",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiHumanize,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 81, false)),
+            keywords: &["midi", "humanize", "jitter", "velocity", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_scale_lock_transpose",
+            label: "MIDI: Scale-Lock & Transpose",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiScaleLockTranspose,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 82, false)),
+            keywords: &["midi", "scale", "lock", "transpose", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_legato",
+            label: "MIDI: Legato Notes",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiLegato,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 83, false)),
+            keywords: &["midi", "legato", "extend", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_velocity_ramp",
+            label: "MIDI: Velocity Ramp",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiVelocityRamp,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 84, false)),
+            keywords: &["midi", "velocity", "ramp", "dynamics", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "midi_arpeggiate",
+            label: "MIDI: Arpeggiate Notes",
+            group: "Piano Roll",
+            scope: ActionScope::PianoRoll,
+            action: WorkbenchAction::MidiArpeggiate,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 85, false)),
+            keywords: &["midi", "arpeggiate", "arp", "chords", "notes"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "slice_transients_to_midi",
+            label: "Audio: Slice Transients to MIDI",
+            group: "Audio",
+            scope: ActionScope::Audio,
+            action: WorkbenchAction::SliceTransientsToMidi,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 86, false)),
+            keywords: &["slice", "transients", "midi", "drum", "onset", "audio"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "cycle_auto_write_mode",
+            label: "Cycle Automation Write Mode",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::CycleAutoWriteMode,
+            triggers: Vec::new(),
+            menu_path: Some(MenuPath::top("Edit", 90, false)),
+            keywords: &["automation", "write", "touch", "latch", "read", "record"],
+            toggle: false,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "auto_write_off",
+            label: "Automation Mode: Off",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SetAutoWriteOff,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["automation", "off"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "auto_write_read",
+            label: "Automation Mode: Read",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SetAutoWriteRead,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["automation", "read"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "auto_write_touch",
+            label: "Automation Mode: Touch",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SetAutoWriteTouch,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["automation", "touch"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "auto_write_latch",
+            label: "Automation Mode: Latch",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SetAutoWriteLatch,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["automation", "latch"],
+            toggle: true,
+            works_without_project: false,
+        },
+        WorkbenchSpec {
+            id: "auto_write_write",
+            label: "Automation Mode: Write",
+            group: "Automation",
+            scope: ActionScope::Global,
+            action: WorkbenchAction::SetAutoWriteWrite,
+            triggers: Vec::new(),
+            menu_path: None,
+            keywords: &["automation", "write"],
+            toggle: true,
+            works_without_project: false,
+        },
     ];
 
     list.extend(
@@ -2921,31 +3582,33 @@ mod tests {
     }
 
     #[test]
-    fn preserves_all_45_legacy_shortcut_command_ids_and_round_trips_shortcuts() {
+    fn preserves_all_45_builtin_app_command_ids_and_round_trips_shortcuts() {
         let registry = ActionRegistry::builtins();
-        assert_eq!(SHORTCUT_COMMANDS.len(), 45);
-        for &(app_action, legacy_id) in SHORTCUT_COMMANDS {
-            let id = ActionId::builtin(legacy_id);
-            let desc = registry
-                .get(&id)
-                .unwrap_or_else(|| panic!("missing legacy shortcut command {legacy_id}"));
-            assert_eq!(desc.id.as_str(), legacy_id);
-            assert_eq!(desc.handler, ActionHandlerKind::App(app_action));
+        let app_entries: Vec<&ActionDescriptor> = registry
+            .all()
+            .filter(|desc| matches!(desc.handler, ActionHandlerKind::App(_)))
+            .collect();
+        assert_eq!(app_entries.len(), 45);
+        for desc in app_entries {
+            let ActionHandlerKind::App(app_action) = desc.handler else {
+                unreachable!();
+            };
+            let canonical_id = app_action.id();
+            assert_eq!(desc.id.as_str(), canonical_id);
             assert_eq!(
                 registry
                     .get_by_app_action(app_action)
                     .map(|d| d.id.as_str()),
-                Some(legacy_id)
+                Some(canonical_id)
             );
             assert!(!desc.label.is_empty());
             assert!(!desc.group.is_empty());
 
-            // Verify every default keyboard trigger round-trips via Display/FromStr.
             for trigger in &desc.default_triggers {
                 let text = trigger.to_string();
                 let parsed: ActionTrigger = text
                     .parse()
-                    .unwrap_or_else(|_| panic!("failed to parse {text} for {legacy_id}"));
+                    .unwrap_or_else(|_| panic!("failed to parse {text} for {canonical_id}"));
                 assert!(
                     trigger.overlaps(&parsed),
                     "trigger {trigger:?} failed round-trip via {text:?}"
@@ -2955,18 +3618,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keymap_overrides_apply_cleanly_to_registry() {
-        let mut registry = ActionRegistry::builtins();
-        let custom = Keymap::new(vec![
+    fn shortcut_overrides_apply_cleanly_to_registry() {
+        let registry = ActionRegistry::with_shortcut_overrides(vec![
             (
-                AppAction::PlayStop,
+                ActionId::builtin("play_stop"),
                 vec!["J".parse().unwrap(), "Primary+Shift+J".parse().unwrap()],
             ),
-            (AppAction::Undo, vec![]),
+            (ActionId::builtin("undo"), vec![]),
         ])
         .unwrap();
 
-        registry.apply_legacy_keymap(&custom).unwrap();
         assert!(registry.detect_conflicts().is_empty());
         let scopes = [ActionScope::Arrangement, ActionScope::Global];
         assert_eq!(
@@ -3587,6 +4248,238 @@ mod tests {
         assert_eq!(
             registry.availability(&id, &enabled_ctx),
             ActionAvailability::Enabled
+        );
+    }
+
+    #[test]
+    fn reset_and_rebind_restore_displaced_and_shadowed_defaults() {
+        let play_stop = ActionId::builtin("play_stop");
+        let notes_sel = ActionId::builtin("notes_tool_select");
+        let tool_ptr = ActionId::builtin("tool_pointer");
+        let piano_nested =
+            ActionScope::nested_scope_chain(ActionScope::PianoRoll, ActionScope::Arrangement);
+        let arrange_scopes = ActionScope::scope_chain(ActionScope::Arrangement);
+        let plain = Modifiers::default();
+
+        // Probe A: apply_shortcut_overrides displaces notes_tool_select & shadows tool_pointer,
+        // then reset_user_triggers(play_stop) must restore both cleanly.
+        let mut registry = ActionRegistry::with_shortcut_overrides(vec![(
+            play_stop.clone(),
+            vec!["1".parse().unwrap()],
+        )])
+        .unwrap();
+        assert!(registry.effective_triggers(&notes_sel).is_empty());
+        assert!(registry.effective_triggers(&tool_ptr).is_empty());
+        assert_eq!(registry.displaced_defaults().len(), 1);
+        assert_eq!(
+            registry.resolve_key(ActionKey::Digit1, plain, &piano_nested, false, false),
+            Some(&play_stop)
+        );
+
+        registry.reset_user_triggers(&play_stop);
+        assert!(registry.displaced_defaults().is_empty());
+        assert_eq!(registry.effective_triggers(&notes_sel).len(), 1);
+        assert_eq!(registry.effective_triggers(&tool_ptr).len(), 1);
+        assert_eq!(
+            registry.resolve_key(ActionKey::Digit1, plain, &piano_nested, false, false),
+            Some(&notes_sel)
+        );
+        assert_eq!(
+            registry.resolve_key(ActionKey::Digit1, plain, &arrange_scopes, false, false),
+            Some(&tool_ptr)
+        );
+
+        // Same restoration when play_stop is rebound away from 1 via set_user_triggers.
+        registry
+            .set_user_triggers(&play_stop, vec!["1".parse().unwrap()])
+            .unwrap();
+        assert!(registry.effective_triggers(&notes_sel).is_empty());
+        assert!(registry.effective_triggers(&tool_ptr).is_empty());
+        registry
+            .set_user_triggers(&play_stop, vec!["J".parse().unwrap()])
+            .unwrap();
+        assert!(registry.displaced_defaults().is_empty());
+        assert_eq!(registry.effective_triggers(&notes_sel).len(), 1);
+        assert_eq!(registry.effective_triggers(&tool_ptr).len(), 1);
+        assert_eq!(
+            registry.resolve_key(ActionKey::Digit1, plain, &piano_nested, false, false),
+            Some(&notes_sel)
+        );
+    }
+
+    #[test]
+    fn set_user_triggers_aligns_with_apply_shortcut_overrides_and_shadows_stolen_labels() {
+        let open_cmd = ActionId::builtin("open_command_bar");
+        let open_prefs = ActionId::builtin("open_preferences");
+        let toggle_loop = ActionId::builtin("toggle_loop");
+        let notes_sel = ActionId::builtin("notes_tool_select");
+        let tool_ptr = ActionId::builtin("tool_pointer");
+        let tool_erase = ActionId::builtin("tool_erase");
+        let redo = ActionId::builtin("redo");
+
+        // Probe B2/B3: same-scope yieldable displacement works identically in set_user_triggers.
+        let mut via_set = ActionRegistry::builtins();
+        via_set
+            .set_user_triggers(&open_cmd, vec!["Primary+Comma".parse().unwrap()])
+            .unwrap();
+        let via_apply = ActionRegistry::with_shortcut_overrides(vec![(
+            open_cmd.clone(),
+            vec!["Primary+Comma".parse().unwrap()],
+        )])
+        .unwrap();
+        assert_eq!(via_set.displaced_defaults(), via_apply.displaced_defaults());
+        assert!(via_set.effective_triggers(&open_prefs).is_empty());
+        assert_eq!(via_set.primary_shortcut_label(&open_prefs, false), None);
+
+        // Failed set_user_triggers rolls back atomically without clobbering existing displacement.
+        assert!(matches!(
+            via_set.set_user_triggers(&redo, vec!["Primary+Comma".parse().unwrap()]),
+            Err(RegistryError::TriggerConflict(_))
+        ));
+        assert!(via_set.effective_triggers(&open_prefs).is_empty());
+        assert_eq!(via_set.displaced_defaults().len(), 1);
+
+        // Probe B1 & D1: Global override to "1" or "4" suppresses stolen UI labels on editor tools.
+        let arrange_scopes = ActionScope::scope_chain(ActionScope::Arrangement);
+        let piano_nested =
+            ActionScope::nested_scope_chain(ActionScope::PianoRoll, ActionScope::Arrangement);
+        let plain = Modifiers::default();
+
+        let mut reg = ActionRegistry::builtins();
+        reg.set_user_triggers(&toggle_loop, vec!["1".parse().unwrap()])
+            .unwrap();
+        assert_eq!(reg.primary_shortcut_label(&notes_sel, false), None);
+        assert_eq!(reg.primary_shortcut_label(&tool_ptr, false), None);
+        assert_eq!(
+            reg.resolve_key(ActionKey::Digit1, plain, &piano_nested, false, false),
+            Some(&toggle_loop)
+        );
+        assert_eq!(
+            reg.resolve_key(ActionKey::Digit1, plain, &arrange_scopes, false, false),
+            Some(&toggle_loop)
+        );
+
+        reg.set_user_triggers(&toggle_loop, vec!["4".parse().unwrap()])
+            .unwrap();
+        assert_eq!(
+            reg.primary_shortcut_label(&notes_sel, false).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            reg.primary_shortcut_label(&tool_ptr, false).as_deref(),
+            Some("1")
+        );
+        assert_eq!(reg.primary_shortcut_label(&tool_erase, false), None);
+        assert_eq!(
+            reg.resolve_key(ActionKey::Digit4, plain, &arrange_scopes, false, false),
+            Some(&toggle_loop)
+        );
+
+        reg.reset_user_triggers(&toggle_loop);
+        assert_eq!(
+            reg.primary_shortcut_label(&tool_erase, false).as_deref(),
+            Some("4")
+        );
+    }
+
+    #[test]
+    fn unregister_preserving_overrides_stashes_restores_and_permanent_unregister_purges() {
+        let mut reg = ActionRegistry::builtins();
+        let reset_id = ActionId::extension("acme_meters", "reset_peaks");
+        let hold_id = ActionId::extension("acme_meters", "peak_hold");
+        let notes_sel = ActionId::builtin("notes_tool_select");
+        let tool_ptr = ActionId::builtin("tool_pointer");
+
+        let mut reset_desc = ActionDescriptor::extension(
+            "acme_meters",
+            "reset_peaks",
+            "Reset Peaks",
+            "Meters",
+            ActionScope::Global,
+        );
+        reset_desc.default_triggers = vec!["Alt+R".parse().unwrap()];
+        let mut hold_desc = ActionDescriptor::extension(
+            "acme_meters",
+            "peak_hold",
+            "Peak Hold",
+            "Meters",
+            ActionScope::Mixer,
+        );
+        hold_desc.default_triggers = vec!["Alt+H".parse().unwrap()];
+
+        reg.register_extension_actions("acme_meters", vec![reset_desc.clone(), hold_desc.clone()])
+            .unwrap();
+        reg.set_user_triggers(&reset_id, vec!["1".parse().unwrap()])
+            .unwrap();
+        assert!(reg.has_explicit_override(&reset_id));
+        assert!(!reg.has_explicit_override(&hold_id));
+        assert!(!reg.has_explicit_override(&notes_sel));
+        assert!(!reg.has_explicit_override(&tool_ptr));
+        assert_eq!(reg.primary_shortcut_label(&notes_sel, false), None);
+        assert_eq!(reg.primary_shortcut_label(&tool_ptr, false), None);
+
+        assert_eq!(
+            reg.unregister_extension_actions_preserving_overrides("acme_meters"),
+            2
+        );
+        assert!(reg.get(&reset_id).is_none());
+        assert_eq!(
+            reg.primary_shortcut_label(&notes_sel, false).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            reg.primary_shortcut_label(&tool_ptr, false).as_deref(),
+            Some("1")
+        );
+        let deferred: Vec<&ActionId> = reg
+            .deferred_extension_overrides()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(deferred, vec![&reset_id]);
+
+        reg.register_extension_actions("acme_meters", vec![reset_desc, hold_desc])
+            .unwrap();
+        assert!(reg.has_explicit_override(&reset_id));
+        assert_eq!(
+            reg.primary_shortcut_label(&reset_id, false).as_deref(),
+            Some("1")
+        );
+        assert_eq!(reg.primary_shortcut_label(&notes_sel, false), None);
+        assert_eq!(reg.deferred_extension_overrides().count(), 0);
+
+        assert_eq!(
+            reg.unregister_extension_actions_preserving_overrides("acme_meters"),
+            2
+        );
+        assert_eq!(reg.deferred_extension_overrides().count(), 1);
+        assert_eq!(reg.unregister_extension_actions("acme_meters"), 0);
+        assert_eq!(reg.deferred_extension_overrides().count(), 0);
+    }
+
+    #[test]
+    fn try_reset_user_triggers_surfaces_conflict_without_mutating_state() {
+        let mut reg = ActionRegistry::builtins();
+        let play_stop = ActionId::builtin("play_stop");
+        let toggle_loop = ActionId::builtin("toggle_loop");
+        reg.set_user_triggers(&play_stop, vec!["J".parse().unwrap()])
+            .unwrap();
+        reg.set_user_triggers(&toggle_loop, vec!["Space".parse().unwrap()])
+            .unwrap();
+
+        assert!(matches!(
+            reg.try_reset_user_triggers(&play_stop),
+            Err(RegistryError::TriggerConflict(_))
+        ));
+        assert!(reg.has_explicit_override(&play_stop));
+        assert_eq!(
+            reg.primary_shortcut_label(&play_stop, false).as_deref(),
+            Some("J")
+        );
+
+        reg.reset_user_triggers(&play_stop);
+        assert_eq!(
+            reg.primary_shortcut_label(&play_stop, false).as_deref(),
+            Some("J")
         );
     }
 }

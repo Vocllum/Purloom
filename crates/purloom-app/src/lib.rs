@@ -39,13 +39,16 @@ pub use audio::{
     SessionInputs, SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS,
     NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
 };
-pub use chain_state::apply_chain_action;
+pub use chain_state::{apply_chain_action, DeviceRackModel};
 pub use compile::compile;
 pub use content::{open_content, Content};
 pub use demo::{write_demo, DemoError, DemoReport};
 pub use editor::{
-    key_actions, resolve, resolve_for, shortcut_path, AppAction, Applied, Binding, Editor, Keymap,
-    KeymapError, Selection, Shortcut, ShortcutParseError, ViewContext, BINDINGS, SHORTCUT_COMMANDS,
+    key_actions, resolve, resolve_for, shortcut_path, ActionAvailability, ActionChord,
+    ActionContext, ActionDescriptor, ActionHandlerKind, ActionId, ActionKey, ActionRegistry,
+    ActionScope, ActionTrigger, AppAction, Applied, ArrangementTool, DisplacedDefault, Editor,
+    MenuPath, MouseButton, RegistryError, Selection, ShortcutConfigError, TriggerConflict,
+    TriggerParseError, ViewContext, WorkbenchAction,
 };
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest, ExportSummary};
@@ -83,8 +86,8 @@ pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};
 pub use workbench::{
     arrangement_view, asset_name, content_of, display_text, export_end, left_meter, open_workbench,
-    open_workbench_for_snapshot, track_color, window_title, Dialog, FrameOutput, ViewState,
-    WaveSource, Workbench, WorkbenchError,
+    track_color, window_title, Dialog, FrameOutput, ViewState, WaveSource, Workbench,
+    WorkbenchError,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

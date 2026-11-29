@@ -303,7 +303,11 @@ fn set_loop_and_swap_plan_go_through_the_engine_queue_and_report_its_errors() {
     rig.render(64, 64);
     assert_eq!(rig.telemetry.transport_requests(), 0);
     let report = rig.control.poll();
-    assert_eq!(report.collected, 4);
+    assert_eq!(report.collected, 1);
+    assert_eq!(rig.control.plans_in_flight(), 3);
+    rig.render(3 * 64, 64);
+    let report = rig.control.poll();
+    assert_eq!(report.collected, 3);
     assert_eq!(rig.control.plans_in_flight(), 0);
     rig.control.swap_plan(RenderPlan::empty()).unwrap();
 }

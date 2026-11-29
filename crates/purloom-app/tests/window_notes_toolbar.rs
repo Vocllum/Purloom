@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ask_rig::{solid, tap, text_at, visible_masks};
 use purloom_app::preferences::Preferences;
-use purloom_app::{Keymap, SHORTCUT_COMMANDS};
+use purloom_app::{ActionHandlerKind, ActionRegistry};
 use purloom_core::{save_to_string, ClipId};
 use purloom_gfx::{Color, Command, Point, Rect, Scene};
 use purloom_ui::theme::{
@@ -343,7 +343,7 @@ fn the_menu_and_the_hover_title_show_the_keys_the_user_has_bound() {
         r#"{"version":1,"bindings":[{"command":"notes_tool_select","keys":["4"]}]}"#,
     )
     .unwrap();
-    let rebound = Keymap::load(&shortcuts).unwrap();
+    let rebound = ActionRegistry::load_shortcuts(&shortcuts).unwrap();
 
     let titled = |window: &mut Window, index: usize, title: &str| {
         let at = drawn_tools(window)[index].0.center();
@@ -363,7 +363,7 @@ fn the_menu_and_the_hover_title_show_the_keys_the_user_has_bound() {
     titled(&mut window, 1, "Draw (2)");
     titled(&mut window, 2, "Erase (3)");
 
-    window.wb().set_keymap(rebound);
+    window.wb().apply_registry(rebound);
     titled(&mut window, 0, "Select (4)");
     open_menu(&mut window);
     let keys: Vec<_> = rows(&mut window)
@@ -372,7 +372,7 @@ fn the_menu_and_the_hover_title_show_the_keys_the_user_has_bound() {
         .collect();
     assert_eq!(keys, ["4", "2", "3"]);
 
-    window.wb().set_keymap(Keymap::default());
+    window.wb().apply_registry(ActionRegistry::builtins());
     let keys: Vec<_> = rows(&mut window)
         .into_iter()
         .map(|row| row.key.unwrap())
@@ -642,9 +642,11 @@ fn escape_a_press_outside_a_new_project_and_a_removed_clip_close_the_menu_and_fr
 
 #[test]
 fn the_command_bar_finds_customize_tools_greys_it_with_the_reason_and_runs_it_into_the_same_menu() {
-    assert!(!SHORTCUT_COMMANDS
-        .iter()
-        .any(|&(_, id)| id == "customize_tools"));
+    let customize = ActionRegistry::builtins()
+        .get_str("customize_tools")
+        .expect("customize_tools is registered")
+        .clone();
+    assert!(!matches!(customize.handler, ActionHandlerKind::App(_)));
     let mut bare = Window::new("toolbar-bar-start");
     bare.key(Key::K, primary());
     bare.text("customize tools");

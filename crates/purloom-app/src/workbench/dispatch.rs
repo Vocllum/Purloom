@@ -1,19 +1,21 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use purloom_core::{ClipId, Command, DeviceId, MeterMap, Tempo, TempoMap, Tick, TrackId, MAX_TIME};
+use purloom_core::{
+    ClipId, Command, DeviceId, MeterMap, Target, Tempo, TempoMap, Tick, TrackId, MAX_TIME,
+};
 use purloom_gfx::Point;
 use purloom_ui::views::{
-    ArrangementAction, AudioState, AutomationAction, ContextTarget, ControlPhase, DeviceAction,
-    DockAction, LauncherAction, MixerAction, NoteAction, PageCrumb, PageStack, PagesAction,
-    PeekStack, PinAction, PreferencesTab, ShellAction, ShellLayout, StartAction, StatusAction,
-    Tone, TransportAction,
+    ArrangementAction, AudioState, AutomationAction, BrowserAction, ContextTarget, ControlPhase,
+    DeviceAction, DeviceGraphAction, DockAction, LauncherAction, MixerAction, NoteAction,
+    PageCrumb, PageStack, PagesAction, PeekStack, PinAction, PreferencesTab, ShellAction,
+    ShellLayout, StartAction, StatusAction, Tone, TransportAction,
 };
 use purloom_ui::{Event, ToastKind};
 
+use super::browser::ItemSource;
 use super::chooser::{start_directory, Purpose};
 use super::format::{folder_name, parse_signature, replaces_selection, single_meter};
-use super::menus::Command as Menu;
 use super::modals::Overlay;
 use super::names::display_text;
 use super::nav::{Page, Tab};
@@ -23,30 +25,52 @@ use super::{
     ViewState, Workbench,
 };
 use crate::editor::{
-    ActionContext, ActionDescriptor, ActionHandlerKind, ActionId, ActionScope, AppAction, Applied,
-    ArrangementTool, Keymap, ViewContext, WorkbenchAction,
+    ActionContext, ActionDescriptor, ActionHandlerKind, ActionId, ActionRegistry, ActionScope,
+    ActionTrigger, AppAction, Applied, ArrangementTool, RegistryError, ViewContext,
+    WorkbenchAction,
 };
 use crate::lifecycle::{Choice, DeviceAssetImport, Generation};
 use crate::studio::{
-    BrowserId, FolderUse, InputRoute, Need, RecordingActivity, RecordingError,
+    AutoWriteMode, FolderUse, InputRoute, Need, RecordingActivity, RecordingError,
     RecordingInputChoices, Request, Studio, StudioEvent, SuiteInsertTarget, EVENT_LIMIT,
+    PRESET_EXTENSION,
 };
 use crate::LauncherSource;
 
 impl Workbench {
-    pub fn set_keymap(&mut self, keymap: Keymap) {
-        self.keymap = keymap;
-        self.registry.reset_all_user_triggers();
-        let _ = self.registry.apply_legacy_keymap(&self.keymap);
-        for binding in self.keymap.displaced_defaults() {
-            let keys = binding.label(cfg!(target_os = "macos"));
-            let command = Menu::App(binding.action).definition().map_or_else(
-                || binding.action.shortcut_id().unwrap_or("this command"),
-                |found| found.label,
-            );
-            let message = format!(
-                "\"{keys}\" is used by your shortcuts file, so \"{command}\" has no default key."
-            );
+    pub fn set_shortcuts_file(&mut self, path: Option<PathBuf>) {
+        self.shortcuts_file = path;
+    }
+
+    pub fn set_shortcut_overrides(
+        &mut self,
+        overrides: Vec<(ActionId, Vec<ActionTrigger>)>,
+    ) -> Result<(), RegistryError> {
+        let registry = ActionRegistry::with_shortcut_overrides(overrides)?;
+        self.apply_registry(registry);
+        Ok(())
+    }
+
+    pub fn apply_registry(&mut self, registry: ActionRegistry) {
+        self.registry = registry;
+        let mac = cfg!(target_os = "macos");
+        let notices: Vec<String> = self
+            .registry
+            .displaced_defaults()
+            .iter()
+            .map(|displaced| {
+                let keys = displaced.trigger.label(mac);
+                let command = self
+                    .registry
+                    .get(&displaced.action_id)
+                    .map(|desc| desc.label.as_ref())
+                    .unwrap_or(displaced.action_id.as_str());
+                format!(
+                    "\"{keys}\" is used by your shortcuts file, so \"{command}\" has no default key."
+                )
+            })
+            .collect();
+        for message in notices {
             if self
                 .input_gate
                 .reported_shortcut_notices
@@ -59,13 +83,13 @@ impl Workbench {
             }
         }
         if let Some(menu) = &mut self.modals.context {
-            let mac = cfg!(target_os = "macos");
             for (item, pick) in menu.items.iter_mut().zip(&menu.picks) {
                 if let Some(action) = pick.action() {
-                    item.shortcut = menus::shortcut_text(&self.keymap, action, mac);
+                    item.shortcut = menus::shortcut_text(&self.registry, action, mac);
                 }
             }
         }
+        self.frame_state.touched += 1;
     }
 
     pub fn device_action(&mut self, action: DeviceAction) {
@@ -184,6 +208,11 @@ impl Workbench {
             inspector_open: self.nav.inspector_open,
             edit_layout: self.nav.shell_nav.edit_layout,
             peek_open: !self.nav.shell_nav.peeks.is_empty(),
+            take_lane_loop_recording: self.studio.take_lane_loop_recording(),
+            selected_track_frozen: self
+                .current_track()
+                .is_some_and(|id| self.studio.is_track_frozen(id)),
+            auto_write_mode: self.auto_write_mode,
             active_arrangement_tool: Some(self.nav.arrangement_tool),
             active_notes_tool: Some(self.detail.note_editor.tool),
             enabled_extensions,
@@ -230,10 +259,6 @@ impl Workbench {
     }
 
     pub fn run_action_id(&mut self, id: &str) -> bool {
-        if id == "toggle_commercial_shell" {
-            self.toggle_commercial_shell();
-            return true;
-        }
         let action_id = ActionId::owned(id);
         let width = self.current_arrangement_width();
         self.run_action(&action_id, width)
@@ -258,15 +283,46 @@ impl Workbench {
 
     pub(super) fn run_workbench_action(&mut self, action: WorkbenchAction, width: f64) {
         match action {
-            WorkbenchAction::AddProjectMedia => self.run_menu(Menu::AddProjectMedia, width),
-            WorkbenchAction::AddNoteClip => self.run_menu(Menu::AddNoteClip, width),
-            WorkbenchAction::Quit => self.run_menu(Menu::Quit, width),
-            WorkbenchAction::ToggleFollow => self.run_menu(Menu::ToggleFollow, width),
-            WorkbenchAction::ToggleBrowser => self.run_menu(Menu::ToggleBrowser, width),
-            WorkbenchAction::ToggleInspector => self.run_menu(Menu::ToggleInspector, width),
-            WorkbenchAction::RestartAudio => self.run_menu(Menu::RestartAudio, width),
-            WorkbenchAction::Tempo => self.run_menu(Menu::Tempo, width),
-            WorkbenchAction::CustomizeTools => self.run_menu(Menu::CustomizeTools, width),
+            WorkbenchAction::AddProjectMedia => self.begin_project_media(),
+            WorkbenchAction::AddNoteClip => {
+                let start = self.studio.editor().play_start().0;
+                self.add_note_clip(None, start, width);
+            }
+            WorkbenchAction::Quit => {
+                let _ = self.request_close();
+            }
+            WorkbenchAction::ToggleFollow => {
+                self.nav.follow = !self.nav.follow;
+                self.frame_state.touched += 1;
+            }
+            WorkbenchAction::ToggleBrowser => {
+                self.browser.open = !self.browser.open;
+                self.sync_dock_from_flags();
+                self.frame_state.touched += 1;
+            }
+            WorkbenchAction::ToggleInspector => {
+                self.nav.inspector_open = !self.nav.inspector_open;
+                self.sync_dock_from_flags();
+                self.frame_state.touched += 1;
+            }
+            WorkbenchAction::RestartAudio => {
+                let applied = self.studio.restart_audio();
+                self.frame_state.touched += 1;
+                self.after(applied);
+            }
+            WorkbenchAction::Tempo => self.focus_tempo(),
+            WorkbenchAction::CustomizeTools => {
+                let strip = self
+                    .frame_state
+                    .last
+                    .as_ref()
+                    .and_then(|frame| frame.notes.as_ref())
+                    .map(|notes| notes.tools_strip)
+                    .filter(|strip| strip.width > 0.0 && strip.height > 0.0);
+                if let Some(anchor) = strip.filter(|_| self.dock_is_notes()) {
+                    self.open_tool_menu(anchor);
+                }
+            }
             WorkbenchAction::PageBack => {
                 let _ = self.page_back();
             }
@@ -320,7 +376,158 @@ impl Workbench {
             WorkbenchAction::OpenExtensions => {
                 self.open_preferences(PreferencesTab::Extensions);
             }
+            WorkbenchAction::ScanClapPlugins => {
+                let _ = self.scan_clap_plugins();
+            }
+            WorkbenchAction::OpenPluginPreferences => {
+                self.open_preferences(PreferencesTab::Plugins);
+            }
+            WorkbenchAction::SaveDevicePreset => {
+                if let Some((track, device)) = self.active_track_device() {
+                    self.begin_suite(devices::SuiteRequest::SavePreset(track, device));
+                } else {
+                    self.feedback.note(
+                        "Select a track and device before saving a preset.",
+                        Tone::Warning,
+                        self.frame_state.now,
+                    );
+                }
+            }
+            WorkbenchAction::LoadDevicePreset => {
+                if let Some((track, device)) = self.active_track_device() {
+                    self.begin_suite(devices::SuiteRequest::LoadPreset(track, device));
+                } else {
+                    self.feedback.note(
+                        "Select a track and device before loading a preset.",
+                        Tone::Warning,
+                        self.frame_state.now,
+                    );
+                }
+            }
+            WorkbenchAction::OpenDeviceChooser => {
+                if self.current_track().is_some() {
+                    self.open_page_arrange();
+                    self.open_detail_devices();
+                    self.nav.workspace.device_rack.chooser_open = true;
+                    self.frame_state.touched += 1;
+                } else {
+                    self.feedback.note(
+                        "Select a track before adding a device.",
+                        Tone::Warning,
+                        self.frame_state.now,
+                    );
+                }
+            }
+            WorkbenchAction::ToggleTakeLaneLoopRecording => {
+                let next = !self.studio.take_lane_loop_recording();
+                self.studio.set_take_lane_loop_recording(next);
+                self.frame_state.touched += 1;
+            }
+            WorkbenchAction::ToggleAuditionNextTakeLane => {
+                if let Some(track) = self.current_track() {
+                    let count = self.studio.take_lanes(track).len();
+                    if count > 0 {
+                        let next = match self.studio.audition_take_lane(track) {
+                            None => Some(0),
+                            Some(idx) if idx + 1 < count => Some(idx + 1),
+                            Some(_) => None,
+                        };
+                        self.set_audition_take_lane_on(track, next);
+                    }
+                }
+            }
+            WorkbenchAction::FlattenCompToClips => {
+                if let Some(track) = self.current_track() {
+                    self.flatten_comp_on(track);
+                }
+            }
+            WorkbenchAction::ToggleFreezeTrack => {
+                if let Some(track) = self.current_track() {
+                    self.toggle_freeze_track(track);
+                }
+            }
+            WorkbenchAction::BounceRangeInPlace => {
+                let range = self.nav.workspace.range_selection.clone().or_else(|| {
+                    self.studio
+                        .project()
+                        .loop_range()
+                        .map(|lr| purloom_ui::views::RangeSelection {
+                            start_tick: lr.start.0,
+                            end_tick: lr.end.0,
+                            tracks: Vec::new(),
+                        })
+                });
+                if let (Some(track), Some(range)) = (self.current_track(), range) {
+                    let start = Tick(range.start_tick.clamp(0, MAX_TIME));
+                    let end = Tick(range.end_tick.clamp(start.0.saturating_add(1), MAX_TIME));
+                    self.bounce_range_in_place_on(track, start, end);
+                } else {
+                    self.feedback.note(
+                        "Select a track and range (or loop range) to bounce in place.",
+                        Tone::Warning,
+                        self.frame_state.now,
+                    );
+                }
+            }
+            WorkbenchAction::MidiQuantize => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_quantize_clip(clip);
+                }
+            }
+            WorkbenchAction::MidiHumanize => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_humanize_clip(clip);
+                }
+            }
+            WorkbenchAction::MidiScaleLockTranspose => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_scale_lock_transpose_clip(clip);
+                }
+            }
+            WorkbenchAction::MidiLegato => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_legato_clip(clip);
+                }
+            }
+            WorkbenchAction::MidiVelocityRamp => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_velocity_ramp_clip(clip);
+                }
+            }
+            WorkbenchAction::MidiArpeggiate => {
+                if let Some(clip) = self.active_note_clip_for_ops() {
+                    self.midi_arpeggiate_clip(clip);
+                }
+            }
+            WorkbenchAction::SliceTransientsToMidi => {
+                if let Some(clip) = self.active_audio_clip_for_ops() {
+                    self.slice_transients_for_clip(clip);
+                }
+            }
+            WorkbenchAction::CycleAutoWriteMode => self.cycle_auto_write_mode(),
+            WorkbenchAction::SetAutoWriteOff => self.set_auto_write_mode(AutoWriteMode::Off),
+            WorkbenchAction::SetAutoWriteRead => self.set_auto_write_mode(AutoWriteMode::Read),
+            WorkbenchAction::SetAutoWriteTouch => self.set_auto_write_mode(AutoWriteMode::Touch),
+            WorkbenchAction::SetAutoWriteLatch => self.set_auto_write_mode(AutoWriteMode::Latch),
+            WorkbenchAction::SetAutoWriteWrite => self.set_auto_write_mode(AutoWriteMode::Write),
         }
+    }
+
+    fn active_track_device(&self) -> Option<(TrackId, DeviceId)> {
+        let track = self.current_track()?;
+        let device = self
+            .detail
+            .devices
+            .active_device_id(self.studio.project(), track)
+            .or_else(|| {
+                self.studio
+                    .project()
+                    .tracks()
+                    .iter()
+                    .find(|t| t.id == track)
+                    .and_then(|t| t.devices.first().map(|d| d.id))
+            })?;
+        Some((track, device))
     }
 
     fn current_arrangement_width(&self) -> f64 {
@@ -333,20 +540,10 @@ impl Workbench {
 
     pub fn run_menu_item(&mut self, menu: &str, item: &str) -> bool {
         let width = self.current_arrangement_width();
-        if let Some(command) = menus::find(menu, item) {
-            self.run_menu(command, width);
-            return true;
-        }
-        let action_id = self
-            .registry
-            .menu_items(menu)
-            .into_iter()
-            .find(|desc| desc.label.as_ref() == item)
-            .map(|desc| desc.id.clone());
-        match action_id {
-            Some(id) => self.run_action(&id, width),
-            None => false,
-        }
+        let Some(id) = menus::find_action(&self.registry, menu, item) else {
+            return false;
+        };
+        self.run_action(&id, width)
     }
 
     pub(super) fn unpin_top_bar_action(&mut self, action_id: &str) {
@@ -378,9 +575,28 @@ impl Workbench {
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
+        let mix_capture = match action {
+            ArrangementAction::SetGain { track, gain, phase } => self
+                .studio
+                .project()
+                .tracks()
+                .get(track)
+                .map(|t| (Target::Gain(t.id), phase, gain)),
+            ArrangementAction::SetPan { track, pan, phase } => self
+                .studio
+                .project()
+                .tracks()
+                .get(track)
+                .map(|t| (Target::Pan(t.id), phase, pan)),
+            _ => None,
+        };
         let notes = &mut self.detail.note_clips.selection;
         let applied = self.studio.apply_with_note_clips(action, ctx, notes);
-        self.settled(applied)
+        let settled = self.settled(applied);
+        if let Some((target, phase, norm)) = mix_capture {
+            self.record_automation_gesture(target, phase, norm);
+        }
+        settled
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
@@ -545,9 +761,7 @@ impl Workbench {
             self.nav.page = Page::default();
             self.nav.shell_nav.pages = PageStack::default();
             self.nav.shell_nav.peeks = PeekStack::new();
-            self.shell.mixer = purloom_ui::views::MixerState::default();
-            self.shell.launcher = purloom_ui::views::LauncherState::default();
-            self.nav.commercial.reset_for_project();
+            self.nav.workspace.reset_for_project();
             self.release_automation();
             self.detail.automation.reset();
             self.release_devices();
@@ -559,7 +773,7 @@ impl Workbench {
             self.detail.note_editor.reset_project();
             self.release_notes_capture();
             self.detail.audio = audio::AudioEditor::new();
-            self.shell.audio = AudioState::default();
+            self.workspace_ui.audio = AudioState::default();
             self.feedback.meter.clear();
             self.recording.input.clear();
             self.recording.failure = None;
@@ -745,6 +959,9 @@ impl Workbench {
                 return;
             }
             AppAction::Escape => {
+                if self.frame_state.drag_cancelled_on_escape {
+                    return;
+                }
                 if let Some(applied) = self
                     .audio_keys(action)
                     .or_else(|| self.note_keys(action, width))
@@ -843,11 +1060,41 @@ impl Workbench {
             return;
         }
         let track = self.current_track();
+        let auto_capture = match (track, action) {
+            (
+                Some(track_id),
+                DeviceAction::Param {
+                    control,
+                    phase,
+                    value,
+                },
+            ) => self
+                .detail
+                .devices
+                .resolved_param_target(&self.studio, track_id, control, phase)
+                .map(|target| (target, phase, value)),
+            (
+                Some(_),
+                DeviceAction::Graph(DeviceGraphAction::Param {
+                    control,
+                    phase,
+                    value,
+                }),
+            ) => self
+                .detail
+                .devices
+                .resolved_graph_param_target(&self.studio, control, phase)
+                .map(|target| (target, phase, value)),
+            _ => None,
+        };
         if matches!(action, DeviceAction::Select(_) | DeviceAction::Mode(_)) {
             self.release_devices();
         }
         let applied = self.detail.devices.act(&mut self.studio, track, action);
         let flushed = self.detail.devices.flush(&mut self.studio);
+        if let Some((target, phase, value)) = auto_capture {
+            self.record_automation_gesture(target, phase, value);
+        }
         self.frame_state.touched += 1;
         if let Some(request) = self.detail.devices.take_request() {
             self.begin_suite(request);
@@ -913,7 +1160,7 @@ impl Workbench {
         self.push_chooser(Purpose::ImportAudio, &dir, "");
     }
 
-    fn begin_suite(&mut self, request: devices::SuiteRequest) {
+    pub(super) fn begin_suite(&mut self, request: devices::SuiteRequest) {
         let folder = self.studio.folder().map(Path::to_path_buf);
         let dir = start_directory(self.modals.last_dir.as_deref().or(folder.as_deref()));
         let (purpose, name) = match request {
@@ -930,6 +1177,17 @@ impl Workbench {
                     format!("{slug}.{}", chooser::SUITE_EXTENSION),
                 )
             }
+            devices::SuiteRequest::SavePreset(_, id) => {
+                let device = self.studio.project().device(id);
+                let title = device.map(devices::device_name).unwrap_or_default();
+                let slug: String = title
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect();
+                (Purpose::SavePreset, format!("{slug}.{PRESET_EXTENSION}"))
+            }
+            devices::SuiteRequest::LoadPreset(_, _) => (Purpose::LoadPreset, String::new()),
             _ => (Purpose::OpenSuite, String::new()),
         };
         self.modals.suite_request = Some(request);
@@ -938,7 +1196,8 @@ impl Workbench {
 
     fn note_keys(&mut self, action: AppAction, width: f64) -> Option<Applied> {
         if action == AppAction::Escape {
-            let dragging = self.detail.automation.holding() || self.shell.automation.holding();
+            let dragging =
+                self.detail.automation.holding() || self.workspace_ui.automation.holding();
             self.release_devices();
             if dragging {
                 self.release_automation();
@@ -998,52 +1257,6 @@ impl Workbench {
         self.after(applied);
     }
 
-    pub(super) fn run_menu(&mut self, command: Menu, width: f64) {
-        match command {
-            Menu::AddProjectMedia => self.begin_project_media(),
-            Menu::App(action) => self.run(action, width),
-            Menu::AddNoteClip => {
-                let start = self.studio.editor().play_start().0;
-                self.add_note_clip(None, start, width);
-            }
-            Menu::Quit => {
-                let _ = self.request_close();
-            }
-            Menu::ToggleFollow => {
-                self.nav.follow = !self.nav.follow;
-                self.frame_state.touched += 1;
-            }
-            Menu::ToggleBrowser => {
-                self.browser.open = !self.browser.open;
-                self.sync_dock_from_flags();
-                self.frame_state.touched += 1;
-            }
-            Menu::ToggleInspector => {
-                self.nav.inspector_open = !self.nav.inspector_open;
-                self.sync_dock_from_flags();
-                self.frame_state.touched += 1;
-            }
-            Menu::RestartAudio => {
-                let applied = self.studio.restart_audio();
-                self.frame_state.touched += 1;
-                self.after(applied);
-            }
-            Menu::Tempo => self.focus_tempo(),
-            Menu::CustomizeTools => {
-                let strip = self
-                    .frame_state
-                    .last
-                    .as_ref()
-                    .and_then(|frame| frame.notes.as_ref())
-                    .map(|notes| notes.tools_strip)
-                    .filter(|strip| strip.width > 0.0 && strip.height > 0.0);
-                if let Some(anchor) = strip.filter(|_| self.dock_is_notes()) {
-                    self.open_tool_menu(anchor);
-                }
-            }
-        }
-    }
-
     fn transport(&mut self, action: TransportAction, width: f64) {
         match action {
             TransportAction::Undo => self.run(AppAction::Undo, width),
@@ -1053,12 +1266,22 @@ impl Workbench {
             TransportAction::Record => self.toggle_recording(),
             TransportAction::DiscardRecording => self.discard_recording(),
             TransportAction::ToggleLoop => self.run(AppAction::ToggleLoop, width),
-            TransportAction::ToggleFollow => self.run_menu(Menu::ToggleFollow, width),
+            TransportAction::ToggleFollow => {
+                self.run_workbench_action(WorkbenchAction::ToggleFollow, width);
+            }
             TransportAction::ToggleSnap => self.run(AppAction::ToggleSnap, width),
             TransportAction::GridFiner => self.run(AppAction::GridFiner, width),
             TransportAction::GridCoarser => self.run(AppAction::GridCoarser, width),
             TransportAction::ToggleAdaptiveGrid => {
                 self.run(AppAction::ToggleAdaptiveGrid, width);
+            }
+            TransportAction::CycleAutoWriteMode => {
+                self.cycle_auto_write_mode();
+            }
+            TransportAction::ToggleTakeLaneLoopRecording => {
+                let next = !self.studio.take_lane_loop_recording();
+                self.studio.set_take_lane_loop_recording(next);
+                self.frame_state.touched += 1;
             }
             TransportAction::SetTempo {
                 text,
@@ -1145,8 +1368,9 @@ impl Workbench {
     pub(super) fn shell_action(&mut self, action: ShellAction, width: f64, layout: ShellLayout) {
         match action {
             ShellAction::Menu { menu, item } => {
-                if let Some(command) = menus::command_at(menu, item) {
-                    self.run_menu(command, width);
+                let ctx = self.action_context();
+                if let Some(id) = menus::action_at(&self.registry, &ctx, menu, item) {
+                    self.run_action(&id, width);
                 }
             }
             ShellAction::Transport(action) => self.transport(action, width),
@@ -1253,10 +1477,16 @@ impl Workbench {
                     if clip.is_some() {
                         self.nav.dock = clip;
                         self.nav.tab = Some(Tab::Clip);
+                        self.set_default_detail_height(300.0);
                         self.open_subject();
                     }
                 } else if self.current_track().is_some() {
                     self.nav.tab = Some(wanted);
+                    let height = match wanted {
+                        Tab::Devices => 224.0,
+                        Tab::Clip | Tab::Automation => 300.0,
+                    };
+                    self.set_default_detail_height(height);
                 }
                 self.sync_dock_from_flags();
                 self.frame_state.touched += 1;
@@ -1301,23 +1531,29 @@ impl Workbench {
             }
             return;
         }
-        if let purloom_ui::views::BrowserAction::UseSample(index) = action {
-            self.browser.act(
-                purloom_ui::views::BrowserAction::UseSample(index),
-                &mut self.studio,
-            );
+        if action == BrowserAction::ScanClapPlugins {
+            let _ = self.scan_clap_plugins();
+            return;
+        }
+        if action == BrowserAction::SaveSelectedDevicePreset {
+            self.run_workbench_action(WorkbenchAction::SaveDevicePreset, width);
+            return;
+        }
+        if let BrowserAction::UseSample(index) = action {
+            self.browser
+                .act(BrowserAction::UseSample(index), &mut self.studio);
             self.use_sample();
             return;
         }
-        if let purloom_ui::views::BrowserAction::Preview(index) = action {
+        if let BrowserAction::Preview(index) = action {
             self.frame_state.touched += 1;
-            let entry = self
+            let source = self
                 .browser
-                .entries()
-                .get(index)
-                .map(|entry| entry.id.clone());
-            let applied = match entry {
-                Some(BrowserId::Asset(asset)) => self.studio.preview_asset(asset),
+                .item_at(index)
+                .map(|entry| entry.source.clone());
+            let applied = match source {
+                Some(ItemSource::Asset(asset)) => self.studio.preview_asset(asset),
+                Some(ItemSource::LocalSample(path)) => self.studio.preview_file(&path),
                 _ => Applied {
                     message: Some("The browser entry no longer exists.".to_owned()),
                     ..Applied::default()
@@ -1326,7 +1562,7 @@ impl Workbench {
             self.after(applied);
             return;
         }
-        if action == purloom_ui::views::BrowserAction::StopPreview {
+        if action == BrowserAction::StopPreview {
             self.frame_state.touched += 1;
             self.studio.stop_preview();
             return;
@@ -1336,8 +1572,15 @@ impl Workbench {
             return;
         };
         let track = self.single_selected_track();
+        let active_device = track.and_then(|t| {
+            self.detail
+                .devices
+                .active_device_id(self.studio.project(), t)
+        });
         let start = self.studio.editor().play_start();
-        let inserted = self.browser.insert(&mut self.studio, index, track, start);
+        let inserted = self
+            .browser
+            .insert(&mut self.studio, index, track, active_device, start);
         self.frame_state.touched += 1;
         if let Some(created) = inserted.track {
             self.detail.note_clips.clear();
@@ -1395,6 +1638,9 @@ impl Workbench {
     }
 
     pub(super) fn automation_action(&mut self, action: AutomationAction) {
+        if matches!(action, AutomationAction::Target(_)) {
+            self.release_automation();
+        }
         let env = self.automation_env();
         let track = self.current_track();
         let applied = self

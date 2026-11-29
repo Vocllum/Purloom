@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use purloom_app::studio::{
     AutoWeaveSurface, CommitTiming, MemberCommitAction, Services, ShareMode, Studio,
 };
-use purloom_app::{render_workbench, write_sample_project, Workbench};
+use purloom_app::{open_workbench, render_workbench, write_sample_project, Workbench};
 use purloom_core::{
     ClipId, ClipMixProps, ClipWarpSpec, Command, DeviceId, LanePoint, ModuleKind, NewNote,
     NoteExpression, Project, SegmentCurve as CoreSegmentCurve, Shape, Target, Tick, TrackId,
@@ -29,7 +29,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "purloom-r3-3-comm-v2-{label}-{}-{}",
+            "purloom-r3-3-shell-{label}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
@@ -72,13 +72,12 @@ fn assert_valid_png(png: &[u8], expected_w: u32, expected_h: u32) {
 }
 
 fn render_and_save_proof(wb: &mut Workbench, filename: &str) -> (Scene, Image, Vec<u8>) {
-    assert!(wb.is_commercial_v2(), "must render in CommercialV2 mode");
     let scene = render_workbench(wb, PROOF_WIDTH, PROOF_HEIGHT, 1.0);
     assert!(
         !scene.commands().is_empty(),
-        "CommercialV2 scene must emit draw commands for {filename}"
+        "unified shell scene must emit draw commands for {filename}"
     );
-    let image = rasterize(&scene).expect("rasterize CommercialV2 scene");
+    let image = rasterize(&scene).expect("rasterize unified shell scene");
     assert_eq!((image.width(), image.height()), (PROOF_WIDTH, PROOF_HEIGHT));
     let png = image.encode_png().expect("encode PNG");
     assert_valid_png(&png, PROOF_WIDTH, PROOF_HEIGHT);
@@ -142,7 +141,7 @@ fn open_synth_studio(folder: &Path) -> (Studio, TrackId, DeviceId) {
 }
 
 #[test]
-fn c01_audio_mix_props_warp_and_curves_wire_live_through_commercial_v2() {
+fn c01_audio_mix_props_warp_and_curves_wire_live_through_unified_shell() {
     assert_eq!(UI_CLIP_GAIN_MIN_DB, CORE_CLIP_GAIN_MIN_DB);
     assert_eq!(UI_CLIP_GAIN_MIN_DB, -60.0);
     assert_eq!(
@@ -160,7 +159,7 @@ fn c01_audio_mix_props_warp_and_curves_wire_live_through_commercial_v2() {
 
     let temp = TempDir::new("v10-audio-curves");
     write_sample_project(&temp.0).unwrap();
-    let mut wb = Workbench::open_commercial_v2(&temp.0).unwrap();
+    let mut wb = open_workbench(&temp.0).unwrap();
     wb.load_waveforms(|| {});
     wb.wait_waveforms();
 
@@ -223,10 +222,10 @@ fn c01_audio_mix_props_warp_and_curves_wire_live_through_commercial_v2() {
     assert_eq!(wb.studio().clip_warp_spec(audio_clip), warp);
 
     let (_scene_after_audio, img_after_audio, _) =
-        render_and_save_proof(&mut wb, "v10_audio_warp_curves_commercial_v2.png");
+        render_and_save_proof(&mut wb, "v10_audio_warp_curves_unified_shell.png");
     assert!(
         !img_before.pixels_equal(&img_after_audio),
-        "audio mix/warp changes must visibly alter CommercialV2 AudioClipEditor PNG"
+        "audio mix/warp changes must visibly alter unified AudioClipEditor PNG"
     );
 
     let lane_applied = wb.commit(Command::AddLane {
@@ -273,12 +272,12 @@ fn c01_audio_mix_props_warp_and_curves_wire_live_through_commercial_v2() {
 
     wb.open_detail_automation();
     let (_scene_auto, img_auto, _) =
-        render_and_save_proof(&mut wb, "v10_curved_automation_commercial_v2.png");
+        render_and_save_proof(&mut wb, "v10_curved_automation_unified_shell.png");
     assert!(!img_after_audio.pixels_equal(&img_auto));
 }
 
 #[test]
-fn v10_mpe_note_expression_and_surface_def_render_live_in_commercial_v2() {
+fn v10_mpe_note_expression_and_surface_def_render_live_in_unified_shell() {
     let temp = TempDir::new("v10-mpe-surface");
     let (mut studio, track_id, device_id) = open_synth_studio(&temp.0);
 
@@ -331,16 +330,15 @@ fn v10_mpe_note_expression_and_surface_def_render_live_in_commercial_v2() {
     );
 
     let mut wb = Workbench::from_studio(studio);
-    wb.set_commercial_v2(true);
 
     wb.open_detail_clip(note_clip);
     let (_note_scene, img_mpe, _) =
-        render_and_save_proof(&mut wb, "v10_mpe_piano_roll_commercial_v2.png");
+        render_and_save_proof(&mut wb, "v10_mpe_piano_roll_unified_shell.png");
 
     wb.open_detail_devices();
     wb.set_device_mode(DeviceMode::Layout);
     let (_surf_scene, img_surface, _) =
-        render_and_save_proof(&mut wb, "v10_mpe_surface_commercial_v2.png");
+        render_and_save_proof(&mut wb, "v10_mpe_surface_unified_shell.png");
 
     assert!(!img_mpe.pixels_equal(&img_surface));
     assert_eq!(wb.studio().note_expression(note_id), expr);
@@ -348,7 +346,7 @@ fn v10_mpe_note_expression_and_surface_def_render_live_in_commercial_v2() {
 }
 
 #[test]
-fn loom_pool_branch_and_graph_stage_nextbar_swap_in_commercial_v2() {
+fn loom_pool_branch_and_graph_stage_nextbar_swap_in_unified_shell() {
     let temp = TempDir::new("loom-pool-graph");
     let (mut studio, track_id, device_id) = open_synth_studio(&temp.0);
 
@@ -404,16 +402,15 @@ fn loom_pool_branch_and_graph_stage_nextbar_swap_in_commercial_v2() {
     assert_eq!(studio.project().device_surface(device_id), Some(&woven));
 
     let mut wb = Workbench::from_studio(studio);
-    wb.set_commercial_v2(true);
     wb.open_page_arrange();
     wb.open_detail_devices();
     wb.set_device_mode(DeviceMode::Graph);
     let (_graph_scene, img_graph, _) =
-        render_and_save_proof(&mut wb, "loom_pool_graph_commercial_v2.png");
+        render_and_save_proof(&mut wb, "loom_pool_graph_unified_shell.png");
 
     wb.set_device_mode(DeviceMode::Layout);
     let (_layout_scene, img_layout, _) =
-        render_and_save_proof(&mut wb, "loom_pool_surface_commercial_v2.png");
+        render_and_save_proof(&mut wb, "loom_pool_surface_unified_shell.png");
     assert!(!img_graph.pixels_equal(&img_layout));
 }
 
@@ -449,10 +446,9 @@ fn loom_proposal_ghost_diff_overlay_audition_accept_and_d28_chrome() {
     // Render clean Arrangement with zero pending proposals (D28: no Assistant / Ghost Diff chrome).
     let (studio_clean, _, _) = setup_proposal_studio("clean");
     let mut wb_clean = Workbench::from_studio(studio_clean);
-    wb_clean.set_commercial_v2(true);
     wb_clean.open_page_arrange();
     let (_clean_scene, img_clean, _) =
-        render_and_save_proof(&mut wb_clean, "proposal_clean_d28_commercial_v2.png");
+        render_and_save_proof(&mut wb_clean, "proposal_clean_d28_unified_shell.png");
 
     // Stage a Loom Proposal on an identical project state and render Ghost Diff overlay.
     let (mut studio_prop, track_id, cid2) = setup_proposal_studio("prop");
@@ -489,13 +485,12 @@ fn loom_proposal_ghost_diff_overlay_audition_accept_and_d28_chrome() {
     assert_eq!(studio_prop.pending_proposals().len(), 1);
 
     let mut wb_prop = Workbench::from_studio(studio_prop);
-    wb_prop.set_commercial_v2(true);
     wb_prop.open_page_arrange();
     let (prop_scene, img_prop, _) =
-        render_and_save_proof(&mut wb_prop, "proposal_ghost_diff_commercial_v2.png");
+        render_and_save_proof(&mut wb_prop, "proposal_ghost_diff_unified_shell.png");
     assert!(
         !img_clean.pixels_equal(&img_prop),
-        "pending proposal Ghost Diff overlay must visibly render in CommercialV2"
+        "pending proposal Ghost Diff overlay must visibly render in unified shell"
     );
 
     // Locate the Ghost Diff review bar via its 1px bottom accent_modulation separator line and
@@ -540,6 +535,6 @@ fn loom_proposal_ghost_diff_overlay_audition_accept_and_d28_chrome() {
     assert_eq!(wb_prop.project().note_clip(cid2).unwrap().notes().len(), 3);
 
     let (_after_scene, img_after, _) =
-        render_and_save_proof(&mut wb_prop, "proposal_accepted_commercial_v2.png");
+        render_and_save_proof(&mut wb_prop, "proposal_accepted_unified_shell.png");
     assert!(!img_prop.pixels_equal(&img_after));
 }

@@ -106,26 +106,44 @@ fn queued_swaps() -> (Engine, Processor) {
     (engine, processor)
 }
 
-fn refill_during(engine: Engine, callback: impl FnOnce()) -> Engine {
+fn refill_two_callbacks(engine: Engine, mut callback: impl FnMut(usize)) -> Engine {
     REFILL.set(Some((engine, RefillCommand::Seek(FIRST_SEEK))));
-    callback();
+    callback(0);
+    let engine = REFILL.with_borrow_mut(|slot| {
+        let (engine, RefillCommand::Seek(next)) = slot.as_mut().unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(*next, FIRST_SEEK + 1);
+        assert_eq!(engine.collect_retired(), 1);
+        slot.take().unwrap().0
+    });
+    REFILL.set(Some((engine, RefillCommand::Seek(LAST_SEEK))));
+    callback(1);
     let (mut engine, RefillCommand::Seek(next)) = REFILL.take().unwrap() else {
         unreachable!();
     };
     assert_eq!(next, LAST_SEEK + 1);
     engine.set_loop(None).unwrap();
+    engine.seek(0).unwrap();
     assert_eq!(engine.seek(0), Err(EngineError::QueueFull));
-    assert_eq!(engine.collect_retired(), 2);
+    assert_eq!(engine.collect_retired(), 1);
     engine
 }
 
 #[test]
 fn processor_applies_only_the_entry_batch_and_leaves_refills_in_fifo_order() {
     let (engine, mut processor) = queued_swaps();
-    let mut engine = refill_during(engine, || processor.process_with(&mut [], &[]));
-    assert_eq!(processor.position(), 0);
+    let mut engine = refill_two_callbacks(engine, |step| {
+        if step == 0 {
+            processor.process_with(&mut [], &[]);
+            assert_eq!(processor.position(), 0);
+        } else {
+            processor.process(&mut []);
+            assert_eq!(processor.position(), FIRST_SEEK);
+        }
+    });
     processor.process(&mut []);
-    assert_eq!(processor.position(), LAST_SEEK);
+    assert_eq!(processor.position(), 0);
     engine.seek(0).unwrap();
 }
 
@@ -144,13 +162,19 @@ fn check_pump<T: DeviceSample + Default + PartialEq>(channels: u16) {
     sender.send(Transport::Play).unwrap();
 
     let mut out = vec![T::default(); 512 * usize::from(channels)];
-    let mut engine = refill_during(engine, || pump.render(&mut out));
-    assert_eq!(telemetry.position(), CUE + 512);
-    assert!(telemetry.is_playing());
-    assert_eq!(telemetry.ramped_frames(), 480);
-    assert!(out[0] != T::default());
+    let mut engine = refill_two_callbacks(engine, |step| {
+        pump.render(&mut out);
+        if step == 0 {
+            assert_eq!(telemetry.position(), CUE + 512);
+            assert!(telemetry.is_playing());
+            assert_eq!(telemetry.ramped_frames(), 480);
+        } else {
+            assert_eq!(telemetry.position(), FIRST_SEEK + 512);
+            assert!(out[0] != T::default());
+        }
+    });
     pump.render(&mut out);
-    assert_eq!(telemetry.position(), LAST_SEEK + 512);
+    assert_eq!(telemetry.position(), 512);
     engine.seek(0).unwrap();
 }
 

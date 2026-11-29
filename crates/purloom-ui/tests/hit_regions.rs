@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui::{
-    Button, CursorIcon, Event, Fader, ImeEvent, Interaction, Key, Knob, Modifiers, Response,
-    TextSystem, Ui, WidgetId, WHEEL_STEP,
+    db_to_fader_unit, fader_unit_to_db, AutoState, Button, CursorIcon, Event, FaderSpec, ImeEvent,
+    Interaction, Key, KnobSpec, Modifiers, Response, TextSystem, Ui, WidgetId, WHEEL_STEP,
 };
 
 mod common;
@@ -84,13 +84,15 @@ fn only_hovered() -> Response {
 }
 
 fn fader(ui: &mut Ui, value: f32) -> Response {
-    let fader = Fader {
-        value,
-        default: 0.75,
-        display: "",
-        color: Color::rgb(0x8E, 0x9B, 0x88),
+    let fader = FaderSpec {
+        default_db: fader_unit_to_db(0.75),
+        ..FaderSpec::new(fader_unit_to_db(value), Color::rgb(0x8E, 0x9B, 0x88))
     };
-    ui.fader(WidgetId::new("volume"), TRACK, &fader)
+    let response = ui.fader(WidgetId::new("volume"), TRACK, &fader);
+    Response {
+        changed: response.changed_db.map(db_to_fader_unit),
+        ..response.base
+    }
 }
 
 fn steady(ui: &mut Ui) -> Response {
@@ -98,16 +100,24 @@ fn steady(ui: &mut Ui) -> Response {
 }
 
 fn knob_with(ui: &mut Ui, value: f32, default: f32) -> Response {
-    let knob = Knob {
+    let knob = KnobSpec {
         label: "Cutoff",
         value,
         default,
         bipolar: false,
-        modulation: None,
+        routes: &[],
+        effective_value: None,
+        telemetry_slot: None,
+        automation: AutoState::None,
         display: "1.2 kHz",
         color: Color::rgb(0x8E, 0x9B, 0x88),
+        hint: None,
     };
-    ui.knob(WidgetId::new("cutoff"), KNOB, &knob)
+    let response = ui.knob(WidgetId::new("cutoff"), KNOB, &knob);
+    Response {
+        changed: response.value,
+        ..response.base
+    }
 }
 
 fn knob(ui: &mut Ui) -> Response {
@@ -659,16 +669,28 @@ fn a_double_click_needs_the_same_button_twice() {
     let draw = |ui: &mut Ui| {
         let primary = ui.interact(id, KNOB);
         let secondary = ui.interact_button(id, KNOB, Button::Secondary);
-        let knob = Knob {
+        let knob = KnobSpec {
             label: "Cutoff",
             value: 0.8,
             default: 0.25,
             bipolar: false,
-            modulation: None,
+            routes: &[],
+            effective_value: None,
+            telemetry_slot: None,
+            automation: AutoState::None,
             display: "1.2 kHz",
             color: Color::rgb(0x8E, 0x9B, 0x88),
+            hint: None,
         };
-        (primary, secondary, ui.knob(id, KNOB, &knob))
+        let response = ui.knob(id, KNOB, &knob);
+        (
+            primary,
+            secondary,
+            Response {
+                changed: response.value,
+                ..response.base
+            },
+        )
     };
     rig.frame(&[], draw);
     let right_click = [

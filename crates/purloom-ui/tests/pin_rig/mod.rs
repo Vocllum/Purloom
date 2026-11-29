@@ -3,8 +3,8 @@
 use purloom_gfx::{Color, Command, Point, Rect, Scene};
 use purloom_ui::theme::{MENU_STRIP_HEIGHT, TEXT_13};
 use purloom_ui::views::{
-    ArrangementState, MenuTitle, PageView, PinAction, PinButton, PinGlyph, RecordView, ShellAction,
-    ShellOutput, ShellState, ShellView, StartView, StatusView, StripView, TransportView,
+    MenuTitle, PinAction, PinButton, PinGlyph, RecordView, ShellAction, StripState, StripView,
+    TransportAction, TransportState, TransportView,
 };
 use purloom_ui::{Button, Event, Icon, MenuItem, Modifiers, TextSystem, Ui};
 
@@ -25,9 +25,19 @@ pub struct Config {
     pub transport: bool,
 }
 
+#[derive(Default)]
+pub struct PinState {
+    pub strip: StripState,
+    pub transport: TransportState,
+}
+
+pub struct PinOutput {
+    pub actions: Vec<ShellAction>,
+}
+
 pub struct Bar {
     pub rig: Rig,
-    pub state: ShellState,
+    pub state: PinState,
     pub config: Config,
 }
 
@@ -133,38 +143,34 @@ pub fn transport<'a>() -> TransportView<'a> {
         can_redo: true,
         level_db: Some([-12.0, -9.0]),
         record: RecordView::default(),
+        auto_write_mode: "",
+        take_lane_loop_recording: false,
     }
 }
 
 impl Config {
-    pub fn draw(&self, ui: &mut Ui, state: &mut ShellState) -> ShellOutput {
-        let view = ShellView {
-            strip: StripView {
-                menus: &self.menus,
-                project: self.project,
-                dirty: self.dirty,
-                pins: &self.pins,
-            },
-            page: PageView::Start(StartView {
-                opening: None,
-                primary_key: "Ctrl",
-            }),
-            pages: None,
-            inspector: None,
-            browser: None,
-            transport: self.transport.then(transport),
-            dock: None,
-            status: StatusView {
-                project: self.project,
-                busy: None,
-                progress: None,
-                cancelable: false,
-                message: None,
-                audio: None,
-            },
+    pub fn draw(&self, ui: &mut Ui, state: &mut PinState) -> PinOutput {
+        let strip_rect = Rect::new(0.0, 0.0, self.width, MENU_STRIP_HEIGHT);
+        let strip_view = StripView {
+            menus: &self.menus,
+            project: self.project,
+            dirty: self.dirty,
+            pins: &self.pins,
         };
-        let area = Rect::new(0.0, 0.0, self.width, HEIGHT as f32);
-        ui.shell(area, &view, state, &mut ArrangementState::default())
+        let (menu_choice, pin_actions) = ui.menu_strip(strip_rect, &strip_view, &mut state.strip);
+        let mut actions = Vec::new();
+        if let Some((menu, item)) = menu_choice {
+            actions.push(ShellAction::Menu { menu, item });
+        }
+        actions.extend(pin_actions.into_iter().map(ShellAction::Pin));
+        if self.transport {
+            let transport_rect = Rect::new(0.0, MENU_STRIP_HEIGHT, self.width, 40.0);
+            for action in ui.transport_bar(transport_rect, &transport(), &mut state.transport) {
+                let _: TransportAction = action;
+                actions.push(ShellAction::Transport(action));
+            }
+        }
+        PinOutput { actions }
     }
 }
 
@@ -172,7 +178,7 @@ impl Bar {
     pub fn unprimed(width: f32, pins: Vec<PinButton<'static>>) -> Self {
         Self {
             rig: Rig::sized((width as u32, HEIGHT)),
-            state: ShellState::default(),
+            state: PinState::default(),
             config: Config {
                 width,
                 project: "Song",
@@ -190,7 +196,7 @@ impl Bar {
         bar
     }
 
-    pub fn frame(&mut self, events: &[Event]) -> (ShellOutput, Scene) {
+    pub fn frame(&mut self, events: &[Event]) -> (PinOutput, Scene) {
         let Self { rig, state, config } = self;
         rig.frame(events, |ui| config.draw(ui, state))
     }

@@ -6,19 +6,22 @@ use purloom_ui::views::{
 };
 use purloom_ui::{Event, Key, Ui, WidgetId};
 
-use super::{ask, menus, record, single_meter, Dialog, Menu, Workbench, RENAME};
-use crate::editor::{ActionContext, ActionId, ActionRegistry, AppAction as A, DIGITS, LETTERS};
+use super::preferences_modal::action_key_from_ui_key;
+use super::{ask, record, single_meter, Dialog, Workbench, RENAME};
+use crate::editor::{
+    ActionContext, ActionHandlerKind, ActionId, ActionRegistry, AppAction as A, DIGITS, LETTERS,
+};
 
 const VISIBLE_ROWS: usize = 5;
 const BROWSER_SEARCH: WidgetId = WidgetId::new("shell.browser").child(1);
 const TEMPO: WidgetId = WidgetId::new("shell.transport").child(6);
 const SIGNATURE: WidgetId = WidgetId::new("shell.transport").child(14);
-const COMMON: [A; VISIBLE_ROWS] = [
-    A::Undo,
-    A::Redo,
-    A::SaveProject,
-    A::AddAudioTrack,
-    A::OpenProject,
+const COMMON_IDS: [&str; VISIBLE_ROWS] = [
+    "undo",
+    "redo",
+    "save_project",
+    "add_audio_track",
+    "open_project",
 ];
 
 enum Mode {
@@ -38,7 +41,7 @@ pub(super) struct CommandBar {
     guarded: usize,
     selected: usize,
     first: usize,
-    recent: Vec<Menu>,
+    recent: Vec<ActionId>,
 }
 
 impl CommandBar {
@@ -86,9 +89,9 @@ impl CommandBar {
         self.first = 0;
     }
 
-    fn remember(&mut self, command: Menu) {
-        self.recent.retain(|item| *item != command);
-        self.recent.insert(0, command);
+    fn remember(&mut self, id: ActionId) {
+        self.recent.retain(|item| *item != id);
+        self.recent.insert(0, id);
         self.recent.truncate(VISIBLE_ROWS);
     }
 
@@ -120,146 +123,77 @@ pub(crate) fn opening_pointer_event(event: &Event) -> bool {
     )
 }
 
-fn match_rank(query: &str, name: &str) -> Option<u8> {
-    if name == query {
-        return Some(0);
-    }
-    if name.starts_with(query) {
-        return Some(1);
-    }
-    if name.contains(query) {
-        return Some(2);
-    }
-    if query.split_whitespace().all(|word| name.contains(word)) {
-        return Some(3);
-    }
-    let mut chars = name.chars();
-    query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .all(|wanted| chars.any(|letter| letter == wanted))
-        .then_some(4)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    Name,
-    Id,
-    Alias,
-}
-
-fn rank_of(query: &str, row: &menus::Definition) -> Option<(u8, Source)> {
-    let name = match_rank(query, &row.label.to_lowercase()).map(|rank| (rank, Source::Name));
-    let id = match_rank(query, &row.id.replace('_', " ")).map(|rank| (rank + 1, Source::Id));
-    let aliases = row
-        .aliases
-        .iter()
-        .filter_map(|alias| match_rank(query, alias).map(|rank| (rank + 1, Source::Alias)));
-    name.into_iter()
-        .chain(id)
-        .chain(aliases)
-        .min_by_key(|(rank, _)| *rank)
-}
-
-fn matches(query: &str, recent: &[Menu]) -> Vec<menus::Definition> {
-    let query = query.trim().to_lowercase().replace('_', " ");
-    let mut rows: Vec<_> = menus::bar_commands()
-        .filter_map(|mut row| {
-            if query.is_empty() {
-                let rank = if let Some(index) =
-                    recent.iter().position(|command| *command == row.command)
-                {
-                    row.group = "Recent";
-                    index
-                } else {
-                    recent.len()
-                        + COMMON
-                            .iter()
-                            .position(|&action| Menu::App(action) == row.command)
-                            .unwrap_or(COMMON.len())
-                };
-                return Some((rank, row));
-            }
-            let (rank, _) = rank_of(&query, &row)?;
-            Some((usize::from(rank), row))
-        })
-        .collect();
-    rows.sort_by_key(|(rank, _)| *rank);
-    rows.into_iter().map(|(_, row)| row).collect()
-}
-
-enum BarEntry {
-    Legacy(menus::Definition),
-    Registry {
-        id: ActionId,
-        label: String,
-        group: String,
-        shortcut: Option<String>,
-        disabled: Option<String>,
-    },
+struct BarEntry {
+    id: ActionId,
+    label: String,
+    group: String,
+    shortcut: Option<String>,
+    disabled: Option<String>,
 }
 
 fn bar_entries(
     query: &str,
-    recent: &[Menu],
+    recent: &[ActionId],
     registry: &ActionRegistry,
     ctx: &ActionContext,
     mac: bool,
 ) -> Vec<BarEntry> {
-    let legacy_rows = matches(query, recent);
-    let legacy_ids: std::collections::BTreeSet<&str> =
-        menus::bar_commands().map(|row| row.id).collect();
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        let mut entries: Vec<BarEntry> = legacy_rows.into_iter().map(BarEntry::Legacy).collect();
-        for desc in registry.all() {
-            if legacy_ids.contains(desc.id.as_str()) {
-                continue;
-            }
+        let mut ranked: Vec<(usize, usize, BarEntry)> = Vec::new();
+        for (pos, desc) in registry.all().enumerate() {
             let availability = registry.availability(&desc.id, ctx);
             if !availability.is_visible() {
                 continue;
             }
-            entries.push(BarEntry::Registry {
-                shortcut: registry.primary_shortcut_label(&desc.id, mac),
-                disabled: availability.disabled_reason().map(str::to_owned),
-                id: desc.id.clone(),
-                label: desc.label.to_string(),
-                group: desc.group.to_string(),
-            });
+            let recent_pos = recent.iter().position(|id| id == &desc.id);
+            let rank = if let Some(index) = recent_pos {
+                index
+            } else {
+                recent.len()
+                    + COMMON_IDS
+                        .iter()
+                        .position(|&id| id == desc.id.as_str())
+                        .unwrap_or(COMMON_IDS.len())
+            };
+            let group = if recent_pos.is_some() {
+                "Recent".to_owned()
+            } else {
+                desc.group.to_string()
+            };
+            ranked.push((
+                rank,
+                pos,
+                BarEntry {
+                    shortcut: registry.primary_shortcut_label(&desc.id, mac),
+                    disabled: availability.disabled_reason().map(str::to_owned),
+                    id: desc.id.clone(),
+                    label: desc.label.to_string(),
+                    group,
+                },
+            ));
         }
-        return entries;
+        ranked.sort_by_key(|(rank, pos, _)| (*rank, *pos));
+        return ranked.into_iter().map(|(_, _, entry)| entry).collect();
     }
 
-    let mut combined: Vec<(u8, usize, BarEntry)> = Vec::new();
-    let norm = trimmed.to_lowercase().replace('_', " ");
-    for (pos, row) in legacy_rows.into_iter().enumerate() {
-        let rank = rank_of(&norm, &row).map_or(u8::MAX, |(r, _)| r);
-        combined.push((rank, pos, BarEntry::Legacy(row)));
-    }
-    let offset = combined.len();
-    for (pos, (desc, rank)) in registry.search(trimmed).into_iter().enumerate() {
-        if legacy_ids.contains(desc.id.as_str()) {
-            continue;
-        }
-        let availability = registry.availability(&desc.id, ctx);
-        if !availability.is_visible() {
-            continue;
-        }
-        combined.push((
-            rank,
-            offset + pos,
-            BarEntry::Registry {
+    registry
+        .search(trimmed)
+        .into_iter()
+        .filter_map(|(desc, _)| {
+            let availability = registry.availability(&desc.id, ctx);
+            if !availability.is_visible() {
+                return None;
+            }
+            Some(BarEntry {
                 shortcut: registry.primary_shortcut_label(&desc.id, mac),
                 disabled: availability.disabled_reason().map(str::to_owned),
                 id: desc.id.clone(),
                 label: desc.label.to_string(),
                 group: desc.group.to_string(),
-            },
-        ));
-    }
-    combined.sort_by_key(|(rank, pos, _)| (*rank, *pos));
-    combined.into_iter().map(|(_, _, entry)| entry).collect()
+            })
+        })
+        .collect()
 }
 
 impl Workbench {
@@ -284,13 +218,37 @@ impl Workbench {
     }
 
     pub(crate) fn is_command_bar_shortcut(&self, event: &Event) -> bool {
-        !self.command_bar.is_open()
-            && self.dialog() == Dialog::None
-            && self.keymap.action_for_event(event, true) == Some(A::OpenCommandBar)
+        if self.command_bar.is_open() || self.dialog() != Dialog::None {
+            return false;
+        }
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        } = *event
+        else {
+            return false;
+        };
+        let Some(action_key) = action_key_from_ui_key(key) else {
+            return false;
+        };
+        let scopes = self.active_scopes();
+        self.registry
+            .resolve_key(
+                action_key,
+                modifiers,
+                &scopes,
+                cfg!(target_os = "macos"),
+                true,
+            )
+            .and_then(|id| self.registry.get(id))
+            .is_some_and(|desc| desc.handler == ActionHandlerKind::App(A::OpenCommandBar))
     }
 
     pub(crate) fn open_command_bar(&mut self) {
         if !self.command_bar.is_open() && self.dialog() == Dialog::None {
+            self.nav.shell_nav.strip = Default::default();
             self.command_bar.open(Mode::Commands);
             self.frame_state.touched += 1;
         }
@@ -298,6 +256,7 @@ impl Workbench {
 
     pub(super) fn open_ask(&mut self, ask: ask::Ask, focus: Option<WidgetId>) {
         if !self.command_bar.is_open() && self.dialog() == Dialog::None {
+            self.nav.shell_nav.strip = Default::default();
             self.command_bar.open(Mode::Ask(ask));
             self.command_bar.widgets.previous_focus = focus;
             self.frame_state.touched += 1;
@@ -337,13 +296,12 @@ impl Workbench {
         self.modals.shown_modal = modal;
         if reserved {
             if std::mem::take(&mut self.command_bar.entering) {
-                self.shell.devices.graph.close_menus(ui);
                 if !self.command_bar.browser() {
                     self.command_bar.widgets.previous_focus = ui.focused();
                 }
                 self.modals.context = None;
-                self.shell.strip = Default::default();
-                self.shell.inspector = Default::default();
+                self.workspace_ui.inspector_device_menu = Default::default();
+                self.workspace_ui.inspector_channels_menu = Default::default();
                 self.input_gate.hovering = 0;
             }
             ui.prepare_command_bar_frame();
@@ -364,7 +322,7 @@ impl Workbench {
 
     fn command_bar_focus_exists(&self, focus: WidgetId, area: Rect) -> bool {
         let open = self.studio.is_open();
-        let layout = super::shell_layout_for(area, self.shell_parts(open, self.nav.tab.is_some()));
+        let layout = self.solve_shell_layout(area, open);
         match focus {
             BROWSER_SEARCH => {
                 layout.browser.width > 2.0 * SPACE_3 + 40.0 + SPACE_1
@@ -436,7 +394,6 @@ impl Workbench {
     }
 
     fn command_list(&mut self, ui: &mut Ui, bottom: f32, events: &[Event], width: f64) {
-        let toggles = self.command_toggles();
         let action_ctx = self.action_context();
         let ask_unavailable = Some(self.ask_unavailable());
         let mac = cfg!(target_os = "macos");
@@ -450,53 +407,20 @@ impl Workbench {
         );
         let first = self.command_bar.first.min(commands.len());
         let visible = &commands[first..(first + VISIBLE_ROWS).min(commands.len())];
-        let shortcuts: Vec<Option<String>> = visible
-            .iter()
-            .map(|entry| match entry {
-                BarEntry::Legacy(row) => row
-                    .command
-                    .shortcut()
-                    .and_then(|action| menus::shortcut_text(&self.keymap, action, mac)),
-                BarEntry::Registry { shortcut, .. } => shortcut.clone(),
-            })
-            .collect();
         let suggestions: Vec<_> = visible
             .iter()
-            .zip(&shortcuts)
-            .map(|(entry, shortcut)| match entry {
-                BarEntry::Legacy(row) => {
-                    let availability = row
-                        .disabled_reason(&self.studio, toggles)
-                        .map_or(CommandAvailability::Available, |reason| {
-                            CommandAvailability::Unavailable(Some(reason))
-                        });
-                    CommandSuggestion {
-                        label: row.label,
-                        shortcut: shortcut.as_deref(),
-                        group: Some(row.group),
-                        icon: None,
-                        availability,
-                        pin: None,
-                    }
-                }
-                BarEntry::Registry {
-                    label,
-                    group,
-                    disabled,
-                    ..
-                } => {
-                    let availability = match disabled.as_deref() {
-                        Some(reason) => CommandAvailability::Unavailable(Some(reason)),
-                        None => CommandAvailability::Available,
-                    };
-                    CommandSuggestion {
-                        label: label.as_str(),
-                        shortcut: shortcut.as_deref(),
-                        group: Some(group.as_str()),
-                        icon: None,
-                        availability,
-                        pin: None,
-                    }
+            .map(|entry| {
+                let availability = match entry.disabled.as_deref() {
+                    Some(reason) => CommandAvailability::Unavailable(Some(reason)),
+                    None => CommandAvailability::Available,
+                };
+                CommandSuggestion {
+                    label: entry.label.as_str(),
+                    shortcut: entry.shortcut.as_deref(),
+                    group: Some(entry.group.as_str()),
+                    icon: None,
+                    availability,
+                    pin: None,
                 }
             })
             .collect();
@@ -560,25 +484,16 @@ impl Workbench {
             }
         }
         if response.field.submitted && events.iter().any(|event| plain(event, Key::Enter, false)) {
-            match commands.get(self.command_bar.selected) {
-                Some(BarEntry::Legacy(row))
-                    if row.disabled_reason(&self.studio, toggles).is_none() =>
-                {
-                    let command = row.command;
-                    self.command_bar.remember(command);
-                    if command != Menu::App(A::OpenCommandBar) {
+            if let Some(entry) = commands.get(self.command_bar.selected) {
+                if entry.disabled.is_none() {
+                    let id = entry.id.clone();
+                    self.command_bar.remember(id.clone());
+                    if id.as_str() != "open_command_bar" {
                         self.command_bar.close();
                     }
                     self.frame_state.touched += 1;
-                    self.run_menu(command, width);
-                }
-                Some(BarEntry::Registry { id, disabled, .. }) if disabled.is_none() => {
-                    let id = id.clone();
-                    self.command_bar.close();
-                    self.frame_state.touched += 1;
                     self.run_action(&id, width);
                 }
-                _ => {}
             }
         }
     }
@@ -605,28 +520,34 @@ impl Workbench {
 mod tests {
     use super::*;
 
-    fn source(query: &str, id: &str) -> Option<(u8, Source)> {
-        let row = menus::bar_commands().find(|row| row.id == id).unwrap();
-        rank_of(query, &row)
+    fn rank_for(registry: &ActionRegistry, query: &str, id: &str) -> Option<u8> {
+        registry
+            .search(query)
+            .into_iter()
+            .find(|(desc, _)| desc.id.as_str() == id)
+            .map(|(_, rank)| rank)
     }
 
     #[test]
     fn display_name_stable_id_alias_and_subsequence_rank_apart() {
-        assert_eq!(source("undo", "undo"), Some((0, Source::Name)));
-        assert_eq!(source("toggle snap", "toggle_snap"), Some((1, Source::Id)));
-        assert_eq!(source("tempo", "tempo"), Some((0, Source::Name)));
-        assert_eq!(source("bpm", "tempo"), Some((1, Source::Alias)));
-        assert_eq!(source("speed", "tempo"), Some((1, Source::Alias)));
-        assert_eq!(source("tmp", "tempo"), Some((4, Source::Name)));
-        assert_eq!(source("bpm", "undo"), None);
+        let registry = ActionRegistry::builtins();
+        assert_eq!(rank_for(&registry, "undo", "undo"), Some(0));
+        assert_eq!(rank_for(&registry, "toggle snap", "toggle_snap"), Some(1));
+        assert_eq!(rank_for(&registry, "tempo", "tempo"), Some(0));
+        assert_eq!(rank_for(&registry, "bpm", "tempo"), Some(1));
+        assert_eq!(rank_for(&registry, "speed", "tempo"), Some(1));
+        assert_eq!(rank_for(&registry, "tmp", "tempo"), Some(4));
+        assert_eq!(rank_for(&registry, "bpm", "undo"), None);
     }
 
     #[test]
     fn every_tempo_alias_puts_tempo_first() {
+        let registry = ActionRegistry::builtins();
+        let ctx = ActionContext::default();
         for query in ["bpm", "tempo", "speed"] {
-            let found = matches(query, &[]);
-            let first = found.first().map(|row| row.command);
-            assert_eq!(first, Some(Menu::Tempo), "{query}");
+            let found = bar_entries(query, &[], &registry, &ctx, false);
+            let first = found.first().map(|row| row.id.as_str());
+            assert_eq!(first, Some("tempo"), "{query}");
         }
     }
 }

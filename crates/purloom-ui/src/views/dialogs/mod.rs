@@ -13,8 +13,8 @@ pub use extensions::{
     ExtensionsPanelState, ExtensionsSettingsView, ExtensionsSubTab,
 };
 pub use preferences::{
-    AudioMidiSettingsView, GeneralSettingsView, MidiPortView, PreferencesAction, PreferencesState,
-    PreferencesTab, PreferencesView, ShortcutRowView, ShortcutsSettingsView, ThemeSettingsView,
-    ThemeSubTab,
+    AudioMidiSettingsView, GeneralSettingsView, MidiPortView, PluginsSettingsView,
+    PreferencesAction, PreferencesState, PreferencesTab, PreferencesView, QuarantinedPluginView,
+    ShortcutRowView, ShortcutsSettingsView, ThemeSettingsView, ThemeSubTab, VerifiedPluginView,
 };
 pub use project_settings::{ProjectSettingsAction, ProjectSettingsState, ProjectSettingsView};

@@ -189,8 +189,8 @@ fn blank_arrangement_add_audio_track_replaces_the_note_clip_selection() {
 #[test]
 fn a_browser_instrument_on_a_new_track_replaces_the_note_clip_selection() {
     let (mut window, _, clip) = fixture("track-select-browser");
-    let pages = window.layout().pages;
-    window.click(Point::new(pages.right() - 54.0, pages.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the Browser opened");
 
     let rows = window.arrangement().layout.rows;
@@ -208,7 +208,7 @@ fn a_browser_instrument_on_a_new_track_replaces_the_note_clip_selection() {
         .iter()
         .position(|entry| entry.name == "Basic Synth")
         .expect("the Basic Synth Browser entry");
-    let top = browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let top = browser.y + 28.0 + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
     window.double_click(Point::new(
         browser.x + 70.0,
         top + 22.0 + 44.0 * index as f32,

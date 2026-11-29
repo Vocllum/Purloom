@@ -11,7 +11,7 @@ use purloom_core::TrackId;
 use purloom_gfx::{Command as Draw, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_SELECTION, MENU_ROW_HEIGHT, MENU_SEPARATOR_HEIGHT, RADIUS_CONTROL, RADIUS_PANEL,
-    SURFACE_ACTIVE, SURFACE_RAISED,
+    SPACE_1, SURFACE_ACTIVE, SURFACE_PANEL, SURFACE_RAISED,
 };
 use purloom_ui::{Button, Event, Key, Modifiers};
 use window_rig::{path_in, Window, SIZE};
@@ -149,8 +149,8 @@ fn a_file_drop_over_the_export_dialog_imports_nothing() {
 }
 
 fn open_browser(window: &mut Window) {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -163,7 +163,7 @@ fn pick_drum_kit(window: &mut Window) {
         .iter()
         .position(|entry| entry.name == "Drum Kit")
         .expect("a Drum Kit row");
-    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let top = layout.browser.y + 28.0 + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
     window.click(Point::new(
         layout.browser.x + 70.0,
         top + 22.0 + 44.0 * index as f32,
@@ -182,9 +182,56 @@ fn chain_with_a_browser_selection(tag: &str) -> (Window, TrackId) {
     (window, rack)
 }
 
+fn device_cards_area(window: &mut Window) -> Rect {
+    let body = device_body(window);
+    let (_, rack) = purloom_ui::layout::split_top(body, 24.0);
+    purloom_ui::layout::inset(rack, SPACE_1, 2.0)
+}
+
+fn visible_cards(scene: &Scene, cards_area: Rect) -> Vec<Rect> {
+    let mut rects: Vec<Rect> = scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Draw::Rect {
+                rect,
+                radius,
+                color,
+            } if *color == SURFACE_PANEL
+                && *radius == RADIUS_PANEL
+                && cards_area.contains(rect.center())
+                && rect.height >= 80.0
+                && rect.width >= 100.0 =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    rects.sort_by(|a, b| a.x.total_cmp(&b.x));
+    rects.dedup();
+    rects
+}
+
 fn open_the_replace_menu(window: &mut Window, size: (u32, u32), chip: usize) -> Rect {
+    let cards_area = device_cards_area(window);
+    // Reset horizontal scroll back to the left edge so index `chip` counts from card 0.
+    for _ in 0..16 {
+        window.frame_in(
+            size,
+            &[
+                Event::PointerMoved(cards_area.center()),
+                Event::Wheel {
+                    at: cards_area.center(),
+                    dx: 6.0,
+                    dy: 0.0,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+        );
+    }
+    let at = chip_point(window, size, chip);
     let before = panels(&scene_in(window, size, &[]));
-    let at = chip_point(window, chip);
     window.frame_in(size, &[Event::PointerMoved(at)]);
     window.frame_in(
         size,
@@ -215,21 +262,72 @@ fn device_body(window: &mut Window) -> Rect {
     } else {
         layout.page
     };
-    purloom_ui::views::dock_body(room)
+    Rect::new(
+        room.x,
+        room.y + 28.0,
+        room.width,
+        (room.height - 28.0).max(0.0),
+    )
 }
 
 fn tool_row(window: &mut Window) -> Rect {
     let body = device_body(window);
-    Rect::new(body.x, body.y + 32.0, body.width, 28.0)
+    Rect::new(body.x, body.y, body.width, 24.0)
 }
 
-fn chip_point(window: &mut Window, chip: usize) -> Point {
-    let body = device_body(window);
-    let gaps = 4.0 * (CHAIN - 1) as f32;
-    let width = ((body.width - gaps) / CHAIN as f32).clamp(64.0, 150.0);
+fn chip_point(window: &mut Window, size: (u32, u32), chip: usize) -> Point {
+    let cards_area = device_cards_area(window);
+    let card_w = if window.wb().device_controls().len() >= 3
+        || window
+            .wb()
+            .device_cells()
+            .as_ref()
+            .is_some_and(|(cols, _)| *cols >= 3)
+    {
+        270.0
+    } else {
+        230.0
+    };
+    let mut target_x = cards_area.x + chip as f32 * (card_w + 8.0) + card_w * 0.5;
+    for _ in 0..24 {
+        if target_x <= cards_area.right() - 24.0 {
+            break;
+        }
+        window.frame_in(
+            size,
+            &[
+                Event::PointerMoved(cards_area.center()),
+                Event::Wheel {
+                    at: cards_area.center(),
+                    dx: -1.0,
+                    dy: 0.0,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+        );
+        target_x -= 40.0;
+    }
+    let scene = scene_in(window, size, &[]);
+    let cards = visible_cards(&scene, cards_area);
+    let card = cards
+        .iter()
+        .min_by(|a, b| {
+            (a.center().x - target_x)
+                .abs()
+                .total_cmp(&(b.center().x - target_x).abs())
+        })
+        .copied()
+        .unwrap_or(Rect::new(
+            target_x - 40.0,
+            cards_area.y,
+            80.0,
+            cards_area.height,
+        ));
     Point::new(
-        body.x + chip as f32 * (width + 4.0) + width / 2.0,
-        body.y + 14.0,
+        card.center()
+            .x
+            .clamp(cards_area.x + 24.0, cards_area.right() - 40.0),
+        card.y + 12.0,
     )
 }
 
@@ -323,7 +421,6 @@ fn choosing_quit_with_unsaved_changes_from_the_file_menu_with_enter_only_asks() 
     assert!(!window.wb().studio().is_dirty());
 }
 
-const MENUS_SOURCE: &str = include_str!("../src/workbench/menus.rs");
 const NO_DIALOG: &[&str] = &["Save"];
 
 struct MenuRow {
@@ -332,27 +429,16 @@ struct MenuRow {
 }
 
 fn file_menu_rows() -> Vec<MenuRow> {
-    let from = MENUS_SOURCE.find("const FILE:").expect("the File rows");
-    let block = &MENUS_SOURCE[from..];
-    let block = &block[..block.find("];").expect("the end of the File rows")];
-    let mut starts: Vec<usize> = block.match_indices("row(").map(|(at, _)| at).collect();
-    starts.push(block.len());
-    starts
-        .windows(2)
-        .map(|pair| {
-            let text = &block[pair[0] + 4..pair[1]];
-            let open = text.find('"').expect("a row label");
-            let close = open + 1 + text[open + 1..].find('"').expect("a row label end");
-            let tail = text.trim_end_matches(|c: char| c == ',' || c == ')' || c.is_whitespace());
-            let rule = match tail.rsplit(|c: char| !c.is_alphabetic()).next() {
-                Some("true") => true,
-                Some("false") => false,
-                other => panic!("a row separator flag, got {other:?}"),
-            };
-            MenuRow {
-                label: text[open + 1..close].replace("\\u{2026}", "\u{2026}"),
-                rule,
-            }
+    let registry = purloom_app::ActionRegistry::builtins();
+    registry
+        .menu_items("File")
+        .into_iter()
+        .filter_map(|desc| {
+            let placement = desc.menu_path.as_ref()?;
+            Some(MenuRow {
+                label: desc.label.to_string(),
+                rule: placement.separator_after,
+            })
         })
         .collect()
 }
@@ -528,6 +614,11 @@ fn every_file_menu_row_that_opens_a_dialog_only_opens_it_when_chosen_with_enter(
             label: "Project Settings\u{2026}",
             dialog: Dialog::ProjectSettings,
             project: true,
+        },
+        DialogRow {
+            label: "Preferences\u{2026}",
+            dialog: Dialog::Preferences,
+            project: false,
         },
         DialogRow {
             label: "Quit",

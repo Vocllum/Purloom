@@ -594,9 +594,11 @@ fn shift_turns_the_snap_off_for_the_whole_mixed_drag() {
     m.drag(beside, (16.0, 0.0), shift());
     let after = m.snapshot();
     let delta = after.audio(beside).1 - before.audio(beside).1;
+    let scale = m.window.wb().view_state().viewport.scale;
+    let expected = (16.0 / scale).round() as i64;
     assert_eq!(after.notes(notes).1 - before.notes(notes).1, delta);
     assert_ne!(delta % 240, 0, "{delta}");
-    assert!((delta - 235).abs() <= 1, "{delta}");
+    assert!((delta - expected).abs() <= 1, "{delta} vs {expected}");
     assert_eq!(m.steps(), steps + 1);
 }
 
@@ -1349,11 +1351,11 @@ fn card() -> String {
 fn the_real_window_card_lists_the_known_points_and_the_expected_fields_of_every_scenario() {
     let text = card();
     for line in [
-        "point audio-0 id=3 351 188",
-        "point audio-1 id=6 351 260",
-        "point audio-2 id=9 351 332",
-        "point notes-synth id=35 482 404",
-        "point notes-drums id=59 351 476",
+        "point audio-0 id=3 563 246",
+        "point audio-1 id=6 563 318",
+        "point audio-2 id=9 563 390",
+        "point notes-synth id=35 663.5 462",
+        "point notes-drums id=59 563 534",
         "window 1280x720 scale 1",
         "grid_step 240",
     ] {

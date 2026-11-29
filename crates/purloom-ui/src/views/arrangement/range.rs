@@ -97,6 +97,7 @@ pub enum RangeBarAction {
     DuplicateLinked,
     Delete,
     Consolidate,
+    BounceInPlace,
     Loop,
     Split,
     Nest,
@@ -106,12 +107,13 @@ pub enum RangeBarAction {
 
 impl RangeBarAction {
     /// Default commercial range-first bar items.
-    pub const PRIMARY: [Self; 8] = [
+    pub const PRIMARY: [Self; 9] = [
         Self::Cut,
         Self::Copy,
         Self::Duplicate,
         Self::Delete,
         Self::Consolidate,
+        Self::BounceInPlace,
         Self::Loop,
         Self::Split,
         Self::Nest,
@@ -125,6 +127,7 @@ impl RangeBarAction {
             Self::DuplicateLinked => "Link Dup",
             Self::Delete => "Delete",
             Self::Consolidate => "Consolidate",
+            Self::BounceInPlace => "Bounce",
             Self::Loop => "Loop",
             Self::Split => "Split",
             Self::Nest => "Nest",
@@ -142,6 +145,7 @@ impl RangeBarAction {
             Self::DuplicateLinked => "arrangement.range.duplicate_linked",
             Self::Delete => "arrangement.range.delete",
             Self::Consolidate => "arrangement.range.consolidate",
+            Self::BounceInPlace => "arrangement.range.bounce_in_place",
             Self::Loop => "arrangement.range.loop",
             Self::Split => "arrangement.range.split",
             Self::Nest => "arrangement.range.nest",
@@ -155,6 +159,7 @@ impl RangeBarAction {
             Self::Cut | Self::Copy | Self::Loop | Self::Nest => 44.0,
             Self::Split => 46.0,
             Self::Delete => 54.0,
+            Self::BounceInPlace => 60.0,
             Self::Duplicate
             | Self::DuplicateLinked
             | Self::InsertSilence
@@ -176,6 +181,7 @@ impl RangeBarAction {
             Self::Nest => 9,
             Self::InsertSilence => 10,
             Self::CopyToLauncher => 11,
+            Self::BounceInPlace => 12,
         }
     }
 }

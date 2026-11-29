@@ -72,22 +72,22 @@ fn segmented_db_fader_breakpoints_monotonicity_roundtrip_and_readout() {
 }
 
 #[test]
-fn fader2_double_click_resets_to_zero_db_and_shift_drag_refines() {
+fn fader_double_click_resets_to_zero_db_and_shift_drag_refines() {
     let mut ui = Ui::new(TextSystem::bundled());
     ui.set_theme(Theme::night());
-    let id = WidgetId::new("mix.fader2");
+    let id = WidgetId::new("mix.fader");
     let rect = Rect::new(40.0, 20.0, 56.0, 180.0);
     let spec = FaderSpec::new(-18.0, Color::rgb(0x44, 0x8B, 0xCB));
 
     // Warm frame
     ui.begin_frame(300, 260, 0.0, &[]);
-    ui.fader2(id, rect, &spec);
+    ui.fader(id, rect, &spec);
     ui.end_frame();
 
     // Double-click resets to 0.0 dB
     let center = rect.center();
     ui.begin_frame(300, 260, 0.1, &tap(center, Modifiers::default()));
-    let first = ui.fader2(id, rect, &spec);
+    let first = ui.fader(id, rect, &spec);
     assert_eq!(first.changed_db, None);
     ui.end_frame();
 
@@ -100,7 +100,7 @@ fn fader2_double_click_resets_to_zero_db_and_shift_drag_refines() {
             modifiers: Modifiers::default(),
         }],
     );
-    let reset = ui.fader2(id, rect, &spec);
+    let reset = ui.fader(id, rect, &spec);
     assert!(reset.base.double_clicked);
     assert!(
         reset.changed_db.is_some_and(|db| db.abs() < 1.0e-3),
@@ -113,7 +113,7 @@ fn fader2_double_click_resets_to_zero_db_and_shift_drag_refines() {
     let drag_delta = |shift: bool| {
         let mut u = Ui::new(TextSystem::bundled());
         u.begin_frame(300, 260, 0.0, &[]);
-        u.fader2(id, rect, &spec);
+        u.fader(id, rect, &spec);
         u.end_frame();
         let mods = Modifiers {
             shift,
@@ -132,7 +132,7 @@ fn fader2_double_click_resets_to_zero_db_and_shift_drag_refines() {
                 Event::PointerMoved(Point::new(center.x, center.y - 40.0)),
             ],
         );
-        let reply = u.fader2(id, rect, &spec);
+        let reply = u.fader(id, rect, &spec);
         u.end_frame();
         reply.changed_db.unwrap() - spec.level_db
     };
@@ -143,7 +143,7 @@ fn fader2_double_click_resets_to_zero_db_and_shift_drag_refines() {
 }
 
 #[test]
-fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
+fn knob_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
     assert_eq!(knob_modulation_range(0.5, 0.25, true), (0.25, 0.75));
     assert_eq!(knob_modulation_range(0.5, -0.25, false), (0.25, 0.5));
     assert_eq!(knob_modulation_range(0.9, 0.4, false), (0.9, 1.0));
@@ -201,7 +201,7 @@ fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
     let mut ui = Ui::new(TextSystem::bundled());
     ui.set_theme(Theme::tide());
     ui.begin_frame(200, 200, 0.0, &[]);
-    let out = ui.knob2(id, rect, &spec);
+    let out = ui.knob(id, rect, &spec);
     assert!(!out.rearm);
     assert_eq!(ui.telemetry_slots().len(), 1);
     let scene = ui.end_frame();
@@ -232,7 +232,7 @@ fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
     // Clicking the top-right re-arm badge triggers rearm == true
     let chip_center = Point::new(rect.right() - 9.0, rect.y + 8.0);
     ui.begin_frame(200, 200, 0.1, &tap(chip_center, Modifiers::default()));
-    let clicked = ui.knob2(id, rect, &spec);
+    let clicked = ui.knob(id, rect, &spec);
     assert!(clicked.rearm);
     ui.end_frame();
 
@@ -245,7 +245,7 @@ fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
     };
     let center = rect.center();
     ui.begin_frame(200, 200, 0.2, &[]);
-    ui.knob2(id, rect, &depth_spec);
+    ui.knob(id, rect, &depth_spec);
     ui.end_frame();
 
     let alt = Modifiers {
@@ -267,7 +267,7 @@ fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
             Event::PointerReleased { at: drag_end },
         ],
     );
-    let reply = ui.knob2(id, rect, &depth_spec);
+    let reply = ui.knob(id, rect, &depth_spec);
     assert_eq!(reply.value, None, "depth drag must not mutate base value");
     let (route_id, new_depth) = reply.depth.expect("expected route depth change");
     assert_eq!(route_id, 1);
@@ -288,7 +288,7 @@ fn knob2_paints_bipolar_routes_live_dot_automation_latch_and_rearm_click() {
             },
         ],
     );
-    let ctx = ui.knob2(id, rect, &spec);
+    let ctx = ui.knob(id, rect, &spec);
     assert_eq!(ctx.context_menu, Some(center));
     ui.end_frame();
 }
@@ -658,6 +658,7 @@ fn preferences_dialog_stays_inside_viewport_and_handles_all_tabs_and_extension_a
             dag_workers: 1,
             midi_inputs: &midi_ports,
         },
+        plugins: Default::default(),
         shortcuts: ShortcutsSettingsView {
             rows: &shortcuts,
             scopes: &["All", "Window", "Project", "Arrangement"],
@@ -801,7 +802,7 @@ fn bundled_fonts_cover_all_widget_dialog_and_shell_glyphs_without_tofu() {
         color: Color::rgb(0x44, 0x8B, 0xCB),
         hint: None,
     };
-    ui.knob2(
+    ui.knob(
         WidgetId::new("glyph.knob"),
         Rect::new(10.0, 10.0, 80.0, 88.0),
         &knob_spec,
@@ -810,7 +811,7 @@ fn bundled_fonts_cover_all_widget_dialog_and_shell_glyphs_without_tofu() {
         automation: AutoState::Overridden,
         ..FaderSpec::new(-3.0, Color::rgb(0x44, 0x8B, 0xCB))
     };
-    ui.fader2(
+    ui.fader(
         WidgetId::new("glyph.fader"),
         Rect::new(100.0, 10.0, 56.0, 160.0),
         &fader_spec,
@@ -823,13 +824,43 @@ fn bundled_fonts_cover_all_widget_dialog_and_shell_glyphs_without_tofu() {
 fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer() {
     use purloom_ui::theme::{contrast_ratio, TEXT_PRIMARY as DAY_TEXT_PRIMARY};
     use purloom_ui::views::{
-        ArrangementState, AskQuestion, AskUnavailable, AskView, AudioChip, BrowserRow, BrowserView,
+        AskQuestion, AskUnavailable, AskView, BrowserRow, BrowserState, BrowserView,
         CommandAvailability, CommandBarSelection, CommandBarState, CommandBarView, CommandListMode,
-        CommandListView, CommandSuggestion, DetailTab, InspectorPanelView, MenuTitle, MixStrip,
-        MixerState, MixerView, PageView, PagesView, PreviewButton, PreviewMark, PreviewVolume,
-        RecordPhase, RecordView, RowKind, SelectionView, ShellState, ShellView, StartView,
-        StatusView, StripView, Tone, TransportView,
+        CommandListView, CommandSuggestion, EngineInfoView, FooterPanelToggles, FooterView,
+        MasterStripView, MenuTitle, MixStrip, MixerConsoleState, MixerConsoleView, MixerTrackKey,
+        PageCrumb, PaneHeader, PaneHost, PaneId, PaneKind, PeekCardState, PreviewButton,
+        PreviewMark, PreviewVolume, RecordPhase, RecordView, RowKind, ShellChrome, ShellNavState,
+        StartView, StripView, Tone, TransportView, WindowId,
     };
+
+    struct ThemeHost<'a> {
+        browser: BrowserView<'a>,
+        browser_state: BrowserState,
+        start: StartView<'a>,
+    }
+
+    impl PaneHost for ThemeHost<'_> {
+        fn header(&self, pane: PaneId) -> PaneHeader<'_> {
+            match pane.kind {
+                PaneKind::Inspector => PaneHeader::new("Inspector"),
+                PaneKind::Library => PaneHeader::new("Library"),
+                PaneKind::Detail => PaneHeader::new("Detail"),
+                _ => PaneHeader::new("Pane"),
+            }
+        }
+
+        fn draw_pane(&mut self, ui: &mut Ui, pane: PaneId, rect: Rect) {
+            if pane.kind == PaneKind::Library {
+                ui.browser_panel(rect, &self.browser, &mut self.browser_state);
+            }
+        }
+
+        fn draw_page(&mut self, ui: &mut Ui, _crumb: &PageCrumb, rect: Rect) {
+            ui.start_page(rect, &self.start);
+        }
+
+        fn draw_peek(&mut self, _ui: &mut Ui, _card: &PeekCardState, _rect: Rect) {}
+    }
 
     for preset in [ThemePreset::Night, ThemePreset::Meadow, ThemePreset::Tide] {
         let theme = Theme::from_preset(preset);
@@ -918,11 +949,10 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
             );
         }
 
-        // 2) Full shell (Start + Browser + Inspector + Transport + Pages + Status + Strip)
+        // 2) Full shell (Start + Browser + Inspector + Transport + Footer + Strip)
         let mut shell_ui = Ui::new(TextSystem::bundled());
         shell_ui.set_theme(theme.clone());
-        let mut shell_state = ShellState::default();
-        let mut arr_state = ArrangementState::default();
+        let mut nav_state = ShellNavState::new(WindowId::PRIMARY);
         let menus = [MenuTitle {
             label: "File".to_owned(),
             items: Vec::new(),
@@ -938,39 +968,8 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
                 bind: 1,
             }),
         }];
-        let details = [DetailTab {
-            label: "Devices",
-            active: false,
-            enabled: true,
-        }];
-        let shell_view = ShellView {
-            strip: StripView {
-                menus: &menus,
-                project: "Demo.purloom",
-                dirty: true,
-                pins: &[],
-            },
-            page: PageView::Start(StartView {
-                opening: Some("Demo"),
-                primary_key: "Ctrl",
-            }),
-            pages: Some(PagesView {
-                pages: &["Arrange"],
-                current: 0,
-                details: &details,
-                browser: true,
-            }),
-            inspector: Some(InspectorPanelView {
-                selection: SelectionView {
-                    title: "Track 1",
-                    detail: "Audio",
-                    swatch: None,
-                },
-                input: None,
-                note: "Ready",
-                tone: Tone::Info,
-            }),
-            browser: Some(BrowserView {
+        let mut host = ThemeHost {
+            browser: BrowserView {
                 rows: &browser_rows,
                 target: "Track 1",
                 can_insert: true,
@@ -982,7 +981,24 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
                     db: -6.0,
                     muted: false,
                 }),
-            }),
+                category: Some(Default::default()),
+                can_save_preset: false,
+                scan_summary: None,
+                vst3_status: None,
+            },
+            browser_state: BrowserState::default(),
+            start: StartView {
+                opening: Some("Demo"),
+                primary_key: "Ctrl",
+            },
+        };
+        let chrome = ShellChrome {
+            strip: StripView {
+                menus: &menus,
+                project: "Demo.purloom",
+                dirty: true,
+                pins: &[],
+            },
             transport: Some(TransportView {
                 playing: false,
                 looping: false,
@@ -1003,26 +1019,34 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
                     phase: RecordPhase::Idle,
                     elapsed: "",
                 },
+                auto_write_mode: "Read",
+                take_lane_loop_recording: false,
             }),
-            dock: None,
-            status: StatusView {
-                project: "Demo",
-                busy: Some("Indexing"),
-                progress: Some(Some(0.5)),
-                cancelable: true,
-                message: None,
-                audio: Some(AudioChip {
-                    text: "48kHz",
+            show_breadcrumbs: true,
+            footer: Some(FooterView {
+                view_word: "Arrange",
+                panels: FooterPanelToggles {
+                    left_open: true,
+                    bottom_open: true,
+                    right_open: true,
+                    edit_layout: false,
+                },
+                hint: Some("Ready"),
+                extensions: &[],
+                engine: Some(EngineInfoView {
+                    sample_rate: "48kHz",
+                    buffer_size: "256",
+                    load_pct: None,
                     tone: Tone::Info,
                 }),
-            },
+            }),
         };
         shell_ui.begin_frame(1440, 900, 0.2, &[]);
         shell_ui.shell(
             Rect::new(0.0, 0.0, 1440.0, 900.0),
-            &shell_view,
-            &mut shell_state,
-            &mut arr_state,
+            &chrome,
+            &mut nav_state,
+            &mut host,
         );
         let shell_scene = shell_ui.end_frame();
         if preset.is_dark() {
@@ -1044,10 +1068,10 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
             );
         }
 
-        // 3) Legacy mixer_page + draw_legacy_master_strip
+        // 3) Unified Mixer Console + Master strip
         let mut mix_ui = Ui::new(TextSystem::bundled());
         mix_ui.set_theme(theme);
-        let mut mix_state = MixerState::default();
+        let mut mix_state = MixerConsoleState::default();
         let strips = [MixStrip {
             name: "Drums".to_owned(),
             color: Color::rgb(0x44, 0x8B, 0xCB),
@@ -1061,14 +1085,13 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
             arm_note: Some("Ready".to_owned()),
             level_db: Some([-10.0, -10.0]),
             devices: vec!["EQ".to_owned()],
-        }];
+        }
+        .to_channel_strip(MixerTrackKey::new(1))];
+        let master = MasterStripView::default();
         mix_ui.begin_frame(800, 500, 0.0, &[]);
-        mix_ui.mixer_page(
+        mix_ui.mixer_console_page(
             Rect::new(0.0, 0.0, 800.0, 500.0),
-            &MixerView {
-                strips: &strips,
-                master: Some([-6.0, -6.0]),
-            },
+            &MixerConsoleView::new(&strips, &master),
             &mut mix_state,
         );
         let mix_scene = mix_ui.end_frame();
@@ -1084,7 +1107,7 @@ fn dark_and_meadow_themes_avoid_day_hardcoded_text_and_chrome_in_shell_and_mixer
         if preset.is_dark() {
             assert!(
                 !mix_glyph_colors.contains(&DAY_TEXT_PRIMARY),
-                "{preset:?} mixer_page/master leaked hardcoded Day TEXT_PRIMARY"
+                "{preset:?} mixer_console_page/master leaked hardcoded Day TEXT_PRIMARY"
             );
             assert!(
                 contrast_ratio(p.text_primary, p.surface_raised) >= 4.5,
@@ -1162,6 +1185,7 @@ fn preferences_general_audio_and_theme_tabs_clip_and_scroll_without_footer_bleed
             dag_workers: 1,
             midi_inputs: &midi_ports,
         },
+        plugins: Default::default(),
         shortcuts: ShortcutsSettingsView {
             rows: &[],
             scopes: &["All"],
@@ -1244,48 +1268,18 @@ fn preferences_general_audio_and_theme_tabs_clip_and_scroll_without_footer_bleed
 
 #[test]
 fn twill_mask_is_cached_across_frames_without_reallocating() {
-    use purloom_ui::views::{
-        ArrangementState, PageView, ShellState, ShellView, StartView, StatusView, StripView,
-    };
+    use purloom_ui::views::StartView;
     use std::sync::Arc;
 
     let mut ui = Ui::new(TextSystem::bundled());
-    let mut shell_state = ShellState::default();
-    let mut arr_state = ArrangementState::default();
-    let view = ShellView {
-        strip: StripView {
-            menus: &[],
-            project: "",
-            dirty: false,
-            pins: &[],
-        },
-        page: PageView::Start(StartView {
-            opening: None,
-            primary_key: "Ctrl",
-        }),
-        pages: None,
-        inspector: None,
-        browser: None,
-        transport: None,
-        dock: None,
-        status: StatusView {
-            project: "",
-            busy: None,
-            progress: None,
-            cancelable: false,
-            message: None,
-            audio: None,
-        },
+    let view = StartView {
+        opening: None,
+        primary_key: "Ctrl",
     };
     let mut masks = Vec::new();
     for frame in 0..2 {
         ui.begin_frame(800, 600, frame as f64 * 0.1, &[]);
-        ui.shell(
-            Rect::new(0.0, 0.0, 800.0, 600.0),
-            &view,
-            &mut shell_state,
-            &mut arr_state,
-        );
+        ui.start_page(Rect::new(0.0, 0.0, 800.0, 600.0), &view);
         let scene = ui.end_frame();
         let tile = scene.commands().iter().find_map(|c| match c {
             Command::Tile { mask, .. } => Some(Arc::clone(mask)),
@@ -1332,7 +1326,7 @@ fn interact_with_slop_ignores_empty_rects_and_compact_rearm_chip_does_not_steal_
         hint: None,
     };
     ui.begin_frame(200, 200, 0.2, &[]);
-    ui.knob2(knob_id, compact_rect, &spec);
+    ui.knob(knob_id, compact_rect, &spec);
     ui.end_frame();
 
     let center = compact_rect.center();
@@ -1352,7 +1346,7 @@ fn interact_with_slop_ignores_empty_rects_and_compact_rearm_chip_does_not_steal_
             },
         ],
     );
-    let reply = ui.knob2(knob_id, compact_rect, &spec);
+    let reply = ui.knob(knob_id, compact_rect, &spec);
     assert!(
         !reply.rearm,
         "dragging compact knob center must not trigger re-arm chip"
@@ -1364,7 +1358,7 @@ fn interact_with_slop_ignores_empty_rects_and_compact_rearm_chip_does_not_steal_
     );
     ui.end_frame();
 
-    // Compact Overridden fader2 (28x100) re-arm chip must not steal center-track drag.
+    // Compact Overridden fader (28x100) re-arm chip must not steal center-track drag.
     let fader_id = WidgetId::new("slop.compact.fader");
     let compact_fader = Rect::new(80.0, 20.0, 28.0, 100.0);
     let fspec = FaderSpec {
@@ -1372,7 +1366,7 @@ fn interact_with_slop_ignores_empty_rects_and_compact_rearm_chip_does_not_steal_
         ..FaderSpec::new(-12.0, Color::rgb(0x44, 0x8B, 0xCB))
     };
     ui.begin_frame(200, 200, 0.4, &[]);
-    ui.fader2(fader_id, compact_fader, &fspec);
+    ui.fader(fader_id, compact_fader, &fspec);
     ui.end_frame();
 
     let fcenter = Point::new(compact_fader.center().x, compact_fader.y + 8.0);
@@ -1392,7 +1386,7 @@ fn interact_with_slop_ignores_empty_rects_and_compact_rearm_chip_does_not_steal_
             },
         ],
     );
-    let freply = ui.fader2(fader_id, compact_fader, &fspec);
+    let freply = ui.fader(fader_id, compact_fader, &fspec);
     assert!(
         !freply.rearm,
         "dragging compact fader top-center track must not trigger re-arm chip"

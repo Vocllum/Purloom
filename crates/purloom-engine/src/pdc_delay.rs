@@ -149,9 +149,10 @@ impl PdcDelay {
             && self.left.len() == previous.left.len()
             && !previous.is_crossfading()
         {
-            self.left.copy_from_slice(&previous.left);
-            self.right.copy_from_slice(&previous.right);
+            std::mem::swap(&mut self.left, &mut previous.left);
+            std::mem::swap(&mut self.right, &mut previous.right);
             self.write_pos = previous.write_pos;
+            previous.write_pos = 0;
             self.prev_delay = self.delay;
             self.fade_pos = 0;
             self.fade_len = 0;
@@ -457,5 +458,25 @@ mod tests {
             assert!((r + 0.5).abs() < 1e-6, "DC droop on R: {r}");
         }
         assert!(!delay.is_crossfading());
+    }
+
+    #[test]
+    fn pdc_delay_adopt_same_size_swaps_buffers_and_preserves_continuity() {
+        let mut old = PdcDelay::new(64);
+        for i in 0..128 {
+            old.process_sample((i + 1) as f32 * 0.01, -((i + 1) as f32) * 0.01);
+        }
+        let old_left_ptr = old.left.as_ptr();
+        let old_right_ptr = old.right.as_ptr();
+
+        let mut fresh = PdcDelay::new(64);
+        assert!(fresh.adopt_with_fade(&mut old, 128));
+        assert!(!fresh.is_crossfading());
+        assert_eq!(fresh.left.as_ptr(), old_left_ptr);
+        assert_eq!(fresh.right.as_ptr(), old_right_ptr);
+
+        let [l0, r0] = fresh.process_sample(1.29, -1.29);
+        assert!((l0 - 0.65).abs() < 1e-6, "unexpected L: {l0}");
+        assert!((r0 + 0.65).abs() < 1e-6, "unexpected R: {r0}");
     }
 }

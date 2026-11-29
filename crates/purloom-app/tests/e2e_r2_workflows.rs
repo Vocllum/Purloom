@@ -46,8 +46,8 @@ use purloom_interchange::{
     PluginParamBinding, SmfExportOptions, SmfImportOptions, PPQ,
 };
 use purloom_ui::theme::{Theme, ThemePreset, UserClipPalette, TEXT_12};
-use purloom_ui::views::launcher::{LauncherDockMode, LauncherState, SceneColumn};
-use purloom_ui::views::shell::{DockTree, NavAction, PeekTarget, ShellParts};
+use purloom_ui::views::launcher::{DockedLauncherState, LauncherDockMode, SceneColumn};
+use purloom_ui::views::shell::{DockTree, NavAction, PeekTarget};
 use purloom_ui::views::PreferencesTab;
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 
@@ -530,7 +530,7 @@ fn t3_07_e2_x_e5_suite_save_reopen_duplicate_device_and_export_parity() {
 #[test]
 #[ignore = "R2 target: E3xE4 SceneColumn Launcher + ClipPoolId/MakeClipUnique"]
 fn t3_08_e3_x_e4_hybrid_launcher_and_linked_clip_editing() {
-    let mut state = LauncherState::default();
+    let mut state = DockedLauncherState::default();
     let col = SceneColumn::new(0, "Scene 1", Vec::new());
     let _ = (&mut state, &col);
 
@@ -678,7 +678,6 @@ fn t3_09_e3_x_e5_settings_live_preview_during_a08_and_plugin_playback() {
     services.playback = Some(SimPlaybackPort::factory(RATE, Rc::clone(&playback)));
     let studio = Studio::open_folder(&song_dir, services).unwrap();
     let mut wb = Workbench::from_studio(studio);
-    wb.set_commercial_v2(true);
     let mut ui = Ui::new(TextSystem::bundled());
     let size = (1_280_u32, 720_u32);
     let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
@@ -813,7 +812,7 @@ fn t3_09_e3_x_e5_settings_live_preview_during_a08_and_plugin_playback() {
     let initial_scene = step_frame(&mut wb, &mut ui, &mut now, &[]);
     assert!(
         !ui.telemetry_slots().is_empty(),
-        "CommercialV2 Arrangement must expose telemetry slots"
+        "Unified Arrangement must expose telemetry slots"
     );
     let base_frame = FrameScene::new(initial_scene);
     gfx.present(&base_frame).unwrap();
@@ -1089,7 +1088,7 @@ fn t3_11_e2_x_e2_tight_asset_budget_with_allow_unavailable_export() {
 #[ignore = "R2 target: E3xE3 ThemePreset + DockNode + GFX FrameScene/RetainedLayerCache"]
 fn t3_12_e3_x_e3_theme_dock_tree_and_gfx_damage_cache() {
     let theme = Theme::from_preset(ThemePreset::Meadow);
-    let tree = DockTree::from_legacy_parts(ShellParts::default());
+    let tree = DockTree::default();
     assert!(tree.center_id().0 > 0);
 
     let mut backend = CpuSkiaBackend::new();
@@ -1523,8 +1522,7 @@ fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
     let sample_dir = temp.join("sample");
     write_sample_project(&sample_dir).unwrap();
 
-    let mut wb = Workbench::open_commercial_v2(&sample_dir).unwrap();
-    assert!(wb.is_commercial_v2());
+    let mut wb = purloom_app::open_workbench(&sample_dir).unwrap();
     wb.load_waveforms(|| {});
     wb.wait_waveforms();
 
@@ -1571,7 +1569,7 @@ fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
     let _ = draw(&mut wb, &mut ui, &mut now, &[]);
     assert_eq!(wb.shell_nav().dock.center_id(), dock_center_before);
 
-    // Alt+Click Peek opens a PeekCard in CommercialV2 shell_nav().peeks.
+    // Alt+Click Peek opens a PeekCard in unified shell_nav().peeks.
     wb.open_detail_devices();
     let _ = draw(&mut wb, &mut ui, &mut now, &[]);
     let first_clip = *wb
@@ -1630,7 +1628,7 @@ fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
         assert_eq!(
             ui.text().layout(label, TEXT_12, None).missing_glyphs(),
             0,
-            "bundled font missing glyphs in CommercialV2 label {label:?}"
+            "bundled font missing glyphs in unified shell label {label:?}"
         );
     }
 
@@ -1694,14 +1692,13 @@ fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
         "all tracks must return to Arranger after return_all_to_arranger(): {arb_restored:?}"
     );
 
-    // Also exercise DockedLauncher methods directly on live-attached CommercialV2 Workbench.
+    // Also exercise DockedLauncher methods directly on live-attached Workbench.
     let wb_playback = Rc::new(RefCell::new(None));
     let mut wb_services = Services::headless();
     wb_services.playback = Some(SimPlaybackPort::factory(48_000, Rc::clone(&wb_playback)));
     save_atomic(hs.studio.project(), live_dir.join("project.purloom")).unwrap();
     let live_studio = Studio::open_folder(&live_dir, wb_services).unwrap();
     let mut live_wb = Workbench::from_studio(live_studio);
-    live_wb.set_commercial_v2(true);
     live_wb.set_launcher_dock_mode(LauncherDockMode::Columns(3));
     let _ = draw(&mut live_wb, &mut ui, &mut now, &[]);
     let wb_port = wb_playback.borrow().clone().expect("wb playback");

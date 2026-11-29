@@ -1,9 +1,11 @@
-use purloom_core::{Addr, Command, Device, DeviceId, NodePosition, ParamKey, Project, TrackId};
+use purloom_core::{
+    Addr, Command, Device, DeviceId, NodePosition, ParamKey, Project, Target, TrackId,
+};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::views::{
-    device_chip_visible, dock_body, ChipView, ControlPhase, ControlView, DeviceAction, DeviceMode,
-    GraphAction, LayoutView, ShellLayout, Tone,
+    ControlPhase, ControlView, DeviceAction, DeviceGraphAction, DeviceMode, LayoutView,
+    ShellLayout, Tone,
 };
 use purloom_ui::{MenuItem, MenuState, Scroll, WidgetId};
 
@@ -25,6 +27,8 @@ pub(super) enum SuiteRequest {
     Save(DeviceId),
     Nest(DeviceId),
     Insert(TrackId, usize),
+    SavePreset(TrackId, DeviceId),
+    LoadPreset(TrackId, DeviceId),
 }
 
 pub(super) struct Replacement {
@@ -68,18 +72,11 @@ pub(super) fn panel_cells(device: &Device) -> Option<Cells> {
 }
 
 pub(super) struct Shown {
-    pub(super) chain: Vec<ChipView>,
     pub(super) name: String,
-    pub(super) enabled: bool,
-    pub(super) position: (usize, usize),
     pub(super) controls: Vec<ControlView>,
-    pub(super) presets: Vec<String>,
     pub(super) empty: Option<String>,
-    pub(super) mode: DeviceMode,
-    pub(super) can_edit: bool,
     pub(super) graph: Option<GraphModel>,
     pub(super) layout: Option<LayoutModel>,
-    pub(super) grid: Option<Cells>,
 }
 
 pub(super) fn device_name(device: &Device) -> String {
@@ -206,18 +203,11 @@ pub(super) fn control_addrs(studio: &Studio, device: &Device) -> Vec<(Option<Add
 
 fn empty(text: &str) -> Shown {
     Shown {
-        chain: Vec::new(),
         name: String::new(),
-        enabled: true,
-        position: (0, 0),
         controls: Vec::new(),
-        presets: Vec::new(),
         empty: Some(text.to_owned()),
-        mode: DeviceMode::Panel,
-        can_edit: false,
         graph: None,
         layout: None,
-        grid: None,
     }
 }
 
@@ -285,7 +275,7 @@ impl Devices {
         self.model.as_ref()
     }
 
-    pub(super) fn nodes(&self) -> Vec<purloom_ui::views::NodeView> {
+    pub(super) fn nodes(&self) -> Vec<purloom_ui::views::GraphModelNode> {
         self.model
             .as_ref()
             .map_or_else(Vec::new, |model| model.nodes.clone())
@@ -371,17 +361,6 @@ impl Devices {
             .then(|| LayoutModel::build(studio, device))
             .flatten();
         self.layout_model.clone_from(&layout);
-        let chain = found
-            .devices
-            .iter()
-            .enumerate()
-            .map(|(position, other)| ChipView {
-                id: other.id.0,
-                name: device_name(other),
-                enabled: other.enabled,
-                selected: position == index,
-            })
-            .collect();
         let controls = control_addrs(studio, device)
             .into_iter()
             .map(|(addr, label)| match addr {
@@ -396,26 +375,12 @@ impl Devices {
                 },
             })
             .collect();
-        let presets = device.inner.as_ref().map_or_else(Vec::new, |suite| {
-            suite
-                .presets
-                .iter()
-                .map(|preset| display_text(&preset.name))
-                .collect()
-        });
         Shown {
-            chain,
             name: device_name(device),
-            enabled: device.enabled,
-            position: (index, found.devices.len()),
             controls,
-            presets,
             empty: None,
-            mode: self.mode,
-            can_edit,
             graph,
             layout,
-            grid: panel_cells(device),
         }
     }
 
@@ -530,26 +495,31 @@ impl Devices {
         }
     }
 
-    fn graph_act(&mut self, studio: &mut Studio, owner: &Device, action: GraphAction) -> Applied {
+    fn graph_act(
+        &mut self,
+        studio: &mut Studio,
+        owner: &Device,
+        action: DeviceGraphAction,
+    ) -> Applied {
         let Some(model) = self.model.clone() else {
             return Applied::default();
         };
         match action {
-            GraphAction::Select(index) => {
+            DeviceGraphAction::Select(index) => {
                 self.selection = Selection {
                     node: index.and_then(|index| model.node_at(index)),
                     ..Selection::default()
                 };
                 Applied::default()
             }
-            GraphAction::SelectWire(index) => {
+            DeviceGraphAction::SelectWire(index) => {
                 self.selection = Selection {
                     wire: model.wire_id(index),
                     ..Selection::default()
                 };
                 Applied::default()
             }
-            GraphAction::Connect { from, to, epoch } => {
+            DeviceGraphAction::Connect { from, to, epoch } => {
                 if epoch != model.epoch {
                     return Applied::default();
                 }
@@ -558,7 +528,7 @@ impl Devices {
                     None => Applied::default(),
                 }
             }
-            GraphAction::Move {
+            DeviceGraphAction::Move {
                 node,
                 from,
                 to,
@@ -576,26 +546,26 @@ impl Devices {
                     Err(error) => Applied::failed(&error),
                 }
             }
-            GraphAction::ResetPosition { node, epoch } => {
+            DeviceGraphAction::ResetPosition { node, epoch } => {
                 match model.placeable(studio, owner.id, node, epoch) {
                     Some(id) => studio.set_node_position(owner.id, id, None),
                     None => Applied::default(),
                 }
             }
-            GraphAction::Disconnect => {
+            DeviceGraphAction::Disconnect => {
                 let Some(id) = self.selection.wire.take() else {
                     return Applied::default();
                 };
                 self.selection.amount = None;
                 studio.commit(Command::Disconnect { id })
             }
-            GraphAction::Remove => {
+            DeviceGraphAction::Remove => {
                 let Some(id) = self.selection.node.take() else {
                     return Applied::default();
                 };
                 studio.commit(Command::RemoveNode { id })
             }
-            GraphAction::Add(index) => {
+            DeviceGraphAction::Add(index) => {
                 let applied = match model.choice(index) {
                     Some(Choice::Module(kind, version)) => {
                         studio.insert_module_node(owner.id, &kind, version)
@@ -617,19 +587,19 @@ impl Devices {
                 }
                 applied
             }
-            GraphAction::Amount { phase, value } => self.amount(studio, phase, value),
-            GraphAction::Param {
+            DeviceGraphAction::Amount { phase, value } => self.amount(studio, phase, value),
+            DeviceGraphAction::Param {
                 control,
                 phase,
                 value,
             } => self.param(studio, model.param(control), phase, value),
-            GraphAction::PickSample(index) => {
+            DeviceGraphAction::PickSample(index) => {
                 if let Some(target) = model.live_slot(studio, self.selection.node, index) {
                     self.sample = Some((target.device, target.key));
                 }
                 Applied::default()
             }
-            GraphAction::UseAsset { slot, asset } => {
+            DeviceGraphAction::UseAsset { slot, asset } => {
                 let target = model.live_slot(studio, self.selection.node, slot);
                 let (Some(target), Some(asset)) = (target, model.asset_id(asset)) else {
                     return Applied::default();
@@ -640,7 +610,7 @@ impl Devices {
                     asset: Some(asset),
                 })
             }
-            GraphAction::ClearSample(index) => {
+            DeviceGraphAction::ClearSample(index) => {
                 let Some(target) = model.live_slot(studio, self.selection.node, index) else {
                     return Applied::default();
                 };
@@ -650,7 +620,7 @@ impl Devices {
                     asset: None,
                 })
             }
-            GraphAction::Expose(control) => {
+            DeviceGraphAction::Expose(control) => {
                 let (Some(node), Some(addr)) = (self.selection.node, model.param(control)) else {
                     return Applied::default();
                 };
@@ -687,6 +657,50 @@ impl Devices {
                 studio.commit(Command::SetWireAmount { id, amount: value })
             }
         }
+    }
+
+    pub(super) fn resolved_param_target(
+        &self,
+        studio: &Studio,
+        track: TrackId,
+        control: usize,
+        phase: ControlPhase,
+    ) -> Option<Target> {
+        let project = studio.project();
+        let addr = match phase {
+            ControlPhase::Begin | ControlPhase::Instant => {
+                let owner = project.tracks().iter().find(|t| t.id == track)?;
+                let device = self
+                    .active_device_id(project, track)
+                    .and_then(|id| owner.devices.iter().find(|d| d.id == id))
+                    .or_else(|| owner.devices.first())?;
+                control_addrs(studio, device)
+                    .get(control)
+                    .and_then(|(found, _)| found.clone())?
+            }
+            ControlPhase::Update | ControlPhase::End | ControlPhase::Cancel => {
+                self.gesture.clone()?
+            }
+        };
+        let leaf = project.resolve(&addr)?;
+        Some(Target::Param(leaf))
+    }
+
+    pub(super) fn resolved_graph_param_target(
+        &self,
+        studio: &Studio,
+        control: usize,
+        phase: ControlPhase,
+    ) -> Option<Target> {
+        let project = studio.project();
+        let addr = match phase {
+            ControlPhase::Begin | ControlPhase::Instant => self.model.as_ref()?.param(control)?,
+            ControlPhase::Update | ControlPhase::End | ControlPhase::Cancel => {
+                self.gesture.clone()?
+            }
+        };
+        let leaf = project.resolve(&addr)?;
+        Some(Target::Param(leaf))
     }
 
     fn param(
@@ -730,19 +744,14 @@ impl Workbench {
         } else {
             layout.dock
         };
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return false;
+        }
         self.project()
             .tracks()
             .iter()
             .find(|owner| owner.id == track)
-            .is_some_and(|owner| {
-                owner
-                    .devices
-                    .iter()
-                    .position(|device| device.id == id)
-                    .is_some_and(|index| {
-                        device_chip_visible(dock_body(area), owner.devices.len(), index)
-                    })
-            })
+            .is_some_and(|owner| owner.devices.iter().any(|device| device.id == id))
     }
 
     pub(super) fn open_replacement_menu(
@@ -762,7 +771,7 @@ impl Workbench {
         {
             return;
         }
-        self.browser.refresh(&self.studio);
+        self.browser.refresh(&self.studio, &self.plugins);
         let selection = self.browser.replacement_selection(generation).cloned();
         let label = selection
             .as_ref()
@@ -847,7 +856,7 @@ impl Workbench {
         if self.device_gesture_active() || self.dialog() != Dialog::None {
             return refuse("Finish the current edit before replacing a device.");
         }
-        self.browser.refresh(&self.studio);
+        self.browser.refresh(&self.studio, &self.plugins);
         let Some(selection) = request.selection.as_ref() else {
             return refuse("Choose a factory device in the Browser first.");
         };

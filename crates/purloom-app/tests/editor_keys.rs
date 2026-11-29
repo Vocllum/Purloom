@@ -1,4 +1,6 @@
-use purloom_app::{key_actions, resolve_for, AppAction as A, BINDINGS};
+use purloom_app::{
+    key_actions, resolve_for, ActionHandlerKind, ActionRegistry, ActionScope, AppAction as A,
+};
 use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 
@@ -15,7 +17,22 @@ fn keys() -> Vec<Key> {
         Key::Other(9),
     ];
     let mut all: Vec<Key> = Vec::new();
-    for key in BINDINGS.iter().map(|row| row.key).chain(extra) {
+    let registry = ActionRegistry::builtins();
+    for desc in registry.all() {
+        if !matches!(desc.handler, ActionHandlerKind::App(_)) {
+            continue;
+        }
+        for trigger in &desc.default_triggers {
+            if let purloom_app::ActionTrigger::Key(chord) = trigger {
+                if let Some(key) = chord.key.to_ui_key() {
+                    if !all.contains(&key) {
+                        all.push(key);
+                    }
+                }
+            }
+        }
+    }
+    for key in extra {
         if !all.contains(&key) {
             all.push(key);
         }
@@ -52,7 +69,11 @@ fn expected(key: Key, m: Modifiers, mac: bool) -> Option<A> {
         (Key::N, true, false) if !shift => Some(A::NewProject),
         (Key::O, true, false) if !shift => Some(A::OpenProject),
         (Key::S, true, false) if !shift => Some(A::SaveProject),
-        (Key::K, true, false) if !shift => Some(A::OpenCommandBar),
+        (Key::K, true, false) => Some(if shift {
+            A::KeyboardShortcuts
+        } else {
+            A::OpenCommandBar
+        }),
         (Key::Escape, false, false) if !shift => Some(A::Escape),
         (Key::Delete | Key::Backspace, false, false) if !shift => Some(A::DeleteSelection),
         (Key::Left, false, false) => Some(A::SelectClipPrev { extend: shift }),
@@ -97,16 +118,27 @@ fn every_key_with_every_modifier_set_resolves_as_the_spec_says_on_both_platforms
             }
         }
     }
-    assert_eq!(resolved, 39 + 38);
+    assert_eq!(resolved, 40 + 39);
 }
 
 #[test]
-fn no_two_rows_share_a_chord() {
-    for (index, a) in BINDINGS.iter().enumerate() {
-        for b in &BINDINGS[index + 1..] {
-            let shifts = a.shift.zip(b.shift).is_none_or(|(x, y)| x == y);
-            let same = a.key == b.key && a.primary == b.primary && a.alt == b.alt && shifts;
-            assert!(!same, "{:?} and {:?} share a chord", a.action, b.action);
+fn no_two_rows_share_a_chord_within_a_scope() {
+    let registry = ActionRegistry::builtins();
+    for scope in ActionScope::ALL {
+        let scoped: Vec<_> = registry.in_scope(scope).collect();
+        for (index, a) in scoped.iter().enumerate() {
+            for b in &scoped[index + 1..] {
+                for ta in &a.default_triggers {
+                    for tb in &b.default_triggers {
+                        assert!(
+                            !ta.overlaps(tb),
+                            "{} and {} share a trigger in {scope:?}",
+                            a.id,
+                            b.id
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -172,6 +204,7 @@ fn only_the_open_command_bar_chord_works_with_text_focus_and_repeat_rules_still_
             (Key::Digit2, plain),
             (Key::Digit3, plain),
             (Key::K, primary),
+            (Key::K, held(if MAC { 9 } else { 3 })),
         ],
     ]
     .concat();

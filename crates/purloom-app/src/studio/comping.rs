@@ -582,6 +582,17 @@ impl Studio {
         (index < self.take_lanes(track_id).len()).then_some(index)
     }
 
+    pub fn take_lane_span(&self, track_id: TrackId, lane_index: usize) -> Option<(Tick, Tick)> {
+        if !self.is_open() {
+            return None;
+        }
+        let lanes = self.take_lanes(track_id);
+        let clip_id = resolve_take_lane_clip(&self.project, track_id, &lanes, lane_index)?;
+        let clip = self.project.clips().get(&clip_id)?;
+        let end = self.project.clip_end(clip_id)?;
+        Some((clip.start, end))
+    }
+
     /// Returns the sorted half-open `[start, end)` comp segments across all take lanes on `track_id`.
     pub fn active_comp_segments(&self, track_id: TrackId) -> Vec<CompSegment> {
         if !self.is_open() {

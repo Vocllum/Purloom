@@ -5,6 +5,7 @@ use purloom_ui::views::{ArrangementView, RecordView, TransportView};
 use crate::editor::AppAction;
 use crate::studio::RecordingActivity;
 use crate::timeline_map::meters_for_ui;
+use crate::workbench::auto_record::mode_label;
 use crate::workbench::format::{format_tempo, grid_label, signature_text, single_meter};
 use crate::workbench::view::left_meter;
 use crate::workbench::{record, Workbench};
@@ -63,6 +64,8 @@ impl Workbench {
                 phase: record::phase_of(activity),
                 elapsed: record_elapsed,
             },
+            auto_write_mode: mode_label(self.auto_write_mode),
+            take_lane_loop_recording: self.studio.take_lane_loop_recording(),
         }
     }
 }

@@ -6,17 +6,16 @@ use purloom_ui::theme::{LchAdjust, ThemeManifest};
 use purloom_ui::views::{
     AudioMidiSettingsView, ExtensionCardView, ExtensionContribution, ExtensionStatus,
     ExtensionTier as UiExtensionTier, ExtensionsAction, ExtensionsSettingsView,
-    GeneralSettingsView, MidiPortView, PreferencesAction, PreferencesState, PreferencesTab,
-    PreferencesView, ShortcutRowView, ShortcutsSettingsView, ThemeSettingsView, Tone,
+    GeneralSettingsView, MidiPortView, PluginsSettingsView, PreferencesAction, PreferencesState,
+    PreferencesTab, PreferencesView, QuarantinedPluginView, ShortcutRowView, ShortcutsSettingsView,
+    ThemeSettingsView, Tone, VerifiedPluginView,
 };
-use purloom_ui::{ActionRef, Event, Key, Ui, WidgetId};
+use purloom_ui::{ActionRef, Event, Key, ToastKind, Ui, WidgetId};
 
 use super::modals::Overlay;
+use super::plugins::{format_quarantine_reason, PluginScannerState};
 use super::{Dialog, Workbench};
-use crate::editor::{
-    ActionChord, ActionHandlerKind, ActionId, ActionKey, ActionScope, ActionTrigger, Keymap,
-    Shortcut,
-};
+use crate::editor::{ActionChord, ActionId, ActionKey, ActionScope, ActionTrigger};
 use crate::extensions::discover_extension_dirs;
 use crate::preferences::{
     ExtensionEntryPreference, ExtensionTier as PrefExtensionTier, ExtensionTrustGrant,
@@ -293,7 +292,9 @@ impl Workbench {
             let trigger = ActionTrigger::Key(chord);
             match self.registry.set_user_triggers(&target_id, vec![trigger]) {
                 Ok(()) => {
-                    self.sync_legacy_keymap_from_registry();
+                    if let Some(path) = self.shortcuts_file.as_deref() {
+                        let _ = self.registry.save_shortcuts(path);
+                    }
                     modal.capturing_action = None;
                     self.frame_state.touched += 1;
                     self.feedback.note(
@@ -378,8 +379,7 @@ impl Workbench {
             .all()
             .filter(|desc| scope_filter.is_none_or(|wanted| desc.scope == wanted))
             .map(|desc| {
-                let effective = self.registry.effective_triggers(&desc.id);
-                let customized = effective != desc.default_triggers.as_slice();
+                let customized = self.registry.has_explicit_override(&desc.id);
                 let binding = self
                     .registry
                     .primary_shortcut_label(&desc.id, mac)
@@ -535,9 +535,78 @@ impl Workbench {
             discover_available: false,
         };
 
+        let plugin_prefs = &self.preferences().plugins;
+        let clap_paths: Vec<String> = plugin_prefs
+            .clap_search_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        struct OwnedVerified {
+            name: String,
+            vendor: String,
+            version: String,
+            path: String,
+        }
+        let owned_verified: Vec<OwnedVerified> = self
+            .plugins
+            .verified()
+            .into_iter()
+            .map(|d| OwnedVerified {
+                name: d.name,
+                vendor: d.vendor,
+                version: d.version,
+                path: d.path.to_string_lossy().into_owned(),
+            })
+            .collect();
+        let verified_views: Vec<VerifiedPluginView<'_>> = owned_verified
+            .iter()
+            .map(|d| VerifiedPluginView {
+                name: &d.name,
+                vendor: &d.vendor,
+                version: &d.version,
+                path: &d.path,
+            })
+            .collect();
+        struct OwnedQuarantined {
+            path: String,
+            reason: String,
+        }
+        let owned_quarantined: Vec<OwnedQuarantined> = self
+            .plugins
+            .quarantined()
+            .into_iter()
+            .map(|q| OwnedQuarantined {
+                path: q.path.to_string_lossy().into_owned(),
+                reason: format_quarantine_reason(&q.reason),
+            })
+            .collect();
+        let quarantined_views: Vec<QuarantinedPluginView<'_>> = owned_quarantined
+            .iter()
+            .map(|q| QuarantinedPluginView {
+                path: &q.path,
+                reason: &q.reason,
+            })
+            .collect();
+        let (cache_hits_verified, cache_hits_quarantined) = self.plugins.cache_hits();
+        let clap_status_label = PluginScannerState::clap_status_label();
+        let vst3_status_label = PluginScannerState::vst3_status_label();
+        let scan_notice = self.plugins.scan_summary();
+        let plugins = PluginsSettingsView {
+            clap_search_paths: &clap_paths,
+            include_default_clap_paths: plugin_prefs.include_default_clap_paths,
+            verified_plugins: &verified_views,
+            quarantined_plugins: &quarantined_views,
+            cache_hits_verified,
+            cache_hits_quarantined,
+            clap_status_label: &clap_status_label,
+            vst3_status_label: &vst3_status_label,
+            scan_notice: scan_notice.as_deref(),
+        };
+
         let view = PreferencesView {
             general,
             audio_midi,
+            plugins,
             shortcuts,
             theme,
             extensions,
@@ -612,6 +681,28 @@ impl Workbench {
                 });
             }
             PreferencesAction::ToggleMidiInput { .. } => {}
+            PreferencesAction::ToggleDefaultClapPaths(on) => {
+                self.set_include_default_clap_paths(on);
+            }
+            PreferencesAction::AddClapSearchPath(text) => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    self.add_clap_search_path(std::path::PathBuf::from(trimmed));
+                    modal.state.plugin_path_input.edit.set_text("");
+                }
+            }
+            PreferencesAction::RemoveClapSearchPath(index) => {
+                self.remove_clap_search_path(index);
+            }
+            PreferencesAction::ScanClapPlugins => {
+                let _ = self.scan_clap_plugins();
+            }
+            PreferencesAction::UnquarantinePlugin(index) => {
+                if let Some(entry) = self.plugins.quarantined().get(index) {
+                    let path = entry.path.clone();
+                    let _ = self.unquarantine_clap_plugin(&path);
+                }
+            }
             PreferencesAction::SelectShortcutScope(index) => {
                 if index < SCOPE_LABELS.len() {
                     modal.selected_scope = index;
@@ -622,15 +713,29 @@ impl Workbench {
             }
             PreferencesAction::ResetShortcut(action_ref) => {
                 let id = ActionId::owned(action_ref.as_str());
-                self.registry.reset_user_triggers(&id);
-                self.sync_legacy_keymap_from_registry();
+                match self.registry.try_reset_user_triggers(&id) {
+                    Ok(()) => {
+                        if let Some(path) = self.shortcuts_file.as_deref() {
+                            let _ = self.registry.save_shortcuts(path);
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        self.feedback
+                            .toast(&message, ToastKind::Error, self.frame_state.now);
+                        self.feedback
+                            .note(message, Tone::Warning, self.frame_state.now);
+                    }
+                }
                 if modal.capturing_action.as_ref() == Some(&id) {
                     modal.capturing_action = None;
                 }
             }
             PreferencesAction::ResetAllShortcuts => {
                 self.registry.reset_all_user_triggers();
-                self.keymap = Keymap::default();
+                if let Some(path) = self.shortcuts_file.as_deref() {
+                    let _ = self.registry.save_shortcuts(path);
+                }
                 modal.capturing_action = None;
             }
             PreferencesAction::SelectThemePreset(preset) => {
@@ -713,7 +818,8 @@ impl Workbench {
             .get(ext_id)
             .and_then(|e| e.source_path.clone())
             .map(std::path::PathBuf::from);
-        self.registry.unregister_extension_actions(ext_id);
+        self.registry
+            .unregister_extension_actions_preserving_overrides(ext_id);
         let result = self.extension_host.reload(ext_id, source_path.as_deref());
         if result.is_ok() {
             if let Some(rec) = self.extension_host.record(ext_id).cloned() {
@@ -788,15 +894,29 @@ impl Workbench {
     }
 
     fn sync_registry_for_extension(&mut self, ext_id: &str, enabled: bool) {
-        self.registry.unregister_extension_actions(ext_id);
+        self.registry
+            .unregister_extension_actions_preserving_overrides(ext_id);
         if !enabled {
             return;
         }
         let descriptors = self.extension_host.action_descriptors(ext_id);
         if !descriptors.is_empty() {
-            let _ = self
+            if let Err(err) = self
                 .registry
-                .register_extension_actions(ext_id, descriptors);
+                .register_extension_actions(ext_id, descriptors)
+            {
+                let message = err.to_string();
+                if self
+                    .input_gate
+                    .reported_shortcut_notices
+                    .insert(message.clone())
+                {
+                    self.feedback
+                        .toast(&message, ToastKind::Error, self.frame_state.now);
+                    self.feedback
+                        .note(message, Tone::Warning, self.frame_state.now);
+                }
+            }
         }
     }
 
@@ -893,7 +1013,8 @@ impl Workbench {
                     }
                     self.sync_registry_for_extension(&ext_id, true);
                 } else {
-                    self.registry.unregister_extension_actions(&ext_id);
+                    self.registry
+                        .unregister_extension_actions_preserving_overrides(&ext_id);
                 }
             }
             ExtensionsAction::ToggleAutoReload { enabled, .. } => {
@@ -962,28 +1083,58 @@ impl Workbench {
             }
         }
     }
+}
 
-    pub(super) fn sync_legacy_keymap_from_registry(&mut self) {
-        let mut overrides = Vec::new();
-        for desc in self.registry.all() {
-            let ActionHandlerKind::App(app_action) = desc.handler else {
-                continue;
-            };
-            let effective = self.registry.effective_triggers(&desc.id);
-            if effective == desc.default_triggers.as_slice() {
-                continue;
-            }
-            let shortcuts: Vec<Shortcut> = effective
-                .iter()
-                .filter_map(|trigger| match *trigger {
-                    ActionTrigger::Key(chord) => chord.to_shortcut(),
-                    ActionTrigger::Mouse { .. } => None,
-                })
-                .collect();
-            overrides.push((app_action, shortcuts));
-        }
-        if let Ok(keymap) = Keymap::new(overrides) {
-            self.keymap = keymap;
-        }
+#[cfg(test)]
+mod tests {
+    use purloom_ui::views::PreferencesTab;
+    use purloom_ui::{ActionRef, TextSystem, Ui};
+
+    use super::*;
+    use crate::editor::ActionId;
+    use crate::studio::Services;
+
+    #[test]
+    fn cross_scope_shadowed_non_yieldable_action_is_not_customized_and_reset_conflict_surfaces_toast(
+    ) {
+        let mut wb = Workbench::blank(Services::headless());
+        let play_stop = ActionId::builtin("play_stop");
+        let toggle_loop = ActionId::builtin("toggle_loop");
+        let tool_ptr = ActionId::builtin("tool_pointer");
+
+        wb.set_shortcut_overrides(vec![
+            (toggle_loop.clone(), vec!["1".parse().unwrap()]),
+            (play_stop.clone(), vec!["J".parse().unwrap()]),
+        ])
+        .unwrap();
+
+        assert_eq!(wb.action_shortcut_label("tool_pointer"), None);
+        assert!(!wb.registry.has_explicit_override(&tool_ptr));
+        assert!(wb.registry.has_explicit_override(&toggle_loop));
+
+        let mut ui = Ui::new(TextSystem::bundled());
+        let mut modal = PreferencesModal::new(PreferencesTab::Shortcuts);
+        ui.begin_frame(1280, 720, 0.1, &[]);
+        let _ = wb.draw_preferences_dialog(&mut ui, &mut modal, false);
+        let _ = ui.end_frame();
+
+        wb.set_shortcut_overrides(vec![
+            (play_stop.clone(), vec!["J".parse().unwrap()]),
+            (toggle_loop, vec!["Space".parse().unwrap()]),
+        ])
+        .unwrap();
+
+        let toasts_before = wb.toast_count();
+        let should_close = wb.apply_preferences_action(
+            &mut ui,
+            &mut modal,
+            PreferencesAction::ResetShortcut(ActionRef::from_static("play_stop")),
+        );
+        assert!(!should_close);
+        assert_eq!(wb.toast_count(), toasts_before + 1);
+        assert!(wb
+            .status_message()
+            .is_some_and(|msg| msg.contains("conflicts")));
+        assert_eq!(wb.action_shortcut_label("play_stop").as_deref(), Some("J"));
     }
 }

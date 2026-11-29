@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use purloom_core::{Clip, ClipId, Project, Tick};
+use purloom_gfx::Rect;
 use purloom_ui::timeline::{fit_scale, MeterEntry, Viewport};
 use purloom_ui::views::{
-    audio_layout, dock_body, ArrangementAction, ArrangementView, AudioAction, AudioState,
-    AudioView, ClipEdge, DragPhase, ShellLayout, WaveLook,
+    audio_clip_layout, ArrangementAction, ArrangementView, AudioAction, AudioState, AudioView,
+    ClipEdge, DragPhase, ShellLayout, WaveLook,
 };
 use purloom_ui::Modifiers;
 
@@ -197,7 +198,14 @@ impl Workbench {
         let id = dock?;
         let found = *self.studio.project().clips().get(&id)?;
         let room = if full { layout.page } else { layout.dock };
-        let wave = audio_layout(dock_body(room)).wave;
+        let top_cut = if full { 52.0 } else { 28.0 };
+        let body = Rect::new(
+            room.x,
+            room.y + top_cut,
+            room.width,
+            (room.height - top_cut).max(0.0),
+        );
+        let wave = audio_clip_layout(body).wave;
         self.detail.audio.follow(id);
         self.detail.audio.width = f64::from(wave.width);
         let project = self.studio.project();
@@ -374,7 +382,7 @@ impl Workbench {
         let ctx = self.audio_context();
         let applied = self.apply(cancel, ctx);
         self.detail.audio.gesture = None;
-        self.shell.audio = AudioState::default();
+        self.workspace_ui.audio = AudioState::default();
         self.after(applied);
     }
 }

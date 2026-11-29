@@ -2,8 +2,8 @@ use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::*;
 use crate::theme::{
-    Theme, ThemePreset, TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_MASTER,
-    TRACK_TEAL, TRACK_TEXTURE, TRACK_VOCAL,
+    Theme, ThemePreset, TEXT_11, TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS,
+    TRACK_MASTER, TRACK_TEAL, TRACK_TEXTURE, TRACK_VOCAL,
 };
 use crate::ui::TelemetrySlotKind;
 use crate::views::ControlPhase;
@@ -1027,8 +1027,8 @@ fn all_mixer_labels_and_readouts_render_with_zero_missing_glyphs_across_themes()
 }
 
 #[test]
-fn legacy_mix_strip_converts_cleanly_to_commercial_channel_strip() {
-    let legacy = MixStrip {
+fn mix_strip_converts_cleanly_to_channel_strip() {
+    let strip = MixStrip {
         name: "Pad".to_owned(),
         color: TRACK_TEXTURE,
         selected: true,
@@ -1042,7 +1042,7 @@ fn legacy_mix_strip_converts_cleanly_to_commercial_channel_strip() {
         devices: vec!["Synth".to_owned(), "Chorus".to_owned()],
         level_db: Some([-10.0, -11.5]),
     };
-    let converted = legacy.to_channel_strip(MixerTrackKey::new(42));
+    let converted = strip.to_channel_strip(MixerTrackKey::new(42));
     assert_eq!(converted.key, MixerTrackKey::new(42));
     assert_eq!(converted.kind, StripKind::Instrument);
     assert_eq!(converted.inserts.len(), 2);

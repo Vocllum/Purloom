@@ -13,8 +13,8 @@ use purloom_ui::views::{
     ProjectSettingsState, ProjectSettingsView, RangeChoice,
 };
 use purloom_ui::{
-    Axis, Button, ButtonKind, Event, Fader, Interaction, Modifiers, Response, Scroll, Slider, Ui,
-    WidgetId,
+    Axis, Button, ButtonKind, Event, FaderSpec, Interaction, Modifiers, Response, Scroll, Slider,
+    Ui, WidgetId,
 };
 use widget_rig::scroll_at;
 
@@ -220,13 +220,12 @@ fn an_inner_dialog_cancels_the_capture_of_a_control_of_the_outer_one() {
 }
 
 fn fader(ui: &mut Ui) -> Response {
-    let fader = Fader {
-        value: 0.2,
-        default: 0.75,
-        display: "",
-        color: Color::rgb(0x8E, 0x9B, 0x88),
-    };
-    ui.fader(LEVEL, FADER_TRACK, &fader)
+    let fader = FaderSpec::new(-24.0, Color::rgb(0x8E, 0x9B, 0x88));
+    let response = ui.fader(LEVEL, FADER_TRACK, &fader);
+    Response {
+        changed: response.changed_db,
+        ..response.base
+    }
 }
 
 fn slider(ui: &mut Ui) -> Response {

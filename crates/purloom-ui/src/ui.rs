@@ -198,7 +198,6 @@ pub struct Ui {
     handoff: Option<(usize, Option<WidgetId>)>,
     applying: usize,
     primary_presses: Vec<PrimaryPress>,
-    notes_dock_drawn: bool,
     overtaken: Vec<WidgetId>,
     active: Option<PointerCapture>,
     lost: Vec<(WidgetId, Button)>,
@@ -254,7 +253,6 @@ impl Ui {
             handoff: None,
             applying: 0,
             primary_presses: Vec::new(),
-            notes_dock_drawn: false,
             overtaken: Vec::new(),
             active: None,
             lost: Vec::new(),
@@ -365,7 +363,6 @@ impl Ui {
         self.building.clear();
         self.keepers.clear();
         self.primary_presses.clear();
-        self.notes_dock_drawn = false;
         self.parked.regions.clear();
         self.interactions.clear();
         self.wheels.clear();
@@ -510,6 +507,10 @@ impl Ui {
         self.wheel_gate = open;
     }
 
+    pub fn wheel_gate_open(&self) -> bool {
+        self.wheel_gate && self.active.is_none()
+    }
+
     pub fn wheel_over(&self, area: Rect) -> f32 {
         if !self.wheel_gate || self.active.is_some() {
             return 0.0;
@@ -628,14 +629,6 @@ impl Ui {
 
     pub(crate) fn has_capture(&self, id: WidgetId) -> bool {
         self.active.is_some_and(|capture| capture.id == id)
-    }
-
-    pub(crate) fn mark_notes_dock_drawn(&mut self) {
-        self.notes_dock_drawn = true;
-    }
-
-    pub(crate) fn notes_dock_drawn(&self) -> bool {
-        self.notes_dock_drawn
     }
 
     pub fn needs_frame(&self) -> bool {

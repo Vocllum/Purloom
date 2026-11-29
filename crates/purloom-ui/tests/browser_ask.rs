@@ -9,14 +9,13 @@ use purloom_ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
-    ArrangementState, BrowserAction, BrowserAsk, BrowserRow, BrowserView, CommandBarState,
-    CommandBarView, CommandListMode, CommandListView, PageView, RowKind, ShellAction, ShellState,
-    ShellView, StartView, StatusView, StripView,
+    BrowserAction, BrowserAsk, BrowserRow, BrowserState, BrowserView, CommandBarState,
+    CommandBarView, CommandListMode, CommandListView, RowKind,
 };
 use purloom_ui::{Event, ImeEvent, Key, TextField, TextSystem, WidgetId};
 
 const MIN_WINDOW: (u32, u32) = (640, 400);
-const WINDOW: Rect = Rect::new(0.0, 0.0, 640.0, 400.0);
+const BROWSER: Rect = Rect::new(368.0, 30.0, 272.0, 340.0);
 const UNDER: WidgetId = WidgetId::new("test.under_ask");
 const QUERY: Rect = Rect::new(380.0, 64.0, 204.0, 28.0);
 const ASK_BUTTON: Rect = Rect::new(588.0, 64.0, 40.0, 28.0);
@@ -34,8 +33,7 @@ fn audio(name: &str, selected: bool) -> BrowserRow {
 
 struct Browser {
     rig: Rig,
-    state: ShellState,
-    arrangement: ArrangementState,
+    state: BrowserState,
     rows: Vec<BrowserRow>,
     command_bar: Option<CommandBarState>,
 }
@@ -44,12 +42,11 @@ impl Browser {
     fn new(ask: Option<BrowserAsk>) -> Self {
         let mut browser = Self {
             rig: Rig::sized(MIN_WINDOW),
-            state: ShellState::default(),
-            arrangement: ArrangementState::default(),
+            state: BrowserState::default(),
             rows: Vec::new(),
             command_bar: None,
         };
-        browser.state.browser.ask = ask;
+        browser.state.ask = ask;
         browser
     }
 
@@ -57,7 +54,7 @@ impl Browser {
         if self.command_bar.is_some() {
             self.rig.ui.prepare_command_bar_frame();
         }
-        let (state, arrangement) = (&mut self.state, &mut self.arrangement);
+        let state = &mut self.state;
         let (rows, command_bar) = (&self.rows, &mut self.command_bar);
         let frame = self.rig.frame(events, |ui| {
             if let Some(command_bar) = command_bar {
@@ -73,49 +70,21 @@ impl Browser {
                 );
             }
             let under = ui.interact(UNDER, ASK_BUTTON).clicked;
-            let shell = ShellView {
-                strip: StripView {
-                    menus: &[],
-                    project: "Song",
-                    dirty: false,
-                    pins: &[],
-                },
-                page: PageView::Start(StartView {
-                    opening: None,
-                    primary_key: "Ctrl",
-                }),
-                pages: None,
-                inspector: None,
-                browser: Some(BrowserView {
-                    rows,
-                    target: "Insert into a new track",
-                    can_insert: false,
-                    can_sample: false,
-                    earlier: false,
-                    later: false,
-                    message: None,
-                    volume: None,
-                }),
-                transport: None,
-                dock: None,
-                status: StatusView {
-                    project: "Song",
-                    busy: None,
-                    progress: None,
-                    cancelable: false,
-                    message: None,
-                    audio: None,
-                },
+            let view = BrowserView {
+                rows,
+                target: "Insert into a new track",
+                can_insert: false,
+                can_sample: false,
+                earlier: false,
+                later: false,
+                message: None,
+                volume: None,
+                category: None,
+                can_save_preset: false,
+                scan_summary: None,
+                vst3_status: None,
             };
-            let actions: Vec<_> = ui
-                .shell(WINDOW, &shell, state, arrangement)
-                .actions
-                .into_iter()
-                .filter_map(|action| match action {
-                    ShellAction::Browser(action) => Some(action),
-                    _ => None,
-                })
-                .collect();
+            let actions = ui.browser_panel(BROWSER, &view, state);
             (actions, under)
         });
         let ((actions, _), _) = &frame;
@@ -329,7 +298,7 @@ fn browser_click_and_tab_capture_the_query_and_keep_the_caret() {
     browser.draw(&[]);
     browser.draw(&tap(QUERY.center()));
     browser.draw(&[Event::Text("reverb".to_owned()), press(Key::Left)]);
-    let before = browser.state.browser.query.edit.clone();
+    let before = browser.state.query.edit.clone();
     let focus = browser.rig.ui.focused();
     assert!(focus.is_some());
     let expected = [BrowserAction::Ask {
@@ -341,7 +310,7 @@ fn browser_click_and_tab_capture_the_query_and_keep_the_caret() {
     assert!(!under);
     assert_eq!(clicked, expected);
     assert_eq!(browser.rig.ui.focused(), focus);
-    assert_eq!(browser.state.browser.query.edit, before);
+    assert_eq!(browser.state.query.edit, before);
     assert!(browser.draw(&[press(Key::Enter)]).0 .0.is_empty());
     assert_eq!(browser.draw(&[press(Key::Tab)]).0 .0, expected);
     browser.draw(&[Event::Ime(ImeEvent::Preedit {
@@ -350,10 +319,10 @@ fn browser_click_and_tab_capture_the_query_and_keep_the_caret() {
     })]);
     assert!(browser.draw(&[press(Key::Tab)]).0 .0.is_empty());
     browser.draw(&[Event::Ime(ImeEvent::Disabled)]);
-    assert!(browser.state.browser.query.edit.preedit().is_none());
+    assert!(browser.state.query.edit.preedit().is_none());
     assert_eq!(browser.rig.ui.focused(), focus);
     assert_eq!(browser.draw(&[press(Key::Tab)]).0 .0, expected);
-    browser.state.browser.ask = Some(BrowserAsk::NoProject);
+    browser.state.ask = Some(BrowserAsk::NoProject);
     browser.draw(&[]);
     assert!(browser.draw(&[press(Key::Tab)]).0 .0.is_empty());
     assert!(!browser.rig.ui.keeps_focus_at(ASK_BUTTON.center()));
@@ -362,7 +331,7 @@ fn browser_click_and_tab_capture_the_query_and_keep_the_caret() {
 #[test]
 fn an_available_ask_uses_the_raised_button_style() {
     let mut browser = Browser::new(Some(BrowserAsk::Available));
-    browser.state.browser.query = TextField::new("reverb");
+    browser.state.query = TextField::new("reverb");
     let (_, scene) = browser.draw(&[]);
     assert!(scene.commands().iter().any(|command| {
         matches!(command, Command::Gradient { rect, .. } if *rect == ASK_BUTTON)
@@ -383,7 +352,7 @@ fn an_available_ask_uses_the_raised_button_style() {
 #[test]
 fn hovering_ask_temporarily_replaces_the_browser_message() {
     let mut browser = Browser::new(Some(BrowserAsk::NotConfigured));
-    browser.state.browser.query = TextField::new("reverb");
+    browser.state.query = TextField::new("reverb");
     browser.draw(&[]);
     let mut fonts = TextSystem::bundled();
     let button = Event::PointerMoved(ASK_BUTTON.center());
@@ -392,7 +361,7 @@ fn hovering_ask_temporarily_replaces_the_browser_message() {
         (BrowserAsk::Offline, "Offline. Search keeps working."),
         (BrowserAsk::Available, "Ask Assistant (Tab)"),
     ] {
-        browser.state.browser.ask = Some(status);
+        browser.state.ask = Some(status);
         let (_, hovered) = browser.draw(std::slice::from_ref(&button));
         let message = text_at(&hovered, &mut fonts, copy, TEXT_11, TEXT_SECONDARY, None).unwrap();
         let (_, away) = browser.draw(&[Event::PointerMoved(Point::new(520.0, 50.0))]);

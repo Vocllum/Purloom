@@ -59,10 +59,8 @@ pub struct DockedArrangementLayout {
     pub corner: Rect,
 }
 
-#[allow(dead_code)]
 impl DockedArrangementLayout {
-    /// Projects into the legacy `ArrangementLayout` (headers + timeline portion).
-    pub const fn as_legacy(&self) -> ArrangementLayout {
+    pub const fn to_arrangement_layout(&self) -> ArrangementLayout {
         ArrangementLayout {
             headers: self.headers,
             ruler: self.ruler,

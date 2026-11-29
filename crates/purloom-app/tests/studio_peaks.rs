@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use lifecycle_support::{expected_new_project, Temp};
 use purloom_app::studio::{PlaybackFactory, Request, Studio, StudioEvent};
-use purloom_app::{open_workbench, open_workbench_for_snapshot, render_workbench, AppAction};
+use purloom_app::{open_workbench, render_workbench, AppAction};
 use purloom_app::{PlaybackPort, PyramidRequest, PyramidState, PyramidWorker};
 use purloom_audio_io::{PyramidBuilder, WaveformPyramid};
 use purloom_core::{AssetId, AssetStatus, Project, Tick};
@@ -135,7 +135,9 @@ fn opening_a_project_with_a_lost_audio_file_reports_it_and_loads_the_rest() {
 fn a_snapshot_workbench_has_every_waveform_ready_and_follows_a_replaced_document() {
     let temp = Temp::new("bench");
     let a = saved_project(&temp, "a", &[0, 1, 2]);
-    let mut bench = open_workbench_for_snapshot(&a).unwrap();
+    let mut bench = open_workbench(&a).unwrap();
+    bench.load_waveforms(|| {});
+    bench.wait_waveforms();
     let assets: Vec<AssetId> = bench.project().assets().keys().copied().collect();
     assert_eq!(bench.pending_waveforms(), 0);
     for asset in &assets {

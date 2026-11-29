@@ -21,6 +21,8 @@ const FOLLOW: WidgetId = TRANSPORT.child(11);
 const RECORD: WidgetId = TRANSPORT.child(12);
 const DISCARD: WidgetId = TRANSPORT.child(13);
 const SIGNATURE: WidgetId = TRANSPORT.child(14);
+const AUTO_WRITE: WidgetId = TRANSPORT.child(15);
+const TAKE_LOOP: WidgetId = TRANSPORT.child(16);
 
 const SMALL: f32 = 28.0;
 const POSITION_WIDTH: f32 = 136.0;
@@ -30,6 +32,8 @@ const SIGNATURE_FIELD: f32 = 56.0;
 const GRID_TEXT_WIDTH: f32 = 84.0;
 const SNAP_WIDTH: f32 = 54.0;
 const FOLLOW_WIDTH: f32 = 66.0;
+const AUTO_WRITE_WIDTH: f32 = 82.0;
+const TAKE_LOOP_WIDTH: f32 = 54.0;
 const METER_WIDTH: f32 = 132.0;
 const METER_HEIGHT: f32 = 12.0;
 const READOUT_WIDTH: f32 = 40.0;
@@ -89,6 +93,8 @@ pub struct TransportView<'a> {
     pub can_redo: bool,
     pub level_db: Option<[f32; 2]>,
     pub record: RecordView<'a>,
+    pub auto_write_mode: &'a str,
+    pub take_lane_loop_recording: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,6 +119,8 @@ pub enum TransportAction {
     GridFiner,
     GridCoarser,
     ToggleAdaptiveGrid,
+    CycleAutoWriteMode,
+    ToggleTakeLaneLoopRecording,
     SetTempo {
         text: String,
         project_generation: u64,
@@ -130,6 +138,8 @@ struct Plan {
     grid: bool,
     snap: bool,
     follow: bool,
+    auto_write: bool,
+    take_loop: bool,
     meter: bool,
     signature: bool,
 }
@@ -159,23 +169,33 @@ impl Plan {
         if self.follow {
             groups.push(FOLLOW_WIDTH);
         }
+        if self.auto_write {
+            groups.push(AUTO_WRITE_WIDTH);
+        }
+        if self.take_loop {
+            groups.push(TAKE_LOOP_WIDTH);
+        }
         if self.meter {
             groups.push(METER_WIDTH + READOUT_WIDTH);
         }
         groups.iter().sum::<f32>() + GROUP_GAP * (groups.len() - 1) as f32
     }
 
-    fn fitting(room: f32, recording: bool) -> Self {
+    fn fitting(room: f32, recording: bool, has_auto_write: bool) -> Self {
         let mut plan = Self {
             history: true,
             recording,
             grid: true,
             snap: true,
             follow: true,
+            auto_write: has_auto_write,
+            take_loop: has_auto_write,
             meter: true,
             signature: true,
         };
-        let drops: [fn(&mut Self); 6] = [
+        let drops: [fn(&mut Self); 8] = [
+            |plan| plan.take_loop = false,
+            |plan| plan.auto_write = false,
             |plan| plan.meter = false,
             |plan| plan.follow = false,
             |plan| plan.snap = false,
@@ -217,7 +237,7 @@ impl Cursor {
 }
 
 impl Ui {
-    pub(super) fn transport_bar(
+    pub fn transport_bar(
         &mut self,
         rect: Rect,
         view: &TransportView,
@@ -245,7 +265,11 @@ impl Ui {
             color: p.border_subtle,
         });
         let inner = inset(rect, SIDE_PAD, 0.0);
-        let plan = Plan::fitting(inner.width, view.record.phase != RecordPhase::Idle);
+        let plan = Plan::fitting(
+            inner.width,
+            view.record.phase != RecordPhase::Idle,
+            !view.auto_write_mode.is_empty(),
+        );
         self.push_clip(rect);
         let mut cursor = Cursor {
             x: inner.x,
@@ -287,6 +311,33 @@ impl Ui {
             let at = cursor.take(FOLLOW_WIDTH, SMALL);
             if self.toggle(FOLLOW, at, "Follow", view.follow).clicked {
                 actions.push(TransportAction::ToggleFollow);
+            }
+        }
+        if plan.auto_write {
+            cursor.gap(SPACE_2);
+            let at = cursor.take(AUTO_WRITE_WIDTH, SMALL);
+            let label = format!("Auto:{}", view.auto_write_mode);
+            let writing = matches!(view.auto_write_mode, "Touch" | "Latch" | "Write");
+            let kind = if writing {
+                ButtonKind::Selected
+            } else {
+                ButtonKind::Plain
+            };
+            if self
+                .action_button(AUTO_WRITE, at, &label, kind, true)
+                .clicked
+            {
+                actions.push(TransportAction::CycleAutoWriteMode);
+            }
+        }
+        if plan.take_loop {
+            cursor.gap(SPACE_1);
+            let at = cursor.take(TAKE_LOOP_WIDTH, SMALL);
+            if self
+                .toggle(TAKE_LOOP, at, "Takes", view.take_lane_loop_recording)
+                .clicked
+            {
+                actions.push(TransportAction::ToggleTakeLaneLoopRecording);
             }
         }
         if plan.meter {

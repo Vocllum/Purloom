@@ -16,7 +16,9 @@ use purloom_app::studio::{
     PlaybackFactory, PreviewLoad, PreviewProgress, PreviewRead, PreviewState, PreviewVolumeAction,
     Request, Services, Studio, StudioEvent,
 };
-use purloom_app::{AppAction, Applied, BackendEvent, ExportRequest, Keymap, PlaybackState};
+use purloom_app::{
+    ActionId, ActionRegistry, AppAction, Applied, BackendEvent, ExportRequest, PlaybackState,
+};
 use purloom_audio_io::{AssetStore, OutputFormat, Pcm, DEFAULT_BUDGET_BYTES};
 use purloom_core::{AssetId, Command, Project, Tick, TrackId};
 use purloom_engine::{ExportRange, ExportRate};
@@ -906,10 +908,15 @@ fn preview_volume_commands_and_direct_adjustments_leave_the_saved_project_alone(
     ] {
         assert!(studio.can(action));
         assert_eq!(action.shortcut_id(), Some(id));
-        let map = Keymap::default();
-        assert!(map.bindings(action, false).next().is_none());
-        assert!(map.bindings(action, true).next().is_none());
-        assert!(Keymap::new(vec![(action, vec!["Alt+M".parse().unwrap()])]).is_ok());
+        let defaults = ActionRegistry::builtins();
+        let action_id = ActionId::builtin(id);
+        assert!(defaults.trigger_labels(&action_id, false).is_empty());
+        assert!(defaults.trigger_labels(&action_id, true).is_empty());
+        assert!(ActionRegistry::with_shortcut_overrides(vec![(
+            action_id,
+            vec!["Alt+M".parse().unwrap()],
+        )])
+        .is_ok());
         assert_eq!(studio.perform(action, ctx()), Applied::default());
         assert_eq!(studio.preview_volume().label(), label);
     }

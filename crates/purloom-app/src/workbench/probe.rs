@@ -13,7 +13,7 @@ use super::nav::{Page, Tab};
 use super::{
     automation, devices, launcher, mixer, Dialog, FrameOutput, ViewState, Workbench, WAITING_TITLE,
 };
-use crate::editor::{ActionId, ArrangementTool, Editor, Keymap};
+use crate::editor::{ActionId, ActionRegistry, ArrangementTool, Editor};
 use crate::studio::{PreviewState, Studio};
 use crate::waveforms::PyramidState;
 
@@ -22,8 +22,8 @@ impl Workbench {
         &self.studio
     }
 
-    pub fn keymap(&self) -> &Keymap {
-        &self.keymap
+    pub fn registry(&self) -> &ActionRegistry {
+        &self.registry
     }
 
     pub fn shown_top_bar_pins(&self) -> Vec<String> {
@@ -187,6 +187,13 @@ impl Workbench {
             .collect()
     }
 
+    pub fn active_device_index(&self) -> Option<usize> {
+        let track = self.current_track()?;
+        self.detail
+            .devices
+            .active_index(self.studio.project(), track)
+    }
+
     pub fn device_cells(&self) -> Option<(u16, Vec<(u16, u16)>)> {
         let track = self.current_track()?;
         let project = self.studio.project();
@@ -206,12 +213,12 @@ impl Workbench {
         self.detail.devices.layout_view()
     }
 
-    pub fn graph_nodes(&self) -> Vec<purloom_ui::views::NodeView> {
+    pub fn graph_nodes(&self) -> Vec<purloom_ui::views::GraphModelNode> {
         self.detail.devices.nodes()
     }
 
     pub fn graph_pan(&self) -> Point {
-        self.shell.devices.graph.pan
+        self.nav.workspace.graph.camera.pan
     }
 
     pub fn graph_epoch(&self) -> Option<u64> {
@@ -261,12 +268,14 @@ impl Workbench {
     }
 
     pub fn launcher_scroll(&self) -> (f32, f32) {
-        let state = &self.shell.launcher;
-        (state.horizontal.offset, state.vertical.offset)
+        let state = self.view.state.launcher();
+        (state.horizontal.offset, 0.0)
     }
 
     pub fn device_gesture_active(&self) -> bool {
-        self.detail.devices.holding() || self.shell.devices.holding()
+        self.detail.devices.holding()
+            || self.nav.workspace.graph.holding()
+            || self.nav.workspace.surface.holding()
     }
 
     pub fn toast_count(&self) -> usize {
@@ -295,7 +304,7 @@ impl Workbench {
     }
 
     pub fn notes_scroll(&self) -> f32 {
-        self.shell.notes.scroll.offset
+        self.workspace_ui.notes.scroll.offset
     }
 
     pub fn notes_viewport(&self) -> purloom_ui::timeline::Viewport {
@@ -304,6 +313,10 @@ impl Workbench {
 
     pub fn browser_entries(&self) -> &[crate::studio::BrowserEntry] {
         self.browser.entries()
+    }
+
+    pub fn browser_scroll(&self) -> f32 {
+        self.workspace_ui.browser.scroll.offset
     }
 
     pub fn shown_preview(&self) -> Option<(AssetId, PreviewState)> {

@@ -4,7 +4,7 @@ use std::fs;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use purloom_app::{open_content, open_workbench, parse_window_args, sample_chain, Content};
+use purloom_app::{open_content, open_workbench, parse_window_args, Content};
 use purloom_app::{PyramidState, Workbench, WorkbenchError};
 use purloom_gfx::Rect;
 use purloom_ui::{Event, Modifiers, TextSystem, Ui};
@@ -52,22 +52,41 @@ fn without_a_folder_the_window_opens_the_start_page_and_the_flag_keeps_the_devic
 fn the_device_chain_applies_the_actions_of_its_frame_to_its_view() {
     let area = Rect::new(0.0, 0.0, 1_440.0, 800.0);
     let mut ui = Ui::new(TextSystem::bundled());
-    ui.begin_frame(1_440, 800, 0.0, &[]);
-    let at = ui.device_chain(area, &sample_chain()).power_buttons[0].center();
-    let _ = ui.end_frame();
+    let mut content = open(&["--device-chain"]).ok().unwrap();
+    let (at, before) = {
+        let Content::DeviceChain(model) = &mut content else {
+            panic!("expected the device chain");
+        };
+        ui.begin_frame(1_440, 800, 0.0, &[]);
+        let rack_view = purloom_ui::views::DeviceRackView {
+            owner: &model.owner,
+            epoch: model.epoch,
+            color: model.color,
+            rack: model.rack,
+            cards: &model.cards,
+            modulators: &model.modulators,
+            insert_caret: None,
+            empty: None,
+        };
+        let at = ui.device_rack(area, &rack_view, &mut model.state).cards[0]
+            .power
+            .center();
+        let _ = ui.end_frame();
+        (at, model.cards[0].enabled)
+    };
     let modifiers = Modifiers::default();
     let click = [
+        Event::PointerMoved(at),
         Event::PointerPressed { at, modifiers },
         Event::PointerReleased { at },
     ];
-    let mut content = open(&["--device-chain"]).ok().unwrap();
     ui.begin_frame(1_440, 800, 0.5, &click);
     content.draw(&mut ui, area, &click);
     let _ = ui.end_frame();
     let Content::DeviceChain(view) = &content else {
         panic!("expected the device chain");
     };
-    assert_ne!(view.devices[0].enabled, sample_chain().devices[0].enabled);
+    assert_ne!(view.cards[0].enabled, before);
 }
 
 fn settle(content: &mut Content) {

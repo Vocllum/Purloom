@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use purloom_core::{Command, LaneId, LanePoint, Project, Shape, Target, Tick, MAX_TIME, PPQ};
+use purloom_core::{
+    Command, LaneId, LanePoint, Project, Shape, Target, Tick, MAX_GAIN, MAX_TIME, PPQ,
+};
 
 use super::{refused, Studio};
 use crate::editor::Applied;
@@ -87,11 +89,16 @@ fn sanitize_tick(tick: Tick) -> Tick {
     Tick(tick.0.clamp(0, MAX_TIME))
 }
 
-fn sanitize_unit_value(value: f32) -> Option<f64> {
+fn sanitize_target_value(target: &Target, value: f32) -> Option<f64> {
     if !value.is_finite() {
         return None;
     }
-    Some(normalize_f64(f64::from(value).clamp(0.0, 1.0)))
+    let clamped = match target {
+        Target::Param(_) => f64::from(value).clamp(0.0, 1.0),
+        Target::Gain(_) => f64::from(value).clamp(0.0, f64::from(MAX_GAIN)),
+        Target::Pan(_) => f64::from(value).clamp(-1.0, 1.0),
+    };
+    Some(normalize_f64(clamped))
 }
 
 fn dedup_sorted_samples(samples: &[(Tick, f64)]) -> Vec<(Tick, f64)> {
@@ -329,9 +336,9 @@ impl AutoRecordSession {
         };
     }
 
-    /// Arms `target` with `initial_value` (clamped to `[0.0, 1.0]`) for continuous `Write` capture.
+    /// Arms `target` with `initial_value` (clamped to the target's valid domain) for continuous `Write` capture.
     pub fn arm_target(&mut self, target: Target, initial_value: f32) {
-        let Some(value) = sanitize_unit_value(initial_value) else {
+        let Some(value) = sanitize_target_value(&target, initial_value) else {
             return;
         };
         self.armed_targets.insert(target.clone(), value);
@@ -411,7 +418,7 @@ impl AutoRecordSession {
         if matches!(self.mode, AutoWriteMode::Off | AutoWriteMode::Read) {
             return;
         }
-        let Some(clamped) = sanitize_unit_value(value) else {
+        let Some(clamped) = sanitize_target_value(&target, value) else {
             return;
         };
         let tick = sanitize_tick(tick);
@@ -436,7 +443,7 @@ impl AutoRecordSession {
         if matches!(self.mode, AutoWriteMode::Off | AutoWriteMode::Read) {
             return;
         }
-        let Some(clamped) = sanitize_unit_value(value) else {
+        let Some(clamped) = sanitize_target_value(&target, value) else {
             return;
         };
         let tick = sanitize_tick(tick);

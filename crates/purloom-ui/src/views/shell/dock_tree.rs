@@ -231,6 +231,19 @@ impl DockNode {
         }
     }
 
+    fn has_visible_non_center(&self, has_content: &impl Fn(PaneId) -> bool) -> bool {
+        match self {
+            Self::Center { .. } => false,
+            Self::Leaf {
+                tabs, collapsed, ..
+            } => !collapsed && tabs.iter().any(|&pane| has_content(pane)),
+            Self::Split { first, second, .. } => {
+                first.has_visible_non_center(has_content)
+                    || second.has_visible_non_center(has_content)
+            }
+        }
+    }
+
     fn min_extent(&self, axis: Axis, has_content: &impl Fn(PaneId) -> bool) -> f32 {
         match self {
             Self::Center { .. } => match axis {
@@ -521,9 +534,8 @@ impl DockTree {
         Self { root, next: 10 }
     }
 
-    /// Legacy 3-column bridge (`272 px` Inspector left, `272 px` Browser right, `188 px` Detail bottom).
-    pub fn legacy() -> Self {
-        Self::from_legacy_parts(ShellParts {
+    pub fn classic() -> Self {
+        Self::from_parts(ShellParts {
             transport: true,
             pages: true,
             inspector: true,
@@ -533,8 +545,7 @@ impl DockTree {
         })
     }
 
-    /// Bridges legacy `ShellParts` visibility and dock height into a recursive `DockTree`.
-    pub fn from_legacy_parts(parts: ShellParts) -> Self {
+    pub fn from_parts(parts: ShellParts) -> Self {
         let inspector = DockNode::Leaf {
             id: DockNodeId(2),
             tabs: vec![PaneId::inspector()],
@@ -1188,7 +1199,9 @@ fn solve_node<F: Fn(PaneId) -> bool>(node: &DockNode, area: Rect, ctx: &mut Solv
                 let second_min = second
                     .min_extent(Axis::Horizontal, ctx.has_content)
                     .max(MIN_PAGE_WIDTH);
-                if ctx.plan.inspector_collapsed_to_toggle || area.width < first_min + MIN_PAGE_WIDTH
+                let right_sidebar_visible = second.has_visible_non_center(ctx.has_content);
+                if (ctx.plan.inspector_collapsed_to_toggle && right_sidebar_visible)
+                    || area.width < first_min + MIN_PAGE_WIDTH
                 {
                     first.collect_panes(ctx.space_hidden);
                     solve_node(second, area, ctx);
@@ -1897,10 +1910,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bridge_preserves_classic_dimensions() {
-        let legacy = DockTree::legacy();
-        assert_eq!(legacy.validate(), Ok(()));
-        let layout = legacy.solve(Rect::new(0.0, 0.0, 1680.0, 900.0), |_| true, false);
+    fn classic_bridge_preserves_classic_dimensions() {
+        let tree = DockTree::classic();
+        assert_eq!(tree.validate(), Ok(()));
+        let layout = tree.solve(Rect::new(0.0, 0.0, 1680.0, 900.0), |_| true, false);
         assert_eq!(layout.pane_rect(PaneId::inspector()).unwrap().width, 272.0);
         assert_eq!(layout.pane_rect(PaneId::library()).unwrap().width, 272.0);
         assert_eq!(layout.pane_rect(PaneId::detail()).unwrap().height, 188.0);

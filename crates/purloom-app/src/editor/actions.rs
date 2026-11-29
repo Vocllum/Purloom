@@ -49,6 +49,60 @@ pub enum AppAction {
 }
 
 impl AppAction {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+            Self::SelectAll => "select_all",
+            Self::Escape => "escape",
+            Self::SelectClipPrev { extend: false } => "select_previous_clip",
+            Self::SelectClipPrev { extend: true } => "extend_selection_previous_clip",
+            Self::SelectClipNext { extend: false } => "select_next_clip",
+            Self::SelectClipNext { extend: true } => "extend_selection_next_clip",
+            Self::SelectTrackAbove => "select_track_above",
+            Self::SelectTrackBelow => "select_track_below",
+            Self::DeleteSelection => "delete_selection",
+            Self::DuplicateSelection => "duplicate_selection",
+            Self::SplitAtPlayStart => "split_at_play_start",
+            Self::NudgeLeft { fine: false } => "nudge_left",
+            Self::NudgeLeft { fine: true } => "nudge_left_fine",
+            Self::NudgeRight { fine: false } => "nudge_right",
+            Self::NudgeRight { fine: true } => "nudge_right_fine",
+            Self::AddAudioTrack => "add_audio_track",
+            Self::MoveTrackUp => "move_track_up",
+            Self::MoveTrackDown => "move_track_down",
+            Self::PlayStop => "play_stop",
+            Self::StopOrHome => "stop_or_home",
+            Self::ToggleLoop => "toggle_loop",
+            Self::ZoomIn => "zoom_in",
+            Self::ZoomOut => "zoom_out",
+            Self::ZoomFit => "zoom_fit",
+            Self::GridFiner => "grid_finer",
+            Self::GridCoarser => "grid_coarser",
+            Self::ToggleAdaptiveGrid => "toggle_adaptive_grid",
+            Self::ToggleSnap => "toggle_snap",
+            Self::NewProject => "new_project",
+            Self::OpenProject => "open_project",
+            Self::SaveProject => "save_project",
+            Self::ImportAudio => "import_audio",
+            Self::ExportAudio => "export_audio",
+            Self::ProjectSettings => "project_settings",
+            Self::PreviewVolumeUp => "preview_volume_up",
+            Self::PreviewVolumeDown => "preview_volume_down",
+            Self::ResetPreviewVolume => "preview_volume_reset",
+            Self::MutePreview => "preview_volume_mute",
+            Self::SetNotesTool(NotesTool::Select) => "notes_tool_select",
+            Self::SetNotesTool(NotesTool::Draw) => "notes_tool_draw",
+            Self::SetNotesTool(NotesTool::Erase) => "notes_tool_erase",
+            Self::OpenCommandBar => "open_command_bar",
+            Self::KeyboardShortcuts => "keyboard_shortcuts",
+        }
+    }
+
+    pub fn shortcut_id(self) -> Option<&'static str> {
+        Some(self.id())
+    }
+
     pub(crate) fn works_without_project(self) -> bool {
         matches!(
             self,

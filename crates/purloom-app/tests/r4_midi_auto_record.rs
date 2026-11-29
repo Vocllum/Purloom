@@ -828,11 +828,11 @@ fn auto_record_latch_and_write_modes_clamp_dedup_and_single_undo() {
     let mut latch = AutoRecordSession::new(AutoWriteMode::Latch);
     latch.start_transport(Tick(0));
     latch.begin_touch(target.clone(), Tick(960), 0.7);
-    // Duplicate same-tick + non-finite + out-of-range clamping checks.
+    // Duplicate same-tick + non-finite + out-of-range clamping checks (Gain domain is [0.0, 4.0]).
     latch.record_sample(target.clone(), Tick(1200), f32::NAN);
     latch.record_sample(target.clone(), Tick(1200), f32::INFINITY);
     latch.record_sample(target.clone(), Tick(1200), 0.4);
-    latch.record_sample(target.clone(), Tick(1200), 1.75); // overwrites 0.4, clamps to 1.0
+    latch.record_sample(target.clone(), Tick(1200), 5.25); // overwrites 0.4, clamps to 4.0
     latch.record_sample(target.clone(), Tick(1440), -0.5); // clamps to 0.0
     latch.record_sample(target.clone(), Tick(1440), 0.8); // overwrites same tick -> 0.8
     assert!(!latch.end_touch(&mut studio, &target, Tick(1440)).changed);
@@ -846,8 +846,8 @@ fn auto_record_latch_and_write_modes_clamp_dedup_and_single_undo() {
     let lane = studio.project().lane(lane_id).unwrap();
     // Before first touch (t=0..959) remains on original ramp (at t=480, lerp(0.2, 0.9, 480/1200)=0.48).
     assert!((lane.value_at(Tick(480)).unwrap() - 0.48).abs() < 1.0e-3);
-    // Same-tick overwritten & clamped peak at 1200 is 1.0.
-    assert!((lane.value_at(Tick(1200)).unwrap() - 1.0).abs() < 1.0e-6);
+    // Same-tick overwritten & clamped peak at 1200 is 4.0.
+    assert!((lane.value_at(Tick(1200)).unwrap() - 4.0).abs() < 1.0e-6);
     // Latched value 0.8 is held continuously through transport stop (2880).
     assert!((lane.value_at(Tick(2100)).unwrap() - 0.8).abs() < 1.0e-6);
     assert!((lane.value_at(Tick(2880)).unwrap() - 0.8).abs() < 1.0e-6);

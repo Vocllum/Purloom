@@ -4,36 +4,15 @@ use super::device_chain::{
     AutoLatch, ChainOwner, DeviceKey, ModAction, ModAssignMode, ModDepthDrag, ModKnobSpec,
     ModRingView, ModSourceKey, ModSourceSlot, ParamKeyView, TelemetrySlot,
 };
-use super::grip::{grip_steps, Held};
+use super::grip::Held;
 use super::layout::{KNOB_CELL_HEIGHT, KNOB_CELL_WIDTH};
-use super::{
-    ControlPhase, GraphAction, GraphState, GraphView, LayoutAction, LayoutState, LayoutView,
-};
+use super::{ControlPhase, DeviceGraphAction, LayoutAction};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    RADIUS_CONTROL, RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11,
-    TEXT_12, TEXT_13,
+    RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
 };
-use crate::{
-    wheel_offset, Align, Axis, Button, ButtonKind, Event, Icon, Key, Knob, Scroll, Ui, WidgetId,
-};
+use crate::{wheel_offset, Align, Axis, Button, ButtonKind, Event, Key, Scroll, Ui, WidgetId};
 
-const DEVICES: WidgetId = WidgetId::new("devices");
-const BYPASS: WidgetId = DEVICES.child(1);
-const LEFT: WidgetId = DEVICES.child(2);
-const RIGHT: WidgetId = DEVICES.child(3);
-const DUPLICATE: WidgetId = DEVICES.child(4);
-const REMOVE: WidgetId = DEVICES.child(5);
-const MODE: WidgetId = DEVICES.child(6);
-const SAVE: WidgetId = DEVICES.child(7);
-const KNOB: u64 = 2_000;
-const PRESET: u64 = 3_000;
-
-const ROW: f32 = 28.0;
-const CHIP_MAX: f32 = 150.0;
-const CHIP_MIN: f32 = 64.0;
-const SMALL: f32 = 26.0;
-const MODE_WIDTH: f32 = 216.0;
 const CARD_HEADER: f32 = 32.0;
 const CARD_META_ROW: f32 = 22.0;
 const RACK_MOD_LANE: f32 = 68.0;
@@ -70,24 +49,6 @@ pub struct PanelGrid<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DevicesView<'a> {
-    pub mode: DeviceMode,
-    pub graph: Option<GraphView<'a>>,
-    pub layout: Option<LayoutView<'a>>,
-    pub grid: Option<PanelGrid<'a>>,
-    pub can_edit: bool,
-    pub color: Color,
-    pub rack: WidgetId,
-    pub chain: &'a [ChipView],
-    pub name: &'a str,
-    pub enabled: bool,
-    pub position: (usize, usize),
-    pub controls: &'a [ControlView],
-    pub presets: &'a [String],
-    pub empty: Option<&'a str>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DeviceAction {
     Select(usize),
     ChipMenu {
@@ -103,7 +64,7 @@ pub enum DeviceAction {
     SaveSuite,
     Preset(usize),
     Mode(DeviceMode),
-    Graph(GraphAction),
+    Graph(DeviceGraphAction),
     Layout(LayoutAction),
     Param {
         control: usize,
@@ -317,9 +278,10 @@ pub struct DeviceCardView {
     pub latency: Option<LatencyView>,
     pub rev: Option<RevChip>,
     pub presets: Vec<String>,
+    pub grid: Option<(u16, Vec<(u16, u16)>)>,
 }
 
-/// Host-projected device rack view (v2) with stable keys, modulation rings, PDC, and D26 rev badges.
+/// Host-projected device rack view with stable keys, modulation rings, PDC, and D26 rev badges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeviceRackView<'a> {
     pub owner: &'a ChainOwner,
@@ -330,6 +292,20 @@ pub struct DeviceRackView<'a> {
     pub modulators: &'a [ModSourceSlot],
     pub insert_caret: Option<usize>,
     pub empty: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceChooserEntry<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub kind_label: &'a str,
+    pub detail: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceChooserAction {
+    Close,
+    Pick(usize),
 }
 
 /// Key-based, epoch-fenced actions emitted by `Ui::device_rack`.
@@ -375,6 +351,15 @@ pub enum DeviceRackAction {
         device: DeviceKey,
         epoch: u64,
     },
+    SavePreset {
+        device: DeviceKey,
+        epoch: u64,
+    },
+    LoadPreset {
+        device: DeviceKey,
+        epoch: u64,
+    },
+    OpenChooser,
     ApplySwapRevision {
         device: DeviceKey,
         target_rev: u64,
@@ -437,6 +422,9 @@ pub struct DeviceRackState {
     pub assign_mode: ModAssignMode,
     pub selected_modulator: Option<ModSourceKey>,
     pub scroll_x: Scroll,
+    pub chooser_open: bool,
+    pub chooser_query: crate::TextField,
+    pub chooser_scroll: Scroll,
     epoch: u64,
 }
 
@@ -463,42 +451,6 @@ impl DeviceRackState {
 
     pub fn cancel_assign(&mut self) {
         self.assign_mode = ModAssignMode::Inactive;
-    }
-}
-
-fn chip_rect(row: Rect, count: usize, index: usize) -> Rect {
-    let count = count.max(1) as f32;
-    let width = ((row.width - SPACE_1 * (count - 1.0)) / count).clamp(CHIP_MIN, CHIP_MAX);
-    Rect::new(
-        row.x + index as f32 * (width + SPACE_1),
-        row.y,
-        width,
-        row.height,
-    )
-}
-
-pub fn device_chip_visible(body: Rect, count: usize, index: usize) -> bool {
-    let row = split_top(tidy(body), ROW).0;
-    let visible = chip_rect(row, count, index).intersect(row);
-    visible.width > 0.0 && visible.height > 0.0
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DevicesState {
-    grip: Option<Held<usize>>,
-    pub graph: GraphState,
-    pub layout: LayoutState,
-}
-
-impl DevicesState {
-    pub fn release(&mut self) {
-        self.grip = None;
-        self.graph.release();
-        self.layout.release();
-    }
-
-    pub fn holding(&self) -> bool {
-        self.grip.is_some() || self.graph.holding() || self.layout.dragging()
     }
 }
 
@@ -552,7 +504,29 @@ impl Ui {
         }
         let palette = self.theme().palette;
         if let Some(text) = view.empty {
-            self.label(rect, text, TEXT_12, palette.text_muted, Align::Center);
+            let (msg_r, btn_r) = split_top(rect, (rect.height * 0.55).max(24.0));
+            self.label(msg_r, text, TEXT_12, palette.text_muted, Align::Center);
+            let add_w = 124.0_f32.min(btn_r.width);
+            if add_w >= 64.0 && btn_r.height >= 24.0 {
+                let add_rect = Rect::new(
+                    (btn_r.center().x - add_w * 0.5).round(),
+                    btn_r.y,
+                    add_w,
+                    26.0_f32.min(btn_r.height),
+                );
+                if self
+                    .action_button(
+                        view.rack.child(0xADD0),
+                        add_rect,
+                        "+ Add Device",
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked
+                {
+                    out.actions.push(DeviceRackAction::OpenChooser);
+                }
+            }
             return out;
         }
 
@@ -625,6 +599,27 @@ impl Ui {
                 color: palette.accent_selection,
             });
         }
+        if cards_area.height >= 28.0 {
+            let add_slot = Rect::new(
+                cursor_x,
+                cards_area.y + 4.0,
+                38.0,
+                (cards_area.height - 8.0).min(72.0),
+            );
+            if add_slot.x < cards_area.right()
+                && self
+                    .action_button(
+                        view.rack.child(0xADD0),
+                        add_slot,
+                        "+",
+                        ButtonKind::Plain,
+                        true,
+                    )
+                    .clicked
+            {
+                out.actions.push(DeviceRackAction::OpenChooser);
+            }
+        }
         self.pop_clip();
 
         if let Some(lane) = mod_area {
@@ -680,7 +675,7 @@ impl Ui {
             color: border,
         });
 
-        let compact_card = rect.height < 164.0;
+        let compact_card = rect.height < 180.0;
         let header_h = if compact_card { 24.0 } else { CARD_HEADER };
         let meta_h = if compact_card { 18.0 } else { CARD_META_ROW };
         let (header, body) = split_top(rect, header_h);
@@ -871,17 +866,14 @@ impl Ui {
         }
 
         let mut rev_badge_rect = None;
+        let mut right_edge = meta.right();
         if let Some(rev) = card.rev {
             let text = rev.badge_text();
             let w = (self.text().layout(&text, TEXT_10.mono(), None).width() + 8.0).max(44.0);
-            let avail = (meta.right() - meta_x).max(0.0);
+            let avail = (right_edge - meta_x).max(0.0);
             if avail >= 32.0 {
-                let badge = Rect::new(
-                    meta.right() - w.min(avail),
-                    meta.y,
-                    w.min(avail),
-                    meta.height,
-                );
+                let badge = Rect::new(right_edge - w.min(avail), meta.y, w.min(avail), meta.height);
+                right_edge = (badge.x - SPACE_1).max(meta_x);
                 rev_badge_rect = Some(badge);
                 let rev_color = if rev.state == CompileStateView::Failed {
                     palette.accent_record
@@ -911,6 +903,29 @@ impl Ui {
                 }
             }
         }
+        let preset_avail = (right_edge - meta_x).max(0.0);
+        if preset_avail >= 68.0 {
+            let load_r = Rect::new(right_edge - 32.0, meta.y, 32.0, meta.height);
+            let save_r = Rect::new(load_r.x - 34.0, meta.y, 32.0, meta.height);
+            if self
+                .action_button(card_id.child(6), save_r, "Save", ButtonKind::Plain, true)
+                .clicked
+            {
+                actions.push(DeviceRackAction::SavePreset {
+                    device: card.key,
+                    epoch: view.epoch,
+                });
+            }
+            if self
+                .action_button(card_id.child(7), load_r, "Load", ButtonKind::Plain, true)
+                .clicked
+            {
+                actions.push(DeviceRackAction::LoadPreset {
+                    device: card.key,
+                    epoch: view.epoch,
+                });
+            }
+        }
 
         let controls_body = inset(
             controls_area,
@@ -926,10 +941,29 @@ impl Ui {
         let assign_source = state.assign_mode.armed_source();
         let selected_route = state.assign_mode.selected_route();
         let per_row = ((controls_body.width / KNOB_CELL_WIDTH).floor() as usize).max(1);
-        let cell_h = KNOB_CELL_HEIGHT.min(controls_body.height).max(56.0);
+        let cell_h = if compact_card {
+            56.0
+        } else if controls_body.height < KNOB_CELL_HEIGHT * 2.0 {
+            (controls_body.height / 2.0)
+                .floor()
+                .clamp(56.0, KNOB_CELL_HEIGHT)
+        } else {
+            KNOB_CELL_HEIGHT
+        };
+        let fitted_grid = card.grid.as_ref().filter(|(cols, cells)| {
+            let used_cols = cells.iter().map(|(x, _)| *x + 1).max().unwrap_or(*cols);
+            cells.len() == card.controls.len()
+                && used_cols > 0
+                && f32::from(used_cols) * KNOB_CELL_WIDTH <= controls_body.width + 0.5
+        });
         for (index, control) in card.controls.iter().enumerate() {
-            let col = index % per_row;
-            let row = index / per_row;
+            let (col, row) = match fitted_grid {
+                Some((_, cells)) => {
+                    let (x, y) = cells[index];
+                    (usize::from(x), usize::from(y))
+                }
+                None => (index % per_row, index / per_row),
+            };
             let cell = Rect::new(
                 controls_body.x + col as f32 * KNOB_CELL_WIDTH,
                 controls_body.y + row as f32 * cell_h,
@@ -939,7 +973,7 @@ impl Ui {
             if cell.y > controls_body.bottom()
                 || (row > 0 && cell.bottom() > controls_body.bottom() + 1.0)
             {
-                break;
+                continue;
             }
             if control.available {
                 let knob_id = card_id.child(100).keyed(control.key.0);
@@ -1022,100 +1056,6 @@ impl Ui {
         }
     }
 
-    pub fn devices_panel(
-        &mut self,
-        rect: Rect,
-        view: &DevicesView,
-        state: &mut DevicesState,
-    ) -> Vec<DeviceAction> {
-        let rect = tidy(rect);
-        let mut actions = Vec::new();
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return actions;
-        }
-        let palette = self.theme().palette;
-        if let Some(text) = view.empty {
-            self.label(rect, text, TEXT_12, palette.text_muted, Align::Center);
-            return actions;
-        }
-        let (chain_row, rest) = crate::layout::split_top(rect, ROW);
-        let (tool_row, rest) = crate::layout::split_top(inset(rest, 0.0, SPACE_1), ROW);
-        self.device_chain_row(chain_row, view, &mut actions);
-        self.device_tools(tool_row, view, &mut actions);
-        let body = inset(rest, 0.0, SPACE_2);
-        self.push_clip(body);
-        match (view.mode, view.graph.as_ref(), view.layout.as_ref()) {
-            (DeviceMode::Graph, Some(graph), _) => {
-                let moves = self.graph_editor(body, graph, &mut state.graph);
-                actions.extend(moves.into_iter().map(DeviceAction::Graph));
-            }
-            (DeviceMode::Layout, _, Some(layout)) => {
-                let moves = self.panel_layout(body, layout, &mut state.layout);
-                actions.extend(moves.into_iter().map(DeviceAction::Layout));
-            }
-            _ => self.device_controls(body, view, state, &mut actions),
-        }
-        self.pop_clip();
-        actions
-    }
-
-    fn device_chain_row(&mut self, row: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
-        let palette = self.theme().palette;
-        self.push_clip(row);
-        for (index, chip) in view.chain.iter().enumerate() {
-            let cell = chip_rect(row, view.chain.len(), index);
-            let id = view.rack.child(chip.id);
-            let hit = self.interact(id, cell);
-            if self.interact_button(id, cell, Button::Secondary).pressed {
-                actions.push(DeviceAction::ChipMenu {
-                    rack: view.rack,
-                    device: chip.id,
-                    at: Point::new(cell.right(), cell.y),
-                });
-            }
-            let face = if chip.selected {
-                palette.surface_raised
-            } else if hit.hovered {
-                palette.surface_hover
-            } else {
-                palette.shell_inset
-            };
-            self.scene().push(Command::Rect {
-                rect: cell,
-                radius: RADIUS_CONTROL,
-                color: face,
-            });
-            if chip.selected {
-                self.scene().push(Command::Outline {
-                    rect: cell,
-                    radius: RADIUS_CONTROL,
-                    width: 1.5,
-                    color: palette.accent_selection,
-                });
-            }
-            let ink = if chip.enabled {
-                palette.text_primary
-            } else {
-                palette.text_disabled
-            };
-            let (dot, label) = split_left(inset(cell, SPACE_2, 0.0), 12.0);
-            self.scene().push(Command::Circle {
-                center: dot.center(),
-                radius: 3.0,
-                color: if chip.enabled {
-                    palette.accent_selection
-                } else {
-                    palette.border_subtle
-                },
-            });
-            self.label(label, &chip.name, TEXT_12.medium(), ink, Align::Start);
-            if hit.clicked {
-                actions.push(DeviceAction::Select(index));
-            }
-        }
-        self.pop_clip();
-    }
-
     pub fn device_replacement_report(
         &mut self,
         id: WidgetId,
@@ -1168,187 +1108,129 @@ impl Ui {
         self.end_modal() || clicked || entered
     }
 
-    fn device_tools(&mut self, row: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
-        let palette = self.theme().palette;
-        let (modes, row) = if view.can_edit {
-            let (modes, row) = split_right(row, MODE_WIDTH);
-            (Some(modes), row)
-        } else {
-            (None, row)
-        };
-        if let Some(modes) = modes {
-            let labels = ["Panel", "Graph", "Layout"];
-            let selected = match view.mode {
-                DeviceMode::Panel => 0,
-                DeviceMode::Graph => 1,
-                DeviceMode::Layout => 2,
-            };
-            let chosen = self.segmented(MODE, inset(modes, 0.0, 1.0), &labels, selected);
-            actions.extend(chosen.map(|index| {
-                DeviceAction::Mode(
-                    [DeviceMode::Panel, DeviceMode::Graph, DeviceMode::Layout][index],
-                )
-            }));
+    pub fn device_chooser(
+        &mut self,
+        area: Rect,
+        entries: &[DeviceChooserEntry<'_>],
+        state: &mut DeviceRackState,
+    ) -> Option<DeviceChooserAction> {
+        let rect = tidy(area);
+        if rect.width <= 40.0 || rect.height <= 40.0 {
+            return None;
         }
-        let (name, rest) = split_left(row, (row.width * 0.28).clamp(120.0, 320.0));
+        let palette = self.theme().palette;
+        let panel_w = 340.0_f32.min(rect.width - 16.0).max(160.0);
+        let panel_h = (rect.height - 12.0).max(100.0);
+        let panel = Rect::new(
+            (rect.right() - panel_w - 8.0).max(rect.x),
+            rect.y + 6.0,
+            panel_w,
+            panel_h,
+        );
+        self.scene().push(Command::Rect {
+            rect: panel,
+            radius: RADIUS_PANEL,
+            color: palette.surface_panel,
+        });
+        self.scene().push(Command::Outline {
+            rect: panel,
+            radius: RADIUS_PANEL,
+            width: 1.0,
+            color: palette.accent_selection,
+        });
+
+        let root = WidgetId::new("devices.chooser");
+        let inner = inset(panel, SPACE_2, SPACE_2);
+        let (hdr, rest) = split_top(inner, 24.0);
+        let (close_r, title_r) = split_right(hdr, 54.0);
         self.label(
-            name,
-            view.name,
-            TEXT_13.medium(),
+            title_r,
+            "Add Device / Plugin / Preset",
+            TEXT_12.medium(),
             palette.text_primary,
             Align::Start,
         );
-        let mut x = name.right() + SPACE_2;
-        let mut next = |width: f32| {
-            let cell = Rect::new(x, row.y + 1.0, width, row.height - 2.0);
-            x += width + SPACE_1;
-            cell
-        };
-        let bypass = next(64.0);
-        if self.toggle(BYPASS, bypass, "Active", view.enabled).clicked {
-            actions.push(DeviceAction::Bypass);
-        }
-        let (index, count) = view.position;
-        let left = next(SMALL);
-        let right = next(SMALL);
-        if index > 0 {
-            if self.icon_button(LEFT, left, Icon::ArrowLeft).clicked {
-                actions.push(DeviceAction::MoveLeft);
-            }
-        } else {
-            self.icon_disabled(left, Icon::ArrowLeft);
-        }
-        if index + 1 < count {
-            if self.icon_button(RIGHT, right, Icon::ArrowRight).clicked {
-                actions.push(DeviceAction::MoveRight);
-            }
-        } else {
-            self.icon_disabled(right, Icon::ArrowRight);
-        }
-        let duplicate = next(84.0);
         if self
-            .action_button(DUPLICATE, duplicate, "Duplicate", ButtonKind::Plain, true)
+            .action_button(root.child(1), close_r, "Close", ButtonKind::Plain, true)
             .clicked
         {
-            actions.push(DeviceAction::Duplicate);
+            return Some(DeviceChooserAction::Close);
         }
-        let save = next(92.0);
-        if self
-            .action_button(SAVE, save, "Save suite", ButtonKind::Plain, view.can_edit)
-            .clicked
-        {
-            actions.push(DeviceAction::SaveSuite);
-        }
-        let remove = next(72.0);
-        if self
-            .action_button(REMOVE, remove, "Remove", ButtonKind::Plain, true)
-            .clicked
-        {
-            actions.push(DeviceAction::Remove);
-        }
-        let presets = Rect::new(
-            x + SPACE_3,
-            row.y,
-            (rest.right() - x - SPACE_3).max(0.0),
-            row.height,
-        );
-        self.device_presets(presets, view, actions);
-    }
 
-    fn device_presets(&mut self, area: Rect, view: &DevicesView, actions: &mut Vec<DeviceAction>) {
-        let palette = self.theme().palette;
-        if view.presets.is_empty() || area.width < 60.0 {
-            return;
-        }
-        let (label, mut rest) = split_left(area, 52.0);
-        self.label(label, "Presets", TEXT_11, palette.text_muted, Align::Start);
-        self.push_clip(area);
-        for (index, name) in view.presets.iter().enumerate() {
-            let width = (self.text().layout(name, TEXT_12, None).width() + 2.0 * SPACE_2).max(48.0);
-            let (cell, remainder) = split_left(rest, width);
-            rest = Rect::new(
-                remainder.x + SPACE_1,
-                remainder.y,
-                (remainder.width - SPACE_1).max(0.0),
-                remainder.height,
+        let (_, rest) = split_top(rest, SPACE_1);
+        let (search_r, rest) = split_top(rest, 26.0);
+        let reply = self.text_field(root.child(2), search_r, &mut state.chooser_query);
+        if state.chooser_query.edit.text().is_empty() && !reply.focused {
+            self.label(
+                inset(search_r, SPACE_2, 0.0),
+                "Filter 14 templates, CLAP plugins, presets...",
+                TEXT_11,
+                palette.text_muted,
+                Align::Start,
             );
-            let cell = inset(cell, 0.0, 1.0);
-            if self
-                .action_button(
-                    DEVICES.child(PRESET + index as u64),
-                    cell,
-                    name,
-                    ButtonKind::Plain,
-                    true,
-                )
-                .clicked
-            {
-                actions.push(DeviceAction::Preset(index));
+        }
+        let query = state.chooser_query.edit.text().trim().to_lowercase();
+        let filtered: Vec<(usize, &DeviceChooserEntry<'_>)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                query.is_empty()
+                    || e.name.to_lowercase().contains(&query)
+                    || e.kind_label.to_lowercase().contains(&query)
+                    || e.detail.to_lowercase().contains(&query)
+            })
+            .collect();
+
+        let (_, list_r) = split_top(rest, SPACE_1);
+        let row_h = 26.0_f32;
+        let extent = filtered.len() as f32 * row_h;
+        let wheel = self.wheel_over(list_r);
+        if wheel != 0.0 {
+            state.chooser_scroll.offset =
+                wheel_offset(extent, list_r.height, state.chooser_scroll.offset, wheel);
+        }
+        state.chooser_scroll.offset = state
+            .chooser_scroll
+            .offset
+            .clamp(0.0, (extent - list_r.height).max(0.0));
+
+        self.push_clip(list_r);
+        let mut picked = None;
+        for (vis_idx, (orig_idx, entry)) in filtered.into_iter().enumerate() {
+            let y = list_r.y + vis_idx as f32 * row_h - state.chooser_scroll.offset;
+            if y + row_h < list_r.y || y > list_r.bottom() {
+                continue;
+            }
+            let row_rect = Rect::new(list_r.x, y, list_r.width, row_h - 2.0);
+            let hit = self.interact(root.child(100 + vis_idx as u64), row_rect);
+            if hit.hovered {
+                self.scene().push(Command::Rect {
+                    rect: row_rect,
+                    radius: RADIUS_MARK,
+                    color: palette.surface_hover,
+                });
+            }
+            let (kind_r, name_r) = split_right(inset(row_rect, SPACE_1, 0.0), 76.0);
+            self.label(
+                name_r,
+                entry.name,
+                TEXT_11,
+                palette.text_primary,
+                Align::Start,
+            );
+            self.label(
+                kind_r,
+                entry.kind_label,
+                TEXT_10,
+                palette.text_secondary,
+                Align::End,
+            );
+            if hit.clicked {
+                picked = Some(DeviceChooserAction::Pick(orig_idx));
             }
         }
         self.pop_clip();
-    }
-
-    fn device_controls(
-        &mut self,
-        body: Rect,
-        view: &DevicesView,
-        state: &mut DevicesState,
-        actions: &mut Vec<DeviceAction>,
-    ) {
-        let palette = self.theme().palette;
-        if view.controls.is_empty() {
-            self.label(
-                body,
-                "This device has no panel controls",
-                TEXT_12,
-                palette.text_muted,
-                Align::Center,
-            );
-            return;
-        }
-        let count = view.controls.len();
-        for (index, control) in view.controls.iter().enumerate() {
-            let cell = panel_control_rect(body, view.grid.as_ref(), count, index);
-            if cell.y > body.bottom() {
-                continue;
-            }
-            if control.available {
-                let knob = Knob {
-                    label: &control.label,
-                    value: control.value.clamp(0.0, 1.0),
-                    default: control.default.clamp(0.0, 1.0),
-                    bipolar: control.bipolar,
-                    modulation: None,
-                    display: &control.display,
-                    color: palette.accent_selection,
-                };
-                let reply = self.knob(DEVICES.child(KNOB + index as u64), cell, &knob);
-                for (phase, value) in grip_steps(&mut state.grip, index, control.value, &reply) {
-                    actions.push(DeviceAction::Param {
-                        control: index,
-                        phase,
-                        value,
-                    });
-                }
-            } else {
-                self.label(
-                    inset(cell, 4.0, 0.0),
-                    &control.label,
-                    TEXT_12,
-                    palette.text_disabled,
-                    Align::Center,
-                );
-                let note = Rect::new(cell.x, cell.center().y, cell.width, TEXT_11.line_height);
-                self.label(
-                    note,
-                    "target missing",
-                    TEXT_11,
-                    palette.text_muted,
-                    Align::Center,
-                );
-            }
-        }
+        picked
     }
 }
 
@@ -1400,6 +1282,7 @@ mod tests {
                 state: CompileStateView::Compiled,
             }),
             presets: Vec::new(),
+            grid: None,
         }
     }
 

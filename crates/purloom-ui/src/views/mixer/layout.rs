@@ -4,102 +4,10 @@ use purloom_gfx::{Color, Rect};
 
 use super::model::{
     ChannelStripView, MasterStripView, MixerConsoleView, MixerSection, MixerTrackKey,
-    SectionVisibility, StripDensity, StripGeometry, StripKind,
+    SectionVisibility, StripDensity, StripKind,
 };
 use crate::layout::{inset, row, split_bottom, split_left, split_right, split_top, tidy, Size};
-use crate::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11};
-use crate::widgets::fader_track;
-
-pub(super) const LEGACY_STRIP_WIDTH: f32 = 116.0;
-pub(super) const LEGACY_MASTER_WIDTH: f32 = 96.0;
-pub(super) const LEGACY_BAR_HEIGHT: f32 = 12.0;
-pub(super) const LEGACY_HEADER: f32 = 24.0;
-const LEGACY_TOGGLE: f32 = 26.0;
-const LEGACY_SLIDER: f32 = 24.0;
-pub(super) const LEGACY_DEVICE_ROW: f32 = 16.0;
-pub(super) const LEGACY_MAX_DEVICE_ROWS: usize = 3;
-const LEGACY_METER_WIDTH: f32 = 14.0;
-
-pub fn mixer_strip_rect(area: Rect, index: usize, scroll: f32) -> Rect {
-    let area = tidy(area);
-    let body = Rect::new(
-        area.x,
-        area.y,
-        area.width,
-        (area.height - LEGACY_BAR_HEIGHT).max(0.0),
-    );
-    Rect::new(
-        body.x + SPACE_2 + index as f32 * (LEGACY_STRIP_WIDTH + SPACE_2) - scroll,
-        body.y + SPACE_2,
-        LEGACY_STRIP_WIDTH,
-        (body.height - 2.0 * SPACE_2).max(0.0),
-    )
-}
-
-pub fn page_strip_rect(area: Rect, index: usize, scroll: f32) -> Rect {
-    let area = tidy(area);
-    let (_, body) = split_bottom(area, LEGACY_BAR_HEIGHT);
-    let (_, strips) = split_right(body, LEGACY_MASTER_WIDTH + SPACE_2);
-    mixer_strip_rect(
-        Rect::new(
-            strips.x,
-            strips.y,
-            strips.width,
-            strips.height + LEGACY_BAR_HEIGHT,
-        ),
-        index,
-        scroll,
-    )
-}
-
-fn legacy_strip_meter(fader: Rect) -> Rect {
-    let track = fader_track(fader);
-    Rect::new(
-        fader.right() - LEGACY_METER_WIDTH,
-        track.y,
-        LEGACY_METER_WIDTH,
-        track.height,
-    )
-}
-
-pub fn strip_geometry(rect: Rect, devices: usize) -> StripGeometry {
-    let inner = inset(rect, SPACE_2, SPACE_2);
-    let (head, rest) = split_top(inner, LEGACY_HEADER);
-    let (_, name) = split_left(head, 6.0);
-    let name = Rect::new(
-        name.x + SPACE_2,
-        name.y,
-        (name.width - SPACE_2).max(0.0),
-        name.height,
-    );
-    let (toggles, rest) = split_top(inset(rest, 0.0, SPACE_1), LEGACY_TOGGLE);
-    let cell = |index: f32| {
-        Rect::new(
-            toggles.x + index * (LEGACY_TOGGLE + SPACE_1),
-            toggles.y,
-            LEGACY_TOGGLE,
-            LEGACY_TOGGLE,
-        )
-    };
-    let (note, rest) = split_top(rest, TEXT_10.line_height + 2.0);
-    let (pan, rest) = split_top(inset(rest, 0.0, SPACE_1), LEGACY_SLIDER);
-    let (pan_text, rest) = split_top(rest, TEXT_11.line_height);
-    let rows = devices.clamp(1, LEGACY_MAX_DEVICE_ROWS) as f32;
-    let (list, fader_area) = split_bottom(rest, rows * LEGACY_DEVICE_ROW + SPACE_1);
-    let fader = inset(fader_area, SPACE_3, 0.0);
-    StripGeometry {
-        name,
-        mute: cell(0.0),
-        solo: cell(1.0),
-        arm: cell(2.0),
-        note,
-        pan,
-        pan_text,
-        devices: list,
-        fader,
-        meter: legacy_strip_meter(fader),
-    }
-}
+use crate::theme::SPACE_2;
 
 pub(super) const TOOLBAR_HEIGHT: f32 = 28.0;
 pub(super) const SCROLLBAR_HEIGHT: f32 = 12.0;

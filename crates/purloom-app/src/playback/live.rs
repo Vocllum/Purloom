@@ -9,7 +9,7 @@ use purloom_engine::{
     MAX_PLAN_FRAMES,
 };
 
-use super::route::{route, settle, Routed};
+use super::route::{apply_pending_live, route, route_params, settle, PendingLive, Routed};
 use super::source::{live_compile, live_position, publish, Published};
 use super::tables::{table_builder, EVENT_LIMIT};
 use super::time_map::TimeMap;
@@ -99,6 +99,9 @@ pub struct LivePlayback {
     throttle_ns: u64,
     event_limit: usize,
     published: Published,
+    published_dirty: bool,
+    pending_live: Arc<Mutex<PendingLive>>,
+    publish_count: u64,
     reported: Reported,
     session: Option<Session>,
     midi_arm: Option<TrackId>,
@@ -145,6 +148,9 @@ impl LivePlayback {
             throttle_ns,
             event_limit,
             published: Arc::new(Mutex::new(Arc::new(project.snapshot()))),
+            published_dirty: false,
+            pending_live: Arc::default(),
+            publish_count: 0,
             reported: Reported::default(),
             session: None,
             midi_arm: None,
@@ -176,6 +182,21 @@ impl LivePlayback {
         }
     }
 
+    pub fn publish_count(&self) -> u64 {
+        self.publish_count
+    }
+
+    pub fn published_dirty(&self) -> bool {
+        self.published_dirty
+    }
+
+    fn publish_snapshot(&mut self, project: &Project) -> Arc<Project> {
+        self.publish_count += 1;
+        self.published_dirty = false;
+        lock(&self.pending_live).clear();
+        publish(&self.published, project)
+    }
+
     fn begin(&mut self) {
         drop(self.session.take());
         self.last_start = Some(self.clock.now_ns());
@@ -185,10 +206,22 @@ impl LivePlayback {
             Ok(backend) => {
                 let (published, reported) =
                     (Arc::clone(&self.published), Arc::clone(&self.reported));
-                let compile = match self.source.as_mut() {
+                let mut compile = match self.source.as_mut() {
                     Some(source) => source(published, reported),
                     None => live_compile(published, reported, self.media_root.clone()),
                 };
+                let pending = Arc::clone(&self.pending_live);
+                let compile: CompileFn = Box::new(move |rate| {
+                    let mut built = compile(rate)?;
+                    let existing_sync = built.sync.take();
+                    let pending = Arc::clone(&pending);
+                    built.sync = Some(Box::new(move |plan| {
+                        let mut fixes = existing_sync.map_or_else(Vec::new, |sync| sync(plan));
+                        apply_pending_live(plan, &lock(&pending), &mut fixes);
+                        fixes
+                    }));
+                    Ok(built)
+                });
                 let tables = TableConfig {
                     build: table_builder(Arc::clone(&self.published), self.event_limit),
                     reported: Arc::clone(&self.reported),
@@ -418,20 +451,49 @@ impl PlaybackPort for LivePlayback {
         {
             return;
         }
-        self.refresh();
-        let previous = publish(&self.published, project);
-        let before = self.time.frame_at(self.position);
-        if self.time.set_tempo(project.tempo_map()) {
-            self.wanted.resend_loop();
-            if before.is_none() || self.time.frame_at(self.position) != before {
-                self.wanted.seek(self.position);
+        let status = self.refresh();
+        let compiling = status.as_ref().is_some_and(|status| status.compiling);
+        let pure_param_drag = !changes.global
+            && !changes.transport
+            && changes.tracks.is_empty()
+            && changes.notes.is_empty()
+            && changes.lanes.is_empty()
+            && !changes.params.is_empty()
+            && !self.edit_pending
+            && !compiling
+            && !self.restart_wanted
+            && self.state == PlaybackState::Running;
+        let routed = if pure_param_drag {
+            if let Some(session) = self.session.as_mut() {
+                let mut pending = lock(&self.pending_live);
+                let routed = route_params(project, changes, session, Some(&mut *pending));
+                drop(pending);
+                if routed.escalated > 0 {
+                    session.discard_tables();
+                    let _ = self.publish_snapshot(project);
+                } else {
+                    self.published_dirty = true;
+                }
+                routed
+            } else {
+                let _ = self.publish_snapshot(project);
+                Routed::unrouted(changes)
             }
-        }
-        self.restart_wanted |= self.state == PlaybackState::Failed;
-        self.start_wanted_session();
-        let routed = match self.session.as_mut() {
-            Some(session) => route((project, &previous), changes, session, self.edit_pending),
-            None => Routed::unrouted(changes),
+        } else {
+            let previous = self.publish_snapshot(project);
+            let before = self.time.frame_at(self.position);
+            if self.time.set_tempo(project.tempo_map()) {
+                self.wanted.resend_loop();
+                if before.is_none() || self.time.frame_at(self.position) != before {
+                    self.wanted.seek(self.position);
+                }
+            }
+            self.restart_wanted |= self.state == PlaybackState::Failed;
+            self.start_wanted_session();
+            match self.session.as_mut() {
+                Some(session) => route((project, &previous), changes, session, self.edit_pending),
+                None => Routed::unrouted(changes),
+            }
         };
         self.stats.bank_writes += routed.bank_writes;
         self.stats.bus_targets += routed.bus_targets;
@@ -446,7 +508,7 @@ impl PlaybackPort for LivePlayback {
     fn poll(&mut self) {
         if let Some(session) = self.session.as_mut() {
             session.tick();
-            self.edit_pending |= settle(&lock(&self.published), session);
+            self.edit_pending |= settle(&self.published, session);
         }
         self.refresh();
         if matches!(

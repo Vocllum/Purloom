@@ -2,13 +2,12 @@ use std::path::{Path, PathBuf};
 
 use purloom_core::{ClipId, DeviceId, Tick, TrackId};
 use purloom_gfx::{Point, Rect};
-use purloom_ui::theme::TEXT_12;
 use purloom_ui::views::{
     header_name_rect, ArrangementAction, ArrangementOutput, ConfirmButton, ConfirmView,
-    ContextTarget, ExportAction, NavAction, PeekCardState, PeekTarget, ShellLayout, Tone,
+    ContextTarget, ExportAction, PeekCardState, PeekTarget, ShellLayout, Tone,
 };
 use purloom_ui::{
-    Align, ButtonKind, Event, MenuItem, MenuOptions, MenuState, Scroll, TextField, Ui, WidgetId,
+    ButtonKind, Event, MenuItem, MenuOptions, MenuState, Scroll, TextField, Ui, WidgetId,
 };
 
 use super::chooser::{start_directory, Chooser, Chosen, Outcome, Purpose};
@@ -29,7 +28,6 @@ pub(super) const DIALOG: WidgetId = WidgetId::new("workbench.dialog");
 const QUESTION: WidgetId = WidgetId::new("workbench.question");
 const CONTEXT: WidgetId = WidgetId::new("workbench.context");
 const DEVICE_REPORT: WidgetId = WidgetId::new("workbench.device-replacement-report");
-const PEEK_OVERLAY: WidgetId = WidgetId::new("workbench.peek");
 pub(super) const RENAME: WidgetId = WidgetId::new("workbench.rename");
 
 pub(super) enum Overlay {
@@ -102,7 +100,7 @@ impl Workbench {
             if note_clips::NoteClips::owns(self.studio.project(), id));
         let (items, picks) = menus::context_items(
             &self.studio,
-            &self.keymap,
+            &self.registry,
             target,
             cfg!(target_os = "macos"),
             notes,
@@ -190,7 +188,7 @@ impl Workbench {
 
     pub(super) fn open_tool_menu(&mut self, anchor: Rect) {
         let mac = cfg!(target_os = "macos");
-        let (items, picks) = menus::tool_items(&self.keymap, self.shown_tools(), mac);
+        let (items, picks) = menus::tool_items(&self.registry, self.shown_tools(), mac);
         self.modals.context = Some(ContextMenu {
             state: MenuState {
                 open: true,
@@ -259,15 +257,12 @@ impl Workbench {
     pub(super) fn overlay_pass(
         &mut self,
         ui: &mut Ui,
-        area: Rect,
+        _area: Rect,
         layout: ShellLayout,
         events: &[Event],
         width: f64,
         reserved: bool,
     ) {
-        if !reserved && self.dialog() == Dialog::None && !self.is_commercial_v2() {
-            self.peek_pass(ui, area);
-        }
         self.context_pass(ui, width, layout);
         let page = layout.page;
         if let Some(question) = self.studio.question() {
@@ -368,35 +363,6 @@ impl Workbench {
         }
     }
 
-    fn peek_pass(&mut self, ui: &mut Ui, viewport: Rect) {
-        if self.nav.shell_nav.peeks.cards().is_empty() {
-            return;
-        }
-        let cards: Vec<PeekCardState> = self.nav.shell_nav.peeks.cards().to_vec();
-        let mut actions = Vec::new();
-        ui.begin_overlay();
-        for card in &cards {
-            let title = self.peek_title(card);
-            let summary = self.peek_summary(card);
-            let card_id = PEEK_OVERLAY.keyed(card.id.0);
-            let palette = ui.theme().palette;
-            let emitted = ui.peek_card(card_id, card, &title, |ui, body| {
-                ui.label(
-                    purloom_ui::layout::inset(body, 12.0, 12.0),
-                    &summary,
-                    TEXT_12,
-                    palette.text_secondary,
-                    Align::Start,
-                );
-            });
-            actions.extend(emitted.into_iter().map(NavAction::Peek));
-        }
-        ui.end_overlay();
-        for action in actions {
-            self.apply_nav_action(action, viewport);
-        }
-    }
-
     fn context_pass(&mut self, ui: &mut Ui, width: f64, layout: ShellLayout) {
         let Some(mut menu) = self.modals.context.take() else {
             ui.menu(CONTEXT, &[], &mut MenuState::default());
@@ -408,7 +374,7 @@ impl Workbench {
         let reply = ui.menu_with(CONTEXT, &menu.items, &mut menu.state, options);
         if let Some(chosen) = reply.chosen {
             match menu.picks.get(chosen) {
-                Some(Pick::Command(command)) => self.run_context_command(*command, width),
+                Some(Pick::App(action)) => self.run_context_command(*action, width),
                 Some(Pick::Rename(row)) => {
                     self.arrange(ArrangementAction::RenameTrack { track: *row }, width);
                 }
@@ -424,7 +390,7 @@ impl Workbench {
                 Some(Pick::ToolShown(tool)) => {
                     self.toggle_tool_shown(*tool);
                     let mac = cfg!(target_os = "macos");
-                    menu.items = menus::tool_items(&self.keymap, self.shown_tools(), mac).0;
+                    menu.items = menus::tool_items(&self.registry, self.shown_tools(), mac).0;
                 }
                 Some(Pick::Unpin(action_id)) => {
                     self.unpin_top_bar_action(action_id);
@@ -621,6 +587,59 @@ impl Workbench {
                 if let Some(target) = target {
                     let applied = self.studio.insert_suite(target, path);
                     self.after(applied);
+                }
+            }
+            Chosen::PresetTarget(path) => {
+                if let Some(devices::SuiteRequest::SavePreset(track, device)) =
+                    self.modals.suite_request.take()
+                {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Preset")
+                        .to_owned();
+                    match self
+                        .studio
+                        .save_device_preset(track, device, &path, &name, Vec::new())
+                    {
+                        Ok(preset) => {
+                            self.browser.refresh_library(&self.studio, &self.plugins);
+                            self.feedback.note(
+                                format!("Saved preset '{}'.", preset.name),
+                                Tone::Info,
+                                self.frame_state.now,
+                            );
+                        }
+                        Err(err) => {
+                            self.feedback.note(
+                                display_text(&err.to_string()),
+                                Tone::Warning,
+                                self.frame_state.now,
+                            );
+                        }
+                    }
+                }
+            }
+            Chosen::PresetFile(path) => {
+                if let Some(devices::SuiteRequest::LoadPreset(track, device)) =
+                    self.modals.suite_request.take()
+                {
+                    match self.studio.load_device_preset(track, device, &path) {
+                        Ok(preset) => {
+                            self.feedback.note(
+                                format!("Loaded preset '{}'.", preset.name),
+                                Tone::Info,
+                                self.frame_state.now,
+                            );
+                        }
+                        Err(err) => {
+                            self.feedback.note(
+                                display_text(&err.to_string()),
+                                Tone::Warning,
+                                self.frame_state.now,
+                            );
+                        }
+                    }
                 }
             }
         }

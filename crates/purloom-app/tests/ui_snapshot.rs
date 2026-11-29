@@ -5,9 +5,9 @@ use purloom_gfx::rasterize;
 
 #[test]
 fn the_device_chain_snapshot_is_deterministic_and_full_size() {
-    let view = sample_chain();
-    let first = rasterize(&render_device_chain(&view)).unwrap();
-    let second = rasterize(&render_device_chain(&view)).unwrap();
+    let mut model = sample_chain();
+    let first = rasterize(&render_device_chain(&mut model)).unwrap();
+    let second = rasterize(&render_device_chain(&mut model)).unwrap();
     assert_eq!(
         (first.width(), first.height()),
         (SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT)
@@ -23,21 +23,20 @@ fn the_device_chain_snapshot_is_deterministic_and_full_size() {
 
 #[test]
 fn the_sample_chain_targets_only_controls_it_contains() {
-    let view = sample_chain();
-    for modulator in &view.modulators {
-        for target in &modulator.targets {
-            let exists = match *target {
-                purloom_ui::views::Target::Param { device, param } => view
-                    .devices
-                    .get(device)
-                    .is_some_and(|device| param < device.params.len()),
-                purloom_ui::views::Target::Macro(index) => view
-                    .component
-                    .as_ref()
-                    .is_some_and(|component| index < component.macros.len()),
-                purloom_ui::views::Target::Morph => view.component.is_some(),
-            };
-            assert!(exists, "{} targets missing {target:?}", modulator.name);
+    let model = sample_chain();
+    for modulator in &model.modulators {
+        for route_ref in &modulator.routes {
+            let exists = model.cards.iter().any(|card| {
+                card.controls.iter().any(|ctrl| {
+                    ctrl.key == route_ref.target
+                        && ctrl.routes.iter().any(|ring| ring.route == route_ref.route)
+                })
+            });
+            assert!(
+                exists,
+                "{} targets missing route {:?}",
+                modulator.name, route_ref
+            );
         }
     }
 }

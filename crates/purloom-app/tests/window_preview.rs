@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use purloom_app::lifecycle::{project_file, Choice};
 use purloom_app::studio::{PreviewState, Request, StudioEvent};
-use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
+use purloom_app::{ActionId, ActionTrigger, AppAction, BackendEvent, Dialog};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{AssetId, Command, Project, TrackId};
 use purloom_gfx::{Color, Command as Draw, Mask, Point, Rect, Scene};
@@ -20,9 +20,8 @@ use std::collections::BTreeSet;
 use window_rig::{primary, Window, SIZE, WATCHDOG};
 
 fn open_browser(window: &mut Window) {
-    let layout = window.layout();
-    let band = layout.pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -35,11 +34,40 @@ fn row_index(window: &mut Window, name: &str) -> usize {
         .unwrap_or_else(|| panic!("no browser row named {name}"))
 }
 
+fn browser_body(window: &mut Window) -> Rect {
+    let browser = window.layout().browser;
+    Rect::new(
+        browser.x,
+        browser.y + 28.0,
+        browser.width,
+        (browser.height - 28.0).max(0.0),
+    )
+}
+
 fn row_center(window: &mut Window, name: &str) -> Point {
     let index = row_index(window, name);
-    let layout = window.layout();
-    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
-    Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
+    let body = browser_body(window);
+    let top = body.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let list_bottom = body.bottom() - 110.0;
+    let list_center = Point::new(body.x + 70.0, (top + list_bottom) * 0.5);
+    for _ in 0..24 {
+        let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+        if y <= list_bottom - 22.0 {
+            return Point::new(body.x + 70.0, y);
+        }
+        window.frame(&[
+            Event::PointerMoved(list_center),
+            Event::Wheel {
+                at: list_center,
+                dx: 0.0,
+                dy: -3.0,
+                modifiers: Modifiers::default(),
+            },
+        ]);
+        window.frame(&[]);
+    }
+    let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+    Point::new(body.x + 70.0, y)
 }
 
 fn entry_names(window: &mut Window) -> Vec<String> {
@@ -61,9 +89,10 @@ fn release(window: &mut Window, at: Point) {
 }
 
 fn preview_button(window: &mut Window, name: &str) -> Point {
+    let _ = row_center(window, name);
     let index = row_index(window, name);
-    let browser = window.layout().browser;
-    browser_preview_rect(browser, index, 0.0).center()
+    let body = browser_body(window);
+    browser_preview_rect(body, index, window.wb().browser_scroll()).center()
 }
 
 fn insert_button(window: &mut Window) -> Point {
@@ -75,15 +104,13 @@ fn insert_button(window: &mut Window) -> Point {
 }
 
 fn focus_search(window: &mut Window) {
-    let browser = window.layout().browser;
-    let field = Point::new(browser.x + 100.0, browser.y + 8.0 + 18.0 + 8.0 + 14.0);
+    let body = browser_body(window);
+    let field = Point::new(body.x + 100.0, body.y + 8.0 + 18.0 + 8.0 + 14.0);
     window.click(field);
 }
 
 fn select_first_track(window: &mut Window) {
-    let layout = window.layout();
-    let rows = purloom_ui::views::arrangement_layout(layout.page);
-    window.click(Point::new(rows.headers.x + 40.0, rows.rows.y + 8.0));
+    window.select_track_row(0);
 }
 
 fn asset_named(window: &mut Window, name: &str) -> AssetId {
@@ -439,8 +466,8 @@ fn a_preview_does_not_outlive_the_row_that_holds_its_stop_button() {
     until(&mut window, "the preview plays", |window| {
         previewing(window, sounding, PreviewState::Playing)
     });
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert_eq!(window.layout().browser.width, 0.0, "the browser closed");
     assert_eq!(window.wb().studio().preview(), None);
 }
@@ -519,7 +546,7 @@ fn volume_project(tag: &str) -> Window {
 }
 
 fn volume_area(window: &mut Window) -> Rect {
-    browser_volume_rect(window.layout().browser)
+    browser_volume_rect(browser_body(window))
 }
 
 fn slider_point(area: Rect) -> Point {
@@ -649,14 +676,27 @@ fn the_volume_row_follows_project_assets_even_when_the_search_hides_every_row() 
 #[test]
 fn the_volume_row_and_rebound_commands_share_a_value_outside_the_saved_mix() {
     let mut window = volume_project("volume-row-commands");
-    let keymap = Keymap::new(vec![
-        (AppAction::PreviewVolumeDown, vec!["Q".parse().unwrap()]),
-        (AppAction::PreviewVolumeUp, vec!["W".parse().unwrap()]),
-        (AppAction::ResetPreviewVolume, vec!["R".parse().unwrap()]),
-        (AppAction::MutePreview, vec!["M".parse().unwrap()]),
-    ])
-    .unwrap();
-    window.wb().set_keymap(keymap);
+    window
+        .wb()
+        .set_shortcut_overrides(vec![
+            (
+                ActionId::from_app_action(AppAction::PreviewVolumeDown).unwrap(),
+                vec!["Q".parse::<ActionTrigger>().unwrap()],
+            ),
+            (
+                ActionId::from_app_action(AppAction::PreviewVolumeUp).unwrap(),
+                vec!["W".parse::<ActionTrigger>().unwrap()],
+            ),
+            (
+                ActionId::from_app_action(AppAction::ResetPreviewVolume).unwrap(),
+                vec!["R".parse::<ActionTrigger>().unwrap()],
+            ),
+            (
+                ActionId::from_app_action(AppAction::MutePreview).unwrap(),
+                vec!["M".parse::<ActionTrigger>().unwrap()],
+            ),
+        ])
+        .unwrap();
     window.key(Key::S, primary());
     window.settle();
     let file = project_file(window.wb().folder());

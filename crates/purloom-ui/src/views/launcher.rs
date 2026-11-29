@@ -2,27 +2,17 @@ use std::collections::HashMap;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 
-use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
+use crate::layout::{inset, split_right, tidy};
 use crate::paint::dashed_rect;
 use crate::theme::{
     best_text_on, ClipAlphas, CLIP_INSET, LAUNCHER_SCENE_WIDTH, MIN_HIT_SLOP, RADIUS_CONTROL,
-    RADIUS_MARK, RADIUS_PANEL, SPACE_1, SPACE_2, SPACE_3, TEXT_10, TEXT_11, TEXT_12, TEXT_13,
+    RADIUS_MARK, TEXT_10,
 };
-use crate::{
-    Align, Axis, Button, ButtonKind, Event, Key, Scroll, Ui, WidgetId, SCROLL_LINE_PIXELS,
-};
+use crate::{Align, Axis, Button, Event, Key, Scroll, Ui, WidgetId, SCROLL_LINE_PIXELS};
 
 use super::arrangement::{
     draw_global_restore_cue, draw_quantize_ring, ClipLinkBadge, ShareView, TrackBands, TrackKey,
 };
-
-const LAUNCHER: WidgetId = WidgetId::new("launcher");
-const VBAR: WidgetId = LAUNCHER.child(1);
-const HBAR: WidgetId = LAUNCHER.child(2);
-const CELL_ROOT: WidgetId = LAUNCHER.child(10);
-const SCENE_ROOT: WidgetId = LAUNCHER.child(20);
-const STOP_ROOT: WidgetId = LAUNCHER.child(30);
-const ARRANGER_ROOT: WidgetId = LAUNCHER.child(40);
 
 const DOCKED: WidgetId = WidgetId::new("docked_launcher");
 const DOCKED_GRID: WidgetId = DOCKED.child(1);
@@ -33,13 +23,6 @@ const DOCKED_PLAY_ROOT: WidgetId = DOCKED.child(21);
 const DOCKED_STOP_ROOT: WidgetId = DOCKED.child(30);
 const DOCKED_STOP_ALL: WidgetId = DOCKED.child(31);
 const DOCKED_RESTORE_ALL: WidgetId = DOCKED.child(32);
-
-const CELL_WIDTH: f32 = 136.0;
-const CELL_HEIGHT: f32 = 40.0;
-const HEAD_HEIGHT: f32 = 56.0;
-const SCENE_WIDTH: f32 = 78.0;
-const BAR: f32 = 12.0;
-const GAP: f32 = 4.0;
 
 /// Canonical Bitwig-style scene column width (R2 §3.3, Blueprint §2.1).
 #[allow(dead_code)]
@@ -84,13 +67,6 @@ pub struct SceneRow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LauncherView<'a> {
-    pub tracks: &'a [LaunchTrack],
-    pub rows: &'a [SceneRow],
-    pub hint: Option<&'a str>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LauncherAction {
     Launch { track: u64, scene: u32 },
     Scene(u32),
@@ -99,75 +75,10 @@ pub enum LauncherAction {
     Menu { track: u64, scene: u32, at: Point },
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LauncherState {
-    pub vertical: Scroll,
-    pub horizontal: Scroll,
-}
-
-/// Stable keyed widget ID for a `(track_id, scene)` cell (immune to track reordering).
-#[allow(dead_code)]
-pub const fn launcher_cell_widget_id(track_id: u64, scene: u32) -> WidgetId {
-    CELL_ROOT.keyed_pair(track_id, scene as u64)
-}
-
 /// Stable keyed widget ID for a docked `(track_id, scene)` cell.
 #[allow(dead_code)]
 pub const fn docked_cell_widget_id(track_id: u64, scene: u32) -> WidgetId {
     DOCKED_CELL_ROOT.keyed_pair(track_id, scene as u64)
-}
-
-pub fn launcher_cell_rect(area: Rect, track: usize, scene: usize, scroll: (f32, f32)) -> Rect {
-    let area = tidy(area);
-    Rect::new(
-        area.x + SCENE_WIDTH + GAP + track as f32 * (CELL_WIDTH + GAP) - scroll.0,
-        area.y + HEAD_HEIGHT + GAP + scene as f32 * (CELL_HEIGHT + GAP) - scroll.1,
-        CELL_WIDTH,
-        CELL_HEIGHT,
-    )
-}
-
-fn visible_span(offset: f32, extent: f32, pitch: f32, count: usize) -> std::ops::Range<usize> {
-    if !(extent.is_finite() && offset.is_finite()) || pitch <= 0.0 {
-        return 0..0;
-    }
-    let first = (offset.max(0.0) / pitch).floor() as usize;
-    let last = ((offset.max(0.0) + extent.max(0.0)) / pitch).ceil() as usize + 1;
-    first.min(count)..last.min(count)
-}
-
-pub fn launcher_body(area: Rect) -> Rect {
-    let area = tidy(area);
-    let (_, body) = split_bottom(area, BAR);
-    let (_, body) = split_right(body, BAR);
-    body
-}
-
-pub fn launcher_scene_rect(area: Rect, scene: usize, scroll: (f32, f32)) -> Rect {
-    let first = launcher_cell_rect(area, 0, scene, scroll);
-    inset(
-        Rect::new(area.x, first.y, SCENE_WIDTH, CELL_HEIGHT),
-        SPACE_1,
-        0.0,
-    )
-}
-
-pub fn launcher_head_buttons(area: Rect, track: usize, scroll: (f32, f32)) -> (Rect, Rect) {
-    let rect = Rect::new(
-        area.x + SCENE_WIDTH + GAP + track as f32 * (CELL_WIDTH + GAP) - scroll.0,
-        area.y,
-        CELL_WIDTH,
-        HEAD_HEIGHT,
-    );
-    let (_, buttons) = split_top(inset(rect, SPACE_2, SPACE_1), 24.0);
-    let (stop, rest) = split_left(
-        Rect::new(buttons.x, buttons.y + 2.0, buttons.width, 22.0),
-        (buttons.width / 2.0).floor() - 2.0,
-    );
-    (
-        stop,
-        Rect::new(rest.x + 4.0, rest.y, rest.width - 4.0, rest.height),
-    )
 }
 
 /// Fact 1 of `TrackPlaybackArbitration`: which source currently owns audible playback.
@@ -419,7 +330,7 @@ pub enum CellVisualState {
 /// loop/quantize progress, and clip identity.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
-pub struct LaunchCellV2 {
+pub struct DockedLaunchCell {
     pub clip_id: u64,
     pub name: String,
     pub color: Color,
@@ -434,8 +345,8 @@ pub struct LaunchCellV2 {
 }
 
 #[allow(dead_code)]
-impl LaunchCellV2 {
-    pub fn from_legacy(
+impl DockedLaunchCell {
+    pub fn from_launch_cell(
         clip_id: u64,
         cell: &LaunchCell,
         color: Color,
@@ -469,7 +380,7 @@ pub struct SceneColumn {
     pub name: String,
     pub color: Option<Color>,
     pub width: f32,
-    pub cells: Vec<(u64, Option<LaunchCellV2>)>,
+    pub cells: Vec<(u64, Option<DockedLaunchCell>)>,
 }
 
 #[allow(dead_code)]
@@ -477,7 +388,7 @@ impl SceneColumn {
     pub fn new(
         scene: u32,
         name: impl Into<String>,
-        cells: Vec<(u64, Option<LaunchCellV2>)>,
+        cells: Vec<(u64, Option<DockedLaunchCell>)>,
     ) -> Self {
         Self {
             scene,
@@ -511,7 +422,7 @@ impl SceneColumn {
         band_index: usize,
         track_id: u64,
         index: &HashMap<u64, usize>,
-    ) -> Option<&'a LaunchCellV2> {
+    ) -> Option<&'a DockedLaunchCell> {
         if let Some((id, cell)) = self.cells.get(band_index) {
             if *id == track_id {
                 return cell.as_ref();
@@ -764,298 +675,6 @@ pub fn step_launcher_focus(
 }
 
 impl Ui {
-    /// Legacy full-page launcher view (100% signature-compatible; upgraded with stable keyed IDs
-    /// and O(1) cell lookup).
-    pub fn launcher_page(
-        &mut self,
-        area: Rect,
-        view: &LauncherView,
-        state: &mut LauncherState,
-    ) -> Vec<LauncherAction> {
-        let area = tidy(area);
-        let mut actions = Vec::new();
-        if area.width <= 0.0 || area.height <= 0.0 {
-            return actions;
-        }
-        let palette = self.theme().palette;
-        self.scene().push(Command::Rect {
-            rect: area,
-            radius: 0.0,
-            color: palette.shell_base,
-        });
-        if view.tracks.is_empty() {
-            self.label(
-                area,
-                "Add a track to launch clips from it",
-                TEXT_12,
-                palette.text_muted,
-                Align::Center,
-            );
-            return actions;
-        }
-        let (bottom, body) = split_bottom(area, BAR);
-        let (side, body) = split_right(body, BAR);
-        debug_assert_eq!(body, launcher_body(area));
-        let content_w = SCENE_WIDTH + GAP + view.tracks.len() as f32 * (CELL_WIDTH + GAP);
-        let content_h = HEAD_HEIGHT + GAP + view.rows.len() as f32 * (CELL_HEIGHT + GAP);
-        let wheel = self.wheel_over(body);
-        if wheel != 0.0 {
-            state.vertical.offset =
-                crate::wheel_offset(content_h, body.height, state.vertical.offset, wheel);
-        }
-        self.scrollbar(
-            VBAR,
-            side,
-            Axis::Vertical,
-            content_h,
-            body.height,
-            &mut state.vertical,
-        );
-        self.scrollbar(
-            HBAR,
-            Rect::new(body.x, bottom.y, body.width, BAR),
-            Axis::Horizontal,
-            content_w,
-            body.width,
-            &mut state.horizontal,
-        );
-        let scroll = (state.horizontal.offset, state.vertical.offset);
-        let columns = visible_span(
-            scroll.0,
-            body.width - SCENE_WIDTH - GAP,
-            CELL_WIDTH + GAP,
-            view.tracks.len(),
-        );
-        let rows = visible_span(
-            scroll.1,
-            body.height - HEAD_HEIGHT - GAP,
-            CELL_HEIGHT + GAP,
-            view.rows.len(),
-        );
-        self.push_clip(body);
-        for track in columns.clone() {
-            self.launcher_head(body, track, &view.tracks[track], scroll, &mut actions);
-        }
-        for row in rows {
-            let scene = &view.rows[row];
-            let first = launcher_cell_rect(body, 0, row, scroll);
-            let label = Rect::new(body.x, first.y, SCENE_WIDTH, CELL_HEIGHT);
-            if self
-                .action_button(
-                    SCENE_ROOT.keyed(u64::from(scene.scene)),
-                    inset(label, SPACE_1, 0.0),
-                    &format!("Scene {}", u64::from(scene.scene) + 1),
-                    ButtonKind::Plain,
-                    true,
-                )
-                .clicked
-            {
-                actions.push(LauncherAction::Scene(scene.scene));
-            }
-            // O(1) map for this scene's cells (fixes O(tracks * cells) linear `.find()`).
-            let cell_by_track: HashMap<u64, &LaunchCell> =
-                scene.cells.iter().map(|(id, cell)| (*id, cell)).collect();
-            for track in columns.clone() {
-                let rect = launcher_cell_rect(body, track, row, scroll);
-                let info = &view.tracks[track];
-                let cell = cell_by_track.get(&info.id).copied();
-                self.launcher_cell(rect, (scene.scene, info), cell, &mut actions);
-            }
-        }
-        if let Some(text) = view.hint {
-            let plate = Rect::new(
-                body.x + SPACE_3,
-                body.bottom() - 28.0,
-                body.width - 2.0 * SPACE_3,
-                22.0,
-            );
-            self.label(plate, text, TEXT_11, palette.text_secondary, Align::Start);
-        }
-        self.pop_clip();
-        actions
-    }
-
-    fn launcher_head(
-        &mut self,
-        body: Rect,
-        track: usize,
-        info: &LaunchTrack,
-        scroll: (f32, f32),
-        actions: &mut Vec<LauncherAction>,
-    ) {
-        let rect = Rect::new(
-            body.x + SCENE_WIDTH + GAP + track as f32 * (CELL_WIDTH + GAP) - scroll.0,
-            body.y,
-            CELL_WIDTH,
-            HEAD_HEIGHT,
-        );
-        if rect.right() < body.x || rect.x > body.right() {
-            return;
-        }
-        let palette = self.theme().palette;
-        self.scene().push(Command::Rect {
-            rect,
-            radius: RADIUS_CONTROL,
-            color: palette.surface_panel,
-        });
-        self.scene().push(Command::Rect {
-            rect: Rect::new(rect.x, rect.y, rect.width, 4.0),
-            radius: 2.0,
-            color: info.color,
-        });
-        let (name, _) = split_top(inset(rect, SPACE_2, SPACE_1), 24.0);
-        self.label(
-            name,
-            &info.name,
-            TEXT_13.medium(),
-            palette.text_primary,
-            Align::Start,
-        );
-        let (stop, arranger) = launcher_head_buttons(body, track, scroll);
-        if self
-            .action_button(
-                STOP_ROOT.keyed(info.id),
-                stop,
-                "Stop",
-                ButtonKind::Plain,
-                info.on_clip,
-            )
-            .clicked
-        {
-            actions.push(LauncherAction::Stop(info.id));
-        }
-        if self
-            .action_button(
-                ARRANGER_ROOT.keyed(info.id),
-                arranger,
-                "\u{21B5} Arranger",
-                if info.on_clip {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Plain
-                },
-                info.on_clip,
-            )
-            .clicked
-        {
-            actions.push(LauncherAction::Arranger(info.id));
-        }
-    }
-
-    fn launcher_cell(
-        &mut self,
-        rect: Rect,
-        (scene, track): (u32, &LaunchTrack),
-        cell: Option<&LaunchCell>,
-        actions: &mut Vec<LauncherAction>,
-    ) {
-        let palette = self.theme().palette;
-        let color = track.color;
-        let id = launcher_cell_widget_id(track.id, scene);
-        let hit = self.interact(id, rect);
-        let menu = self.interact_button(id, rect, Button::Secondary);
-        if menu.pressed {
-            let at = self.pointer().unwrap_or_default();
-            actions.push(LauncherAction::Menu {
-                track: track.id,
-                scene,
-                at,
-            });
-        }
-        let Some(cell) = cell else {
-            let face = if hit.hovered {
-                palette.surface_hover
-            } else {
-                palette.shell_inset
-            };
-            self.scene().push(Command::Rect {
-                rect,
-                radius: RADIUS_CONTROL,
-                color: face,
-            });
-            dashed_rect(self.scene(), rect, 4.0, 3.0, 1.0, palette.border_strong);
-            return;
-        };
-        let body = palette.surface_raised.mix(color, 0.35);
-        let (face, edge) = match cell.state {
-            CellState::Playing => (
-                body.mix(palette.accent_selection, 0.45),
-                palette.accent_selection,
-            ),
-            CellState::Queued => (
-                body.mix(palette.accent_playhead, 0.35),
-                palette.accent_playhead,
-            ),
-            CellState::Idle => (body, color.mix(palette.text_primary, 0.4)),
-        };
-        let face = if hit.hovered {
-            face.mix(palette.surface_hover, 0.3)
-        } else {
-            face
-        };
-        self.scene().push(Command::Rect {
-            rect,
-            radius: RADIUS_PANEL,
-            color: face,
-        });
-        self.scene().push(Command::Outline {
-            rect,
-            radius: RADIUS_PANEL,
-            width: if cell.state == CellState::Idle {
-                1.0
-            } else {
-                2.0
-            },
-            color: edge,
-        });
-        let glyph = Rect::new(rect.x + SPACE_2, rect.center().y - 7.0, 14.0, 14.0);
-        let ink = if cell.state == CellState::Idle {
-            palette.text_secondary
-        } else {
-            palette.text_primary
-        };
-        self.scene().push(Command::Polygon {
-            points: vec![
-                Point::new(glyph.x + 2.0, glyph.y),
-                Point::new(glyph.x + 2.0, glyph.bottom()),
-                Point::new(glyph.right(), glyph.center().y),
-            ],
-            color: ink,
-        });
-        let text = Rect::new(
-            rect.x + 28.0,
-            rect.y,
-            rect.width - 34.0,
-            rect.height / 2.0 + 8.0,
-        );
-        self.label(
-            text,
-            &cell.name,
-            TEXT_12.medium(),
-            palette.text_primary,
-            Align::Start,
-        );
-        let kind = Rect::new(
-            rect.x + 28.0,
-            rect.center().y + 4.0,
-            rect.width - 34.0,
-            14.0,
-        );
-        let note = match cell.state {
-            CellState::Playing => "playing",
-            CellState::Queued => "queued",
-            CellState::Idle if cell.notes => "notes",
-            CellState::Idle => "audio",
-        };
-        self.label(kind, note, TEXT_10, palette.text_muted, Align::Start);
-        if hit.clicked {
-            actions.push(LauncherAction::Launch {
-                track: track.id,
-                scene,
-            });
-        }
-    }
-
     /// Renders the Bitwig-style docked `Scene = Column` Clip Launcher inside the Arrangement layout:
     /// `[headers | scene columns (62px col) + stop col | splitter | timeline]`.
     ///
@@ -1140,7 +759,7 @@ impl Ui {
         // vertical wheel propagates directly to shared Arrangement vertical scroll!
         let _grid_hit = self.interact(DOCKED_GRID, rows_area);
         let (mut wheel_dx, mut wheel_dy, mut wheel_shift) = (0.0_f32, 0.0_f32, false);
-        if !self.is_dragging() {
+        if self.wheel_gate_open() && !self.is_dragging() {
             for ev in self.events() {
                 if let Event::Wheel {
                     at,
@@ -1557,7 +1176,7 @@ impl Ui {
         track_id: u64,
         scene: u32,
         track_info: Option<&DockedTrackInfo>,
-        cell: Option<&LaunchCellV2>,
+        cell: Option<&DockedLaunchCell>,
         highlighted_pool: Option<u64>,
         focused: bool,
         output: &mut DockedLauncherOutput,
@@ -1960,7 +1579,7 @@ mod tests {
                 vec![
                     (
                         11,
-                        Some(LaunchCellV2 {
+                        Some(DockedLaunchCell {
                             clip_id: 501,
                             name: "Kick A".into(),
                             color: TRACK_GUITAR,
@@ -1978,7 +1597,7 @@ mod tests {
                     ),
                     (
                         12,
-                        Some(LaunchCellV2 {
+                        Some(DockedLaunchCell {
                             clip_id: 502,
                             name: "Snare A".into(),
                             color: TRACK_VOCAL,
@@ -2035,9 +1654,9 @@ mod tests {
 
     #[test]
     fn keyed_widget_ids_stay_invariant_under_track_reordering() {
-        let id_before = launcher_cell_widget_id(42, 3);
-        let id_after = launcher_cell_widget_id(42, 3);
-        let other = launcher_cell_widget_id(43, 3);
+        let id_before = docked_cell_widget_id(42, 3);
+        let id_after = docked_cell_widget_id(42, 3);
+        let other = docked_cell_widget_id(43, 3);
         assert_eq!(id_before, id_after);
         assert_ne!(id_before, other);
 
@@ -2061,7 +1680,7 @@ mod tests {
             "Verse",
             vec![(
                 1,
-                Some(LaunchCellV2 {
+                Some(DockedLaunchCell {
                     clip_id: 9,
                     name: "Loop".into(),
                     color: Color::rgb(0x44, 0x8B, 0xCB),
@@ -2156,86 +1775,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_launcher_page_remains_functional_with_keyed_ids_and_menu() {
-        let tracks = vec![
-            LaunchTrack {
-                id: 7,
-                name: "Drums".into(),
-                color: TRACK_DRUMS,
-                on_clip: true,
-            },
-            LaunchTrack {
-                id: 9,
-                name: "Bass".into(),
-                color: TRACK_GREEN,
-                on_clip: false,
-            },
-        ];
-        let rows = vec![SceneRow {
-            scene: 0,
-            cells: vec![(
-                7,
-                LaunchCell {
-                    name: "Beat".into(),
-                    notes: true,
-                    state: CellState::Playing,
-                },
-            )],
-        }];
-        let view = LauncherView {
-            tracks: &tracks,
-            rows: &rows,
-            hint: Some("Ready"),
-        };
-        let mut ui = Ui::new(TextSystem::bundled());
-        let mut state = LauncherState::default();
-        let area = Rect::new(0.0, 0.0, 800.0, 480.0);
-
-        ui.begin_frame(800, 480, 0.0, &[]);
-        let _ = ui.launcher_page(area, &view, &mut state);
-        ui.end_frame();
-
-        let cell = launcher_cell_rect(launcher_body(area), 0, 0, (0.0, 0.0));
-        ui.begin_frame(
-            800,
-            480,
-            0.5,
-            &[
-                Event::PointerPressed {
-                    at: cell.center(),
-                    modifiers: Modifiers::default(),
-                },
-                Event::PointerReleased { at: cell.center() },
-            ],
-        );
-        let actions = ui.launcher_page(area, &view, &mut state);
-        ui.end_frame();
-        assert!(actions.contains(&LauncherAction::Launch { track: 7, scene: 0 }));
-
-        let empty_cell = launcher_cell_rect(launcher_body(area), 1, 0, (0.0, 0.0));
-        ui.begin_frame(
-            800,
-            480,
-            1.0,
-            &[Event::ButtonPressed {
-                button: Button::Secondary,
-                at: empty_cell.center(),
-                modifiers: Modifiers::default(),
-            }],
-        );
-        let menu_actions = ui.launcher_page(area, &view, &mut state);
-        ui.end_frame();
-        assert!(menu_actions.iter().any(|a| matches!(
-            a,
-            LauncherAction::Menu {
-                track: 9,
-                scene: 0,
-                ..
-            }
-        )));
-    }
-
-    #[test]
     fn docked_launcher_double_click_scene_and_cell_do_not_misfire_single_click() {
         let bands = TrackBands::new(vec![TrackBand::standard(1).with_kind(TrackKindView::Audio)]);
         let tracks = [DockedTrackInfo::new(1, "Drums", TRACK_DRUMS, "Cobalt")];
@@ -2244,7 +1783,7 @@ mod tests {
             "Verse",
             vec![(
                 1,
-                Some(LaunchCellV2 {
+                Some(DockedLaunchCell {
                     clip_id: 9,
                     name: "Beat".into(),
                     color: TRACK_DRUMS,

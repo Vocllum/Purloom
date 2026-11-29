@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use purloom_gfx::{Color, Rect};
+use purloom_gfx::Color;
 
 use super::super::grip::Held;
 use super::super::ControlPhase;
@@ -71,27 +71,11 @@ impl MixStrip {
             inserts,
             sends: Vec::new(),
             latency: None,
+            frozen: false,
             meter: self.level_db.map(MeterTelemetry::peak),
             io_in: None,
             io_out: None,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MixerView<'a> {
-    pub strips: &'a [MixStrip],
-    pub master: Option<[f32; 2]>,
-}
-
-impl MixerView<'_> {
-    /// Projects all legacy strips into commercial `ChannelStripView` rows with deterministic keys.
-    pub fn to_console_strips(&self) -> Vec<ChannelStripView> {
-        self.strips
-            .iter()
-            .enumerate()
-            .map(|(index, strip)| strip.to_channel_strip(MixerTrackKey(index as u64 + 1)))
-            .collect()
     }
 }
 
@@ -118,32 +102,6 @@ pub enum MixerAction {
     },
     Arm(usize),
     Devices(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum LegacyControl {
-    Gain(usize),
-    Pan(usize),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MixerState {
-    pub(super) held: Option<Held<LegacyControl>>,
-    pub scroll: Scroll,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StripGeometry {
-    pub name: Rect,
-    pub mute: Rect,
-    pub solo: Rect,
-    pub arm: Rect,
-    pub note: Rect,
-    pub pan: Rect,
-    pub pan_text: Rect,
-    pub devices: Rect,
-    pub fader: Rect,
-    pub meter: Rect,
 }
 
 /// Stable track/bus identifier for mixer actions and widget IDs (maps `TrackId.0`).
@@ -748,6 +706,7 @@ pub struct ChannelStripView {
     pub inserts: Vec<InsertSlotView>,
     pub sends: Vec<SendSlotView>,
     pub latency: Option<PdcLatency>,
+    pub frozen: bool,
     pub meter: Option<MeterTelemetry>,
     pub io_in: Option<String>,
     pub io_out: Option<String>,
@@ -781,6 +740,7 @@ impl ChannelStripView {
             inserts: Vec::new(),
             sends: Vec::new(),
             latency: None,
+            frozen: false,
             meter: None,
             io_in: None,
             io_out: None,
@@ -836,6 +796,11 @@ impl ChannelStripView {
 
     pub fn with_cue_listen(mut self, cue_listen: bool) -> Self {
         self.cue_listen = cue_listen;
+        self
+    }
+
+    pub fn frozen(mut self, frozen: bool) -> Self {
+        self.frozen = frozen;
         self
     }
 

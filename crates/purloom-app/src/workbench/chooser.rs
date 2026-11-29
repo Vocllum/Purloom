@@ -6,6 +6,7 @@ use purloom_ui::Modifiers;
 
 use super::names::display_text;
 use crate::lifecycle::{Generation, PROJECT_FILE};
+use crate::studio::PRESET_EXTENSION;
 
 const MAX_ENTRIES: usize = 5_000;
 const MAX_PROJECT_PROBES: usize = 512;
@@ -20,6 +21,8 @@ pub(super) enum Purpose {
     ExportTarget,
     SaveSuite,
     OpenSuite,
+    SavePreset,
+    LoadPreset,
 }
 
 impl Purpose {
@@ -40,6 +43,8 @@ pub(super) enum Chosen {
     Target(PathBuf),
     SuiteTarget(PathBuf),
     SuiteFile(PathBuf),
+    PresetTarget(PathBuf),
+    PresetFile(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +76,11 @@ fn is_wav(path: &Path) -> bool {
 fn is_suite(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case(SUITE_EXTENSION))
+}
+
+fn is_preset(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(PRESET_EXTENSION))
 }
 
 fn size_text(bytes: u64) -> String {
@@ -147,6 +157,7 @@ impl Chooser {
     fn fill(&mut self, items: fs::ReadDir) {
         let wants_files = self.purpose.imports_audio() || self.purpose == Purpose::ExportTarget;
         let wants_suites = matches!(self.purpose, Purpose::SaveSuite | Purpose::OpenSuite);
+        let wants_presets = matches!(self.purpose, Purpose::SavePreset | Purpose::LoadPreset);
         let mut rows: Vec<(bool, String, PathBuf, ChooserEntry)> = Vec::new();
         let mut probes = 0;
         for item in items.take(MAX_ENTRIES).flatten() {
@@ -174,7 +185,7 @@ impl Chooser {
                     false,
                     entry(&name, EntryKind::Audio, &size_text(meta.len())),
                 )
-            } else if wants_suites && is_suite(&path) {
+            } else if (wants_suites && is_suite(&path)) || (wants_presets && is_preset(&path)) {
                 (
                     false,
                     entry(&name, EntryKind::Suite, &size_text(meta.len())),
@@ -213,8 +224,11 @@ impl Chooser {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned());
             self.go_to(parent.to_path_buf());
-            let names = matches!(self.purpose, Purpose::ExportTarget | Purpose::SaveSuite);
-            if self.purpose == Purpose::OpenSuite {
+            let names = matches!(
+                self.purpose,
+                Purpose::ExportTarget | Purpose::SaveSuite | Purpose::SavePreset
+            );
+            if matches!(self.purpose, Purpose::OpenSuite | Purpose::LoadPreset) {
                 let typed = path.file_name();
                 let found = self
                     .paths
@@ -241,7 +255,10 @@ impl Chooser {
         }
         let multi = self.purpose.imports_audio();
         let is_file = matches!(self.shown[index].kind, EntryKind::Audio | EntryKind::Suite);
-        let names = matches!(self.purpose, Purpose::ExportTarget | Purpose::SaveSuite);
+        let names = matches!(
+            self.purpose,
+            Purpose::ExportTarget | Purpose::SaveSuite | Purpose::SavePreset
+        );
         if names && is_file {
             self.selected = vec![index];
             self.ui.name.edit.set_text(&self.shown[index].name);
@@ -367,6 +384,33 @@ impl Chooser {
         }
     }
 
+    fn preset_target(&self) -> Result<PathBuf, String> {
+        let name = self.ui.name.edit.text().trim().to_owned();
+        if name.is_empty() {
+            return Err("Type a file name.".to_owned());
+        }
+        if name.contains(['/', '\\']) {
+            return Err("A file name cannot contain slashes".to_owned());
+        }
+        let name = if is_preset(Path::new(&name)) {
+            name
+        } else {
+            format!("{name}.{PRESET_EXTENSION}")
+        };
+        Ok(self.dir.join(name))
+    }
+
+    fn open_preset(&self) -> Result<PathBuf, String> {
+        let chosen = self
+            .selected
+            .first()
+            .filter(|&&index| self.shown.get(index).map(|e| e.kind) == Some(EntryKind::Suite));
+        match chosen {
+            Some(&index) => Ok(self.paths[index].clone()),
+            None => Err(format!("Pick a .{PRESET_EXTENSION} file.")),
+        }
+    }
+
     fn export_target(&self) -> Result<PathBuf, String> {
         let name = self.ui.name.edit.text().trim().to_owned();
         if name.is_empty() {
@@ -394,6 +438,8 @@ impl Chooser {
             Purpose::ExportTarget => self.export_target().map(Chosen::Target),
             Purpose::SaveSuite => self.suite_target().map(Chosen::SuiteTarget),
             Purpose::OpenSuite => self.open_suite().map(Chosen::SuiteFile),
+            Purpose::SavePreset => self.preset_target().map(Chosen::PresetTarget),
+            Purpose::LoadPreset => self.open_preset().map(Chosen::PresetFile),
         }
     }
 
@@ -403,7 +449,7 @@ impl Chooser {
             ChooserAction::Open(index) => {
                 self.open(index);
                 let suite = self.shown.get(index).map(|entry| entry.kind) == Some(EntryKind::Suite);
-                if self.purpose == Purpose::OpenSuite && suite {
+                if matches!(self.purpose, Purpose::OpenSuite | Purpose::LoadPreset) && suite {
                     self.selected = vec![index];
                     if let Ok(chosen) = self.verdict() {
                         return Outcome::Done(chosen);
@@ -470,10 +516,20 @@ impl Chooser {
                 "Pick a .purloom-suite file; a double click inserts it.",
                 "Insert suite",
             ),
+            Purpose::SavePreset => (
+                "Save device preset",
+                "Saves the selected device's parameters to a .purloom-preset file.",
+                "Save preset",
+            ),
+            Purpose::LoadPreset => (
+                "Load device preset",
+                "Pick a .purloom-preset file to apply to the selected device.",
+                "Load preset",
+            ),
         };
         let name_label = match self.purpose {
             Purpose::NewProject => Some("Project name"),
-            Purpose::ExportTarget | Purpose::SaveSuite => Some("File name"),
+            Purpose::ExportTarget | Purpose::SaveSuite | Purpose::SavePreset => Some("File name"),
             _ => None,
         };
         let can_go_up = self.dir.parent().is_some_and(|p| !p.as_os_str().is_empty());
@@ -506,10 +562,10 @@ impl Chooser {
             }
             Purpose::OpenProject => !self.selected.is_empty(),
             Purpose::ImportAudio | Purpose::ProjectMedia(_) => false,
-            Purpose::ExportTarget | Purpose::SaveSuite => {
+            Purpose::ExportTarget | Purpose::SaveSuite | Purpose::SavePreset => {
                 !self.ui.name.edit.text().trim().is_empty()
             }
-            Purpose::OpenSuite => !self.selected.is_empty(),
+            Purpose::OpenSuite | Purpose::LoadPreset => !self.selected.is_empty(),
         }
     }
 }

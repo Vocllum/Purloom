@@ -1253,12 +1253,16 @@ pub(super) fn draw_channel_strip(
         Align::Start,
     );
 
-    let badge_label = if strip.kind.is_group() && strip.folded && strip.child_count > 0 {
+    let badge_label = if strip.frozen {
+        "FROZEN".to_owned()
+    } else if strip.kind.is_group() && strip.folded && strip.child_count > 0 {
         format!("G+{}", strip.child_count)
     } else {
         strip.kind.badge().to_owned()
     };
-    let (badge_fill, badge_ink) = if strip.kind.is_group() {
+    let (badge_fill, badge_ink) = if strip.frozen {
+        (p.accent_info.with_alpha(0.24), p.accent_info)
+    } else if strip.kind.is_group() {
         let fill = strip.color.with_alpha(0.24);
         (fill, p.text_primary)
     } else if strip.kind.is_return_like() {

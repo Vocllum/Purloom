@@ -202,6 +202,7 @@ pub struct Studio {
     plugin_states: BTreeMap<u64, PluginOpaqueState>,
     frozen_tracks: BTreeMap<TrackId, FrozenTrackRecord>,
     comp_audition: CompAuditionState,
+    take_lane_loop_recording: bool,
 }
 
 fn refused() -> Applied {
@@ -253,6 +254,7 @@ impl Studio {
             plugin_states: BTreeMap::new(),
             frozen_tracks: BTreeMap::new(),
             comp_audition: CompAuditionState::default(),
+            take_lane_loop_recording: false,
         };
         studio.bind_audio();
         studio

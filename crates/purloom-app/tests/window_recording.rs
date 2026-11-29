@@ -610,7 +610,7 @@ fn closing_the_window_without_a_take_is_not_held_back() {
 }
 
 const NO_DEVICE: &str = "No audio input device was found. Connect one and press Refresh.";
-const NARROW: (u32, u32) = (740, 500);
+const NARROW: (u32, u32) = (700, 500);
 const BROWSER_OPEN_SMALL: (u32, u32) = (1_000, 600);
 
 fn click_in(rig: &mut Rig, size: (u32, u32), at: Point) {
@@ -693,10 +693,10 @@ fn a_window_too_narrow_for_the_inspector_is_told_to_widen_and_widening_brings_it
 #[test]
 fn the_threshold_between_hidden_and_shown_decides_which_text_is_given() {
     for (size, browser, shown) in [
-        ((751, 500), false, false),
-        ((752, 500), false, true),
-        ((1_023, 600), true, false),
-        ((1_024, 600), true, true),
+        ((719, 500), false, false),
+        ((720, 500), false, true),
+        ((1_279, 600), true, false),
+        ((1_280, 600), true, true),
     ] {
         let mut rig = refused_without_a_device(size, browser, true);
         assert_eq!(inspector_width(&mut rig) > 0.0, shown, "{size:?}");

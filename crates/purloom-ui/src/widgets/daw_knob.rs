@@ -25,7 +25,7 @@ pub enum AutoState {
     Overridden,
 }
 
-/// Modulation route ring rendered around a `knob2` dial.
+/// Modulation route ring rendered around a `knob` dial.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModRoute {
     pub id: u64,
@@ -56,7 +56,7 @@ pub struct KnobSpec<'a> {
     pub hint: Option<&'a str>,
 }
 
-/// Rich response from `Ui::knob2`, separating base parameter edits from modulation-depth edits.
+/// Rich response from `Ui::knob`, separating base parameter edits from modulation-depth edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct KnobResponse {
     pub base: Response,
@@ -164,7 +164,7 @@ impl Ui {
     /// Theme-aware commercial DAW rotary knob with 270 deg arc, bipolar/unipolar fill,
     /// fine Shift drag, double-click reset, automation override latch + re-arm chip,
     /// up to 3 modulation route rings, and optional live effective-value telemetry marker.
-    pub fn knob2(&mut self, id: WidgetId, rect: Rect, spec: &KnobSpec) -> KnobResponse {
+    pub fn knob(&mut self, id: WidgetId, rect: Rect, spec: &KnobSpec) -> KnobResponse {
         let rect = tidy(rect);
         self.focusable(id);
 

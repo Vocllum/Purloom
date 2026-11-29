@@ -5,7 +5,7 @@ mod window_rig;
 
 use std::fs;
 
-use purloom_app::{AppAction, Keymap};
+use purloom_app::{ActionId, ActionRegistry, AppAction};
 use purloom_core::{save_to_string, ClipId, Command, Meter, Tick};
 use purloom_ui::timeline::{fit_scale, Viewport};
 use purloom_ui::Key;
@@ -111,11 +111,10 @@ fn empty_project_fits_by_menu_and_an_opt_in_shortcut() {
     assert_eq!(viewport(&mut window), expected);
 
     let path = window.temp.join("shortcuts.json");
-    let defaults = Keymap::load(&path).unwrap();
-    for mac in [false, true] {
-        assert!(defaults.bindings(AppAction::ZoomFit, mac).next().is_none());
-    }
-    window.wb().set_keymap(defaults);
+    let defaults = ActionRegistry::load_shortcuts(&path).unwrap();
+    let zoom_fit = ActionId::from_app_action(AppAction::ZoomFit).unwrap();
+    assert!(defaults.effective_triggers(&zoom_fit).is_empty());
+    window.wb().apply_registry(defaults);
     window.plain(Key::Plus);
     window.plain(Key::J);
     assert_eq!(viewport(&mut window), zoomed);
@@ -125,7 +124,9 @@ fn empty_project_fits_by_menu_and_an_opt_in_shortcut() {
         r#"{"version":1,"bindings":[{"command":"zoom_fit","keys":["J"]}]}"#,
     )
     .unwrap();
-    window.wb().set_keymap(Keymap::load(path).unwrap());
+    window
+        .wb()
+        .apply_registry(ActionRegistry::load_shortcuts(path).unwrap());
     window.plain(Key::J);
     assert_eq!(viewport(&mut window), expected);
     assert!(!window.wb().studio().is_dirty());

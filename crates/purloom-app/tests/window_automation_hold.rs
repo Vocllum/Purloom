@@ -5,7 +5,7 @@ mod window_rig;
 
 use purloom_core::{open_project, Command, LaneId, LanePoint, Shape, Target, Tick, TrackId};
 use purloom_gfx::{Color, Command as Paint, Point, Rect, Scene};
-use purloom_ui::theme::{ACCENT_SELECTION, RAISED_BOTTOM, SURFACE_ACTIVE, SURFACE_PANEL};
+use purloom_ui::theme::{ACCENT_SELECTION, RAISED_BOTTOM, SURFACE_PANEL};
 use purloom_ui::{Event, Key, Modifiers};
 use window_rig::{note, path_in, primary, read_wav, Window, SIZE};
 
@@ -115,17 +115,22 @@ fn hold_look(scene: &Scene, hold: Rect) -> (Option<Color>, bool) {
         Paint::Rect { rect, color, .. }
             if rect.width <= hold.width + 1.0
                 && rect.height <= hold.height + 1.0
+                && rect.height > 2.0
                 && rect.contains(hold.center()) =>
         {
             Some(*color)
         }
+        Paint::Gradient { rect, bottom, .. }
+            if rect.width <= hold.width + 1.0
+                && rect.height <= hold.height + 1.0
+                && rect.contains(hold.center()) =>
+        {
+            Some(*bottom)
+        }
         _ => None,
     });
-    let bar = scene.commands().iter().any(|command| {
-        matches!(command, Paint::Rect { rect, color, .. }
-            if *color == ACCENT_SELECTION && hold.contains(rect.center()) && rect.width < 4.0)
-    });
-    (fill, bar)
+    let selected = fill == Some(ACCENT_SELECTION);
+    (fill, selected)
 }
 
 fn rested_look(window: &mut Window) -> (Option<Color>, bool) {
@@ -466,7 +471,7 @@ fn the_button_looks_pressed_while_the_selected_point_is_a_step_and_normal_while_
     assert_eq!(rested_look(&mut window), (Some(RAISED_BOTTOM), false));
 
     press_hold(&mut window);
-    assert_eq!(rested_look(&mut window), (Some(SURFACE_ACTIVE), true));
+    assert_eq!(rested_look(&mut window), (Some(ACCENT_SELECTION), true));
 
     press_hold(&mut window);
     assert_eq!(rested_look(&mut window), (Some(RAISED_BOTTOM), false));

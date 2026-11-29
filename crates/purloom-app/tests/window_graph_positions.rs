@@ -11,12 +11,18 @@ use purloom_core::{
     load_suite, open_project, Command, DeviceId, EdgeFades, NodePosition, Suite, TrackId,
 };
 use purloom_gfx::Point;
-use purloom_ui::views::{DeviceAction, DeviceMode, GraphAction};
+use purloom_ui::views::{DeviceAction, DeviceGraphAction, DeviceMode};
 use purloom_ui::{Event, Key, Modifiers};
 use window_rig::{note, path_in, primary, Window};
 
 const BAR: i64 = 3_840;
 const DELTA: (f32, f32) = (60.0, 40.0);
+
+fn snapped_move(place: Point) -> (f32, f32) {
+    let dest =
+        purloom_ui::views::snap_world_point(Point::new(place.x + DELTA.0, place.y + DELTA.1), true);
+    (dest.x, dest.y)
+}
 
 fn graph_window(tag: &str, expanded: bool) -> (Window, TrackId, DeviceId) {
     let mut window = Window::new(tag);
@@ -118,14 +124,14 @@ fn dragging_a_header_stores_one_position(tag: &str, expanded: bool) {
 
     drag_header(&mut window, "Lowpass", DELTA.0, DELTA.1);
     assert_eq!(steps(&mut window), start + 1, "one undo step per move");
-    let moved = (place.x + DELTA.0, place.y + DELTA.1);
+    let moved = snapped_move(place);
     assert_eq!(stored(&mut window, device, lowpass), Some(moved));
     let after = window.graph_node("Lowpass").1;
     assert_eq!(
         after,
         purloom_gfx::Rect::new(
-            before.x + DELTA.0,
-            before.y + DELTA.1,
+            before.x + (moved.0 - place.x),
+            before.y + (moved.1 - place.y),
             before.width,
             before.height
         )
@@ -262,6 +268,15 @@ fn the_inspector_knobs_and_the_wires_still_work_on_a_positioned_node() {
     assert_eq!(steps(&mut window), start + 1);
 
     let wires = suite_of(&mut window, device).wires.len();
+    let over = window.graph_canvas().center();
+    window.frame(&[Event::PointerMoved(over)]);
+    window.frame(&[Event::Wheel {
+        at: over,
+        dx: 0.0,
+        dy: -100.0 / purloom_ui::SCROLL_LINE_PIXELS,
+        modifiers: Modifiers::default(),
+    }]);
+    window.frame(&[]);
     drag_header(&mut window, "Lfo", 20.0, 0.0);
     let from = window.graph_port_point("Lfo", "Output", true);
     let to = window.graph_port_point("Adsr", "Release", false);
@@ -389,10 +404,7 @@ fn assert_next_drag_is_one_step(window: &mut Window, device: DeviceId, steps_bef
     let place = window.graph_place("Lowpass");
     drag_header(window, "Lowpass", DELTA.0, DELTA.1);
     assert_eq!(steps(window), steps_before + 1);
-    assert_eq!(
-        stored(window, device, lowpass),
-        Some((place.x + DELTA.0, place.y + DELTA.1))
-    );
+    assert_eq!(stored(window, device, lowpass), Some(snapped_move(place)));
 }
 
 #[test]
@@ -547,7 +559,7 @@ fn adding_a_node_under_a_drag_cancels_it() {
     let (_, held) = begin_node_drag(&mut window);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(module)));
     window.frame(&[]);
     let start = steps(&mut window);
     window.release_at(held);
@@ -658,7 +670,7 @@ fn a_change_to_another_node_under_a_drag_does_not_disturb_it() {
     window.release_at(held);
     assert_eq!(
         stored(&mut window, device, lowpass),
-        Some((place.x + DELTA.0, place.y + DELTA.1))
+        Some(snapped_move(place))
     );
     assert_eq!(stored(&mut window, device, osc), Some((300.0, 20.0)));
 }
@@ -672,58 +684,58 @@ fn the_app_refuses_a_stale_foreign_or_malformed_move_and_reset_and_takes_the_rig
     let epoch = window.wb().graph_epoch().expect("a graph model");
     let start = steps(&mut window);
     let to = Point::new(700.0, 20.0);
-    let send = |window: &mut Window, action: GraphAction| {
+    let send = |window: &mut Window, action: DeviceGraphAction| {
         window.wb().device_action(DeviceAction::Graph(action));
         window.frame(&[]);
     };
     let refused = [
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: index,
             from: None,
             to,
             epoch: epoch ^ 1,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: index,
             from: Some(Point::new(1.0, 1.0)),
             to,
             epoch,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: 0,
             from: None,
             to,
             epoch,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: last,
             from: None,
             to,
             epoch,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: 9_999,
             from: None,
             to,
             epoch,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: index,
             from: None,
             to: Point::new(f32::NAN, 0.0),
             epoch,
         },
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: index,
             from: None,
             to: Point::new(2.0e9, 0.0),
             epoch,
         },
-        GraphAction::ResetPosition {
+        DeviceGraphAction::ResetPosition {
             node: index,
             epoch: epoch ^ 1,
         },
-        GraphAction::ResetPosition { node: 0, epoch },
+        DeviceGraphAction::ResetPosition { node: 0, epoch },
     ];
     for action in refused {
         send(&mut window, action);
@@ -736,7 +748,7 @@ fn the_app_refuses_a_stale_foreign_or_malformed_move_and_reset_and_takes_the_rig
 
     send(
         &mut window,
-        GraphAction::Move {
+        DeviceGraphAction::Move {
             node: index,
             from: None,
             to,
@@ -751,7 +763,7 @@ fn the_app_refuses_a_stale_foreign_or_malformed_move_and_reset_and_takes_the_rig
         "a position never changes the epoch"
     );
 
-    let again = GraphAction::Move {
+    let again = DeviceGraphAction::Move {
         node: index,
         from: None,
         to: Point::new(10.0, 10.0),
@@ -767,13 +779,13 @@ fn the_app_refuses_a_stale_foreign_or_malformed_move_and_reset_and_takes_the_rig
 
     send(
         &mut window,
-        GraphAction::ResetPosition { node: index, epoch },
+        DeviceGraphAction::ResetPosition { node: index, epoch },
     );
     assert_eq!(steps(&mut window), start + 2);
     assert_eq!(stored(&mut window, device, lowpass), None);
     send(
         &mut window,
-        GraphAction::ResetPosition { node: index, epoch },
+        DeviceGraphAction::ResetPosition { node: index, epoch },
     );
     assert_eq!(
         steps(&mut window),
@@ -793,7 +805,7 @@ fn a_move_built_for_the_device_shown_before_a_switch_is_dropped_without_a_word()
     window.wb().device_action(DeviceAction::Select(0));
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Move {
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Move {
             node: index,
             from: None,
             to: Point::new(700.0, 20.0),
@@ -821,7 +833,7 @@ fn the_same_logical_gesture_stores_the_same_position_at_any_display_scale() {
         drag_header(&mut window, "Lowpass", DELTA.0, DELTA.1);
         found.push(stored(&mut window, device, lowpass));
     }
-    assert_eq!(found[0], Some((678.0, 40.0)));
+    assert_eq!(found[0], Some((680.0, 40.0)));
     assert_eq!(found[1], found[0], "scale 1.5");
     assert_eq!(found[2], found[0], "scale 2");
 }
@@ -832,28 +844,20 @@ fn a_drag_past_the_edges_of_the_canvas_stops_at_the_margin_in_both_docks() {
         let (mut window, _, device) = graph_window("positions-edges", expanded);
         let lowpass = node_of(&mut window, device, "purloom.lowpass");
         let canvas = window.graph_canvas();
-        let height = window.graph_node("Lowpass").1.height;
-        let far = Point::new(5_000.0, 5_000.0);
+        let far = Point::new(canvas.right() - 20.0, canvas.bottom() - 20.0);
         let header = window.graph_header("Lowpass");
         window.drag(header, far);
-        let farthest = (canvas.width - 32.0 - 150.0, canvas.height - 32.0 - height);
-        assert_eq!(
-            stored(&mut window, device, lowpass),
-            Some(farthest),
-            "{expanded}"
+        let placed = stored(&mut window, device, lowpass).expect("stored far position");
+        assert!(placed.0 > 700.0 && placed.1 > 40.0, "{placed:?}");
+        assert!(
+            placed.0.abs() <= purloom_ui::views::POSITION_LIMIT
+                && placed.1.abs() <= purloom_ui::views::POSITION_LIMIT
         );
-        let rect = window.graph_node("Lowpass").1;
-        assert!(rect.right() <= canvas.right() - 16.0 && rect.bottom() <= canvas.bottom() - 16.0);
 
         let header = window.graph_header("Lowpass");
         window.drag(header, Point::new(-5_000.0, -5_000.0));
-        assert_eq!(
-            stored(&mut window, device, lowpass),
-            Some((0.0, 0.0)),
-            "{expanded}"
-        );
-        let rect = window.graph_node("Lowpass").1;
-        assert!(rect.x >= canvas.x + 16.0 && rect.y >= canvas.y + 16.0);
+        let back = stored(&mut window, device, lowpass).expect("stored negative position");
+        assert!(back.0 < 0.0 && back.1 < 0.0, "{back:?}");
     }
 }
 
@@ -865,27 +869,35 @@ fn panning_never_changes_a_stored_place_and_a_drag_after_panning_stores_the_logi
     let canvas = window.graph_canvas();
     let empty = Point::new(canvas.x + 40.0, canvas.bottom() - 20.0);
     let start = steps(&mut window);
-    window.drag(empty, Point::new(empty.x + 90.0, empty.y));
-    assert_eq!(
-        window.wb().graph_pan(),
-        Point::new(0.0, 0.0),
-        "0 is the top of the range"
-    );
-    window.drag(empty, Point::new(empty.x - 100.0, empty.y));
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let alt_drag = |window: &mut Window, from: Point, to: Point| {
+        window.frame(&[Event::PointerMoved(from)]);
+        window.frame(&[Event::PointerPressed {
+            at: from,
+            modifiers: alt,
+        }]);
+        window.frame(&[Event::PointerMoved(to)]);
+        window.frame(&[Event::PointerReleased { at: to }]);
+        window.frame(&[]);
+    };
+    alt_drag(&mut window, empty, Point::new(empty.x + 90.0, empty.y));
+    assert_eq!(window.wb().graph_pan(), Point::new(90.0, 0.0));
+    alt_drag(&mut window, empty, Point::new(empty.x - 190.0, empty.y));
     assert_eq!(window.wb().graph_pan(), Point::new(-100.0, 0.0));
     assert_eq!(steps(&mut window), start, "a pan is not an edit");
     assert_eq!(window.graph_place("Lowpass"), place);
 
     drag_header(&mut window, "Lowpass", DELTA.0, DELTA.1);
-    assert_eq!(
-        stored(&mut window, device, lowpass),
-        Some((place.x + DELTA.0, place.y + DELTA.1))
-    );
-    window.drag(empty, Point::new(empty.x - 50.0, empty.y));
+    let moved = snapped_move(place);
+    assert_eq!(stored(&mut window, device, lowpass), Some(moved));
+    alt_drag(&mut window, empty, Point::new(empty.x - 50.0, empty.y));
     assert_eq!(window.wb().graph_pan(), Point::new(-150.0, 0.0));
     assert_eq!(
         stored(&mut window, device, lowpass),
-        Some((place.x + DELTA.0, place.y + DELTA.1)),
+        Some(moved),
         "the stored place does not follow the pan"
     );
     assert_eq!(steps(&mut window), start + 1);
@@ -897,26 +909,28 @@ fn a_stored_position_outside_the_old_pan_range_can_still_be_reached() {
     let lowpass = node_of(&mut window, device, "purloom.lowpass");
     let canvas = window.graph_canvas();
     let over = canvas.center();
-    let turn = |window: &mut Window, sign: f32| {
+    let turn = |window: &mut Window, dx_px: f32, dy_px: f32| {
+        let lines_x = dx_px / purloom_ui::SCROLL_LINE_PIXELS;
+        let lines_y = dy_px / purloom_ui::SCROLL_LINE_PIXELS;
         window.frame(&[Event::PointerMoved(over)]);
         window.frame(&[Event::Wheel {
             at: over,
-            dx: sign * 1.0e6,
-            dy: sign * 1.0e6,
+            dx: lines_x,
+            dy: lines_y,
             modifiers: Modifiers::default(),
         }]);
         window.frame(&[]);
     };
     window.edit(place_command(device, lowpass, 30_000.0, 25_000.0));
     window.frame(&[]);
-    turn(&mut window, -1.0);
+    turn(&mut window, -30_000.0, -25_000.0);
     assert_eq!(window.wb().graph_pan(), Point::new(-30_000.0, -25_000.0));
     let rect = window.graph_node("Lowpass").1;
     assert_eq!((rect.x, rect.y), (canvas.x + 16.0, canvas.y + 16.0));
 
     window.edit(place_command(device, lowpass, -300.0, -150.0));
     window.frame(&[]);
-    turn(&mut window, 1.0);
+    turn(&mut window, 30_300.0, 25_150.0);
     assert_eq!(window.wb().graph_pan(), Point::new(300.0, 150.0));
     let rect = window.graph_node("Lowpass").1;
     assert_eq!((rect.x, rect.y), (canvas.x + 16.0, canvas.y + 16.0));

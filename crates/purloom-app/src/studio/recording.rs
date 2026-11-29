@@ -218,6 +218,14 @@ impl Recorder {
 }
 
 impl Studio {
+    pub fn take_lane_loop_recording(&self) -> bool {
+        self.take_lane_loop_recording
+    }
+
+    pub fn set_take_lane_loop_recording(&mut self, enabled: bool) {
+        self.take_lane_loop_recording = enabled;
+    }
+
     pub fn recording_inputs(&mut self) -> DeviceListing {
         if self.recorder.factory.is_none() {
             return DeviceListing::NotBuilt;
@@ -266,7 +274,7 @@ impl Studio {
         {
             return Err(RecordingError::TargetChanged);
         }
-        if self.recording_loop_enabled() {
+        if self.recording_loop_enabled() && !self.take_lane_loop_recording {
             return Err(RecordingError::LoopEnabled);
         }
         let folder = self
@@ -481,7 +489,7 @@ impl Studio {
     }
 
     pub(super) fn check_recording_loop(&mut self) {
-        if self.recording_loop_enabled() {
+        if self.recording_loop_enabled() && !self.take_lane_loop_recording {
             self.interrupt_recording_clock();
         }
     }
@@ -497,6 +505,56 @@ impl Studio {
             .map_err(RecordingError::media)?;
         let wav = published.wav();
         let asset = AssetId(self.project.next_id());
+        if self.take_lane_loop_recording && self.recording_loop_enabled() {
+            if let Some(loop_range) = self.project.loop_range() {
+                let applied = self.commit(wav.add_asset());
+                if !applied.changed {
+                    return Err(RecordingError::Edit(applied.message.unwrap_or_else(|| {
+                        "the project rejected the loop take asset".to_owned()
+                    })));
+                }
+                let asset_frames = wav.frames;
+                let rate_map = self
+                    .project
+                    .tempo_map()
+                    .at_rate(status.sample_rate)
+                    .map_err(|e| RecordingError::Edit(e.to_string()))?;
+                let loop_start_frame = rate_map.frame_at(loop_range.start);
+                let mut total_ticks = (rate_map
+                    .tick_at(loop_start_frame.saturating_add(asset_frames))
+                    .0
+                    - loop_range.start.0)
+                    .max(1);
+                while total_ticks > 1
+                    && (rate_map.frame_at(Tick(loop_range.start.0 + total_ticks))
+                        - loop_start_frame)
+                        > asset_frames
+                {
+                    total_ticks -= 1;
+                }
+                let report = self
+                    .split_recording_into_take_lanes(
+                        status.track,
+                        asset,
+                        loop_range.start,
+                        loop_range.end,
+                        total_ticks,
+                    )
+                    .map_err(|e| RecordingError::Edit(e.to_string()))?;
+                self.adopt(vec![published.keep()]);
+                let clip = report
+                    .passes
+                    .last()
+                    .map_or(ClipId(asset.0), |pass| pass.clip_id);
+                return Ok(RecordedClip {
+                    clip,
+                    asset,
+                    start: loop_range.start,
+                    sample_rate: status.sample_rate,
+                    frames: status.frames,
+                });
+            }
+        }
         let clip = ClipId(asset.0.saturating_add(1));
         let insert = Command::AddClip {
             track: status.track,

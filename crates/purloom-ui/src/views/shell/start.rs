@@ -38,7 +38,7 @@ fn centered(area: Rect, width: f32, height: f32) -> Rect {
 }
 
 impl Ui {
-    pub(super) fn start_page(&mut self, rect: Rect, view: &StartView) -> Option<StartAction> {
+    pub fn start_page(&mut self, rect: Rect, view: &StartView) -> Option<StartAction> {
         let rect = tidy(rect);
         let p = self.theme().palette;
         self.scene().push(Command::Rect {

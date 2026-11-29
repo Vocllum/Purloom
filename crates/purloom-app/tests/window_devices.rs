@@ -353,14 +353,16 @@ fn a_press_on_the_shared_knob_right_after_a_device_switch_is_a_fresh_one_step_dr
     window.frame(&[]);
     assert_cancelled(&mut window, &under, before, steps);
 
+    let next_knob = window.knob_center(0);
     window.frame_whole(&[
         purloom_ui::Event::PointerReleased { at: knob },
+        purloom_ui::Event::PointerMoved(next_knob),
         purloom_ui::Event::PointerPressed {
-            at: knob,
+            at: next_knob,
             modifiers: purloom_ui::Modifiers::default(),
         },
     ]);
-    let down = Point::new(knob.x, knob.y + 50.0);
+    let down = Point::new(next_knob.x, next_knob.y + 50.0);
     window.move_to(down);
     window.frame(&[]);
     assert!(window.wb().device_gesture_active());

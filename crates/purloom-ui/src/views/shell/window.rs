@@ -6,7 +6,7 @@ use super::dock_tree::{
 };
 use super::page_stack::{BreadcrumbAction, CrumbView, PageCrumb, PageStack};
 use super::peek::{PeekCardAction, PeekCardState, PeekId, PeekStack};
-use super::status::{StatusAction, StatusView, Tone};
+use super::status::{StatusAction, Tone};
 use super::strip::{PinAction, StripState, StripView};
 use super::toolbar_fit::{footer_fit_ids, footer_toolbar_fit, ViewportBreakpoint};
 use super::transport::{TransportAction, TransportState, TransportView};
@@ -18,12 +18,12 @@ use crate::theme::{
 };
 use crate::{Align, Axis, CursorIcon, Icon, Ui, WidgetId};
 
-const SHELL_V2: WidgetId = WidgetId::new("shell.v2");
-const BREADCRUMBS_ID: WidgetId = SHELL_V2.child(1);
-const FOOTER_ID: WidgetId = SHELL_V2.child(2);
-const PANES_ID: WidgetId = SHELL_V2.child(3);
-const SPLITTERS_ID: WidgetId = SHELL_V2.child(4);
-const PEEKS_ID: WidgetId = SHELL_V2.child(5);
+const SHELL: WidgetId = WidgetId::new("shell");
+const BREADCRUMBS_ID: WidgetId = SHELL.child(1);
+const FOOTER_ID: WidgetId = SHELL.child(2);
+const PANES_ID: WidgetId = SHELL.child(3);
+const SPLITTERS_ID: WidgetId = SHELL.child(4);
+const PEEKS_ID: WidgetId = SHELL.child(5);
 
 const PANE_HEADER_HEIGHT: f32 = 28.0;
 const TAB_MIN_WIDTH: f32 = 72.0;
@@ -56,6 +56,8 @@ pub struct PaneHeader<'a> {
     pub swatch: Option<(Color, &'a str)>,
     pub badge: Option<&'a str>,
     pub closable: bool,
+    /// Optional expand/dock toggle state (`Some(false)` = show Expand, `Some(true)` = show Dock).
+    pub expand: Option<bool>,
     /// False lets empty panes (e.g. Detail dock per D12) collapse without losing placement.
     pub has_content: bool,
 }
@@ -67,6 +69,7 @@ impl<'a> PaneHeader<'a> {
             swatch: None,
             badge: None,
             closable: true,
+            expand: None,
             has_content: true,
         }
     }
@@ -77,6 +80,7 @@ impl<'a> PaneHeader<'a> {
             swatch: None,
             badge: None,
             closable: true,
+            expand: None,
             has_content: false,
         }
     }
@@ -95,10 +99,15 @@ impl<'a> PaneHeader<'a> {
         self.closable = closable;
         self
     }
+
+    pub const fn with_expand(mut self, expanded: bool) -> Self {
+        self.expand = Some(expanded);
+        self
+    }
 }
 
-/// Decoupled host interface allowing `Ui::shell_v2` to draw panes, pages, and Peeks
-/// without coupling the shell module to every editor's internal state (`fe-shell-blueprint.md` §4.1).
+/// Decoupled host interface allowing `Ui::shell` to draw panes, pages, and Peeks
+/// without coupling the shell module to every editor's internal state.
 pub trait PaneHost {
     fn header(&self, pane: PaneId) -> PaneHeader<'_>;
 
@@ -165,14 +174,13 @@ pub enum FooterAction {
     EngineInfo,
 }
 
-/// Chrome bands rendered outside `DockTree` by `Ui::shell_v2`.
+/// Chrome bands rendered outside `DockTree` by `Ui::shell`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellChrome<'a> {
     pub strip: StripView<'a>,
     pub transport: Option<TransportView<'a>>,
     pub show_breadcrumbs: bool,
     pub footer: Option<FooterView<'a>>,
-    pub status: Option<StatusView<'a>>,
 }
 
 /// Per-window navigation, dock topology, and floating Peek state (`fe-shell-blueprint.md` §4.1).
@@ -280,6 +288,7 @@ impl ShellNavState {
             NavAction::PeekUndock { id, rect } => {
                 let _ = self.peeks.undock_from(*id, &mut self.dock, *rect, viewport);
             }
+            NavAction::ToggleDetailExpand => {}
         }
     }
 
@@ -290,7 +299,7 @@ impl ShellNavState {
     }
 }
 
-/// Shell navigation and docking actions emitted by `Ui::shell_v2`.
+/// Shell navigation and docking actions emitted by `Ui::shell`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NavAction {
     Dock(DockOp),
@@ -298,6 +307,7 @@ pub enum NavAction {
     ToggleLeftPane,
     ToggleBottomPane,
     ToggleRightPane,
+    ToggleDetailExpand,
     PagePush(PageCrumb),
     PageBack,
     PageForward,
@@ -308,7 +318,7 @@ pub enum NavAction {
     PeekUndock { id: PeekId, rect: Rect },
 }
 
-/// Chrome-level actions emitted by `Ui::shell_v2`.
+/// Chrome-level actions emitted by `Ui::shell`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChromeAction {
     Menu { menu: usize, item: usize },
@@ -318,7 +328,7 @@ pub enum ChromeAction {
     Status(StatusAction),
 }
 
-/// Solved shell layout for a frame, with a `legacy()` projection onto `ShellLayout`.
+/// Solved shell layout for a frame, with a `to_shell_layout()` projection onto `ShellLayout`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellFrameLayout {
     pub area: Rect,
@@ -332,9 +342,8 @@ pub struct ShellFrameLayout {
 }
 
 impl ShellFrameLayout {
-    /// Projects solved `DockTree` + chrome geometry onto legacy `ShellLayout` so existing probes
-    /// and `FrameOutput.layout` stay compatible (`fe-shell-blueprint.md` §4.1).
-    pub fn legacy(&self) -> ShellLayout {
+    /// Projects solved `DockTree` + chrome geometry onto `ShellLayout`.
+    pub fn to_shell_layout(&self) -> ShellLayout {
         let zero = Rect::new(0.0, 0.0, 0.0, 0.0);
         ShellLayout {
             strip: self.strip,
@@ -352,7 +361,7 @@ impl ShellFrameLayout {
     }
 }
 
-/// Output returned by `Ui::shell_v2`.
+/// Output returned by `Ui::shell`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellNavOutput {
     pub nav: Vec<NavAction>,
@@ -583,7 +592,7 @@ impl Ui {
     /// Decoupled R2 shell frame entry point (`fe-shell-blueprint.md` §4.1):
     /// renders chrome outside `DockTree`, solves recursive `DockTree`, draws panes and active
     /// `PageStack` page through `host`, renders `edit_layout` splitters, and renders floating Peeks.
-    pub fn shell_v2(
+    pub fn shell(
         &mut self,
         area: Rect,
         chrome: &ShellChrome<'_>,
@@ -608,9 +617,14 @@ impl Ui {
                 0.0
             },
         );
-        let has_bottom_bar = chrome.footer.is_some() || chrome.status.is_some();
-        let (footer_rect, dock_area) =
-            split_bottom(rest, if has_bottom_bar { STATUS_HEIGHT } else { 0.0 });
+        let (footer_rect, dock_area) = split_bottom(
+            rest,
+            if chrome.footer.is_some() {
+                STATUS_HEIGHT
+            } else {
+                0.0
+            },
+        );
 
         let dock_layout = nav.dock.solve(
             dock_area,
@@ -685,7 +699,7 @@ impl Ui {
             self.end_overlay();
         }
 
-        // 7. Footer or legacy status bar (drawn after workspace so `self.current_hint()` is populated).
+        // 7. Footer status bar (drawn after workspace so `self.current_hint()` is populated).
         if let Some(footer_view) = &chrome.footer {
             let moves = self.footer_bar(footer_rect, footer_view);
             for act in moves {
@@ -697,10 +711,6 @@ impl Ui {
                     FooterAction::ExtensionSlot(_) | FooterAction::EngineInfo => {}
                 }
                 chrome_actions.push(ChromeAction::Footer(act));
-            }
-        } else if let Some(status_view) = &chrome.status {
-            if let Some(act) = self.status_bar(footer_rect, status_view) {
-                chrome_actions.push(ChromeAction::Status(act));
             }
         }
 
@@ -768,7 +778,7 @@ impl Ui {
         let header_inner = inset(header_rect, SPACE_2, 0.0);
         let leaf_widget = PANES_ID.keyed(u64::from(leaf.leaf_id.0));
 
-        let title_area = if active_header.closable {
+        let mut title_area = if active_header.closable {
             let (close_slot, rest) = split_right(header_inner, CONTROL_COMPACT);
             let close_rect = Rect::new(
                 close_slot.x,
@@ -791,6 +801,29 @@ impl Ui {
         } else {
             header_inner
         };
+        if let Some(expanded) = active_header.expand {
+            let gap = if active_header.closable { SPACE_1 } else { 0.0 };
+            let (slot, rest) = split_right(title_area, CONTROL_COMPACT + gap);
+            let expand_rect = Rect::new(
+                slot.x,
+                (slot.y + (slot.height - CONTROL_COMPACT) * 0.5).round(),
+                CONTROL_COMPACT,
+                CONTROL_COMPACT,
+            );
+            let icon = if expanded {
+                Icon::ArrowDown
+            } else {
+                Icon::ArrowUp
+            };
+            let reply = self.icon_button(leaf_widget.child(2), expand_rect, icon);
+            if reply.hovered {
+                self.hint("Toggle full-page detail editor");
+            }
+            if reply.clicked {
+                nav_actions.push(NavAction::ToggleDetailExpand);
+            }
+            title_area = rest;
+        }
 
         if leaf.tabs.len() > 1 {
             let tab_w =
@@ -1108,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_v2_draws_decoupled_host_legacy_layout_and_footer_hint() {
+    fn shell_draws_decoupled_host_layout_and_footer_hint() {
         let mut ui = Ui::new(TextSystem::bundled());
         let mut nav = ShellNavState::new(WindowId::PRIMARY);
         let mut host = DummyHost::new(true);
@@ -1144,12 +1177,11 @@ mod tests {
                     tone: Tone::Info,
                 }),
             }),
-            status: None,
         };
 
         let area = Rect::new(0.0, 0.0, 1680.0, 960.0);
         ui.begin_frame(1680, 960, 0.0, &[]);
-        let output = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let output = ui.shell(area, &chrome, &mut nav, &mut host);
         let _scene = ui.end_frame();
 
         assert_eq!(host.drawn_pages, vec![PageCrumb::Arrangement]);
@@ -1158,17 +1190,16 @@ mod tests {
         assert!(host.drawn_panes.contains(&PaneId::detail()));
         assert!(!output.layout.dock.any_splitter_visible());
 
-        // Legacy projection matches solved pane rectangles.
-        let legacy = output.layout.legacy();
-        assert_eq!(legacy.inspector.width, 272.0);
-        assert_eq!(legacy.browser.width, 300.0);
-        assert_eq!(legacy.dock.height, 188.0);
-        assert_eq!(legacy.page, output.layout.dock.center);
+        let projected = output.layout.to_shell_layout();
+        assert_eq!(projected.inspector.width, 272.0);
+        assert_eq!(projected.browser.width, 300.0);
+        assert_eq!(projected.dock.height, 188.0);
+        assert_eq!(projected.page, output.layout.dock.center);
         assert_eq!(ui.current_hint(), Some("Arrangement ready"));
     }
 
     #[test]
-    fn shell_v2_renders_floating_peeks_and_skips_body_for_stale_target() {
+    fn shell_renders_floating_peeks_and_skips_body_for_stale_target() {
         let mut ui = Ui::new(TextSystem::bundled());
         let mut nav = ShellNavState::new(WindowId(2));
         let area = Rect::new(0.0, 0.0, 1600.0, 900.0);
@@ -1202,14 +1233,12 @@ mod tests {
             transport: None,
             show_breadcrumbs: false,
             footer: None,
-            status: None,
         };
 
         ui.begin_frame(1600, 900, 0.0, &[]);
-        let _output = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let _output = ui.shell(area, &chrome, &mut nav, &mut host);
         let _scene = ui.end_frame();
 
-        // Live Peek rendered its body; stale Peek rendered stale banner without invoking draw_peek.
         assert_eq!(host.drawn_peeks, vec![live_id]);
         assert!(!host.drawn_peeks.contains(&stale_id));
     }
@@ -1264,13 +1293,11 @@ mod tests {
             transport: None,
             show_breadcrumbs: false,
             footer: None,
-            status: None,
         };
 
-        // 1. With edit_layout = false, splitters are hidden and dragging at seam x=272 produces no ResizeByDelta.
         let mut host = DummyHost::new(false);
         ui.begin_frame(1680, 960, 0.0, &[]);
-        let out_locked = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let out_locked = ui.shell(area, &chrome, &mut nav, &mut host);
         let _ = ui.end_frame();
         assert!(!out_locked.layout.dock.any_splitter_visible());
 
@@ -1290,17 +1317,16 @@ mod tests {
                 crate::Event::PointerReleased { at: drag_to },
             ],
         );
-        let out_locked_drag = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let out_locked_drag = ui.shell(area, &chrome, &mut nav, &mut host);
         let _ = ui.end_frame();
         assert!(out_locked_drag
             .nav
             .iter()
             .all(|a| !matches!(a, NavAction::Dock(DockOp::ResizeByDelta { .. }))));
 
-        // 2. Enable edit_layout = true -> splitters appear and dragging the seam emits ResizeByDelta.
         nav.edit_layout = true;
         ui.begin_frame(1680, 960, 0.2, &[]);
-        let out_edit = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let out_edit = ui.shell(area, &chrome, &mut nav, &mut host);
         let _ = ui.end_frame();
         assert!(out_edit.layout.dock.any_splitter_visible());
 
@@ -1318,7 +1344,7 @@ mod tests {
                 crate::Event::PointerReleased { at: drag_to },
             ],
         );
-        let out_edit_drag = ui.shell_v2(area, &chrome, &mut nav, &mut host);
+        let out_edit_drag = ui.shell(area, &chrome, &mut nav, &mut host);
         let _ = ui.end_frame();
         assert!(out_edit_drag
             .nav

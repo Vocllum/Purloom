@@ -17,7 +17,8 @@ use export_job_common::Probe;
 use lifecycle_support::Temp;
 use purloom_app::studio::{RecordingActivity, Services, Studio};
 use purloom_app::{
-    write_sample_project, AppAction as A, Content, Dialog, Keymap, Shortcut, Workbench, BINDINGS,
+    write_sample_project, ActionId, ActionRegistry, ActionTrigger, AppAction as A, Content, Dialog,
+    Workbench,
 };
 use purloom_core::{Command, EdgeFadeMode, EdgeFades};
 use purloom_gfx::{Color, Point, Scene};
@@ -70,9 +71,14 @@ fn with_audio(tag: &str) -> Window {
 }
 
 fn bind(window: &mut Window) {
-    let chord: Shortcut = "Primary+Comma".parse().unwrap();
-    let keymap = Keymap::new(vec![(A::ProjectSettings, vec![chord])]).unwrap();
-    window.wb().set_keymap(keymap);
+    let chord: ActionTrigger = "Primary+Comma".parse().unwrap();
+    window
+        .wb()
+        .set_shortcut_overrides(vec![
+            (ActionId::builtin("project_settings"), vec![chord]),
+            (ActionId::builtin("open_preferences"), vec![]),
+        ])
+        .unwrap();
 }
 
 fn fades(window: &mut Window) -> EdgeFades {
@@ -303,7 +309,9 @@ fn a_configured_binding_opens_the_panel_once_and_the_menu_and_bar_show_its_chord
     let json =
         r#"{"version":1,"bindings":[{"command":"project_settings","keys":["Primary+Comma"]}]}"#;
     fs::write(&path, json).unwrap();
-    window.wb().set_keymap(Keymap::load(&path).unwrap());
+    window
+        .wb()
+        .apply_registry(ActionRegistry::load_shortcuts(&path).unwrap());
 
     window.click(Point::new(24.0, 15.0));
     let scene = draw(&mut window, &[]);
@@ -335,22 +343,21 @@ fn a_configured_binding_opens_the_panel_once_and_the_menu_and_bar_show_its_chord
 
 #[test]
 fn the_command_has_a_stable_id_and_no_default_chord() {
-    assert_eq!(A::ProjectSettings.shortcut_id(), Some("project_settings"));
-    assert!(BINDINGS
-        .iter()
-        .all(|binding| binding.action != A::ProjectSettings));
-    for mac in [false, true] {
-        assert_eq!(
-            Keymap::default().bindings(A::ProjectSettings, mac).count(),
-            0
-        );
-    }
+    let id = ActionId::from_app_action(A::ProjectSettings).expect("project_settings id");
+    assert_eq!(id.as_str(), "project_settings");
+    let registry = ActionRegistry::builtins();
+    let desc = registry.get(&id).expect("project_settings descriptor");
+    assert!(desc.default_triggers.is_empty());
+    assert!(registry.effective_triggers(&id).is_empty());
     let mut window = project("settings-unbound");
     window.click(Point::new(24.0, 15.0));
     let scene = draw(&mut window, &[]);
-    assert!(shows(&scene, "Project Settings\u{2026}", TEXT_13, TEXT_PRIMARY).is_some());
-    assert!(shows(&scene, "Ctrl+,", TEXT_13, TEXT_MUTED).is_none());
-    assert!(shows(&scene, "Cmd+,", TEXT_13, TEXT_MUTED).is_none());
+    let row = shows(&scene, "Project Settings\u{2026}", TEXT_13, TEXT_PRIMARY)
+        .expect("Project Settings row");
+    assert!(
+        shows(&scene, "Ctrl+,", TEXT_13, TEXT_MUTED).is_none_or(|pt| (pt.y - row.y).abs() > 2.0)
+    );
+    assert!(shows(&scene, "Cmd+,", TEXT_13, TEXT_MUTED).is_none_or(|pt| (pt.y - row.y).abs() > 2.0));
 }
 
 #[test]

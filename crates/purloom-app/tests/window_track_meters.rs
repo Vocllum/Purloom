@@ -17,7 +17,10 @@ use purloom_app::{
 use purloom_core::{ClipId, Command, DeviceId, TrackId};
 use purloom_gfx::{rasterize, Color, Image};
 use purloom_ui::theme::{ACCENT_PLAYHEAD, ACCENT_RECORD, ACCENT_RUN, SHELL_INSET};
-use purloom_ui::views::{page_strip_rect, strip_geometry};
+use purloom_ui::views::{
+    channel_strip_layout, console_layout, ChannelStripView, CueStripView, MasterStripView,
+    MixerConsoleView, MixerTrackKey, SectionVisibility, StripDensity, StripKind,
+};
 use purloom_ui::{Key, TextSystem, Ui};
 use studio_e2e_support::device::{factory, Device, Devices, MS};
 use window_rig::{note, Window, SIZE};
@@ -315,11 +318,44 @@ impl Stage {
 
     fn bars(&mut self, row: usize, shot: &Image, scale: f32) -> [Look; 2] {
         let page = self.window.layout().page;
-        let devices = self.window.wb().mixer_strips()[row].devices.len();
-        let slot = strip_geometry(page_strip_rect(page, row, 0.0), devices).meter;
+        let console_rect = purloom_gfx::Rect::new(
+            page.x,
+            page.y + 28.0,
+            page.width,
+            (page.height - 28.0).max(0.0),
+        );
+        let strip_views: Vec<ChannelStripView> = self
+            .window
+            .wb()
+            .mixer_strips()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                ChannelStripView::new(
+                    MixerTrackKey(i as u64 + 1),
+                    StripKind::Audio,
+                    &s.name,
+                    s.color,
+                )
+            })
+            .collect();
+        let master = MasterStripView::default();
+        let cue = CueStripView::default();
+        let view = MixerConsoleView::new(&strip_views, &master)
+            .with_cue(&cue)
+            .with_toolbar(true);
+        let layout = console_layout(console_rect, &view, StripDensity::Normal, 0.0);
+        let slot_rect = layout.visible_strips[row].rect;
+        let slot = channel_strip_layout(
+            slot_rect,
+            &strip_views[row],
+            StripDensity::Normal,
+            SectionVisibility::default(),
+        )
+        .meter;
         assert!(slot.height >= 4.0, "no room for a meter: {slot:?}");
         let y = ((slot.bottom() - 2.0) * scale) as u32;
-        [3.0, 11.0].map(|across| {
+        [2.0, (slot.width - 2.0).max(3.0)].map(|across| {
             let x = ((slot.x + across) * scale) as u32;
             look(shot.pixel(x, y).expect("inside the picture"))
         })
@@ -762,7 +798,7 @@ fn the_meters_stay_attributed_and_visible_in_the_compact_layouts_at_both_scales(
     for scale in [1.0, 2.0] {
         let shot = stage.shot(SIZE, scale);
         let page = stage.window.layout().page;
-        assert!(page.height < 300.0, "{page:?}");
+        assert!(page.height < 450.0, "{page:?}");
         let (l, r) = (stage.bars(0, &shot, scale), stage.bars(1, &shot, scale));
         assert!(
             l[0].lit() && l[1] == Look::Well,

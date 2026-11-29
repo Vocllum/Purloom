@@ -2,11 +2,12 @@ use purloom_gfx::{Point, Rect};
 
 use crate::{CursorIcon, Modifiers, Ui};
 
-use super::frame::Frame;
-use super::gesture::{finite, handle, tick};
+use super::frame::{sane_scale, Frame};
+use super::gesture::{finite, handle};
 use super::hold::{drive, Held, Step, Taps};
 use super::model::{ArrangementAction, ArrangementState, DragPhase, LoopGrab};
 use super::LOOP_BAR;
+use crate::timeline::Viewport;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Band {
@@ -24,16 +25,41 @@ pub(super) struct BarPress {
     last: Option<(f64, Modifiers)>,
 }
 
+pub(super) struct LoopBarContext {
+    pub loop_bar: Rect,
+    pub rows: Rect,
+    pub viewport: Viewport,
+    pub loop_range: Option<(i64, i64)>,
+}
+
+impl LoopBarContext {
+    fn from_frame(f: &Frame) -> Self {
+        Self {
+            loop_bar: f.layout.loop_bar,
+            rows: f.layout.rows,
+            viewport: f.view.viewport,
+            loop_range: f.view.loop_range,
+        }
+    }
+
+    fn tick(&self, x: f32) -> f64 {
+        self.viewport
+            .px_to_tick(f64::from(x) - f64::from(self.rows.x))
+    }
+}
+
 impl Band {
-    fn of(f: &Frame) -> Option<Self> {
-        let (a, b) = f.view.loop_range?;
+    fn of_ctx(ctx: &LoopBarContext) -> Option<Self> {
+        let (a, b) = ctx.loop_range?;
         let (start, end) = (a.min(b), a.max(b));
-        let strip = f.layout.loop_bar;
-        let width = (end as f64 - start as f64) * f.scale;
+        let strip = ctx.loop_bar;
+        let scale = sane_scale(ctx.viewport);
+        let width = (end as f64 - start as f64) * scale;
+        let x = |tick: i64| ctx.rows.x + ((tick as f64 - ctx.viewport.left) * scale) as f32;
         (start != end).then(|| Self {
-            area: Rect::new(f.area.x, strip.y, f.area.width, strip.height),
-            left: f.x(start).round(),
-            right: f.x(end).round(),
+            area: Rect::new(ctx.rows.x, strip.y, ctx.rows.width, strip.height),
+            left: x(start).round(),
+            right: x(end).round(),
             handle: handle(width as f32),
         })
     }
@@ -81,7 +107,7 @@ impl BarPress {
 
     fn hold(
         &mut self,
-        f: &Frame,
+        ctx: &LoopBarContext,
         to: Option<Point>,
         modifiers: Modifiers,
         out: &mut Vec<ArrangementAction>,
@@ -90,7 +116,7 @@ impl BarPress {
         if !self.held.began {
             return;
         }
-        let now = (tick(f, at.x), modifiers);
+        let now = (ctx.tick(at.x), modifiers);
         match self.last {
             None => out.push(self.action(DragPhase::Begin, now)),
             Some(last) if last != now => out.push(self.action(DragPhase::Update, now)),
@@ -101,7 +127,7 @@ impl BarPress {
 
     fn release(
         mut self,
-        f: &Frame,
+        ctx: &LoopBarContext,
         to: Option<Point>,
         modifiers: Modifiers,
         out: &mut Vec<ArrangementAction>,
@@ -110,7 +136,7 @@ impl BarPress {
         if !self.held.began {
             return;
         }
-        let now = (tick(f, at.x), modifiers);
+        let now = (ctx.tick(at.x), modifiers);
         if self.last.is_none() {
             out.push(self.action(DragPhase::Begin, now));
         }
@@ -119,9 +145,18 @@ impl BarPress {
 }
 
 pub(super) fn run(ui: &mut Ui, f: &Frame, state: &mut ArrangementState) -> Vec<ArrangementAction> {
-    let touch = ui.interact(LOOP_BAR, f.layout.loop_bar);
+    let ctx = LoopBarContext::from_frame(f);
+    run_ctx(ui, &ctx, state)
+}
+
+pub(super) fn run_ctx(
+    ui: &mut Ui,
+    ctx: &LoopBarContext,
+    state: &mut ArrangementState,
+) -> Vec<ArrangementAction> {
+    let touch = ui.interact(LOOP_BAR, ctx.loop_bar);
     let pointer = ui.pointer().and_then(finite);
-    let taps = Taps::scan(ui.events(), f.layout.loop_bar);
+    let taps = Taps::scan(ui.events(), ctx.loop_bar);
     let (seen, modifiers) = (state.band, touch.modifiers);
     let mut out = Vec::new();
     drive(
@@ -133,15 +168,15 @@ pub(super) fn run(ui: &mut Ui, f: &Frame, state: &mut ArrangementState) -> Vec<A
             (None, Step::Press(at)) => Some(BarPress {
                 held: Held::new(at),
                 grab: grab(seen, at),
-                tick: tick(f, at.x),
+                tick: ctx.tick(at.x),
                 last: None,
             }),
             (Some(mut press), Step::Hold(to)) => {
-                press.hold(f, to, modifiers, &mut out);
+                press.hold(ctx, to, modifiers, &mut out);
                 Some(press)
             }
             (Some(press), Step::Release(to)) => {
-                press.release(f, to, modifiers, &mut out);
+                press.release(ctx, to, modifiers, &mut out);
                 None
             }
             (Some(press), Step::Cancel) => {
@@ -159,6 +194,6 @@ pub(super) fn run(ui: &mut Ui, f: &Frame, state: &mut ArrangementState) -> Vec<A
     if let Some(icon) = icon {
         ui.request_cursor(icon);
     }
-    state.band = Band::of(f);
+    state.band = Band::of_ctx(ctx);
     out
 }

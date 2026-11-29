@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use purloom_app::{
-    open_workbench, open_workbench_for_snapshot, write_sample_project, Content, Dialog,
-    LauncherSource, WindowArgs, Workbench,
+    open_workbench, write_sample_project, Content, Dialog, LauncherSource, WindowArgs, Workbench,
 };
 use purloom_core::{
     ClipId, Command, LanePoint, LauncherSlot, ModuleKind, NewNote, Shape, Target, Tick, TrackId,
@@ -34,14 +33,14 @@ fn scratch_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "purloom-r3-live-v2-{}-{n}-{tag}",
+        "purloom-r3-live-shell-{}-{n}-{tag}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
     dir
 }
 
-fn assert_commercial_v2_glyphs_present(text: &mut TextSystem) {
+fn assert_shell_glyphs_present(text: &mut TextSystem) {
     let ui_strings = [
         "Arrangement",
         "Mixer",
@@ -234,34 +233,18 @@ fn draw_frame(wb: &mut Workbench, ui: &mut Ui, size: (u32, u32), now: f64) -> pu
 }
 
 #[test]
-fn commercial_v2_renders_all_views_and_themes_without_panics_or_missing_glyphs() {
+fn unified_shell_renders_all_views_and_themes_without_panics_or_missing_glyphs() {
     let dir = scratch_dir("all-views");
     write_sample_project(&dir).unwrap();
 
-    // Default surface mode invariants:
-    // - open_workbench & open_commercial_v2 -> CommercialV2
-    // - open_workbench_for_snapshot -> Legacy
-    let snap_wb = open_workbench_for_snapshot(&dir).unwrap();
-    assert!(!snap_wb.is_commercial_v2());
-
-    let default_open = open_workbench(&dir).unwrap();
-    assert!(default_open.is_commercial_v2());
-
-    let mut wb = Workbench::open_commercial_v2(&dir).unwrap();
-    assert!(wb.is_commercial_v2());
+    let mut wb = open_workbench(&dir).unwrap();
     wb.load_waveforms(|| {});
     wb.wait_waveforms();
-
-    // Verify ToggleCommercialShell round-trip (both method & action ID).
-    wb.toggle_commercial_shell();
-    assert!(!wb.is_commercial_v2());
-    assert!(wb.run_action_id("toggle_commercial_shell"));
-    assert!(wb.is_commercial_v2());
 
     let (_first_track, audio_clip, note_clip) = enrich_sample_workbench(&mut wb);
 
     let mut ui = Ui::new(TextSystem::bundled());
-    assert_commercial_v2_glyphs_present(ui.text());
+    assert_shell_glyphs_present(ui.text());
 
     let mut now = 0.0;
     let sizes = [(1_280_u32, 720_u32), (1_920_u32, 1_080_u32)];
@@ -295,7 +278,7 @@ fn commercial_v2_renders_all_views_and_themes_without_panics_or_missing_glyphs()
         let scene = draw_frame(&mut wb, &mut ui, size, now);
         assert!(!scene.commands().is_empty());
 
-        // 4. Device Rack / Graph v2 / Surface Designer
+        // 4. Device Rack / Graph / Surface Designer
         wb.open_page_arrange();
         wb.open_detail_devices();
         for mode in [DeviceMode::Panel, DeviceMode::Graph, DeviceMode::Layout] {
@@ -344,7 +327,7 @@ fn commercial_v2_renders_all_views_and_themes_without_panics_or_missing_glyphs()
             scene.background(),
             Theme::from_preset(preset).palette.shell_base
         );
-        let img = rasterize(&scene).expect("rasterize commercial v2 theme");
+        let img = rasterize(&scene).expect("rasterize unified shell theme");
         assert_eq!((img.width(), img.height()), (1_280, 720));
     }
 
@@ -352,11 +335,9 @@ fn commercial_v2_renders_all_views_and_themes_without_panics_or_missing_glyphs()
 }
 
 #[test]
-fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telemetry_overlay() {
+fn unified_shell_interactive_roundtrip_launcher_mixer_preferences_peek_and_telemetry_overlay() {
     let mut window = Window::new("r3-live-roundtrip");
-    window.create_project("LiveV2");
-    window.wb().set_commercial_v2(true);
-    assert!(window.wb().is_commercial_v2());
+    window.create_project("LiveShell");
 
     let track = window.add_track("Lead");
     window.add_synth(track);
@@ -479,7 +460,7 @@ fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telem
     window.frame(&[]);
     assert_eq!(window.wb().dialog(), Dialog::None);
 
-    // 4. Open Peek card (Alt+Click / open_peek) and verify it renders inside shell_v2.
+    // 4. Open Peek card (Alt+Click / open_peek) and verify it renders inside the unified shell.
     window.wb().open_page_arrange();
     let viewport = Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32);
     let peek_id = window
@@ -534,7 +515,7 @@ fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telem
     }
     assert!(
         live_host.window_telemetry_slot_count(live_primary) > 0,
-        "expected CommercialV2 Arrangement to register telemetry slots"
+        "expected unified Arrangement to register telemetry slots"
     );
     let populated_overlay = live_host
         .window_last_overlay(live_primary)
@@ -546,7 +527,7 @@ fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telem
 
     let dir = scratch_dir("overlay-pipeline");
     write_sample_project(&dir).unwrap();
-    let mut live_wb = Workbench::open_commercial_v2(&dir).unwrap();
+    let mut live_wb = open_workbench(&dir).unwrap();
     live_wb.load_waveforms(|| {});
     live_wb.wait_waveforms();
     let mut host = args.open_headless_host(
@@ -561,7 +542,7 @@ fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telem
     assert!(report1.rasterized);
     assert!(
         host.window_telemetry_slot_count(primary) > 0,
-        "expected CommercialV2 Arrangement to register telemetry slots"
+        "expected unified Arrangement to register telemetry slots"
     );
     let base_rebuilds_after_first = report1.backend_stats.base_rebuilds;
 
@@ -602,10 +583,10 @@ fn commercial_v2_interactive_roundtrip_launcher_mixer_preferences_peek_and_telem
 }
 
 #[test]
-fn commercial_v2_writes_real_visual_proof_screenshots() {
+fn unified_shell_writes_real_visual_proof_screenshots() {
     let dir = scratch_dir("screenshots-proj");
     write_sample_project(&dir).unwrap();
-    let mut wb = Workbench::open_commercial_v2(&dir).unwrap();
+    let mut wb = open_workbench(&dir).unwrap();
     wb.load_waveforms(|| {});
     wb.wait_waveforms();
     let (_first_track, _audio_clip, _note_clip) = enrich_sample_workbench(&mut wb);
@@ -614,7 +595,7 @@ fn commercial_v2_writes_real_visual_proof_screenshots() {
     fs::create_dir_all(&out_dir).unwrap();
 
     let mut ui = Ui::new(TextSystem::bundled());
-    assert_commercial_v2_glyphs_present(ui.text());
+    assert_shell_glyphs_present(ui.text());
     let size = (1_280_u32, 720_u32);
 
     // 1. Day theme — Arrangement + Docked Scene=Column Launcher + Device Rack
@@ -626,7 +607,7 @@ fn commercial_v2_writes_real_visual_proof_screenshots() {
     let _ = draw_frame(&mut wb, &mut ui, size, 0.1);
     let day_scene = draw_frame(&mut wb, &mut ui, size, 0.2);
     let day_img = rasterize(&day_scene).unwrap();
-    let day_path = out_dir.join("v2-day-arrange.png");
+    let day_path = out_dir.join("shell-day-arrange.png");
     fs::write(&day_path, day_img.encode_png().unwrap()).unwrap();
 
     // 2. Night theme — Arrangement + Docked Scene=Column Launcher + Device Rack
@@ -634,19 +615,19 @@ fn commercial_v2_writes_real_visual_proof_screenshots() {
     let _ = draw_frame(&mut wb, &mut ui, size, 0.3);
     let night_arr_scene = draw_frame(&mut wb, &mut ui, size, 0.4);
     let night_arr_img = rasterize(&night_arr_scene).unwrap();
-    let night_arr_path = out_dir.join("v2-night-arrange.png");
+    let night_arr_path = out_dir.join("shell-night-arrange.png");
     fs::write(&night_arr_path, night_arr_img.encode_png().unwrap()).unwrap();
 
-    // 3. Night theme — Commercial Dual-Density Mixer Console
+    // 3. Night theme — Dual-Density Mixer Console
     wb.open_page_mixer();
     wb.set_mixer_density(StripDensity::Normal);
     let _ = draw_frame(&mut wb, &mut ui, size, 0.5);
     let night_mix_scene = draw_frame(&mut wb, &mut ui, size, 0.6);
     let night_mix_img = rasterize(&night_mix_scene).unwrap();
-    let night_mix_path = out_dir.join("v2-night-mixer.png");
+    let night_mix_path = out_dir.join("shell-night-mixer.png");
     fs::write(&night_mix_path, night_mix_img.encode_png().unwrap()).unwrap();
 
-    // 4. Night theme — Modular Signal Graph v2 view on Basic Synth
+    // 4. Night theme — Modular Signal Graph view on Basic Synth
     wb.open_page_arrange();
     wb.open_detail_devices();
     wb.set_device_mode(DeviceMode::Graph);
@@ -654,7 +635,7 @@ fn commercial_v2_writes_real_visual_proof_screenshots() {
     let _ = draw_frame(&mut wb, &mut ui, size, 0.7);
     let night_graph_scene = draw_frame(&mut wb, &mut ui, size, 0.8);
     let night_graph_img = rasterize(&night_graph_scene).unwrap();
-    let night_graph_path = out_dir.join("v2-night-graph.png");
+    let night_graph_path = out_dir.join("shell-night-graph.png");
     fs::write(&night_graph_path, night_graph_img.encode_png().unwrap()).unwrap();
     wb.set_detail_full(false);
 
@@ -678,10 +659,10 @@ fn commercial_v2_writes_real_visual_proof_screenshots() {
     let p3 = fs::read(&night_mix_path).unwrap();
     let p4 = fs::read(&night_graph_path).unwrap();
     for (name, bytes) in [
-        ("v2-day-arrange.png", &p1),
-        ("v2-night-arrange.png", &p2),
-        ("v2-night-mixer.png", &p3),
-        ("v2-night-graph.png", &p4),
+        ("shell-day-arrange.png", &p1),
+        ("shell-night-arrange.png", &p2),
+        ("shell-night-mixer.png", &p3),
+        ("shell-night-graph.png", &p4),
     ] {
         let decoded = Image::decode_png(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((decoded.width(), decoded.height()), size, "{name}");

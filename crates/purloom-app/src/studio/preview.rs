@@ -1,13 +1,15 @@
 use std::io::{self, ErrorKind};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use purloom_audio_io::{needed_bytes, AssetFailure, Error, Pcm, VerifiedWav};
+use purloom_audio_io::{
+    hash_regular_file_bounded, needed_bytes, AssetFailure, Error, Pcm, VerifiedWav, WavReader,
+};
 use purloom_core::{Asset, AssetId};
 use purloom_engine::{preview_stream, PreviewStream, PreviewStreamWriter};
 
@@ -522,6 +524,7 @@ struct Current {
     request: u64,
     asset: AssetId,
     record: Asset,
+    external_path: Option<PathBuf>,
     generation: Generation,
     output: PreviewOutput,
     phase: Phase,
@@ -699,6 +702,9 @@ impl Studio {
 
     pub fn preview(&self) -> Option<(AssetId, PreviewState)> {
         let current = self.preview.current.as_ref()?;
+        if current.external_path.is_some() {
+            return None;
+        }
         let state = match current.phase {
             Phase::Loading => PreviewState::Loading,
             Phase::Playing { .. } => PreviewState::Playing,
@@ -706,11 +712,123 @@ impl Studio {
         Some((current.asset, state))
     }
 
+    pub fn preview_file_path(&self) -> Option<(&Path, PreviewState)> {
+        let current = self.preview.current.as_ref()?;
+        let path = current.external_path.as_deref()?;
+        let state = match current.phase {
+            Phase::Loading => PreviewState::Loading,
+            Phase::Playing { .. } => PreviewState::Playing,
+        };
+        Some((path, state))
+    }
+
+    /// Reads an external audio file via the isolated CueBus preview output without adding it to project assets.
+    pub fn preview_file(&mut self, path: &Path) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        self.enter_cue_audition_isolation();
+        self.publish_preview_gain();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            self.warn("Cannot preview audio file: invalid path.".to_owned());
+            return Applied::default();
+        };
+        let folder = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
+                return Applied::default();
+            }
+        };
+        let spec = match WavReader::new(std::io::BufReader::new(file)) {
+            Ok(reader) => reader.spec(),
+            Err(error) => {
+                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
+                return Applied::default();
+            }
+        };
+        let content_hash = match hash_regular_file_bounded(path, 4 * 1024 * 1024 * 1024) {
+            Ok((hash, _)) => format!("{hash:016x}"),
+            Err(error) => {
+                self.warn(format!("Cannot preview \"{file_name}\": {error}"));
+                return Applied::default();
+            }
+        };
+        let frames = i64::try_from(spec.frames).unwrap_or(i64::MAX);
+        let record = Asset {
+            id: AssetId(0),
+            rel_path: file_name.to_owned(),
+            content_hash,
+            channels: spec.channels,
+            sample_rate: spec.sample_rate,
+            frames,
+        };
+        let output = match self.audio.port() {
+            Some(port) => port.preview_output(),
+            None => Err(NO_AUDIO.to_owned()),
+        };
+        let output = match output {
+            Ok(output) => output,
+            Err(text) => {
+                self.warn(text);
+                return Applied::default();
+            }
+        };
+        let request = self.preview.fresh();
+        self.preview.started = None;
+        if let Some(port) = self.audio.port() {
+            port.preview_stop(request);
+        }
+        let read = PreviewRead {
+            request,
+            asset: record.clone(),
+            rate: output.rate,
+            folder,
+        };
+        let disk = self.preview.load.is_none()
+            && self
+                .preview
+                .reader
+                .as_ref()
+                .is_none_or(|reader| !reader.custom);
+        let loading_notice_at = (disk && needed_bytes(&record, output.rate) > self.preview.budget)
+            .then(|| Instant::now() + LOADING_NOTICE_DELAY);
+        self.preview.cancel_read();
+        self.preview.current = Some(Current {
+            request,
+            asset: AssetId(0),
+            record,
+            external_path: Some(path.to_path_buf()),
+            generation: self.lifecycle.generation(),
+            output,
+            phase: Phase::Loading,
+            loading_notice_at,
+        });
+        let started = if self.preview.defers() {
+            self.preview.queued = Some(read);
+            Ok(())
+        } else {
+            self.preview.submit(read)
+        };
+        if let Err(text) = started {
+            self.preview.current = None;
+            self.warn(text);
+        }
+        Applied::default()
+    }
+
     /// Reads the project audio `asset` in the background and plays it next to the project; the project and its history stay untouched.
     pub fn preview_asset(&mut self, asset: AssetId) -> Applied {
         if !self.is_open() {
             return refused();
         }
+        self.enter_cue_audition_isolation();
+        self.publish_preview_gain();
         let Some(record) = self.project.assets().get(&asset).cloned() else {
             self.warn(FILE_GONE.to_owned());
             return Applied::default();
@@ -753,6 +871,7 @@ impl Studio {
             request,
             asset,
             record,
+            external_path: None,
             generation: self.lifecycle.generation(),
             output,
             phase: Phase::Loading,
@@ -812,10 +931,11 @@ impl Studio {
     fn audit_preview(&mut self) -> Option<(u64, bool)> {
         let current = self.preview.current.as_ref()?;
         let (request, output, phase) = (current.request, current.output, current.phase);
-        if !self.is_open()
-            || self.lifecycle.generation() != current.generation
-            || self.project.assets().get(&current.asset) != Some(&current.record)
-        {
+        let still_valid = match &current.external_path {
+            Some(path) => path.is_file(),
+            None => self.project.assets().get(&current.asset) == Some(&current.record),
+        };
+        if !self.is_open() || self.lifecycle.generation() != current.generation || !still_valid {
             self.stop_preview();
             return None;
         }
@@ -895,7 +1015,10 @@ impl Studio {
             return;
         };
         let (asset, output, generation) = (current.asset, current.output, current.generation);
-        let unchanged = self.project.assets().get(&asset) == Some(&current.record);
+        let unchanged = match &current.external_path {
+            Some(path) => path.is_file(),
+            None => self.project.assets().get(&asset) == Some(&current.record),
+        };
         if !(self.is_open() && generation == self.lifecycle.generation() && unchanged) {
             self.stop_preview();
             return;

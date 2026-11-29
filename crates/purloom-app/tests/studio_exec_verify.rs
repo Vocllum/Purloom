@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use lifecycle_support::{expected_new_project, names, pcm16, Temp};
 use purloom_app::lifecycle::{project_file, Choice};
 use purloom_app::studio::{Jobs, Request, StudioEvent};
-use purloom_app::{open_workbench_for_snapshot, render_workbench, PyramidState, Workbench};
+use purloom_app::{open_workbench, render_workbench, PyramidState, Workbench};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{save_atomic, AssetId, AssetStatus, Project};
 use purloom_ui::views::{ArrangementAction, DragPhase};
@@ -383,7 +383,9 @@ fn a_workbench_that_follows_a_replaced_document_draws_it_like_a_fresh_one() {
         saved_tone(&temp, "b", 0.1, 2),
         saved_tone(&temp, "c", 0.3, 12),
     ];
-    let mut bench = open_workbench_for_snapshot(&a).unwrap();
+    let mut bench = open_workbench(&a).unwrap();
+    bench.load_waveforms(|| {});
+    bench.wait_waveforms();
     render_workbench(&mut bench, 800, 400, 1.0);
     for folder in others {
         bench.request(Request::Open {
@@ -391,7 +393,9 @@ fn a_workbench_that_follows_a_replaced_document_draws_it_like_a_fresh_one() {
         });
         land(&mut bench, &folder);
         let shown = render_workbench(&mut bench, 800, 400, 1.0);
-        let mut fresh = open_workbench_for_snapshot(&folder).unwrap();
+        let mut fresh = open_workbench(&folder).unwrap();
+        fresh.load_waveforms(|| {});
+        fresh.wait_waveforms();
         let expected = render_workbench(&mut fresh, 800, 400, 1.0);
         assert!(shown == expected, "{folder:?}");
     }

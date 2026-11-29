@@ -3,7 +3,7 @@ use purloom_devices::modulator::CONTROL_FRAMES;
 use purloom_devices::{Event, EventKind};
 
 use crate::arm::{stage, LIVE_NOTE_BIT};
-use crate::graph::{RunAt, EVENT_CAP_GLOBAL};
+use crate::graph::{RestartKind, RunAt, EVENT_CAP_GLOBAL};
 use crate::launcher::Content;
 use crate::mix::bus_target;
 use crate::pdc_delay::PdcDelay;
@@ -330,6 +330,7 @@ fn add_frame<const METER: bool>(out: &mut [f32], contribution: [f32; 2], peaks: 
 #[derive(Clone, Copy)]
 pub(crate) struct BusAt<'a> {
     pub(crate) run: RunAt<'a>,
+    pub(crate) restart: RestartKind,
     pub(crate) launcher_frame: i64,
     pub(crate) rendered: i64,
 }
@@ -347,11 +348,15 @@ pub(crate) fn render<const METER: bool>(
     left.fill(0.0);
     right.fill(0.0);
     let mut at = time.run;
+    let mut restart_kind = time.restart;
     let in_arranger = bus.launcher.is_arranger();
     if let Some(frame) = bus.launcher.graph_frame(time.rendered) {
         at.anchor_end = frame.saturating_add(at.anchor_end.saturating_sub(at.frame));
         at.frame = frame;
         at.restart &= in_arranger;
+        if !in_arranger {
+            restart_kind = RestartKind::None;
+        }
     }
     let current_is_audio = !in_arranger
         && matches!(
@@ -401,7 +406,7 @@ pub(crate) fn render<const METER: bool>(
             );
             stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
-            graph.run(at, &bus.feed, left, right);
+            graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
         }
         None => {
             for effect in &mut bus.chain {
@@ -447,11 +452,15 @@ pub(crate) fn render_pre_fader(
     left.fill(0.0);
     right.fill(0.0);
     let mut at = time.run;
+    let mut restart_kind = time.restart;
     let in_arranger = bus.launcher.is_arranger();
     if let Some(frame) = bus.launcher.graph_frame(time.rendered) {
         at.anchor_end = frame.saturating_add(at.anchor_end.saturating_sub(at.frame));
         at.frame = frame;
         at.restart &= in_arranger;
+        if !in_arranger {
+            restart_kind = RestartKind::None;
+        }
     }
     let current_is_audio = !in_arranger
         && matches!(
@@ -510,7 +519,7 @@ pub(crate) fn render_pre_fader(
             );
             stats.feed_dropped += dropped;
             graph.count_dropped(dropped);
-            graph.run(at, &bus.feed, left, right);
+            graph.run_with_restart(at, restart_kind, &bus.feed, left, right);
         }
         None => {
             for effect in &mut bus.chain {

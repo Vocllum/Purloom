@@ -201,7 +201,7 @@ fn keyboard_fader_step(ui: &Ui, unit: f32, default_unit: f32) -> (Option<f32>, b
 impl Ui {
     /// Theme-aware segmented dB DAW fader (`-60 / -24 / -6 / 0 / +6 dB`),
     /// double-click resets to `default_db` (0 dB), with tabular dB readout and unity detent mark.
-    pub fn fader2(&mut self, id: WidgetId, rect: Rect, spec: &FaderSpec) -> FaderResponse {
+    pub fn fader(&mut self, id: WidgetId, rect: Rect, spec: &FaderSpec) -> FaderResponse {
         let rect = tidy(rect);
         self.focusable(id);
 

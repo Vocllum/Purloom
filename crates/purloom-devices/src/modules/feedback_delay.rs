@@ -150,8 +150,119 @@ impl ModuleRuntime for FeedbackDelay {
         {
             return false;
         }
-        self.buffer.copy_from_slice(&previous.buffer);
+        std::mem::swap(&mut self.buffer, &mut previous.buffer);
         self.write_pos = previous.write_pos;
+        previous.write_pos = 0;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_delay_adopt_swaps_buffers_without_discontinuity() {
+        let mut reg = crate::ModuleRegistry::new();
+        reg.register_module(def().unwrap()).unwrap();
+        let module_def = reg.module("purloom.feedback_delay", 1).unwrap();
+        let build_args = Build {
+            rate: 48_000,
+            values: &[1.0, 0.001, 1.0, 1.0],
+            instance: 1,
+            voice: 0,
+            assets: &[],
+        };
+        let mut prev = (module_def.build)(&build_args);
+        let mut next = (module_def.build)(&build_args);
+
+        let prev_ptr = prev
+            .as_any_mut()
+            .downcast_mut::<FeedbackDelay>()
+            .unwrap()
+            .buffer
+            .as_ptr();
+
+        let in_data = [0.75_f32; 64];
+        let mut out_a = [0.0_f32; 64];
+        {
+            let mut out_b = [0.0_f32; 64];
+            let ins = [crate::PortIn {
+                audio: [&in_data, &[]],
+                control: crate::Slope::default(),
+                events: &[],
+            }];
+            let mut outs = [
+                crate::PortOut {
+                    audio: [&mut out_b, &mut []],
+                    control: 0.0,
+                    events: &mut crate::EventBuf::new(0),
+                },
+                crate::PortOut {
+                    audio: [&mut out_a, &mut []],
+                    control: 0.0,
+                    events: &mut crate::EventBuf::new(0),
+                },
+            ];
+            let frame = crate::Frame {
+                frames: 64,
+                offset: 0,
+                length: 64,
+                tick: None,
+                grid: 0,
+            };
+            let params = [crate::Slope::default(); 4];
+            let mut io = Io::new(frame, &ins, &mut outs, &params);
+            prev.process(&mut io);
+        }
+
+        assert!(next.adopt(&mut *prev));
+        let next_ptr = next
+            .as_any_mut()
+            .downcast_mut::<FeedbackDelay>()
+            .unwrap()
+            .buffer
+            .as_ptr();
+        assert_eq!(
+            next_ptr, prev_ptr,
+            "adopt must swap ring buffers without memcpy"
+        );
+
+        let mut out_after = [0.0_f32; 32];
+        {
+            let in_cont = [0.75_f32; 32];
+            let mut out_dummy = [0.0_f32; 32];
+            let ins = [crate::PortIn {
+                audio: [&in_cont, &[]],
+                control: crate::Slope::default(),
+                events: &[],
+            }];
+            let mut outs = [
+                crate::PortOut {
+                    audio: [&mut out_dummy, &mut []],
+                    control: 0.0,
+                    events: &mut crate::EventBuf::new(0),
+                },
+                crate::PortOut {
+                    audio: [&mut out_after, &mut []],
+                    control: 0.0,
+                    events: &mut crate::EventBuf::new(0),
+                },
+            ];
+            let frame = crate::Frame {
+                frames: 32,
+                offset: 0,
+                length: 32,
+                tick: None,
+                grid: 64,
+            };
+            let params = [crate::Slope::default(); 4];
+            let mut io = Io::new(frame, &ins, &mut outs, &params);
+            next.process(&mut io);
+        }
+        assert!(
+            out_after.iter().all(|&s| (s - 0.75).abs() < 1e-6),
+            "expected continuous delayed output after swap: {out_after:?}"
+        );
     }
 }

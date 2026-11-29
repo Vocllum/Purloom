@@ -157,13 +157,13 @@ fn quit_from_the_file_menu_asks_when_dirty_and_exits_when_clean() {
     let mut window = Window::new("quit");
     window.create_project("Quit");
     window.import_three();
-    window.menu_item(24.0, 246.0);
+    window.menu_item(24.0, 275.0);
     assert_eq!(window.wb().dialog(), Dialog::Question);
     window.plain(Key::Escape);
     assert!(window.wb().studio().is_dirty());
     window.key(Key::S, primary());
     window.settle();
-    window.menu_item(24.0, 246.0);
+    window.menu_item(24.0, 275.0);
     assert!(window.poll());
 }
 

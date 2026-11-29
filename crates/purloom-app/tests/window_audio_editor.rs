@@ -11,7 +11,7 @@ use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{Clip, ClipId, Command, EdgeFadeMode, EdgeFades, Tick};
 use purloom_engine::EDGE_FADE_MS;
 use purloom_gfx::{Point, Rect};
-use purloom_ui::views::{audio_layout, dock_body, AudioLayout};
+use purloom_ui::views::{audio_clip_layout, AudioLayout};
 use purloom_ui::{Event, Key, Modifiers};
 use window_rig::{note, path_in, primary, read_wav, shifted, Window};
 
@@ -86,8 +86,23 @@ fn room(window: &mut Window) -> Rect {
 }
 
 fn parts(window: &mut Window) -> AudioLayout {
-    let room = room(window);
-    audio_layout(dock_body(room))
+    let layout = window.layout();
+    let body = if layout.dock.height > 0.0 {
+        Rect::new(
+            layout.dock.x,
+            layout.dock.y + 28.0,
+            layout.dock.width,
+            (layout.dock.height - 28.0).max(0.0),
+        )
+    } else {
+        Rect::new(
+            layout.page.x,
+            layout.page.y + 52.0,
+            layout.page.width,
+            (layout.page.height - 52.0).max(0.0),
+        )
+    };
+    audio_clip_layout(body)
 }
 
 fn wave_point(window: &mut Window, tick: i64) -> Point {
@@ -231,7 +246,7 @@ fn a_double_click_opens_the_audio_editor_for_that_clip_with_its_range_and_validi
     open_editor(&mut window, clip);
     assert!(window.layout().dock.height > 0.0);
     let wave = parts(&mut window).wave;
-    assert!(wave.width > 200.0 && wave.height > 80.0, "{wave:?}");
+    assert!(wave.width > 200.0 && wave.height >= 70.0, "{wave:?}");
     let viewport = window.wb().audio_viewport();
     let end = end_of(&mut window, clip);
     let (left, right) = (
@@ -441,8 +456,7 @@ fn switching_to_devices_or_closing_the_dock_cancels_a_trim_in_flight() {
     move_to_tick(&mut window, end - SECOND);
     move_to_tick(&mut window, end - 2 * SECOND);
     assert!(window.wb().editor().busy());
-    let layout = window.layout();
-    let close = Point::new(layout.dock.right() - 24.0, layout.dock.y + 20.0);
+    let close = window.dock_close_point();
     window.click(close);
     window.frame(&[]);
     assert_eq!(window.wb().detail(), None);

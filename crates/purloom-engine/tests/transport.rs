@@ -94,7 +94,10 @@ fn replaced_plans_return_to_the_control_side() {
     let mut block = vec![0.0; 2 * 512];
     processor.process(&mut block);
     assert_eq!(processor.notes_started(), 1);
-    assert_eq!(engine.collect_retired(), 2);
+    assert_eq!(engine.collect_retired(), 1);
+    assert_eq!(engine.plans_in_flight(), 1);
+    processor.process(&mut block);
+    assert_eq!(engine.collect_retired(), 1);
     assert_eq!(engine.plans_in_flight(), 0);
     engine.swap_plan(RenderPlan::empty()).unwrap();
 }

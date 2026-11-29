@@ -4,13 +4,13 @@ mod studio_e2e_support;
 mod window_rig;
 
 use purloom_app::lifecycle::Choice;
-use purloom_app::{sample_chain, AppAction, Content, Dialog, Keymap};
+use purloom_app::{sample_chain, ActionId, Content, Dialog};
 use purloom_core::{
     open_project, save_to_string, Addr, ClipId, Command, LaneId, LanePoint, NoteId, ParamKey,
     TrackId, TrackMix,
 };
 use purloom_gfx::{Point, Rect};
-use purloom_ui::views::{browser_volume_rect, Control};
+use purloom_ui::views::browser_volume_rect;
 use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui, WidgetId, KNOB_DRAG_PIXELS};
 use window_rig::{note, path_in, primary, Window, SIZE};
 
@@ -123,8 +123,13 @@ impl Open {
 }
 
 fn bind_export(window: &mut Window) {
-    let keymap = Keymap::new(vec![(AppAction::ExportAudio, vec!["X".parse().unwrap()])]).unwrap();
-    window.wb().set_keymap(keymap);
+    window
+        .wb()
+        .set_shortcut_overrides(vec![(
+            ActionId::builtin("export_audio"),
+            vec!["X".parse().unwrap()],
+        )])
+        .unwrap();
 }
 
 fn save(window: &mut Window) {
@@ -381,8 +386,8 @@ fn select_window(tag: &str) -> Window {
 fn marquee(tag: &str) -> Held {
     let mut window = select_window(tag);
     Held {
-        from: window.notes_point(700, 70),
-        to: window.notes_point(2_500, 62),
+        from: window.notes_point(700, 66),
+        to: window.notes_point(2_500, 59),
         far: window.notes_point(3_200, 58),
         window,
         view: note_view,
@@ -516,8 +521,8 @@ fn an_arrangement_clip_resize_a_dialog_cancels_resizes_nothing() {
 }
 
 fn open_browser(window: &mut Window) {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -1146,21 +1151,29 @@ fn an_automation_point_drag_writes_only_at_its_end_in_one_step() {
 fn a_standalone_chain_view_keeps_the_value_a_knob_applied_when_its_capture_is_cancelled() {
     let size = (1_200_u32, 520_u32);
     let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
-    let control = Control::Param {
-        device: 0,
-        param: 1,
-    };
     let rect = {
         let mut probe = Ui::new(TextSystem::bundled());
         probe.begin_frame(size.0, size.1, 0.0, &[]);
-        let output = probe.device_chain(area, &sample_chain());
+        let mut model = sample_chain();
+        let view = purloom_ui::views::DeviceRackView {
+            owner: &model.owner,
+            epoch: model.epoch,
+            color: model.color,
+            rack: model.rack,
+            cards: &model.cards,
+            modulators: &model.modulators,
+            insert_caret: None,
+            empty: None,
+        };
+        let output = probe.device_rack(area, &view, &mut model.state);
         probe.end_frame();
-        output
-            .controls
-            .iter()
-            .find(|(drawn, _)| *drawn == control)
-            .map(|(_, rect)| *rect)
-            .expect("the knob is drawn")
+        let card = output.cards[0].card;
+        Rect::new(
+            card.x + 8.0 + purloom_ui::views::KNOB_CELL_WIDTH,
+            card.y + 32.0 + 22.0 + 4.0,
+            purloom_ui::views::KNOB_CELL_WIDTH,
+            purloom_ui::views::KNOB_CELL_HEIGHT,
+        )
     };
     let at = Point::new(rect.center().x, rect.y + 20.0);
     let to = Point::new(at.x, at.y - 40.0);
@@ -1172,7 +1185,7 @@ fn a_standalone_chain_view_keeps_the_value_a_knob_applied_when_its_capture_is_ca
         let _ = content.frame(ui, size, 1.0, now, events);
     };
     let value = |content: &Content| match content {
-        Content::DeviceChain(view) => view.devices[0].params[1].value,
+        Content::DeviceChain(view) => view.cards[0].controls[1].value,
         Content::Workbench(_) => unreachable!(),
     };
     frame(&mut content, &mut ui, &[Event::PointerMoved(at)]);

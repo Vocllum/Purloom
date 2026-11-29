@@ -54,8 +54,8 @@ pub use bands::{
 };
 #[allow(unused_imports)]
 pub use docked::{
-    ClipViewV2, DockedArrangementAction, DockedArrangementOutput, DockedArrangementView,
-    MonitorModeView, TrackViewV2,
+    DockedArrangementAction, DockedArrangementOutput, DockedArrangementView, DockedClipView,
+    DockedTrackView, MonitorModeView, TakeLaneView,
 };
 #[allow(unused_imports)]
 pub use layout::{docked_arrangement_layout, DockedArrangementLayout};

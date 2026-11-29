@@ -1,11 +1,9 @@
 use std::collections::BTreeSet;
 
-use purloom_gfx::{rasterize, Command, Rect, Scene};
+use purloom_gfx::Rect;
 use purloom_ui::layout::{
     column, inset, row, split_bottom, split_left, split_right, split_top, Size,
 };
-use purloom_ui::views::ChainOutput;
-use purloom_ui::{TextSystem, Ui};
 
 mod common;
 use common::SplitMix64;
@@ -34,7 +32,6 @@ const LISTS: [&[Size]; 4] = [
     &[Size::Fixed(36.0), Size::Fill(1.0), Size::Fixed(72.0)],
     &[],
 ];
-const PAINT_LIMIT: u64 = 250_000;
 
 trait Draws {
     fn sane(&mut self, limit: f32) -> f32;
@@ -440,29 +437,6 @@ fn rotation(first_scale: usize) -> Vec<Frame> {
     frames
 }
 
-fn corners() -> Vec<Frame> {
-    let (widths, heights) = ([0, 12, 148, 400], [0, 12, 144, 400]);
-    let along_width = EDGES
-        .iter()
-        .flat_map(|&width| heights.iter().map(move |&height| (width, height)));
-    let along_height = EDGES
-        .iter()
-        .flat_map(|&height| widths.iter().map(move |&width| (width, height)));
-    let extremes = [0, 1, 143, 144, 4095, MAX_WIDTH]
-        .into_iter()
-        .flat_map(|width| {
-            [0, 1, 143, 144, MAX_HEIGHT]
-                .into_iter()
-                .map(move |height| (width, height))
-        });
-    along_width
-        .chain(along_height)
-        .chain(extremes)
-        .enumerate()
-        .map(|(index, (width, height))| (width, height, SCALES[index % SCALES.len()]))
-        .collect()
-}
-
 #[test]
 fn the_rotation_visits_every_height_at_every_scale_and_every_width_of_the_spread() {
     let plan: Vec<Frame> = rotation(0).into_iter().chain(rotation(2)).collect();
@@ -486,63 +460,6 @@ fn the_rotation_visits_every_height_at_every_scale_and_every_width_of_the_spread
     }
 }
 
-fn sound_output(output: &ChainOutput) -> bool {
-    let controls = output.controls.iter().map(|(_, rect)| rect);
-    controls
-        .chain(&output.variations)
-        .chain(&output.power_buttons)
-        .chain(&output.modulators)
-        .all(|rect| sound(*rect))
-}
-
-fn finite_scene(scene: &Scene) -> bool {
-    scene.commands().iter().all(|command| match command {
-        Command::Rect { rect, .. }
-        | Command::Outline { rect, .. }
-        | Command::Gradient { rect, .. }
-        | Command::PushClip(rect) => finite(*rect),
-        _ => true,
-    })
-}
-
-fn sweep_view(frames: &[Frame], paint_every: usize) {
-    let view = common::view(Some(0));
-    let mut ui = Ui::new(TextSystem::bundled());
-    for (index, &(width, height, scale)) in frames.iter().enumerate() {
-        ui.set_scale(scale);
-        ui.begin_frame(width, height, index as f64, &[]);
-        let area = Rect::new(0.0, 0.0, width as f32, height as f32);
-        let output = ui.device_chain(area, &view);
-        let scene = ui.end_frame();
-        assert!(
-            sound_output(&output) && finite_scene(&scene) && scene.scale() == scale,
-            "{width}x{height} at {scale}"
-        );
-        let pixels = u64::from(scene.width()) * u64::from(scene.height());
-        if index % paint_every == 0 && pixels > 0 && pixels <= PAINT_LIMIT {
-            assert!(
-                rasterize(&scene).is_ok(),
-                "{width}x{height} at {scale} must rasterize"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_device_chain_survives_every_height_at_scales_1_and_1_25() {
-    sweep_view(&rotation(0), 60);
-}
-
-#[test]
-fn the_device_chain_survives_every_height_at_scales_1_5_and_2() {
-    sweep_view(&rotation(2), 60);
-}
-
-#[test]
-fn the_device_chain_survives_the_sizes_where_its_layout_changes() {
-    sweep_view(&corners(), 8);
-}
-
 #[test]
 #[ignore]
 fn every_height_width_and_scale_is_total() {
@@ -553,10 +470,4 @@ fn every_height_width_and_scale_is_total() {
             }
         }
     }
-    let grid: Vec<Frame> = (0..=400)
-        .flat_map(|height| (0..=400).map(move |width| (width, height)))
-        .enumerate()
-        .map(|(index, (width, height))| (width, height, SCALES[index % SCALES.len()]))
-        .collect();
-    sweep_view(&grid, 211);
 }

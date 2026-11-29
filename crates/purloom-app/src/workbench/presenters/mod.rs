@@ -1,21 +1,23 @@
-pub(super) mod arrangement;
-pub(super) mod commercial;
-pub(super) mod detail;
-pub(super) mod shell;
-pub(super) mod transport;
-
-pub(super) use detail::DetailState;
+mod arrange;
+mod arrangement;
+mod devices;
+mod editors;
+mod mixer;
+mod shell;
+mod transport;
 
 use purloom_core::AssetId;
 use purloom_ui::waveform::ColumnCache;
 
-use super::view::WaveSource;
-use crate::studio::Studio;
-use crate::waveforms::PyramidState;
+pub(in crate::workbench) use editors::DetailState;
 
-pub(super) struct Waves<'a> {
-    pub(super) studio: &'a Studio,
-    pub(super) cache: &'a mut ColumnCache,
+use crate::studio::Studio;
+use crate::workbench::view::WaveSource;
+use crate::PyramidState;
+
+pub(in crate::workbench) struct Waves<'a> {
+    pub(in crate::workbench) studio: &'a Studio,
+    pub(in crate::workbench) cache: &'a mut ColumnCache,
 }
 
 impl WaveSource for Waves<'_> {

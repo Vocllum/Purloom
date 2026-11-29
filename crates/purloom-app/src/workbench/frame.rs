@@ -2,14 +2,11 @@ use std::collections::BTreeSet;
 
 use purloom_core::AssetId;
 use purloom_gfx::Rect;
-use purloom_ui::views::{
-    arrangement_layout, shell_layout_for, DockAction, NoteAction, ShellAction, Tone,
-};
+use purloom_ui::views::Tone;
 use purloom_ui::{Event, Ui};
 
-use super::format::during_notes_tool_change;
 use super::nav::{Page, Tab};
-use super::{menus, FrameOutput, Workbench};
+use super::{FrameOutput, Workbench};
 use crate::editor::{ActionId, AppAction};
 use crate::lifecycle::Generation;
 use crate::studio::{BrowserId, Polled, PreviewState, StudioEvent};
@@ -33,6 +30,9 @@ pub(super) struct FrameState {
     pub(super) shown_chip: Option<(String, Tone)>,
     pub(super) shown_preview: Option<(AssetId, PreviewState)>,
     pub(super) shown_pins: Vec<ActionId>,
+    pub(super) hovered_note_tool: Option<purloom_ui::views::NotesTool>,
+    pub(super) esc_pressed: bool,
+    pub(super) drag_cancelled_on_escape: bool,
     pub(super) touched: u64,
     pub(super) now: f64,
     pub(super) last: Option<FrameOutput>,
@@ -48,6 +48,9 @@ impl FrameState {
             shown_chip: None,
             shown_preview: None,
             shown_pins: Vec::new(),
+            hovered_note_tool: None,
+            esc_pressed: false,
+            drag_cancelled_on_escape: false,
             touched: 0,
             now: 0.0,
             last: None,
@@ -133,6 +136,7 @@ impl Workbench {
     pub(super) fn sync_after_poll(&mut self) {
         self.follow();
         self.pump();
+        self.sync_auto_record_transport();
         if !self.studio.jobs().opening {
             self.frame_state.opening = None;
         }
@@ -140,12 +144,24 @@ impl Workbench {
 
     pub fn frame(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> FrameOutput {
         self.frame_state.now = ui.now();
+        self.frame_state.esc_pressed = events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: purloom_ui::Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        self.frame_state.drag_cancelled_on_escape = false;
         self.sync_ui_theme(ui);
         self.show_preference_notices();
         let modal = self.command_bar.begin_frame();
         let before = self.frame_state.touched;
         self.studio.poll_waveforms();
         self.follow();
+        self.sync_auto_record_transport();
         self.prune_shell_nav();
         if self
             .modals
@@ -185,68 +201,37 @@ impl Workbench {
         self.detail.note_clips.prune(self.studio.project());
         self.detail.note_editor.prune(self.studio.project());
         if open && self.browser.open {
-            self.browser.refresh(&self.studio);
+            self.browser.refresh(&self.studio, &self.plugins);
         }
         self.end_unreachable_preview(open);
-        let layout = shell_layout_for(area, self.shell_parts(open, self.nav.tab.is_some()));
+        let layout = self.solve_shell_layout(area, open);
         self.nav.inspector_reach = self.reach_of(area, open);
         self.guard_devices(open, &layout);
         self.guard_audio(open, &layout);
-        let width = f64::from(arrangement_layout(layout.page).rows.width);
+        let arrange_rows = self.arrange_rows_rect(ui, layout.page);
+        let width = f64::from(arrange_rows.width.max(1.0));
         self.view.fit(self.frame_state.content, width);
         self.hold_playhead(width);
-        self.reveal(arrangement_layout(layout.page).rows.height);
+        self.reveal(arrange_rows.height);
         if self.studio.audio().is_some() {
             let peaks = self.studio.take_peaks();
             self.feedback.meter.feed(self.frame_state.now, peaks);
         }
         self.feed_track_meters();
         let finishing_tool_change = self.detail.pending_note_tool.is_some();
-        let (arrangement, notes, layout, button_tool, shown_clip) = if self.is_commercial_v2() {
-            let commercial =
-                self.paint_commercial_v2(ui, area, dock_clip, open, width, finishing_tool_change);
-            self.detail.shown_note_tool = self.detail.note_editor.tool;
-            let shown_clip = dock_clip.filter(|_| commercial.notes.is_some());
-            if !modal {
-                self.route_dock_focus(ui, events);
-            }
-            self.detail.notes_have_capture =
-                shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
-            (
-                commercial.arrangement,
-                commercial.notes,
-                commercial.layout,
-                commercial.button_tool,
-                shown_clip,
-            )
-        } else {
-            let output = self.paint(ui, area, dock_clip, open, width);
-            self.detail.shown_note_tool = self.detail.note_editor.tool;
-            let arrangement = output.arrangement.clone();
-            let notes = output.notes.clone();
-            let shown_clip = dock_clip.filter(|_| notes.is_some());
-            if !modal {
-                self.route_dock_focus(ui, events);
-            }
-            self.detail.notes_have_capture =
-                shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
-            let mut button_tool = None;
-            for action in output.actions {
-                if let ShellAction::Dock(DockAction::Notes(note_action)) = action {
-                    if shown_clip != self.notes_clip()
-                        || (finishing_tool_change && !during_notes_tool_change(note_action))
-                    {
-                        continue;
-                    }
-                    if let NoteAction::SetTool { tool } = note_action {
-                        button_tool = Some(tool);
-                        continue;
-                    }
-                }
-                self.shell_action(action, width, layout);
-            }
-            (arrangement, notes, layout, button_tool, shown_clip)
-        };
+        if !modal {
+            self.route_dock_focus(ui, events);
+        }
+        let frame_out = self.paint_shell(ui, area, dock_clip, open, width, finishing_tool_change);
+        self.frame_state.hovered_note_tool = frame_out.hovered_note_tool;
+        self.detail.shown_note_tool = self.detail.note_editor.tool;
+        let shown_clip = dock_clip.filter(|_| frame_out.notes.is_some());
+        self.detail.notes_have_capture =
+            shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
+        let arrangement = frame_out.arrangement;
+        let notes = frame_out.notes;
+        let layout = frame_out.layout;
+        let button_tool = frame_out.button_tool;
         if shown_clip.is_some() && shown_clip != self.notes_clip() {
             self.release_notes_capture();
         } else if let Some(tool) = button_tool {
@@ -285,19 +270,26 @@ impl Workbench {
     }
 
     fn end_unreachable_preview(&mut self, open: bool) {
-        let Some((asset, _)) = self.studio.preview() else {
+        if let Some((asset, _)) = self.studio.preview() {
+            let listed = open
+                && self.browser.open
+                && self
+                    .browser
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.id == BrowserId::Asset(asset));
+            if !listed {
+                self.studio.stop_preview();
+                self.frame_state.touched += 1;
+            }
             return;
-        };
-        let listed = open
-            && self.browser.open
-            && self
-                .browser
-                .entries()
-                .iter()
-                .any(|entry| entry.id == BrowserId::Asset(asset));
-        if !listed {
-            self.studio.stop_preview();
-            self.frame_state.touched += 1;
+        }
+        if let Some((path, _)) = self.studio.preview_file_path() {
+            let listed = open && self.browser.open && self.browser.has_local_sample(path);
+            if !listed {
+                self.studio.stop_preview();
+                self.frame_state.touched += 1;
+            }
         }
     }
 
@@ -308,20 +300,6 @@ impl Workbench {
         if let Some(status) = self.studio.audio().filter(|status| status.playing) {
             let tick = status.position.0 as f64;
             self.view.viewport = self.view.viewport.follow(tick, width);
-        }
-    }
-
-    pub(super) fn command_toggles(&self) -> menus::Toggles {
-        menus::Toggles {
-            adaptive_grid: self.view.grid.adaptive,
-            snap: self.studio.editor().snap.enabled,
-            follow: self.nav.follow,
-            looping: self.studio.editor().loop_enabled(),
-            browser: self.browser.open,
-            inspector: self.nav.inspector_open,
-            notes_selected: !self.detail.note_clips.is_clear(),
-            notes_tools: self.nav.focus_dock && self.dock_is_notes(),
-            notes_dock: self.dock_is_notes(),
         }
     }
 }

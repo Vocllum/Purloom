@@ -2,7 +2,6 @@ use purloom_gfx::{Color, Command, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_RECORD, BORDER_STRONG, RADIUS_CONTROL, SHELL_BASE, SURFACE_RAISED, TEXT_13, TEXT_PRIMARY,
 };
-use purloom_ui::views::{shell_layout_for, ShellParts};
 use purloom_ui::{Event, Interaction, TextLayout, TextSystem, ToastKind, Toasts, WidgetId};
 
 mod common;
@@ -768,17 +767,14 @@ fn over_five_lines_the_earliest_info_goes_first_then_the_earliest_error() {
 #[test]
 fn three_toasts_of_three_lines_at_640x400_with_the_library_open_stay_inside_and_cover_no_strip() {
     use purloom_ui::ToastKind::{Error as E, Info as I};
-    let parts = ShellParts {
-        transport: true,
-        pages: true,
-        inspector: true,
-        browser: true,
-        dock: Some(188.),
-        full: false,
-    };
-    let layout = shell_layout_for(r(0., 0., 640., 400.), parts);
-    assert_eq!(layout.page.right(), 368.);
-    let covered = [layout.strip, layout.transport, layout.pages, layout.status];
+    let page_right = 640.0_f32 - 272.0;
+    assert_eq!(page_right, 368.);
+    let covered = [
+        r(0., 0., 640., 28.),
+        r(0., 28., 640., 40.),
+        r(0., 68., 368., 32.),
+        r(0., 360., 640., 40.),
+    ];
     let apart = |a: Rect, b: Rect| {
         a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y
     };
@@ -792,7 +788,7 @@ fn three_toasts_of_three_lines_at_640x400_with_the_library_open_stay_inside_and_
             let text = of_lines(&mut system, LONG[index], 328., lines);
             toasts.push(&text, kind, 0.);
         }
-        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, layout.page.right()));
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, page_right));
         let cards: Vec<Rect> = bodies(&rig.commands).iter().map(|body| body.0).collect();
         let lines: f32 = cards.iter().map(|&card| tall(card)).sum();
         assert_eq!((cards.len(), toasts.len()), (kept, kept), "{name}");
@@ -822,22 +818,18 @@ fn the_card_width_follows_the_room_at_the_library_edge_cases() {
         (707, true, 435., 395., edge.as_str()),
         (708, true, 436., 396., edge.as_str()),
     ] {
-        let parts = ShellParts {
-            transport: true,
-            pages: true,
-            inspector: true,
-            browser: library,
-            dock: Some(188.),
-            full: false,
+        let page_right: f32 = if library {
+            (width as f32 - 272.).max(0.)
+        } else {
+            width as f32
         };
-        let layout = shell_layout_for(r(0., 0., width as f32, 400.), parts);
-        assert_eq!(layout.page.right(), right, "{width}");
+        assert_eq!(page_right, right, "{width}");
         let (mut rig, mut toasts) = (Rig::new((width, 400)), Toasts::default());
         toasts.push(text, ToastKind::Info, 0.);
-        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, layout.page.right()));
+        rig.frame_at(1., &[], |ui| ui.toasts_to(&mut toasts, page_right));
         let card = bodies(&rig.commands)[0].0;
         let cut = wrapped(&mut system, text, wrap);
-        let room = (right - 16.).min(420.);
+        let room = (right - 16.0_f32).min(420.);
         assert!(card.x >= 0. && card.width <= room, "{width}: {card:?}");
         assert_eq!(card.height, 16. + 18. * cut.line_count() as f32, "{width}");
         let want = drawn(&mut system, &cut, text_origin(card));

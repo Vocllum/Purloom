@@ -3,8 +3,7 @@ use purloom_gfx::{Color, Command, Point, Rect};
 use super::device_chain::{DeviceKey, ModAction, ParamKeyView};
 use super::devices::{CompileStateView, LatencyView};
 use super::graph_move::{
-    limit_pan, movable, pan_range, room, sanitize_position, stored, Carry, GraphCamera, GraphLod,
-    MarqueeRect, MultiCarry, MultiCarryEntry,
+    sanitize_position, GraphCamera, GraphLod, MarqueeRect, MultiCarry, MultiCarryEntry,
 };
 use super::grip::{grip_steps, Held};
 use super::touch::{Pad, Stroke};
@@ -15,30 +14,27 @@ use crate::theme::{
     TEXT_12, TEXT_13,
 };
 use crate::{
-    Align, Button, ButtonKind, CursorIcon, Key, Knob, MenuItem, MenuState, Slider, Ui, WidgetId,
+    Align, AutoState, Button, ButtonKind, Key, KnobSpec, MenuItem, MenuState, Response, Slider, Ui,
+    WidgetId,
 };
 
 const GRAPH: WidgetId = WidgetId::new("graph");
 const CANVAS: WidgetId = GRAPH.child(1);
-const ADD: WidgetId = GRAPH.child(2);
-const ADD_MENU: WidgetId = GRAPH.child(3);
-const REMOVE: WidgetId = GRAPH.child(4);
-const DISCONNECT: WidgetId = GRAPH.child(5);
-const AMOUNT: WidgetId = GRAPH.child(6);
+const CRUMB_BASE: u64 = 100;
+const FIT_BTN: WidgetId = GRAPH.child(2);
+const SWAP_BTN: WidgetId = GRAPH.child(3);
+const ADD: WidgetId = GRAPH.child(10);
+const ADD_MENU: WidgetId = GRAPH.child(11);
+const REMOVE: WidgetId = GRAPH.child(12);
+const DISCONNECT: WidgetId = GRAPH.child(13);
+const AMOUNT: WidgetId = GRAPH.child(14);
+const ASSET_MENU: WidgetId = GRAPH.child(15);
+const RESET: WidgetId = GRAPH.child(16);
 const KNOB: u64 = 1_000;
 const EXPOSE: u64 = 2_000;
 const PICK: u64 = 3_000;
-const USE: u64 = 5_000;
-const ASSET_MENU: WidgetId = GRAPH.child(7);
-const RESET: WidgetId = GRAPH.child(8);
 const CLEAR: u64 = 4_000;
-const SAMPLE_ROW: f32 = 54.0;
-
-const GRAPH2: WidgetId = WidgetId::new("graph-v2");
-const CANVAS2: WidgetId = GRAPH2.child(1);
-const CRUMB_BASE: u64 = 100;
-const FIT_BTN2: WidgetId = GRAPH2.child(2);
-const SWAP_BTN2: WidgetId = GRAPH2.child(3);
+const USE: u64 = 5_000;
 const WIRE_DEPTH_DRAG_PIXELS: f32 = 140.0;
 
 pub(super) const NODE_WIDTH: f32 = 150.0;
@@ -52,10 +48,11 @@ const ROW_GAP: f32 = 18.0;
 const INSPECTOR_WIDTH: f32 = 272.0;
 const KNOB_WIDTH: f32 = 84.0;
 const KNOB_HEIGHT: f32 = 100.0;
+const BUTTON: f32 = 28.0;
+const SAMPLE_ROW: f32 = 54.0;
 const WIRE_STEPS: usize = 20;
 const WIRE_REACH: f64 = 6.0;
-const BUTTON: f32 = 28.0;
-const TOOLBAR2: f32 = 28.0;
+const TOOLBAR: f32 = 28.0;
 pub(super) const PAN_LIMIT: f32 = 20_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -84,27 +81,27 @@ pub enum NodeKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PortView {
+pub struct GraphModelPort {
     pub label: String,
     pub signal: Signal,
     pub connected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct NodeView {
+pub struct GraphModelNode {
     pub name: String,
     pub detail: String,
     pub kind: NodeKind,
     pub column: usize,
-    pub inputs: Vec<PortView>,
-    pub outputs: Vec<PortView>,
+    pub inputs: Vec<GraphModelPort>,
+    pub outputs: Vec<GraphModelPort>,
     pub selected: bool,
     pub enabled: bool,
     pub position: Option<Point>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WireView {
+pub struct GraphModelWire {
     pub from: (usize, usize),
     pub to: (usize, usize),
     pub amount: f32,
@@ -143,17 +140,7 @@ pub struct Inspector {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraphView<'a> {
-    pub nodes: &'a [NodeView],
-    pub wires: &'a [WireView],
-    pub inspector: &'a Inspector,
-    pub catalogue: &'a [MenuItem],
-    pub assets: &'a [MenuItem],
-    pub epoch: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum GraphAction {
+pub enum DeviceGraphAction {
     Select(Option<usize>),
     SelectWire(usize),
     Connect {
@@ -262,7 +249,7 @@ pub struct SuiteCrumb {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PortView2 {
+pub struct PortView {
     pub port: u32,
     pub label: String,
     pub dir: PortDir,
@@ -275,14 +262,14 @@ pub struct PortView2 {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct NodeView2 {
+pub struct NodeView {
     pub key: NodeKey,
     pub name: String,
     pub detail: String,
     pub kind: GraphNodeKind,
     pub column: usize,
-    pub inputs: Vec<PortView2>,
-    pub outputs: Vec<PortView2>,
+    pub inputs: Vec<PortView>,
+    pub outputs: Vec<PortView>,
     pub selected: bool,
     pub enabled: bool,
     pub position: Option<Point>,
@@ -296,7 +283,7 @@ pub struct NodeView2 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WireView2 {
+pub struct WireView {
     pub key: WireKey,
     pub from: PortRef,
     pub to: PortRef,
@@ -360,7 +347,7 @@ pub struct AutoInsertPreview {
     pub label: &'static str,
 }
 
-/// Single node movement record emitted inside `GraphAction2::MoveNodes`.
+/// Single node movement record emitted inside `GraphAction::MoveNodes`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NodeMove {
     pub node: NodeKey,
@@ -370,8 +357,8 @@ pub struct NodeMove {
 
 /// Evaluates signal-domain compatibility and `N1` inline Auto-Sum / Auto-Split insertion rules.
 pub fn evaluate_port_compat(
-    nodes: &[NodeView2],
-    wires: &[WireView2],
+    nodes: &[NodeView],
+    wires: &[WireView],
     from: PortRef,
     to: PortRef,
     request_split: bool,
@@ -492,19 +479,22 @@ pub fn auto_insert_preview(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GraphView2<'a> {
+pub struct GraphView<'a> {
     pub epoch: u64,
     pub device: DeviceKey,
     pub suite_path: &'a [NodeKey],
     pub crumbs: &'a [SuiteCrumb],
-    pub nodes: &'a [NodeView2],
-    pub wires: &'a [WireView2],
+    pub nodes: &'a [NodeView],
+    pub wires: &'a [WireView],
     pub summary: Option<&'a GraphCompileSummaryView>,
+    pub inspector: Option<&'a Inspector>,
+    pub catalogue: &'a [MenuItem],
+    pub assets: &'a [MenuItem],
 }
 
-/// Key-based, epoch-fenced actions emitted by `Ui::graph_editor_v2`.
+/// Key-based, epoch-fenced actions emitted by `Ui::graph_editor`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum GraphAction2 {
+pub enum GraphAction {
     SelectNodes {
         nodes: Vec<NodeKey>,
         additive: bool,
@@ -582,11 +572,28 @@ pub enum GraphAction2 {
         param: ParamKeyView,
         epoch: u64,
     },
+    Add(usize),
+    Amount {
+        phase: ControlPhase,
+        value: f32,
+    },
+    InspectorParam {
+        control: usize,
+        phase: ControlPhase,
+        value: f32,
+    },
+    Expose(usize),
+    PickSample(usize),
+    UseAsset {
+        slot: usize,
+        asset: usize,
+    },
+    ClearSample(usize),
     Mod(ModAction),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Grab2 {
+enum Grab {
     Pan {
         last: Point,
     },
@@ -606,7 +613,7 @@ enum Grab2 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PortHit2 {
+struct PortHit {
     port_ref: PortRef,
     dir: PortDir,
     center: Point,
@@ -614,7 +621,7 @@ struct PortHit2 {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct WireHit2 {
+struct WireHit {
     key: WireKey,
     line: Vec<Point>,
     pill: Option<Rect>,
@@ -623,7 +630,7 @@ struct WireHit2 {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct GraphGeometry2 {
+pub struct GraphGeometry {
     pub toolbar: Rect,
     pub canvas: Rect,
     pub nodes: Vec<(NodeKey, Rect)>,
@@ -632,174 +639,48 @@ pub struct GraphGeometry2 {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct GraphOutput2 {
-    pub actions: Vec<GraphAction2>,
-    pub geometry: GraphGeometry2,
+pub struct GraphOutput {
+    pub actions: Vec<GraphAction>,
+    pub geometry: GraphGeometry,
     pub auto_insert_preview: Option<AutoInsertPreview>,
     pub marquee: Option<Rect>,
 }
 
-/// Interactive state for `Ui::graph_editor_v2`.
+/// Interactive state for `Ui::graph_editor`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct GraphState2 {
+pub struct GraphState {
     pad: Pad,
     pub camera: GraphCamera,
-    grab: Option<Grab2>,
+    grab: Option<Grab>,
     rubber: Option<Point>,
     nodes: Vec<(NodeKey, Rect)>,
-    ports: Vec<PortHit2>,
-    wires: Vec<WireHit2>,
+    ports: Vec<PortHit>,
+    wires: Vec<WireHit>,
+    device: Option<DeviceKey>,
     epoch: u64,
     discard: bool,
     lifted: Vec<(NodeKey, Point)>,
     landed: Vec<(NodeKey, Point)>,
     active_preview: Option<AutoInsertPreview>,
-}
-
-impl GraphState2 {
-    pub fn release(&mut self) {
-        self.grab = None;
-        self.rubber = None;
-        self.discard = false;
-        self.lifted.clear();
-        self.landed.clear();
-        self.active_preview = None;
-    }
-
-    pub fn holding(&self) -> bool {
-        self.grab.is_some()
-    }
-
-    pub fn wiring(&self) -> bool {
-        matches!(self.grab, Some(Grab2::Wire { .. }))
-    }
-
-    pub fn moving(&self) -> bool {
-        matches!(self.grab, Some(Grab2::MoveNodes(_)))
-    }
-
-    pub fn marquee_rect(&self) -> Option<Rect> {
-        match self.grab {
-            Some(Grab2::Marquee(m)) => Some(m.normalized()),
-            _ => None,
-        }
-    }
-
-    pub fn auto_insert_preview(&self) -> Option<AutoInsertPreview> {
-        self.active_preview
-    }
-
-    pub fn lifted_positions(&self) -> &[(NodeKey, Point)] {
-        &self.lifted
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Grab {
-    Port(usize, usize),
-    Canvas,
-    Node(Carry),
-}
-
-struct Surface<'a> {
-    canvas: Rect,
-    nodes: &'a [NodeView],
-    places: &'a [Point],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct PortHit {
-    node: usize,
-    port: usize,
-    output: bool,
-    center: Point,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct WireHit {
-    wire: usize,
-    line: Vec<Point>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphState {
-    pad: Pad,
-    pub pan: Point,
-    zoom: f32,
-    grab: Option<Grab>,
-    nodes: Vec<(usize, Rect)>,
-    ports: Vec<PortHit>,
-    wires: Vec<WireHit>,
-    rubber: Option<Point>,
-    last: Option<Point>,
     add: MenuState,
     assets: MenuState,
     asset_slot: usize,
     asset_identity: u64,
     grip: Option<Held<usize>>,
     amount_grip: Option<Held<()>>,
-    epoch: u64,
-    discard: bool,
-    lifted: Option<(usize, Point)>,
-    landed: Option<(usize, Point)>,
-}
-
-impl Default for GraphState {
-    fn default() -> Self {
-        Self {
-            pad: Pad::default(),
-            pan: Point::default(),
-            zoom: 1.0,
-            grab: None,
-            nodes: Vec::new(),
-            ports: Vec::new(),
-            wires: Vec::new(),
-            rubber: None,
-            last: None,
-            add: MenuState::default(),
-            assets: MenuState::default(),
-            asset_slot: 0,
-            asset_identity: 0,
-            grip: None,
-            amount_grip: None,
-            epoch: 0,
-            discard: false,
-            lifted: None,
-            landed: None,
-        }
-    }
 }
 
 impl GraphState {
-    pub fn zoom(&self) -> f32 {
-        GraphCamera::clamped_zoom(self.zoom)
-    }
-
-    pub fn set_zoom(&mut self, zoom: f32) {
-        self.zoom = GraphCamera::clamped_zoom(zoom);
-    }
-
-    pub fn camera(&self) -> GraphCamera {
-        GraphCamera::new(self.pan, self.zoom)
-    }
-
-    pub fn zoom_at(&mut self, canvas: Rect, anchor_screen: Point, factor: f32) {
-        let mut cam = self.camera();
-        cam.zoom_at(canvas, anchor_screen, factor);
-        self.pan = cam.pan;
-        self.zoom = cam.zoom;
-    }
-
     pub fn release(&mut self) {
         self.grab = None;
         self.rubber = None;
-        self.last = None;
+        self.discard = false;
         self.grip = None;
         self.amount_grip = None;
-        self.discard = false;
         self.asset_identity = 0;
-        self.lifted = None;
-        self.landed = None;
+        self.lifted.clear();
+        self.landed.clear();
+        self.active_preview = None;
     }
 
     pub fn close_menus(&mut self, ui: &mut Ui) {
@@ -814,15 +695,26 @@ impl GraphState {
     }
 
     pub fn wiring(&self) -> bool {
-        matches!(self.grab, Some(Grab::Port(..)))
+        matches!(self.grab, Some(Grab::Wire { .. }))
     }
 
     pub fn moving(&self) -> bool {
-        matches!(self.grab, Some(Grab::Node(_)))
+        matches!(self.grab, Some(Grab::MoveNodes(_)))
     }
 
-    pub fn preview(&self) -> Option<(usize, Point)> {
-        self.lifted
+    pub fn marquee_rect(&self) -> Option<Rect> {
+        match self.grab {
+            Some(Grab::Marquee(m)) => Some(m.normalized()),
+            _ => None,
+        }
+    }
+
+    pub fn auto_insert_preview(&self) -> Option<AutoInsertPreview> {
+        self.active_preview
+    }
+
+    pub fn lifted_positions(&self) -> &[(NodeKey, Point)] {
+        &self.lifted
     }
 }
 
@@ -838,16 +730,7 @@ fn signal_color(ui: &Ui, signal: Signal, audio_rate_mod: bool) -> Color {
     }
 }
 
-fn kind_color(ui: &Ui, kind: NodeKind) -> Color {
-    let palette = ui.theme().palette;
-    match kind {
-        NodeKind::Module => palette.accent_selection,
-        NodeKind::Suite => palette.signal_event,
-        NodeKind::Source | NodeKind::Sink => palette.border_strong,
-    }
-}
-
-fn kind_color_v2(ui: &Ui, kind: GraphNodeKind) -> Color {
+fn kind_color(ui: &Ui, kind: GraphNodeKind) -> Color {
     let palette = ui.theme().palette;
     match kind {
         GraphNodeKind::Module => palette.accent_selection,
@@ -860,16 +743,11 @@ fn kind_color_v2(ui: &Ui, kind: GraphNodeKind) -> Color {
 
 fn node_height(node: &NodeView) -> f32 {
     let rows = node.inputs.len().max(node.outputs.len()).max(1);
-    HEADER + rows as f32 * PORT_ROW + 8.0
-}
-
-fn node_height_v2(node: &NodeView2) -> f32 {
-    let rows = node.inputs.len().max(node.outputs.len()).max(1);
     let badge_row = if has_node_badges(node) { 16.0 } else { 0.0 };
     HEADER + rows as f32 * PORT_ROW + badge_row + 8.0
 }
 
-fn has_node_badges(node: &NodeView2) -> bool {
+fn has_node_badges(node: &NodeView) -> bool {
     node.audio_rate
         || node.sample_and_hold
         || node.cycle_cut
@@ -889,23 +767,6 @@ fn arrange(nodes: &[NodeView]) -> Vec<Point> {
             heights[node.column],
         );
         heights[node.column] += node_height(node) + ROW_GAP;
-        places.push(stored(node).unwrap_or(automatic));
-    }
-    places
-}
-
-fn arrange_v2(nodes: &[NodeView2]) -> Vec<Point> {
-    let mut heights: Vec<f32> = Vec::new();
-    let mut places = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        if heights.len() <= node.column {
-            heights.resize(node.column + 1, 0.0);
-        }
-        let automatic = Point::new(
-            node.column as f32 * (NODE_WIDTH + COLUMN_GAP),
-            heights[node.column],
-        );
-        heights[node.column] += node_height_v2(node) + ROW_GAP;
         let persisted = node
             .position
             .filter(|_| node.kind.is_movable())
@@ -915,21 +776,12 @@ fn arrange_v2(nodes: &[NodeView2]) -> Vec<Point> {
     places
 }
 
-fn node_rect(origin: Point, nodes: &[NodeView], places: &[Point], index: usize) -> Rect {
-    Rect::new(
-        origin.x + places[index].x,
-        origin.y + places[index].y,
-        NODE_WIDTH,
-        node_height(&nodes[index]),
-    )
-}
-
-fn node_world_rect_v2(nodes: &[NodeView2], places: &[Point], index: usize) -> Rect {
+fn node_world_rect(nodes: &[NodeView], places: &[Point], index: usize) -> Rect {
     Rect::new(
         places[index].x,
         places[index].y,
         NODE_WIDTH,
-        node_height_v2(&nodes[index]),
+        node_height(&nodes[index]),
     )
 }
 
@@ -1199,42 +1051,17 @@ fn clamp_wire_depth(amount: f32, bipolar: bool) -> f32 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphGeometry {
-    pub canvas: Rect,
-    pub inspector: Rect,
-    pub nodes: Vec<Rect>,
-}
-
-pub fn graph_geometry(rect: Rect, nodes: &[NodeView], pan: Point) -> GraphGeometry {
+pub fn graph_geometry(rect: Rect, nodes: &[NodeView], camera: GraphCamera) -> GraphGeometry {
     let rect = tidy(rect);
-    let (inspector, canvas) = split_right(rect, INSPECTOR_WIDTH.min((rect.width / 2.0).floor()));
-    let origin = Point::new(canvas.x + PAD + pan.x, canvas.y + PAD + pan.y);
+    let (_inspector, canvas_area) =
+        split_right(rect, INSPECTOR_WIDTH.min((rect.width / 2.0).floor()));
+    let (toolbar, canvas) = split_top(canvas_area, TOOLBAR);
     let places = arrange(nodes);
-    GraphGeometry {
-        canvas,
-        inspector,
-        nodes: (0..nodes.len())
-            .map(|index| node_rect(origin, nodes, &places, index))
-            .collect(),
-    }
-}
-
-pub fn graph_port(node: Rect, row: usize, output: bool) -> Point {
-    port_center(node, row, output)
-}
-
-/// Computes transformed screen-space geometry for `GraphView2` under `camera`.
-#[allow(dead_code)]
-pub fn graph_geometry_v2(rect: Rect, nodes: &[NodeView2], camera: GraphCamera) -> GraphGeometry2 {
-    let rect = tidy(rect);
-    let (toolbar, canvas) = split_top(rect, TOOLBAR2);
-    let places = arrange_v2(nodes);
     let zoom = GraphCamera::clamped_zoom(camera.zoom);
     let mut node_rects = Vec::with_capacity(nodes.len());
     let mut ports = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
-        let world_rect = node_world_rect_v2(nodes, &places, index);
+        let world_rect = node_world_rect(nodes, &places, index);
         let screen_rect = camera.world_rect_to_screen(canvas, world_rect);
         node_rects.push((node.key, screen_rect));
         for (row, port) in node.inputs.iter().enumerate() {
@@ -1258,7 +1085,7 @@ pub fn graph_geometry_v2(rect: Rect, nodes: &[NodeView2], camera: GraphCamera) -
             ));
         }
     }
-    GraphGeometry2 {
+    GraphGeometry {
         toolbar,
         canvas,
         nodes: node_rects,
@@ -1268,16 +1095,18 @@ pub fn graph_geometry_v2(rect: Rect, nodes: &[NodeView2], camera: GraphCamera) -
 }
 
 impl Ui {
-    pub fn graph_editor_v2(
+    pub fn graph_editor(
         &mut self,
         rect: Rect,
-        view: &GraphView2<'_>,
-        state: &mut GraphState2,
-    ) -> GraphOutput2 {
+        view: &GraphView<'_>,
+        state: &mut GraphState,
+    ) -> GraphOutput {
         let rect = tidy(rect);
-        let (toolbar, canvas) = split_top(rect, TOOLBAR2);
+        let (inspector_rect, canvas_area) =
+            split_right(rect, INSPECTOR_WIDTH.min((rect.width / 2.0).floor()));
+        let (toolbar, canvas) = split_top(canvas_area, TOOLBAR);
         let mut actions = Vec::new();
-        let empty_geom = GraphGeometry2 {
+        let empty_geom = GraphGeometry {
             toolbar,
             canvas,
             nodes: Vec::new(),
@@ -1285,7 +1114,7 @@ impl Ui {
             wire_pills: Vec::new(),
         };
         if rect.width <= 0.0 || rect.height <= 0.0 {
-            return GraphOutput2 {
+            return GraphOutput {
                 actions,
                 geometry: empty_geom,
                 auto_insert_preview: None,
@@ -1295,7 +1124,7 @@ impl Ui {
 
         let palette = self.theme().palette;
 
-        self.graph_toolbar_v2(toolbar, canvas, view, state, &mut actions);
+        self.graph_toolbar(toolbar, canvas, view, state, &mut actions);
 
         self.scene().push(Command::Rect {
             rect: canvas,
@@ -1303,14 +1132,15 @@ impl Ui {
             color: palette.shell_inset,
         });
 
-        let stale = state.epoch != view.epoch;
+        let stale = state.epoch != view.epoch || state.device != Some(view.device);
         if stale {
             state.grab = None;
             state.rubber = None;
             state.active_preview = None;
         }
-        let strokes = state.pad.run(self, CANVAS2, canvas);
-        let middle_hit = self.interact_button(CANVAS2, canvas, Button::Middle);
+        state.device = Some(view.device);
+        let strokes = state.pad.run(self, CANVAS, canvas);
+        let middle_hit = self.interact_button(CANVAS, canvas, Button::Middle);
         let sequence = state.pad.origin().is_some();
         let dropped = stale || state.discard;
         state.discard = if stale {
@@ -1365,16 +1195,16 @@ impl Ui {
             ));
         }
 
-        let mut places = arrange_v2(view.nodes);
+        let mut places = arrange(view.nodes);
         if !dropped {
             for stroke in strokes {
-                self.graph_stroke_v2(stroke, canvas, view, &places, state, &mut actions);
+                self.graph_stroke(stroke, canvas, view, &places, state, &mut actions);
             }
         }
         state.epoch = view.epoch;
 
         state.lifted = match &state.grab {
-            Some(Grab2::MoveNodes(carry)) => carry
+            Some(Grab::MoveNodes(carry)) => carry
                 .targets(canvas, state.camera)
                 .into_iter()
                 .map(|(k, _, _, pt)| (NodeKey(k), pt))
@@ -1398,7 +1228,7 @@ impl Ui {
         let mut wire_pills = Vec::new();
 
         let world_rects: Vec<Rect> = (0..view.nodes.len())
-            .map(|i| node_world_rect_v2(view.nodes, &places, i))
+            .map(|i| node_world_rect(view.nodes, &places, i))
             .collect();
         let screen_rects: Vec<Rect> = world_rects
             .iter()
@@ -1428,18 +1258,18 @@ impl Ui {
             };
             let line = bezier(from_s, to_s);
             let live_amount = match &state.grab {
-                Some(Grab2::WireDepth {
+                Some(Grab::WireDepth {
                     wire: active_key,
                     last_amount,
                     ..
                 }) if *active_key == wire.key => *last_amount,
                 _ => wire.amount,
             };
-            let pill = self.draw_wire_v2(&line, wire, live_amount, lod, zoom, canvas);
+            let pill = self.draw_wire(&line, wire, live_amount, lod, zoom, canvas);
             if let Some(p) = pill {
                 wire_pills.push((wire.key, p));
             }
-            drawn_wires.push(WireHit2 {
+            drawn_wires.push(WireHit {
                 key: wire.key,
                 line,
                 pill,
@@ -1461,14 +1291,14 @@ impl Ui {
             let node = &view.nodes[index];
             let srect = screen_rects[index];
             let wrect = world_rects[index];
-            self.draw_node_v2(srect, node, lod, zoom);
+            self.draw_node(srect, node, lod, zoom);
             drawn_nodes.push((node.key, srect));
             if lod != GraphLod::ChipOnly {
                 for (row, port) in node.inputs.iter().enumerate() {
                     let center = port_center_scaled(srect, row, false, zoom);
                     let world_center = port_center(wrect, row, false);
-                    self.draw_port_v2(center, port, false, srect, lod, zoom);
-                    drawn_ports.push(PortHit2 {
+                    self.draw_port(center, port, false, srect, lod, zoom);
+                    drawn_ports.push(PortHit {
                         port_ref: PortRef {
                             node: node.key,
                             port: port.port,
@@ -1481,8 +1311,8 @@ impl Ui {
                 for (row, port) in node.outputs.iter().enumerate() {
                     let center = port_center_scaled(srect, row, true, zoom);
                     let world_center = port_center(wrect, row, true);
-                    self.draw_port_v2(center, port, true, srect, lod, zoom);
-                    drawn_ports.push(PortHit2 {
+                    self.draw_port(center, port, true, srect, lod, zoom);
+                    drawn_ports.push(PortHit {
                         port_ref: PortRef {
                             node: node.key,
                             port: port.port,
@@ -1496,7 +1326,7 @@ impl Ui {
         }
 
         let mut current_preview = None;
-        if let (Some(Grab2::Wire { from, hover }), Some(cursor)) = (&state.grab, state.rubber) {
+        if let (Some(Grab::Wire { from, hover }), Some(cursor)) = (&state.grab, state.rubber) {
             if let Some(src_hit) = drawn_ports
                 .iter()
                 .find(|h| h.dir == PortDir::Output && h.port_ref == *from)
@@ -1579,7 +1409,9 @@ impl Ui {
 
         self.pop_clip();
 
-        let geometry = GraphGeometry2 {
+        self.graph_inspector(inspector_rect, view, state, &mut actions);
+
+        let geometry = GraphGeometry {
             toolbar,
             canvas,
             nodes: drawn_nodes.clone(),
@@ -1593,7 +1425,7 @@ impl Ui {
         state.ports = drawn_ports;
         state.wires = drawn_wires;
 
-        GraphOutput2 {
+        GraphOutput {
             actions,
             geometry,
             auto_insert_preview: current_preview,
@@ -1601,13 +1433,379 @@ impl Ui {
         }
     }
 
-    fn graph_toolbar_v2(
+    fn graph_inspector(
+        &mut self,
+        rect: Rect,
+        view: &GraphView<'_>,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
+    ) {
+        let palette = self.theme().palette;
+        let fallback = Inspector::default();
+        let inspector = view.inspector.unwrap_or(&fallback);
+        let held = inspector
+            .samples
+            .get(state.asset_slot)
+            .map(|row| row.identity);
+        if state.assets.open && held != Some(state.asset_identity) {
+            state.assets.open = false;
+            self.menu(ASSET_MENU, view.assets, &mut state.assets);
+        }
+        let inner = inset(rect, SPACE_3, 0.0);
+        self.scene().push(Command::Rect {
+            rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
+            radius: 0.0,
+            color: palette.border_subtle,
+        });
+        let (head, rest) = split_top(inner, BUTTON);
+        let (add, title) = split_right(head, 84.0);
+        self.label(
+            title,
+            &inspector.title,
+            TEXT_13.medium(),
+            palette.text_primary,
+            Align::Start,
+        );
+        if self
+            .action_button(
+                ADD,
+                add,
+                "Add...",
+                ButtonKind::Primary,
+                !view.catalogue.is_empty(),
+            )
+            .clicked
+        {
+            state.add.open = true;
+            state.add.anchor = add;
+        }
+        if state.add.open {
+            let response = self.menu(ADD_MENU, view.catalogue, &mut state.add);
+            if let Some(item) = response.chosen {
+                actions.push(GraphAction::Add(item));
+            }
+            if response.chosen.is_some() || response.dismissed {
+                state.add.open = false;
+            }
+        }
+        let rest = inset(rest, 0.0, SPACE_2);
+        let (foot, body) = split_bottom(rest, BUTTON);
+        if let Some(wire) = &inspector.wire {
+            self.wire_inspector(body, wire, state, actions);
+        } else {
+            self.node_controls(body, view, inspector, state, actions);
+        }
+        let (remove, disconnect) = split_left(foot, (foot.width / 2.0).floor() - SPACE_1);
+        let disconnect = Rect::new(
+            disconnect.x + 2.0 * SPACE_1,
+            disconnect.y,
+            (disconnect.width - 2.0 * SPACE_1).max(0.0),
+            disconnect.height,
+        );
+        let wire_selected = inspector.wire.is_some();
+        if self
+            .action_button(
+                REMOVE,
+                remove,
+                "Remove node",
+                ButtonKind::Plain,
+                inspector.can_remove && !wire_selected,
+            )
+            .clicked
+        {
+            let selected_nodes: Vec<NodeKey> = view
+                .nodes
+                .iter()
+                .filter(|n| n.selected)
+                .map(|n| n.key)
+                .collect();
+            if !selected_nodes.is_empty() {
+                actions.push(GraphAction::RemoveNodes {
+                    nodes: selected_nodes,
+                    epoch: view.epoch,
+                });
+            }
+        }
+        let carried = view
+            .nodes
+            .iter()
+            .position(|node| node.selected && node.kind.is_movable())
+            .filter(|_| !wire_selected);
+        match carried {
+            Some(node_idx) => {
+                let placed = view.nodes[node_idx].position.is_some();
+                let reset = self.action_button(
+                    RESET,
+                    disconnect,
+                    "Reset position",
+                    ButtonKind::Plain,
+                    placed,
+                );
+                if reset.clicked {
+                    actions.push(GraphAction::ResetPositions {
+                        nodes: vec![view.nodes[node_idx].key],
+                        epoch: view.epoch,
+                    });
+                }
+            }
+            None => {
+                let button = self.action_button(
+                    DISCONNECT,
+                    disconnect,
+                    "Disconnect",
+                    ButtonKind::Plain,
+                    wire_selected,
+                );
+                if button.clicked {
+                    if let Some(wire) = view.wires.iter().find(|w| w.selected) {
+                        actions.push(GraphAction::Disconnect {
+                            wire: wire.key,
+                            epoch: view.epoch,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn wire_inspector(
+        &mut self,
+        body: Rect,
+        wire: &WireInspect,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
+    ) {
+        let palette = self.theme().palette;
+        let (line, rest) = split_top(body, TEXT_12.line_height);
+        self.label(
+            line,
+            &format!("{}  to  {}", wire.from, wire.to),
+            TEXT_12,
+            palette.text_secondary,
+            Align::Start,
+        );
+        let (caption, rest) = split_top(inset(rest, 0.0, SPACE_2), TEXT_11.line_height);
+        self.label(caption, "Amount", TEXT_11, palette.text_muted, Align::Start);
+        let (slider, rest) = split_top(inset(rest, 0.0, SPACE_1), 28.0);
+        let unit = ((wire.amount.clamp(-1.0, 1.0)) + 1.0) / 2.0;
+        let reply = self.slider(
+            AMOUNT,
+            slider,
+            &Slider {
+                value: unit,
+                default: 1.0,
+                bipolar: true,
+                color: palette.accent_selection,
+            },
+        );
+        for (phase, next_unit) in grip_steps(&mut state.amount_grip, (), unit, &reply) {
+            actions.push(GraphAction::Amount {
+                phase,
+                value: (next_unit * 2.0 - 1.0).clamp(-1.0, 1.0),
+            });
+        }
+        let shown = format!("{:+.2}", wire.amount);
+        let (text, _) = split_top(rest, TEXT_12.line_height);
+        self.label(
+            text,
+            &shown,
+            TEXT_12.mono(),
+            palette.text_primary,
+            Align::Start,
+        );
+    }
+
+    fn sample_slots(
+        &mut self,
+        body: Rect,
+        view: &GraphView<'_>,
+        inspector: &Inspector,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
+    ) -> Rect {
+        let palette = self.theme().palette;
+        let samples = &inspector.samples;
+        if samples.is_empty() {
+            return body;
+        }
+        let height = (samples.len() as f32 * SAMPLE_ROW).min(body.height);
+        let (rows, rest) = split_top(body, height);
+        self.push_clip(rows);
+        for (index, sample) in samples.iter().enumerate() {
+            let button = |base: u64| GRAPH.child(base + index as u64).child(sample.identity);
+            let row = Rect::new(
+                rows.x,
+                rows.y + index as f32 * SAMPLE_ROW,
+                rows.width,
+                SAMPLE_ROW,
+            );
+            let (line, buttons) = split_top(row, TEXT_11.line_height + SPACE_1);
+            let (name, ink) = match (&sample.file, sample.missing) {
+                (Some(file), true) => (format!("{file} (file missing)"), palette.accent_record),
+                (Some(file), false) => (file.clone(), palette.text_primary),
+                (None, _) => ("empty".to_owned(), palette.text_muted),
+            };
+            self.label(
+                line,
+                &format!("{}: {name}", sample.label),
+                TEXT_11,
+                ink,
+                Align::Start,
+            );
+            let third = ((buttons.width - 2.0 * SPACE_1) / 3.0).floor();
+            let cell = |slot: f32| {
+                inset(
+                    Rect::new(
+                        buttons.x + slot * (third + SPACE_1),
+                        buttons.y,
+                        third,
+                        buttons.height,
+                    ),
+                    0.0,
+                    2.0,
+                )
+            };
+            let project = cell(0.0);
+            if self
+                .action_button(
+                    button(USE),
+                    project,
+                    "Project...",
+                    ButtonKind::Plain,
+                    !view.assets.is_empty(),
+                )
+                .clicked
+            {
+                state.assets.open = true;
+                state.assets.anchor = project;
+                state.asset_slot = index;
+                state.asset_identity = sample.identity;
+            }
+            if self
+                .action_button(button(PICK), cell(1.0), "File...", ButtonKind::Plain, true)
+                .clicked
+            {
+                actions.push(GraphAction::PickSample(index));
+            }
+            if self
+                .action_button(
+                    button(CLEAR),
+                    cell(2.0),
+                    "Clear",
+                    ButtonKind::Plain,
+                    sample.file.is_some(),
+                )
+                .clicked
+            {
+                actions.push(GraphAction::ClearSample(index));
+            }
+        }
+        self.pop_clip();
+        if state.assets.open {
+            let response = self.menu(ASSET_MENU, view.assets, &mut state.assets);
+            if let Some(asset) = response.chosen {
+                actions.push(GraphAction::UseAsset {
+                    slot: state.asset_slot,
+                    asset,
+                });
+            }
+            if response.chosen.is_some() || response.dismissed {
+                state.assets.open = false;
+            }
+        }
+        inset(rest, 0.0, SPACE_1)
+    }
+
+    fn node_controls(
+        &mut self,
+        body: Rect,
+        view: &GraphView<'_>,
+        inspector: &Inspector,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
+    ) {
+        let palette = self.theme().palette;
+        let body = self.sample_slots(body, view, inspector, state, actions);
+        if inspector.controls.is_empty() {
+            if inspector.samples.is_empty() {
+                self.label(
+                    body,
+                    "Select a module to edit its parameters",
+                    TEXT_12,
+                    palette.text_muted,
+                    Align::Center,
+                );
+            }
+            return;
+        }
+        let per_row = ((body.width / KNOB_WIDTH).floor() as usize).max(1);
+        self.push_clip(body);
+        for (index, item) in inspector.controls.iter().enumerate() {
+            let (column, line) = (index % per_row, index / per_row);
+            let cell = Rect::new(
+                body.x + column as f32 * KNOB_WIDTH,
+                body.y + line as f32 * (KNOB_HEIGHT + 22.0),
+                KNOB_WIDTH,
+                KNOB_HEIGHT,
+            );
+            if cell.y > body.bottom() {
+                break;
+            }
+            let control = &item.control;
+            let reply = self.knob(
+                GRAPH.child(KNOB + index as u64),
+                cell,
+                &KnobSpec {
+                    label: &control.label,
+                    value: control.value.clamp(0.0, 1.0),
+                    default: control.default.clamp(0.0, 1.0),
+                    bipolar: control.bipolar,
+                    routes: &[],
+                    effective_value: None,
+                    telemetry_slot: None,
+                    automation: AutoState::None,
+                    display: &control.display,
+                    color: palette.accent_selection,
+                    hint: None,
+                },
+            );
+            let response = Response {
+                changed: reply.value,
+                ..reply.base
+            };
+            for (phase, value) in grip_steps(&mut state.grip, index, control.value, &response) {
+                actions.push(GraphAction::InspectorParam {
+                    control: index,
+                    phase,
+                    value,
+                });
+            }
+            let tag = Rect::new(cell.x + 6.0, cell.bottom() + 2.0, cell.width - 12.0, 18.0);
+            if item.on_panel {
+                self.label(tag, "On panel", TEXT_10, palette.text_muted, Align::Center);
+            } else if self
+                .action_button(
+                    GRAPH.child(EXPOSE + index as u64),
+                    tag,
+                    "To panel",
+                    ButtonKind::Plain,
+                    true,
+                )
+                .clicked
+            {
+                actions.push(GraphAction::Expose(index));
+            }
+        }
+        self.pop_clip();
+    }
+
+    fn graph_toolbar(
         &mut self,
         toolbar: Rect,
         canvas: Rect,
-        view: &GraphView2<'_>,
-        state: &mut GraphState2,
-        actions: &mut Vec<GraphAction2>,
+        view: &GraphView<'_>,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
     ) {
         let palette = self.theme().palette;
         self.scene().push(Command::Rect {
@@ -1638,11 +1836,11 @@ impl Ui {
             }
             let active = idx + 1 == view.crumbs.len();
             if self
-                .interact(GRAPH2.child(CRUMB_BASE + idx as u64), cell)
+                .interact(GRAPH.child(CRUMB_BASE + idx as u64), cell)
                 .clicked
                 && !active
             {
-                actions.push(GraphAction2::NavigateCrumb(idx));
+                actions.push(GraphAction::NavigateCrumb(idx));
             }
             self.label(
                 cell,
@@ -1660,7 +1858,7 @@ impl Ui {
         let (fit_rect, rest) = split_right(right_tools, 38.0);
         if self
             .action_button(
-                FIT_BTN2,
+                FIT_BTN,
                 fit_rect,
                 "Fit",
                 ButtonKind::Plain,
@@ -1704,8 +1902,8 @@ impl Ui {
                 color: col.with_alpha(0.16),
             });
             self.label(chip, &text, TEXT_10.mono(), col, Align::Center);
-            if dirty && self.interact(SWAP_BTN2, chip).clicked {
-                actions.push(GraphAction2::ApplySwapRevision {
+            if dirty && self.interact(SWAP_BTN, chip).clicked {
+                actions.push(GraphAction::ApplySwapRevision {
                     target_rev: summary.editing_rev,
                     epoch: view.epoch,
                 });
@@ -1713,18 +1911,18 @@ impl Ui {
         }
     }
 
-    fn frame_graph_nodes(&self, canvas: Rect, nodes: &[NodeView2], camera: &mut GraphCamera) {
+    fn frame_graph_nodes(&self, canvas: Rect, nodes: &[NodeView], camera: &mut GraphCamera) {
         if nodes.is_empty() {
             return;
         }
-        let places = arrange_v2(nodes);
+        let places = arrange(nodes);
         let selected_any = nodes.iter().any(|n| n.selected);
         let mut bounds: Option<Rect> = None;
         for (i, node) in nodes.iter().enumerate() {
             if selected_any && !node.selected {
                 continue;
             }
-            let r = node_world_rect_v2(nodes, &places, i);
+            let r = node_world_rect(nodes, &places, i);
             bounds = Some(match bounds {
                 Some(acc) => acc.union(r),
                 None => r,
@@ -1779,20 +1977,20 @@ impl Ui {
         }
     }
 
-    fn graph_stroke_v2(
+    fn graph_stroke(
         &mut self,
         stroke: Stroke,
         canvas: Rect,
-        view: &GraphView2<'_>,
+        view: &GraphView<'_>,
         places: &[Point],
-        state: &mut GraphState2,
-        actions: &mut Vec<GraphAction2>,
+        state: &mut GraphState,
+        actions: &mut Vec<GraphAction>,
     ) {
         let zoom = GraphCamera::clamped_zoom(state.camera.zoom);
         let port_reach = (PORT_REACH * zoom).max(6.0);
         let header_h = HEADER * zoom;
 
-        let port_at = |ports: &[PortHit2], at: Point, dir: PortDir| -> Option<PortHit2> {
+        let port_at = |ports: &[PortHit], at: Point, dir: PortDir| -> Option<PortHit> {
             ports
                 .iter()
                 .rev()
@@ -1803,7 +2001,7 @@ impl Ui {
                 })
                 .copied()
         };
-        let pill_at = |state: &GraphState2, at: Point| -> Option<(WireKey, f32, bool)> {
+        let pill_at = |state: &GraphState, at: Point| -> Option<(WireKey, f32, bool)> {
             state
                 .wires
                 .iter()
@@ -1811,7 +2009,7 @@ impl Ui {
                 .find(|w| w.pill.is_some_and(|r| r.contains(at)))
                 .map(|w| (w.key, w.amount, w.bipolar))
         };
-        let node_at = |state: &GraphState2, at: Point| -> Option<(NodeKey, Rect)> {
+        let node_at = |state: &GraphState, at: Point| -> Option<(NodeKey, Rect)> {
             state
                 .nodes
                 .iter()
@@ -1838,19 +2036,19 @@ impl Ui {
                         } else {
                             1.0
                         };
-                        actions.push(GraphAction2::SetWireDepth {
+                        actions.push(GraphAction::SetWireDepth {
                             wire,
                             phase: ControlPhase::Instant,
                             amount: clamp_wire_depth(reset, bipolar),
                             epoch: view.epoch,
                         });
                     } else if modifiers.alt {
-                        actions.push(GraphAction2::ToggleWireBipolar {
+                        actions.push(GraphAction::ToggleWireBipolar {
                             wire,
                             epoch: view.epoch,
                         });
                     } else {
-                        actions.push(GraphAction2::SelectWire {
+                        actions.push(GraphAction::SelectWire {
                             wire,
                             epoch: view.epoch,
                         });
@@ -1869,7 +2067,7 @@ impl Ui {
                             if node.kind.is_nestable() {
                                 let mut path = view.suite_path.to_vec();
                                 path.push(node.key);
-                                actions.push(GraphAction2::EnterNestedGraph {
+                                actions.push(GraphAction::EnterNestedGraph {
                                     device: view.device,
                                     node: node.key,
                                     suite_path: path,
@@ -1879,7 +2077,7 @@ impl Ui {
                             }
                         }
                     }
-                    actions.push(GraphAction2::SelectNodes {
+                    actions.push(GraphAction::SelectNodes {
                         nodes: vec![key],
                         additive: modifiers.shift,
                         epoch: view.epoch,
@@ -1892,11 +2090,11 @@ impl Ui {
                         .any(|pair| distance(at, pair[0], pair[1]) <= WIRE_REACH)
                 });
                 match wire {
-                    Some(hit) => actions.push(GraphAction2::SelectWire {
+                    Some(hit) => actions.push(GraphAction::SelectWire {
                         wire: hit.key,
                         epoch: view.epoch,
                     }),
-                    None => actions.push(GraphAction2::SelectNodes {
+                    None => actions.push(GraphAction::SelectNodes {
                         nodes: Vec::new(),
                         additive: false,
                         epoch: view.epoch,
@@ -1909,7 +2107,7 @@ impl Ui {
                 modifiers,
             } => {
                 if let Some((wire, amount, bipolar)) = pill_at(state, from) {
-                    actions.push(GraphAction2::SetWireDepth {
+                    actions.push(GraphAction::SetWireDepth {
                         wire,
                         phase: ControlPhase::Begin,
                         amount,
@@ -1919,14 +2117,14 @@ impl Ui {
                     let delta = -(at.y - from.y) * scale / WIRE_DEPTH_DRAG_PIXELS;
                     let next = clamp_wire_depth(amount + delta, bipolar);
                     if (next - amount).abs() > 1.0e-5 {
-                        actions.push(GraphAction2::SetWireDepth {
+                        actions.push(GraphAction::SetWireDepth {
                             wire,
                             phase: ControlPhase::Update,
                             amount: next,
                             epoch: view.epoch,
                         });
                     }
-                    state.grab = Some(Grab2::WireDepth {
+                    state.grab = Some(Grab::WireDepth {
                         wire,
                         start_amount: amount,
                         last_amount: next,
@@ -1948,7 +2146,7 @@ impl Ui {
                         );
                         (dst.port_ref, compat)
                     });
-                    state.grab = Some(Grab2::Wire {
+                    state.grab = Some(Grab::Wire {
                         from: hit.port_ref,
                         hover,
                     });
@@ -1972,7 +2170,7 @@ impl Ui {
                                     })
                                     .collect()
                             } else {
-                                actions.push(GraphAction2::SelectNodes {
+                                actions.push(GraphAction::SelectNodes {
                                     nodes: vec![key],
                                     additive: modifiers.shift,
                                     epoch: view.epoch,
@@ -2001,7 +2199,7 @@ impl Ui {
                                     !modifiers.shift,
                                 );
                                 carry.update(at, !modifiers.shift);
-                                state.grab = Some(Grab2::MoveNodes(carry));
+                                state.grab = Some(Grab::MoveNodes(carry));
                                 return;
                             }
                         }
@@ -2010,30 +2208,30 @@ impl Ui {
 
                 // 4) Alt+drag pans canvas; plain empty drag starts Marquee multi-select!
                 if modifiers.alt {
-                    state.grab = Some(Grab2::Pan { last: at });
+                    state.grab = Some(Grab::Pan { last: at });
                     state.camera.pan = GraphCamera::clamp_pan(Point::new(
                         state.camera.pan.x + (at.x - from.x),
                         state.camera.pan.y + (at.y - from.y),
                     ));
                 } else {
-                    state.grab = Some(Grab2::Marquee(MarqueeRect::new(from, at)));
+                    state.grab = Some(Grab::Marquee(MarqueeRect::new(from, at)));
                 }
             }
             Stroke::Update { at, modifiers, .. } => match state.grab.as_mut() {
-                Some(Grab2::Pan { last }) => {
+                Some(Grab::Pan { last }) => {
                     state.camera.pan = GraphCamera::clamp_pan(Point::new(
                         state.camera.pan.x + (at.x - last.x),
                         state.camera.pan.y + (at.y - last.y),
                     ));
                     *last = at;
                 }
-                Some(Grab2::Marquee(marquee)) => {
+                Some(Grab::Marquee(marquee)) => {
                     marquee.to = at;
                 }
-                Some(Grab2::MoveNodes(carry)) => {
+                Some(Grab::MoveNodes(carry)) => {
                     carry.update(at, !modifiers.shift);
                 }
-                Some(Grab2::Wire { from, hover }) => {
+                Some(Grab::Wire { from, hover }) => {
                     state.rubber = Some(at);
                     let from_ref = *from;
                     *hover = port_at(&state.ports, at, PortDir::Input).map(|dst| {
@@ -2047,7 +2245,7 @@ impl Ui {
                         (dst.port_ref, compat)
                     });
                 }
-                Some(Grab2::WireDepth {
+                Some(Grab::WireDepth {
                     wire,
                     start_amount,
                     last_amount,
@@ -2059,7 +2257,7 @@ impl Ui {
                     let next = clamp_wire_depth(*start_amount + delta, *bipolar);
                     if (next - *last_amount).abs() > 1.0e-5 {
                         *last_amount = next;
-                        actions.push(GraphAction2::SetWireDepth {
+                        actions.push(GraphAction::SetWireDepth {
                             wire: *wire,
                             phase: ControlPhase::Update,
                             amount: next,
@@ -2071,7 +2269,7 @@ impl Ui {
             },
             Stroke::End { at, modifiers, .. } => {
                 match state.grab.take() {
-                    Some(Grab2::Marquee(mut marquee)) => {
+                    Some(Grab::Marquee(mut marquee)) => {
                         marquee.to = at;
                         let hit = marquee.hit_keys(&state.nodes);
                         let movable_hits: Vec<NodeKey> = hit
@@ -2083,13 +2281,13 @@ impl Ui {
                                     .is_some_and(|n| n.kind.is_movable())
                             })
                             .collect();
-                        actions.push(GraphAction2::SelectNodes {
+                        actions.push(GraphAction::SelectNodes {
                             nodes: movable_hits,
                             additive: modifiers.shift,
                             epoch: view.epoch,
                         });
                     }
-                    Some(Grab2::MoveNodes(mut carry)) => {
+                    Some(Grab::MoveNodes(mut carry)) => {
                         carry.update(at, !modifiers.shift);
                         let targets = carry.targets(canvas, state.camera);
                         let mut moves = Vec::new();
@@ -2108,13 +2306,13 @@ impl Ui {
                             }
                         }
                         if !moves.is_empty() {
-                            actions.push(GraphAction2::MoveNodes {
+                            actions.push(GraphAction::MoveNodes {
                                 moves,
                                 epoch: view.epoch,
                             });
                         }
                     }
-                    Some(Grab2::Wire { from, .. }) => {
+                    Some(Grab::Wire { from, .. }) => {
                         if let Some(dst) = port_at(&state.ports, at, PortDir::Input) {
                             let compat = evaluate_port_compat(
                                 view.nodes,
@@ -2125,7 +2323,7 @@ impl Ui {
                             );
                             match compat {
                                 PortCompat::Ok | PortCompat::OkConvert(_) => {
-                                    actions.push(GraphAction2::Connect {
+                                    actions.push(GraphAction::Connect {
                                         from,
                                         to: dst.port_ref,
                                         epoch: view.epoch,
@@ -2145,7 +2343,7 @@ impl Ui {
                                         dst.port_ref,
                                         compat,
                                     ) {
-                                        actions.push(GraphAction2::ConnectAutoInsert {
+                                        actions.push(GraphAction::ConnectAutoInsert {
                                             kind: preview.kind,
                                             from,
                                             to: dst.port_ref,
@@ -2158,7 +2356,7 @@ impl Ui {
                             }
                         }
                     }
-                    Some(Grab2::WireDepth {
+                    Some(Grab::WireDepth {
                         wire,
                         start_amount,
                         bipolar,
@@ -2168,24 +2366,24 @@ impl Ui {
                         let scale = if modifiers.shift { 0.1 } else { 1.0 };
                         let delta = -(at.y - anchor_y) * scale / WIRE_DEPTH_DRAG_PIXELS;
                         let end = clamp_wire_depth(start_amount + delta, bipolar);
-                        actions.push(GraphAction2::SetWireDepth {
+                        actions.push(GraphAction::SetWireDepth {
                             wire,
                             phase: ControlPhase::End,
                             amount: end,
                             epoch: view.epoch,
                         });
                     }
-                    Some(Grab2::Pan { .. }) | None => {}
+                    Some(Grab::Pan { .. }) | None => {}
                 }
                 state.rubber = None;
                 state.active_preview = None;
             }
             Stroke::Cancel { .. } => {
-                if let Some(Grab2::WireDepth {
+                if let Some(Grab::WireDepth {
                     wire, start_amount, ..
                 }) = state.grab.take()
                 {
-                    actions.push(GraphAction2::SetWireDepth {
+                    actions.push(GraphAction::SetWireDepth {
                         wire,
                         phase: ControlPhase::Cancel,
                         amount: start_amount,
@@ -2200,10 +2398,10 @@ impl Ui {
         }
     }
 
-    fn draw_wire_v2(
+    fn draw_wire(
         &mut self,
         line: &[Point],
-        wire: &WireView2,
+        wire: &WireView,
         live_amount: f32,
         lod: GraphLod,
         zoom: f32,
@@ -2274,9 +2472,9 @@ impl Ui {
         Some(pill)
     }
 
-    fn draw_node_v2(&mut self, rect: Rect, node: &NodeView2, lod: GraphLod, zoom: f32) {
+    fn draw_node(&mut self, rect: Rect, node: &NodeView, lod: GraphLod, zoom: f32) {
         let palette = self.theme().palette;
-        let accent = kind_color_v2(self, node.kind);
+        let accent = kind_color(self, node.kind);
         let header_h = if lod == GraphLod::ChipOnly {
             rect.height
         } else {
@@ -2394,10 +2592,10 @@ impl Ui {
         }
     }
 
-    fn draw_port_v2(
+    fn draw_port(
         &mut self,
         center: Point,
-        port: &PortView2,
+        port: &PortView,
         output: bool,
         node: Rect,
         lod: GraphLod,
@@ -2454,766 +2652,6 @@ impl Ui {
         let align = if output { Align::End } else { Align::Start };
         self.label(label, &text, TEXT_10, palette.text_secondary, align);
     }
-
-    pub fn graph_editor(
-        &mut self,
-        rect: Rect,
-        view: &GraphView,
-        state: &mut GraphState,
-    ) -> Vec<GraphAction> {
-        let rect = tidy(rect);
-        let mut actions = Vec::new();
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return actions;
-        }
-        let (inspector, canvas) =
-            split_right(rect, INSPECTOR_WIDTH.min((rect.width / 2.0).floor()));
-        self.graph_canvas(canvas, view, state, &mut actions);
-        self.graph_inspector(inspector, view, state, &mut actions);
-        actions
-    }
-
-    fn graph_canvas(
-        &mut self,
-        canvas: Rect,
-        view: &GraphView,
-        state: &mut GraphState,
-        actions: &mut Vec<GraphAction>,
-    ) {
-        let palette = self.theme().palette;
-        self.scene().push(Command::Rect {
-            rect: canvas,
-            radius: RADIUS_CONTROL,
-            color: palette.shell_inset,
-        });
-        let range = pan_range(view.nodes);
-        let stale = state.epoch != view.epoch;
-        if stale {
-            state.grab = None;
-            state.rubber = None;
-            state.last = None;
-        }
-        if let Some(Grab::Node(carry)) = state.grab {
-            if !carry.holds(view.nodes) {
-                state.grab = None;
-                state.last = None;
-            }
-        }
-        let strokes = state.pad.run(self, CANVAS, canvas);
-        let sequence = state.pad.origin().is_some();
-        let dropped = stale || state.discard;
-        state.discard = if stale {
-            sequence
-        } else {
-            state.discard && sequence
-        };
-        let wheel = state.pad.wheel();
-        if wheel.x != 0.0 || wheel.y != 0.0 {
-            if state.pad.modifiers().primary() {
-                let anchor = self.pointer().unwrap_or_else(|| canvas.center());
-                let mut cam = state.camera();
-                cam.zoom_wheel(canvas, anchor, wheel.y);
-                state.pan = limit_pan(cam.pan, range);
-                state.zoom = cam.zoom;
-            } else {
-                state.pan.x += wheel.x * crate::SCROLL_LINE_PIXELS;
-                state.pan.y += wheel.y * crate::SCROLL_LINE_PIXELS;
-                state.pan = limit_pan(state.pan, range);
-            }
-        }
-        let mut places = arrange(view.nodes);
-        if !dropped {
-            let surface = Surface {
-                canvas,
-                nodes: view.nodes,
-                places: &places,
-            };
-            for stroke in strokes {
-                self.graph_stroke(stroke, state, &surface, actions);
-            }
-        }
-        state.epoch = view.epoch;
-        state.pan = limit_pan(state.pan, range);
-        let origin = Point::new(canvas.x + PAD + state.pan.x, canvas.y + PAD + state.pan.y);
-        state.lifted = match state.grab {
-            Some(Grab::Node(carry)) => view.nodes.get(carry.node).map(|node| {
-                let fit = room(canvas, state.pan, node_height(node));
-                (carry.node, carry.target(state.pan, fit))
-            }),
-            _ => state.landed,
-        };
-        state.landed = None;
-        if let Some((node, at)) = state.lifted {
-            if let Some(place) = places.get_mut(node) {
-                *place = at;
-            }
-        }
-        let lifted = state.lifted.map(|(node, _)| node);
-        let order: Vec<usize> = (0..view.nodes.len())
-            .filter(|index| Some(*index) != lifted)
-            .chain(lifted)
-            .collect();
-        self.push_clip(canvas);
-        let mut ports = Vec::new();
-        let mut nodes = Vec::new();
-        let mut wires = Vec::new();
-        for (index, wire) in view.wires.iter().enumerate() {
-            let (Some(from), Some(to)) = (
-                view.nodes
-                    .get(wire.from.0)
-                    .map(|_| node_rect(origin, view.nodes, &places, wire.from.0)),
-                view.nodes
-                    .get(wire.to.0)
-                    .map(|_| node_rect(origin, view.nodes, &places, wire.to.0)),
-            ) else {
-                continue;
-            };
-            let line = bezier(
-                port_center(from, wire.from.1, true),
-                port_center(to, wire.to.1, false),
-            );
-            self.draw_wire(&line, wire, canvas);
-            wires.push(WireHit { wire: index, line });
-        }
-        for index in order {
-            let node = &view.nodes[index];
-            let rect = node_rect(origin, view.nodes, &places, index);
-            self.draw_node(rect, node);
-            nodes.push((index, rect));
-            for (row, port) in node.inputs.iter().enumerate() {
-                let center = port_center(rect, row, false);
-                self.draw_port(center, port, false, rect);
-                ports.push(PortHit {
-                    node: index,
-                    port: row,
-                    output: false,
-                    center,
-                });
-            }
-            for (row, port) in node.outputs.iter().enumerate() {
-                let center = port_center(rect, row, true);
-                self.draw_port(center, port, true, rect);
-                ports.push(PortHit {
-                    node: index,
-                    port: row,
-                    output: true,
-                    center,
-                });
-            }
-        }
-        if let (Some(Grab::Port(node, port)), Some(to)) = (state.grab, state.rubber) {
-            if let Some(hit) = ports
-                .iter()
-                .find(|hit| hit.output && hit.node == node && hit.port == port)
-            {
-                let line = bezier(hit.center, to);
-                for pair in line.windows(2) {
-                    self.scene().push(Command::Line {
-                        from: pair[0],
-                        to: pair[1],
-                        width: 2.0,
-                        color: palette.accent_selection,
-                    });
-                }
-            }
-        }
-        if view.nodes.is_empty() {
-            self.label(
-                canvas,
-                "This suite has no modules yet",
-                TEXT_12,
-                palette.text_muted,
-                Align::Center,
-            );
-        }
-        self.pop_clip();
-        state.nodes = nodes;
-        state.ports = ports;
-        state.wires = wires;
-        let cursor = state.pad.dragging().then_some(match state.grab {
-            Some(Grab::Canvas | Grab::Node(_)) => CursorIcon::Grabbing,
-            _ => CursorIcon::Default,
-        });
-        if let Some(icon) = cursor {
-            self.request_cursor(icon);
-        }
-    }
-
-    fn graph_stroke(
-        &mut self,
-        stroke: Stroke,
-        state: &mut GraphState,
-        surface: &Surface,
-        actions: &mut Vec<GraphAction>,
-    ) {
-        let covered = |state: &GraphState, node: usize, at: Point| {
-            let own = state.nodes.iter().position(|(found, _)| *found == node);
-            state
-                .nodes
-                .iter()
-                .enumerate()
-                .any(|(order, (_, rect))| Some(order) > own && rect.contains(at))
-        };
-        let port_at = |state: &GraphState, at: Point, output: bool| {
-            state
-                .ports
-                .iter()
-                .rev()
-                .filter(|hit| hit.output == output)
-                .find(|hit| {
-                    f64::from(hit.center.x - at.x).hypot(f64::from(hit.center.y - at.y))
-                        <= f64::from(PORT_REACH)
-                        && !covered(state, hit.node, at)
-                })
-                .copied()
-        };
-        let header_at = |state: &GraphState, at: Point| {
-            let (index, rect) = state
-                .nodes
-                .iter()
-                .rev()
-                .find(|(_, rect)| rect.contains(at))?;
-            let node = surface.nodes.get(*index)?;
-            let header = Rect::new(rect.x, rect.y, rect.width, HEADER);
-            (movable(node) && header.contains(at)).then_some(*index)
-        };
-        match stroke {
-            Stroke::Tap { at, .. } => {
-                if port_at(state, at, true)
-                    .or(port_at(state, at, false))
-                    .is_some()
-                {
-                    return;
-                }
-                if let Some((index, _)) =
-                    state.nodes.iter().rev().find(|(_, rect)| rect.contains(at))
-                {
-                    actions.push(GraphAction::Select(Some(*index)));
-                    return;
-                }
-                let wire = state.wires.iter().find(|hit| {
-                    hit.line
-                        .windows(2)
-                        .any(|pair| distance(at, pair[0], pair[1]) <= WIRE_REACH)
-                });
-                match wire {
-                    Some(hit) => actions.push(GraphAction::SelectWire(hit.wire)),
-                    None => actions.push(GraphAction::Select(None)),
-                }
-            }
-            Stroke::Begin { from, at, .. } => {
-                state.last = Some(from);
-                state.rubber = Some(at);
-                let port = port_at(state, from, true);
-                let header = header_at(state, from).filter(|_| port.is_none());
-                state.grab = Some(match (port, header) {
-                    (Some(hit), _) => Grab::Port(hit.node, hit.port),
-                    (None, Some(index)) => {
-                        state.rubber = None;
-                        let node = &surface.nodes[index];
-                        if !node.selected {
-                            actions.push(GraphAction::Select(Some(index)));
-                        }
-                        let carry = Carry::new(index, node, surface.places[index], from, state.pan);
-                        Grab::Node(carry.to(at))
-                    }
-                    (None, None) => Grab::Canvas,
-                });
-            }
-            Stroke::Update { at, .. } => {
-                match state.grab {
-                    Some(Grab::Canvas) => {
-                        if let Some(last) = state.last {
-                            state.pan.x += at.x - last.x;
-                            state.pan.y += at.y - last.y;
-                        }
-                    }
-                    Some(Grab::Port(..)) => state.rubber = Some(at),
-                    Some(Grab::Node(carry)) => state.grab = Some(Grab::Node(carry.to(at))),
-                    None => {}
-                }
-                state.last = Some(at);
-            }
-            Stroke::End { at, .. } => {
-                match state.grab {
-                    Some(Grab::Port(node, port)) => {
-                        if let Some(target) = port_at(state, at, false) {
-                            actions.push(GraphAction::Connect {
-                                from: (node, port),
-                                to: (target.node, target.port),
-                                epoch: state.epoch,
-                            });
-                        }
-                    }
-                    Some(Grab::Node(carry)) => {
-                        let carry = carry.to(at);
-                        if let Some(node) = surface.nodes.get(carry.node) {
-                            let fit = room(surface.canvas, state.pan, node_height(node));
-                            let target = carry.target(state.pan, fit);
-                            state.landed = Some((carry.node, target));
-                            if target != carry.start {
-                                actions.push(GraphAction::Move {
-                                    node: carry.node,
-                                    from: carry.stored,
-                                    to: target,
-                                    epoch: state.epoch,
-                                });
-                            }
-                        }
-                    }
-                    Some(Grab::Canvas) | None => {}
-                }
-                state.grab = None;
-                state.rubber = None;
-                state.last = None;
-            }
-            Stroke::Cancel { .. } => {
-                state.grab = None;
-                state.rubber = None;
-                state.last = None;
-            }
-            Stroke::Menu { .. } => {}
-        }
-    }
-
-    fn draw_wire(&mut self, line: &[Point], wire: &WireView, canvas: Rect) {
-        let palette = self.theme().palette;
-        let color = signal_color(self, wire.signal, false);
-        if wire.selected {
-            push_styled_polyline(
-                self,
-                line,
-                5.0,
-                palette.accent_selection.with_alpha(0.35),
-                None,
-                canvas,
-            );
-        }
-        push_styled_polyline(
-            self,
-            line,
-            if wire.selected { 2.5 } else { 1.8 },
-            color,
-            wire_pattern(wire.signal),
-            canvas,
-        );
-        if (wire.amount - 1.0).abs() > 1.0e-3 {
-            let middle = line[line.len() / 2];
-            let text = format!("{:.2}", wire.amount);
-            let width = self.text().layout(&text, TEXT_10, None).width();
-            let plate = Rect::new(
-                middle.x - width / 2.0 - 3.0,
-                middle.y - 7.0,
-                width + 6.0,
-                14.0,
-            );
-            self.scene().push(Command::Rect {
-                rect: plate,
-                radius: 3.0,
-                color: palette.surface_panel,
-            });
-            self.label(plate, &text, TEXT_10, palette.text_secondary, Align::Center);
-        }
-    }
-
-    fn draw_node(&mut self, rect: Rect, node: &NodeView) {
-        let palette = self.theme().palette;
-        let accent = kind_color(self, node.kind);
-        let scene = self.scene();
-        scene.push(Command::Rect {
-            rect,
-            radius: RADIUS_PANEL,
-            color: palette.surface_raised,
-        });
-        scene.push(Command::Rect {
-            rect: Rect::new(rect.x, rect.y, rect.width, HEADER),
-            radius: RADIUS_PANEL,
-            color: palette.shell_base.mix(accent, 0.45),
-        });
-        scene.push(Command::Outline {
-            rect,
-            radius: RADIUS_PANEL,
-            width: if node.selected { 2.0 } else { 1.0 },
-            color: if node.selected {
-                palette.accent_selection
-            } else {
-                palette.border_strong
-            },
-        });
-        let ink = if node.enabled {
-            palette.text_primary
-        } else {
-            palette.text_disabled
-        };
-        self.label(
-            Rect::new(rect.x + SPACE_2, rect.y, rect.width - 2.0 * SPACE_2, HEADER),
-            &node.name,
-            TEXT_12.medium(),
-            ink,
-            Align::Start,
-        );
-    }
-
-    fn draw_port(&mut self, center: Point, port: &PortView, output: bool, node: Rect) {
-        let palette = self.theme().palette;
-        let color = signal_color(self, port.signal, false);
-        self.scene().push(Command::Circle {
-            center,
-            radius: PORT_RADIUS,
-            color,
-        });
-        if !port.connected {
-            self.scene().push(Command::Circle {
-                center,
-                radius: PORT_RADIUS - 1.5,
-                color: palette.surface_raised,
-            });
-        }
-        let width = (node.width / 2.0 - 12.0).max(0.0);
-        let label = if output {
-            Rect::new(center.x - 10.0 - width, center.y - 7.0, width, 14.0)
-        } else {
-            Rect::new(center.x + 10.0, center.y - 7.0, width, 14.0)
-        };
-        let align = if output { Align::End } else { Align::Start };
-        self.label(label, &port.label, TEXT_10, palette.text_secondary, align);
-    }
-
-    fn graph_inspector(
-        &mut self,
-        rect: Rect,
-        view: &GraphView,
-        state: &mut GraphState,
-        actions: &mut Vec<GraphAction>,
-    ) {
-        let palette = self.theme().palette;
-        let held = view
-            .inspector
-            .samples
-            .get(state.asset_slot)
-            .map(|row| row.identity);
-        if state.assets.open && held != Some(state.asset_identity) {
-            state.assets.open = false;
-            self.menu(ASSET_MENU, view.assets, &mut state.assets);
-        }
-        let inner = inset(rect, SPACE_3, 0.0);
-        self.scene().push(Command::Rect {
-            rect: Rect::new(rect.x, rect.y, 1.0, rect.height),
-            radius: 0.0,
-            color: palette.border_subtle,
-        });
-        let (head, rest) = split_top(inner, BUTTON);
-        let (add, title) = split_right(head, 84.0);
-        self.label(
-            title,
-            &view.inspector.title,
-            TEXT_13.medium(),
-            palette.text_primary,
-            Align::Start,
-        );
-        if self
-            .action_button(
-                ADD,
-                add,
-                "Add...",
-                ButtonKind::Primary,
-                !view.catalogue.is_empty(),
-            )
-            .clicked
-        {
-            state.add.open = true;
-            state.add.anchor = add;
-        }
-        if state.add.open {
-            let response = self.menu(ADD_MENU, view.catalogue, &mut state.add);
-            if let Some(item) = response.chosen {
-                actions.push(GraphAction::Add(item));
-            }
-            if response.chosen.is_some() || response.dismissed {
-                state.add.open = false;
-            }
-        }
-        let rest = inset(rest, 0.0, SPACE_2);
-        let (foot, body) = split_bottom(rest, BUTTON);
-        if let Some(wire) = &view.inspector.wire {
-            self.wire_inspector(body, wire, state, actions);
-        } else {
-            self.node_controls(body, view, state, actions);
-        }
-        let (remove, disconnect) = split_left(foot, (foot.width / 2.0).floor() - SPACE_1);
-        let disconnect = Rect::new(
-            disconnect.x + 2.0 * SPACE_1,
-            disconnect.y,
-            (disconnect.width - 2.0 * SPACE_1).max(0.0),
-            disconnect.height,
-        );
-        let wire_selected = view.inspector.wire.is_some();
-        if self
-            .action_button(
-                REMOVE,
-                remove,
-                "Remove node",
-                ButtonKind::Plain,
-                view.inspector.can_remove && !wire_selected,
-            )
-            .clicked
-        {
-            actions.push(GraphAction::Remove);
-        }
-        let carried = view
-            .nodes
-            .iter()
-            .position(|node| node.selected && movable(node))
-            .filter(|_| !wire_selected);
-        match carried {
-            Some(node) => {
-                let placed = stored(&view.nodes[node]).is_some();
-                let reset = self.action_button(
-                    RESET,
-                    disconnect,
-                    "Reset position",
-                    ButtonKind::Plain,
-                    placed,
-                );
-                if reset.clicked {
-                    actions.push(GraphAction::ResetPosition {
-                        node,
-                        epoch: view.epoch,
-                    });
-                }
-            }
-            None => {
-                let button = self.action_button(
-                    DISCONNECT,
-                    disconnect,
-                    "Disconnect",
-                    ButtonKind::Plain,
-                    wire_selected,
-                );
-                if button.clicked {
-                    actions.push(GraphAction::Disconnect);
-                }
-            }
-        }
-    }
-
-    fn wire_inspector(
-        &mut self,
-        body: Rect,
-        wire: &WireInspect,
-        state: &mut GraphState,
-        actions: &mut Vec<GraphAction>,
-    ) {
-        let palette = self.theme().palette;
-        let (line, rest) = split_top(body, TEXT_12.line_height);
-        self.label(
-            line,
-            &format!("{}  to  {}", wire.from, wire.to),
-            TEXT_12,
-            palette.text_secondary,
-            Align::Start,
-        );
-        let (caption, rest) = split_top(inset(rest, 0.0, SPACE_2), TEXT_11.line_height);
-        self.label(caption, "Amount", TEXT_11, palette.text_muted, Align::Start);
-        let (slider, rest) = split_top(inset(rest, 0.0, SPACE_1), 28.0);
-        let unit = ((wire.amount.clamp(-1.0, 1.0)) + 1.0) / 2.0;
-        let reply = self.slider(
-            AMOUNT,
-            slider,
-            &Slider {
-                value: unit,
-                default: 1.0,
-                bipolar: true,
-                color: palette.accent_selection,
-            },
-        );
-        for (phase, next_unit) in grip_steps(&mut state.amount_grip, (), unit, &reply) {
-            actions.push(GraphAction::Amount {
-                phase,
-                value: (next_unit * 2.0 - 1.0).clamp(-1.0, 1.0),
-            });
-        }
-        let shown = format!("{:+.2}", wire.amount);
-        let (text, _) = split_top(rest, TEXT_12.line_height);
-        self.label(
-            text,
-            &shown,
-            TEXT_12.mono(),
-            palette.text_primary,
-            Align::Start,
-        );
-    }
-
-    fn sample_slots(
-        &mut self,
-        body: Rect,
-        view: &GraphView,
-        state: &mut GraphState,
-        actions: &mut Vec<GraphAction>,
-    ) -> Rect {
-        let palette = self.theme().palette;
-        let samples = &view.inspector.samples;
-        if samples.is_empty() {
-            return body;
-        }
-        let height = (samples.len() as f32 * SAMPLE_ROW).min(body.height);
-        let (rows, rest) = split_top(body, height);
-        self.push_clip(rows);
-        for (index, sample) in samples.iter().enumerate() {
-            let button = |base: u64| GRAPH.child(base + index as u64).child(sample.identity);
-            let row = Rect::new(
-                rows.x,
-                rows.y + index as f32 * SAMPLE_ROW,
-                rows.width,
-                SAMPLE_ROW,
-            );
-            let (line, buttons) = split_top(row, TEXT_11.line_height + SPACE_1);
-            let (name, ink) = match (&sample.file, sample.missing) {
-                (Some(file), true) => (format!("{file} (file missing)"), palette.accent_record),
-                (Some(file), false) => (file.clone(), palette.text_primary),
-                (None, _) => ("empty".to_owned(), palette.text_muted),
-            };
-            self.label(
-                line,
-                &format!("{}: {name}", sample.label),
-                TEXT_11,
-                ink,
-                Align::Start,
-            );
-            let third = ((buttons.width - 2.0 * SPACE_1) / 3.0).floor();
-            let cell = |slot: f32| {
-                inset(
-                    Rect::new(
-                        buttons.x + slot * (third + SPACE_1),
-                        buttons.y,
-                        third,
-                        buttons.height,
-                    ),
-                    0.0,
-                    2.0,
-                )
-            };
-            let project = cell(0.0);
-            if self
-                .action_button(
-                    button(USE),
-                    project,
-                    "Project...",
-                    ButtonKind::Plain,
-                    !view.assets.is_empty(),
-                )
-                .clicked
-            {
-                state.assets.open = true;
-                state.assets.anchor = project;
-                state.asset_slot = index;
-                state.asset_identity = sample.identity;
-            }
-            if self
-                .action_button(button(PICK), cell(1.0), "File...", ButtonKind::Plain, true)
-                .clicked
-            {
-                actions.push(GraphAction::PickSample(index));
-            }
-            if self
-                .action_button(
-                    button(CLEAR),
-                    cell(2.0),
-                    "Clear",
-                    ButtonKind::Plain,
-                    sample.file.is_some(),
-                )
-                .clicked
-            {
-                actions.push(GraphAction::ClearSample(index));
-            }
-        }
-        self.pop_clip();
-        if state.assets.open {
-            let response = self.menu(ASSET_MENU, view.assets, &mut state.assets);
-            if let Some(asset) = response.chosen {
-                actions.push(GraphAction::UseAsset {
-                    slot: state.asset_slot,
-                    asset,
-                });
-            }
-            if response.chosen.is_some() || response.dismissed {
-                state.assets.open = false;
-            }
-        }
-        inset(rest, 0.0, SPACE_1)
-    }
-
-    fn node_controls(
-        &mut self,
-        body: Rect,
-        view: &GraphView,
-        state: &mut GraphState,
-        actions: &mut Vec<GraphAction>,
-    ) {
-        let palette = self.theme().palette;
-        let body = self.sample_slots(body, view, state, actions);
-        if view.inspector.controls.is_empty() {
-            if view.inspector.samples.is_empty() {
-                self.label(
-                    body,
-                    "Select a module to edit its parameters",
-                    TEXT_12,
-                    palette.text_muted,
-                    Align::Center,
-                );
-            }
-            return;
-        }
-        let per_row = ((body.width / KNOB_WIDTH).floor() as usize).max(1);
-        self.push_clip(body);
-        for (index, item) in view.inspector.controls.iter().enumerate() {
-            let (column, line) = (index % per_row, index / per_row);
-            let cell = Rect::new(
-                body.x + column as f32 * KNOB_WIDTH,
-                body.y + line as f32 * (KNOB_HEIGHT + 22.0),
-                KNOB_WIDTH,
-                KNOB_HEIGHT,
-            );
-            if cell.y > body.bottom() {
-                break;
-            }
-            let control = &item.control;
-            let knob = Knob {
-                label: &control.label,
-                value: control.value.clamp(0.0, 1.0),
-                default: control.default.clamp(0.0, 1.0),
-                bipolar: control.bipolar,
-                modulation: None,
-                display: &control.display,
-                color: palette.accent_selection,
-            };
-            let reply = self.knob(GRAPH.child(KNOB + index as u64), cell, &knob);
-            for (phase, value) in grip_steps(&mut state.grip, index, control.value, &reply) {
-                actions.push(GraphAction::Param {
-                    control: index,
-                    phase,
-                    value,
-                });
-            }
-            let tag = Rect::new(cell.x + 6.0, cell.bottom() + 2.0, cell.width - 12.0, 18.0);
-            if item.on_panel {
-                self.label(tag, "On panel", TEXT_10, palette.text_muted, Align::Center);
-            } else if self
-                .action_button(
-                    GRAPH.child(EXPOSE + index as u64),
-                    tag,
-                    "To panel",
-                    ButtonKind::Plain,
-                    true,
-                )
-                .clicked
-            {
-                actions.push(GraphAction::Expose(index));
-            }
-        }
-        self.pop_clip();
-    }
 }
 
 #[cfg(test)]
@@ -3227,8 +2665,8 @@ mod tests {
         dir: PortDir,
         signal: Signal,
         connected_count: u16,
-    ) -> PortView2 {
-        PortView2 {
+    ) -> PortView {
+        PortView {
             port,
             label: label.to_owned(),
             dir,
@@ -3240,8 +2678,8 @@ mod tests {
         }
     }
 
-    fn make_node(key: u64, name: &str, kind: GraphNodeKind, column: usize) -> NodeView2 {
-        NodeView2 {
+    fn make_node(key: u64, name: &str, kind: GraphNodeKind, column: usize) -> NodeView {
+        NodeView {
             key: NodeKey(key),
             name: name.to_owned(),
             detail: String::new(),
@@ -3268,7 +2706,7 @@ mod tests {
         let osc2 = make_node(2, "Osc B", GraphNodeKind::Module, 0);
         let mut filter = make_node(3, "Filter", GraphNodeKind::Module, 1);
         filter.inputs[0].connected_count = 1;
-        filter.inputs.push(PortView2 {
+        filter.inputs.push(PortView {
             port: 1,
             label: "Cutoff".to_owned(),
             dir: PortDir::Input,
@@ -3278,14 +2716,14 @@ mod tests {
             connected_count: 0,
             max_inputs: None,
         });
-        let midi_node = NodeView2 {
+        let midi_node = NodeView {
             inputs: vec![make_port(0, "MIDI", PortDir::Input, Signal::Event, 0)],
             outputs: vec![make_port(0, "MIDI", PortDir::Output, Signal::Event, 0)],
             ..make_node(4, "Arp", GraphNodeKind::Module, 0)
         };
         let fb = make_node(5, "Feedback", GraphNodeKind::FeedbackDelay, 1);
         let nodes = vec![osc1, osc2, filter, midi_node, fb];
-        let wires = vec![WireView2 {
+        let wires = vec![WireView {
             key: WireKey(10),
             from: PortRef {
                 node: NodeKey(1),
@@ -3429,7 +2867,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_v2_double_click_suite_enters_nested_graph_while_module_only_selects() {
+    fn graph_double_click_suite_enters_nested_graph_while_module_only_selects() {
         let mut ui = Ui::new(TextSystem::bundled());
         let suite = make_node(10, "Warm Sub-Suite", GraphNodeKind::Suite, 0);
         let module = make_node(20, "Lowpass", GraphNodeKind::Module, 1);
@@ -3438,7 +2876,7 @@ mod tests {
             device: DeviceKey(1),
             label: "Root Suite".to_owned(),
         }];
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3446,12 +2884,15 @@ mod tests {
             nodes: &nodes,
             wires: &[],
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
         ui.begin_frame(1000, 420, 0.0, &[]);
-        let first = ui.graph_editor_v2(area, &view, &mut state);
+        let first = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
 
         // Double-click the Suite node -> emits EnterNestedGraph (`PageCrumb::DeviceGraph`)!
@@ -3467,11 +2908,11 @@ mod tests {
             ]
         };
         ui.begin_frame(1000, 420, 0.1, &click(suite_pt));
-        let tap1 = ui.graph_editor_v2(area, &view, &mut state);
+        let tap1 = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(
             tap1.actions,
-            vec![GraphAction2::SelectNodes {
+            vec![GraphAction::SelectNodes {
                 nodes: vec![NodeKey(10)],
                 additive: false,
                 epoch: 1
@@ -3479,11 +2920,11 @@ mod tests {
         );
 
         ui.begin_frame(1000, 420, 0.25, &click(suite_pt));
-        let tap2 = ui.graph_editor_v2(area, &view, &mut state);
+        let tap2 = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(
             tap2.actions,
-            vec![GraphAction2::EnterNestedGraph {
+            vec![GraphAction::EnterNestedGraph {
                 device: DeviceKey(1),
                 node: NodeKey(10),
                 suite_path: vec![NodeKey(10)],
@@ -3494,14 +2935,14 @@ mod tests {
         // Double-click the leaf Module node -> stays SelectNodes (never EnterNestedGraph)
         let mod_pt = first.geometry.nodes[1].1.center();
         ui.begin_frame(1000, 420, 0.8, &click(mod_pt));
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         ui.begin_frame(1000, 420, 0.95, &click(mod_pt));
-        let mod_dbl = ui.graph_editor_v2(area, &view, &mut state);
+        let mod_dbl = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(
             mod_dbl.actions,
-            vec![GraphAction2::SelectNodes {
+            vec![GraphAction::SelectNodes {
                 nodes: vec![NodeKey(20)],
                 additive: false,
                 epoch: 1
@@ -3510,7 +2951,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_v2_marquee_select_multi_drag_and_wire_depth_pill_drag() {
+    fn graph_marquee_select_multi_drag_and_wire_depth_pill_drag() {
         let mut ui = Ui::new(TextSystem::bundled());
         let mut n1 = make_node(1, "LFO", GraphNodeKind::Module, 0);
         n1.outputs[0].signal = Signal::Control;
@@ -3521,7 +2962,7 @@ mod tests {
         n2.inputs[0].connected_count = 1;
         n2.position = Some(Point::new(260.0, 40.0));
         let mut nodes = vec![n1, n2];
-        let wires = vec![WireView2 {
+        let wires = vec![WireView {
             key: WireKey(99),
             from: PortRef {
                 node: NodeKey(1),
@@ -3538,10 +2979,10 @@ mod tests {
             selected: false,
             conversion: None,
         }];
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3549,9 +2990,12 @@ mod tests {
             nodes: &nodes,
             wires: &wires,
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
         ui.begin_frame(1000, 420, 0.0, &[]);
-        let first = ui.graph_editor_v2(area, &view, &mut state);
+        let first = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(first.geometry.wire_pills.len(), 1);
 
@@ -3570,15 +3014,15 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
 
         ui.begin_frame(1000, 420, 0.2, &[Event::PointerMoved(pill_up)]);
-        let mid = ui.graph_editor_v2(area, &view, &mut state);
+        let mid = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert!(mid.actions.iter().any(|a| matches!(
             a,
-            GraphAction2::SetWireDepth {
+            GraphAction::SetWireDepth {
                 wire: WireKey(99),
                 phase: ControlPhase::Begin | ControlPhase::Update,
                 ..
@@ -3586,11 +3030,11 @@ mod tests {
         )));
 
         ui.begin_frame(1000, 420, 0.3, &[Event::PointerReleased { at: pill_up }]);
-        let ended = ui.graph_editor_v2(area, &view, &mut state);
+        let ended = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert!(ended.actions.iter().any(|a| matches!(
             a,
-            GraphAction2::SetWireDepth {
+            GraphAction::SetWireDepth {
                 wire: WireKey(99),
                 phase: ControlPhase::End,
                 amount,
@@ -3613,18 +3057,18 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         ui.begin_frame(1000, 420, 0.5, &[Event::PointerMoved(m_to)]);
-        let dragging = ui.graph_editor_v2(area, &view, &mut state);
+        let dragging = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert!(dragging.marquee.is_some());
         ui.begin_frame(1000, 420, 0.6, &[Event::PointerReleased { at: m_to }]);
-        let selected = ui.graph_editor_v2(area, &view, &mut state);
+        let selected = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(
             selected.actions,
-            vec![GraphAction2::SelectNodes {
+            vec![GraphAction::SelectNodes {
                 nodes: vec![NodeKey(1), NodeKey(2)],
                 additive: false,
                 epoch: 1
@@ -3634,7 +3078,7 @@ mod tests {
         // 3) Mark both selected and drag node 1 header -> moves BOTH nodes together!
         nodes[0].selected = true;
         nodes[1].selected = true;
-        let view_sel = GraphView2 {
+        let view_sel = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3642,9 +3086,12 @@ mod tests {
             nodes: &nodes,
             wires: &wires,
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
         ui.begin_frame(1000, 420, 0.7, &[]);
-        let frame_sel = ui.graph_editor_v2(area, &view_sel, &mut state);
+        let frame_sel = ui.graph_editor(area, &view_sel, &mut state);
         ui.end_frame();
         let h1 = Point::new(
             frame_sel.geometry.nodes[0].1.center().x,
@@ -3663,17 +3110,17 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view_sel, &mut state);
+        ui.graph_editor(area, &view_sel, &mut state);
         ui.end_frame();
         ui.begin_frame(1000, 420, 0.9, &[Event::PointerMoved(h1_dest)]);
-        ui.graph_editor_v2(area, &view_sel, &mut state);
+        ui.graph_editor(area, &view_sel, &mut state);
         ui.end_frame();
         ui.begin_frame(1000, 420, 1.0, &[Event::PointerReleased { at: h1_dest }]);
-        let moved = ui.graph_editor_v2(area, &view_sel, &mut state);
+        let moved = ui.graph_editor(area, &view_sel, &mut state);
         ui.end_frame();
         assert_eq!(
             moved.actions,
-            vec![GraphAction2::MoveNodes {
+            vec![GraphAction::MoveNodes {
                 moves: vec![
                     NodeMove {
                         node: NodeKey(1),
@@ -3692,10 +3139,10 @@ mod tests {
     }
 
     #[test]
-    fn graph_v2_ctrl_wheel_zooms_anchored_at_cursor() {
+    fn graph_ctrl_wheel_zooms_anchored_at_cursor() {
         let mut ui = Ui::new(TextSystem::bundled());
         let nodes = vec![make_node(1, "Osc", GraphNodeKind::Module, 0)];
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3703,12 +3150,15 @@ mod tests {
             nodes: &nodes,
             wires: &[],
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
         ui.begin_frame(1000, 420, 0.0, &[]);
-        let first = ui.graph_editor_v2(area, &view, &mut state);
+        let first = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         let canvas = first.geometry.canvas;
         let cursor = Point::new(canvas.x + 300.0, canvas.y + 180.0);
@@ -3733,7 +3183,7 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
 
         assert!(state.camera.zoom > 1.3, "zoom={}", state.camera.zoom);
@@ -3742,13 +3192,13 @@ mod tests {
             (screen_after.x - cursor.x).abs() < 1e-2 && (screen_after.y - cursor.y).abs() < 1e-2,
             "cursor anchor drifted: before={cursor:?} after={screen_after:?}"
         );
-        let geom = graph_geometry_v2(area, &nodes, state.camera);
+        let geom = graph_geometry(area, &nodes, state.camera);
         assert_eq!(geom.nodes.len(), 1);
         assert!((geom.nodes[0].1.width - NODE_WIDTH * state.camera.zoom).abs() < 1e-3);
     }
 
     #[test]
-    fn graph_v2_wire_drop_onto_occupied_audio_input_previews_and_emits_auto_sum() {
+    fn graph_wire_drop_onto_occupied_audio_input_previews_and_emits_auto_sum() {
         let mut ui = Ui::new(TextSystem::bundled());
         let mut osc1 = make_node(1, "Osc 1", GraphNodeKind::Module, 0);
         osc1.outputs[0].connected_count = 1;
@@ -3759,7 +3209,7 @@ mod tests {
         filter.inputs[0].connected_count = 1;
         filter.position = Some(Point::new(260.0, 70.0));
         let nodes = vec![osc1, osc2, filter];
-        let wires = vec![WireView2 {
+        let wires = vec![WireView {
             key: WireKey(1),
             from: PortRef {
                 node: NodeKey(1),
@@ -3776,7 +3226,7 @@ mod tests {
             selected: false,
             conversion: None,
         }];
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 4,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3784,12 +3234,15 @@ mod tests {
             nodes: &nodes,
             wires: &wires,
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
         ui.begin_frame(1000, 420, 0.0, &[]);
-        let first = ui.graph_editor_v2(area, &view, &mut state);
+        let first = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
 
         let from_pt = first
@@ -3834,11 +3287,11 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
 
         ui.begin_frame(1000, 420, 0.2, &[Event::PointerMoved(to_pt)]);
-        let hovering = ui.graph_editor_v2(area, &view, &mut state);
+        let hovering = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         let preview = hovering
             .auto_insert_preview
@@ -3847,11 +3300,11 @@ mod tests {
         assert_eq!(preview.label, "Will insert Sum");
 
         ui.begin_frame(1000, 420, 0.3, &[Event::PointerReleased { at: to_pt }]);
-        let dropped = ui.graph_editor_v2(area, &view, &mut state);
+        let dropped = ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert!(matches!(
             dropped.actions.as_slice(),
-            [GraphAction2::ConnectAutoInsert {
+            [GraphAction::ConnectAutoInsert {
                 kind: AutoInsertKind::Sum,
                 from: PortRef {
                     node: NodeKey(2),
@@ -3877,7 +3330,7 @@ mod tests {
         right.inputs[0].signal = Signal::Control;
         right.position = Some(Point::new(crate::views::graph_move::POSITION_LIMIT, 0.0));
         let nodes = vec![left, right];
-        let wires = vec![WireView2 {
+        let wires = vec![WireView {
             key: WireKey(1),
             from: PortRef {
                 node: NodeKey(1),
@@ -3894,7 +3347,7 @@ mod tests {
             selected: false,
             conversion: None,
         }];
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3902,14 +3355,17 @@ mod tests {
             nodes: &nodes,
             wires: &wires,
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         state.camera.zoom = 2.0;
         state.camera.pan = Point::new(f32::INFINITY, f32::NAN);
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
         ui.begin_frame(1000, 420, 0.0, &[]);
-        let _ = ui.graph_editor_v2(area, &view, &mut state);
+        let _ = ui.graph_editor(area, &view, &mut state);
         // Direct non-finite polyline must also return immediately without looping.
         push_styled_polyline(
             &mut ui,
@@ -3929,12 +3385,12 @@ mod tests {
     }
 
     #[test]
-    fn graph_v2_f_shortcut_respects_keyboard_focus_and_modifiers() {
+    fn graph_f_shortcut_respects_keyboard_focus_and_modifiers() {
         let mut ui = Ui::new(TextSystem::bundled());
         let mut n1 = make_node(1, "Osc", GraphNodeKind::Module, 0);
         n1.position = Some(Point::new(300.0, 200.0));
         let nodes = vec![n1];
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -3942,15 +3398,18 @@ mod tests {
             nodes: &nodes,
             wires: &[],
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         state.camera.pan = Point::new(-500.0, -500.0);
         state.camera.zoom = 0.5;
         let area = Rect::new(0.0, 0.0, 1000.0, 420.0);
 
         let center = Point::new(500.0, 210.0);
         ui.begin_frame(1000, 420, 0.0, &[Event::PointerMoved(center)]);
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         let initial_cam = state.camera;
 
@@ -3972,7 +3431,7 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(state.camera, initial_cam, "Ctrl+F must not reframe graph");
 
@@ -3993,7 +3452,7 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_eq!(state.camera, initial_cam, "focused text input must block F");
 
@@ -4013,7 +3472,7 @@ mod tests {
                 },
             ],
         );
-        ui.graph_editor_v2(area, &view, &mut state);
+        ui.graph_editor(area, &view, &mut state);
         ui.end_frame();
         assert_ne!(
             state.camera, initial_cam,
@@ -4022,9 +3481,9 @@ mod tests {
     }
 
     #[test]
-    fn graph_v2_dot_grid_scales_spacing_without_mid_canvas_truncation() {
+    fn graph_dot_grid_scales_spacing_without_mid_canvas_truncation() {
         let mut ui = Ui::new(TextSystem::bundled());
-        let view = GraphView2 {
+        let view = GraphView {
             epoch: 1,
             device: DeviceKey(1),
             suite_path: &[],
@@ -4032,11 +3491,14 @@ mod tests {
             nodes: &[],
             wires: &[],
             summary: None,
+            inspector: None,
+            catalogue: &[],
+            assets: &[],
         };
-        let mut state = GraphState2::default();
+        let mut state = GraphState::default();
         let area = Rect::new(0.0, 0.0, 1280.0, 720.0);
         ui.begin_frame(1280, 720, 0.0, &[]);
-        let out = ui.graph_editor_v2(area, &view, &mut state);
+        let out = ui.graph_editor(area, &view, &mut state);
         let scene = ui.end_frame();
 
         let dot_rects: Vec<Rect> = scene

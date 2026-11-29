@@ -117,6 +117,18 @@ impl ModuleRuntime for InvertPass {
     fn reset(&mut self) {}
 }
 
+struct ConstHalfGen;
+
+impl ModuleRuntime for ConstHalfGen {
+    fn process(&mut self, io: &mut Io<'_>) {
+        let [out_l, out_r] = io.stereo_out(0);
+        out_l.fill(0.5);
+        out_r.fill(0.5);
+    }
+
+    fn reset(&mut self) {}
+}
+
 fn audio_port(id: &str, dir: Dir, channels: u8) -> PortDesc {
     PortDesc {
         id: ParameterId::new(id).unwrap(),
@@ -170,6 +182,23 @@ fn pdc_registry() -> ModuleRegistry {
     .unwrap();
     reg.register_module(latency_def("test.invert", 0, |_| Box::new(InvertPass)))
         .unwrap();
+    reg.register_module(ModuleDef {
+        description: ModuleDescription::new(
+            "test.const_half",
+            1,
+            vec![audio_port("out", Dir::Out, 2)],
+            ParameterSet::new(vec![]).unwrap(),
+            Caps {
+                scope: ScopeCap::Global,
+                latency_frames: 0,
+                cost: 1,
+                state_bytes: 0,
+            },
+        )
+        .unwrap(),
+        build: |_| Box::new(ConstHalfGen),
+    })
+    .unwrap();
     reg.register_module(ModuleDef {
         description: ModuleDescription::new(
             "test.impulse",
@@ -625,5 +654,499 @@ fn pdc_exceeding_max_frames_emits_too_large_latency() {
         built.diagnostics.contains(&GraphDiag::TooLarge("latency")),
         "expected TooLarge(\"latency\"), got {:?}",
         built.diagnostics
+    );
+}
+
+#[test]
+fn loop_wrap_preserves_pdc_delay_history_without_silence_hole() {
+    let reg = pdc_registry();
+    let mut project = Project::new();
+    let mut history = History::new();
+
+    let t_delayed = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Delayed".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let t_dry = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Dry".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let t_parallel = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Parallel".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let t_ret = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: t_delayed,
+                position: 0,
+                kind: ModuleKind::new("test.const_half").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: t_delayed,
+                position: 1,
+                kind: ModuleKind::new("test.lat128").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: t_dry,
+                position: 0,
+                kind: ModuleKind::new("test.const_half").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::SetTrackSends {
+                id: t_dry,
+                sends: vec![SendSpec {
+                    target: t_ret,
+                    gain: 0.5,
+                    tap: SendTap::PostFader,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddDevice {
+                track: t_parallel,
+                position: 0,
+                kind: ModuleKind::new("test.const_half").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    // Intra-graph parallel branch cancellation on Track 3 (lat128 + input-fed root_in_delay = 128).
+    let suite_id = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddSuiteDevice {
+                    track: t_parallel,
+                    position: 1,
+                    kind: ModuleKind::new(purloom_core::SUITE_KIND).unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: purloom_core::SuiteInit(purloom_core::Suite {
+                        name: "ParallelPDC".to_owned(),
+                        ports: vec![
+                            purloom_core::SuitePort {
+                                key: purloom_core::ParamKey::new("in").unwrap(),
+                                domain: purloom_core::PortDomain::Audio,
+                                dir: purloom_core::PortDir::In,
+                                channels: 2,
+                            },
+                            purloom_core::SuitePort {
+                                key: purloom_core::ParamKey::new("out").unwrap(),
+                                domain: purloom_core::PortDomain::Audio,
+                                dir: purloom_core::PortDir::Out,
+                                channels: 2,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let src_id = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNode {
+                    owner: suite_id,
+                    kind: ModuleKind::new("test.const_half").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let lat_id = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNode {
+                    owner: suite_id,
+                    kind: ModuleKind::new("test.lat128").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let inv_id = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNode {
+                    owner: suite_id,
+                    kind: ModuleKind::new("test.invert").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let inv_in_id = DeviceId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNode {
+                    owner: suite_id,
+                    kind: ModuleKind::new("test.invert").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    for (from, to) in [
+        ((Some(src_id), "out"), (Some(lat_id), "in")),
+        ((Some(lat_id), "out"), (None, "out")),
+        ((Some(src_id), "out"), (Some(inv_id), "in")),
+        ((Some(inv_id), "out"), (None, "out")),
+        ((None, "in"), (Some(inv_in_id), "in")),
+        ((Some(inv_in_id), "out"), (None, "out")),
+    ] {
+        history
+            .do_(
+                &mut project,
+                Command::Connect {
+                    owner: suite_id,
+                    from: purloom_core::End {
+                        node: from.0,
+                        key: purloom_core::ParamKey::new(from.1).unwrap(),
+                    },
+                    to: purloom_core::End {
+                        node: to.0,
+                        key: purloom_core::ParamKey::new(to.1).unwrap(),
+                    },
+                    amount: 1.0,
+                },
+            )
+            .unwrap();
+    }
+
+    let store = AssetStore::new(std::env::temp_dir(), DEFAULT_BUDGET_BYTES);
+    let compiled = compile(&project, &store, &reg, RATE).unwrap();
+    assert_eq!(compiled.summary().total_latency_frames, 128);
+    assert_eq!(
+        compiled.plan.delay_plan().buses[&t_dry.0].send_delays[0].delay_frames,
+        128
+    );
+
+    let (mut engine, mut processor) =
+        purloom_engine::Engine::new(EngineConfig::new(RATE), compiled.plan).unwrap();
+    engine.set_loop(Some(0..1_000)).unwrap();
+    engine.play().unwrap();
+
+    let mut out = vec![0.0_f32; 3_000 * 2];
+    for chunk in out.chunks_mut(256 * 2) {
+        processor.process(chunk);
+    }
+
+    for frame in 128..3_000 {
+        let l = out[frame * 2];
+        let r = out[frame * 2 + 1];
+        assert!(
+            (l - 0.75).abs() < 1e-5 && (r - 0.75).abs() < 1e-5,
+            "silence hole or discontinuity at frame {frame} (across loop wraps): L={l}, R={r}"
+        );
+    }
+
+    // Verify Seek resets edge_delay, send.delay, and root_in_delay PDC delay lines.
+    let mut seek_proj = Project::new();
+    let mut seek_hist = History::new();
+    let s_lat = TrackId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddTrack {
+                    name: "Lat".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let s_dry = TrackId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddTrack {
+                    name: "Dry".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let s_ret = TrackId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddTrackWithKind {
+                    name: "Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    seek_hist
+        .do_(
+            &mut seek_proj,
+            Command::AddDevice {
+                track: s_lat,
+                position: 0,
+                kind: ModuleKind::new("test.lat128").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    seek_hist
+        .do_(
+            &mut seek_proj,
+            Command::AddDevice {
+                track: s_dry,
+                position: 0,
+                kind: ModuleKind::new("test.const_half").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    seek_hist
+        .do_(
+            &mut seek_proj,
+            Command::SetTrackSends {
+                id: s_dry,
+                sends: vec![SendSpec {
+                    target: s_ret,
+                    gain: 0.5,
+                    tap: SendTap::PostFader,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let s_suite_track = TrackId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddTrack {
+                    name: "SeekSuite".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    seek_hist
+        .do_(
+            &mut seek_proj,
+            Command::AddDevice {
+                track: s_suite_track,
+                position: 0,
+                kind: ModuleKind::new("test.const_half").unwrap(),
+                module_version: 1,
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    let s_suite = DeviceId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddSuiteDevice {
+                    track: s_suite_track,
+                    position: 1,
+                    kind: ModuleKind::new(purloom_core::SUITE_KIND).unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: purloom_core::SuiteInit(purloom_core::Suite {
+                        name: "SeekRootIn".to_owned(),
+                        ports: vec![
+                            purloom_core::SuitePort {
+                                key: purloom_core::ParamKey::new("in").unwrap(),
+                                domain: purloom_core::PortDomain::Audio,
+                                dir: purloom_core::PortDir::In,
+                                channels: 2,
+                            },
+                            purloom_core::SuitePort {
+                                key: purloom_core::ParamKey::new("out").unwrap(),
+                                domain: purloom_core::PortDomain::Audio,
+                                dir: purloom_core::PortDir::Out,
+                                channels: 2,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let s_lat_node = DeviceId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddNode {
+                    owner: s_suite,
+                    kind: ModuleKind::new("test.lat128").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let s_inv_a = DeviceId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddNode {
+                    owner: s_suite,
+                    kind: ModuleKind::new("test.invert").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let s_inv_b = DeviceId(
+        seek_hist
+            .do_changes(
+                &mut seek_proj,
+                Command::AddNode {
+                    owner: s_suite,
+                    kind: ModuleKind::new("test.invert").unwrap(),
+                    module_version: 1,
+                    params: BTreeMap::new(),
+                    inner: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    for (from, to) in [
+        ((Some(s_lat_node), "out"), (None, "out")),
+        ((None, "in"), (Some(s_inv_a), "in")),
+        ((Some(s_inv_a), "out"), (Some(s_inv_b), "in")),
+        ((Some(s_inv_b), "out"), (None, "out")),
+    ] {
+        seek_hist
+            .do_(
+                &mut seek_proj,
+                Command::Connect {
+                    owner: s_suite,
+                    from: purloom_core::End {
+                        node: from.0,
+                        key: purloom_core::ParamKey::new(from.1).unwrap(),
+                    },
+                    to: purloom_core::End {
+                        node: to.0,
+                        key: purloom_core::ParamKey::new(to.1).unwrap(),
+                    },
+                    amount: 1.0,
+                },
+            )
+            .unwrap();
+    }
+    let seek_compiled = compile(&seek_proj, &store, &reg, RATE).unwrap();
+    let (mut seek_engine, mut seek_proc) =
+        purloom_engine::Engine::new(EngineConfig::new(RATE), seek_compiled.plan).unwrap();
+    seek_engine.set_loop(Some(0..1_000)).unwrap();
+    seek_engine.play().unwrap();
+    let mut warm = vec![0.0_f32; 1_500 * 2];
+    seek_proc.process(&mut warm);
+    assert!((warm[1_100 * 2] - 1.25).abs() < 1e-5);
+
+    seek_engine.seek(0).unwrap();
+    let mut after_seek = vec![0.0_f32; 512 * 2];
+    seek_proc.process(&mut after_seek);
+    assert!(
+        after_seek[..128 * 2].iter().all(|&s| s.abs() < 1e-6),
+        "Seek must reset PDC delay lines"
+    );
+    assert!(
+        (after_seek[128 * 2] - 1.25).abs() < 1e-5,
+        "Expected steady 1.25 after Seek latency warmup"
     );
 }

@@ -11,7 +11,7 @@ use e2e_r2_support::{
 };
 use purloom_app::preferences::{Preferences, PreviewVolumePreference};
 use purloom_app::studio::Request;
-use purloom_app::{AppAction, Keymap, Shortcut};
+use purloom_app::{ActionId, ActionRegistry, ActionTrigger, AppAction};
 use purloom_audio_io::{import_wav_into, OutputFormat};
 use purloom_core::{
     open_project, required_reader, save_atomic, save_to_string, validate_track_name, AssetId,
@@ -253,15 +253,18 @@ fn t1_e2_05_preferences_and_keymap_persistence_roundtrip() {
     );
 
     let keys_path = temp.join("shortcuts.json");
-    let custom: Shortcut = "Primary+Shift+S".parse().expect("parse shortcut");
-    let km = Keymap::new(vec![(AppAction::SaveProject, vec![custom])]).expect("create keymap");
-    km.save(&keys_path).expect("save keymap");
-    let km2 = Keymap::load(&keys_path).expect("load keymap");
-    assert_eq!(km.overrides(), km2.overrides());
-    let loaded_labels: Vec<String> = km2
-        .bindings(AppAction::SaveProject, false)
-        .map(|b| b.label(false))
-        .collect();
+    let custom: ActionTrigger = "Primary+Shift+S".parse().expect("parse shortcut");
+    let save_id = ActionId::from_app_action(AppAction::SaveProject).expect("save_project id");
+    let mut reg = ActionRegistry::builtins();
+    reg.set_user_triggers(&save_id, vec![custom])
+        .expect("set shortcut override");
+    reg.save_shortcuts(&keys_path).expect("save shortcuts");
+    let reg2 = ActionRegistry::load_shortcuts(&keys_path).expect("load shortcuts");
+    assert_eq!(
+        reg.effective_triggers(&save_id),
+        reg2.effective_triggers(&save_id)
+    );
+    let loaded_labels = reg2.trigger_labels(&save_id, false);
     assert_eq!(loaded_labels.len(), 1);
 }
 

@@ -348,6 +348,7 @@ pub(crate) struct BusMixRoute {
     pub(crate) root_delay: Option<PdcDelay>,
     pub(crate) edge_delay: Option<PdcDelay>,
     pub(crate) sends: Box<[CompiledSend]>,
+    pub(crate) send_order: Box<[u32]>,
 }
 
 #[derive(Debug)]
@@ -356,6 +357,7 @@ pub(crate) struct MixPlan {
     pub(crate) topo_order: Box<[u32]>,
     pub(crate) dag_levels: DagLevels,
     pub(crate) routes: Box<[BusMixRoute]>,
+    pub(crate) route_order: Box<[u32]>,
     pub(crate) accum_left: Box<[Box<[f32]>]>,
     pub(crate) accum_right: Box<[Box<[f32]>]>,
     pub(crate) post_left: Box<[f32]>,
@@ -532,37 +534,67 @@ impl RenderPlan {
             self.mix_plan.as_deref_mut(),
             previous.mix_plan.as_deref_mut(),
         ) {
-            for new_route in new_mix.routes.iter_mut() {
-                let Some(old_route) = old_mix.routes.iter_mut().find(|r| r.id == new_route.id)
-                else {
-                    continue;
+            let (mut old_r, mut new_r) = (0, 0);
+            while old_r < old_mix.route_order.len() && new_r < new_mix.route_order.len() {
+                let old_idx = old_mix.route_order[old_r] as usize;
+                let new_idx = new_mix.route_order[new_r] as usize;
+                let (Some(old_route), Some(new_route)) = (
+                    old_mix.routes.get_mut(old_idx),
+                    new_mix.routes.get_mut(new_idx),
+                ) else {
+                    break;
                 };
-                adopt_delay_slot(
-                    &mut new_route.root_delay,
-                    &mut old_route.root_delay,
-                    fade_frames,
-                );
-                adopt_delay_slot(
-                    &mut new_route.edge_delay,
-                    &mut old_route.edge_delay,
-                    fade_frames,
-                );
-                for send in new_route.sends.iter_mut() {
-                    if let Some(old_send) = old_route
-                        .sends
-                        .iter_mut()
-                        .find(|s| s.target_id == send.target_id)
-                    {
-                        adopt_delay_slot(&mut send.delay, &mut old_send.delay, fade_frames);
+                match old_route.id.cmp(&new_route.id) {
+                    Ordering::Less => old_r += 1,
+                    Ordering::Greater => new_r += 1,
+                    Ordering::Equal => {
+                        adopt_delay_slot(
+                            &mut new_route.root_delay,
+                            &mut old_route.root_delay,
+                            fade_frames,
+                        );
+                        adopt_delay_slot(
+                            &mut new_route.edge_delay,
+                            &mut old_route.edge_delay,
+                            fade_frames,
+                        );
+                        let (mut old_s, mut new_s) = (0, 0);
+                        while old_s < old_route.send_order.len()
+                            && new_s < new_route.send_order.len()
+                        {
+                            let old_si = old_route.send_order[old_s] as usize;
+                            let new_si = new_route.send_order[new_s] as usize;
+                            let (Some(old_send), Some(new_send)) = (
+                                old_route.sends.get_mut(old_si),
+                                new_route.sends.get_mut(new_si),
+                            ) else {
+                                break;
+                            };
+                            match old_send.target_id.cmp(&new_send.target_id) {
+                                Ordering::Less => old_s += 1,
+                                Ordering::Greater => new_s += 1,
+                                Ordering::Equal => {
+                                    adopt_delay_slot(
+                                        &mut new_send.delay,
+                                        &mut old_send.delay,
+                                        fade_frames,
+                                    );
+                                    old_s += 1;
+                                    new_s += 1;
+                                }
+                            }
+                        }
+                        if let (Some(to_state), Some(old_state)) = (
+                            new_route.solo_safe_state.as_mut(),
+                            old_route.solo_safe_state,
+                        ) {
+                            let mut st = old_state;
+                            st.retarget(new_route.solo_safe_target, fade_frames);
+                            *to_state = st;
+                        }
+                        old_r += 1;
+                        new_r += 1;
                     }
-                }
-                if let (Some(to_state), Some(old_state)) = (
-                    new_route.solo_safe_state.as_mut(),
-                    old_route.solo_safe_state,
-                ) {
-                    let mut st = old_state;
-                    st.retarget(new_route.solo_safe_target, fade_frames);
-                    *to_state = st;
                 }
             }
         }

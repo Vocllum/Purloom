@@ -4,10 +4,14 @@ use purloom_core::{Command, Device, ModuleKind, ParamKey, Project, SUITE_KIND};
 use purloom_devices::{Curve, Normalized, ParameterDefinition, Unit};
 use purloom_engine::factory_def;
 use purloom_gfx::{Rect, Scene};
-use purloom_ui::views::{ChannelView, ComponentView, DeviceChainView, DeviceView, ParamView};
-use purloom_ui::{frame_chunks, Event, Ui};
+use purloom_ui::views::{
+    AutoLatch, ChainOwner, DeviceCardView, DeviceKey, DeviceKindView, DeviceMode, DeviceRackState,
+    DeviceRackView, ParamControlView, ParamKeyView, WidthClass,
+};
+use purloom_ui::{frame_chunks, Event, Ui, WidgetId};
 
 use crate::apply_chain_action;
+use crate::chain_state::DeviceRackModel;
 use crate::device_params;
 use crate::lifecycle::Generation;
 use crate::studio::{Polled, Services};
@@ -35,7 +39,7 @@ impl FrameInput {
 }
 
 pub enum Content {
-    DeviceChain(Box<DeviceChainView>),
+    DeviceChain(Box<DeviceRackModel>),
     Workbench(Box<Workbench>),
 }
 
@@ -63,7 +67,7 @@ fn format_param_display(definition: &ParameterDefinition, normalized: f32) -> St
     }
 }
 
-fn device_view_from_model(project: &Project, device: &Device) -> DeviceView {
+fn device_view_from_model(project: &Project, device: &Device, selected: bool) -> DeviceCardView {
     let registry = device_params::registry();
     let name = match &device.inner {
         Some(suite) => suite.name.clone(),
@@ -80,11 +84,12 @@ fn device_view_from_model(project: &Project, device: &Device) -> DeviceView {
         }
     };
     let kind = if device.inner.is_some() {
-        "Suite".to_owned()
+        DeviceKindView::Suite
     } else {
-        "Device".to_owned()
+        DeviceKindView::Builtin
     };
-    let mut params = Vec::new();
+    let mut controls = Vec::new();
+    let mut next_param_id = device.id.0.saturating_mul(1000);
     if let Some(suite) = &device.inner {
         for exposed in &suite.exposed {
             let addr = purloom_core::Addr {
@@ -103,13 +108,19 @@ fn device_view_from_model(project: &Project, device: &Device) -> DeviceView {
                 let bipolar = def.is_some_and(|d| d.unit() == Unit::Bipolar);
                 let display =
                     def.map_or_else(|| format!("{value:.2}"), |d| format_param_display(d, value));
-                params.push(ParamView {
+                next_param_id = next_param_id.saturating_add(1);
+                controls.push(ParamControlView {
+                    key: ParamKeyView(next_param_id),
                     label: exposed.name.clone(),
                     value,
                     default,
-                    bipolar,
-                    modulation: None,
                     display,
+                    bipolar,
+                    available: true,
+                    routes: Vec::new(),
+                    live_effective: None,
+                    telemetry_slot: None,
+                    automation: AutoLatch::None,
                 });
             }
         }
@@ -120,99 +131,77 @@ fn device_view_from_model(project: &Project, device: &Device) -> DeviceView {
                 .ok()
                 .and_then(|key| device.params.get(&key).copied())
                 .map_or(default, |v| v as f32);
-            params.push(ParamView {
+            next_param_id = next_param_id.saturating_add(1);
+            controls.push(ParamControlView {
+                key: ParamKeyView(next_param_id),
                 label: def.name().to_owned(),
                 value,
                 default,
-                bipolar: def.unit() == Unit::Bipolar,
-                modulation: None,
                 display: format_param_display(def, value),
+                bipolar: def.unit() == Unit::Bipolar,
+                available: true,
+                routes: Vec::new(),
+                live_effective: None,
+                telemetry_slot: None,
+                automation: AutoLatch::None,
             });
         }
     }
-    let columns = (params.len().div_ceil(2)).clamp(2, 4);
-    DeviceView {
+    let width = if controls.len() >= 8 {
+        WidthClass::Wide
+    } else {
+        WidthClass::Standard
+    };
+    DeviceCardView {
+        key: DeviceKey(device.id.0),
         name,
         kind,
         enabled: device.enabled,
-        columns,
-        params,
+        selected,
+        collapsed: false,
+        can_edit: device.inner.is_some(),
+        width,
+        mode: DeviceMode::Panel,
+        controls,
+        latency: None,
+        rev: None,
+        presets: device
+            .inner
+            .as_ref()
+            .map(|suite| suite.presets.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default(),
+        grid: None,
     }
 }
 
-fn project_to_device_chain_view(project: &Project) -> DeviceChainView {
+fn project_to_device_chain_view(project: &Project) -> DeviceRackModel {
     let track = project.tracks().first();
-    let track_name = track.map_or_else(|| "Track 1".to_owned(), |t| t.name.clone());
+    let track_id = track.map_or(1, |t| t.id.0);
     let color = track.map_or_else(
         || purloom_ui::theme::TRACK_INSTRUMENTS,
         |t| track_color(t.id),
     );
-    let devices: Vec<DeviceView> = track
+    let cards: Vec<DeviceCardView> = track
         .map(|t| {
             t.devices
                 .iter()
-                .map(|device| device_view_from_model(project, device))
+                .enumerate()
+                .map(|(idx, device)| device_view_from_model(project, device, idx == 0))
                 .collect()
         })
         .unwrap_or_default();
-    let macros: Vec<ParamView> = devices
-        .iter()
-        .flat_map(|dev| dev.params.iter().cloned())
-        .take(6)
-        .collect();
-    let component = Some(ComponentView {
-        name: track_name.clone(),
-        variations: ["A", "B", "C", "D"].map(str::to_owned).to_vec(),
-        selected: 0,
-        morph: ParamView {
-            label: "Morph".to_owned(),
-            value: 0.0,
-            default: 0.0,
-            bipolar: false,
-            modulation: None,
-            display: "A 0%".to_owned(),
-        },
-        macros,
-    });
-    let gain = track.map_or(1.0, |t| t.mix.gain);
-    let pan = track.map_or(0.0, |t| t.mix.pan);
-    let volume_db = if gain > 1.0e-6 {
-        format!("{:.1} dB", 20.0 * gain.log10())
-    } else {
-        "-inf dB".to_owned()
-    };
-    let pan_display = if pan.abs() < 0.01 {
-        "C".to_owned()
-    } else if pan < 0.0 {
-        format!("{:.0}L", -pan * 100.0)
-    } else {
-        format!("{:.0}R", pan * 100.0)
-    };
-    DeviceChainView {
-        track: track_name,
+    DeviceRackModel {
+        owner: ChainOwner::Track(track_id),
+        epoch: 1,
         color,
-        component,
-        devices,
+        rack: WidgetId::new("content.device_rack"),
+        cards,
         modulators: Vec::new(),
-        selected_modulator: None,
-        channel: ChannelView {
-            volume: gain.clamp(0.0, 1.0),
-            volume_default: 0.75,
-            volume_display: volume_db,
-            pan: ParamView {
-                label: "Pan".to_owned(),
-                value: ((pan + 1.0) * 0.5).clamp(0.0, 1.0),
-                default: 0.5,
-                bipolar: true,
-                modulation: None,
-                display: pan_display,
-            },
-            meter_db: [-90.0, -90.0],
-        },
+        state: DeviceRackState::default(),
     }
 }
 
-fn data_driven_device_chain(folder: Option<&Path>) -> Result<DeviceChainView, WorkbenchError> {
+fn data_driven_device_chain(folder: Option<&Path>) -> Result<DeviceRackModel, WorkbenchError> {
     if let Some(folder) = folder {
         locate(folder)?;
         let workbench = open_workbench(folder)?;
@@ -309,11 +298,24 @@ impl Content {
 
     fn paint(&mut self, ui: &mut Ui, area: Rect, events: &[Event]) -> bool {
         match self {
-            Self::DeviceChain(view) => {
-                let output = ui.device_chain(area, view);
-                let changed = !output.actions.is_empty();
+            Self::DeviceChain(model) => {
+                let mut state = model.state.clone();
+                let view = DeviceRackView {
+                    owner: &model.owner,
+                    epoch: model.epoch,
+                    color: model.color,
+                    rack: model.rack,
+                    cards: &model.cards,
+                    modulators: &model.modulators,
+                    insert_caret: None,
+                    empty: model.cards.is_empty().then_some("No devices"),
+                };
+                let output = ui.device_rack(area, &view, &mut state);
+                let state_changed = state != model.state;
+                model.state = state;
+                let changed = state_changed || !output.actions.is_empty();
                 for action in output.actions {
-                    apply_chain_action(view, action);
+                    apply_chain_action(model, action);
                 }
                 changed
             }

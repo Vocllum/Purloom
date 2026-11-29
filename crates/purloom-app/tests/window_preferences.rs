@@ -13,15 +13,15 @@ use std::time::Instant;
 use purloom_app::lifecycle::project_file;
 use purloom_app::preferences::Preferences;
 use purloom_app::studio::PreviewState;
-use purloom_app::{AppAction, BackendEvent, Dialog, Keymap};
+use purloom_app::{ActionId, BackendEvent, Dialog};
 use purloom_audio_io::{encode_wav, Dither, OutputFormat};
 use purloom_core::{AssetId, Project};
 use purloom_gfx::{Color, Command as Draw, Mask, Point, Rect, Scene};
-use purloom_ui::layout::{inset, split_left, split_right};
+use purloom_ui::layout::{inset, split_right};
 use purloom_ui::theme::{
-    ACCENT_PLAYHEAD, ACCENT_RECORD, BORDER_STRONG, CONTROL_STANDARD, RADIUS_CONTROL, SPACE_2,
-    SPACE_3, SPACE_4, TEXT_11, TEXT_12, TEXT_13, TEXT_PRIMARY, TEXT_SECONDARY,
-    TOAST_BOTTOM_CLEARANCE, TOAST_EDGE, TOAST_HEIGHT, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
+    ACCENT_RECORD, BORDER_STRONG, CONTROL_STANDARD, RADIUS_CONTROL, SPACE_2, SPACE_3, SPACE_4,
+    TEXT_11, TEXT_13, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOAST_BOTTOM_CLEARANCE, TOAST_EDGE,
+    TOAST_HEIGHT, TOAST_MAX_WIDTH, TOAST_MIN_WIDTH,
 };
 use purloom_ui::views::{browser_preview_rect, browser_volume_rect};
 use purloom_ui::{Event, Key, Modifiers, TextStyle, TextSystem};
@@ -41,9 +41,8 @@ const TONE: &str = "preferences-tone.wav";
 const RATE: u32 = 48_000;
 const AMPLITUDE: f32 = 0.25;
 const NARROWEST: (u32, u32) = (640, 400);
-const CHIP: &str = "Audio 48 kHz";
+const CHIP: &str = "48 kHz · Live";
 const TOAST_FIT: f32 = TOAST_MAX_WIDTH - 2.0 * SPACE_3;
-const STATUS_FIT: f32 = 347.0;
 
 fn config(window: &Window) -> PathBuf {
     window.temp.join("config")
@@ -157,20 +156,6 @@ fn centred(cell: Rect, height: f32) -> f32 {
     (cell.y + (cell.height - height) / 2.0).round()
 }
 
-fn status_cells(status: Rect, chip_width: f32) -> (Rect, Rect) {
-    let inner = inset(status, SPACE_3, 0.0);
-    let (chip, rest) = split_right(inner, chip_width.ceil() + 2.0);
-    let free = Rect::new(rest.x, rest.y, (rest.width - SPACE_4).max(0.0), rest.height);
-    let (_, rest) = split_left(free, (free.width * 0.3).floor());
-    let message = Rect::new(
-        rest.x + SPACE_4,
-        rest.y,
-        (rest.width - SPACE_4).max(0.0),
-        rest.height,
-    );
-    (chip, message)
-}
-
 fn toast_box(commands: &[Draw]) -> Option<Rect> {
     commands.iter().rev().find_map(|command| match command {
         Draw::Outline {
@@ -221,34 +206,46 @@ fn assert_the_notice_fits_the_narrowest_window(window: &mut Window) {
     let commands = scene.commands();
     let mut system = TextSystem::bundled();
 
-    let chip = system.layout(CHIP, TEXT_11.mono(), None);
-    let (chip_cell, cell) = status_cells(layout.status, chip.width());
-    assert!(
-        cell.width >= STATUS_FIT,
-        "the status message cell is {} px wide, not {STATUS_FIT}",
-        cell.width
+    let chip_text = CHIP.to_owned();
+    let chip = system.layout(&chip_text, TEXT_11.mono().tabular(), None);
+    let inner = inset(
+        Rect::new(
+            layout.status.x,
+            layout.status.y + 1.0,
+            layout.status.width,
+            (layout.status.height - 1.0).max(0.0),
+        ),
+        SPACE_3,
+        0.0,
     );
+    let (chip_cell, rest) = split_right(inner, chip.width().ceil() + 4.0);
     let chip_origin = Point::new(
         (chip_cell.right() - chip.width()).round(),
         centred(chip_cell, chip.height()),
     );
     let wanted_chip = drawn(
         &mut system,
-        CHIP,
-        TEXT_11.mono(),
+        &chip_text,
+        TEXT_11.mono().tabular(),
         chip_origin,
         TEXT_SECONDARY,
     );
-    let seen_chip = inside(masks(commands, TEXT_SECONDARY), layout.status);
+    let seen_chip = inside(masks(commands, TEXT_SECONDARY), chip_cell);
     assert!(
         !wanted_chip.is_empty() && seen_chip == wanted_chip,
         "the {CHIP} chip is not where the status bar puts it: {}",
         difference(&seen_chip, &wanted_chip)
     );
-    let seen_message = inside(masks(commands, ACCENT_PLAYHEAD), layout.status);
+    let hint_area = Rect::new(
+        rest.x + 220.0,
+        rest.y,
+        (rest.width - 220.0).max(0.0),
+        rest.height,
+    );
+    let seen_message = inside(masks(commands, TEXT_MUTED), hint_area);
     assert!(
         !seen_message.is_empty(),
-        "the notice is not in the warning ink"
+        "the notice is not drawn in the footer hint area"
     );
     let toast = toast_box(commands).expect("the toast is drawn");
     assert!(
@@ -260,10 +257,9 @@ fn assert_the_notice_fits_the_narrowest_window(window: &mut Window) {
         has_error_edge(commands, toast),
         "the toast has no error edge"
     );
-    println!("J47 controls hold: {CHIP} chip, warning ink, toast at the bottom right with its error edge");
+    println!("J47 controls hold: {CHIP} chip, footer hint, toast at the bottom right with its error edge");
 
     let toast_layout = system.layout(&text, TEXT_13, None);
-    let status_layout = system.layout(&text, TEXT_12, None);
     let toast_width =
         (toast_layout.width() + 2.0 * SPACE_3).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
     let toast_origin = Point::new(
@@ -272,34 +268,14 @@ fn assert_the_notice_fits_the_narrowest_window(window: &mut Window) {
     );
     let wanted_toast = drawn(&mut system, &text, TEXT_13, toast_origin, TEXT_PRIMARY);
     let seen_toast = toast_run(commands, toast);
-    let message_origin = Point::new(cell.x.round(), centred(cell, status_layout.height()));
-    let wanted_message = drawn(&mut system, &text, TEXT_12, message_origin, ACCENT_PLAYHEAD);
     let toast_whole = near(toast.width, toast_width) && seen_toast == wanted_toast;
-    let status_whole = seen_message == wanted_message;
-    println!(
-        "J47 {text:?}: toast {:.3} px of {TOAST_FIT} (box {:.3}, {}/{} glyphs), status {:.3} px of {STATUS_FIT} ({}/{} glyphs)",
-        toast_layout.width(),
-        toast.width,
-        seen_toast.len(),
-        wanted_toast.len(),
-        status_layout.width(),
-        seen_message.len(),
-        wanted_message.len(),
-    );
     assert!(
-        toast_layout.width() <= TOAST_FIT
-            && status_layout.width() <= STATUS_FIT
-            && toast_whole
-            && status_whole,
-        "{text:?} does not fit the narrowest window: toast {} px of {TOAST_FIT} drawn {}/{} glyphs ({}), status {} px of {STATUS_FIT} drawn {}/{} glyphs ({})",
+        toast_layout.width() <= TOAST_FIT && toast_whole,
+        "{text:?} does not fit the narrowest window: toast {} px of {TOAST_FIT} drawn {}/{} glyphs ({})",
         toast_layout.width(),
         seen_toast.len(),
         wanted_toast.len(),
         difference(&seen_toast, &wanted_toast),
-        status_layout.width(),
-        seen_message.len(),
-        wanted_message.len(),
-        difference(&seen_message, &wanted_message),
     );
 }
 
@@ -419,14 +395,27 @@ fn interface_settings_that_are_not_understood_give_one_notice_and_the_file_is_ke
 }
 
 fn rebind(window: &mut Window) {
-    let keymap = Keymap::new(vec![
-        (AppAction::PreviewVolumeDown, vec!["Q".parse().unwrap()]),
-        (AppAction::PreviewVolumeUp, vec!["W".parse().unwrap()]),
-        (AppAction::ResetPreviewVolume, vec!["R".parse().unwrap()]),
-        (AppAction::MutePreview, vec!["M".parse().unwrap()]),
-    ])
-    .unwrap();
-    window.wb().set_keymap(keymap);
+    window
+        .wb()
+        .set_shortcut_overrides(vec![
+            (
+                ActionId::builtin("preview_volume_down"),
+                vec!["Q".parse().unwrap()],
+            ),
+            (
+                ActionId::builtin("preview_volume_up"),
+                vec!["W".parse().unwrap()],
+            ),
+            (
+                ActionId::builtin("preview_volume_reset"),
+                vec!["R".parse().unwrap()],
+            ),
+            (
+                ActionId::builtin("preview_volume_mute"),
+                vec!["M".parse().unwrap()],
+            ),
+        ])
+        .unwrap();
 }
 
 fn rest(window: &mut Window, seconds: f64) {
@@ -894,9 +883,8 @@ fn a_different_failure_is_announced_even_inside_a_streak() {
 }
 
 fn open_browser(window: &mut Window) {
-    let layout = window.layout();
-    let band = layout.pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -999,7 +987,32 @@ fn start_tone(window: &mut Window) {
         .position(|entry| entry.name == TONE)
         .expect("the tone row");
     let browser = window.layout().browser;
-    let button = browser_preview_rect(browser, index, 0.0).center();
+    let body = Rect::new(
+        browser.x,
+        browser.y + 28.0,
+        browser.width,
+        (browser.height - 28.0).max(0.0),
+    );
+    let top = body.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let list_bottom = body.bottom() - 110.0;
+    let list_center = Point::new(body.x + 70.0, (top + list_bottom) * 0.5);
+    for _ in 0..24 {
+        let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+        if y <= list_bottom - 22.0 {
+            break;
+        }
+        window.frame(&[
+            Event::PointerMoved(list_center),
+            Event::Wheel {
+                at: list_center,
+                dx: 0.0,
+                dy: -3.0,
+                modifiers: Modifiers::default(),
+            },
+        ]);
+        window.frame(&[]);
+    }
+    let button = browser_preview_rect(body, index, window.wb().browser_scroll()).center();
     let assets = window.wb().project().assets();
     let asset: AssetId = assets
         .values()

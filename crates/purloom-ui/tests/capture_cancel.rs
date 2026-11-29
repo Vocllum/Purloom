@@ -1,5 +1,5 @@
 use purloom_gfx::{Color, Point, Rect};
-use purloom_ui::{Event, Fader, Modifiers, Response, TextSystem, Ui, WidgetId};
+use purloom_ui::{Event, FaderSpec, Modifiers, Response, TextSystem, Ui, WidgetId};
 
 const TRACK: Rect = Rect::new(0.0, 0.0, 40.0, 140.0);
 const GRIP: Point = Point::new(20.0, 100.0);
@@ -46,13 +46,12 @@ fn release(at: Point) -> Event {
 }
 
 fn steady(ui: &mut Ui) -> Response {
-    let fader = Fader {
-        value: 0.2,
-        default: 0.75,
-        display: "",
-        color: Color::rgb(0x8E, 0x9B, 0x88),
-    };
-    ui.fader(WidgetId::new("volume"), TRACK, &fader)
+    let fader = FaderSpec::new(-24.0, Color::rgb(0x8E, 0x9B, 0x88));
+    let response = ui.fader(WidgetId::new("volume"), TRACK, &fader);
+    Response {
+        changed: response.changed_db,
+        ..response.base
+    }
 }
 
 fn held_fader() -> Rig {

@@ -31,7 +31,8 @@ use super::frame::{bottom_line, fill, one_line, right_line};
 use super::gesture::{finite, travel};
 use super::layout::{docked_arrangement_layout, DockedArrangementLayout};
 use super::model::{
-    ArrangementState, ClipEdge, ClipLook, ClipView, ContextTarget, DragPhase, TrackView, WaveLook,
+    ArrangementAction, ArrangementState, ClipEdge, ClipLook, ClipView, ContextTarget, DragPhase,
+    LoopGrab, TrackView, WaveLook,
 };
 use super::nav_motion::{classify_wheel_nav, WheelNavIntent, WheelSource, PLAYHEAD_ZOOM_STEP};
 use super::range::{draw_range_action_bar, draw_range_overlay, RangeBarAction, RangeSelection};
@@ -54,12 +55,15 @@ const DOCKED_MUTE_ROOT: WidgetId = DOCKED_ROOT.child(22);
 const DOCKED_SOLO_ROOT: WidgetId = DOCKED_ROOT.child(23);
 const DOCKED_ARM_ROOT: WidgetId = DOCKED_ROOT.child(24);
 const DOCKED_BACK_ROOT: WidgetId = DOCKED_ROOT.child(25);
+const DOCKED_FREEZE_ROOT: WidgetId = DOCKED_ROOT.child(26);
+const DOCKED_FLATTEN_ROOT: WidgetId = DOCKED_ROOT.child(27);
+const DOCKED_TAKE_AUD_ROOT: WidgetId = DOCKED_ROOT.child(28);
 
 const TOOLBAR_HEIGHT: f32 = 30.0;
 const COLOR_RAIL_WIDTH: f32 = 4.0;
 const MIN_STEP_PX: f64 = 12.0;
-const MIN_V2_CLIP_TITLE_PX: f32 = 34.0;
-const MIN_V2_CLIP_DETAIL_PX: f32 = 18.0;
+const MIN_CLIP_TITLE_PX: f32 = 34.0;
+const MIN_CLIP_DETAIL_PX: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MonitorModeView {
@@ -79,10 +83,22 @@ impl MonitorModeView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TakeLaneView {
+    pub lane_index: usize,
+    pub lane_id: u64,
+    pub name: String,
+    pub start: i64,
+    pub end: i64,
+    pub auditioned: bool,
+    pub active_ranges: Vec<(i64, i64)>,
+    pub color: Color,
+}
+
 /// Commercial R2 track view model with variable height, group folder hierarchy,
 /// sub-lanes, PDC latency, and 3-fact playback arbitration.
 #[derive(Clone, Debug, PartialEq)]
-pub struct TrackViewV2 {
+pub struct DockedTrackView {
     pub key: TrackKey,
     pub name: String,
     pub color: Color,
@@ -99,13 +115,15 @@ pub struct TrackViewV2 {
     pub folded: bool,
     pub height: f32,
     pub lanes: Vec<(LaneKind, f32)>,
+    pub take_lanes: Vec<TakeLaneView>,
     pub latency: Option<LatencyBadgeView>,
     pub arbitration: TrackPlaybackArbitration,
     pub meter_db: Option<[f32; 2]>,
+    pub frozen: bool,
 }
 
-impl TrackViewV2 {
-    pub fn from_legacy(track: &TrackView, color_label: impl Into<String>) -> Self {
+impl DockedTrackView {
+    pub fn from_track_view(track: &TrackView, color_label: impl Into<String>) -> Self {
         Self {
             key: TrackKey(track.id),
             name: track.name.clone(),
@@ -123,9 +141,11 @@ impl TrackViewV2 {
             folded: false,
             height: DEFAULT_TRACK_HEIGHT,
             lanes: Vec::new(),
+            take_lanes: Vec::new(),
             latency: None,
             arbitration: TrackPlaybackArbitration::arranger(),
             meter_db: None,
+            frozen: false,
         }
     }
 
@@ -155,7 +175,7 @@ impl TrackViewV2 {
 /// Commercial R2 clip view model supporting `LINK`/`COPY`/`UNIQUE`, `ContainerClip`,
 /// fades, loop length seams, clip gain, slip source window, and per-clip color (D31).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ClipViewV2 {
+pub struct DockedClipView {
     pub id: u64,
     pub track: TrackKey,
     pub lane: Option<LaneKind>,
@@ -179,8 +199,8 @@ pub struct ClipViewV2 {
     pub source_window: Option<(i64, i64)>,
 }
 
-impl ClipViewV2 {
-    pub fn from_legacy(
+impl DockedClipView {
+    pub fn from_clip_view(
         clip: &ClipView,
         track: TrackKey,
         color: Color,
@@ -215,8 +235,8 @@ impl ClipViewV2 {
 /// Borrowed view model for the integrated commercial Arranger + docked `Scene = Column` Launcher.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DockedArrangementView<'a> {
-    pub tracks: &'a [TrackViewV2],
-    pub clips: &'a [ClipViewV2],
+    pub tracks: &'a [DockedTrackView],
+    pub clips: &'a [DockedClipView],
     pub scenes: &'a [SceneColumn],
     pub viewport: Viewport,
     pub meters: &'a [MeterEntry],
@@ -284,6 +304,18 @@ pub enum DockedArrangementAction {
     ReturnAllToArranger,
     ClickClip {
         clip: u64,
+        modifiers: Modifiers,
+    },
+    ClickEmpty {
+        track: Option<usize>,
+        tick: f64,
+        modifiers: Modifiers,
+    },
+    Marquee {
+        tick_from: f64,
+        tick_to: f64,
+        row_from: usize,
+        row_to: usize,
         modifiers: Modifiers,
     },
     OpenClip {
@@ -360,6 +392,32 @@ pub enum DockedArrangementAction {
         target: ContextTarget,
         at: Point,
     },
+    RenameTrack {
+        track: TrackKey,
+    },
+    Loop {
+        grab: LoopGrab,
+        phase: DragPhase,
+        from_tick: f64,
+        to_tick: f64,
+        modifiers: Modifiers,
+    },
+    ToggleFreezeTrack {
+        track: TrackKey,
+    },
+    SwipeCompRange {
+        track: TrackKey,
+        lane_index: usize,
+        start_tick: i64,
+        end_tick: i64,
+    },
+    SetAuditionTakeLane {
+        track: TrackKey,
+        lane_index: Option<usize>,
+    },
+    FlattenComp {
+        track: TrackKey,
+    },
 }
 
 /// Rendered geometry and emitted actions from `Ui::arrangement_docked`.
@@ -389,11 +447,31 @@ struct DrawnClipHit {
     end: i64,
     container_id: Option<u64>,
     loop_len: Option<i64>,
+    selected: bool,
     geom: ClipZoneGeometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawnTakeLaneHit {
+    track: TrackKey,
+    lane_index: usize,
+    rect: Rect,
+    start: i64,
+    end: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum ActiveDockedDrag {
+    TakeSwipe {
+        track: TrackKey,
+        lane_index: usize,
+        from_tick: f64,
+        start_clamp: i64,
+        end_clamp: i64,
+        press_at: Point,
+        seen: Point,
+        began: bool,
+    },
     Clip {
         clip: u64,
         track: TrackKey,
@@ -407,7 +485,14 @@ enum ActiveDockedDrag {
         seen: Point,
         began: bool,
         double_clicked: bool,
+        opened_on_press: bool,
         last_chord: DragChordMode,
+    },
+    Empty {
+        press_tick: f64,
+        press_at: Point,
+        seen: Point,
+        began: bool,
     },
     Range {
         from_tick: f64,
@@ -446,8 +531,11 @@ impl Ui {
         let palette = self.theme().palette;
         let rect = crate::layout::tidy(rect);
 
-        let raw_bands: Vec<TrackBand> =
-            view.tracks.iter().map(TrackViewV2::to_track_band).collect();
+        let raw_bands: Vec<TrackBand> = view
+            .tracks
+            .iter()
+            .map(DockedTrackView::to_track_band)
+            .collect();
         let bands = TrackBands::from_hierarchy(&raw_bands);
         let overridden_count = view
             .tracks
@@ -673,10 +761,69 @@ impl Ui {
         fill(self, layout.rows, palette.surface_canvas);
         fill(self, layout.ruler, palette.ruler_background);
         fill(self, layout.loop_bar, palette.shell_inset);
+        if let Some((a, b)) = view.loop_range {
+            let (start, end) = (a.min(b), a.max(b));
+            if start != end && !layout.loop_bar.is_empty() {
+                let x0 = (layout.rows.x + view.viewport.tick_to_px(start as f64)).round();
+                let x1 = (layout.rows.x + view.viewport.tick_to_px(end as f64)).round();
+                let (fill_color, edge_color) = if view.loop_enabled {
+                    (palette.loop_fill, palette.loop_edge)
+                } else {
+                    (palette.loop_fill_off, palette.loop_edge_off)
+                };
+                let bar_clip = Rect::new(
+                    layout.rows.x,
+                    layout.loop_bar.y,
+                    layout.rows.width,
+                    layout.loop_bar.height,
+                );
+                fill(
+                    self,
+                    Rect::new(x0, layout.loop_bar.y, x1 - x0, layout.loop_bar.height)
+                        .intersect(bar_clip),
+                    fill_color,
+                );
+                for x in [x0, x1 - 1.0] {
+                    fill(
+                        self,
+                        Rect::new(x, layout.loop_bar.y, 1.0, layout.loop_bar.height)
+                            .intersect(bar_clip),
+                        edge_color,
+                    );
+                }
+            }
+        }
         fill(self, layout.corner, palette.shell_base);
         fill(self, right_line(layout.headers), palette.border_subtle);
         fill(self, bottom_line(layout.ruler), palette.border_subtle);
         fill(self, bottom_line(layout.loop_bar), palette.border_strong);
+
+        if !layout.loop_bar.is_empty() {
+            let loop_ctx = super::loops::LoopBarContext {
+                loop_bar: layout.loop_bar,
+                rows: layout.rows,
+                viewport: view.viewport,
+                loop_range: view.loop_range,
+            };
+            for act in super::loops::run_ctx(self, &loop_ctx, state) {
+                if let ArrangementAction::Loop {
+                    grab,
+                    phase,
+                    from_tick,
+                    to_tick,
+                    modifiers,
+                } = act
+                {
+                    actions.push(DockedArrangementAction::Loop {
+                        grab,
+                        phase,
+                        from_tick,
+                        to_tick,
+                        modifiers,
+                    });
+                }
+            }
+        }
 
         if !layout.splitter.is_empty() {
             fill(self, layout.splitter, palette.shell_base);
@@ -693,7 +840,7 @@ impl Ui {
             );
         }
 
-        let track_map: HashMap<TrackKey, &TrackViewV2> =
+        let track_map: HashMap<TrackKey, &DockedTrackView> =
             view.tracks.iter().map(|t| (t.key, t)).collect();
 
         let active_pool = view.highlighted_pool.or_else(|| {
@@ -706,7 +853,7 @@ impl Ui {
         let docked_tracks: Vec<DockedTrackInfo> = view
             .tracks
             .iter()
-            .map(TrackViewV2::to_docked_track_info)
+            .map(DockedTrackView::to_docked_track_info)
             .collect();
         let launcher_view = DockedLauncherView {
             tracks: &docked_tracks,
@@ -800,7 +947,8 @@ impl Ui {
                     layout.rows.y,
                 );
                 header_rects.push((track.key, h_rect));
-                let back_rect = self.draw_docked_track_header(h_rect, track, &metric, &mut actions);
+                let back_rect =
+                    self.draw_docked_track_header(h_rect, band_idx, track, &metric, &mut actions);
                 if let Some(r) = back_rect {
                     back_to_arranger_rects.push((track.key, r));
                 }
@@ -822,6 +970,55 @@ impl Ui {
                             (l_rect.width - indent - 2.0 * SPACE_2).max(0.0),
                             l_rect.height,
                         );
+                        if let LaneKind::Take(take_id) = lane_kind {
+                            if let Some(take) =
+                                track.take_lanes.iter().find(|t| t.lane_id == take_id)
+                            {
+                                let aud_w = 34.0_f32.min(lbl.width);
+                                let name_r = Rect::new(
+                                    lbl.x,
+                                    lbl.y,
+                                    (lbl.width - aud_w - SPACE_1).max(0.0),
+                                    lbl.height,
+                                );
+                                self.label(
+                                    name_r,
+                                    &take.name,
+                                    TEXT_10,
+                                    palette.text_secondary,
+                                    Align::Start,
+                                );
+                                if aud_w >= 24.0 && l_rect.height >= 18.0 {
+                                    let aud_r = Rect::new(
+                                        lbl.right() - aud_w,
+                                        l_rect.y + 3.0,
+                                        aud_w,
+                                        (l_rect.height - 6.0).min(18.0),
+                                    );
+                                    if self
+                                        .toggle(
+                                            DOCKED_TAKE_AUD_ROOT.keyed(take.lane_id),
+                                            aud_r,
+                                            "Aud",
+                                            take.auditioned,
+                                        )
+                                        .clicked
+                                    {
+                                        actions.push(
+                                            DockedArrangementAction::SetAuditionTakeLane {
+                                                track: track.key,
+                                                lane_index: if take.auditioned {
+                                                    None
+                                                } else {
+                                                    Some(take.lane_index)
+                                                },
+                                            },
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         let caption = format!("{} #{}", lane_kind.kind_label(), lane_kind.id());
                         self.label(lbl, &caption, TEXT_10, palette.text_muted, Align::Start);
                     }
@@ -833,6 +1030,7 @@ impl Ui {
         let mut clip_rects = Vec::new();
         let mut override_scrim_rects = Vec::new();
         let mut drawn_hits = Vec::new();
+        let mut drawn_take_lanes = Vec::new();
         let marks = ruler(view.viewport, f64::from(layout.rows.width), view.meters);
 
         if !layout.rows.is_empty() {
@@ -877,6 +1075,55 @@ impl Ui {
                             fill(self, l_rect, palette.shell_inset.with_alpha(0.45));
                             fill(self, bottom_line(l_rect), palette.border_subtle);
                             lane_rects.push((track.key, lane_kind, l_rect));
+                            if let LaneKind::Take(take_id) = lane_kind {
+                                if let Some(take) =
+                                    track.take_lanes.iter().find(|t| t.lane_id == take_id)
+                                {
+                                    let x0 = (layout.rows.x
+                                        + view.viewport.tick_to_px(take.start as f64))
+                                    .round();
+                                    let x1 = (layout.rows.x
+                                        + view.viewport.tick_to_px(take.end as f64))
+                                    .round()
+                                    .max(x0 + 1.0);
+                                    let full_bar = Rect::new(
+                                        x0,
+                                        l_rect.y + 3.0,
+                                        x1 - x0,
+                                        (l_rect.height - 6.0).max(6.0),
+                                    )
+                                    .intersect(l_rect);
+                                    if !full_bar.is_empty() {
+                                        fill(self, full_bar, take.color.with_alpha(0.24));
+                                    }
+                                    for &(seg_s, seg_e) in &take.active_ranges {
+                                        let sx0 = (layout.rows.x
+                                            + view.viewport.tick_to_px(seg_s as f64))
+                                        .round();
+                                        let sx1 = (layout.rows.x
+                                            + view.viewport.tick_to_px(seg_e as f64))
+                                        .round()
+                                        .max(sx0 + 1.0);
+                                        let seg_r = Rect::new(
+                                            sx0,
+                                            l_rect.y + 2.0,
+                                            sx1 - sx0,
+                                            (l_rect.height - 4.0).max(6.0),
+                                        )
+                                        .intersect(l_rect);
+                                        if !seg_r.is_empty() {
+                                            fill(self, seg_r, take.color.with_alpha(0.75));
+                                        }
+                                    }
+                                    drawn_take_lanes.push(DrawnTakeLaneHit {
+                                        track: track.key,
+                                        lane_index: take.lane_index,
+                                        rect: l_rect,
+                                        start: take.start,
+                                        end: take.end,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -930,7 +1177,7 @@ impl Ui {
                 }
                 let exposed_w = (exposed_right - visible.x).max(0.0);
                 let show_detail =
-                    visible.width >= MIN_V2_CLIP_DETAIL_PX && exposed_w >= MIN_V2_CLIP_DETAIL_PX;
+                    visible.width >= MIN_CLIP_DETAIL_PX && exposed_w >= MIN_CLIP_DETAIL_PX;
 
                 let track_overridden = track_map
                     .get(&clip.track)
@@ -962,7 +1209,13 @@ impl Ui {
                         } else {
                             ink
                         };
-                        self.draw_v2_clip_wave(layout.rows, clip, clip_rect, view.viewport, ink);
+                        self.draw_docked_clip_wave(
+                            layout.rows,
+                            clip,
+                            clip_rect,
+                            view.viewport,
+                            ink,
+                        );
                     }
                     let edge = if clip.selected {
                         palette.accent_selection
@@ -1020,7 +1273,7 @@ impl Ui {
                 };
 
                 // Suppress cramped 2-letter stubs on narrow or occluded clips (readable threshold >= 34px).
-                let title_min = MIN_CLIP_LABEL_PX.max(MIN_V2_CLIP_TITLE_PX);
+                let title_min = MIN_CLIP_LABEL_PX.max(MIN_CLIP_TITLE_PX);
                 if visible.width >= title_min && exposed_w >= title_min {
                     let mut title = one_line(&clip.name);
                     if clip.muted {
@@ -1064,6 +1317,7 @@ impl Ui {
                     end: clip.end,
                     container_id: clip.container.as_ref().map(|c| c.container_id),
                     loop_len: clip.loop_len,
+                    selected: clip.selected,
                     geom: ClipZoneGeometry {
                         rect: clip_rect,
                         visible,
@@ -1182,6 +1436,7 @@ impl Ui {
                 timeline_hit,
                 timeline_menu,
                 drawn_hits,
+                &drawn_take_lanes,
                 &mut actions,
             );
 
@@ -1284,7 +1539,8 @@ impl Ui {
     fn draw_docked_track_header(
         &mut self,
         rect: Rect,
-        track: &TrackViewV2,
+        row: usize,
+        track: &DockedTrackView,
         metric: &super::bands::TrackBandMetrics,
         actions: &mut Vec<DockedArrangementAction>,
     ) -> Option<Rect> {
@@ -1297,8 +1553,19 @@ impl Ui {
         fill(self, rect, bg);
         fill(self, bottom_line(rect), palette.border_subtle);
 
-        // Register header body hit region FIRST so Fold / M / S / R / Back-to-Arranger sit ON TOP.
-        let hdr_hit = self.interact(DOCKED_HEADER_ROOT.keyed(track.key.0), rect);
+        // Register outer header hit first so Fold / M / S / R / Back-to-Arranger sit ON TOP.
+        let header_id = DOCKED_HEADER_ROOT.keyed(track.key.0);
+        let secondary = self.interact_button(header_id, rect, Button::Secondary);
+        let hdr_hit = self.interact(header_id, rect);
+        if secondary.pressed {
+            let at = self
+                .pointer()
+                .unwrap_or_else(|| Point::new(rect.x + 20.0, rect.center().y));
+            actions.push(DockedArrangementAction::ContextMenu {
+                target: ContextTarget::Track(row),
+                at,
+            });
+        }
         if hdr_hit.clicked {
             actions.push(DockedArrangementAction::ClickTrack {
                 track: track.key,
@@ -1344,6 +1611,11 @@ impl Ui {
         let toggles_w = 3.0 * btn_w + 2.0 * 2.0;
         let name_w = (rect.right() - title_x - toggles_w - SPACE_2).max(0.0);
         let name_rect = Rect::new(title_x, rect.y + 4.0, name_w, 20.0);
+        if self.double_click_released(header_id)
+            && self.pointer().is_some_and(|at| name_rect.contains(at))
+        {
+            actions.push(DockedArrangementAction::RenameTrack { track: track.key });
+        }
         self.label(
             name_rect,
             &one_line(&track.name),
@@ -1403,6 +1675,41 @@ impl Ui {
                     if chip_w >= 34.0 {
                         let chip = Rect::new(sub_x, sub_y, chip_w, 16.0);
                         draw_latency_chip(self, chip, latency);
+                        sub_x += chip_w + SPACE_1;
+                    }
+                }
+            }
+            if track.frozen {
+                let badge_w = 50.0_f32.min((rect.right() - sub_x - SPACE_1).max(0.0));
+                if badge_w >= 36.0 {
+                    let badge = Rect::new(sub_x, sub_y, badge_w, 16.0);
+                    fill(self, badge, palette.accent_info.with_alpha(0.24));
+                    self.label(badge, "FROZEN", TEXT_10, palette.accent_info, Align::Center);
+                    if self
+                        .interact(DOCKED_FREEZE_ROOT.keyed(track.key.0), badge)
+                        .clicked
+                    {
+                        actions
+                            .push(DockedArrangementAction::ToggleFreezeTrack { track: track.key });
+                    }
+                    sub_x += badge_w + SPACE_1;
+                }
+            }
+            if !track.take_lanes.is_empty() {
+                let flat_w = 52.0_f32.min((rect.right() - sub_x - SPACE_1).max(0.0));
+                if flat_w >= 36.0 {
+                    let flat_r = Rect::new(sub_x, sub_y, flat_w, 16.0);
+                    if self
+                        .action_button(
+                            DOCKED_FLATTEN_ROOT.keyed(track.key.0),
+                            flat_r,
+                            "Flatten",
+                            crate::ButtonKind::Plain,
+                            true,
+                        )
+                        .clicked
+                    {
+                        actions.push(DockedArrangementAction::FlattenComp { track: track.key });
                     }
                 }
             }
@@ -1425,10 +1732,10 @@ impl Ui {
         back_rect_out
     }
 
-    fn draw_v2_clip_wave(
+    fn draw_docked_clip_wave(
         &mut self,
         rows_area: Rect,
-        clip: &ClipViewV2,
+        clip: &DockedClipView,
         clip_rect: Rect,
         viewport: Viewport,
         color: Color,
@@ -1551,6 +1858,7 @@ impl Ui {
         touch: Interaction,
         menu: Interaction,
         drawn_hits: Vec<DrawnClipHit>,
+        drawn_take_lanes: &[DrawnTakeLaneHit],
         actions: &mut Vec<DockedArrangementAction>,
     ) {
         let rows = layout.rows;
@@ -1587,12 +1895,20 @@ impl Ui {
             shown
                 .iter()
                 .rev()
+                .filter(|hit| hit.selected)
                 .find_map(|hit| pick_clip_zone(&hit.geom, at, tool, m).map(|zone| (*hit, zone)))
+                .or_else(|| {
+                    shown.iter().rev().find_map(|hit| {
+                        pick_clip_zone(&hit.geom, at, tool, m).map(|zone| (*hit, zone))
+                    })
+                })
         };
 
         if menu.pressed {
             let at = menu_pt.or(pointer).unwrap_or_else(|| rows.center());
-            let target = match pick(&state.docked_gesture.shown, at, mods) {
+            let target = match pick(&state.docked_gesture.shown, at, mods)
+                .filter(|(hit, _)| hit.geom.visible.contains(at))
+            {
                 Some((hit, _)) => ContextTarget::Clip(hit.id),
                 None => ContextTarget::Empty {
                     track: bands.row_at(at.y - rows.y + scroll_y).map(|(b, _)| b),
@@ -1661,7 +1977,40 @@ impl Ui {
             if let Some(start_at) = press_pt.or(pointer).filter(|p| rows.contains(*p)) {
                 let end_at = release_pt.or(pointer).unwrap_or(start_at);
                 let tick = tick_at(start_at.x);
-                if let Some((hit, zone)) = pick(&state.docked_gesture.shown, start_at, mods) {
+                if let Some(take_hit) = drawn_take_lanes
+                    .iter()
+                    .find(|t| t.rect.contains(start_at))
+                    .copied()
+                    .filter(|_| tool == ArrangeTool::Pointer)
+                {
+                    let new_drag = ActiveDockedDrag::TakeSwipe {
+                        track: take_hit.track,
+                        lane_index: take_hit.lane_index,
+                        from_tick: tick,
+                        start_clamp: take_hit.start,
+                        end_clamp: take_hit.end,
+                        press_at: start_at,
+                        seen: start_at,
+                        began: false,
+                    };
+                    if touch.released {
+                        finish_docked_drag(
+                            new_drag,
+                            end_at,
+                            mods,
+                            mac,
+                            false,
+                            bands,
+                            rows,
+                            scroll_y,
+                            view.viewport,
+                            actions,
+                        );
+                    } else if touch.active {
+                        active = Some(new_drag);
+                    }
+                } else if let Some((hit, zone)) = pick(&state.docked_gesture.shown, start_at, mods)
+                {
                     match tool {
                         ArrangeTool::Slice => {
                             actions.push(DockedArrangementAction::SliceClip { clip: hit.id, tick });
@@ -1670,6 +2019,13 @@ impl Ui {
                             actions.push(DockedArrangementAction::EraseClip { clip: hit.id });
                         }
                         ArrangeTool::Pointer => {
+                            let opened_on_press = !touch.released
+                                && touch.double_clicked
+                                && !is_peek_click(mods, mac, false)
+                                && hit.container_id.is_none();
+                            if opened_on_press {
+                                actions.push(DockedArrangementAction::OpenClip { clip: hit.id });
+                            }
                             let mut new_drag = ActiveDockedDrag::Clip {
                                 clip: hit.id,
                                 track: hit.track,
@@ -1683,6 +2039,7 @@ impl Ui {
                                 seen: start_at,
                                 began: false,
                                 double_clicked: touch.double_clicked,
+                                opened_on_press,
                                 last_chord: resolve_body_drag_chord(mods, mac),
                             };
                             if touch.released {
@@ -1771,6 +2128,29 @@ impl Ui {
                             }
                         }
                     }
+                } else {
+                    let new_drag = ActiveDockedDrag::Empty {
+                        press_tick: tick,
+                        press_at: start_at,
+                        seen: start_at,
+                        began: false,
+                    };
+                    if touch.released {
+                        finish_docked_drag(
+                            new_drag,
+                            end_at,
+                            mods,
+                            mac,
+                            false,
+                            bands,
+                            rows,
+                            scroll_y,
+                            view.viewport,
+                            actions,
+                        );
+                    } else if touch.active {
+                        active = Some(new_drag);
+                    }
                 }
             }
         }
@@ -1796,7 +2176,9 @@ impl Ui {
 
 fn drag_seen(drag: &ActiveDockedDrag) -> Point {
     match *drag {
-        ActiveDockedDrag::Clip { seen, .. }
+        ActiveDockedDrag::TakeSwipe { seen, .. }
+        | ActiveDockedDrag::Clip { seen, .. }
+        | ActiveDockedDrag::Empty { seen, .. }
         | ActiveDockedDrag::Range { seen, .. }
         | ActiveDockedDrag::Draw { seen, .. } => seen,
     }
@@ -1816,6 +2198,17 @@ fn update_docked_drag(
 ) {
     let tick_now = viewport.px_to_tick(f64::from(at.x) - f64::from(rows.x));
     match drag {
+        ActiveDockedDrag::TakeSwipe {
+            press_at,
+            seen,
+            began,
+            ..
+        } => {
+            *seen = at;
+            if !*began && travel(*press_at, at) >= f64::from(DRAG_THRESHOLD_PX) {
+                *began = true;
+            }
+        }
         ActiveDockedDrag::Clip {
             clip,
             track,
@@ -1861,6 +2254,31 @@ fn update_docked_drag(
                 scroll_y,
                 actions,
             );
+        }
+        ActiveDockedDrag::Empty {
+            press_tick,
+            press_at,
+            seen,
+            began,
+        } => {
+            *seen = at;
+            if !*began && travel(*press_at, at) < f64::from(DRAG_THRESHOLD_PX) {
+                return;
+            }
+            *began = true;
+            let row_from = bands
+                .clamped_band_at(press_at.y - rows.y + scroll_y)
+                .unwrap_or(0);
+            let row_to = bands
+                .clamped_band_at(at.y - rows.y + scroll_y)
+                .unwrap_or(row_from);
+            actions.push(DockedArrangementAction::Marquee {
+                tick_from: *press_tick,
+                tick_to: tick_now,
+                row_from,
+                row_to,
+                modifiers: mods,
+            });
         }
         ActiveDockedDrag::Range {
             from_tick,
@@ -1922,6 +2340,37 @@ fn finish_docked_drag(
 ) {
     let tick_now = viewport.px_to_tick(f64::from(at.x) - f64::from(rows.x));
     match drag {
+        ActiveDockedDrag::TakeSwipe {
+            track,
+            lane_index,
+            from_tick,
+            start_clamp,
+            end_clamp,
+            press_at,
+            began,
+            ..
+        } => {
+            let dragged = began || travel(press_at, at) >= f64::from(DRAG_THRESHOLD_PX);
+            let (s, e) = if dragged {
+                let a = (from_tick.min(tick_now).round() as i64).clamp(start_clamp, end_clamp);
+                let b = (from_tick.max(tick_now).round() as i64).clamp(start_clamp, end_clamp);
+                if b > a {
+                    (a, b)
+                } else {
+                    (start_clamp, end_clamp)
+                }
+            } else {
+                (start_clamp, end_clamp)
+            };
+            if e > s {
+                actions.push(DockedArrangementAction::SwipeCompRange {
+                    track,
+                    lane_index,
+                    start_tick: s,
+                    end_tick: e,
+                });
+            }
+        }
         ActiveDockedDrag::Clip {
             clip,
             track,
@@ -1933,10 +2382,14 @@ fn finish_docked_drag(
             press_at,
             press_tick,
             began,
+            opened_on_press,
             ..
         } => {
             let dragged = began || travel(press_at, at) >= f64::from(DRAG_THRESHOLD_PX);
             if !dragged {
+                if opened_on_press {
+                    return;
+                }
                 // Alt-click without crossing DRAG_THRESHOLD_PX opens Peek (vs Alt-drag Slip!).
                 if is_peek_click(mods, mac, false) {
                     actions.push(DockedArrangementAction::PeekClip { clip });
@@ -1998,6 +2451,35 @@ fn finish_docked_drag(
                 scroll_y,
                 actions,
             );
+        }
+        ActiveDockedDrag::Empty {
+            press_tick,
+            press_at,
+            began,
+            ..
+        } => {
+            let dragged = began || travel(press_at, at) >= f64::from(DRAG_THRESHOLD_PX);
+            if !dragged {
+                actions.push(DockedArrangementAction::ClickEmpty {
+                    track: bands.row_at(press_at.y - rows.y + scroll_y).map(|(b, _)| b),
+                    tick: press_tick,
+                    modifiers: mods,
+                });
+            } else {
+                let row_from = bands
+                    .clamped_band_at(press_at.y - rows.y + scroll_y)
+                    .unwrap_or(0);
+                let row_to = bands
+                    .clamped_band_at(at.y - rows.y + scroll_y)
+                    .unwrap_or(row_from);
+                actions.push(DockedArrangementAction::Marquee {
+                    tick_from: press_tick,
+                    tick_to: tick_now,
+                    row_from,
+                    row_to,
+                    modifiers: mods,
+                });
+            }
         }
         ActiveDockedDrag::Range {
             from_tick,

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use purloom_core::{
@@ -80,9 +80,30 @@ fn any_solo(project: &Project) -> bool {
     project.tracks().iter().any(|track| track.mix.solo)
 }
 
+#[derive(Default)]
+pub(crate) struct PendingLive {
+    params: BTreeMap<(u64, u64, String), f32>,
+    mixes: BTreeMap<u64, BusMix>,
+}
+
+impl PendingLive {
+    pub(crate) fn clear(&mut self) {
+        self.params.clear();
+        self.mixes.clear();
+    }
+}
+
 enum Reached {
-    Bank,
-    Bus,
+    Bank {
+        bus: u64,
+        device: u64,
+        key: String,
+        value: f32,
+    },
+    Bus {
+        bus: u64,
+        mix: BusMix,
+    },
 }
 
 fn reach(
@@ -94,14 +115,22 @@ fn reach(
         Target::Param(addr) => {
             let (leaf, value) = live_value(project, addr)?;
             let bus = project.owner_track(leaf.device)?;
+            let value = value as f32;
             let slot = (leaf.device.0, leaf.key.as_str());
             session
-                .set_param(bus.0, slot, value as f32)
-                .then_some(Reached::Bank)
+                .set_param(bus.0, slot, value)
+                .then(|| Reached::Bank {
+                    bus: bus.0,
+                    device: leaf.device.0,
+                    key: leaf.key.as_str().to_owned(),
+                    value,
+                })
         }
         Target::Gain(id) | Target::Pan(id) => {
             let mix = mix_of(find_track(project, *id)?, solo);
-            session.set_bus_mix(id.0, mix).then_some(Reached::Bus)
+            session
+                .set_bus_mix(id.0, mix)
+                .then_some(Reached::Bus { bus: id.0, mix })
         }
     }
 }
@@ -172,6 +201,39 @@ fn table_keys(
     Some(keys)
 }
 
+pub(crate) fn route_params(
+    project: &Project,
+    changes: &ChangeSet,
+    session: &mut Session,
+    mut pending: Option<&mut PendingLive>,
+) -> Routed {
+    let (mut routed, solo) = (Routed::default(), any_solo(project));
+    for (target, _) in &changes.params {
+        match reach((project, solo), target, session) {
+            Some(Reached::Bank {
+                bus,
+                device,
+                key,
+                value,
+            }) => {
+                routed.bank_writes += 1;
+                if let Some(pending) = pending.as_deref_mut() {
+                    pending.params.insert((bus, device, key), value);
+                }
+            }
+            Some(Reached::Bus { bus, mix }) => {
+                routed.bus_targets += 1;
+                if let Some(pending) = pending.as_deref_mut() {
+                    pending.mixes.insert(bus, mix);
+                }
+            }
+            None => routed.escalated += 1,
+        }
+    }
+    routed.compile = routed.escalated > 0;
+    routed
+}
+
 pub(crate) fn route(
     models: Models,
     changes: &ChangeSet,
@@ -179,14 +241,7 @@ pub(crate) fn route(
     compile_pending: bool,
 ) -> Routed {
     let (project, _) = models;
-    let (mut routed, solo) = (Routed::default(), any_solo(project));
-    for (target, _) in &changes.params {
-        match reach((project, solo), target, session) {
-            Some(Reached::Bank) => routed.bank_writes += 1,
-            Some(Reached::Bus) => routed.bus_targets += 1,
-            None => routed.escalated += 1,
-        }
-    }
+    let mut routed = route_params(project, changes, session, None);
     let moved_between_tracks = note_ownership_changed(models, changes);
     let whole =
         moved_between_tracks || routed.escalated > 0 || structural(changes) || compile_pending;
@@ -211,17 +266,21 @@ pub(crate) fn route(
     routed
 }
 
-pub(crate) fn settle(project: &Project, session: &mut Session) -> bool {
-    for (bus, device, key) in session.take_landed() {
-        let Ok(name) = ParamKey::new(&key) else {
-            continue;
-        };
-        let addr = Addr {
-            device: DeviceId(device),
-            key: name,
-        };
-        if let Some((_, value)) = live_value(project, &addr) {
-            session.set_param(bus, (device, &key), value as f32);
+pub(crate) fn settle(published: &Published, session: &mut Session) -> bool {
+    let landed = session.take_landed();
+    if !landed.is_empty() {
+        let project = lock(published);
+        for (bus, device, key) in landed {
+            let Ok(name) = ParamKey::new(&key) else {
+                continue;
+            };
+            let addr = Addr {
+                device: DeviceId(device),
+                key: name,
+            };
+            if let Some((_, value)) = live_value(&project, &addr) {
+                session.set_param(bus, (device, &key), value as f32);
+            }
         }
     }
     session.take_recompile()
@@ -272,4 +331,42 @@ pub(crate) fn model_sync(published: Published, compiled: Arc<Project>) -> SyncFn
             })
             .collect()
     })
+}
+
+pub(crate) fn apply_pending_live(
+    plan: &RenderPlan,
+    pending: &PendingLive,
+    fixes: &mut Vec<(u64, BusMix)>,
+) {
+    if pending.params.is_empty() && pending.mixes.is_empty() {
+        return;
+    }
+    for bus in plan.buses() {
+        if let Some(handle) = &bus.live {
+            for (&(_, device, ref key), &value) in pending
+                .params
+                .range((bus.id, 0, String::new())..)
+                .take_while(|((p_bus, _, _), _)| *p_bus == bus.id)
+            {
+                if let Some(slot) = handle.map.slot(device, key) {
+                    handle.bank.set(slot, value);
+                }
+            }
+        }
+        if let Some(&mix) = pending.mixes.get(&bus.id) {
+            if let Some(entry) = fixes.iter_mut().find(|(id, _)| *id == bus.id) {
+                entry.1 = mix;
+            } else {
+                let differs = match &bus.lanes {
+                    Some(lanes) => {
+                        lanes.base != [mix.gain, mix.pan] || lanes.audible != mix.audible
+                    }
+                    None => bus.target != mix.multipliers(),
+                };
+                if differs {
+                    fixes.push((bus.id, mix));
+                }
+            }
+        }
+    }
 }

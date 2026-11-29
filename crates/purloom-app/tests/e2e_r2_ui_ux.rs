@@ -11,26 +11,28 @@ use purloom_app::preferences::{
     ThemePresetPreference,
 };
 use purloom_app::studio::{PreviewVolumeAction, Request};
-use purloom_app::{resolve, track_color, AppAction, Dialog, SHORTCUT_COMMANDS};
+use purloom_app::{resolve, track_color, ActionHandlerKind, ActionRegistry, AppAction, Dialog};
 use purloom_audio_io::OutputFormat;
 use purloom_core::{ClipId, Command, LoopRange, NewNote, Tick, TrackId};
 use purloom_gfx::{
     rasterize, Color, Command as GfxCommand, CpuSkiaBackend, FrameScene, HighFreqOverlay, LayerId,
     MotionPolicy, Point, Rect, RetainedLayer, Scene, Spring, SpringSpec, MAX_SPRING_DT,
 };
+use purloom_ui::layout::{split_bottom, split_top};
 use purloom_ui::theme::{
     composite_over, contrast_ratio, ClipAlphas, ClipPaletteBank, LchAdjust, MaterialPolicy, Theme,
-    ThemePreset, UserClipPalette, MIN_PAGE_WIDTH, TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR,
-    TRACK_INSTRUMENTS, TRACK_RED, TRACK_TEAL, TRACK_TEXTURE, TRACK_VOCAL,
+    ThemePreset, UserClipPalette, MENU_STRIP_HEIGHT, MIN_PAGE_WIDTH, PAGES_HEIGHT, STATUS_HEIGHT,
+    TRACK_DRUMS, TRACK_GREEN, TRACK_GUITAR, TRACK_INSTRUMENTS, TRACK_RED, TRACK_TEAL,
+    TRACK_TEXTURE, TRACK_VOCAL, TRANSPORT_HEIGHT,
 };
 use purloom_ui::timeline::Viewport;
 use purloom_ui::views::{
-    docked_launcher_cell_rect, shell_layout_for, ArrangeTool, ArrangementState, CellVisualState,
-    DockEdge, DockError, DockNodeSnapshot, DockSnapshot, DockTree, DockedArrangementAction,
-    DockedArrangementView, DockedLauncherAction, DockedLauncherState, DockedLauncherView,
-    DockedTrackInfo, DropTarget, LaunchCellV2, NavAction, PageCrumb, PaneId, PeekCardAction,
-    PeekError, PeekTarget, PlaybackOwner, SceneColumn, ShareView, ShellParts, TrackBand,
-    TrackBands, TrackKey, TrackPlaybackArbitration, TrackViewV2,
+    docked_launcher_cell_rect, ArrangeTool, ArrangementState, CellVisualState, DockEdge, DockError,
+    DockNodeSnapshot, DockSnapshot, DockTree, DockedArrangementAction, DockedArrangementView,
+    DockedLaunchCell, DockedLauncherAction, DockedLauncherState, DockedLauncherView,
+    DockedTrackInfo, DockedTrackView, DropTarget, NavAction, PageCrumb, PaneId, PaneKind,
+    PeekCardAction, PeekError, PeekTarget, PlaybackOwner, SceneColumn, ShareView, ShellFrameLayout,
+    TrackBand, TrackBands, TrackKey, TrackPlaybackArbitration, ViewportBreakpoint,
 };
 use purloom_ui::{Event, ImeEvent, Key, Modifiers};
 
@@ -46,7 +48,7 @@ fn t1_e3_01_default_lf1_shell_and_lf7a_clip_palette() {
     win.frame(&[]);
 
     let layout = win.wb().last_frame().expect("last frame").layout;
-    assert_eq!(layout.inspector.width, 272.0);
+    assert_eq!(layout.inspector.width, 240.0);
     assert!(layout.page.width >= MIN_PAGE_WIDTH);
     assert!(layout.status.height > 0.0);
 
@@ -462,7 +464,7 @@ fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
         vec![
             (
                 1,
-                Some(LaunchCellV2 {
+                Some(DockedLaunchCell {
                     clip_id: 101,
                     name: "Beat".to_owned(),
                     color: palette.color(ClipPaletteBank::Primary8, 0),
@@ -476,7 +478,7 @@ fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
             ),
             (
                 2,
-                Some(LaunchCellV2 {
+                Some(DockedLaunchCell {
                     clip_id: 102,
                     name: "Sub".to_owned(),
                     color: palette.color(ClipPaletteBank::Primary8, 1),
@@ -563,10 +565,10 @@ fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
         .contains(&DockedLauncherAction::Launch { track: 2, scene: 0 }));
 
     // Also render integrated Ui::arrangement_docked and verify ReturnAllToArranger button on toolbar
-    let tracks_v2: Vec<TrackViewV2> = tracks_info
+    let docked_tracks: Vec<DockedTrackView> = tracks_info
         .iter()
         .enumerate()
-        .map(|(i, info)| TrackViewV2 {
+        .map(|(i, info)| DockedTrackView {
             key: TrackKey(info.id),
             name: info.name.clone(),
             color: info.color,
@@ -583,13 +585,15 @@ fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
             folded: false,
             height: if i == 0 { 72.0 } else { 96.0 },
             lanes: Vec::new(),
+            take_lanes: Vec::new(),
+            frozen: false,
             latency: None,
             arbitration: info.arbitration,
             meter_db: None,
         })
         .collect();
     let arr_view = DockedArrangementView {
-        tracks: &tracks_v2,
+        tracks: &docked_tracks,
         clips: &[],
         scenes: &scenes,
         viewport: Viewport {
@@ -623,10 +627,14 @@ fn t1_e3_06_hybrid_scene_column_launcher_and_action_registry() {
     // Part 2: Drive Workbench unified ActionRegistry
     let mut win = HeadlessWindow::new("t1-e3-06", 48_000);
     win.create_project("ActionReg");
-    for &(_, id) in SHORTCUT_COMMANDS {
+    for desc in ActionRegistry::builtins()
+        .all()
+        .filter(|desc| matches!(desc.handler, ActionHandlerKind::App(_)))
+    {
+        let id = desc.id.as_str();
         assert!(
             win.wb().action_exists(id),
-            "missing legacy command in ActionRegistry: {id}"
+            "missing builtin command in ActionRegistry: {id}"
         );
     }
     assert!(
@@ -691,17 +699,37 @@ fn t2_e3_01_layout_sweep_across_extreme_viewports_and_scales() {
         let area = Rect::new(0.0, 0.0, w as f32, h as f32);
         for browser in [false, true] {
             for inspector in [false, true] {
-                let layout = shell_layout_for(
-                    area,
-                    ShellParts {
-                        transport: true,
-                        pages: true,
-                        inspector,
-                        browser,
-                        dock: Some(188.0),
-                        full: false,
-                    },
+                let rounded = Rect::new(
+                    area.x.round(),
+                    area.y.round(),
+                    area.width.max(0.0).round(),
+                    area.height.max(0.0).round(),
                 );
+                let (strip, rest) = split_top(rounded, MENU_STRIP_HEIGHT);
+                let (transport, rest) = split_top(rest, TRANSPORT_HEIGHT);
+                let (breadcrumbs, rest) = split_top(rest, PAGES_HEIGHT);
+                let (footer, dock_area) = split_bottom(rest, STATUS_HEIGHT);
+                let dock = DockTree::default().solve(
+                    dock_area,
+                    |pane| match pane.kind {
+                        PaneKind::Inspector => inspector,
+                        PaneKind::Library => browser,
+                        PaneKind::Detail => true,
+                        _ => false,
+                    },
+                    false,
+                );
+                let layout = ShellFrameLayout {
+                    area: rounded,
+                    strip,
+                    transport,
+                    breadcrumbs,
+                    dock_area,
+                    dock,
+                    footer,
+                    breakpoint: ViewportBreakpoint::from_width(area.width),
+                }
+                .to_shell_layout();
                 assert_rect_inside(layout.strip, area, "strip");
                 assert_rect_inside(layout.status, area, "status");
                 assert_rect_inside(layout.page, area, "page");
@@ -1038,7 +1066,7 @@ fn t2_e3_06_launcher_quantization_and_long_track_names() {
         long_name.clone(),
         vec![(
             10,
-            Some(LaunchCellV2 {
+            Some(DockedLaunchCell {
                 clip_id: 1,
                 name: long_name.clone(),
                 color: TRACK_DRUMS,

@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use purloom_app::{
-    open_content, open_workbench_for_snapshot, render_device_chain, render_workbench, sample_chain,
+    open_content, open_workbench, render_device_chain, render_workbench, sample_chain,
     write_sample_project, xrgb, Content, ImeCall, ImeSync, KeyInput, Translator, WindowArgs,
 };
 use purloom_gfx::{
@@ -657,8 +657,8 @@ fn extended_input_translates_brackets_fkeys_mouse_nav_and_wheel_precision() {
 #[test]
 fn snapshot_png_output_is_deterministic_and_pixel_exact_with_cpu_skia_backend() {
     // 1. DeviceChain snapshot equivalence: rasterize(&Scene) == CpuSkiaBackend::render(&FrameScene).
-    let view = sample_chain();
-    let scene = render_device_chain(&view);
+    let mut view = sample_chain();
+    let scene = render_device_chain(&mut view);
     let direct = rasterize(&scene).unwrap();
     let mut backend = CpuSkiaBackend::new();
     backend.render(&FrameScene::from(scene.clone())).unwrap();
@@ -687,8 +687,12 @@ fn snapshot_png_output_is_deterministic_and_pixel_exact_with_cpu_skia_backend() 
     ));
     let _ = std::fs::remove_dir_all(&dir);
     write_sample_project(&dir).unwrap();
-    let mut wb1 = open_workbench_for_snapshot(&dir).unwrap();
-    let mut wb2 = open_workbench_for_snapshot(&dir).unwrap();
+    let mut wb1 = open_workbench(&dir).unwrap();
+    wb1.load_waveforms(|| {});
+    wb1.wait_waveforms();
+    let mut wb2 = open_workbench(&dir).unwrap();
+    wb2.load_waveforms(|| {});
+    wb2.wait_waveforms();
     let wb_scene1 = render_workbench(&mut wb1, 640, 400, 1.0);
     let wb_scene2 = render_workbench(&mut wb2, 640, 400, 1.0);
     let wb_direct1 = rasterize(&wb_scene1).unwrap();
@@ -717,7 +721,9 @@ fn mouse_nav_buttons_and_bracket_chords_drive_workbench_page_stack_live() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     write_sample_project(&dir).unwrap();
-    let wb = open_workbench_for_snapshot(&dir).unwrap();
+    let mut wb = open_workbench(&dir).unwrap();
+    wb.load_waveforms(|| {});
+    wb.wait_waveforms();
     let args = blank_workbench_args();
     let mut host = args.open_headless_host(
         Content::Workbench(Box::new(wb)),

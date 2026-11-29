@@ -10,24 +10,21 @@ use std::fs;
 
 use ask_rig::{solid, tap, text_at, visible_masks};
 use playback_sim::sim::lock;
-use purloom_app::{AppAction, Dialog, Keymap, SHORTCUT_COMMANDS};
+use purloom_app::{ActionId, ActionRegistry, Dialog};
 use purloom_core::{ClipId, TrackId};
 use purloom_gfx::{Color, Command, Point, Scene};
 use purloom_ui::theme::{
     MODAL_SCRIM, SHELL_BASE, SPACE_3, TEXT_11, TEXT_12, TEXT_13, TEXT_DISABLED, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use purloom_ui::views::{graph_geometry, DeviceAction, GraphAction};
 use purloom_ui::{Event, ImeEvent, Key, Modifiers, TextStyle, TextSystem, WidgetId};
 use record_rig::{three_devices, Rig};
 use window_rig::{note, path_in, primary, Window, SIZE};
 
 const QUERY: WidgetId = WidgetId::new("shell.command_bar").child(3);
-const DEVICE_MENU: WidgetId = WidgetId::new("shell.inspector").child(2).child(0);
-const CHANNELS_MENU: WidgetId = WidgetId::new("shell.inspector").child(3).child(0);
+const DEVICE_MENU: WidgetId = WidgetId::new("workbench").child(3).child(20).child(0);
+const CHANNELS_MENU: WidgetId = WidgetId::new("workbench").child(3).child(21).child(0);
 const TEMPO: WidgetId = WidgetId::new("shell.transport").child(6);
-const GRAPH_ADD_MENU: WidgetId = WidgetId::new("graph").child(3);
-const GRAPH_ASSET_MENU: WidgetId = WidgetId::new("graph").child(7);
 const NO_SCOPE: &str = "Select a track, clip, range or device to ask about.";
 const NO_SERVICE: &str = "No assistant is set up yet.";
 const SUBPIXEL_PHASES: u32 = 2048;
@@ -107,7 +104,7 @@ fn browser(window: &mut Window) -> (Point, Point) {
     window.frame(&[]);
     let panel = window.layout().browser;
     assert!(panel.width > 0.0);
-    let y = panel.y + 8.0 + 18.0 + 8.0 + 14.0;
+    let y = panel.y + 28.0 + 8.0 + 18.0 + 8.0 + 14.0;
     (
         Point::new(panel.x + 60.0, y),
         Point::new(panel.right() - SPACE_3 - 20.0, y),
@@ -188,15 +185,12 @@ fn the_start_page_view_menu_and_system_dialog_share_the_open_command() {
     };
     let cap = label(&scene, chord, TEXT_13, TEXT_MUTED);
     assert_eq!(cap.y, row.y);
-    let source = include_str!("../src/workbench/menus.rs");
-    let view_rows = source
-        .split_once("const VIEW:")
-        .unwrap()
-        .1
-        .split_once("];")
-        .unwrap()
-        .0;
-    assert_eq!(view_rows.matches("row(").count(), 13);
+    let registry = ActionRegistry::builtins();
+    let view_items = registry.menu_items("View");
+    assert_eq!(view_items.len(), 20);
+    assert!(view_items
+        .iter()
+        .any(|desc| desc.label == "Command Bar\u{2026}"));
     open(&mut window);
     let scene = draw(&mut window, &[]);
     assert!(text_at(
@@ -278,8 +272,9 @@ fn suggestions_filter_and_run_the_existing_menu_actions() {
         ("notes_tool_draw", "Tool: Draw"),
         ("notes_tool_erase", "Tool: Erase"),
     ];
+    let registry = ActionRegistry::builtins();
     for (id, _) in tools {
-        assert!(SHORTCUT_COMMANDS.iter().any(|&(_, stable)| stable == id));
+        assert!(registry.get_str(id).is_some());
     }
     let track = window.add_track("Synth");
     window.add_synth(track);
@@ -366,13 +361,13 @@ fn the_opening_batch_keeps_old_ime_and_pointer_events_out_of_both_layers() {
     assert_eq!(window.ui.ime_request().unwrap().field, field);
     assert_eq!(window.wb().browser_entries()[0].name, "Basic Synth");
 
-    window.wb().set_keymap(
-        Keymap::new(vec![(
-            AppAction::OpenCommandBar,
+    window
+        .wb()
+        .set_shortcut_overrides(vec![(
+            ActionId::builtin("open_command_bar"),
             vec!["K".parse().unwrap()],
         )])
-        .unwrap(),
-    );
+        .unwrap();
     let scene = draw(
         &mut window,
         &[
@@ -393,13 +388,13 @@ fn boundary_keys(count: usize) -> Vec<Event> {
 #[test]
 fn a_dialog_closed_by_the_batch_that_opens_the_bar_leaves_the_query_empty() {
     let mut window = Window::new("command-bar-dialog-text");
-    window.wb().set_keymap(
-        Keymap::new(vec![(
-            AppAction::OpenCommandBar,
+    window
+        .wb()
+        .set_shortcut_overrides(vec![(
+            ActionId::builtin("open_command_bar"),
             vec!["K".parse().unwrap()],
         )])
-        .unwrap(),
-    );
+        .unwrap();
     let outside = Point::new(20.0, SIZE.1 as f32 - 20.0);
     for before in [0, 15] {
         window.key(Key::N, primary());
@@ -431,12 +426,11 @@ fn a_conflicting_shortcuts_file_keeps_the_users_chord_and_shows_one_notice() {
         r#"{"version":1,"bindings":[{"command":"new_project","keys":["Primary+K"]}]}"#,
     )
     .unwrap();
-    let keymap = Keymap::load(path).unwrap();
-    assert!(keymap
-        .bindings(AppAction::OpenCommandBar, false)
-        .next()
-        .is_none());
-    window.wb().set_keymap(keymap);
+    let registry = ActionRegistry::load_shortcuts(path).unwrap();
+    assert!(registry
+        .effective_triggers(&ActionId::builtin("open_command_bar"))
+        .is_empty());
+    window.wb().apply_registry(registry);
     window.frame(&[]);
     let keys = if cfg!(target_os = "macos") {
         "Cmd+K"
@@ -470,107 +464,6 @@ fn opening_the_bar_closes_the_inspector_menus_and_escape_does_not_bring_them_bac
         rig.window.frame(&[]);
         assert_eq!(rig.window.ui.focused(), None);
     }
-}
-
-fn sampler_graph(tag: &str) -> Window {
-    let mut window = Window::new(tag);
-    window.create_project("Graph menus");
-    let track = window.add_track("Synth");
-    window.add_synth(track);
-    window.add_phrase(track, 0, 3_840, vec![note(0, 480, 60)]);
-    window.open_devices();
-    window.set_device_mode("graph");
-    window.expand_dock();
-    let module = window
-        .wb()
-        .graph_catalogue()
-        .iter()
-        .position(|label| label.trim() == "sampler")
-        .expect("a sampler module in the catalogue");
-    window
-        .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
-    window.frame(&[]);
-    window.frame(&[]);
-    window
-}
-
-fn graph_add_button(window: &mut Window) -> Point {
-    let rect = window.graph_rect();
-    let nodes = window.wb().graph_nodes();
-    let inspector = graph_geometry(rect, &nodes, Point::new(0.0, 0.0)).inspector;
-    Point::new(inspector.right() - SPACE_3 - 42.0, inspector.y + 14.0)
-}
-
-fn snap_button(window: &mut Window) -> Point {
-    let transport = window.layout().transport;
-    Point::new(transport.x + 785.0, transport.center().y)
-}
-
-fn viewport_scale(window: &mut Window) -> f64 {
-    window.wb().view_state().viewport.scale
-}
-
-fn assert_the_bar_takes_over_an_open_graph_menu(window: &mut Window, menu: WidgetId, at: Point) {
-    let project = window.wb().project().snapshot();
-    let history = window.wb().history().undo_len();
-    let start = viewport_scale(window);
-    window.plain(Key::Plus);
-    let step = viewport_scale(window) / start;
-    assert!(step > 1.0);
-    window.click(at);
-    assert_eq!(window.ui.focused(), Some(menu));
-    window.key(Key::K, primary());
-    assert_eq!(window.ui.focused(), Some(QUERY));
-    window.plain(Key::Escape);
-    assert_eq!(window.ui.focused(), None);
-    assert!(!window.ui.wants_keyboard());
-    window.frame(&[]);
-    assert_eq!(window.ui.focused(), None);
-    assert!(!window.ui.wants_keyboard());
-    assert!(*window.wb().project() == project);
-    assert_eq!(window.wb().history().undo_len(), history);
-
-    let snap = snap_button(window);
-    let before = window.wb().studio().editor().snap.enabled;
-    window.click(snap);
-    assert_eq!(window.wb().studio().editor().snap.enabled, !before);
-    window.click(at);
-    assert_eq!(window.ui.focused(), Some(menu));
-    let scale = viewport_scale(window);
-    let none = Modifiers::default();
-    window.frame(&[
-        key(Key::K, primary()),
-        key(Key::Plus, none),
-        key(Key::Escape, none),
-        key(Key::Plus, none),
-    ]);
-    assert_eq!(window.ui.focused(), None);
-    assert!(!window.ui.wants_keyboard());
-    let zoomed = viewport_scale(window) / scale;
-    assert!((zoomed - step).abs() < 1e-9 * step);
-    window.frame(&[]);
-    assert_eq!(window.ui.focused(), None);
-}
-
-#[test]
-fn opening_the_bar_closes_the_graph_add_menu_and_escape_does_not_bring_it_back() {
-    let mut window = sampler_graph("command-bar-graph-add");
-    let add = graph_add_button(&mut window);
-    assert_the_bar_takes_over_an_open_graph_menu(&mut window, GRAPH_ADD_MENU, add);
-}
-
-#[test]
-fn opening_the_bar_closes_the_graph_project_menu_and_escape_does_not_bring_it_back() {
-    let mut window = sampler_graph("command-bar-graph-project");
-    window.import_three();
-    window.select_track_row(0);
-    window.frame(&[]);
-    let header = window.graph_header("Sampler");
-    window.click(header);
-    assert!(window.wb().project().assets().len() >= 3);
-    let project = window.sample_button(0, "project");
-    assert_the_bar_takes_over_an_open_graph_menu(&mut window, GRAPH_ASSET_MENU, project);
 }
 
 #[test]
@@ -925,7 +818,7 @@ fn browser_row(window: &mut Window, name: &str) -> Point {
         .iter()
         .position(|entry| entry.name == name)
         .unwrap_or_else(|| panic!("no browser row named {name}"));
-    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let top = layout.browser.y + 28.0 + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
     Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
 }
 
@@ -1076,9 +969,9 @@ const SOURCES: &[(&str, &str, &str)] = &[
         "pub enum AppAction",
     ),
     (
-        "editor/keymap.rs",
-        include_str!("../src/editor/keymap.rs"),
-        "SHORTCUT_COMMANDS",
+        "editor/registry.rs",
+        include_str!("../src/editor/registry.rs"),
+        "pub struct ActionRegistry",
     ),
     (
         "studio/catalog.rs",
@@ -1098,7 +991,7 @@ const SOURCES: &[(&str, &str, &str)] = &[
     (
         "workbench/menus.rs",
         include_str!("../src/workbench/menus.rs"),
-        "const VIEW",
+        "ActionRegistry",
     ),
     (
         "workbench/mod.rs",

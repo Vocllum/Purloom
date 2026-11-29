@@ -5,7 +5,7 @@ use rtrb::{Consumer, Producer, PushError};
 use crate::arm::{all_notes_off, Arm};
 use crate::bus;
 use crate::cue::CuePlan;
-use crate::graph::{GraphPlan, GraphStats, LaneTable, RunAt};
+use crate::graph::{GraphPlan, GraphStats, LaneTable, RestartKind, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::{
@@ -96,7 +96,7 @@ pub struct Processor {
     launcher_frame: i64,
     launcher_start: Option<LauncherAction>,
     rendered: i64,
-    restart: bool,
+    restart: RestartKind,
     playing: bool,
     looping: Option<LoopRange>,
     parallel: Option<ParallelMixWorkspace>,
@@ -132,7 +132,7 @@ impl Processor {
             launcher_frame: 0,
             launcher_start: None,
             rendered: 0,
-            restart: false,
+            restart: RestartKind::None,
             playing: false,
             looping: None,
             parallel,
@@ -320,7 +320,8 @@ impl Processor {
     ) {
         let frames = block.len() / 2;
         let anchor_end = self.anchor_end();
-        let restart = std::mem::take(&mut self.restart);
+        let restart_kind = std::mem::replace(&mut self.restart, RestartKind::None);
+        let restart = restart_kind != RestartKind::None;
         if self.plan.mix_plan.is_none() {
             let plan = &mut *self.plan;
             let at = RunAt {
@@ -333,6 +334,7 @@ impl Processor {
             };
             let time = bus::BusAt {
                 run: at,
+                restart: restart_kind,
                 launcher_frame: self.launcher_frame,
                 rendered: self.rendered,
             };
@@ -381,6 +383,7 @@ impl Processor {
         };
         let time = bus::BusAt {
             run: at,
+            restart: restart_kind,
             launcher_frame: self.launcher_frame,
             rendered: self.rendered,
         };
@@ -438,7 +441,7 @@ impl Processor {
                      post_l,
                      post_r,
                      local_stats| {
-                        if restart {
+                        if restart_kind == RestartKind::Seek {
                             if let Some(d) = route.root_delay.as_mut() {
                                 d.reset();
                             }
@@ -488,7 +491,7 @@ impl Processor {
                         route_bus_outputs(
                             idx,
                             route,
-                            restart,
+                            restart_kind,
                             frames,
                             pre_l,
                             pre_r,
@@ -519,7 +522,7 @@ impl Processor {
                 let Some(route) = routes.get_mut(idx) else {
                     continue;
                 };
-                if restart {
+                if restart_kind == RestartKind::Seek {
                     if let Some(d) = route.root_delay.as_mut() {
                         d.reset();
                     }
@@ -558,7 +561,7 @@ impl Processor {
                 route_bus_outputs(
                     idx,
                     route,
-                    restart,
+                    restart_kind,
                     frames,
                     left,
                     right,
@@ -607,7 +610,7 @@ impl Processor {
                     bus::sync_warps_play(bus, self.position);
                 }
                 self.release_graphs(false);
-                self.anchor();
+                self.anchor(RestartKind::Seek);
             }
             Transport::Stop => {
                 self.playing = false;
@@ -627,7 +630,7 @@ impl Processor {
                 }
                 self.release_all();
                 self.release_graphs(false);
-                self.anchor();
+                self.anchor(RestartKind::Seek);
             }
         }
     }
@@ -647,7 +650,11 @@ impl Processor {
         // Replaced plans, buses and tables move to the retire queue for control-thread reclamation.
         // Each swap may adopt graph state, move up to EVENT_CAP_GLOBAL staged events and release
         // voice slots and port events, each reading at most EVENT_CAP_GLOBAL table events.
+        let mut swapped = false;
         for _ in 0..self.commands.slots() {
+            if swapped && matches!(self.commands.peek(), Ok(Command::Swap(_))) {
+                break;
+            }
             let Ok(command) = self.commands.pop() else {
                 break;
             };
@@ -664,6 +671,7 @@ impl Processor {
                 Command::Arm(bus) => self.arm_bus(bus),
                 Command::Launcher(action, timing) => self.schedule_launcher(action, timing),
                 Command::Swap(mut plan) => {
+                    swapped = true;
                     let steps = &mut self.stats.release_steps;
                     let positions = (self.position, self.launcher_frame);
                     let carried =
@@ -753,16 +761,19 @@ impl Processor {
     }
 
     fn advance(&mut self, frames: usize) {
+        let was_before_end = self.looping.is_some_and(|range| self.position < range.end);
         self.position += frames as i64;
         if let Some(range) = self.looping {
-            if self.position == range.end {
-                self.position = range.start;
+            if was_before_end && self.position >= range.end {
+                let len = (range.end - range.start).max(1);
+                let overshoot = (self.position - range.end).rem_euclid(len);
+                self.position = range.start + overshoot;
                 self.rewind_cursors();
                 for bus in self.plan.buses.iter_mut() {
                     bus::sync_warps_seek(bus, self.position);
                 }
                 self.release_graphs(true);
-                self.anchor();
+                self.anchor(RestartKind::LoopWrap);
             }
         }
     }
@@ -834,9 +845,9 @@ impl Processor {
         }
     }
 
-    fn anchor(&mut self) {
+    fn anchor(&mut self, kind: RestartKind) {
         self.grid = self.position;
-        self.restart = true;
+        self.restart = kind;
     }
 
     fn trigger_due_notes(&mut self) {
@@ -1020,7 +1031,7 @@ fn apply_route_fader<const METER: bool>(
 fn route_bus_outputs(
     idx: usize,
     route: &mut BusMixRoute,
-    restart: bool,
+    restart_kind: RestartKind,
     frames: usize,
     pre_l: &[f32],
     pre_r: &[f32],
@@ -1036,7 +1047,7 @@ fn route_bus_outputs(
     cue_right: &mut [f32],
     block: &mut [f32],
 ) {
-    if restart {
+    if restart_kind == RestartKind::Seek {
         if let Some(d) = route.edge_delay.as_mut() {
             d.reset();
         }
@@ -1169,5 +1180,31 @@ fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {
             *sample = 0.0;
             stats.sanitized += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn advance_wraps_when_position_exceeds_loop_end_and_keeps_past_end_linear() {
+        let (_engine, mut processor) =
+            Engine::new(EngineConfig::new(48_000), RenderPlan::empty()).unwrap();
+        processor.looping = Some(LoopRange {
+            start: 100,
+            end: 1000,
+        });
+        processor.position = 990;
+        processor.advance(25);
+        assert_eq!(processor.position, 115);
+        assert_eq!(processor.restart, RestartKind::LoopWrap);
+
+        processor.restart = RestartKind::None;
+        processor.position = 1050;
+        processor.advance(25);
+        assert_eq!(processor.position, 1075);
+        assert_eq!(processor.restart, RestartKind::None);
     }
 }

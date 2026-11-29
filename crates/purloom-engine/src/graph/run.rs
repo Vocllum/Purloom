@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::mem::ManuallyDrop;
 use std::ops::Range;
 
@@ -17,6 +18,13 @@ use super::{BeatMap, MAX_FAN_IN, MAX_PLAN_COST, STEAL_FADE_FRAMES};
 use crate::pdc_delay::PdcDelay;
 
 const FRAME_LIMIT: i64 = 1 << 62;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestartKind {
+    None,
+    Seek,
+    LoopWrap,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RunAt<'a> {
@@ -528,12 +536,29 @@ fn gather(
 
 impl GraphPlan {
     pub fn run(&mut self, at: RunAt<'_>, events: &[Event], left: &mut [f32], right: &mut [f32]) {
+        let kind = if at.restart {
+            RestartKind::Seek
+        } else {
+            RestartKind::None
+        };
+        self.run_with_restart(at, kind, events, left, right);
+    }
+
+    pub(crate) fn run_with_restart(
+        &mut self,
+        at: RunAt<'_>,
+        restart_kind: RestartKind,
+        events: &[Event],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
         // Real-time: no allocation, locks or system calls; every index was checked when the plan was built.
         let at = RunAt {
             frame: at.frame.clamp(-FRAME_LIMIT, FRAME_LIMIT),
+            restart: restart_kind != RestartKind::None,
             ..at
         };
-        if at.restart {
+        if restart_kind != RestartKind::None {
             self.period.end = at.frame;
             self.period.jump = true;
             self.clear_events();
@@ -548,11 +573,13 @@ impl GraphPlan {
             for ts in self.temporal_samples.iter_mut() {
                 ts.reset();
             }
-            for delay in self.pdc_delays.iter_mut() {
-                delay.reset();
-            }
-            if let Some(delay) = self.root_in_delay.as_mut() {
-                delay.reset();
+            if restart_kind == RestartKind::Seek {
+                for delay in self.pdc_delays.iter_mut() {
+                    delay.reset();
+                }
+                if let Some(delay) = self.root_in_delay.as_mut() {
+                    delay.reset();
+                }
             }
         }
         if at.restart || self.release_due {
@@ -641,99 +668,141 @@ impl GraphPlan {
     }
 
     pub fn adopt(&mut self, old: &mut GraphPlan) {
-        let mut cursor = 0;
-        for node in self.nodes.iter_mut() {
-            let key = (
-                node.id,
-                node.kind,
-                node.version,
-                node.voice.map(|at| at.voice),
-            );
-            let same = |p: &Node| (p.id, p.kind, p.version, p.voice.map(|at| at.voice)) == key;
-            let after = old
-                .nodes
-                .get(cursor..)
-                .and_then(|rest| rest.iter().position(same));
-            let found = after.map(|at| at + cursor).or_else(|| {
-                let before = old.nodes.get(..cursor);
-                before.and_then(|head| head.iter().position(same))
-            });
-            let Some(previous) = found.and_then(|at| old.nodes.get_mut(at)) else {
-                continue;
+        let (mut old_i, mut new_i) = (0, 0);
+        while old_i < old.node_order.len() && new_i < self.node_order.len() {
+            let old_idx = old.node_order[old_i] as usize;
+            let new_idx = self.node_order[new_i] as usize;
+            let (Some(previous), Some(node)) =
+                (old.nodes.get_mut(old_idx), self.nodes.get_mut(new_idx))
+            else {
+                break;
             };
-            cursor = found.map_or(0, |at| at + 1);
-            if let Some(module) = node.module.as_mut() {
-                let moved = previous
-                    .module
-                    .as_mut()
-                    .is_some_and(|previous| module.adopt(&mut **previous));
-                if !moved {
-                    module.reset();
-                }
-            }
-            for (to, from) in node.params.iter_mut().zip(previous.params.iter()) {
-                *to = *from;
-            }
-            for (to, from) in node
-                .period_params
-                .iter_mut()
-                .zip(previous.period_params.iter())
-            {
-                *to = *from;
-            }
-            let count = node.ports.len();
-            for (to, from) in node.outputs[..count]
-                .iter_mut()
-                .zip(previous.outputs.iter())
-            {
-                to.slope = from.slope;
-                to.last = from.last;
-                for event in from.events.as_slice() {
-                    to.events.push(*event);
-                }
-            }
-            for (to, from) in node.inputs[..count].iter_mut().zip(previous.inputs.iter()) {
-                to.slope = from.slope;
-                for event in &from.queue {
-                    push_sorted(&mut to.queue, *event, to.limit + 1);
-                }
-            }
-            for index in 0..node.params.len() {
-                let pair = (
-                    self.slots.get_mut(node.slot0 + index),
-                    old.slots.get(previous.slot0 + index),
-                );
-                if let (Some(to), Some(from)) = pair {
-                    to.jump_to(from.current());
+            let old_key = (previous.id, previous.voice.map(|at| at.voice));
+            let new_key = (node.id, node.voice.map(|at| at.voice));
+            match old_key.cmp(&new_key) {
+                Ordering::Less => old_i += 1,
+                Ordering::Greater => new_i += 1,
+                Ordering::Equal => {
+                    if (node.kind, node.version) == (previous.kind, previous.version) {
+                        if let Some(module) = node.module.as_mut() {
+                            let moved = previous
+                                .module
+                                .as_mut()
+                                .is_some_and(|previous| module.adopt(&mut **previous));
+                            if !moved {
+                                module.reset();
+                            }
+                        }
+                        for (to, from) in node.params.iter_mut().zip(previous.params.iter()) {
+                            *to = *from;
+                        }
+                        for (to, from) in node
+                            .period_params
+                            .iter_mut()
+                            .zip(previous.period_params.iter())
+                        {
+                            *to = *from;
+                        }
+                        let count = node.ports.len();
+                        for (to, from) in node.outputs[..count]
+                            .iter_mut()
+                            .zip(previous.outputs.iter())
+                        {
+                            to.slope = from.slope;
+                            to.last = from.last;
+                            for event in from.events.as_slice() {
+                                to.events.push(*event);
+                            }
+                        }
+                        for (to, from) in
+                            node.inputs[..count].iter_mut().zip(previous.inputs.iter())
+                        {
+                            to.slope = from.slope;
+                            for event in &from.queue {
+                                push_sorted(&mut to.queue, *event, to.limit + 1);
+                            }
+                        }
+                        for index in 0..node.params.len() {
+                            let pair = (
+                                self.slots.get_mut(node.slot0 + index),
+                                old.slots.get(previous.slot0 + index),
+                            );
+                            if let (Some(to), Some(from)) = pair {
+                                to.jump_to(from.current());
+                            }
+                        }
+                    }
+                    old_i += 1;
+                    new_i += 1;
                 }
             }
         }
         self.adopt_regions(old);
-        for tb in self.temporal_blocks.iter_mut() {
-            for prev in old.temporal_blocks.iter_mut() {
-                if tb.adopt(prev) {
-                    break;
+        let (mut old_i, mut new_i) = (0, 0);
+        while old_i < old.temporal_block_order.len() && new_i < self.temporal_block_order.len() {
+            let old_idx = old.temporal_block_order[old_i] as usize;
+            let new_idx = self.temporal_block_order[new_i] as usize;
+            let (Some(prev), Some(tb)) = (
+                old.temporal_blocks.get_mut(old_idx),
+                self.temporal_blocks.get_mut(new_idx),
+            ) else {
+                break;
+            };
+            let old_key = (prev.src_id, prev.dst_id, prev.src_port);
+            let new_key = (tb.src_id, tb.dst_id, tb.src_port);
+            match old_key.cmp(&new_key) {
+                Ordering::Less => old_i += 1,
+                Ordering::Greater => new_i += 1,
+                Ordering::Equal => {
+                    tb.adopt(prev);
+                    old_i += 1;
+                    new_i += 1;
                 }
             }
         }
-        for ts in self.temporal_samples.iter_mut() {
-            for prev in old.temporal_samples.iter_mut() {
-                if ts.adopt(prev) {
-                    break;
+        let (mut old_i, mut new_i) = (0, 0);
+        while old_i < old.temporal_sample_order.len() && new_i < self.temporal_sample_order.len() {
+            let old_idx = old.temporal_sample_order[old_i] as usize;
+            let new_idx = self.temporal_sample_order[new_i] as usize;
+            let (Some(prev), Some(ts)) = (
+                old.temporal_samples.get_mut(old_idx),
+                self.temporal_samples.get_mut(new_idx),
+            ) else {
+                break;
+            };
+            let old_key = (prev.src_id, prev.dst_id, prev.src_port);
+            let new_key = (ts.src_id, ts.dst_id, ts.src_port);
+            match old_key.cmp(&new_key) {
+                Ordering::Less => old_i += 1,
+                Ordering::Greater => new_i += 1,
+                Ordering::Equal => {
+                    ts.adopt(prev);
+                    old_i += 1;
+                    new_i += 1;
                 }
             }
         }
-        for (idx, key) in self.pdc_keys.iter().enumerate() {
-            if let Some(old_idx) = old
-                .pdc_keys
-                .iter()
-                .position(|old_key| old_key.0 == key.0 && old_key.1 == key.1)
-            {
-                if let (Some(to), Some(from)) = (
-                    self.pdc_delays.get_mut(idx),
-                    old.pdc_delays.get_mut(old_idx),
-                ) {
-                    to.adopt(from);
+        let (mut old_i, mut new_i) = (0, 0);
+        while old_i < old.pdc_order.len() && new_i < self.pdc_order.len() {
+            let old_idx = old.pdc_order[old_i] as usize;
+            let new_idx = self.pdc_order[new_i] as usize;
+            let (Some(old_key), Some(new_key)) =
+                (old.pdc_keys.get(old_idx), self.pdc_keys.get(new_idx))
+            else {
+                break;
+            };
+            match (old_key.0, old_key.1).cmp(&(new_key.0, new_key.1)) {
+                Ordering::Less => old_i += 1,
+                Ordering::Greater => new_i += 1,
+                Ordering::Equal => {
+                    if let (Some(to), Some(from)) = (
+                        self.pdc_delays.get_mut(new_idx),
+                        old.pdc_delays.get_mut(old_idx),
+                    ) {
+                        to.adopt(from);
+                    }
+                    old_i += 1;
+                    new_i += 1;
                 }
             }
         }

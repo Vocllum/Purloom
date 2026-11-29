@@ -11,7 +11,7 @@ use purloom_audio_io::OutputFormat;
 use purloom_core::{AssetId, Command, DeviceId, ModuleKind, ParamKey, TrackId, SUITE_KIND};
 use purloom_engine::factory_def;
 use purloom_gfx::Point;
-use purloom_ui::views::{DeviceAction, DeviceMode, GraphAction};
+use purloom_ui::views::{DeviceAction, DeviceGraphAction, DeviceMode};
 use purloom_ui::{Event, Key};
 use window_rig::{note, path_in, primary, Window};
 
@@ -34,7 +34,7 @@ fn sampler_window(tag: &str) -> (Window, DeviceId, DeviceId) {
         .expect("a sampler module in the catalogue");
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(module)));
     window.frame(&[]);
     window.frame(&[]);
     let node = window
@@ -139,10 +139,9 @@ fn reselect_the_sampler(window: &mut Window) {
 }
 
 fn open_browser(window: &mut Window) {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
-    assert!(window.layout().browser.width > 0.0, "the browser opened");
+    assert!(window.wb().run_menu_item("View", "Browser"));
     window.frame(&[]);
+    assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
 fn browser_row(window: &mut Window, name: &str) -> Point {
@@ -153,8 +152,26 @@ fn browser_row(window: &mut Window, name: &str) -> Point {
         .iter()
         .position(|entry| entry.name == name)
         .unwrap_or_else(|| panic!("no browser row named {name}"));
-    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
-    Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
+    let top = layout.browser.y + 28.0 + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let body_bottom = layout.browser.bottom() - 110.0;
+    let list_center = Point::new(layout.browser.x + 70.0, (top + body_bottom) * 0.5);
+    for _ in 0..24 {
+        let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+        if y <= body_bottom - 18.0 {
+            return Point::new(layout.browser.x + 70.0, y);
+        }
+        window.frame(&[
+            purloom_ui::Event::PointerMoved(list_center),
+            purloom_ui::Event::Wheel {
+                at: list_center,
+                dx: 0.0,
+                dy: -3.0,
+                modifiers: purloom_ui::Modifiers::default(),
+            },
+        ]);
+    }
+    let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+    Point::new(layout.browser.x + 70.0, y)
 }
 
 #[test]
@@ -172,7 +189,7 @@ fn a_project_audio_file_binds_through_the_project_menu_and_the_slot_names_it() {
     let before = window.wb().studio().history().undo_len();
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::UseAsset {
+        .device_action(DeviceAction::Graph(DeviceGraphAction::UseAsset {
             slot: 0,
             asset: 0,
         }));
@@ -218,7 +235,7 @@ fn a_bound_file_that_went_missing_is_marked_in_the_slot_after_reopening() {
     window.import_three();
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::UseAsset {
+        .device_action(DeviceAction::Graph(DeviceGraphAction::UseAsset {
             slot: 0,
             asset: 0,
         }));
@@ -495,11 +512,13 @@ fn an_action_aimed_at_one_pad_never_lands_on_the_pad_selected_after_it() {
     let before = history(&mut window);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Select(Some(to_snare))));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Select(Some(
+            to_snare,
+        ))));
     for stale in [
-        GraphAction::UseAsset { slot: 0, asset: 1 },
-        GraphAction::ClearSample(0),
-        GraphAction::PickSample(0),
+        DeviceGraphAction::UseAsset { slot: 0, asset: 1 },
+        DeviceGraphAction::ClearSample(0),
+        DeviceGraphAction::PickSample(0),
     ] {
         window.wb().device_action(DeviceAction::Graph(stale));
     }
@@ -511,7 +530,7 @@ fn an_action_aimed_at_one_pad_never_lands_on_the_pad_selected_after_it() {
     window.frame(&[]);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::UseAsset {
+        .device_action(DeviceAction::Graph(DeviceGraphAction::UseAsset {
             slot: 0,
             asset: 1,
         }));
@@ -534,7 +553,9 @@ fn a_file_chooser_opened_for_one_pad_binds_that_pad_even_when_the_selection_move
     let to_snare = node_index(&mut window, SNARE);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Select(Some(to_snare))));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Select(Some(
+            to_snare,
+        ))));
     window.frame(&[]);
     window.chooser_goto(&hits);
     pick_chooser_row(&mut window, 0);
@@ -606,6 +627,7 @@ fn a_project_menu_left_open_while_another_project_finishes_opening_does_not_come
     }
     assert_ne!(window.wb().studio().generation(), generation);
 
+    window.frame(&[]);
     window.select_track_row(0);
     window.click_detail_tab("Devices");
     window.frame(&[]);
@@ -683,7 +705,9 @@ fn a_press_that_began_on_one_pads_clear_button_does_not_clear_the_pad_shown_at_i
     let to_snare = node_index(&mut window, SNARE);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Select(Some(to_snare))));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Select(Some(
+            to_snare,
+        ))));
     window.frame(&[]);
     window.release_at(clear);
     assert_eq!(leaf_asset(&mut window, kick), Some(kick_asset));
@@ -734,7 +758,7 @@ fn a_selection_with_two_sampler_slots_names_each_row_and_the_browser_never_guess
         .expect("the factory Drum Kit in the catalogue");
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(kit)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(kit)));
     window.frame(&[]);
     window.frame(&[]);
     let rack = window
@@ -855,14 +879,14 @@ fn an_action_for_a_row_whose_neighbour_vanished_is_refused_until_the_inspector_r
     let before = history(&mut window);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::ClearSample(1)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::ClearSample(1)));
     assert_eq!(leaf_asset(&mut window, twin), Some(bound));
     assert_eq!(history(&mut window), before);
 
     window.frame(&[]);
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::ClearSample(0)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::ClearSample(0)));
     assert_eq!(leaf_asset(&mut window, twin), None);
 }
 

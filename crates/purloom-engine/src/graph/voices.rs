@@ -615,29 +615,39 @@ impl GraphPlan {
     }
 
     pub(super) fn adopt_regions(&mut self, old: &GraphPlan) {
-        for region in self.regions.iter_mut() {
-            let key = (region.id, region.kind, region.version);
-            let same = old
-                .regions
-                .iter()
-                .find(|p| (p.id, p.kind, p.version) == key);
-            let Some(previous) = same else {
-                continue;
+        let (mut old_i, mut new_i) = (0, 0);
+        while old_i < old.region_order.len() && new_i < self.region_order.len() {
+            let old_idx = old.region_order[old_i] as usize;
+            let new_idx = self.region_order[new_i] as usize;
+            let (Some(previous), Some(region)) =
+                (old.regions.get(old_idx), self.regions.get_mut(new_idx))
+            else {
+                break;
             };
-            for (to, from) in region.voices.iter_mut().zip(previous.voices.iter()) {
-                *to = VoiceSlot {
-                    fresh: false,
-                    ..*from
-                };
+            match previous.id.cmp(&region.id) {
+                std::cmp::Ordering::Less => old_i += 1,
+                std::cmp::Ordering::Greater => new_i += 1,
+                std::cmp::Ordering::Equal => {
+                    if (region.kind, region.version) == (previous.kind, previous.version) {
+                        for (to, from) in region.voices.iter_mut().zip(previous.voices.iter()) {
+                            *to = VoiceSlot {
+                                fresh: false,
+                                ..*from
+                            };
+                        }
+                        region.pedal = previous.pedal;
+                        region.serial = previous.serial;
+                        let count = |state: State| {
+                            let live = region.voices.iter().filter(|slot| slot.state == state);
+                            live.count() as u32
+                        };
+                        region.fading = count(State::Stealing);
+                        region.busy = region.voices.len() as u32 - count(State::Free);
+                    }
+                    old_i += 1;
+                    new_i += 1;
+                }
             }
-            region.pedal = previous.pedal;
-            region.serial = previous.serial;
-            let count = |state: State| {
-                let live = region.voices.iter().filter(|slot| slot.state == state);
-                live.count() as u32
-            };
-            region.fading = count(State::Stealing);
-            region.busy = region.voices.len() as u32 - count(State::Free);
         }
     }
 }

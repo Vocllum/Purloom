@@ -3,14 +3,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use purloom_gfx::{rasterize, Rect, Scene};
-use purloom_ui::theme::TRACK_INSTRUMENTS;
+use purloom_ui::theme::{TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE, TRACK_VOCAL};
 use purloom_ui::views::{
-    ChannelView, ComponentView, DeviceChainView, DeviceView, ModulatorShape, ModulatorView,
-    ParamView, Target,
+    AutoLatch, ChainOwner, DeviceCardView, DeviceKey, DeviceKindView, DeviceMode, DeviceRackState,
+    DeviceRackView, ModRate, ModRingView, ModRouteKey, ModRouteRef, ModScope, ModSourceKey,
+    ModSourceSlot, ModulatorShape, ParamControlView, ParamKeyView, VoiceAggregation, WidthClass,
 };
-use purloom_ui::{TextSystem, Ui};
+use purloom_ui::{TextSystem, Ui, WidgetId};
 
-use crate::workbench::{open_workbench_for_snapshot, Workbench};
+use crate::chain_state::DeviceRackModel;
+use crate::workbench::{open_workbench, Workbench};
 use crate::DemoError;
 
 pub const SNAPSHOT_WIDTH: u32 = 1_440;
@@ -18,178 +20,275 @@ pub const SNAPSHOT_HEIGHT: u32 = 560;
 const ARRANGEMENT_SNAPSHOT_HEIGHT: u32 = 800;
 pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir> [--project <folder>]";
 
-fn param(label: &str, value: f32, display: &str) -> ParamView {
-    ParamView {
+fn param(id: u64, label: &str, value: f32, display: &str) -> ParamControlView {
+    ParamControlView {
+        key: ParamKeyView(id),
         label: label.to_owned(),
         value,
         default: value,
-        bipolar: false,
-        modulation: None,
         display: display.to_owned(),
+        bipolar: false,
+        available: true,
+        routes: Vec::new(),
+        live_effective: None,
+        telemetry_slot: None,
+        automation: AutoLatch::None,
     }
 }
 
-fn modulated(label: &str, value: f32, range: (f32, f32), display: &str) -> ParamView {
-    ParamView {
-        modulation: Some(range),
-        ..param(label, value, display)
+fn modulated(
+    id: u64,
+    label: &str,
+    value: f32,
+    display: &str,
+    routes: Vec<ModRingView>,
+) -> ParamControlView {
+    ParamControlView {
+        routes,
+        ..param(id, label, value, display)
     }
 }
 
-fn bipolar(label: &str, value: f32, display: &str) -> ParamView {
-    ParamView {
+fn bipolar(id: u64, label: &str, value: f32, display: &str) -> ParamControlView {
+    ParamControlView {
         bipolar: true,
         default: 0.5,
-        ..param(label, value, display)
+        ..param(id, label, value, display)
     }
 }
 
-fn device(name: &str, kind: &str, columns: usize, params: Vec<ParamView>) -> DeviceView {
-    DeviceView {
+fn device(
+    id: u64,
+    name: &str,
+    kind: DeviceKindView,
+    selected: bool,
+    width: WidthClass,
+    controls: Vec<ParamControlView>,
+) -> DeviceCardView {
+    DeviceCardView {
+        key: DeviceKey(id),
         name: name.to_owned(),
-        kind: kind.to_owned(),
+        kind,
         enabled: true,
-        columns,
-        params,
+        selected,
+        collapsed: false,
+        can_edit: false,
+        width,
+        mode: DeviceMode::Panel,
+        controls,
+        latency: None,
+        rev: None,
+        presets: Vec::new(),
+        grid: None,
     }
 }
 
 fn modulator(
+    id: u64,
     name: &str,
     detail: &str,
     shape: ModulatorShape,
-    targets: Vec<Target>,
-) -> ModulatorView {
-    ModulatorView {
+    color: purloom_gfx::Color,
+    routes: Vec<ModRouteRef>,
+) -> ModSourceSlot {
+    ModSourceSlot {
+        key: ModSourceKey(id),
         name: name.to_owned(),
         detail: detail.to_owned(),
         shape,
-        targets,
+        color,
+        scope: ModScope::Global,
+        rate: ModRate::ControlBlock,
+        aggregation: VoiceAggregation::MeanContributing,
+        enabled: true,
+        live_output: None,
+        telemetry_slot: None,
+        routes,
     }
 }
 
-/// Illustrative data for the device chain view; not read from a project.
-pub fn sample_chain() -> DeviceChainView {
-    let cutoff = Target::Param {
-        device: 0,
-        param: 2,
-    };
-    DeviceChainView {
-        track: "Night Bass".to_owned(),
-        color: TRACK_INSTRUMENTS,
-        component: Some(ComponentView {
-            name: "Night Bass".to_owned(),
-            variations: ["A", "B", "C", "D"].map(str::to_owned).to_vec(),
-            selected: 1,
-            morph: modulated("Morph", 0.42, (0.3, 0.62), "B 42%"),
-            macros: vec![
-                param("Tone", 0.62, "62%"),
-                modulated("Motion", 0.35, (0.2, 0.55), "35%"),
-                param("Width", 0.5, "50%"),
-                param("Drive", 0.2, "20%"),
-                param("Space", 0.4, "40%"),
-                param("Glide", 0.1, "40 ms"),
+pub fn sample_chain() -> DeviceRackModel {
+    let lfo = ModSourceKey(1);
+    let env = ModSourceKey(2);
+    let rnd = ModSourceKey(3);
+    let _stp = ModSourceKey(4);
+    let shape_id = ParamKeyView(101);
+    let cutoff_id = ParamKeyView(103);
+    let wow_id = ParamKeyView(203);
+
+    let r1 = ModRouteKey(1);
+    let r2 = ModRouteKey(2);
+    let r3 = ModRouteKey(3);
+    let r4 = ModRouteKey(4);
+
+    let cards = vec![
+        device(
+            1,
+            "Polysynth",
+            DeviceKindView::Suite,
+            true,
+            WidthClass::Wide,
+            vec![
+                modulated(
+                    101,
+                    "Shape",
+                    0.3,
+                    "Saw\u{2192}Sq",
+                    vec![ModRingView::new(r1, rnd, TRACK_TEXTURE, 0.18)],
+                ),
+                param(102, "Detune", 0.18, "12 ct"),
+                modulated(
+                    103,
+                    "Cutoff",
+                    0.55,
+                    "1.20 kHz",
+                    vec![
+                        ModRingView::new(r2, lfo, TRACK_INSTRUMENTS, 0.35),
+                        ModRingView::new(r3, env, TRACK_DRUMS, 0.22),
+                    ],
+                ),
+                param(104, "Resonance", 0.32, "0.32"),
+                bipolar(105, "Env Amt", 0.74, "+48%"),
+                param(106, "Attack", 0.05, "4 ms"),
+                param(107, "Decay", 0.35, "320 ms"),
+                param(108, "Release", 0.28, "180 ms"),
             ],
-        }),
-        devices: vec![
-            device(
-                "Polysynth",
-                "Instrument",
-                4,
-                vec![
-                    modulated("Shape", 0.3, (0.22, 0.4), "Saw\u{2192}Sq"),
-                    param("Detune", 0.18, "12 ct"),
-                    modulated("Cutoff", 0.55, (0.38, 0.78), "1.20 kHz"),
-                    param("Resonance", 0.32, "0.32"),
-                    bipolar("Env Amt", 0.74, "+48%"),
-                    param("Attack", 0.05, "4 ms"),
-                    param("Decay", 0.35, "320 ms"),
-                    param("Release", 0.28, "180 ms"),
-                ],
-            ),
-            device(
-                "Tape Delay",
-                "Effect",
-                2,
-                vec![
-                    param("Time", 0.5, "1/8 D"),
-                    param("Feedback", 0.42, "42%"),
-                    modulated("Wow", 0.25, (0.12, 0.46), "0.25"),
-                    param("Mix", 0.3, "30%"),
-                ],
-            ),
-            device(
-                "Glue",
-                "Dynamics",
-                2,
-                vec![
-                    param("Threshold", 0.6, "-18 dB"),
-                    param("Ratio", 0.3, "3:1"),
-                    param("Attack", 0.2, "10 ms"),
-                    param("Makeup", 0.5, "+3.0 dB"),
-                ],
-            ),
-        ],
-        modulators: vec![
-            modulator(
-                "LFO 1",
-                "Sine 1/4",
-                ModulatorShape::Sine,
-                vec![
-                    cutoff,
-                    Target::Morph,
-                    Target::Param {
-                        device: 1,
-                        param: 2,
-                    },
-                ],
-            ),
-            modulator(
-                "Env 2",
-                "ADSR",
-                ModulatorShape::Envelope,
-                vec![cutoff, Target::Macro(1)],
-            ),
-            modulator(
-                "Random 3",
-                "S&H 1/16",
-                ModulatorShape::Random,
-                vec![Target::Param {
-                    device: 0,
-                    param: 0,
-                }],
-            ),
-            modulator(
-                "Steps 4",
-                "8 steps",
-                ModulatorShape::Steps,
-                vec![Target::Macro(1)],
-            ),
-        ],
-        selected_modulator: Some(0),
-        channel: ChannelView {
-            volume: 0.72,
-            volume_default: 0.75,
-            volume_display: "-4.5 dB".to_owned(),
-            pan: bipolar("Pan", 0.5, "C"),
-            meter_db: [-9.0, -7.5],
-        },
+        ),
+        device(
+            2,
+            "Tape Delay",
+            DeviceKindView::Builtin,
+            false,
+            WidthClass::Standard,
+            vec![
+                param(201, "Time", 0.5, "1/8 D"),
+                param(202, "Feedback", 0.42, "42%"),
+                modulated(
+                    203,
+                    "Wow",
+                    0.25,
+                    "0.25",
+                    vec![ModRingView::new(r4, lfo, TRACK_INSTRUMENTS, 0.28)],
+                ),
+                param(204, "Mix", 0.3, "30%"),
+            ],
+        ),
+        device(
+            3,
+            "Glue",
+            DeviceKindView::Builtin,
+            false,
+            WidthClass::Standard,
+            vec![
+                param(301, "Threshold", 0.6, "-18 dB"),
+                param(302, "Ratio", 0.3, "3:1"),
+                param(303, "Attack", 0.2, "10 ms"),
+                param(304, "Makeup", 0.5, "+3.0 dB"),
+            ],
+        ),
+    ];
+
+    let modulators = vec![
+        modulator(
+            1,
+            "LFO 1",
+            "Sine 1/4",
+            ModulatorShape::Sine,
+            TRACK_INSTRUMENTS,
+            vec![
+                ModRouteRef {
+                    route: r2,
+                    target: cutoff_id,
+                    depth: 0.35,
+                    bipolar: false,
+                    enabled: true,
+                },
+                ModRouteRef {
+                    route: r4,
+                    target: wow_id,
+                    depth: 0.28,
+                    bipolar: false,
+                    enabled: true,
+                },
+            ],
+        ),
+        modulator(
+            2,
+            "Env 2",
+            "ADSR",
+            ModulatorShape::Envelope,
+            TRACK_DRUMS,
+            vec![ModRouteRef {
+                route: r3,
+                target: cutoff_id,
+                depth: 0.22,
+                bipolar: false,
+                enabled: true,
+            }],
+        ),
+        modulator(
+            3,
+            "Random 3",
+            "S&H 1/16",
+            ModulatorShape::Random,
+            TRACK_TEXTURE,
+            vec![ModRouteRef {
+                route: r1,
+                target: shape_id,
+                depth: 0.18,
+                bipolar: false,
+                enabled: true,
+            }],
+        ),
+        modulator(
+            4,
+            "Steps 4",
+            "8 steps",
+            ModulatorShape::Steps,
+            TRACK_VOCAL,
+            Vec::new(),
+        ),
+    ];
+
+    let mut state = DeviceRackState::default();
+    state.selected_modulator = Some(lfo);
+
+    DeviceRackModel {
+        owner: ChainOwner::Track(1),
+        epoch: 1,
+        color: TRACK_INSTRUMENTS,
+        rack: WidgetId::new("snapshot.device_rack"),
+        cards,
+        modulators,
+        state,
     }
 }
 
-pub fn render_device_chain(view: &DeviceChainView) -> Scene {
+pub fn render_device_chain(model: &mut DeviceRackModel) -> Scene {
     let mut ui = Ui::new(TextSystem::bundled());
     ui.begin_frame(SNAPSHOT_WIDTH, SNAPSHOT_HEIGHT, 0.0, &[]);
-    ui.device_chain(
+    let view = DeviceRackView {
+        owner: &model.owner,
+        epoch: model.epoch,
+        color: model.color,
+        rack: model.rack,
+        cards: &model.cards,
+        modulators: &model.modulators,
+        insert_caret: None,
+        empty: model.cards.is_empty().then_some("No devices"),
+    };
+    ui.device_rack(
         Rect::new(0.0, 0.0, SNAPSHOT_WIDTH as f32, SNAPSHOT_HEIGHT as f32),
-        view,
+        &view,
+        &mut model.state,
     );
     ui.end_frame()
 }
 
 pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
     std::fs::create_dir_all(dir).map_err(DemoError::Io)?;
-    let image = rasterize(&render_device_chain(&sample_chain())).map_err(DemoError::Raster)?;
+    let mut model = sample_chain();
+    let image = rasterize(&render_device_chain(&mut model)).map_err(DemoError::Raster)?;
     let path = dir.join("device-chain.png");
     std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
     Ok(path)
@@ -197,45 +296,12 @@ pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
 
 pub fn render_workbench(workbench: &mut Workbench, width: u32, height: u32, scale: f32) -> Scene {
     let mut ui = Ui::new(TextSystem::bundled());
-    if workbench.is_commercial_v2() {
-        ui.set_theme(workbench.theme().clone());
-    }
+    ui.set_theme(workbench.theme().clone());
     ui.set_scale(scale);
     ui.begin_frame(width, height, 0.0, &[]);
     let area = Rect::new(0.0, 0.0, width as f32, height as f32);
     workbench.frame(&mut ui, area, &[]);
     ui.end_frame()
-}
-
-#[allow(dead_code)]
-pub fn render_commercial_v2(
-    workbench: &mut Workbench,
-    width: u32,
-    height: u32,
-    scale: f32,
-) -> Scene {
-    let prev_mode = workbench.surface_mode();
-    workbench.set_surface_mode(crate::workbench::ShellSurfaceMode::CommercialV2);
-    let scene = render_workbench(workbench, width, height, scale);
-    workbench.set_surface_mode(prev_mode);
-    scene
-}
-
-#[allow(dead_code)]
-pub fn write_commercial_v2_png(
-    workbench: &mut Workbench,
-    path: &Path,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, DemoError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(DemoError::Io)?;
-    }
-    let scene = render_commercial_v2(workbench, width, height, 1.0);
-    let image = rasterize(&scene).map_err(DemoError::Raster)?;
-    let png = image.encode_png().map_err(DemoError::Raster)?;
-    std::fs::write(path, &png).map_err(DemoError::Io)?;
-    Ok(png)
 }
 
 fn write_workbench_snapshot(dir: &Path, workbench: &mut Workbench) -> Result<PathBuf, DemoError> {
@@ -251,8 +317,14 @@ fn write_pictures(
     project: Option<&Path>,
     stdout: &mut dyn Write,
 ) -> Result<(), DemoError> {
-    let workbench = project.map(open_workbench_for_snapshot).transpose();
-    let mut workbench = workbench.map_err(DemoError::Workbench)?;
+    let mut workbench = project
+        .map(open_workbench)
+        .transpose()
+        .map_err(DemoError::Workbench)?;
+    if let Some(workbench) = workbench.as_mut() {
+        workbench.load_waveforms(|| {});
+        workbench.wait_waveforms();
+    }
     let path = write_ui_snapshot(dir)?;
     let _ = writeln!(stdout, "picture: {}", path.display());
     if let Some(workbench) = workbench.as_mut() {
@@ -262,7 +334,6 @@ fn write_pictures(
     Ok(())
 }
 
-/// Runs `purloom ui-snapshot`; returns the process exit code: 0 written, 1 failed, 2 usage.
 pub fn snapshot_command(
     args: &[impl AsRef<OsStr>],
     stdout: &mut dyn Write,

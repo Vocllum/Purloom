@@ -7,7 +7,7 @@ use purloom_ui::Ui;
 use crate::content::Content;
 use crate::preferences::{preferences_path, Preferences};
 use crate::shell::{run_window, HeadlessShellHost};
-use crate::{shortcut_path, Keymap};
+use crate::{shortcut_path, ActionRegistry};
 
 pub const WINDOW_USAGE: &str =
     "usage: purloom window [<project-folder>] [--device-chain] [--frames N] [--exit]";
@@ -100,10 +100,11 @@ pub fn window_command(
             return 2;
         }
     };
-    let mut keymap = Keymap::default();
-    if let Some(path) = shortcut_path().filter(|_| !parsed.device_chain) {
-        match Keymap::load(&path) {
-            Ok(loaded) => keymap = loaded,
+    let mut registry = ActionRegistry::builtins();
+    let shortcuts_file = shortcut_path().filter(|_| !parsed.device_chain);
+    if let Some(path) = shortcuts_file.as_deref() {
+        match ActionRegistry::load_shortcuts(path) {
+            Ok(loaded) => registry = loaded,
             Err(error) => {
                 let _ = writeln!(
                     stderr,
@@ -117,7 +118,14 @@ pub fn window_command(
     let (preferences, notices) = preferences_file
         .as_deref()
         .map_or_else(|| (Preferences::default(), Vec::new()), Preferences::load);
-    match run_window(&parsed, keymap, preferences_file, preferences, notices) {
+    match run_window(
+        &parsed,
+        registry,
+        shortcuts_file,
+        preferences_file,
+        preferences,
+        notices,
+    ) {
         Ok(frames) => {
             if parsed.frames.is_some() {
                 let _ = writeln!(stdout, "frames rendered: {frames}");

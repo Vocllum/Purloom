@@ -1,5 +1,6 @@
 mod ask;
 mod audio;
+mod auto_record;
 mod automation;
 mod browser;
 mod chooser;
@@ -23,6 +24,7 @@ mod nav;
 mod note_clips;
 mod notes;
 mod panel_grid;
+mod plugins;
 mod preferences_modal;
 mod prefs;
 mod presenters;
@@ -36,12 +38,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use purloom_ui::views::{
-    shell_layout_for, ArrangementOutput, NotesOutput, ShellLayout, ShellState,
+    ArrangementOutput, AudioState, AutomationState, BrowserState, NotesOutput, NotesState,
+    ShellLayout,
 };
 use purloom_ui::waveform::ColumnCache;
+use purloom_ui::MenuState;
 
 pub use names::{asset_name, display_text, track_color, window_title};
-pub use nav::ShellSurfaceMode;
 pub use state::ViewState;
 pub use view::{arrangement_view, content_of, export_end, left_meter, WaveSource};
 
@@ -49,13 +52,12 @@ pub(crate) use command_bar::{opening_key_can_type, opening_pointer_event};
 use feedback::Feedback;
 use format::{folder_name, format_khz, format_tempo, plural, single_meter};
 use frame::{FrameState, InputGate};
-use menus::Command as Menu;
 use modals::{ContextMenu, Overlay, OverlayStack, DIALOG, RENAME};
 use nav::{NavState, Tab};
 use presenters::{DetailState, Waves};
 
-use crate::editor::{ActionRegistry, Keymap};
-use crate::studio::{Services, Studio};
+use crate::editor::ActionRegistry;
+use crate::studio::{AutoRecordSession, AutoWriteMode, Services, Studio};
 
 const PROJECT_FILE: &str = "project.purloom";
 const COLUMN_CACHE_COLUMNS: usize = 1 << 16;
@@ -107,16 +109,26 @@ pub struct FrameOutput {
     pub layout: ShellLayout,
 }
 
+#[derive(Default)]
+pub(super) struct WorkspaceUiState {
+    pub(super) notes: NotesState,
+    pub(super) audio: AudioState,
+    pub(super) automation: AutomationState,
+    pub(super) browser: BrowserState,
+    pub(super) inspector_device_menu: MenuState,
+    pub(super) inspector_channels_menu: MenuState,
+}
+
 pub struct Workbench {
     studio: Studio,
-    keymap: Keymap,
     registry: ActionRegistry,
+    shortcuts_file: Option<PathBuf>,
     pub(crate) extension_host: extension_host::ExtensionHost,
     prefs: prefs::PreferenceState,
     command_bar: command_bar::CommandBar,
     view: ViewState,
     cache: ColumnCache,
-    shell: ShellState,
+    workspace_ui: WorkspaceUiState,
     feedback: Feedback,
     browser: browser::Browser,
     nav: NavState,
@@ -125,6 +137,10 @@ pub struct Workbench {
     input_gate: InputGate,
     recording: record::RecordingState,
     frame_state: FrameState,
+    plugins: plugins::PluginScannerState,
+    auto_write_mode: AutoWriteMode,
+    auto_record: AutoRecordSession,
+    was_playing: bool,
 }
 
 pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
@@ -144,41 +160,23 @@ pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
 }
 
 pub fn open_workbench(folder: &Path) -> Result<Workbench, WorkbenchError> {
-    Studio::open_folder(folder, Services::headless()).map(|studio| {
-        let mut workbench = Workbench::from_studio(studio);
-        workbench.set_surface_mode(ShellSurfaceMode::CommercialV2);
-        workbench
-    })
-}
-
-pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, WorkbenchError> {
-    let mut workbench = open_workbench(folder)?;
-    workbench.set_surface_mode(ShellSurfaceMode::Legacy);
-    workbench.load_waveforms(|| {});
-    workbench.wait_waveforms();
-    Ok(workbench)
+    Studio::open_folder(folder, Services::headless()).map(Workbench::from_studio)
 }
 
 impl Workbench {
-    pub fn open_commercial_v2(folder: &Path) -> Result<Self, WorkbenchError> {
-        let mut workbench = open_workbench(folder)?;
-        workbench.set_surface_mode(ShellSurfaceMode::CommercialV2);
-        Ok(workbench)
-    }
-
     pub fn from_studio(studio: Studio) -> Self {
         let content = content_of(studio.project());
         let seen = (studio.generation(), studio.edits());
         Self {
             studio,
-            keymap: Keymap::default(),
             registry: ActionRegistry::builtins(),
+            shortcuts_file: None,
             extension_host: extension_host::ExtensionHost::default(),
             prefs: prefs::PreferenceState::default(),
             command_bar: command_bar::CommandBar::default(),
             view: ViewState::default(),
             cache: ColumnCache::new(COLUMN_CACHE_COLUMNS),
-            shell: ShellState::default(),
+            workspace_ui: WorkspaceUiState::default(),
             feedback: Feedback::default(),
             browser: browser::Browser::default(),
             nav: NavState::default(),
@@ -187,6 +185,10 @@ impl Workbench {
             input_gate: InputGate::default(),
             recording: record::RecordingState::default(),
             frame_state: FrameState::new(content, seen),
+            plugins: plugins::PluginScannerState::default(),
+            auto_write_mode: AutoWriteMode::default(),
+            auto_record: AutoRecordSession::new(AutoWriteMode::default()),
+            was_playing: false,
         }
     }
 

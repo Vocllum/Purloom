@@ -2,7 +2,7 @@ mod workbench_common;
 
 use std::fs;
 
-use purloom_app::{open_workbench, open_workbench_for_snapshot, render_workbench};
+use purloom_app::{open_workbench, render_workbench};
 use purloom_app::{snapshot_command, write_ui_snapshot, SNAPSHOT_USAGE};
 use purloom_gfx::{rasterize, Image, Rect};
 use purloom_ui::{TextSystem, Ui};
@@ -85,7 +85,9 @@ fn a_project_adds_the_arrangement_picture_with_every_track_colour() {
 fn the_picture_repeats_follows_the_scale_and_shows_the_waveforms() {
     let sample = Scratch::sample("waves");
     let render = |scale| {
-        let mut workbench = open_workbench_for_snapshot(sample.path()).unwrap();
+        let mut workbench = open_workbench(sample.path()).unwrap();
+        workbench.load_waveforms(|| {});
+        workbench.wait_waveforms();
         rasterize(&render_workbench(&mut workbench, 1_440, 800, scale)).unwrap()
     };
     let with = render(1.0).encode_png().unwrap();
@@ -100,8 +102,12 @@ fn the_picture_repeats_follows_the_scale_and_shows_the_waveforms() {
 #[test]
 fn the_picture_is_the_frame_the_window_draws_for_the_same_size() {
     let sample = Scratch::sample("frame");
-    let mut shot = open_workbench_for_snapshot(sample.path()).unwrap();
-    let mut framed = open_workbench_for_snapshot(sample.path()).unwrap();
+    let mut shot = open_workbench(sample.path()).unwrap();
+    shot.load_waveforms(|| {});
+    shot.wait_waveforms();
+    let mut framed = open_workbench(sample.path()).unwrap();
+    framed.load_waveforms(|| {});
+    framed.wait_waveforms();
     let mut ui = Ui::new(TextSystem::bundled());
     ui.begin_frame(1_440, 800, 0.0, &[]);
     framed.frame(&mut ui, Rect::new(0.0, 0.0, 1_440.0, 800.0), &[]);
@@ -113,7 +119,9 @@ fn the_picture_is_the_frame_the_window_draws_for_the_same_size() {
 #[test]
 fn rendering_and_drawing_survive_every_size_and_scale() {
     let sample = Scratch::sample("sizes");
-    let mut workbench = open_workbench_for_snapshot(sample.path()).unwrap();
+    let mut workbench = open_workbench(sample.path()).unwrap();
+    workbench.load_waveforms(|| {});
+    workbench.wait_waveforms();
     let sizes = [0, 1, 13, 640];
     for (width, height) in sizes.into_iter().flat_map(|w| sizes.map(|h| (w, h))) {
         for scale in [0.0, f32::NAN, f32::INFINITY, 3.0] {

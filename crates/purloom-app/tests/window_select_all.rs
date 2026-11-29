@@ -3,7 +3,7 @@ mod playback_sim;
 mod studio_e2e_support;
 mod window_rig;
 
-use purloom_app::{AppAction as A, Dialog};
+use purloom_app::{ActionId, ActionTrigger, AppAction as A, Dialog};
 use purloom_core::{save_to_string, ClipId, NoteId, TrackId};
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui::theme::{
@@ -125,19 +125,25 @@ fn mixed(tag: &str) -> Window {
 
 fn press_select_all_key(window: &mut Window) {
     let mac = cfg!(target_os = "macos");
-    let binding = window
+    let id = ActionId::from_app_action(A::SelectAll).unwrap();
+    let chord = window
         .wb()
-        .keymap()
-        .bindings(A::SelectAll, mac)
-        .next()
+        .registry()
+        .effective_triggers(&id)
+        .iter()
+        .find_map(|trigger| match trigger {
+            ActionTrigger::Key(chord) if !(chord.off_mac && mac) => Some(*chord),
+            _ => None,
+        })
         .expect("a key bound to Select all");
+    let key = chord.key.to_ui_key().expect("Select all UI key");
     let modifiers = Modifiers {
-        shift: binding.shift == Some(true),
-        control: binding.primary && !mac,
-        alt: binding.alt,
-        meta: binding.primary && mac,
+        shift: chord.shift == Some(true),
+        control: chord.primary && !mac,
+        alt: chord.alt,
+        meta: chord.primary && mac,
     };
-    window.key(binding.key, modifiers);
+    window.key(key, modifiers);
 }
 
 fn edit_title(window: &mut Window) -> Rect {

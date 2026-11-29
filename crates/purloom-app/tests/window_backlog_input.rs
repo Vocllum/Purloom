@@ -20,8 +20,8 @@ use playback_sim::sim::{Log, Sim, SimMidi};
 use purloom_app::lifecycle::{project_file, Choice, Generation, MEDIA_DIR};
 use purloom_app::studio::{NoticeKind, PlaybackFactory, Services, StudioEvent};
 use purloom_app::{
-    live_compile, AppAction, Content, Dialog, KeyInput, Keymap, LiveConfig, LivePlayback,
-    PlaybackPort, Translator, Workbench,
+    live_compile, ActionId, Content, Dialog, KeyInput, LiveConfig, LivePlayback, PlaybackPort,
+    Translator, Workbench,
 };
 use purloom_core::{open_project, Addr, AssetStatus, ParamKey, Project};
 use purloom_engine::ManualClock;
@@ -84,13 +84,13 @@ fn after_chunk_budget(events: impl IntoIterator<Item = Event>) -> Vec<Event> {
 }
 
 fn browser_query(window: &mut Window) -> Rect {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     let browser = window.layout().browser;
     assert!(browser.width > 2.0 * SPACE_3);
     Rect::new(
         browser.x + SPACE_3,
-        browser.y + 2.0 * SPACE_2 + TEXT_13.line_height,
+        browser.y + 28.0 + 2.0 * SPACE_2 + TEXT_13.line_height,
         browser.width - 2.0 * SPACE_3,
         CONTROL_STANDARD,
     )
@@ -401,8 +401,13 @@ fn close_receiving_an_open_completion_isolates_the_first_replacement_frame() {
     let snap = snap_center(&mut window);
     let queued = window.temp.join("queued.wav");
     fs::write(&queued, pcm16(4_800, 48_000, 1)).unwrap();
-    let keymap = Keymap::new(vec![(AppAction::AddAudioTrack, vec!["T".parse().unwrap()])]).unwrap();
-    window.wb().set_keymap(keymap);
+    window
+        .wb()
+        .set_shortcut_overrides(vec![(
+            ActionId::builtin("add_audio_track"),
+            vec!["T".parse().unwrap()],
+        )])
+        .unwrap();
 
     window.frame(&[Event::PointerMoved(snap), press(snap)]);
     assert!(window.ui.is_dragging());
@@ -1207,13 +1212,13 @@ fn a_shortcut_behind_the_enter_that_creates_a_project_does_not_open_the_command_
 #[test]
 fn a_typable_shortcut_behind_the_enter_opens_nothing_and_the_next_one_pairs_its_text() {
     let mut window = clean_project_window("new-enter-typable-shortcut");
-    window.wb().set_keymap(
-        Keymap::new(vec![(
-            AppAction::OpenCommandBar,
+    window
+        .wb()
+        .set_shortcut_overrides(vec![(
+            ActionId::builtin("open_command_bar"),
             vec!["K".parse().unwrap()],
         )])
-        .unwrap(),
-    );
+        .unwrap();
     let before = window.wb().studio().generation();
     name_new_project(&mut window, "B");
 

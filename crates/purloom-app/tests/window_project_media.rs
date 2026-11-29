@@ -51,7 +51,7 @@ fn filter_browser(window: &mut Window, query: &str) {
     window.frame(&[]);
     let browser = window.layout().browser;
     assert!(browser.width > 0.0);
-    window.click(Point::new(browser.x + 60.0, browser.y + 48.0));
+    window.click(Point::new(browser.x + 60.0, browser.y + 28.0 + 48.0));
     window.text(query);
     window.frame(&[]);
 }

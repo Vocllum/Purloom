@@ -138,7 +138,10 @@ fn a_swap_the_engine_refuses_for_backlog_is_asked_again_once_the_audio_thread_ha
     assert!(waiting.compiling);
     assert_eq!(rig.probe.calls().len(), 6);
 
-    rig.sim.render(480).unwrap();
+    for _ in 0..EngineConfig::new(48_000).plans_in_flight {
+        rig.sim.render(480).unwrap();
+        rig.session.tick();
+    }
     let status = rig.until("the refused edit is applied", |s| s.counters.swaps == 5);
     assert_eq!(status.plan_version, 7);
     assert!(!status.compiling);

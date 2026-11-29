@@ -270,8 +270,8 @@ fn mixer_edits_undo_redo_and_survive_save_and_reopen() {
 }
 
 fn open_browser(window: &mut Window) {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -283,8 +283,27 @@ fn row_center(window: &mut Window, name: &str) -> Point {
         .iter()
         .position(|entry| entry.name == name)
         .unwrap_or_else(|| panic!("no browser row named {name}"));
-    let top = layout.browser.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
-    Point::new(layout.browser.x + 70.0, top + 22.0 + 44.0 * index as f32)
+    let top = layout.browser.y + 28.0 + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let list_bottom = layout.browser.bottom() - 110.0;
+    let list_center = Point::new(layout.browser.x + 70.0, (top + list_bottom) * 0.5);
+    for _ in 0..24 {
+        let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+        if y <= list_bottom - 22.0 {
+            return Point::new(layout.browser.x + 70.0, y);
+        }
+        window.frame(&[
+            purloom_ui::Event::PointerMoved(list_center),
+            purloom_ui::Event::Wheel {
+                at: list_center,
+                dx: 0.0,
+                dy: -3.0,
+                modifiers: purloom_ui::Modifiers::default(),
+            },
+        ]);
+        window.frame(&[]);
+    }
+    let y = top + 22.0 + 44.0 * index as f32 - window.wb().browser_scroll();
+    Point::new(layout.browser.x + 70.0, y)
 }
 
 fn insert_selected_row(window: &mut Window, name: &str) {

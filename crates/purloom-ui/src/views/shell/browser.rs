@@ -3,7 +3,9 @@ use std::borrow::Cow;
 use purloom_gfx::{Color, Command, Rect};
 
 use super::ask::{NO_SERVICE, SEARCH_PLACEHOLDER};
-use crate::layout::{column, inset, row, split_left, split_right, split_top, tidy, Size};
+use crate::layout::{
+    column, inset, row, split_bottom, split_left, split_right, split_top, tidy, Size,
+};
 use crate::theme::{
     CONTROL_STANDARD, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3, TEXT_11, TEXT_12, TEXT_13,
     TRACK_DRUMS, TRACK_INSTRUMENTS, TRACK_TEXTURE,
@@ -26,6 +28,9 @@ const VOLUME: WidgetId = BROWSER.child(9);
 const VOLUME_MUTE: WidgetId = VOLUME.child(1);
 const VOLUME_LEVEL: WidgetId = VOLUME.child(2);
 const ASK: WidgetId = BROWSER.child(10);
+const CAT_BASE: u64 = 100;
+const SCAN_CLAP: WidgetId = BROWSER.child(20);
+const SAVE_PRESET: WidgetId = BROWSER.child(21);
 
 const ROW_HEIGHT: f32 = 44.0;
 const BAR_WIDTH: f32 = 12.0;
@@ -45,6 +50,45 @@ pub enum RowKind {
     Audio,
     Instrument,
     Effect,
+    Plugin,
+    Midi,
+    Preset,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserCategoryTab {
+    #[default]
+    All,
+    Instruments,
+    Effects,
+    Plugins,
+    Samples,
+    Midi,
+    Presets,
+}
+
+impl BrowserCategoryTab {
+    pub const ALL: [Self; 7] = [
+        Self::All,
+        Self::Instruments,
+        Self::Effects,
+        Self::Plugins,
+        Self::Samples,
+        Self::Midi,
+        Self::Presets,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Instruments => "Inst",
+            Self::Effects => "FX",
+            Self::Plugins => "Plugins",
+            Self::Samples => "Samples",
+            Self::Midi => "MIDI",
+            Self::Presets => "Presets",
+        }
+    }
 }
 
 /// How a row's Preview button looks and what pressing it asks for: Preview while idle, Stop otherwise.
@@ -88,6 +132,10 @@ pub struct BrowserView<'a> {
     pub later: bool,
     pub message: Option<&'a str>,
     pub volume: Option<PreviewVolume>,
+    pub category: Option<BrowserCategoryTab>,
+    pub can_save_preset: bool,
+    pub scan_summary: Option<&'a str>,
+    pub vst3_status: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +161,9 @@ pub enum BrowserAction {
         query: String,
         previous_focus: Option<WidgetId>,
     },
+    SelectCategory(BrowserCategoryTab),
+    ScanClapPlugins,
+    SaveSelectedDevicePreset,
     Pick(usize),
     Insert(usize),
     UseSample(usize),
@@ -216,7 +267,7 @@ fn kind_color(kind: RowKind) -> Color {
     match kind {
         RowKind::Audio => TRACK_DRUMS,
         RowKind::Instrument => TRACK_INSTRUMENTS,
-        RowKind::Effect => TRACK_TEXTURE,
+        RowKind::Effect | RowKind::Plugin | RowKind::Midi | RowKind::Preset => TRACK_TEXTURE,
     }
 }
 
@@ -271,7 +322,7 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
                 });
             }
         }
-        RowKind::Effect => {
+        RowKind::Effect | RowKind::Plugin | RowKind::Preset => {
             scene.push(Command::Circle {
                 center,
                 radius: 8.0,
@@ -284,11 +335,25 @@ fn glyph(ui: &mut Ui, slot: Rect, kind: RowKind) {
                 color: p.highlight,
             });
         }
+        RowKind::Midi => {
+            scene.push(Command::Rect {
+                rect: Rect::new(center.x - 8.0, center.y - 6.0, 16.0, 12.0),
+                radius: 2.0,
+                color: color.mix(p.text_primary, 0.15),
+            });
+            for step in 0..3 {
+                scene.push(Command::Rect {
+                    rect: Rect::new(center.x - 5.5 + step as f32 * 4.5, center.y - 2.5, 2.5, 5.0),
+                    radius: 1.0,
+                    color: p.highlight,
+                });
+            }
+        }
     }
 }
 
 impl Ui {
-    pub(super) fn browser_panel(
+    pub fn browser_panel(
         &mut self,
         rect: Rect,
         view: &BrowserView,
@@ -378,7 +443,97 @@ impl Ui {
             (button.hovered && self.pointer().is_some_and(|at| ask_rect.contains(at)))
                 .then_some(hint)
         });
-        if let Some(action) = self.browser_list(rows[2], view, state) {
+        let list_area = if let Some(active_cat) = view.category {
+            let mut area = rows[2];
+            if area.height > 120.0 {
+                let (cat_bar, upper) = split_bottom(area, 24.0);
+                let (_, upper) = split_bottom(upper, SPACE_1);
+                area = upper;
+                let mut cx = cat_bar.x;
+                let count = BrowserCategoryTab::ALL.len() as f32;
+                let tab_w = ((cat_bar.width - (count - 1.0) * 2.0) / count)
+                    .floor()
+                    .max(24.0);
+                for (idx, cat) in BrowserCategoryTab::ALL.iter().enumerate() {
+                    let slot = Rect::new(
+                        cx,
+                        cat_bar.y,
+                        tab_w.min((cat_bar.right() - cx).max(0.0)),
+                        cat_bar.height,
+                    );
+                    if slot.width < 16.0 {
+                        break;
+                    }
+                    let kind = if *cat == active_cat {
+                        ButtonKind::Selected
+                    } else {
+                        ButtonKind::Plain
+                    };
+                    if self
+                        .action_button(
+                            BROWSER.child(CAT_BASE + idx as u64),
+                            slot,
+                            cat.label(),
+                            kind,
+                            true,
+                        )
+                        .clicked
+                    {
+                        actions.push(BrowserAction::SelectCategory(*cat));
+                        state.scroll.offset = 0.0;
+                    }
+                    cx += slot.width + 2.0;
+                }
+            }
+            if area.height > 110.0 {
+                let (tools_bar, upper) = split_bottom(area, 22.0);
+                let (_, upper) = split_bottom(upper, SPACE_1);
+                area = upper;
+                let (scan_btn, tools_rest) = split_left(tools_bar, 88.0);
+                let (_, tools_rest) = split_left(tools_rest, SPACE_1);
+                let (save_btn, status_area) = split_left(tools_rest, 88.0);
+                if self
+                    .action_button(SCAN_CLAP, scan_btn, "Scan CLAP", ButtonKind::Plain, true)
+                    .clicked
+                {
+                    actions.push(BrowserAction::ScanClapPlugins);
+                }
+                if self
+                    .action_button(
+                        SAVE_PRESET,
+                        save_btn,
+                        "Save Preset",
+                        ButtonKind::Plain,
+                        view.can_save_preset,
+                    )
+                    .clicked
+                {
+                    actions.push(BrowserAction::SaveSelectedDevicePreset);
+                }
+                if let Some(summary) = view.scan_summary {
+                    if status_area.width > 24.0 {
+                        self.label(
+                            inset(status_area, SPACE_1, 0.0),
+                            summary,
+                            TEXT_11,
+                            p.text_secondary,
+                            Align::End,
+                        );
+                    }
+                }
+            }
+            if let Some(vst3) = view.vst3_status {
+                if active_cat == BrowserCategoryTab::Plugins && area.height > 60.0 {
+                    let (vst3_row, upper) = split_bottom(area, 18.0);
+                    area = upper;
+                    self.label(vst3_row, vst3, TEXT_11, p.text_muted, Align::Start);
+                }
+            }
+            area
+        } else {
+            rows[2]
+        };
+        if let Some(action) = self.browser_list(list_area, view, state) {
             actions.push(action);
         }
         let (note_row, button_row) = if view.volume.is_some() {

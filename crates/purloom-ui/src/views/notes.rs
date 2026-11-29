@@ -6,11 +6,10 @@ use super::touch::{finite, OrderedStroke, Pad, Stroke, TapPress};
 use super::{ClipEdge, ControlPhase, DragPhase};
 use crate::layout::{inset, split_bottom, split_left, split_right, split_top, tidy};
 use crate::theme::{
-    best_text_on, composite_over, RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, SPACE_3, TEXT_10,
-    TEXT_11,
+    best_text_on, composite_over, RADIUS_CONTROL, RADIUS_MARK, SPACE_1, SPACE_2, TEXT_10, TEXT_11,
 };
 use crate::timeline::{ruler, snap, MeterEntry, RulerLevel, SnapSettings, Viewport, MAX_TICK};
-use crate::{Align, Axis, CursorIcon, Modifiers, Scroll, Ui, WidgetId};
+use crate::{Align, Axis, Button, ButtonKind, CursorIcon, Modifiers, Scroll, Ui, WidgetId};
 
 const ROOT: WidgetId = WidgetId::new("notes");
 const GRID: WidgetId = ROOT.child(1);
@@ -24,6 +23,9 @@ const LAYER_EYE_BASE: u64 = 300;
 const LAYER_LOCK_BASE: u64 = 400;
 const FOLD_BUTTON: WidgetId = ROOT.child(500);
 const FOLLOW_BUTTON: WidgetId = ROOT.child(501);
+const TOOLS_STRIP_MENU: WidgetId = ROOT.child(502);
+const TOOL_BUTTON_BASE: u64 = 510;
+const MIDI_OP_BASE: u64 = 530;
 
 pub const KEY_ROW: f32 = 14.0;
 pub const KEY_ROW_MIN: f32 = 6.0;
@@ -858,6 +860,33 @@ pub enum PianoRollAction {
     ToggleLayerVisible(u64),
     ToggleLayerLock(u64),
     ToggleFollowSelection,
+    Quantize {
+        grid_ticks: i64,
+        swing_ratio: f32,
+        strength: f32,
+    },
+    Humanize {
+        timing_jitter_ticks: i64,
+        velocity_jitter: u8,
+    },
+    ScaleLockTranspose {
+        root_pitch_class: u8,
+        scale_index: u8,
+        semitone_shift: i8,
+    },
+    Legato {
+        gap_ticks: i64,
+    },
+    VelocityRamp {
+        start_vel: u8,
+        end_vel: u8,
+        curve_tension: f32,
+    },
+    Arpeggiate {
+        step_ticks: i64,
+        pattern_index: u8,
+        octaves: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -870,6 +899,7 @@ pub struct PianoRollOutput {
     pub expr_tabs: Rect,
     pub culled_active_count: usize,
     pub culled_ghost_count: usize,
+    pub hovered_tool: Option<NotesTool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1330,64 +1360,22 @@ impl Default for DrawExtras<'_> {
     }
 }
 
-impl Ui {
-    pub fn notes_editor(
-        &mut self,
-        rect: Rect,
-        view: &NotesView,
-        state: &mut NotesState,
-    ) -> NotesOutput {
-        let layout = notes_layout(rect);
-        let axis = KeyAxis::build(
-            state.key_row_height(),
-            state.fold_mode,
-            state.scale,
-            view.notes.iter().map(|note| note.key),
-        );
-        let content_rows = axis.total_height();
-        let clamped_offset = if state.scroll.offset.is_finite() {
-            state
-                .scroll
-                .offset
-                .clamp(0.0, (content_rows - layout.grid.height).max(0.0))
-        } else {
-            0.0
-        };
-        state.scroll.offset = clamped_offset;
-        let frame = Frame {
-            view,
-            layout,
-            scroll: state.scroll.offset,
-            axis,
-            visible_ticks: visible_tick_window(view.viewport, layout.grid.width),
-            active_lane: state.active_expr_lane,
-        };
-        let mut actions = Vec::new();
-        self.notes_backdrop(&frame, state);
-        let mut shown = Vec::new();
-        let mut stems = Vec::new();
-        let mut ghost_shown = Vec::new();
-        let extras = DrawExtras {
-            focused_note: state.focused_note,
-            ..DrawExtras::default()
-        };
-        let _ = self.notes_draw(&frame, &extras, &mut shown, &mut stems, &mut ghost_shown);
-        self.notes_navigation(&frame, state, &mut actions);
-        self.notes_input(&frame, state, &shown, &mut actions);
-        self.notes_overlay(&frame, state, &shown);
-        let listed = shown.iter().map(|note| (note.id, note.rect)).collect();
-        state.shown = shown;
-        state.stems = stems;
-        state.ghost_shown = ghost_shown;
-        NotesOutput {
-            actions,
-            layout,
-            notes: listed,
-            tools_strip: Rect::new(0.0, 0.0, 0.0, 0.0),
-        }
+pub fn piano_roll_layout(rect: Rect, has_layers: bool) -> NotesLayout {
+    let mut work = tidy(rect);
+    if has_layers {
+        let (_, rest) = split_top(work, LAYER_BAR_HEIGHT.min(work.height));
+        work = rest;
     }
+    let body_rect = if work.height >= 120.0 {
+        let (_, rest) = split_bottom(work, EXPR_TAB_BAR_HEIGHT);
+        rest
+    } else {
+        work
+    };
+    notes_layout(body_rect)
+}
 
-    /// Commercial multi-track layered Piano Roll + MPE expression editor.
+impl Ui {
     pub fn piano_roll(
         &mut self,
         rect: Rect,
@@ -1400,13 +1388,22 @@ impl Ui {
         state.scale = view.scale;
         state.fold_mode = view.fold;
 
-        let layer_bar = if !view.layers.is_empty() || view.fold != KeyFoldMode::None {
+        let show_bar = !view.layers.is_empty()
+            || view.fold != KeyFoldMode::None
+            || NotesTool::ALL
+                .into_iter()
+                .any(|t| view.base.tools.shown.contains(t) || t == view.base.tools.tool);
+        let (layer_bar, tools_strip, hovered_tool) = if show_bar {
             let (bar, rest) = split_top(work, LAYER_BAR_HEIGHT.min(work.height));
             work = rest;
-            self.draw_layer_bar(bar, view, &mut out_actions);
-            bar
+            let (strip, hovered) = self.draw_layer_bar(bar, view, &mut out_actions);
+            (bar, strip, hovered)
         } else {
-            Rect::new(work.x, work.y, work.width, 0.0)
+            (
+                Rect::new(work.x, work.y, work.width, 0.0),
+                Rect::new(0.0, 0.0, 0.0, 0.0),
+                None,
+            )
         };
 
         let (expr_tabs, body_rect) = if work.height >= 120.0 {
@@ -1500,11 +1497,12 @@ impl Ui {
             actions: out_actions,
             layout,
             notes: listed,
-            tools_strip: Rect::new(0.0, 0.0, 0.0, 0.0),
+            tools_strip,
             layer_bar,
             expr_tabs,
             culled_active_count,
             culled_ghost_count,
+            hovered_tool,
         }
     }
 
@@ -1517,7 +1515,6 @@ impl Ui {
         self.notes_grid_or_lane_has_capture()
             || self.scrollbar_has_capture(VBAR)
             || self.scrollbar_has_capture(HBAR)
-            || (self.notes_dock_drawn() && self.dock_header_has_capture())
     }
 
     fn draw_layer_bar(
@@ -1525,7 +1522,7 @@ impl Ui {
         bar: Rect,
         view: &PianoRollView,
         actions: &mut Vec<PianoRollAction>,
-    ) {
+    ) -> (Rect, Option<NotesTool>) {
         let p = self.theme().palette;
         fill(self, bar, p.surface_panel);
         fill(
@@ -1534,7 +1531,68 @@ impl Ui {
             p.border_subtle,
         );
         self.push_clip(bar);
-        let mut cursor_x = bar.x + SPACE_2;
+        let mut cursor_x = bar.x + SPACE_1;
+
+        let shown_tools: Vec<NotesTool> = NotesTool::ALL
+            .into_iter()
+            .filter(|&tool| view.base.tools.shown.contains(tool) || tool == view.base.tools.tool)
+            .collect();
+        let mut hovered_tool = None;
+        let tools_strip = if shown_tools.is_empty() || bar.height < 16.0 {
+            Rect::new(0.0, 0.0, 0.0, 0.0)
+        } else {
+            let widths: Vec<f32> = shown_tools
+                .iter()
+                .map(|tool| {
+                    (self.text().layout(tool.name(), TEXT_10, None).width() + 18.0).max(50.0)
+                })
+                .collect();
+            let gap = 4.0_f32;
+            let pad = 4.0_f32;
+            let total_w = 2.0 * pad
+                + widths.iter().sum::<f32>()
+                + gap * widths.len().saturating_sub(1) as f32;
+            let strip = Rect::new(
+                cursor_x,
+                bar.y,
+                total_w.min((bar.right() - cursor_x).max(0.0)),
+                bar.height,
+            );
+            let menu_strip_hit = self.interact_button(TOOLS_STRIP_MENU, strip, Button::Secondary);
+            let mut right_clicked = menu_strip_hit.pressed;
+            let mut bx = strip.x + pad;
+            for (tool, btn_w) in shown_tools.into_iter().zip(widths) {
+                if bx + btn_w > strip.right() {
+                    break;
+                }
+                let btn_rect = Rect::new(bx, bar.y + 2.0, btn_w, (bar.height - 4.0).max(0.0));
+                let btn_id = ROOT.child(TOOL_BUTTON_BASE + tool as u64);
+                let kind = if view.base.tools.tool == tool {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Plain
+                };
+                let resp = self.action_button(btn_id, btn_rect, tool.name(), kind, true);
+                let sec_hit = self.interact_button(btn_id, btn_rect, Button::Secondary);
+                if resp.hovered || sec_hit.hovered {
+                    hovered_tool = Some(tool);
+                }
+                if resp.clicked {
+                    actions.push(PianoRollAction::Note(NoteAction::SetTool { tool }));
+                }
+                if sec_hit.pressed {
+                    right_clicked = true;
+                }
+                bx += btn_w + gap;
+            }
+            if right_clicked {
+                actions.push(PianoRollAction::Note(NoteAction::CustomizeTools {
+                    anchor: strip,
+                }));
+            }
+            cursor_x = strip.right() + SPACE_2;
+            strip
+        };
 
         let fold_w = 64.0_f32.min((bar.right() - cursor_x).max(0.0));
         if fold_w >= 36.0 {
@@ -1689,10 +1747,11 @@ impl Ui {
             cursor_x += pill_w + SPACE_1;
         }
 
+        let mut right_limit = bar.right() - SPACE_1;
         let follow_w = 56.0_f32;
         if bar.width >= follow_w + SPACE_2 {
             let follow_rect = Rect::new(
-                bar.right() - follow_w - SPACE_1,
+                right_limit - follow_w,
                 bar.y + 3.0,
                 follow_w,
                 (bar.height - 6.0).max(0.0),
@@ -1722,9 +1781,78 @@ impl Ui {
             if hit.clicked {
                 actions.push(PianoRollAction::ToggleFollowSelection);
             }
+            right_limit = follow_rect.x - SPACE_1;
+        }
+
+        let ops: [(&str, f32, PianoRollAction); 6] = [
+            (
+                "Arp",
+                32.0,
+                PianoRollAction::Arpeggiate {
+                    step_ticks: 240,
+                    pattern_index: 0,
+                    octaves: 1,
+                },
+            ),
+            (
+                "Ramp",
+                38.0,
+                PianoRollAction::VelocityRamp {
+                    start_vel: 48,
+                    end_vel: 112,
+                    curve_tension: 0.0,
+                },
+            ),
+            ("Legato", 44.0, PianoRollAction::Legato { gap_ticks: 0 }),
+            (
+                "Scale",
+                40.0,
+                PianoRollAction::ScaleLockTranspose {
+                    root_pitch_class: view.scale.map_or(0, |s| s.root),
+                    scale_index: 0,
+                    semitone_shift: 0,
+                },
+            ),
+            (
+                "Human",
+                46.0,
+                PianoRollAction::Humanize {
+                    timing_jitter_ticks: 20,
+                    velocity_jitter: 8,
+                },
+            ),
+            (
+                "Quant",
+                44.0,
+                PianoRollAction::Quantize {
+                    grid_ticks: 240,
+                    swing_ratio: 0.5,
+                    strength: 1.0,
+                },
+            ),
+        ];
+        for (idx, (label, w, op_action)) in ops.into_iter().enumerate() {
+            if right_limit - w < cursor_x + SPACE_1 {
+                break;
+            }
+            let r = Rect::new(right_limit - w, bar.y + 3.0, w, (bar.height - 6.0).max(0.0));
+            if self
+                .action_button(
+                    ROOT.child(MIDI_OP_BASE + idx as u64),
+                    r,
+                    label,
+                    ButtonKind::Plain,
+                    true,
+                )
+                .clicked
+            {
+                actions.push(op_action);
+            }
+            right_limit = r.x - 2.0;
         }
 
         self.pop_clip();
+        (tools_strip, hovered_tool)
     }
 
     fn draw_expr_tabs(&mut self, bar: Rect, state: &mut NotesState, extras: &DrawExtras) {
@@ -2353,57 +2481,6 @@ impl Ui {
         self.pop_clip();
     }
 
-    pub(super) fn notes_tool_hint(&mut self, layout: NotesLayout, tool: NotesTool) {
-        let p = self.theme().palette;
-        let grid = layout.grid;
-        let text = match tool {
-            NotesTool::Draw => {
-                "Draw: click to add a note, drag to move it, right-click a note to erase it."
-            }
-            NotesTool::Select => "Select: drag to select notes. Double-click to add one.",
-            NotesTool::Erase => "Erase: click or drag over notes to erase them.",
-        };
-        let width = grid.width - 2.0 * (SPACE_3 + SPACE_2);
-        if width <= 0.0 {
-            return;
-        }
-        let help = self.text().layout(text, TEXT_11, Some(width));
-        let snap_help = (tool != NotesTool::Erase).then(|| {
-            self.text()
-                .layout("Hold Shift to invert snapping.", TEXT_11, Some(width))
-        });
-        let width = help
-            .width()
-            .max(snap_help.as_ref().map_or(0.0, |line| line.width()));
-        let height =
-            help.height() + snap_help.as_ref().map_or(0.0, |line| line.height()) + 2.0 * SPACE_1;
-        let area = if height + SPACE_3 <= grid.height {
-            grid
-        } else {
-            Rect::new(grid.x, grid.y, grid.width, layout.lane.bottom() - grid.y)
-        };
-        if height > area.height {
-            return;
-        }
-        let plate = Rect::new(
-            area.x + SPACE_3,
-            (area.bottom() - height - SPACE_3).max(area.y),
-            width + 2.0 * SPACE_2,
-            height,
-        );
-        self.push_clip(area);
-        fill(self, plate, p.surface_panel.with_alpha(0.94));
-        outline(self, plate, 1.0, p.border_strong);
-        let origin = Point::new(plate.x + SPACE_2, plate.y + SPACE_1);
-        let (scene, system) = self.parts();
-        system.draw(scene, &help, origin, p.text_primary);
-        if let Some(line) = &snap_help {
-            let origin = Point::new(origin.x, origin.y + help.height());
-            system.draw(scene, line, origin, p.text_secondary);
-        }
-        self.pop_clip();
-    }
-
     fn draw_ghost_layer_note(&mut self, ghost: &GhostNoteLook, rect: Rect) {
         let p = self.theme().palette;
         let body = ghost.color.mix(p.surface_raised, 0.25);
@@ -2551,18 +2628,6 @@ impl Ui {
                 left_ticks: f64::from(offset) / scale,
             });
         }
-    }
-
-    fn notes_input(
-        &mut self,
-        f: &Frame,
-        state: &mut NotesState,
-        shown: &[Shown],
-        actions: &mut Vec<NoteAction>,
-    ) {
-        let mut unused_roll = Vec::new();
-        let extras = DrawExtras::default();
-        self.notes_input_with_expr(f, state, shown, &extras, actions, &mut unused_roll);
     }
 
     fn notes_input_with_expr(
@@ -3462,66 +3527,6 @@ mod tests {
             cmd,
             Command::Rect { color, .. } if *color == badge_bg
         )));
-    }
-
-    #[test]
-    fn alt_wheel_zooms_key_row_height_in_notes_editor() {
-        let mut ui = Ui::new(TextSystem::bundled());
-        let mut state = NotesState::default();
-        let meters = [MeterEntry {
-            start: 0,
-            beats_per_bar: 4,
-            beat_ticks: 960,
-        }];
-        let view = NotesView {
-            notes: &[],
-            clip: (0, 3_840),
-            viewport: Viewport {
-                left: 0.0,
-                scale: 0.1,
-            },
-            content_ticks: 10_000.0,
-            meters: &meters,
-            grid_step: 240,
-            playhead: None,
-            color: TRACK_INSTRUMENTS,
-            hint: None,
-            tools: NotesTools {
-                tool: NotesTool::Select,
-                snap_enabled: true,
-                default_length: None,
-                shown: NotesToolSet::ALL,
-            },
-            tool_keys: &[],
-        };
-        let area = Rect::new(0.0, 0.0, 900.0, 360.0);
-        ui.begin_frame(900, 360, 0.0, &[]);
-        let out = ui.notes_editor(area, &view, &mut state);
-        ui.end_frame();
-
-        let center = out.layout.grid.center();
-        let before = state.key_row_height();
-        let alt = Modifiers {
-            alt: true,
-            ..Modifiers::default()
-        };
-        ui.begin_frame(
-            900,
-            360,
-            0.016,
-            &[
-                Event::PointerMoved(center),
-                Event::Wheel {
-                    at: center,
-                    dx: 0.0,
-                    dy: 2.0,
-                    modifiers: alt,
-                },
-            ],
-        );
-        ui.notes_editor(area, &view, &mut state);
-        ui.end_frame();
-        assert!(state.key_row_height() > before);
     }
 
     #[test]

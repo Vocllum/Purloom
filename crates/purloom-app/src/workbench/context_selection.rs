@@ -1,7 +1,7 @@
 use purloom_core::ClipId;
 use purloom_ui::views::{ArrangementAction, ContextTarget};
 
-use super::{Menu, Workbench};
+use super::Workbench;
 use crate::editor::AppAction;
 
 impl Workbench {
@@ -24,11 +24,7 @@ impl Workbench {
         }
     }
 
-    pub(super) fn run_context_command(&mut self, command: Menu, width: f64) {
-        let Menu::App(action) = command else {
-            self.run_menu(command, width);
-            return;
-        };
+    pub(super) fn run_context_command(&mut self, action: AppAction, width: f64) {
         let ctx = self.context(width);
         let applied = match self
             .detail

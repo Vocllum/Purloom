@@ -258,6 +258,7 @@ pub(super) struct Period {
 pub struct GraphPlan {
     pub(super) rate: u32,
     pub(super) nodes: Box<[Node]>,
+    pub(super) node_order: Box<[u32]>,
     pub(super) slots: Box<[Slot]>,
     pub(super) bank: Arc<ParamBank>,
     pub(super) sink: Box<[Route]>,
@@ -266,13 +267,17 @@ pub struct GraphPlan {
     pub(super) links: Box<[Link]>,
     pub(super) watch: Box<[(u32, u16)]>,
     pub(super) regions: Box<[Region]>,
+    pub(super) region_order: Box<[u32]>,
     pub(super) alloc: Box<[AllocLink]>,
     pub(super) exec_units: Box<[ExecUnit]>,
     pub(super) has_sample_exec: bool,
     pub(super) temporal_blocks: Box<[TemporalBlockBuf]>,
+    pub(super) temporal_block_order: Box<[u32]>,
     pub(super) temporal_samples: Box<[TemporalSampleBuf]>,
+    pub(super) temporal_sample_order: Box<[u32]>,
     pub(super) pdc_delays: Box<[PdcDelay]>,
     pub(super) pdc_keys: Box<[(u64, u64, u32)]>,
+    pub(super) pdc_order: Box<[u32]>,
     pub(super) root_in_delay: Option<PdcDelay>,
     pub(super) pdc_latency_frames: u32,
     pub(super) summary: GraphCompileSummary,
@@ -331,6 +336,7 @@ impl GraphPlan {
             rate,
             bank: Arc::new(ParamBank::new(slots.len())),
             nodes: nodes.into_boxed_slice(),
+            node_order: Box::default(),
             slots: slots.into_boxed_slice(),
             sink: sink.into_boxed_slice(),
             sink_in: InPort::new(root_port(ROOT_AUDIO_OUT).as_ref(), false, EVENT_CAP_GLOBAL),
@@ -338,13 +344,17 @@ impl GraphPlan {
             links: Box::default(),
             watch: Box::default(),
             regions: Box::default(),
+            region_order: Box::default(),
             alloc: Box::default(),
             exec_units: Box::default(),
             has_sample_exec: false,
             temporal_blocks: Box::default(),
+            temporal_block_order: Box::default(),
             temporal_samples: Box::default(),
+            temporal_sample_order: Box::default(),
             pdc_delays: Box::default(),
             pdc_keys: Box::default(),
+            pdc_order: Box::default(),
             root_in_delay: None,
             pdc_latency_frames: 0,
             summary: GraphCompileSummary::default(),
@@ -1497,6 +1507,33 @@ impl PreparedGraph<'_> {
         plan.temporal_samples = route_alloc.temporal_samples.into_boxed_slice();
         plan.pdc_delays = route_alloc.pdc_delays.into_boxed_slice();
         plan.pdc_keys = route_alloc.pdc_keys.into_boxed_slice();
+        let mut node_order: Vec<u32> = (0..plan.nodes.len() as u32).collect();
+        node_order.sort_unstable_by_key(|&i| {
+            let node = &plan.nodes[i as usize];
+            (node.id, node.voice.map(|at| at.voice))
+        });
+        let mut region_order: Vec<u32> = (0..plan.regions.len() as u32).collect();
+        region_order.sort_unstable_by_key(|&i| plan.regions[i as usize].id);
+        let mut temporal_block_order: Vec<u32> = (0..plan.temporal_blocks.len() as u32).collect();
+        temporal_block_order.sort_unstable_by_key(|&i| {
+            let tb = &plan.temporal_blocks[i as usize];
+            (tb.src_id, tb.dst_id, tb.src_port, i)
+        });
+        let mut temporal_sample_order: Vec<u32> = (0..plan.temporal_samples.len() as u32).collect();
+        temporal_sample_order.sort_unstable_by_key(|&i| {
+            let ts = &plan.temporal_samples[i as usize];
+            (ts.src_id, ts.dst_id, ts.src_port, i)
+        });
+        let mut pdc_order: Vec<u32> = (0..plan.pdc_keys.len() as u32).collect();
+        pdc_order.sort_unstable_by_key(|&i| {
+            let key = plan.pdc_keys[i as usize];
+            (key.0, key.1, i)
+        });
+        plan.node_order = node_order.into_boxed_slice();
+        plan.region_order = region_order.into_boxed_slice();
+        plan.temporal_block_order = temporal_block_order.into_boxed_slice();
+        plan.temporal_sample_order = temporal_sample_order.into_boxed_slice();
+        plan.pdc_order = pdc_order.into_boxed_slice();
         plan.root_in_delay = (root_in_align > 0).then(|| PdcDelay::new(root_in_align));
         plan.pdc_latency_frames = pdc_total;
         plan.summary = summary;

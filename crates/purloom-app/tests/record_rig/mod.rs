@@ -293,31 +293,28 @@ impl Rig {
     }
 
     fn inspector_top(&mut self) -> f32 {
-        self.window.layout().inspector.y + 36.0 + 12.0
+        self.window.layout().inspector.y + 28.0 + 8.0
     }
 
     fn inspector_field_x(&mut self) -> f32 {
         let layout = self.window.layout();
-        layout.inspector.x + 12.0 + 68.0 + 40.0
+        layout.inspector.x + 8.0 + 40.0
     }
 
     pub fn inspector_device_field(&mut self) -> Point {
         let (x, top) = (self.inspector_field_x(), self.inspector_top());
-        Point::new(x, top + 56.0 + 16.0 + 24.0 + 8.0 + 14.0)
+        Point::new(x, top + 199.0)
     }
 
     pub fn inspector_channels_field(&mut self) -> Point {
         let (x, top) = (self.inspector_field_x(), self.inspector_top());
-        Point::new(x, top + 56.0 + 16.0 + 24.0 + 8.0 + 28.0 + 8.0 + 14.0)
+        Point::new(x, top + 229.0)
     }
 
     pub fn inspector_refresh_button(&mut self) -> Point {
         let layout = self.window.layout();
         let top = self.inspector_top();
-        Point::new(
-            layout.inspector.right() - 12.0 - 34.0,
-            top + 56.0 + 16.0 + 12.0,
-        )
+        Point::new(layout.inspector.right() - 8.0 - 29.0, top + 199.0)
     }
 
     pub fn popup_row(&mut self, field: Point, index: usize) -> Point {

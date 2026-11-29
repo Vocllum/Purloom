@@ -229,25 +229,16 @@ fn view_menu_title(window: &mut Window) -> Point {
     Point::new(left + cell / 2.0, strip.y + strip.height / 2.0)
 }
 
-fn view_menu_rows() -> impl Iterator<Item = (&'static str, bool)> {
-    let source = include_str!("../src/workbench/menus.rs");
-    let (_, block) = source
-        .split_once("const VIEW:")
-        .expect("const VIEW in menus.rs");
-    let (block, _) = block.split_once("];").expect("the end of const VIEW");
-    block.split("row(").skip(1).map(|text| {
-        let (_, text) = text.split_once('"').expect("a View menu row label");
-        let (label, tail) = text
-            .split_once('"')
-            .expect("the end of a View menu row label");
-        let tail = tail.trim_end_matches(|c: char| c == ',' || c == ')' || c.is_whitespace());
-        let rule = match tail.rsplit(|c: char| !c.is_alphabetic()).next() {
-            Some("true") => true,
-            Some("false") => false,
-            other => panic!("View menu row {label:?} has an invalid separator flag: {other:?}"),
-        };
-        (label, rule)
-    })
+fn view_menu_rows() -> Vec<(String, bool)> {
+    let registry = purloom_app::ActionRegistry::builtins();
+    registry
+        .menu_items("View")
+        .into_iter()
+        .filter_map(|desc| {
+            let placement = desc.menu_path.as_ref()?;
+            Some((desc.label.to_string(), placement.separator_after))
+        })
+        .collect()
 }
 
 fn panels(scene: &DrawScene) -> impl Iterator<Item = Rect> + '_ {
@@ -262,11 +253,11 @@ fn panels(scene: &DrawScene) -> impl Iterator<Item = Rect> + '_ {
 }
 
 fn restart_row(before: &DrawScene, opened: &DrawScene) -> Point {
-    let rows: Vec<_> = view_menu_rows().collect();
+    let rows = view_menu_rows();
     let restart = rows
         .iter()
-        .position(|(label, _)| *label == "Restart Audio Output")
-        .expect("const VIEW in menus.rs must contain a Restart Audio Output row");
+        .position(|(label, _)| label == "Restart Audio Output")
+        .expect("View menu in ActionRegistry must contain a Restart Audio Output row");
     let height_before = |count: usize| {
         let separators = rows[..count].iter().filter(|(_, rule)| *rule).count();
         count as f32 * MENU_ROW_HEIGHT + separators as f32 * MENU_SEPARATOR_HEIGHT

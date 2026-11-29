@@ -120,7 +120,7 @@ fn launching_a_slot_and_returning_to_the_arranger_use_the_real_launcher() {
     l.window.click_page(2);
     l.copy_into(l.audio_track, 0);
     let column = l.column(l.audio_track);
-    let cell = l.window.launcher_cell(column, 0);
+    let cell = l.window.launcher_play(column, 0);
     l.window.click(cell);
     l.window.tick();
     let state = l.window.wb().studio().launcher_state(l.audio_track);
@@ -222,9 +222,9 @@ fn sparse_high_scene_ids_open_render_and_act_on_their_own_scene() {
     let _ = l.window.picture(window_rig::SIZE, 1.0);
 
     l.window.launcher_scroll_lines(40.0);
-    assert!(l.window.wb().launcher_scroll().1 > 0.0, "the page scrolled");
+    assert!(l.window.wb().launcher_scroll().0 > 0.0, "the page scrolled");
     let column = l.column(track);
-    let cell = l.window.launcher_cell(column, 4_000_000_000);
+    let cell = l.window.launcher_play(column, 4_000_000_000);
     l.window.click(cell);
     l.window.tick();
     let state = l.window.wb().studio().launcher_state(track);
@@ -267,9 +267,9 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
     assert_eq!(rows, (0..=20).collect::<Vec<u32>>());
     assert_eq!(l.window.wb().launcher_scroll(), (0.0, 0.0));
     l.window.launcher_scroll_lines(40.0);
-    assert!(l.window.wb().launcher_scroll().1 > 0.0);
+    assert!(l.window.wb().launcher_scroll().0 > 0.0);
     let column = l.column(track);
-    let cell = l.window.launcher_cell(column, 17);
+    let cell = l.window.launcher_play(column, 17);
     l.window.click(cell);
     l.window.tick();
     let state = l.window.wb().studio().launcher_state(track);
@@ -280,7 +280,7 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
     );
 
     l.window.launcher_scroll_lines(-80.0);
-    assert_eq!(l.window.wb().launcher_scroll().1, 0.0);
+    assert_eq!(l.window.wb().launcher_scroll().0, 0.0);
     let notes_column = l.column(l.notes_track);
     let empty = l.window.launcher_cell(notes_column, 2);
     let before = l.window.wb().studio().launcher_state(l.notes_track);
@@ -290,13 +290,21 @@ fn continuous_scenes_scroll_and_a_click_after_scrolling_launches_the_scene_under
 
 fn cell_in_view(l: &mut Launch, track: TrackId) -> purloom_gfx::Point {
     let column = l.column(track);
-    let body = purloom_ui::views::launcher_body(l.window.layout().page);
-    let scroll = l.window.wb().launcher_scroll();
-    let (stop, arranger) = purloom_ui::views::launcher_head_buttons(body, column, scroll);
-    let below_heads = stop.bottom().max(arranger.bottom()) + 8.0;
+    let page = l.window.layout().page;
+    let body = purloom_gfx::Rect::new(
+        page.x,
+        page.y + 28.0,
+        page.width,
+        (page.height - 28.0).max(0.0),
+    );
+    let below_heads = body.y + 38.0 + 8.0;
+    let left_edge = body.x + 180.0;
+    let right_edge = body.right() - purloom_ui::views::DOCKED_STOP_WIDTH;
     (0..=20_u32)
         .map(|scene| l.window.launcher_cell(column, scene))
-        .find(|at| body.contains(*at) && at.y > below_heads)
+        .find(|at| {
+            body.contains(*at) && at.x > left_edge && at.x < right_edge && at.y > below_heads
+        })
         .expect("a cell inside the page and below the track heads")
 }
 
@@ -309,20 +317,32 @@ fn the_wheel_scrolls_the_launcher_over_its_cells_and_not_behind_a_menu_or_a_choo
         copy_in(&mut l.window, clip, LauncherSlot { track, scene });
     }
     l.window.click_page(2);
-    let offset = |l: &mut Launch| l.window.wb().launcher_scroll().1;
+    let offset = |l: &mut Launch| l.window.wb().launcher_scroll().0;
+    let wheel_scenes = |l: &mut Launch, at: purloom_gfx::Point, lines: f32| {
+        l.window.frame(&[
+            purloom_ui::Event::PointerMoved(at),
+            purloom_ui::Event::Wheel {
+                at,
+                dx: -lines,
+                dy: 0.0,
+                modifiers: Modifiers::default(),
+            },
+        ]);
+        l.window.frame(&[]);
+    };
 
     let over = cell_in_view(&mut l, track);
-    l.window.wheel_at(over, 3.0);
+    wheel_scenes(&mut l, over, 3.0);
     let scrolled = offset(&mut l);
     assert!(scrolled > 0.0, "a wheel over a cell scrolls the page");
 
     let over = cell_in_view(&mut l, track);
     l.window.right_click(over);
-    l.window.wheel_at(over, 6.0);
+    wheel_scenes(&mut l, over, 6.0);
     assert_eq!(offset(&mut l), scrolled, "an open slot menu owns the wheel");
     l.window.plain(Key::Escape);
     let over = cell_in_view(&mut l, track);
-    l.window.wheel_at(over, 3.0);
+    wheel_scenes(&mut l, over, 3.0);
     let after_menu = offset(&mut l);
     assert!(
         after_menu > scrolled,
@@ -332,12 +352,12 @@ fn the_wheel_scrolls_the_launcher_over_its_cells_and_not_behind_a_menu_or_a_choo
     l.window.key(Key::O, primary());
     assert_eq!(l.window.wb().dialog(), Dialog::Chooser);
     let over = cell_in_view(&mut l, track);
-    l.window.wheel_at(over, 6.0);
+    wheel_scenes(&mut l, over, 6.0);
     assert_eq!(offset(&mut l), after_menu, "an open chooser owns the wheel");
     l.window.plain(Key::Escape);
     assert_eq!(l.window.wb().dialog(), Dialog::None);
     let over = cell_in_view(&mut l, track);
-    l.window.wheel_at(over, 3.0);
+    wheel_scenes(&mut l, over, 3.0);
     assert!(
         offset(&mut l) > after_menu,
         "the page scrolls once the chooser is gone"

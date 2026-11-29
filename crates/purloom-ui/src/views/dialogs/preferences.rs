@@ -58,21 +58,30 @@ const THM_SCROLL: u64 = 430;
 const THM_MANIFEST_BASE: u64 = 450;
 
 const EXT_SECTION: u64 = 500;
+const PLG_SCROLL: u64 = 600;
+const PLG_DEFAULT_PATHS: u64 = 601;
+const PLG_SCAN_NOW: u64 = 602;
+const PLG_PATH_INPUT: u64 = 603;
+const PLG_PATH_ADD: u64 = 604;
+const PLG_PATH_RM_BASE: u64 = 6100;
+const PLG_UNQUAR_BASE: u64 = 6500;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PreferencesTab {
     #[default]
     General,
     AudioMidi,
+    Plugins,
     Shortcuts,
     Theme,
     Extensions,
 }
 
 impl PreferencesTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::AudioMidi,
+        Self::Plugins,
         Self::Shortcuts,
         Self::Theme,
         Self::Extensions,
@@ -82,6 +91,7 @@ impl PreferencesTab {
         match self {
             Self::General => "General",
             Self::AudioMidi => "Audio & MIDI",
+            Self::Plugins => "Plugins",
             Self::Shortcuts => "Shortcuts",
             Self::Theme => "Theme & LCH",
             Self::Extensions => "Extensions",
@@ -92,9 +102,10 @@ impl PreferencesTab {
         match self {
             Self::General => 0,
             Self::AudioMidi => 1,
-            Self::Shortcuts => 2,
-            Self::Theme => 3,
-            Self::Extensions => 4,
+            Self::Plugins => 2,
+            Self::Shortcuts => 3,
+            Self::Theme => 4,
+            Self::Extensions => 5,
         }
     }
 }
@@ -166,10 +177,38 @@ pub struct ThemeSettingsView<'a> {
     pub discover_available: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPluginView<'a> {
+    pub name: &'a str,
+    pub vendor: &'a str,
+    pub version: &'a str,
+    pub path: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuarantinedPluginView<'a> {
+    pub path: &'a str,
+    pub reason: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluginsSettingsView<'a> {
+    pub clap_search_paths: &'a [String],
+    pub include_default_clap_paths: bool,
+    pub verified_plugins: &'a [VerifiedPluginView<'a>],
+    pub quarantined_plugins: &'a [QuarantinedPluginView<'a>],
+    pub cache_hits_verified: usize,
+    pub cache_hits_quarantined: usize,
+    pub clap_status_label: &'a str,
+    pub vst3_status_label: &'a str,
+    pub scan_notice: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreferencesView<'a> {
     pub general: GeneralSettingsView<'a>,
     pub audio_midi: AudioMidiSettingsView<'a>,
+    pub plugins: PluginsSettingsView<'a>,
     pub shortcuts: ShortcutsSettingsView<'a>,
     pub theme: ThemeSettingsView<'a>,
     pub extensions: ExtensionsSettingsView<'a>,
@@ -181,6 +220,8 @@ pub struct PreferencesState {
     pub theme_sub_tab: ThemeSubTab,
     pub general_scroll: Scroll,
     pub audio_scroll: Scroll,
+    pub plugins_scroll: Scroll,
+    pub plugin_path_input: TextField,
     pub theme_scroll: Scroll,
     pub shortcut_search: TextField,
     pub shortcut_scroll: Scroll,
@@ -201,6 +242,11 @@ pub enum PreferencesAction {
     SetPreviewMuted(bool),
     SetDagWorkers(usize),
     ToggleMidiInput { index: usize, enabled: bool },
+    ToggleDefaultClapPaths(bool),
+    AddClapSearchPath(String),
+    RemoveClapSearchPath(usize),
+    ScanClapPlugins,
+    UnquarantinePlugin(usize),
     SelectShortcutScope(usize),
     RebindShortcut(ActionRef),
     ResetShortcut(ActionRef),
@@ -307,6 +353,7 @@ impl Ui {
             let labels = [
                 PreferencesTab::General.label(),
                 PreferencesTab::AudioMidi.label(),
+                PreferencesTab::Plugins.label(),
                 PreferencesTab::Shortcuts.label(),
                 PreferencesTab::Theme.label(),
                 PreferencesTab::Extensions.label(),
@@ -328,6 +375,7 @@ impl Ui {
             PreferencesTab::AudioMidi => {
                 self.prefs_audio_tab(id, tab_body, &view.audio_midi, &mut state.audio_scroll)
             }
+            PreferencesTab::Plugins => self.prefs_plugins_tab(id, tab_body, &view.plugins, state),
             PreferencesTab::Shortcuts => {
                 self.prefs_shortcuts_tab(id, tab_body, &view.shortcuts, state)
             }
@@ -1363,6 +1411,262 @@ impl Ui {
         );
 
         scroll_action
+    }
+
+    fn prefs_plugins_tab(
+        &mut self,
+        id: WidgetId,
+        area: Rect,
+        view: &PluginsSettingsView,
+        state: &mut PreferencesState,
+    ) -> Option<PreferencesAction> {
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return None;
+        }
+        let path_rows = view.clap_search_paths.len().max(1) as f32;
+        let verified_rows = view.verified_plugins.len().max(1) as f32;
+        let quar_rows = view.quarantined_plugins.len().max(1) as f32;
+        let content_height = (18.0 + SPACE_2) * 4.0
+            + (24.0 + SPACE_1) * 3.0
+            + (CONTROL_STANDARD + SPACE_2) * 3.0
+            + (CONTROL_COMPACT + SPACE_1) * (path_rows + verified_rows + quar_rows)
+            + SPACE_3 * 3.0;
+        self.prefs_scroll_viewport(
+            id.child(PLG_SCROLL),
+            area,
+            content_height,
+            &mut state.plugins_scroll,
+            |ui, view_area, start_y, _bottom| {
+                let p = ui.theme().palette;
+                let mut action = None;
+                let mut y = start_y;
+
+                ui.label(
+                    take_row(view_area, &mut y, 18.0, SPACE_2),
+                    "PLUGIN FORMAT SUPPORT",
+                    TEXT_10.medium(),
+                    p.text_muted,
+                    Align::Start,
+                );
+                let clap_row = take_row(view_area, &mut y, 24.0, SPACE_1);
+                let (clap_lbl, clap_val) = split_left(clap_row, 140.0);
+                ui.label(
+                    clap_lbl,
+                    "CLAP",
+                    TEXT_12.medium(),
+                    p.text_primary,
+                    Align::Start,
+                );
+                ui.label(
+                    clap_val,
+                    view.clap_status_label,
+                    TEXT_11,
+                    p.state_run,
+                    Align::Start,
+                );
+
+                let vst3_row = take_row(view_area, &mut y, 24.0, SPACE_2);
+                let (vst3_lbl, vst3_val) = split_left(vst3_row, 140.0);
+                ui.label(
+                    vst3_lbl,
+                    "VST3",
+                    TEXT_12.medium(),
+                    p.text_primary,
+                    Align::Start,
+                );
+                ui.label(
+                    vst3_val,
+                    view.vst3_status_label,
+                    TEXT_11,
+                    p.state_warn,
+                    Align::Start,
+                );
+
+                let scan_row = take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_2);
+                let (scan_btn, summary_r) = split_left(scan_row, 168.0);
+                if ui
+                    .action_button(
+                        id.child(PLG_SCAN_NOW),
+                        scan_btn,
+                        "Scan CLAP Folders",
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked
+                {
+                    action = Some(PreferencesAction::ScanClapPlugins);
+                }
+                let summary = view.scan_notice.map(str::to_owned).unwrap_or_else(|| {
+                    format!(
+                        "Verified: {} (cache {}) · Quarantined: {} (cache {})",
+                        view.verified_plugins.len(),
+                        view.cache_hits_verified,
+                        view.quarantined_plugins.len(),
+                        view.cache_hits_quarantined
+                    )
+                });
+                ui.label(
+                    inset(summary_r, SPACE_2, 0.0),
+                    &summary,
+                    TEXT_11,
+                    p.text_secondary,
+                    Align::Start,
+                );
+
+                if ui
+                    .checkbox(
+                        id.child(PLG_DEFAULT_PATHS),
+                        take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_2),
+                        "Include platform default CLAP search directories",
+                        view.include_default_clap_paths,
+                    )
+                    .clicked
+                {
+                    action = Some(PreferencesAction::ToggleDefaultClapPaths(
+                        !view.include_default_clap_paths,
+                    ));
+                }
+
+                ui.label(
+                    take_row(view_area, &mut y, 18.0, SPACE_2),
+                    "CUSTOM CLAP FOLDERS",
+                    TEXT_10.medium(),
+                    p.text_muted,
+                    Align::Start,
+                );
+                let add_row = take_row(view_area, &mut y, CONTROL_STANDARD, SPACE_2);
+                let (add_btn, input_r) = split_right(add_row, 112.0);
+                let input_r = Rect::new(
+                    input_r.x,
+                    input_r.y,
+                    (input_r.width - SPACE_1).max(0.0),
+                    input_r.height,
+                );
+                let reply = ui.text_field(
+                    id.child(PLG_PATH_INPUT),
+                    input_r,
+                    &mut state.plugin_path_input,
+                );
+                if state.plugin_path_input.edit.text().is_empty() && !reply.focused {
+                    ui.label(
+                        inset(input_r, SPACE_2, 0.0),
+                        "Add CLAP folder path...",
+                        TEXT_12,
+                        p.text_muted,
+                        Align::Start,
+                    );
+                }
+                let add_clicked = ui
+                    .action_button(
+                        id.child(PLG_PATH_ADD),
+                        add_btn,
+                        "Add Folder",
+                        ButtonKind::Plain,
+                        !state.plugin_path_input.edit.text().trim().is_empty(),
+                    )
+                    .clicked;
+                if (add_clicked || reply.submitted)
+                    && !state.plugin_path_input.edit.text().trim().is_empty()
+                {
+                    let added = state.plugin_path_input.edit.text().trim().to_owned();
+                    state.plugin_path_input.edit.set_text("");
+                    action = Some(PreferencesAction::AddClapSearchPath(added));
+                }
+                if view.clap_search_paths.is_empty() {
+                    ui.label(
+                        take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1),
+                        "No custom CLAP folders configured.",
+                        TEXT_11,
+                        p.text_muted,
+                        Align::Start,
+                    );
+                } else {
+                    for (idx, path) in view.clap_search_paths.iter().enumerate() {
+                        let r = take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1);
+                        let (rm_r, lbl_r) = split_right(r, 76.0);
+                        ui.label(lbl_r, path, TEXT_11.mono(), p.text_primary, Align::Start);
+                        if ui
+                            .action_button(
+                                id.child(PLG_PATH_RM_BASE + idx as u64),
+                                rm_r,
+                                "Remove",
+                                ButtonKind::Plain,
+                                true,
+                            )
+                            .clicked
+                        {
+                            action = Some(PreferencesAction::RemoveClapSearchPath(idx));
+                        }
+                    }
+                }
+
+                let _ = take_row(view_area, &mut y, 0.0, SPACE_2);
+                ui.label(
+                    take_row(view_area, &mut y, 18.0, SPACE_2),
+                    "VERIFIED CLAP PLUGINS",
+                    TEXT_10.medium(),
+                    p.text_muted,
+                    Align::Start,
+                );
+                if view.verified_plugins.is_empty() {
+                    ui.label(
+                        take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1),
+                        "No verified CLAP plugins discovered yet.",
+                        TEXT_11,
+                        p.text_muted,
+                        Align::Start,
+                    );
+                } else {
+                    for plugin in view.verified_plugins {
+                        let r = take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1);
+                        let line = format!(
+                            "{} ({}) · {} · {}",
+                            plugin.name, plugin.version, plugin.vendor, plugin.path
+                        );
+                        ui.label(r, &line, TEXT_11, p.text_primary, Align::Start);
+                    }
+                }
+
+                let _ = take_row(view_area, &mut y, 0.0, SPACE_2);
+                ui.label(
+                    take_row(view_area, &mut y, 18.0, SPACE_2),
+                    "QUARANTINED PLUGINS",
+                    TEXT_10.medium(),
+                    p.text_muted,
+                    Align::Start,
+                );
+                if view.quarantined_plugins.is_empty() {
+                    ui.label(
+                        take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1),
+                        "No quarantined plugins.",
+                        TEXT_11,
+                        p.text_muted,
+                        Align::Start,
+                    );
+                } else {
+                    for (idx, q) in view.quarantined_plugins.iter().enumerate() {
+                        let r = take_row(view_area, &mut y, CONTROL_COMPACT, SPACE_1);
+                        let (unq_r, lbl_r) = split_right(r, 98.0);
+                        let line = format!("{} — {}", q.path, q.reason);
+                        ui.label(lbl_r, &line, TEXT_11, p.accent_record, Align::Start);
+                        if ui
+                            .action_button(
+                                id.child(PLG_UNQUAR_BASE + idx as u64),
+                                unq_r,
+                                "Unquarantine",
+                                ButtonKind::Plain,
+                                true,
+                            )
+                            .clicked
+                        {
+                            action = Some(PreferencesAction::UnquarantinePlugin(idx));
+                        }
+                    }
+                }
+
+                action
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -29,7 +29,7 @@ use crate::shell_events::{
 };
 use crate::studio::{Polled, Services};
 use crate::window::WindowArgs;
-use crate::Keymap;
+use crate::ActionRegistry;
 
 const WINDOW_WIDTH: u32 = 1_280;
 const WINDOW_HEIGHT: u32 = 720;
@@ -1467,7 +1467,8 @@ fn wake_of(event_loop: &EventLoop<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
 
 pub(crate) fn run_window(
     args: &WindowArgs,
-    keymap: Keymap,
+    registry: ActionRegistry,
+    shortcuts_file: Option<PathBuf>,
     preferences_file: Option<PathBuf>,
     preferences: Preferences,
     notices: Vec<String>,
@@ -1479,9 +1480,9 @@ pub(crate) fn run_window(
     };
     let mut content = open_content_with(args, services).map_err(failure)?;
     if let Content::Workbench(workbench) = &mut content {
-        workbench.set_keymap(keymap);
+        workbench.set_shortcuts_file(shortcuts_file);
+        workbench.apply_registry(registry);
         workbench.set_preferences(preferences_file, preferences, notices);
-        workbench.set_surface_mode(crate::workbench::ShellSurfaceMode::CommercialV2);
     }
     let event_loop = looped?;
     let mut app = ShellApp::new(content, Ui::new(TextSystem::with_system_fonts()), args);

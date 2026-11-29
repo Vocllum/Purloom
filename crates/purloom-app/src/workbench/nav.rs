@@ -3,12 +3,14 @@ use std::path::PathBuf;
 
 use purloom_core::{ClipId, DeviceId, TrackId};
 use purloom_gfx::{Point, Rect};
-use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
+use purloom_ui::layout::{split_bottom, split_top};
+use purloom_ui::theme::{MENU_STRIP_HEIGHT, PAGES_HEIGHT, STATUS_HEIGHT, TRANSPORT_HEIGHT};
 use purloom_ui::views::{
-    should_open_peek, ArrangeTool, DesignerMode, DeviceMode, DeviceRackState, DockOp, GraphState2,
-    KeyFoldMode, LauncherDockMode, MixerConsoleState, NavAction, PageCrumb, PaneKind, PeekError,
-    PeekId, PeekTarget, PeekTriggerInput, RangeSelection, ScaleSpec, ShellLayout, ShellNavState,
-    ShellParts, StripDensity, SurfaceDesignerState, PEEK_DEFAULT_HEIGHT, PEEK_DEFAULT_WIDTH,
+    should_open_peek, ArrangeTool, DesignerMode, DeviceMode, DeviceRackState, DockNodeId, DockOp,
+    DockTree, GraphState, KeyFoldMode, LauncherDockMode, MixerConsoleState, NavAction, PageCrumb,
+    PaneKind, PeekError, PeekId, PeekTarget, PeekTriggerInput, RangeSelection, ScaleSpec,
+    ShellFrameLayout, ShellLayout, ShellNavState, ShellParts, SplitSize, StripDensity,
+    SurfaceDesignerState, ViewportBreakpoint, PEEK_DEFAULT_HEIGHT, PEEK_DEFAULT_WIDTH,
 };
 use purloom_ui::{Button, Event, Ui};
 
@@ -18,13 +20,6 @@ use super::{record, Dialog, Workbench, PROJECT_FILE};
 use crate::editor::{ActionHandlerKind, ActionScope, AppAction, ArrangementTool};
 use crate::lifecycle::Generation;
 use crate::studio::{GraphCompileSummary, GraphStageSession, ProposalId, Request};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShellSurfaceMode {
-    #[default]
-    Legacy,
-    CommercialV2,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -41,10 +36,10 @@ pub(super) enum Page {
     Launcher,
 }
 
-pub(super) struct CommercialV2State {
+pub(super) struct WorkspaceState {
     pub(super) mixer: MixerConsoleState,
     pub(super) device_rack: DeviceRackState,
-    pub(super) graph: GraphState2,
+    pub(super) graph: GraphState,
     pub(super) surface: SurfaceDesignerState,
     pub(super) surface_mode: DesignerMode,
     pub(super) range_selection: Option<RangeSelection>,
@@ -74,12 +69,12 @@ pub(super) struct CommercialV2State {
     pub(super) cue_mute: bool,
 }
 
-impl Default for CommercialV2State {
+impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
             mixer: MixerConsoleState::default(),
             device_rack: DeviceRackState::default(),
-            graph: GraphState2::default(),
+            graph: GraphState::default(),
             surface: SurfaceDesignerState::default(),
             surface_mode: DesignerMode::Edit,
             range_selection: None,
@@ -110,7 +105,7 @@ impl Default for CommercialV2State {
     }
 }
 
-impl CommercialV2State {
+impl WorkspaceState {
     pub(super) fn reset_for_project(&mut self) {
         let density = self.mixer.density();
         let sections = self.mixer.sections;
@@ -121,8 +116,7 @@ impl CommercialV2State {
 }
 
 pub(super) struct NavState {
-    pub(super) surface_mode: ShellSurfaceMode,
-    pub(super) commercial: CommercialV2State,
+    pub(super) workspace: WorkspaceState,
     pub(super) dock: Option<ClipId>,
     pub(super) tab: Option<Tab>,
     pub(super) page: Page,
@@ -140,8 +134,7 @@ pub(super) struct NavState {
 impl Default for NavState {
     fn default() -> Self {
         Self {
-            surface_mode: ShellSurfaceMode::Legacy,
-            commercial: CommercialV2State::default(),
+            workspace: WorkspaceState::default(),
             dock: None,
             tab: None,
             page: Page::default(),
@@ -151,7 +144,17 @@ impl Default for NavState {
             follow: true,
             inspector_open: true,
             inspector_reach: record::Reach::default(),
-            shell_nav: ShellNavState::default(),
+            shell_nav: ShellNavState {
+                dock: DockTree::from_parts(ShellParts {
+                    transport: true,
+                    pages: true,
+                    inspector: true,
+                    browser: true,
+                    dock: Some(224.0),
+                    full: false,
+                }),
+                ..ShellNavState::default()
+            },
             arrangement_tool: ArrangementTool::default(),
             alt_press_origin: None,
         }
@@ -159,46 +162,13 @@ impl Default for NavState {
 }
 
 impl Workbench {
-    pub fn surface_mode(&self) -> ShellSurfaceMode {
-        self.nav.surface_mode
-    }
-
-    pub fn set_surface_mode(&mut self, mode: ShellSurfaceMode) {
-        if self.nav.surface_mode != mode {
-            self.nav.surface_mode = mode;
-            self.sync_dock_from_flags();
-            self.frame_state.touched += 1;
-        }
-    }
-
-    pub fn is_commercial_v2(&self) -> bool {
-        self.nav.surface_mode == ShellSurfaceMode::CommercialV2
-    }
-
-    pub fn set_commercial_v2(&mut self, enabled: bool) {
-        self.set_surface_mode(if enabled {
-            ShellSurfaceMode::CommercialV2
-        } else {
-            ShellSurfaceMode::Legacy
-        });
-    }
-
-    pub fn toggle_commercial_shell(&mut self) -> ShellSurfaceMode {
-        let next = match self.nav.surface_mode {
-            ShellSurfaceMode::Legacy => ShellSurfaceMode::CommercialV2,
-            ShellSurfaceMode::CommercialV2 => ShellSurfaceMode::Legacy,
-        };
-        self.set_surface_mode(next);
-        next
-    }
-
     pub fn mixer_density(&self) -> StripDensity {
-        self.nav.commercial.mixer.density()
+        self.nav.workspace.mixer.density()
     }
 
     pub fn set_mixer_density(&mut self, density: StripDensity) {
-        if self.nav.commercial.mixer.density() != density {
-            self.nav.commercial.mixer.set_density(density);
+        if self.nav.workspace.mixer.density() != density {
+            self.nav.workspace.mixer.set_density(density);
             self.frame_state.touched += 1;
         }
     }
@@ -235,6 +205,18 @@ impl Workbench {
         self.frame_state.touched += 1;
     }
 
+    pub(super) fn set_default_detail_height(&mut self, height: f32) {
+        let split = DockNodeId(4);
+        if let Some(SplitSize::FixedSecond(current)) = self.nav.shell_nav.dock.split_size(split) {
+            if (current - 224.0).abs() < 0.5 || (current - 300.0).abs() < 0.5 {
+                let _ = self.nav.shell_nav.dock.apply(DockOp::Resize {
+                    split,
+                    size: SplitSize::FixedSecond(height),
+                });
+            }
+        }
+    }
+
     pub fn open_detail_devices(&mut self) {
         if self.current_track().is_none() {
             if let Some(first) = self.studio.project().tracks().first().map(|t| t.id) {
@@ -242,6 +224,7 @@ impl Workbench {
             }
         }
         self.nav.tab = Some(Tab::Devices);
+        self.set_default_detail_height(224.0);
         self.sync_dock_from_flags();
         self.frame_state.touched += 1;
     }
@@ -253,6 +236,7 @@ impl Workbench {
             }
         }
         self.nav.tab = Some(Tab::Automation);
+        self.set_default_detail_height(300.0);
         self.sync_dock_from_flags();
         self.frame_state.touched += 1;
     }
@@ -263,6 +247,7 @@ impl Workbench {
             self.nav.dock = Some(clip);
             self.nav.tab = Some(Tab::Clip);
             self.open_subject();
+            self.set_default_detail_height(300.0);
             self.sync_dock_from_flags();
             self.frame_state.touched += 1;
         }
@@ -307,7 +292,12 @@ impl Workbench {
     }
 
     pub(super) fn active_scopes(&self) -> Vec<ActionScope> {
-        ActionScope::scope_chain(self.focused_scope())
+        let focused = self.focused_scope();
+        if self.nav.focus_dock && self.dialog() == Dialog::None {
+            ActionScope::nested_scope_chain(focused, self.page_scope())
+        } else {
+            ActionScope::scope_chain(focused)
+        }
     }
 
     pub(super) fn sync_dock_from_flags(&mut self) {
@@ -348,6 +338,18 @@ impl Workbench {
             .is_some()
         {
             self.browser.open = probe.pane_kind_rect(PaneKind::Library).is_some();
+        }
+        if !self.nav.full
+            && self
+                .nav
+                .shell_nav
+                .dock
+                .find_pane_kind_leaf(PaneKind::Detail)
+                .is_some()
+            && probe.pane_kind_rect(PaneKind::Detail).is_none()
+        {
+            self.nav.tab = None;
+            self.nav.dock = None;
         }
     }
 
@@ -608,9 +610,9 @@ impl Workbench {
     }
 
     fn reset_notes_view(&mut self) {
-        let scroll = self.shell.notes.scroll.offset;
-        self.shell.notes = purloom_ui::views::NotesState::default();
-        self.shell.notes.scroll.offset = scroll;
+        let scroll = self.workspace_ui.notes.scroll.offset;
+        self.workspace_ui.notes = purloom_ui::views::NotesState::default();
+        self.workspace_ui.notes.scroll.offset = scroll;
     }
 
     pub(super) fn current_track(&self) -> Option<TrackId> {
@@ -638,26 +640,68 @@ impl Workbench {
         }
     }
 
-    fn dock_height(&self) -> f32 {
-        if self.dock_is_notes()
-            || self.audio_open()
-            || matches!(self.nav.tab, Some(Tab::Devices | Tab::Automation))
-        {
-            DOCK_TALL
-        } else {
-            DOCK_HEIGHT
+    pub(super) fn solve_shell_layout_with(
+        &self,
+        area: Rect,
+        open: bool,
+        inspector: bool,
+        browser: bool,
+    ) -> ShellLayout {
+        let area = Rect::new(
+            area.x.round(),
+            area.y.round(),
+            area.width.max(0.0).round(),
+            area.height.max(0.0).round(),
+        );
+        let (strip, rest) = split_top(area, MENU_STRIP_HEIGHT);
+        let (transport, rest) = split_top(rest, if open { TRANSPORT_HEIGHT } else { 0.0 });
+        let (breadcrumbs, rest) = split_top(rest, if open { PAGES_HEIGHT } else { 0.0 });
+        let (footer, dock_area) = split_bottom(rest, STATUS_HEIGHT);
+        let mut override_dock = None;
+        if inspector != self.nav.inspector_open || browser != self.browser.open {
+            let mut copy = self.nav.shell_nav.dock.clone();
+            for (kind, wanted) in [
+                (PaneKind::Inspector, open && inspector),
+                (PaneKind::Library, open && browser),
+            ] {
+                if let Some(leaf) = copy.find_pane_kind_leaf(kind) {
+                    let _ = copy.apply(DockOp::SetCollapsed {
+                        leaf,
+                        collapsed: !wanted,
+                    });
+                }
+            }
+            override_dock = Some(copy);
         }
+        let dock_tree = override_dock.as_ref().unwrap_or(&self.nav.shell_nav.dock);
+        let dock = dock_tree.solve(
+            dock_area,
+            |pane| match pane.kind {
+                PaneKind::Inspector => open && inspector,
+                PaneKind::Library => open && browser,
+                PaneKind::Detail => open && !self.nav.full && self.nav.tab.is_some(),
+                PaneKind::Assistant => !self.studio.pending_proposals().is_empty(),
+                PaneKind::Extension(id) => self.extension_host.pane_header(id).has_content,
+                PaneKind::Peek(id) => self.nav.shell_nav.peeks.target_of(id).is_some(),
+                PaneKind::LauncherDetached | PaneKind::MixerDock => false,
+            },
+            self.nav.shell_nav.edit_layout,
+        );
+        ShellFrameLayout {
+            area,
+            strip,
+            transport,
+            breadcrumbs,
+            dock_area,
+            footer,
+            dock,
+            breakpoint: ViewportBreakpoint::from_width(area.width),
+        }
+        .to_shell_layout()
     }
 
-    pub(super) fn shell_parts(&self, open: bool, dock: bool) -> ShellParts {
-        ShellParts {
-            transport: open,
-            pages: open,
-            inspector: open && self.nav.inspector_open,
-            browser: open && self.browser.open,
-            dock: dock.then(|| self.dock_height()),
-            full: dock && self.nav.full,
-        }
+    pub(super) fn solve_shell_layout(&self, area: Rect, open: bool) -> ShellLayout {
+        self.solve_shell_layout_with(area, open, self.nav.inspector_open, self.browser.open)
     }
 
     fn in_dock(&self, at: Point) -> bool {
@@ -739,6 +783,7 @@ impl Workbench {
             return;
         }
         let mac = cfg!(target_os = "macos");
+        let scopes = self.active_scopes();
         for (index, event) in events.iter().enumerate() {
             let blocked = !ui.keyboard_free_at(index);
             let Event::Key {
@@ -750,31 +795,6 @@ impl Workbench {
             else {
                 continue;
             };
-            // Honor explicit user overrides in legacy Keymap (`shortcuts.json`) first so
-            // displaced global overrides (e.g., binding `1` to `toggle_snap`) always win.
-            let legacy_override = self
-                .keymap
-                .action_for_event(event, blocked)
-                .filter(|action| {
-                    self.keymap
-                        .overrides()
-                        .iter()
-                        .any(|(candidate, _)| candidate == action)
-                });
-            if let Some(action) = legacy_override {
-                let usable = self.studio.is_open() || action.works_without_project();
-                if usable {
-                    self.run(action, width);
-                    if action == AppAction::OpenCommandBar
-                        && self.command_bar.is_open()
-                        && opening_key_can_type(event)
-                    {
-                        self.command_bar.pair_text();
-                    }
-                }
-                continue;
-            }
-            let scopes = self.active_scopes();
             if let Some(action_key) = action_key_from_ui_key(key) {
                 if let Some(id) = self
                     .registry
@@ -796,20 +816,7 @@ impl Workbench {
                             {
                                 self.command_bar.pair_text();
                             }
-                            continue;
                         }
-                    }
-                }
-            }
-            if let Some(action) = self.keymap.action_for_event(event, blocked) {
-                let usable = self.studio.is_open() || action.works_without_project();
-                if usable {
-                    self.run(action, width);
-                    if action == AppAction::OpenCommandBar
-                        && self.command_bar.is_open()
-                        && opening_key_can_type(event)
-                    {
-                        self.command_bar.pair_text();
                     }
                 }
             }
@@ -817,19 +824,23 @@ impl Workbench {
     }
 
     pub(super) fn release_devices(&mut self) {
-        if self.detail.devices.holding() || self.shell.devices.holding() {
+        if self.detail.devices.holding()
+            || self.nav.workspace.graph.holding()
+            || self.nav.workspace.surface.holding()
+        {
             self.input_gate.drop_capture = true;
         }
         self.detail.devices.abandon();
-        self.shell.devices.release();
+        self.nav.workspace.graph.release();
+        self.nav.workspace.surface.release();
     }
 
     pub(super) fn release_automation(&mut self) {
-        if self.detail.automation.holding() || self.shell.automation.holding() {
+        if self.detail.automation.holding() || self.workspace_ui.automation.holding() {
             self.input_gate.drop_capture = true;
         }
         self.detail.automation.release();
-        self.shell.automation.release();
+        self.workspace_ui.automation.release();
     }
 
     pub(super) fn guard_devices(&mut self, open: bool, layout: &ShellLayout) {

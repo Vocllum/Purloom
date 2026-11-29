@@ -22,6 +22,7 @@ const REVERSE_BTN: WidgetId = ROOT.child(7);
 const PITCH_DOWN: WidgetId = ROOT.child(8);
 const PITCH_UP: WidgetId = ROOT.child(9);
 const PITCH_RESET: WidgetId = ROOT.child(10);
+const SLICE_MIDI_BTN: WidgetId = ROOT.child(11);
 const ALGO_BASE: u64 = 100;
 
 pub const STEREO_SPLIT_MIN_HEIGHT: f32 = 96.0;
@@ -380,7 +381,7 @@ pub struct AudioClipView<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AudioClipAction {
-    Legacy(AudioAction),
+    Clip(AudioAction),
     SetFade {
         edge: ClipEdge,
         length_ticks: i64,
@@ -414,6 +415,7 @@ pub enum AudioClipAction {
         semitones: f32,
         phase: DragPhase,
     },
+    SliceTransientsToMidi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -587,6 +589,39 @@ pub fn pick_audio_zone(
     }
 }
 
+pub fn audio_clip_layout(rect: Rect) -> AudioLayout {
+    let rect = tidy(rect);
+    let (tools_row, rest) = split_top(rect, TOOLS_HEIGHT);
+    let (_warp_bar, below_warp) = if rest.height >= WARP_BAR_HEIGHT + RULER_ROW + BAR + 24.0 {
+        split_top(rest, WARP_BAR_HEIGHT)
+    } else {
+        (Rect::new(rest.x, rest.y, rest.width, 0.0), rest)
+    };
+    let (ruler_row, below_ruler) = split_top(below_warp, RULER_ROW);
+    let (hbar_row, wave) = split_bottom(below_ruler, BAR);
+    let mut left = tools_row;
+    let mut take = |width: f32| {
+        let (cell, rest) = split_right(left, width);
+        let (_, rest) = split_right(rest, BUTTON_GAP);
+        left = rest;
+        cell
+    };
+    let split = take(SPLIT_WIDTH);
+    let zoom_in = take(ZOOM_SIDE);
+    let zoom_out = take(ZOOM_SIDE);
+    let fit = take(FIT_WIDTH);
+    AudioLayout {
+        facts: left,
+        split,
+        fit,
+        zoom_out,
+        zoom_in,
+        ruler: Rect::new(ruler_row.x, ruler_row.y, wave.width, ruler_row.height),
+        wave,
+        hbar: Rect::new(hbar_row.x, hbar_row.y, wave.width, hbar_row.height),
+    }
+}
+
 pub fn audio_layout(rect: Rect) -> AudioLayout {
     let rect = tidy(rect);
     let (tools, rest) = split_top(rect, TOOLS_HEIGHT);
@@ -665,44 +700,9 @@ impl Frame<'_> {
             .viewport
             .px_to_tick(f64::from(x) - f64::from(self.layout.wave.x))
     }
-
-    fn pick(&self, at: Point) -> Option<ClipEdge> {
-        let start = self.x(self.view.clip.0);
-        let end = self.x(self.view.clip.1);
-        let near = |edge: f32| (at.x - edge).abs() <= HANDLE_REACH;
-        match (near(start), near(end)) {
-            (true, true) => Some(if (at.x - start).abs() < (at.x - end).abs() {
-                ClipEdge::Start
-            } else {
-                ClipEdge::End
-            }),
-            (true, false) => Some(ClipEdge::Start),
-            (false, true) => Some(ClipEdge::End),
-            (false, false) => None,
-        }
-    }
 }
 
 impl Ui {
-    pub fn audio_editor(
-        &mut self,
-        rect: Rect,
-        view: &AudioView,
-        state: &mut AudioState,
-    ) -> Vec<AudioAction> {
-        let layout = audio_layout(rect);
-        let frame = Frame { view, layout };
-        let marks = ruler(view.viewport, f64::from(layout.wave.width), view.meters);
-        let mut actions = Vec::new();
-        self.audio_tools(&frame, &mut actions);
-        self.audio_ruler(&frame, &marks);
-        self.audio_wave(&frame, &marks);
-        self.audio_marks(&frame);
-        self.audio_navigation(&frame, state, &mut actions);
-        self.audio_input(&frame, state, &mut actions);
-        actions
-    }
-
     /// Commercial Audio Clip & Warp Editor supporting Stereo (L/R) + RMS waveforms,
     /// non-destructive Fade-In/Fade-Out & Clip Gain handles, Warp Markers + Transients,
     /// stretch algorithm selection with graceful `WarpMap N/A` degradation, Pitch & Reverse badges.
@@ -768,7 +768,7 @@ impl Ui {
         self.audio_navigation(&frame, state, &mut legacy);
         self.audio_clip_input(&frame, view, state, &mut legacy, &mut actions);
 
-        actions.extend(legacy.into_iter().map(AudioClipAction::Legacy));
+        actions.extend(legacy.into_iter().map(AudioClipAction::Clip));
         actions
     }
 
@@ -1029,6 +1029,29 @@ impl Ui {
                 p.text_secondary,
                 Align::End,
             );
+            right -= gain_w + SPACE_1;
+        }
+
+        let slice_w = 78.0_f32;
+        if right - slice_w >= x {
+            let slice_rect = Rect::new(
+                right - slice_w,
+                bar.y + 3.0,
+                slice_w,
+                (bar.height - 6.0).max(0.0),
+            );
+            if self
+                .action_button(
+                    SLICE_MIDI_BTN,
+                    slice_rect,
+                    "Slice->MIDI",
+                    ButtonKind::Plain,
+                    true,
+                )
+                .clicked
+            {
+                actions.push(AudioClipAction::SliceTransientsToMidi);
+            }
         }
 
         self.pop_clip();
@@ -1630,42 +1653,6 @@ impl Ui {
         self.pop_clip();
     }
 
-    fn audio_wave(&mut self, f: &Frame, marks: &[RulerMark]) {
-        let p = self.theme().palette;
-        let view = f.view;
-        let well = f.layout.wave;
-        if well.width <= 0.0 || well.height <= 0.0 {
-            return;
-        }
-        self.push_clip(well);
-        fill(self, well, p.shell_inset);
-        let (x0, x1) = (f.x(view.clip.0).round(), f.x(view.clip.1).round());
-        let inside = Rect::new(
-            x0.max(well.x),
-            well.y,
-            (x1.min(well.right()) - x0.max(well.x)).max(0.0),
-            well.height,
-        );
-        fill(self, inside, p.surface_raised);
-        self.audio_grid(f, marks);
-        let ink = view.color.mix(p.text_primary, WAVE_MIX);
-        let mid = well.y + (well.height / 2.0).floor();
-        fill(
-            self,
-            Rect::new(well.x, mid, well.width, 1.0),
-            ink.with_alpha(BASELINE_ALPHA * 0.5),
-        );
-        let half = (well.height / 2.0 - SPACE_2).max(1.0);
-        let dim = ink.with_alpha(DIMMED_ALPHA);
-        self.audio_columns(well, view.lead, dim, (mid, half));
-        self.audio_columns(well, view.tail, dim, (mid, half));
-        self.audio_columns(well, view.wave, ink, (mid, half));
-        self.audio_notice(f);
-        self.audio_preview(f);
-        self.audio_handles(f, (x0, x1));
-        self.pop_clip();
-    }
-
     fn audio_grid(&mut self, f: &Frame, marks: &[RulerMark]) {
         let p = self.theme().palette;
         let view = f.view;
@@ -1694,71 +1681,6 @@ impl Ui {
                 );
             }
         }
-    }
-
-    fn audio_columns(&mut self, well: Rect, look: &WaveLook, ink: Color, (mid, half): (f32, f32)) {
-        let WaveLook::Columns { first, values } = look else {
-            return;
-        };
-        let scene = self.scene();
-        for (offset, value) in values.iter().enumerate() {
-            let column = i64::from(*first) + offset as i64;
-            let Some((min, max)) = value else { continue };
-            if column < 0 || column as f32 >= well.width {
-                continue;
-            }
-            let (low, high) = (unit(*min).min(unit(*max)), unit(*min).max(unit(*max)));
-            let top = (mid - high * half).round();
-            let bottom = (mid - low * half).round().max(top + 1.0);
-            scene.push(Command::Rect {
-                rect: Rect::new(well.x + column as f32, top, 1.0, bottom - top),
-                radius: 0.0,
-                color: ink,
-            });
-        }
-    }
-
-    fn audio_notice(&mut self, f: &Frame) {
-        let p = self.theme().palette;
-        let well = f.layout.wave;
-        let view = f.view;
-        let text = if view.missing {
-            MISSING_TEXT
-        } else {
-            match view.wave {
-                WaveLook::Absent | WaveLook::Notes(_) => NO_WAVE_TEXT,
-                WaveLook::Loading => {
-                    let side = pixel_loader_size();
-                    let seconds = self.now();
-                    let at = Point::new(
-                        (well.center().x - side / 2.0).round(),
-                        (well.center().y - side / 2.0).round(),
-                    );
-                    pixel_loader_colored(self.scene(), at, seconds, p.pixel_on, p.pixel_off);
-                    return;
-                }
-                WaveLook::Columns { .. } => return,
-            }
-        };
-        let width = self.text().layout(text, TEXT_12, None).width();
-        let plate = Rect::new(
-            (well.center().x - width / 2.0 - 10.0).round(),
-            (well.center().y - 12.0).round(),
-            width + 20.0,
-            24.0,
-        );
-        self.scene().push(Command::Rect {
-            rect: plate,
-            radius: RADIUS_MARK,
-            color: p.surface_panel.with_alpha(0.94),
-        });
-        self.scene().push(Command::Outline {
-            rect: plate,
-            radius: RADIUS_MARK,
-            width: 1.0,
-            color: p.border_strong,
-        });
-        self.label(plate, text, TEXT_12, p.text_muted, Align::Center);
     }
 
     fn audio_preview(&mut self, f: &Frame) {
@@ -1908,44 +1830,6 @@ impl Ui {
             actions.push(AudioAction::ScrollTimeline {
                 left_ticks: f64::from(offset) / scale,
             });
-        }
-    }
-
-    fn audio_input(&mut self, f: &Frame, state: &mut AudioState, actions: &mut Vec<AudioAction>) {
-        let l = f.layout;
-        let strokes = state.pad.run(self, WAVE, l.wave);
-        let wheel = state.pad.wheel();
-        let held = state.pad.modifiers();
-        if wheel.x != 0.0 || wheel.y != 0.0 {
-            let scale = f.view.viewport.scale.max(f64::MIN_POSITIVE);
-            if held.control {
-                let anchor_px = self
-                    .pointer()
-                    .map_or(l.wave.width / 2.0, |at| (at.x - l.wave.x).max(0.0));
-                let factor = WHEEL_ZOOM.powf(f64::from(wheel.y).clamp(-8.0, 8.0));
-                actions.push(AudioAction::Zoom { anchor_px, factor });
-            } else {
-                let line = f64::from(crate::SCROLL_LINE_PIXELS);
-                let pan = f64::from(wheel.x) + f64::from(wheel.y);
-                let left = f.view.viewport.px_to_tick(0.0) - pan * line / scale;
-                actions.push(AudioAction::ScrollTimeline {
-                    left_ticks: left.clamp(0.0, LIMIT),
-                });
-            }
-        }
-        for stroke in strokes {
-            audio_stroke(f, state, stroke, actions);
-        }
-        let pointer = self.pointer().and_then(finite);
-        let idle = !self.is_dragging();
-        let over = pointer.filter(|at| l.wave.contains(*at) && idle);
-        let reaches = match (state.grab, over) {
-            (Some(_), _) => true,
-            (None, Some(at)) => f.pick(at).is_some(),
-            _ => false,
-        };
-        if reaches {
-            self.request_cursor(CursorIcon::ResizeHorizontal);
         }
     }
 }
@@ -2257,46 +2141,6 @@ fn audio_clip_stroke(
                 None => {}
             }
         }
-    }
-}
-
-fn audio_stroke(f: &Frame, state: &mut AudioState, stroke: Stroke, actions: &mut Vec<AudioAction>) {
-    let trim = |edge: ClipEdge, phase: DragPhase, x: f32, modifiers: Modifiers| AudioAction::Trim {
-        edge,
-        phase,
-        tick: f.tick_at(x),
-        modifiers,
-    };
-    match stroke {
-        Stroke::Tap { at, .. } => actions.push(AudioAction::SetPlayStart {
-            tick: f.tick_at(at.x),
-        }),
-        Stroke::Begin {
-            from,
-            at,
-            modifiers,
-        } => {
-            state.grab = f.pick(from);
-            if let Some(edge) = state.grab {
-                actions.push(trim(edge, DragPhase::Begin, at.x, modifiers));
-            }
-        }
-        Stroke::Update { at, modifiers, .. } => {
-            if let Some(edge) = state.grab {
-                actions.push(trim(edge, DragPhase::Update, at.x, modifiers));
-            }
-        }
-        Stroke::End { at, modifiers, .. } => {
-            if let Some(edge) = state.grab.take() {
-                actions.push(trim(edge, DragPhase::End, at.x, modifiers));
-            }
-        }
-        Stroke::Cancel { from } => {
-            if let Some(edge) = state.grab.take() {
-                actions.push(trim(edge, DragPhase::Cancel, from.x, Modifiers::default()));
-            }
-        }
-        Stroke::Menu { .. } => {}
     }
 }
 
@@ -2777,16 +2621,5 @@ mod tests {
                 if (rect.width - crate::theme::PIXEL_SIZE).abs() < 1e-3
                     && (color.r - night.pixel_off.r).abs() < 0.5
         )));
-
-        ui.begin_frame(900, 320, 0.25, &[]);
-        ui.audio_editor(TEST_AREA, &base, &mut state);
-        let legacy_scene = ui.end_frame();
-        assert!(
-            !legacy_scene.commands().iter().any(|cmd| matches!(
-                cmd,
-                Command::Rect { color, .. } if *color == crate::theme::PIXEL_ON
-            )),
-            "Night theme audio_editor loader must not emit Day PIXEL_ON"
-        );
     }
 }

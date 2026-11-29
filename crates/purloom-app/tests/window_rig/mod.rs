@@ -228,17 +228,33 @@ impl Window {
     pub fn audio_ready(&mut self) {
         let device = self.devices.last().expect("a simulated device");
         device.advance(60 * MS);
-        for _ in 0..400 {
+        let tracks = self.wb().project().tracks().len();
+        for pass in 0..16 {
+            for _ in 0..400 {
+                self.poll();
+                self.frame(&[]);
+                let status = self.wb().studio().audio().cloned();
+                if status.is_some_and(|s| !s.compiling && s.rate.is_some()) {
+                    break;
+                }
+                thread::yield_now();
+            }
+            if pass > 0 {
+                device.advance(11 * MS);
+            }
+            device.render(512);
             self.poll();
-            self.frame(&[]);
-            let status = self.wb().studio().audio().cloned();
-            if status.is_some_and(|s| !s.compiling && s.rate.is_some()) {
+            let ready = self
+                .wb()
+                .studio()
+                .audio()
+                .is_some_and(|s| !s.compiling && s.rate.is_some());
+            let peaks_ready = self.wb().studio().track_peaks().len() == tracks;
+            if ready && ((tracks > 0 && peaks_ready) || (tracks == 0 && pass >= 3)) {
                 break;
             }
-            thread::yield_now();
         }
-        device.render(512);
-        self.poll();
+        self.frame(&[]);
     }
 
     pub fn write_wavs(&self) -> Vec<PathBuf> {
@@ -406,24 +422,33 @@ impl Window {
     }
 
     pub fn detail_tab_point(&mut self, label: &str) -> Point {
-        let layout = self.layout();
-        let band = Rect::new(
-            layout.pages.x + 12.0,
-            layout.pages.y + 3.0,
-            layout.pages.width - 24.0,
-            layout.pages.height - 7.0,
-        );
-        let tabs = ["Clip", "Devices", "Automation"];
-        let from_right = tabs.len() - 1 - tabs.iter().position(|tab| *tab == label).unwrap();
-        let rest_right = band.right() - 84.0;
-        let x = rest_right - 8.0 - from_right as f32 * (88.0 + 4.0) - 44.0;
-        Point::new(x, band.center().y)
+        let page = self.layout().page;
+        let switcher = Rect::new(page.x, page.y, page.width, 28.0);
+        let inner = purloom_ui::layout::inset(switcher, purloom_ui::theme::SPACE_2, 2.0);
+        let right_end = inner.right() - 56.0 - purloom_ui::theme::SPACE_2;
+        let auto_r = Rect::new(right_end - 56.0, inner.y, 56.0, inner.height);
+        let dev_r = Rect::new(auto_r.x - 76.0, inner.y, 76.0, inner.height);
+        let clip_r = Rect::new(dev_r.x - 54.0, inner.y, 54.0, inner.height);
+        match label {
+            "Clip" => clip_r.center(),
+            "Devices" => dev_r.center(),
+            "Automation" | "Auto" => auto_r.center(),
+            other => panic!("no detail tab {other}"),
+        }
     }
 
     pub fn page_point(&mut self, index: usize) -> Point {
-        let pages = self.layout().pages;
-        let x = pages.x + purloom_ui::theme::SPACE_3 + 92.0 * index as f32 + 46.0;
-        Point::new(x, pages.center().y)
+        let page = self.layout().page;
+        let switcher = Rect::new(page.x, page.y, page.width, 28.0);
+        let inner = purloom_ui::layout::inset(switcher, purloom_ui::theme::SPACE_2, 2.0);
+        let gap = purloom_ui::theme::SPACE_1;
+        let x = match index {
+            0 => inner.x + 36.0,
+            1 => inner.x + 72.0 + gap + 31.0,
+            2 => inner.x + 72.0 + gap + 62.0 + gap + 40.0,
+            other => panic!("no page index {other}"),
+        };
+        Point::new(x, inner.center().y)
     }
 
     pub fn click_page(&mut self, index: usize) {
@@ -440,18 +465,109 @@ impl Window {
             .unwrap_or_else(|| panic!("scene {scene} is not shown"))
     }
 
+    fn launcher_geometry(
+        &mut self,
+    ) -> (
+        Rect,
+        Rect,
+        Rect,
+        purloom_ui::views::TrackBands,
+        Vec<purloom_ui::views::SceneColumn>,
+        f32,
+        f32,
+    ) {
+        let page = self.layout().page;
+        let body = Rect::new(
+            page.x,
+            page.y + 28.0,
+            page.width,
+            (page.height - 28.0).max(0.0),
+        );
+        let header_w = 180.0_f32.min((body.width * 0.25).floor());
+        let (_, grid_col) = purloom_ui::layout::split_left(body, header_w);
+        let (grid_head, grid_rest) = purloom_ui::layout::split_top(grid_col, 38.0);
+        let (_, grid_rows) = purloom_ui::layout::split_bottom(grid_rest, 12.0);
+        let stop_w = purloom_ui::views::DOCKED_STOP_WIDTH.min(grid_rows.width);
+        let (stop_head, scenes_head) = purloom_ui::layout::split_right(grid_head, stop_w);
+        let (stop_rows, scenes_rows) = purloom_ui::layout::split_right(grid_rows, stop_w);
+        let bands = purloom_ui::views::TrackBands::from_hierarchy(
+            &self
+                .wb()
+                .project()
+                .tracks()
+                .iter()
+                .map(|t| purloom_ui::views::TrackBand::standard(t.id.0))
+                .collect::<Vec<_>>(),
+        );
+        let scenes: Vec<purloom_ui::views::SceneColumn> = self
+            .wb()
+            .launcher_rows()
+            .into_iter()
+            .map(|scene| {
+                purloom_ui::views::SceneColumn::new(
+                    scene,
+                    format!("{}", u64::from(scene) + 1),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let scroll_x = self.wb().view_state().state.launcher().horizontal.offset;
+        let scroll_y = self.wb().view_state().state.scroll_rows().round();
+        let _ = (stop_head, scenes_head);
+        (
+            scenes_head,
+            scenes_rows,
+            stop_rows,
+            bands,
+            scenes,
+            scroll_x,
+            scroll_y,
+        )
+    }
+
     pub fn launcher_cell(&mut self, track: usize, scene: u32) -> Point {
-        let body = purloom_ui::views::launcher_body(self.layout().page);
-        let row = self.launcher_row(scene);
-        let scroll = self.wb().launcher_scroll();
-        purloom_ui::views::launcher_cell_rect(body, track, row, scroll).center()
+        let (_, scenes_rows, _, bands, scenes, scroll_x, scroll_y) = self.launcher_geometry();
+        let col = self.launcher_row(scene);
+        let col_x = purloom_ui::views::docked_scene_column_x(&scenes, col, scenes_rows.x, scroll_x);
+        let col_w = scenes[col].effective_width();
+        purloom_ui::views::docked_launcher_cell_rect(
+            &bands,
+            track,
+            col_x,
+            col_w,
+            scroll_y,
+            scenes_rows.y,
+        )
+        .center()
+    }
+
+    pub fn launcher_play(&mut self, track: usize, scene: u32) -> Point {
+        let (_, scenes_rows, _, bands, scenes, scroll_x, scroll_y) = self.launcher_geometry();
+        let col = self.launcher_row(scene);
+        let col_x = purloom_ui::views::docked_scene_column_x(&scenes, col, scenes_rows.x, scroll_x);
+        let col_w = scenes[col].effective_width();
+        let rect = purloom_ui::views::docked_launcher_cell_rect(
+            &bands,
+            track,
+            col_x,
+            col_w,
+            scroll_y,
+            scenes_rows.y,
+        );
+        Point::new(rect.x + 11.0, rect.center().y)
     }
 
     pub fn launcher_scene_button(&mut self, scene: u32) -> Point {
-        let body = purloom_ui::views::launcher_body(self.layout().page);
-        let row = self.launcher_row(scene);
-        let scroll = self.wb().launcher_scroll();
-        purloom_ui::views::launcher_scene_rect(body, row, scroll).center()
+        let (scenes_head, _, _, _, scenes, scroll_x, _) = self.launcher_geometry();
+        let col = self.launcher_row(scene);
+        let col_x = purloom_ui::views::docked_scene_column_x(&scenes, col, scenes_head.x, scroll_x);
+        Rect::new(
+            col_x,
+            scenes_head.y,
+            scenes[col].effective_width(),
+            scenes_head.height,
+        )
+        .center()
     }
 
     pub fn wheel_at(&mut self, at: Point, lines: f32) {
@@ -468,17 +584,40 @@ impl Window {
     }
 
     pub fn launcher_scroll_lines(&mut self, lines: f32) {
-        let body = purloom_ui::views::launcher_body(self.layout().page);
-        self.wheel_at(body.center(), lines);
+        let (_, scenes_rows, _, _, _, _, _) = self.launcher_geometry();
+        let at = scenes_rows.center();
+        self.frame(&[
+            Event::PointerMoved(at),
+            Event::Wheel {
+                at,
+                dx: -lines,
+                dy: 0.0,
+                modifiers: Modifiers::default(),
+            },
+        ]);
+        self.frame(&[]);
     }
 
     pub fn launcher_head(&mut self, track: usize, which: &str) -> Point {
-        let body = purloom_ui::views::launcher_body(self.layout().page);
-        let scroll = self.wb().launcher_scroll();
-        let (stop, arranger) = purloom_ui::views::launcher_head_buttons(body, track, scroll);
+        let page = self.layout().page;
+        let body = Rect::new(
+            page.x,
+            page.y + 28.0,
+            page.width,
+            (page.height - 28.0).max(0.0),
+        );
+        let header_w = 180.0_f32.min((body.width * 0.25).floor());
+        let (_, grid_col) = purloom_ui::layout::split_left(body, header_w);
+        let (grid_head, grid_rest) = purloom_ui::layout::split_top(grid_col, 38.0);
+        let (_, grid_rows) = purloom_ui::layout::split_bottom(grid_rest, 12.0);
+        let stop_w = purloom_ui::views::DOCKED_STOP_WIDTH.min(grid_rows.width);
+        let (stop_head, _) = purloom_ui::layout::split_right(grid_head, stop_w);
+        let (_, _, stop_rows, bands, _, _, scroll_y) = self.launcher_geometry();
         match which {
-            "stop" => stop.center(),
-            "arranger" => arranger.center(),
+            "stop" => bands
+                .band_rect(track, stop_rows.x, stop_rows.width, scroll_y, stop_rows.y)
+                .center(),
+            "arranger" => stop_head.center(),
             other => panic!("no launcher button {other}"),
         }
     }
@@ -506,9 +645,33 @@ impl Window {
 
     pub fn strip_point(&mut self, row: usize, which: &str) -> Point {
         let page = self.layout().page;
-        let devices = self.wb().mixer_strips()[row].devices.len();
-        let rect = purloom_ui::views::page_strip_rect(page, row, 0.0);
-        let g = purloom_ui::views::strip_geometry(rect, devices);
+        let console_rect = Rect::new(
+            page.x,
+            page.y + 28.0,
+            page.width,
+            (page.height - 28.0).max(0.0),
+        );
+        let strip_views: Vec<purloom_ui::views::ChannelStripView> = self
+            .wb()
+            .mixer_strips()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.to_channel_strip(purloom_ui::views::MixerTrackKey(i as u64 + 1)))
+            .collect();
+        let master = purloom_ui::views::MasterStripView::default();
+        let cue = purloom_ui::views::CueStripView::default();
+        let view = purloom_ui::views::MixerConsoleView::new(&strip_views, &master)
+            .with_cue(&cue)
+            .with_toolbar(true);
+        let layout =
+            purloom_ui::views::console_layout(console_rect, &view, self.wb().mixer_density(), 0.0);
+        let slot_rect = layout.visible_strips[row].rect;
+        let g = purloom_ui::views::channel_strip_layout(
+            slot_rect,
+            &strip_views[row],
+            self.wb().mixer_density(),
+            purloom_ui::views::SectionVisibility::default(),
+        );
         let target = match which {
             "name" => g.name,
             "mute" => g.mute,
@@ -516,17 +679,41 @@ impl Window {
             "arm" => g.arm,
             "pan" => g.pan,
             "fader" => g.fader,
-            "devices" => g.devices,
+            "devices" => g
+                .insert_slots
+                .first()
+                .map(|slot| slot.label)
+                .or(g.add_insert)
+                .unwrap_or(g.inserts_section),
             other => panic!("no strip control {other}"),
         };
         target.center()
     }
 
     pub fn track_header_point(&mut self, row: usize) -> Point {
-        let layout = self.layout();
-        let rows = purloom_ui::views::arrangement_layout(layout.page);
-        let y = rows.rows.y + row as f32 * 72.0 + 8.0;
-        Point::new(rows.headers.x + 40.0, y)
+        if let Some(arranged) = self
+            .wb()
+            .last_frame()
+            .and_then(|frame| frame.arrangement.as_ref())
+        {
+            if let Some((_, rect)) = arranged
+                .headers
+                .iter()
+                .find(|(candidate, _)| *candidate == row)
+            {
+                return Point::new(rect.x + 36.0, rect.y + 12.0);
+            }
+        }
+        let page = self.layout().page;
+        let body = Rect::new(
+            page.x,
+            page.y + 28.0,
+            page.width,
+            (page.height - 28.0).max(0.0),
+        );
+        let rows = purloom_ui::views::arrangement_layout(body);
+        let y = rows.rows.y + row as f32 * purloom_ui::views::DEFAULT_TRACK_HEIGHT + 12.0;
+        Point::new(rows.headers.x + 36.0, y)
     }
 
     pub fn select_track_row(&mut self, row: usize) {
@@ -549,15 +736,52 @@ impl Window {
     }
 
     pub fn automation_rects(&mut self) -> purloom_ui::views::AutomationLayout {
-        let body = self.device_body();
-        purloom_ui::views::automation_layout(body)
+        let layout = self.layout();
+        let (room, top_cut) = if layout.dock.height > 0.0 {
+            (layout.dock, 28.0)
+        } else {
+            (layout.page, 52.0)
+        };
+        let body = Rect::new(
+            room.x,
+            room.y + top_cut,
+            room.width,
+            (room.height - top_cut).max(0.0),
+        );
+        let list_w = 160.0_f32.min((body.width * 0.25).floor());
+        let (list, stack_outer) = purloom_ui::layout::split_left(body, list_w);
+        let (bar_r, stack_rect) = purloom_ui::layout::split_top(stack_outer, 24.0);
+        let bar_inner = purloom_ui::layout::inset(bar_r, purloom_ui::theme::SPACE_2, 2.0);
+        let (clear, rest) =
+            purloom_ui::layout::split_right(bar_inner, 92.0_f32.min(bar_inner.width));
+        let (_, rest) = purloom_ui::layout::split_right(rest, purloom_ui::theme::SPACE_1);
+        let (hold, _) = purloom_ui::layout::split_right(rest, 64.0_f32.min(rest.width));
+        let lane_header_w = 224.0_f32.min((stack_rect.width / 3.0).floor());
+        let ruler = Rect::new(
+            stack_rect.x + lane_header_w,
+            stack_rect.y,
+            (stack_rect.width - lane_header_w - 12.0).max(0.0),
+            22.0,
+        );
+        let lane_height = (stack_rect.height - 22.0 - 12.0)
+            .clamp(purloom_ui::views::STACKED_LANE_MIN_HEIGHT, 112.0);
+        let canvas = Rect::new(ruler.x, ruler.bottom(), ruler.width, lane_height);
+        let hbar = Rect::new(ruler.x, stack_rect.bottom() - 12.0, ruler.width, 12.0);
+        purloom_ui::views::AutomationLayout {
+            list,
+            ruler,
+            canvas,
+            hbar,
+            hold,
+            clear,
+        }
     }
 
     pub fn automation_target_point(&mut self, index: usize) -> Point {
         let list = self.automation_rects().list;
         Point::new(
             list.x + 60.0,
-            list.y + purloom_ui::views::AUTOMATION_ROW * (index as f32 + 0.5),
+            list.y + 4.0 + purloom_ui::views::AUTOMATION_ROW * (index as f32 + 0.5),
         )
     }
 
@@ -574,7 +798,12 @@ impl Window {
         } else {
             layout.page
         };
-        purloom_ui::views::dock_body(room)
+        Rect::new(
+            room.x,
+            room.y + 28.0,
+            room.width,
+            (room.height - 28.0).max(0.0),
+        )
     }
 
     pub fn dock_close_point(&mut self) -> Point {
@@ -584,12 +813,19 @@ impl Window {
         } else {
             layout.page
         };
-        Point::new(room.right() - 12.0 - 12.0, room.y + 8.0 + 12.0)
+        Point::new(room.right() - 20.0, room.y + 14.0)
     }
 
     pub fn dock_expand_point(&mut self) -> Point {
-        let close = self.dock_close_point();
-        Point::new(close.x - 28.0, close.y)
+        let layout = self.layout();
+        if layout.dock.height > 0.0 {
+            Point::new(layout.dock.right() - 48.0, layout.dock.y + 14.0)
+        } else {
+            Point::new(
+                layout.page.right() - 8.0 - 32.0,
+                layout.page.y + 28.0 + 12.0,
+            )
+        }
     }
 
     pub fn expand_dock(&mut self) {
@@ -600,15 +836,16 @@ impl Window {
 
     pub fn device_mode_point(&mut self, mode: &str) -> Point {
         let body = self.device_body();
-        let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
+        let (bar, _) = purloom_ui::layout::split_top(body, 24.0);
+        let inner = purloom_ui::layout::inset(bar, purloom_ui::theme::SPACE_2, 2.0);
         let slot = match mode {
             "panel" => 0.0,
             "graph" => 1.0,
             "layout" => 2.0,
             other => panic!("no device mode {other}"),
         };
-        let x = tools.right() - 216.0 + 72.0 * slot + 36.0;
-        Point::new(x, tools.center().y)
+        let x = inner.x + slot * (68.0 + purloom_ui::theme::SPACE_1) + 34.0;
+        Point::new(x, inner.center().y)
     }
 
     pub fn set_device_mode(&mut self, mode: &str) {
@@ -619,14 +856,90 @@ impl Window {
 
     pub fn graph_rect(&mut self) -> Rect {
         let body = self.device_body();
-        Rect::new(body.x, body.y + 68.0, body.width, body.height - 80.0)
+        Rect::new(
+            body.x,
+            body.y + 24.0,
+            body.width,
+            (body.height - 24.0).max(0.0),
+        )
+    }
+
+    fn graph_node_views(&mut self) -> Vec<purloom_ui::views::NodeView> {
+        self.wb()
+            .graph_nodes()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, node)| {
+                let kind = match node.kind {
+                    purloom_ui::views::NodeKind::Source => purloom_ui::views::GraphNodeKind::Source,
+                    purloom_ui::views::NodeKind::Sink => purloom_ui::views::GraphNodeKind::Sink,
+                    purloom_ui::views::NodeKind::Suite => purloom_ui::views::GraphNodeKind::Suite,
+                    purloom_ui::views::NodeKind::Module => purloom_ui::views::GraphNodeKind::Module,
+                };
+                let inputs = node
+                    .inputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(p_idx, port)| purloom_ui::views::PortView {
+                        port: p_idx as u32,
+                        label: port.label,
+                        dir: purloom_ui::views::PortDir::Input,
+                        signal: port.signal,
+                        rate: purloom_ui::views::RateView::AudioRate,
+                        poly: false,
+                        connected_count: 0,
+                        max_inputs: Some(1),
+                    })
+                    .collect();
+                let outputs = node
+                    .outputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(p_idx, port)| purloom_ui::views::PortView {
+                        port: p_idx as u32,
+                        label: port.label,
+                        dir: purloom_ui::views::PortDir::Output,
+                        signal: port.signal,
+                        rate: purloom_ui::views::RateView::AudioRate,
+                        poly: false,
+                        connected_count: 0,
+                        max_inputs: None,
+                    })
+                    .collect();
+                purloom_ui::views::NodeView {
+                    key: purloom_ui::views::NodeKey(idx as u64 + 1),
+                    name: node.name,
+                    detail: node.detail,
+                    kind,
+                    column: node.column,
+                    inputs,
+                    outputs,
+                    selected: node.selected,
+                    enabled: true,
+                    position: node.position,
+                    audio_rate: true,
+                    sample_and_hold: false,
+                    latency: None,
+                    cycle_cut: false,
+                    cycle_cut_samples: None,
+                    diagnostic: None,
+                }
+            })
+            .collect()
+    }
+
+    fn graph_camera(&mut self) -> purloom_ui::views::GraphCamera {
+        purloom_ui::views::GraphCamera {
+            pan: self.wb().graph_pan(),
+            zoom: 1.0,
+        }
     }
 
     pub fn graph_canvas(&mut self) -> Rect {
         let rect = self.graph_rect();
-        let nodes = self.wb().graph_nodes();
-        let pan = self.wb().graph_pan();
-        purloom_ui::views::graph_geometry(rect, &nodes, pan).canvas
+        let nodes = self.graph_node_views();
+        let camera = self.graph_camera();
+        purloom_ui::views::graph_geometry(rect, &nodes, camera).canvas
     }
 
     pub fn graph_origin(&mut self) -> Point {
@@ -637,14 +950,14 @@ impl Window {
 
     pub fn graph_node(&mut self, name: &str) -> (usize, Rect) {
         let rect = self.graph_rect();
-        let nodes = self.wb().graph_nodes();
-        let pan = self.wb().graph_pan();
-        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, pan);
+        let nodes = self.graph_node_views();
+        let camera = self.graph_camera();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, camera);
         let index = nodes
             .iter()
             .position(|node| node.name == name)
             .unwrap_or_else(|| panic!("no graph node named {name}"));
-        (index, geometry.nodes[index])
+        (index, geometry.nodes[index].1)
     }
 
     pub fn graph_place(&mut self, name: &str) -> Point {
@@ -655,9 +968,9 @@ impl Window {
 
     pub fn graph_port_of(&mut self, index: usize, port: &str, output: bool) -> Point {
         let rect = self.graph_rect();
-        let nodes = self.wb().graph_nodes();
-        let pan = self.wb().graph_pan();
-        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, pan);
+        let nodes = self.graph_node_views();
+        let camera = self.graph_camera();
+        let geometry = purloom_ui::views::graph_geometry(rect, &nodes, camera);
         let ports = if output {
             &nodes[index].outputs
         } else {
@@ -667,7 +980,21 @@ impl Window {
             .iter()
             .position(|candidate| candidate.label == port)
             .unwrap_or_else(|| panic!("no port {port} on node {index}"));
-        purloom_ui::views::graph_port(geometry.nodes[index], row, output)
+        let wanted_dir = if output {
+            purloom_ui::views::PortDir::Output
+        } else {
+            purloom_ui::views::PortDir::Input
+        };
+        let wanted = purloom_ui::views::PortRef {
+            node: nodes[index].key,
+            port: row as u32,
+        };
+        geometry
+            .ports
+            .iter()
+            .find(|(p, dir, _)| *p == wanted && *dir == wanted_dir)
+            .map(|(_, _, pt)| *pt)
+            .unwrap_or_else(|| panic!("no port {port} geometry on node {index}"))
     }
 
     pub fn press_at(&mut self, at: Point) {
@@ -693,26 +1020,14 @@ impl Window {
     }
 
     pub fn graph_port_point(&mut self, name: &str, port: &str, output: bool) -> Point {
-        let (index, rect) = self.graph_node(name);
-        let nodes = self.wb().graph_nodes();
-        let ports = if output {
-            &nodes[index].outputs
-        } else {
-            &nodes[index].inputs
-        };
-        let row = ports
-            .iter()
-            .position(|candidate| candidate.label == port)
-            .unwrap_or_else(|| panic!("no port {port} on {name}"));
-        purloom_ui::views::graph_port(rect, row, output)
+        let (index, _) = self.graph_node(name);
+        self.graph_port_of(index, port, output)
     }
 
     pub fn sample_button(&mut self, index: usize, which: &str) -> Point {
         use purloom_ui::theme::{SPACE_1, SPACE_2, SPACE_3, TEXT_11};
         let rect = self.graph_rect();
-        let nodes = self.wb().graph_nodes();
-        let inspector =
-            purloom_ui::views::graph_geometry(rect, &nodes, Point::new(0.0, 0.0)).inspector;
+        let inspector = Rect::new(rect.right() - 272.0, rect.y, 272.0, rect.height);
         let inner_x = inspector.x + SPACE_3;
         let inner_width = inspector.width - 2.0 * SPACE_3;
         let top = inspector.y + 28.0 + SPACE_2 + 54.0 * index as f32;
@@ -761,7 +1076,7 @@ impl Window {
 
     pub fn browser_suite_button(&mut self) -> Point {
         let browser = self.layout().browser;
-        Point::new(browser.right() - 12.0 - 52.0, browser.y + 8.0 + 9.0)
+        Point::new(browser.right() - 12.0 - 52.0, browser.y + 28.0 + 8.0 + 9.0)
     }
 
     pub fn chooser_goto(&mut self, path: &std::path::Path) {
@@ -787,39 +1102,95 @@ impl Window {
 
     pub fn knob_center(&mut self, index: usize) -> Point {
         let body = self.device_body();
-        let area = Rect::new(body.x, body.y + 68.0, body.width, body.height - 68.0);
-        let cells = self.wb().device_cells();
-        let grid = cells
-            .as_ref()
-            .map(|(columns, cells)| purloom_ui::views::PanelGrid {
-                columns: *columns,
-                cells,
-            });
-        let count = self.wb().device_controls().len();
-        let rect = purloom_ui::views::panel_control_rect(area, grid.as_ref(), count, index);
-        Point::new(rect.x + 42.0, rect.y + 35.0)
+        let (_, rack_outer) = purloom_ui::layout::split_top(body, 24.0);
+        let cards_area = purloom_ui::layout::inset(rack_outer, purloom_ui::theme::SPACE_1, 2.0);
+        let compact = cards_area.height < 180.0;
+        let header_h = if compact { 24.0 } else { 32.0 };
+        let meta_h = if compact { 18.0 } else { 22.0 };
+        let active_idx = self.wb().active_device_index().unwrap_or(0);
+        let controls_len = self.wb().device_controls().len();
+        let grid = self.wb().device_cells();
+        let card_w = if controls_len >= 3 || grid.as_ref().is_some_and(|(cols, _)| *cols >= 3) {
+            270.0
+        } else {
+            230.0
+        };
+        let card_x = cards_area.x + active_idx as f32 * (card_w + purloom_ui::theme::SPACE_2);
+        let controls_area = Rect::new(
+            card_x,
+            cards_area.y + header_h + meta_h,
+            card_w,
+            (cards_area.height - header_h - meta_h).max(0.0),
+        );
+        let controls_body = purloom_ui::layout::inset(
+            controls_area,
+            purloom_ui::theme::SPACE_2,
+            if compact {
+                2.0
+            } else {
+                purloom_ui::theme::SPACE_1
+            },
+        );
+        let per_row =
+            ((controls_body.width / purloom_ui::views::KNOB_CELL_WIDTH).floor() as usize).max(1);
+        let cell_h = if compact {
+            56.0
+        } else if controls_body.height < purloom_ui::views::KNOB_CELL_HEIGHT * 2.0 {
+            (controls_body.height / 2.0)
+                .floor()
+                .clamp(56.0, purloom_ui::views::KNOB_CELL_HEIGHT)
+        } else {
+            purloom_ui::views::KNOB_CELL_HEIGHT
+        };
+        let (col, row) = match grid.as_ref().filter(|(cols, cells)| {
+            let used_cols = cells.iter().map(|(x, _)| *x + 1).max().unwrap_or(*cols);
+            cells.len() == controls_len
+                && used_cols > 0
+                && f32::from(used_cols) * purloom_ui::views::KNOB_CELL_WIDTH
+                    <= controls_body.width + 0.5
+        }) {
+            Some((_, cells)) => {
+                let (x, y) = cells[index];
+                (usize::from(x), usize::from(y))
+            }
+            None => (index % per_row, index / per_row),
+        };
+        let cell = Rect::new(
+            controls_body.x + col as f32 * purloom_ui::views::KNOB_CELL_WIDTH,
+            controls_body.y + row as f32 * cell_h,
+            purloom_ui::views::KNOB_CELL_WIDTH,
+            cell_h,
+        );
+        cell.center()
     }
 
     pub fn device_chip(&mut self, index: usize) -> Point {
         let body = self.device_body();
-        Point::new(body.x + index as f32 * (150.0 + 4.0) + 75.0, body.y + 14.0)
+        let (_, rack_outer) = purloom_ui::layout::split_top(body, 24.0);
+        let cards_area = purloom_ui::layout::inset(rack_outer, purloom_ui::theme::SPACE_1, 2.0);
+        let compact = cards_area.height < 164.0;
+        let header_h = if compact { 24.0 } else { 32.0 };
+        let card_x = cards_area.x + index as f32 * (230.0 + purloom_ui::theme::SPACE_2);
+        Point::new(card_x + 115.0, cards_area.y + header_h * 0.5)
     }
 
     pub fn device_button(&mut self, which: &str) -> Point {
         let body = self.device_body();
-        let tools = Rect::new(body.x, body.y + 32.0, body.width, 28.0);
-        let first = tools.x + ((tools.width - 216.0) * 0.28).clamp(120.0, 320.0) + 8.0;
+        let (bar, _) = purloom_ui::layout::split_top(body, 24.0);
+        let inner = purloom_ui::layout::inset(bar, purloom_ui::theme::SPACE_2, 2.0);
+        let first =
+            inner.x + 3.0 * (68.0 + purloom_ui::theme::SPACE_1) + purloom_ui::theme::SPACE_2;
         let (offset, width) = match which {
-            "bypass" => (0.0, 64.0),
-            "left" => (68.0, 26.0),
-            "right" => (98.0, 26.0),
-            "duplicate" => (128.0, 84.0),
-            "save" => (216.0, 92.0),
-            "remove" => (312.0, 72.0),
-            "preset" => (388.0 + 12.0 + 52.0, 48.0),
+            "bypass" => (0.0, 54.0),
+            "left" => (58.0, 24.0),
+            "right" => (86.0, 24.0),
+            "duplicate" => (114.0, 68.0),
+            "save" => (186.0, 74.0),
+            "remove" => (264.0, 60.0),
+            "preset" => (328.0, 54.0),
             other => panic!("no device button {other}"),
         };
-        Point::new(first + offset + width / 2.0, tools.center().y)
+        Point::new(first + offset + width / 2.0, inner.center().y)
     }
 
     pub fn layout(&mut self) -> purloom_ui::views::ShellLayout {

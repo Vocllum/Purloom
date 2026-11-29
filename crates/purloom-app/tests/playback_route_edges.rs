@@ -229,6 +229,8 @@ fn a_parameter_edit_keeps_the_compile_that_a_throttled_edit_is_waiting_for() {
     rig.pb.advance(60 * MS);
     rig.pb.idle();
     assert_eq!(rig.stats().requests, before.requests + 2);
+    rig.render(512);
+    rig.pb.live.poll();
     let at = rig.frame();
     rig.render(4_096);
     rig.equals(&rig.model(), at + SETTLED);

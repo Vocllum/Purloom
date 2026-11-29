@@ -20,9 +20,9 @@ pub(super) struct Env {
     pub content: f64,
 }
 
-struct Drag {
+pub(super) struct Drag {
     lane: LaneId,
-    origin: i64,
+    pub(super) origin: i64,
     index: usize,
     generation: Generation,
     tick: i64,
@@ -34,7 +34,7 @@ pub(super) struct Automation {
     pub(super) point: Option<i64>,
     pub(super) viewport: Viewport,
     fitted: bool,
-    drag: Option<Drag>,
+    pub(super) drag: Option<Drag>,
 }
 
 pub(super) struct Shown {

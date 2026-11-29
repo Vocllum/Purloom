@@ -1,19 +1,15 @@
-mod arrangement_rig;
 mod chrome_rig;
 
 use std::sync::Arc;
 
-use arrangement_rig::view;
 use chrome_rig::{at, Rig};
 use purloom_gfx::{Color, Command, Mask, Point, Rect, Scene};
 use purloom_ui::theme::{
     ACCENT_RECORD, ACCENT_SELECTION, RADIUS_CONTROL, SHELL_INSET, TEXT_11, TEXT_SECONDARY,
 };
 use purloom_ui::views::{
-    browser_preview_rect, browser_volume_rect, shell_layout_for, ArrangementState, ArrangementView,
-    BrowserAction, BrowserRow, BrowserView, PageView, PagesView, PreviewButton, PreviewMark,
-    PreviewVolume, RecordView, RowKind, ShellAction, ShellParts, ShellState, ShellView, StatusView,
-    StripView, TransportView,
+    browser_preview_rect, browser_volume_rect, BrowserAction, BrowserRow, BrowserState,
+    BrowserView, PreviewButton, PreviewMark, PreviewVolume, RowKind,
 };
 use purloom_ui::{Event, Modifiers, TextStyle, TextSystem};
 
@@ -29,23 +25,8 @@ const FLOOR_REGRESSION_DB: f32 = -48.0 + 63374.0 / 262144.0;
 
 type Ink = (Arc<Mask>, Color);
 
-fn parts() -> ShellParts {
-    ShellParts {
-        transport: true,
-        pages: true,
-        inspector: false,
-        browser: true,
-        dock: None,
-        full: false,
-    }
-}
-
-fn area() -> Rect {
-    Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32)
-}
-
 fn panel() -> Rect {
-    shell_layout_for(area(), parts()).browser
+    Rect::new(SIZE.0 as f32 - 272.0, 68.0, 272.0, SIZE.1 as f32 - 140.0)
 }
 
 fn body() -> Rect {
@@ -106,27 +87,6 @@ fn wheel_event(at: Point, dy: f32, shift: bool) -> Event {
     }
 }
 
-fn transport() -> TransportView<'static> {
-    TransportView {
-        playing: false,
-        can_play: true,
-        looping: false,
-        follow: true,
-        snap: true,
-        position: "1.1.1",
-        tempo: "120",
-        signature: "4/4",
-        signature_editable: true,
-        project_generation: 7,
-        grid: "1/16",
-        grid_auto: true,
-        can_undo: true,
-        can_redo: true,
-        level_db: Some([-12.0, -9.0]),
-        record: RecordView::default(),
-    }
-}
-
 fn rows(count: usize) -> Vec<BrowserRow> {
     (0..count)
         .map(|index| BrowserRow {
@@ -145,9 +105,7 @@ fn rows(count: usize) -> Vec<BrowserRow> {
 
 struct Window {
     rig: Rig,
-    state: ShellState,
-    arranged: ArrangementState,
-    arrangement: ArrangementView,
+    state: BrowserState,
     rows: Vec<BrowserRow>,
     volume: Option<PreviewVolume>,
     message: Option<&'static str>,
@@ -157,9 +115,7 @@ impl Window {
     fn new(volume: Option<PreviewVolume>, count: usize) -> Self {
         let mut window = Self {
             rig: Rig::sized(SIZE),
-            state: ShellState::default(),
-            arranged: ArrangementState::default(),
-            arrangement: view(2, Vec::new()),
+            state: BrowserState::default(),
             rows: rows(count),
             volume,
             message: None,
@@ -172,58 +128,25 @@ impl Window {
         let Self {
             rig,
             state,
-            arranged,
-            arrangement,
             rows,
             volume,
             message,
         } = self;
-        let pages = ["Arrange", "Mixer", "Launcher"];
-        let shown = ShellView {
-            strip: StripView {
-                menus: &[],
-                project: "Song",
-                dirty: false,
-                pins: &[],
-            },
-            page: PageView::Arrangement(arrangement),
-            pages: Some(PagesView {
-                pages: &pages,
-                current: 0,
-                details: &[],
-                browser: true,
-            }),
-            inspector: None,
-            browser: Some(BrowserView {
-                rows: rows.as_slice(),
-                target: TARGET,
-                can_insert: true,
-                can_sample: true,
-                earlier: true,
-                later: true,
-                message: *message,
-                volume: *volume,
-            }),
-            transport: Some(transport()),
-            dock: None,
-            status: StatusView {
-                project: "Song",
-                busy: None,
-                progress: None,
-                cancelable: false,
-                message: None,
-                audio: None,
-            },
+        let shown = BrowserView {
+            rows: rows.as_slice(),
+            target: TARGET,
+            can_insert: true,
+            can_sample: true,
+            earlier: true,
+            later: true,
+            message: *message,
+            volume: *volume,
+            category: None,
+            can_save_preset: false,
+            scan_summary: None,
+            vst3_status: None,
         };
-        let (output, scene) = rig.frame(events, |ui| ui.shell(area(), &shown, state, arranged));
-        let actions: Vec<BrowserAction> = output
-            .actions
-            .into_iter()
-            .filter_map(|action| match action {
-                ShellAction::Browser(inner) => Some(inner),
-                _ => None,
-            })
-            .collect();
+        let (actions, scene) = rig.frame(events, |ui| ui.browser_panel(panel(), &shown, state));
         if let Some(current) = volume.as_mut() {
             for action in &actions {
                 match action {
@@ -299,7 +222,7 @@ impl Window {
     fn list_height(&mut self) -> f32 {
         let inside = at(body().x + 60.0, list_top() + 20.0);
         self.wheel(inside, -1000.0, false);
-        self.rows.len() as f32 * 44.0 - self.state.browser.scroll.offset
+        self.rows.len() as f32 * 44.0 - self.state.scroll.offset
     }
 }
 
@@ -592,9 +515,9 @@ fn the_smallest_window_keeps_two_rows_in_the_list_and_it_still_scrolls() {
         window.click(second.center()),
         vec![BrowserAction::Preview(1)]
     );
-    assert_eq!(window.state.browser.scroll.offset, 0.0);
+    assert_eq!(window.state.scroll.offset, 0.0);
     window.wheel(at(body.x + 60.0, top + 20.0), -2.0, false);
-    assert!(window.state.browser.scroll.offset > 0.0);
+    assert!(window.state.scroll.offset > 0.0);
 }
 
 #[test]
@@ -677,11 +600,11 @@ fn the_wheel_turns_the_level_in_the_mixer_steps_and_never_scrolls_the_list() {
     assert!((fine - coarse - 0.048).abs() < 0.001, "{fine}");
     let down = level_of(&window.wheel(slider, -3.0, false));
     assert!((down - (fine - 3.0 * coarse_step)).abs() < 1.0e-3, "{down}");
-    assert_eq!(window.state.browser.scroll.offset, 0.0);
+    assert_eq!(window.state.scroll.offset, 0.0);
 
     let list = at(body().x + 60.0, list_top() + 20.0);
     assert!(window.wheel(list, -2.0, false).is_empty());
-    assert!(window.state.browser.scroll.offset > 0.0);
+    assert!(window.state.scroll.offset > 0.0);
     assert_eq!(window.db(), down);
 }
 
@@ -1185,13 +1108,13 @@ fn pressing_dragging_and_turning_the_row_leave_the_search_focus_and_caret_alone(
     let focused = window.rig.ui.focused();
     assert!(focused.is_some());
     window.draw(&[Event::Text("ab".to_owned())]);
-    assert_eq!(window.state.browser.query.edit.text(), "ab");
-    let caret = window.state.browser.query.edit.cursor();
+    assert_eq!(window.state.query.edit.text(), "ab");
+    let caret = window.state.query.edit.cursor();
     let unchanged = |window: &Window| {
         assert_eq!(window.rig.ui.focused(), focused);
         assert!(window.rig.ui.wants_keyboard());
-        assert_eq!(window.state.browser.query.edit.text(), "ab");
-        assert_eq!(window.state.browser.query.edit.cursor(), caret);
+        assert_eq!(window.state.query.edit.text(), "ab");
+        assert_eq!(window.state.query.edit.cursor(), caret);
     };
     assert!(window.rig.ui.keeps_focus_at(slider));
     assert!(window.rig.ui.keeps_focus_at(speaker));
@@ -1213,7 +1136,7 @@ fn pressing_dragging_and_turning_the_row_leave_the_search_focus_and_caret_alone(
     unchanged(&window);
 
     window.draw(&[Event::Text(" ".to_owned())]);
-    assert_eq!(window.state.browser.query.edit.text(), "ab ");
+    assert_eq!(window.state.query.edit.text(), "ab ");
 
     let row = at(body.x + 60.0, list_top() + 22.0);
     assert_eq!(window.click(row), vec![BrowserAction::Pick(0)]);

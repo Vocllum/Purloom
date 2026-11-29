@@ -93,8 +93,10 @@ fn each_isolated_commit_gives_one_compile_and_one_swap_and_refused_swaps_coalesc
     }
     assert_eq!(pb.live.stats().counters.swaps, 6 + 4);
     assert_eq!(pb.live.stats().counters.refused_swaps, 2);
-    pb.render(512);
-    pb.live.poll();
+    for _ in 0..EngineConfig::new(RATE).plans_in_flight {
+        pb.render(512);
+        pb.live.poll();
+    }
     pb.idle();
     assert_eq!(seen(&pb), [12, 11, 0, 14]);
     pb.live.play_from(Tick(0));
@@ -119,6 +121,11 @@ fn a_burst_of_commits_asks_the_worker_once_per_throttle_interval_and_ends_as_the
     }
     assert!(pb.status().compiling);
     pb.advance(60 * MS);
+    pb.drain();
+    for _ in 0..EngineConfig::new(RATE).plans_in_flight {
+        pb.render(512);
+        pb.live.poll();
+    }
     pb.drain();
     assert_eq!(pb.live.stats().requests, 21);
     pb.live.play_from(Tick(0));
@@ -334,7 +341,10 @@ fn a_compile_failure_and_a_refused_swap_keep_the_last_valid_diagnostics_until_a_
     assert!(pb.status().compiling);
     assert_eq!(pb.notices, valid);
 
-    pb.render(512);
+    for _ in 0..limit {
+        pb.render(512);
+        pb.live.poll();
+    }
     pb.idle();
     assert_eq!(pb.live.stats().counters.swaps, limit + 1);
     assert!(pb.live.stats().plan_version > before.plan_version);

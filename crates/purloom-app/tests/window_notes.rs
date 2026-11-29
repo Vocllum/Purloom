@@ -4,7 +4,7 @@ mod studio_e2e_support;
 mod window_rig;
 
 use purloom_app::studio::PreviewState;
-use purloom_app::{AppAction, Content, Dialog, Keymap, ViewContext};
+use purloom_app::{ActionId, ActionKey, ActionRegistry, AppAction, Content, Dialog, ViewContext};
 use purloom_core::{save_to_string, AssetId, ClipId, Note, Tick, TrackId};
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui::theme::{SPACE_4, TOAST_BOTTOM_CLEARANCE, TOAST_HEIGHT};
@@ -59,23 +59,29 @@ fn tool_buttons(window: &mut Window) -> Vec<(Rect, bool)> {
     let scene = window
         .content
         .frame(&mut window.ui, SIZE, window.scale, window.now, &[]);
-    let dock = window.layout().dock;
+    let strip = window
+        .wb()
+        .last_frame()
+        .and_then(|frame| frame.notes.as_ref())
+        .expect("the note editor is shown")
+        .tools_strip;
     let mut buttons: Vec<_> = scene
         .commands()
         .iter()
         .filter_map(|command| match command {
             Command::Gradient { rect, bottom, .. }
-                if rect.y == dock.y + 8.0
-                    && rect.height == 24.0
-                    && dock.contains(rect.center()) =>
+                if rect.x >= strip.x
+                    && rect.y >= strip.y
+                    && rect.right() <= strip.right()
+                    && rect.bottom() <= strip.bottom() =>
             {
                 Some((*rect, bottom.b > bottom.r))
             }
             _ => None,
         })
         .collect();
-    assert_eq!(buttons.len(), 5, "{buttons:?}");
-    buttons.truncate(3);
+    buttons.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    assert_eq!(buttons.len(), 3, "{buttons:?}");
     buttons
 }
 
@@ -139,8 +145,8 @@ fn tool_key_then_right_click(window: &mut Window, key: Key, at: Point) {
 }
 
 fn open_browser(window: &mut Window) {
-    let band = window.layout().pages;
-    window.click(Point::new(band.right() - 12.0 - 42.0, band.center().y));
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     assert!(window.layout().browser.width > 0.0, "the browser opened");
 }
 
@@ -152,7 +158,25 @@ fn preview_button(window: &mut Window, name: &str) -> Point {
         .position(|entry| entry.name == name)
         .unwrap_or_else(|| panic!("no browser row named {name}"));
     let browser = window.layout().browser;
-    browser_preview_rect(browser, index, 0.0).center()
+    let body = Rect::new(
+        browser.x,
+        browser.y + 28.0,
+        browser.width,
+        (browser.height - 28.0).max(0.0),
+    );
+    let list_top = body.y + 8.0 + 18.0 + 8.0 + 28.0 + 8.0;
+    let list_center = Point::new(body.x + 80.0, list_top + 60.0);
+    for _ in 0..20 {
+        let scroll = window.wb().browser_scroll();
+        let rect = browser_preview_rect(body, index, scroll);
+        if rect.y >= list_top && rect.bottom() <= body.bottom() - 164.0 {
+            return rect.center();
+        }
+        let dir = if rect.y < list_top { -4.0 } else { 4.0 };
+        window.wheel_at(list_center, dir);
+    }
+    let scroll = window.wb().browser_scroll();
+    browser_preview_rect(body, index, scroll).center()
 }
 
 fn asset_named(window: &mut Window, name: &str) -> AssetId {
@@ -278,10 +302,7 @@ fn a_double_click_opens_the_note_editor_in_the_dock_and_the_close_button_closes_
     open_editor(&mut window, clip);
     let layout = window.layout();
     assert!(layout.dock.height > 0.0);
-    let close = Point::new(
-        layout.dock.right() - 12.0 - 12.0,
-        layout.dock.y + 8.0 + 12.0,
-    );
+    let close = window.dock_close_point();
     window.click(close);
     assert_eq!(window.wb().detail(), None);
     assert_eq!(window.layout().dock.height, 0.0);
@@ -665,20 +686,24 @@ fn saved_global_binding_displaces_the_tool_default_and_shows_one_notice() {
     open_editor(&mut window, clip);
     let path = path_in(&window, "shortcuts.json");
     std::fs::write(&path, r#"{"version":1,"bindings":[{"command":"toggle_snap","keys":["1"]},{"command":"notes_tool_select","keys":["4"]}]}"#).unwrap();
-    let explicit = Keymap::load(&path).unwrap();
+    let explicit = ActionRegistry::load_shortcuts(&path).unwrap();
     assert!(explicit
-        .bindings(AppAction::SetNotesTool(NotesTool::Select), false)
-        .any(|binding| binding.key == Key::Digit4));
+        .effective_triggers(&ActionId::builtin("notes_tool_select"))
+        .iter()
+        .any(|trigger| matches!(
+            trigger,
+            purloom_app::ActionTrigger::Key(chord) if chord.key == ActionKey::Digit4
+        )));
 
     std::fs::write(
         &path,
         r#"{"version":1,"bindings":[{"command":"toggle_snap","keys":["1"]}]}"#,
     )
     .unwrap();
-    let keymap = Keymap::load(&path).unwrap();
+    let registry = ActionRegistry::load_shortcuts(&path).unwrap();
     let toasts = window.wb().toast_count();
-    window.wb().set_keymap(keymap.clone());
-    window.wb().set_keymap(keymap);
+    window.wb().apply_registry(registry.clone());
+    window.wb().apply_registry(registry);
     assert_eq!(window.wb().toast_count(), toasts + 1);
 
     let at = window.notes_point(100, 60);
@@ -690,7 +715,7 @@ fn saved_global_binding_displaces_the_tool_default_and_shows_one_notice() {
     window.plain(Key::Digit3);
     assert_tool(&mut window, NotesTool::Erase);
 
-    window.wb().set_keymap(explicit);
+    window.wb().apply_registry(explicit);
     let draw = tool_buttons(&mut window)[1].0.center();
     window.click(draw);
     window.plain(Key::Digit4);
@@ -1197,7 +1222,9 @@ fn a_tool_key_leaves_a_held_toast_over_the_dock_alone() {
     )
     .unwrap();
     let toasts = window.wb().toast_count();
-    window.wb().set_keymap(Keymap::load(&path).unwrap());
+    window
+        .wb()
+        .apply_registry(ActionRegistry::load_shortcuts(&path).unwrap());
     assert_eq!(window.wb().toast_count(), toasts + 1);
     let on_note = window.notes_point(100, 60);
     window.click(on_note);

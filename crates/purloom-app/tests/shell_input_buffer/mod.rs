@@ -120,7 +120,8 @@ impl ShellFixture {
     fn open_browser(&mut self) -> Rect {
         assert!(self.workbench_mut().run_menu_item("View", "Browser"));
         self.render();
-        let browser = self.workbench().last_frame().unwrap().layout.browser;
+        let browser =
+            purloom_ui::views::dock_body(self.workbench().last_frame().unwrap().layout.browser);
         assert!(browser.width > 2.0 * SPACE_3);
         Rect::new(
             browser.x + SPACE_3,

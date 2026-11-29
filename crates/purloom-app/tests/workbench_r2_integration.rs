@@ -12,7 +12,8 @@ use purloom_app::preferences::{
     MaterialPolicyPreference, Preferences, ThemePreferences, ThemePresetPreference,
 };
 use purloom_app::{
-    open_content, pace, parse_window_args, poll_instant, Content, Dialog, SHORTCUT_COMMANDS,
+    open_content, pace, parse_window_args, poll_instant, ActionHandlerKind, ActionRegistry,
+    Content, Dialog,
 };
 use purloom_core::TrackId;
 use purloom_gfx::{Color, Point, Rect};
@@ -251,12 +252,16 @@ fn action_registry_preserves_legacy_bindings_and_enforces_g2_non_collision() {
     let mut window = Window::new("r2-registry");
     window.create_project("Registry");
 
-    // All 45 legacy SHORTCUT_COMMANDS remain registered in the unified ActionRegistry.
-    assert_eq!(SHORTCUT_COMMANDS.len(), 45);
-    for &(_, id) in SHORTCUT_COMMANDS {
+    let builtin_app: Vec<_> = ActionRegistry::builtins()
+        .all()
+        .filter(|desc| matches!(desc.handler, ActionHandlerKind::App(_)))
+        .map(|desc| desc.id.clone())
+        .collect();
+    assert_eq!(builtin_app.len(), 45);
+    for id in &builtin_app {
         assert!(
-            window.wb().action_exists(id),
-            "missing legacy command in ActionRegistry: {id}"
+            window.wb().action_exists(id.as_str()),
+            "missing builtin command in ActionRegistry: {id}"
         );
     }
 
@@ -610,14 +615,12 @@ fn content_device_chain_is_real_data_driven_without_mock_sample_chain() {
     let Content::DeviceChain(view) = content else {
         panic!("expected Content::DeviceChain");
     };
-    assert_eq!(view.track, "Instrument 1");
     assert!(
-        !view.devices.is_empty(),
+        !view.cards.is_empty(),
         "expected real project-backed devices"
     );
-    assert!(view.devices[0].enabled);
-    assert!(view.component.is_some());
-    assert_eq!(view.channel.meter_db, [-90.0, -90.0]);
+    assert!(view.cards[0].enabled);
+    assert!(!view.cards[0].controls.is_empty());
 }
 
 trait TrackIdRaw {

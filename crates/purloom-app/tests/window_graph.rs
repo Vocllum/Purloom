@@ -4,7 +4,7 @@ mod studio_e2e_support;
 mod window_rig;
 
 use purloom_core::{open_project, Addr, Command, DeviceId, ParamKey, TrackId};
-use purloom_ui::views::{DeviceAction, GraphAction, LayoutAction};
+use purloom_ui::views::{DeviceAction, DeviceGraphAction, LayoutAction};
 use purloom_ui::Key;
 use window_rig::{note, path_in, primary, Window};
 
@@ -136,7 +136,7 @@ fn dragging_between_ports_connects_and_the_connection_is_selected_amount_edited_
 
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Amount {
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Amount {
             phase: purloom_ui::views::ControlPhase::Instant,
             value: 0.25,
         }));
@@ -170,7 +170,7 @@ fn a_module_is_added_from_the_catalogue_selected_and_removed_and_a_suite_nests()
         .unwrap();
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(module)));
     window.frame(&[]);
     assert_eq!(suite_of(&mut window, device).nodes.len(), nodes_before + 1);
     let inspector = window.wb().graph_inspector().unwrap();
@@ -186,7 +186,7 @@ fn a_module_is_added_from_the_catalogue_selected_and_removed_and_a_suite_nests()
         .expect("a nestable factory effect");
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(nest)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(nest)));
     window.frame(&[]);
     let suite = suite_of(&mut window, device);
     assert_eq!(suite.nodes.len(), nodes_before + 1);
@@ -212,7 +212,7 @@ fn a_parameter_goes_to_the_panel_and_the_controls_are_rearranged_removed_and_add
     let steps = window.wb().studio().history().undo_len();
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Expose(decay)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Expose(decay)));
     window.frame(&[]);
     assert_eq!(window.wb().studio().history().undo_len(), steps + 1);
     assert_eq!(
@@ -330,7 +330,7 @@ fn an_undo_during_a_wire_drag_cancels_it_instead_of_wiring_the_node_that_took_th
     for _ in 0..3 {
         window
             .wb()
-            .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+            .device_action(DeviceAction::Graph(DeviceGraphAction::Add(module)));
         window.frame(&[]);
     }
     let nodes = suite_of(&mut window, device).nodes;
@@ -399,7 +399,7 @@ fn a_normal_drag_still_connects_after_a_topology_change_elsewhere() {
         .expect("a gain module");
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(module)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(module)));
     window.frame(&[]);
     window.frame(&[]);
     let before = suite_of(&mut window, device).wires.len();
@@ -409,15 +409,56 @@ fn a_normal_drag_still_connects_after_a_topology_change_elsewhere() {
     assert_eq!(suite_of(&mut window, device).wires.len(), before + 1);
 }
 
-fn layout_geometry(window: &mut Window) -> purloom_ui::views::LayoutGeometry {
+fn layout_geometry(window: &mut Window) -> purloom_ui::views::SurfaceGeometry {
     let rect = window.graph_rect();
     let wb = window.wb();
     let view = wb.layout_view().expect("the layout view");
-    purloom_ui::views::layout_geometry(rect, &view)
+    let slots: Vec<purloom_ui::views::SurfaceSlot> = view
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (col, row) = s.cell.unwrap_or((0, 0));
+            purloom_ui::views::SurfaceSlot {
+                key: purloom_ui::views::SurfaceCellKey(i as u64 + 1),
+                param: Some(purloom_ui::views::ParamKeyView(i as u64 + 1)),
+                label: s.label.clone(),
+                target: s.target.clone(),
+                available: s.available,
+                kind: purloom_ui::views::SurfaceWidgetKind::Knob,
+                span: purloom_ui::views::CellSpan::new(col, row, 1, 1),
+                telemetry: purloom_ui::views::SurfaceTelemetry::default(),
+            }
+        })
+        .collect();
+    let tray: Vec<purloom_ui::views::ExposeTrayItem> = view
+        .spare
+        .iter()
+        .enumerate()
+        .map(|(i, s)| purloom_ui::views::ExposeTrayItem {
+            param: purloom_ui::views::ParamKeyView(10_000 + i as u64),
+            label: s.label.clone(),
+            target: s.target.clone(),
+            bipolar: false,
+            suggested_kind: purloom_ui::views::SurfaceWidgetKind::Knob,
+        })
+        .collect();
+    let surface_view = purloom_ui::views::SurfaceDesignerView {
+        epoch: 1,
+        mode: purloom_ui::views::DesignerMode::Edit,
+        columns: view.columns,
+        rows: 4,
+        editable: view.editable,
+        has_panel: view.has_panel,
+        accent: purloom_ui::theme::TRACK_INSTRUMENTS,
+        slots: &slots,
+        tray: &tray,
+    };
+    purloom_ui::views::surface_geometry(rect, &surface_view)
 }
 
 fn layout_cell(window: &mut Window, x: u16, y: u16) -> purloom_gfx::Point {
-    let rect = layout_geometry(window).cell(x, y);
+    let rect = layout_geometry(window).span_rect(purloom_ui::views::CellSpan::new(x, y, 1, 1));
     purloom_gfx::Point::new(rect.center().x, rect.center().y)
 }
 

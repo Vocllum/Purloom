@@ -7,7 +7,7 @@ use crate::theme::{
 };
 use crate::timeline::{MeterEntry, Viewport};
 use crate::views::launcher::{
-    CellVisualState, LaunchCellV2, LauncherDockMode, SceneColumn, TrackPlaybackArbitration,
+    CellVisualState, DockedLaunchCell, LauncherDockMode, SceneColumn, TrackPlaybackArbitration,
     DOCKED_CELL_INSET_Y,
 };
 use crate::{Event, Key, Modifiers, TextSystem, Ui};
@@ -29,8 +29,8 @@ fn default_meter() -> Vec<MeterEntry> {
     }]
 }
 
-fn sample_v2_track(id: u64, name: &str, color: Color, height: f32) -> TrackViewV2 {
-    TrackViewV2 {
+fn sample_docked_track(id: u64, name: &str, color: Color, height: f32) -> DockedTrackView {
+    DockedTrackView {
         key: TrackKey(id),
         name: name.to_owned(),
         color,
@@ -47,14 +47,16 @@ fn sample_v2_track(id: u64, name: &str, color: Color, height: f32) -> TrackViewV
         folded: false,
         height,
         lanes: Vec::new(),
+        take_lanes: Vec::new(),
         latency: None,
         arbitration: TrackPlaybackArbitration::arranger(),
         meter_db: None,
+        frozen: false,
     }
 }
 
-fn sample_v2_clip(id: u64, track: u64, start: i64, end: i64, color: Color) -> ClipViewV2 {
-    ClipViewV2 {
+fn sample_docked_clip(id: u64, track: u64, start: i64, end: i64, color: Color) -> DockedClipView {
+    DockedClipView {
         id,
         track: TrackKey(track),
         lane: None,
@@ -139,26 +141,26 @@ fn track_bands_variable_heights_group_fold_indent_and_sub_lanes() {
 
 #[test]
 fn docked_arrangement_aligns_headers_launcher_and_timeline_1_to_1_across_scroll() {
-    let mut t1 = sample_v2_track(10, "Group Drums", TRACK_DRUMS, 44.0);
+    let mut t1 = sample_docked_track(10, "Group Drums", TRACK_DRUMS, 44.0);
     t1.kind = TrackKindView::Group;
-    let mut t2 = sample_v2_track(11, "Kick", TRACK_GUITAR, 88.0);
+    let mut t2 = sample_docked_track(11, "Kick", TRACK_GUITAR, 88.0);
     t2.group_depth = 1;
     t2.lanes = vec![(LaneKind::Automation(1), 36.0), (LaneKind::Take(2), 42.0)];
-    let mut t3 = sample_v2_track(12, "Snare", TRACK_VOCAL, 112.0);
+    let mut t3 = sample_docked_track(12, "Snare", TRACK_VOCAL, 112.0);
     t3.group_depth = 1;
     t3.arbitration = TrackPlaybackArbitration::launcher(0);
-    let mut t4 = sample_v2_track(13, "Folded Bus", TRACK_GREEN, 54.0);
+    let mut t4 = sample_docked_track(13, "Folded Bus", TRACK_GREEN, 54.0);
     t4.kind = TrackKindView::Group;
     t4.folded = true;
-    let mut t5 = sample_v2_track(14, "Hidden Child", TRACK_GREEN, 72.0);
+    let mut t5 = sample_docked_track(14, "Hidden Child", TRACK_GREEN, 72.0);
     t5.group_depth = 1;
-    let t6 = sample_v2_track(15, "Bass", TRACK_DRUMS, 68.0);
+    let t6 = sample_docked_track(15, "Bass", TRACK_DRUMS, 68.0);
 
     let tracks = vec![t1, t2, t3, t4, t5, t6];
     let clips = vec![
-        sample_v2_clip(101, 11, 0, 960, TRACK_GUITAR),
-        sample_v2_clip(102, 12, 480, 1920, TRACK_VOCAL),
-        sample_v2_clip(103, 15, 0, 1920, TRACK_DRUMS),
+        sample_docked_clip(101, 11, 0, 960, TRACK_GUITAR),
+        sample_docked_clip(102, 12, 480, 1920, TRACK_VOCAL),
+        sample_docked_clip(103, 15, 0, 1920, TRACK_DRUMS),
     ];
     let scenes = vec![
         SceneColumn::new(
@@ -166,7 +168,7 @@ fn docked_arrangement_aligns_headers_launcher_and_timeline_1_to_1_across_scroll(
             "Intro",
             vec![(
                 12,
-                Some(LaunchCellV2 {
+                Some(DockedLaunchCell {
                     clip_id: 900,
                     name: "Snare Loop".into(),
                     color: TRACK_VOCAL,
@@ -371,10 +373,10 @@ fn multi_zone_clip_hit_testing_and_drag_chords() {
 #[test]
 fn docked_gestures_distinguish_alt_peek_vs_alt_slip_copy_link_and_container_step_in() {
     let tracks = vec![
-        sample_v2_track(1, "Audio", TRACK_DRUMS, 72.0),
-        sample_v2_track(2, "Drums", TRACK_GUITAR, 72.0),
+        sample_docked_track(1, "Audio", TRACK_DRUMS, 72.0),
+        sample_docked_track(2, "Drums", TRACK_GUITAR, 72.0),
     ];
-    let mut container_clip = sample_v2_clip(20, 2, 100, 500, TRACK_GUITAR);
+    let mut container_clip = sample_docked_clip(20, 2, 100, 500, TRACK_GUITAR);
     container_clip.container = Some(ContainerLook {
         container_id: 777,
         child_count: 3,
@@ -395,7 +397,7 @@ fn docked_gestures_distinguish_alt_peek_vs_alt_slip_copy_link_and_container_step
         ],
         overview: WaveLook::Absent,
     });
-    let mut linked_clip = sample_v2_clip(10, 1, 100, 500, TRACK_DRUMS);
+    let mut linked_clip = sample_docked_clip(10, 1, 100, 500, TRACK_DRUMS);
     linked_clip.selected = true;
     linked_clip.share = ShareView::Linked {
         pool: 55,
@@ -630,8 +632,8 @@ fn range_selection_and_contextual_action_bar_geometry_and_dispatch() {
 
     // End-to-end click on Cut button in floating bar inside Ui::arrangement_docked.
     let tracks = vec![
-        sample_v2_track(1, "T1", TRACK_DRUMS, 60.0),
-        sample_v2_track(2, "T2", TRACK_GUITAR, 90.0),
+        sample_docked_track(1, "T1", TRACK_DRUMS, 60.0),
+        sample_docked_track(2, "T2", TRACK_GUITAR, 90.0),
     ];
     let meters = default_meter();
     let view = DockedArrangementView {
@@ -839,9 +841,9 @@ fn cursor_anchored_zoom_and_inertial_nav_motion_invariants() {
 
 #[test]
 fn docked_cross_frame_double_click_opens_clip_and_container() {
-    let tracks = vec![sample_v2_track(1, "Drums", TRACK_DRUMS, 72.0)];
-    let normal_clip = sample_v2_clip(10, 1, 0, 1920, TRACK_DRUMS);
-    let mut container_clip = sample_v2_clip(20, 1, 2400, 4320, TRACK_GUITAR);
+    let tracks = vec![sample_docked_track(1, "Drums", TRACK_DRUMS, 72.0)];
+    let normal_clip = sample_docked_clip(10, 1, 0, 1920, TRACK_DRUMS);
+    let mut container_clip = sample_docked_clip(20, 1, 2400, 4320, TRACK_GUITAR);
     container_clip.container = Some(ContainerLook {
         container_id: 777,
         child_count: 2,
@@ -920,11 +922,16 @@ fn docked_cross_frame_double_click_opens_clip_and_container() {
     };
 
     let _ = two_frame_click(&mut ui, &mut state, c10_pt, 0.10);
-    let (_, rel2) = two_frame_click(&mut ui, &mut state, c10_pt, 0.22);
+    let (press2, rel2) = two_frame_click(&mut ui, &mut state, c10_pt, 0.22);
     assert!(
-        rel2.actions
-            .contains(&DockedArrangementAction::OpenClip { clip: 10 }),
-        "expected OpenClip on 2-frame double-click, got {:?}",
+        press2
+            .actions
+            .contains(&DockedArrangementAction::OpenClip { clip: 10 })
+            || rel2
+                .actions
+                .contains(&DockedArrangementAction::OpenClip { clip: 10 }),
+        "expected OpenClip on 2-frame double-click, got press={:?} rel={:?}",
+        press2.actions,
         rel2.actions
     );
 
@@ -945,7 +952,7 @@ fn docked_cross_frame_double_click_opens_clip_and_container() {
 
 #[test]
 fn docked_shortcuts_respect_keyboard_focus_and_shift_modifiers() {
-    let tracks = vec![sample_v2_track(1, "Drums", TRACK_DRUMS, 72.0)];
+    let tracks = vec![sample_docked_track(1, "Drums", TRACK_DRUMS, 72.0)];
     let meters = default_meter();
     let view = DockedArrangementView {
         tracks: &tracks,

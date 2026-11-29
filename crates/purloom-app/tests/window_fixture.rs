@@ -252,10 +252,59 @@ fn build(target: &Path) -> String {
     window.set_device_mode("layout");
     let rect = window.graph_rect();
     let view = window.wb().layout_view().expect("the layout view");
-    let geometry = purloom_ui::views::layout_geometry(rect, &view);
+    let slots: Vec<purloom_ui::views::SurfaceSlot> = view
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (col, row) = s.cell.unwrap_or((0, 0));
+            purloom_ui::views::SurfaceSlot {
+                key: purloom_ui::views::SurfaceCellKey(i as u64 + 1),
+                param: Some(purloom_ui::views::ParamKeyView(i as u64 + 1)),
+                label: s.label.clone(),
+                target: s.target.clone(),
+                available: s.available,
+                kind: purloom_ui::views::SurfaceWidgetKind::Knob,
+                span: purloom_ui::views::CellSpan::new(col, row, 1, 1),
+                telemetry: purloom_ui::views::SurfaceTelemetry::default(),
+            }
+        })
+        .collect();
+    let tray: Vec<purloom_ui::views::ExposeTrayItem> = view
+        .spare
+        .iter()
+        .enumerate()
+        .map(|(i, s)| purloom_ui::views::ExposeTrayItem {
+            param: purloom_ui::views::ParamKeyView(10_000 + i as u64),
+            label: s.label.clone(),
+            target: s.target.clone(),
+            bipolar: false,
+            suggested_kind: purloom_ui::views::SurfaceWidgetKind::Knob,
+        })
+        .collect();
+    let surface_view = purloom_ui::views::SurfaceDesignerView {
+        epoch: 1,
+        mode: purloom_ui::views::DesignerMode::Edit,
+        columns: view.columns,
+        rows: 4,
+        editable: view.editable,
+        has_panel: view.has_panel,
+        accent: purloom_ui::theme::TRACK_INSTRUMENTS,
+        slots: &slots,
+        tray: &tray,
+    };
+    let geometry = purloom_ui::views::surface_geometry(rect, &surface_view);
     let centre = |cell: purloom_gfx::Rect| Point::new(cell.center().x, cell.center().y);
-    mark(&mut map, "layout-tile-0", centre(geometry.cell(0, 0)));
-    mark(&mut map, "layout-cell-1-1", centre(geometry.cell(1, 1)));
+    mark(
+        &mut map,
+        "layout-tile-0",
+        centre(geometry.span_rect(purloom_ui::views::CellSpan::new(0, 0, 1, 1))),
+    );
+    mark(
+        &mut map,
+        "layout-cell-1-1",
+        centre(geometry.span_rect(purloom_ui::views::CellSpan::new(1, 1, 1, 1))),
+    );
     window.set_device_mode("panel");
 
     window.click_page(1);

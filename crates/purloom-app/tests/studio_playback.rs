@@ -502,7 +502,9 @@ fn a_workbench_opened_the_headless_way_has_no_audio() {
     assert!(Services::real(std::sync::Arc::new(|| {}))
         .playback
         .is_some());
-    let snapshot = purloom_app::open_workbench_for_snapshot(scratch.path()).unwrap();
+    let mut snapshot = purloom_app::open_workbench(scratch.path()).unwrap();
+    snapshot.load_waveforms(|| {});
+    snapshot.wait_waveforms();
     assert!(snapshot.studio().audio().is_none() && !snapshot.studio().can(A::StopOrHome));
     let folder = scratch.path().to_string_lossy().into_owned();
     let args = parse_window_args(&[folder.as_str()]).unwrap();

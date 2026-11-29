@@ -1,9 +1,7 @@
 use purloom_gfx::{Command, Rect};
 
 use super::super::grip::grip_steps;
-use super::layout::{
-    cue_strip_layout, master_strip_layout, CueStripLayout, MasterStripLayout, LEGACY_HEADER,
-};
+use super::layout::{cue_strip_layout, master_strip_layout, CueStripLayout, MasterStripLayout};
 use super::model::{
     ConsoleControl, CueStripView, MasterStripView, MixerConsoleAction, MixerConsoleState,
     SectionVisibility, StripDensity, StripKind,
@@ -17,9 +15,9 @@ use super::taper::{
     format_db_readout, format_gain_db_short, format_gain_db_tabular, format_lufs_readout,
     segmented_gain_to_unit, segmented_unit_to_gain, FADER_UNITY_UNIT,
 };
-use crate::layout::{inset, split_bottom, split_left, split_top};
-use crate::theme::{SPACE_1, SPACE_2, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TRACK_MASTER};
-use crate::{Align, Material, Ui, WidgetId};
+use crate::layout::inset;
+use crate::theme::{TEXT_10, TEXT_11, TEXT_12, TEXT_13};
+use crate::{Align, Ui};
 
 const MASTER_ROLE_SELECT: u64 = 101;
 const MASTER_ROLE_FADER: u64 = 102;
@@ -34,8 +32,6 @@ const MASTER_ROLE_MUTE: u64 = 109;
 const CUE_ROLE_FADER: u64 = 201;
 const CUE_ROLE_CLIP: u64 = 202;
 const CUE_ROLE_MUTE: u64 = 203;
-
-const LEGACY_MASTER_FADER: WidgetId = WidgetId::new("mixer").child(901);
 
 /// Renders the full commercial pinned-right Master strip:
 /// top 3px bar, header + PDC badge, master inserts, real segmented dB fader,
@@ -403,59 +399,4 @@ pub(super) fn draw_cue_strip(
     }
 
     layout
-}
-
-/// Upgraded legacy Master strip used by `Ui::mixer_page` (fixes the old meter-only master strip
-/// by rendering a real unity-calibrated fader alongside the stereo meter and tabular peak readout,
-/// while preserving 100% compatibility with all legacy integration tests).
-pub(super) fn draw_legacy_master_strip(ui: &mut Ui, area: Rect, levels: [f32; 2]) {
-    let p = ui.theme().palette;
-    let rect = Rect::new(
-        area.x + SPACE_2,
-        area.y + SPACE_2,
-        (area.width - SPACE_2).max(0.0),
-        (area.height - 2.0 * SPACE_2).max(0.0),
-    );
-    ui.panel(rect, Material::Raised);
-    ui.scene().push(Command::Rect {
-        rect: Rect::new(rect.x, rect.y, rect.width, 3.0),
-        radius: 0.0,
-        color: TRACK_MASTER,
-    });
-    let inner = inset(rect, SPACE_2, SPACE_2);
-    let (head, rest) = split_top(inner, LEGACY_HEADER);
-    ui.label(
-        head,
-        "Master",
-        TEXT_13.medium(),
-        p.text_primary,
-        Align::Start,
-    );
-    let (text, body) = split_bottom(rest, TEXT_11.line_height + SPACE_2);
-    let (fader_col, meter_col) = split_left(body, (body.width * 0.56).max(24.0));
-    let fader_track = inset(fader_col, 0.0, 6.0);
-    let _ = draw_segmented_fader(
-        ui,
-        LEGACY_MASTER_FADER,
-        fader_col,
-        fader_track,
-        Rect::new(0.0, 0.0, 0.0, 0.0),
-        1.0,
-        TRACK_MASTER,
-        true,
-    );
-    ui.meter(inset(meter_col, 4.0, SPACE_1), levels);
-    let peak = levels[0].max(levels[1]);
-    let shown = if peak.is_nan() || peak <= -60.0 {
-        "-inf".to_owned()
-    } else {
-        format!("{peak:.1} dB")
-    };
-    ui.label(
-        text,
-        &shown,
-        TEXT_11.mono().tabular(),
-        p.text_secondary,
-        Align::Center,
-    );
 }

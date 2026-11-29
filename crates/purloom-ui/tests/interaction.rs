@@ -1,7 +1,8 @@
 use purloom_gfx::{rasterize, Color, Point, Rect};
 use purloom_ui::{
-    dial_angle, meter_fraction, Event, Fader, Knob, Modifiers, Response, TextSystem, Ui, WidgetId,
-    FINE_WHEEL_STEP, KNOB_DRAG_PIXELS, WHEEL_STEP,
+    db_to_fader_unit, dial_angle, fader_unit_to_db, meter_fraction, AutoState, Event, FaderSpec,
+    KnobSpec, ModRoute, Modifiers, Response, TextSystem, Ui, WidgetId, FINE_WHEEL_STEP,
+    KNOB_DRAG_PIXELS, WHEEL_STEP,
 };
 
 const BUTTON: Rect = Rect::new(10.0, 10.0, 80.0, 28.0);
@@ -56,19 +57,27 @@ impl Harness {
 
     fn knob(&mut self, value: f32, events: &[Event]) -> Response {
         self.frame(events, |ui| {
-            ui.knob(
+            let response = ui.knob(
                 WidgetId::new("cutoff"),
                 KNOB,
-                &Knob {
+                &KnobSpec {
                     label: "Cutoff",
                     value,
                     default: 0.25,
                     bipolar: false,
-                    modulation: None,
+                    routes: &[],
+                    effective_value: None,
+                    telemetry_slot: None,
+                    automation: AutoState::None,
                     display: "1.20 kHz",
                     color: COLOR,
+                    hint: None,
                 },
-            )
+            );
+            Response {
+                changed: response.value,
+                ..response.base
+            }
         })
     }
 }
@@ -259,11 +268,9 @@ fn a_drag_keeps_the_pointer_when_it_leaves_the_window() {
 fn faders_move_by_the_track_length_and_reset_on_double_click() {
     let mut h = Harness::new();
     let rect = Rect::new(0.0, 0.0, 40.0, 140.0);
-    let fader = |value: f32| Fader {
-        value,
-        default: 0.75,
-        display: "-6.0",
-        color: COLOR,
+    let fader = |value: f32| FaderSpec {
+        default_db: fader_unit_to_db(0.75),
+        ..FaderSpec::new(fader_unit_to_db(value), COLOR)
     };
     let id = WidgetId::new("volume");
     h.frame(&[], |ui| ui.fader(id, rect, &fader(0.2)));
@@ -275,15 +282,17 @@ fn faders_move_by_the_track_length_and_reset_on_double_click() {
         ],
         |ui| ui.fader(id, rect, &fader(0.2)),
     );
-    assert!((moved.changed.unwrap() - 0.7).abs() < 1e-5, "{moved:?}");
+    let moved_unit = db_to_fader_unit(moved.changed_db.unwrap());
+    assert!((moved_unit - 0.7).abs() < 1e-5, "{moved:?}");
     let tap = Point::new(20.0, 60.0);
     let current = Point::new(20.0, 100.0 - track / 2.0);
     let first = h.frame(&[release(current), press(tap), release(tap)], |ui| {
         ui.fader(id, rect, &fader(0.7))
     });
-    assert_eq!(first.changed, None);
+    assert_eq!(first.changed_db, None);
     let reset = h.frame(&[press(tap)], |ui| ui.fader(id, rect, &fader(0.7)));
-    assert_eq!(reset.changed, Some(0.75));
+    let reset_unit = db_to_fader_unit(reset.changed_db.unwrap());
+    assert!((reset_unit - 0.75).abs() < 1e-5, "{reset:?}");
 }
 
 #[test]
@@ -334,27 +343,39 @@ fn dial_and_meter_mappings_cover_their_ranges() {
 
 #[test]
 fn a_modulated_knob_draws_its_range_outside_the_value_ring() {
-    let render = |modulation: Option<(f32, f32)>| {
+    let render = |routes: &[ModRoute]| {
         let mut ui = Ui::new(TextSystem::bundled());
         ui.begin_frame(80, 100, 0.0, &[]);
         ui.knob(
             WidgetId::new("k"),
             KNOB,
-            &Knob {
+            &KnobSpec {
                 label: "Cutoff",
                 value: 0.5,
                 default: 0.5,
                 bipolar: false,
-                modulation,
+                routes,
+                effective_value: None,
+                telemetry_slot: None,
+                automation: AutoState::None,
                 display: "1.20 kHz",
                 color: Color::rgb(255, 0, 0),
+                hint: None,
             },
         );
         rasterize(&ui.end_frame()).unwrap()
     };
-    let plain = render(None);
-    let modulated = render(Some((0.4, 0.9)));
-    let radius = 28.0 - 4.0 + 3.5;
+    let plain = render(&[]);
+    let routes = [ModRoute {
+        id: 1,
+        depth: 0.4,
+        bipolar: false,
+        enabled: true,
+        selected: false,
+        color: Color::rgb(255, 0, 0),
+    }];
+    let modulated = render(&routes);
+    let radius = 28.0 - 7.5 + 3.0;
     let angle = dial_angle(0.8);
     let x = (KNOB_CENTER.x + angle.cos() * radius) as u32;
     let y = (KNOB_CENTER.y + angle.sin() * radius) as u32;
@@ -363,8 +384,9 @@ fn a_modulated_knob_draws_its_range_outside_the_value_ring() {
     let [r, g, _, _] = plain.pixel(x, y).unwrap();
     assert!(r < g + 10, "plain pixel {:?}", plain.pixel(x, y));
     let value_angle = dial_angle(0.25);
-    let vx = (KNOB_CENTER.x + value_angle.cos() * (radius - 3.5)) as u32;
-    let vy = (KNOB_CENTER.y + value_angle.sin() * (radius - 3.5)) as u32;
+    let plain_radius = 28.0 - 4.0;
+    let vx = (KNOB_CENTER.x + value_angle.cos() * plain_radius) as u32;
+    let vy = (KNOB_CENTER.y + value_angle.sin() * plain_radius) as u32;
     let [r, g, _, _] = plain.pixel(vx, vy).unwrap();
     assert!(r > 200 && g < 60, "value arc {:?}", plain.pixel(vx, vy));
 }

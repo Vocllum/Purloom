@@ -50,6 +50,8 @@ const THEME_KNOWN_KEYS: &[&str] = &[
 ];
 const DOCK_KNOWN_KEYS: &[&str] = &["layout", "edit_layout", "pinned_toolbar_actions"];
 const EXTENSION_KNOWN_KEYS: &[&str] = &["auto_reload", "entries"];
+const PLUGINS_KNOWN_KEYS: &[&str] = &["clap_search_paths", "include_default_clap_paths"];
+const PLUGINS_FALLBACK: &str = "Plugin settings are invalid. Using defaults.";
 
 type JsonFields = BTreeMap<String, String>;
 
@@ -304,6 +306,23 @@ impl ExtensionPreferences {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsPreferences {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clap_search_paths: Vec<PathBuf>,
+    pub include_default_clap_paths: bool,
+}
+
+impl Default for PluginsPreferences {
+    fn default() -> Self {
+        Self {
+            clap_search_paths: Vec::new(),
+            include_default_clap_paths: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SectionPreservation<T> {
     unknown: JsonFields,
@@ -326,10 +345,12 @@ pub struct Preferences {
     pub theme: ThemePreferences,
     pub dock: DockPreferences,
     pub extensions: ExtensionPreferences,
+    pub plugins: PluginsPreferences,
     preview_fields: JsonFields,
     theme_section: SectionPreservation<ThemePreferences>,
     dock_section: SectionPreservation<DockPreferences>,
     extensions_section: SectionPreservation<ExtensionPreferences>,
+    plugins_section: SectionPreservation<PluginsPreferences>,
     ui_locations: JsonFields,
     unknown_fields: JsonFields,
 }
@@ -342,10 +363,12 @@ impl Default for Preferences {
             theme: ThemePreferences::default(),
             dock: DockPreferences::default(),
             extensions: ExtensionPreferences::default(),
+            plugins: PluginsPreferences::default(),
             preview_fields: JsonFields::new(),
             theme_section: SectionPreservation::default(),
             dock_section: SectionPreservation::default(),
             extensions_section: SectionPreservation::default(),
+            plugins_section: SectionPreservation::default(),
             ui_locations: JsonFields::new(),
             unknown_fields: JsonFields::new(),
         }
@@ -359,10 +382,12 @@ impl PartialEq for Preferences {
             && self.theme == other.theme
             && self.dock == other.dock
             && self.extensions == other.extensions
+            && self.plugins == other.plugins
             && self.preview_fields == other.preview_fields
             && self.theme_section.unknown == other.theme_section.unknown
             && self.dock_section.unknown == other.dock_section.unknown
             && self.extensions_section.unknown == other.extensions_section.unknown
+            && self.plugins_section.unknown == other.plugins_section.unknown
             && self.ui_locations == other.ui_locations
             && self.unknown_fields == other.unknown_fields
     }
@@ -375,6 +400,7 @@ struct Decoded {
     theme_fallback: bool,
     dock_fallback: bool,
     extensions_fallback: bool,
+    plugins_fallback: bool,
 }
 
 impl Decoded {
@@ -394,6 +420,9 @@ impl Decoded {
         }
         if self.extensions_fallback {
             notices.push(EXTENSIONS_FALLBACK.to_owned());
+        }
+        if self.plugins_fallback {
+            notices.push(PLUGINS_FALLBACK.to_owned());
         }
         (self.preferences, notices)
     }
@@ -449,6 +478,14 @@ impl Preferences {
 
     pub fn set_extensions(&mut self, extensions: ExtensionPreferences) {
         self.extensions = extensions;
+    }
+
+    pub fn plugins(&self) -> &PluginsPreferences {
+        &self.plugins
+    }
+
+    pub fn set_plugins(&mut self, plugins: PluginsPreferences) {
+        self.plugins = plugins;
     }
 
     pub fn notes_tools_hidden(&self) -> Result<Vec<String>, String> {
@@ -520,6 +557,12 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
         EXTENSION_KNOWN_KEYS,
         sanitize_extensions,
     );
+    let (plugins, plugins_section, plugins_fallback) = take_section(
+        &mut unknown_fields,
+        "plugins",
+        PLUGINS_KNOWN_KEYS,
+        sanitize_plugins,
+    );
     Ok(Decoded {
         preferences: Preferences {
             preview_volume,
@@ -527,10 +570,12 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
             theme,
             dock,
             extensions,
+            plugins,
             preview_fields,
             theme_section,
             dock_section,
             extensions_section,
+            plugins_section,
             ui_locations,
             unknown_fields,
         },
@@ -539,6 +584,7 @@ fn decode_preferences(data: &[u8]) -> Result<Decoded, ReadError> {
         theme_fallback,
         dock_fallback,
         extensions_fallback,
+        plugins_fallback,
     })
 }
 
@@ -807,6 +853,11 @@ fn sanitize_extensions(extensions: &ExtensionPreferences) -> Option<ExtensionPre
     Some(extensions.clone())
 }
 
+#[allow(clippy::unnecessary_wraps)]
+fn sanitize_plugins(plugins: &PluginsPreferences) -> Option<PluginsPreferences> {
+    Some(plugins.clone())
+}
+
 fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str> {
     if !(1..=MAX_DAG_WORKERS).contains(&preferences.dag_workers) {
         return Err(SAVE_INVALID_DAG_WORKERS);
@@ -839,6 +890,12 @@ fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str>
         sanitize_extensions,
         SAVE_FAILED,
     )?;
+    let plugins = encode_section(
+        &preferences.plugins,
+        &preferences.plugins_section,
+        sanitize_plugins,
+        SAVE_FAILED,
+    )?;
     let version = VERSION.to_string();
     let dag_workers_str = preferences.dag_workers.to_string();
     let mut known: Vec<(&str, &str)> = vec![
@@ -857,6 +914,9 @@ fn encode_preferences(preferences: &Preferences) -> Result<String, &'static str>
     }
     if let Some(extensions) = extensions.as_deref() {
         known.push(("extensions", extensions));
+    }
+    if let Some(plugins) = plugins.as_deref() {
+        known.push(("plugins", plugins));
     }
     let data = encode_object(&known, &preferences.unknown_fields)?;
     if data.len() > LIMIT {

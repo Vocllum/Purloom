@@ -97,7 +97,7 @@ pub fn pin_capacity(
 }
 
 impl Ui {
-    pub(super) fn menu_strip(
+    pub fn menu_strip(
         &mut self,
         rect: Rect,
         view: &StripView,

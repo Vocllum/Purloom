@@ -9,7 +9,7 @@ use purloom_app::extensions::{
 };
 use purloom_app::preferences::ExtensionTier;
 use purloom_app::studio::{Services, Studio};
-use purloom_app::{Dialog, Workbench};
+use purloom_app::{ActionId, ActionRegistry, Dialog, Workbench};
 use purloom_core::Project;
 use purloom_gfx::Rect;
 use purloom_ui::views::{ExtensionsAction, PreferencesTab};
@@ -461,4 +461,143 @@ fn three_tier_sandbox_gate_and_ui_surface_execute_and_enforce_undo_and_consent()
         .contains_key("t2_chord_helper"));
     assert!(!wb.action_exists("ext.t2_chord_helper.insert_chord_track"));
     assert!(wb.extension_host().record("t2_chord_helper").is_none());
+}
+
+#[test]
+fn extension_custom_shortcuts_survive_disable_enable_reload_and_purge_on_remove() {
+    let scratch = ScratchDir::new("probe-j");
+    let ext_dir = scratch.child("acme_meters");
+    write_manifest(
+        &ext_dir,
+        r#"{
+            "id": "acme_meters",
+            "name": "Acme Meters",
+            "version": "1.0.0",
+            "author": "Acme",
+            "summary": "Reset meter peaks.",
+            "tier": "Tier2",
+            "contributions": ["Command"],
+            "capabilities": ["studio.command"],
+            "commands": [
+                {
+                    "command": "reset_peaks",
+                    "title": "Reset Peaks",
+                    "scope": "Global",
+                    "capability": "studio.command",
+                    "mode": "commit",
+                    "recipe": [{"kind": "add_track", "name": "Meter"}]
+                }
+            ]
+        }"#,
+    );
+
+    let shortcuts_path = scratch.0.join("shortcuts.json");
+    fs::write(
+        &shortcuts_path,
+        r#"{"version":1,"bindings":[{"command":"ext.acme_meters.reset_peaks","keys":["Alt+J"]}]}"#,
+    )
+    .unwrap();
+
+    let mut wb = Workbench::blank(Services::headless());
+    let reg = ActionRegistry::load_shortcuts(&shortcuts_path).unwrap();
+    wb.apply_registry(reg);
+    assert_eq!(wb.load_extension_folder(&ext_dir).unwrap(), "acme_meters");
+    assert_eq!(
+        wb.action_shortcut_label("ext.acme_meters.reset_peaks")
+            .as_deref(),
+        Some("Alt+J")
+    );
+
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: false,
+    });
+    assert!(!wb.action_exists("ext.acme_meters.reset_peaks"));
+    wb.registry().save_shortcuts(&shortcuts_path).unwrap();
+    let saved_while_disabled = fs::read_to_string(&shortcuts_path).unwrap();
+    assert!(saved_while_disabled.contains("ext.acme_meters.reset_peaks"));
+    assert!(saved_while_disabled.contains("Alt+J"));
+
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: true,
+    });
+    assert_eq!(
+        wb.action_shortcut_label("ext.acme_meters.reset_peaks")
+            .as_deref(),
+        Some("Alt+J")
+    );
+
+    wb.reload_extension("acme_meters").unwrap();
+    assert_eq!(
+        wb.action_shortcut_label("ext.acme_meters.reset_peaks")
+            .as_deref(),
+        Some("Alt+J")
+    );
+    wb.registry().save_shortcuts(&shortcuts_path).unwrap();
+    let saved_after_reload = fs::read_to_string(&shortcuts_path).unwrap();
+    assert!(saved_after_reload.contains("ext.acme_meters.reset_peaks"));
+    assert!(saved_after_reload.contains("Alt+J"));
+
+    let mut ui = Ui::new(TextSystem::bundled());
+    wb.open_preferences(PreferencesTab::Extensions);
+    ui.begin_frame(1280, 720, 0.1, &[]);
+    wb.frame(&mut ui, Rect::new(0.0, 0.0, 1280.0, 720.0), &[]);
+    let _ = ui.end_frame();
+    wb.close_preferences();
+    assert_eq!(
+        wb.action_shortcut_label("ext.acme_meters.reset_peaks")
+            .as_deref(),
+        Some("Alt+J")
+    );
+
+    // Conflict while re-enabling surfaces a toast instead of silently swallowing Err.
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: false,
+    });
+    let mut conflict_reg = wb.registry().clone();
+    conflict_reg
+        .set_user_triggers(
+            &ActionId::builtin("play_stop"),
+            vec!["Alt+J".parse().unwrap()],
+        )
+        .unwrap();
+    wb.apply_registry(conflict_reg);
+    let toasts_before = wb.toast_count();
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: true,
+    });
+    assert!(!wb.action_exists("ext.acme_meters.reset_peaks"));
+    assert_eq!(wb.toast_count(), toasts_before + 1);
+    assert!(wb
+        .status_message()
+        .is_some_and(|msg| msg.contains("conflicts")));
+
+    let mut clean_reg = wb.registry().clone();
+    clean_reg.reset_user_triggers(&ActionId::builtin("play_stop"));
+    wb.apply_registry(clean_reg);
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: true,
+    });
+    assert_eq!(
+        wb.action_shortcut_label("ext.acme_meters.reset_peaks")
+            .as_deref(),
+        Some("Alt+J")
+    );
+
+    // Permanent removal while disabled also purges deferred overrides.
+    wb.dispatch_extensions_action(ExtensionsAction::ToggleEnabled {
+        id: ActionRef::from_static("acme_meters"),
+        enabled: false,
+    });
+    wb.dispatch_extensions_action(ExtensionsAction::Remove {
+        id: ActionRef::from_static("acme_meters"),
+    });
+    assert!(!wb.action_exists("ext.acme_meters.reset_peaks"));
+    wb.registry().save_shortcuts(&shortcuts_path).unwrap();
+    let saved_after_remove = fs::read_to_string(&shortcuts_path).unwrap();
+    assert!(!saved_after_remove.contains("ext.acme_meters.reset_peaks"));
 }

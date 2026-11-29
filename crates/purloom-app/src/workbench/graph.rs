@@ -9,8 +9,8 @@ use purloom_core::{
 use purloom_devices::{Dir, Domain};
 use purloom_gfx::Point;
 use purloom_ui::views::{
-    ControlView, Inspector, InspectorControl, LayoutAction, NodeKind, NodeView, PortView,
-    SampleSlot, Signal, SlotView, SpareView, WireInspect, WireView,
+    ControlView, GraphModelNode, GraphModelPort, GraphModelWire, Inspector, InspectorControl,
+    LayoutAction, NodeKind, SampleSlot, Signal, SlotView, SpareView, WireInspect,
 };
 use purloom_ui::MenuItem;
 
@@ -44,8 +44,8 @@ pub(super) enum Choice {
 
 #[derive(Clone)]
 pub(super) struct GraphModel {
-    pub(super) nodes: Vec<NodeView>,
-    pub(super) wires: Vec<WireView>,
+    pub(super) nodes: Vec<GraphModelNode>,
+    pub(super) wires: Vec<GraphModelWire>,
     pub(super) inspector: Inspector,
     pub(super) catalogue: Vec<MenuItem>,
     pub(super) epoch: u64,
@@ -233,10 +233,10 @@ impl GraphModel {
         let suite = owner.inner.as_deref()?;
         let (sources, sinks) = boundary(suite);
         let mut slots = Vec::new();
-        let mut views: Vec<NodeView> = Vec::new();
+        let mut views: Vec<GraphModelNode> = Vec::new();
         let mut ins: Vec<Vec<ParamKey>> = Vec::new();
         let mut outs: Vec<Vec<ParamKey>> = Vec::new();
-        let port_view = |entry: &(ParamKey, String, Signal)| PortView {
+        let port_view = |entry: &(ParamKey, String, Signal)| GraphModelPort {
             label: entry.1.clone(),
             signal: entry.2,
             connected: false,
@@ -245,7 +245,7 @@ impl GraphModel {
             slots.push(Slot::Source);
             ins.push(Vec::new());
             outs.push(sources.iter().map(|entry| entry.0.clone()).collect());
-            views.push(NodeView {
+            views.push(GraphModelNode {
                 name: "Suite inputs".to_owned(),
                 detail: String::new(),
                 kind: NodeKind::Source,
@@ -262,7 +262,7 @@ impl GraphModel {
             slots.push(Slot::Node(node.id));
             ins.push(ports.inputs.iter().map(|entry| entry.0.clone()).collect());
             outs.push(ports.outputs.iter().map(|entry| entry.0.clone()).collect());
-            views.push(NodeView {
+            views.push(GraphModelNode {
                 name: device_name(node),
                 detail: if node.inner.is_some() {
                     "suite".to_owned()
@@ -288,7 +288,7 @@ impl GraphModel {
             slots.push(Slot::Sink);
             ins.push(sinks.iter().map(|entry| entry.0.clone()).collect());
             outs.push(Vec::new());
-            views.push(NodeView {
+            views.push(GraphModelNode {
                 name: "Suite outputs".to_owned(),
                 detail: String::new(),
                 kind: NodeKind::Sink,
@@ -320,7 +320,7 @@ impl GraphModel {
             if let (Some(keys), Some(view)) = (outs.get_mut(from), views.get_mut(from)) {
                 if !keys.contains(&wire.from.key) {
                     keys.push(wire.from.key.clone());
-                    view.outputs.push(PortView {
+                    view.outputs.push(GraphModelPort {
                         label: display_text(wire.from.key.as_str()),
                         signal: Signal::Control,
                         connected: false,
@@ -330,7 +330,7 @@ impl GraphModel {
             if let (Some(keys), Some(view)) = (ins.get_mut(to), views.get_mut(to)) {
                 if !keys.contains(&wire.to.key) {
                     keys.push(wire.to.key.clone());
-                    view.inputs.push(PortView {
+                    view.inputs.push(GraphModelPort {
                         label: display_text(wire.to.key.as_str()),
                         signal: Signal::Control,
                         connected: false,
@@ -365,7 +365,7 @@ impl GraphModel {
             };
             views[from].outputs[from_port].connected = true;
             views[to].inputs[to_port].connected = true;
-            wires.push(WireView {
+            wires.push(GraphModelWire {
                 from: (from, from_port),
                 to: (to, to_port),
                 amount: wire.amount as f32,

@@ -1,15 +1,15 @@
 mod playback_sim;
 mod route_support;
 
-use playback_sim::MS;
-use purloom_app::{stored_value, LiveStats, PlaybackPort};
+use playback_sim::{SimPlayback, MS, SECOND};
+use purloom_app::{stored_value, BackendEvent, LiveStats, PlaybackPort, PlaybackState};
 use purloom_core::{
     Addr, ChangeSet, ClipId, Command, DeviceId, History, LaneId, LanePoint, LoopRange, Shape,
     Target, Tick, TrackId, TrackMix,
 };
 use route_support::{
-    add_gain, counts, key, mix_of, routed, set_exposed, set_level, structural, suite_fixture, Dice,
-    Fixture, Rig, LEVELS, SETTLED,
+    add_gain, bits, counts, differs, equals, fixture, key, mix_of, offline, routed, set_exposed,
+    set_level, structural, suite_fixture, Dice, Fixture, Rig, LEVELS, RATE, SETTLED,
 };
 
 #[test]
@@ -280,6 +280,12 @@ fn two_swaps_in_flight_release_their_banks_once_both_are_collected() {
     assert_eq!((rig.held(0), rig.held(1)), (running, running));
     rig.render(512);
     rig.pb.live.poll();
+    assert_eq!(
+        (rig.held(0), rig.held(1), rig.held(2)),
+        (1, running, running)
+    );
+    rig.render(512);
+    rig.pb.live.poll();
     assert_eq!((rig.held(0), rig.held(1), rig.held(2)), (1, 1, running));
 }
 
@@ -520,4 +526,139 @@ fn an_exposed_key_edit_is_routed_to_the_leaf_slot_and_heard() {
     let from = 2_048 + SETTLED;
     rig.equals(&rig.model(), from);
     rig.differs(&stale, from);
+}
+
+#[test]
+fn live_param_and_mix_drags_trigger_zero_project_snapshot_clones() {
+    let mut rig = Rig::new("route-zero-snapshot", false);
+    rig.play();
+    rig.render(2_048);
+    let (publishes_before, stats_before, stale) =
+        (rig.pb.live.publish_count(), rig.stats(), rig.model());
+    assert!(!rig.pb.live.published_dirty());
+    rig.history.begin_group().unwrap();
+    for step in 0..100_u32 {
+        let value = 0.25 + 0.65 * f64::from(step) / 99.0;
+        rig.edit(set_level(rig.device, value));
+        if step % 25 == 0 {
+            let k = f32::from((step / 25) as u8) / 3.0;
+            let mix = TrackMix {
+                gain: 0.5 + 0.4 * k,
+                pan: -0.25 + 0.5 * k,
+                ..mix_of(&rig)
+            };
+            rig.edit(Command::SetTrackMix { id: rig.track, mix });
+        }
+    }
+    rig.history.end_group().unwrap();
+    assert_eq!(
+        rig.pb.live.publish_count(),
+        publishes_before,
+        "100 consecutive live param/mix drags must trigger 0 Project snapshot clones"
+    );
+    assert!(rig.pb.live.published_dirty());
+    let stats_after = rig.stats();
+    assert_eq!(stats_after.requests, stats_before.requests);
+    assert_eq!(stats_after.counters.swaps, stats_before.counters.swaps);
+    assert_eq!(stats_after.bank_writes, stats_before.bank_writes + 100);
+    assert_eq!(stats_after.bus_targets, stats_before.bus_targets + 8);
+    rig.render(4_096);
+    rig.pb.live.poll();
+    let from = 2_048 + SETTLED;
+    rig.equals(&rig.model(), from);
+    rig.differs(&stale, from);
+
+    rig.pb.advance(60 * MS);
+    rig.edit(structural());
+    assert_eq!(rig.pb.live.publish_count(), publishes_before + 1);
+    assert!(!rig.pb.live.published_dirty());
+    rig.settle();
+    rig.render(4_096);
+    let after_swap = rig.frame() - 4_096 + SETTLED;
+    rig.equals(&rig.model(), after_swap);
+}
+
+#[test]
+fn pending_live_drags_survive_recompiles_and_faulted_drags_fallback_to_snapshot() {
+    let Fixture {
+        mut scene,
+        track,
+        device,
+    } = fixture("route-pending-live");
+    let initial = offline(&scene.project, &scene.dir);
+    let mut pb = SimPlayback::new(RATE, &scene);
+    pb.running();
+    let mut history = History::new();
+    let publishes_before = pb.live.publish_count();
+    assert!(!pb.live.published_dirty());
+
+    history.begin_group().unwrap();
+    for step in 0..100_u32 {
+        let value = 0.25 + 0.65 * f64::from(step) / 99.0;
+        let changes = history
+            .do_changes(&mut scene.project, set_level(device, value))
+            .unwrap();
+        pb.live.project_changed(&scene.project, &changes);
+        if step % 25 == 0 {
+            let k = f32::from((step / 25) as u8) / 3.0;
+            let mix = TrackMix {
+                gain: 0.5 + 0.4 * k,
+                pan: -0.25 + 0.5 * k,
+                ..scene.project.tracks()[0].mix
+            };
+            let changes = history
+                .do_changes(&mut scene.project, Command::SetTrackMix { id: track, mix })
+                .unwrap();
+            pb.live.project_changed(&scene.project, &changes);
+        }
+    }
+    history.end_group().unwrap();
+
+    assert_eq!(pb.live.publish_count(), publishes_before);
+    assert!(pb.live.published_dirty());
+    let expected = offline(&scene.project, &scene.dir);
+
+    let assert_matches_expected = |pb: &mut SimPlayback, expected: &[u32]| {
+        pb.live.stop();
+        pb.live.play_from(Tick(0));
+        let heard = bits(&pb.render(4_096));
+        equals(&heard, expected, SETTLED);
+        differs(&heard, &initial, SETTLED);
+    };
+
+    pb.live.set_dag_workers(2);
+    pb.running();
+    assert_eq!(pb.live.publish_count(), publishes_before);
+    assert!(pb.live.published_dirty());
+    assert_matches_expected(&mut pb, &expected);
+
+    pb.sim.emit(BackendEvent::Lost);
+    pb.until("rebuilding", |s| s.state == PlaybackState::Rebuilding);
+    pb.advance(SECOND);
+    pb.running();
+    assert_eq!(pb.live.publish_count(), publishes_before);
+    assert!(pb.live.published_dirty());
+    assert_matches_expected(&mut pb, &expected);
+
+    pb.advance(SECOND);
+    pb.live.restart();
+    pb.running();
+    assert_eq!(pb.live.publish_count(), publishes_before);
+    assert!(pb.live.published_dirty());
+    assert_matches_expected(&mut pb, &expected);
+
+    pb.sim.render_wrong_sample_type();
+    pb.until("faulted", |s| s.state == PlaybackState::Faulted);
+    let changes = history
+        .do_changes(&mut scene.project, set_level(device, 0.35))
+        .unwrap();
+    pb.live.project_changed(&scene.project, &changes);
+    assert_eq!(pb.live.publish_count(), publishes_before + 1);
+    assert!(!pb.live.published_dirty());
+
+    let updated = offline(&scene.project, &scene.dir);
+    pb.advance(SECOND);
+    pb.live.restart();
+    pb.running();
+    assert_matches_expected(&mut pb, &updated);
 }

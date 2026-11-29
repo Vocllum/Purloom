@@ -1,9 +1,6 @@
 use purloom_core::{Project, Track, TrackId};
 use purloom_gfx::{Color, Rect};
-use purloom_ui::views::{
-    shell_layout_for, ConfirmButton, ConfirmView, InputView, InspectorPanelAction,
-    InspectorPanelView, RecordPhase, SelectionView, ShellParts, Tone,
-};
+use purloom_ui::views::{ConfirmButton, ConfirmView, InspectorPanelAction, RecordPhase, Tone};
 use purloom_ui::{ButtonKind, MenuItem, ToastKind, Ui, MAX_MENU_ITEMS};
 
 use super::names::{display_text, track_color, track_color_name, track_name};
@@ -374,32 +371,9 @@ pub(super) struct Gate {
 }
 
 pub(super) struct InspectorData {
-    title: String,
-    detail: String,
-    swatch: Option<Color>,
-    input: Option<Shown>,
-    note: String,
-    tone: Tone,
-}
-
-impl InspectorData {
-    pub(super) fn view(&self) -> InspectorPanelView<'_> {
-        InspectorPanelView {
-            selection: SelectionView {
-                title: &self.title,
-                detail: &self.detail,
-                swatch: self.swatch,
-            },
-            input: self.input.as_ref().map(|shown| InputView {
-                device: &shown.device,
-                devices: &shown.devices,
-                channels: &shown.channels,
-                channel_choices: &shown.channel_choices,
-            }),
-            note: &self.note,
-            tone: self.tone,
-        }
-    }
+    pub(super) input: Option<Shown>,
+    pub(super) note: String,
+    pub(super) tone: Tone,
 }
 
 fn selection_texts(
@@ -460,14 +434,9 @@ impl Workbench {
             self.recording.input.refresh(&mut self.studio);
         }
         let project = self.studio.project();
-        let count = self.studio.editor().selection().tracks.len();
         let track = selected.and_then(|id| project.tracks().iter().find(|found| found.id == id));
-        let (title, detail, swatch) = selection_texts(project, track, count);
         let (note, tone) = self.recording_note(track);
         Some(InspectorData {
-            title,
-            detail,
-            swatch,
             input: selected.map(|_| self.recording.input.shown()),
             note,
             tone,
@@ -529,7 +498,10 @@ impl Workbench {
             let text = "Recording goes to the selected track. Select exactly one track first.";
             return (text.to_owned(), Tone::Info);
         };
-        if self.studio.editor().loop_enabled() && self.studio.project().loop_range().is_some() {
+        if self.studio.editor().loop_enabled()
+            && self.studio.project().loop_range().is_some()
+            && !self.studio.take_lane_loop_recording()
+        {
             let text = "Turn off the Arranger Loop to record audio.";
             return (text.to_owned(), Tone::Warning);
         }
@@ -547,22 +519,24 @@ impl Workbench {
     }
 
     pub(super) fn reach_of(&self, area: Rect, open: bool) -> Reach {
-        let parts = self.shell_parts(open, self.nav.tab.is_some());
         let fits = |browser: bool| {
-            let wanted = ShellParts {
-                inspector: true,
-                browser,
-                ..parts
-            };
-            shell_layout_for(area, wanted).inspector.width > 0.0
+            self.solve_shell_layout_with(area, open, true, browser)
+                .inspector
+                .width
+                > 0.0
         };
-        let shown = parts.inspector && shell_layout_for(area, parts).inspector.width > 0.0;
-        let browser_helps = parts.browser && fits(false);
+        let shown = self.nav.inspector_open
+            && self
+                .solve_shell_layout_with(area, open, true, self.browser.open)
+                .inspector
+                .width
+                > 0.0;
+        let browser_helps = self.browser.open && fits(false);
         match (self.nav.inspector_open, shown) {
             (true, true) => Reach::Shown,
             (true, false) if browser_helps => Reach::CloseBrowser,
             (true, false) => Reach::Widen,
-            (false, _) if fits(parts.browser) => Reach::ShowFromView,
+            (false, _) if fits(self.browser.open) => Reach::ShowFromView,
             (false, _) if browser_helps => Reach::CloseBrowserThenView,
             (false, _) => Reach::WidenThenView,
         }

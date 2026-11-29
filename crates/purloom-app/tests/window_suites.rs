@@ -5,7 +5,7 @@ mod window_rig;
 
 use purloom_app::Dialog;
 use purloom_core::{load_suite, DeviceId, TrackId};
-use purloom_ui::views::{DeviceAction, GraphAction};
+use purloom_ui::views::{DeviceAction, DeviceGraphAction};
 use purloom_ui::Key;
 use window_rig::{note, Window};
 
@@ -58,8 +58,8 @@ fn save_suite_goes_through_the_chooser_and_the_file_holds_the_graph_panel_and_pr
 fn a_saved_suite_is_inserted_on_the_selected_track_from_the_browser_in_one_undo_step() {
     let (mut window, track, _) = rack("suite-insert");
     let path = save(&mut window);
-    let toggle = window_rig_browser_toggle(&mut window);
-    window.click(toggle);
+    assert!(window.wb().run_menu_item("View", "Browser"));
+    window.frame(&[]);
     window.select_track_row(0);
     let before = device_count(&mut window, track);
     let steps = window.wb().studio().history().undo_len();
@@ -94,7 +94,7 @@ fn a_saved_suite_nests_inside_the_graph_of_another_device() {
     assert_eq!(catalogue[0].trim(), "From file...");
     window
         .wb()
-        .device_action(DeviceAction::Graph(GraphAction::Add(0)));
+        .device_action(DeviceAction::Graph(DeviceGraphAction::Add(0)));
     window.frame(&[]);
     assert_eq!(window.wb().dialog(), Dialog::Chooser);
     window.chooser_goto(&path);
@@ -123,10 +123,4 @@ fn cancelling_the_suite_chooser_changes_nothing() {
     assert!(*window.wb().project() == before);
     assert!(!window.temp.join("basic-synth.purloom-suite").exists());
     assert_eq!(device_count(&mut window, track), 1);
-}
-
-fn window_rig_browser_toggle(window: &mut Window) -> purloom_gfx::Point {
-    let layout = window.layout();
-    let band = layout.pages;
-    purloom_gfx::Point::new(band.right() - 12.0 - 42.0, band.center().y)
 }

@@ -2,32 +2,41 @@ mod workbench_common;
 
 use std::fs;
 
-use purloom_app::{AppAction as A, Keymap, KeymapError, Shortcut, BINDINGS, SHORTCUT_COMMANDS};
+use purloom_app::{
+    ActionHandlerKind, ActionId, ActionKey, ActionRegistry, ActionScope, ActionTrigger,
+    AppAction as A, RegistryError, ShortcutConfigError,
+};
 use purloom_ui::views::NotesTool;
 use purloom_ui::{Event, Key, Modifiers};
 use workbench_common::Scratch;
 
-fn chord(text: &str) -> Shortcut {
+fn trigger(text: &str) -> ActionTrigger {
     text.parse().unwrap()
+}
+
+fn id(name: &str) -> ActionId {
+    ActionId::owned(name)
 }
 
 #[test]
 fn each_command_id_is_unique_and_every_default_has_one() {
-    assert_eq!(SHORTCUT_COMMANDS.len(), 45);
-    for (index, &(command, id)) in SHORTCUT_COMMANDS.iter().enumerate() {
-        assert!(!SHORTCUT_COMMANDS[..index]
+    let registry = ActionRegistry::builtins();
+    let app_entries: Vec<_> = registry
+        .all()
+        .filter(|desc| matches!(desc.handler, ActionHandlerKind::App(_)))
+        .collect();
+    assert_eq!(app_entries.len(), 45);
+    for (index, desc) in app_entries.iter().enumerate() {
+        assert!(!app_entries[..index]
             .iter()
-            .any(|&(earlier, name)| earlier == command || name == id));
+            .any(|earlier| earlier.handler == desc.handler || earlier.id == desc.id));
     }
-    assert!(BINDINGS
-        .iter()
-        .all(|binding| binding.action.shortcut_id().is_some()));
-    for (tool, id) in [
+    for (tool, expected_id) in [
         (NotesTool::Select, "notes_tool_select"),
         (NotesTool::Draw, "notes_tool_draw"),
         (NotesTool::Erase, "notes_tool_erase"),
     ] {
-        assert_eq!(A::SetNotesTool(tool).shortcut_id(), Some(id));
+        assert_eq!(A::SetNotesTool(tool).shortcut_id(), Some(expected_id));
     }
 }
 
@@ -35,15 +44,25 @@ fn each_command_id_is_unique_and_every_default_has_one() {
 fn aliases_and_unbinding_round_trip_as_overrides_then_defaults_can_be_restored() {
     let scratch = Scratch::new("shortcut-roundtrip");
     let path = scratch.path().join("prefs/shortcuts.json");
-    assert!(Keymap::load(&path).unwrap().overrides().is_empty());
-    Keymap::new(vec![
-        (A::PlayStop, vec![chord("J"), chord("Primary+Shift+J")]),
-        (A::Undo, vec![]),
+    assert_eq!(
+        ActionRegistry::load_shortcuts(&path)
+            .unwrap()
+            .overrides()
+            .count(),
+        0
+    );
+    ActionRegistry::with_shortcut_overrides(vec![
+        (
+            id("play_stop"),
+            vec![trigger("J"), trigger("Primary+Shift+J")],
+        ),
+        (id("undo"), vec![]),
     ])
     .unwrap()
-    .save(&path)
+    .save_shortcuts(&path)
     .unwrap();
-    let keys = Keymap::load(&path).unwrap();
+    let keys = ActionRegistry::load_shortcuts(&path).unwrap();
+    let scopes = [ActionScope::Global];
     for mac in [false, true] {
         let plain = Modifiers::default();
         let primary = Modifiers {
@@ -56,17 +75,27 @@ fn aliases_and_unbinding_round_trip_as_overrides_then_defaults_can_be_restored()
             ..primary
         };
         let label = if mac { "Cmd+Shift+J" } else { "Ctrl+Shift+J" };
+        assert_eq!(keys.trigger_labels(&id("play_stop"), mac), ["J", label]);
         assert_eq!(
-            keys.bindings(A::PlayStop, mac)
-                .map(|binding| binding.label(mac))
-                .collect::<Vec<_>>(),
-            ["J", label]
+            keys.resolve_key(ActionKey::J, plain, &scopes, mac, false),
+            Some(&id("play_stop"))
         );
-        assert_eq!(keys.resolve(mac, Key::J, plain, false), Some(A::PlayStop));
-        assert_eq!(keys.resolve(mac, Key::J, shifted, false), Some(A::PlayStop));
-        assert_eq!(keys.resolve(mac, Key::J, shifted, true), None);
-        assert_eq!(keys.resolve(mac, Key::P, plain, false), None);
-        assert_eq!(keys.resolve(mac, Key::Z, primary, false), None);
+        assert_eq!(
+            keys.resolve_key(ActionKey::J, shifted, &scopes, mac, false),
+            Some(&id("play_stop"))
+        );
+        assert_eq!(
+            keys.resolve_key(ActionKey::J, shifted, &scopes, mac, true),
+            None
+        );
+        assert_eq!(
+            keys.resolve_key(ActionKey::P, plain, &scopes, mac, false),
+            None
+        );
+        assert_eq!(
+            keys.resolve_key(ActionKey::Z, primary, &scopes, mac, false),
+            None
+        );
     }
     let event = Event::Key {
         key: Key::J,
@@ -74,45 +103,56 @@ fn aliases_and_unbinding_round_trip_as_overrides_then_defaults_can_be_restored()
         repeat: true,
         modifiers: Modifiers::default(),
     };
-    assert_eq!(keys.action_for_event(&event, false), None);
-    Keymap::default().save(&path).unwrap();
+    assert_eq!(keys.resolve_event(&event, &scopes, false, false), None);
+    ActionRegistry::builtins().save_shortcuts(&path).unwrap();
     assert_eq!(
-        Keymap::load(&path)
-            .unwrap()
-            .resolve(false, Key::P, Modifiers::default(), false),
-        Some(A::PlayStop)
+        ActionRegistry::load_shortcuts(&path).unwrap().resolve_key(
+            ActionKey::P,
+            Modifiers::default(),
+            &scopes,
+            false,
+            false
+        ),
+        Some(&id("play_stop"))
     );
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
 #[test]
 fn conflicts_include_default_aliases_and_chords_that_ignore_shift() {
-    for (key, expected) in [("Primary+Y", A::Redo), ("Shift+Plus", A::ZoomIn)] {
-        let result = Keymap::new(vec![(A::ToggleLoop, vec![chord(key)])]);
-        assert!(
-            matches!(result, Err(KeymapError::Conflict { first, second }) if first.action == expected && second.action == A::ToggleLoop)
-        );
+    for (key, expected) in [("Primary+Y", "redo"), ("Shift+Plus", "zoom_in")] {
+        let result =
+            ActionRegistry::with_shortcut_overrides(vec![(id("toggle_loop"), vec![trigger(key)])]);
+        assert!(matches!(
+            result,
+            Err(RegistryError::TriggerConflict(conflict))
+                if conflict.first == id(expected) && conflict.second == id("toggle_loop")
+        ));
     }
-    let map = Keymap::new(vec![
-        (A::ToggleLoop, vec![chord("Primary+Y")]),
-        (A::Redo, vec![chord("Primary+Shift+Z")]),
+    let map = ActionRegistry::with_shortcut_overrides(vec![
+        (id("toggle_loop"), vec![trigger("Primary+Y")]),
+        (id("redo"), vec![trigger("Primary+Shift+Z")]),
     ])
     .unwrap();
-    assert_eq!(map.bindings(A::Redo, false).count(), 1);
+    assert_eq!(map.effective_triggers(&id("redo")).len(), 1);
     assert_eq!(
-        map.bindings(A::ToggleLoop, false)
-            .next()
-            .unwrap()
-            .label(false),
-        "Ctrl+Y"
+        map.primary_shortcut_label(&id("toggle_loop"), false)
+            .as_deref(),
+        Some("Ctrl+Y")
     );
     assert!(matches!(
-        Keymap::new(vec![(A::ToggleLoop, vec![chord("Q"), chord("Q")])]),
-        Err(KeymapError::Conflict { .. })
+        ActionRegistry::with_shortcut_overrides(vec![(
+            id("toggle_loop"),
+            vec![trigger("Q"), trigger("Q")],
+        )]),
+        Err(RegistryError::TriggerConflict(_))
     ));
     assert!(matches!(
-        Keymap::new(vec![(A::ToggleLoop, vec![]), (A::ToggleLoop, vec![])]),
-        Err(KeymapError::DuplicateCommand(A::ToggleLoop))
+        ActionRegistry::with_shortcut_overrides(vec![
+            (id("toggle_loop"), vec![]),
+            (id("toggle_loop"), vec![]),
+        ]),
+        Err(RegistryError::DuplicateAction(found)) if found == id("toggle_loop")
     ));
 }
 
@@ -130,19 +170,21 @@ fn invalid_config_is_read_only_and_a_failed_save_cleans_its_temporary_file() {
     ] {
         fs::write(&path, input).unwrap();
         assert!(matches!(
-            Keymap::load(&path),
-            Err(KeymapError::InvalidFile(_))
+            ActionRegistry::load_shortcuts(&path),
+            Err(ShortcutConfigError::InvalidFile(_))
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), input);
     }
     fs::write(&path, vec![b' '; 64 * 1024 + 1]).unwrap();
     assert!(matches!(
-        Keymap::load(&path),
-        Err(KeymapError::InvalidFile(_))
+        ActionRegistry::load_shortcuts(&path),
+        Err(ShortcutConfigError::InvalidFile(_))
     ));
     let directory = scratch.path().join("directory");
     fs::create_dir(&directory).unwrap();
-    assert!(Keymap::default().save(&directory).is_err());
+    assert!(ActionRegistry::builtins()
+        .save_shortcuts(&directory)
+        .is_err());
     assert!(directory.is_dir());
     assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 2);
 }
