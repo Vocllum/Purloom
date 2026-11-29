@@ -9,10 +9,13 @@ use crate::graph::{GraphPlan, GraphStats, LaneTable, RunAt};
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::live::{LiveEvent, LiveState};
 use crate::plan::{
-    EventTable, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES, MIX_BLOCK_FRAMES,
+    BusMixRoute, EventTable, LaneSlot, MixDest, MixPlan, MixSendTap, PlanBus, MAX_PLAN_FRAMES,
+    MIX_BLOCK_FRAMES,
 };
+use crate::scheduler::ParallelMixWorkspace;
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
+use crate::warp_player::{WarpSource, WarpedAudioPlayer};
 use crate::{BusMix, EngineConfig, RenderPlan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +93,7 @@ pub struct Processor {
     restart: bool,
     playing: bool,
     looping: Option<LoopRange>,
+    parallel: Option<ParallelMixWorkspace>,
 }
 
 impl Processor {
@@ -122,7 +126,34 @@ impl Processor {
             restart: false,
             playing: false,
             looping: None,
+            parallel: None,
         }
+    }
+
+    /// Configures the DAG worker thread count (`1` runs inline; `> 1` pre-spawns a fixed pool).
+    ///
+    /// Call before real-time processing; changing worker count reallocates the worker pool.
+    pub fn set_worker_threads(&mut self, workers: usize) {
+        if workers <= 1 {
+            self.parallel = None;
+        } else {
+            self.parallel = Some(ParallelMixWorkspace::new(
+                workers,
+                self.plan.buses.len(),
+                self.scratch_left.len(),
+            ));
+        }
+    }
+
+    pub fn with_worker_threads(mut self, workers: usize) -> Self {
+        self.set_worker_threads(workers);
+        self
+    }
+
+    pub fn worker_threads(&self) -> usize {
+        self.parallel
+            .as_ref()
+            .map_or(1, ParallelMixWorkspace::worker_count)
     }
 
     pub fn position(&self) -> i64 {
@@ -172,6 +203,21 @@ impl Processor {
         self.render::<false>(out, events);
     }
 
+    /// Processes the engine plan and mixes active real-time [`WarpedAudioPlayer`] streams into `out`.
+    pub fn process_with_warped<S: WarpSource>(
+        &mut self,
+        out: &mut [f32],
+        warped: &mut [&mut WarpedAudioPlayer<S>],
+    ) {
+        self.process(out);
+        if self.playing {
+            for player in warped.iter_mut() {
+                player.render_add_interleaved(out);
+            }
+            sanitise(out, &mut self.stats);
+        }
+    }
+
     pub(crate) fn clear_bus_peaks(&mut self) {
         for state in &mut self.plan.bus_runtime.state {
             state.peaks = [0.0; 2];
@@ -200,6 +246,7 @@ impl Processor {
         events: &[(usize, LiveEvent)],
     ) {
         // Real-time: no allocation, locks or frees. Each span consumes frames and each event is applied once.
+        let _denormal = purloom_dsp::DenormalGuard::enter();
         if let Some(action) = self.launcher_start.take() {
             self.schedule_launcher(action, LaunchTiming::Immediate);
         }
@@ -275,14 +322,30 @@ impl Processor {
                 anchor_end,
                 beats: &plan.beats,
             };
+            let time = bus::BusAt {
+                run: at,
+                launcher_frame: self.launcher_frame,
+                rendered: self.rendered,
+            };
+            if let Some(ws) = self.parallel.as_mut().filter(|_| plan.buses.len() > 1) {
+                let stats_out = &mut self.stats;
+                ws.run_flat_buses(
+                    &mut plan.buses,
+                    &mut plan.bus_runtime.state,
+                    frames,
+                    |bus, left, right, local_stats| {
+                        bus::render_pre_fader(bus, time, left, right, &[], &[], None, local_stats);
+                    },
+                    |bus, state, left, right, local_stats| {
+                        merge_stats(stats_out, local_stats);
+                        bus::accumulate_bus::<METER>(bus, state, &at, block, left, right);
+                    },
+                );
+                return;
+            }
             let left = &mut self.scratch_left[..frames];
             let right = &mut self.scratch_right[..frames];
             for (bus, state) in plan.buses.iter_mut().zip(plan.bus_runtime.state.iter_mut()) {
-                let time = bus::BusAt {
-                    run: at,
-                    launcher_frame: self.launcher_frame,
-                    rendered: self.rendered,
-                };
                 bus::render::<METER>(bus, state, time, block, left, right, &mut self.stats);
             }
             return;
@@ -307,6 +370,11 @@ impl Processor {
             anchor_end,
             beats,
         };
+        let time = bus::BusAt {
+            run: at,
+            launcher_frame: self.launcher_frame,
+            rendered: self.rendered,
+        };
         let left = &mut self.scratch_left[..frames];
         let right = &mut self.scratch_right[..frames];
         for buf in mix.accum_left.iter_mut() {
@@ -326,7 +394,7 @@ impl Processor {
         }
 
         let MixPlan {
-            topo_order,
+            dag_levels,
             routes,
             accum_left,
             accum_right,
@@ -335,192 +403,168 @@ impl Processor {
             cue_left,
             cue_right,
             any_solo,
+            ..
         } = &mut *mix;
+        let any_solo_val = *any_solo;
 
-        for &bus_idx_u32 in topo_order.iter() {
-            let idx = bus_idx_u32 as usize;
-            let Some(bus) = buses.get_mut(idx) else {
+        for wave in dag_levels.waves() {
+            if let Some(ws) = self.parallel.as_mut().filter(|_| wave.len() > 1) {
+                let stats_out = &mut self.stats;
+                ws.run_mix_wave(
+                    wave,
+                    buses,
+                    &mut bus_runtime.state,
+                    routes,
+                    accum_left,
+                    accum_right,
+                    frames,
+                    |idx,
+                     bus,
+                     state,
+                     route,
+                     accum_l_ro,
+                     accum_r_ro,
+                     pre_l,
+                     pre_r,
+                     post_l,
+                     post_r,
+                     local_stats| {
+                        if restart {
+                            if let Some(d) = route.root_delay.as_mut() {
+                                d.reset();
+                            }
+                        }
+                        let in_l = accum_l_ro
+                            .get(idx)
+                            .and_then(|b| b.get(..frames))
+                            .unwrap_or(&[]);
+                        let in_r = accum_r_ro
+                            .get(idx)
+                            .and_then(|b| b.get(..frames))
+                            .unwrap_or(&[]);
+                        bus::render_pre_fader(
+                            bus,
+                            time,
+                            pre_l,
+                            pre_r,
+                            in_l,
+                            in_r,
+                            route.root_delay.as_mut(),
+                            local_stats,
+                        );
+                        apply_route_fader::<METER>(
+                            bus,
+                            state,
+                            route,
+                            any_solo_val,
+                            &at,
+                            pre_l,
+                            pre_r,
+                            post_l,
+                            post_r,
+                        )
+                    },
+                    |idx,
+                     route,
+                     accum_l_rw,
+                     accum_r_rw,
+                     pre_l,
+                     pre_r,
+                     post_l,
+                     post_r,
+                     local_stats,
+                     pre_aud,
+                     cue_gains| {
+                        merge_stats(stats_out, local_stats);
+                        route_bus_outputs(
+                            idx,
+                            route,
+                            restart,
+                            frames,
+                            pre_l,
+                            pre_r,
+                            post_l,
+                            post_r,
+                            pre_aud,
+                            cue_gains,
+                            has_cue_out,
+                            cue_plan.as_ref(),
+                            accum_l_rw,
+                            accum_r_rw,
+                            cue_left,
+                            cue_right,
+                            block,
+                        );
+                    },
+                );
                 continue;
-            };
-            let Some(state) = bus_runtime.state.get_mut(idx) else {
-                continue;
-            };
-            let Some(route) = routes.get_mut(idx) else {
-                continue;
-            };
-            if restart {
-                if let Some(d) = route.root_delay.as_mut() {
-                    d.reset();
-                }
-                if let Some(d) = route.edge_delay.as_mut() {
-                    d.reset();
-                }
-                for send in route.sends.iter_mut() {
-                    if let Some(d) = send.delay.as_mut() {
+            }
+
+            for &idx in wave.iter() {
+                let Some(bus) = buses.get_mut(idx) else {
+                    continue;
+                };
+                let Some(state) = bus_runtime.state.get_mut(idx) else {
+                    continue;
+                };
+                let Some(route) = routes.get_mut(idx) else {
+                    continue;
+                };
+                if restart {
+                    if let Some(d) = route.root_delay.as_mut() {
                         d.reset();
                     }
                 }
-            }
-            let in_l = accum_left
-                .get(idx)
-                .and_then(|b| b.get(..frames))
-                .unwrap_or(&[]);
-            let in_r = accum_right
-                .get(idx)
-                .and_then(|b| b.get(..frames))
-                .unwrap_or(&[]);
-            let time = bus::BusAt {
-                run: at,
-                launcher_frame: self.launcher_frame,
-                rendered: self.rendered,
-            };
-            bus::render_pre_fader(
-                bus,
-                time,
-                left,
-                right,
-                in_l,
-                in_r,
-                route.root_delay.as_mut(),
-                &mut self.stats,
-            );
-
-            // Effective fader state (honors solo_safe for Master/Return while keeping bus_runtime.state aligned with model_sync).
-            let post_l = &mut post_left[..frames];
-            let post_r = &mut post_right[..frames];
-            let (pre_audible, cue_gains) = if let Some(safe_state) = route.solo_safe_state.as_mut()
-            {
-                if METER {
-                    safe_state.peaks = [0.0; 2];
-                }
-                bus::apply_fader_split::<METER>(bus, safe_state, &at, post_l, post_r, left, right);
-                if METER {
-                    state.peaks = safe_state.peaks;
-                }
-                let gains = safe_state.current_gains();
-                (!route.track_muted, gains)
-            } else {
-                bus::apply_fader_split::<METER>(bus, state, &at, post_l, post_r, left, right);
-                let gains = state.current_gains();
-                (!route.track_muted && (!*any_solo || route.soloed), gains)
-            };
-
-            if pre_audible {
-                for send in route.sends.iter_mut() {
-                    if !send.enabled || send.tap != MixSendTap::PreFader || send.gain <= 0.0 {
-                        continue;
-                    }
-                    let target = send.target_bus as usize;
-                    if let (Some(dst_l), Some(dst_r)) = (
-                        accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
-                        accum_right
-                            .get_mut(target)
-                            .and_then(|b| b.get_mut(..frames)),
-                    ) {
-                        if let Some(delay) = send.delay.as_mut() {
-                            delay.process_into_add(left, right, dst_l, dst_r, send.gain, send.gain);
-                        } else {
-                            for ((dl, dr), (&sl, &sr)) in dst_l
-                                .iter_mut()
-                                .zip(dst_r.iter_mut())
-                                .zip(left.iter().zip(right.iter()))
-                            {
-                                *dl += sl * send.gain;
-                                *dr += sr * send.gain;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Cue tap (pre-Master, routed onto isolated CueBus).
-            if has_cue_out
-                && cue_plan
-                    .as_ref()
-                    .is_some_and(|cp| cp.cued_flags.get(idx).copied().unwrap_or(false))
-            {
-                let gl = if cue_gains[0] > 0.0 {
-                    cue_gains[0]
-                } else {
-                    1.0
-                };
-                let gr = if cue_gains[1] > 0.0 {
-                    cue_gains[1]
-                } else {
-                    1.0
-                };
-                for ((cl, cr), (&sl, &sr)) in cue_left[..frames]
-                    .iter_mut()
-                    .zip(cue_right[..frames].iter_mut())
-                    .zip(left.iter().zip(right.iter()))
-                {
-                    *cl += sl * gl;
-                    *cr += sr * gr;
-                }
-            }
-
-            for send in route.sends.iter_mut() {
-                if !send.enabled || send.tap != MixSendTap::PostFader || send.gain <= 0.0 {
-                    continue;
-                }
-                let target = send.target_bus as usize;
-                if let (Some(dst_l), Some(dst_r)) = (
-                    accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
-                    accum_right
-                        .get_mut(target)
-                        .and_then(|b| b.get_mut(..frames)),
-                ) {
-                    if let Some(delay) = send.delay.as_mut() {
-                        delay.process_into_add(post_l, post_r, dst_l, dst_r, send.gain, send.gain);
-                    } else {
-                        for ((dl, dr), (&sl, &sr)) in dst_l
-                            .iter_mut()
-                            .zip(dst_r.iter_mut())
-                            .zip(post_l.iter().zip(post_r.iter()))
-                        {
-                            *dl += sl * send.gain;
-                            *dr += sr * send.gain;
-                        }
-                    }
-                }
-            }
-
-            match route.dest {
-                MixDest::Bus(parent_idx) => {
-                    let parent = parent_idx as usize;
-                    if let (Some(dst_l), Some(dst_r)) = (
-                        accum_left.get_mut(parent).and_then(|b| b.get_mut(..frames)),
-                        accum_right
-                            .get_mut(parent)
-                            .and_then(|b| b.get_mut(..frames)),
-                    ) {
-                        if let Some(delay) = route.edge_delay.as_mut() {
-                            delay.process_into_add(post_l, post_r, dst_l, dst_r, 1.0, 1.0);
-                        } else {
-                            for ((dl, dr), (&sl, &sr)) in dst_l
-                                .iter_mut()
-                                .zip(dst_r.iter_mut())
-                                .zip(post_l.iter().zip(post_r.iter()))
-                            {
-                                *dl += sl;
-                                *dr += sr;
-                            }
-                        }
-                    }
-                }
-                MixDest::Output => {
-                    if let Some(delay) = route.edge_delay.as_mut() {
-                        delay.process_into_add_interleaved(post_l, post_r, block, 1.0, 1.0);
-                    } else {
-                        for (frame, (&sl, &sr)) in block
-                            .chunks_exact_mut(2)
-                            .zip(post_l.iter().zip(post_r.iter()))
-                        {
-                            frame[0] += sl;
-                            frame[1] += sr;
-                        }
-                    }
-                }
+                let in_l = accum_left
+                    .get(idx)
+                    .and_then(|b| b.get(..frames))
+                    .unwrap_or(&[]);
+                let in_r = accum_right
+                    .get(idx)
+                    .and_then(|b| b.get(..frames))
+                    .unwrap_or(&[]);
+                bus::render_pre_fader(
+                    bus,
+                    time,
+                    left,
+                    right,
+                    in_l,
+                    in_r,
+                    route.root_delay.as_mut(),
+                    &mut self.stats,
+                );
+                let post_l = &mut post_left[..frames];
+                let post_r = &mut post_right[..frames];
+                let (pre_audible, cue_gains) = apply_route_fader::<METER>(
+                    bus,
+                    state,
+                    route,
+                    any_solo_val,
+                    &at,
+                    left,
+                    right,
+                    post_l,
+                    post_r,
+                );
+                route_bus_outputs(
+                    idx,
+                    route,
+                    restart,
+                    frames,
+                    left,
+                    right,
+                    post_l,
+                    post_r,
+                    pre_audible,
+                    cue_gains,
+                    has_cue_out,
+                    cue_plan.as_ref(),
+                    accum_left,
+                    accum_right,
+                    cue_left,
+                    cue_right,
+                    block,
+                );
             }
         }
 
@@ -898,6 +942,191 @@ fn find_bus(plan: &RenderPlan, id: u64) -> Option<usize> {
 fn armed_bus(plan: &mut RenderPlan, id: Option<u64>) -> Option<&mut PlanBus> {
     let index = find_bus(plan, id?)?;
     plan.buses.get_mut(index).filter(|bus| bus.graph.is_some())
+}
+
+fn merge_stats(dst: &mut ProcessStats, src: ProcessStats) {
+    dst.sanitized = dst.sanitized.saturating_add(src.sanitized);
+    dst.lookups = dst.lookups.saturating_add(src.lookups);
+    dst.max_active = dst.max_active.max(src.max_active);
+    dst.feed_steps = dst.feed_steps.saturating_add(src.feed_steps);
+    dst.feed_dropped = dst.feed_dropped.saturating_add(src.feed_dropped);
+    dst.stale_bus_swaps = dst.stale_bus_swaps.saturating_add(src.stale_bus_swaps);
+    dst.staged_lost = dst.staged_lost.saturating_add(src.staged_lost);
+    dst.release_steps = dst.release_steps.saturating_add(src.release_steps);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_route_fader<const METER: bool>(
+    bus: &PlanBus,
+    state: &mut bus::BusState,
+    route: &mut BusMixRoute,
+    any_solo: bool,
+    at: &RunAt<'_>,
+    pre_l: &[f32],
+    pre_r: &[f32],
+    post_l: &mut [f32],
+    post_r: &mut [f32],
+) -> (bool, [f32; 2]) {
+    if let Some(safe_state) = route.solo_safe_state.as_mut() {
+        if METER {
+            safe_state.peaks = [0.0; 2];
+        }
+        bus::apply_fader_split::<METER>(bus, safe_state, at, post_l, post_r, pre_l, pre_r);
+        if METER {
+            state.peaks = safe_state.peaks;
+        }
+        let gains = safe_state.current_gains();
+        (!route.track_muted, gains)
+    } else {
+        bus::apply_fader_split::<METER>(bus, state, at, post_l, post_r, pre_l, pre_r);
+        let gains = state.current_gains();
+        (!route.track_muted && (!any_solo || route.soloed), gains)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_bus_outputs(
+    idx: usize,
+    route: &mut BusMixRoute,
+    restart: bool,
+    frames: usize,
+    pre_l: &[f32],
+    pre_r: &[f32],
+    post_l: &[f32],
+    post_r: &[f32],
+    pre_audible: bool,
+    cue_gains: [f32; 2],
+    has_cue_out: bool,
+    cue_plan: Option<&CuePlan>,
+    accum_left: &mut [Box<[f32]>],
+    accum_right: &mut [Box<[f32]>],
+    cue_left: &mut [f32],
+    cue_right: &mut [f32],
+    block: &mut [f32],
+) {
+    if restart {
+        if let Some(d) = route.edge_delay.as_mut() {
+            d.reset();
+        }
+        for send in route.sends.iter_mut() {
+            if let Some(d) = send.delay.as_mut() {
+                d.reset();
+            }
+        }
+    }
+
+    if pre_audible {
+        for send in route.sends.iter_mut() {
+            if !send.enabled || send.tap != MixSendTap::PreFader || send.gain <= 0.0 {
+                continue;
+            }
+            let target = send.target_bus as usize;
+            if let (Some(dst_l), Some(dst_r)) = (
+                accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
+                accum_right
+                    .get_mut(target)
+                    .and_then(|b| b.get_mut(..frames)),
+            ) {
+                if let Some(delay) = send.delay.as_mut() {
+                    delay.process_into_add(pre_l, pre_r, dst_l, dst_r, send.gain, send.gain);
+                } else {
+                    for ((dl, dr), (&sl, &sr)) in dst_l
+                        .iter_mut()
+                        .zip(dst_r.iter_mut())
+                        .zip(pre_l.iter().zip(pre_r.iter()))
+                    {
+                        *dl += sl * send.gain;
+                        *dr += sr * send.gain;
+                    }
+                }
+            }
+        }
+    }
+
+    if has_cue_out && cue_plan.is_some_and(|cp| cp.cued_flags.get(idx).copied().unwrap_or(false)) {
+        let gl = if cue_gains[0] > 0.0 {
+            cue_gains[0]
+        } else {
+            1.0
+        };
+        let gr = if cue_gains[1] > 0.0 {
+            cue_gains[1]
+        } else {
+            1.0
+        };
+        for ((cl, cr), (&sl, &sr)) in cue_left[..frames]
+            .iter_mut()
+            .zip(cue_right[..frames].iter_mut())
+            .zip(pre_l.iter().zip(pre_r.iter()))
+        {
+            *cl += sl * gl;
+            *cr += sr * gr;
+        }
+    }
+
+    for send in route.sends.iter_mut() {
+        if !send.enabled || send.tap != MixSendTap::PostFader || send.gain <= 0.0 {
+            continue;
+        }
+        let target = send.target_bus as usize;
+        if let (Some(dst_l), Some(dst_r)) = (
+            accum_left.get_mut(target).and_then(|b| b.get_mut(..frames)),
+            accum_right
+                .get_mut(target)
+                .and_then(|b| b.get_mut(..frames)),
+        ) {
+            if let Some(delay) = send.delay.as_mut() {
+                delay.process_into_add(post_l, post_r, dst_l, dst_r, send.gain, send.gain);
+            } else {
+                for ((dl, dr), (&sl, &sr)) in dst_l
+                    .iter_mut()
+                    .zip(dst_r.iter_mut())
+                    .zip(post_l.iter().zip(post_r.iter()))
+                {
+                    *dl += sl * send.gain;
+                    *dr += sr * send.gain;
+                }
+            }
+        }
+    }
+
+    match route.dest {
+        MixDest::Bus(parent_idx) => {
+            let parent = parent_idx as usize;
+            if let (Some(dst_l), Some(dst_r)) = (
+                accum_left.get_mut(parent).and_then(|b| b.get_mut(..frames)),
+                accum_right
+                    .get_mut(parent)
+                    .and_then(|b| b.get_mut(..frames)),
+            ) {
+                if let Some(delay) = route.edge_delay.as_mut() {
+                    delay.process_into_add(post_l, post_r, dst_l, dst_r, 1.0, 1.0);
+                } else {
+                    for ((dl, dr), (&sl, &sr)) in dst_l
+                        .iter_mut()
+                        .zip(dst_r.iter_mut())
+                        .zip(post_l.iter().zip(post_r.iter()))
+                    {
+                        *dl += sl;
+                        *dr += sr;
+                    }
+                }
+            }
+        }
+        MixDest::Output => {
+            if let Some(delay) = route.edge_delay.as_mut() {
+                delay.process_into_add_interleaved(post_l, post_r, block, 1.0, 1.0);
+            } else {
+                for (frame, (&sl, &sr)) in block
+                    .chunks_exact_mut(2)
+                    .zip(post_l.iter().zip(post_r.iter()))
+                {
+                    frame[0] += sl;
+                    frame[1] += sr;
+                }
+            }
+        }
+    }
 }
 
 fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {

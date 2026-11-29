@@ -12,7 +12,8 @@ use crate::graph::{BeatMap, GraphPlan, LaneTable, LiveHandle, EVENT_CAP_GLOBAL};
 use crate::launcher::{LaunchGrid, Launcher, LauncherReport};
 use crate::mix::BusMix;
 use crate::pdc::{DelayPlan, GraphCompileSummary};
-use crate::pdc_delay::PdcDelay;
+use crate::pdc_delay::{adopt_delay_slot, PdcDelay};
+use crate::scheduler::DagLevels;
 
 pub(crate) const MIX_BLOCK_FRAMES: usize = 1024;
 
@@ -276,7 +277,9 @@ pub(crate) struct BusMixRoute {
 
 #[derive(Debug)]
 pub(crate) struct MixPlan {
+    #[allow(dead_code)]
     pub(crate) topo_order: Box<[u32]>,
+    pub(crate) dag_levels: DagLevels,
     pub(crate) routes: Box<[BusMixRoute]>,
     pub(crate) accum_left: Box<[Box<[f32]>]>,
     pub(crate) accum_right: Box<[Box<[f32]>]>,
@@ -459,27 +462,23 @@ impl RenderPlan {
                 else {
                     continue;
                 };
-                if let (Some(to), Some(from)) =
-                    (new_route.root_delay.as_mut(), old_route.root_delay.as_mut())
-                {
-                    to.adopt(from);
-                }
-                if let (Some(to), Some(from)) =
-                    (new_route.edge_delay.as_mut(), old_route.edge_delay.as_mut())
-                {
-                    to.adopt(from);
-                }
+                adopt_delay_slot(
+                    &mut new_route.root_delay,
+                    &mut old_route.root_delay,
+                    fade_frames,
+                );
+                adopt_delay_slot(
+                    &mut new_route.edge_delay,
+                    &mut old_route.edge_delay,
+                    fade_frames,
+                );
                 for send in new_route.sends.iter_mut() {
                     if let Some(old_send) = old_route
                         .sends
                         .iter_mut()
                         .find(|s| s.target_id == send.target_id)
                     {
-                        if let (Some(to), Some(from)) =
-                            (send.delay.as_mut(), old_send.delay.as_mut())
-                        {
-                            to.adopt(from);
-                        }
+                        adopt_delay_slot(&mut send.delay, &mut old_send.delay, fade_frames);
                     }
                 }
                 if let (Some(to_state), Some(old_state)) = (

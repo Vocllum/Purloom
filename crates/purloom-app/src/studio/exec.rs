@@ -384,6 +384,9 @@ impl Studio {
             Act::MarkSaved => {
                 self.file_ahead = None;
                 self.history.mark_saved();
+                if let Some(folder) = self.folder.as_deref() {
+                    let _ = Self::clear_recovery(folder);
+                }
                 self.events.push(StudioEvent::Saved);
                 Vec::new()
             }

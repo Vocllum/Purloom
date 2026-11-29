@@ -19,10 +19,12 @@ pub(crate) struct MixerPdcOutput {
     pub send_delays: Vec<Vec<(usize, u32)>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_mixer_pdc(
     project: &Project,
     buses: &[PlanBus],
     bypass_latencies: &[BypassLatency],
+    plugin_latencies: &BTreeMap<u64, u32>,
     policy: BypassPolicy,
     budget: &mut super::graph::Budget,
     summary: &mut GraphCompileSummary,
@@ -51,7 +53,11 @@ pub(crate) fn solve_mixer_pdc(
         } else {
             0
         };
-        intrinsic[i] = graph_lat.max(chain_lat).saturating_add(bypassed_chain_lat);
+        let plugin_lat = plugin_latencies.get(&buses[i].id).copied().unwrap_or(0);
+        intrinsic[i] = graph_lat
+            .max(chain_lat)
+            .saturating_add(bypassed_chain_lat)
+            .saturating_add(plugin_lat);
     }
 
     let master_idx = tracks.iter().position(|t| t.kind == TrackKind::Master);

@@ -16,7 +16,7 @@ use crate::theme::{
     CONTROL_COMPACT, MENU_STRIP_HEIGHT, PAGES_HEIGHT, RADIUS_CONTROL, SPACE_1, SPACE_2, SPACE_3,
     STATUS_HEIGHT, TEXT_10, TEXT_11, TEXT_12, TEXT_13, TRANSPORT_HEIGHT,
 };
-use crate::{Align, Axis, ButtonKind, CursorIcon, Icon, Ui, WidgetId};
+use crate::{Align, Axis, CursorIcon, Icon, Ui, WidgetId};
 
 const SHELL_V2: WidgetId = WidgetId::new("shell.v2");
 const BREADCRUMBS_ID: WidgetId = SHELL_V2.child(1);
@@ -28,9 +28,9 @@ const PEEKS_ID: WidgetId = SHELL_V2.child(5);
 const PANE_HEADER_HEIGHT: f32 = 28.0;
 const TAB_MIN_WIDTH: f32 = 72.0;
 const TAB_MAX_WIDTH: f32 = 144.0;
-const FOOTER_TOGGLE_W: f32 = 24.0;
 const FOOTER_TOGGLE_H: f32 = 18.0;
-const FOOTER_EDIT_W: f32 = 34.0;
+const FOOTER_TOGGLE_MIN_W: f32 = 24.0;
+const FOOTER_TOGGLE_PAD_X: f32 = 12.0;
 
 /// Stable multi-window identifier (`R2-F02` / `WindowShell` isolation).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -412,54 +412,71 @@ impl Ui {
             free = advance_left_with_divider(self, rest, footer.footer_divider);
         }
 
-        if fit.is_visible(footer_fit_ids::PANEL_TOGGLES) && free.width >= FOOTER_TOGGLE_W {
+        if fit.is_visible(footer_fit_ids::PANEL_TOGGLES) && free.width >= FOOTER_TOGGLE_MIN_W {
             let toggle_y = (free.y + (free.height - FOOTER_TOGGLE_H) * 0.5).round();
-            let toggle_specs = [
+            let full_specs = [
                 (
                     1u64,
+                    "Inspector",
                     "L",
                     view.panels.left_open,
                     "Toggle left sidebar (Inspector)",
                     FooterAction::ToggleLeft,
-                    FOOTER_TOGGLE_W,
                 ),
                 (
                     2u64,
+                    "Detail",
                     "B",
                     view.panels.bottom_open,
                     "Toggle bottom dock (Detail)",
                     FooterAction::ToggleBottom,
-                    FOOTER_TOGGLE_W,
                 ),
                 (
                     3u64,
+                    "Library",
                     "R",
                     view.panels.right_open,
                     "Toggle right sidebar (Library)",
                     FooterAction::ToggleRight,
-                    FOOTER_TOGGLE_W,
                 ),
                 (
                     4u64,
                     "Edit",
+                    "Edit",
                     view.panels.edit_layout,
                     "Toggle Edit Layout mode (show dock resize handles)",
                     FooterAction::ToggleEditLayout,
-                    FOOTER_EDIT_W,
                 ),
             ];
-            for (child_id, label, on, hint_text, act, width) in toggle_specs {
+            let measure_pill = |ui: &mut Ui, text: &str| {
+                (ui.text()
+                    .layout(text, TEXT_11.medium(), None)
+                    .width()
+                    .ceil()
+                    + FOOTER_TOGGLE_PAD_X)
+                    .max(FOOTER_TOGGLE_MIN_W)
+            };
+            let full_widths: [f32; 4] =
+                full_specs.map(|(_, long_lbl, _, _, _, _)| measure_pill(self, long_lbl));
+            let full_total: f32 =
+                full_widths.iter().sum::<f32>() + SPACE_1 * (full_widths.len() as f32 - 1.0);
+            // Use readable panel names when width permits (e.g. 1280+); fall back to measured short pills when tight.
+            let use_long = free.width >= full_total + 160.0;
+            for ((child_id, long_lbl, short_lbl, on, hint_text, act), full_w) in
+                full_specs.into_iter().zip(full_widths)
+            {
+                let label = if use_long { long_lbl } else { short_lbl };
+                let width = if use_long {
+                    full_w
+                } else {
+                    measure_pill(self, short_lbl)
+                };
                 if free.width < width {
                     break;
                 }
                 let (slot, rest) = split_left(free, width);
                 let btn = Rect::new(slot.x, toggle_y, width, FOOTER_TOGGLE_H);
-                let kind = if on {
-                    ButtonKind::Selected
-                } else {
-                    ButtonKind::Plain
-                };
-                let reply = self.action_button(FOOTER_ID.child(child_id), btn, label, kind, true);
+                let reply = self.draw_footer_toggle_pill(FOOTER_ID.child(child_id), btn, label, on);
                 if reply.hovered {
                     self.hint(hint_text);
                 }
@@ -888,6 +905,60 @@ impl Ui {
         }
         host.draw_pane(self, leaf.active_pane, body_rect);
         self.pop_clip();
+    }
+
+    fn draw_footer_toggle_pill(
+        &mut self,
+        id: WidgetId,
+        rect: Rect,
+        label: &str,
+        on: bool,
+    ) -> crate::Interaction {
+        let hit = self.interact(id, rect);
+        let p = self.theme().palette;
+        let radius = self.theme().radius(self.theme().radii.control);
+        let (bg, border, ink) = if on {
+            let fill = if hit.hovered {
+                p.accent_selection.mix(p.highlight, 0.12)
+            } else {
+                p.accent_selection
+            };
+            (fill, fill, p.text_on_selection)
+        } else {
+            let fill = if hit.active {
+                p.surface_active
+            } else if hit.hovered {
+                p.surface_hover
+            } else {
+                p.surface_raised
+            };
+            (fill, p.border_subtle, p.text_secondary)
+        };
+        let shape = Rect::new(
+            rect.x.round(),
+            rect.y.round(),
+            rect.width.round(),
+            rect.height.round(),
+        );
+        self.scene().push(Command::Rect {
+            rect: shape,
+            radius,
+            color: bg,
+        });
+        self.scene().push(Command::Outline {
+            rect: shape,
+            radius,
+            width: 1.0,
+            color: border,
+        });
+        self.label(
+            inset(shape, 3.0, 0.0),
+            label,
+            TEXT_11.medium(),
+            ink,
+            Align::Center,
+        );
+        hit
     }
 
     fn draw_dock_splitter(&mut self, handle: &SplitterHandle, nav_actions: &mut Vec<NavAction>) {

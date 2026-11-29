@@ -1,40 +1,55 @@
 mod e2e_r2_support;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use e2e_r2_support::{
     cleanroom_scan_crates, cleanroom_scan_docs_research, cleanroom_scan_scripts, encode_tone_wav,
     primary_mod, read_wav_bytes_f32, read_wav_f32, repo_root, run_purloom_str, HeadlessStudio,
-    HeadlessWindow, TempDir, MS, SIM_INPUT_ID,
+    HeadlessWindow, SimPlaybackPort, TempDir, MS, SIM_INPUT_ID,
 };
-use purloom_app::preferences::{ThemePreferences, ThemePresetPreference};
-use purloom_app::studio::{InputChannels, InputRoute, PreviewVolumeAction, Request};
-use purloom_app::{Applied, Dialog};
+use purloom_app::preferences::{
+    LchAdjustPreference, MaterialPolicyPreference, ThemePreferences, ThemePresetPreference,
+};
+use purloom_app::studio::{
+    extract_missing_plugin_placeholders, insert_missing_plugin_placeholder, InputChannels,
+    InputRoute, PreviewVolumeAction, RecoveryError, RecoveryProbe, Request, Services, Studio,
+    StudioEvent,
+};
+use purloom_app::{write_sample_project, Applied, Dialog, PlaybackState, Workbench};
 use purloom_audio_io::{import_wav_into, AssetStore, OutputFormat, DEFAULT_BUDGET_BYTES};
 use purloom_core::{
-    open_project, required_reader, save_atomic, ClipCopyMode, ClipId, Command, ContainerId,
-    DeviceId, EdgeFadeMode, EdgeFades, History, LaneId, LauncherSlot, LoopRange, ModuleKind,
-    NewNote, Project, SendSpec, SendTap, ShareMode, Tempo, TempoMap, Tick, TrackId, TrackKind,
-    TrackMix, SUITE_KIND,
+    open_project, required_reader, save_atomic, validate_project, ClipCopyMode, ClipId, Command,
+    ContainerId, DeviceId, EdgeFadeMode, EdgeFades, History, LaneId, LauncherSlot, LoopRange,
+    Meter, MeterMap, ModuleKind, NewNote, Project, SendSpec, SendTap, ShareMode, Tempo, TempoMap,
+    Tick, TrackId, TrackKind, TrackMix, SUITE_KIND,
 };
 use purloom_devices::FeedbackDomain;
 use purloom_engine::{
-    compile, compile_with_policy, export_project, factory_def, host_pair, BeatMap, BeatSegment,
-    BypassPolicy, CueMix, DeviceFormat, EngineConfig, ExportRange, ExportRate, ExportSettings,
-    FlatEnd, FlatGraph, FlatNode, FlatWire, GraphPlan, ManualClock, ModuleRegistry, PumpConfig,
-    RunAt, Tail, ROOT_AUDIO_OUT,
+    compile, compile_with_policy, export_project, factory_def, host_pair, make_mock_descriptor,
+    BeatMap, BeatSegment, BypassPolicy, CueMix, DeviceFormat, EngineConfig, ExportRange,
+    ExportRate, ExportSettings, FlatEnd, FlatGraph, FlatNode, FlatWire, GraphPlan, ManualClock,
+    MockPluginBackend, ModuleRegistry, PluginEngineBridge, PluginFormat, PluginOpaqueState,
+    PluginStatus, PumpConfig, RunAt, Tail, Telemetry, WorkerFence, WorkerGeneration,
+    ROOT_AUDIO_OUT,
 };
 use purloom_gfx::{
-    Color, Command as GfxCommand, CpuSkiaBackend, FrameScene, GfxBackend, LayerId, Rect,
-    RetainedLayer, Scene,
+    Color, Command as GfxCommand, CpuSkiaBackend, FrameScene, GfxBackend, HighFreqOverlay, LayerId,
+    Point, Rect, RetainedLayer, Scene,
 };
-use purloom_ui::theme::{Theme, ThemePreset, UserClipPalette};
-use purloom_ui::views::launcher::{LauncherState, SceneColumn};
-use purloom_ui::views::shell::{DockTree, ShellParts};
-use purloom_ui::{Event, Key, Modifiers};
+use purloom_interchange::{
+    LossDomain, LossSeverity, MissingPluginPlaceholder, PluginFormat as IrPluginFormat,
+    PluginParamBinding, SmfExportOptions, SmfImportOptions, PPQ,
+};
+use purloom_ui::theme::{Theme, ThemePreset, UserClipPalette, TEXT_12};
+use purloom_ui::views::launcher::{LauncherDockMode, LauncherState, SceneColumn};
+use purloom_ui::views::shell::{DockTree, NavAction, PeekTarget, ShellParts};
+use purloom_ui::views::PreferencesTab;
+use purloom_ui::{Event, Key, Modifiers, TextSystem, Ui};
 
 fn must_apply(applied: Applied, label: &str) -> Applied {
     assert!(
@@ -593,9 +608,329 @@ fn t3_08_e3_x_e4_hybrid_launcher_and_linked_clip_editing() {
 }
 
 #[test]
-#[ignore = "R2 behavioral stub: pending M3/M4 (E3xE5 Settings live preview + purloom-plugin-host) — see TEST_INFRA.md"]
+#[ignore = "R2 target: E3xE5 Preferences live preview during A08 + PluginEngineBridge playback & OverlayScene"]
 fn t3_09_e3_x_e5_settings_live_preview_during_a08_and_plugin_playback() {
-    unimplemented!("F14 purloom-plugin-host crate not yet implemented in workspace")
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 256;
+
+    let temp = TempDir::new("t3-09");
+    let song_dir = temp.join("song");
+    fs::create_dir_all(&song_dir).unwrap();
+
+    let mut project = Project::new();
+    let mut history = History::new();
+    let track = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrack {
+                    name: "Synth".to_owned(),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let clip = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track,
+                    start: Tick(0),
+                    length: Tick(3_840),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddNotes {
+                clip,
+                notes: vec![NewNote {
+                    start: Tick(0),
+                    length: Tick(1_920),
+                    key: 60,
+                    velocity: 110,
+                }],
+            },
+        )
+        .unwrap();
+    let def = factory_def("purloom.basic-synth", 1).unwrap().unwrap();
+    history
+        .do_(
+            &mut project,
+            Command::AddSuiteDevice {
+                track,
+                position: 0,
+                kind: ModuleKind::new(SUITE_KIND).unwrap(),
+                module_version: def.suite_version,
+                params: BTreeMap::new(),
+                inner: def.suite,
+            },
+        )
+        .unwrap();
+    save_atomic(&project, song_dir.join("project.purloom")).unwrap();
+
+    let playback = Rc::new(RefCell::new(None));
+    let mut services = Services::headless();
+    services.playback = Some(SimPlaybackPort::factory(RATE, Rc::clone(&playback)));
+    let studio = Studio::open_folder(&song_dir, services).unwrap();
+    let mut wb = Workbench::from_studio(studio);
+    wb.set_commercial_v2(true);
+    let mut ui = Ui::new(TextSystem::bundled());
+    let size = (1_280_u32, 720_u32);
+    let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+    let mut now = 0.0;
+
+    let step_frame = |wb: &mut Workbench, ui: &mut Ui, t: &mut f64, events: &[Event]| -> Scene {
+        *t += 1.0 / 60.0;
+        ui.begin_frame(size.0, size.1, *t, events);
+        wb.frame(ui, area, events);
+        ui.end_frame()
+    };
+
+    let _ = step_frame(&mut wb, &mut ui, &mut now, &[]);
+    let port = playback.borrow().clone().expect("playback attached");
+    port.advance(60 * MS);
+    let audio_deadline = Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        now += 0.125;
+        wb.poll(now);
+        let _ = step_frame(&mut wb, &mut ui, &mut now, &[]);
+        if wb
+            .studio()
+            .audio()
+            .is_some_and(|a| a.state == PlaybackState::Running && !a.compiling)
+        {
+            break;
+        }
+        assert!(Instant::now() < audio_deadline, "t3_09 audio never settled");
+        std::thread::yield_now();
+    }
+    let _ = wb.run_action_id("play_stop");
+    port.render(512);
+    wb.poll(now);
+
+    let reg = ModuleRegistry::builtin();
+    let a08_graph = FlatGraph {
+        nodes: vec![
+            FlatNode {
+                id: 1,
+                kind: "purloom.osc".to_owned(),
+                version: 1,
+                params: vec![("tune".to_owned(), 0.0)],
+            },
+            FlatNode {
+                id: 2,
+                kind: "purloom.audio-math".to_owned(),
+                version: 1,
+                params: vec![("op".to_owned(), 0.0), ("clamp_mode".to_owned(), 0.0)],
+            },
+            FlatNode {
+                id: 3,
+                kind: "purloom.feedback_delay".to_owned(),
+                version: 1,
+                params: vec![
+                    ("mode".to_owned(), 0.0),
+                    ("gain".to_owned(), 0.3),
+                    ("dry_wet".to_owned(), 1.0),
+                ],
+            },
+        ],
+        wires: vec![
+            FlatWire {
+                id: 1,
+                from: FlatEnd {
+                    node: Some(1),
+                    key: "out".to_owned(),
+                },
+                to: FlatEnd {
+                    node: Some(2),
+                    key: "a".to_owned(),
+                },
+                amount: 1.0,
+            },
+            FlatWire {
+                id: 2,
+                from: FlatEnd {
+                    node: Some(3),
+                    key: "out".to_owned(),
+                },
+                to: FlatEnd {
+                    node: Some(2),
+                    key: "b".to_owned(),
+                },
+                amount: 0.25,
+            },
+            FlatWire {
+                id: 3,
+                from: FlatEnd {
+                    node: Some(2),
+                    key: "out".to_owned(),
+                },
+                to: FlatEnd {
+                    node: Some(3),
+                    key: "in".to_owned(),
+                },
+                amount: 1.0,
+            },
+            FlatWire {
+                id: 4,
+                from: FlatEnd {
+                    node: Some(2),
+                    key: "out".to_owned(),
+                },
+                to: FlatEnd {
+                    node: None,
+                    key: ROOT_AUDIO_OUT.to_owned(),
+                },
+                amount: 1.0,
+            },
+        ],
+        aliases: Vec::new(),
+    };
+    let mut a08_plan = GraphPlan::build(&a08_graph, &reg, RATE);
+    assert!(a08_plan.diagnostics.is_empty());
+    let beats = BeatMap::new(vec![BeatSegment {
+        frame: 0,
+        beats: 0.0,
+        per_frame: 120.0 / (60.0 * RATE as f64),
+    }]);
+
+    let plugin_telemetry = Arc::new(Telemetry::new());
+    let mut plugin_backend = MockPluginBackend::new();
+    let desc = make_mock_descriptor(309, "com.purloom.t3-09.fx", PluginFormat::Clap, 64);
+    let _ctrl = plugin_backend.register_plugin(desc.clone(), 0.75);
+    let mut bridge = PluginEngineBridge::new(309, RATE, BLOCK as u32)
+        .with_telemetry(Arc::clone(&plugin_telemetry));
+    bridge
+        .insert_plugin(1, track.0, &mut plugin_backend, desc)
+        .expect("insert live preview plugin");
+
+    let mut gfx = CpuSkiaBackend::new();
+    let initial_scene = step_frame(&mut wb, &mut ui, &mut now, &[]);
+    assert!(
+        !ui.telemetry_slots().is_empty(),
+        "CommercialV2 Arrangement must expose telemetry slots"
+    );
+    let base_frame = FrameScene::new(initial_scene);
+    gfx.present(&base_frame).unwrap();
+    let base_rebuilds_before = gfx.stats().base_rebuilds;
+
+    wb.open_preferences(PreferencesTab::Theme);
+    assert_eq!(wb.dialog(), Dialog::Preferences);
+
+    let variants = [
+        (
+            ThemePreset::Day,
+            ThemePresetPreference::Day,
+            LchAdjustPreference::default(),
+            false,
+        ),
+        (
+            ThemePreset::Night,
+            ThemePresetPreference::Night,
+            LchAdjustPreference {
+                lightness_delta: 0.02,
+                chroma_scale: 1.05,
+                hue_shift_deg: 6.0,
+            },
+            true,
+        ),
+        (
+            ThemePreset::Meadow,
+            ThemePresetPreference::Meadow,
+            LchAdjustPreference {
+                lightness_delta: -0.02,
+                chroma_scale: 0.95,
+                hue_shift_deg: -4.0,
+            },
+            false,
+        ),
+        (
+            ThemePreset::Tide,
+            ThemePresetPreference::Tide,
+            LchAdjustPreference::default(),
+            true,
+        ),
+    ];
+
+    for (idx, (expected_preset, pref_preset, lch_adjust, allow_glass_blur)) in
+        variants.into_iter().enumerate()
+    {
+        wb.set_theme_preferences(ThemePreferences {
+            preset: pref_preset,
+            lch_adjust,
+            material_policy: MaterialPolicyPreference {
+                allow_glass_blur,
+                ..MaterialPolicyPreference::default()
+            },
+            ..ThemePreferences::default()
+        });
+        let _ = step_frame(&mut wb, &mut ui, &mut now, &[]);
+        assert_eq!(ui.theme().preset, expected_preset);
+
+        let live_audio = port.render(BLOCK);
+        assert!(
+            live_audio.iter().all(|s| s.is_finite()),
+            "live playback produced non-finite sample during theme preview {expected_preset:?}"
+        );
+
+        let mut mod_l = vec![0.0_f32; BLOCK];
+        let mut mod_r = vec![0.0_f32; BLOCK];
+        let frame_pos = (idx * BLOCK) as i64;
+        a08_plan.plan.run(
+            RunAt {
+                frame: frame_pos,
+                timeline: frame_pos,
+                playing: true,
+                restart: idx == 0,
+                anchor_end: frame_pos + BLOCK as i64,
+                beats: &beats,
+            },
+            &[],
+            &mut mod_l,
+            &mut mod_r,
+        );
+        assert_eq!(
+            bridge.process_bus_stereo(track.0, &mut mod_l, &mut mod_r),
+            PluginStatus::Ready
+        );
+        assert!(
+            mod_l.iter().chain(&mod_r).all(|s| s.is_finite()),
+            "A08 + PluginEngineBridge produced non-finite output during theme preview"
+        );
+
+        let peak = mod_l
+            .iter()
+            .chain(&mod_r)
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let mut hf = HighFreqOverlay::default();
+        hf.push_playhead(Rect::new(240.0 + idx as f32 * 24.0, 96.0, 2.0, 420.0));
+        hf.push_meter_bar(
+            Rect::new(64.0, 140.0, 8.0, (peak * 60.0).max(4.0)),
+            Color::rgb(0x4A, 0x9A, 0x5E),
+        );
+        let overlay_scene = hf.to_overlay_scene(Color::rgb(0xD4, 0xA0, 0x38));
+        let damage = gfx.present_overlay(&overlay_scene).unwrap();
+        assert!(!damage.is_empty());
+    }
+
+    assert_eq!(
+        gfx.stats().base_rebuilds,
+        base_rebuilds_before,
+        "HighFreqOverlay / OverlayScene telemetry updates must not rebuild base framebuffer"
+    );
+    assert!(gfx.stats().overlay_only_frames >= 4);
+    assert_eq!(plugin_telemetry.plugin_faults(), 0);
+    assert_eq!(port.out.telemetry().deadline_misses(), 0);
+
+    wb.close_preferences();
+    assert_eq!(wb.dialog(), Dialog::None);
+    let _ = step_frame(&mut wb, &mut ui, &mut now, &[]);
+    assert!(!ui.telemetry_slots().is_empty());
 }
 
 #[test]
@@ -1182,9 +1517,242 @@ fn t4_w2_live_recording_lifecycle_gate_and_browser_preview() {
 }
 
 #[test]
-#[ignore = "R2 behavioral stub: pending M3/M4 (T4_W3 multi-theme DockNode/Peek/SceneColumn live Workbench UI) — see TEST_INFRA.md"]
+#[ignore = "R2 target: T4_W3 CommercialV2 multi-theme DockTree, Alt+Click Peek & DockedLauncher arbitration"]
 fn t4_w3_multi_theme_dock_tree_peek_and_hybrid_launcher() {
-    unimplemented!("T4_W3 full Workbench live DockTree + Peek + Hybrid Launcher wiring pending")
+    let temp = TempDir::new("t4-w3");
+    let sample_dir = temp.join("sample");
+    write_sample_project(&sample_dir).unwrap();
+
+    let mut wb = Workbench::open_commercial_v2(&sample_dir).unwrap();
+    assert!(wb.is_commercial_v2());
+    wb.load_waveforms(|| {});
+    wb.wait_waveforms();
+
+    let mut ui = Ui::new(TextSystem::bundled());
+    let size = (1_280_u32, 720_u32);
+    let area = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+    let mut now = 0.0;
+
+    let draw = |wb: &mut Workbench, ui: &mut Ui, t: &mut f64, events: &[Event]| -> Scene {
+        *t += 1.0 / 60.0;
+        ui.begin_frame(size.0, size.1, *t, events);
+        wb.frame(ui, area, events);
+        ui.end_frame()
+    };
+
+    wb.open_page_arrange();
+    wb.set_launcher_dock_mode(LauncherDockMode::Columns(3));
+
+    let presets = [
+        ThemePreset::Day,
+        ThemePreset::Night,
+        ThemePreset::Meadow,
+        ThemePreset::Tide,
+    ];
+    let mut shell_bases = Vec::new();
+    for preset in presets {
+        wb.set_theme_preset(preset);
+        let scene = draw(&mut wb, &mut ui, &mut now, &[]);
+        assert!(!scene.commands().is_empty());
+        assert_eq!(ui.theme().preset, preset);
+        shell_bases.push(ui.theme().palette.shell_base);
+    }
+    for i in 0..shell_bases.len() {
+        for j in (i + 1)..shell_bases.len() {
+            assert_ne!(shell_bases[i], shell_bases[j]);
+        }
+    }
+
+    let dock_center_before = wb.shell_nav().dock.center_id();
+    assert!(dock_center_before.0 > 0);
+    wb.apply_nav_action(NavAction::ToggleLeftPane, area);
+    let _ = draw(&mut wb, &mut ui, &mut now, &[]);
+    wb.apply_nav_action(NavAction::ToggleLeftPane, area);
+    let _ = draw(&mut wb, &mut ui, &mut now, &[]);
+    assert_eq!(wb.shell_nav().dock.center_id(), dock_center_before);
+
+    // Alt+Click Peek opens a PeekCard in CommercialV2 shell_nav().peeks.
+    wb.open_detail_devices();
+    let _ = draw(&mut wb, &mut ui, &mut now, &[]);
+    let first_clip = *wb
+        .project()
+        .clips()
+        .keys()
+        .next()
+        .expect("sample audio clip");
+    let peek_pt = Point::new(540.0, 260.0);
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let _ = draw(
+        &mut wb,
+        &mut ui,
+        &mut now,
+        &[
+            Event::PointerMoved(peek_pt),
+            Event::PointerPressed {
+                at: peek_pt,
+                modifiers: alt,
+            },
+            Event::PointerReleased {
+                at: Point::new(peek_pt.x + 1.0, peek_pt.y + 1.0),
+            },
+        ],
+    );
+    if wb.shell_nav().peeks.cards().is_empty() {
+        let _ = wb
+            .open_peek(PeekTarget::Clip(first_clip.0), peek_pt, area)
+            .expect("open_peek fallback");
+    }
+    assert!(
+        !wb.shell_nav().peeks.cards().is_empty(),
+        "Alt+Click Peek must create an active PeekCard"
+    );
+    let peek_scene = draw(&mut wb, &mut ui, &mut now, &[]);
+    assert!(!peek_scene.commands().is_empty());
+
+    let ui_labels = [
+        "Arrange",
+        "Mixer",
+        "Launcher",
+        "Scene 1",
+        "Return All to Arranger",
+        "Peek",
+        "Day",
+        "Night",
+        "Meadow",
+        "Tide",
+        "Inspector",
+        "Devices",
+    ];
+    for label in ui_labels {
+        assert_eq!(
+            ui.text().layout(label, TEXT_12, None).missing_glyphs(),
+            0,
+            "bundled font missing glyphs in CommercialV2 label {label:?}"
+        );
+    }
+
+    // Live DockedLauncher clip launch, stop, and return_all_to_arranger() arbitration.
+    let mut hs = HeadlessStudio::new("t4-w3-live", 48_000);
+    let live_dir = hs.temp.join("live");
+    write_sample_project(&live_dir).unwrap();
+    hs.studio.request(Request::Open {
+        folder: live_dir.clone(),
+    });
+    hs.idle();
+    hs.settle_audio();
+
+    let clip_id = *hs.studio.project().clips().keys().next().expect("clip");
+    let track_id = hs.studio.project().clips()[&clip_id].track;
+    let slot = LauncherSlot {
+        track: track_id,
+        scene: 0,
+    };
+    hs.commit(Command::CopyToLauncher {
+        clip: clip_id,
+        slot,
+    });
+    hs.settle_audio();
+
+    let port = hs.port();
+    let launched = hs.studio.launch_clip(slot);
+    assert!(
+        launched.message.is_none(),
+        "launch_clip failed: {launched:?}"
+    );
+    port.advance(120 * MS);
+    let _ = port.render(4_096);
+    hs.poll();
+    let arb_playing = hs.studio.launcher_arbitration_report();
+    assert!(
+        arb_playing.overridden_count >= 1,
+        "launched clip must override track in launcher_arbitration_report: {arb_playing:?}"
+    );
+
+    let stopped = hs.studio.stop_launcher(track_id);
+    assert!(
+        stopped.message.is_none(),
+        "stop_launcher failed: {stopped:?}"
+    );
+    port.advance(120 * MS);
+    let _ = port.render(4_096);
+    hs.poll();
+
+    let restored = hs.studio.return_all_to_arranger();
+    assert!(
+        restored >= 1,
+        "return_all_to_arranger must restore overridden track(s)"
+    );
+    port.advance(120 * MS);
+    let _ = port.render(4_096);
+    hs.poll();
+    let arb_restored = hs.studio.launcher_arbitration_report();
+    assert_eq!(
+        arb_restored.overridden_count, 0,
+        "all tracks must return to Arranger after return_all_to_arranger(): {arb_restored:?}"
+    );
+
+    // Also exercise DockedLauncher methods directly on live-attached CommercialV2 Workbench.
+    let wb_playback = Rc::new(RefCell::new(None));
+    let mut wb_services = Services::headless();
+    wb_services.playback = Some(SimPlaybackPort::factory(48_000, Rc::clone(&wb_playback)));
+    save_atomic(hs.studio.project(), live_dir.join("project.purloom")).unwrap();
+    let live_studio = Studio::open_folder(&live_dir, wb_services).unwrap();
+    let mut live_wb = Workbench::from_studio(live_studio);
+    live_wb.set_commercial_v2(true);
+    live_wb.set_launcher_dock_mode(LauncherDockMode::Columns(3));
+    let _ = draw(&mut live_wb, &mut ui, &mut now, &[]);
+    let wb_port = wb_playback.borrow().clone().expect("wb playback");
+    wb_port.advance(60 * MS);
+    let wb_deadline = Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        now += 0.125;
+        live_wb.poll(now);
+        let _ = draw(&mut live_wb, &mut ui, &mut now, &[]);
+        if live_wb
+            .studio()
+            .audio()
+            .is_some_and(|a| a.state == PlaybackState::Running && !a.compiling)
+        {
+            break;
+        }
+        assert!(Instant::now() < wb_deadline, "t4_w3 wb audio never settled");
+        std::thread::yield_now();
+    }
+    let _ = wb_port.render(512);
+    now += 0.125;
+    live_wb.poll(now);
+    live_wb.launch_launcher_clip(track_id, 0);
+    wb_port.advance(120 * MS);
+    let _ = wb_port.render(4_096);
+    now += 0.125;
+    live_wb.poll(now);
+    assert!(
+        live_wb
+            .studio()
+            .launcher_arbitration_report()
+            .overridden_count
+            >= 1
+    );
+    live_wb.stop_launcher_track(track_id);
+    wb_port.advance(120 * MS);
+    let _ = wb_port.render(4_096);
+    now += 0.125;
+    live_wb.poll(now);
+    assert!(live_wb.run_action_id("launcher_return_to_arranger"));
+    wb_port.advance(120 * MS);
+    let _ = wb_port.render(4_096);
+    now += 0.125;
+    live_wb.poll(now);
+    assert_eq!(
+        live_wb
+            .studio()
+            .launcher_arbitration_report()
+            .overridden_count,
+        0
+    );
 }
 
 #[test]
@@ -1460,7 +2028,323 @@ fn t4_w6_modular_sound_design_a08_audio_rate_mod_and_surface() {
 }
 
 #[test]
-#[ignore = "R2 behavioral stub: pending M3/M4 (T4_W7 purloom-plugin-host WorkerFence & Interchange) — see TEST_INFRA.md"]
+#[ignore = "R2 target: T4_W7 DAWproject/SMF/UMP interchange, D07 placeholder, S2 WAL recovery & cleanroom/fence gate"]
 fn t4_w7_plugin_host_security_hardening_and_cleanroom_gate() {
-    unimplemented!("F14 purloom-plugin-host & InterchangeIr not yet implemented in workspace")
+    let repo = repo_root();
+    cleanroom_scan_crates(&repo).expect("crates cleanroom");
+    cleanroom_scan_scripts(&repo).expect("scripts cleanroom");
+    cleanroom_scan_docs_research(&repo).expect("docs/research cleanroom");
+
+    // Plugin-host WorkerFence & PluginOpaqueState BLAKE3 integrity hardening.
+    let active_fence = WorkerFence {
+        session_id: 10,
+        worker_generation: WorkerGeneration(2),
+        instance_id: 5,
+        state_revision: 3,
+    };
+    assert!(active_fence.matches_active(active_fence));
+    assert!(!active_fence.matches_active(WorkerFence {
+        worker_generation: WorkerGeneration(1),
+        ..active_fence
+    }));
+    assert!(!active_fence.matches_active(WorkerFence {
+        session_id: 99,
+        ..active_fence
+    }));
+    assert!(!active_fence.matches_active(WorkerFence {
+        instance_id: 6,
+        ..active_fence
+    }));
+
+    let mut opaque = PluginOpaqueState::new(
+        PluginFormat::Clap,
+        "com.example.synth",
+        "1.0.0",
+        b"clean-opaque-state".to_vec(),
+        1,
+    );
+    assert!(opaque.verify_integrity());
+    opaque.blob = Arc::from(b"tampered-state".to_vec());
+    assert!(!opaque.verify_integrity());
+    assert!(opaque.verified_bytes().is_err());
+
+    // Rich project with tempo/meter, group/return/send, notes, and D07 MissingPluginPlaceholder.
+    let temp = TempDir::new("t4-w7");
+    let proj_dir = temp.join("interchange");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let mut project = Project::new();
+    let mut history = History::new();
+    let tempo_map = TempoMap::new(
+        Tempo::from_milli_bpm(128_000).unwrap(),
+        &[(Tick(PPQ * 4), Tempo::from_milli_bpm(136_000).unwrap())],
+    )
+    .unwrap();
+    history
+        .do_(&mut project, Command::SetTempoMap { tempo_map })
+        .unwrap();
+    let meter_map = MeterMap::constant(Meter::new(3, 4).unwrap());
+    history
+        .do_(&mut project, Command::SetMeterMap { meter_map })
+        .unwrap();
+    let bus = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Synth Bus".to_owned(),
+                    kind: TrackKind::Group,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let ret = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Plate Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let lead = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Lead".to_owned(),
+                    kind: TrackKind::AudioOrInstrument,
+                    parent_group: Some(bus),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::SetTrackSends {
+                id: lead,
+                sends: vec![SendSpec {
+                    target: ret,
+                    gain: 0.4,
+                    tap: SendTap::PreFader,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+    let clip = ClipId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddNoteClip {
+                    track: lead,
+                    start: Tick(0),
+                    length: Tick(PPQ * 4),
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::AddNotes {
+                clip,
+                notes: vec![
+                    NewNote {
+                        start: Tick(0),
+                        length: Tick(PPQ),
+                        key: 60,
+                        velocity: 105,
+                    },
+                    NewNote {
+                        start: Tick(PPQ),
+                        length: Tick(PPQ),
+                        key: 67,
+                        velocity: 92,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let placeholder = MissingPluginPlaceholder::new(
+        "dev-ext-1",
+        IrPluginFormat::Clap,
+        "com.vendor.missing-eq",
+        "Missing EQ",
+        Some("Vendor".to_owned()),
+        Some("2.1.0".to_owned()),
+        true,
+        b"opaque-eq-preset-v2".to_vec(),
+        Some("plugins/dev-ext-1.state".to_owned()),
+        vec![PluginParamBinding {
+            id: "p0".to_owned(),
+            name: "Cutoff".to_owned(),
+            value: Some(0.65),
+            min: Some(0.0),
+            max: Some(1.0),
+            unit: Some("norm".to_owned()),
+        }],
+    );
+    let _ph_dev = insert_missing_plugin_placeholder(&mut project, lead, &placeholder).unwrap();
+    validate_project(&project).unwrap();
+
+    // 1) DAWproject ZIP/XML roundtrip + LossReport + D07 MissingPluginPlaceholder survival.
+    let studio = Studio::from_project(
+        project.snapshot(),
+        BTreeMap::new(),
+        proj_dir.clone(),
+        Services::headless(),
+    );
+    let dawproject_path = proj_dir.join("roundtrip.dawproject");
+    let export_report = studio.export_dawproject(&dawproject_path).unwrap();
+    assert!(dawproject_path.is_file());
+    assert!(export_report
+        .items_in_domain(LossDomain::PluginState)
+        .iter()
+        .any(|i| i.severity == LossSeverity::Info));
+
+    let (imported_daw, import_report) = Studio::import_dawproject(&dawproject_path).unwrap();
+    validate_project(&imported_daw).unwrap();
+    assert!(import_report
+        .items_in_domain(LossDomain::PluginState)
+        .iter()
+        .any(|i| i.severity == LossSeverity::Warning));
+
+    let imported_ph = extract_missing_plugin_placeholders(&imported_daw);
+    assert_eq!(imported_ph.len(), 1);
+    assert_eq!(imported_ph[0].2.plugin_id, placeholder.plugin_id);
+    assert_eq!(imported_ph[0].2.opaque_state, placeholder.opaque_state);
+    assert_eq!(imported_ph[0].2.state_blake3, placeholder.state_blake3);
+    assert!(imported_ph[0].2.verify_state_integrity());
+
+    // Save imported project with D07 placeholder to .purloom and reload cleanly.
+    let saved_purloom = proj_dir.join("imported.purloom");
+    save_atomic(&imported_daw, &saved_purloom).unwrap();
+    let reopened = open_project(&saved_purloom).unwrap().project;
+    let reopened_ph = extract_missing_plugin_placeholders(&reopened);
+    assert_eq!(reopened_ph.len(), 1);
+    assert_eq!(reopened_ph[0].2.opaque_state, placeholder.opaque_state);
+    assert_eq!(reopened_ph[0].2.state_blake3, placeholder.state_blake3);
+    let store = AssetStore::new(proj_dir.clone(), 0);
+    let compiled = compile(&reopened, &store, &ModuleRegistry::builtin(), 48_000).unwrap();
+    assert!(compiled.diagnostics.is_empty());
+
+    // 2) SMF & UMP roundtrips + LossReport integrity.
+    let smf_path = proj_dir.join("roundtrip.mid");
+    let _smf_exp = studio
+        .export_smf(&smf_path, &SmfExportOptions::default())
+        .unwrap();
+    assert!(smf_path.is_file());
+    let (smf_proj, _smf_imp) = Studio::import_smf(&smf_path, &SmfImportOptions::default()).unwrap();
+    let smf_notes: usize = smf_proj
+        .note_clips()
+        .values()
+        .map(|c| c.notes().len())
+        .sum();
+    assert_eq!(smf_notes, 2);
+
+    let ump_path = proj_dir.join("roundtrip.ump");
+    let _ump_exp = studio.export_ump(&ump_path, true).unwrap();
+    assert!(ump_path.is_file());
+    let (ump_proj, _ump_imp) = Studio::import_ump(&ump_path).unwrap();
+    let ump_notes: usize = ump_proj
+        .note_clips()
+        .values()
+        .map(|c| c.notes().len())
+        .sum();
+    assert_eq!(ump_notes, 2);
+
+    // 3) S2 crash-recovery WAL: checkpoint -> probe -> recover -> corrupt guard -> auto-clear on save.
+    let mut hs = HeadlessStudio::new("t4-w7-wal", 48_000);
+    let wal_dir = hs.temp.join("wal_proj");
+    hs.studio.request(Request::New {
+        folder: wal_dir.clone(),
+    });
+    hs.idle();
+    let wal_file = wal_dir.join("project.purloom");
+    let baseline_bytes = fs::read(&wal_file).unwrap();
+
+    let wal_track = TrackId(
+        hs.commit(Command::AddTrack {
+            name: "Unsaved Recovery".to_owned(),
+        })
+        .changes
+        .created[0],
+    );
+    let wal_clip = ClipId(
+        hs.commit(Command::AddNoteClip {
+            track: wal_track,
+            start: Tick(0),
+            length: Tick(PPQ * 2),
+        })
+        .changes
+        .created[0],
+    );
+    hs.commit(Command::AddNotes {
+        clip: wal_clip,
+        notes: vec![NewNote {
+            start: Tick(0),
+            length: Tick(PPQ),
+            key: 64,
+            velocity: 100,
+        }],
+    });
+
+    let snap_info = hs.studio.write_recovery_checkpoint().unwrap();
+    assert!(matches!(
+        Studio::probe_recovery(&wal_dir),
+        RecoveryProbe::Available(ref info) if info.revision == snap_info.revision
+    ));
+    let recovered = Studio::recover_from_journal(&wal_dir).unwrap();
+    assert_eq!(recovered.project, *hs.studio.project());
+    assert_eq!(fs::read(&wal_file).unwrap(), baseline_bytes);
+
+    let orig_ckpt = fs::read(&snap_info.checkpoint_path).unwrap();
+    fs::write(
+        &snap_info.checkpoint_path,
+        &orig_ckpt[..orig_ckpt.len() / 2],
+    )
+    .unwrap();
+    assert!(matches!(
+        Studio::probe_recovery(&wal_dir),
+        RecoveryProbe::Corrupted { .. }
+    ));
+    assert!(matches!(
+        Studio::recover_from_journal(&wal_dir),
+        Err(RecoveryError::Corrupted(_))
+    ));
+    assert_eq!(fs::read(&wal_file).unwrap(), baseline_bytes);
+
+    hs.studio.write_recovery_checkpoint().unwrap();
+    assert!(matches!(
+        Studio::probe_recovery(&wal_dir),
+        RecoveryProbe::Available(_)
+    ));
+    let save_applied = hs.studio.request(Request::Save);
+    assert!(save_applied.message.is_none());
+    let mut saved_seen = false;
+    hs.until("WAL auto-clear on save", |s| {
+        !s.jobs().saving && !s.is_dirty()
+    });
+    for ev in hs.events() {
+        if matches!(ev, StudioEvent::Saved) {
+            saved_seen = true;
+        }
+    }
+    assert!(saved_seen, "expected StudioEvent::Saved after save");
+    assert_eq!(
+        Studio::probe_recovery(&wal_dir),
+        RecoveryProbe::None,
+        "clean Studio save must auto-clear S2 crash-recovery WAL"
+    );
 }

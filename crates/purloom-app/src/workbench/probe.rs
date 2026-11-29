@@ -88,6 +88,10 @@ impl Workbench {
         self.feedback.tracks.all_levels()
     }
 
+    pub fn master_meter_levels(&self) -> Option<[f32; 2]> {
+        self.studio.audio().map(|_| self.feedback.meter.levels())
+    }
+
     pub fn project(&self) -> &Project {
         self.studio.project()
     }

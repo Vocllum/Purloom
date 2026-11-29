@@ -273,6 +273,7 @@ fn add_frame<const METER: bool>(out: &mut [f32], contribution: [f32; 2], peaks: 
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct BusAt<'a> {
     pub(crate) run: RunAt<'a>,
     pub(crate) launcher_frame: i64,
@@ -343,8 +344,19 @@ pub(crate) fn render<const METER: bool>(
             }
         }
     }
+    accumulate_bus::<METER>(bus, state, &time.run, out, left, right);
+}
+
+pub(crate) fn accumulate_bus<const METER: bool>(
+    bus: &PlanBus,
+    state: &mut BusState,
+    at: &RunAt<'_>,
+    out: &mut [f32],
+    left: &[f32],
+    right: &[f32],
+) {
     match &bus.lanes {
-        Some(lanes) => accumulate_lanes::<METER>(state, lanes, &time.run, out, left, right),
+        Some(lanes) => accumulate_lanes::<METER>(state, lanes, at, out, left, right),
         None => state.accumulate::<METER>(out, left, right),
     }
 }

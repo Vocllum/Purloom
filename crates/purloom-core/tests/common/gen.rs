@@ -149,7 +149,14 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::SetTrackKind { .. }
         | Command::SetTrackParent { .. }
         | Command::SetTrackSends { .. }
-        | Command::SetCueRouting { .. } => {
+        | Command::SetCueRouting { .. }
+        | Command::SetClipMixProps { .. }
+        | Command::SetNoteExpression { .. }
+        | Command::SetSegmentCurve { .. }
+        | Command::SetCurveLane { .. }
+        | Command::SetClipWarpSpec { .. }
+        | Command::SetDeviceSurface { .. }
+        | Command::SetPanelSurface { .. } => {
             unreachable!("the legacy generator does not produce this command")
         }
     }

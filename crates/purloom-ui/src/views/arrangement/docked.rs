@@ -58,6 +58,8 @@ const DOCKED_BACK_ROOT: WidgetId = DOCKED_ROOT.child(25);
 const TOOLBAR_HEIGHT: f32 = 30.0;
 const COLOR_RAIL_WIDTH: f32 = 4.0;
 const MIN_STEP_PX: f64 = 12.0;
+const MIN_V2_CLIP_TITLE_PX: f32 = 34.0;
+const MIN_V2_CLIP_DETAIL_PX: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MonitorModeView {
@@ -881,7 +883,7 @@ impl Ui {
             }
 
             let pointer = self.pointer().and_then(finite);
-            for clip in view.clips {
+            for (clip_idx, clip) in view.clips.iter().enumerate() {
                 if clip.start >= clip.end {
                     continue;
                 }
@@ -912,6 +914,23 @@ impl Ui {
                 if visible.is_empty() {
                     continue;
                 }
+                // Compute unoccluded width before any subsequent overlapping clip on the same track.
+                let mut exposed_right = visible.right();
+                for later in &view.clips[clip_idx + 1..] {
+                    if later.track == clip.track
+                        && later.start > clip.start
+                        && later.start < clip.end
+                    {
+                        let next_left =
+                            (layout.rows.x + view.viewport.tick_to_px(later.start as f64)).round();
+                        if next_left > visible.x {
+                            exposed_right = exposed_right.min(next_left);
+                        }
+                    }
+                }
+                let exposed_w = (exposed_right - visible.x).max(0.0);
+                let show_detail =
+                    visible.width >= MIN_V2_CLIP_DETAIL_PX && exposed_w >= MIN_V2_CLIP_DETAIL_PX;
 
                 let track_overridden = track_map
                     .get(&clip.track)
@@ -936,7 +955,7 @@ impl Ui {
                 if let Some(container) = &clip.container {
                     draw_container_frame(self, clip_rect, visible, container, clip.selected);
                 } else {
-                    if clip.look == ClipLook::Normal {
+                    if clip.look == ClipLook::Normal && show_detail {
                         let ink = base_color.mix(palette.text_primary, WAVE_MIX);
                         let ink = if effective_dim {
                             ink.with_alpha(ink.a * DIMMED_ALPHA)
@@ -966,22 +985,26 @@ impl Ui {
                     );
                 }
 
-                if let Some(loop_len) = clip.loop_len {
-                    draw_loop_seams(
-                        self, clip_rect, visible, clip.start, clip.end, loop_len, scale,
-                    );
+                if show_detail {
+                    if let Some(loop_len) = clip.loop_len {
+                        draw_loop_seams(
+                            self, clip_rect, visible, clip.start, clip.end, loop_len, scale,
+                        );
+                    }
                 }
                 let hovered = pointer.is_some_and(|p| visible.contains(p));
-                draw_fade_overlays(
-                    self,
-                    clip_rect,
-                    visible,
-                    clip.fade_in,
-                    clip.fade_out,
-                    scale,
-                    hovered || clip.selected,
-                );
-                draw_gain_strip(self, clip_rect, visible, clip.gain_db, false);
+                if show_detail {
+                    draw_fade_overlays(
+                        self,
+                        clip_rect,
+                        visible,
+                        clip.fade_in,
+                        clip.fade_out,
+                        scale,
+                        hovered || clip.selected,
+                    );
+                    draw_gain_strip(self, clip_rect, visible, clip.gain_db, false);
+                }
 
                 let alias_highlighted =
                     active_pool.is_some() && clip.share.pool_id() == active_pool;
@@ -990,10 +1013,15 @@ impl Ui {
                     pool_color: clip.pool_color,
                     alias_highlighted,
                 };
-                let badge_w = draw_link_decorations(self, clip_rect, visible, &badge, clip.color);
+                let badge_w = if show_detail {
+                    draw_link_decorations(self, clip_rect, visible, &badge, clip.color)
+                } else {
+                    0.0
+                };
 
-                // Mandatory clip text label (never relying on color alone, D31).
-                if visible.width >= MIN_CLIP_LABEL_PX {
+                // Suppress cramped 2-letter stubs on narrow or occluded clips (readable threshold >= 34px).
+                let title_min = MIN_CLIP_LABEL_PX.max(MIN_V2_CLIP_TITLE_PX);
+                if visible.width >= title_min && exposed_w >= title_min {
                     let mut title = one_line(&clip.name);
                     if clip.muted {
                         title.push_str(" [M]");
@@ -1001,8 +1029,9 @@ impl Ui {
                     if let Some(container) = &clip.container {
                         title = format!("{title} ({})", container.child_count);
                     }
-                    let label_w = (visible.width - 2.0 * SPACE_1 - badge_w).max(0.0);
-                    if label_w >= 14.0 {
+                    let usable_w = visible.width.min(exposed_w);
+                    let label_w = (usable_w - 2.0 * SPACE_1 - badge_w).max(0.0);
+                    if label_w >= 24.0 {
                         let label_rect = Rect::new(
                             visible.x + SPACE_1,
                             clip_rect.y + 1.0,

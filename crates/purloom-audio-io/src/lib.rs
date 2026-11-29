@@ -8,6 +8,8 @@ mod recording;
 mod resample;
 mod sidecar;
 mod stretch;
+mod transients;
+mod warp_stream;
 mod wav;
 mod wav_writer;
 
@@ -37,5 +39,7 @@ pub use sidecar::{
     SidecarKind, SidecarRecord, SidecarVault, VaultProbeReport,
 };
 pub use stretch::{StretchFailure, StretchMap, WarpAnchor, WarpBoundary, WarpError, WarpMap};
+pub use transients::{detect_transients_multiband, MultiBandTransientConfig};
+pub use warp_stream::{WarpAlgorithm, WarpConfig, WarpSource, WarpStreamer};
 pub use wav::{SampleFormat, WavReader, WavSpec};
 pub use wav_writer::{encode_wav, Dither, OutputFormat, WavWriter, WriteReport};

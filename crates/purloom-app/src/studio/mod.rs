@@ -9,11 +9,14 @@ mod exec;
 mod export;
 mod graph_summary;
 mod imports;
+pub mod interchange;
 mod lifecycle;
+pub mod loom_stage;
 mod peaks;
 mod playback;
 mod preview;
 mod recording;
+pub mod recovery;
 mod replacement;
 mod routing;
 mod suggestions;
@@ -50,10 +53,27 @@ pub use events::{EventQueue, NoticeKind, StudioEvent, EVENT_LIMIT};
 pub use exec::{FolderUse, Jobs, Need};
 pub use graph_summary::{
     BusCompileSummary, BypassPolicy, DelayPlan, EdgeDelaySummary, GraphCompileSummary,
-    NodeCompileSummary, TrackCompileSummary,
+    ModTelemetryBank, ModTelemetryEntry, NodeCompileSummary, TrackCompileSummary,
+};
+pub use interchange::{
+    decode_missing_plugin_placeholder, encode_ump_events_bytes, export_project_dawproject,
+    export_project_smf, export_project_ump, extract_missing_plugin_placeholders,
+    import_project_dawproject, import_project_smf, import_project_ump,
+    insert_missing_plugin_placeholder, interchange_to_project, loss_report_to_json,
+    missing_plugin_placeholder_records, project_summary_counts, project_to_interchange,
+    InterchangeStudioError, NoteTimingMode, PlaceholderRecord, MISSING_PLUGIN_PANEL_NAME,
 };
 pub use lifecycle::{Act, Input, Lifecycle, Question, Replacement, Request};
-pub use playback::{PlaybackFactory, Polled};
+pub use loom_stage::{
+    AuditionPair, AutoWeaveSurface, CommitTiming, GraphCommitReport, GraphStageSession,
+    LoomCommitReport, LoomStage, LoomStageError, MemberCommitAction, PoolMemberTarget,
+    PoolStageDiff, PoolStageSession, ProposalCommitReport, ProposalDiffSummary,
+    ProposalStageSession,
+};
+pub use playback::{
+    ArbitrationOwner, ArbitrationPending, LauncherArbitrationReport, PlaybackFactory, Polled,
+    TrackArbitrationSnapshot,
+};
 pub use preview::{
     PreviewLoad, PreviewPoll, PreviewProgress, PreviewRead, PreviewState, PreviewVolume,
     PreviewVolumeAction,
@@ -62,6 +82,10 @@ pub use purloom_devices::ModuleDescription;
 pub use recording::{
     InputChannels, InputFactory, InputRoute, RecordedClip, RecordingActivity, RecordingError,
     RecordingInputChoice, RecordingInputChoices, RecordingPhase, RecordingStatus,
+};
+pub use recovery::{
+    recovery_dir_for, resolve_project_dir, RecoveredProject, RecoveryError, RecoveryProbe,
+    RecoverySnapshotInfo, RecoveryState, RECOVERY_DIR_NAME, RECOVERY_JOURNAL_FILE,
 };
 pub use routing::{SendSpec, SendTap, TrackGroupSummary, TrackKind};
 pub use suggestions::{

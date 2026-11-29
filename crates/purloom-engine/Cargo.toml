@@ -9,4 +9,6 @@ arrayvec = "0.7"
 purloom-audio-io = { path = "../purloom-audio-io" }
 purloom-core = { path = "../purloom-core" }
 purloom-devices = { path = "../purloom-devices" }
+purloom-dsp = { path = "../purloom-dsp" }
+purloom-plugin-host = { path = "../purloom-plugin-host" }
 rtrb = "0.3"

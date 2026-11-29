@@ -1,30 +1,56 @@
-/// Self-contained integer-frame pre-allocated stereo delay line for Plugin Delay Compensation (PDC).
+use std::f64::consts::PI;
+
+pub(crate) const DEFAULT_PDC_CROSSFADE_FRAMES: u32 = 128;
+
+/// Pre-allocated power-of-two stereo delay line for Plugin Delay Compensation (PDC)
+/// with history-preserving raised-cosine crossfading on dynamic delay changes.
 #[derive(Clone, Debug)]
 pub(crate) struct PdcDelay {
     delay: usize,
+    prev_delay: usize,
+    max_delay: usize,
     mask: usize,
     write_pos: usize,
+    fade_pos: u32,
+    fade_len: u32,
+    pending_fade: Option<(usize, u32)>,
     left: Box<[f32]>,
     right: Box<[f32]>,
 }
 
 impl PdcDelay {
     pub(crate) fn new(delay_frames: u32) -> Self {
-        let delay = delay_frames as usize;
-        if delay == 0 {
+        Self::with_capacity(delay_frames, delay_frames)
+    }
+
+    pub(crate) fn with_capacity(max_delay_frames: u32, delay_frames: u32) -> Self {
+        let cap_needed = max_delay_frames.max(delay_frames) as usize;
+        if cap_needed == 0 {
             return Self {
                 delay: 0,
+                prev_delay: 0,
+                max_delay: 0,
                 mask: 0,
                 write_pos: 0,
+                fade_pos: 0,
+                fade_len: 0,
+                pending_fade: None,
                 left: Box::new([]),
                 right: Box::new([]),
             };
         }
-        let cap = (delay + 1).next_power_of_two();
+        let cap = (cap_needed + 1).next_power_of_two();
+        let max_delay = cap - 1;
+        let delay = (delay_frames as usize).min(max_delay);
         Self {
             delay,
-            mask: cap - 1,
+            prev_delay: delay,
+            max_delay,
+            mask: max_delay,
             write_pos: 0,
+            fade_pos: 0,
+            fade_len: 0,
+            pending_fade: None,
             left: vec![0.0; cap].into_boxed_slice(),
             right: vec![0.0; cap].into_boxed_slice(),
         }
@@ -38,38 +64,221 @@ impl PdcDelay {
         cap * 2 * std::mem::size_of::<f32>() as u64
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn delay_frames(&self) -> u32 {
+        self.delay as u32
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn max_delay_frames(&self) -> u32 {
+        self.max_delay as u32
+    }
+
+    #[inline]
+    pub(crate) fn is_crossfading(&self) -> bool {
+        self.fade_pos < self.fade_len
+    }
+
     pub(crate) fn reset(&mut self) {
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.write_pos = 0;
+        self.prev_delay = self.delay;
+        self.fade_pos = 0;
+        self.fade_len = 0;
+        self.pending_fade = None;
     }
 
-    pub(crate) fn adopt(&mut self, previous: &mut Self) -> bool {
-        if self.delay != previous.delay || self.left.len() != previous.left.len() {
-            return false;
+    /// Real-time safe: retargets the delay tap with a C1 raised-cosine crossfade
+    /// and preserves all ring-buffer audio history without heap allocation.
+    pub(crate) fn set_delay_crossfaded(&mut self, delay_frames: u32, fade_frames: u32) {
+        let target = (delay_frames as usize).min(self.max_delay);
+        if self.is_crossfading() {
+            if target == self.delay {
+                self.pending_fade = None;
+            } else if fade_frames == 0 {
+                self.delay = target;
+                self.prev_delay = target;
+                self.fade_pos = 0;
+                self.fade_len = 0;
+                self.pending_fade = None;
+            } else {
+                self.pending_fade = Some((target, fade_frames));
+            }
+            return;
         }
-        self.left.copy_from_slice(&previous.left);
-        self.right.copy_from_slice(&previous.right);
-        self.write_pos = previous.write_pos;
+        if target == self.delay {
+            return;
+        }
+        if fade_frames == 0 || self.left.is_empty() {
+            self.delay = target;
+            self.prev_delay = target;
+            self.fade_pos = 0;
+            self.fade_len = 0;
+            self.pending_fade = None;
+            return;
+        }
+        self.prev_delay = self.delay;
+        self.delay = target;
+        self.fade_pos = 0;
+        self.fade_len = fade_frames;
+    }
+
+    /// Starts a raised-cosine crossfade from delay 0 (live input) into `self.delay`.
+    pub(crate) fn start_fade_from_zero(&mut self, fade_frames: u32) {
+        if self.delay == 0 || fade_frames == 0 || self.left.is_empty() {
+            return;
+        }
+        self.prev_delay = 0;
+        self.fade_pos = 0;
+        self.fade_len = fade_frames;
+        self.pending_fade = None;
+    }
+
+    /// Real-time safe: adopts audio history from `previous` and crossfades smoothly
+    /// across dynamic delay changes using a raised-cosine window.
+    pub(crate) fn adopt(&mut self, previous: &mut Self) -> bool {
+        self.adopt_with_fade(previous, DEFAULT_PDC_CROSSFADE_FRAMES)
+    }
+
+    /// Real-time safe: adopts history from `previous` with an explicit crossfade length.
+    /// Allocates and frees nothing on the audio thread (`previous` retains the swapped
+    /// storage for control-thread retirement).
+    pub(crate) fn adopt_with_fade(&mut self, previous: &mut Self, fade_frames: u32) -> bool {
+        if self.delay == previous.delay
+            && self.left.len() == previous.left.len()
+            && !previous.is_crossfading()
+        {
+            self.left.copy_from_slice(&previous.left);
+            self.right.copy_from_slice(&previous.right);
+            self.write_pos = previous.write_pos;
+            self.prev_delay = self.delay;
+            self.fade_pos = 0;
+            self.fade_len = 0;
+            self.pending_fade = None;
+            return true;
+        }
+
+        if previous.left.is_empty() {
+            if self.delay > 0 && fade_frames > 0 {
+                self.start_fade_from_zero(fade_frames);
+            }
+            return true;
+        }
+
+        if previous.left.len() >= self.left.len() {
+            let new_delay = self.delay;
+            let old_delay = previous.delay;
+            std::mem::swap(&mut self.left, &mut previous.left);
+            std::mem::swap(&mut self.right, &mut previous.right);
+            self.mask = previous.mask;
+            self.max_delay = previous.max_delay;
+            self.write_pos = previous.write_pos;
+            previous.mask = previous.left.len().saturating_sub(1);
+            previous.max_delay = previous.mask;
+            previous.write_pos = 0;
+            if old_delay == new_delay {
+                self.prev_delay = previous.prev_delay;
+                self.fade_pos = previous.fade_pos;
+                self.fade_len = previous.fade_len;
+                self.pending_fade = previous.pending_fade;
+            } else if fade_frames == 0 {
+                self.delay = new_delay.min(self.max_delay);
+                self.prev_delay = self.delay;
+                self.fade_pos = 0;
+                self.fade_len = 0;
+                self.pending_fade = None;
+            } else {
+                self.prev_delay = old_delay.min(self.max_delay);
+                self.delay = new_delay.min(self.max_delay);
+                self.fade_pos = 0;
+                self.fade_len = fade_frames;
+                self.pending_fade = None;
+            }
+            return true;
+        }
+
+        // New buffer is strictly larger than previous: copy chronological history into self.
+        let prev_cap = previous.left.len();
+        let new_cap = self.left.len();
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.write_pos = 0;
+        for k in 1..prev_cap {
+            let src = (previous.write_pos + prev_cap - k) & previous.mask;
+            let dst = (new_cap - k) & self.mask;
+            self.left[dst] = previous.left[src];
+            self.right[dst] = previous.right[src];
+        }
+        self.prev_delay = previous.delay.min(self.max_delay);
+        if self.prev_delay != self.delay && fade_frames > 0 {
+            self.fade_pos = 0;
+            self.fade_len = fade_frames;
+        } else {
+            self.prev_delay = self.delay;
+            self.fade_pos = 0;
+            self.fade_len = 0;
+        }
+        self.pending_fade = None;
         true
     }
 
     #[inline]
     pub(crate) fn process_sample(&mut self, left: f32, right: f32) -> [f32; 2] {
-        if self.delay == 0 {
-            return [left, right];
+        let xl = if left.is_finite() { left } else { 0.0 };
+        let xr = if right.is_finite() { right } else { 0.0 };
+        if self.left.is_empty() {
+            return [xl, xr];
         }
         let cap = self.left.len();
-        let read_pos = (self.write_pos + cap - self.delay) & self.mask;
-        let out = [self.left[read_pos], self.right[read_pos]];
-        self.left[self.write_pos] = if left.is_finite() { left } else { 0.0 };
-        self.right[self.write_pos] = if right.is_finite() { right } else { 0.0 };
+        self.left[self.write_pos] = xl;
+        self.right[self.write_pos] = xr;
+        let cur_pos = (self.write_pos + cap - self.delay) & self.mask;
+        let cur_l = self.left[cur_pos];
+        let cur_r = self.right[cur_pos];
+        let out = if self.fade_pos < self.fade_len {
+            let old_pos = (self.write_pos + cap - self.prev_delay) & self.mask;
+            let old_l = self.left[old_pos];
+            let old_r = self.right[old_pos];
+            self.fade_pos += 1;
+            let t = f64::from(self.fade_pos) / f64::from(self.fade_len);
+            let alpha = 0.5 * (1.0 - (PI * t).cos());
+            let old_w = 1.0 - alpha;
+            let mixed_l = (f64::from(old_l) * old_w + f64::from(cur_l) * alpha) as f32;
+            let mixed_r = (f64::from(old_r) * old_w + f64::from(cur_r) * alpha) as f32;
+            if self.fade_pos == self.fade_len {
+                if let Some((next_target, next_fade)) = self.pending_fade.take() {
+                    if next_target == self.delay {
+                        self.prev_delay = self.delay;
+                        self.fade_pos = 0;
+                        self.fade_len = 0;
+                    } else if next_fade == 0 {
+                        self.prev_delay = next_target;
+                        self.delay = next_target;
+                        self.fade_pos = 0;
+                        self.fade_len = 0;
+                    } else {
+                        self.prev_delay = self.delay;
+                        self.delay = next_target;
+                        self.fade_pos = 0;
+                        self.fade_len = next_fade;
+                    }
+                } else {
+                    self.prev_delay = self.delay;
+                    self.fade_pos = 0;
+                    self.fade_len = 0;
+                }
+            }
+            [mixed_l, mixed_r]
+        } else {
+            [cur_l, cur_r]
+        };
         self.write_pos = (self.write_pos + 1) & self.mask;
         out
     }
 
     pub(crate) fn process_stereo_in_place(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if self.delay == 0 {
+        if self.left.is_empty() {
             return;
         }
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
@@ -88,7 +297,7 @@ impl PdcDelay {
         gain_left: f32,
         gain_right: f32,
     ) {
-        if self.delay == 0 {
+        if self.left.is_empty() {
             for ((dl, dr), (&sl, &sr)) in dst_left
                 .iter_mut()
                 .zip(dst_right.iter_mut())
@@ -118,7 +327,7 @@ impl PdcDelay {
         gain_left: f32,
         gain_right: f32,
     ) {
-        if self.delay == 0 {
+        if self.left.is_empty() {
             for (frame, (&sl, &sr)) in out
                 .chunks_exact_mut(2)
                 .zip(src_left.iter().zip(src_right.iter()))
@@ -136,6 +345,29 @@ impl PdcDelay {
             frame[0] += out_l * gain_left;
             frame[1] += out_r * gain_right;
         }
+    }
+}
+
+/// Real-time safe slot adoption across plan swaps (`Some<->Some`, `Some->None`, `None->Some`).
+pub(crate) fn adopt_delay_slot(
+    to: &mut Option<PdcDelay>,
+    from: &mut Option<PdcDelay>,
+    fade_frames: u32,
+) {
+    match (to.as_mut(), from.as_mut()) {
+        (Some(new_d), Some(old_d)) => {
+            new_d.adopt_with_fade(old_d, fade_frames);
+        }
+        (None, Some(_)) => {
+            if let Some(mut old_d) = from.take() {
+                old_d.set_delay_crossfaded(0, fade_frames);
+                *to = Some(old_d);
+            }
+        }
+        (Some(new_d), None) => {
+            new_d.start_fade_from_zero(fade_frames);
+        }
+        (None, None) => {}
     }
 }
 
@@ -164,5 +396,66 @@ mod tests {
         let mut zr = [0.0, 0.0, 0.0];
         delay.process_stereo_in_place(&mut z, &mut zr);
         assert_eq!(z, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn pdc_delay_adopt_crossfades_without_hard_step_when_delay_changes() {
+        // Warm up a 64-frame delay line with a smooth low-frequency sine wave.
+        let mut old = PdcDelay::new(64);
+        let freq = 2.0 * std::f32::consts::PI * 220.0 / 48_000.0;
+        let mut out = Vec::new();
+        for i in 0..256 {
+            let s = (i as f32 * freq).sin();
+            let [l, _] = old.process_sample(s, s);
+            out.push(l);
+        }
+
+        // Grow delay from 64 -> 128 via adopt_with_fade and verify no step click.
+        let mut grown = PdcDelay::new(128);
+        assert!(grown.adopt_with_fade(&mut old, 128));
+        assert!(grown.is_crossfading());
+        for i in 256..640 {
+            let s = (i as f32 * freq).sin();
+            let [l, _] = grown.process_sample(s, s);
+            out.push(l);
+        }
+        assert!(!grown.is_crossfading());
+
+        // Shrink delay from 128 -> 32 via adopt_with_fade and verify no step click.
+        let mut shrunk = PdcDelay::new(32);
+        assert!(shrunk.adopt_with_fade(&mut grown, 128));
+        assert!(shrunk.is_crossfading());
+        for i in 640..1024 {
+            let s = (i as f32 * freq).sin();
+            let [l, _] = shrunk.process_sample(s, s);
+            out.push(l);
+        }
+        assert!(!shrunk.is_crossfading());
+
+        // Check max per-sample delta across both transitions (after initial warmup).
+        let mut max_delta = 0.0_f32;
+        for w in out[128..].windows(2) {
+            max_delta = max_delta.max((w[1] - w[0]).abs());
+        }
+        assert!(
+            max_delta < 0.08,
+            "expected click-free raised-cosine transitions, max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn pdc_delay_in_place_crossfade_preserves_dc_unity() {
+        let mut delay = PdcDelay::with_capacity(256, 32);
+        for _ in 0..256 {
+            delay.process_sample(0.75, -0.5);
+        }
+        delay.set_delay_crossfaded(160, 64);
+        assert!(delay.is_crossfading());
+        for _ in 0..128 {
+            let [l, r] = delay.process_sample(0.75, -0.5);
+            assert!((l - 0.75).abs() < 1e-6, "DC droop on L: {l}");
+            assert!((r + 0.5).abs() < 1e-6, "DC droop on R: {r}");
+        }
+        assert!(!delay.is_crossfading());
     }
 }

@@ -8,6 +8,7 @@ use crate::diagnostics::{Counters, IndexStats};
 use crate::index::{Placed, TrackIndex};
 use crate::lanes::Lane;
 use crate::notes::NoteClip;
+use crate::production::ProductionMeta;
 use crate::suite::Suite;
 use crate::suite_check::{check_leaf_kind, validate_device_full};
 use crate::suite_index::{device_entries, IdIndex, Place, Slot};
@@ -226,6 +227,7 @@ pub struct Project {
     pub(crate) containers: BTreeMap<ContainerId, ContainerClip>,
     pub(crate) take_lanes: BTreeMap<LaneId, TakeLane>,
     pub(crate) cue_routing: CueRouting,
+    pub(crate) production: ProductionMeta,
     pub(crate) index: BTreeMap<TrackId, TrackIndex>,
     pub(crate) asset_refs: BTreeMap<AssetId, usize>,
     pub(crate) ids: IdIndex,
@@ -253,6 +255,7 @@ impl PartialEq for Project {
             containers,
             take_lanes,
             cue_routing,
+            production,
             index: _,
             asset_refs: _,
             ids: _,
@@ -275,6 +278,7 @@ impl PartialEq for Project {
             && *containers == other.containers
             && *take_lanes == other.take_lanes
             && *cue_routing == other.cue_routing
+            && *production == other.production
     }
 }
 
@@ -299,6 +303,7 @@ impl Default for Project {
             containers: BTreeMap::new(),
             take_lanes: BTreeMap::new(),
             cue_routing: CueRouting::default(),
+            production: ProductionMeta::default(),
             index: BTreeMap::new(),
             asset_refs: BTreeMap::new(),
             ids: IdIndex::default(),
@@ -587,6 +592,7 @@ impl Project {
             containers: self.containers.clone(),
             take_lanes: self.take_lanes.clone(),
             cue_routing: self.cue_routing.clone(),
+            production: self.production.clone(),
             index: self.index.clone(),
             asset_refs: self.asset_refs.clone(),
             ids: self.ids.clone(),

@@ -294,6 +294,30 @@ pub fn compile_with_policy(
         MAX_TABLE_EVENTS,
         false,
         bypass_policy,
+        &BTreeMap::new(),
+    )
+}
+
+/// Compiles a render plan while incorporating live hosted plugin latencies per bus into
+/// the mixer DAG PDC solver (`DelayPlan` and `GraphCompileSummary`).
+pub fn compile_with_plugin_latencies(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    bypass_policy: BypassPolicy,
+    plugin_latencies: &BTreeMap<u64, u32>,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        false,
+        bypass_policy,
+        plugin_latencies,
     )
 }
 
@@ -313,6 +337,7 @@ pub fn compile_live(
         MAX_TABLE_EVENTS,
         true,
         BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
     )
 }
 
@@ -333,6 +358,7 @@ pub fn compile_with_edge_fade(
         MAX_TABLE_EVENTS,
         false,
         BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
     )
 }
 
@@ -353,6 +379,7 @@ pub fn compile_with_event_limit(
         event_limit,
         false,
         BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
     )
 }
 
@@ -366,6 +393,7 @@ fn compile_limited(
     event_limit: usize,
     launcher: bool,
     bypass_policy: BypassPolicy,
+    plugin_latencies: &BTreeMap<u64, u32>,
 ) -> Result<Compiled, CompileError> {
     let mut pass = Pass::new(
         project,
@@ -444,6 +472,7 @@ fn compile_limited(
         project,
         &buses,
         &bypass_latencies,
+        plugin_latencies,
         bypass_policy,
         &mut budget,
         &mut project_summary,
@@ -583,8 +612,38 @@ fn compile_limited(
         } else {
             MIX_BLOCK_FRAMES
         };
+        let bus_ids: Vec<u64> = buses.iter().map(|b| b.id).collect();
+        let mut dag_edges: Vec<(usize, usize)> = Vec::new();
+        for (i, route) in routes.iter().enumerate() {
+            if let MixDest::Bus(parent_idx) = route.dest {
+                let target = parent_idx as usize;
+                if target != i && target < buses.len() {
+                    dag_edges.push((i, target));
+                }
+            }
+            for send in route.sends.iter() {
+                if send.enabled {
+                    let target = send.target_bus as usize;
+                    if target != i && target < buses.len() {
+                        dag_edges.push((i, target));
+                    }
+                }
+            }
+        }
+        let dag_levels =
+            crate::scheduler::DagLevels::build(&bus_ids, &dag_edges).unwrap_or_else(|_| {
+                let seq: Vec<usize> = topo_order.iter().map(|&idx| idx as usize).collect();
+                crate::scheduler::DagLevels::sequential(&bus_ids, &seq)
+                    .expect("topo_order matches bus count")
+            });
+        let topo_order: Box<[u32]> = dag_levels
+            .canonical_topo_order()
+            .into_iter()
+            .map(|idx| idx as u32)
+            .collect();
         Some(Box::new(MixPlan {
             topo_order,
+            dag_levels,
             routes: routes.into_boxed_slice(),
             accum_left,
             accum_right,

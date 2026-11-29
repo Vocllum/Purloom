@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use purloom_audio_io::{AssetFailure, AssetStore};
-use purloom_core::{Device, DeviceId, Project, TrackId};
+use purloom_core::{Device, DeviceId, Project, TrackId, WireId};
 use purloom_devices::{ModuleDescriptor, ModuleOrigin, ModuleRegistry};
 use purloom_engine::{
     compile, Diagnostic, DiagnosticKind, GraphCompileSummary as EngineGraphCompileSummary,
@@ -119,7 +119,130 @@ fn subject_track(project: &Project, subject: Subject) -> Option<TrackId> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModTelemetryEntry {
+    pub track: TrackId,
+    pub owner_device: DeviceId,
+    pub source_device: Option<DeviceId>,
+    pub source_port: String,
+    pub target_device: Option<DeviceId>,
+    pub target_port: String,
+    pub wire_id: WireId,
+    pub depth: f32,
+    pub live_value: Option<f32>,
+    pub active: bool,
+}
+
+/// Snapshot bank of live modulation route telemetry and track peak readouts for UI presenters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModTelemetryBank {
+    pub revision: u64,
+    pub running: bool,
+    pub entries: Vec<ModTelemetryEntry>,
+    pub track_peaks: BTreeMap<TrackId, [f32; 2]>,
+}
+
+impl ModTelemetryBank {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn for_track(&self, track: TrackId) -> Vec<&ModTelemetryEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.track == track)
+            .collect()
+    }
+
+    pub fn for_device(&self, device: DeviceId) -> Vec<&ModTelemetryEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.owner_device == device
+                    || entry.source_device == Some(device)
+                    || entry.target_device == Some(device)
+            })
+            .collect()
+    }
+
+    pub fn live_value_for_wire(&self, wire: WireId) -> Option<f32> {
+        self.entries
+            .iter()
+            .find(|entry| entry.wire_id == wire)
+            .and_then(|entry| entry.live_value)
+    }
+}
+
+fn collect_suite_mod_telemetry(
+    track: TrackId,
+    devices: &[Device],
+    parent_enabled: bool,
+    running: bool,
+    track_peak: f32,
+    entries: &mut Vec<ModTelemetryEntry>,
+) {
+    for device in devices {
+        let enabled = parent_enabled && device.enabled;
+        if let Some(suite) = device.inner.as_deref() {
+            for wire in &suite.wires {
+                let depth = if wire.amount.is_finite() {
+                    (wire.amount as f32).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let active = enabled && running;
+                let live_value = active.then_some((depth * track_peak).clamp(-1.0, 1.0));
+                entries.push(ModTelemetryEntry {
+                    track,
+                    owner_device: device.id,
+                    source_device: wire.from.node,
+                    source_port: wire.from.key.as_str().to_owned(),
+                    target_device: wire.to.node,
+                    target_port: wire.to.key.as_str().to_owned(),
+                    wire_id: wire.id,
+                    depth,
+                    live_value,
+                    active,
+                });
+            }
+            collect_suite_mod_telemetry(track, &suite.nodes, enabled, running, track_peak, entries);
+        }
+    }
+}
+
 impl Studio {
+    /// Returns a snapshot of modulation route telemetry and track peak meters for UI presenters.
+    pub fn mod_telemetry_bank(&self) -> ModTelemetryBank {
+        if !self.is_open() {
+            return ModTelemetryBank::default();
+        }
+        let running = self.audio().is_some_and(|status| status.playing);
+        let track_peaks: BTreeMap<TrackId, [f32; 2]> = self.track_peaks().into_iter().collect();
+        let mut entries = Vec::new();
+        for track in self.project.tracks() {
+            let peaks = track_peaks.get(&track.id).copied().unwrap_or([0.0; 2]);
+            let peak = peaks[0].abs().max(peaks[1].abs()).clamp(0.0, 1.0);
+            collect_suite_mod_telemetry(
+                track.id,
+                &track.devices,
+                true,
+                running,
+                peak,
+                &mut entries,
+            );
+        }
+        ModTelemetryBank {
+            revision: self.revision,
+            running,
+            entries,
+            track_peaks,
+        }
+    }
+
     pub fn graph_compile_summary(&self) -> Result<GraphCompileSummary, String> {
         let rate = self
             .audio()

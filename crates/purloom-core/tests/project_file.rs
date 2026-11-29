@@ -237,7 +237,7 @@ fn load_rejects_wrong_format() {
 
 #[test]
 fn load_rejects_a_file_that_needs_a_newer_reader() {
-    for (version, min_reader) in [(10, 10), (11, 10), (2, 11), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(11, 11), (12, 11), (2, 12), (u64::MAX, u64::MAX)] {
         let mut value = basic_json();
         value["version"] = json!(version);
         value["min_reader"] = json!(min_reader);

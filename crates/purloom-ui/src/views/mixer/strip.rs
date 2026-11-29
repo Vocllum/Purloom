@@ -778,26 +778,42 @@ pub(super) fn draw_segmented_fader(
     let shown_gain = segmented_unit_to_gain(shown_unit);
 
     if track_rect.height >= 8.0 && track_rect.width >= 10.0 {
-        let show_labels = !compact && fader_rect.width >= 44.0;
+        const SCALE_GUTTER: f32 = 20.0;
+        const SCALE_GAP: f32 = 6.0;
+        let cap_w: f32 =
+            (if compact { 16.0_f32 } else { 18.0_f32 }).min(fader_rect.width.max(12.0));
+        let half_cap = cap_w * 0.5;
+        let show_labels = !compact && track_rect.width >= SCALE_GUTTER + SCALE_GAP + cap_w;
         let center_x = if show_labels {
-            (track_rect.x + track_rect.width * 0.62).round()
+            let min_cx = track_rect.x + SCALE_GUTTER + SCALE_GAP + half_cap;
+            let max_cx = (track_rect.right() - half_cap).max(min_cx);
+            let ideal = track_rect.x
+                + SCALE_GUTTER
+                + SCALE_GAP
+                + (track_rect.width - SCALE_GUTTER - SCALE_GAP) * 0.5;
+            ideal.clamp(min_cx, max_cx).round()
         } else {
             track_rect.center().x.round()
         };
+        let thumb_left = (center_x - half_cap).round();
 
         for &mark_db in &FADER_SCALE_MARKS_DB {
             let mark_u = segmented_db_to_unit(mark_db);
             let y = (track_rect.bottom() - mark_u * track_rect.height).round();
             let is_unity = mark_db.abs() < 0.01;
-            let tick_half = if is_unity { 10.0 } else { 7.0 };
+            let tick_half = if is_unity {
+                half_cap
+            } else {
+                (half_cap - 2.0).max(5.0)
+            };
             let tick_color = if is_unity {
                 p.text_secondary
             } else {
                 p.border_strong
             };
             ui.scene().push(Command::Line {
-                from: Point::new(center_x - tick_half, y),
-                to: Point::new(center_x + tick_half, y),
+                from: Point::new((center_x - tick_half).max(track_rect.x), y),
+                to: Point::new((center_x + tick_half).min(track_rect.right()), y),
                 width: if is_unity { 1.5 } else { 1.0 },
                 color: tick_color,
             });
@@ -809,13 +825,11 @@ pub(super) fn draw_segmented_fader(
                     -24 => "-24",
                     _ => "",
                 };
-                let lbl_rect = Rect::new(
-                    track_rect.x,
-                    y - 6.0,
-                    (center_x - tick_half - track_rect.x - 1.0).max(0.0),
-                    12.0,
-                );
-                if lbl_rect.width >= 10.0 {
+                let lbl_w = (thumb_left - SCALE_GAP - track_rect.x).max(0.0);
+                let lbl_y =
+                    (y - 6.0).clamp(fader_rect.y, (fader_rect.bottom() - 12.0).max(fader_rect.y));
+                let lbl_rect = Rect::new(track_rect.x, lbl_y, lbl_w, 12.0);
+                if lbl_rect.width >= 16.0 {
                     ui.label(
                         lbl_rect,
                         lbl,
@@ -851,14 +865,7 @@ pub(super) fn draw_segmented_fader(
             });
         }
 
-        let cap_w: f32 = if compact { 18.0 } else { 22.0 };
-        let cap_w = cap_w.min(fader_rect.width.max(12.0));
-        let thumb = snapped_rect(Rect::new(
-            center_x - cap_w * 0.5,
-            level_y - 5.0,
-            cap_w,
-            10.0,
-        ));
+        let thumb = snapped_rect(Rect::new(center_x - half_cap, level_y - 5.0, cap_w, 10.0));
         let hover_mix = if hit.hovered || hit.active { 0.35 } else { 0.0 };
         let cap_radius = ui.theme().material.scaled_radius(ui.theme().radii.mark);
         raised_styled(

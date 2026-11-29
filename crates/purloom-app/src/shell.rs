@@ -7,11 +7,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use purloom_core::TrackId;
 use purloom_gfx::{
-    hash_commands, BackendStats, Color, CpuSkiaBackend, DeviceDamage, FrameScene, HighFreqOverlay,
-    IRect, Image, OverlayScene, Rect, RetainedLayer, Scene,
+    hash_commands, BackendStats, Color, Command as GfxCommand, CpuSkiaBackend, DeviceDamage,
+    FrameScene, HighFreqOverlay, IRect, Image, OverlayScene, Point, Rect, RetainedLayer, Scene,
 };
-use purloom_ui::{CursorIcon, Event, TextSystem, Ui};
+use purloom_ui::{CursorIcon, Event, RegisteredSlot, TelemetrySlotKind, TextSystem, Ui};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
@@ -166,6 +167,151 @@ fn hash_overlay_scene(overlay: &OverlayScene) -> u64 {
     h.finish()
 }
 
+const METER_FLOOR_DB: f32 = -60.0;
+
+fn meter_level_fraction(db: f32) -> f32 {
+    if !db.is_finite() || db <= METER_FLOOR_DB {
+        0.0
+    } else {
+        ((db.clamp(METER_FLOOR_DB, 0.0) - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+    }
+}
+
+fn meter_level_color(db: f32, ui: &Ui) -> Color {
+    let c = ui.theme().components;
+    if db > 0.0 {
+        c.meter_clip
+    } else if db > -6.0 {
+        c.meter_high
+    } else if db > -18.0 {
+        c.meter_mid
+    } else {
+        c.meter_low
+    }
+}
+
+fn telemetry_slot_levels(slot: &RegisteredSlot, host: &StudioHost) -> Option<[f32; 2]> {
+    let Content::Workbench(workbench) = host.content() else {
+        return None;
+    };
+    if slot.id.0 == u64::MAX {
+        workbench.master_meter_levels()
+    } else {
+        workbench.track_meter_levels(TrackId(slot.id.0))
+    }
+}
+
+fn telemetry_slot_mod_value(slot: &RegisteredSlot, host: &StudioHost) -> Option<f32> {
+    let Content::Workbench(workbench) = host.content() else {
+        return None;
+    };
+    workbench.mod_telemetry_value(slot.id.0)
+}
+
+/// Projects `Ui::telemetry_slots()` + live `StudioHost` meter/playhead/modulator readings into a
+/// `HighFreqOverlay` so `CpuSkiaBackend` composites high-frequency playheads, meters, and
+/// modulator indicators cleanly on top of retained static frames.
+fn build_telemetry_overlay(
+    slots: &[RegisteredSlot],
+    host: &StudioHost,
+    ui: &Ui,
+) -> HighFreqOverlay {
+    let mut overlay = HighFreqOverlay::new();
+    for slot in slots {
+        let rect = slot.rect;
+        if !(rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite())
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            continue;
+        }
+        match slot.kind {
+            TelemetrySlotKind::Playhead => {
+                overlay.push_playhead(rect);
+            }
+            TelemetrySlotKind::MeterVertical => {
+                let Some([left_db, right_db]) = telemetry_slot_levels(slot, host) else {
+                    continue;
+                };
+                let left_frac = meter_level_fraction(left_db);
+                let right_frac = meter_level_fraction(right_db);
+                if left_frac <= 0.0 && right_frac <= 0.0 {
+                    continue;
+                }
+                if rect.width >= 4.0 {
+                    let gap = 1.0_f32;
+                    let col_w = ((rect.width - gap) * 0.5).max(1.0);
+                    if left_frac > 0.0 {
+                        let h = (rect.height * left_frac).max(1.0);
+                        overlay.push_meter_bar(
+                            Rect::new(rect.x, rect.bottom() - h, col_w, h),
+                            meter_level_color(left_db, ui),
+                        );
+                    }
+                    if right_frac > 0.0 {
+                        let h = (rect.height * right_frac).max(1.0);
+                        overlay.push_meter_bar(
+                            Rect::new(rect.x + col_w + gap, rect.bottom() - h, col_w, h),
+                            meter_level_color(right_db, ui),
+                        );
+                    }
+                } else {
+                    let peak_db = left_db.max(right_db);
+                    let frac = left_frac.max(right_frac);
+                    let h = (rect.height * frac).max(1.0);
+                    overlay.push_meter_bar(
+                        Rect::new(rect.x, rect.bottom() - h, rect.width, h),
+                        meter_level_color(peak_db, ui),
+                    );
+                }
+            }
+            TelemetrySlotKind::MeterHorizontal => {
+                if let Some(norm) = telemetry_slot_mod_value(slot, host) {
+                    if norm > 0.0 {
+                        let w = (rect.width * norm.clamp(0.0, 1.0)).max(1.0);
+                        overlay.push_meter_bar(
+                            Rect::new(rect.x, rect.y, w, rect.height),
+                            ui.theme().palette.accent_modulation,
+                        );
+                    }
+                    continue;
+                }
+                let Some([left_db, right_db]) = telemetry_slot_levels(slot, host) else {
+                    continue;
+                };
+                let peak_db = left_db.max(right_db);
+                let frac = meter_level_fraction(peak_db);
+                if frac > 0.0 {
+                    let w = (rect.width * frac).max(1.0);
+                    overlay.push_meter_bar(
+                        Rect::new(rect.x, rect.y, w, rect.height),
+                        meter_level_color(peak_db, ui),
+                    );
+                }
+            }
+            TelemetrySlotKind::ModDot => {
+                let Some(norm) = telemetry_slot_mod_value(slot, host) else {
+                    continue;
+                };
+                let radius = (rect.width.min(rect.height) * 0.5 - 4.0).max(2.0);
+                let angle = purloom_ui::dial_angle(norm);
+                let c = rect.center();
+                let dot = Point::new(c.x + angle.cos() * radius, c.y + angle.sin() * radius);
+                overlay.push_ghost(GfxCommand::Circle {
+                    center: dot,
+                    radius: 2.5,
+                    color: ui.theme().palette.accent_modulation,
+                });
+            }
+            TelemetrySlotKind::ProgressRing | TelemetrySlotKind::Readout => {}
+        }
+    }
+    overlay
+}
+
 struct Surface {
     window: Rc<Window>,
     _context: softbuffer::Context<Rc<Window>>,
@@ -228,6 +374,7 @@ pub(crate) struct FramePresenter {
     image_size: (u32, u32),
     last_scene_sig: Option<u64>,
     last_overlay_sig: Option<u64>,
+    last_overlay: HighFreqOverlay,
     last_theme_epoch: u64,
     last_size: (u32, u32),
     last_scale_bits: u32,
@@ -250,6 +397,7 @@ impl FramePresenter {
             image_size: (0, 0),
             last_scene_sig: None,
             last_overlay_sig: None,
+            last_overlay: HighFreqOverlay::default(),
             last_theme_epoch: 0,
             last_size: (0, 0),
             last_scale_bits: canonical_f32_bits(1.0),
@@ -267,6 +415,10 @@ impl FramePresenter {
         self.backend.image()
     }
 
+    pub(crate) fn last_overlay(&self) -> &HighFreqOverlay {
+        &self.last_overlay
+    }
+
     pub(crate) fn stats(&self) -> PresenterStats {
         self.stats
     }
@@ -275,32 +427,64 @@ impl FramePresenter {
         self.backend.stats()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn submit_scene(
         &mut self,
         scene: Scene,
+        theme_epoch: u64,
+    ) -> Result<bool, ShellError> {
+        let playhead_color = self.backend.compositor().playhead_color();
+        self.submit_scene_with_overlay(
+            scene,
+            HighFreqOverlay::default(),
+            playhead_color,
+            theme_epoch,
+        )
+    }
+
+    pub(crate) fn submit_scene_with_overlay(
+        &mut self,
+        scene: Scene,
+        overlay: HighFreqOverlay,
+        playhead_color: Color,
         theme_epoch: u64,
     ) -> Result<bool, ShellError> {
         let size = (scene.width(), scene.height());
         let scale_bits = canonical_f32_bits(scene.scale());
         let fill = xrgb(scene.background());
         let scene_sig = compute_scene_signature(scene.content_hash(), &[]);
-        let overlay_sig = hash_high_freq_overlay(
-            &HighFreqOverlay::default(),
-            self.backend.compositor().playhead_color(),
-        );
-        if self.backend.image().is_some()
+        let overlay_sig = hash_high_freq_overlay(&overlay, playhead_color);
+        let static_matches = self.backend.image().is_some()
             && self.last_size == size
             && self.last_scale_bits == scale_bits
             && self.last_theme_epoch == theme_epoch
             && self.fill == fill
-            && self.last_scene_sig == Some(scene_sig)
-            && self.last_overlay_sig == Some(overlay_sig)
-        {
+            && self.last_scene_sig == Some(scene_sig);
+        if static_matches && self.last_overlay_sig == Some(overlay_sig) {
             self.stats.skipped_frames = self.stats.skipped_frames.saturating_add(1);
             return Ok(false);
         }
-        let frame = FrameScene::new(scene);
-        self.submit_frame_with_sigs(&frame, theme_epoch, scene_sig, overlay_sig)
+        self.backend.set_playhead_color(playhead_color);
+        if static_matches {
+            let overlay_scene = OverlayScene::from_high_freq(&overlay, playhead_color);
+            let damage = self
+                .backend
+                .present_overlay(&overlay_scene)
+                .map_err(failure)?;
+            self.last_overlay_sig = Some(overlay_sig);
+            self.last_overlay = overlay;
+            self.accumulate_damage(&damage);
+            self.stats.rasterized_frames = self.stats.rasterized_frames.saturating_add(1);
+            return Ok(true);
+        }
+        let mut frame = FrameScene::new(scene);
+        frame.overlay = overlay;
+        let rasterized =
+            self.submit_frame_with_sigs(&frame, theme_epoch, scene_sig, overlay_sig)?;
+        if rasterized {
+            self.last_overlay = frame.overlay;
+        }
+        Ok(rasterized)
     }
 
     pub(crate) fn submit_frame(
@@ -622,7 +806,14 @@ impl WindowShell {
                 .into_iter()
                 .for_each(|call| apply_ime(&surface.window, call));
         }
-        let rasterized = self.presenter.submit_scene(scene, self.ui.theme_epoch())?;
+        let overlay = build_telemetry_overlay(self.ui.telemetry_slots(), &host.borrow(), &self.ui);
+        let playhead_color = self.ui.theme().palette.accent_playhead;
+        let rasterized = self.presenter.submit_scene_with_overlay(
+            scene,
+            overlay,
+            playhead_color,
+            self.ui.theme_epoch(),
+        )?;
         self.dirty = false;
         let icon = self.ui.cursor();
         if icon != self.cursor {
@@ -1227,6 +1418,17 @@ impl HeadlessShellHost {
         self.app.windows.get(&id)?.presenter.image()
     }
 
+    pub fn window_last_overlay(&self, id: WindowId) -> Option<&HighFreqOverlay> {
+        Some(self.app.windows.get(&id)?.presenter.last_overlay())
+    }
+
+    pub fn window_telemetry_slot_count(&self, id: WindowId) -> usize {
+        self.app
+            .windows
+            .get(&id)
+            .map_or(0, |window| window.ui.telemetry_slots().len())
+    }
+
     pub fn window_presenter_stats(&self, id: WindowId) -> Option<PresenterStats> {
         Some(self.app.windows.get(&id)?.presenter.stats())
     }
@@ -1279,6 +1481,7 @@ pub(crate) fn run_window(
     if let Content::Workbench(workbench) = &mut content {
         workbench.set_keymap(keymap);
         workbench.set_preferences(preferences_file, preferences, notices);
+        workbench.set_surface_mode(crate::workbench::ShellSurfaceMode::CommercialV2);
     }
     let event_loop = looped?;
     let mut app = ShellApp::new(content, Ui::new(TextSystem::with_system_fonts()), args);

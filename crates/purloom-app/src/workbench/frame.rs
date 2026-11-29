@@ -202,31 +202,51 @@ impl Workbench {
         }
         self.feed_track_meters();
         let finishing_tool_change = self.detail.pending_note_tool.is_some();
-        let output = self.paint(ui, area, dock_clip, open, width);
-        self.detail.shown_note_tool = self.detail.note_editor.tool;
-        let arrangement = output.arrangement.clone();
-        let notes = output.notes.clone();
-        let shown_clip = dock_clip.filter(|_| notes.is_some());
-        if !modal {
-            self.route_dock_focus(ui, events);
-        }
-        self.detail.notes_have_capture =
-            shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
-        let mut button_tool = None;
-        for action in output.actions {
-            if let ShellAction::Dock(DockAction::Notes(note_action)) = action {
-                if shown_clip != self.notes_clip()
-                    || (finishing_tool_change && !during_notes_tool_change(note_action))
-                {
-                    continue;
-                }
-                if let NoteAction::SetTool { tool } = note_action {
-                    button_tool = Some(tool);
-                    continue;
-                }
+        let (arrangement, notes, layout, button_tool, shown_clip) = if self.is_commercial_v2() {
+            let commercial =
+                self.paint_commercial_v2(ui, area, dock_clip, open, width, finishing_tool_change);
+            self.detail.shown_note_tool = self.detail.note_editor.tool;
+            let shown_clip = dock_clip.filter(|_| commercial.notes.is_some());
+            if !modal {
+                self.route_dock_focus(ui, events);
             }
-            self.shell_action(action, width, layout);
-        }
+            self.detail.notes_have_capture =
+                shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
+            (
+                commercial.arrangement,
+                commercial.notes,
+                commercial.layout,
+                commercial.button_tool,
+                shown_clip,
+            )
+        } else {
+            let output = self.paint(ui, area, dock_clip, open, width);
+            self.detail.shown_note_tool = self.detail.note_editor.tool;
+            let arrangement = output.arrangement.clone();
+            let notes = output.notes.clone();
+            let shown_clip = dock_clip.filter(|_| notes.is_some());
+            if !modal {
+                self.route_dock_focus(ui, events);
+            }
+            self.detail.notes_have_capture =
+                shown_clip.is_some() && ui.notes_grid_or_lane_has_capture();
+            let mut button_tool = None;
+            for action in output.actions {
+                if let ShellAction::Dock(DockAction::Notes(note_action)) = action {
+                    if shown_clip != self.notes_clip()
+                        || (finishing_tool_change && !during_notes_tool_change(note_action))
+                    {
+                        continue;
+                    }
+                    if let NoteAction::SetTool { tool } = note_action {
+                        button_tool = Some(tool);
+                        continue;
+                    }
+                }
+                self.shell_action(action, width, layout);
+            }
+            (arrangement, notes, layout, button_tool, shown_clip)
+        };
         if shown_clip.is_some() && shown_clip != self.notes_clip() {
             self.release_notes_capture();
         } else if let Some(tool) = button_tool {

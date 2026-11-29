@@ -14,8 +14,11 @@ mod offline;
 mod pdc;
 mod pdc_delay;
 mod plan;
+mod plugin_node;
 mod processor;
+mod scheduler;
 mod voice;
+mod warp_player;
 
 pub use arm::LIVE_NOTE_BIT;
 #[doc(hidden)]
@@ -25,9 +28,9 @@ pub use bus::ClipMap;
 pub use compile::compile as compile_with_project_fades;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
-    compile_track, compile_with_edge_fade, compile_with_event_limit, compile_with_policy, flatten,
-    place_clip, prepare_assets, Budget, CompileError, Compiled, Diagnostic, DiagnosticKind,
-    LanePlan, Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
+    compile_track, compile_with_edge_fade, compile_with_event_limit, compile_with_plugin_latencies,
+    compile_with_policy, flatten, place_clip, prepare_assets, Budget, CompileError, Compiled,
+    Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
 };
 pub use compile::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
@@ -63,8 +66,28 @@ pub use plan::{
     PlanNoteEvent, PlanTrack, RenderPlan, MAX_ENGINE_RATE, MAX_OVERLAP, MAX_PLAN_FRAMES,
     MIN_ENGINE_RATE,
 };
+pub use plugin_node::{
+    make_mock_descriptor, AudioProcessBuffers, HostedPluginSlot, MockPluginBackend,
+    MockPluginControl, PluginBackend, PluginBusSpec, PluginEngineBridge, PluginFault,
+    PluginFaultEvent,
+};
 pub use processor::{ProcessStats, Processor};
 pub use purloom_devices::ModuleRegistry;
+pub use purloom_plugin_host::{
+    BypassOnFaultPolicy, ControlResponse, Event as PluginEvent, EventKind as PluginEventKind,
+    FaultReason, ParamModEvent, PluginDescriptor, PluginError, PluginFormat, PluginHostBackend,
+    PluginHostControl, PluginId, PluginInstance, PluginOpaqueState, PluginProcessorNode,
+    PluginStatus, RestoreDisposition, WorkerFence, WorkerGeneration,
+};
+pub use scheduler::{
+    DagError, DagLevels, DagNodeId, DagThreadPool, StereoSlotBuffers, DEFAULT_WAVE_SLOT_CAPACITY,
+    MAX_DAG_WORKERS,
+};
+pub use warp_player::{
+    WarpAlgorithm, WarpAnchor, WarpBoundary, WarpConfig, WarpError, WarpLoop, WarpMap, WarpMode,
+    WarpSource, WarpStreamer, WarpedAudioPlayer, WarpedPlayerConfig, DEFAULT_WARP_CROSSFADE_FRAMES,
+    MAX_WARP_CROSSFADE_FRAMES,
+};
 
 mod control;
 mod transport;

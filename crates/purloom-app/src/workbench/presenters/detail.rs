@@ -44,38 +44,38 @@ impl DetailState {
 }
 
 pub(super) struct DeviceDock {
-    title: String,
-    color: purloom_gfx::Color,
-    rack: WidgetId,
-    shown: devices::Shown,
+    pub(super) title: String,
+    pub(super) color: purloom_gfx::Color,
+    pub(super) rack: WidgetId,
+    pub(super) shown: devices::Shown,
 }
 
 pub(super) struct AutomationDock {
-    title: String,
-    color: purloom_gfx::Color,
-    shown: automation::Shown,
-    meters: Vec<purloom_ui::timeline::MeterEntry>,
-    step: i64,
-    content: f64,
+    pub(super) title: String,
+    pub(super) color: purloom_gfx::Color,
+    pub(super) shown: automation::Shown,
+    pub(super) meters: Vec<purloom_ui::timeline::MeterEntry>,
+    pub(super) step: i64,
+    pub(super) content: f64,
 }
 
 pub(super) struct NoteDock {
-    title: String,
-    color: purloom_gfx::Color,
-    looks: Vec<purloom_ui::views::NoteLook>,
-    clip: (i64, i64),
-    meters: Vec<purloom_ui::timeline::MeterEntry>,
-    step: i64,
-    playhead: Option<i64>,
-    hint: Option<&'static str>,
-    content: f64,
+    pub(super) title: String,
+    pub(super) color: purloom_gfx::Color,
+    pub(super) looks: Vec<purloom_ui::views::NoteLook>,
+    pub(super) clip: (i64, i64),
+    pub(super) meters: Vec<purloom_ui::timeline::MeterEntry>,
+    pub(super) step: i64,
+    pub(super) playhead: Option<i64>,
+    pub(super) hint: Option<&'static str>,
+    pub(super) content: f64,
 }
 
 pub(super) struct PreparedDocks {
-    audio: Option<audio::AudioDock>,
-    note: Option<NoteDock>,
-    device: Option<DeviceDock>,
-    automation: Option<AutomationDock>,
+    pub(super) audio: Option<audio::AudioDock>,
+    pub(super) note: Option<NoteDock>,
+    pub(super) device: Option<DeviceDock>,
+    pub(super) automation: Option<AutomationDock>,
 }
 
 impl Workbench {

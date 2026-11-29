@@ -82,6 +82,7 @@ pub struct Telemetry {
     pub(crate) transport_merged: AtomicU64,
     pub(crate) transport_executed: AtomicU64,
     pub(crate) ramped_frames: AtomicU64,
+    pub(crate) plugin_faults: AtomicU64,
 }
 
 impl Telemetry {
@@ -247,6 +248,16 @@ impl Telemetry {
     /// Frames whose output was multiplied by a de-click gain below the steady 1.0.
     pub fn ramped_frames(&self) -> u64 {
         self.ramped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Hosted plugin fault events (timeout, bad state, or crash) caught and auto-bypassed.
+    pub fn plugin_faults(&self) -> u64 {
+        self.plugin_faults.load(Ordering::Relaxed)
+    }
+
+    /// Increments the hosted plugin fault counter; wait-free and safe on the audio thread.
+    pub fn record_plugin_fault(&self) {
+        self.plugin_faults.fetch_add(1, Ordering::Relaxed);
     }
 }
 

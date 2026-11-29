@@ -556,7 +556,8 @@ impl Ui {
             return out;
         }
 
-        let (mod_area, cards_area) = if view.modulators.is_empty() {
+        let show_mod_lane = !view.modulators.is_empty() && rect.height >= 190.0;
+        let (mod_area, cards_area) = if !show_mod_lane {
             (None, rect)
         } else {
             let (lane, top) = split_bottom(rect, RACK_MOD_LANE);
@@ -679,7 +680,10 @@ impl Ui {
             color: border,
         });
 
-        let (header, body) = split_top(rect, CARD_HEADER);
+        let compact_card = rect.height < 164.0;
+        let header_h = if compact_card { 24.0 } else { CARD_HEADER };
+        let meta_h = if compact_card { 18.0 } else { CARD_META_ROW };
+        let (header, body) = split_top(rect, header_h);
         let header_id = card_id.child(1);
         let power_id = card_id.child(2);
         let peek_id = card_id.child(3);
@@ -767,7 +771,7 @@ impl Ui {
             Align::Start,
         );
 
-        let peek_pill = inset(peek_rect, 1.0, 5.0);
+        let peek_pill = inset(peek_rect, 1.0, if compact_card { 3.0 } else { 5.0 });
         self.scene().push(Command::Rect {
             rect: peek_pill,
             radius: RADIUS_MARK,
@@ -802,8 +806,8 @@ impl Ui {
             };
         }
 
-        let (meta_row, controls_area) = split_top(body, CARD_META_ROW);
-        let meta = inset(meta_row, SPACE_2, 2.0);
+        let (meta_row, controls_area) = split_top(body, meta_h);
+        let meta = inset(meta_row, SPACE_2, if compact_card { 1.0 } else { 2.0 });
         let mut meta_x = meta.x;
 
         let kind_text = card.kind.badge_label();
@@ -908,7 +912,11 @@ impl Ui {
             }
         }
 
-        let controls_body = inset(controls_area, SPACE_2, SPACE_1);
+        let controls_body = inset(
+            controls_area,
+            SPACE_2,
+            if compact_card { 2.0 } else { SPACE_1 },
+        );
         self.push_clip(controls_body);
         let tint = if card.enabled {
             view.color
@@ -918,16 +926,19 @@ impl Ui {
         let assign_source = state.assign_mode.armed_source();
         let selected_route = state.assign_mode.selected_route();
         let per_row = ((controls_body.width / KNOB_CELL_WIDTH).floor() as usize).max(1);
+        let cell_h = KNOB_CELL_HEIGHT.min(controls_body.height).max(56.0);
         for (index, control) in card.controls.iter().enumerate() {
             let col = index % per_row;
             let row = index / per_row;
             let cell = Rect::new(
                 controls_body.x + col as f32 * KNOB_CELL_WIDTH,
-                controls_body.y + row as f32 * KNOB_CELL_HEIGHT,
+                controls_body.y + row as f32 * cell_h,
                 KNOB_CELL_WIDTH,
-                KNOB_CELL_HEIGHT,
+                cell_h,
             );
-            if cell.y > controls_body.bottom() {
+            if cell.y > controls_body.bottom()
+                || (row > 0 && cell.bottom() > controls_body.bottom() + 1.0)
+            {
                 break;
             }
             if control.available {

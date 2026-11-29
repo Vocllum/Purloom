@@ -8,6 +8,9 @@ use crate::clip_pool::{
 use crate::lanes::{Lane, LanePoint};
 use crate::model::{validate_mix, validate_param_value, CueRouting, SendSpec, TrackKind};
 use crate::notes::{NewNote, Note, NoteClip};
+use crate::production::{
+    ClipMixProps, ClipWarpSpec, CurveLaneExt, NoteExpression, SegmentCurve, SurfaceDef,
+};
 use crate::replace::Instance;
 use crate::stretch::AudioRange;
 use crate::suite::{End, Exposed, Panel, Preset, Suite, SuiteInit, SuitePort, Wire};
@@ -342,6 +345,35 @@ pub enum Command {
     SetCueRouting {
         cue: CueRouting,
     },
+    SetClipMixProps {
+        clip: ClipId,
+        props: Option<ClipMixProps>,
+    },
+    SetNoteExpression {
+        note: NoteId,
+        expression: Option<NoteExpression>,
+    },
+    SetSegmentCurve {
+        target: Target,
+        tick: Tick,
+        curve: Option<SegmentCurve>,
+    },
+    SetCurveLane {
+        target: Target,
+        curves: Option<CurveLaneExt>,
+    },
+    SetClipWarpSpec {
+        clip: ClipId,
+        warp: Option<ClipWarpSpec>,
+    },
+    SetDeviceSurface {
+        device: DeviceId,
+        surface: Option<SurfaceDef>,
+    },
+    SetPanelSurface {
+        panel: PanelId,
+        surface: Option<SurfaceDef>,
+    },
     Batch(Vec<Command>),
 }
 
@@ -602,6 +634,35 @@ pub(crate) enum Edit {
     },
     SetCueRouting {
         cue: CueRouting,
+    },
+    SetClipMixProps {
+        clip: ClipId,
+        props: Option<ClipMixProps>,
+    },
+    SetNoteExpression {
+        note: NoteId,
+        expression: Option<NoteExpression>,
+    },
+    SetSegmentCurve {
+        target: Target,
+        tick: Tick,
+        curve: Option<SegmentCurve>,
+    },
+    SetCurveLane {
+        target: Target,
+        curves: Option<CurveLaneExt>,
+    },
+    SetClipWarpSpec {
+        clip: ClipId,
+        warp: Option<ClipWarpSpec>,
+    },
+    SetDeviceSurface {
+        device: DeviceId,
+        surface: Option<SurfaceDef>,
+    },
+    SetPanelSurface {
+        panel: PanelId,
+        surface: Option<SurfaceDef>,
     },
 }
 
@@ -901,6 +962,39 @@ impl Edit {
             Self::SetCueRouting { cue } => Self::SetCueRouting {
                 cue: project.set_cue_routing(cue.clone())?,
             },
+            Self::SetClipMixProps { clip, props } => Self::SetClipMixProps {
+                clip: *clip,
+                props: project.set_clip_mix_props(*clip, *props)?,
+            },
+            Self::SetNoteExpression { note, expression } => Self::SetNoteExpression {
+                note: *note,
+                expression: project.set_note_expression(*note, expression.clone())?,
+            },
+            Self::SetSegmentCurve {
+                target,
+                tick,
+                curve,
+            } => Self::SetSegmentCurve {
+                target: target.clone(),
+                tick: *tick,
+                curve: project.set_segment_curve(target.clone(), *tick, *curve)?,
+            },
+            Self::SetCurveLane { target, curves } => Self::SetCurveLane {
+                target: target.clone(),
+                curves: project.set_curve_lane(target.clone(), curves.clone())?,
+            },
+            Self::SetClipWarpSpec { clip, warp } => Self::SetClipWarpSpec {
+                clip: *clip,
+                warp: project.set_clip_warp_spec(*clip, warp.clone())?,
+            },
+            Self::SetDeviceSurface { device, surface } => Self::SetDeviceSurface {
+                device: *device,
+                surface: project.set_device_surface(*device, surface.clone())?,
+            },
+            Self::SetPanelSurface { panel, surface } => Self::SetPanelSurface {
+                panel: *panel,
+                surface: project.set_panel_surface(*panel, surface.clone())?,
+            },
         })
     }
 }
@@ -975,10 +1069,19 @@ impl Project {
                 steps: self.duplicate_device(id, track, position, with_lanes)?,
                 key: None,
             }),
-            Command::RemoveClip { id } => Ok(Applied {
-                steps: self.apply_remove_clip_with_pool(id)?,
-                key: None,
-            }),
+            Command::RemoveClip { id } => {
+                let mut steps = self.clear_clip_production_steps(id);
+                match self.apply_remove_clip_with_pool(id) {
+                    Ok(mut remove_steps) => {
+                        steps.append(&mut remove_steps);
+                        Ok(Applied { steps, key: None })
+                    }
+                    Err(error) => {
+                        Applied { steps, key: None }.undo(self)?;
+                        Err(error)
+                    }
+                }
+            }
             Command::TrimClip {
                 id,
                 start,
@@ -1009,10 +1112,24 @@ impl Project {
             | Command::SetNotes { .. }
             | Command::EditNotes { .. }) => {
                 let key = MergeKey::of(&command);
-                Ok(Applied {
-                    steps: self.apply_note_command_with_pool(command)?,
-                    key,
-                })
+                let mut pre_steps = self.clear_note_production_steps(&command);
+                match self.apply_note_command_with_pool(command) {
+                    Ok(mut steps) => {
+                        pre_steps.append(&mut steps);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
             }
             command @ (Command::NestClipsToContainer { .. }
             | Command::AddContainerChild { .. }
@@ -1046,6 +1163,106 @@ impl Project {
                     vec![step(edit(position), edit(old))]
                 };
                 Ok(Applied { steps, key: None })
+            }
+            Command::RemoveDevice { id } => {
+                let mut pre_steps = self.clear_device_production_steps(id);
+                match self.apply_single(Command::RemoveDevice { id }) {
+                    Ok(step) => {
+                        pre_steps.push(step);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key: None,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
+            }
+            Command::RemoveNode { id } => {
+                let mut pre_steps = self.clear_device_production_steps(id);
+                match self.apply_single(Command::RemoveNode { id }) {
+                    Ok(step) => {
+                        pre_steps.push(step);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key: None,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
+            }
+            Command::RemovePanel { owner, id } => {
+                let mut pre_steps = self.clear_panel_production_steps(id);
+                match self.apply_single(Command::RemovePanel { owner, id }) {
+                    Ok(step) => {
+                        pre_steps.push(step);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key: None,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
+            }
+            Command::RemoveLane { id } => {
+                let mut pre_steps = self.clear_lane_production_steps(id);
+                match self.apply_single(Command::RemoveLane { id }) {
+                    Ok(step) => {
+                        pre_steps.push(step);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key: None,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
+            }
+            Command::RemoveTrack { id } => {
+                let mut pre_steps = self.clear_track_production_steps(id);
+                match self.apply_single(Command::RemoveTrack { id }) {
+                    Ok(step) => {
+                        pre_steps.push(step);
+                        Ok(Applied {
+                            steps: pre_steps,
+                            key: None,
+                        })
+                    }
+                    Err(error) => {
+                        Applied {
+                            steps: pre_steps,
+                            key: None,
+                        }
+                        .undo(self)?;
+                        Err(error)
+                    }
+                }
             }
             command => {
                 let key = MergeKey::of(&command);
@@ -1139,6 +1356,86 @@ impl Project {
                 step(
                     Edit::SetCueRouting { cue: new_cue },
                     Edit::SetCueRouting { cue: old },
+                )
+            }
+            Command::SetClipMixProps { clip, props } => {
+                let track = self.clip_track(clip);
+                let old = self.set_clip_mix_props(clip, props)?;
+                Step {
+                    forward: Edit::SetClipMixProps { clip, props },
+                    inverse: Edit::SetClipMixProps { clip, props: old },
+                    track,
+                }
+            }
+            Command::SetNoteExpression { note, expression } => {
+                let old = self.set_note_expression(note, expression.clone())?;
+                step(
+                    Edit::SetNoteExpression { note, expression },
+                    Edit::SetNoteExpression {
+                        note,
+                        expression: old,
+                    },
+                )
+            }
+            Command::SetSegmentCurve {
+                target,
+                tick,
+                curve,
+            } => {
+                let old = self.set_segment_curve(target.clone(), tick, curve)?;
+                step(
+                    Edit::SetSegmentCurve {
+                        target: target.clone(),
+                        tick,
+                        curve,
+                    },
+                    Edit::SetSegmentCurve {
+                        target,
+                        tick,
+                        curve: old,
+                    },
+                )
+            }
+            Command::SetCurveLane { target, curves } => {
+                let old = self.set_curve_lane(target.clone(), curves.clone())?;
+                step(
+                    Edit::SetCurveLane {
+                        target: target.clone(),
+                        curves,
+                    },
+                    Edit::SetCurveLane {
+                        target,
+                        curves: old,
+                    },
+                )
+            }
+            Command::SetClipWarpSpec { clip, warp } => {
+                let track = self.clip_track(clip);
+                let old = self.set_clip_warp_spec(clip, warp.clone())?;
+                Step {
+                    forward: Edit::SetClipWarpSpec { clip, warp },
+                    inverse: Edit::SetClipWarpSpec { clip, warp: old },
+                    track,
+                }
+            }
+            Command::SetDeviceSurface { device, surface } => {
+                let old = self.set_device_surface(device, surface.clone())?;
+                step(
+                    Edit::SetDeviceSurface { device, surface },
+                    Edit::SetDeviceSurface {
+                        device,
+                        surface: old,
+                    },
+                )
+            }
+            Command::SetPanelSurface { panel, surface } => {
+                let old = self.set_panel_surface(panel, surface.clone())?;
+                step(
+                    Edit::SetPanelSurface { panel, surface },
+                    Edit::SetPanelSurface {
+                        panel,
+                        surface: old,
+                    },
                 )
             }
             Command::RemoveTrack { id } => {
@@ -1426,5 +1723,190 @@ impl Project {
                 unreachable!("this command is applied directly")
             }
         })
+    }
+
+    fn clear_clip_production_steps(&mut self, clip: ClipId) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let track = self.clip_track(clip);
+        if let Some(old) = self.production.clip_mix.remove(&clip) {
+            steps.push(Step {
+                forward: Edit::SetClipMixProps { clip, props: None },
+                inverse: Edit::SetClipMixProps {
+                    clip,
+                    props: Some(old),
+                },
+                track,
+            });
+        }
+        if let Some(old) = self.production.clip_warps.remove(&clip) {
+            steps.push(Step {
+                forward: Edit::SetClipWarpSpec { clip, warp: None },
+                inverse: Edit::SetClipWarpSpec {
+                    clip,
+                    warp: Some(old),
+                },
+                track,
+            });
+        }
+        steps
+    }
+
+    fn clear_note_production_steps(&mut self, command: &Command) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match command {
+            Command::RemoveNoteClip { id } => {
+                let note_ids: Vec<NoteId> = self
+                    .note_clip(*id)
+                    .map(|clip| clip.notes().iter().map(|note| note.id).collect())
+                    .unwrap_or_default();
+                for note in note_ids {
+                    if let Some(old) = self.production.note_expressions.remove(&note) {
+                        steps.push(step(
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: None,
+                            },
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: Some(old),
+                            },
+                        ));
+                    }
+                }
+                steps.extend(self.clear_clip_production_steps(*id));
+            }
+            Command::RemoveNotes { ids, .. } => {
+                for &note in ids {
+                    if let Some(old) = self.production.note_expressions.remove(&note) {
+                        steps.push(step(
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: None,
+                            },
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: Some(old),
+                            },
+                        ));
+                    }
+                }
+            }
+            Command::SetNotes { clip, .. } => {
+                let note_ids: Vec<NoteId> = self
+                    .note_clip(*clip)
+                    .map(|clip| clip.notes().iter().map(|note| note.id).collect())
+                    .unwrap_or_default();
+                for note in note_ids {
+                    if let Some(old) = self.production.note_expressions.remove(&note) {
+                        steps.push(step(
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: None,
+                            },
+                            Edit::SetNoteExpression {
+                                note,
+                                expression: Some(old),
+                            },
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        steps
+    }
+
+    fn clear_device_production_steps(&mut self, id: DeviceId) -> Vec<Step> {
+        let Some(device) = self.device(id) else {
+            return Vec::new();
+        };
+        let (device_ids, panel_ids) = self.device_subtree_ids(device);
+        let mut steps = Vec::new();
+        for device in device_ids {
+            if let Some(old) = self.production.device_surfaces.remove(&device) {
+                steps.push(step(
+                    Edit::SetDeviceSurface {
+                        device,
+                        surface: None,
+                    },
+                    Edit::SetDeviceSurface {
+                        device,
+                        surface: Some(old),
+                    },
+                ));
+            }
+        }
+        for panel in panel_ids {
+            if let Some(old) = self.production.panel_surfaces.remove(&panel) {
+                steps.push(step(
+                    Edit::SetPanelSurface {
+                        panel,
+                        surface: None,
+                    },
+                    Edit::SetPanelSurface {
+                        panel,
+                        surface: Some(old),
+                    },
+                ));
+            }
+        }
+        steps
+    }
+
+    fn clear_panel_production_steps(&mut self, panel: PanelId) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if let Some(old) = self.production.panel_surfaces.remove(&panel) {
+            steps.push(step(
+                Edit::SetPanelSurface {
+                    panel,
+                    surface: None,
+                },
+                Edit::SetPanelSurface {
+                    panel,
+                    surface: Some(old),
+                },
+            ));
+        }
+        steps
+    }
+
+    fn clear_lane_production_steps(&mut self, id: LaneId) -> Vec<Step> {
+        let Some(target) = self.lanes.get(&id).map(|lane| lane.target.clone()) else {
+            return Vec::new();
+        };
+        let remaining_same_target = self
+            .lanes
+            .values()
+            .filter(|lane| lane.id != id && lane.target == target)
+            .count();
+        if remaining_same_target > 0 {
+            return Vec::new();
+        }
+        let mut steps = Vec::new();
+        if let Some(old) = self.production.curve_lanes.remove(&target) {
+            steps.push(step(
+                Edit::SetCurveLane {
+                    target: target.clone(),
+                    curves: None,
+                },
+                Edit::SetCurveLane {
+                    target,
+                    curves: Some(old),
+                },
+            ));
+        }
+        steps
+    }
+
+    fn clear_track_production_steps(&mut self, id: TrackId) -> Vec<Step> {
+        let device_ids: Vec<DeviceId> = self
+            .track(id)
+            .map(|track| track.devices.iter().map(|device| device.id).collect())
+            .unwrap_or_default();
+        let mut steps = Vec::new();
+        for device in device_ids {
+            steps.extend(self.clear_device_production_steps(device));
+        }
+        steps
     }
 }

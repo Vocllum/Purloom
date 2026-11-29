@@ -71,6 +71,12 @@ pub enum InvariantViolation {
     TrackRoutingCycle,
     MasterTrackCount,
     CueRouting,
+    ClipMixProps,
+    NoteExpression,
+    SegmentCurve,
+    WarpPinOrder,
+    SurfaceDef,
+    SurfaceOverlap,
 }
 
 #[derive(Debug)]

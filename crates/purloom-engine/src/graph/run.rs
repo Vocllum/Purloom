@@ -724,7 +724,11 @@ impl GraphPlan {
             }
         }
         for (idx, key) in self.pdc_keys.iter().enumerate() {
-            if let Some(old_idx) = old.pdc_keys.iter().position(|old_key| old_key == key) {
+            if let Some(old_idx) = old
+                .pdc_keys
+                .iter()
+                .position(|old_key| old_key.0 == key.0 && old_key.1 == key.1)
+            {
                 if let (Some(to), Some(from)) = (
                     self.pdc_delays.get_mut(idx),
                     old.pdc_delays.get_mut(old_idx),
@@ -733,9 +737,11 @@ impl GraphPlan {
                 }
             }
         }
-        if let (Some(to), Some(from)) = (self.root_in_delay.as_mut(), old.root_in_delay.as_mut()) {
-            to.adopt(from);
-        }
+        crate::pdc_delay::adopt_delay_slot(
+            &mut self.root_in_delay,
+            &mut old.root_in_delay,
+            crate::pdc_delay::DEFAULT_PDC_CROSSFADE_FRAMES,
+        );
         self.release_due = old.release_due;
         self.cursor = old.cursor;
         self.period = old.period;

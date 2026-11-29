@@ -6,9 +6,80 @@ use super::{refused, NoticeKind, RecordingActivity, Studio, StudioEvent};
 use crate::audio::{MidiRouting, PreviewOutput};
 use crate::editor::{AppAction, Applied};
 use crate::playback::{
-    stop_play_start, LaunchTiming, LauncherAction, LauncherState, PlaybackClock, PlaybackPort,
-    PlaybackState, PlaybackStatus,
+    stop_play_start, LaunchTiming, LauncherAction, LauncherSource, LauncherState, PlaybackClock,
+    PlaybackPort, PlaybackState, PlaybackStatus,
 };
+
+/// Fact 1 of per-track playback arbitration: which source currently owns audible playback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArbitrationOwner {
+    #[default]
+    Arranger,
+    Launcher {
+        scene: u32,
+    },
+    Stopped,
+}
+
+/// Fact 2 of per-track playback arbitration: optional queued transition on the launcher grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArbitrationPending {
+    Launch { scene: u32 },
+    Stop,
+    ReturnToArranger,
+}
+
+/// 3-fact per-track playback arbitration snapshot (`owner`, `pending`, `overridden`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackArbitrationSnapshot {
+    pub track: TrackId,
+    pub owner: ArbitrationOwner,
+    pub pending: Option<ArbitrationPending>,
+    pub overridden: bool,
+}
+
+impl TrackArbitrationSnapshot {
+    pub fn from_launcher_state(track: TrackId, state: LauncherState) -> Self {
+        let owner = match state.source {
+            LauncherSource::Arranger => ArbitrationOwner::Arranger,
+            LauncherSource::Clip(scene) => ArbitrationOwner::Launcher { scene },
+            LauncherSource::Stopped => ArbitrationOwner::Stopped,
+        };
+        let pending = state.queued.map(|queued| match queued {
+            LauncherSource::Arranger => ArbitrationPending::ReturnToArranger,
+            LauncherSource::Clip(scene) => ArbitrationPending::Launch { scene },
+            LauncherSource::Stopped => ArbitrationPending::Stop,
+        });
+        let overridden = !matches!(owner, ArbitrationOwner::Arranger)
+            || matches!(
+                pending,
+                Some(ArbitrationPending::Launch { .. } | ArbitrationPending::Stop)
+            );
+        Self {
+            track,
+            owner,
+            pending,
+            overridden,
+        }
+    }
+}
+
+/// Project-wide 3-fact launcher arbitration report across all tracks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LauncherArbitrationReport {
+    pub tracks: Vec<TrackArbitrationSnapshot>,
+    pub overridden_count: usize,
+}
+
+impl LauncherArbitrationReport {
+    pub fn track(&self, id: TrackId) -> Option<&TrackArbitrationSnapshot> {
+        self.tracks.iter().find(|entry| entry.track == id)
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        self.overridden_count > 0
+    }
+}
 
 pub type PlaybackFactory = Box<dyn FnMut(&Path, &Project) -> Box<dyn PlaybackPort>>;
 
@@ -156,11 +227,58 @@ impl Studio {
         self.launcher_for_track(track, LauncherAction::ReturnToArranger(track))
     }
 
+    /// Restores every track currently overridden by the Clip Launcher back to the Arranger,
+    /// returning the count of overridden tracks that were restored.
+    pub fn return_all_to_arranger(&mut self) -> usize {
+        if !self.is_open() {
+            return 0;
+        }
+        let overridden_tracks: Vec<TrackId> = self
+            .project
+            .tracks()
+            .iter()
+            .map(|track| self.track_arbitration(track.id))
+            .filter(|snap| snap.overridden)
+            .map(|snap| snap.track)
+            .collect();
+        let mut restored = 0usize;
+        for track in overridden_tracks {
+            let applied = self.return_to_arranger(track);
+            if applied.message.is_none() {
+                restored += 1;
+            }
+        }
+        restored
+    }
+
     pub fn launcher_state(&self, track: TrackId) -> LauncherState {
         self.audio
             .port
             .as_ref()
             .map_or_else(LauncherState::default, |port| port.launcher_state(track))
+    }
+
+    /// Queries the 3-fact playback arbitration state (`owner`, `pending`, `overridden`) for one track.
+    pub fn track_arbitration(&self, track: TrackId) -> TrackArbitrationSnapshot {
+        TrackArbitrationSnapshot::from_launcher_state(track, self.launcher_state(track))
+    }
+
+    /// Snapshots 3-fact playback arbitration across all tracks in the open project.
+    pub fn launcher_arbitration_report(&self) -> LauncherArbitrationReport {
+        if !self.is_open() {
+            return LauncherArbitrationReport::default();
+        }
+        let tracks: Vec<TrackArbitrationSnapshot> = self
+            .project
+            .tracks()
+            .iter()
+            .map(|track| self.track_arbitration(track.id))
+            .collect();
+        let overridden_count = tracks.iter().filter(|entry| entry.overridden).count();
+        LauncherArbitrationReport {
+            tracks,
+            overridden_count,
+        }
     }
 
     fn launcher_for_track(&mut self, track: TrackId, action: LauncherAction) -> Applied {

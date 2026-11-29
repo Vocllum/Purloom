@@ -205,7 +205,7 @@ fn min_reader_is_required_for_a_newer_file_and_may_not_be_zero() {
 
 #[test]
 fn a_file_needing_a_newer_reader_is_refused_before_its_structure_is_looked_at() {
-    for (version, min_reader) in [(11, 10), (10, 10), (1, 10), (2, 11), (u64::MAX, u64::MAX)] {
+    for (version, min_reader) in [(12, 11), (11, 11), (1, 11), (2, 12), (u64::MAX, u64::MAX)] {
         let mut value = future(version, min_reader);
         value["assets"] = json!("not even a list any more");
         value["clips"] = Value::Null;

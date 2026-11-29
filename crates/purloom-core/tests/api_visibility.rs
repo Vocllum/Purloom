@@ -5,13 +5,15 @@ use std::process::Command;
 
 use common::TestDirectory;
 use purloom_core::{
-    Addr, Applied, Asset, AssetId, Binding, Clip, ClipCopyMode, ClipId, ClipPool, ClipPoolId,
-    ClipPoolKind, Command as EditCommand, ContainerChild, ContainerClip, ContainerId, CueRouting,
-    Dangling, DanglingItem, Device, DeviceId, End, Exposed, IdMap, IdMode, IndexStats, LoopRange,
-    Meter, MeterMap, ModuleKind, NewNote, Note, NoteClip, NoteId, OpenedProject, Panel, PanelId,
-    ParamKey, PortDir, PortDomain, Preset, PresetId, Project, SendSpec, SendTap, ShareMode, Suite,
-    SuiteInit, SuitePort, SuiteRef, TakeLane, Target, Tempo, TempoMap, Tick, Track, TrackId,
-    TrackKind, TrackMix, Wire, WireId,
+    Addr, Applied, Asset, AssetId, Binding, Clip, ClipCopyMode, ClipId, ClipMixProps, ClipPool,
+    ClipPoolId, ClipPoolKind, ClipWarpSpec, Command as EditCommand, ContainerChild, ContainerClip,
+    ContainerId, CueRouting, CurveLaneExt, Dangling, DanglingItem, Device, DeviceId, End, Exposed,
+    ExprBreakpoint, IdMap, IdMode, IndexStats, LoopRange, Meter, MeterMap, ModuleKind, NewNote,
+    Note, NoteClip, NoteExpression, NoteId, OpenedProject, Panel, PanelId, ParamKey, PortDir,
+    PortDomain, Preset, PresetId, ProductionMeta, Project, SegmentCurve, SendSpec, SendTap,
+    ShareMode, Suite, SuiteInit, SuitePort, SuiteRef, SurfaceControlDef, SurfaceDef,
+    SurfaceWidgetKind, TakeLane, Target, Tempo, TempoMap, Tick, Track, TrackId, TrackKind,
+    TrackMix, WarpPin, WarpStretchMode, Wire, WireId,
 };
 use purloom_core::{DanglingLane, Lane, LaneId, LanePoint, Shape};
 
@@ -95,6 +97,18 @@ fn domain_types_are_not_serializable_because_the_file_format_has_its_own_dto() {
         SendTap,
         SendSpec,
         CueRouting,
+        ClipMixProps,
+        ExprBreakpoint,
+        NoteExpression,
+        SegmentCurve,
+        CurveLaneExt,
+        WarpStretchMode,
+        WarpPin,
+        ClipWarpSpec,
+        SurfaceWidgetKind,
+        SurfaceControlDef,
+        SurfaceDef,
+        ProductionMeta,
     );
 }
 

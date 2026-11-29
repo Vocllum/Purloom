@@ -1,4 +1,5 @@
 pub(super) mod arrangement;
+pub(super) mod commercial;
 pub(super) mod detail;
 pub(super) mod shell;
 pub(super) mod transport;

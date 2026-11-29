@@ -5,6 +5,10 @@ use serde_json::Value;
 
 use crate::command::{Edit, Step};
 use crate::lanes::Lane;
+use crate::production::{
+    CurveLaneExt, ExprBreakpoint, NoteExpression, SegmentCurve, SurfaceControlDef, SurfaceDef,
+    WarpPin,
+};
 use crate::suite::{Exposed, Panel, Preset, Suite, SuitePort, Wire};
 use crate::suite_ops::Lists;
 use crate::{
@@ -182,7 +186,43 @@ impl Edit {
             Self::SetCueRouting { cue } => {
                 cue.cued_tracks.len() * (size_of::<TrackId>() + MAP_ENTRY_OVERHEAD)
             }
-            Self::RemoveLane { .. }
+            Self::SetNoteExpression { expression, .. } => {
+                expression.as_ref().map_or(0, |expr: &NoteExpression| {
+                    (expr.pitch_envelope.capacity()
+                        + expr.pressure_envelope.capacity()
+                        + expr.timbre_envelope.capacity())
+                        * size_of::<ExprBreakpoint>()
+                })
+            }
+            Self::SetSegmentCurve { target, .. } => target_bytes(target),
+            Self::SetCurveLane { target, curves } => {
+                target_bytes(target)
+                    + curves.as_ref().map_or(0, |ext: &CurveLaneExt| {
+                        ext.segments.len()
+                            * (size_of::<(Tick, SegmentCurve)>() + MAP_ENTRY_OVERHEAD)
+                    })
+            }
+            Self::SetClipWarpSpec { warp, .. } => warp
+                .as_ref()
+                .map_or(0, |spec| spec.pins.capacity() * size_of::<WarpPin>()),
+            Self::SetDeviceSurface { surface, .. } | Self::SetPanelSurface { surface, .. } => {
+                surface.as_ref().map_or(0, |def: &SurfaceDef| {
+                    def.controls.capacity() * size_of::<SurfaceControlDef>()
+                        + def
+                            .controls
+                            .iter()
+                            .map(|control| {
+                                control.label.len()
+                                    + control
+                                        .target_param
+                                        .as_ref()
+                                        .map_or(0, |key| key.as_str().len())
+                            })
+                            .sum::<usize>()
+                })
+            }
+            Self::SetClipMixProps { .. }
+            | Self::RemoveLane { .. }
             | Self::RemoveNoteClip { .. }
             | Self::MoveNoteClip { .. }
             | Self::ResizeNoteClip { .. }

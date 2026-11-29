@@ -22,6 +22,7 @@ pub(crate) const STRETCH_READER_VERSION: u64 = 6;
 pub(crate) const FADES_READER_VERSION: u64 = 7;
 pub(crate) const SHARING_CONTAINER_READER_VERSION: u64 = 8;
 pub(crate) const MIXING_HIERARCHY_READER_VERSION: u64 = 9;
+pub const PRODUCTION_EXTENSIONS_READER_VERSION: u64 = 10;
 const MAX_SHOWN_FORMAT_CHARS: usize = 64;
 pub const MAX_PROJECT_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TREE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -91,6 +92,9 @@ pub(crate) fn excerpt(text: &str) -> String {
 
 /// Oldest reader format version that can read everything the project holds.
 pub fn required_reader(project: &Project) -> u64 {
+    if !project.production().is_empty() {
+        return PRODUCTION_EXTENSIONS_READER_VERSION;
+    }
     if project.tracks().iter().any(|track| {
         track.kind != TrackKind::AudioOrInstrument
             || track.parent_group.is_some()

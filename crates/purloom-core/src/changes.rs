@@ -240,6 +240,22 @@ impl Edit {
                     out.global = true;
                 }
             }
+            Self::SetClipMixProps { .. } | Self::SetClipWarpSpec { .. } => {
+                if self != before {
+                    out.touch(track);
+                    if track.is_none() {
+                        out.global = true;
+                    }
+                }
+            }
+            Self::SetNoteExpression { .. }
+            | Self::SetSegmentCurve { .. }
+            | Self::SetCurveLane { .. } => {
+                out.global |= self != before;
+            }
+            Self::SetDeviceSurface { .. } | Self::SetPanelSurface { .. } => {
+                out.presentation |= self != before;
+            }
         }
     }
 
@@ -343,7 +359,14 @@ impl Edit {
             | Self::SetTrackKind { .. }
             | Self::SetTrackParent { .. }
             | Self::SetTrackSends { .. }
-            | Self::SetCueRouting { .. } => Vec::new(),
+            | Self::SetCueRouting { .. }
+            | Self::SetClipMixProps { .. }
+            | Self::SetNoteExpression { .. }
+            | Self::SetSegmentCurve { .. }
+            | Self::SetCurveLane { .. }
+            | Self::SetClipWarpSpec { .. }
+            | Self::SetDeviceSurface { .. }
+            | Self::SetPanelSurface { .. } => Vec::new(),
         }
     }
 }

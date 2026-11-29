@@ -632,7 +632,14 @@ impl Model {
             | Command::SetTrackKind { .. }
             | Command::SetTrackParent { .. }
             | Command::SetTrackSends { .. }
-            | Command::SetCueRouting { .. } => {
+            | Command::SetCueRouting { .. }
+            | Command::SetClipMixProps { .. }
+            | Command::SetNoteExpression { .. }
+            | Command::SetSegmentCurve { .. }
+            | Command::SetCurveLane { .. }
+            | Command::SetClipWarpSpec { .. }
+            | Command::SetDeviceSurface { .. }
+            | Command::SetPanelSurface { .. } => {
                 unreachable!("the suite commands are modelled in tests/suite_stream.rs")
             }
         }
@@ -1258,7 +1265,14 @@ impl Model {
             | Command::SetTrackKind { .. }
             | Command::SetTrackParent { .. }
             | Command::SetTrackSends { .. }
-            | Command::SetCueRouting { .. } => return None,
+            | Command::SetCueRouting { .. }
+            | Command::SetClipMixProps { .. }
+            | Command::SetNoteExpression { .. }
+            | Command::SetSegmentCurve { .. }
+            | Command::SetCurveLane { .. }
+            | Command::SetClipWarpSpec { .. }
+            | Command::SetDeviceSurface { .. }
+            | Command::SetPanelSurface { .. } => return None,
         }
         Some(())
     }

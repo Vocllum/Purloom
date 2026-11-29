@@ -11,6 +11,8 @@ purloom-core = { path = "../purloom-core" }
 purloom-devices = { path = "../purloom-devices" }
 purloom-engine = { path = "../purloom-engine" }
 purloom-gfx = { path = "../purloom-gfx" }
+purloom-interchange = { path = "../purloom-interchange" }
+purloom-plugin-host = { path = "../purloom-plugin-host" }
 purloom-ui = { path = "../purloom-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

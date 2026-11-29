@@ -215,6 +215,10 @@ impl Workbench {
     }
 
     pub fn run_action_id(&mut self, id: &str) -> bool {
+        if id == "toggle_commercial_shell" {
+            self.toggle_commercial_shell();
+            return true;
+        }
         let action_id = ActionId::owned(id);
         let width = self.current_arrangement_width();
         self.run_action(&action_id, width)
@@ -528,6 +532,7 @@ impl Workbench {
             self.nav.shell_nav.peeks = PeekStack::new();
             self.shell.mixer = purloom_ui::views::MixerState::default();
             self.shell.launcher = purloom_ui::views::LauncherState::default();
+            self.nav.commercial.reset_for_project();
             self.release_automation();
             self.detail.automation.reset();
             self.release_devices();
@@ -815,7 +820,7 @@ impl Workbench {
         self.open_subject();
     }
 
-    fn devices_action(&mut self, action: DeviceAction, layout: Option<ShellLayout>) {
+    pub(super) fn devices_action(&mut self, action: DeviceAction, layout: Option<ShellLayout>) {
         if let DeviceAction::ChipMenu { rack, device, at } = action {
             if let Some(layout) = layout {
                 self.open_replacement_menu(rack, DeviceId(device), at, layout);
@@ -949,7 +954,7 @@ impl Workbench {
             .perform(&mut self.studio, action, &ctx)
     }
 
-    fn notes_action(&mut self, action: NoteAction) {
+    pub(super) fn notes_action(&mut self, action: NoteAction) {
         if let NoteAction::CustomizeTools { anchor } = action {
             self.open_tool_menu(anchor);
             return;
@@ -1357,7 +1362,7 @@ impl Workbench {
         chosen.next().is_none().then_some(only)
     }
 
-    fn select_track(&mut self, track: TrackId, width: f64) {
+    pub(super) fn select_track(&mut self, track: TrackId, width: f64) {
         let row = self
             .studio
             .project()
@@ -1374,7 +1379,7 @@ impl Workbench {
         }
     }
 
-    fn automation_action(&mut self, action: AutomationAction) {
+    pub(super) fn automation_action(&mut self, action: AutomationAction) {
         let env = self.automation_env();
         let track = self.current_track();
         let applied = self

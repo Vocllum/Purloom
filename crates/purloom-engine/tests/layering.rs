@@ -5,6 +5,18 @@ use std::path::{Path, PathBuf};
 const LAUNCHER_SOURCE: &str = "purloom-engine/src/launcher.rs";
 const LAUNCHER_CORE_IMPORT: &str =
     "use purloom_core::{ClipId, LauncherSlot, MeterMap, RateMap, Tick, TrackId};";
+const WARP_PLAYER_SOURCE: &str = "purloom-engine/src/warp_player.rs";
+const WARP_AUDIO_IO_ITEMS: [&str; 9] = [
+    "Pcm",
+    "WarpAlgorithm",
+    "WarpAnchor",
+    "WarpBoundary",
+    "WarpConfig",
+    "WarpError",
+    "WarpMap",
+    "WarpSource",
+    "WarpStreamer",
+];
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -99,13 +111,24 @@ fn check_layers(
         ));
     }
     let engine_edges = workspace_edges(engine);
-    if engine_edges != names(&["purloom-audio-io", "purloom-core", "purloom-devices"]) {
+    if engine_edges
+        != names(&[
+            "purloom-audio-io",
+            "purloom-core",
+            "purloom-devices",
+            "purloom-dsp",
+            "purloom-plugin-host",
+        ])
+    {
         return Err(format!("engine depends on {engine_edges:?}"));
     }
     Ok(())
 }
 
-fn item_is_pcm(after_path: &str) -> bool {
+fn item_is_allowed_audio_io(name: &str, after_path: &str) -> bool {
+    let allowed = |item: &str| {
+        item == "Pcm" || (name == WARP_PLAYER_SOURCE && WARP_AUDIO_IO_ITEMS.contains(&item))
+    };
     let after_path = after_path.trim_start();
     if let Some(group) = after_path.strip_prefix('{') {
         let inside = group.split('}').next().unwrap_or("");
@@ -114,11 +137,13 @@ fn item_is_pcm(after_path: &str) -> bool {
             .map(str::trim)
             .filter(|item| !item.is_empty())
             .collect();
-        return !items.is_empty() && items.iter().all(|item| *item == "Pcm");
+        return !items.is_empty() && items.iter().all(|item| allowed(item));
     }
-    after_path
-        .strip_prefix("Pcm")
-        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+    let ident = after_path
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .next()
+        .unwrap_or("");
+    !ident.is_empty() && allowed(ident)
 }
 
 fn identifiers(text: &str) -> impl DoubleEndedIterator<Item = &str> {
@@ -141,7 +166,7 @@ fn check_source(name: &str, text: &str) -> Result<(), String> {
         if !after
             .trim_start()
             .strip_prefix("::")
-            .is_some_and(item_is_pcm)
+            .is_some_and(|tail| item_is_allowed_audio_io(name, tail))
         {
             let context: String = rest[index..].chars().take(40).collect();
             return Err(format!(
@@ -171,7 +196,9 @@ fn the_engine_reaches_audio_io_and_devices_and_nothing_above_them() {
     assert!(
         edges.contains("purloom-audio-io")
             && edges.contains("purloom-core")
-            && edges.contains("purloom-devices"),
+            && edges.contains("purloom-devices")
+            && edges.contains("purloom-dsp")
+            && edges.contains("purloom-plugin-host"),
         "{edges:?}"
     );
     for forbidden in ["purloom-app", "purloom-ui", "purloom-gfx", "purloom-canvas"] {
@@ -184,7 +211,7 @@ const CLEAN: [&str; 5] = [
     "[package]\nname = \"purloom-dsp\"\n[dependencies]\n",
     "[package]\nname = \"purloom-devices\"\n[dependencies]\npurloom-audio-io = { path = \"../purloom-audio-io\" }\npurloom-dsp = { path = \"../purloom-dsp\" }\n",
     "[package]\nname = \"purloom-audio-io\"\n[dependencies]\npurloom-core = { path = \"../purloom-core\" }\nrubato = \"=4.0.0\"\n",
-    "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-core = { path = \"../c\" }\npurloom-devices.path = \"../y\"\nrtrb = \"0.3\"\n",
+    "[package]\nname = \"purloom-engine\"\n[dependencies]\npurloom-audio-io = { path = \"../x\" }\npurloom-core = { path = \"../c\" }\npurloom-devices.path = \"../y\"\npurloom-dsp = { path = \"../d\" }\npurloom-plugin-host = { path = \"../p\" }\nrtrb = \"0.3\"\n",
 ];
 
 fn with(index: usize, extra: &str) -> [String; 5] {
@@ -246,9 +273,14 @@ fn the_guard_accepts_the_intended_layers_and_notices_every_kind_of_violation() {
         );
         assert!(verdict(&missing_edge).is_err(), "{dependency}");
     }
-    let mut engine_with_dsp = CLEAN.map(str::to_owned);
-    engine_with_dsp[4].push_str("purloom-dsp = { path = \"../d\" }\n");
-    assert!(verdict(&engine_with_dsp).is_err());
+    let mut engine_without_dsp = CLEAN.map(str::to_owned);
+    engine_without_dsp[4] =
+        engine_without_dsp[4].replace("purloom-dsp = { path = \"../d\" }\n", "");
+    assert!(verdict(&engine_without_dsp).is_err());
+    let mut engine_without_plugin_host = CLEAN.map(str::to_owned);
+    engine_without_plugin_host[4] =
+        engine_without_plugin_host[4].replace("purloom-plugin-host = { path = \"../p\" }\n", "");
+    assert!(verdict(&engine_without_plugin_host).is_err());
     let mut engine_without_core = CLEAN.map(str::to_owned);
     engine_without_core[4] =
         engine_without_core[4].replace("purloom-core = { path = \"../c\" }\n", "");

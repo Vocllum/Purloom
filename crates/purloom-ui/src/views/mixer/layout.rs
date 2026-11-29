@@ -113,7 +113,7 @@ const MAX_VISIBLE_SENDS: usize = 6;
 const CLIP_LED_HEIGHT: f32 = 5.0;
 const CLIP_LED_GAP: f32 = 2.0;
 const FADER_READOUT_HEIGHT: f32 = 16.0;
-const FADER_CAP_PAD: f32 = 6.0;
+const FADER_CAP_PAD: f32 = 9.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InsertSlotLayout {
@@ -720,22 +720,14 @@ pub fn channel_strip_layout(
     };
 
     let (pan_section, pan, pan_text, width, width_text) = if sections.pan && surplus >= 30.0 {
-        let full_h: f32 = if compact { 48.0 } else { 54.0 };
+        let full_h: f32 = if compact { 32.0 } else { 33.0 };
         let alloc = full_h.min(surplus);
         let (sec, after) = split_top(cursor, alloc);
-        let (_, after) = split_top(after, sec_gap.min(after.height));
+        let (_, after) = split_top(after, (sec_gap + 2.0).min(after.height));
         cursor = after;
-        if sec.height >= 44.0 {
-            let (pan_slider, r) = split_top(sec, 16.0);
-            let (pan_lbl, r) = split_top(r, 12.0);
-            let (_, r) = split_top(r, 2.0);
-            let (width_slider, width_lbl) = split_top(r, 14.0_f32.min(r.height));
-            (sec, pan_slider, pan_lbl, width_slider, width_lbl)
-        } else {
-            let (pan_slider, r) = split_top(sec, 16.0);
-            let (_, width_slider) = split_top(r, 2.0);
-            (sec, pan_slider, ZERO_RECT, width_slider, ZERO_RECT)
-        }
+        let (pan_slider, r) = split_top(sec, 16.0);
+        let (_, width_slider) = split_top(r, 3.0_f32.min(r.height));
+        (sec, pan_slider, ZERO_RECT, width_slider, ZERO_RECT)
     } else {
         (ZERO_RECT, ZERO_RECT, ZERO_RECT, ZERO_RECT, ZERO_RECT)
     };

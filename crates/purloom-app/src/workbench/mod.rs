@@ -40,6 +40,7 @@ use purloom_ui::views::{
 use purloom_ui::waveform::ColumnCache;
 
 pub use names::{asset_name, display_text, track_color, window_title};
+pub use nav::ShellSurfaceMode;
 pub use state::ViewState;
 pub use view::{arrangement_view, content_of, export_end, left_meter, WaveSource};
 
@@ -141,17 +142,28 @@ pub(crate) fn locate(folder: &Path) -> Result<PathBuf, WorkbenchError> {
 }
 
 pub fn open_workbench(folder: &Path) -> Result<Workbench, WorkbenchError> {
-    Studio::open_folder(folder, Services::headless()).map(Workbench::from_studio)
+    Studio::open_folder(folder, Services::headless()).map(|studio| {
+        let mut workbench = Workbench::from_studio(studio);
+        workbench.set_surface_mode(ShellSurfaceMode::CommercialV2);
+        workbench
+    })
 }
 
 pub fn open_workbench_for_snapshot(folder: &Path) -> Result<Workbench, WorkbenchError> {
     let mut workbench = open_workbench(folder)?;
+    workbench.set_surface_mode(ShellSurfaceMode::Legacy);
     workbench.load_waveforms(|| {});
     workbench.wait_waveforms();
     Ok(workbench)
 }
 
 impl Workbench {
+    pub fn open_commercial_v2(folder: &Path) -> Result<Self, WorkbenchError> {
+        let mut workbench = open_workbench(folder)?;
+        workbench.set_surface_mode(ShellSurfaceMode::CommercialV2);
+        Ok(workbench)
+    }
+
     pub fn from_studio(studio: Studio) -> Self {
         let content = content_of(studio.project());
         let seen = (studio.generation(), studio.edits());

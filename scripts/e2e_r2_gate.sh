@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode="baseline"
+mode="r2"
 for arg in "$@"; do
   case "$arg" in
     --r2)
       mode="r2"
       ;;
+    --baseline)
+      mode="baseline"
+      ;;
     --help|-h)
       cat <<'EOF'
-usage: scripts/e2e_r2_gate.sh [--r2]
+usage: scripts/e2e_r2_gate.sh [--r2|--baseline]
 
 Modes:
-  (default)  Baseline verification: cleanroom scan, cargo fmt --check,
-             cargo clippy --locked --workspace --all-targets -- -D warnings,
-             and active [BASE] E2E suites (e2e_r2_*).
-  --r2       Full R2 M5 gate: also runs #[ignore] R2 tests
-             (-- --include-ignored), purloom-mcp tests, and purloom-plugin-host
-             tests when present.
+  (default, --r2)  Full R2 gate: cleanroom scan, zero unwired stub check,
+                   cargo fmt --check, cargo clippy --locked --workspace
+                   --all-targets -- -D warnings, all 44 [R2] + [BASE] E2E
+                   suites (e2e_r2_* -- --include-ignored), purloom-mcp,
+                   purloom-plugin-host, and purloom-interchange tests.
+  --baseline       Baseline verification: cleanroom scan, cargo fmt --check,
+                   cargo clippy, and active [BASE] E2E suites only.
 EOF
       exit 0
       ;;
@@ -155,6 +159,10 @@ cargo clippy --locked --workspace --all-targets $jobs_flag -- -D warnings
 
 echo "==> [4/4] E2E test suites (mode=$mode)"
 if [ "$mode" = "r2" ]; then
+  if grep -rn "R2 behavioral stub" crates/purloom-app/tests/e2e_r2_*.rs 2>/dev/null; then
+    echo "ERROR: unwired R2 behavioral stub test(s) remaining in crates/purloom-app/tests/e2e_r2_*.rs" >&2
+    exit 1
+  fi
   # shellcheck disable=SC2086
   cargo test --locked -p purloom-app --test 'e2e_r2_*' $jobs_flag -- --include-ignored
   # shellcheck disable=SC2086
@@ -162,6 +170,10 @@ if [ "$mode" = "r2" ]; then
   if grep -q "purloom-plugin-host" Cargo.toml; then
     # shellcheck disable=SC2086
     cargo test --locked -p purloom-plugin-host $jobs_flag
+  fi
+  if grep -q "purloom-interchange" Cargo.toml; then
+    # shellcheck disable=SC2086
+    cargo test --locked -p purloom-interchange $jobs_flag
   fi
 else
   # shellcheck disable=SC2086

@@ -1,8 +1,10 @@
 /// Cleanroom Clap and VST3 plugin host with worker generation fencing and Crashed recovery.
 pub mod clap;
 pub mod editor;
+pub mod ipc;
 pub mod lifecycle;
 pub mod mock;
+pub mod supervisor;
 pub mod types;
 pub mod vst3;
 pub mod worker;
@@ -12,10 +14,18 @@ pub use editor::{
     CoordinateSpace, EditorLifecycle, EditorPlan, EditorSurface, EmbeddingMode, PlatformKind,
     ResizeRecursionGuard,
 };
+pub use ipc::{
+    AudioExchangeHeader, IpcError, ParamChange, WorkerCommand, WorkerFaultCode, WorkerHandshake,
+    WorkerPluginSpec, WorkerResponse, IPC_MAGIC, IPC_VERSION,
+};
 pub use lifecycle::{FlushOutcome, LatencyNotifyOutcome, LifecycleMachine, PluginLifecycleState};
 pub use mock::{
     make_mock_descriptor, EditorCall, MockPluginBackend, MockPluginControl, MockPluginInstance,
     SimulatedPlatform,
+};
+pub use supervisor::{
+    resolve_worker_binary, PluginWorkerSupervisor, ProcessOutcome, SupervisorConfig,
+    SupervisorFault, WORKER_BINARY_NAME,
 };
 pub use types::{
     sort_combined_events, sort_descriptors, sort_events_in_place, EditorSize, Event, EventKind,

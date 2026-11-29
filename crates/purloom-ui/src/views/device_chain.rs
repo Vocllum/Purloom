@@ -972,14 +972,19 @@ impl Ui {
             self.hint(&hint);
         }
 
-        let line = TEXT_11.line_height;
+        let compact = rect.height < 84.0;
+        let (label_style, value_style) = if compact {
+            (TEXT_10, TEXT_10.mono())
+        } else {
+            (TEXT_11, TEXT_11.mono())
+        };
+        let line = label_style.line_height;
         let (text, dial_area) = split_bottom(rect, 2.0 * line);
         let diameter = dial_area.width.min(dial_area.height).max(0.0);
-        let center = Point::new(
-            dial_area.center().x.round(),
-            (dial_area.y + diameter / 2.0).round(),
-        );
-        let radius = (diameter / 2.0 - 7.0).max(2.0);
+        let center = Point::new(dial_area.center().x.round(), dial_area.center().y.round());
+        let dial_inset = if compact { 3.5 } else { 7.0 };
+        let radius = (diameter / 2.0 - dial_inset).max(2.0);
+        let arc_width = if compact { 2.4 } else { 3.0 };
 
         if let Some(slot) = spec.telemetry_slot {
             let dot_rect = Rect::new(
@@ -1033,7 +1038,7 @@ impl Ui {
             radius,
             start: DIAL_START,
             sweep: DIAL_SWEEP,
-            width: 3.0,
+            width: arc_width,
             color: palette.border_strong,
         });
         let origin = if spec.bipolar { 0.5 } else { 0.0 };
@@ -1042,7 +1047,7 @@ impl Ui {
             radius,
             start: dial_angle(origin),
             sweep: dial_angle(shown_base) - dial_angle(origin),
-            width: 3.0,
+            width: arc_width,
             color: active_arc_color,
         });
 
@@ -1064,7 +1069,7 @@ impl Ui {
             });
         }
 
-        let body = (radius - 4.5).max(0.0);
+        let body = (radius - if compact { 3.5 } else { 4.5 }).max(0.0);
         let border_col = if interaction.hovered {
             palette.border_strong
         } else {
@@ -1152,14 +1157,14 @@ impl Ui {
         self.label(
             label_row,
             spec.label,
-            TEXT_11,
+            label_style,
             palette.text_secondary,
             Align::Center,
         );
         self.label(
             value_row,
             spec.display,
-            TEXT_11.mono(),
+            value_style,
             emphasis,
             Align::Center,
         );

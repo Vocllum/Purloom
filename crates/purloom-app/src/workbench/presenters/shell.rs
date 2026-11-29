@@ -16,14 +16,14 @@ use crate::workbench::names::{self, display_text};
 use crate::workbench::nav::{Page, Tab};
 use crate::workbench::{browser, launcher, menus, record, Workbench};
 
-struct OwnedPin {
-    id: ActionId,
-    label: String,
-    shortcut: Option<String>,
-    glyph_icon: Option<Icon>,
-    glyph_text: String,
-    enabled: bool,
-    on: Option<bool>,
+pub(super) struct OwnedPin {
+    pub(super) id: ActionId,
+    pub(super) label: String,
+    pub(super) shortcut: Option<String>,
+    pub(super) glyph_icon: Option<Icon>,
+    pub(super) glyph_text: String,
+    pub(super) enabled: bool,
+    pub(super) on: Option<bool>,
 }
 
 fn pin_icon_for(handler: &ActionHandlerKind) -> Option<Icon> {
@@ -80,7 +80,7 @@ impl Workbench {
         self.nav.shell_nav.pages.current().default_label()
     }
 
-    fn resolve_top_bar_pins(&self, mac: bool) -> Vec<OwnedPin> {
+    pub(super) fn resolve_top_bar_pins(&self, mac: bool) -> Vec<OwnedPin> {
         let configured = self
             .preferences()
             .top_bar_pins()
@@ -323,7 +323,7 @@ impl Workbench {
         output
     }
 
-    fn busy_text(&self, jobs: Jobs) -> Option<(String, Option<Option<f32>>, bool)> {
+    pub(super) fn busy_text(&self, jobs: Jobs) -> Option<(String, Option<Option<f32>>, bool)> {
         if let Some(progress) = jobs.export {
             let fraction = progress
                 .total

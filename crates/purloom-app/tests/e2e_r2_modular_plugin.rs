@@ -1,28 +1,35 @@
 mod e2e_r2_support;
 
 use std::collections::BTreeMap;
+use std::f32::consts::PI;
 use std::fs;
 use std::io::Cursor;
+use std::sync::Arc;
 
 use e2e_r2_support::{read_wav_bytes_f32, HeadlessStudio, TempDir, MS};
 use purloom_app::studio::Request;
 use purloom_app::write_sample_project;
 use purloom_audio_io::{
-    encode_wav, import_wav_into, AssetStore, Dither, OutputFormat, DEFAULT_BUDGET_BYTES,
+    encode_wav, import_wav_into, AssetStore, Dither, OutputFormat, Pcm, DEFAULT_BUDGET_BYTES,
 };
 use purloom_core::{
     open_project, Command, Device, DeviceId, EdgeFadeMode, EdgeFades, End, Error, History,
-    ModuleKind, NewNote, ParamKey, PortDir, PortDomain, Project, Suite, SuiteInit, SuitePort, Tick,
-    TrackId, MAX_LEAF_NODES_PER_DEVICE, MAX_NESTING, SUITE_KIND,
+    ModuleKind, NewNote, ParamKey, PortDir, PortDomain, Project, SendSpec, SendTap, Suite,
+    SuiteInit, SuitePort, Tick, TrackId, TrackKind, MAX_LEAF_NODES_PER_DEVICE, MAX_NESTING,
+    SUITE_KIND,
 };
 use purloom_devices::{
     Build, Caps, Dir, Domain, FeedbackDomain, Io, ModuleDef, ModuleDescription, ModuleRegistry,
     ModuleRuntime, ParameterId, ParameterSet, PortDesc, Rig, ScopeCap, Unit,
 };
 use purloom_engine::{
-    compile, compile_with_policy, export_project, factory_def, prepare_assets, render_offline,
-    BeatMap, BeatSegment, BypassPolicy, EngineConfig, ExportError, ExportRange, ExportRate,
-    ExportSettings, FlatEnd, FlatGraph, FlatNode, FlatWire, GraphDiag, GraphPlan, RunAt, Tail,
+    compile, compile_with_plugin_latencies, compile_with_policy, export_project, factory_def,
+    make_mock_descriptor, prepare_assets, render_offline, BeatMap, BeatSegment, BypassPolicy,
+    ControlResponse, Engine, EngineConfig, ExportError, ExportRange, ExportRate, ExportSettings,
+    FaultReason, FlatEnd, FlatGraph, FlatNode, FlatWire, GraphDiag, GraphPlan, HostedPluginSlot,
+    MockPluginBackend, ParamModEvent, PlanBus, PlanClip, PluginBusSpec, PluginEngineBridge,
+    PluginError, PluginEvent, PluginFault, PluginFormat, PluginHostBackend, PluginInstance,
+    PluginStatus, RenderPlan, RestoreDisposition, RunAt, Tail, Telemetry, WorkerGeneration,
     ROOT_AUDIO_IN, ROOT_AUDIO_OUT,
 };
 
@@ -642,9 +649,281 @@ fn t1_e5_05_live_graph_and_bus_pdc_latency_propagation() {
 }
 
 #[test]
-#[ignore = "R2 behavioral stub: pending M3/M4 (F14 purloom-plugin-host crate) — see TEST_INFRA.md"]
+#[ignore = "R2 target: F14 PluginEngineBridge lifecycle, WorkerGeneration fencing & dynamic PDC crossfade"]
 fn t1_e5_06_plugin_host_lifecycle_and_worker_generation_fencing() {
-    unimplemented!("F14 purloom-plugin-host crate not yet implemented in workspace")
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 64;
+
+    let mut backend = MockPluginBackend::new();
+    let desc_a = make_mock_descriptor(101, "com.purloom.e5-06.gain", PluginFormat::Clap, 128);
+    let desc_ret = make_mock_descriptor(102, "com.purloom.e5-06.reverb", PluginFormat::Vst3, 256);
+    let _ctrl_a = backend.register_plugin(desc_a.clone(), 0.5);
+    let _ctrl_ret = backend.register_plugin(desc_ret.clone(), 0.75);
+
+    let mut project = Project::new();
+    let mut history = History::new();
+    let _master = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Master".to_owned(),
+                    kind: TrackKind::Master,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let ret = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Return".to_owned(),
+                    kind: TrackKind::Return,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let track_a = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Track A".to_owned(),
+                    kind: TrackKind::AudioOrInstrument,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    let track_b = TrackId(
+        history
+            .do_changes(
+                &mut project,
+                Command::AddTrackWithKind {
+                    name: "Track B".to_owned(),
+                    kind: TrackKind::AudioOrInstrument,
+                    parent_group: None,
+                },
+            )
+            .unwrap()
+            .created[0],
+    );
+    history
+        .do_(
+            &mut project,
+            Command::SetTrackSends {
+                id: track_a,
+                sends: vec![SendSpec {
+                    target: ret,
+                    gain: 1.0,
+                    tap: SendTap::PostFader,
+                    enabled: true,
+                }],
+            },
+        )
+        .unwrap();
+
+    let mut bridge = PluginEngineBridge::new(42, RATE, BLOCK as u32).with_crossfade_frames(32);
+    bridge
+        .insert_plugin(10, track_a.0, &mut backend, desc_a)
+        .expect("instantiate Track A CLAP plugin");
+    bridge
+        .insert_plugin(20, ret.0, &mut backend, desc_ret)
+        .expect("instantiate Return VST3 plugin");
+
+    assert_eq!(bridge.bus_latency_samples(track_a.0), 128);
+    assert_eq!(bridge.bus_latency_samples(track_b.0), 0);
+    assert_eq!(bridge.bus_latency_samples(ret.0), 256);
+
+    let (mut l, mut r) = (vec![0.8_f32; BLOCK], vec![-0.4_f32; BLOCK]);
+    assert_eq!(
+        bridge.slot_mut(10).unwrap().process_stereo(&mut l, &mut r),
+        PluginStatus::Ready
+    );
+    assert!((l[0] - 0.4).abs() < 1e-6);
+    assert!((r[0] + 0.2).abs() < 1e-6);
+
+    assert!(bridge.set_param(10, 0, 0.25));
+    let (mut l_param, mut r_param) = (vec![0.8_f32; BLOCK], vec![-0.4_f32; BLOCK]);
+    assert_eq!(
+        bridge
+            .slot_mut(10)
+            .unwrap()
+            .process_stereo(&mut l_param, &mut r_param),
+        PluginStatus::Ready
+    );
+    assert!((l_param[0] - 0.2).abs() < 1e-6);
+    assert!((r_param[0] + 0.1).abs() < 1e-6);
+
+    let saved = bridge.slot_mut(10).unwrap().save_opaque_state(1).unwrap();
+    assert!(saved.verify_integrity());
+
+    let fence_gen1 = bridge.slot(10).unwrap().fence();
+    assert_eq!(fence_gen1.worker_generation, WorkerGeneration::INITIAL);
+
+    let gen2 = bridge
+        .hot_reload_slot(10, &mut backend)
+        .expect("hot reload slot 10");
+    assert_eq!(gen2, WorkerGeneration(2));
+    let fence_gen2 = bridge.slot(10).unwrap().fence();
+    assert_eq!(fence_gen2.worker_generation, WorkerGeneration(2));
+
+    let slot = bridge.slot_mut(10).unwrap();
+    assert!(
+        slot.handle_control_reply(ControlResponse::Ack { fence: fence_gen1 })
+            .is_none(),
+        "stale WorkerGeneration(1) control reply must be dropped"
+    );
+    let mut out_l = vec![0.125_f32; 8];
+    let mut out_r = vec![-0.125_f32; 8];
+    let stale_audio = vec![0.99_f32; 8];
+    assert!(
+        !slot.apply_worker_audio_reply(
+            fence_gen1,
+            &stale_audio,
+            &stale_audio,
+            &mut out_l,
+            &mut out_r
+        ),
+        "stale WorkerGeneration(1) audio reply must be dropped"
+    );
+    assert_eq!(out_l, vec![0.125_f32; 8]);
+    assert_eq!(out_r, vec![-0.125_f32; 8]);
+    assert_eq!(slot.stale_replies_dropped(), 2);
+
+    assert!(slot
+        .handle_control_reply(ControlResponse::Ack { fence: fence_gen2 })
+        .is_some());
+    let fresh_audio = vec![0.25_f32; 8];
+    assert!(slot.apply_worker_audio_reply(
+        fence_gen2,
+        &fresh_audio,
+        &fresh_audio,
+        &mut out_l,
+        &mut out_r
+    ));
+    assert_eq!(out_l, fresh_audio);
+
+    let temp = TempDir::new("t1-e5-06");
+    let store = AssetStore::new(temp.path().to_path_buf(), DEFAULT_BUDGET_BYTES);
+    let reg = ModuleRegistry::builtin();
+    let latencies_v1 = bridge.bus_latency_map();
+    let compiled_v1 = compile_with_plugin_latencies(
+        &project,
+        &store,
+        &reg,
+        RATE,
+        BypassPolicy::LatencyPreservingBypass,
+        &latencies_v1,
+    )
+    .unwrap();
+    assert_eq!(compiled_v1.plan.delay_plan().total_latency_frames, 384);
+    assert_eq!(compiled_v1.summary().total_latency_frames, 384);
+    assert_eq!(
+        compiled_v1.plan.delay_plan().buses[&track_a.0].edge_delay_frames,
+        256
+    );
+    assert_eq!(
+        compiled_v1.plan.delay_plan().buses[&track_b.0].edge_delay_frames,
+        384
+    );
+
+    let buses = vec![
+        PluginBusSpec::new(track_a.0)
+            .with_parent(u64::MAX)
+            .with_sends(vec![ret.0]),
+        PluginBusSpec::new(track_b.0).with_parent(u64::MAX),
+        PluginBusSpec::new(ret.0).with_parent(u64::MAX),
+    ];
+    let (bridge_dp_v1, _) = bridge.solve_pdc(&buses);
+    assert_eq!(bridge_dp_v1.total_latency_frames, 384);
+
+    let mut bus_b_history = Vec::new();
+    let w = 2.0 * PI * 220.0 / RATE as f32;
+    for blk in 0..10 {
+        if blk == 5 {
+            let (bridge_dp_v2, _) = bridge
+                .update_slot_latency(10, 256, &buses)
+                .expect("update slot latency");
+            assert_eq!(bridge_dp_v2.total_latency_frames, 512);
+        }
+        let mut bl: Vec<f32> = (0..BLOCK)
+            .map(|i| ((blk * BLOCK + i) as f32 * w).sin() * 0.4)
+            .collect();
+        let mut br = bl.clone();
+        assert_eq!(
+            bridge.process_bus_stereo(track_b.0, &mut bl, &mut br),
+            PluginStatus::Ready
+        );
+        assert!(bl.iter().chain(&br).all(|s| s.is_finite()));
+        bus_b_history.extend_from_slice(&bl);
+    }
+    let max_step = bus_b_history
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_step < 0.25,
+        "dynamic PDC crossfade on bus B must stay click-free, max_step={max_step}"
+    );
+
+    let latencies_v2 = bridge.bus_latency_map();
+    let compiled_v2 = compile_with_plugin_latencies(
+        &project,
+        &store,
+        &reg,
+        RATE,
+        BypassPolicy::LatencyPreservingBypass,
+        &latencies_v2,
+    )
+    .unwrap();
+    assert_eq!(compiled_v2.plan.delay_plan().total_latency_frames, 512);
+
+    let (mut engine, mut processor) =
+        Engine::new(EngineConfig::new(RATE), compiled_v1.plan).unwrap();
+    engine.play().unwrap();
+    let mut rendered = vec![0.0_f32; BLOCK * 2];
+    processor.process(&mut rendered);
+    assert!(rendered.iter().all(|s| s.is_finite()));
+
+    engine.swap_plan(compiled_v2.plan).unwrap();
+    processor.process(&mut rendered);
+    assert!(rendered.iter().all(|s| s.is_finite()));
+    assert_eq!(engine.collect_retired(), 1);
+
+    let pcm = Arc::new(Pcm {
+        channels: 2,
+        frames: 256,
+        samples: vec![0.8_f32; 512].into_boxed_slice(),
+    });
+    let clip = PlanClip {
+        pcm,
+        start: 0,
+        pcm_start: 0,
+        frames: 256,
+        fade_in: 0,
+        fade_out: 0,
+    };
+    let effect = bridge.take_slot_as_effect(10).unwrap();
+    let bus = PlanBus::new(1, vec![clip], vec![effect], [1.0, 1.0]).unwrap();
+    let plan = RenderPlan::empty().with_buses(RATE, vec![bus]).unwrap();
+    let (mut fx_engine, mut fx_proc) = Engine::new(EngineConfig::new(RATE), plan).unwrap();
+    fx_engine.play().unwrap();
+    let mut fx_out = vec![0.0_f32; 128];
+    fx_proc.process(&mut fx_out);
+    assert!(fx_out.iter().all(|s| s.is_finite()));
+    let settled_l = fx_out[fx_out.len() - 2];
+    let settled_r = fx_out[fx_out.len() - 1];
+    assert!(
+        (settled_l - 0.2).abs() < 1e-4 && (settled_r - 0.2).abs() < 1e-4,
+        "HostedPluginSlot in Processor must settle to restored gain 0.25 * 0.8 = 0.2 after crossfade, got ({settled_l}, {settled_r})"
+    );
 }
 
 #[test]
@@ -1410,7 +1689,252 @@ fn t2_e5_06_dynamic_pdc_realignment_on_bypass_or_swap() {
 }
 
 #[test]
-#[ignore = "R2 behavioral stub: pending M3/M4 (F14 purloom-plugin-host crate) — see TEST_INFRA.md"]
+#[ignore = "R2 target: F14 plugin fault injection (timeout/NaN/bad-state/crash), auto-bypass & recovery"]
 fn t2_e5_07_plugin_host_faults_timeout_bad_state_and_crash() {
-    unimplemented!("F14 purloom-plugin-host crate not yet implemented in workspace")
+    const RATE: u32 = 48_000;
+    const BLOCK: usize = 64;
+
+    struct ToxicAndBadStatePlugin {
+        gain: f32,
+        emit_non_finite: bool,
+        fail_bad_state: bool,
+    }
+
+    impl PluginInstance for ToxicAndBadStatePlugin {
+        fn latency_frames(&self) -> u32 {
+            0
+        }
+
+        fn process(
+            &mut self,
+            audio_in: &[&[f32]],
+            audio_out: &mut [&mut [f32]],
+            _events: &[PluginEvent],
+            _param_mods: &[ParamModEvent],
+        ) -> Result<(), PluginError> {
+            if self.fail_bad_state {
+                self.fail_bad_state = false;
+                return Err(PluginError::InvalidState {
+                    expected: "Processing",
+                    actual: "Deactivated".to_owned(),
+                });
+            }
+            if self.emit_non_finite {
+                self.emit_non_finite = false;
+                for (ch, out) in audio_out.iter_mut().enumerate() {
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        *dst = match (ch + i) % 3 {
+                            0 => f32::NAN,
+                            1 => f32::INFINITY,
+                            _ => f32::NEG_INFINITY,
+                        };
+                    }
+                }
+                return Ok(());
+            }
+            for (ch, out) in audio_out.iter_mut().enumerate() {
+                for (dst, src) in out.iter_mut().zip(audio_in[ch].iter()) {
+                    *dst = *src * self.gain;
+                }
+            }
+            Ok(())
+        }
+
+        fn save_opaque_state(&mut self) -> Result<Vec<u8>, PluginError> {
+            Ok(self.gain.to_le_bytes().to_vec())
+        }
+
+        fn load_opaque_state(&mut self, bytes: &[u8]) -> Result<(), PluginError> {
+            if bytes.len() != 4 {
+                return Err(PluginError::StateLoadFailed("bad state len".to_owned()));
+            }
+            self.gain = f32::from_le_bytes(bytes.try_into().unwrap());
+            Ok(())
+        }
+
+        fn open_editor(
+            &mut self,
+            _parent: purloom_plugin_host::RawWindowHandle,
+            _scale: f32,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn close_editor(&mut self) {}
+    }
+
+    struct ToxicBackend {
+        desc: purloom_engine::PluginDescriptor,
+        spawn_count: u32,
+    }
+
+    impl PluginHostBackend for ToxicBackend {
+        fn scan(&mut self, _paths: &[std::path::PathBuf]) -> Vec<purloom_engine::PluginDescriptor> {
+            vec![self.desc.clone()]
+        }
+
+        fn instantiate(
+            &mut self,
+            _desc: &purloom_engine::PluginDescriptor,
+            _rate: u32,
+            _max_frames: u32,
+        ) -> Result<Box<dyn PluginInstance>, PluginError> {
+            self.spawn_count += 1;
+            Ok(Box::new(ToxicAndBadStatePlugin {
+                gain: 0.4,
+                emit_non_finite: false,
+                fail_bad_state: false,
+            }))
+        }
+    }
+
+    let sine = |start: usize| -> (Vec<f32>, Vec<f32>) {
+        let w = 2.0 * PI * 330.0 / RATE as f32;
+        let left: Vec<f32> = (0..BLOCK)
+            .map(|i| ((start + i) as f32 * w).sin() * 0.5)
+            .collect();
+        let right: Vec<f32> = left.iter().map(|&s| s * 0.8).collect();
+        (left, right)
+    };
+
+    let telemetry = Arc::new(Telemetry::new());
+    assert_eq!(telemetry.plugin_faults(), 0);
+
+    let mut mock_backend = MockPluginBackend::new();
+    let mock_desc = make_mock_descriptor(201, "com.purloom.e5-07.mock", PluginFormat::Clap, 0);
+    let mock_ctrl = mock_backend.register_plugin(mock_desc.clone(), 0.5);
+
+    let mut bridge = PluginEngineBridge::new(77, RATE, BLOCK as u32)
+        .with_crossfade_frames(32)
+        .with_telemetry(Arc::clone(&telemetry));
+    bridge
+        .insert_plugin(1, 10, &mut mock_backend, mock_desc)
+        .expect("insert mock slot");
+    let _ = bridge.slot_mut(1).unwrap().save_opaque_state(1).unwrap();
+
+    let (mut wl, mut wr) = sine(0);
+    assert_eq!(
+        bridge.process_bus_stereo(10, &mut wl, &mut wr),
+        PluginStatus::Ready
+    );
+    let last_wet_sample = wl[BLOCK - 1];
+
+    // 1) Timeout fault -> click-free auto-bypass, telemetry fault counter increment, clean recovery.
+    mock_ctrl.inject_fault(FaultReason::AudioHang);
+    let (mut tl, mut tr) = sine(BLOCK);
+    let timeout_status = bridge.process_bus_stereo(10, &mut tl, &mut tr);
+    assert_eq!(timeout_status, PluginStatus::Crashed);
+    assert!(bridge.slot(1).unwrap().is_auto_bypassed());
+    assert_eq!(telemetry.plugin_faults(), 1);
+    assert!(tl.iter().chain(&tr).all(|s| s.is_finite()));
+    let timeout_seam = (tl[0] - last_wet_sample).abs();
+    assert!(
+        timeout_seam < 0.15,
+        "timeout auto-bypass must crossfade smoothly, seam={timeout_seam}"
+    );
+    let events = bridge.drain_fault_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].fault, PluginFault::Timeout);
+    assert!(events[0].auto_bypassed);
+
+    let outcomes = bridge
+        .recover_slot(1, &mut mock_backend)
+        .expect("recover after timeout");
+    assert!(outcomes
+        .iter()
+        .all(|(_, d)| matches!(d, RestoreDisposition::Applied)));
+    assert_eq!(bridge.slot(1).unwrap().generation(), WorkerGeneration(2));
+    assert_eq!(bridge.slot(1).unwrap().status(), PluginStatus::Ready);
+    assert!(!bridge.slot(1).unwrap().is_auto_bypassed());
+
+    // 2) NaN/Inf output sanitization + BadState fault -> zero non-finite output, auto-bypass & recovery.
+    let toxic_desc = make_mock_descriptor(202, "com.purloom.e5-07.toxic", PluginFormat::Vst3, 0);
+    let mut toxic_backend = ToxicBackend {
+        desc: toxic_desc.clone(),
+        spawn_count: 0,
+    };
+    let toxic_slot = HostedPluginSlot::new(
+        2,
+        20,
+        77,
+        toxic_desc,
+        RATE,
+        BLOCK as u32,
+        Box::new(ToxicAndBadStatePlugin {
+            gain: 0.4,
+            emit_non_finite: true,
+            fail_bad_state: false,
+        }),
+    )
+    .with_crossfade_frames(32)
+    .with_telemetry(Arc::clone(&telemetry));
+    bridge.attach_slot(toxic_slot);
+    let _ = bridge.slot_mut(2).unwrap().save_opaque_state(1).unwrap();
+
+    let (mut nl, mut nr) = sine(BLOCK * 2);
+    assert_eq!(
+        bridge.process_bus_stereo(20, &mut nl, &mut nr),
+        PluginStatus::Ready
+    );
+    assert!(
+        nl.iter().chain(&nr).all(|s| s.is_finite()),
+        "NaN/Inf plugin output must be sanitized to finite samples"
+    );
+    assert!(nl.iter().chain(&nr).all(|&s| s == 0.0));
+
+    bridge
+        .slot_mut(2)
+        .unwrap()
+        .inject_fault(PluginFault::BadState);
+    let (mut bl, mut br) = sine(BLOCK * 3);
+    let expected_dry = bl.clone();
+    let bad_status = bridge.process_bus_stereo(20, &mut bl, &mut br);
+    assert_eq!(bad_status, PluginStatus::Bypassed);
+    assert!(bridge.slot(2).unwrap().is_auto_bypassed());
+    assert_eq!(telemetry.plugin_faults(), 2);
+    assert!(bl.iter().chain(&br).all(|s| s.is_finite()));
+    assert!((bl[BLOCK - 1] - expected_dry[BLOCK - 1]).abs() < 1e-5);
+    let bad_events = bridge.drain_fault_events();
+    assert_eq!(bad_events.len(), 1);
+    assert_eq!(bad_events[0].fault, PluginFault::BadState);
+
+    let _ = bridge
+        .recover_slot(2, &mut toxic_backend)
+        .expect("recover after BadState");
+    assert_eq!(bridge.slot(2).unwrap().status(), PluginStatus::Ready);
+    assert!(!bridge.slot(2).unwrap().is_auto_bypassed());
+    let (mut rl, mut rr) = (vec![0.5_f32; BLOCK], vec![0.5_f32; BLOCK]);
+    assert_eq!(
+        bridge.process_bus_stereo(20, &mut rl, &mut rr),
+        PluginStatus::Ready
+    );
+    assert!(rl.iter().chain(&rr).all(|s| s.is_finite()));
+    assert!((rl[BLOCK - 1] - 0.2).abs() < 1e-4);
+
+    // 3) Simulated crash fault -> auto-bypass, telemetry fault counter increment, clean recovery.
+    mock_ctrl.inject_fault(FaultReason::ProcessDied(Some(11)));
+    let (mut cl, mut cr) = sine(BLOCK * 4);
+    let dry_crash = cl.clone();
+    let crash_status = bridge.process_bus_stereo(10, &mut cl, &mut cr);
+    assert_eq!(crash_status, PluginStatus::Crashed);
+    assert!(bridge.slot(1).unwrap().is_auto_bypassed());
+    assert_eq!(telemetry.plugin_faults(), 3);
+    assert!(cl.iter().chain(&cr).all(|s| s.is_finite()));
+    assert!((cl[BLOCK - 1] - dry_crash[BLOCK - 1]).abs() < 1e-5);
+    let crash_events = bridge.drain_fault_events();
+    assert_eq!(crash_events.len(), 1);
+    assert_eq!(crash_events[0].fault, PluginFault::Crashed);
+
+    bridge
+        .recover_slot(1, &mut mock_backend)
+        .expect("recover after crash");
+    assert_eq!(bridge.slot(1).unwrap().generation(), WorkerGeneration(3));
+    assert_eq!(bridge.slot(1).unwrap().status(), PluginStatus::Ready);
+    let (mut post_l, mut post_r) = (vec![0.6_f32; BLOCK], vec![0.6_f32; BLOCK]);
+    assert_eq!(
+        bridge.process_bus_stereo(10, &mut post_l, &mut post_r),
+        PluginStatus::Ready
+    );
+    assert!(post_l.iter().chain(&post_r).all(|s| s.is_finite()));
+    assert!((post_l[BLOCK - 1] - 0.3).abs() < 1e-4);
 }

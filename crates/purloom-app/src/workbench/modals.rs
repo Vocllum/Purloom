@@ -265,7 +265,7 @@ impl Workbench {
         width: f64,
         reserved: bool,
     ) {
-        if !reserved && self.dialog() == Dialog::None {
+        if !reserved && self.dialog() == Dialog::None && !self.is_commercial_v2() {
             self.peek_pass(ui, area);
         }
         self.context_pass(ui, width, layout);
@@ -288,7 +288,7 @@ impl Workbench {
         ui.toasts_to(&mut self.feedback.toasts, page.right());
     }
 
-    fn peek_title(&self, card: &PeekCardState) -> String {
+    pub(super) fn peek_title(&self, card: &PeekCardState) -> String {
         let project = self.studio.project();
         match card.target {
             PeekTarget::Track(id) => project
@@ -318,7 +318,7 @@ impl Workbench {
         }
     }
 
-    fn peek_summary(&self, card: &PeekCardState) -> String {
+    pub(super) fn peek_summary(&self, card: &PeekCardState) -> String {
         let project = self.studio.project();
         match card.target {
             PeekTarget::Track(id) => project

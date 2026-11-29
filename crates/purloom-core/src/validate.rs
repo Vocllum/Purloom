@@ -9,6 +9,7 @@ use crate::model::{
     RateViews,
 };
 use crate::notes::{check_project_note_counts, validate_note_clips};
+use crate::production::validate_production;
 use crate::suite_index::{device_entries, nested_count, Place};
 use crate::{
     validate_track_name, EdgeFades, Error, InvariantViolation, LauncherClip, Project, Result,
@@ -141,7 +142,8 @@ pub(crate) fn validate_entities(project: &Project, mut placed: impl FnMut(Placed
     }
     validate_clip_pools(project)?;
     validate_containers(project)?;
-    validate_take_lanes(project)
+    validate_take_lanes(project)?;
+    validate_production(project)
 }
 
 /// Checks every invariant a loaded project meets, then that the clip indexes and asset counts match the clips.

@@ -1,12 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use purloom_core::{ClipId, DeviceId, TrackId};
 use purloom_gfx::{Point, Rect};
 use purloom_ui::theme::{DOCK_HEIGHT, DOCK_TALL};
 use purloom_ui::views::{
-    should_open_peek, ArrangeTool, DockOp, NavAction, PageCrumb, PaneKind, PeekError, PeekId,
-    PeekTarget, PeekTriggerInput, ShellLayout, ShellNavState, ShellParts, PEEK_DEFAULT_HEIGHT,
-    PEEK_DEFAULT_WIDTH,
+    should_open_peek, ArrangeTool, ClipFade, DesignerMode, DeviceMode, DeviceRackState, DockOp,
+    GraphState2, KeyFoldMode, LauncherDockMode, MixerConsoleState, NavAction, PageCrumb, PaneKind,
+    PeekError, PeekId, PeekTarget, PeekTriggerInput, RangeSelection, ScaleSpec, ShellLayout,
+    ShellNavState, ShellParts, StretchAlgorithm, StripDensity, SurfaceDesignerState,
+    PEEK_DEFAULT_HEIGHT, PEEK_DEFAULT_WIDTH,
 };
 use purloom_ui::{Button, Event, Ui};
 
@@ -15,6 +18,13 @@ use super::preferences_modal::action_key_from_ui_key;
 use super::{record, Dialog, Workbench, PROJECT_FILE};
 use crate::editor::{ActionHandlerKind, ActionScope, AppAction, ArrangementTool};
 use crate::studio::Request;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellSurfaceMode {
+    #[default]
+    Legacy,
+    CommercialV2,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -31,7 +41,79 @@ pub(super) enum Page {
     Launcher,
 }
 
+pub(super) struct CommercialV2State {
+    pub(super) mixer: MixerConsoleState,
+    pub(super) device_rack: DeviceRackState,
+    pub(super) graph: GraphState2,
+    pub(super) surface: SurfaceDesignerState,
+    pub(super) surface_mode: DesignerMode,
+    pub(super) range_selection: Option<RangeSelection>,
+    pub(super) track_heights: BTreeMap<TrackId, f32>,
+    pub(super) folded_groups: BTreeSet<TrackId>,
+    pub(super) collapsed_devices: BTreeSet<DeviceId>,
+    pub(super) collapsed_auto_lanes: BTreeSet<u64>,
+    pub(super) bypassed_auto_lanes: BTreeSet<u64>,
+    pub(super) audio_gain_db: BTreeMap<ClipId, f32>,
+    pub(super) audio_fades: BTreeMap<ClipId, (ClipFade, ClipFade)>,
+    pub(super) audio_stretch: BTreeMap<ClipId, StretchAlgorithm>,
+    pub(super) audio_reverse: BTreeSet<ClipId>,
+    pub(super) audio_pitch: BTreeMap<ClipId, f32>,
+    pub(super) piano_fold: KeyFoldMode,
+    pub(super) piano_scale: Option<ScaleSpec>,
+    pub(super) piano_follow_selection: bool,
+    pub(super) master_gain: f32,
+    pub(super) master_mute: bool,
+    pub(super) master_dim: bool,
+    pub(super) master_mono: bool,
+    pub(super) cue_gain: f32,
+    pub(super) cue_mute: bool,
+}
+
+impl Default for CommercialV2State {
+    fn default() -> Self {
+        Self {
+            mixer: MixerConsoleState::default(),
+            device_rack: DeviceRackState::default(),
+            graph: GraphState2::default(),
+            surface: SurfaceDesignerState::default(),
+            surface_mode: DesignerMode::Edit,
+            range_selection: None,
+            track_heights: BTreeMap::new(),
+            folded_groups: BTreeSet::new(),
+            collapsed_devices: BTreeSet::new(),
+            collapsed_auto_lanes: BTreeSet::new(),
+            bypassed_auto_lanes: BTreeSet::new(),
+            audio_gain_db: BTreeMap::new(),
+            audio_fades: BTreeMap::new(),
+            audio_stretch: BTreeMap::new(),
+            audio_reverse: BTreeSet::new(),
+            audio_pitch: BTreeMap::new(),
+            piano_fold: KeyFoldMode::None,
+            piano_scale: None,
+            piano_follow_selection: true,
+            master_gain: 1.0,
+            master_mute: false,
+            master_dim: false,
+            master_mono: false,
+            cue_gain: 1.0,
+            cue_mute: false,
+        }
+    }
+}
+
+impl CommercialV2State {
+    pub(super) fn reset_for_project(&mut self) {
+        let density = self.mixer.density();
+        let sections = self.mixer.sections;
+        *self = Self::default();
+        self.mixer.set_density(density);
+        self.mixer.sections = sections;
+    }
+}
+
 pub(super) struct NavState {
+    pub(super) surface_mode: ShellSurfaceMode,
+    pub(super) commercial: CommercialV2State,
     pub(super) dock: Option<ClipId>,
     pub(super) tab: Option<Tab>,
     pub(super) page: Page,
@@ -49,6 +131,8 @@ pub(super) struct NavState {
 impl Default for NavState {
     fn default() -> Self {
         Self {
+            surface_mode: ShellSurfaceMode::Legacy,
+            commercial: CommercialV2State::default(),
             dock: None,
             tab: None,
             page: Page::default(),
@@ -66,6 +150,129 @@ impl Default for NavState {
 }
 
 impl Workbench {
+    pub fn surface_mode(&self) -> ShellSurfaceMode {
+        self.nav.surface_mode
+    }
+
+    pub fn set_surface_mode(&mut self, mode: ShellSurfaceMode) {
+        if self.nav.surface_mode != mode {
+            self.nav.surface_mode = mode;
+            self.sync_dock_from_flags();
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub fn is_commercial_v2(&self) -> bool {
+        self.nav.surface_mode == ShellSurfaceMode::CommercialV2
+    }
+
+    pub fn set_commercial_v2(&mut self, enabled: bool) {
+        self.set_surface_mode(if enabled {
+            ShellSurfaceMode::CommercialV2
+        } else {
+            ShellSurfaceMode::Legacy
+        });
+    }
+
+    pub fn toggle_commercial_shell(&mut self) -> ShellSurfaceMode {
+        let next = match self.nav.surface_mode {
+            ShellSurfaceMode::Legacy => ShellSurfaceMode::CommercialV2,
+            ShellSurfaceMode::CommercialV2 => ShellSurfaceMode::Legacy,
+        };
+        self.set_surface_mode(next);
+        next
+    }
+
+    pub fn mixer_density(&self) -> StripDensity {
+        self.nav.commercial.mixer.density()
+    }
+
+    pub fn set_mixer_density(&mut self, density: StripDensity) {
+        if self.nav.commercial.mixer.density() != density {
+            self.nav.commercial.mixer.set_density(density);
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub fn launcher_dock_mode(&self) -> LauncherDockMode {
+        self.view.state.launcher().mode
+    }
+
+    pub fn set_launcher_dock_mode(&mut self, mode: LauncherDockMode) {
+        if self.view.state.launcher().mode != mode {
+            self.view.state.launcher_mut().mode = mode;
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub fn open_page_arrange(&mut self) {
+        self.nav.page = Page::Arrange;
+        self.nav.full = false;
+        self.nav.shell_nav.pages.push(PageCrumb::Arrangement);
+        self.frame_state.touched += 1;
+    }
+
+    pub fn open_page_mixer(&mut self) {
+        self.nav.page = Page::Mixer;
+        self.nav.full = false;
+        self.nav.shell_nav.pages.push(PageCrumb::Mixer);
+        self.frame_state.touched += 1;
+    }
+
+    pub fn open_page_launcher(&mut self) {
+        self.nav.page = Page::Launcher;
+        self.nav.full = false;
+        self.nav.shell_nav.pages.push(PageCrumb::LauncherFull);
+        self.frame_state.touched += 1;
+    }
+
+    pub fn open_detail_devices(&mut self) {
+        if self.current_track().is_none() {
+            if let Some(first) = self.studio.project().tracks().first().map(|t| t.id) {
+                self.nav.last_track = Some(first);
+            }
+        }
+        self.nav.tab = Some(Tab::Devices);
+        self.sync_dock_from_flags();
+        self.frame_state.touched += 1;
+    }
+
+    pub fn open_detail_automation(&mut self) {
+        if self.current_track().is_none() {
+            if let Some(first) = self.studio.project().tracks().first().map(|t| t.id) {
+                self.nav.last_track = Some(first);
+            }
+        }
+        self.nav.tab = Some(Tab::Automation);
+        self.sync_dock_from_flags();
+        self.frame_state.touched += 1;
+    }
+
+    pub fn open_detail_clip(&mut self, clip: ClipId) {
+        let project = self.studio.project();
+        if project.clips().contains_key(&clip) || project.note_clip(clip).is_some() {
+            self.nav.dock = Some(clip);
+            self.nav.tab = Some(Tab::Clip);
+            self.open_subject();
+            self.sync_dock_from_flags();
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub fn set_device_mode(&mut self, mode: DeviceMode) {
+        if self.detail.devices.mode != mode {
+            self.release_devices();
+            self.detail.devices.mode = mode;
+            self.frame_state.touched += 1;
+        }
+    }
+
+    pub fn set_detail_expanded(&mut self, expanded: bool) {
+        if self.nav.full != expanded {
+            self.nav.full = expanded;
+            self.frame_state.touched += 1;
+        }
+    }
     pub(super) fn focused_scope(&self) -> ActionScope {
         if self.dialog() != Dialog::None {
             return ActionScope::Modal;

@@ -38,7 +38,7 @@ pub(crate) struct ParamTargetDto {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PointRow(i64, f64, u8);
 
-fn target_dto(target: &Target) -> TargetDto {
+pub(crate) fn target_dto(target: &Target) -> TargetDto {
     match target {
         Target::Param(addr) => TargetDto::Param(ParamTargetDto {
             device: addr.device.0,
@@ -75,7 +75,7 @@ pub(crate) fn lane_ids(dtos: &[LaneDto]) -> impl Iterator<Item = u64> + '_ {
     dtos.iter().map(|lane| lane.id)
 }
 
-fn build_target(dto: TargetDto) -> Result<Target> {
+pub(crate) fn build_target(dto: TargetDto) -> Result<Target> {
     Ok(match dto {
         TargetDto::Param(param) => Target::Param(Addr {
             device: DeviceId(param.device),

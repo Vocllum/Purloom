@@ -1659,6 +1659,8 @@ dependencies = [
  "purloom-devices",
  "purloom-engine",
  "purloom-gfx",
+ "purloom-interchange",
+ "purloom-plugin-host",
  "purloom-ui",
  "serde",
  "serde_json",
@@ -1711,6 +1713,8 @@ dependencies = [
  "purloom-audio-io",
  "purloom-core",
  "purloom-devices",
+ "purloom-dsp",
+ "purloom-plugin-host",
  "rtrb",
 ]
 

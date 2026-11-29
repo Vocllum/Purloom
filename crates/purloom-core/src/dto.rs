@@ -19,9 +19,12 @@ use crate::notes::check_note_lens;
 use crate::notes_dto::{
     build_note_clips, note_clip_dtos, note_dto_len, note_ids, prune_note_clips, NoteClipDto,
 };
+use crate::production_dto::{
+    build_production, production_dto, prune_production, ProductionMetaDto,
+};
 use crate::project_file::{
     FADES_READER_VERSION, MIXING_HIERARCHY_READER_VERSION, NODE_POSITIONS_READER_VERSION,
-    SHARING_CONTAINER_READER_VERSION,
+    PRODUCTION_EXTENSIONS_READER_VERSION, SHARING_CONTAINER_READER_VERSION,
 };
 use crate::suite_dto::{build_suite, check_file_limits, prune_suite, suite_dto, SuiteDto};
 use crate::suite_index::IdIndex;
@@ -66,6 +69,8 @@ pub(crate) struct FileV1 {
     pub(crate) containers: Vec<ContainerClipDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) take_lanes: Vec<TakeLaneDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) production: Option<ProductionMetaDto>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -295,7 +300,7 @@ pub(crate) struct ClipDto {
     pub(crate) stretch_length: Option<i64>,
 }
 
-const ROOT_KEYS: [&str; 20] = [
+const ROOT_KEYS: [&str; 21] = [
     "format",
     "version",
     "min_reader",
@@ -316,6 +321,7 @@ const ROOT_KEYS: [&str; 20] = [
     "clip_links",
     "containers",
     "take_lanes",
+    "production",
 ];
 const TEMPO_MAP_KEYS: [&str; 2] = ["initial_milli_bpm", "changes"];
 const TEMPO_CHANGE_KEYS: [&str; 2] = ["tick", "milli_bpm"];
@@ -456,6 +462,7 @@ pub(crate) fn prune_unknown_fields(root: &mut Value) {
             }
         }
     }
+    prune_production(root.get_mut("production"));
 }
 
 impl FileV1 {
@@ -559,6 +566,7 @@ impl FileV1 {
                         .collect(),
                 })
                 .collect(),
+            production: production_dto(&project.production),
         }
     }
 
@@ -593,6 +601,13 @@ impl FileV1 {
             || !self.containers.is_empty()
             || !self.take_lanes.is_empty();
         if has_sharing_or_containers && self.min_reader < SHARING_CONTAINER_READER_VERSION {
+            return Err(Error::InvariantViolation(InvariantViolation::MinReader));
+        }
+        let has_production = self
+            .production
+            .as_ref()
+            .is_some_and(|meta| !meta.is_empty());
+        if has_production && self.min_reader < PRODUCTION_EXTENSIONS_READER_VERSION {
             return Err(Error::InvariantViolation(InvariantViolation::MinReader));
         }
         within_cap(
@@ -757,6 +772,7 @@ impl FileV1 {
             containers,
             take_lanes,
             cue_routing,
+            production: build_production(self.production)?,
             asset_refs: BTreeMap::new(),
             ids,
             stats: Default::default(),
@@ -1175,7 +1191,96 @@ mod tests {
         value["take_lanes"] = serde_json::json!([{
             "id": 101, "track": 2, "name": "Comp", "active_ranges": [[0, 10, 3]]
         }]);
+        value["production"] = serde_json::json!({
+            "clip_mix": [{
+                "clip": 3, "fade_in_ticks": 10, "fade_out_ticks": 10,
+                "fade_in_curve": 0.0, "fade_out_curve": 0.0, "gain_db": 0.0,
+                "loop_enabled": false, "loop_length_ticks": 480, "reverse": false,
+                "pitch_semitones": 0.0
+            }],
+            "note_expressions": [{
+                "note": 6, "release_velocity": 64, "pitch_bend_cents": 0.0,
+                "timbre": 0.5, "pressure": 0.25, "pan": 0.0, "gain_db": 0.0, "chance": 1.0,
+                "pitch_envelope": [{ "offset_ticks": 0, "value": 0.0, "curve": { "kind": "curve", "tension": 0.5 } }],
+                "pressure_envelope": [],
+                "timbre_envelope": []
+            }],
+            "curve_lanes": [{
+                "target": { "gain": 2 },
+                "segments": [{ "tick": 0, "curve": { "kind": "s_curve", "tension": 0.25 } }]
+            }],
+            "clip_warps": [{
+                "clip": 3, "mode": "beats",
+                "pins": [{ "source_frame": 0, "song_tick": 0, "locked": true }]
+            }],
+            "device_surfaces": [{
+                "device": 4,
+                "surface": {
+                    "columns": 4, "rows": 2,
+                    "controls": [{
+                        "kind": "knob", "col": 0, "row": 0, "col_span": 1, "row_span": 1,
+                        "target_param": "level", "label": "Level"
+                    }]
+                }
+            }],
+            "panel_surfaces": [{
+                "panel": 11,
+                "surface": { "columns": 2, "rows": 1, "controls": [] }
+            }]
+        });
         expect(&value, &ROOT_KEYS);
+        expect(
+            &value["production"],
+            &crate::production_dto::PRODUCTION_KEYS,
+        );
+        expect(
+            &value["production"]["clip_mix"][0],
+            &crate::production_dto::CLIP_MIX_KEYS,
+        );
+        expect(
+            &value["production"]["note_expressions"][0],
+            &crate::production_dto::NOTE_EXPR_KEYS,
+        );
+        expect(
+            &value["production"]["note_expressions"][0]["pitch_envelope"][0],
+            &crate::production_dto::EXPR_BREAKPOINT_KEYS,
+        );
+        expect(
+            &value["production"]["note_expressions"][0]["pitch_envelope"][0]["curve"],
+            &crate::production_dto::SEGMENT_CURVE_KEYS,
+        );
+        expect(
+            &value["production"]["curve_lanes"][0],
+            &crate::production_dto::CURVE_LANE_KEYS,
+        );
+        expect(
+            &value["production"]["curve_lanes"][0]["segments"][0],
+            &crate::production_dto::CURVE_SEGMENT_KEYS,
+        );
+        expect(
+            &value["production"]["clip_warps"][0],
+            &crate::production_dto::CLIP_WARP_KEYS,
+        );
+        expect(
+            &value["production"]["clip_warps"][0]["pins"][0],
+            &crate::production_dto::WARP_PIN_KEYS,
+        );
+        expect(
+            &value["production"]["device_surfaces"][0],
+            &crate::production_dto::DEVICE_SURFACE_KEYS,
+        );
+        expect(
+            &value["production"]["panel_surfaces"][0],
+            &crate::production_dto::PANEL_SURFACE_KEYS,
+        );
+        expect(
+            &value["production"]["device_surfaces"][0]["surface"],
+            &crate::production_dto::SURFACE_DEF_KEYS,
+        );
+        expect(
+            &value["production"]["device_surfaces"][0]["surface"]["controls"][0],
+            &crate::production_dto::SURFACE_CONTROL_KEYS,
+        );
         expect(&value["tempo_map"], &TEMPO_MAP_KEYS);
         expect(&value["tempo_map"]["changes"][0], &TEMPO_CHANGE_KEYS);
         expect(&value["meter_map"][0], &METER_CHANGE_KEYS);

@@ -4,6 +4,7 @@ mod biquad;
 mod comb;
 mod compressor;
 mod delay;
+pub mod denormal;
 mod dynamics;
 mod envelope;
 mod eq;
@@ -26,6 +27,7 @@ pub use audio_rate_interp::{
 };
 pub use compressor::Compressor;
 pub use delay::DelayLine;
+pub use denormal::DenormalGuard;
 pub use envelope::{Adsr, AdsrStage};
 pub use eq::PeakingEq;
 pub use filter::{Svf, SvfOutput};
