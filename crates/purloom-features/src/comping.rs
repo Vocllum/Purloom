@@ -6,10 +6,15 @@
 #[path = "comping_zoom.rs"]
 mod zoom;
 
-use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, HighFreqOverlay, LineCapStyle, LineJoinStyle, PathData, PathVerb, Point, Rect,
+    StrokeStyle,
+};
 use purloom_ui_core::{
-    radius, type_scale, ClayBudget, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
-    WidgetId, Workspace, ZLayer, PPQ, SMALL_TARGET_SLOP,
+    radius, type_scale, ClayBudget, CursorIcon, HitRegion, HitStack, InputState, Palette, Sense,
+    TextAlign, WidgetId, Workspace, ZLayer, PPQ, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
     draw_layout_edit_outline, draw_pill_button, draw_segmented_control, draw_sheet, PaintCtx,
@@ -538,7 +543,79 @@ pub fn paint_comping_with_overlay(
     ctx.cmds.push(Command::PopClip);
 
     // 2. Lower Enlarged Waveform Zoom Sheet
+    let zoom_cmd_start = ctx.cmds.len();
     zoom::paint_zoom_sheet(ctx, layout, vm, track_col, &segments, clay_budget, input);
+    polish_zoom_fade_curves(ctx.cmds, zoom_cmd_start, layout.zoom_wave, pal);
+}
+
+fn color_approx_eq(a: Color, b: Color) -> bool {
+    (a.r - b.r).abs() < 0.015
+        && (a.g - b.g).abs() < 0.015
+        && (a.b - b.b).abs() < 0.015
+        && (a.a - b.a).abs() < 0.015
+}
+
+/// Replaces `zoom::paint_zoom_sheet`'s harsh `pal.ink` fade-in / fade-out stroke hooks (most
+/// noticeable as a dark `\` arc at the right edge of `03_comp_tide.png`) with a subtle
+/// theme-matched translucent fade wedge + bright rounded-cap accent curve stroke matching left
+/// `淡入` and right `淡出`.
+fn polish_zoom_fade_curves(
+    cmds: &mut Vec<Command>,
+    start_idx: usize,
+    zw: Rect,
+    pal: &Palette,
+) {
+    if start_idx >= cmds.len() {
+        return;
+    }
+    let dark_fade = pal.ink.with_alpha(0.85);
+    let wedge_color = pal.select.with_alpha(0.13);
+    let mut accent_stroke = StrokeStyle::new(1.5, pal.select.with_alpha(0.88));
+    accent_stroke.cap = LineCapStyle::Round;
+    accent_stroke.join = LineJoinStyle::Round;
+
+    let orig: Vec<Command> = cmds.drain(start_idx..).collect();
+    for cmd in orig {
+        if let Command::Path {
+            ref path,
+            fill: None,
+            stroke: Some(ref stroke),
+        } = cmd
+        {
+            if color_approx_eq(stroke.color, dark_fade) {
+                if let [PathVerb::MoveTo(p0), PathVerb::QuadTo(ctrl, p1)] = path.verbs() {
+                    if zw.contains(*p0) || zw.contains(*p1) {
+                        let mut wedge = PathData::new();
+                        if p0.y > p1.y {
+                            // Left fade-in: top-left corner sits at (p0.x, p1.y).
+                            wedge.move_to(Point::new(p0.x, p1.y));
+                            wedge.line_to(*p0);
+                            wedge.quad_to(*ctrl, *p1);
+                            wedge.close();
+                        } else {
+                            // Right fade-out: top-right corner sits at (p1.x, p0.y).
+                            wedge.move_to(*p0);
+                            wedge.quad_to(*ctrl, *p1);
+                            wedge.line_to(Point::new(p1.x, p0.y));
+                            wedge.close();
+                        }
+                        cmds.push(Command::Path {
+                            path: Arc::new(wedge),
+                            fill: Some(wedge_color),
+                            stroke: None,
+                        });
+                        cmds.push(Command::Path {
+                            path: Arc::clone(path),
+                            fill: None,
+                            stroke: Some(accent_stroke.clone()),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        cmds.push(cmd);
+    }
 }
 
 fn paint_comp_toolbar(
@@ -681,7 +758,10 @@ fn paint_comp_toolbar(
 fn paint_comp_ruler(ctx: &mut PaintCtx<'_>, layout: &CompLayout, vm: &StudioViewModel) {
     let pal = ctx.palette;
     let ml = layout.master_lane;
-    let bar_ticks = vm.bar_ticks().max(1.0);
+    let rr = layout.ruler_rect;
+    let beat_ticks = vm.beat_ticks().max(1.0);
+    let beats_per_bar = vm.meter_num.max(1);
+    let bar_ticks = (f64::from(beats_per_bar) * beat_ticks).max(1.0);
     let span_ticks = layout.span_ticks.max(1.0);
     let first_bar_idx = (layout.origin_tick / bar_ticks).floor().max(0.0) as u32;
     let last_bar_idx = ((layout.origin_tick + span_ticks) / bar_ticks)
@@ -691,31 +771,61 @@ fn paint_comp_ruler(ctx: &mut PaintCtx<'_>, layout: &CompLayout, vm: &StudioView
     let label_step = ((total_bars as f32 * 24.0) / ml.width.max(1.0))
         .ceil()
         .max(1.0) as u32;
+    let beat_px = ((beat_ticks / span_ticks) as f32) * ml.width;
+    let grid_bot = layout.upper_sheet.bottom() - 6.0;
 
-    for b_idx in first_bar_idx..last_bar_idx {
+    for b_idx in first_bar_idx..=last_bar_idx {
         let bar_tick = f64::from(b_idx) * bar_ticks;
         let norm = ((bar_tick - layout.origin_tick) / span_ticks) as f32;
-        if !(-0.001..=1.001).contains(&norm) {
-            continue;
+        if (-0.0005..=1.0005).contains(&norm) {
+            let bx = ml.x + norm.clamp(0.0, 1.0) * ml.width;
+            if (b_idx - first_bar_idx) % label_step == 0 && norm <= 0.995 {
+                let lbl = format!("{}", b_idx + 1);
+                ctx.text.draw_label(
+                    &lbl,
+                    &type_scale::MONO_10_5,
+                    Rect::new(bx + 3.0, layout.toolbar.bottom() + 4.0, 28.0, 18.0),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+            ctx.cmds.push(Command::Line {
+                from: Point::new(bx, rr.bottom() - 8.0),
+                to: Point::new(bx, rr.bottom()),
+                width: 0.9,
+                color: pal.line_strong.with_alpha(0.75),
+            });
+            ctx.cmds.push(Command::Line {
+                from: Point::new(bx, ml.y),
+                to: Point::new(bx, grid_bot),
+                width: 0.75,
+                color: pal.line.with_alpha(0.45),
+            });
         }
-        let bx = ml.x + norm.clamp(0.0, 1.0) * ml.width;
-        if (b_idx - first_bar_idx) % label_step == 0 {
-            let lbl = format!("{}", b_idx + 1);
-            ctx.text.draw_label(
-                &lbl,
-                &type_scale::MONO_10_5,
-                Rect::new(bx + 3.0, layout.toolbar.bottom() + 4.0, 28.0, 18.0),
-                TextAlign::Start,
-                pal.muted,
-                ctx.cmds,
-            );
+
+        if beat_px >= 12.0 && b_idx < last_bar_idx {
+            for beat_idx in 1..beats_per_bar {
+                let beat_tick = bar_tick + f64::from(beat_idx) * beat_ticks;
+                let b_norm = ((beat_tick - layout.origin_tick) / span_ticks) as f32;
+                if !(0.0005..=0.9995).contains(&b_norm) {
+                    continue;
+                }
+                let sub_x = ml.x + b_norm * ml.width;
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(sub_x, rr.bottom() - 4.0),
+                    to: Point::new(sub_x, rr.bottom()),
+                    width: 0.65,
+                    color: pal.line_strong.with_alpha(0.55),
+                });
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(sub_x, ml.y),
+                    to: Point::new(sub_x, grid_bot),
+                    width: 0.5,
+                    color: pal.line.with_alpha(0.20),
+                });
+            }
         }
-        ctx.cmds.push(Command::Line {
-            from: Point::new(bx, ml.y),
-            to: Point::new(bx, layout.upper_sheet.bottom() - 6.0),
-            width: 0.75,
-            color: pal.line.with_alpha(0.45),
-        });
     }
 }
 
@@ -1129,4 +1239,120 @@ pub(crate) fn draw_waveform_ribbon(
     cmds: &mut Vec<Command>,
 ) {
     purloom_widgets::draw_waveform_columns(rect, peaks, color, cmds);
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_gfx::{Command, LineCapStyle, PathVerb};
+    use purloom_ui_core::ThemeId;
+
+    use super::{color_approx_eq, layout_comping};
+    use crate::shell::V2Workbench;
+    use crate::snapshot::{StudioViewModel, ViewMode};
+
+    #[test]
+    fn tide_comp_zoom_polishes_fade_in_and_fade_out_without_dark_ink_arc() {
+        let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+        wb.set_theme(ThemeId::Tide);
+        wb.set_view_mode(ViewMode::Comp);
+        let out = wb.frame(1920, 1080, 1.0, 1.0 / 60.0, &[]);
+        let cmds = out.frame.base.commands();
+
+        let dark_fade = ThemeId::Tide.palette().ink.with_alpha(0.85);
+        let has_dark_fade_arc = cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                Command::Path {
+                    path,
+                    fill: None,
+                    stroke: Some(s),
+                } if color_approx_eq(s.color, dark_fade)
+                    && matches!(
+                        path.verbs(),
+                        [PathVerb::MoveTo(_), PathVerb::QuadTo(_, _)]
+                    )
+            )
+        });
+        assert!(
+            !has_dark_fade_arc,
+            "Tide comp zoom must not render harsh dark ink fade arc"
+        );
+
+        let wedge_fill = ThemeId::Tide.palette().select.with_alpha(0.13);
+        let accent_stroke = ThemeId::Tide.palette().select.with_alpha(0.88);
+        let wedge_count = cmds
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    Command::Path {
+                        fill: Some(c),
+                        stroke: None,
+                        ..
+                    } if color_approx_eq(*c, wedge_fill)
+                )
+            })
+            .count();
+        let accent_count = cmds
+            .iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    Command::Path {
+                        path,
+                        fill: None,
+                        stroke: Some(s),
+                    } if color_approx_eq(s.color, accent_stroke)
+                        && s.cap == LineCapStyle::Round
+                        && matches!(
+                            path.verbs(),
+                            [PathVerb::MoveTo(_), PathVerb::QuadTo(_, _)]
+                        )
+                )
+            })
+            .count();
+        assert_eq!(wedge_count, 2, "expected subtle fade wedges on both fade-in and fade-out");
+        assert_eq!(accent_count, 2, "expected bright accent curve strokes on both fade-in and fade-out");
+    }
+
+    #[test]
+    fn comp_ruler_aligns_beat_subticks_with_time_signature() {
+        for (meter_num, meter_den, expected_beat_lines) in [(3_u8, 4_u8, 2_usize), (7_u8, 8_u8, 6_usize)]
+        {
+            let mut vm = StudioViewModel::showcase();
+            vm.meter_num = meter_num;
+            vm.meter_den = meter_den;
+            vm.visible_bars = 4;
+            let mut wb = V2Workbench::bundled_for_tests(vm.clone());
+            wb.set_theme(ThemeId::Tide);
+            wb.set_view_mode(ViewMode::Comp);
+            let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+            let layout = layout_comping(
+                purloom_gfx::Rect::new(220.0, 48.0, 1000.0, 760.0),
+                &vm,
+            );
+            let rr = layout.ruler_rect;
+            let beat_ticks_in_bar = out
+                .frame
+                .base
+                .commands()
+                .iter()
+                .filter(|cmd| match cmd {
+                    Command::Line {
+                        from, to, width, ..
+                    } => {
+                        (*width - 0.65).abs() < 0.05
+                            && (from.x - to.x).abs() < 0.05
+                            && (to.y - from.y - 4.0).abs() < 0.1
+                            && to.y >= rr.y
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(
+                beat_ticks_in_bar >= expected_beat_lines,
+                "expected at least {expected_beat_lines} beat sub-ticks for {meter_num}/{meter_den}, got {beat_ticks_in_bar}"
+            );
+        }
+    }
 }

@@ -157,6 +157,7 @@ pub(super) fn paint_project_tab(
             let kind_tag = match tr.kind {
                 TrackKindVm::Midi => "MIDI",
                 TrackKindVm::Audio => "Audio",
+                TrackKindVm::AudioOrInstrument => "Hybrid",
                 TrackKindVm::Group => "Group",
                 TrackKindVm::Return => "Ret",
                 TrackKindVm::Master => "Master",

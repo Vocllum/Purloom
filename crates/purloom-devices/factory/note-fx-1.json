@@ -1,0 +1,31 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.note-fx","suite_version":1,"name":"Note FX",
+"suite":{
+"name":"Note FX",
+"nodes":[
+{"id":1,"kind":"purloom.keyfilter","module_version":1,"enabled":true,"params":{"low":0.0,"high":1.0},"def":1}
+],
+"wires":[
+{"id":2,"from":{"key":"notes"},"to":{"node":1,"key":"events"},"amount":1.0},
+{"id":3,"from":{"node":1,"key":"out"},"to":{"key":"notes_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"notes_out","domain":"event","dir":"out","channels":1}],
+"exposed":[
+{"key":"low","name":"Low Key","node":1,"target":"low"},
+{"key":"high","name":"High Key","node":1,"target":"high"}
+],
+"panels":[{"id":4,"name":"Note FX","schema":1,"bindings":[
+{"control":"low","exposed":"low"},
+{"control":"high","exposed":"high"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":5,"name":"Init (Full Range)","values":{"low":0.0,"high":1.0}},
+{"id":6,"name":"Bass Split","values":{"low":0.0,"high":0.4645669291338583}},
+{"id":7,"name":"Lead Upper","values":{"low":0.47244094488188976,"high":1.0}},
+{"id":8,"name":"Middle Octave","values":{"low":0.47244094488188976,"high":0.5590551181102362}}
+],
+"origin":{"kind":"purloom.note-fx","version":1}
+},
+"renames":[]
+}

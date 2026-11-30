@@ -13,8 +13,8 @@ use super::project::{
 use super::showcase;
 use super::types::{
     AudioEngineSummaryVm, AutoPointVm, BrowserCategory, ClipKindVm, ClipVm, CompToolMode,
-    CompZoomTab, CrossfadeCurve, DeviceVm, EditTool, ExprLaneKind, StudioViewModel, TrackKindVm,
-    TrackVm, ViewMode,
+    CompZoomTab, CrossfadeCurve, DeviceVm, EditTool, ExprLaneKind, MultiSelectSummaryVm,
+    StudioViewModel, TrackKindVm, TrackVm, ViewMode,
 };
 
 impl Default for StudioViewModel {
@@ -58,6 +58,11 @@ impl StudioViewModel {
             selected_track_id: 0,
             selected_clip_id: 0,
             selected_device_id: 0,
+            selected_track_ids: Vec::new(),
+            selected_clip_ids: Vec::new(),
+            selected_note_ids: Vec::new(),
+            multi_select: MultiSelectSummaryVm::default(),
+            launcher: crate::launcher::LauncherPanelVm::default(),
             sections: Vec::new(),
             tracks: Vec::new(),
             clips: Vec::new(),
@@ -109,6 +114,9 @@ impl StudioViewModel {
             master_peak_hold_l: 0.0,
             master_peak_hold_r: 0.0,
             master_peaks: Vec::new(),
+            master_rms_db: [-60.0; 2],
+            master_spectrum_bins: Vec::new(),
+            device_telemetry: Vec::new(),
             mixer_scroll_x: 0.0,
             mixer_show_inserts: true,
             mixer_show_sends: true,
@@ -122,6 +130,9 @@ impl StudioViewModel {
             piano_roll_auto: Vec::new(),
             color_picker_open: false,
             color_apply_to_track: true,
+            settings: crate::dialogs_settings::SettingsDialogVm::default(),
+            crash_recovery: crate::dialogs_settings::CrashRecoveryPromptVm::default(),
+            clap_crash_banner: crate::dialogs_settings::ClapCrashBannerVm::default(),
         }
     }
 
@@ -137,6 +148,19 @@ impl StudioViewModel {
         self.sends = project_sends_for_track(project, self.selected_track_id);
         self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
         self.comp_takes = project_comp_takes_for_track(project, self.selected_track_id);
+        self.selected_track_ids
+            .retain(|id| self.tracks.iter().any(|t| t.id == *id));
+        if self.selected_track_ids.is_empty() && self.selected_track_id != 0 {
+            self.selected_track_ids.push(self.selected_track_id);
+        }
+        self.selected_clip_ids
+            .retain(|id| self.clips.iter().any(|c| c.id == *id));
+        if self.selected_clip_ids.is_empty() && self.selected_clip_id != 0 {
+            self.selected_clip_ids.push(self.selected_clip_id);
+        }
+        self.selected_note_ids
+            .retain(|id| self.midi_notes.iter().any(|n| n.id == *id));
+        self.refresh_multi_select_summary();
     }
 
     pub fn from_project(project: &Project, title: Option<&str>) -> Self {
@@ -189,12 +213,15 @@ impl StudioViewModel {
                             .any(|p| p.dir == PortDir::In && p.domain == PortDomain::Event)
                     })
                 });
+            let has_audio_clip = project.clips().values().any(|c| c.track == tr.id);
             let kind = match tr.kind {
                 TrackKind::Group => TrackKindVm::Group,
                 TrackKind::Return => TrackKindVm::Return,
                 TrackKind::Master => TrackKindVm::Master,
                 TrackKind::AudioOrInstrument => {
-                    if has_midi_input {
+                    if has_audio_clip && has_midi_input {
+                        TrackKindVm::AudioOrInstrument
+                    } else if has_midi_input {
                         TrackKindVm::Midi
                     } else {
                         TrackKindVm::Audio
@@ -438,6 +465,7 @@ impl StudioViewModel {
             .map_or(0, |c| c.id);
         vm.tracks = tracks;
         vm.clips = clips;
+        vm.launcher = crate::launcher::LauncherPanelVm::from_tracks(&vm);
         vm.reproject_selection(project);
         vm
     }

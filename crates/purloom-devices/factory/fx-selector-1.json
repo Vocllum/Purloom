@@ -1,0 +1,69 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.fx-selector","suite_version":1,"name":"FX Selector",
+"suite":{
+"name":"FX Selector",
+"nodes":[
+{"id":1,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":1,"inner":{
+"name":"Chain 1 (EQ)",
+"nodes":[{"id":11,"kind":"purloom.peq","module_version":1,"enabled":true,"params":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5},"def":1}],
+"wires":[
+{"id":12,"from":{"key":"audio_in"},"to":{"node":11,"key":"in"},"amount":1.0},
+{"id":13,"from":{"node":11,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"freq","name":"Frequency","node":11,"target":"freq"},{"key":"gain_db","name":"Gain","node":11,"target":"gain_db"}]
+}},
+{"id":2,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":2,"inner":{
+"name":"Chain 2 (Chorus)",
+"nodes":[{"id":21,"kind":"purloom.chorus","module_version":1,"enabled":true,"params":{"mode":0.0,"rate_hz":0.46894,"depth":0.5,"delay_ms":0.67704,"feedback":0.63158,"width":1.0,"mix":0.5},"def":1}],
+"wires":[
+{"id":22,"from":{"key":"audio_in"},"to":{"node":21,"key":"in"},"amount":1.0},
+{"id":23,"from":{"node":21,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"mix","name":"Mix","node":21,"target":"mix"},{"key":"depth","name":"Depth","node":21,"target":"depth"}]
+}},
+{"id":3,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":3,"inner":{
+"name":"Chain 3 (Delay)",
+"nodes":[{"id":31,"kind":"purloom.delay","module_version":1,"enabled":true,"params":{"sync":1.0,"division":0.5,"time_ms":0.7264217565792074,"tempo_bpm":0.35714285714285715,"feedback":0.6842105263157895,"damp_hz":0.8010299956639812,"ping_pong":0.0,"width":1.0,"mix":0.35},"def":1}],
+"wires":[
+{"id":32,"from":{"key":"audio_in"},"to":{"node":31,"key":"in"},"amount":1.0},
+{"id":33,"from":{"node":31,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"mix","name":"Mix","node":31,"target":"mix"},{"key":"feedback","name":"Feedback","node":31,"target":"feedback"}]
+}},
+{"id":4,"kind":"purloom.macro","module_version":1,"enabled":true,"params":{"value":0.0,"polarity":0.0},"def":4}
+],
+"wires":[
+{"id":40,"from":{"key":"audio_in"},"to":{"node":1,"key":"audio_in"},"amount":1.0},
+{"id":41,"from":{"key":"audio_in"},"to":{"node":2,"key":"audio_in"},"amount":1.0},
+{"id":42,"from":{"key":"audio_in"},"to":{"node":3,"key":"audio_in"},"amount":1.0},
+{"id":43,"from":{"node":1,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":44,"from":{"node":2,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":45,"from":{"node":3,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"index","name":"Index","node":4,"target":"value"},
+{"key":"chain1_gain","name":"Chain 1 Gain","node":1,"target":"gain_db"},
+{"key":"chain2_mix","name":"Chain 2 Mix","node":2,"target":"mix"},
+{"key":"chain3_mix","name":"Chain 3 Mix","node":3,"target":"mix"}
+],
+"panels":[{"id":46,"name":"FX Selector","schema":1,"bindings":[
+{"control":"index","exposed":"index"},
+{"control":"chain1_gain","exposed":"chain1_gain"},
+{"control":"chain2_mix","exposed":"chain2_mix"},
+{"control":"chain3_mix","exposed":"chain3_mix"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":47,"name":"Init (Chain 1)","values":{"index":0.0,"chain1_gain":0.5,"chain2_mix":0.5,"chain3_mix":0.35}},
+{"id":48,"name":"Chain 2 (Chorus)","values":{"index":0.5,"chain1_gain":0.5,"chain2_mix":0.65,"chain3_mix":0.35}},
+{"id":49,"name":"Chain 3 (Delay)","values":{"index":1.0,"chain1_gain":0.5,"chain2_mix":0.5,"chain3_mix":0.45}},
+{"id":50,"name":"Blend 1+2","values":{"index":0.25,"chain1_gain":0.6,"chain2_mix":0.55,"chain3_mix":0.35}}
+],
+"origin":{"kind":"purloom.fx-selector","version":1}
+},
+"renames":[]
+}

@@ -1,0 +1,107 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.instrument-layer","suite_version":1,"name":"Instrument Layer",
+"suite":{
+"name":"Instrument Layer",
+"nodes":[
+{"id":1,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":1,"inner":{
+"name":"Layer 1 (Analog)",
+"nodes":[
+{"id":11,"kind":"purloom.keyfilter","module_version":1,"enabled":true,"params":{"low":0.0,"high":1.0},"def":1},
+{"id":12,"kind":"purloom.note","module_version":1,"enabled":true,"params":{"voices":0.1111111119389534},"def":2},
+{"id":13,"kind":"purloom.osc","module_version":1,"enabled":true,"params":{"wave":0.3333333432674408},"def":3},
+{"id":14,"kind":"purloom.lowpass","module_version":1,"enabled":true,"params":{"cutoff":0.5663233399391174},"def":4},
+{"id":15,"kind":"purloom.adsr","module_version":1,"enabled":true,"params":{"attack":0.17474250495433807,"decay":0.5,"sustain":0.7,"release":0.5752574801445007},"def":5},
+{"id":16,"kind":"purloom.vca","module_version":1,"enabled":true,"params":{},"def":6},
+{"id":17,"kind":"purloom.stereo-voice-sum","module_version":1,"enabled":true,"params":{},"def":7},
+{"id":18,"kind":"purloom.gain","module_version":1,"enabled":true,"params":{"gain_db":0.8333333333333334},"def":8}
+],
+"wires":[
+{"id":101,"from":{"key":"notes"},"to":{"node":11,"key":"events"},"amount":1.0},
+{"id":102,"from":{"node":11,"key":"out"},"to":{"node":12,"key":"events"},"amount":1.0},
+{"id":103,"from":{"node":12,"key":"pitch"},"to":{"node":13,"key":"pitch"},"amount":1.0},
+{"id":104,"from":{"node":12,"key":"gate"},"to":{"node":15,"key":"gate"},"amount":1.0},
+{"id":105,"from":{"node":13,"key":"out"},"to":{"node":14,"key":"in"},"amount":1.0},
+{"id":106,"from":{"node":14,"key":"out"},"to":{"node":16,"key":"in"},"amount":1.0},
+{"id":107,"from":{"node":15,"key":"env"},"to":{"node":16,"key":"gain"},"amount":1.0},
+{"id":108,"from":{"node":16,"key":"out"},"to":{"node":17,"key":"in"},"amount":1.0},
+{"id":109,"from":{"node":17,"key":"out"},"to":{"node":18,"key":"in"},"amount":1.0},
+{"id":110,"from":{"node":18,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"low_key","name":"Low Key","node":11,"target":"low"},
+{"key":"high_key","name":"High Key","node":11,"target":"high"},
+{"key":"cutoff","name":"Cutoff","node":14,"target":"cutoff"},
+{"key":"gain_db","name":"Layer 1 Gain","node":18,"target":"gain_db"}
+]
+}},
+{"id":2,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":2,"inner":{
+"name":"Layer 2 (Wavetable)",
+"nodes":[
+{"id":21,"kind":"purloom.keyfilter","module_version":1,"enabled":true,"params":{"low":0.0,"high":1.0},"def":1},
+{"id":22,"kind":"purloom.note","module_version":1,"enabled":true,"params":{"voices":0.1111111119389534},"def":2},
+{"id":23,"kind":"purloom.wavetable-osc","module_version":1,"enabled":true,"params":{"bank":0.0,"morph":0.35,"unison":0.3333333432674408,"detune":0.14,"spread":0.65},"def":3},
+{"id":24,"kind":"purloom.adsr","module_version":1,"enabled":true,"params":{"attack":0.17474250495433807,"decay":0.5,"sustain":0.7,"release":0.5752574801445007},"def":4},
+{"id":25,"kind":"purloom.audio-math","module_version":1,"enabled":true,"params":{"op":0.4,"scale":0.53125,"clamp_mode":1.0},"def":5},
+{"id":26,"kind":"purloom.stereo-voice-sum","module_version":1,"enabled":true,"params":{},"def":6},
+{"id":27,"kind":"purloom.gain","module_version":1,"enabled":true,"params":{"gain_db":0.75},"def":7}
+],
+"wires":[
+{"id":201,"from":{"key":"notes"},"to":{"node":21,"key":"events"},"amount":1.0},
+{"id":202,"from":{"node":21,"key":"out"},"to":{"node":22,"key":"events"},"amount":1.0},
+{"id":203,"from":{"node":22,"key":"pitch"},"to":{"node":23,"key":"pitch"},"amount":1.0},
+{"id":204,"from":{"node":22,"key":"gate"},"to":{"node":24,"key":"gate"},"amount":1.0},
+{"id":205,"from":{"node":24,"key":"env"},"to":{"node":25,"key":"a"},"amount":1.0},
+{"id":206,"from":{"node":22,"key":"velocity"},"to":{"node":25,"key":"b"},"amount":1.0},
+{"id":207,"from":{"node":25,"key":"out"},"to":{"node":23,"key":"gain"},"amount":1.0},
+{"id":208,"from":{"node":23,"key":"out"},"to":{"node":26,"key":"in"},"amount":1.0},
+{"id":209,"from":{"node":26,"key":"out"},"to":{"node":27,"key":"in"},"amount":1.0},
+{"id":210,"from":{"node":27,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"low_key","name":"Low Key","node":21,"target":"low"},
+{"key":"high_key","name":"High Key","node":21,"target":"high"},
+{"key":"morph","name":"Morph","node":23,"target":"morph"},
+{"key":"gain_db","name":"Layer 2 Gain","node":27,"target":"gain_db"}
+]
+}}
+],
+"wires":[
+{"id":301,"from":{"key":"notes"},"to":{"node":1,"key":"notes"},"amount":1.0},
+{"id":302,"from":{"key":"notes"},"to":{"node":2,"key":"notes"},"amount":1.0},
+{"id":303,"from":{"node":1,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":304,"from":{"node":2,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"notes","domain":"event","dir":"in","channels":1},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"layer1_gain","name":"Layer 1 Gain","node":1,"target":"gain_db"},
+{"key":"layer2_gain","name":"Layer 2 Gain","node":2,"target":"gain_db"},
+{"key":"layer1_cutoff","name":"Layer 1 Cutoff","node":1,"target":"cutoff"},
+{"key":"layer2_morph","name":"Layer 2 Morph","node":2,"target":"morph"},
+{"key":"layer1_low_key","name":"Layer 1 Low","node":1,"target":"low_key"},
+{"key":"layer1_high_key","name":"Layer 1 High","node":1,"target":"high_key"},
+{"key":"layer2_low_key","name":"Layer 2 Low","node":2,"target":"low_key"},
+{"key":"layer2_high_key","name":"Layer 2 High","node":2,"target":"high_key"}
+],
+"panels":[{"id":305,"name":"Instrument Layer","schema":1,"bindings":[
+{"control":"layer1_gain","exposed":"layer1_gain"},
+{"control":"layer2_gain","exposed":"layer2_gain"},
+{"control":"layer1_cutoff","exposed":"layer1_cutoff"},
+{"control":"layer2_morph","exposed":"layer2_morph"},
+{"control":"layer1_low_key","exposed":"layer1_low_key"},
+{"control":"layer1_high_key","exposed":"layer1_high_key"},
+{"control":"layer2_low_key","exposed":"layer2_low_key"},
+{"control":"layer2_high_key","exposed":"layer2_high_key"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":306,"name":"Init","values":{"layer1_gain":0.8333333333333334,"layer2_gain":0.75,"layer1_cutoff":0.5663233399391174,"layer2_morph":0.35,"layer1_low_key":0.0,"layer1_high_key":1.0,"layer2_low_key":0.0,"layer2_high_key":1.0}},
+{"id":307,"name":"Keyboard Split","values":{"layer1_gain":0.8333333333333334,"layer2_gain":0.8333333333333334,"layer1_cutoff":0.38,"layer2_morph":0.62,"layer1_low_key":0.0,"layer1_high_key":0.4645669291338583,"layer2_low_key":0.47244094488188976,"layer2_high_key":1.0}},
+{"id":308,"name":"Stacked Supersaw","values":{"layer1_gain":0.82,"layer2_gain":0.8,"layer1_cutoff":0.78,"layer2_morph":0.72,"layer1_low_key":0.0,"layer1_high_key":1.0,"layer2_low_key":0.0,"layer2_high_key":1.0}},
+{"id":309,"name":"Warm Pad Layer","values":{"layer1_gain":0.76,"layer2_gain":0.84,"layer1_cutoff":0.44,"layer2_morph":0.52,"layer1_low_key":0.0,"layer1_high_key":1.0,"layer2_low_key":0.0,"layer2_high_key":1.0}}
+],
+"origin":{"kind":"purloom.instrument-layer","version":1}
+},
+"renames":[]
+}

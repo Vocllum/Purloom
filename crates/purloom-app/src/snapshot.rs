@@ -378,6 +378,414 @@ struct V2SnapshotOpts {
     use_cpu: bool,
 }
 
+fn find_track_id(project: &purloom_core::Project, name: &str) -> Option<purloom_core::TrackId> {
+    project
+        .tracks()
+        .iter()
+        .find(|t| t.kind != purloom_core::TrackKind::Master && t.name.eq_ignore_ascii_case(name))
+        .map(|t| t.id)
+}
+
+fn build_ladder24_suite_init() -> Option<purloom_core::SuiteInit> {
+    use purloom_core::{
+        Binding, Device, DeviceId, End, Exposed, ModuleKind, Panel, PanelId, ParamKey, PortDir,
+        PortDomain, Preset, PresetId, Suite, SuiteInit, SuitePort, SuiteRef, Wire, WireId,
+    };
+
+    let mut lowpass_params = std::collections::BTreeMap::new();
+    lowpass_params.insert(ParamKey::new("cutoff").ok()?, 0.58);
+    lowpass_params.insert(ParamKey::new("q").ok()?, 0.34);
+
+    let mut lfo_params = std::collections::BTreeMap::new();
+    lfo_params.insert(ParamKey::new("rate").ok()?, 0.45);
+    lfo_params.insert(ParamKey::new("sync").ok()?, 1.0);
+    lfo_params.insert(ParamKey::new("beats").ok()?, 0.35);
+
+    let mut p_init = std::collections::BTreeMap::new();
+    p_init.insert(ParamKey::new("cutoff").ok()?, 0.58);
+    p_init.insert(ParamKey::new("q").ok()?, 0.34);
+    p_init.insert(ParamKey::new("lfo_rate").ok()?, 0.45);
+
+    let mut p_warm = std::collections::BTreeMap::new();
+    p_warm.insert(ParamKey::new("cutoff").ok()?, 0.44);
+    p_warm.insert(ParamKey::new("q").ok()?, 0.28);
+    p_warm.insert(ParamKey::new("lfo_rate").ok()?, 0.35);
+
+    let mut p_sweep = std::collections::BTreeMap::new();
+    p_sweep.insert(ParamKey::new("cutoff").ok()?, 0.66);
+    p_sweep.insert(ParamKey::new("q").ok()?, 0.62);
+    p_sweep.insert(ParamKey::new("lfo_rate").ok()?, 0.58);
+
+    let mut p_sub = std::collections::BTreeMap::new();
+    p_sub.insert(ParamKey::new("cutoff").ok()?, 0.32);
+    p_sub.insert(ParamKey::new("q").ok()?, 0.22);
+    p_sub.insert(ParamKey::new("lfo_rate").ok()?, 0.25);
+
+    let cutoff_key = ParamKey::new("cutoff").ok()?;
+    let q_key = ParamKey::new("q").ok()?;
+    let lfo_rate_key = ParamKey::new("lfo_rate").ok()?;
+
+    Some(SuiteInit(Suite {
+        name: "Ladder 24".to_owned(),
+        nodes: vec![
+            Device {
+                id: DeviceId(1),
+                kind: ModuleKind::new("purloom.lowpass").ok()?,
+                module_version: 1,
+                enabled: true,
+                params: lowpass_params,
+                assets: std::collections::BTreeMap::new(),
+                def: 1,
+                inner: None,
+            },
+            Device {
+                id: DeviceId(2),
+                kind: ModuleKind::new("purloom.lfo").ok()?,
+                module_version: 1,
+                enabled: true,
+                params: lfo_params,
+                assets: std::collections::BTreeMap::new(),
+                def: 2,
+                inner: None,
+            },
+        ],
+        node_positions: std::collections::BTreeMap::new(),
+        wires: vec![
+            Wire {
+                id: WireId(10),
+                from: End {
+                    node: None,
+                    key: ParamKey::new("audio_in").ok()?,
+                },
+                to: End {
+                    node: Some(DeviceId(1)),
+                    key: ParamKey::new("in").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(11),
+                from: End {
+                    node: Some(DeviceId(1)),
+                    key: ParamKey::new("out").ok()?,
+                },
+                to: End {
+                    node: None,
+                    key: ParamKey::new("audio_out").ok()?,
+                },
+                amount: 1.0,
+            },
+            Wire {
+                id: WireId(12),
+                from: End {
+                    node: Some(DeviceId(2)),
+                    key: ParamKey::new("out").ok()?,
+                },
+                to: End {
+                    node: Some(DeviceId(1)),
+                    key: cutoff_key.clone(),
+                },
+                amount: 0.35,
+            },
+        ],
+        ports: vec![
+            SuitePort {
+                key: ParamKey::new("audio_in").ok()?,
+                domain: PortDomain::Audio,
+                dir: PortDir::In,
+                channels: 2,
+            },
+            SuitePort {
+                key: ParamKey::new("audio_out").ok()?,
+                domain: PortDomain::Audio,
+                dir: PortDir::Out,
+                channels: 2,
+            },
+        ],
+        exposed: vec![
+            Exposed {
+                key: cutoff_key.clone(),
+                name: "Cutoff".to_owned(),
+                node: DeviceId(1),
+                target: cutoff_key.clone(),
+            },
+            Exposed {
+                key: q_key.clone(),
+                name: "Resonance".to_owned(),
+                node: DeviceId(1),
+                target: q_key.clone(),
+            },
+            Exposed {
+                key: lfo_rate_key.clone(),
+                name: "LFO Rate".to_owned(),
+                node: DeviceId(2),
+                target: ParamKey::new("rate").ok()?,
+            },
+        ],
+        panels: vec![Panel {
+            id: PanelId(20),
+            name: "Ladder 24".to_owned(),
+            schema: 1,
+            bindings: vec![
+                Binding {
+                    control: "cutoff".to_owned(),
+                    exposed: cutoff_key,
+                },
+                Binding {
+                    control: "q".to_owned(),
+                    exposed: q_key,
+                },
+                Binding {
+                    control: "lfo_rate".to_owned(),
+                    exposed: lfo_rate_key,
+                },
+            ],
+            blob: serde_json::json!({"layout": "row"}),
+        }],
+        presets: vec![
+            Preset {
+                id: PresetId(21),
+                name: "Init".to_owned(),
+                values: p_init,
+            },
+            Preset {
+                id: PresetId(22),
+                name: "Warm 24dB".to_owned(),
+                values: p_warm,
+            },
+            Preset {
+                id: PresetId(23),
+                name: "Resonant Sweep".to_owned(),
+                values: p_sweep,
+            },
+            Preset {
+                id: PresetId(24),
+                name: "Sub Cut".to_owned(),
+                values: p_sub,
+            },
+        ],
+        origin: Some(SuiteRef {
+            kind: ModuleKind::new("purloom.lowpass").ok()?,
+            version: 1,
+        }),
+    }))
+}
+
+fn apply_named_preset(
+    studio: &mut crate::studio::Studio,
+    track: purloom_core::TrackId,
+    dev_id: purloom_core::DeviceId,
+    preset_name: &str,
+) {
+    let presets = studio.list_device_presets(dev_id);
+    if let Some(preset_ref) = presets
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(preset_name))
+    {
+        let _ = studio.load_device_preset_ref(track, dev_id, preset_ref);
+    }
+}
+
+fn insert_suite_with_preset(
+    studio: &mut crate::studio::Studio,
+    track: purloom_core::TrackId,
+    kind: &str,
+    preset_name: Option<&str>,
+) -> Option<purloom_core::DeviceId> {
+    let applied = studio.insert_factory_device(kind, track, None);
+    let dev_id = applied
+        .changes
+        .created
+        .first()
+        .copied()
+        .map(purloom_core::DeviceId)?;
+    if let Some(name) = preset_name {
+        apply_named_preset(studio, track, dev_id, name);
+    }
+    Some(dev_id)
+}
+
+fn insert_ladder24_suite(
+    studio: &mut crate::studio::Studio,
+    track: purloom_core::TrackId,
+    preset_name: Option<&str>,
+) -> Option<purloom_core::DeviceId> {
+    let inner = build_ladder24_suite_init()?;
+    let suite_kind = purloom_core::ModuleKind::new(purloom_core::SUITE_KIND).ok()?;
+    let pos = studio.project().track(track)?.devices.len();
+    let applied = studio.commit(purloom_core::Command::AddSuiteDevice {
+        track,
+        position: pos,
+        kind: suite_kind,
+        module_version: 1,
+        params: std::collections::BTreeMap::new(),
+        inner,
+    });
+    let dev_id = applied
+        .changes
+        .created
+        .first()
+        .copied()
+        .map(purloom_core::DeviceId)?;
+    if let Some(name) = preset_name {
+        apply_named_preset(studio, track, dev_id, name);
+    }
+    Some(dev_id)
+}
+
+/// Pre-populates sparse `sample-project` tracks (`Drums`, `Bass`, `Lead`) in memory with
+/// idiomatic built-in device chains, LFO filter modulation, and initial Launcher scene slots
+/// when the opened project only has minimal leaf stubs (`<= 2` leaf devices, no suite devices).
+pub(crate) fn populate_sample_project_devices(studio: &mut crate::studio::Studio) -> bool {
+    if !studio.is_open() {
+        return false;
+    }
+    let tracks = studio.project().tracks();
+    if tracks.is_empty() {
+        return false;
+    }
+    let has_suite = tracks
+        .iter()
+        .any(|t| t.devices.iter().any(|d| d.inner.is_some()));
+    let total_devices: usize = tracks.iter().map(|t| t.devices.len()).sum();
+    if has_suite || total_devices > 2 {
+        return false;
+    }
+
+    let drums_id = find_track_id(studio.project(), "Drums");
+    let bass_id = find_track_id(studio.project(), "Bass");
+    let lead_id = find_track_id(studio.project(), "Lead");
+
+    // Clear minimal leaf stubs (`purloom.gain` on Bass, `purloom.peq` on Lead) so the
+    // real idiomatic suite chains render cleanly without duplicate single-node cards.
+    let existing_ids: Vec<purloom_core::DeviceId> = studio
+        .project()
+        .tracks()
+        .iter()
+        .flat_map(|t| t.devices.iter().map(|d| d.id))
+        .collect();
+    for dev_id in existing_ids {
+        let _ = studio.commit(purloom_core::Command::RemoveDevice { id: dev_id });
+    }
+
+    if let Some(tid) = drums_id {
+        let _ = insert_suite_with_preset(studio, tid, "purloom.compressor", Some("Percussion Punch"));
+        let _ = insert_suite_with_preset(studio, tid, "purloom.peak-eq", Some("Mud Cut 250 Hz"));
+    }
+
+    if let Some(tid) = bass_id {
+        let _ = insert_ladder24_suite(studio, tid, Some("Warm 24dB"));
+        let _ = insert_suite_with_preset(studio, tid, "purloom.compressor", Some("Mix Bus Glue"));
+    }
+
+    if let Some(tid) = lead_id {
+        let _ = insert_suite_with_preset(studio, tid, "purloom.basic-synth", Some("Pluck Lead"));
+        let _ = insert_ladder24_suite(studio, tid, Some("Init"));
+        let _ = insert_suite_with_preset(studio, tid, "purloom.peak-eq", Some("Air Boost 8k"));
+        let _ = insert_suite_with_preset(studio, tid, "purloom.compressor", Some("Vocal Control"));
+        let _ = insert_suite_with_preset(
+            studio,
+            tid,
+            "purloom.delay",
+            Some("Dotted Eighth Ping-Pong"),
+        );
+    }
+
+    if studio.project().launcher_slots().is_empty() {
+        let track_ids: Vec<purloom_core::TrackId> = [drums_id, bass_id, lead_id]
+            .into_iter()
+            .flatten()
+            .collect();
+        for tid in track_ids {
+            let mut clip_ids: Vec<purloom_core::ClipId> = studio
+                .project()
+                .clips()
+                .values()
+                .filter(|c| c.track == tid)
+                .map(|c| c.id)
+                .collect();
+            if clip_ids.is_empty() {
+                clip_ids = studio
+                    .project()
+                    .note_clips()
+                    .values()
+                    .filter(|c| c.track == tid)
+                    .map(|c| c.id)
+                    .collect();
+            }
+            for (scene, cid) in clip_ids.into_iter().take(2).enumerate() {
+                let _ = studio.commit(purloom_core::Command::CopyToLauncher {
+                    clip: cid,
+                    slot: purloom_core::LauncherSlot {
+                        track: tid,
+                        scene: scene as u32,
+                    },
+                });
+            }
+        }
+    }
+
+    true
+}
+
+fn prime_real_project_metering(studio: &mut crate::studio::Studio, folder: &Path) {
+    if !studio.is_open() {
+        return;
+    }
+    if studio.master_meter().integrated_lufs > -59.0 {
+        return;
+    }
+    if studio.project().clips().is_empty() && studio.project().note_clips().is_empty() {
+        return;
+    }
+    let rate = studio.project().preferred_sample_rate().max(8_000);
+    let mut store = purloom_audio_io::AssetStore::new(
+        folder.to_path_buf(),
+        purloom_audio_io::DEFAULT_BUDGET_BYTES,
+    );
+    let registry = purloom_devices::ModuleRegistry::builtin();
+    if purloom_engine::prepare_assets(studio.project(), &mut store, rate).is_err() {
+        return;
+    }
+    let Ok(compiled) =
+        purloom_engine::compile_with_project_fades(studio.project(), &store, &registry, rate)
+    else {
+        return;
+    };
+    let bar_ticks = studio.bar_ticks().max(960);
+    let target_tick = purloom_core::Tick(bar_ticks * 2);
+    let start_frame = studio
+        .project()
+        .tempo_map()
+        .at_rate(rate)
+        .ok()
+        .map_or(0, |view| view.frame_at(target_tick).max(0));
+    let start = if start_frame < compiled.content_end {
+        start_frame
+    } else {
+        0
+    };
+    let frames = (rate as u64 / 2).clamp(2_048, 24_000);
+    let mut stereo = Vec::with_capacity(frames as usize * 2);
+    let config = purloom_engine::EngineConfig::new(rate);
+    if purloom_engine::render_blocks::<std::convert::Infallible>(
+        config,
+        compiled.plan,
+        start,
+        frames,
+        512,
+        |block| {
+            stereo.extend_from_slice(block);
+            Ok(())
+        },
+    )
+    .is_ok()
+        && !stereo.is_empty()
+    {
+        studio.analyze_master_stereo_block(&stereo, rate);
+    }
+}
+
 fn write_v2_snapshot(
     target: &Path,
     project: Option<&Path>,
@@ -388,6 +796,22 @@ fn write_v2_snapshot(
         let mut studio =
             crate::studio::Studio::open_folder(folder, crate::studio::Services::headless())
                 .map_err(DemoError::Workbench)?;
+        let populated = populate_sample_project_devices(&mut studio);
+        if populated || studio.editor().selection().tracks.is_empty() {
+            let preferred = find_track_id(studio.project(), "Lead").or_else(|| {
+                studio
+                    .project()
+                    .tracks()
+                    .iter()
+                    .filter(|t| t.kind != purloom_core::TrackKind::Master && !t.devices.is_empty())
+                    .max_by_key(|t| t.devices.len())
+                    .map(|t| t.id)
+            });
+            if let Some(tid) = preferred {
+                studio.select_v2_track(tid);
+            }
+        }
+        prime_real_project_metering(&mut studio, folder);
         studio.start_waveforms();
         studio.wait_waveforms();
         let _ = studio.poll(0.0);
@@ -636,5 +1060,155 @@ pub fn snapshot_command(
             let _ = writeln!(stderr, "ui snapshot failed: {error}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestScratch(PathBuf);
+
+    impl TestScratch {
+        fn new(name: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "purloom-snapshot-test-{}-{}-{seq}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create snapshot test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn populate_sample_project_devices_builds_idiomatic_chains_and_telemetry() {
+        let scratch = TestScratch::new("sample-devices");
+        let proj_dir = scratch.0.join("sample");
+        crate::sample::write_sample_project(&proj_dir).expect("write sample project");
+
+        let mut studio =
+            crate::studio::Studio::open_folder(&proj_dir, crate::studio::Services::headless())
+                .expect("open sample project");
+
+        assert!(populate_sample_project_devices(&mut studio));
+        assert!(!populate_sample_project_devices(&mut studio));
+        assert!(purloom_core::validate_project(studio.project()).is_ok());
+
+        let drums = find_track_id(studio.project(), "Drums").expect("Drums track");
+        let bass = find_track_id(studio.project(), "Bass").expect("Bass track");
+        let lead = find_track_id(studio.project(), "Lead").expect("Lead track");
+
+        let drums_track = studio.project().track(drums).unwrap();
+        let bass_track = studio.project().track(bass).unwrap();
+        let lead_track = studio.project().track(lead).unwrap();
+
+        assert_eq!(drums_track.devices.len(), 2);
+        assert_eq!(bass_track.devices.len(), 2);
+        assert_eq!(lead_track.devices.len(), 5);
+        assert!(lead_track.devices.iter().all(|d| d.inner.is_some()));
+
+        let lead_names: Vec<&str> = lead_track
+            .devices
+            .iter()
+            .filter_map(|d| d.inner.as_deref().map(|s| s.name.as_str()))
+            .collect();
+        assert_eq!(
+            lead_names,
+            vec!["Basic Synth", "Ladder 24", "Peak EQ", "Compressor", "Delay"]
+        );
+
+        let lead_ladder_id = lead_track.devices[1].id;
+        let routes = studio.device_mod_routes(lead_ladder_id);
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.target_key == "cutoff" && (r.amount - 0.35).abs() < 1.0e-4),
+            "expected LFO cutoff modulation wire on Lead Ladder 24, got {routes:?}"
+        );
+
+        assert!(
+            !studio.project().launcher_slots().is_empty(),
+            "expected initial Launcher slots for sample-project"
+        );
+
+        prime_real_project_metering(&mut studio, &proj_dir);
+        assert!(
+            studio.master_meter().integrated_lufs > -59.0,
+            "expected real compiled audio metering telemetry, got {} LUFS",
+            studio.master_meter().integrated_lufs
+        );
+
+        studio.select_v2_track(lead);
+        let mut sync = crate::v2_sync::V2SyncState::default();
+        let mut vm = purloom_features::StudioViewModel::empty(None);
+        crate::v2_sync::sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
+
+        assert_eq!(vm.devices.len(), 5);
+        let ladder_vm = &vm.devices[1];
+        assert_eq!(ladder_vm.name, "Ladder 24");
+        let cutoff_vm = ladder_vm
+            .params
+            .iter()
+            .find(|p| p.key == "cutoff")
+            .expect("Ladder 24 cutoff parameter");
+        assert!(
+            cutoff_vm.mod_range.is_some(),
+            "expected cutoff mod_range ring in synced DeviceVm"
+        );
+    }
+
+    #[test]
+    fn populate_sample_project_devices_preserves_starter_project() {
+        let scratch = TestScratch::new("starter-noop");
+        let proj_dir = scratch.0.join("starter");
+        std::fs::create_dir_all(&proj_dir).expect("create starter dir");
+        let mut studio =
+            crate::studio::Studio::create_starter(proj_dir, crate::studio::Services::headless())
+                .expect("create starter project");
+        assert!(!populate_sample_project_devices(&mut studio));
+    }
+
+    #[test]
+    fn write_v2_snapshot_sample_project_renders_png_without_mutating_disk() {
+        let scratch = TestScratch::new("v2-png");
+        let proj_dir = scratch.0.join("sample");
+        let out_png = scratch.0.join("06_devices_real_project.png");
+        crate::sample::write_sample_project(&proj_dir).expect("write sample project");
+        let disk_before = std::fs::read(proj_dir.join("project.purloom")).expect("read project");
+
+        let mut stdout = Vec::new();
+        write_v2_snapshot(
+            &out_png,
+            Some(&proj_dir),
+            &V2SnapshotOpts {
+                theme: purloom_ui_core::ThemeId::Night,
+                view: purloom_features::ViewMode::Arrange,
+                peek: false,
+                width: 800,
+                height: 500,
+                scale: 1.0,
+                use_cpu: true,
+            },
+            &mut stdout,
+        )
+        .expect("render v2 snapshot");
+
+        let png_bytes = std::fs::read(&out_png).expect("read rendered png");
+        assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        let disk_after = std::fs::read(proj_dir.join("project.purloom")).expect("re-read project");
+        assert_eq!(disk_before, disk_after);
     }
 }

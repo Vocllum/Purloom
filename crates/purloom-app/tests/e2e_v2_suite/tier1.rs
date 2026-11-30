@@ -1,9 +1,8 @@
 //! Tier 1 — Feature Smoke Tests (5 cases x 18 features = 90 tests).
 //!
 //! All tests run silently (`PURLOOM_AUDIO=null` / `Services::null`) and clean up temporary files.
-//! Tests covering requirements planned in M1-M5 are genuine requirement assertions marked
-//! `#[ignore = "Pending M<k>: ..."]` so Baseline (`cargo test -p purloom-app --test e2e_v2_suite`)
-//! passes 100% on `6ff0b0c` while `-- --include-ignored` exercises all M1-M5 gates.
+//! Tests cover implemented requirements through `94dc75e` (and Mega-Wave 2);
+//! only genuinely unimplemented/pending items remain marked `#[ignore = "Pending ..."]`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -176,7 +175,6 @@ fn t1_f01_peek_snapshot_gpu_renders_valid_png() {
 }
 
 #[test]
-#[ignore = "Pending M1: Peek blur buffer caching keeps steady-state encode_us < 1000 and blur_passes bounded"]
 fn t1_f01_peek_blur_budget_steady_state() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
@@ -277,7 +275,6 @@ fn t1_f02_repeated_tick_preserves_scene_hash() {
 }
 
 #[test]
-#[ignore = "Pending M1: O(1) MaskId assigns distinct monotonic IDs across Mask instances without CPU byte-hashing"]
 fn t1_f02_distinct_masks_same_dims_render_without_collision() {
     // Two distinct Mask instances with different pixel patterns and identical dimensions:
     // O(1) MaskId keying must identify each Mask by unique id rather than byte-hashing on cache misses.
@@ -360,16 +357,20 @@ fn t1_f03_tide_snapshot_renders_backdrop_shader() {
 }
 
 #[test]
-#[ignore = "Pending M1/M5: Decoupled backdrop_time_sec keeps Tide steady-state static_cache_hit == true"]
 fn t1_f03_tide_steady_state_preserves_static_cache() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
     let f0 = app.tick();
     let f1 = app.tick();
+    assert_eq!(
+        backdrop_variant_and_time(&f0.frame.frame).map(|v| v.0),
+        Some(3),
+        "Tide must emit BackdropShader variant 3"
+    );
     assert_ne!(
-        backdrop_variant_and_time(&f0.frame.frame).map(|v| v.1),
-        backdrop_variant_and_time(&f1.frame.frame).map(|v| v.1),
-        "Tide backdrop time must advance on ticks"
+        f0.frame.frame.backdrop_time_sec,
+        f1.frame.frame.backdrop_time_sec,
+        "Tide decoupled backdrop_time_sec must advance on ticks"
     );
 
     let ctx = Arc::new(GpuContext::new(WgpuPowerPreference::HighPerformance).expect("gpu ctx"));
@@ -387,7 +388,6 @@ fn t1_f03_tide_steady_state_preserves_static_cache() {
 }
 
 #[test]
-#[ignore = "Pending M4: HighFreqOverlay playhead stays active even when Peek is open"]
 fn t1_f03_overlay_playhead_active_even_with_peek_open() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().open_showcase_peek();
@@ -451,7 +451,6 @@ fn t1_f04_tide_comp_gpu_snapshot_valid() {
 }
 
 #[test]
-#[ignore = "Pending M1/M5: ui-snapshot --gpu --v2 --theme aluminum exits 0 and writes valid PNG"]
 fn t1_f04_aluminum_theme_snapshot_cli() {
     let tmp = TempDir::new("t1_f04_alu_cli");
     let proj = tmp.child("proj");
@@ -489,7 +488,6 @@ fn t1_f04_aluminum_theme_snapshot_cli() {
 }
 
 #[test]
-#[ignore = "Pending M1/M2: Aluminum theme emits Command::BrushedMetal commands"]
 fn t1_f04_aluminum_emits_brushed_metal_commands() {
     let mut app = SilentE2eApp::new();
     let alu: ThemeId = serde_json::from_str("\"Aluminum\"")
@@ -613,7 +611,6 @@ fn t1_f05_truncation_adds_ellipsis_cleanly() {
 }
 
 #[test]
-#[ignore = "Pending M4: Single compute_shell_regions pass keeps frame composition fast (<1ms average at 1440x900)"]
 fn t1_f05_single_layout_tree_pass_per_frame() {
     let mut app = SilentE2eApp::new();
     let _ = app.tick(); // warmup
@@ -702,7 +699,6 @@ fn t1_f06_all_four_current_themes_render_non_empty() {
 }
 
 #[test]
-#[ignore = "Pending M2: ThemeId::ALL includes 5th Anodized Aluminum theme"]
 fn t1_f06_five_themes_include_aluminum() {
     assert_eq!(ThemeId::ALL.len(), 5, "expected 5 themes including Aluminum");
     let serialized: Vec<String> = ThemeId::ALL
@@ -716,7 +712,6 @@ fn t1_f06_five_themes_include_aluminum() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Theme switch cross-fades Palette::lerp (~240ms) and sets wants_redraw"]
 fn t1_f06_theme_switch_animates_palette_lerp() {
     let mut app = SilentE2eApp::new();
     let day_bg = ThemeId::Day.palette().desk;
@@ -760,7 +755,6 @@ fn t1_f07_workspace_defaults_zh_cn_and_arrange() {
 }
 
 #[test]
-#[ignore = "Pending M2: Workspace exposes ambient_mode, reduced_motion, reduce_transparency"]
 fn t1_f07_ambient_mode_and_a11y_fields_exist() {
     let val = serde_json::to_value(Workspace::default()).expect("serialize workspace");
     let obj = val.as_object().expect("workspace json object");
@@ -773,7 +767,6 @@ fn t1_f07_ambient_mode_and_a11y_fields_exist() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: reduce_transparency disables Backdrop::Blur layers on Night Peek"]
 fn t1_f07_reduce_transparency_disables_blur_layers() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
@@ -793,7 +786,6 @@ fn t1_f07_reduce_transparency_disables_blur_layers() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: reduced_motion freezes Tide BackdropShader time_sec"]
 fn t1_f07_reduced_motion_freezes_tide_backdrop() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
@@ -809,6 +801,17 @@ fn t1_f07_reduced_motion_freezes_tide_backdrop() {
         backdrop_variant_and_time(&s0.frame.frame),
         backdrop_variant_and_time(&s1.frame.frame),
         "reduced_motion=true must freeze Tide ocean clock"
+    );
+    assert_eq!(
+        s0.frame.frame.backdrop_time_sec.is_some(),
+        s1.frame.frame.backdrop_time_sec.is_some()
+    );
+    assert!(
+        (s0.frame.frame.backdrop_time_sec.unwrap_or(0.0)
+            - s1.frame.frame.backdrop_time_sec.unwrap_or(0.0))
+        .abs()
+            < 1e-6,
+        "reduced_motion=true must freeze decoupled backdrop_time_sec"
     );
     assert!(!s1.frame.wants_redraw);
 }
@@ -831,7 +834,6 @@ fn t1_f08_press_then_drag_away_cancels_without_click() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Fitts slop(6) on M/S/R buttons is shadowed by enclosing ID_TRACK_BASE exact hit"]
 fn t1_f08_fitts_slop_hits_small_msr_buttons() {
     let mut app = SilentE2eApp::new();
     let tid = app.vm().tracks[0].id;
@@ -854,7 +856,6 @@ fn t1_f08_click_outside_dismisses_transient_peek() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Popover over Night Peek uses opaque_over_glass without nested Backdrop::Blur"]
 fn t1_f08_popover_over_night_peek_is_opaque() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
@@ -883,7 +884,6 @@ fn t1_f08_popover_over_night_peek_is_opaque() {
 }
 
 #[test]
-#[ignore = "Pending M4: E1 press spring activates wants_redraw on PointerDown"]
 fn t1_f08_press_spring_activates_on_pointer_down() {
     let mut app = SilentE2eApp::new();
     let play_center = app.require_hit(topbar::ID_PLAY).center();
@@ -926,7 +926,6 @@ fn t1_f09_track_mute_solo_arm_persist_on_save_reopen() {
 }
 
 #[test]
-#[ignore = "Pending M3/M5: Studio persists metronome flag across save/reopen"]
 fn t1_f09_metronome_persists_in_studio_across_reopen() {
     let tmp = TempDir::new("t1_f09_metro");
     let proj_dir = tmp.child("proj");
@@ -944,7 +943,6 @@ fn t1_f09_metronome_persists_in_studio_across_reopen() {
 }
 
 #[test]
-#[ignore = "Pending M3/M5: Studio persists automation_arm across save/reopen"]
 fn t1_f09_automation_arm_persists_in_studio() {
     let tmp = TempDir::new("t1_f09_autoarm");
     let proj_dir = tmp.child("proj");
@@ -962,7 +960,6 @@ fn t1_f09_automation_arm_persists_in_studio() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Track/clip color swatch emits Studio undoable action and persists"]
 fn t1_f09_track_color_swatch_persists_and_undoes() {
     let tmp = TempDir::new("t1_f09_color");
     let proj_dir = tmp.child("proj");
@@ -973,7 +970,9 @@ fn t1_f09_track_color_swatch_persists_and_undoes() {
 
     let swatch_r = app.require_hit(inspector::ID_CLIP_SWATCH);
     let (_, swatches, apply_track, _) = compute_color_picker_rects(swatch_r, app.win_rect());
-    app.click_point(apply_track.center());
+    if !app.vm().color_apply_to_track {
+        app.click_point(apply_track.center());
+    }
     app.click_point(swatches[5].center()); // Rose
     assert!(app.studio().is_dirty(), "color picker must commit to Studio");
     assert_ne!(app.vm().tracks[0].hue, init_hue);
@@ -983,7 +982,6 @@ fn t1_f09_track_color_swatch_persists_and_undoes() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: ID_GROOVE and group fold persist in Studio across save/reopen"]
 fn t1_f09_groove_pct_and_group_fold_persist_in_studio() {
     let tmp = TempDir::new("t1_f09_groove_fold");
     let proj_dir = tmp.child("proj");
@@ -1092,7 +1090,6 @@ fn t1_f10_piano_roll_draw_edit_velocity_remove_note() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Comp take swipe and xfade badge wire to Studio"]
 fn t1_f10_comp_take_swipe_and_xfade_badge_wire_to_studio() {
     let tmp = TempDir::new("t1_f10_comp");
     let wav = tmp.child("takes.wav");
@@ -1158,11 +1155,18 @@ fn t1_f10_comp_take_swipe_and_xfade_badge_wire_to_studio() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Arranger ID_CONSOLIDATE, ID_QUANTIZE, ID_BOUNCE mutate Studio"]
 fn t1_f10_arranger_consolidate_quantize_bounce_work() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
     let keys_clip = app.vm().clips.iter().find(|c| c.track_id == keys_id).unwrap().id;
+    // Add an off-grid note so Quantize produces a real Studio edit
+    app.dispatch(&[V2Action::AddNote {
+        clip_id: keys_clip,
+        start_tick: 137,
+        length_ticks: 240,
+        key: 60,
+        velocity: 96,
+    }]);
     app.click_widget(arranger::ID_CLIP_BASE.child(keys_clip));
 
     let edits0 = app.studio().edits();
@@ -1185,7 +1189,6 @@ fn t1_f10_arranger_consolidate_quantize_bounce_work() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Non-velocity MPE lanes edit distinct expression instead of velocity"]
 fn t1_f10_mpe_expression_lanes_mutate_distinct_params() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -1285,7 +1288,6 @@ fn t1_f11_all_14_factory_devices_insert_and_sync() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Real factory devices map to specific DeviceKindVm and expose >8 params without cap"]
 fn t1_f11_device_kind_rich_and_no_8_param_cap() {
     let mut app = SilentE2eApp::new();
     app.dispatch(&[V2Action::AddTrack {
@@ -1316,7 +1318,6 @@ fn t1_f11_device_kind_rich_and_no_8_param_cap() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: BS.1770 LUFS distinct from true_peak_db - 3.0 and stereo clip flags render"]
 fn t1_f11_bs1770_lufs_and_stereo_clip_flags() {
     let tmp = TempDir::new("t1_f11_lufs");
     let wav = tmp.child("tone_1khz.wav");
@@ -1472,7 +1473,6 @@ fn t1_f12_splitter_drag_resizes_left_right_bottom_panels() {
 }
 
 #[test]
-#[ignore = "Pending M4: Hovering device knob populates workspace.hover_hint"]
 fn t1_f12_hover_hint_updates_on_pointer_move() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -1486,7 +1486,6 @@ fn t1_f12_hover_hint_updates_on_pointer_move() {
 }
 
 #[test]
-#[ignore = "Pending M4: Mix view playback populates frame.overlay.meter_bars"]
 fn t1_f12_mixer_meters_use_high_freq_overlay() {
     let mut app = SilentE2eApp::new();
     app.click_widget(footer::ID_VIEW_MIX);
@@ -1504,7 +1503,6 @@ fn t1_f12_mixer_meters_use_high_freq_overlay() {
 }
 
 #[test]
-#[ignore = "Pending M4: Opening clip Peek sets non-zero anchor and runs open spring"]
 fn t1_f12_peek_anchor_and_spring_motion() {
     let mut app = SilentE2eApp::new();
     let clip_id = app.vm().clips[0].id;
@@ -1544,7 +1542,6 @@ fn t1_f13_parallel_rack_bounds_1280_1440_1920() {
 }
 
 #[test]
-#[ignore = "Pending M4: Topbar preset_btn fits Meadow/Aluminum labels without truncation at 1280x720"]
 fn t1_f13_preset_btn_untruncated_at_1280x720() {
     let mut te = cjk_text_engine();
     let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1280.0, topbar::TOPBAR_H));
@@ -1559,7 +1556,6 @@ fn t1_f13_preset_btn_untruncated_at_1280x720() {
 }
 
 #[test]
-#[ignore = "Pending M4: Arranger action buttons fit labels without truncation at 1280x720"]
 fn t1_f13_arranger_action_buttons_untruncated_at_1280x720() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -1585,7 +1581,6 @@ fn t1_f13_arranger_action_buttons_untruncated_at_1280x720() {
 }
 
 #[test]
-#[ignore = "Pending M4: Arranger playhead pill 1.1 does not overlap bar 1 label at tick 0"]
 fn t1_f13_playhead_pill_does_not_overlap_bar1_at_tick_0() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -1661,7 +1656,6 @@ fn t1_f13_playhead_pill_does_not_overlap_bar1_at_tick_0() {
 }
 
 #[test]
-#[ignore = "Pending M4: Loudness target -14 label fits with >=6px right padding and bpm_sub has no trailing space"]
 fn t1_f13_lufs_target_label_padding_and_bpm_sub_no_trailing_space() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -1707,7 +1701,6 @@ fn t1_f14_footer_view_switcher_and_shortcuts_1_2_3_4() {
 }
 
 #[test]
-#[ignore = "Pending M4: follow_playhead scrolls arranger viewport origin_tick when playhead advances"]
 fn t1_f14_follow_playhead_scrolls_arranger_viewport() {
     let mut app = SilentE2eApp::new();
     app.click_widget(arranger::ID_FOLLOW);
@@ -1722,7 +1715,6 @@ fn t1_f14_follow_playhead_scrolls_arranger_viewport() {
 }
 
 #[test]
-#[ignore = "Pending M4: Clicking mixer fader without vertical drag causes 0 dB jump (fixes grab_y=5 bug)"]
 fn t1_f14_mixer_fader_grab_offset_preserved() {
     let mut app = SilentE2eApp::new();
     app.click_widget(footer::ID_VIEW_MIX);
@@ -1741,7 +1733,6 @@ fn t1_f14_mixer_fader_grab_offset_preserved() {
 }
 
 #[test]
-#[ignore = "Pending M4: Switching to Edit view from Audio track auto-selects a MIDI clip"]
 fn t1_f14_edit_view_auto_selects_midi_clip_from_audio_track() {
     let mut app = SilentE2eApp::new();
     let kick_id = app.vm().tracks.iter().find(|t| t.name == "Kick Audio").unwrap().id;
@@ -1756,7 +1747,6 @@ fn t1_f14_edit_view_auto_selects_midi_clip_from_audio_track() {
 }
 
 #[test]
-#[ignore = "Pending M4: Arranger vertical scroll wheel and Minimap scrub mutate viewport/playhead"]
 fn t1_f14_arranger_edit_vscroll_minimap_and_comp_toolbar() {
     let mut app = SilentE2eApp::new();
     let r = app.shell_regions();
@@ -1823,7 +1813,6 @@ fn t1_f15_sidebar_search_filter_clear_and_insert() {
 }
 
 #[test]
-#[ignore = "Pending M4: Switching ID_TAB_TRACK changes Inspector body rendered commands"]
 fn t1_f15_inspector_tab_switch_changes_rendered_panel() {
     let mut app = SilentE2eApp::new();
     let insp_rect = app.shell_regions().left.unwrap();
@@ -1849,7 +1838,6 @@ fn t1_f15_inspector_tab_switch_changes_rendered_panel() {
 }
 
 #[test]
-#[ignore = "Pending M4: ID_TAB_CLIP renders Clip editor instead of Device cards"]
 fn t1_f15_bottom_tab_clip_renders_clip_editor_not_devices() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -1872,25 +1860,32 @@ fn t1_f15_bottom_tab_clip_renders_clip_editor_not_devices() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Browser groups sections cleanly and ID_ENGINE_GEAR does not cycle theme"]
 fn t1_f15_browser_grouped_sections_and_engine_gear_settings() {
     let mut app = SilentE2eApp::new();
-    // 1. Browser Devices section headers must be grouped contiguously
+    // 1. Browser Devices section headers must be grouped contiguously (no interleaved sections)
     let sections: Vec<&str> = app
         .vm()
         .browser_items
         .iter()
         .map(|i| i.section.as_str())
         .collect();
-    let mut seen_transitions = 0usize;
-    for w in sections.windows(2) {
-        if w[0] != w[1] {
-            seen_transitions += 1;
+    let mut finished_sections: HashSet<&str> = HashSet::new();
+    let mut current: Option<&str> = None;
+    for sec in &sections {
+        if current != Some(*sec) {
+            if let Some(prev) = current {
+                finished_sections.insert(prev);
+            }
+            assert!(
+                !finished_sections.contains(*sec),
+                "Browser Devices section '{sec}' interleaved (reappeared after another section): {sections:?}"
+            );
+            current = Some(*sec);
         }
     }
     assert!(
-        seen_transitions <= 1,
-        "Browser Devices sections interleaved ({seen_transitions} transitions): {sections:?}"
+        !sections.is_empty(),
+        "Browser Devices must expose grouped sections"
     );
 
     // 2. ID_ENGINE_GEAR must NOT cycle workspace.theme
@@ -1981,7 +1976,6 @@ fn t1_f16_reselecting_track_preserves_enriched_params() {
 }
 
 #[test]
-#[ignore = "Pending M5: UI action emitted during tick renders updated VM in the same/immediate frame"]
 fn t1_f16_single_tick_syncs_action_immediately() {
     let mut app = SilentE2eApp::new();
     let init_mute = app.vm().tracks[0].mute;
@@ -2217,7 +2211,6 @@ fn t1_f18_4k_hidpi_4views_x_4themes_png_matrix() {
 }
 
 #[test]
-#[ignore = "Pending M1-M5: dist/purloom.exe renders 4 views x 5 themes including aluminum at 4K 150%"]
 fn t1_f18_4k_hidpi_4views_x_5themes_with_aluminum_matrix() {
     let tmp = TempDir::new("t1_f18_5themes");
     let proj = tmp.child("proj");

@@ -1,20 +1,21 @@
 //! Individual device card painting helpers (Poly Synth, Ladder 24, Parallel Rack, Tilt EQ,
-//! Peak EQ) and interactive EQ band node hit/drag/wheel/double-click controller (`[B6]`).
+//! Peak EQ, Compressor) and interactive EQ band node hit/drag/wheel/double-click controller (`[B6]`).
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use purloom_gfx::{
-    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+    Color, Command, HighFreqOverlay, LineCapStyle, LineJoinStyle, PathData, Point, Rect,
+    StrokeStyle,
 };
 use purloom_ui_core::{
-    radius, type_scale, Elevation, FontRole, InputState, TextAlign, TextEngine, TypeStyle,
+    radius, type_scale, Elevation, FontRole, InputState, Palette, TextAlign, TextEngine, TypeStyle,
 };
 use purloom_widgets::curve::{freq_hz_to_norm, norm_to_freq_hz};
 use purloom_widgets::{
     draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_well, EqCurveSpec,
     FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx, PillVariant,
-    WidgetState,
+    WidgetState, KNOB_START_ANGLE, KNOB_SWEEP_ANGLE,
 };
 
 use crate::device_dock::{
@@ -84,6 +85,33 @@ const KNOB_LABEL_STYLES: [TypeStyle; 5] = [
     style_with_size(type_scale::SMALL_10_5, 9.5),
     style_with_size(type_scale::SMALL_10_5, 8.5),
     style_with_size(type_scale::SMALL_10_5, 7.5),
+];
+
+const PARALLEL_SUB_STYLES: [TypeStyle; 6] = [
+    type_scale::CAPTION_10,
+    style_with_size(type_scale::CAPTION_10, 9.5),
+    style_with_size(type_scale::CAPTION_10, 9.0),
+    style_with_size(type_scale::CAPTION_10, 8.5),
+    style_with_size(type_scale::CAPTION_10, 8.0),
+    style_with_size(type_scale::CAPTION_10, 7.5),
+];
+
+const PDC_BADGE_STYLES: [TypeStyle; 3] = [
+    TypeStyle {
+        role: FontRole::Mono,
+        tabular: true,
+        ..style_with_size(type_scale::CAPTION_10, 9.0)
+    },
+    TypeStyle {
+        role: FontRole::Mono,
+        tabular: true,
+        ..style_with_size(type_scale::CAPTION_10, 8.5)
+    },
+    TypeStyle {
+        role: FontRole::Mono,
+        tabular: true,
+        ..style_with_size(type_scale::CAPTION_10, 8.0)
+    },
 ];
 
 fn fit_text_style(
@@ -1145,6 +1173,312 @@ fn paint_interactive_eq_curve(
     node_pt
 }
 
+pub(crate) fn split_pdc_subtitle(subtitle: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = subtitle.find(" · PDC ") {
+        (&subtitle[..idx], Some(&subtitle[idx + 3..]))
+    } else if subtitle.starts_with("PDC ") {
+        ("", Some(subtitle))
+    } else {
+        (subtitle, None)
+    }
+}
+
+fn pdc_badge_candidates(pdc_tag: Option<&str>) -> (bool, String, String) {
+    let Some(raw) = pdc_tag else {
+        return (false, "0.0 ms".to_owned(), "0 smp".to_owned());
+    };
+    let trimmed = raw.strip_prefix("PDC ").unwrap_or(raw).trim();
+    if let Some(paren_idx) = trimmed.find(" (") {
+        let smp_part = trimmed[..paren_idx].trim();
+        let ms_part = trimmed[paren_idx + 2..].trim_end_matches(')').trim();
+        return (true, format!("{smp_part} · {ms_part}"), ms_part.to_owned());
+    }
+    (true, trimmed.to_owned(), trimmed.to_owned())
+}
+
+pub(crate) fn parallel_echo_subtext(dev: &DeviceVm) -> String {
+    let find_ro = |needle_a: &str, needle_b: &str, default_ro: &str| -> String {
+        dev.params
+            .iter()
+            .find(|p| {
+                let k = p.key.to_ascii_lowercase();
+                let l = p.label.to_ascii_lowercase();
+                k.contains(needle_a)
+                    || k.contains(needle_b)
+                    || l.contains(needle_a)
+                    || l.contains(needle_b)
+            })
+            .map(|p| p.readout.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_ro.to_owned())
+    };
+    let time = find_ro("time", "rate", "1/8 D");
+    let fdbk = find_ro("fdbk", "feedback", "34%");
+    let wet = find_ro("wet", "mix", "24%");
+    format!("Time {time} · Fdbk {fdbk} · Wet {wet}")
+}
+
+/// Shared well, transfer-curve plot, and vertical GR meter rectangles for `DeviceKindVm::Compressor`.
+pub fn compressor_well_rects(card_r: Rect) -> Option<(Rect, Rect, Rect)> {
+    if card_r.height < 110.0 {
+        return None;
+    }
+    let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+    let well_w = (card_r.width - pad * 2.0).max(0.0);
+    if well_w < 16.0 {
+        return None;
+    }
+    let well_r = Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0);
+    let gr_w = (well_w * 0.14).clamp(6.0, 11.0);
+    let gap = 5.0;
+    let plot_w = (well_w - 8.0 - gr_w - gap).max(8.0);
+    let plot_r = Rect::new(well_r.x + 4.0, well_r.y + 3.0, plot_w, well_r.height - 6.0);
+    let gr_r = Rect::new(plot_r.right() + gap, well_r.y + 3.0, gr_w, well_r.height - 6.0);
+    Some((well_r, plot_r, gr_r))
+}
+
+fn compressor_transfer_out_db(in_db: f32, threshold_db: f32, ratio: f32, knee_db: f32) -> f32 {
+    let slope = 1.0 - (1.0 / ratio.max(1.0));
+    let half_knee = (knee_db.max(0.0)) * 0.5;
+    let delta = in_db - threshold_db;
+    if half_knee <= 0.01 {
+        if delta <= 0.0 {
+            in_db
+        } else {
+            threshold_db + delta / ratio.max(1.0)
+        }
+    } else if delta <= -half_knee {
+        in_db
+    } else if delta >= half_knee {
+        threshold_db + delta / ratio.max(1.0)
+    } else {
+        let t = delta + half_knee;
+        in_db - slope * (t * t) / (2.0 * knee_db)
+    }
+}
+
+fn parse_comp_gr_db(subtitle: &str) -> Option<f32> {
+    let clean = split_pdc_subtitle(subtitle).0;
+    let rest = clean.strip_prefix("GR ")?;
+    let num = rest.strip_suffix(" dB")?.trim();
+    num.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn knob_ring_geometry(
+    rect: Rect,
+    style: KnobStyle,
+) -> Option<(Point, f32, f32)> {
+    if rect.is_empty() {
+        return None;
+    }
+    let mut show_label = rect.height >= 28.0 && rect.width >= 20.0;
+    let mut show_readout = rect.height >= 42.0 && rect.width >= 24.0;
+    let v_pad = if rect.height >= 48.0 { 2.0 } else { 0.0 };
+    let gap = if rect.height >= 54.0 { 3.0 } else { 1.5 };
+    let label_h = 13.0;
+    let readout_h = if style == KnobStyle::Mini && rect.height < 42.0 {
+        12.0
+    } else {
+        13.0
+    };
+    let avail_h = (rect.height - v_pad * 2.0).max(0.0);
+    let mut need_h = if show_label { label_h + gap } else { 0.0 }
+        + if show_readout { readout_h + gap } else { 0.0 };
+    if avail_h - need_h < 12.0 && show_label && show_readout {
+        show_label = false;
+        need_h = readout_h + gap;
+    }
+    if avail_h - need_h < 12.0 {
+        show_label = false;
+        show_readout = false;
+    }
+    let knob_top = rect.y + v_pad + if show_label { label_h + gap } else { 0.0 };
+    let knob_bot = rect.bottom() - v_pad - if show_readout { readout_h + gap } else { 0.0 };
+    let knob_area_h = (knob_bot - knob_top).max(12.0);
+    let max_d = match style {
+        KnobStyle::Standard => 34.0,
+        KnobStyle::Mini => 20.0,
+    };
+    let outer_d = rect.width.min(knob_area_h).min(max_d);
+    let center = Point::new(rect.center().x, knob_top + knob_area_h * 0.5);
+    let arc_w = match style {
+        KnobStyle::Standard => 2.25,
+        KnobStyle::Mini => 1.75,
+    };
+    let arc_r = match style {
+        KnobStyle::Standard if outer_d >= 24.0 => (outer_d * 0.5 - arc_w * 0.5 - 2.25).max(4.0),
+        _ => (outer_d * 0.5 - arc_w * 0.5 - 1.2).max(4.0),
+    };
+    Some((center, arc_r, arc_w))
+}
+
+fn knob_angle_rad(norm: f32) -> f32 {
+    KNOB_START_ANGLE + norm.clamp(0.0, 1.0) * KNOB_SWEEP_ANGLE
+}
+
+/// Emits 60 Hz high-frequency live DSP telemetry for a single device card onto [`HighFreqOverlay`]:
+/// - Live log-spaced FFT spectrum curve inside EQ / Filter display wells
+/// - Real Compressor Gain Reduction (`gr_db`) bar + operating-point marker
+/// - Live modulator ring arcs & indicator dots on modulated knobs
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn emit_device_card_live_overlay(
+    card: &DeviceCardLayout,
+    dev: &DeviceVm,
+    spectrum_db: Option<&[f32]>,
+    gr_db: Option<f32>,
+    mod_live_values: &[(u64, f32)],
+    track_color: Color,
+    pal: &Palette,
+    overlay: &mut HighFreqOverlay,
+) {
+    if !dev.enabled || card.rect.is_empty() {
+        return;
+    }
+    let accent = track_color;
+
+    // 1. Live FFT spectrum curve on EQ / Filter wells
+    if let (Some(bins_db), Some(eq_r)) = (spectrum_db, eq_display_rect(card.rect, &dev.kind)) {
+        if bins_db.len() >= 2 && eq_r.width >= 16.0 && eq_r.height >= 14.0 {
+            let (has_hdr, show_grid) = eq_header_and_grid_flags(&dev.kind);
+            let plot = eq_plot_rect(eq_r, has_hdr, show_grid);
+            let mut stroke = PathData::new();
+            let mut fill = PathData::new();
+            let denom = (bins_db.len() - 1) as f32;
+            let bot_y = eq_r.bottom() - 1.0;
+            for (i, &raw_db) in bins_db.iter().enumerate() {
+                let db = if raw_db.is_finite() {
+                    raw_db.clamp(-72.0, 6.0)
+                } else {
+                    -72.0
+                };
+                let t = i as f32 / denom;
+                let x = plot.x + t * plot.width;
+                let norm_y = ((db + 72.0) / 78.0).clamp(0.0, 1.0);
+                let y = bot_y - norm_y * (plot.height.max(4.0));
+                let pt = Point::new(x, y);
+                if i == 0 {
+                    stroke.move_to(pt);
+                    fill.move_to(Point::new(x, bot_y));
+                    fill.line_to(pt);
+                } else {
+                    stroke.line_to(pt);
+                    fill.line_to(pt);
+                }
+            }
+            fill.line_to(Point::new(plot.right(), bot_y));
+            fill.close();
+
+            overlay.push_ghost(Command::PushRoundedClip {
+                rect: eq_r,
+                radius: radius::CONTROL,
+            });
+            overlay.push_ghost(Command::Path {
+                path: Arc::new(fill),
+                fill: Some(accent.with_alpha(0.14)),
+                stroke: None,
+            });
+            let mut st = StrokeStyle::new(1.15, accent.with_alpha(0.75));
+            st.cap = LineCapStyle::Round;
+            st.join = LineJoinStyle::Round;
+            overlay.push_ghost(Command::Path {
+                path: Arc::new(stroke),
+                fill: None,
+                stroke: Some(st),
+            });
+            overlay.push_ghost(Command::PopClip);
+        }
+    }
+
+    // 2. Live Compressor GR bar + transfer-curve operating dot
+    if dev.kind == DeviceKindVm::Compressor {
+        if let Some(gr) = gr_db.filter(|v| v.is_finite() && *v < -0.05) {
+            if let Some((_, plot_r, gr_r)) = compressor_well_rects(card.rect) {
+                let frac = ((-gr) / 24.0).clamp(0.0, 1.0);
+                let bar_h = (frac * gr_r.height).clamp(2.0, gr_r.height);
+                overlay.push_meter_bar(
+                    Rect::new(gr_r.x + 1.0, gr_r.y + 1.0, (gr_r.width - 2.0).max(2.0), bar_h),
+                    pal.playhead,
+                );
+                // Live operating-point marker on transfer curve
+                let thr = dev
+                    .params
+                    .iter()
+                    .find(|p| p.key.contains("threshold"))
+                    .map_or(-18.0, |p| p.min + (p.max - p.min) * p.value);
+                let ratio = dev
+                    .params
+                    .iter()
+                    .find(|p| p.key.contains("ratio"))
+                    .map_or(4.0, |p| (p.min + (p.max - p.min) * p.value).max(1.0));
+                let knee = dev
+                    .params
+                    .iter()
+                    .find(|p| p.key.contains("knee"))
+                    .map_or(6.0, |p| p.min + (p.max - p.min) * p.value);
+                let est_in = (thr - gr * (ratio / (ratio - 1.0).max(0.1))).clamp(-48.0, 0.0);
+                let out_db = compressor_transfer_out_db(est_in, thr, ratio, knee).clamp(-48.0, 0.0);
+                let tx = ((est_in + 48.0) / 48.0).clamp(0.0, 1.0);
+                let ty = ((out_db + 48.0) / 48.0).clamp(0.0, 1.0);
+                overlay.push_ghost(Command::Circle {
+                    center: Point::new(
+                        plot_r.x + tx * plot_r.width,
+                        plot_r.bottom() - ty * plot_r.height,
+                    ),
+                    radius: 2.5,
+                    color: pal.playhead,
+                });
+            }
+        }
+    }
+
+    // 3. Live modulator ring arcs on mapped knobs
+    let knob_style = if dev.kind == DeviceKindVm::ParallelRack || card.knob_rects.len() > 4 {
+        KnobStyle::Mini
+    } else {
+        KnobStyle::Standard
+    };
+    for &(pid, kr) in &card.knob_rects {
+        let Some(p) = dev.params.iter().find(|p| p.id == pid) else {
+            continue;
+        };
+        let Some(depth) = p.mod_range.filter(|d| d.abs() > 1.0e-3) else {
+            continue;
+        };
+        let live_eff = mod_live_values
+            .iter()
+            .find(|&&(id, _)| id == pid)
+            .map(|&(_, v)| v.clamp(0.0, 1.0))
+            .unwrap_or_else(|| (p.value + depth).clamp(0.0, 1.0));
+        let Some((center, arc_r, arc_w)) = knob_ring_geometry(kr, knob_style) else {
+            continue;
+        };
+        let halo_r = arc_r + arc_w * 0.85;
+        let a_base = knob_angle_rad(p.value);
+        let a_live = knob_angle_rad(live_eff);
+        let (a0, a1) = if a_live >= a_base {
+            (a_base, a_live)
+        } else {
+            (a_live, a_base)
+        };
+        if a1 - a0 > 0.01 {
+            overlay.push_ghost(Command::Arc {
+                center,
+                radius: halo_r,
+                start: a0,
+                sweep: a1 - a0,
+                width: 1.75,
+                color: pal.select,
+            });
+        }
+        overlay.push_ghost(Command::Circle {
+            center: Point::new(center.x + a_live.cos() * halo_r, center.y + a_live.sin() * halo_r),
+            radius: 2.0,
+            color: pal.select,
+        });
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn paint_device_card(
     ctx: &mut PaintCtx<'_>,
     card: &DeviceCardLayout,
@@ -1152,6 +1486,18 @@ pub(crate) fn paint_device_card(
     vm: &StudioViewModel,
     track_color: Color,
     input: &InputState,
+) {
+    paint_device_card_with_overlay(ctx, card, dev, vm, track_color, input, None);
+}
+
+pub(crate) fn paint_device_card_with_overlay(
+    ctx: &mut PaintCtx<'_>,
+    card: &DeviceCardLayout,
+    dev: &DeviceVm,
+    vm: &StudioViewModel,
+    track_color: Color,
+    input: &InputState,
+    mut overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     let r = card.rect;
@@ -1168,18 +1514,66 @@ pub(crate) fn paint_device_card(
         return;
     }
 
-    // Header: bypass dot + device title + preset dropdown (guaranteed non-overlapping)
+    // Header: bypass dot + device title + optional PDC badge + preset dropdown (strictly non-overlapping)
     ctx.cmds.push(Command::Circle {
         center: card.bypass_dot.center(),
         radius: 3.2,
         color: if dev.enabled { pal.select } else { pal.muted },
     });
+    let (clean_subtitle, pdc_tag) = split_pdc_subtitle(&dev.subtitle);
     let title_x = card.bypass_dot.right() + 4.0;
-    let title_w = if card.preset_rect.width > 0.0 {
-        (card.preset_rect.x - title_x - 4.0).max(0.0)
+    let header_right = if card.preset_rect.width > 0.0 {
+        card.preset_rect.x - 4.0
+    } else if card.mod_toggle_rect.width > 0.0 {
+        card.mod_toggle_rect.x - 4.0
     } else {
-        (r.right() - title_x - 4.0).max(0.0)
+        r.right() - 6.0
     };
+
+    let mut title_limit_x = header_right;
+    if r.width >= 150.0 {
+        let name_w = ctx.text.measure(&dev.name, &type_scale::LABEL_12).0.ceil();
+        let avail_badge = header_right - (title_x + name_w + 6.0);
+        if avail_badge >= 28.0 {
+            let (has_pdc, full_b, short_b) = pdc_badge_candidates(pdc_tag);
+            let mut chosen_badge: Option<(String, TypeStyle, f32)> = None;
+            for cand in [full_b, short_b] {
+                let st = fit_text_style(ctx.text, &cand, avail_badge - 8.0, &PDC_BADGE_STYLES);
+                let tw = ctx.text.measure(&cand, &st).0.ceil();
+                let bw = tw + 8.0;
+                if bw <= avail_badge + 0.01 {
+                    chosen_badge = Some((cand, st, bw));
+                    break;
+                }
+            }
+            if let Some((badge_txt, badge_st, bw)) = chosen_badge {
+                let bx = (header_right - bw).max(title_x + name_w + 4.0);
+                let br = Rect::new(bx, r.y + 8.0, bw, 15.0);
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: br,
+                    radii: [radius::CHIP; 4],
+                    fill: pal.sheet_2,
+                    border_width: 0.75,
+                    border_color: if has_pdc {
+                        pal.playhead.with_alpha(0.55)
+                    } else {
+                        pal.line.with_alpha(0.55)
+                    },
+                });
+                ctx.text.draw_label(
+                    &badge_txt,
+                    &badge_st,
+                    br,
+                    TextAlign::Center,
+                    if has_pdc { pal.playhead } else { pal.muted },
+                    ctx.cmds,
+                );
+                title_limit_x = (bx - 4.0).max(title_x);
+            }
+        }
+    }
+
+    let title_w = (title_limit_x - title_x).max(0.0);
     if title_w >= 8.0 {
         ctx.text.draw_label(
             &dev.name,
@@ -1211,10 +1605,16 @@ pub(crate) fn paint_device_card(
     let accent = if dev.enabled { track_color } else { pal.muted };
 
     match &dev.kind {
-        DeviceKindVm::PolySynth => paint_poly_synth_body(ctx, card, dev, disp_r, accent, input),
-        DeviceKindVm::Ladder24 => paint_ladder_body(ctx, card, dev, disp_r, accent, input),
-        DeviceKindVm::ParallelRack => paint_parallel_body(ctx, r),
-        DeviceKindVm::TiltEq => paint_tilt_body(ctx, card, dev, disp_r, accent, input),
+        DeviceKindVm::PolySynth => {
+            paint_poly_synth_body(ctx, card, dev, clean_subtitle, disp_r, accent, input);
+        }
+        DeviceKindVm::Ladder24 => {
+            paint_ladder_body(ctx, card, dev, clean_subtitle, disp_r, accent, input);
+        }
+        DeviceKindVm::ParallelRack => paint_parallel_body(ctx, r, dev),
+        DeviceKindVm::TiltEq => {
+            paint_tilt_body(ctx, card, dev, clean_subtitle, disp_r, accent, input);
+        }
         DeviceKindVm::BasicSynth
         | DeviceKindVm::FmSynth
         | DeviceKindVm::WavetableSynth
@@ -1223,22 +1623,22 @@ pub(crate) fn paint_device_card(
             paint_factory_synth_body(ctx, r, dev, accent);
         }
         DeviceKindVm::DrumMachine | DeviceKindVm::DrumKit => {
-            paint_factory_summary_body(ctx, r, dev, "Drums", "16 Pads · Kit", accent);
+            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Drums", "16 Pads · Kit", accent);
         }
         DeviceKindVm::PeakEq => {
             paint_factory_eq_body(ctx, r, dev, accent, input);
         }
         DeviceKindVm::Compressor => {
-            paint_factory_summary_body(ctx, r, dev, "Dynamics", "Ratio · Thr · GR", accent);
+            paint_compressor_body(ctx, r, dev, accent, overlay.as_deref_mut());
         }
         DeviceKindVm::Gain => {
-            paint_factory_summary_body(ctx, r, dev, "Utility", "Level · Trim", accent);
+            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Utility", "Level · Trim", accent);
         }
         DeviceKindVm::Chorus
         | DeviceKindVm::Delay
         | DeviceKindVm::FeedbackEcho
         | DeviceKindVm::Reverb => {
-            paint_factory_summary_body(ctx, r, dev, "Time / Mod", "Sync · Mix", accent);
+            paint_factory_summary_body(ctx, r, dev, clean_subtitle, "Time / Mod", "Sync · Mix", accent);
         }
         DeviceKindVm::Generic { suite_id, category } => {
             paint_generic_body(ctx, r, dev, suite_id, category, accent, input);
@@ -1257,6 +1657,143 @@ pub(crate) fn paint_device_card(
             draw_fitted_knob(ctx, kr, p, accent, knob_style, state);
         }
     }
+
+    if let Some(ov) = overlay {
+        let gr_db = if dev.kind == DeviceKindVm::Compressor {
+            parse_comp_gr_db(&dev.subtitle)
+        } else {
+            None
+        };
+        emit_device_card_live_overlay(card, dev, None, gr_db, &[], track_color, pal, ov);
+    }
+}
+
+fn paint_compressor_body(
+    ctx: &mut PaintCtx<'_>,
+    r: Rect,
+    dev: &DeviceVm,
+    accent: Color,
+    overlay: Option<&mut HighFreqOverlay>,
+) {
+    let Some((well_r, plot_r, gr_r)) = compressor_well_rects(r) else {
+        return;
+    };
+    let pal = ctx.palette;
+    draw_well(well_r, radius::CONTROL, None, pal, ctx.cmds);
+    if well_r.width < 28.0 {
+        return;
+    }
+
+    let find_param = |key_hint: &str, default_val: f32| -> f32 {
+        dev.params
+            .iter()
+            .find(|p| p.key.to_ascii_lowercase().contains(key_hint))
+            .map(|p| {
+                if has_real_range(p) {
+                    p.min + (p.max - p.min) * p.value.clamp(0.0, 1.0)
+                } else {
+                    default_val
+                }
+            })
+            .unwrap_or(default_val)
+    };
+    let thr_db = find_param("threshold", -18.0).clamp(-48.0, 0.0);
+    let ratio = find_param("ratio", 4.0).clamp(1.0, 20.0);
+    let knee_db = find_param("knee", 6.0).clamp(0.0, 24.0);
+    let gr_db = parse_comp_gr_db(&dev.subtitle).unwrap_or(0.0);
+
+    ctx.cmds.push(Command::PushRoundedClip {
+        rect: well_r,
+        radius: radius::CONTROL,
+    });
+
+    // Subtle 1:1 unity diagonal and -24 dB crosshairs
+    ctx.cmds.push(Command::Line {
+        from: Point::new(plot_r.x, plot_r.bottom()),
+        to: Point::new(plot_r.right(), plot_r.y),
+        width: 0.75,
+        color: pal.line.with_alpha(0.5),
+    });
+    let mid_x = plot_r.center().x;
+    let mid_y = plot_r.center().y;
+    ctx.cmds.push(Command::Line {
+        from: Point::new(mid_x, plot_r.y),
+        to: Point::new(mid_x, plot_r.bottom()),
+        width: 0.65,
+        color: pal.line.with_alpha(0.35),
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(plot_r.x, mid_y),
+        to: Point::new(plot_r.right(), mid_y),
+        width: 0.65,
+        color: pal.line.with_alpha(0.35),
+    });
+
+    const SAMPLES: usize = 32;
+    let mut stroke = PathData::new();
+    let mut fill = PathData::new();
+    for i in 0..=SAMPLES {
+        let tx = i as f32 / SAMPLES as f32;
+        let in_db = -48.0 + tx * 48.0;
+        let out_db = compressor_transfer_out_db(in_db, thr_db, ratio, knee_db).clamp(-48.0, 0.0);
+        let ty = (out_db + 48.0) / 48.0;
+        let pt = Point::new(plot_r.x + tx * plot_r.width, plot_r.bottom() - ty * plot_r.height);
+        if i == 0 {
+            stroke.move_to(pt);
+            fill.move_to(Point::new(pt.x, plot_r.bottom()));
+            fill.line_to(pt);
+        } else {
+            stroke.line_to(pt);
+            fill.line_to(pt);
+        }
+    }
+    fill.line_to(Point::new(plot_r.right(), plot_r.bottom()));
+    fill.close();
+    ctx.cmds.push(Command::Path {
+        path: Arc::new(fill),
+        fill: Some(accent.with_alpha(0.15)),
+        stroke: None,
+    });
+    let mut st = StrokeStyle::new(1.5, accent);
+    st.cap = LineCapStyle::Round;
+    st.join = LineJoinStyle::Round;
+    ctx.cmds.push(Command::Path {
+        path: Arc::new(stroke),
+        fill: None,
+        stroke: Some(st),
+    });
+
+    if plot_r.width >= 56.0 {
+        let gr_txt = format!("GR {gr_db:.1}");
+        ctx.text.draw_label(
+            &gr_txt,
+            &type_scale::CAPTION_10,
+            Rect::new(plot_r.x + 2.0, plot_r.y, (plot_r.width - 4.0).max(0.0), 12.0),
+            TextAlign::Start,
+            if gr_db < -0.1 { pal.playhead } else { pal.muted },
+            ctx.cmds,
+        );
+    }
+
+    // GR vertical trough (always static; live bar pushed via HighFreqOverlay when available)
+    ctx.cmds.push(Command::RoundedRect {
+        rect: gr_r,
+        radii: [2.0; 4],
+        fill: pal.sheet_2,
+        border_width: 0.75,
+        border_color: pal.line,
+    });
+    if overlay.is_none() && gr_db < -0.05 {
+        let frac = ((-gr_db) / 24.0).clamp(0.0, 1.0);
+        let bar_h = (frac * gr_r.height).clamp(2.0, gr_r.height);
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(gr_r.x + 1.0, gr_r.y + 1.0, (gr_r.width - 2.0).max(2.0), bar_h),
+            radius: 1.0,
+            color: pal.playhead,
+        });
+    }
+
+    ctx.cmds.push(Command::PopClip);
 }
 
 fn paint_generic_body(
@@ -1357,6 +1894,7 @@ fn paint_poly_synth_body(
     ctx: &mut PaintCtx<'_>,
     card: &DeviceCardLayout,
     dev: &DeviceVm,
+    clean_subtitle: &str,
     disp_r: Rect,
     track_color: Color,
     input: &InputState,
@@ -1371,7 +1909,7 @@ fn paint_poly_synth_body(
             detune_norm: detune,
             voices: 5,
             accent: track_color,
-            header_readout: Some(&dev.subtitle),
+            header_readout: (!clean_subtitle.is_empty()).then_some(clean_subtitle),
         },
     );
     let waves = [
@@ -1428,6 +1966,7 @@ fn paint_ladder_body(
     ctx: &mut PaintCtx<'_>,
     card: &DeviceCardLayout,
     dev: &DeviceVm,
+    clean_subtitle: &str,
     disp_r: Rect,
     track_color: Color,
     input: &InputState,
@@ -1435,7 +1974,7 @@ fn paint_ladder_body(
     let cutoff = dev.params.first().map_or(0.69, |p| p.value);
     let reso = dev.params.get(1).map_or(0.18, |p| p.value);
     let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, track_color);
-    spec.header_readout = Some(&dev.subtitle);
+    spec.header_readout = (!clean_subtitle.is_empty()).then_some(clean_subtitle);
     let _node = paint_interactive_eq_curve(ctx, dev, disp_r, &spec, track_color, input);
     let modes = [
         (FilterMode::LowPass24, "LP 24"),
@@ -1458,7 +1997,7 @@ fn paint_ladder_body(
     }
 }
 
-fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect) {
+fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect, dev: &DeviceVm) {
     let pal = ctx.palette;
     let (macro_x, macro_w, chains_x, chains_w) = parallel_columns(r);
     if r.y + 44.0 <= r.bottom() {
@@ -1523,8 +2062,8 @@ fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect) {
             }
         }
     }
-    let info_y = r.y + 112.0;
-    if chains_w >= 56.0 && info_y + 38.0 < r.bottom() {
+    let info_y = r.y + 110.0;
+    if chains_w >= 56.0 && info_y + 32.0 <= r.bottom() {
         ctx.text.draw_label(
             "In Stereo Echo",
             &type_scale::CAPTION_10,
@@ -1533,14 +2072,41 @@ fn paint_parallel_body(ctx: &mut PaintCtx<'_>, r: Rect) {
             pal.muted,
             ctx.cmds,
         );
-        ctx.text.draw_label(
-            "Time 1/8 D · Fdbk 34% · Wet 28%",
-            &type_scale::CAPTION_10,
-            Rect::new(chains_x, info_y + 20.0, chains_w, 16.0),
-            TextAlign::Start,
-            pal.sub,
-            ctx.cmds,
-        );
+        let sub_txt = parallel_echo_subtext(dev);
+        let sub_style = fit_text_style(ctx.text, &sub_txt, chains_w, &PARALLEL_SUB_STYLES);
+        if ctx.text.measure(&sub_txt, &sub_style).0 <= chains_w + 0.01 {
+            ctx.text.draw_label(
+                &sub_txt,
+                &sub_style,
+                Rect::new(chains_x, info_y + 18.0, chains_w, 16.0),
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
+            );
+        } else if let Some(split_at) = sub_txt.rfind(" · ") {
+            let line1 = &sub_txt[..split_at];
+            let line2 = &sub_txt[split_at + " · ".len()..];
+            let s1 = fit_text_style(ctx.text, line1, chains_w, &PARALLEL_SUB_STYLES);
+            let s2 = fit_text_style(ctx.text, line2, chains_w, &PARALLEL_SUB_STYLES);
+            ctx.text.draw_label(
+                line1,
+                &s1,
+                Rect::new(chains_x, info_y + 14.0, chains_w, 13.0),
+                TextAlign::Start,
+                pal.sub,
+                ctx.cmds,
+            );
+            if info_y + 39.0 <= r.bottom() {
+                ctx.text.draw_label(
+                    line2,
+                    &s2,
+                    Rect::new(chains_x, info_y + 26.0, chains_w, 13.0),
+                    TextAlign::Start,
+                    pal.sub,
+                    ctx.cmds,
+                );
+            }
+        }
     }
 }
 
@@ -1604,6 +2170,7 @@ fn paint_factory_summary_body(
     ctx: &mut PaintCtx<'_>,
     r: Rect,
     dev: &DeviceVm,
+    clean_subtitle: &str,
     category: &str,
     hint: &str,
     accent: Color,
@@ -1632,7 +2199,11 @@ fn paint_factory_summary_body(
         ctx.cmds,
     );
     ctx.text.draw_label(
-        if dev.subtitle.is_empty() { hint } else { dev.subtitle.as_str() },
+        if clean_subtitle.is_empty() {
+            hint
+        } else {
+            clean_subtitle
+        },
         &type_scale::MONO_10_5,
         Rect::new(well_r.x + 7.0, well_r.y + 16.0, inner_w, 16.0),
         TextAlign::Start,
@@ -1645,6 +2216,7 @@ fn paint_tilt_body(
     ctx: &mut PaintCtx<'_>,
     card: &DeviceCardLayout,
     dev: &DeviceVm,
+    clean_subtitle: &str,
     disp_r: Rect,
     track_color: Color,
     input: &InputState,
@@ -1653,7 +2225,7 @@ fn paint_tilt_body(
     let freq_n = dev.params.get(1).map_or(0.80, |p| p.value);
     let mut spec = EqCurveSpec::new(FilterMode::Tilt, freq_n, 0.0, track_color);
     spec.tilt_db = (gain_n - 0.5) * 12.0;
-    spec.header_readout = Some(&dev.subtitle);
+    spec.header_readout = (!clean_subtitle.is_empty()).then_some(clean_subtitle);
     spec.show_freq_grid = false;
     let _node = paint_interactive_eq_curve(ctx, dev, disp_r, &spec, track_color, input);
     for (i, &(lbl, active)) in [("Linear", dev.tilt_linear), ("Natural", !dev.tilt_linear)]
@@ -1671,5 +2243,182 @@ fn paint_tilt_body(
                     .disabled(!dev.enabled),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_dock::layout_dock;
+    use crate::snapshot::{DeviceParamVm, StudioViewModel};
+    use purloom_ui_core::{ThemeCraft, ThemeId, Workspace};
+
+    #[test]
+    fn parallel_subtext_renders_wet_24_without_ellipsis_at_1440_and_1280_hidpi() {
+        let vm = StudioViewModel::showcase();
+        let ws = Workspace::default();
+        let mut text = TextEngine::bundled_only();
+        text.set_scale(1.5);
+
+        for (win_w, win_h) in [(1440.0_f32, 900.0_f32), (1280.0_f32, 720.0_f32)] {
+            let left_w = ws.left_width.min(win_w * 0.28);
+            let right_w = ws.right_width.min(win_w * 0.28);
+            let mid_w = win_w - 16.0 - 16.0 - left_w - right_w;
+            let dock_r = Rect::new(
+                8.0 + left_w + 8.0,
+                win_h - 32.0 - ws.bottom_height,
+                mid_w,
+                ws.bottom_height,
+            );
+            let dock_l = layout_dock(dock_r, &vm, &ws);
+            let par_card = dock_l
+                .cards
+                .iter()
+                .find(|c| c.device_id == 3)
+                .expect("Parallel card");
+            let par_dev = vm.devices.iter().find(|d| d.id == 3).unwrap();
+            let sub_txt = parallel_echo_subtext(par_dev);
+            assert!(
+                sub_txt.contains("Wet 24%"),
+                "expected Wet 24% in {sub_txt:?}"
+            );
+
+            let (_, _, _, chains_w) = parallel_columns(par_card.rect);
+            let style = fit_text_style(&mut text, &sub_txt, chains_w, &PARALLEL_SUB_STYLES);
+            let shaped = text.shape_line(&sub_txt, &style, Some(chains_w));
+            if shaped.truncated {
+                let split_at = sub_txt.rfind(" · ").expect("split separator");
+                let line1 = &sub_txt[..split_at];
+                let line2 = &sub_txt[split_at + " · ".len()..];
+                let s1 = fit_text_style(&mut text, line1, chains_w, &PARALLEL_SUB_STYLES);
+                let s2 = fit_text_style(&mut text, line2, chains_w, &PARALLEL_SUB_STYLES);
+                assert!(!text.shape_line(line1, &s1, Some(chains_w)).truncated);
+                assert!(!text.shape_line(line2, &s2, Some(chains_w)).truncated);
+            }
+        }
+    }
+
+    #[test]
+    fn compressor_card_pdc_badge_and_high_freq_overlay_render_cleanly() {
+        let mut dev = DeviceVm {
+            id: 55,
+            name: "Compressor".into(),
+            preset: "Mix Bus Glue".into(),
+            subtitle: "GR -5.4 dB · PDC 128 smp (2.7 ms)".into(),
+            kind: DeviceKindVm::Compressor,
+            enabled: true,
+            osc_wave: OscWave::Sine,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params: vec![
+                DeviceParamVm {
+                    id: 55_001,
+                    key: "threshold_db".into(),
+                    label: "Threshold".into(),
+                    unit: "dB".into(),
+                    min: -48.0,
+                    max: 0.0,
+                    default: 0.625,
+                    value: 0.625,
+                    bipolar: false,
+                    mod_range: Some(0.22),
+                    readout: "-18.0 dB".into(),
+                },
+                DeviceParamVm {
+                    id: 55_002,
+                    key: "ratio".into(),
+                    label: "Ratio".into(),
+                    unit: ":1".into(),
+                    min: 1.0,
+                    max: 20.0,
+                    default: 0.2,
+                    value: 0.2,
+                    bipolar: false,
+                    mod_range: None,
+                    readout: "4.8:1".into(),
+                },
+            ],
+            presets: Vec::new(),
+            active_param_page: 0,
+        };
+        let eq_dev = DeviceVm {
+            id: 56,
+            name: "Peak EQ".into(),
+            preset: "Init".into(),
+            subtitle: "1.00 kHz · +2.0 dB".into(),
+            kind: DeviceKindVm::PeakEq,
+            enabled: true,
+            osc_wave: OscWave::Sine,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params: vec![DeviceParamVm {
+                id: 56_001,
+                key: "freq".into(),
+                label: "Frequency".into(),
+                unit: "Hz".into(),
+                min: 20.0,
+                max: 20_000.0,
+                default: 0.56,
+                value: 0.56,
+                bipolar: false,
+                mod_range: Some(-0.15),
+                readout: "1.00 kHz".into(),
+            }],
+            presets: Vec::new(),
+            active_param_page: 0,
+        };
+
+        let mut vm = StudioViewModel::empty(Some("Comp + EQ"));
+        vm.devices = vec![dev.clone(), eq_dev.clone()];
+        let ws = Workspace::default();
+        let dock_r = Rect::new(0.0, 0.0, 680.0, 260.0);
+        let dock_l = layout_dock(dock_r, &vm, &ws);
+        assert_eq!(dock_l.cards.len(), 2);
+
+        let mut text = TextEngine::bundled_only();
+        let input = InputState::new();
+        for theme in ThemeId::ALL {
+            let craft = ThemeCraft::for_theme(theme);
+            let mut cmds = Vec::new();
+            let mut ov = HighFreqOverlay::new();
+            {
+                let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+                paint_device_card_with_overlay(
+                    &mut ctx,
+                    &dock_l.cards[0],
+                    &dev,
+                    &vm,
+                    theme.palette().select,
+                    &input,
+                    Some(&mut ov),
+                );
+            }
+            assert!(!cmds.is_empty());
+            assert!(!ov.meter_bars.is_empty(), "Compressor GR must route to HighFreqOverlay");
+
+            let spectrum = [-48.0_f32; 32];
+            emit_device_card_live_overlay(
+                &dock_l.cards[1],
+                &eq_dev,
+                Some(&spectrum),
+                None,
+                &[(56_001, 0.44)],
+                theme.palette().select,
+                theme.palette(),
+                &mut ov,
+            );
+            assert!(
+                ov.drag_ghosts
+                    .iter()
+                    .any(|c| matches!(c, Command::Path { .. }))
+            );
+            assert!(
+                ov.drag_ghosts
+                    .iter()
+                    .any(|c| matches!(c, Command::Arc { .. }))
+            );
+        }
+        dev.enabled = false;
+        assert_eq!(split_pdc_subtitle(&dev.subtitle).1, Some("PDC 128 smp (2.7 ms)"));
     }
 }

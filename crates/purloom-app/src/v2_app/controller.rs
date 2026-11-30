@@ -48,10 +48,16 @@ impl V2Controller {
         } else {
             V2Workbench::new(vm)
         };
+        let settings_runtime = if bundled_text {
+            super::actions_settings::V2SettingsRuntime::in_memory()
+        } else {
+            super::actions_settings::V2SettingsRuntime::default()
+        };
         let mut controller = Self {
             studio,
             workbench,
             sync,
+            settings_runtime,
             dialogs,
             owned_starter_dir,
             active_gesture: None,
@@ -178,7 +184,10 @@ impl V2Controller {
         let tick = self.studio.playhead_tick();
         if playing_now {
             if armed {
-                if self.auto_record.mode() != AutoWriteMode::Touch {
+                if matches!(
+                    self.auto_record.mode(),
+                    AutoWriteMode::Off | AutoWriteMode::Read
+                ) {
                     self.auto_record.set_mode(AutoWriteMode::Touch);
                     self.auto_record.start_transport(tick);
                 } else if !self.was_playing {
@@ -333,6 +342,9 @@ impl V2Controller {
             vm.audio_summary.latency_ms = lat;
             vm.latency_ms = lat;
         }
+        let hosted_reports = self.poll_hosted_clap_slots(&self.settings_runtime);
+        self.settings_runtime
+            .sync_to_vm(&mut self.workbench.vm, &hosted_reports);
     }
 
     pub fn step(
@@ -594,7 +606,10 @@ impl V2Controller {
             return;
         }
         let tick = self.studio.playhead_tick();
-        if self.auto_record.mode() != AutoWriteMode::Touch {
+        if matches!(
+            self.auto_record.mode(),
+            AutoWriteMode::Off | AutoWriteMode::Read
+        ) {
             self.auto_record.set_mode(AutoWriteMode::Touch);
             self.auto_record.start_transport(tick);
         }
@@ -705,7 +720,7 @@ impl V2Controller {
             | V2Action::Redo
             | V2Action::RunAssistantPrompt(_) => self.apply_project_action(action),
 
-            // B. Transport & Global Timing (13 variants), I. View & Theme (2)
+            // B. Transport & Global Timing, Launcher, View & Theme
             V2Action::TogglePlay
             | V2Action::Stop
             | V2Action::ToggleRecord
@@ -720,10 +735,24 @@ impl V2Controller {
             | V2Action::SetSnapDivision(_)
             | V2Action::SetGridDivision(_)
             | V2Action::SetTheme(_)
-            | V2Action::SetViewMode(_) => self.apply_transport_action(action),
+            | V2Action::SetViewMode(_)
+            | V2Action::LaunchLauncherSlot { .. }
+            | V2Action::StopLauncherTrack(_)
+            | V2Action::LaunchLauncherScene(_)
+            | V2Action::StopAllLauncherClips
+            | V2Action::ReturnTrackToArranger(_)
+            | V2Action::ReturnAllToArranger
+            | V2Action::CopyClipToLauncher { .. }
+            | V2Action::CopyLauncherSlotToArranger { .. }
+            | V2Action::ClearLauncherSlot { .. }
+            | V2Action::SetLaunchQuantize(_)
+            | V2Action::SetSlotFollowAction { .. }
+            | V2Action::SetMetronomeEnabled(_)
+            | V2Action::TriggerCountInRecord { .. }
+            | V2Action::CaptureMidi => self.apply_transport_action(action),
 
-            // E. Clips, Arranger Ops & Comping (19), F. Piano Roll Notes & Expression (8),
-            // D. Track Automation (3)
+            // E. Clips, Arranger Ops & Comping, F. Piano Roll Notes & Expression,
+            // D. Track Automation, A7/A8/A9 extensions
             V2Action::SelectClip(_)
             | V2Action::MoveClip { .. }
             | V2Action::CreateClip { .. }
@@ -753,9 +782,14 @@ impl V2Controller {
             | V2Action::ToggleScaleLock(_)
             | V2Action::ToggleTrackAutomation(_)
             | V2Action::SelectTrackAutomationTarget { .. }
-            | V2Action::SetTrackAutoPoint { .. } => self.apply_clip_action(action),
+            | V2Action::SetTrackAutoPoint { .. }
+            | V2Action::CycleAutoWriteMode
+            | V2Action::ToggleFreezeSelectedTrack
+            | V2Action::BounceTrackInPlace { .. }
+            | V2Action::ApplyGroove(_)
+            | V2Action::DetectClipChords(_) => self.apply_clip_action(action),
 
-            // D. Tracks, Routing & Mixer (17), G. Devices, Presets & Parameters (7), H. Browser (4)
+            // D. Tracks, Routing & Mixer, G. Devices, Modulators & Sidechain, H. Browser & Audition
             V2Action::AddTrack { .. }
             | V2Action::DeleteSelectedTrack
             | V2Action::SelectTrack(_)
@@ -783,14 +817,49 @@ impl V2Controller {
             | V2Action::SetBrowserQuery(_)
             | V2Action::SetBrowserCategory(_)
             | V2Action::TriggerBrowserItem(_)
-            | V2Action::InsertBrowserItemAt { .. } => self.apply_device_action(action),
+            | V2Action::InsertBrowserItemAt { .. }
+            | V2Action::AssignModulator { .. }
+            | V2Action::RemoveModulatorSlot { .. }
+            | V2Action::ClearModulatorRoute { .. }
+            | V2Action::SetModulatorDepth { .. }
+            | V2Action::SetSidechainSource { .. }
+            | V2Action::InsertClapPlugin { .. }
+            | V2Action::StartBrowserAudition(_)
+            | V2Action::StopBrowserAudition => self.apply_device_action(action),
 
-            // I. Audio Settings & Window Controls (5)
+            // I. Audio Settings, Window Controls, Preferences, Recovery & CLAP UX
             V2Action::SetAudioSampleRate(_)
             | V2Action::SetAudioBufferSize(_)
             | V2Action::MinimizeWindow
             | V2Action::MaximizeWindow
-            | V2Action::CloseWindow => self.apply_settings_action(action),
+            | V2Action::CloseWindow
+            | V2Action::OpenSettings(_)
+            | V2Action::ToggleAutosave(_)
+            | V2Action::CycleAutosaveInterval
+            | V2Action::ToggleAutoRecovery(_)
+            | V2Action::ToggleWelcomeOnStartup(_)
+            | V2Action::ToggleDefaultClipFades(_)
+            | V2Action::CycleAudioDriver
+            | V2Action::CycleOutputDevice
+            | V2Action::AdjustMetronomeVolumeDb(_)
+            | V2Action::ToggleMetronomeMute
+            | V2Action::CycleMetronomeRouting
+            | V2Action::CycleCountInBars
+            | V2Action::CycleDagWorkers
+            | V2Action::CycleAmbientMode
+            | V2Action::ToggleReducedMotion
+            | V2Action::ToggleReduceTransparency
+            | V2Action::RebindShortcut { .. }
+            | V2Action::ResetShortcut(_)
+            | V2Action::ResetAllShortcuts
+            | V2Action::ToggleDefaultClapPaths
+            | V2Action::RemoveClapSearchPath(_)
+            | V2Action::RescanClapPlugins
+            | V2Action::ReloadClapWorker(_)
+            | V2Action::UnquarantineClapPlugin(_)
+            | V2Action::BypassClapSlot(_)
+            | V2Action::RecoverLastSession
+            | V2Action::DiscardRecovery => self.apply_settings_action(action),
         }
     }
 }

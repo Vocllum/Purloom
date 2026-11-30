@@ -113,6 +113,9 @@ pub trait PlaybackPort {
     fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         Vec::new()
     }
+    fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
+        None
+    }
     fn launcher(&mut self, _action: LauncherAction, _timing: LaunchTiming) -> Result<(), String> {
         Err("the playback port does not support the launcher".to_owned())
     }

@@ -857,8 +857,8 @@ impl Processor {
         let Some(grid) = self.plan.launcher_grid.as_ref() else {
             return;
         };
-        let delay = if self.playing && timing == LaunchTiming::NextBar {
-            let boundary = grid.next_bar(self.position);
+        let delay = if self.playing && !timing.is_immediate() {
+            let boundary = grid.next_boundary(self.position, timing);
             let boundary = self
                 .looping
                 .filter(|range| self.position < range.end)

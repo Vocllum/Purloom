@@ -190,7 +190,23 @@ impl V2Workbench {
             let tid = tr.id;
             if id == arranger::ID_TRACK_BASE.child(tid) || id == mixer::ID_MIX_STRIP_BASE.child(tid)
             {
-                self.vm.selected_track_id = tid;
+                if self.input.mods.shift {
+                    if self.vm.selected_track_ids.is_empty() && self.vm.selected_track_id != 0 {
+                        self.vm.selected_track_ids.push(self.vm.selected_track_id);
+                    }
+                    if let Some(pos) = self.vm.selected_track_ids.iter().position(|&x| x == tid) {
+                        if self.vm.selected_track_ids.len() > 1 {
+                            self.vm.selected_track_ids.remove(pos);
+                        }
+                    } else {
+                        self.vm.selected_track_ids.push(tid);
+                    }
+                    self.vm.selected_track_id = tid;
+                } else {
+                    self.vm.selected_track_id = tid;
+                    self.vm.selected_track_ids = vec![tid];
+                }
+                self.vm.refresh_multi_select_summary();
                 actions.push(V2Action::SelectTrack(tid));
                 return true;
             }
@@ -277,6 +293,8 @@ impl V2Workbench {
                 let tid = clip.track_id;
                 self.vm.selected_clip_id = cid;
                 self.vm.selected_track_id = tid;
+                self.vm.selected_clip_ids = vec![cid];
+                self.vm.refresh_multi_select_summary();
                 if click_count >= 2 {
                     self.workspace.bottom_open = true;
                     self.workspace.bottom_tab = BottomTab::Clip;

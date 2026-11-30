@@ -525,6 +525,7 @@ pub(super) struct MeterBank {
     tracks: BTreeMap<TrackId, (PeakBallistic, PeakBallistic)>,
     last_poll_time: Option<f64>,
     mirror: Option<MirrorPlayback>,
+    pub(super) rt_probe_attached: bool,
 }
 
 impl Default for MeterBank {
@@ -536,6 +537,7 @@ impl Default for MeterBank {
             tracks: BTreeMap::new(),
             last_poll_time: None,
             mirror: None,
+            rt_probe_attached: false,
         }
     }
 }
@@ -548,6 +550,7 @@ impl MeterBank {
         self.tracks.clear();
         self.last_poll_time = None;
         self.mirror = None;
+        self.rt_probe_attached = false;
     }
 
     pub(super) fn invalidate_mirror(&mut self) {
@@ -712,6 +715,10 @@ impl Studio {
                 self.meter_bank.master_l.update(0.0, dt);
                 self.meter_bank.master_r.update(0.0, dt);
             }
+            return;
+        }
+        if self.meter_bank.rt_probe_attached {
+            self.meter_bank.mirror = None;
             return;
         }
 

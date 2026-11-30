@@ -356,6 +356,7 @@ pub(super) fn format_track_input_label(input: TrackInputSource, project: &Projec
         TrackInputSource::None => match kind {
             TrackKindVm::Midi => "全部 MIDI · 通道 1".to_owned(),
             TrackKindVm::Audio => "立体声输入 1–2".to_owned(),
+            TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument.default_input_label().to_owned(),
             TrackKindVm::Group => "编组总线".to_owned(),
             TrackKindVm::Return => "效果返回".to_owned(),
             TrackKindVm::Master => "内部总线".to_owned(),

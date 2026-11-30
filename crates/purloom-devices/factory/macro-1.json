@@ -1,0 +1,32 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.macro","suite_version":1,"name":"Macro",
+"suite":{
+"name":"Macro",
+"nodes":[
+{"id":1,"kind":"purloom.macro","module_version":1,"enabled":true,"params":{"value":0.5,"polarity":1.0},"def":1}
+],
+"wires":[
+{"id":2,"from":{"node":1,"key":"out"},"to":{"key":"out"},"amount":1.0}
+],
+"ports":[
+{"key":"out","domain":"control","dir":"out","channels":1}
+],
+"exposed":[
+{"key":"value","name":"Value","node":1,"target":"value"},
+{"key":"polarity","name":"Bipolar","node":1,"target":"polarity"}
+],
+"panels":[{"id":3,"name":"Macro","schema":1,"bindings":[
+{"control":"value","exposed":"value"},
+{"control":"polarity","exposed":"polarity"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":4,"name":"Init","values":{"value":0.5,"polarity":1.0}},
+{"id":5,"name":"Unipolar Zero","values":{"value":0.5,"polarity":0.0}},
+{"id":6,"name":"Mid Positive","values":{"value":0.75,"polarity":1.0}},
+{"id":7,"name":"Full Positive","values":{"value":1.0,"polarity":1.0}}
+],
+"origin":{"kind":"purloom.macro","version":1}
+},
+"renames":[]
+}

@@ -8,13 +8,13 @@ use purloom_widgets::MiniMidiNote;
 
 use crate::snapshot::{
     AudioEngineSummaryVm, AutoPointVm, BrowserCategory, ChordVm, ClipKindVm, ClipVm, CompToolMode,
-    CompZoomTab, CrossfadeCurve, EditTool, ExprLaneKind, SectionMarkerVm, SendVm, StudioViewModel,
-    TrackKindVm, TrackVm, ViewMode,
+    CompZoomTab, CrossfadeCurve, EditTool, ExprLaneKind, MultiSelectSummaryVm, SectionMarkerVm,
+    SendVm, StudioViewModel, TrackKindVm, TrackVm, ViewMode,
 };
 
 pub fn build_showcase() -> StudioViewModel {
     let bar = PPQ * 4.0;
-    StudioViewModel {
+    let mut vm = StudioViewModel {
         project_title: "Quiet Hours".to_owned(),
         save_status: "已保存 · v14".to_owned(),
         is_dirty: false,
@@ -44,6 +44,11 @@ pub fn build_showcase() -> StudioViewModel {
         selected_track_id: 6,
         selected_clip_id: 112,
         selected_device_id: 2,
+        selected_track_ids: vec![6],
+        selected_clip_ids: vec![112],
+        selected_note_ids: vec![501, 502, 503, 504],
+        multi_select: MultiSelectSummaryVm::default(),
+        launcher: crate::launcher::LauncherPanelVm::default(),
         sections: vec![
             SectionMarkerVm {
                 name: "Verse".into(),
@@ -152,6 +157,9 @@ pub fn build_showcase() -> StudioViewModel {
         master_peak_hold_l: 0.78,
         master_peak_hold_r: 0.75,
         master_peaks: synth_waveform(999, 1024, 0.72),
+        master_rms_db: [-15.4, -15.6],
+        master_spectrum_bins: Vec::new(),
+        device_telemetry: Vec::new(),
         mixer_scroll_x: 0.0,
         mixer_show_inserts: true,
         mixer_show_sends: true,
@@ -165,7 +173,13 @@ pub fn build_showcase() -> StudioViewModel {
         piano_roll_auto: default_auto_points(),
         color_picker_open: false,
         color_apply_to_track: true,
-    }
+        settings: crate::dialogs_settings::SettingsDialogVm::default(),
+        crash_recovery: crate::dialogs_settings::CrashRecoveryPromptVm::default(),
+        clap_crash_banner: crate::dialogs_settings::ClapCrashBannerVm::default(),
+    };
+    vm.launcher = crate::launcher::LauncherPanelVm::showcase(&vm);
+    vm.refresh_multi_select_summary();
+    vm
 }
 
 pub fn synth_waveform(seed: u64, count: usize, density: f32) -> Vec<(f32, f32)> {
@@ -391,6 +405,7 @@ fn make_track(
     let input_label = match kind {
         TrackKindVm::Midi => "全部 MIDI · 通道 1".to_owned(),
         TrackKindVm::Audio => "立体声输入 1–2".to_owned(),
+        TrackKindVm::AudioOrInstrument => TrackKindVm::AudioOrInstrument.default_input_label().to_owned(),
         TrackKindVm::Group => "编组总线".to_owned(),
         TrackKindVm::Return => "效果返回".to_owned(),
         TrackKindVm::Master => "内部总线".to_owned(),

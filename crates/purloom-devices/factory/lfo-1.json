@@ -1,0 +1,40 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.lfo","suite_version":1,"name":"LFO",
+"suite":{
+"name":"LFO",
+"nodes":[
+{"id":1,"kind":"purloom.lfo","module_version":1,"enabled":true,"params":{"rate":0.540691053,"sync":0.0,"beats":0.4,"wave":0.0,"phase":0.0,"polarity":1.0},"def":1}
+],
+"wires":[
+{"id":2,"from":{"node":1,"key":"out"},"to":{"key":"out"},"amount":1.0}
+],
+"ports":[
+{"key":"out","domain":"control","dir":"out","channels":1}
+],
+"exposed":[
+{"key":"rate","name":"Rate","node":1,"target":"rate"},
+{"key":"sync","name":"Tempo Sync","node":1,"target":"sync"},
+{"key":"beats","name":"Beats","node":1,"target":"beats"},
+{"key":"wave","name":"Wave","node":1,"target":"wave"},
+{"key":"phase","name":"Phase","node":1,"target":"phase"},
+{"key":"polarity","name":"Bipolar","node":1,"target":"polarity"}
+],
+"panels":[{"id":3,"name":"LFO","schema":1,"bindings":[
+{"control":"rate","exposed":"rate"},
+{"control":"sync","exposed":"sync"},
+{"control":"beats","exposed":"beats"},
+{"control":"wave","exposed":"wave"},
+{"control":"phase","exposed":"phase"},
+{"control":"polarity","exposed":"polarity"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":4,"name":"Init","values":{"rate":0.540691053,"sync":0.0,"beats":0.4,"wave":0.0,"phase":0.0,"polarity":1.0}},
+{"id":5,"name":"Slow Sine Drift","values":{"rate":0.32,"sync":0.0,"beats":0.6,"wave":0.0,"phase":0.0,"polarity":1.0}},
+{"id":6,"name":"Beat Synced Tri","values":{"rate":0.540691053,"sync":1.0,"beats":0.4,"wave":0.25,"phase":0.0,"polarity":1.0}},
+{"id":7,"name":"Pluck Saw Down","values":{"rate":0.62,"sync":1.0,"beats":0.2,"wave":0.75,"phase":0.0,"polarity":0.0}}
+],
+"origin":{"kind":"purloom.lfo","version":1}
+},
+"renames":[]
+}

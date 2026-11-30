@@ -24,17 +24,78 @@ pub const ID_REWIND: WidgetId = WidgetId::named("topbar.rewind");
 pub const ID_STOP: WidgetId = WidgetId::named("topbar.stop");
 pub const ID_PLAY: WidgetId = WidgetId::named("topbar.play");
 pub const ID_RECORD: WidgetId = WidgetId::named("topbar.record");
+pub const ID_CAPTURE_MIDI: WidgetId = WidgetId::named("topbar.capture_midi");
 pub const ID_POS_FIELD: WidgetId = WidgetId::named("topbar.pos");
 pub const ID_BPM_FIELD: WidgetId = WidgetId::named("topbar.bpm");
 pub const ID_LOOP: WidgetId = WidgetId::named("topbar.loop");
 pub const ID_METRONOME: WidgetId = WidgetId::named("topbar.metronome");
 pub const ID_AUTOMATION: WidgetId = WidgetId::named("topbar.automation");
+pub const ID_AUTO_MODE: WidgetId = WidgetId::named("topbar.auto_mode");
 pub const ID_GROOVE: WidgetId = WidgetId::named("topbar.groove");
+pub const ID_FREEZE_TRACK: WidgetId = WidgetId::named("topbar.freeze_track");
+pub const ID_SETTINGS: WidgetId = WidgetId::named("topbar.settings");
 pub const ID_LAYOUT_PRESET: WidgetId = WidgetId::named("topbar.layout_preset");
 pub const ID_THEME_MENU_BTN: WidgetId = WidgetId::named("topbar.theme_menu");
 pub const ID_WIN_MIN: WidgetId = WidgetId::named("topbar.win_min");
 pub const ID_WIN_MAX: WidgetId = WidgetId::named("topbar.win_max");
 pub const ID_WIN_CLOSE: WidgetId = WidgetId::named("topbar.win_close");
+
+/// Global automation write mode displayed in the Topbar pill (`Read` / `Touch` / `Latch` / `Write`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TopBarAutoMode {
+    #[default]
+    Read,
+    Touch,
+    Latch,
+    Write,
+}
+
+impl TopBarAutoMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Touch => "Touch",
+            Self::Latch => "Latch",
+            Self::Write => "Write",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Read => Self::Touch,
+            Self::Touch => Self::Latch,
+            Self::Latch => Self::Write,
+            Self::Write => Self::Read,
+        }
+    }
+
+    pub fn from_vm(vm: &StudioViewModel) -> Self {
+        for tr in &vm.tracks {
+            let src = tr.auto_source.trim();
+            if src.eq_ignore_ascii_case("Write") || src.ends_with("Write") {
+                return Self::Write;
+            }
+            if src.eq_ignore_ascii_case("Latch") || src.ends_with("Latch") {
+                return Self::Latch;
+            }
+            if src.eq_ignore_ascii_case("Touch") || src.ends_with("Touch") {
+                return Self::Touch;
+            }
+        }
+        if vm.automation_arm {
+            Self::Touch
+        } else {
+            Self::Read
+        }
+    }
+}
+
+/// Returns whether the currently selected track holds a frozen-track snapshot.
+pub fn is_selected_track_frozen(vm: &StudioViewModel) -> bool {
+    vm.selected_track()
+        .is_some_and(|tr| tr.inserts.iter().any(|name| name == "Frozen Track State"))
+        || vm.devices.iter().any(|d| d.name == "Frozen Track State")
+}
 
 /// Computed layout rects for same-frame hit testing and painting.
 #[derive(Clone, Copy, Debug)]
@@ -52,14 +113,18 @@ pub struct TopBarLayout {
     pub stop: Rect,
     pub play: Rect,
     pub record: Rect,
+    pub capture_midi: Rect,
     pub pos_field: Rect,
     pub bpm_field: Rect,
     pub loop_pill: Rect,
     pub metronome: Rect,
     pub automation: Rect,
+    pub auto_mode: Rect,
     pub groove: Rect,
+    pub freeze_track: Rect,
     pub studio_chip: Rect,
     pub link_chip: Rect,
+    pub settings: Rect,
     pub preset_btn: Rect,
     pub theme_menu_btn: Rect,
     pub win_min: Rect,
@@ -74,59 +139,67 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
     let y_btn = cy - btn_h * 0.5;
     let y_well = cy - well_h * 0.5;
 
-    // Left cluster
-    let mut x = rect.x + 12.0;
+    // Left cluster (ends at 396px from rect.x)
+    let mut x = rect.x + 10.0;
     let menu = Rect::new(x, y_btn, 26.0, btn_h);
-    x = menu.right() + 6.0;
-    let brand = Rect::new(x, rect.y, 78.0, rect.height);
-    x = brand.right() + 8.0;
-    let title = Rect::new(x, rect.y, 92.0, rect.height);
-    x = title.right() + 8.0;
+    x = menu.right() + 4.0;
+    let brand = Rect::new(x, rect.y, 68.0, rect.height);
+    x = brand.right() + 6.0;
+    let title = Rect::new(x, rect.y, 76.0, rect.height);
+    x = title.right() + 6.0;
     let save_dot = Point::new(x + 4.0, cy);
-    let save_text = Rect::new(x + 11.0, rect.y, 84.0, rect.height);
-    x = save_text.right() + 8.0;
-    let undo = Rect::new(x, y_btn, 26.0, btn_h);
-    let redo = Rect::new(undo.right() + 3.0, y_btn, 26.0, btn_h);
-    let save = Rect::new(redo.right() + 3.0, y_btn, 26.0, btn_h);
-    let export = Rect::new(save.right() + 8.0, y_btn, 58.0, btn_h);
+    let save_text = Rect::new(x + 11.0, rect.y, 44.0, rect.height);
+    x = save_text.right() + 6.0;
+    let undo = Rect::new(x, y_btn, 24.0, btn_h);
+    let redo = Rect::new(undo.right() + 2.0, y_btn, 24.0, btn_h);
+    let save = Rect::new(redo.right() + 2.0, y_btn, 24.0, btn_h);
+    let export = Rect::new(save.right() + 5.0, y_btn, 58.0, btn_h);
 
-    // Center transport cluster (total ~544px centered in bar)
-    let center_w = 544.0;
-    let mut cx = (rect.center().x - center_w * 0.5).max(export.right() + 14.0);
-    let rewind = Rect::new(cx, y_btn, 26.0, btn_h);
-    cx = rewind.right() + 3.0;
-    let stop = Rect::new(cx, y_btn, 26.0, btn_h);
-    cx = stop.right() + 4.0;
-    let play = Rect::new(cx, cy - 14.0, 36.0, 28.0);
-    cx = play.right() + 4.0;
-    let record = Rect::new(cx, y_btn, 26.0, btn_h);
-    cx = record.right() + 10.0;
-    let pos_field = Rect::new(cx, y_well, 84.0, well_h);
-    cx = pos_field.right() + 6.0;
-    let bpm_field = Rect::new(cx, y_well, 108.0, well_h);
-    cx = bpm_field.right() + 8.0;
-    let loop_pill = Rect::new(cx, y_btn, 74.0, btn_h);
-    cx = loop_pill.right() + 6.0;
+    // Center transport + timing + automation + freeze cluster (634px wide)
+    let center_w = 634.0;
+    let mut cx = (rect.center().x - center_w * 0.5).max(export.right() + 10.0);
+    let rewind = Rect::new(cx, y_btn, 24.0, btn_h);
+    cx = rewind.right() + 2.0;
+    let stop = Rect::new(cx, y_btn, 24.0, btn_h);
+    cx = stop.right() + 3.0;
+    let play = Rect::new(cx, cy - 14.0, 34.0, 28.0);
+    cx = play.right() + 3.0;
+    let record = Rect::new(cx, y_btn, 24.0, btn_h);
+    cx = record.right() + 3.0;
+    let capture_midi = Rect::new(cx, y_btn, 26.0, btn_h);
+    cx = capture_midi.right() + 7.0;
+    let pos_field = Rect::new(cx, y_well, 76.0, well_h);
+    cx = pos_field.right() + 4.0;
+    let bpm_field = Rect::new(cx, y_well, 98.0, well_h);
+    cx = bpm_field.right() + 6.0;
+    let loop_pill = Rect::new(cx, y_btn, 64.0, btn_h);
+    cx = loop_pill.right() + 4.0;
     let metronome = Rect::new(cx, y_btn, 26.0, btn_h);
-    cx = metronome.right() + 4.0;
+    cx = metronome.right() + 3.0;
     let automation = Rect::new(cx, y_btn, 26.0, btn_h);
-    cx = automation.right() + 6.0;
-    let groove = Rect::new(cx, y_btn, 68.0, btn_h);
+    cx = automation.right() + 3.0;
+    let auto_mode = Rect::new(cx, y_btn, 50.0, btn_h);
+    cx = auto_mode.right() + 4.0;
+    let groove = Rect::new(cx, y_btn, 64.0, btn_h);
+    cx = groove.right() + 4.0;
+    let freeze_track = Rect::new(cx, y_btn, 52.0, btn_h);
 
-    // Right cluster (right-aligned: Studio B · Link · 创作 ⌄ | – □ ×)
+    // Right cluster (Audio status chips · Settings Gear · Theme preset · Window controls)
     let mut rx = rect.right() - 10.0;
     let win_close = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
     rx = win_close.x - 2.0;
     let win_max = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
     rx = win_max.x - 2.0;
     let win_min = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
-    rx = win_min.x - 10.0;
+    rx = win_min.x - 8.0;
     let preset_btn = Rect::new(rx - 98.0, y_btn, 98.0, btn_h);
     let theme_menu_btn = Rect::new(preset_btn.right() - 22.0, y_btn, 22.0, btn_h);
     rx = preset_btn.x - 6.0;
-    let link_chip = Rect::new(rx - 68.0, y_btn, 68.0, btn_h);
-    rx = link_chip.x - 6.0;
-    let studio_chip = Rect::new(rx - 82.0, y_btn, 82.0, btn_h);
+    let settings = Rect::new(rx - 26.0, y_btn, 26.0, btn_h);
+    rx = settings.x - 6.0;
+    let link_chip = Rect::new(rx - 62.0, y_btn, 62.0, btn_h);
+    rx = link_chip.x - 5.0;
+    let studio_chip = Rect::new(rx - 74.0, y_btn, 74.0, btn_h);
 
     TopBarLayout {
         menu,
@@ -142,14 +215,18 @@ pub fn layout_topbar(rect: Rect) -> TopBarLayout {
         stop,
         play,
         record,
+        capture_midi,
         pos_field,
         bpm_field,
         loop_pill,
         metronome,
         automation,
+        auto_mode,
         groove,
+        freeze_track,
         studio_chip,
         link_chip,
+        settings,
         preset_btn,
         theme_menu_btn,
         win_min,
@@ -173,6 +250,7 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
     hits.add(btn(ID_STOP, layout.stop));
     hits.add(btn(ID_PLAY, layout.play));
     hits.add(btn(ID_RECORD, layout.record));
+    hits.add(btn(ID_CAPTURE_MIDI, layout.capture_midi));
     hits.add(
         HitRegion::new(
             ID_POS_FIELD,
@@ -194,15 +272,20 @@ pub fn register_topbar_hits(layout: &TopBarLayout, hits: &mut HitStack) {
     hits.add(btn(ID_LOOP, layout.loop_pill));
     hits.add(btn(ID_METRONOME, layout.metronome));
     hits.add(btn(ID_AUTOMATION, layout.automation));
+    hits.add(btn(ID_AUTO_MODE, layout.auto_mode));
     hits.add(
         HitRegion::new(
             ID_GROOVE,
             layout.groove,
-            Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+            Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
         )
         .layer(ZLayer::Base)
         .cursor(CursorIcon::ResizeNs),
     );
+    hits.add(btn(ID_FREEZE_TRACK, layout.freeze_track));
+    if layout.settings.x > layout.freeze_track.right() + 4.0 {
+        hits.add(btn(ID_SETTINGS, layout.settings));
+    }
     let preset_cycle_rect = Rect::new(
         layout.preset_btn.x,
         layout.preset_btn.y,
@@ -223,6 +306,19 @@ pub fn paint_topbar(
     vm: &StudioViewModel,
     ws: &Workspace,
     input: &InputState,
+) {
+    let mode = TopBarAutoMode::from_vm(vm);
+    paint_topbar_with_auto_mode(ctx, rect, layout, vm, ws, input, mode);
+}
+
+pub fn paint_topbar_with_auto_mode(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &TopBarLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    auto_mode: TopBarAutoMode,
 ) {
     let pal = ctx.palette;
     // Subtle hairline separator under the bar (desk flows behind topbar)
@@ -338,6 +434,19 @@ pub fn paint_topbar(
         vm.recording,
         WidgetState::from_input(ID_RECORD, input),
     );
+    draw_pill_button(
+        ctx,
+        layout.capture_midi,
+        None,
+        Some(Icon::TrackMidi),
+        PillVariant::Tinted(pal.select),
+        WidgetState::from_input(ID_CAPTURE_MIDI, input),
+    );
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(layout.capture_midi.right() - 5.0, layout.capture_midi.y + 5.0),
+        radius: 2.2,
+        color: pal.playhead,
+    });
 
     let pos_text = vm.format_playhead_bar_beat();
     draw_scrub_field(
@@ -386,14 +495,40 @@ pub fn paint_topbar(
         PillVariant::Neutral,
         WidgetState::from_input(ID_METRONOME, input).active(vm.metronome),
     );
+    let auto_armed = vm.automation_arm || auto_mode != TopBarAutoMode::Read;
     draw_pill_button(
         ctx,
         layout.automation,
         None,
         Some(Icon::Automation),
-        PillVariant::Ghost,
-        WidgetState::from_input(ID_AUTOMATION, input).active(vm.automation_arm),
+        if auto_armed {
+            PillVariant::Tinted(pal.record)
+        } else {
+            PillVariant::Ghost
+        },
+        WidgetState::from_input(ID_AUTOMATION, input).active(auto_armed),
     );
+    ctx.cmds.push(Command::Circle {
+        center: Point::new(layout.automation.right() - 4.5, layout.automation.y + 4.5),
+        radius: 2.0,
+        color: if auto_armed { pal.record } else { pal.muted.with_alpha(0.55) },
+    });
+
+    let mode_variant = match auto_mode {
+        TopBarAutoMode::Read => PillVariant::Neutral,
+        TopBarAutoMode::Touch => PillVariant::Tinted(pal.playhead),
+        TopBarAutoMode::Latch => PillVariant::Tinted(pal.select),
+        TopBarAutoMode::Write => PillVariant::Tinted(pal.record),
+    };
+    draw_pill_button(
+        ctx,
+        layout.auto_mode,
+        Some(auto_mode.label()),
+        None,
+        mode_variant,
+        WidgetState::from_input(ID_AUTO_MODE, input).active(auto_mode != TopBarAutoMode::Read),
+    );
+
     let groove_label = format!("律动 {}%", vm.groove_pct);
     draw_pill_button(
         ctx,
@@ -404,8 +539,25 @@ pub fn paint_topbar(
         WidgetState::from_input(ID_GROOVE, input),
     );
 
-    // Right: Audio / Showcase status + Theme preset + Windows caption controls
-    if layout.studio_chip.x > layout.groove.right() + 10.0 {
+    let frozen = is_selected_track_frozen(vm);
+    let has_track = vm.selected_track().is_some();
+    draw_pill_button(
+        ctx,
+        layout.freeze_track,
+        Some(if frozen { "已冻结" } else { "冻结" }),
+        None,
+        if frozen {
+            PillVariant::Tinted(pal.select)
+        } else {
+            PillVariant::Neutral
+        },
+        WidgetState::from_input(ID_FREEZE_TRACK, input)
+            .active(frozen)
+            .disabled(!has_track),
+    );
+
+    // Right: Audio / Showcase status + Settings gear + Theme preset + Windows caption controls
+    if layout.studio_chip.x > layout.freeze_track.right() + 10.0 {
         if vm.project_title == "Quiet Hours" {
             draw_status_chip(
                 ctx,
@@ -432,6 +584,16 @@ pub fn paint_topbar(
             };
             draw_status_chip(ctx, layout.link_chip, Icon::Link, &buf_lbl, None);
         }
+    }
+    if layout.settings.x > layout.freeze_track.right() + 4.0 {
+        draw_pill_button(
+            ctx,
+            layout.settings,
+            None,
+            Some(Icon::Gear),
+            PillVariant::Ghost,
+            WidgetState::from_input(ID_SETTINGS, input),
+        );
     }
 
     let theme_lbl = match ws.theme {
@@ -524,5 +686,161 @@ fn draw_status_chip(
             radius: 2.5,
             color: c,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
+
+    use super::*;
+
+    #[test]
+    fn topbar_1440_and_1280_layout_has_no_clipping_or_overlap() {
+        let mut te = TextEngine::bundled_only();
+        for width in [1440.0_f32, 1280.0] {
+            let bar = Rect::new(0.0, 0.0, width, TOPBAR_H);
+            let l = layout_topbar(bar);
+
+            let ordered_left_to_right = [
+                l.menu,
+                l.brand,
+                l.title,
+                l.save_text,
+                l.undo,
+                l.redo,
+                l.save,
+                l.export,
+                l.rewind,
+                l.stop,
+                l.play,
+                l.record,
+                l.capture_midi,
+                l.pos_field,
+                l.bpm_field,
+                l.loop_pill,
+                l.metronome,
+                l.automation,
+                l.auto_mode,
+                l.groove,
+                l.freeze_track,
+                l.settings,
+                l.preset_btn,
+                l.win_min,
+                l.win_max,
+                l.win_close,
+            ];
+            for r in ordered_left_to_right {
+                assert!(r.x >= bar.x && r.right() <= bar.right(), "out of bounds at {width}: {r:?}");
+                assert!(r.y >= bar.y && r.bottom() <= bar.bottom(), "vertical bounds at {width}: {r:?}");
+            }
+            for pair in ordered_left_to_right.windows(2) {
+                assert!(
+                    pair[0].right() <= pair[1].x + 0.01,
+                    "overlap at {width}: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+
+            if width >= 1440.0 {
+                assert!(l.freeze_track.right() + 10.0 <= l.studio_chip.x);
+                assert!(l.studio_chip.right() < l.link_chip.x);
+                assert!(l.link_chip.right() < l.settings.x);
+                for lbl in ["音频就绪", "音频离线"] {
+                    let shaped = te.shape_line(
+                        lbl,
+                        &type_scale::SMALL_10_5,
+                        Some(l.studio_chip.width - 36.0),
+                    );
+                    assert!(!shaped.truncated, "studio_chip truncated '{lbl}'");
+                }
+                let smp = te.shape_line("256 smp", &type_scale::SMALL_10_5, Some(l.link_chip.width - 28.0));
+                assert!(!smp.truncated, "link_chip truncated '256 smp'");
+            }
+
+            for mode_lbl in ["Read", "Touch", "Latch", "Write"] {
+                let shaped = te.shape_line(
+                    mode_lbl,
+                    &type_scale::LABEL_12,
+                    Some(l.auto_mode.width - 12.0),
+                );
+                assert!(!shaped.truncated, "auto_mode truncated '{mode_lbl}' at {width}");
+            }
+            for freeze_lbl in ["冻结", "已冻结"] {
+                let shaped = te.shape_line(
+                    freeze_lbl,
+                    &type_scale::LABEL_12,
+                    Some(l.freeze_track.width - 12.0),
+                );
+                assert!(!shaped.truncated, "freeze_track truncated '{freeze_lbl}' at {width}");
+            }
+            for theme_lbl in ["Day ⌄", "Night ⌄", "Meadow ⌄", "Tide ⌄", "Aluminum ⌄"] {
+                let shaped = te.shape_line(
+                    theme_lbl,
+                    &type_scale::LABEL_12,
+                    Some(l.preset_btn.width - 8.0),
+                );
+                assert!(!shaped.truncated, "preset_btn truncated '{theme_lbl}' at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn topbar_paints_all_auto_modes_frozen_pill_and_hits_across_five_themes() {
+        let mut vm = StudioViewModel::showcase();
+        if let Some(tr) = vm.tracks.first_mut() {
+            vm.selected_track_id = tr.id;
+            tr.inserts.push("Frozen Track State".to_owned());
+        }
+        assert!(is_selected_track_frozen(&vm));
+
+        let bar = Rect::new(0.0, 0.0, 1440.0, TOPBAR_H);
+        let layout = layout_topbar(bar);
+        let mut hits = HitStack::new();
+        register_topbar_hits(&layout, &mut hits);
+        for id in [
+            ID_CAPTURE_MIDI,
+            ID_METRONOME,
+            ID_AUTOMATION,
+            ID_AUTO_MODE,
+            ID_GROOVE,
+            ID_FREEZE_TRACK,
+            ID_SETTINGS,
+        ] {
+            assert!(hits.get(id).is_some(), "missing hit region for {id:?}");
+        }
+
+        assert_eq!(TopBarAutoMode::Read.next(), TopBarAutoMode::Touch);
+        assert_eq!(TopBarAutoMode::Touch.next(), TopBarAutoMode::Latch);
+        assert_eq!(TopBarAutoMode::Latch.next(), TopBarAutoMode::Write);
+        assert_eq!(TopBarAutoMode::Write.next(), TopBarAutoMode::Read);
+
+        let mut te = TextEngine::bundled_only();
+        let input = InputState::new();
+        for theme in [
+            ThemeId::Day,
+            ThemeId::Night,
+            ThemeId::Meadow,
+            ThemeId::Tide,
+            ThemeId::Aluminum,
+        ] {
+            let ws = Workspace {
+                theme,
+                ..Workspace::default()
+            };
+            let craft = ThemeCraft::for_theme(theme);
+            for mode in [
+                TopBarAutoMode::Read,
+                TopBarAutoMode::Touch,
+                TopBarAutoMode::Latch,
+                TopBarAutoMode::Write,
+            ] {
+                let mut cmds = Vec::new();
+                let mut ctx = PaintCtx::new(theme, &craft, &mut te, &mut cmds);
+                paint_topbar_with_auto_mode(&mut ctx, bar, &layout, &vm, &ws, &input, mode);
+                assert!(!cmds.is_empty());
+            }
+        }
     }
 }

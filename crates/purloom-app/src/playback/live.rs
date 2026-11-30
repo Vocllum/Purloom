@@ -599,6 +599,12 @@ impl PlaybackPort for LivePlayback {
             .collect()
     }
 
+    fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
+        self.session
+            .as_mut()
+            .and_then(Session::take_dsp_probe_consumer)
+    }
+
     fn launcher(&mut self, action: LauncherAction, timing: LaunchTiming) -> Result<(), String> {
         self.queue_launcher(action, LaunchWhen::Timed(timing))
     }

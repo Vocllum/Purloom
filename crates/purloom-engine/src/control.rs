@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::bus_peaks::BusPeakReader;
 use crate::cue::{CueMix, CueShared};
+use crate::dsp_probe::DspProbeConsumer;
 use crate::launcher::{LaunchTiming, LauncherAction};
 use crate::preview::{preview_channel, PreviewError, PreviewPhase, PreviewSender, PreviewStream};
 use crate::transport::{transport_queue, Transport, TransportSender, TRANSPORT_QUEUE_CAPACITY};
@@ -26,6 +27,7 @@ pub struct HostControl {
     engine: Engine,
     telemetry: Arc<Telemetry>,
     bus_peaks: Option<BusPeakReader>,
+    dsp_probe: Option<DspProbeConsumer>,
     preview: PreviewSender,
     cue_shared: Arc<CueShared>,
     sent: u64,
@@ -205,6 +207,11 @@ impl HostControl {
         peaks
     }
 
+    /// Takes the lock-free RT-to-UI DSP probe ring consumer once for UI telemetry polling.
+    pub fn take_dsp_probe_consumer(&mut self) -> Option<DspProbeConsumer> {
+        self.dsp_probe.take()
+    }
+
     /// Plan, bus and table swaps sent whose replaced item `poll` has not freed yet.
     pub fn plans_in_flight(&self) -> usize {
         self.engine.plans_in_flight()
@@ -249,7 +256,8 @@ fn assemble(
         .peaks
         .as_ref()
         .map(|writer| writer.reader());
-    let (handle, processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
+    let (handle, mut processor) = Engine::new(engine, plan).map_err(HostError::Engine)?;
+    let dsp_probe = Some(processor.attach_dsp_probe_ring(crate::DEFAULT_DSP_PROBE_CAPACITY));
     let (sender, receiver) = transport_queue(TRANSPORT_QUEUE_CAPACITY);
     let (preview, voice) = preview_channel();
     let cue_shared = CueShared::new();
@@ -263,6 +271,7 @@ fn assemble(
         engine: handle,
         telemetry: pump.telemetry(),
         bus_peaks,
+        dsp_probe,
         preview,
         cue_shared,
         sent: 0,

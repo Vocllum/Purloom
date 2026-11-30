@@ -1,0 +1,36 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.follower","suite_version":1,"name":"Envelope Follower",
+"suite":{
+"name":"Envelope Follower",
+"nodes":[
+{"id":1,"kind":"purloom.follower","module_version":1,"enabled":true,"params":{"attack":0.25,"release":0.5,"gain":0.0625},"def":1}
+],
+"wires":[
+{"id":2,"from":{"key":"in"},"to":{"node":1,"key":"in"},"amount":1.0},
+{"id":3,"from":{"node":1,"key":"out"},"to":{"key":"out"},"amount":1.0}
+],
+"ports":[
+{"key":"in","domain":"audio","dir":"in","channels":1},
+{"key":"out","domain":"control","dir":"out","channels":1}
+],
+"exposed":[
+{"key":"attack","name":"Attack","node":1,"target":"attack"},
+{"key":"release","name":"Release","node":1,"target":"release"},
+{"key":"gain","name":"Gain","node":1,"target":"gain"}
+],
+"panels":[{"id":4,"name":"Envelope Follower","schema":1,"bindings":[
+{"control":"attack","exposed":"attack"},
+{"control":"release","exposed":"release"},
+{"control":"gain","exposed":"gain"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":5,"name":"Init","values":{"attack":0.25,"release":0.5,"gain":0.0625}},
+{"id":6,"name":"Fast Transient","values":{"attack":0.08,"release":0.32,"gain":0.18}},
+{"id":7,"name":"Smooth Duck","values":{"attack":0.22,"release":0.65,"gain":0.25}},
+{"id":8,"name":"Slow Level Ride","values":{"attack":0.55,"release":0.8,"gain":0.12}}
+],
+"origin":{"kind":"purloom.follower","version":1}
+},
+"renames":[]
+}

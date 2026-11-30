@@ -31,7 +31,12 @@ mod upgrade;
 pub use connection::check_connection;
 pub use diagnostics::{Diagnostic, DiagnosticKind, Severity, Subject};
 pub use events::{compile_events, compile_events_within};
-pub use flatten::flatten;
+pub use flatten::{
+    compile_sidechain_plan, compile_sidechain_plan_with_taps, compute_flat_pdc, flatten,
+    flatten_with_cross_mod, CompiledMixerMod, CompiledSidechainPlan, CompiledSidechainRoute,
+    CrossDeviceModRoute, CrossModFlattenResult, FlatPdcPlan, MixerModTarget, SidechainTap,
+    SidechainTapOverride, SidechainTargetKind, TrackPdcBreakdown,
+};
 pub use graph::Budget;
 pub use lanes::{compile_lanes, LanePlan};
 pub use pass::{

@@ -11,21 +11,25 @@ pub use cards::{
     EQ_FREQ_MAX_HZ, EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_Q_MAX, EQ_Q_MIN,
 };
 
-use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, HighFreqOverlay, LineCapStyle, PathData, Point, Rect, StrokeStyle,
+};
 use purloom_ui_core::{
     radius, type_scale, BottomTab, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
     WidgetId, Workspace, ZLayer, PPQ, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
-    draw_icon, draw_knob, draw_layout_edit_outline, draw_pill_button, draw_segmented_control,
-    draw_sheet, draw_well, Icon, KnobSpec, KnobStyle, PaintCtx, PillVariant, SegmentItem,
-    WidgetState,
+    draw_icon, draw_knob, draw_layout_edit_outline, draw_pill_button, draw_scrub_field,
+    draw_segmented_control, draw_select_chip, draw_sheet, draw_waveform_columns, draw_well, Icon,
+    KnobSpec, KnobStyle, PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
 use crate::mixer::{
     layout_mixer, paint_mixer_with_overlay, register_mixer_hits, MixerLayout,
 };
-use crate::snapshot::{ClipKindVm, DeviceKindVm, StudioViewModel};
+use crate::snapshot::{ClipKindVm, DeviceKindVm, DeviceVm, StudioViewModel};
 
 pub const ID_TAB_DEVICES: WidgetId = WidgetId::named("dock.tab.devices");
 pub const ID_TAB_CLIP: WidgetId = WidgetId::named("dock.tab.clip");
@@ -34,6 +38,13 @@ pub const ID_DEV_CARD_BASE: WidgetId = WidgetId::named("dock.dev.card");
 pub const ID_DEV_BYPASS_BASE: WidgetId = WidgetId::named("dock.dev.bypass");
 pub const ID_DEV_PARAM_BASE: WidgetId = WidgetId::named("dock.dev.param");
 pub const ID_DEV_PRESET_BASE: WidgetId = WidgetId::named("dock.dev.preset");
+pub const ID_DEV_MOD_TOGGLE_BASE: WidgetId = WidgetId::named("dock.dev.mod_toggle");
+pub const ID_MOD_DOCK_TOGGLE: WidgetId = WidgetId::named("dock.mod.header_toggle");
+pub const ID_MOD_ADD_BTN_BASE: WidgetId = WidgetId::named("dock.mod.add");
+pub const ID_MOD_CHIP_BASE: WidgetId = WidgetId::named("dock.mod.chip");
+pub const ID_MOD_MAP_BTN_BASE: WidgetId = WidgetId::named("dock.mod.map");
+pub const ID_MOD_REMOVE_BTN_BASE: WidgetId = WidgetId::named("dock.mod.remove");
+pub const ID_MOD_DEPTH_BASE: WidgetId = WidgetId::named("dock.mod.depth");
 pub const ID_WAVE_BASE: WidgetId = WidgetId::named("dock.wave");
 pub const ID_FILTER_BASE: WidgetId = WidgetId::named("dock.filter");
 pub const ID_EQ_CURVE_BASE: WidgetId = WidgetId::named("dock.eq.curve");
@@ -43,10 +54,372 @@ pub const ID_MIX_TOGGLE_SENDS: WidgetId = WidgetId::named("dock.mix.sends");
 pub const ID_MIX_TOGGLE_INSERTS: WidgetId = WidgetId::named("dock.mix.inserts");
 pub const ID_CLIP_DOCK_GAIN: WidgetId = WidgetId::named("dock.clip.gain");
 pub const ID_CLIP_DOCK_TRANSPOSE: WidgetId = WidgetId::named("dock.clip.transpose");
+pub const ID_CLIP_DOCK_PITCH_FINE: WidgetId = WidgetId::named("dock.clip.pitch_fine");
 pub const ID_CLIP_DOCK_FADE_IN: WidgetId = WidgetId::named("dock.clip.fade_in");
 pub const ID_CLIP_DOCK_FADE_OUT: WidgetId = WidgetId::named("dock.clip.fade_out");
 pub const ID_CLIP_DOCK_LOOP: WidgetId = WidgetId::named("dock.clip.loop");
 pub const ID_CLIP_DOCK_OPEN_EDIT: WidgetId = WidgetId::named("dock.clip.open_edit");
+pub const ID_CLIP_DOCK_WARP_MODE: WidgetId = WidgetId::named("dock.clip.warp_mode");
+pub const ID_CLIP_DOCK_STRETCH_RATIO: WidgetId = WidgetId::named("dock.clip.stretch_ratio");
+pub const ID_CLIP_DOCK_LOOP_START: WidgetId = WidgetId::named("dock.clip.loop_start");
+pub const ID_CLIP_DOCK_LOOP_LEN: WidgetId = WidgetId::named("dock.clip.loop_len");
+pub const ID_CLIP_DOCK_FOLLOW_ACTION: WidgetId = WidgetId::named("dock.clip.follow_action");
+pub const ID_CLIP_DOCK_ENV_LINK: WidgetId = WidgetId::named("dock.clip.env_link");
+pub const ID_CLIP_DOCK_MUTE: WidgetId = WidgetId::named("dock.clip.mute");
+pub const ID_CLIP_DOCK_PREVIEW_STRIP: WidgetId = WidgetId::named("dock.clip.preview_strip");
+
+pub const MOD_STRIP_H: f32 = 26.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModulatorSlotKind {
+    Lfo,
+    EnvFollower,
+    Macro,
+    Random,
+}
+
+impl ModulatorSlotKind {
+    pub const ALL: [Self; 4] = [Self::Lfo, Self::EnvFollower, Self::Macro, Self::Random];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lfo => "LFO",
+            Self::EnvFollower => "Env Follower",
+            Self::Macro => "Macro",
+            Self::Random => "Random",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Lfo => "LFO",
+            Self::EnvFollower => "Env",
+            Self::Macro => "Macro",
+            Self::Random => "Rnd",
+        }
+    }
+
+    pub const fn suite_kind(self) -> &'static str {
+        match self {
+            Self::Lfo => "purloom.lfo",
+            Self::EnvFollower => "purloom.follower",
+            Self::Macro => "purloom.macro",
+            Self::Random => "purloom.random",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModulatorAssignmentVm {
+    pub device_id: u64,
+    pub param_id: u64,
+    pub param_key: String,
+    pub param_label: String,
+    pub depth: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModulatorSlotVm {
+    pub slot_id: u64,
+    pub source_device_id: u64,
+    pub kind: ModulatorSlotKind,
+    pub name: String,
+    pub phase: f32,
+    pub live_value: f32,
+    pub targets: Vec<ModulatorAssignmentVm>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModulatorDockState {
+    pub expanded_devices: Vec<u64>,
+    pub slots: Vec<ModulatorSlotVm>,
+    /// Active `(source_device_id, slot_id)` when in Bitwig-style Modulate-Map mode.
+    pub mapping_slot: Option<(u64, u64)>,
+    pub selected_slot: Option<(u64, u64)>,
+    pub next_slot_id: u64,
+}
+
+impl ModulatorDockState {
+    pub fn is_expanded(&self, device_id: u64) -> bool {
+        self.expanded_devices.contains(&device_id)
+    }
+
+    pub fn toggle_expand(&mut self, device_id: u64) {
+        if let Some(pos) = self.expanded_devices.iter().position(|&id| id == device_id) {
+            self.expanded_devices.remove(pos);
+            if self.mapping_slot.is_some_and(|(did, _)| did == device_id) {
+                self.mapping_slot = None;
+            }
+        } else {
+            self.expanded_devices.push(device_id);
+        }
+    }
+
+    pub fn ensure_expanded(&mut self, device_id: u64) {
+        if !self.expanded_devices.contains(&device_id) {
+            self.expanded_devices.push(device_id);
+        }
+    }
+
+    pub fn slots_for_device(&self, device_id: u64) -> impl Iterator<Item = &ModulatorSlotVm> {
+        self.slots
+            .iter()
+            .filter(move |s| s.source_device_id == device_id)
+    }
+
+    pub fn active_mapping_slot(&self) -> Option<&ModulatorSlotVm> {
+        let (did, sid) = self.mapping_slot?;
+        self.slots
+            .iter()
+            .find(|s| s.source_device_id == did && s.slot_id == sid)
+    }
+
+    pub fn add_slot(&mut self, device_id: u64, kind: ModulatorSlotKind) -> u64 {
+        self.next_slot_id = self.next_slot_id.max(100) + 1;
+        let slot_id = self.next_slot_id;
+        let same_count = self
+            .slots
+            .iter()
+            .filter(|s| s.source_device_id == device_id && s.kind == kind)
+            .count();
+        let name = if same_count == 0 {
+            kind.short_label().to_owned()
+        } else {
+            format!("{} {}", kind.short_label(), same_count + 1)
+        };
+        self.slots.push(ModulatorSlotVm {
+            slot_id,
+            source_device_id: device_id,
+            kind,
+            name,
+            phase: 0.25,
+            live_value: 0.5,
+            targets: Vec::new(),
+        });
+        self.ensure_expanded(device_id);
+        self.selected_slot = Some((device_id, slot_id));
+        slot_id
+    }
+
+    pub fn remove_slot(&mut self, slot_id: u64) -> Vec<ModulatorAssignmentVm> {
+        let Some(pos) = self.slots.iter().position(|s| s.slot_id == slot_id) else {
+            return Vec::new();
+        };
+        let removed = self.slots.remove(pos);
+        if self.mapping_slot.is_some_and(|(_, sid)| sid == slot_id) {
+            self.mapping_slot = None;
+        }
+        if self.selected_slot.is_some_and(|(_, sid)| sid == slot_id) {
+            self.selected_slot = None;
+        }
+        removed.targets
+    }
+
+    pub fn toggle_mapping(&mut self, device_id: u64, slot_id: u64) -> bool {
+        if self.mapping_slot == Some((device_id, slot_id)) {
+            self.mapping_slot = None;
+            false
+        } else {
+            self.mapping_slot = Some((device_id, slot_id));
+            self.selected_slot = Some((device_id, slot_id));
+            self.ensure_expanded(device_id);
+            true
+        }
+    }
+
+    pub fn assign_target(
+        &mut self,
+        slot_id: u64,
+        device_id: u64,
+        param_id: u64,
+        param_key: String,
+        param_label: String,
+        depth: f32,
+    ) {
+        let Some(slot) = self.slots.iter_mut().find(|s| s.slot_id == slot_id) else {
+            return;
+        };
+        let clamped = depth.clamp(-1.0, 1.0);
+        if let Some(existing) = slot
+            .targets
+            .iter_mut()
+            .find(|t| t.device_id == device_id && t.param_id == param_id)
+        {
+            existing.depth = clamped;
+        } else {
+            slot.targets.push(ModulatorAssignmentVm {
+                device_id,
+                param_id,
+                param_key,
+                param_label,
+                depth: clamped,
+            });
+        }
+    }
+
+    pub fn sync_from_vm(&mut self, vm: &StudioViewModel) {
+        for dev in &vm.devices {
+            for p in &dev.params {
+                if let Some(depth) = p.mod_range {
+                    let already_mapped = self.slots.iter().any(|s| {
+                        s.targets
+                            .iter()
+                            .any(|t| t.device_id == dev.id && t.param_id == p.id)
+                    });
+                    if !already_mapped {
+                        self.next_slot_id = self.next_slot_id.max(100) + 1;
+                        let sid = self.next_slot_id;
+                        self.slots.push(ModulatorSlotVm {
+                            slot_id: sid,
+                            source_device_id: dev.id,
+                            kind: ModulatorSlotKind::Lfo,
+                            name: "LFO".to_owned(),
+                            phase: 0.35,
+                            live_value: (0.5 + depth).clamp(0.0, 1.0),
+                            targets: vec![ModulatorAssignmentVm {
+                                device_id: dev.id,
+                                param_id: p.id,
+                                param_key: p.key.clone(),
+                                param_label: p.label.clone(),
+                                depth,
+                            }],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn device_has_mod_activity(&self, dev: &DeviceVm) -> bool {
+        self.slots.iter().any(|s| s.source_device_id == dev.id)
+            || dev.params.iter().any(|p| p.mod_range.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ClipFollowAction {
+    #[default]
+    None,
+    Next,
+    Prev,
+    First,
+    Last,
+    Any,
+    PlayAgain,
+    Stop,
+}
+
+impl ClipFollowAction {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::None => Self::Next,
+            Self::Next => Self::Prev,
+            Self::Prev => Self::First,
+            Self::First => Self::Last,
+            Self::Last => Self::Any,
+            Self::Any => Self::PlayAgain,
+            Self::PlayAgain => Self::Stop,
+            Self::Stop => Self::None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "后续: 无",
+            Self::Next => "后续: 下一",
+            Self::Prev => "后续: 上一",
+            Self::First => "后续: 首个",
+            Self::Last => "后续: 末个",
+            Self::Any => "后续: 随机",
+            Self::PlayAgain => "后续: 重播",
+            Self::Stop => "后续: 停止",
+        }
+    }
+}
+
+pub const CLIP_WARP_MODES: &[&str] = &["关闭", "Repitch", "Stretch", "Beats", "Tones", "Texture"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipEditorExtras {
+    pub fine_pitch_cents: i32,
+    pub warp_mode: String,
+    pub stretch_ratio: f32,
+    pub loop_start_bars: f32,
+    pub follow_action: ClipFollowAction,
+    pub follow_bars: f32,
+    pub envelope_linked: bool,
+}
+
+impl Default for ClipEditorExtras {
+    fn default() -> Self {
+        Self {
+            fine_pitch_cents: 0,
+            warp_mode: "Stretch".to_owned(),
+            stretch_ratio: 1.0,
+            loop_start_bars: 0.0,
+            follow_action: ClipFollowAction::None,
+            follow_bars: 4.0,
+            envelope_linked: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipDockState {
+    pub per_clip: Vec<(u64, ClipEditorExtras)>,
+}
+
+impl ClipDockState {
+    pub fn sync_from_vm(&mut self, vm: &StudioViewModel) {
+        for c in &vm.clips {
+            if !self.per_clip.iter().any(|(id, _)| *id == c.id) {
+                let mut ex = ClipEditorExtras::default();
+                if !c.stretch_mode.trim().is_empty() {
+                    ex.warp_mode = c.stretch_mode.clone();
+                } else if c.kind == ClipKindVm::Midi {
+                    ex.warp_mode = "关闭".to_owned();
+                }
+                ex.follow_bars = c.loop_bars.max(1.0);
+                self.per_clip.push((c.id, ex));
+            }
+        }
+    }
+
+    pub fn extras(&self, clip_id: u64) -> ClipEditorExtras {
+        self.per_clip
+            .iter()
+            .find(|(id, _)| *id == clip_id)
+            .map(|(_, e)| e.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn extras_mut(&mut self, clip_id: u64) -> &mut ClipEditorExtras {
+        if let Some(pos) = self.per_clip.iter().position(|(id, _)| *id == clip_id) {
+            &mut self.per_clip[pos].1
+        } else {
+            self.per_clip.push((clip_id, ClipEditorExtras::default()));
+            let last = self.per_clip.len() - 1;
+            &mut self.per_clip[last].1
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModStripSlotLayout {
+    pub slot_id: u64,
+    pub chip_rect: Rect,
+    pub map_btn: Rect,
+    pub remove_btn: Rect,
+    pub depth_rect: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModStripLayout {
+    pub device_id: u64,
+    pub rect: Rect,
+    pub add_btn: Rect,
+    pub slots: Vec<ModStripSlotLayout>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DeviceCardLayout {
@@ -54,6 +427,8 @@ pub struct DeviceCardLayout {
     pub rect: Rect,
     pub bypass_dot: Rect,
     pub preset_rect: Rect,
+    pub mod_toggle_rect: Rect,
+    pub mod_strip: Option<ModStripLayout>,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
     pub eq_curve_rect: Option<Rect>,
@@ -64,10 +439,20 @@ pub struct DeviceCardLayout {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClipDockLayout {
     pub clip_id: u64,
+    pub header_rect: Rect,
+    pub mute_btn: Rect,
     pub gain_knob: Rect,
     pub transpose_knob: Rect,
+    pub pitch_fine_knob: Rect,
     pub fade_in_knob: Rect,
     pub fade_out_knob: Rect,
+    pub warp_mode_btn: Rect,
+    pub stretch_ratio_field: Rect,
+    pub loop_start_field: Rect,
+    pub loop_len_field: Rect,
+    pub follow_action_btn: Rect,
+    pub env_link_btn: Rect,
+    pub preview_rect: Rect,
     pub loop_btn: Rect,
     pub open_edit_btn: Rect,
 }
@@ -103,6 +488,7 @@ pub struct DockLayout {
     pub header: Rect,
     pub tab_bar: Rect,
     pub tab_rects: [Rect; 3],
+    pub mod_header_btn: Rect,
     pub body: Rect,
     pub cards: Vec<DeviceCardLayout>,
     pub mixer: Option<MixerLayout>,
@@ -114,24 +500,175 @@ fn layout_clip_dock(body: Rect, vm: &StudioViewModel) -> Option<ClipDockLayout> 
     let clip = vm
         .selected_clip()
         .or_else(|| vm.clips.first())?;
-    let pad = 10.0;
-    let ky = body.y + 52.0;
-    let kh = (body.height - 62.0).clamp(36.0, 82.0);
-    let kw = ((body.width - 260.0) / 4.0).clamp(48.0, 96.0);
-    let kx = body.x + pad;
-    let btn_x = (kx + kw * 4.0 + 18.0).min((body.right() - 160.0).max(kx + 8.0));
+    let pad = 8.0;
+    let header_rect = Rect::new(
+        body.x + pad,
+        body.y + 4.0,
+        (body.width - pad * 2.0).max(0.0),
+        28.0,
+    );
+    let btn_y = header_rect.y + 3.0;
+    let open_edit_w = 88.0_f32.min((header_rect.width * 0.25).max(48.0));
+    let open_edit_btn = Rect::new(
+        (header_rect.right() - open_edit_w).max(header_rect.x),
+        btn_y,
+        open_edit_w,
+        22.0,
+    );
+    let loop_w = 64.0_f32.min((open_edit_btn.x - header_rect.x - 6.0).max(0.0));
+    let loop_btn = if loop_w >= 28.0 {
+        Rect::new(open_edit_btn.x - 6.0 - loop_w, btn_y, loop_w, 22.0)
+    } else {
+        Rect::ZERO
+    };
+    let mute_x_end = if loop_btn.width > 0.0 {
+        loop_btn.x - 6.0
+    } else {
+        open_edit_btn.x - 6.0
+    };
+    let mute_w = 44.0_f32.min((mute_x_end - header_rect.x - 120.0).max(0.0));
+    let mute_btn = if mute_w >= 28.0 {
+        Rect::new(mute_x_end - mute_w, btn_y, mute_w, 22.0)
+    } else {
+        Rect::ZERO
+    };
+
+    let content = Rect::new(
+        body.x + pad,
+        header_rect.bottom() + 4.0,
+        (body.width - pad * 2.0).max(0.0),
+        (body.bottom() - header_rect.bottom() - 8.0).max(0.0),
+    );
+    let (left_w, preview_rect) = if content.width >= 440.0 {
+        let lw = (content.width * 0.50).clamp(260.0, 460.0);
+        let gap = 10.0;
+        let pr = Rect::new(
+            content.x + lw + gap,
+            content.y,
+            (content.width - lw - gap).max(0.0),
+            content.height,
+        );
+        (lw, pr)
+    } else {
+        (content.width, Rect::ZERO)
+    };
+
+    let knob_gap = 6.0;
+    let kw = ((left_w - knob_gap * 4.0).max(20.0) / 5.0).clamp(32.0, 76.0);
+    let two_rows = content.height >= 124.0;
+    let kh = if two_rows {
+        (content.height - 62.0).clamp(44.0, 78.0)
+    } else {
+        (content.height - 28.0).clamp(34.0, 66.0)
+    };
+    let ky = content.y + 2.0;
+
+    let gain_knob = Rect::new(content.x, ky, kw, kh);
+    let transpose_knob = Rect::new(content.x + (kw + knob_gap), ky, kw, kh);
+    let pitch_fine_knob = Rect::new(content.x + (kw + knob_gap) * 2.0, ky, kw, kh);
+    let fade_in_knob = Rect::new(content.x + (kw + knob_gap) * 3.0, ky, kw, kh);
+    let fade_out_knob = Rect::new(content.x + (kw + knob_gap) * 4.0, ky, kw, kh);
+
+    let row1_y = ky + kh + 6.0;
+    let row_h = 22.0;
+    let col3_gap = 6.0;
+    let col3_w = ((left_w - col3_gap * 2.0).max(0.0) / 3.0).max(0.0);
+    let (warp_mode_btn, stretch_ratio_field, env_link_btn) =
+        if row1_y + row_h <= content.bottom() + 0.01 && col3_w >= 24.0 {
+            (
+                Rect::new(content.x, row1_y, col3_w, row_h),
+                Rect::new(content.x + col3_w + col3_gap, row1_y, col3_w, row_h),
+                Rect::new(content.x + (col3_w + col3_gap) * 2.0, row1_y, col3_w, row_h),
+            )
+        } else {
+            (Rect::ZERO, Rect::ZERO, Rect::ZERO)
+        };
+
+    let row2_y = row1_y + row_h + 5.0;
+    let (loop_start_field, loop_len_field, follow_action_btn) =
+        if two_rows && row2_y + row_h <= content.bottom() + 0.01 && col3_w >= 24.0 {
+            (
+                Rect::new(content.x, row2_y, col3_w, row_h),
+                Rect::new(content.x + col3_w + col3_gap, row2_y, col3_w, row_h),
+                Rect::new(content.x + (col3_w + col3_gap) * 2.0, row2_y, col3_w, row_h),
+            )
+        } else {
+            (Rect::ZERO, Rect::ZERO, Rect::ZERO)
+        };
+
     Some(ClipDockLayout {
         clip_id: clip.id,
-        gain_knob: Rect::new(kx, ky, kw, kh),
-        transpose_knob: Rect::new(kx + kw + 6.0, ky, kw, kh),
-        fade_in_knob: Rect::new(kx + (kw + 6.0) * 2.0, ky, kw, kh),
-        fade_out_knob: Rect::new(kx + (kw + 6.0) * 3.0, ky, kw, kh),
-        loop_btn: Rect::new(btn_x, ky + 6.0, 74.0, 24.0),
-        open_edit_btn: Rect::new(btn_x, ky + 38.0, 96.0, 24.0),
+        header_rect,
+        mute_btn,
+        gain_knob,
+        transpose_knob,
+        pitch_fine_knob,
+        fade_in_knob,
+        fade_out_knob,
+        warp_mode_btn,
+        stretch_ratio_field,
+        loop_start_field,
+        loop_len_field,
+        follow_action_btn,
+        env_link_btn,
+        preview_rect,
+        loop_btn,
+        open_edit_btn,
     })
 }
 
+fn layout_mod_strip(
+    device_id: u64,
+    strip_rect: Rect,
+    mod_state: &ModulatorDockState,
+) -> ModStripLayout {
+    let add_btn = Rect::new(strip_rect.x + 4.0, strip_rect.y + 4.0, 18.0, 18.0);
+    let mut slots = Vec::new();
+    let mut cx = add_btn.right() + 5.0;
+    let avail_right = strip_rect.right() - 4.0;
+    for slot in mod_state.slots_for_device(device_id) {
+        let rem = avail_right - cx;
+        if rem < 44.0 {
+            break;
+        }
+        let has_targets = !slot.targets.is_empty();
+        let ideal_w: f32 = if has_targets { 96.0 } else { 72.0 };
+        let cw = ideal_w.min(rem);
+        let chip_rect = Rect::new(cx, strip_rect.y + 3.0, cw, 20.0);
+        let remove_btn = Rect::new(chip_rect.right() - 15.0, chip_rect.y + 3.0, 13.0, 14.0);
+        let map_btn = Rect::new(remove_btn.x - 17.0, chip_rect.y + 2.0, 15.0, 16.0);
+        let depth_rect = if has_targets && cw >= 78.0 {
+            Rect::new(map_btn.x - 28.0, chip_rect.y + 2.0, 26.0, 16.0)
+        } else {
+            Rect::ZERO
+        };
+        slots.push(ModStripSlotLayout {
+            slot_id: slot.slot_id,
+            chip_rect,
+            map_btn,
+            remove_btn,
+            depth_rect,
+        });
+        cx = chip_rect.right() + 4.0;
+    }
+    ModStripLayout {
+        device_id,
+        rect: strip_rect,
+        add_btn,
+        slots,
+    }
+}
+
 pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayout {
+    layout_dock_with_state(rect, vm, ws, &ModulatorDockState::default())
+}
+
+pub fn layout_dock_with_state(
+    rect: Rect,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    mod_state: &ModulatorDockState,
+) -> DockLayout {
     let header = Rect::new(rect.x, rect.y, rect.width, 34.0);
     let tab_bar = Rect::new(header.x + 10.0, header.y + 5.0, 156.0, 24.0);
     let tw = (tab_bar.width - 4.0) / 3.0;
@@ -159,6 +696,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             header,
             tab_bar,
             tab_rects,
+            mod_header_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
             mixer: Some(layout_mixer(body, vm)),
@@ -172,6 +710,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             header,
             tab_bar,
             tab_rects,
+            mod_header_btn: Rect::ZERO,
             body,
             cards: Vec::new(),
             mixer: None,
@@ -179,6 +718,12 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             clip_editor: layout_clip_dock(body, vm),
         };
     }
+
+    let mod_header_btn = if header.width >= 380.0 && !vm.devices.is_empty() {
+        Rect::new(header.right() - 102.0, header.y + 6.0, 92.0, 22.0)
+    } else {
+        Rect::ZERO
+    };
 
     let gap = 10.0;
     let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(0.0);
@@ -216,17 +761,39 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         };
         let card_x = x.min(body.right());
         let card_w = w.min((body.right() - card_x).max(0.0));
-        let card_r = Rect::new(card_x, body.y, card_w, body.height);
+        let expanded = mod_state.is_expanded(dev.id) && body.height >= 150.0 && card_w >= 84.0;
+        let (mod_strip, card_r) = if expanded {
+            let strip_r = Rect::new(card_x, body.y, card_w, MOD_STRIP_H);
+            let cr = Rect::new(
+                card_x,
+                body.y + MOD_STRIP_H + 2.0,
+                card_w,
+                (body.height - MOD_STRIP_H - 2.0).max(0.0),
+            );
+            (Some(layout_mod_strip(dev.id, strip_r, mod_state)), cr)
+        } else {
+            (None, Rect::new(card_x, body.y, card_w, body.height))
+        };
         let bypass_dot = Rect::new(
             (card_r.x + 10.0).min(card_r.right()),
             card_r.y + 9.0,
             14.0_f32.min((card_r.width - 10.0).max(0.0)),
             14.0_f32.min((card_r.height - 9.0).max(0.0)),
         );
+        let mod_toggle_rect = if card_r.width >= 165.0 && card_r.height >= 30.0 {
+            Rect::new(card_r.right() - 24.0, card_r.y + 7.0, 18.0, 18.0)
+        } else {
+            Rect::ZERO
+        };
         let preset_rect = if card_r.width >= 90.0 {
             let min_px = card_r.center().x + SMALL_TARGET_SLOP + 2.0;
             let px = (card_r.x + card_r.width * 0.58).max(min_px);
-            let pw = (card_r.right() - 6.0 - px).max(0.0);
+            let right_lim = if mod_toggle_rect.width > 0.0 {
+                mod_toggle_rect.x - 4.0
+            } else {
+                card_r.right() - 6.0
+            };
+            let pw = (right_lim - px).max(0.0);
             if pw >= 16.0 {
                 Rect::new(px, card_r.y + 5.0, pw, 22.0)
             } else {
@@ -415,6 +982,8 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             rect: card_r,
             bypass_dot,
             preset_rect,
+            mod_toggle_rect,
+            mod_strip,
             knob_rects,
             mode_rects,
             eq_curve_rect,
@@ -428,6 +997,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         header,
         tab_bar,
         tab_rects,
+        mod_header_btn,
         body,
         cards: cards_out,
         mixer: None,
@@ -444,6 +1014,13 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
     ] {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
+        );
+    }
+    if !layout.mod_header_btn.is_empty() {
+        hits.add(
+            HitRegion::new(ID_MOD_DOCK_TOGGLE, layout.mod_header_btn, Sense::CLICK)
                 .layer(ZLayer::Base)
                 .cursor(CursorIcon::Pointer),
         );
@@ -467,32 +1044,108 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
         for (id, r) in [
             (ID_CLIP_DOCK_GAIN, clip.gain_knob),
             (ID_CLIP_DOCK_TRANSPOSE, clip.transpose_knob),
+            (ID_CLIP_DOCK_PITCH_FINE, clip.pitch_fine_knob),
             (ID_CLIP_DOCK_FADE_IN, clip.fade_in_knob),
             (ID_CLIP_DOCK_FADE_OUT, clip.fade_out_knob),
+            (ID_CLIP_DOCK_STRETCH_RATIO, clip.stretch_ratio_field),
+            (ID_CLIP_DOCK_LOOP_START, clip.loop_start_field),
+            (ID_CLIP_DOCK_LOOP_LEN, clip.loop_len_field),
         ] {
-            hits.add(
-                HitRegion::new(id, r, Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS)
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::ResizeNs)
-                    .auto_slop(),
-            );
+            if !r.is_empty() {
+                hits.add(
+                    HitRegion::new(id, r, Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::ResizeNs)
+                        .auto_slop(),
+                );
+            }
         }
         for (id, r) in [
+            (ID_CLIP_DOCK_MUTE, clip.mute_btn),
             (ID_CLIP_DOCK_LOOP, clip.loop_btn),
             (ID_CLIP_DOCK_OPEN_EDIT, clip.open_edit_btn),
+            (ID_CLIP_DOCK_WARP_MODE, clip.warp_mode_btn),
+            (ID_CLIP_DOCK_FOLLOW_ACTION, clip.follow_action_btn),
+            (ID_CLIP_DOCK_ENV_LINK, clip.env_link_btn),
         ] {
+            if !r.is_empty() {
+                hits.add(
+                    HitRegion::new(id, r, Sense::CLICK)
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::Pointer),
+                );
+            }
+        }
+        if !clip.preview_rect.is_empty() {
             hits.add(
-                HitRegion::new(id, r, Sense::CLICK)
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer),
+                HitRegion::new(
+                    ID_CLIP_DOCK_PREVIEW_STRIP,
+                    clip.preview_rect,
+                    Sense::CLICK | Sense::DRAG,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
             );
         }
         return;
     }
     for card in &layout.cards {
-        // Carve bypass_dot, preset_rect, and knob_rects (+ slop) out of ID_DEV_CARD_BASE
-        // so small-target slop hits are never shadowed by exact card hits. Register body first
-        // and header second so `HitStack::get(ID_DEV_CARD_BASE)` lands in the unobstructed header.
+        if let Some(strip) = &card.mod_strip {
+            hits.add(
+                HitRegion::new(
+                    ID_MOD_ADD_BTN_BASE.child(strip.device_id),
+                    strip.add_btn,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
+            );
+            for slot in &strip.slots {
+                hits.add(
+                    HitRegion::new(
+                        ID_MOD_CHIP_BASE.child(slot.slot_id),
+                        slot.chip_rect,
+                        Sense::CLICK | Sense::SCROLL,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer),
+                );
+                if !slot.depth_rect.is_empty() {
+                    hits.add(
+                        HitRegion::new(
+                            ID_MOD_DEPTH_BASE.child(slot.slot_id),
+                            slot.depth_rect,
+                            Sense::CLICK | Sense::DRAG | Sense::SCROLL,
+                        )
+                        .layer(ZLayer::Base)
+                        .cursor(CursorIcon::ResizeNs),
+                    );
+                }
+                hits.add(
+                    HitRegion::new(
+                        ID_MOD_MAP_BTN_BASE.child(slot.slot_id),
+                        slot.map_btn,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer)
+                    .auto_slop(),
+                );
+                hits.add(
+                    HitRegion::new(
+                        ID_MOD_REMOVE_BTN_BASE.child(slot.slot_id),
+                        slot.remove_btn,
+                        Sense::CLICK,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Pointer)
+                    .auto_slop(),
+                );
+            }
+        }
+        // Carve bypass_dot, preset_rect, mod_toggle_rect, and knob_rects (+ slop) out of
+        // ID_DEV_CARD_BASE so small-target slop hits are never shadowed by exact card hits.
         let knobs_top = card
             .knob_rects
             .iter()
@@ -512,6 +1165,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
         let header_x = (card.bypass_dot.right() + SMALL_TARGET_SLOP).min(card.rect.right());
         let header_right = if card.preset_rect.width > 0.0 {
             card.preset_rect.x - SMALL_TARGET_SLOP
+        } else if card.mod_toggle_rect.width > 0.0 {
+            card.mod_toggle_rect.x - SMALL_TARGET_SLOP
         } else {
             card.rect.right()
         };
@@ -523,6 +1178,18 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                     Sense::CLICK,
                 )
                 .layer(ZLayer::Base),
+            );
+        }
+        if card.mod_toggle_rect.width > 0.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_MOD_TOGGLE_BASE.child(card.device_id),
+                    card.mod_toggle_rect,
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .auto_slop(),
             );
         }
         if let Some(eq_r) = card.eq_curve_rect {
@@ -616,6 +1283,33 @@ pub(crate) fn paint_dock_with_overlay(
     ws: &Workspace,
     input: &InputState,
     overlay: Option<&mut HighFreqOverlay>,
+) {
+    let default_mod = ModulatorDockState::default();
+    let default_clip = ClipDockState::default();
+    paint_dock_with_state(
+        ctx,
+        rect,
+        layout,
+        vm,
+        ws,
+        input,
+        &default_mod,
+        &default_clip,
+        overlay,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_dock_with_state(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &DockLayout,
+    vm: &StudioViewModel,
+    ws: &Workspace,
+    input: &InputState,
+    mod_state: &ModulatorDockState,
+    clip_state: &ClipDockState,
+    mut overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     draw_sheet(rect, radius::SHEET, None, pal, ctx.craft, ctx.cmds);
@@ -724,16 +1418,96 @@ pub(crate) fn paint_dock_with_overlay(
             pal.muted,
             ctx.cmds,
         );
+        if !layout.mod_header_btn.is_empty() {
+            let sel_dev_id = vm
+                .selected_device()
+                .map(|d| d.id)
+                .or_else(|| vm.devices.first().map(|d| d.id))
+                .unwrap_or(0);
+            let any_expanded = mod_state.is_expanded(sel_dev_id)
+                || !mod_state.expanded_devices.is_empty();
+            let mod_count = mod_state.slots.len();
+            let lbl = if mod_state.mapping_slot.is_some() {
+                "映射中...".to_owned()
+            } else if mod_count > 0 {
+                format!("调制器 ({mod_count})")
+            } else {
+                "调制器".to_owned()
+            };
+            draw_pill_button(
+                ctx,
+                layout.mod_header_btn,
+                Some(&lbl),
+                None,
+                if mod_state.mapping_slot.is_some() || any_expanded {
+                    PillVariant::Tinted(pal.select)
+                } else {
+                    PillVariant::Neutral
+                },
+                WidgetState::from_input(ID_MOD_DOCK_TOGGLE, input)
+                    .active(any_expanded || mod_state.mapping_slot.is_some()),
+            );
+        }
     }
 
     if let Some(mixer) = &layout.mixer {
-        paint_mixer_with_overlay(ctx, layout.body, mixer, vm, input, overlay);
+        paint_mixer_with_overlay(
+            ctx,
+            layout.body,
+            mixer,
+            vm,
+            input,
+            overlay.as_deref_mut(),
+        );
+        if mod_state.mapping_slot.is_some() {
+            paint_mixer_mod_map_targets(ctx, mixer, input);
+        }
     } else if let Some(clip_ed) = &layout.clip_editor {
-        paint_clip_dock_editor(ctx, layout.body, clip_ed, vm, track_color, input);
+        paint_clip_dock_editor(
+            ctx,
+            layout.body,
+            clip_ed,
+            vm,
+            clip_state,
+            track_color,
+            input,
+            overlay.as_deref_mut(),
+        );
     } else {
         for (idx, card) in layout.cards.iter().enumerate() {
             if let Some(dev) = vm.devices.iter().find(|d| d.id == card.device_id) {
-                cards::paint_device_card(ctx, card, dev, vm, track_color, input);
+                if let Some(strip) = &card.mod_strip {
+                    paint_mod_strip(ctx, strip, mod_state, track_color, input);
+                }
+                let ov_ref = overlay.as_deref_mut();
+                cards::paint_device_card_with_overlay(ctx, card, dev, vm, track_color, input, ov_ref);
+                if let Some(ov) = overlay.as_deref_mut() {
+                    let telem = vm
+                        .device_telemetry
+                        .iter()
+                        .find(|t| t.device_id == dev.id);
+                    let spec = telem
+                        .filter(|t| !t.spectrum_db.is_empty())
+                        .map(|t| t.spectrum_db.as_slice());
+                    let gr = telem.and_then(|t| t.gr_db);
+                    let mod_vals = telem.map_or(&[][..], |t| t.mod_live_values.as_slice());
+                    cards::emit_device_card_live_overlay(
+                        card,
+                        dev,
+                        spec,
+                        gr,
+                        mod_vals,
+                        track_color,
+                        pal,
+                        ov,
+                    );
+                }
+                if !card.mod_toggle_rect.is_empty() {
+                    paint_card_mod_toggle(ctx, card, dev, mod_state, input);
+                }
+                if mod_state.mapping_slot.is_some() {
+                    paint_card_mod_map_targets(ctx, card, dev, mod_state, input);
+                }
                 if idx + 1 < layout.cards.len() {
                     draw_icon(
                         Icon::Plus,
@@ -748,13 +1522,331 @@ pub(crate) fn paint_dock_with_overlay(
     ctx.cmds.push(Command::PopClip);
 }
 
+fn paint_card_mod_toggle(
+    ctx: &mut PaintCtx<'_>,
+    card: &DeviceCardLayout,
+    dev: &DeviceVm,
+    mod_state: &ModulatorDockState,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let r = card.mod_toggle_rect;
+    let wid = ID_DEV_MOD_TOGGLE_BASE.child(dev.id);
+    let hovered = input.hovered() == Some(wid);
+    let expanded = mod_state.is_expanded(dev.id);
+    let active_mods = mod_state.slots_for_device(dev.id).count();
+    let has_activity = active_mods > 0 || mod_state.device_has_mod_activity(dev);
+    let fill = if expanded {
+        pal.select.with_alpha(0.22)
+    } else if hovered {
+        pal.sheet_3
+    } else if has_activity {
+        pal.select.with_alpha(0.12)
+    } else {
+        pal.sheet_2
+    };
+    ctx.cmds.push(Command::RoundedRect {
+        rect: r,
+        radii: [radius::CHIP; 4],
+        fill,
+        border_width: 1.0,
+        border_color: if expanded || has_activity {
+            pal.select.with_alpha(0.65)
+        } else {
+            pal.line
+        },
+    });
+    if active_mods > 0 {
+        let lbl = format!("{active_mods}");
+        ctx.text.draw_label(
+            &lbl,
+            &type_scale::CAPTION_10,
+            r,
+            TextAlign::Center,
+            if expanded { pal.ink } else { pal.select },
+            ctx.cmds,
+        );
+    } else {
+        draw_icon(
+            Icon::Automation,
+            r.inflate(-3.0),
+            if expanded || hovered || has_activity {
+                pal.select
+            } else {
+                pal.muted
+            },
+            ctx.cmds,
+        );
+    }
+}
+
+fn paint_mod_strip(
+    ctx: &mut PaintCtx<'_>,
+    strip: &ModStripLayout,
+    mod_state: &ModulatorDockState,
+    track_color: Color,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    draw_well(strip.rect, radius::CONTROL, Some(pal.well), pal, ctx.cmds);
+    let add_wid = ID_MOD_ADD_BTN_BASE.child(strip.device_id);
+    draw_pill_button(
+        ctx,
+        strip.add_btn,
+        None,
+        Some(Icon::Plus),
+        PillVariant::Neutral,
+        WidgetState::from_input(add_wid, input),
+    );
+    if strip.slots.is_empty() {
+        let hint_r = Rect::new(
+            strip.add_btn.right() + 6.0,
+            strip.rect.y,
+            (strip.rect.right() - strip.add_btn.right() - 10.0).max(0.0),
+            strip.rect.height,
+        );
+        if hint_r.width >= 36.0 {
+            ctx.text.draw_label(
+                "+ 添加调制器 (LFO / Env / Macro)",
+                &type_scale::CAPTION_10,
+                hint_r,
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+        return;
+    }
+
+    for slot_l in &strip.slots {
+        let Some(slot) = mod_state.slots.iter().find(|s| s.slot_id == slot_l.slot_id) else {
+            continue;
+        };
+        let is_mapping = mod_state.mapping_slot == Some((strip.device_id, slot.slot_id));
+        let is_selected = mod_state.selected_slot == Some((strip.device_id, slot.slot_id));
+        let chip_wid = ID_MOD_CHIP_BASE.child(slot.slot_id);
+        let chip_hov = input.hovered() == Some(chip_wid);
+
+        ctx.cmds.push(Command::RoundedRect {
+            rect: slot_l.chip_rect,
+            radii: [radius::CHIP; 4],
+            fill: if is_mapping {
+                pal.select.with_alpha(0.22)
+            } else if is_selected {
+                pal.raised
+            } else if chip_hov {
+                pal.sheet_3
+            } else {
+                pal.sheet_2
+            },
+            border_width: if is_mapping || is_selected { 1.25 } else { 1.0 },
+            border_color: if is_mapping {
+                pal.select
+            } else if is_selected {
+                pal.line_strong
+            } else {
+                pal.line
+            },
+        });
+
+        // Live phase / value indicator dot
+        let dot_x = slot_l.chip_rect.x + 7.0;
+        let dot_y = slot_l.chip_rect.center().y + (0.5 - slot.live_value.clamp(0.0, 1.0)) * 5.0;
+        let dot_r = 2.4 + slot.phase.clamp(0.0, 1.0) * 1.1;
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(dot_x, dot_y),
+            radius: dot_r,
+            color: if is_mapping { pal.select } else { track_color },
+        });
+
+        // Slot name
+        let name_x = dot_x + 6.0;
+        let name_end = if !slot_l.depth_rect.is_empty() {
+            slot_l.depth_rect.x - 2.0
+        } else {
+            slot_l.map_btn.x - 2.0
+        };
+        let name_w = (name_end - name_x).max(0.0);
+        if name_w >= 12.0 {
+            ctx.text.draw_label(
+                &slot.name,
+                &type_scale::CAPTION_10,
+                Rect::new(name_x, slot_l.chip_rect.y, name_w, slot_l.chip_rect.height),
+                TextAlign::Start,
+                pal.ink,
+                ctx.cmds,
+            );
+        }
+
+        // Depth badge
+        if !slot_l.depth_rect.is_empty() {
+            let depth = slot.targets.first().map_or(0.0, |t| t.depth);
+            let badge = format!("{:+.0}%", depth * 100.0);
+            let depth_wid = ID_MOD_DEPTH_BASE.child(slot.slot_id);
+            let depth_hov = input.hovered() == Some(depth_wid);
+            ctx.cmds.push(Command::RoundedRect {
+                rect: slot_l.depth_rect,
+                radii: [3.0; 4],
+                fill: if depth_hov {
+                    pal.select.with_alpha(0.24)
+                } else {
+                    pal.select.with_alpha(0.12)
+                },
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+            ctx.text.draw_label(
+                &badge,
+                &type_scale::CAPTION_10,
+                slot_l.depth_rect,
+                TextAlign::Center,
+                pal.select,
+                ctx.cmds,
+            );
+        }
+
+        // `->` Modulate-Map button
+        let map_wid = ID_MOD_MAP_BTN_BASE.child(slot.slot_id);
+        let map_hov = input.hovered() == Some(map_wid);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: slot_l.map_btn,
+            radii: [3.0; 4],
+            fill: if is_mapping {
+                pal.select
+            } else if map_hov {
+                pal.select.with_alpha(0.20)
+            } else {
+                pal.sheet
+            },
+            border_width: 0.75,
+            border_color: if is_mapping { pal.select } else { pal.line },
+        });
+        ctx.text.draw_label(
+            "→",
+            &type_scale::CAPTION_10,
+            slot_l.map_btn,
+            TextAlign::Center,
+            if is_mapping { pal.on_primary } else { pal.ink },
+            ctx.cmds,
+        );
+
+        // Remove / clear `×` button
+        let rem_wid = ID_MOD_REMOVE_BTN_BASE.child(slot.slot_id);
+        let rem_hov = input.hovered() == Some(rem_wid);
+        draw_icon(
+            Icon::Close,
+            slot_l.remove_btn.inflate(-2.0),
+            if rem_hov { pal.record } else { pal.muted },
+            ctx.cmds,
+        );
+    }
+}
+
+fn paint_card_mod_map_targets(
+    ctx: &mut PaintCtx<'_>,
+    card: &DeviceCardLayout,
+    dev: &DeviceVm,
+    mod_state: &ModulatorDockState,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let active_slot = mod_state.active_mapping_slot();
+    for &(pid, kr) in &card.knob_rects {
+        let wid = ID_DEV_PARAM_BASE.child(pid);
+        let hovered = input.hovered() == Some(wid);
+        let mapped_depth = active_slot.and_then(|slot| {
+            slot.targets
+                .iter()
+                .find(|t| t.device_id == dev.id && t.param_id == pid)
+                .map(|t| t.depth)
+        });
+        let ring_r = kr.inflate(-1.0);
+        let fill = if hovered {
+            pal.select.with_alpha(0.20)
+        } else if mapped_depth.is_some() {
+            pal.select.with_alpha(0.14)
+        } else {
+            pal.select.with_alpha(0.06)
+        };
+        ctx.cmds.push(Command::RoundedRect {
+            rect: ring_r,
+            radii: [radius::CONTROL; 4],
+            fill,
+            border_width: if hovered || mapped_depth.is_some() {
+                1.5
+            } else {
+                1.0
+            },
+            border_color: if hovered || mapped_depth.is_some() {
+                pal.select
+            } else {
+                pal.select.with_alpha(0.55)
+            },
+        });
+        if let Some(depth) = mapped_depth {
+            let badge = format!("{:+.0}%", depth * 100.0);
+            let br = Rect::new(
+                (ring_r.right() - 32.0).max(ring_r.x),
+                ring_r.y + 1.0,
+                31.0_f32.min(ring_r.width),
+                12.0,
+            );
+            ctx.cmds.push(Command::RoundedRect {
+                rect: br,
+                radii: [3.0; 4],
+                fill: pal.select,
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+            ctx.text.draw_label(
+                &badge,
+                &type_scale::CAPTION_10,
+                br,
+                TextAlign::Center,
+                pal.on_primary,
+                ctx.cmds,
+            );
+        }
+    }
+}
+
+fn paint_mixer_mod_map_targets(
+    ctx: &mut PaintCtx<'_>,
+    mixer: &MixerLayout,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    for st in &mixer.strips {
+        for (wid, r) in [
+            (crate::mixer::ID_MIX_PAN_BASE.child(st.track_id), Some(st.pan_rect)),
+            (crate::mixer::ID_MIX_FX_BASE.child(st.track_id), st.fx_rect),
+            (crate::mixer::ID_MIX_ROOM_BASE.child(st.track_id), st.room_rect),
+            (crate::mixer::ID_MIX_FADER_BASE.child(st.track_id), Some(st.fader_rect)),
+        ] {
+            if let Some(target_r) = r.filter(|rect| !rect.is_empty()) {
+                let hovered = input.hovered() == Some(wid);
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: target_r,
+                    radii: [radius::CHIP; 4],
+                    fill: pal.select.with_alpha(if hovered { 0.22 } else { 0.08 }),
+                    border_width: if hovered { 1.5 } else { 1.0 },
+                    border_color: pal.select.with_alpha(if hovered { 1.0 } else { 0.55 }),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_clip_dock_editor(
     ctx: &mut PaintCtx<'_>,
     body: Rect,
     clip_ed: &ClipDockLayout,
     vm: &StudioViewModel,
+    clip_state: &ClipDockState,
     track_color: Color,
     input: &InputState,
+    mut overlay: Option<&mut HighFreqOverlay>,
 ) {
     let pal = ctx.palette;
     draw_well(body, radius::CARD, Some(pal.raised), pal, ctx.cmds);
@@ -763,71 +1855,406 @@ fn paint_clip_dock_editor(
         .iter()
         .find(|c| c.id == clip_ed.clip_id)
     else {
+        ctx.text.draw_label(
+            "未选择片段 — 请在编排视图点击音频或 MIDI 片段",
+            &type_scale::BODY_12,
+            body,
+            TextAlign::Center,
+            pal.muted,
+            ctx.cmds,
+        );
         return;
     };
+
+    let extras = clip_state.extras(clip.id);
     let is_midi = clip.kind == ClipKindVm::Midi;
-    let start_beats = clip.start_tick / PPQ;
-    let length_beats = clip.length_ticks / PPQ;
+    let bar_ticks = vm.bar_ticks().max(1.0);
+    let start_bar = (clip.start_tick / bar_ticks) + 1.0;
+    let length_bars = clip.length_ticks / bar_ticks;
     let fade_in_beats = (clip.fade_in_ticks / PPQ) as f32;
     let fade_out_beats = (clip.fade_out_ticks / PPQ) as f32;
-    let title = format!(
-        "{} · {}  起 {:.1} 拍  长 {:.1} 拍",
-        clip.title,
-        if is_midi { "MIDI 片段" } else { "音频片段" },
-        start_beats,
-        length_beats
+    let ph_rel_beats = ((vm.playhead_tick - clip.start_tick) / PPQ).max(0.0);
+
+    // 1. Overview Header Bar
+    let hdr = clip_ed.header_rect;
+    ctx.cmds.push(Command::Rect {
+        rect: Rect::new(hdr.x + 2.0, hdr.y + 4.0, 3.0, (hdr.height - 8.0).max(4.0)),
+        radius: 1.5,
+        color: track_color,
+    });
+    let hdr_right_lim = [clip_ed.mute_btn, clip_ed.loop_btn, clip_ed.open_edit_btn]
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| r.x)
+        .fold(hdr.right(), f32::min);
+    let title_w = (hdr_right_lim - (hdr.x + 12.0) - 6.0).max(0.0);
+    if title_w >= 24.0 {
+        let title = format!(
+            "{} · {}  起 {:.1} 小节  长 {:.1} 小节  播放头 +{:.1} 拍",
+            clip.title,
+            if is_midi { "MIDI 片段" } else { "音频片段" },
+            start_bar,
+            length_bars,
+            ph_rel_beats
+        );
+        ctx.text.draw_label(
+            &title,
+            &type_scale::LABEL_12,
+            Rect::new(hdr.x + 12.0, hdr.y, title_w, hdr.height),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+    }
+
+    if !clip_ed.mute_btn.is_empty() {
+        draw_pill_button(
+            ctx,
+            clip_ed.mute_btn,
+            Some(if clip.muted { "已静音" } else { "静音" }),
+            None,
+            if clip.muted {
+                PillVariant::Tinted(pal.record)
+            } else {
+                PillVariant::Neutral
+            },
+            WidgetState::from_input(ID_CLIP_DOCK_MUTE, input).active(clip.muted),
+        );
+    }
+    if !clip_ed.loop_btn.is_empty() {
+        draw_pill_button(
+            ctx,
+            clip_ed.loop_btn,
+            Some(if clip.loop_enabled { "循环 开" } else { "循环 关" }),
+            None,
+            if clip.loop_enabled {
+                PillVariant::Tinted(pal.playhead)
+            } else {
+                PillVariant::Neutral
+            },
+            WidgetState::from_input(ID_CLIP_DOCK_LOOP, input).active(clip.loop_enabled),
+        );
+    }
+    draw_pill_button(
+        ctx,
+        clip_ed.open_edit_btn,
+        Some(if is_midi { "钢琴卷帘" } else { "拼接视图" }),
+        None,
+        PillVariant::Primary,
+        WidgetState::from_input(ID_CLIP_DOCK_OPEN_EDIT, input),
     );
-    ctx.text.draw_label(
-        &title,
-        &type_scale::LABEL_12,
-        Rect::new(body.x + 12.0, body.y + 10.0, (body.width - 24.0).max(40.0), 22.0),
-        TextAlign::Start,
-        pal.ink,
-        ctx.cmds,
-    );
+
+    // 2. Knobs: Gain / Transpose / Fine Pitch / Fade In / Fade Out
     let gain_n = ((clip.gain_db + 24.0) / 36.0).clamp(0.0, 1.0);
     let gain_txt = format!("{:+.1} dB", clip.gain_db);
     let trans_n = ((clip.transpose as f32 + 24.0) / 48.0).clamp(0.0, 1.0);
     let trans_txt = format!("{:+} st", clip.transpose);
+    let fine_n = ((extras.fine_pitch_cents as f32 + 50.0) / 100.0).clamp(0.0, 1.0);
+    let fine_txt = format!("{:+} ct", extras.fine_pitch_cents);
     let fi_n = (fade_in_beats / 4.0).clamp(0.0, 1.0);
     let fi_txt = format!("{:.2} b", fade_in_beats);
     let fo_n = (fade_out_beats / 4.0).clamp(0.0, 1.0);
     let fo_txt = format!("{:.2} b", fade_out_beats);
 
+    let knob_style = if clip_ed.gain_knob.width < 52.0 || clip_ed.gain_knob.height < 54.0 {
+        KnobStyle::Mini
+    } else {
+        KnobStyle::Standard
+    };
     for (wid, rect, val, def, bip, lbl, ro) in [
         (ID_CLIP_DOCK_GAIN, clip_ed.gain_knob, gain_n, 24.0 / 36.0, true, "增益", gain_txt.as_str()),
         (ID_CLIP_DOCK_TRANSPOSE, clip_ed.transpose_knob, trans_n, 0.5, true, "移调", trans_txt.as_str()),
+        (ID_CLIP_DOCK_PITCH_FINE, clip_ed.pitch_fine_knob, fine_n, 0.5, true, "微调", fine_txt.as_str()),
         (ID_CLIP_DOCK_FADE_IN, clip_ed.fade_in_knob, fi_n, 0.0, false, "淡入", fi_txt.as_str()),
         (ID_CLIP_DOCK_FADE_OUT, clip_ed.fade_out_knob, fo_n, 0.0, false, "淡出", fo_txt.as_str()),
     ] {
-        let _ = draw_knob(
+        if !rect.is_empty() {
+            let _ = draw_knob(
+                ctx,
+                rect,
+                &KnobSpec::new(val, track_color)
+                    .default_value(def)
+                    .bipolar(bip)
+                    .style(knob_style)
+                    .label(lbl)
+                    .readout(ro),
+                WidgetState::from_input(wid, input),
+            );
+        }
+    }
+
+    // 3. Secondary Clip Controls: Warp Mode / Stretch Ratio / Linked Envelope / Loop Start-Len / Follow Action
+    if !clip_ed.warp_mode_btn.is_empty() {
+        let warp_lbl = format!("Warp: {}", extras.warp_mode);
+        draw_select_chip(
             ctx,
-            rect,
-            &KnobSpec::new(val, track_color)
-                .default_value(def)
-                .bipolar(bip)
-                .style(KnobStyle::Standard)
-                .label(lbl)
-                .readout(ro),
-            WidgetState::from_input(wid, input),
+            clip_ed.warp_mode_btn,
+            &warp_lbl,
+            WidgetState::from_input(ID_CLIP_DOCK_WARP_MODE, input)
+                .active(extras.warp_mode != "关闭"),
         );
     }
-    draw_pill_button(
-        ctx,
-        clip_ed.loop_btn,
-        Some(if clip.loop_enabled { "循环 开" } else { "循环 关" }),
-        None,
-        PillVariant::Neutral,
-        WidgetState::from_input(ID_CLIP_DOCK_LOOP, input).active(clip.loop_enabled),
-    );
-    draw_pill_button(
-        ctx,
-        clip_ed.open_edit_btn,
-        Some(if is_midi { "打开编辑器" } else { "打开编配" }),
-        None,
-        PillVariant::Primary,
-        WidgetState::from_input(ID_CLIP_DOCK_OPEN_EDIT, input),
-    );
+    if !clip_ed.stretch_ratio_field.is_empty() {
+        let stretch_lbl = format!("比例 {:.2}×", extras.stretch_ratio);
+        draw_scrub_field(
+            ctx,
+            clip_ed.stretch_ratio_field,
+            &stretch_lbl,
+            None,
+            TextAlign::Center,
+            WidgetState::from_input(ID_CLIP_DOCK_STRETCH_RATIO, input),
+        );
+    }
+    if !clip_ed.env_link_btn.is_empty() {
+        draw_pill_button(
+            ctx,
+            clip_ed.env_link_btn,
+            Some(if extras.envelope_linked { "包络 关联" } else { "包络 独立" }),
+            Some(Icon::Link),
+            if extras.envelope_linked {
+                PillVariant::Tinted(pal.select)
+            } else {
+                PillVariant::Neutral
+            },
+            WidgetState::from_input(ID_CLIP_DOCK_ENV_LINK, input).active(extras.envelope_linked),
+        );
+    }
+    if !clip_ed.loop_start_field.is_empty() {
+        let ls_lbl = format!("起 {:.2} 小节", extras.loop_start_bars + 1.0);
+        draw_scrub_field(
+            ctx,
+            clip_ed.loop_start_field,
+            &ls_lbl,
+            None,
+            TextAlign::Center,
+            WidgetState::from_input(ID_CLIP_DOCK_LOOP_START, input),
+        );
+    }
+    if !clip_ed.loop_len_field.is_empty() {
+        let ll_lbl = format!("长 {:.2} 小节", clip.loop_bars.max(0.25));
+        draw_scrub_field(
+            ctx,
+            clip_ed.loop_len_field,
+            &ll_lbl,
+            None,
+            TextAlign::Center,
+            WidgetState::from_input(ID_CLIP_DOCK_LOOP_LEN, input),
+        );
+    }
+    if !clip_ed.follow_action_btn.is_empty() {
+        draw_select_chip(
+            ctx,
+            clip_ed.follow_action_btn,
+            extras.follow_action.label(),
+            WidgetState::from_input(ID_CLIP_DOCK_FOLLOW_ACTION, input)
+                .active(extras.follow_action != ClipFollowAction::None),
+        );
+    }
+
+    // 4. Right Embedded Waveform / MIDI Preview Strip + Loop Brace + Envelope + Playhead
+    let pr = clip_ed.preview_rect;
+    if !pr.is_empty() && pr.width >= 60.0 && pr.height >= 40.0 {
+        draw_well(pr, radius::CONTROL, Some(pal.canvas), pal, ctx.cmds);
+        ctx.cmds.push(Command::PushRoundedClip {
+            rect: pr,
+            radius: radius::CONTROL,
+        });
+
+        let ruler_h = 18.0;
+        let ruler_r = Rect::new(pr.x, pr.y, pr.width, ruler_h);
+        ctx.cmds.push(Command::Rect {
+            rect: ruler_r,
+            radius: 0.0,
+            color: pal.sheet_2.with_alpha(0.65),
+        });
+        let total_bars = length_bars.ceil().max(1.0) as u32;
+        let bar_w = pr.width / length_bars.max(0.25) as f32;
+        for b in 0..=total_bars {
+            let bx = pr.x + b as f32 * bar_w;
+            if bx > pr.right() {
+                break;
+            }
+            ctx.cmds.push(Command::Line {
+                from: Point::new(bx, pr.y),
+                to: Point::new(bx, pr.bottom()),
+                width: 0.75,
+                color: pal.line.with_alpha(0.5),
+            });
+            if b < total_bars && bar_w >= 18.0 {
+                let lbl = format!("{}", (start_bar.floor() as u32) + b);
+                ctx.text.draw_label(
+                    &lbl,
+                    &type_scale::CAPTION_10,
+                    Rect::new(bx + 3.0, ruler_r.y, 24.0, ruler_h),
+                    TextAlign::Start,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+        }
+
+        if clip.loop_enabled && length_bars > 0.0 {
+            let ls_frac = (extras.loop_start_bars / length_bars as f32).clamp(0.0, 0.95);
+            let ll_frac = (clip.loop_bars.max(0.25) / length_bars as f32).clamp(0.05, 1.0 - ls_frac);
+            let lx = pr.x + ls_frac * pr.width;
+            let lw = (ll_frac * pr.width).max(6.0);
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(lx, ruler_r.y + 2.0, lw, 4.0),
+                radius: 2.0,
+                color: pal.playhead,
+            });
+        }
+
+        let env_tag = if extras.envelope_linked {
+            "关联包络"
+        } else {
+            "独立包络"
+        };
+        ctx.text.draw_label(
+            env_tag,
+            &type_scale::CAPTION_10,
+            Rect::new(pr.x + 6.0, ruler_r.y, (pr.width - 12.0).max(0.0), ruler_h),
+            TextAlign::End,
+            if extras.envelope_linked {
+                pal.select
+            } else {
+                pal.playhead
+            },
+            ctx.cmds,
+        );
+
+        let wave_r = Rect::new(
+            pr.x + 4.0,
+            ruler_r.bottom() + 4.0,
+            (pr.width - 8.0).max(4.0),
+            (pr.bottom() - ruler_r.bottom() - 8.0).max(8.0),
+        );
+        if is_midi {
+            if clip.id == vm.selected_clip_id && !vm.midi_notes.is_empty() {
+                let p_lo = vm.midi_notes.iter().map(|n| n.pitch).min().unwrap_or(48);
+                let p_hi = vm.midi_notes.iter().map(|n| n.pitch).max().unwrap_or(72).max(p_lo + 1);
+                let span_b = (clip.length_ticks / PPQ).max(1.0) as f32;
+                let span_p = (p_hi - p_lo + 1).max(1) as f32;
+                let note_h = (wave_r.height / span_p).clamp(2.5, 6.0);
+                for n in &vm.midi_notes {
+                    let nx = wave_r.x + (n.start_beat / span_b).clamp(0.0, 1.0) * wave_r.width;
+                    let nw = ((n.len_beats / span_b) * wave_r.width).clamp(2.0, wave_r.right() - nx);
+                    let ny = wave_r.y
+                        + ((p_hi - n.pitch) as f32 / span_p) * (wave_r.height - note_h).max(0.0);
+                    ctx.cmds.push(Command::Rect {
+                        rect: Rect::new(nx, ny, nw, note_h),
+                        radius: 1.5,
+                        color: track_color.with_alpha(if n.selected { 1.0 } else { 0.82 }),
+                    });
+                }
+            } else if !clip.mini_notes.is_empty() {
+                for n in &clip.mini_notes {
+                    let nx = wave_r.x + n.start_norm.clamp(0.0, 1.0) * wave_r.width;
+                    let nw = (n.len_norm * wave_r.width).clamp(2.0, wave_r.right() - nx);
+                    let ny = wave_r.y + (1.0 - n.pitch_norm.clamp(0.0, 1.0)) * (wave_r.height - 4.0).max(0.0);
+                    ctx.cmds.push(Command::Rect {
+                        rect: Rect::new(nx, ny, nw, 3.5),
+                        radius: 1.5,
+                        color: track_color.with_alpha(0.85),
+                    });
+                }
+            } else {
+                ctx.text.draw_label(
+                    "空 MIDI 片段",
+                    &type_scale::CAPTION_10,
+                    wave_r,
+                    TextAlign::Center,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
+        } else if !clip.peaks.is_empty() {
+            draw_waveform_columns(wave_r, &clip.peaks, track_color.with_alpha(0.80), ctx.cmds);
+            // Fade-in / Fade-out envelope shading
+            let len_t = clip.length_ticks.max(1.0);
+            let fi_w = ((clip.fade_in_ticks / len_t) as f32 * wave_r.width).clamp(0.0, wave_r.width * 0.45);
+            let fo_w = ((clip.fade_out_ticks / len_t) as f32 * wave_r.width).clamp(0.0, wave_r.width * 0.45);
+            if fi_w > 1.0 {
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(wave_r.x, wave_r.bottom()),
+                    to: Point::new(wave_r.x + fi_w, wave_r.y),
+                    width: 1.5,
+                    color: pal.ink.with_alpha(0.65),
+                });
+            }
+            if fo_w > 1.0 {
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(wave_r.right() - fo_w, wave_r.y),
+                    to: Point::new(wave_r.right(), wave_r.bottom()),
+                    width: 1.5,
+                    color: pal.ink.with_alpha(0.65),
+                });
+            }
+        } else {
+            ctx.text.draw_label(
+                "暂无音频波形预览",
+                &type_scale::CAPTION_10,
+                wave_r,
+                TextAlign::Center,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
+
+        // Linked vs Unlinked Clip Envelope preview curve
+        let mut env_path = PathData::new();
+        let env_pts: &[(f32, f32)] = if extras.envelope_linked {
+            &[(0.0, 0.38), (0.25, 0.25), (0.65, 0.30), (1.0, 0.22)]
+        } else {
+            &[(0.0, 0.60), (0.35, 0.20), (0.70, 0.55), (1.0, 0.32)]
+        };
+        for (i, &(tx, ty)) in env_pts.iter().enumerate() {
+            let pt = Point::new(wave_r.x + tx * wave_r.width, wave_r.y + ty * wave_r.height);
+            if i == 0 {
+                env_path.move_to(pt);
+            } else {
+                env_path.line_to(pt);
+            }
+        }
+        let mut env_st = StrokeStyle::new(
+            1.25,
+            if extras.envelope_linked {
+                pal.select.with_alpha(0.75)
+            } else {
+                pal.playhead.with_alpha(0.85)
+            },
+        );
+        env_st.cap = LineCapStyle::Round;
+        ctx.cmds.push(Command::Path {
+            path: Arc::new(env_path),
+            fill: None,
+            stroke: Some(env_st),
+        });
+
+        // Live Playhead vertical marker inside preview strip
+        let ph_norm = (vm.playhead_tick - clip.start_tick) / clip.length_ticks.max(1.0);
+        if (0.0..=1.0).contains(&ph_norm) {
+            let ph_x = pr.x + ph_norm as f32 * pr.width;
+            let ph_r = Rect::new(
+                ph_x - 0.75,
+                ruler_r.bottom(),
+                1.5,
+                (pr.bottom() - ruler_r.bottom()).max(0.0),
+            );
+            if let Some(ov) = overlay.as_mut() {
+                ov.push_playhead(ph_r);
+            } else {
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(ph_x, ruler_r.bottom()),
+                    to: Point::new(ph_x, pr.bottom()),
+                    width: 1.5,
+                    color: pal.playhead,
+                });
+            }
+        }
+
+        ctx.cmds.push(Command::PopClip);
+    }
 }
 
 #[cfg(test)]
@@ -1071,5 +2498,152 @@ mod tests {
         assert!((dev.params[1].value - dev.params[1].default).abs() < 1e-5);
         assert!((dev.params[2].value - dev.params[2].default).abs() < 1e-5);
         assert!(eq_r.width > 0.0);
+    }
+
+    #[test]
+    fn modulator_slot_strip_expand_add_map_and_remove_stay_within_card_bounds() {
+        let vm = StudioViewModel::showcase();
+        let ws = Workspace::default();
+        let dock_r = Rect::new(280.0, 560.0, 844.0, 300.0);
+        let mut mod_state = ModulatorDockState::default();
+        mod_state.sync_from_vm(&vm);
+
+        let track_devs: Vec<&DeviceVm> = vm.devices.iter().collect();
+        let dev1 = track_devs.first().expect("selected track device").id;
+        let dev2 = track_devs.last().copied().unwrap_or(track_devs[0]);
+        let target_param = dev2.params.first().expect("device param");
+
+        let lfo_id = mod_state.add_slot(dev1, ModulatorSlotKind::Lfo);
+        let env_id = mod_state.add_slot(dev1, ModulatorSlotKind::EnvFollower);
+        mod_state.toggle_mapping(dev1, lfo_id);
+        mod_state.assign_target(
+            lfo_id,
+            dev2.id,
+            target_param.id,
+            target_param.key.clone(),
+            target_param.label.clone(),
+            0.25,
+        );
+
+        let dock_l = layout_dock_with_state(dock_r, &vm, &ws, &mod_state);
+        assert_eq!(dock_l.cards.len(), track_devs.len());
+        let card1 = dock_l.cards.iter().find(|c| c.device_id == dev1).unwrap();
+        let strip = card1.mod_strip.as_ref().expect("expanded mod strip on dev1");
+        assert!(strip.rect.y >= dock_l.body.y - 0.01);
+        assert!(strip.rect.bottom() <= card1.rect.y + 0.01);
+        assert_eq!(strip.slots.len(), 2);
+
+        let mut hits = HitStack::new();
+        register_dock_hits(&dock_l, &mut hits);
+        assert!(hits.hit(strip.add_btn.center(), Sense::CLICK).is_some());
+        assert!(hits.hit(strip.slots[0].map_btn.center(), Sense::CLICK).is_some());
+        assert!(hits.hit(strip.slots[0].remove_btn.center(), Sense::CLICK).is_some());
+
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Night);
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(ThemeId::Night, &craft, &mut text, &mut cmds);
+        paint_dock_with_state(
+            &mut ctx,
+            dock_r,
+            &dock_l,
+            &vm,
+            &ws,
+            &InputState::new(),
+            &mod_state,
+            &ClipDockState::default(),
+            None,
+        );
+        assert!(!cmds.is_empty());
+
+        let removed = mod_state.remove_slot(env_id);
+        assert!(removed.is_empty());
+        assert_eq!(mod_state.slots_for_device(dev1).count(), 1);
+    }
+
+    #[test]
+    fn bottom_tab_clip_editor_renders_audio_and_midi_across_all_five_themes() {
+        let mut vm = StudioViewModel::showcase();
+        let ws = Workspace {
+            bottom_tab: BottomTab::Clip,
+            ..Workspace::default()
+        };
+        let mut clip_state = ClipDockState::default();
+        clip_state.sync_from_vm(&vm);
+
+        let midi_id = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKindVm::Midi)
+            .expect("midi clip")
+            .id;
+        let audio_id = vm
+            .clips
+            .iter()
+            .find(|c| c.kind == ClipKindVm::Audio)
+            .expect("audio clip")
+            .id;
+
+        let dock_r = Rect::new(280.0, 560.0, 844.0, 300.0);
+        let mut text = TextEngine::bundled_only();
+        let input = InputState::new();
+
+        for clip_id in [midi_id, audio_id] {
+            vm.selected_clip_id = clip_id;
+            let dock_l = layout_dock(dock_r, &vm, &ws);
+            let clip_ed = dock_l.clip_editor.expect("clip editor layout");
+            assert!(!clip_ed.preview_rect.is_empty());
+            assert!(!clip_ed.warp_mode_btn.is_empty());
+            assert!(!clip_ed.follow_action_btn.is_empty());
+            assert!(!clip_ed.env_link_btn.is_empty());
+            for r in [
+                clip_ed.gain_knob,
+                clip_ed.transpose_knob,
+                clip_ed.pitch_fine_knob,
+                clip_ed.fade_in_knob,
+                clip_ed.fade_out_knob,
+                clip_ed.warp_mode_btn,
+                clip_ed.stretch_ratio_field,
+                clip_ed.loop_start_field,
+                clip_ed.loop_len_field,
+                clip_ed.follow_action_btn,
+                clip_ed.env_link_btn,
+                clip_ed.preview_rect,
+            ] {
+                assert!(
+                    r.x >= dock_l.body.x - 0.01
+                        && r.right() <= dock_l.body.right() + 0.01
+                        && r.y >= dock_l.body.y - 0.01
+                        && r.bottom() <= dock_l.body.bottom() + 0.01,
+                    "clip editor rect {r:?} overflowed dock body {:?}",
+                    dock_l.body
+                );
+            }
+
+            let mut hits = HitStack::new();
+            register_dock_hits(&dock_l, &mut hits);
+            assert!(hits.hit(clip_ed.warp_mode_btn.center(), Sense::CLICK).is_some());
+            assert!(hits.hit(clip_ed.env_link_btn.center(), Sense::CLICK).is_some());
+            assert!(hits.hit(clip_ed.preview_rect.center(), Sense::CLICK).is_some());
+
+            for theme in ThemeId::ALL {
+                let craft = ThemeCraft::for_theme(theme);
+                let mut cmds = Vec::new();
+                let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+                let mut ov = HighFreqOverlay::default();
+                paint_dock_with_state(
+                    &mut ctx,
+                    dock_r,
+                    &dock_l,
+                    &vm,
+                    &ws,
+                    &input,
+                    &ModulatorDockState::default(),
+                    &clip_state,
+                    Some(&mut ov),
+                );
+                assert!(!cmds.is_empty());
+            }
+        }
     }
 }

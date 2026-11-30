@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use purloom_engine::{
+    DspProbeConsumer, DspProbePacket, DEFAULT_DSP_PROBE_CAPACITY, DSP_PROBE_SPECTRUM_BANDS,
+};
 use purloom_features::{StudioViewModel, TrackKindVm};
 
 use crate::playback::PlaybackState;
@@ -9,9 +12,11 @@ use super::devices::refresh_pdc_summary;
 use super::V2SyncState;
 
 pub(super) const METER_FLOOR_DB: f32 = -60.0;
+pub(super) const SPECTRUM_FLOOR_DB: f32 = -96.0;
 const METER_MAX_DB: f32 = 24.0;
 const METER_FALL_DB_PER_SECOND: f32 = 24.0;
 const SILENT_PEAK: f32 = 1.0e-6;
+const MAX_PROBE_PACKETS_PER_SYNC: usize = DEFAULT_DSP_PROBE_CAPACITY * 2;
 
 fn peak_to_db(peak: f32) -> f32 {
     if peak.is_finite() && peak > SILENT_PEAK {
@@ -37,10 +42,345 @@ fn sanitize_lufs(lufs: f32) -> f32 {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn spectrum_db_to_norm(db: f32) -> f32 {
+    if !db.is_finite() || db <= SPECTRUM_FLOOR_DB {
+        0.0
+    } else {
+        ((db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB).clamp(0.0, 1.0)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn resample_spectrum_32_to_n(
+    bins_db: &[f32; DSP_PROBE_SPECTRUM_BANDS],
+    out_len: usize,
+) -> Vec<f32> {
+    if out_len == 0 {
+        return Vec::new();
+    }
+    if out_len == DSP_PROBE_SPECTRUM_BANDS {
+        return bins_db.iter().map(|&db| spectrum_db_to_norm(db)).collect();
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let src_last = (DSP_PROBE_SPECTRUM_BANDS - 1) as f32;
+    let dst_last = (out_len.saturating_sub(1)).max(1) as f32;
+    for i in 0..out_len {
+        let pos = (i as f32 / dst_last) * src_last;
+        let i0 = (pos.floor() as usize).min(DSP_PROBE_SPECTRUM_BANDS - 1);
+        let i1 = (i0 + 1).min(DSP_PROBE_SPECTRUM_BANDS - 1);
+        let frac = pos - i0 as f32;
+        let db0 = bins_db[i0];
+        let db1 = bins_db[i1];
+        let interp = db0 + (db1 - db0) * frac;
+        out.push(spectrum_db_to_norm(interp));
+    }
+    out
+}
+
+/// Real-time UI-side accumulator drained from [`DspProbeConsumer`] on the 60 Hz sync tick.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DspProbeTelemetry {
+    pub master_pcm_peak: [f32; 2],
+    pub master_rms: [f32; 2],
+    pub master_rms_db: [f32; 2],
+    pub master_spectrum_db: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    pub track_spectrum_db: BTreeMap<u64, [f32; DSP_PROBE_SPECTRUM_BANDS]>,
+    pub compressor_gr: BTreeMap<(u64, u16), (f32, f32)>,
+    pub modulator_values: BTreeMap<(u64, u16), f32>,
+    pub has_rt_pcm: bool,
+    pub has_rt_spectrum: bool,
+    pub rt_clip_l: bool,
+    pub rt_clip_r: bool,
+    pub packets_drained: u64,
+    pub dropped_packets: u64,
+    pub last_sample_rate: u32,
+    pub last_drain_time: Option<f64>,
+}
+
+impl Default for DspProbeTelemetry {
+    fn default() -> Self {
+        Self {
+            master_pcm_peak: [0.0; 2],
+            master_rms: [0.0; 2],
+            master_rms_db: [METER_FLOOR_DB; 2],
+            master_spectrum_db: [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS],
+            track_spectrum_db: BTreeMap::new(),
+            compressor_gr: BTreeMap::new(),
+            modulator_values: BTreeMap::new(),
+            has_rt_pcm: false,
+            has_rt_spectrum: false,
+            rt_clip_l: false,
+            rt_clip_r: false,
+            packets_drained: 0,
+            dropped_packets: 0,
+            last_sample_rate: 48_000,
+            last_drain_time: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl DspProbeTelemetry {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn clear_clips(&mut self) {
+        self.rt_clip_l = false;
+        self.rt_clip_r = false;
+    }
+
+    pub fn master_spectrum_norm(&self, out_bins: usize) -> Vec<f32> {
+        resample_spectrum_32_to_n(&self.master_spectrum_db, out_bins)
+    }
+
+    pub fn track_spectrum_norm(&self, track_id: u64, out_bins: usize) -> Vec<f32> {
+        let bins = self
+            .track_spectrum_db
+            .get(&track_id)
+            .unwrap_or(&self.master_spectrum_db);
+        resample_spectrum_32_to_n(bins, out_bins)
+    }
+
+    pub fn device_gr_db(&self, track_id: u64, device_idx: u16) -> Option<f32> {
+        self.compressor_gr
+            .get(&(track_id, device_idx))
+            .map(|&(gr_db, _)| gr_db)
+    }
+
+    pub fn device_input_db(&self, track_id: u64, device_idx: u16) -> Option<f32> {
+        self.compressor_gr
+            .get(&(track_id, device_idx))
+            .map(|&(_, input_db)| input_db)
+    }
+
+    pub fn modulator_value(&self, track_id: u64, slot_idx: u16) -> Option<f32> {
+        self.modulator_values.get(&(track_id, slot_idx)).copied()
+    }
+}
+
+fn decay_spectrum_bands(bands: &mut [f32; DSP_PROBE_SPECTRUM_BANDS], fall: f32) {
+    if fall <= 0.0 {
+        return;
+    }
+    for bin in bands.iter_mut() {
+        *bin = (*bin - fall).max(SPECTRUM_FLOOR_DB);
+    }
+}
+
+fn merge_spectrum_frame(
+    dst: &mut [f32; DSP_PROBE_SPECTRUM_BANDS],
+    incoming: &[f32; DSP_PROBE_SPECTRUM_BANDS],
+) {
+    for (cur, &val) in dst.iter_mut().zip(incoming.iter()) {
+        if val.is_finite() {
+            let clamped = val.clamp(-120.0, 12.0);
+            *cur = (*cur).max(clamped).max(SPECTRUM_FLOOR_DB);
+        }
+    }
+}
+
+/// Non-blocking 60 Hz drain of `DspProbeConsumer` (`rtrb` SPSC from the audio thread).
+///
+/// Feeds real RT stereo PCM frames into `Studio::analyze_master_stereo_block` (ITU-R BS.1770-4
+/// integrated/short-term/momentary LUFS, 4x True Peak, and >0 dBFS clip latches), updates the
+/// 32-band log-spaced spectrum, compressor gain reduction, and live modulator values, then syncs
+/// `StudioViewModel`.
+#[allow(dead_code)]
+pub(crate) fn drain_dsp_probe_consumer(
+    probe: &mut DspProbeTelemetry,
+    consumer: &mut DspProbeConsumer,
+    studio: &mut Studio,
+    vm: &mut StudioViewModel,
+    sync: &mut V2SyncState,
+    now_s: f64,
+) -> usize {
+    let dt = probe
+        .last_drain_time
+        .map_or(0.0, |prev| (now_s - prev).clamp(0.0, 0.5) as f32);
+    probe.last_drain_time = Some(now_s);
+    let fall = METER_FALL_DB_PER_SECOND * dt;
+
+    decay_spectrum_bands(&mut probe.master_spectrum_db, fall);
+    for bands in probe.track_spectrum_db.values_mut() {
+        decay_spectrum_bands(bands, fall);
+    }
+    if fall > 0.0 {
+        for (gr_db, input_db) in probe.compressor_gr.values_mut() {
+            *gr_db = (*gr_db + fall).min(0.0);
+            *input_db = (*input_db - fall).max(METER_FLOOR_DB);
+        }
+    }
+
+    let mut pcm_interleaved: Vec<f32> = Vec::new();
+    let mut pcm_sample_rate = probe.last_sample_rate.max(8_000);
+    let mut batch_peak = [0.0_f32; 2];
+    let mut batch_sq = [0.0_f64; 2];
+    let mut batch_frames = 0_usize;
+    let mut batch_clip = [false; 2];
+
+    let drained = consumer.drain_with(MAX_PROBE_PACKETS_PER_SYNC, |packet| match packet {
+        DspProbePacket::MasterPcmChunk {
+            frames,
+            len,
+            sample_rate,
+        } => {
+            let sr = sample_rate.max(8_000);
+            if !pcm_interleaved.is_empty() && sr != pcm_sample_rate {
+                studio.analyze_master_stereo_block(&pcm_interleaved, pcm_sample_rate);
+                pcm_interleaved.clear();
+            }
+            pcm_sample_rate = sr;
+            let count = usize::from(len).min(frames.len());
+            pcm_interleaved.reserve(count * 2);
+            for &[raw_l, raw_r] in &frames[..count] {
+                let l = if raw_l.is_finite() {
+                    raw_l
+                } else {
+                    batch_clip[0] = true;
+                    0.0
+                };
+                let r = if raw_r.is_finite() {
+                    raw_r
+                } else {
+                    batch_clip[1] = true;
+                    0.0
+                };
+                let al = l.abs();
+                let ar = r.abs();
+                if al >= 1.0 {
+                    batch_clip[0] = true;
+                }
+                if ar >= 1.0 {
+                    batch_clip[1] = true;
+                }
+                if al > batch_peak[0] {
+                    batch_peak[0] = al;
+                }
+                if ar > batch_peak[1] {
+                    batch_peak[1] = ar;
+                }
+                batch_sq[0] += f64::from(l) * f64::from(l);
+                batch_sq[1] += f64::from(r) * f64::from(r);
+                batch_frames += 1;
+                pcm_interleaved.push(l);
+                pcm_interleaved.push(r);
+            }
+        }
+        DspProbePacket::EqSpectrumFrame { track_id, bands_db } => {
+            if track_id == 0 {
+                merge_spectrum_frame(&mut probe.master_spectrum_db, &bands_db);
+            } else {
+                let entry = probe
+                    .track_spectrum_db
+                    .entry(track_id)
+                    .or_insert([SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS]);
+                merge_spectrum_frame(entry, &bands_db);
+            }
+            probe.has_rt_spectrum = true;
+        }
+        DspProbePacket::CompressorGrSample {
+            track_id,
+            device_idx,
+            gr_db,
+            input_db,
+        } => {
+            let clean_gr = if gr_db.is_finite() {
+                (-gr_db.abs()).clamp(-48.0, 0.0)
+            } else {
+                0.0
+            };
+            let clean_in = if input_db.is_finite() {
+                input_db.clamp(-120.0, METER_MAX_DB)
+            } else {
+                METER_FLOOR_DB
+            };
+            let entry = probe
+                .compressor_gr
+                .entry((track_id, device_idx))
+                .or_insert((0.0, METER_FLOOR_DB));
+            entry.0 = entry.0.min(clean_gr);
+            entry.1 = entry.1.max(clean_in);
+        }
+        DspProbePacket::ModulatorProbeSample {
+            track_id,
+            slot_idx,
+            value,
+        } => {
+            if value.is_finite() {
+                probe
+                    .modulator_values
+                    .insert((track_id, slot_idx), value.clamp(-1.0, 1.0));
+            }
+        }
+    });
+
+    if !pcm_interleaved.is_empty() {
+        studio.analyze_master_stereo_block(&pcm_interleaved, pcm_sample_rate);
+        probe.has_rt_pcm = true;
+        probe.last_sample_rate = pcm_sample_rate;
+        probe.master_pcm_peak = batch_peak;
+        let inv = 1.0 / (batch_frames.max(1) as f64);
+        let rms_l = (batch_sq[0] * inv).sqrt() as f32;
+        let rms_r = (batch_sq[1] * inv).sqrt() as f32;
+        probe.master_rms = [rms_l, rms_r];
+        probe.master_rms_db = [peak_to_db(rms_l), peak_to_db(rms_r)];
+        if batch_clip[0] {
+            probe.rt_clip_l = true;
+        }
+        if batch_clip[1] {
+            probe.rt_clip_r = true;
+        }
+    } else if fall > 0.0 {
+        for rms in &mut probe.master_rms {
+            *rms *= 10.0_f32.powf(-fall / 20.0);
+            if *rms < SILENT_PEAK {
+                *rms = 0.0;
+            }
+        }
+        probe.master_rms_db = [
+            peak_to_db(probe.master_rms[0]),
+            peak_to_db(probe.master_rms[1]),
+        ];
+        probe.master_pcm_peak = [0.0; 2];
+    }
+
+    let snap = studio.master_meter();
+    if snap.true_peak_dbtp_l >= 0.0 || snap.clip_l {
+        probe.rt_clip_l = true;
+    } else if !snap.clip_l && !batch_clip[0] && snap.peak_l < 1.0 {
+        // Sync explicit clear_master_clip() from Studio
+        probe.rt_clip_l = false;
+    }
+    if snap.true_peak_dbtp_r >= 0.0 || snap.clip_r {
+        probe.rt_clip_r = true;
+    } else if !snap.clip_r && !batch_clip[1] && snap.peak_r < 1.0 {
+        probe.rt_clip_r = false;
+    }
+
+    probe.packets_drained = probe.packets_drained.saturating_add(drained as u64);
+    probe.dropped_packets = consumer.dropped();
+
+    sync_live_state_inner(studio, vm, sync, Some(probe), now_s);
+    drained
+}
+
 pub(super) fn sync_live_state(
     studio: &mut Studio,
     vm: &mut StudioViewModel,
     sync: &mut V2SyncState,
+    now_s: f64,
+) {
+    sync_live_state_inner(studio, vm, sync, None, now_s);
+}
+
+fn sync_live_state_inner(
+    studio: &mut Studio,
+    vm: &mut StudioViewModel,
+    sync: &mut V2SyncState,
+    rt_probe: Option<&DspProbeTelemetry>,
     now_s: f64,
 ) {
     vm.is_dirty = studio.is_dirty();
@@ -151,6 +491,9 @@ pub(super) fn sync_live_state(
     // Real BS.1770 loudness, 4x True Peak, and per-channel stereo clip/peak-hold meters.
     let master_snap = studio.master_meter();
     let rt_master_peaks = studio.take_peaks();
+    let rt_probe_peaks = rt_probe
+        .filter(|p| p.has_rt_pcm)
+        .map_or([0.0, 0.0], |p| p.master_pcm_peak);
     let track_meters_by_id: BTreeMap<u64, TrackMeterSnapshot> = studio
         .track_meters()
         .into_iter()
@@ -169,8 +512,14 @@ pub(super) fn sync_live_state(
     let fall = METER_FALL_DB_PER_SECOND * dt_m;
 
     let raw_master = [
-        master_snap.peak_l.max(rt_master_peaks[0]),
-        master_snap.peak_r.max(rt_master_peaks[1]),
+        master_snap
+            .peak_l
+            .max(rt_master_peaks[0])
+            .max(rt_probe_peaks[0]),
+        master_snap
+            .peak_r
+            .max(rt_master_peaks[1])
+            .max(rt_probe_peaks[1]),
     ];
     let (master_l_db, master_r_db) =
         if is_audio_running || raw_master[0] > SILENT_PEAK || raw_master[1] > SILENT_PEAK {
@@ -186,10 +535,27 @@ pub(super) fn sync_live_state(
             (sync.master_meter_db[0], sync.master_meter_db[1])
         };
 
-    vm.master_peak_hold_l = db_to_meter_norm(peak_to_db(master_snap.peak_hold_l));
-    vm.master_peak_hold_r = db_to_meter_norm(peak_to_db(master_snap.peak_hold_r));
-    vm.master_clip_l = master_snap.clip_l;
-    vm.master_clip_r = master_snap.clip_r;
+    let hold_l_raw = master_snap
+        .peak_hold_l
+        .max(rt_master_peaks[0])
+        .max(rt_probe_peaks[0]);
+    let hold_r_raw = master_snap
+        .peak_hold_r
+        .max(rt_master_peaks[1])
+        .max(rt_probe_peaks[1]);
+    vm.master_peak_hold_l = db_to_meter_norm(peak_to_db(hold_l_raw));
+    vm.master_peak_hold_r = db_to_meter_norm(peak_to_db(hold_r_raw));
+
+    let tp_clip_l = master_snap.true_peak_dbtp_l.is_finite() && master_snap.true_peak_dbtp_l >= 0.0;
+    let tp_clip_r = master_snap.true_peak_dbtp_r.is_finite() && master_snap.true_peak_dbtp_r >= 0.0;
+    let rt_clip_l = !rt_master_peaks[0].is_finite()
+        || rt_master_peaks[0] >= 1.0
+        || rt_probe.is_some_and(|p| p.rt_clip_l);
+    let rt_clip_r = !rt_master_peaks[1].is_finite()
+        || rt_master_peaks[1] >= 1.0
+        || rt_probe.is_some_and(|p| p.rt_clip_r);
+    vm.master_clip_l = master_snap.clip_l || tp_clip_l || rt_clip_l;
+    vm.master_clip_r = master_snap.clip_r || tp_clip_r || rt_clip_r;
 
     let any_solo = vm.tracks.iter().any(|t| t.solo);
     for tr in &mut vm.tracks {
@@ -223,20 +589,23 @@ pub(super) fn sync_live_state(
         }
         tr.meter_l = db_to_meter_norm(held[0]);
         tr.meter_r = db_to_meter_norm(held[1]);
-        tr.peak_hold_l = db_to_meter_norm(peak_to_db(tm.map_or(0.0, |m| m.peak_hold_l)));
-        tr.peak_hold_r = db_to_meter_norm(peak_to_db(tm.map_or(0.0, |m| m.peak_hold_r)));
-        tr.clip_l = tm.is_some_and(|m| m.clip_l);
-        tr.clip_r = tm.is_some_and(|m| m.clip_r);
+        let ph_l = tm.map_or(0.0, |m| m.peak_hold_l).max(raw[0]);
+        let ph_r = tm.map_or(0.0, |m| m.peak_hold_r).max(raw[1]);
+        tr.peak_hold_l = db_to_meter_norm(peak_to_db(ph_l));
+        tr.peak_hold_r = db_to_meter_norm(peak_to_db(ph_r));
+        tr.clip_l = tm.is_some_and(|m| m.clip_l) || (!muted && (live_lr[0] >= 1.0 || !live_lr[0].is_finite()));
+        tr.clip_r = tm.is_some_and(|m| m.clip_r) || (!muted && (live_lr[1] >= 1.0 || !live_lr[1].is_finite()));
         tr.peak_db = held[0].max(held[1]);
     }
 
     // Use Studio's 4x oversampled True Peak (dBTP) and ITU-R BS.1770-4 LUFS measurements.
+    let has_rt_pcm = rt_probe.is_some_and(|p| p.has_rt_pcm);
     vm.true_peak_db =
         if master_snap.true_peak_dbtp.is_finite() && master_snap.true_peak_dbtp > METER_FLOOR_DB {
             master_snap
                 .true_peak_dbtp
                 .clamp(METER_FLOOR_DB, METER_MAX_DB)
-        } else if is_audio_running {
+        } else if is_audio_running || has_rt_pcm || raw_master[0] > SILENT_PEAK || raw_master[1] > SILENT_PEAK {
             master_l_db.max(master_r_db)
         } else {
             METER_FLOOR_DB
@@ -244,4 +613,120 @@ pub(super) fn sync_live_state(
     vm.momentary_lufs = sanitize_lufs(master_snap.momentary_lufs);
     vm.short_lufs = sanitize_lufs(master_snap.short_term_lufs);
     vm.master_lufs = sanitize_lufs(master_snap.integrated_lufs);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use purloom_core::Project;
+    use purloom_engine::{
+        DspProbePacket, DspProbeRing, Engine, EngineConfig, Instrument, PlanNote, PlanTrack,
+        RenderPlan,
+    };
+
+    use super::*;
+    use crate::studio::Services;
+
+    #[test]
+    fn dsp_probe_consumer_drain_drives_real_lufs_true_peak_spectrum_gr_and_modulators() {
+        let track = PlanTrack {
+            instrument: Instrument::Bell,
+            gain: 0.75,
+            pan: 0.0,
+            notes: vec![PlanNote {
+                start: 0,
+                length: 48_000,
+                pitch: 69,
+                velocity: 0.95,
+            }],
+        };
+        let plan = RenderPlan::new(vec![track]).unwrap();
+        let (mut engine, mut processor) = Engine::new(EngineConfig::new(48_000), plan).unwrap();
+        let (mut probe_tx, mut probe_rx) = DspProbeRing::new(256);
+        // Push GR & modulator samples alongside RT audio stream
+        assert!(probe_tx.push_compressor_gr(10, 1, -6.25, -8.5));
+        assert!(probe_tx.push_modulator(10, 0, 0.73));
+        processor = processor.with_dsp_probe(probe_tx);
+
+        engine.play().unwrap();
+        let mut out = vec![0.0_f32; 2_048 * 2];
+        processor.process(&mut out);
+
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("meter-dsp-probe-ut"),
+            Services::headless(),
+        );
+        let mut vm = StudioViewModel::empty(None);
+        let mut sync = V2SyncState::default();
+        let mut probe_state = DspProbeTelemetry::default();
+
+        let drained = drain_dsp_probe_consumer(
+            &mut probe_state,
+            &mut probe_rx,
+            &mut studio,
+            &mut vm,
+            &mut sync,
+            0.1,
+        );
+        assert!(drained > 0);
+        assert!(probe_state.has_rt_pcm);
+        assert!(probe_state.has_rt_spectrum);
+        assert!(probe_state.master_rms[0] > 0.0);
+        assert!(vm.momentary_lufs > METER_FLOOR_DB);
+        assert!(vm.true_peak_db > METER_FLOOR_DB);
+        assert!(!vm.master_clip_l && !vm.master_clip_r);
+
+        let bins_24 = probe_state.master_spectrum_norm(24);
+        assert_eq!(bins_24.len(), 24);
+        assert!(bins_24.iter().any(|&v| v > 0.25));
+        assert_eq!(probe_state.device_gr_db(10, 1), Some(-6.25));
+        assert_eq!(probe_state.modulator_value(10, 0), Some(0.73));
+
+        // Verify > 0.0 dBFS RT PCM chunk latches clip LED and clears cleanly
+        let (mut clip_tx, mut clip_rx) = DspProbeRing::new(16);
+        clip_tx.push_master_pcm(&[1.15, 0.2, 0.8, 0.2], 48_000);
+        let _ = drain_dsp_probe_consumer(
+            &mut probe_state,
+            &mut clip_rx,
+            &mut studio,
+            &mut vm,
+            &mut sync,
+            0.2,
+        );
+        assert!(vm.master_clip_l);
+        assert!(!vm.master_clip_r);
+
+        studio.clear_master_clip();
+        let _ = drain_dsp_probe_consumer(
+            &mut probe_state,
+            &mut clip_rx,
+            &mut studio,
+            &mut vm,
+            &mut sync,
+            0.3,
+        );
+        assert!(!vm.master_clip_l && !vm.master_clip_r);
+
+        // Verify direct EqSpectrumFrame track routing
+        let (mut spec_tx, mut spec_rx) = DspProbeRing::new(4);
+        let mut bands = [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS];
+        bands[16] = -3.0;
+        assert!(spec_tx.try_push(DspProbePacket::EqSpectrumFrame {
+            track_id: 42,
+            bands_db: bands,
+        }).is_ok());
+        let _ = drain_dsp_probe_consumer(
+            &mut probe_state,
+            &mut spec_rx,
+            &mut studio,
+            &mut vm,
+            &mut sync,
+            0.4,
+        );
+        let tr_bins = probe_state.track_spectrum_norm(42, 32);
+        assert!(tr_bins[16] > 0.9);
+    }
 }

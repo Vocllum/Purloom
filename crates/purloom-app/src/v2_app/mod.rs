@@ -160,6 +160,7 @@ pub struct V2Controller {
     pub(crate) studio: Studio,
     pub(crate) workbench: V2Workbench,
     pub(crate) sync: V2SyncState,
+    pub(crate) settings_runtime: actions_settings::V2SettingsRuntime,
     pub(crate) dialogs: Box<dyn V2FileDialogs>,
     pub(crate) owned_starter_dir: Option<PathBuf>,
     pub(crate) active_gesture: Option<ActiveGesture>,

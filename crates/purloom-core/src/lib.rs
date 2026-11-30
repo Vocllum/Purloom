@@ -52,7 +52,12 @@ pub use error::{Error, InvariantViolation, Result};
 pub use history::History;
 pub use ids::{Addr, LaneId, NoteId, PanelId, PresetId, Target, WireId};
 pub use lanes::{DanglingLane, Lane, LanePoint, Shape};
-pub use launcher::{LauncherClip, LauncherSlot, MAX_LAUNCHER_SLOTS};
+pub use launcher::{
+    ArbitrationOwner, ClipEnvelope, ClipEnvelopeLinkMode, CycleOperators, FollowAction,
+    FollowActionDuration, FollowActionKind, LaunchQuantize, LauncherArbitration, LauncherClip,
+    LauncherSlot, OccurrenceCondition, RecurrenceRule, RepeatsSpec, TrackArbitration,
+    TrackArbitrationOwner, MAX_LAUNCHER_SLOTS,
+};
 pub use limits::{
     DEFAULT_HISTORY_BYTES, DEFAULT_HISTORY_ENTRIES, MAX_ASSETS, MAX_ASSET_RATES, MAX_CHANNELS,
     MAX_CLIPS, MAX_CLIP_POOLS, MAX_COMPONENT_BYTES, MAX_COMP_REGIONS, MAX_CONTAINERS,

@@ -4,16 +4,16 @@ mod meter;
 mod peaks;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 
 use purloom_core::{Addr, ParamKey, ProjectStudioFlags, Tick, TrackId};
-use purloom_features::{BrowserCategory, StudioViewModel};
+use purloom_features::{BrowserCategory, DeviceTelemetryVm, StudioViewModel};
 
 use crate::studio::{BrowserId, CatalogEntryId, ParamPageSpec, Studio};
 
 use meter::METER_FLOOR_DB;
 
-#[derive(Clone, Debug)]
 pub struct V2SyncState {
     last_revision: Option<u64>,
     last_generation: Option<u64>,
@@ -40,6 +40,19 @@ pub struct V2SyncState {
     master_meter_db: [f32; 2],
     last_meter_time: Option<f64>,
     last_cpu_time: Option<f64>,
+    pub(crate) dsp_probe_consumer: Option<purloom_engine::DspProbeConsumer>,
+    pub(crate) dsp_probe_state: meter::DspProbeTelemetry,
+}
+
+impl fmt::Debug for V2SyncState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("V2SyncState")
+            .field("last_revision", &self.last_revision)
+            .field("last_generation", &self.last_generation)
+            .field("pdc_total_latency_frames", &self.pdc_total_latency_frames)
+            .field("has_dsp_probe", &self.dsp_probe_consumer.is_some())
+            .finish()
+    }
 }
 
 impl Default for V2SyncState {
@@ -70,6 +83,8 @@ impl Default for V2SyncState {
             master_meter_db: [METER_FLOOR_DB; 2],
             last_meter_time: None,
             last_cpu_time: None,
+            dsp_probe_consumer: None,
+            dsp_probe_state: meter::DspProbeTelemetry::default(),
         }
     }
 }
@@ -99,6 +114,8 @@ impl V2SyncState {
         self.master_meter_db = [METER_FLOOR_DB; 2];
         self.last_meter_time = None;
         self.last_cpu_time = None;
+        self.dsp_probe_consumer = None;
+        self.dsp_probe_state = meter::DspProbeTelemetry::default();
     }
 
     pub(crate) fn param_key_for(&self, device_id: u64, param_id: u64) -> Option<&ParamKey> {
@@ -169,6 +186,8 @@ pub fn sync_from_studio(
         sync.master_meter_db = [METER_FLOOR_DB; 2];
         sync.last_meter_time = None;
         sync.last_cpu_time = None;
+        sync.dsp_probe_consumer = None;
+        sync.dsp_probe_state = meter::DspProbeTelemetry::default();
     }
 
     let selected_note_ids: BTreeSet<u64> = vm
@@ -267,7 +286,34 @@ pub fn sync_from_studio(
         }
     }
 
-    meter::sync_live_state(studio, vm, sync, now_s);
+    if sync.dsp_probe_consumer.is_none() && studio.is_open() {
+        sync.dsp_probe_consumer = studio.take_dsp_probe_consumer();
+    }
+    if let Some(mut consumer) = sync.dsp_probe_consumer.take() {
+        let mut probe_state = std::mem::take(&mut sync.dsp_probe_state);
+        meter::drain_dsp_probe_consumer(&mut probe_state, &mut consumer, studio, vm, sync, now_s);
+        vm.master_rms_db = probe_state.master_rms_db;
+        if probe_state.has_rt_spectrum {
+            vm.master_spectrum_bins = probe_state.master_spectrum_db.to_vec();
+        }
+        sync.dsp_probe_state = probe_state;
+        sync.dsp_probe_consumer = Some(consumer);
+    } else {
+        meter::sync_live_state(studio, vm, sync, now_s);
+    }
+    devices::sync_device_live_telemetry(studio, vm, sync, Some(&sync.dsp_probe_state));
+    let collected = devices::collect_device_live_telemetry(vm, studio, sync, Some(&sync.dsp_probe_state));
+    vm.device_telemetry = collected
+        .into_iter()
+        .map(|item| DeviceTelemetryVm {
+            device_id: item.device_id,
+            pdc_frames: item.pdc_frames,
+            pdc_ms: item.pdc_ms,
+            gr_db: item.gr_db,
+            spectrum_db: item.spectrum_db.map(|s| s.to_vec()).unwrap_or_default(),
+            mod_live_values: item.mod_live_params,
+        })
+        .collect();
 }
 
 pub(crate) fn reproject_and_enrich(
@@ -367,6 +413,18 @@ fn preserve_ui_only_state(
     next.browser_category = prev.browser_category;
     next.color_picker_open = prev.color_picker_open;
     next.color_apply_to_track = prev.color_apply_to_track;
+    next.launcher.open = prev.launcher.open;
+    next.launcher.width = prev.launcher.width;
+    next.launcher.quantize = prev.launcher.quantize;
+    next.settings = prev.settings.clone();
+    next.crash_recovery = prev.crash_recovery.clone();
+    next.clap_crash_banner = prev.clap_crash_banner.clone();
+    if !gen_changed {
+        next.selected_track_ids = prev.selected_track_ids.clone();
+        next.selected_clip_ids = prev.selected_clip_ids.clone();
+        next.selected_note_ids = prev.selected_note_ids.clone();
+        next.multi_select.active_histogram = prev.multi_select.active_histogram;
+    }
 }
 
 fn reconcile_selection(

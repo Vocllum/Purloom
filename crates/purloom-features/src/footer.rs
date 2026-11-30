@@ -1,14 +1,17 @@
-//! 32px Bitwig/Figma Footer bar: Left `Arrange | Mix | Edit` segmented switcher + panel dock
-//! toggles, Center live hover/selection contextual hint, Right engine CPU% & latency readout.
+//! 32px Bitwig/Dia-style Footer bar + `ZLayer::Toast` floating notice stack:
+//! - Left: `Arrange | Mix | Edit` segmented switcher + panel dock toggles
+//! - Center: Dia-style segmented dynamic contextual hint (`[Target Path] › [Control] · [Value/Mod] · [Modifiers]`)
+//! - Right: Real-time Audio Engine status badges (DSP CPU %, PDC latency `ms`/`smp`, SampleRate/Buffer `48k / 256`)
+//! - Overlay helper: `ToastQueue` + `layout_toast_stack` / `register_toast_stack_hits` / `paint_toast_stack` (`ZLayer::Toast`)
 
-use purloom_gfx::{Command, Point, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
-    Workspace, ZLayer, SMALL_TARGET_SLOP,
+    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Palette, Sense, TextAlign,
+    TextEngine, WidgetId, Workspace, ZLayer, SMALL_TARGET_SLOP,
 };
 use purloom_widgets::{
-    draw_icon, draw_pill_button, draw_segmented_control, Icon, PaintCtx, PillVariant, SegmentItem,
-    WidgetState,
+    draw_float_glass, draw_icon, draw_pill_button, draw_segmented_control, FloatGlassOptions, Icon,
+    PaintCtx, PillVariant, SegmentItem, WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, ViewMode};
@@ -25,6 +28,9 @@ pub const ID_TOGGLE_COMP: WidgetId = WidgetId::named("footer.toggle.comp");
 pub const ID_TOGGLE_LAYOUT_EDIT: WidgetId = WidgetId::named("footer.toggle.layout_edit");
 pub const ID_ENGINE_GEAR: WidgetId = WidgetId::named("footer.engine.gear");
 
+pub const ID_TOAST_STACK_CARD_BASE: WidgetId = WidgetId::named("footer.toast.card");
+pub const ID_TOAST_STACK_DISMISS_BASE: WidgetId = WidgetId::named("footer.toast.dismiss");
+
 #[derive(Clone, Copy, Debug)]
 pub struct FooterLayout {
     pub view_seg: Rect,
@@ -37,6 +43,651 @@ pub struct FooterLayout {
     pub hint_rect: Rect,
     pub pass_badge: Option<Rect>,
     pub engine_rect: Rect,
+    pub cpu_badge: Rect,
+    pub pdc_badge: Rect,
+    pub rate_badge: Rect,
+}
+
+/// Structured segments parsed for the Dia-style contextual footer hint bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiaHintSegments {
+    pub target_path: String,
+    pub control_name: String,
+    pub value_mod: String,
+    pub is_modulated: bool,
+    pub modifiers: String,
+}
+
+/// Real-time audio engine status readout extracted from `StudioViewModel` for footer badges.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineStatusReadout {
+    pub cpu_pct: f32,
+    pub total_latency_ms: f32,
+    pub pdc_ms: f32,
+    pub pdc_samples: u32,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+    pub active: bool,
+    pub driver: String,
+}
+
+/// Severity level for `ZLayer::Toast` notices (`B11`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToastSeverity {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ToastSeverity {
+    pub const fn default_ttl_sec(self) -> f32 {
+        match self {
+            Self::Info => 3.0,
+            Self::Success => 3.0,
+            Self::Warning => 4.5,
+            Self::Error => 6.0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "提示",
+            Self::Success => "完成",
+            Self::Warning => "警告",
+            Self::Error => "错误",
+        }
+    }
+
+    pub fn accent(self, pal: &Palette) -> Color {
+        match self {
+            Self::Info => pal.select,
+            Self::Success => pal.run,
+            Self::Warning => pal.playhead,
+            Self::Error => pal.record,
+        }
+    }
+}
+
+/// Domain category for routed DAW errors and operational notices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToastCategory {
+    #[default]
+    General,
+    SaveExport,
+    Freeze,
+    Plugin,
+    AudioDevice,
+    MidiCapture,
+    Automation,
+}
+
+impl ToastCategory {
+    pub const fn title(self, severity: ToastSeverity) -> &'static str {
+        match (self, severity) {
+            (Self::SaveExport, ToastSeverity::Error) => "保存 / 导出失败",
+            (Self::SaveExport, ToastSeverity::Warning) => "保存 / 导出提醒",
+            (Self::SaveExport, _) => "工程保存 / 导出",
+            (Self::Freeze, ToastSeverity::Error) => "冻结 / 并轨失败",
+            (Self::Freeze, _) => "轨道冻结 / 并轨",
+            (Self::Plugin, ToastSeverity::Error) => "CLAP 插件异常",
+            (Self::Plugin, ToastSeverity::Warning) => "CLAP 插件状态",
+            (Self::Plugin, _) => "CLAP 插件",
+            (Self::AudioDevice, ToastSeverity::Error) => "音频设备异常",
+            (Self::AudioDevice, ToastSeverity::Warning) => "音频引擎警告",
+            (Self::AudioDevice, _) => "音频引擎",
+            (Self::MidiCapture, ToastSeverity::Error) => "MIDI 捕获失败",
+            (Self::MidiCapture, _) => "Capture MIDI",
+            (Self::Automation, ToastSeverity::Error) => "自动化录制失败",
+            (Self::Automation, _) => "自动化录制",
+            (Self::General, _) => severity.label(),
+        }
+    }
+}
+
+/// Individual toast item managed by `ToastQueue`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastNoticeEntry {
+    pub id: u64,
+    pub category: ToastCategory,
+    pub severity: ToastSeverity,
+    pub title: String,
+    pub message: String,
+    pub dedup_key: String,
+    pub count: u32,
+    pub remaining_sec: f32,
+    pub total_sec: f32,
+    pub anim_t: f32,
+}
+
+impl ToastNoticeEntry {
+    pub fn ttl_fraction(&self) -> f32 {
+        if self.total_sec > 0.0 {
+            (self.remaining_sec / self.total_sec).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Deduplicating, TTL-decaying floating toast queue for `ZLayer::Toast`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToastQueue {
+    entries: Vec<ToastNoticeEntry>,
+    next_id: u64,
+    max_visible: usize,
+    max_queued: usize,
+}
+
+impl Default for ToastQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToastQueue {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 1,
+            max_visible: 3,
+            max_queued: 8,
+        }
+    }
+
+    pub fn with_limits(max_visible: usize, max_queued: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 1,
+            max_visible: max_visible.max(1),
+            max_queued: max_queued.max(1),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn visible(&self) -> Vec<&ToastNoticeEntry> {
+        let len = self.entries.len();
+        let start = len.saturating_sub(self.max_visible);
+        self.entries[start..].iter().rev().collect()
+    }
+
+    pub fn latest(&self) -> Option<&ToastNoticeEntry> {
+        self.entries.last()
+    }
+
+    pub fn push(
+        &mut self,
+        severity: ToastSeverity,
+        category: ToastCategory,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) -> u64 {
+        let title = title.into();
+        let message = message.into();
+        let key = format!("{category:?}:{severity:?}:{}", message.trim().to_ascii_lowercase());
+        self.push_with_dedup(severity, category, title, message, key, None)
+    }
+
+    pub fn push_with_dedup(
+        &mut self,
+        severity: ToastSeverity,
+        category: ToastCategory,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        dedup_key: impl Into<String>,
+        ttl_override: Option<f32>,
+    ) -> u64 {
+        let title = title.into();
+        let message = message.into();
+        let trimmed_msg = message.trim();
+        if trimmed_msg.is_empty() {
+            return 0;
+        }
+        let dedup_key = dedup_key.into();
+        let ttl = ttl_override
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or_else(|| severity.default_ttl_sec());
+
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.severity == severity && e.dedup_key == dedup_key)
+        {
+            let mut existing = self.entries.remove(pos);
+            existing.title = if title.is_empty() {
+                category.title(severity).to_owned()
+            } else {
+                title
+            };
+            existing.message = message;
+            existing.count = existing.count.saturating_add(1);
+            existing.remaining_sec = ttl;
+            existing.total_sec = ttl;
+            let id = existing.id;
+            self.entries.push(existing);
+            return id;
+        }
+
+        while self.entries.len() >= self.max_queued {
+            // Evict oldest non-error notice first so critical errors stay visible.
+            let evict_idx = self
+                .entries
+                .iter()
+                .position(|e| e.severity != ToastSeverity::Error)
+                .unwrap_or(0);
+            self.entries.remove(evict_idx);
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.entries.push(ToastNoticeEntry {
+            id,
+            category,
+            severity,
+            title: if title.is_empty() {
+                category.title(severity).to_owned()
+            } else {
+                title
+            },
+            message,
+            dedup_key,
+            count: 1,
+            remaining_sec: ttl,
+            total_sec: ttl,
+            anim_t: 0.0,
+        });
+        id
+    }
+
+    /// Classifies a backend error/notice string into severity + category and enqueues it.
+    pub fn push_classified(&mut self, message: impl Into<String>, is_error: bool) -> u64 {
+        let msg = message.into();
+        let (severity, category, title) = classify_notice(&msg, is_error);
+        let key = format!("{category:?}:{}", msg.trim().to_ascii_lowercase());
+        self.push_with_dedup(severity, category, title, msg, key, None)
+    }
+
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
+    }
+
+    pub fn dismiss_latest(&mut self) -> bool {
+        self.entries.pop().is_some()
+    }
+
+    /// Advances TTL decay and entrance animation progress. Returns `true` while any toast remains active.
+    pub fn tick(&mut self, dt_sec: f32, reduced_motion: bool) -> bool {
+        let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        for entry in &mut self.entries {
+            entry.remaining_sec -= safe_dt;
+            if reduced_motion || safe_dt <= 0.0 {
+                entry.anim_t = 1.0;
+            } else {
+                entry.anim_t = (entry.anim_t + safe_dt * 8.0).clamp(0.0, 1.0);
+            }
+        }
+        self.entries.retain(|e| e.remaining_sec > 0.0);
+        !self.entries.is_empty()
+    }
+}
+
+/// Classifies raw `Studio` / `V2Controller` messages into structured severity, domain category, and title.
+pub fn classify_notice(message: &str, is_error_flag: bool) -> (ToastSeverity, ToastCategory, &'static str) {
+    let lower = message.to_ascii_lowercase();
+
+    let category = if lower.contains("clap")
+        || lower.contains("plugin")
+        || lower.contains("crash")
+        || message.contains("插件")
+        || message.contains("崩溃")
+        || message.contains("重载")
+    {
+        ToastCategory::Plugin
+    } else if lower.contains("audio device")
+        || lower.contains("sample rate")
+        || lower.contains("buffer")
+        || lower.contains("underrun")
+        || lower.contains("xrun")
+        || lower.contains("missing device")
+        || message.contains("音频设备")
+        || message.contains("采样率")
+        || message.contains("缓冲区")
+    {
+        ToastCategory::AudioDevice
+    } else if lower.contains("freeze")
+        || lower.contains("unfreeze")
+        || lower.contains("consolidat")
+        || lower.contains("bounce")
+        || message.contains("冻结")
+        || message.contains("解冻")
+        || message.contains("并轨")
+        || message.contains("整合")
+    {
+        ToastCategory::Freeze
+    } else if lower.contains("capture")
+        || lower.contains("midi")
+        || message.contains("捕获")
+    {
+        ToastCategory::MidiCapture
+    } else if lower.contains("automation")
+        || lower.contains("rdp")
+        || message.contains("自动化")
+    {
+        ToastCategory::Automation
+    } else if lower.contains("save")
+        || lower.contains("export")
+        || lower.contains("import")
+        || lower.contains("dawproject")
+        || message.contains("保存")
+        || message.contains("导出")
+        || message.contains("导入")
+    {
+        ToastCategory::SaveExport
+    } else {
+        ToastCategory::General
+    };
+
+    let has_error_kw = lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("crash")
+        || lower.contains("missing")
+        || lower.contains("unable")
+        || lower.contains("denied")
+        || message.contains("失败")
+        || message.contains("错误")
+        || message.contains("崩溃")
+        || message.contains("丢失")
+        || message.contains("未找到");
+    let has_warn_kw = lower.contains("warn")
+        || lower.contains("bypass")
+        || lower.contains("cancel")
+        || lower.contains("offline")
+        || lower.contains("xrun")
+        || lower.contains("fallback")
+        || message.contains("警告")
+        || message.contains("旁通")
+        || message.contains("取消")
+        || message.contains("离线")
+        || message.contains("回退");
+    let has_success_kw = lower.contains("saved")
+        || lower.contains("exported")
+        || lower.contains("imported")
+        || lower.contains("frozen")
+        || lower.contains("unfrozen")
+        || lower.contains("reloaded")
+        || lower.contains("captured")
+        || lower.contains("complete")
+        || message.contains("已保存")
+        || message.contains("已导出")
+        || message.contains("已导入")
+        || message.contains("已完成")
+        || message.contains("已冻结")
+        || message.contains("已重载")
+        || message.contains("已捕获");
+
+    let severity = if is_error_flag || has_error_kw {
+        if has_warn_kw && !has_error_kw && !is_error_flag {
+            ToastSeverity::Warning
+        } else {
+            ToastSeverity::Error
+        }
+    } else if has_warn_kw {
+        ToastSeverity::Warning
+    } else if has_success_kw {
+        ToastSeverity::Success
+    } else {
+        ToastSeverity::Info
+    };
+
+    (severity, category, category.title(severity))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ToastCardLayout {
+    pub id: u64,
+    pub rect: Rect,
+    pub accent_rect: Rect,
+    pub dismiss_rect: Rect,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ToastStackLayout {
+    pub bounds: Rect,
+    pub cards: Vec<ToastCardLayout>,
+}
+
+pub fn layout_toast_stack(
+    win: Rect,
+    footer: Rect,
+    queue: &ToastQueue,
+    text: &mut TextEngine,
+) -> ToastStackLayout {
+    let visible = queue.visible();
+    if visible.is_empty() || win.is_empty() {
+        return ToastStackLayout::default();
+    }
+
+    let max_w = (win.width - 28.0).clamp(180.0, 400.0);
+    let min_w = 220.0_f32.min(max_w);
+    let gap = 6.0;
+    let margin_r = 14.0;
+    let mut y_bottom = (footer.y - 10.0).clamp(win.y + 44.0, (win.bottom() - 8.0).max(win.y + 44.0));
+    let mut cards = Vec::with_capacity(visible.len());
+    let mut bounds = Rect::ZERO;
+
+    for entry in visible {
+        let title_w = text.measure(&entry.title, &type_scale::LABEL_12).0;
+        let msg_w = text.measure(&entry.message, &type_scale::SMALL_10_5).0;
+        let count_pad = if entry.count > 1 { 34.0 } else { 0.0 };
+        let w = (title_w.max(msg_w) + 64.0 + count_pad).clamp(min_w, max_w);
+        let h = 44.0;
+        let slide_y = (1.0 - entry.anim_t.clamp(0.0, 1.0)) * 10.0;
+        let card_y = y_bottom - h + slide_y;
+        if card_y < win.y + 8.0 && !cards.is_empty() {
+            break;
+        }
+        let card_x = (win.right() - w - margin_r).max(win.x + 8.0);
+        let rect = Rect::new(card_x, card_y.max(win.y + 8.0), w, h);
+        let accent_rect = Rect::new(rect.x + 1.0, rect.y + 5.0, 3.0, (rect.height - 10.0).max(4.0));
+        let dismiss_rect = Rect::new(rect.right() - 24.0, rect.y + 6.0, 18.0, 18.0);
+        bounds = bounds.union(rect);
+        cards.push(ToastCardLayout {
+            id: entry.id,
+            rect,
+            accent_rect,
+            dismiss_rect,
+        });
+        y_bottom = rect.y - gap;
+    }
+
+    ToastStackLayout { bounds, cards }
+}
+
+pub fn register_toast_stack_hits(layout: &ToastStackLayout, hits: &mut HitStack) {
+    for card in &layout.cards {
+        hits.add(
+            HitRegion::new(ID_TOAST_STACK_CARD_BASE.child(card.id), card.rect, Sense::CLICK)
+                .layer(ZLayer::Toast),
+        );
+        hits.add(
+            HitRegion::new(
+                ID_TOAST_STACK_DISMISS_BASE.child(card.id),
+                card.dismiss_rect,
+                Sense::CLICK,
+            )
+            .layer(ZLayer::Toast)
+            .cursor(CursorIcon::Pointer)
+            .slop(SMALL_TARGET_SLOP),
+        );
+    }
+}
+
+pub fn paint_toast_stack(
+    ctx: &mut PaintCtx<'_>,
+    layout: &ToastStackLayout,
+    queue: &ToastQueue,
+    input: &InputState,
+    opaque_over_glass: bool,
+) {
+    if layout.cards.is_empty() {
+        return;
+    }
+    let pal = ctx.palette;
+    let visible = queue.visible();
+    for card in &layout.cards {
+        let Some(entry) = visible.iter().find(|e| e.id == card.id) else {
+            continue;
+        };
+        let accent = entry.severity.accent(pal);
+        let opts = FloatGlassOptions {
+            radius: radius::CARD,
+            border_color: Some(accent.with_alpha(0.72)),
+            opaque_over_glass,
+            reduce_transparency: ctx.reduce_transparency,
+            ..FloatGlassOptions::default()
+        };
+        draw_float_glass(card.rect, opts, pal, ctx.craft, ctx.cmds);
+
+        // Severity accent bar on left edge
+        ctx.cmds.push(Command::Rect {
+            rect: card.accent_rect,
+            radius: 1.5,
+            color: accent,
+        });
+
+        // Severity glyph badge
+        let badge_r = Rect::new(card.rect.x + 11.0, card.rect.y + 8.0, 12.0, 12.0);
+        match entry.severity {
+            ToastSeverity::Success => {
+                draw_icon(Icon::Check, badge_r, accent, ctx.cmds);
+            }
+            ToastSeverity::Error => {
+                ctx.cmds.push(Command::Circle {
+                    center: badge_r.center(),
+                    radius: 4.0,
+                    color: accent,
+                });
+            }
+            ToastSeverity::Warning | ToastSeverity::Info => {
+                ctx.cmds.push(Command::Circle {
+                    center: badge_r.center(),
+                    radius: 3.5,
+                    color: accent,
+                });
+            }
+        }
+
+        // Title + optional deduplication count pill
+        let count_label = (entry.count > 1).then(|| format!("×{}", entry.count));
+        let count_w = count_label
+            .as_deref()
+            .map_or(0.0, |lbl| ctx.text.measure(lbl, &type_scale::MONO_10_5).0 + 12.0);
+        let title_x = badge_r.right() + 6.0;
+        let title_max_right = (card.dismiss_rect.x - 6.0 - count_w).max(title_x + 20.0);
+        let title_r = Rect::new(title_x, card.rect.y + 5.0, title_max_right - title_x, 16.0);
+        ctx.text.draw_label(
+            &entry.title,
+            &type_scale::LABEL_12,
+            title_r,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+
+        if let Some(lbl) = count_label {
+            let pill_r = Rect::new(
+                card.dismiss_rect.x - count_w - 4.0,
+                card.rect.y + 6.0,
+                count_w,
+                14.0,
+            );
+            ctx.cmds.push(Command::RoundedRect {
+                rect: pill_r,
+                radii: [radius::CHIP; 4],
+                fill: accent.with_alpha(0.18),
+                border_width: 1.0,
+                border_color: accent.with_alpha(0.45),
+            });
+            ctx.text.draw_label(
+                &lbl,
+                &type_scale::MONO_10_5,
+                pill_r,
+                TextAlign::Center,
+                pal.ink,
+                ctx.cmds,
+            );
+        }
+
+        // Body message
+        let msg_r = Rect::new(
+            title_x,
+            card.rect.y + 22.0,
+            (card.rect.right() - title_x - 10.0).max(20.0),
+            16.0,
+        );
+        ctx.text.draw_label(
+            &entry.message,
+            &type_scale::SMALL_10_5,
+            msg_r,
+            TextAlign::Start,
+            pal.sub,
+            ctx.cmds,
+        );
+
+        // TTL decay hairline along bottom
+        let frac = entry.ttl_fraction();
+        if frac > 0.01 {
+            let bar_w = ((card.rect.width - 12.0) * frac).max(2.0);
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(card.rect.x + 6.0, card.rect.bottom() - 2.5, bar_w, 1.5),
+                radius: 0.75,
+                color: accent.with_alpha(0.55),
+            });
+        }
+
+        // Dismiss button
+        let dismiss_id = ID_TOAST_STACK_DISMISS_BASE.child(card.id);
+        let close_hov = input.hovered() == Some(dismiss_id);
+        if close_hov {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: card.dismiss_rect,
+                radii: [radius::CHIP; 4],
+                fill: pal.sheet_3,
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+        }
+        let icon_r = Rect::new(
+            card.dismiss_rect.center().x - 5.5,
+            card.dismiss_rect.center().y - 5.5,
+            11.0,
+            11.0,
+        );
+        draw_icon(
+            Icon::Close,
+            icon_r,
+            if close_hov { pal.ink } else { pal.muted },
+            ctx.cmds,
+        );
+    }
 }
 
 pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
@@ -62,7 +713,40 @@ pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
     x += btn_w + 3.0;
     let toggle_layout_edit = Rect::new(x, y, btn_w, h);
 
-    let engine_w = 104.0;
+    let pass_reserved = if is_comp { 76.0 } else { 0.0 };
+    let hint_x = toggle_layout_edit.right() + 16.0;
+    let avail_right = (rect.right() - 10.0 - hint_x - pass_reserved - 16.0).max(88.0);
+
+    let (engine_w, cpu_badge, pdc_badge, rate_badge) = if rect.width >= 960.0 && avail_right >= 248.0 {
+        let ew = 248.0;
+        let ex = rect.right() - ew - 10.0;
+        let cpu_w = 64.0;
+        let pdc_w = 92.0;
+        let rate_w = 82.0;
+        (
+            ew,
+            Rect::new(ex, y, cpu_w, h),
+            Rect::new(ex + cpu_w + 5.0, y, pdc_w, h),
+            Rect::new(ex + cpu_w + 5.0 + pdc_w + 5.0, y, rate_w, h),
+        )
+    } else if rect.width >= 680.0 && avail_right >= 190.0 {
+        let ew = 190.0;
+        let ex = rect.right() - ew - 10.0;
+        let cpu_w = 50.0;
+        let pdc_w = 64.0;
+        let rate_w = 68.0;
+        (
+            ew,
+            Rect::new(ex, y, cpu_w, h),
+            Rect::new(ex + cpu_w + 4.0, y, pdc_w, h),
+            Rect::new(ex + cpu_w + 4.0 + pdc_w + 4.0, y, rate_w, h),
+        )
+    } else {
+        let ew = 104.0_f32.min(avail_right).max(64.0);
+        let ex = rect.right() - ew - 10.0;
+        (ew, Rect::ZERO, Rect::ZERO, Rect::new(ex, y, ew, h))
+    };
+
     let engine_rect = Rect::new(
         rect.right() - engine_w - 10.0,
         rect.y,
@@ -71,7 +755,6 @@ pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
     );
     let pass_badge = is_comp.then(|| Rect::new(engine_rect.x - 76.0, y, 68.0, h));
     let hint_right = pass_badge.map_or(engine_rect.x - 12.0, |b| b.x - 12.0);
-    let hint_x = toggle_layout_edit.right() + 16.0;
     let hint_rect = Rect::new(hint_x, rect.y, (hint_right - hint_x).max(0.0), rect.height);
 
     FooterLayout {
@@ -85,6 +768,9 @@ pub fn layout_footer(rect: Rect, is_comp: bool) -> FooterLayout {
         hint_rect,
         pass_badge,
         engine_rect,
+        cpu_badge,
+        pdc_badge,
+        rate_badge,
     }
 }
 
@@ -113,6 +799,615 @@ pub fn register_footer_hits(layout: &FooterLayout, hits: &mut HitStack) {
     add_small(ID_TOGGLE_COMP, layout.toggle_comp, hits);
     add_small(ID_TOGGLE_LAYOUT_EDIT, layout.toggle_layout_edit, hits);
     add(ID_ENGINE_GEAR, layout.engine_rect, hits);
+}
+
+fn is_modifier_segment(seg: &str) -> bool {
+    let s = seg.trim();
+    if s.is_empty() {
+        return false;
+    }
+    const KEYS: &[&str] = &[
+        "Shift", "Alt", "Ctrl", "DblClick", "RClick", "Click", "Drag", "Esc", "Scroll", "Arrow",
+        "Space", "Del", "精调", "取消", "拖拽", "双击", "单击", "右键", "滚轮", "释放",
+    ];
+    KEYS.iter().any(|k| s.contains(k))
+}
+
+fn is_mod_summary_segment(seg: &str) -> bool {
+    let s = seg.trim();
+    s.starts_with("Mod ")
+        || s.starts_with("Mod:")
+        || s.starts_with("调制")
+        || (s.starts_with('[') && s.ends_with(']'))
+}
+
+/// Parses either a Dia-formatted hint string or an active-drag hint string into structured segments.
+pub fn parse_dia_hint(raw: &str) -> DiaHintSegments {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DiaHintSegments::default();
+    }
+
+    let (target_path, rest) = if let Some((left, right)) = trimmed.split_once(" › ") {
+        (left.trim().to_owned(), right.trim())
+    } else {
+        (String::new(), trimmed)
+    };
+
+    let parts: Vec<&str> = rest
+        .split(" · ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return DiaHintSegments {
+            target_path,
+            ..DiaHintSegments::default()
+        };
+    }
+
+    let mut control_name = String::new();
+    let mut value_parts: Vec<String> = Vec::new();
+    let mut is_modulated = false;
+    let mut mod_parts: Vec<&str> = Vec::new();
+    let mut in_modifiers = false;
+
+    for (idx, part) in parts.iter().enumerate() {
+        if in_modifiers || (idx > 0 && is_modifier_segment(part)) {
+            in_modifiers = true;
+            mod_parts.push(part);
+            continue;
+        }
+        if idx == 0 {
+            if let Some((ctrl, val)) = part.split_once("  ") {
+                control_name = ctrl.trim().to_owned();
+                let v = val.trim();
+                if !v.is_empty() {
+                    if is_mod_summary_segment(v) {
+                        is_modulated = true;
+                    }
+                    value_parts.push(v.to_owned());
+                }
+            } else {
+                control_name = (*part).to_owned();
+            }
+            continue;
+        }
+        if is_mod_summary_segment(part) {
+            is_modulated = true;
+        }
+        value_parts.push((*part).to_owned());
+    }
+
+    DiaHintSegments {
+        target_path,
+        control_name,
+        value_mod: value_parts.join(" · "),
+        is_modulated,
+        modifiers: mod_parts.join(" · "),
+    }
+}
+
+/// Builds a fallback Dia contextual hint from the current `StudioViewModel` selection/view state.
+pub fn default_dia_hint_for_vm(vm: &StudioViewModel) -> DiaHintSegments {
+    match vm.view_mode {
+        ViewMode::Arrange => {
+            if let Some(d) = vm.selected_device() {
+                let tr_name = vm.selected_track().map_or("Track", |t| t.name.as_str());
+                if let Some(p) = d.params.first() {
+                    let mod_str = p
+                        .mod_range
+                        .map(|m| format!(" · Mod {:+.0}%", m * 100.0))
+                        .unwrap_or_default();
+                    return DiaHintSegments {
+                        target_path: format!("{tr_name} / {}", d.name),
+                        control_name: p.label.clone(),
+                        value_mod: format!("{}{mod_str}", p.readout),
+                        is_modulated: p.mod_range.is_some(),
+                        modifiers: "Shift Fine · Alt Mod · DblClick Type · Space Play".to_owned(),
+                    };
+                }
+                return DiaHintSegments {
+                    target_path: tr_name.to_owned(),
+                    control_name: d.name.clone(),
+                    value_mod: d.subtitle.clone(),
+                    is_modulated: false,
+                    modifiers: "Shift+Click Peek · Space Play · 1–4 View".to_owned(),
+                };
+            }
+            if let Some(t) = vm.selected_track() {
+                return DiaHintSegments {
+                    target_path: "Arranger".to_owned(),
+                    control_name: t.name.clone(),
+                    value_mod: format!("{:.1} dB", t.gain_db),
+                    is_modulated: false,
+                    modifiers: "Space Play · Ctrl+Scroll Zoom · Alt+Drag Dup".to_owned(),
+                };
+            }
+            DiaHintSegments {
+                target_path: "Purloom".to_owned(),
+                control_name: "就绪".to_owned(),
+                value_mod: format!("{:.2} BPM", vm.bpm),
+                is_modulated: false,
+                modifiers: "Space Play · 1–4 View · T Theme".to_owned(),
+            }
+        }
+        ViewMode::Mix => {
+            if let Some(t) = vm.selected_track() {
+                return DiaHintSegments {
+                    target_path: format!("Mixer / {}", t.name),
+                    control_name: "Fader".to_owned(),
+                    value_mod: format!("{:.1} dB · Pk {:.1}", t.gain_db, t.peak_db),
+                    is_modulated: false,
+                    modifiers: "Shift Fine · DblClick Reset · RClick Menu".to_owned(),
+                };
+            }
+            DiaHintSegments {
+                target_path: "Mixer".to_owned(),
+                control_name: "Console".to_owned(),
+                value_mod: format!("M {:.1} LUFS", vm.master_lufs),
+                is_modulated: false,
+                modifiers: "Shift Fine · Click Meter Clear Clip".to_owned(),
+            }
+        }
+        ViewMode::Edit => {
+            let clip_name = vm.selected_clip().map_or("Piano Roll", |c| c.title.as_str());
+            let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
+            let val = if sel_cnt > 0 {
+                format!("已选 {sel_cnt} 音符 · {:?}", vm.expr_lane)
+            } else {
+                format!("{} 音符 · {:?}", vm.midi_notes.len(), vm.expr_lane)
+            };
+            DiaHintSegments {
+                target_path: "Piano Roll".to_owned(),
+                control_name: clip_name.to_owned(),
+                value_mod: val,
+                is_modulated: false,
+                modifiers: "DblClick Add Note · Shift+Click Multi · Del Remove".to_owned(),
+            }
+        }
+        ViewMode::Comp => {
+            let tr_name = vm.selected_track().map_or("Comp", |t| t.name.as_str());
+            let used = vm
+                .comp_takes
+                .iter()
+                .filter(|t| !t.active_ranges.is_empty())
+                .count();
+            DiaHintSegments {
+                target_path: format!("Comp / {tr_name}"),
+                control_name: "Take Lanes".to_owned(),
+                value_mod: format!("{used} / {} 遍 · XFade {:.0} ms", vm.comp_takes.len(), vm.comp_crossfade_ms),
+                is_modulated: false,
+                modifiers: "Drag Swipe · Click Solo · Space Audition".to_owned(),
+            }
+        }
+    }
+}
+
+fn parse_pdc_from_device_name(name: &str) -> Option<f32> {
+    let idx = name.find("PDC ")?;
+    let after = &name[idx + 4..];
+    let end = after.find(" ms")?;
+    after[..end].trim().parse::<f32>().ok()
+}
+
+fn parse_pdc_samples_from_subtitle(sub: &str) -> Option<u32> {
+    let idx = sub.find("PDC ")?;
+    let after = &sub[idx + 4..];
+    let end = after.find(" smp")?;
+    after[..end].trim().parse::<u32>().ok()
+}
+
+/// Extracts real-time DSP CPU %, total PDC latency (`ms`/`smp`), and sample rate / buffer size.
+pub fn extract_engine_status(vm: &StudioViewModel) -> EngineStatusReadout {
+    let sample_rate = vm.audio_summary.sample_rate.max(1);
+    let buffer_size = vm.buffer_frames.unwrap_or(vm.audio_summary.buffer_size).max(1);
+    let cpu_pct = if vm.cpu_pct.is_finite() {
+        vm.cpu_pct.clamp(0.0, 999.0)
+    } else {
+        0.0
+    };
+    let total_latency_ms = if vm.latency_ms.is_finite() {
+        vm.latency_ms.max(0.0)
+    } else {
+        0.0
+    };
+
+    let device_pdc_sum: u32 = vm
+        .devices
+        .iter()
+        .filter_map(|d| parse_pdc_samples_from_subtitle(&d.subtitle))
+        .sum();
+    let pdc_ms_from_name = parse_pdc_from_device_name(&vm.audio_summary.device_name);
+
+    let (pdc_ms, pdc_samples) = if let Some(ms) = pdc_ms_from_name {
+        let smp = ((ms * sample_rate as f32) / 1000.0).round().max(0.0) as u32;
+        (ms.max(0.0), smp.max(device_pdc_sum))
+    } else if device_pdc_sum > 0 {
+        let ms = (device_pdc_sum as f32 * 1000.0) / sample_rate as f32;
+        (ms, device_pdc_sum)
+    } else {
+        (0.0, 0)
+    };
+
+    EngineStatusReadout {
+        cpu_pct,
+        total_latency_ms,
+        pdc_ms,
+        pdc_samples,
+        sample_rate,
+        buffer_size,
+        active: vm.audio_summary.active,
+        driver: vm.audio_summary.driver.clone(),
+    }
+}
+
+fn format_sample_rate_khz(sr: u32) -> String {
+    if sr % 1000 == 0 {
+        format!("{}k", sr / 1000)
+    } else {
+        format!("{:.1}k", sr as f32 / 1000.0)
+    }
+}
+
+fn paint_dia_hint_bar(
+    ctx: &mut PaintCtx<'_>,
+    hint_rect: Rect,
+    segs: &DiaHintSegments,
+) {
+    if hint_rect.width < 24.0 || hint_rect.height <= 0.0 {
+        return;
+    }
+    let pal = ctx.palette;
+    let path_style = &type_scale::SMALL_10_5;
+    let ctrl_style = type_scale::LABEL_12.with_size(11.0);
+    let val_style = &type_scale::MONO_10_5;
+    let mod_style = &type_scale::CAPTION_10;
+
+    let sep_chevron = " › ";
+    let sep_dot = " · ";
+    let sep_chev_w = if segs.target_path.is_empty() {
+        0.0
+    } else {
+        ctx.text.measure(sep_chevron, path_style).0
+    };
+    let sep_dot_w = ctx.text.measure(sep_dot, path_style).0;
+
+    let path_w = if segs.target_path.is_empty() {
+        0.0
+    } else {
+        ctx.text.measure(&segs.target_path, path_style).0
+    };
+    let ctrl_w = if segs.control_name.is_empty() {
+        0.0
+    } else {
+        ctx.text.measure(&segs.control_name, &ctrl_style).0
+    };
+    let val_w = if segs.value_mod.is_empty() {
+        0.0
+    } else {
+        ctx.text.measure(&segs.value_mod, val_style).0 + 10.0
+    };
+    let mod_w = if segs.modifiers.is_empty() {
+        0.0
+    } else {
+        ctx.text.measure(&segs.modifiers, mod_style).0
+    };
+
+    let avail = hint_rect.width;
+    let val_gap = if !segs.control_name.is_empty() && !segs.value_mod.is_empty() {
+        6.0
+    } else {
+        0.0
+    };
+    let mod_gap = if !segs.modifiers.is_empty()
+        && (!segs.control_name.is_empty() || !segs.value_mod.is_empty())
+    {
+        sep_dot_w
+    } else {
+        0.0
+    };
+
+    let core_ctrl_val_w = ctrl_w + val_gap + val_w;
+    let (draw_path_w, draw_ctrl_w, draw_val_w, draw_mod_w) =
+        if path_w + sep_chev_w + core_ctrl_val_w + mod_gap + mod_w <= avail {
+            (path_w, ctrl_w, val_w, mod_w)
+        } else if path_w + sep_chev_w + core_ctrl_val_w <= avail {
+            let rem_mod = avail - (path_w + sep_chev_w + core_ctrl_val_w + mod_gap);
+            (
+                path_w,
+                ctrl_w,
+                val_w,
+                if rem_mod >= 48.0 { rem_mod } else { 0.0 },
+            )
+        } else if core_ctrl_val_w <= avail {
+            let rem_path = avail - core_ctrl_val_w - sep_chev_w;
+            if !segs.target_path.is_empty() && rem_path >= 36.0 {
+                (rem_path, ctrl_w, val_w, 0.0)
+            } else {
+                (0.0, ctrl_w, val_w, 0.0)
+            }
+        } else {
+            let val_share = if val_w > 0.0 {
+                val_w.min(avail * 0.48)
+            } else {
+                0.0
+            };
+            let ctrl_share = (avail - val_share - val_gap).max(0.0);
+            (0.0, ctrl_share, val_share, 0.0)
+        };
+
+    ctx.cmds.push(Command::PushClip(hint_rect));
+    let mut x = hint_rect.x;
+
+    if draw_path_w > 0.0 && !segs.target_path.is_empty() {
+        let pr = Rect::new(x, hint_rect.y, draw_path_w, hint_rect.height);
+        ctx.text.draw_label(
+            &segs.target_path,
+            path_style,
+            pr,
+            TextAlign::Start,
+            pal.sub,
+            ctx.cmds,
+        );
+        x += draw_path_w;
+        let sr = Rect::new(x, hint_rect.y, sep_chev_w, hint_rect.height);
+        ctx.text.draw_label(
+            sep_chevron,
+            path_style,
+            sr,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        x += sep_chev_w;
+    }
+
+    if draw_ctrl_w > 0.0 && !segs.control_name.is_empty() {
+        let cr = Rect::new(x, hint_rect.y, draw_ctrl_w, hint_rect.height);
+        ctx.text.draw_label(
+            &segs.control_name,
+            &ctrl_style,
+            cr,
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        x += draw_ctrl_w;
+    }
+
+    if draw_val_w > 12.0 && !segs.value_mod.is_empty() {
+        x += val_gap;
+        let chip_h = 18.0;
+        let chip_y = hint_rect.center().y - chip_h * 0.5;
+        let chip_r = Rect::new(x, chip_y, draw_val_w, chip_h);
+        ctx.cmds.push(Command::RoundedRect {
+            rect: chip_r,
+            radii: [radius::CHIP; 4],
+            fill: if segs.is_modulated {
+                pal.select.with_alpha(0.14)
+            } else {
+                pal.sheet_3
+            },
+            border_width: 1.0,
+            border_color: if segs.is_modulated {
+                pal.select.with_alpha(0.45)
+            } else {
+                pal.line
+            },
+        });
+        let text_r = Rect::new(
+            chip_r.x + 5.0,
+            chip_r.y,
+            (chip_r.width - 10.0).max(0.0),
+            chip_r.height,
+        );
+        ctx.text.draw_label(
+            &segs.value_mod,
+            val_style,
+            text_r,
+            TextAlign::Center,
+            if segs.is_modulated { pal.select } else { pal.ink },
+            ctx.cmds,
+        );
+        x = chip_r.right();
+    }
+
+    if draw_mod_w > 0.0 && !segs.modifiers.is_empty() {
+        let sr = Rect::new(x, hint_rect.y, sep_dot_w, hint_rect.height);
+        ctx.text.draw_label(
+            sep_dot,
+            path_style,
+            sr,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        x += sep_dot_w;
+        let mr = Rect::new(
+            x,
+            hint_rect.y,
+            (hint_rect.right() - x).min(draw_mod_w).max(0.0),
+            hint_rect.height,
+        );
+        ctx.text.draw_label(
+            &segs.modifiers,
+            mod_style,
+            mr,
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
+
+    ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_engine_badges(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &FooterLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let status = extract_engine_status(vm);
+    let eng_hovered = input.hovered() == Some(ID_ENGINE_GEAR);
+    let eng_pressed = input.is_pressed(ID_ENGINE_GEAR);
+
+    let chip_fill = if eng_pressed {
+        pal.sheet_3
+    } else if eng_hovered {
+        pal.raised
+    } else {
+        pal.sheet_3.with_alpha(0.72)
+    };
+    let chip_border = if eng_hovered { pal.line_strong } else { pal.line };
+
+    if !layout.cpu_badge.is_empty() && !layout.pdc_badge.is_empty() {
+        // 1. DSP CPU % badge
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.cpu_badge,
+            radii: [radius::CHIP; 4],
+            fill: chip_fill,
+            border_width: 1.0,
+            border_color: chip_border,
+        });
+        let cpu_color = if status.cpu_pct >= 85.0 {
+            pal.record
+        } else if status.cpu_pct >= 60.0 {
+            pal.playhead
+        } else if status.active || status.cpu_pct > 0.5 {
+            pal.run
+        } else {
+            pal.muted
+        };
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(layout.cpu_badge.x + 8.0, layout.cpu_badge.center().y),
+            radius: 2.5,
+            color: cpu_color,
+        });
+        let cpu_txt = format!("{:.0}%", status.cpu_pct);
+        ctx.text.draw_label(
+            &cpu_txt,
+            &type_scale::MONO_10_5,
+            Rect::new(
+                layout.cpu_badge.x + 13.0,
+                layout.cpu_badge.y,
+                (layout.cpu_badge.width - 17.0).max(0.0),
+                layout.cpu_badge.height,
+            ),
+            TextAlign::End,
+            if eng_hovered { pal.ink } else { pal.sub },
+            ctx.cmds,
+        );
+
+        // 2. Total PDC latency (ms / smp) badge
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.pdc_badge,
+            radii: [radius::CHIP; 4],
+            fill: chip_fill,
+            border_width: 1.0,
+            border_color: chip_border,
+        });
+        let pdc_txt = if status.pdc_samples > 0 {
+            if layout.pdc_badge.width >= 88.0 {
+                format!("PDC {:.1}ms·{}s", status.pdc_ms, status.pdc_samples)
+            } else {
+                format!("PDC {:.1}ms", status.pdc_ms)
+            }
+        } else if status.total_latency_ms > 0.05 {
+            format!("LAT {:.1}ms", status.total_latency_ms)
+        } else {
+            "PDC 0ms".to_owned()
+        };
+        let pdc_color = if status.pdc_samples > 0 {
+            pal.playhead
+        } else if eng_hovered {
+            pal.ink
+        } else {
+            pal.sub
+        };
+        ctx.text.draw_label(
+            &pdc_txt,
+            &type_scale::MONO_10_5,
+            layout.pdc_badge.inflate_xy(-4.0, 0.0),
+            TextAlign::Center,
+            pdc_color,
+            ctx.cmds,
+        );
+
+        // 3. Audio SampleRate / Buffer pill + Gear icon
+        ctx.cmds.push(Command::RoundedRect {
+            rect: layout.rate_badge,
+            radii: [radius::CHIP; 4],
+            fill: chip_fill,
+            border_width: 1.0,
+            border_color: chip_border,
+        });
+        let gear = Rect::new(
+            layout.rate_badge.x + 5.0,
+            layout.rate_badge.center().y - 5.5,
+            11.0,
+            11.0,
+        );
+        draw_icon(
+            Icon::Gear,
+            gear,
+            if eng_hovered { pal.ink } else { pal.muted },
+            ctx.cmds,
+        );
+        let rate_txt = format!(
+            "{} / {}",
+            format_sample_rate_khz(status.sample_rate),
+            status.buffer_size
+        );
+        ctx.text.draw_label(
+            &rate_txt,
+            &type_scale::MONO_10_5,
+            Rect::new(
+                gear.right() + 3.0,
+                layout.rate_badge.y,
+                (layout.rate_badge.right() - gear.right() - 7.0).max(0.0),
+                layout.rate_badge.height,
+            ),
+            TextAlign::End,
+            if eng_hovered { pal.ink } else { pal.sub },
+            ctx.cmds,
+        );
+    } else {
+        if eng_hovered || eng_pressed {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: layout.engine_rect.inflate_xy(-2.0, -4.0),
+                radii: [radius::CONTROL; 4],
+                fill: if eng_pressed { pal.sheet_3 } else { pal.sheet_2 },
+                border_width: 1.0,
+                border_color: pal.line,
+            });
+        }
+        let gear = Rect::new(layout.engine_rect.x + 4.0, rect.center().y - 6.0, 12.0, 12.0);
+        draw_icon(
+            Icon::Gear,
+            gear,
+            if eng_hovered { pal.ink } else { pal.muted },
+            ctx.cmds,
+        );
+        let eng_text = format!("{:.0}%  {:.1} ms", status.cpu_pct, status.total_latency_ms);
+        let eng_r = Rect::new(
+            gear.right() + 5.0,
+            rect.y,
+            (layout.engine_rect.right() - gear.right() - 7.0).max(0.0),
+            rect.height,
+        );
+        ctx.text.draw_label(
+            &eng_text,
+            &type_scale::MONO_10_5,
+            eng_r,
+            TextAlign::End,
+            if eng_hovered { pal.ink } else { pal.muted },
+            ctx.cmds,
+        );
+    }
 }
 
 pub fn paint_footer(
@@ -214,56 +1509,12 @@ pub fn paint_footer(
         WidgetState::from_input(ID_TOGGLE_LAYOUT_EDIT, input).active(ws.layout_edit_mode),
     );
 
-    // Center live hover/selection contextual hint
-    let default_hint = match vm.view_mode {
-        ViewMode::Arrange => {
-            if let Some(d) = vm.selected_device() {
-                if let Some(p) = d.params.first() {
-                    format!("{} › {}  {}", d.name, p.label, p.readout)
-                } else {
-                    format!("{} · {}", d.name, d.subtitle)
-                }
-            } else if let Some(t) = vm.selected_track() {
-                format!("{} · {:.1} dB", t.name, t.gain_db)
-            } else {
-                "就绪".to_owned()
-            }
-        }
-        ViewMode::Mix => {
-            if let Some(t) = vm.selected_track() {
-                format!("{} › Fader  {:.1} dB  峰值 {:.1}", t.name, t.gain_db, t.peak_db)
-            } else {
-                "混音台".to_owned()
-            }
-        }
-        ViewMode::Edit => {
-            let clip_name = vm.selected_clip().map_or("Piano Roll", |c| c.title.as_str());
-            let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
-            if sel_cnt > 0 {
-                format!("{clip_name} › 已选 {sel_cnt} 个音符")
-            } else {
-                format!("{clip_name} › {} 个音符", vm.midi_notes.len())
-            }
-        }
-        ViewMode::Comp => {
-            let tr_name = vm.selected_track().map_or("Comp", |t| t.name.as_str());
-            let used = vm
-                .comp_takes
-                .iter()
-                .filter(|t| !t.active_ranges.is_empty())
-                .count();
-            format!("{tr_name} › Comp  {} 遍  已选 {used} 条", vm.comp_takes.len())
-        }
+    // Center Dia-style segmented contextual hint
+    let segs = match ws.hover_hint.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => parse_dia_hint(raw),
+        _ => default_dia_hint_for_vm(vm),
     };
-    let hint = ws.hover_hint.as_deref().unwrap_or(&default_hint);
-    ctx.text.draw_label(
-        hint,
-        &type_scale::MONO_10_5,
-        layout.hint_rect,
-        TextAlign::Start,
-        pal.sub,
-        ctx.cmds,
-    );
+    paint_dia_hint_bar(ctx, layout.hint_rect, &segs);
 
     // Comp pass badge
     if let Some(badge) = layout.pass_badge {
@@ -290,38 +1541,151 @@ pub fn paint_footer(
         );
     }
 
-    // Right: engine CPU & latency readout (clickable for Engine Settings popover)
-    let eng_hovered = input.hovered() == Some(ID_ENGINE_GEAR);
-    let eng_pressed = input.is_pressed(ID_ENGINE_GEAR);
-    if eng_hovered || eng_pressed {
-        ctx.cmds.push(Command::RoundedRect {
-            rect: layout.engine_rect.inflate_xy(-2.0, -4.0),
-            radii: [radius::CONTROL; 4],
-            fill: if eng_pressed { pal.sheet_3 } else { pal.sheet_2 },
-            border_width: 1.0,
-            border_color: pal.line,
-        });
+    // Right: real-time Audio Engine status badges (CPU %, PDC ms/smp, SampleRate / Buffer)
+    paint_engine_badges(ctx, rect, layout, vm, input);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_ui_core::{ThemeCraft, ThemeId};
+
+    #[test]
+    fn dia_hint_parser_separates_target_control_value_mod_and_modifiers() {
+        let segs = parse_dia_hint(
+            "Keys / Ladder 24 › Cutoff · 2.40 kHz · Mod +25% · Shift Fine · Alt Mod · DblClick Type/Reset",
+        );
+        assert_eq!(segs.target_path, "Keys / Ladder 24");
+        assert_eq!(segs.control_name, "Cutoff");
+        assert_eq!(segs.value_mod, "2.40 kHz · Mod +25%");
+        assert!(segs.is_modulated);
+        assert_eq!(segs.modifiers, "Shift Fine · Alt Mod · DblClick Type/Reset");
+
+        let drag_segs = parse_dia_hint("Ladder 24 › Cutoff  2.40 kHz · Shift 精调 / Esc 取消");
+        assert_eq!(drag_segs.target_path, "Ladder 24");
+        assert_eq!(drag_segs.control_name, "Cutoff");
+        assert_eq!(drag_segs.value_mod, "2.40 kHz");
+        assert!(!drag_segs.is_modulated);
+        assert_eq!(drag_segs.modifiers, "Shift 精调 / Esc 取消");
     }
-    let gear = Rect::new(layout.engine_rect.x + 4.0, rect.center().y - 6.0, 12.0, 12.0);
-    draw_icon(
-        Icon::Gear,
-        gear,
-        if eng_hovered { pal.ink } else { pal.muted },
-        ctx.cmds,
-    );
-    let eng_text = format!("{:.0}%  {:.1} ms", vm.cpu_pct, vm.latency_ms);
-    let eng_r = Rect::new(
-        gear.right() + 5.0,
-        rect.y,
-        (layout.engine_rect.right() - gear.right() - 7.0).max(0.0),
-        rect.height,
-    );
-    ctx.text.draw_label(
-        &eng_text,
-        &type_scale::MONO_10_5,
-        eng_r,
-        TextAlign::End,
-        if eng_hovered { pal.ink } else { pal.muted },
-        ctx.cmds,
-    );
+
+    #[test]
+    fn footer_layout_keeps_hint_and_engine_badges_disjoint_across_widths_and_themes() {
+        let mut vm = StudioViewModel::showcase();
+        vm.cpu_pct = 18.4;
+        vm.latency_ms = 8.0;
+        vm.audio_summary.sample_rate = 48_000;
+        vm.audio_summary.buffer_size = 256;
+        vm.audio_summary.device_name = "Default Output · PDC 2.7 ms".to_owned();
+        vm.audio_summary.active = true;
+
+        let ws = Workspace {
+            hover_hint: Some(
+                "Keys / Ladder 24 › Cutoff · 2.40 kHz · Mod +20% · Shift Fine · Alt Mod · DblClick Type/Reset"
+                    .to_owned(),
+            ),
+            ..Workspace::default()
+        };
+        let input = InputState::new();
+        let mut text = TextEngine::bundled_only();
+
+        for width in [600.0_f32, 860.0, 1280.0, 1440.0, 1920.0] {
+            for is_comp in [false, true] {
+                let rect = Rect::new(0.0, 868.0, width, FOOTER_H);
+                let layout = layout_footer(rect, is_comp);
+                assert!(layout.toggle_layout_edit.right() < layout.hint_rect.x);
+                if let Some(pb) = layout.pass_badge {
+                    assert!(layout.hint_rect.right() <= pb.x + 0.01);
+                    assert!(pb.right() <= layout.engine_rect.x + 0.01);
+                } else {
+                    assert!(layout.hint_rect.right() <= layout.engine_rect.x + 0.01);
+                }
+                assert!(layout.engine_rect.right() <= rect.right());
+                if !layout.cpu_badge.is_empty() {
+                    assert!(layout.cpu_badge.right() < layout.pdc_badge.x);
+                    assert!(layout.pdc_badge.right() < layout.rate_badge.x);
+                    assert!(layout.rate_badge.right() <= layout.engine_rect.right());
+                }
+            }
+        }
+
+        let rect = Rect::new(0.0, 868.0, 1440.0, FOOTER_H);
+        let layout = layout_footer(rect, false);
+        for theme in ThemeId::ALL {
+            let craft = ThemeCraft::for_theme(theme);
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            paint_footer(&mut ctx, rect, &layout, &vm, &ws, &input);
+            assert!(!cmds.is_empty(), "footer must emit commands for {theme:?}");
+        }
+    }
+
+    #[test]
+    fn engine_status_extracts_pdc_samples_and_ms() {
+        let mut vm = StudioViewModel::empty(Some("Engine Test"));
+        vm.audio_summary.sample_rate = 48_000;
+        vm.audio_summary.buffer_size = 128;
+        vm.audio_summary.device_name = "Default Output · PDC 4.0 ms".to_owned();
+        vm.cpu_pct = 24.5;
+        vm.latency_ms = 6.7;
+
+        let st = extract_engine_status(&vm);
+        assert_eq!(st.sample_rate, 48_000);
+        assert_eq!(st.buffer_size, 128);
+        assert!((st.pdc_ms - 4.0).abs() < 0.01);
+        assert_eq!(st.pdc_samples, 192);
+    }
+
+    #[test]
+    fn toast_queue_deduplicates_decays_ttl_and_paints_on_zlayer_toast() {
+        let mut queue = ToastQueue::new();
+        let id1 = queue.push_classified("Export failed: disk full", true);
+        let id2 = queue.push_classified("Export failed: disk full", true);
+        assert_eq!(id1, id2, "identical error notices must deduplicate");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.latest().unwrap().count, 2);
+        assert_eq!(queue.latest().unwrap().severity, ToastSeverity::Error);
+        assert_eq!(queue.latest().unwrap().category, ToastCategory::SaveExport);
+
+        let _id3 = queue.push_classified("CLAP plugin crashed and bypassed", true);
+        let _id4 = queue.push_classified("Captured 12 MIDI notes", false);
+        let _id5 = queue.push_classified("Track freeze 65%", false);
+        assert_eq!(queue.visible().len(), 3);
+
+        let win = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let footer_r = Rect::new(0.0, 868.0, 1440.0, FOOTER_H);
+        let mut text = TextEngine::bundled_only();
+        let stack_l = layout_toast_stack(win, footer_r, &queue, &mut text);
+        assert_eq!(stack_l.cards.len(), 3);
+        for c in &stack_l.cards {
+            assert!(c.rect.bottom() <= footer_r.y);
+            assert!(c.rect.right() <= win.right());
+        }
+
+        let mut hits = HitStack::new();
+        hits.begin_frame();
+        register_toast_stack_hits(&stack_l, &mut hits);
+        let first_dismiss = ID_TOAST_STACK_DISMISS_BASE.child(stack_l.cards[0].id);
+        let reg = hits.get(first_dismiss).expect("toast dismiss hit");
+        assert_eq!(reg.layer, ZLayer::Toast);
+
+        let input = InputState::new();
+        for theme in ThemeId::ALL {
+            let craft = ThemeCraft::for_theme(theme);
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            paint_toast_stack(&mut ctx, &stack_l, &queue, &input, false);
+            assert!(!cmds.is_empty());
+        }
+
+        assert!(queue.dismiss(stack_l.cards[0].id));
+        // Advance beyond Info/Success TTL (3.0s) so non-errors expire while Error remains
+        assert!(queue.tick(3.5, false));
+        assert!(queue
+            .visible()
+            .iter()
+            .all(|e| e.severity == ToastSeverity::Error));
+        assert!(!queue.tick(3.5, false));
+        assert!(queue.is_empty());
+    }
 }

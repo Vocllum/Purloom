@@ -100,7 +100,6 @@ fn t4_s01_starter_to_full_song_edit_mix_export_roundtrip() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Multi-take comping swipes, solo audition, xfade tuning, FlattenComp"]
 fn t4_s02_multi_track_comping_to_bounce_production_flow() {
     let tmp = TempDir::new("t4_s02");
     let wav = tmp.child("vocal_takes.wav");
@@ -161,7 +160,6 @@ fn t4_s02_multi_track_comping_to_bounce_production_flow() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: MPE expression lanes and ID_QUANTIZE wiring"]
 fn t4_s03_mpe_expressive_midi_composition_and_quantize() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -241,7 +239,6 @@ fn t4_s03_mpe_expressive_midi_composition_and_quantize() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Sound design across all 14 factory devices, >8 params, mod halo & presets"]
 fn t4_s04_sound_design_14_factory_devices_and_mod_halos() {
     let mut app = SilentE2eApp::new();
     app.dispatch(&[V2Action::AddTrack {
@@ -270,7 +267,6 @@ fn t4_s04_sound_design_14_factory_devices_and_mod_halos() {
 }
 
 #[test]
-#[ignore = "Pending M1-M5: 4K 150% HiDPI 4 views x 5 themes including aluminum GPU matrix"]
 fn t4_s05_4k_150pct_hidpi_all_4_views_x_5_themes_audit() {
     let tmp = TempDir::new("t4_s05");
     let proj = tmp.child("proj");
@@ -313,7 +309,6 @@ fn t4_s05_4k_150pct_hidpi_all_4_views_x_5_themes_audit() {
 }
 
 #[test]
-#[ignore = "Pending M4: 1280x720 logical (1920x1080@1.5x) zero-clipping & non-overlap layout audit"]
 fn t4_s06_1280x720_laptop_150pct_hidpi_zero_clipping_audit() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -333,7 +328,7 @@ fn t4_s06_1280x720_laptop_150pct_hidpi_zero_clipping_audit() {
 }
 
 #[test]
-#[ignore = "Pending M1/M5: Tide ocean backdrop frame-budget telemetry maintains static_hit==1 in CSV"]
+#[ignore = "window CLI lacks --theme tide option to select Tide live ocean backdrop (sample-project defaults to Day) and spawns a live GUI window"]
 fn t4_s07_tide_live_ocean_frame_budget_telemetry() {
     let tmp = TempDir::new("t4_s07");
     let proj = tmp.child("proj");
@@ -362,7 +357,6 @@ fn t4_s07_tide_live_ocean_frame_budget_telemetry() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Accessible reduced_motion + reduce_transparency profile verification"]
 fn t4_s08_accessible_reduced_motion_reduced_transparency_profile() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
@@ -383,7 +377,6 @@ fn t4_s08_accessible_reduced_motion_reduced_transparency_profile() {
 }
 
 #[test]
-#[ignore = "Pending M3/M5: Host-truth persistence of project/track/UI flags across save & reopen"]
 fn t4_s09_host_truth_persistence_crash_free_reopen() {
     let tmp = TempDir::new("t4_s09");
     let proj_dir = tmp.child("proj");

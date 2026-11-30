@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use purloom_gfx::Color;
-use purloom_ui_core::{ClipHue, ThemeId, ViewPreset};
+use purloom_ui_core::{ClipHue, Key, Modifiers, ThemeId, ViewPreset, PPQ};
 use purloom_widgets::{FilterMode, MiniMidiNote, OscWave};
 
 /// High-level view mode (3 Figma presets + Comp sub-mode for Take Lane comping).
@@ -85,8 +85,73 @@ pub enum TrackKindVm {
     #[default]
     Audio,
     Midi,
+    /// Bitwig-style hybrid track capable of simultaneous MIDI/Instrument and Audio routing.
+    AudioOrInstrument,
     Return,
     Master,
+}
+
+impl TrackKindVm {
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::AudioOrInstrument)
+    }
+
+    pub const fn accepts_midi(self) -> bool {
+        matches!(self, Self::Midi | Self::AudioOrInstrument)
+    }
+
+    pub const fn accepts_audio(self) -> bool {
+        matches!(self, Self::Audio | Self::AudioOrInstrument)
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::AudioOrInstrument => "Hybrid",
+            Self::Midi => "MIDI",
+            Self::Audio => "Audio",
+            Self::Group => "Group",
+            Self::Return => "Return",
+            Self::Master => "Master",
+        }
+    }
+
+    pub const fn default_input_label(self) -> &'static str {
+        match self {
+            Self::AudioOrInstrument => "MIDI 1 + 立体声 1–2",
+            Self::Midi => "全部 MIDI · 通道 1",
+            Self::Audio => "立体声输入 1–2",
+            Self::Group => "编组总线",
+            Self::Return => "效果返回",
+            Self::Master => "内部总线",
+        }
+    }
+}
+
+/// Splits a hybrid track input label (e.g. `"MIDI 1 + 立体声 1–2"`) into `(midi_in, audio_in)`.
+pub fn split_hybrid_input_labels(input_label: &str) -> (String, String) {
+    let trimmed = input_label.trim();
+    if trimmed.is_empty() {
+        return ("全部 MIDI · 通道 1".to_owned(), "立体声输入 1–2".to_owned());
+    }
+    if let Some((left, right)) = trimmed.split_once('+').or_else(|| trimmed.split_once('|')) {
+        let l = left.trim();
+        let r = right.trim();
+        return (
+            if l.is_empty() { "全部 MIDI · 通道 1".to_owned() } else { l.to_owned() },
+            if r.is_empty() { "立体声输入 1–2".to_owned() } else { r.to_owned() },
+        );
+    }
+    if trimmed.contains("MIDI") || trimmed.contains("midi") {
+        (trimmed.to_owned(), "立体声输入 1–2".to_owned())
+    } else if trimmed == "无输入" {
+        ("无输入".to_owned(), "无输入".to_owned())
+    } else {
+        ("全部 MIDI · 通道 1".to_owned(), trimmed.to_owned())
+    }
+}
+
+pub fn format_hybrid_input_label(midi_in: &str, audio_in: &str) -> String {
+    format!("{} + {}", midi_in.trim(), audio_in.trim())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -368,6 +433,309 @@ pub struct BrowserItemVm {
     pub category: BrowserCategory,
 }
 
+pub const HISTOGRAM_BINS: usize = 16;
+
+/// Target parameter displayed in the multi-selection Context Inspector histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HistogramTargetKind {
+    #[default]
+    NoteVelocity,
+    NotePitch,
+    NoteTimingOffset,
+    NoteDuration,
+    ClipGain,
+    ClipTranspose,
+    ClipPan,
+    ClipFades,
+    TrackGain,
+    TrackPan,
+}
+
+impl HistogramTargetKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoteVelocity => "Velocity",
+            Self::NotePitch => "Pitch",
+            Self::NoteTimingOffset => "Timing",
+            Self::NoteDuration => "Duration",
+            Self::ClipGain => "Gain",
+            Self::ClipTranspose => "Transpose",
+            Self::ClipPan => "Pan",
+            Self::ClipFades => "Fades",
+            Self::TrackGain => "Gain",
+            Self::TrackPan => "Pan",
+        }
+    }
+
+    pub const fn short_tab(self) -> &'static str {
+        match self {
+            Self::NoteVelocity => "Vel",
+            Self::NotePitch => "Pitch",
+            Self::NoteTimingOffset => "Time",
+            Self::NoteDuration => "Dur",
+            Self::ClipGain => "Gain",
+            Self::ClipTranspose => "Pitch",
+            Self::ClipPan => "Pan",
+            Self::ClipFades => "Fade",
+            Self::TrackGain => "Gain",
+            Self::TrackPan => "Pan",
+        }
+    }
+
+    pub const fn unit(self) -> &'static str {
+        match self {
+            Self::NoteVelocity => "",
+            Self::NotePitch | Self::ClipTranspose => "st",
+            Self::NoteTimingOffset | Self::NoteDuration | Self::ClipFades => "bt",
+            Self::ClipGain | Self::TrackGain => "dB",
+            Self::ClipPan | Self::TrackPan => "%",
+        }
+    }
+}
+
+/// Precomputed statistical distribution for one scalar property across a multi-selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistogramSummaryVm {
+    pub count: usize,
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+    pub is_mixed: bool,
+    pub domain_min: f32,
+    pub domain_max: f32,
+    /// Normalized heights in `[0.0, 1.0]` across [`HISTOGRAM_BINS`] buckets.
+    pub buckets: [f32; HISTOGRAM_BINS],
+    /// Raw counts per bucket.
+    pub bin_counts: [u32; HISTOGRAM_BINS],
+}
+
+impl Default for HistogramSummaryVm {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            min: 0.0,
+            max: 0.0,
+            mean: 0.0,
+            is_mixed: false,
+            domain_min: 0.0,
+            domain_max: 1.0,
+            buckets: [0.0; HISTOGRAM_BINS],
+            bin_counts: [0; HISTOGRAM_BINS],
+        }
+    }
+}
+
+impl HistogramSummaryVm {
+    /// Computes min, max, mean, mixed flag, and `HISTOGRAM_BINS` distribution from `samples`.
+    /// When `domain_max > domain_min`, bins span `[domain_min.min(min), domain_max.max(max)]`;
+    /// otherwise bins span `[min, max]` automatically.
+    pub fn from_samples(samples: &[f32], domain_min: f32, domain_max: f32) -> Self {
+        let mut count = 0usize;
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0_f64;
+        for &v in samples {
+            if !v.is_finite() {
+                continue;
+            }
+            count += 1;
+            if v < min {
+                min = v;
+            }
+            if v > max {
+                max = v;
+            }
+            sum += f64::from(v);
+        }
+        if count == 0 {
+            return Self::default();
+        }
+        let mean = (sum / count as f64) as f32;
+        let is_mixed = count > 1 && (max - min).abs() > 1e-4;
+
+        let (eff_min, eff_max) = if domain_max > domain_min {
+            (domain_min.min(min), domain_max.max(max))
+        } else if (max - min).abs() > 1e-6 {
+            (min, max)
+        } else {
+            (min - 0.5, max + 0.5)
+        };
+
+        let span = (eff_max - eff_min).max(1e-6);
+        let mut bin_counts = [0_u32; HISTOGRAM_BINS];
+        for &v in samples {
+            if !v.is_finite() {
+                continue;
+            }
+            let norm = ((v - eff_min) / span).clamp(0.0, 1.0);
+            let idx = ((norm * HISTOGRAM_BINS as f32).floor() as usize).min(HISTOGRAM_BINS - 1);
+            bin_counts[idx] = bin_counts[idx].saturating_add(1);
+        }
+        let peak = bin_counts.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let mut buckets = [0.0_f32; HISTOGRAM_BINS];
+        for (dst, &c) in buckets.iter_mut().zip(bin_counts.iter()) {
+            *dst = c as f32 / peak;
+        }
+        Self {
+            count,
+            min,
+            max,
+            mean,
+            is_mixed,
+            domain_min: eff_min,
+            domain_max: eff_max,
+            buckets,
+            bin_counts,
+        }
+    }
+
+    pub fn from_values_auto(samples: &[f32]) -> Self {
+        Self::from_samples(samples, 0.0, 0.0)
+    }
+
+    pub fn mean_norm(&self) -> f32 {
+        if self.count == 0 {
+            return 0.5;
+        }
+        let span = (self.domain_max - self.domain_min).max(1e-6);
+        ((self.mean - self.domain_min) / span).clamp(0.0, 1.0)
+    }
+}
+
+/// Shifts all finite samples by `delta` and clamps into `[clamp_min, clamp_max]`.
+pub fn histogram_apply_offset(
+    samples: &[f32],
+    delta: f32,
+    clamp_min: f32,
+    clamp_max: f32,
+) -> Vec<f32> {
+    samples
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                (v + delta).clamp(clamp_min, clamp_max)
+            } else {
+                v
+            }
+        })
+        .collect()
+}
+
+/// Scales spread around the sample mean (`mean + (v - mean) * scale`), clamped to `[clamp_min, clamp_max]`.
+pub fn histogram_apply_spread(
+    samples: &[f32],
+    scale: f32,
+    clamp_min: f32,
+    clamp_max: f32,
+) -> Vec<f32> {
+    let summary = HistogramSummaryVm::from_values_auto(samples);
+    if summary.count == 0 {
+        return samples.to_vec();
+    }
+    let mean = summary.mean;
+    samples
+        .iter()
+        .map(|&v| {
+            if v.is_finite() {
+                (mean + (v - mean) * scale).clamp(clamp_min, clamp_max)
+            } else {
+                v
+            }
+        })
+        .collect()
+}
+
+/// Applies deterministic bipolar humanization (`[-amount, +amount]`) per sample index.
+pub fn histogram_apply_humanize(
+    samples: &[f32],
+    amount: f32,
+    seed: u64,
+    clamp_min: f32,
+    clamp_max: f32,
+) -> Vec<f32> {
+    samples
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| {
+            if !v.is_finite() {
+                return v;
+            }
+            let mut x = seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            let unit = ((x >> 40) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
+            (v + unit * amount).clamp(clamp_min, clamp_max)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NoteMultiSelectSummaryVm {
+    pub count: usize,
+    pub velocity: HistogramSummaryVm,
+    pub pitch: HistogramSummaryVm,
+    pub timing_offset: HistogramSummaryVm,
+    pub duration: HistogramSummaryVm,
+    pub release_velocity: HistogramSummaryVm,
+    pub chance: HistogramSummaryVm,
+    pub pressure: HistogramSummaryVm,
+    pub timbre: HistogramSummaryVm,
+    pub pitch_bend_cents: HistogramSummaryVm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipMultiSelectSummaryVm {
+    pub count: usize,
+    pub start_mixed: bool,
+    pub length_mixed: bool,
+    pub offset_mixed: bool,
+    pub loop_enabled_mixed: bool,
+    pub loop_bars_mixed: bool,
+    pub kind_mixed: bool,
+    pub gain_db: HistogramSummaryVm,
+    pub transpose: HistogramSummaryVm,
+    pub pan: HistogramSummaryVm,
+    pub fade_in_beats: HistogramSummaryVm,
+    pub fade_out_beats: HistogramSummaryVm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackMultiSelectSummaryVm {
+    pub count: usize,
+    pub gain_db: HistogramSummaryVm,
+    pub pan: HistogramSummaryVm,
+    pub kind_mixed: bool,
+    pub mute_mixed: bool,
+    pub solo_mixed: bool,
+    pub arm_mixed: bool,
+    pub input_mixed: bool,
+    pub output_mixed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MultiSelectSummaryVm {
+    pub active_histogram: HistogramTargetKind,
+    pub hist_offset_delta: f32,
+    pub hist_spread_pct: f32,
+    pub hist_humanize_pct: f32,
+    pub notes: NoteMultiSelectSummaryVm,
+    pub clips: ClipMultiSelectSummaryVm,
+    pub tracks: TrackMultiSelectSummaryVm,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceTelemetryVm {
+    pub device_id: u64,
+    pub pdc_frames: u32,
+    pub pdc_ms: f32,
+    pub gr_db: Option<f32>,
+    pub spectrum_db: Vec<f32>,
+    pub mod_live_values: Vec<(u64, f32)>,
+}
+
 /// Complete view snapshot for rendering and editing in `V2Workbench`.
 #[derive(Clone, Debug)]
 pub struct StudioViewModel {
@@ -400,6 +768,11 @@ pub struct StudioViewModel {
     pub selected_track_id: u64,
     pub selected_clip_id: u64,
     pub selected_device_id: u64,
+    pub selected_track_ids: Vec<u64>,
+    pub selected_clip_ids: Vec<u64>,
+    pub selected_note_ids: Vec<u64>,
+    pub multi_select: MultiSelectSummaryVm,
+    pub launcher: crate::launcher::LauncherPanelVm,
     pub sections: Vec<SectionMarkerVm>,
     pub tracks: Vec<TrackVm>,
     pub clips: Vec<ClipVm>,
@@ -441,6 +814,9 @@ pub struct StudioViewModel {
     pub master_peak_hold_l: f32,
     pub master_peak_hold_r: f32,
     pub master_peaks: Vec<(f32, f32)>,
+    pub master_rms_db: [f32; 2],
+    pub master_spectrum_bins: Vec<f32>,
+    pub device_telemetry: Vec<DeviceTelemetryVm>,
     pub mixer_scroll_x: f32,
     pub mixer_show_inserts: bool,
     pub mixer_show_sends: bool,
@@ -454,6 +830,9 @@ pub struct StudioViewModel {
     pub piano_roll_auto: Vec<AutoPointVm>,
     pub color_picker_open: bool,
     pub color_apply_to_track: bool,
+    pub settings: crate::dialogs_settings::SettingsDialogVm,
+    pub crash_recovery: crate::dialogs_settings::CrashRecoveryPromptVm,
+    pub clap_crash_banner: crate::dialogs_settings::ClapCrashBannerVm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -604,4 +983,270 @@ pub enum V2Action {
     MinimizeWindow,
     MaximizeWindow,
     CloseWindow,
+
+    // Mega-Wave 2: Clip Launcher, Arbitration & Transport (A1, C6, C4)
+    LaunchLauncherSlot { track_id: u64, scene: u32 },
+    StopLauncherTrack(u64),
+    LaunchLauncherScene(u32),
+    StopAllLauncherClips,
+    ReturnTrackToArranger(u64),
+    ReturnAllToArranger,
+    CopyClipToLauncher { clip_id: u64, track_id: u64, scene: u32 },
+    CopyLauncherSlotToArranger { slot_track_id: u64, scene: u32, dest_track_id: u64, start_tick: f64 },
+    ClearLauncherSlot { track_id: u64, scene: u32 },
+    SetLaunchQuantize(String),
+    SetSlotFollowAction {
+        track_id: u64,
+        scene: u32,
+        enabled: bool,
+        action_a: String,
+        action_b: String,
+        chance_a_pct: u8,
+        after_bars: f32,
+    },
+    SetMetronomeEnabled(bool),
+    TriggerCountInRecord { bars: u8 },
+    CaptureMidi,
+
+    // Mega-Wave 2: Modulators, Sidechain, CLAP & Audition (A3, C7, A6)
+    AssignModulator { device_id: u64, mod_kind: String, param_key: String, depth: f32 },
+    RemoveModulatorSlot { device_id: u64, mod_node_id: u64 },
+    ClearModulatorRoute { device_id: u64, wire_id: Option<u64>, param_key: String },
+    SetModulatorDepth { device_id: u64, wire_id: Option<u64>, param_key: String, depth: f32, phase: ControlPhase },
+    SetSidechainSource { track_id: u64, source_label: String },
+    InsertClapPlugin { track_id: u64, uid_or_path: String },
+    StartBrowserAudition(u64),
+    StopBrowserAudition,
+
+    // Mega-Wave 2: Automation Write Mode, Freeze, Groove & Chords (A7, A8, A9)
+    CycleAutoWriteMode,
+    ToggleFreezeSelectedTrack,
+    BounceTrackInPlace { replace_on_track: bool },
+    ApplyGroove(Option<u32>),
+    DetectClipChords(u64),
+
+    // Mega-Wave 2: Settings, Crash Recovery & CLAP UX (A12, A13)
+    OpenSettings(crate::dialogs_settings::SettingsTab),
+    ToggleAutosave(bool),
+    CycleAutosaveInterval,
+    ToggleAutoRecovery(bool),
+    ToggleWelcomeOnStartup(bool),
+    ToggleDefaultClipFades(bool),
+    CycleAudioDriver,
+    CycleOutputDevice,
+    AdjustMetronomeVolumeDb(f32),
+    ToggleMetronomeMute,
+    CycleMetronomeRouting,
+    CycleCountInBars,
+    CycleDagWorkers,
+    CycleAmbientMode,
+    ToggleReducedMotion,
+    ToggleReduceTransparency,
+    RebindShortcut { action_id: String, key: Key, mods: Modifiers },
+    ResetShortcut(String),
+    ResetAllShortcuts,
+    ToggleDefaultClapPaths,
+    RemoveClapSearchPath(usize),
+    RescanClapPlugins,
+    ReloadClapWorker(u64),
+    UnquarantineClapPlugin(String),
+    BypassClapSlot(u64),
+    RecoverLastSession,
+    DiscardRecovery,
+}
+
+impl StudioViewModel {
+    /// Returns all currently selected track IDs, falling back to `selected_track_id` when
+    /// `selected_track_ids` is empty.
+    pub fn effective_selected_track_ids(&self) -> Vec<u64> {
+        if !self.selected_track_ids.is_empty() {
+            self.selected_track_ids.clone()
+        } else if self.selected_track_id != 0 {
+            vec![self.selected_track_id]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns all currently selected clip IDs, falling back to `selected_clip_id` when
+    /// `selected_clip_ids` is empty.
+    pub fn effective_selected_clip_ids(&self) -> Vec<u64> {
+        if !self.selected_clip_ids.is_empty() {
+            self.selected_clip_ids.clone()
+        } else if self.selected_clip_id != 0 {
+            vec![self.selected_clip_id]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns all currently selected note IDs from `selected_note_ids` or `midi_notes[i].selected`.
+    pub fn effective_selected_note_ids(&self) -> Vec<u64> {
+        if !self.selected_note_ids.is_empty() {
+            self.selected_note_ids.clone()
+        } else {
+            self.midi_notes
+                .iter()
+                .filter(|n| n.selected)
+                .map(|n| n.id)
+                .collect()
+        }
+    }
+
+    /// Computes live statistical summaries & mixed-state flags for the active multi-selection.
+    pub fn compute_multi_select_summary(&self) -> MultiSelectSummaryVm {
+        let note_ids = self.effective_selected_note_ids();
+        let sel_notes: Vec<&MidiNoteVm> = if self.selected_note_ids.is_empty() {
+            self.midi_notes.iter().filter(|n| n.selected).collect()
+        } else {
+            self.midi_notes
+                .iter()
+                .filter(|n| note_ids.contains(&n.id) || n.selected)
+                .collect()
+        };
+
+        let mut note_vel = Vec::with_capacity(sel_notes.len());
+        let mut note_pitch = Vec::with_capacity(sel_notes.len());
+        let mut note_offset = Vec::with_capacity(sel_notes.len());
+        let mut note_dur = Vec::with_capacity(sel_notes.len());
+        let mut note_rel = Vec::with_capacity(sel_notes.len());
+        let mut note_chance = Vec::with_capacity(sel_notes.len());
+        let mut note_press = Vec::with_capacity(sel_notes.len());
+        let mut note_timbre = Vec::with_capacity(sel_notes.len());
+        let mut note_bend = Vec::with_capacity(sel_notes.len());
+
+        for n in &sel_notes {
+            note_vel.push(f32::from(n.velocity));
+            note_pitch.push(n.pitch as f32);
+            let grid_step = 0.25_f32;
+            let snapped = (n.start_beat / grid_step).round() * grid_step;
+            note_offset.push(n.start_beat - snapped);
+            note_dur.push(n.len_beats);
+            note_rel.push(f32::from(n.release_velocity));
+            note_chance.push(n.chance * 100.0);
+            note_press.push(n.pressure * 100.0);
+            let timbre_val = n
+                .mpe_curve
+                .last()
+                .map_or(n.timbre, |&(_, v)| v)
+                .clamp(0.0, 1.0);
+            note_timbre.push(timbre_val * 100.0);
+            note_bend.push(n.pitch_bend_cents);
+        }
+
+        let notes_summary = NoteMultiSelectSummaryVm {
+            count: sel_notes.len(),
+            velocity: HistogramSummaryVm::from_samples(&note_vel, 0.0, 127.0),
+            pitch: HistogramSummaryVm::from_samples(&note_pitch, 0.0, 127.0),
+            timing_offset: HistogramSummaryVm::from_samples(&note_offset, -0.125, 0.125),
+            duration: HistogramSummaryVm::from_values_auto(&note_dur),
+            release_velocity: HistogramSummaryVm::from_samples(&note_rel, 0.0, 127.0),
+            chance: HistogramSummaryVm::from_samples(&note_chance, 0.0, 100.0),
+            pressure: HistogramSummaryVm::from_samples(&note_press, 0.0, 100.0),
+            timbre: HistogramSummaryVm::from_samples(&note_timbre, 0.0, 100.0),
+            pitch_bend_cents: HistogramSummaryVm::from_values_auto(&note_bend),
+        };
+
+        let clip_ids = self.effective_selected_clip_ids();
+        let sel_clips: Vec<&ClipVm> = self
+            .clips
+            .iter()
+            .filter(|c| clip_ids.contains(&c.id))
+            .collect();
+        let beat_ticks = (PPQ * 4.0 / f64::from(self.meter_den.max(1))).max(1.0);
+        let mut clip_gain = Vec::with_capacity(sel_clips.len());
+        let mut clip_transpose = Vec::with_capacity(sel_clips.len());
+        let mut clip_pan = Vec::with_capacity(sel_clips.len());
+        let mut clip_fi = Vec::with_capacity(sel_clips.len());
+        let mut clip_fo = Vec::with_capacity(sel_clips.len());
+        for c in &sel_clips {
+            clip_gain.push(c.gain_db);
+            clip_transpose.push(c.transpose as f32);
+            let tr_pan = self
+                .tracks
+                .iter()
+                .find(|t| t.id == c.track_id)
+                .map_or(0.0, |t| t.pan * 100.0);
+            clip_pan.push(tr_pan);
+            clip_fi.push((c.fade_in_ticks / beat_ticks) as f32);
+            clip_fo.push((c.fade_out_ticks / beat_ticks) as f32);
+        }
+        let first_clip = sel_clips.first().copied();
+        let clips_summary = ClipMultiSelectSummaryVm {
+            count: sel_clips.len(),
+            start_mixed: first_clip.is_some_and(|f| {
+                sel_clips
+                    .iter()
+                    .any(|c| (c.start_tick - f.start_tick).abs() > 1e-2)
+            }),
+            length_mixed: first_clip.is_some_and(|f| {
+                sel_clips
+                    .iter()
+                    .any(|c| (c.length_ticks - f.length_ticks).abs() > 1e-2)
+            }),
+            offset_mixed: first_clip.is_some_and(|f| {
+                sel_clips
+                    .iter()
+                    .any(|c| c.source_offset_ticks != f.source_offset_ticks)
+            }),
+            loop_enabled_mixed: first_clip
+                .is_some_and(|f| sel_clips.iter().any(|c| c.loop_enabled != f.loop_enabled)),
+            loop_bars_mixed: first_clip.is_some_and(|f| {
+                sel_clips
+                    .iter()
+                    .any(|c| (c.loop_bars - f.loop_bars).abs() > 1e-3)
+            }),
+            kind_mixed: first_clip.is_some_and(|f| sel_clips.iter().any(|c| c.kind != f.kind)),
+            gain_db: HistogramSummaryVm::from_samples(&clip_gain, -24.0, 12.0),
+            transpose: HistogramSummaryVm::from_samples(&clip_transpose, -24.0, 24.0),
+            pan: HistogramSummaryVm::from_samples(&clip_pan, -100.0, 100.0),
+            fade_in_beats: HistogramSummaryVm::from_values_auto(&clip_fi),
+            fade_out_beats: HistogramSummaryVm::from_values_auto(&clip_fo),
+        };
+
+        let track_ids = self.effective_selected_track_ids();
+        let sel_tracks: Vec<&TrackVm> = self
+            .tracks
+            .iter()
+            .filter(|t| track_ids.contains(&t.id))
+            .collect();
+        let mut tr_gain = Vec::with_capacity(sel_tracks.len());
+        let mut tr_pan = Vec::with_capacity(sel_tracks.len());
+        for t in &sel_tracks {
+            tr_gain.push(t.gain_db);
+            tr_pan.push(t.pan * 100.0);
+        }
+        let first_tr = sel_tracks.first().copied();
+        let tracks_summary = TrackMultiSelectSummaryVm {
+            count: sel_tracks.len(),
+            gain_db: HistogramSummaryVm::from_samples(&tr_gain, -60.0, 6.0),
+            pan: HistogramSummaryVm::from_samples(&tr_pan, -100.0, 100.0),
+            kind_mixed: first_tr.is_some_and(|f| sel_tracks.iter().any(|t| t.kind != f.kind)),
+            mute_mixed: first_tr.is_some_and(|f| sel_tracks.iter().any(|t| t.mute != f.mute)),
+            solo_mixed: first_tr.is_some_and(|f| sel_tracks.iter().any(|t| t.solo != f.solo)),
+            arm_mixed: first_tr.is_some_and(|f| sel_tracks.iter().any(|t| t.arm != f.arm)),
+            input_mixed: first_tr
+                .is_some_and(|f| sel_tracks.iter().any(|t| t.input_label != f.input_label)),
+            output_mixed: first_tr
+                .is_some_and(|f| sel_tracks.iter().any(|t| t.routing_label != f.routing_label)),
+        };
+
+        MultiSelectSummaryVm {
+            active_histogram: self.multi_select.active_histogram,
+            hist_offset_delta: self.multi_select.hist_offset_delta,
+            hist_spread_pct: if self.multi_select.hist_spread_pct == 0.0 {
+                100.0
+            } else {
+                self.multi_select.hist_spread_pct
+            },
+            hist_humanize_pct: self.multi_select.hist_humanize_pct,
+            notes: notes_summary,
+            clips: clips_summary,
+            tracks: tracks_summary,
+        }
+    }
+
+    pub fn refresh_multi_select_summary(&mut self) {
+        self.multi_select = self.compute_multi_select_summary();
+    }
 }

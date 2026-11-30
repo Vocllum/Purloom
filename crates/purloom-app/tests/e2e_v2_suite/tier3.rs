@@ -95,7 +95,6 @@ fn t3_p02_add_track_add_clip_split_undo_redo_verify_studio() {
 }
 
 #[test]
-#[ignore = "Pending M4: Double-clicking clip in Arrange opens BottomTab::Clip editor instead of device cards"]
 fn t3_p03_arrange_dblclick_clip_opens_dock_clip_tab_and_renders_editor() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -178,7 +177,6 @@ fn t3_p05_edit_draw_note_move_velocity_undo_switch_to_arrange() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Edit MPE expression lane switch + stem drag updates expression without mutating velocity"]
 fn t3_p06_edit_switch_mpe_lane_drag_stem_verify_inspector_readout() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -219,7 +217,6 @@ fn t3_p07_mix_fader_drag_plus_playback_meters_update() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Comp swipe range -> FlattenComp updates Arrange clips cleanly"]
 fn t3_p08_comp_swipe_range_commit_flatten_verify_arrange_clip() {
     let tmp = TempDir::new("t3_p08");
     let wav = tmp.child("takes.wav");
@@ -266,7 +263,6 @@ fn t3_p08_comp_swipe_range_commit_flatten_verify_arrange_clip() {
 }
 
 #[test]
-#[ignore = "Pending M4: Comp xfade badge opens Crossfade Peek and switches curve"]
 fn t3_p09_comp_xfade_badge_peek_switch_curve_verify_zoom_sheet() {
     let mut app = SilentE2eApp::new();
     app.click_widget(footer::ID_TOGGLE_COMP);
@@ -284,7 +280,6 @@ fn t3_p09_comp_xfade_badge_peek_switch_curve_verify_zoom_sheet() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Night theme + Peek + FileMenu uses opaque_over_glass without nested blur"]
 fn t3_p10_theme_switch_night_plus_peek_plus_file_menu_opaque_over_glass() {
     let mut app = SilentE2eApp::new();
     app.click_widget(topbar::ID_LAYOUT_PRESET); // Day -> Night
@@ -314,7 +309,6 @@ fn t3_p10_theme_switch_night_plus_peek_plus_file_menu_opaque_over_glass() {
 }
 
 #[test]
-#[ignore = "Pending M1/M2/M4: Tide + reduced_motion freezes backdrop while playback overlay remains active"]
 fn t3_p11_tide_theme_plus_reduced_motion_plus_playback_overlay() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
@@ -334,7 +328,6 @@ fn t3_p11_tide_theme_plus_reduced_motion_plus_playback_overlay() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Color picker apply_to_track syncs across Arrange, Mixer, and Inspector"]
 fn t3_p12_color_picker_apply_to_track_syncs_arrange_mixer_inspector() {
     let mut app = SilentE2eApp::new();
     let tid = app.vm().selected_track_id;
@@ -342,7 +335,10 @@ fn t3_p12_color_picker_apply_to_track_syncs_arrange_mixer_inspector() {
     app.click_widget(inspector::ID_CLIP_SWATCH);
     let sw_r = app.require_hit(inspector::ID_CLIP_SWATCH);
     let (_, swatches, apply_track, _) = compute_color_picker_rects(sw_r, app.win_rect());
-    app.click_point(apply_track.center());
+    if !app.vm().color_apply_to_track {
+        app.click_point(apply_track.center());
+    }
+    assert!(app.vm().color_apply_to_track);
     app.click_point(swatches[7].center());
     let after_hue = app.vm().tracks.iter().find(|t| t.id == tid).unwrap().hue;
     assert_ne!(after_hue, init_hue);
@@ -356,7 +352,6 @@ fn t3_p12_color_picker_apply_to_track_syncs_arrange_mixer_inspector() {
 }
 
 #[test]
-#[ignore = "Pending M4: Inspector Track tab + Add Send syncs to Mixer send knob"]
 fn t3_p13_inspector_track_tab_plus_add_send_plus_mixer_send_knob() {
     let mut app = SilentE2eApp::new();
     app.click_widget(inspector::ID_TAB_TRACK);
@@ -369,7 +364,6 @@ fn t3_p13_inspector_track_tab_plus_add_send_plus_mixer_send_knob() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Real DevicePreset & Samples/Files browser separation"]
 fn t3_p14_browser_presets_vs_samples_vs_files_insert_and_inspect() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -437,7 +431,6 @@ fn t3_p14_browser_presets_vs_samples_vs_files_insert_and_inspect() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4/M5: Topbar groove + metronome + automation_arm roundtrip save/reopen"]
 fn t3_p15_topbar_groove_metronome_auto_arm_save_reopen_roundtrip() {
     let tmp = TempDir::new("t3_p15");
     let proj_dir = tmp.child("proj");
@@ -456,7 +449,6 @@ fn t3_p15_topbar_groove_metronome_auto_arm_save_reopen_roundtrip() {
 }
 
 #[test]
-#[ignore = "Pending M4: 1280x720 logical across all 4 views + panel resizes has zero truncation"]
 fn t3_p16_1280px_logical_all_4_views_panel_resizes_zero_truncation() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -538,7 +530,6 @@ fn t3_p16_1280px_logical_all_4_views_panel_resizes_zero_truncation() {
 }
 
 #[test]
-#[ignore = "Pending M4: Playback with Peek open keeps HighFreqOverlay playhead & meters active"]
 fn t3_p17_playback_with_peek_open_overlay_playhead_and_meters() {
     let mut app = SilentE2eApp::new();
     let clip_id = app.vm().clips[0].id;

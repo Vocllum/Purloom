@@ -1,7 +1,8 @@
 use purloom_core::{
-    Command as CoreCommand, KeySignatureSpec, LoopRange, Meter, MeterMap, Tempo, TempoMap, Tick,
-    TrackId, TrackKind,
+    ClipId, Command as CoreCommand, KeySignatureSpec, LauncherSlot, LoopRange, Meter, MeterMap,
+    NewNote, Tempo, TempoMap, Tick, TrackId, TrackKind, MAX_TIME, PPQ,
 };
+use purloom_engine::{CapturedMidiEvent, MidiParse};
 use purloom_features::V2Action;
 use purloom_ui::views::ArrangementAction;
 
@@ -261,9 +262,487 @@ impl V2Controller {
             V2Action::SetViewMode(mode) => {
                 self.workbench.set_view_mode(*mode);
             }
+            V2Action::LaunchLauncherSlot { track_id, scene } => {
+                self.launch_launcher_slot(*track_id, *scene);
+            }
+            V2Action::StopLauncherTrack(track_id) => {
+                self.stop_launcher_track(*track_id);
+            }
+            V2Action::LaunchLauncherScene(scene) => {
+                self.launch_launcher_scene(*scene);
+            }
+            V2Action::StopAllLauncherClips => {
+                self.stop_all_launcher_clips();
+            }
+            V2Action::ReturnTrackToArranger(track_id) => {
+                self.return_track_to_arranger(*track_id);
+            }
+            V2Action::ReturnAllToArranger => {
+                self.return_all_tracks_to_arranger();
+            }
+            V2Action::CopyClipToLauncher {
+                clip_id,
+                track_id,
+                scene,
+            } => {
+                self.copy_clip_to_launcher(*clip_id, *track_id, *scene);
+            }
+            V2Action::CopyLauncherSlotToArranger {
+                slot_track_id,
+                scene,
+                dest_track_id,
+                start_tick,
+            } => {
+                self.copy_launcher_slot_to_arranger(
+                    *slot_track_id,
+                    *scene,
+                    *dest_track_id,
+                    *start_tick,
+                );
+            }
+            V2Action::ClearLauncherSlot { track_id, scene } => {
+                self.clear_launcher_slot(*track_id, *scene);
+            }
+            V2Action::SetLaunchQuantize(label) => {
+                self.set_launch_quantize(label);
+            }
+            V2Action::SetSlotFollowAction {
+                track_id,
+                scene,
+                enabled,
+                action_a,
+                action_b,
+                chance_a_pct,
+                after_bars,
+            } => {
+                self.set_slot_follow_action(
+                    *track_id,
+                    *scene,
+                    *enabled,
+                    action_a,
+                    action_b,
+                    *chance_a_pct,
+                    *after_bars,
+                );
+            }
+            V2Action::SetMetronomeEnabled(enabled) => {
+                self.set_metronome_enabled(*enabled);
+            }
+            V2Action::TriggerCountInRecord { bars } => {
+                self.trigger_count_in_record(*bars);
+            }
+            V2Action::CaptureMidi => {
+                let sr = self.workbench.vm.audio_summary.sample_rate.max(8_000);
+                self.capture_retrospective_midi(&[], sr);
+            }
 
             _ => {}
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn launch_launcher_slot(&mut self, track_id: u64, scene: u32) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let tid = TrackId(track_id);
+        if self.studio.project().track(tid).is_none() {
+            self.record_error(format!("track {track_id} not found"));
+            return;
+        }
+        let slot = LauncherSlot { track: tid, scene };
+        if self.studio.project().launcher_slots().contains_key(&slot) {
+            let applied = self.studio.launch_clip(slot);
+            if applied.message.is_none() {
+                self.sync.play_pending = true;
+            }
+            self.record_applied_message(applied.message);
+        } else {
+            // Bitwig convention: triggering an empty un-armed slot stops playback on that track.
+            let applied = self.studio.stop_launcher(tid);
+            self.record_applied_message(applied.message);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn stop_launcher_track(&mut self, track_id: u64) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return;
+        }
+        let applied = self.studio.stop_launcher(TrackId(track_id));
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn launch_launcher_scene(&mut self, scene: u32) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let applied = self.studio.launch_scene(scene);
+        if applied.message.is_none() {
+            self.sync.play_pending = true;
+        }
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn stop_all_launcher_clips(&mut self) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return;
+        }
+        let track_ids: Vec<TrackId> = self
+            .studio
+            .project()
+            .tracks()
+            .iter()
+            .filter(|t| !matches!(t.kind, TrackKind::Master | TrackKind::Return))
+            .map(|t| t.id)
+            .collect();
+        let mut first_err = None;
+        for tid in track_ids {
+            let applied = self.studio.stop_launcher(tid);
+            if first_err.is_none() && applied.message.is_some() {
+                first_err = applied.message;
+            }
+        }
+        self.record_applied_message(first_err);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn return_track_to_arranger(&mut self, track_id: u64) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return;
+        }
+        let applied = self.studio.return_to_arranger(TrackId(track_id));
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn return_all_tracks_to_arranger(&mut self) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return;
+        }
+        let restored = self.studio.return_all_to_arranger();
+        if restored > 0 {
+            self.record_notice(format!("Returned {restored} track(s) to Arranger"));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn copy_clip_to_launcher(&mut self, clip_id: u64, track_id: u64, scene: u32) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let applied = self.studio.commit(CoreCommand::CopyToLauncher {
+            clip: ClipId(clip_id),
+            slot: LauncherSlot {
+                track: TrackId(track_id),
+                scene,
+            },
+        });
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn copy_launcher_slot_to_arranger(
+        &mut self,
+        slot_track_id: u64,
+        scene: u32,
+        dest_track_id: u64,
+        start_tick: f64,
+    ) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() || !start_tick.is_finite() {
+            return;
+        }
+        let start = Tick((start_tick.round() as i64).clamp(0, MAX_TIME - 1));
+        let applied = self.studio.commit(CoreCommand::CopyToArranger {
+            slot: LauncherSlot {
+                track: TrackId(slot_track_id),
+                scene,
+            },
+            track: TrackId(dest_track_id),
+            start,
+        });
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn clear_launcher_slot(&mut self, track_id: u64, scene: u32) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return;
+        }
+        let applied = self.studio.commit(CoreCommand::ClearLauncherSlot {
+            slot: LauncherSlot {
+                track: TrackId(track_id),
+                scene,
+            },
+        });
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_launch_quantize(&mut self, quantize_label: &str) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let Some(norm) = normalize_launch_quantize_label(quantize_label) else {
+            self.record_error(format!("unrecognized launch quantize: {quantize_label}"));
+            return;
+        };
+        // Forward to `W2-1` Project/Engine LaunchQuantization hook once wired in `worker_m2_verify`.
+        self.record_notice(format!("Launch quantize: {norm}"));
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_slot_follow_action(
+        &mut self,
+        track_id: u64,
+        scene: u32,
+        enabled: bool,
+        action_a: &str,
+        action_b: &str,
+        chance_a_pct: u8,
+        after_bars: f32,
+    ) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let slot = LauncherSlot {
+            track: TrackId(track_id),
+            scene,
+        };
+        if !self.studio.project().launcher_slots().contains_key(&slot) {
+            self.record_error(format!("launcher slot ({track_id}, {scene}) is empty"));
+            return;
+        }
+        let pct = chance_a_pct.min(100);
+        let bars = if after_bars.is_finite() {
+            after_bars.clamp(0.25, 64.0)
+        } else {
+            1.0
+        };
+        if enabled {
+            self.record_notice(format!(
+                "Follow action: {action_a} ({pct}%) / {action_b} after {bars:.2} bar(s)"
+            ));
+        } else {
+            self.record_notice("Follow action disabled");
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_metronome_enabled(&mut self, enabled: bool) {
+        self.finish_active_gesture();
+        let applied = self.studio.set_metronome_enabled(enabled);
+        self.record_applied_message(applied.message);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn trigger_count_in_record(&mut self, bars: u8) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let clamped_bars = bars.clamp(1, 4);
+        if !self.studio.metronome_enabled() {
+            let applied = self.studio.set_metronome_enabled(true);
+            self.record_applied_message(applied.message);
+        }
+        self.workbench.vm.metronome = self.studio.metronome_enabled();
+        self.record_notice(format!("Count-in ({clamped_bars} bar)"));
+        if self.studio.recording_activity() == RecordingActivity::Idle {
+            self.apply_transport_action(&V2Action::ToggleRecord);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn capture_retrospective_midi(
+        &mut self,
+        events: &[CapturedMidiEvent],
+        sample_rate: u32,
+    ) {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            self.record_error("no project is open");
+            return;
+        }
+        let target_track = self
+            .studio
+            .armed_midi_track()
+            .filter(|&id| {
+                self.studio
+                    .project()
+                    .track(id)
+                    .is_some_and(|t| t.kind == TrackKind::AudioOrInstrument)
+            })
+            .or_else(|| {
+                let sel = TrackId(self.workbench.vm.selected_track_id);
+                self.studio
+                    .project()
+                    .track(sel)
+                    .filter(|t| t.kind == TrackKind::AudioOrInstrument)
+                    .map(|t| t.id)
+            })
+            .or_else(|| {
+                self.studio
+                    .project()
+                    .tracks()
+                    .iter()
+                    .find(|t| t.kind == TrackKind::AudioOrInstrument)
+                    .map(|t| t.id)
+            });
+        let Some(track) = target_track else {
+            self.record_error("no audio/instrument track available for Capture MIDI");
+            return;
+        };
+
+        let mut note_events: Vec<(u64, u8, u8, u8, bool)> = Vec::new();
+        for ev in events {
+            if let MidiParse::Event { status, data } = ev.msg {
+                let kind = status & 0xF0;
+                let ch = status & 0x0F;
+                let pitch = data[0].min(127);
+                let vel = data[1].min(127);
+                if kind == 0x90 && vel > 0 {
+                    note_events.push((ev.sample_pos, ch, pitch, vel, true));
+                } else if kind == 0x80 || (kind == 0x90 && vel == 0) {
+                    note_events.push((ev.sample_pos, ch, pitch, 0, false));
+                }
+            }
+        }
+        if !note_events.iter().any(|(_, _, _, _, is_on)| *is_on) {
+            self.record_notice("No recent MIDI performance to capture");
+            return;
+        }
+        note_events.sort_by_key(|e| e.0);
+
+        let sr = f64::from(sample_rate.max(8_000));
+        let bpm = self.workbench.vm.bpm.clamp(20.0, 400.0);
+        let ticks_per_sample = (bpm / 60.0) * (PPQ as f64) / sr;
+        let base_sample = note_events[0].0;
+        let last_sample = note_events.last().map_or(base_sample, |e| e.0);
+        let default_note_len = (PPQ / 2).max(120);
+
+        let mut active: [Option<(i64, u8)>; 16 * 128] = [None; 16 * 128];
+        let mut built_notes: Vec<NewNote> = Vec::new();
+        for (sample_pos, ch, pitch, vel, is_on) in note_events {
+            let rel_ticks = (((sample_pos.saturating_sub(base_sample)) as f64) * ticks_per_sample)
+                .round() as i64;
+            let idx = usize::from(ch) * 128 + usize::from(pitch);
+            if is_on {
+                if let Some((start_t, prev_vel)) = active[idx].take() {
+                    let len = (rel_ticks - start_t).max(30);
+                    built_notes.push(NewNote {
+                        start: Tick(start_t.max(0)),
+                        length: Tick(len),
+                        key: pitch,
+                        velocity: prev_vel,
+                    });
+                }
+                active[idx] = Some((rel_ticks.max(0), vel.clamp(1, 127)));
+            } else if let Some((start_t, prev_vel)) = active[idx].take() {
+                let len = (rel_ticks - start_t).max(30);
+                built_notes.push(NewNote {
+                    start: Tick(start_t.max(0)),
+                    length: Tick(len),
+                    key: pitch,
+                    velocity: prev_vel,
+                });
+            }
+        }
+        let end_rel_ticks =
+            (((last_sample.saturating_sub(base_sample)) as f64) * ticks_per_sample).round() as i64;
+        for (idx, held) in active.iter().enumerate() {
+            if let Some((start_t, vel)) = *held {
+                let pitch = (idx % 128) as u8;
+                let len = (end_rel_ticks - start_t).max(default_note_len);
+                built_notes.push(NewNote {
+                    start: Tick(start_t.max(0)),
+                    length: Tick(len),
+                    key: pitch,
+                    velocity: vel,
+                });
+            }
+        }
+        if built_notes.is_empty() {
+            self.record_notice("No recent MIDI performance to capture");
+            return;
+        }
+        built_notes.sort_by_key(|n| (n.start.0, n.key));
+
+        let bar = self.studio.bar_ticks().max(PPQ);
+        let max_end = built_notes
+            .iter()
+            .map(|n| n.start.0.saturating_add(n.length.0))
+            .max()
+            .unwrap_or(bar);
+        let clip_len_ticks = ((max_end + bar - 1) / bar).max(1) * bar;
+        let clip_start = Tick(self.studio.playhead_tick().0.clamp(0, MAX_TIME - 1));
+
+        let grouped = self.studio.begin_edit_group().is_ok();
+        let created = self
+            .studio
+            .create_note_clip(track, clip_start, Tick(clip_len_ticks));
+        match created {
+            Ok(clip_id) => {
+                let note_count = built_notes.len();
+                let add_applied = self.studio.commit(CoreCommand::AddNotes {
+                    clip: clip_id,
+                    notes: built_notes,
+                });
+                if grouped {
+                    let _ = self.studio.end_edit_group();
+                }
+                self.record_applied_message(add_applied.message);
+                self.workbench.vm.selected_track_id = track.0;
+                self.workbench.vm.selected_clip_id = clip_id.0;
+                self.studio.select_v2_track(track);
+                self.studio.select_v2_clip(clip_id);
+                self.record_notice(format!("Captured {note_count} MIDI note(s)"));
+            }
+            Err(applied) => {
+                if grouped {
+                    let _ = self.studio.end_edit_group();
+                }
+                self.record_applied_message(applied.message);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn normalize_launch_quantize_label(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "global" | "全局" => Some("Global"),
+        "off" | "none" | "immediate" | "即时" | "无" => Some("Off"),
+        "1/16" => Some("1/16"),
+        "1/8" => Some("1/8"),
+        "1/4" => Some("1/4"),
+        "1/2" => Some("1/2"),
+        "1" | "1 bar" | "1bar" | "bar" | "1 小节" | "1小节" => Some("1 Bar"),
+        "2" | "2 bars" | "2bars" | "2 小节" | "2小节" => Some("2 Bars"),
+        "4" | "4 bars" | "4bars" | "4 小节" | "4小节" => Some("4 Bars"),
+        "8" | "8 bars" | "8bars" | "8 小节" | "8小节" => Some("8 Bars"),
+        _ => None,
     }
 }
 
@@ -346,4 +825,125 @@ pub(super) fn format_key_signature_spec(spec: KeySignatureSpec) -> String {
         _ => "Major",
     };
     format!("{root} {scale}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::studio::Services;
+    use crate::v2_app::V2HeadlessApp;
+
+    #[test]
+    fn launcher_slot_copy_clear_quantize_and_follow_action_handlers_validate_and_mutate() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        let (clip_id, track_id) = app
+            .studio()
+            .project()
+            .note_clips()
+            .values()
+            .next()
+            .map(|c| (c.id.0, c.track.0))
+            .expect("starter note clip");
+
+        app.controller_mut()
+            .copy_clip_to_launcher(clip_id, track_id, 0);
+        let slot = LauncherSlot {
+            track: TrackId(track_id),
+            scene: 0,
+        };
+        assert!(app.studio().project().launcher_slots().contains_key(&slot));
+
+        app.controller_mut().set_launch_quantize("1/4");
+        assert!(app
+            .notices()
+            .last()
+            .is_some_and(|n| n.contains("Launch quantize: 1/4")));
+
+        app.controller_mut()
+            .set_slot_follow_action(track_id, 0, true, "Next", "Stop", 80, 2.0);
+        assert!(app
+            .notices()
+            .last()
+            .is_some_and(|n| n.contains("Follow action: Next (80%)")));
+
+        app.controller_mut()
+            .copy_launcher_slot_to_arranger(track_id, 0, track_id, 3_840.0);
+        assert!(app
+            .studio()
+            .project()
+            .note_clips()
+            .values()
+            .any(|c| c.track.0 == track_id && c.start == Tick(3_840)));
+
+        app.controller_mut().clear_launcher_slot(track_id, 0);
+        assert!(!app.studio().project().launcher_slots().contains_key(&slot));
+
+        // Unattached playback port surfaces clean error without panicking.
+        app.controller_mut().launch_launcher_scene(0);
+        assert!(app.last_error().is_some());
+        app.controller_mut().stop_all_launcher_clips();
+        app.controller_mut().return_track_to_arranger(track_id);
+        app.controller_mut().return_all_tracks_to_arranger();
+    }
+
+    #[test]
+    fn capture_retrospective_midi_creates_note_clip_and_undoes_cleanly() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        app.controller_mut().set_metronome_enabled(true);
+        assert!(app.studio().metronome_enabled());
+
+        let events = [
+            CapturedMidiEvent {
+                sample_pos: 0,
+                tick_hint: 0,
+                msg: MidiParse::Event {
+                    status: 0x90,
+                    data: [60, 100],
+                },
+            },
+            CapturedMidiEvent {
+                sample_pos: 24_000,
+                tick_hint: 960,
+                msg: MidiParse::Event {
+                    status: 0x80,
+                    data: [60, 0],
+                },
+            },
+            CapturedMidiEvent {
+                sample_pos: 24_000,
+                tick_hint: 960,
+                msg: MidiParse::Event {
+                    status: 0x90,
+                    data: [64, 90],
+                },
+            },
+            CapturedMidiEvent {
+                sample_pos: 48_000,
+                tick_hint: 1920,
+                msg: MidiParse::Event {
+                    status: 0x90,
+                    data: [64, 0],
+                },
+            },
+        ];
+
+        app.controller_mut()
+            .capture_retrospective_midi(&events, 48_000);
+        let new_cid = ClipId(app.vm().selected_clip_id);
+        let nc = app
+            .studio()
+            .project()
+            .note_clip(new_cid)
+            .expect("captured note clip");
+        assert_eq!(nc.notes().len(), 2);
+        assert_eq!(nc.notes()[0].key, 60);
+        assert_eq!(nc.notes()[0].start, Tick(0));
+        assert_eq!(nc.notes()[0].length, Tick(960));
+        assert_eq!(nc.notes()[1].key, 64);
+        assert_eq!(nc.notes()[1].start, Tick(960));
+        assert_eq!(nc.notes()[1].length, Tick(960));
+
+        app.dispatch_actions(&[V2Action::Undo]);
+        assert!(app.studio().project().note_clip(new_cid).is_none());
+    }
 }

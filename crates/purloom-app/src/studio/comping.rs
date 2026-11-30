@@ -2,13 +2,49 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use purloom_core::{
-    clamp_fade_curve, AssetId, ChangeSet, ClipId, ClipMixProps, Command, LaneId, Project, RateMap,
-    TakeLane, Tick, TrackId, MAX_COMP_REGIONS, MAX_TAKE_LANES, MAX_TIME,
+    clamp_fade_curve, AssetId, ChangeSet, ClipId, ClipMixProps, Command, LaneId, Meter, MeterMap,
+    Project, RateMap, TakeLane, Tick, TrackId, MAX_COMP_REGIONS, MAX_TAKE_LANES, MAX_TIME,
 };
 
 use super::{refused, Studio};
 use crate::editor::Applied;
 use crate::lifecycle::Generation;
+
+/// Named crossfade curve presets preserved when flattening comp seams into arranged clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompCrossfadeCurve {
+    EqualPower,
+    Linear,
+    SCurve,
+}
+
+impl CompCrossfadeCurve {
+    pub const fn to_curve_f32(self) -> f32 {
+        match self {
+            Self::EqualPower => 0.4,
+            Self::Linear => 0.0,
+            Self::SCurve => -0.5,
+        }
+    }
+}
+
+/// Bar/beat coordinate derived from the project's `MeterMap` for comp timeline synchronization.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompBarBeat {
+    pub bar_index: u32,
+    pub beat_in_bar: f64,
+    pub meter: Meter,
+}
+
+/// Single meter-aligned ruler tick (bar or beat subdivision) on the comp timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompRulerMark {
+    pub tick: Tick,
+    pub bar_index: u32,
+    pub beat_index: u32,
+    pub is_bar: bool,
+    pub meter: Meter,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompingError {
@@ -646,6 +682,55 @@ impl Studio {
         self.active_comp_segments(track_id)
     }
 
+    /// Returns the bar length in ticks at `tick` under the project's `MeterMap`.
+    pub fn comp_bar_ticks_at(&self, tick: Tick) -> i64 {
+        self.project.meter_map().meter_at(tick).bar().0
+    }
+
+    /// Returns the beat length in ticks at `tick` under the project's `MeterMap`.
+    pub fn comp_beat_ticks_at(&self, tick: Tick) -> i64 {
+        self.project.meter_map().meter_at(tick).beat().0
+    }
+
+    /// Converts an absolute timeline `tick` to 0-based bar index + beat offset using the
+    /// project's `MeterMap` (never hardcoding 4x quarter-note bars).
+    pub fn comp_tick_to_bar_beat(&self, tick: Tick) -> CompBarBeat {
+        tick_to_comp_bar_beat(self.project.meter_map(), tick)
+    }
+
+    /// Converts a 0-based `(bar_index, beat_in_bar)` coordinate to an absolute `Tick` using the
+    /// project's `MeterMap` (handling non-4/4 and mixed multi-bar meters).
+    pub fn comp_bar_beat_to_tick(&self, bar_index: u32, beat_in_bar: f64) -> Tick {
+        comp_bar_beat_to_tick_with_map(self.project.meter_map(), bar_index, beat_in_bar)
+    }
+
+    /// Converts a half-open 0-based bar range `[start_bar, end_bar)` to timeline ticks aligned
+    /// with the project's `MeterMap`.
+    pub fn comp_bar_range_to_ticks(&self, start_bar: f64, end_bar: f64) -> (Tick, Tick) {
+        let s_bar = start_bar.max(0.0);
+        let e_bar = end_bar.max(s_bar);
+        let s_idx = s_bar.floor() as u32;
+        let e_idx = e_bar.floor() as u32;
+        let s_frac = s_bar - f64::from(s_idx);
+        let e_frac = e_bar - f64::from(e_idx);
+        let s_meter = self.comp_bar_beat_to_tick(s_idx, 0.0);
+        let e_meter = self.comp_bar_beat_to_tick(e_idx, 0.0);
+        let s_bar_ticks = self.comp_bar_ticks_at(s_meter) as f64;
+        let e_bar_ticks = self.comp_bar_ticks_at(e_meter) as f64;
+        let start_tick = Tick(
+            (s_meter.0 + (s_frac * s_bar_ticks).round() as i64).clamp(0, MAX_TIME),
+        );
+        let end_tick = Tick(
+            (e_meter.0 + (e_frac * e_bar_ticks).round() as i64).clamp(start_tick.0, MAX_TIME),
+        );
+        (start_tick, end_tick)
+    }
+
+    /// Returns meter-aligned bar and beat ruler marks across `[start_tick, end_tick]`.
+    pub fn comp_ruler_marks(&self, start_tick: Tick, end_tick: Tick) -> Vec<CompRulerMark> {
+        build_comp_ruler_marks(self.project.meter_map(), start_tick, end_tick)
+    }
+
     /// Materializes the active comp partition into contiguous arrangement audio clips with
     /// frame-accurate `source_offset` and anti-click `ClipMixProps` fades at internal seams,
     /// clearing the temporary take lanes and backing take clips in one atomic undoable batch.
@@ -656,6 +741,17 @@ impl Studio {
     ) -> Result<FlattenCompReport, CompingError> {
         let curve = self.comp_settings().curve;
         self.flatten_comp_with_curve(track_id, crossfade_ticks, curve)
+    }
+
+    /// Flattens the track's active comp partition using a named crossfade curve shape
+    /// (`EqualPower`, `Linear`, or `SCurve`).
+    pub fn flatten_comp_with_shape(
+        &mut self,
+        track_id: TrackId,
+        crossfade_ticks: i64,
+        curve: CompCrossfadeCurve,
+    ) -> Result<FlattenCompReport, CompingError> {
+        self.flatten_comp_with_curve(track_id, crossfade_ticks, curve.to_curve_f32())
     }
 
     pub fn commit_comp_to_new_clip(
@@ -743,7 +839,8 @@ impl Studio {
         })
     }
 
-    fn flatten_comp_with_curve(
+    /// Flattens the track's active comp partition using an explicit numeric fade curvature `[-1.0, 1.0]`.
+    pub fn flatten_comp_with_curve(
         &mut self,
         track_id: TrackId,
         crossfade_ticks: i64,
@@ -769,16 +866,10 @@ impl Studio {
         if raw_segments.is_empty() {
             return Err(CompingError::NoActiveCompSegments(track_id));
         }
-        for pair in raw_segments.windows(2) {
-            if pair[0].end > pair[1].start {
-                return Err(CompingError::OverlappingCompSegments {
-                    track: track_id,
-                    previous_end: pair[0].end,
-                    next_start: pair[1].start,
-                });
-            }
+        let segments = normalize_comp_segments(raw_segments);
+        if segments.is_empty() {
+            return Err(CompingError::NoActiveCompSegments(track_id));
         }
-        let segments = coalesce_adjacent_same_clip(raw_segments);
 
         let mut planned = Vec::with_capacity(segments.len());
         let tempo_map = self.project.tempo_map();
@@ -985,6 +1076,20 @@ impl Studio {
                 item.source_offset = source_offset;
                 item.source_frames = source_frames;
             }
+
+            for item in &mut planned {
+                let span_ticks = (item.end.0 - item.start.0).max(0);
+                let fade_in = item.mix_props.fade_in_ticks.0.max(0);
+                let fade_out = item.mix_props.fade_out_ticks.0.max(0);
+                let fade_sum = fade_in.saturating_add(fade_out);
+                if fade_sum > span_ticks && fade_sum > 0 {
+                    let excess = fade_sum - span_ticks;
+                    let trim_in = (fade_in.saturating_mul(excess)) / fade_sum;
+                    let trim_out = excess - trim_in;
+                    item.mix_props.fade_in_ticks = Tick((fade_in - trim_in).max(0));
+                    item.mix_props.fade_out_ticks = Tick((fade_out - trim_out).max(0));
+                }
+            }
         }
 
         let removed_lanes: Vec<LaneId> = lanes.iter().map(|lane| lane.id).collect();
@@ -1147,6 +1252,177 @@ fn coalesce_adjacent_same_clip(segments: Vec<CompSegment>) -> Vec<CompSegment> {
     merged
 }
 
+/// Resolves any pre-existing overlapping active comp ranges across take lanes into a contiguous,
+/// pairwise-disjoint sorted partition without dropping or double-counting overlapping spans.
+fn normalize_comp_segments(mut raw: Vec<CompSegment>) -> Vec<CompSegment> {
+    raw.retain(|seg| seg.start < seg.end);
+    raw.sort_by_key(|seg| (seg.start, seg.lane_index, seg.end));
+    let mut resolved: Vec<CompSegment> = Vec::with_capacity(raw.len());
+    for seg in raw {
+        let mut next = Vec::with_capacity(resolved.len() + 2);
+        for existing in resolved {
+            if existing.end <= seg.start || existing.start >= seg.end {
+                next.push(existing);
+                continue;
+            }
+            if existing.start < seg.start {
+                next.push(CompSegment {
+                    end: seg.start,
+                    ..existing
+                });
+            }
+            if existing.end > seg.end {
+                next.push(CompSegment {
+                    start: seg.end,
+                    ..existing
+                });
+            }
+        }
+        next.push(seg);
+        next.sort_by_key(|s| (s.start, s.end, s.lane_index));
+        resolved = coalesce_adjacent_same_clip(next);
+    }
+    resolved
+}
+
+fn tick_to_comp_bar_beat(meter_map: &MeterMap, tick: Tick) -> CompBarBeat {
+    let target = tick.0.max(0);
+    let entries = meter_map.entries();
+    let mut cur_tick: i64 = 0;
+    let mut bar_offset: u32 = 0;
+
+    for (idx, &(_, meter)) in entries.iter().enumerate() {
+        let seg_end = entries
+            .get(idx + 1)
+            .map_or(MAX_TIME, |&(next_tick, _)| next_tick.0);
+        let bar_len = meter.bar().0.max(1);
+        let beat_len = meter.beat().0.max(1);
+
+        if idx + 1 == entries.len() || target < seg_end {
+            let local_ticks = (target - cur_tick).max(0);
+            let local_bars = (local_ticks / bar_len) as u32;
+            let rem_ticks = local_ticks % bar_len;
+            return CompBarBeat {
+                bar_index: bar_offset.saturating_add(local_bars),
+                beat_in_bar: rem_ticks as f64 / beat_len as f64,
+                meter,
+            };
+        }
+
+        let seg_span = (seg_end - cur_tick).max(0);
+        let bars_in_seg = ((seg_span + bar_len - 1) / bar_len) as u32;
+        bar_offset = bar_offset.saturating_add(bars_in_seg);
+        cur_tick = seg_end;
+    }
+
+    let fallback_meter = Meter::COMMON;
+    CompBarBeat {
+        bar_index: 0,
+        beat_in_bar: target as f64 / fallback_meter.beat().0.max(1) as f64,
+        meter: fallback_meter,
+    }
+}
+
+fn comp_bar_beat_to_tick_with_map(meter_map: &MeterMap, bar_index: u32, beat_in_bar: f64) -> Tick {
+    let entries = meter_map.entries();
+    let beat_clamped = if beat_in_bar.is_finite() {
+        beat_in_bar.max(0.0)
+    } else {
+        0.0
+    };
+    let mut cur_tick: i64 = 0;
+    let mut remaining_bars = bar_index;
+
+    for (idx, &(_, meter)) in entries.iter().enumerate() {
+        let seg_end = entries
+            .get(idx + 1)
+            .map_or(MAX_TIME, |&(next_tick, _)| next_tick.0);
+        let bar_len = meter.bar().0.max(1);
+        let beat_len = meter.beat().0.max(1);
+        let seg_span = (seg_end - cur_tick).max(0);
+        let bars_in_seg = ((seg_span + bar_len - 1) / bar_len) as u32;
+
+        if idx + 1 == entries.len() || remaining_bars < bars_in_seg {
+            let bar_start = cur_tick.saturating_add(i64::from(remaining_bars).saturating_mul(bar_len));
+            let beat_ticks = (beat_clamped * beat_len as f64).round() as i64;
+            return Tick(bar_start.saturating_add(beat_ticks).clamp(0, MAX_TIME));
+        }
+
+        remaining_bars -= bars_in_seg;
+        cur_tick = seg_end;
+    }
+
+    Tick(0)
+}
+
+fn build_comp_ruler_marks(
+    meter_map: &MeterMap,
+    start_tick: Tick,
+    end_tick: Tick,
+) -> Vec<CompRulerMark> {
+    let min_t = start_tick.0.max(0);
+    let max_t = end_tick.0.max(min_t);
+    let entries = meter_map.entries();
+    let mut marks = Vec::new();
+    let mut cur_tick: i64 = 0;
+    let mut bar_offset: u32 = 0;
+
+    for (idx, &(_, meter)) in entries.iter().enumerate() {
+        let seg_end = entries
+            .get(idx + 1)
+            .map_or(MAX_TIME, |&(next_tick, _)| next_tick.0);
+        let bar_len = meter.bar().0.max(1);
+        let beat_len = meter.beat().0.max(1);
+        let seg_span = (seg_end - cur_tick).max(0);
+        let bars_in_seg = ((seg_span + bar_len - 1) / bar_len) as u32;
+
+        let seg_visible_end = seg_end.min(max_t);
+        if seg_visible_end >= min_t && cur_tick <= max_t {
+            let first_local_bar = if min_t > cur_tick {
+                ((min_t - cur_tick) / bar_len) as u32
+            } else {
+                0
+            };
+            let max_local_bar = ((seg_visible_end - cur_tick) / bar_len) as u32;
+            let limit_bar = if idx + 1 == entries.len() {
+                max_local_bar
+            } else {
+                max_local_bar.min(bars_in_seg.saturating_sub(1))
+            };
+            for local_bar in first_local_bar..=limit_bar {
+                let bar_tick = cur_tick.saturating_add(i64::from(local_bar).saturating_mul(bar_len));
+                if bar_tick >= seg_end && idx + 1 < entries.len() {
+                    break;
+                }
+                let abs_bar = bar_offset.saturating_add(local_bar);
+                for beat_idx in 0..u32::from(meter.numerator().max(1)) {
+                    let tick = bar_tick.saturating_add(i64::from(beat_idx).saturating_mul(beat_len));
+                    if tick > max_t || (tick >= seg_end && idx + 1 < entries.len()) {
+                        break;
+                    }
+                    if tick >= min_t {
+                        marks.push(CompRulerMark {
+                            tick: Tick(tick),
+                            bar_index: abs_bar,
+                            beat_index: beat_idx,
+                            is_bar: beat_idx == 0,
+                            meter,
+                        });
+                    }
+                }
+            }
+        }
+
+        bar_offset = bar_offset.saturating_add(bars_in_seg);
+        cur_tick = seg_end;
+        if cur_tick > max_t {
+            break;
+        }
+    }
+
+    marks
+}
+
 fn resolve_take_lane_clip(
     project: &Project,
     track_id: TrackId,
@@ -1285,11 +1561,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use purloom_core::{
-        validate_project, AssetId, ClipId, Command, CompSettings, LaneId, Project, Tick, TrackId,
-        PPQ,
+        validate_project, AssetId, ClipId, Command, CompSettings, LaneId, Meter, MeterMap,
+        Project, Tick, TrackId, PPQ,
     };
 
-    use super::Studio;
+    use super::{CompCrossfadeCurve, Studio};
     use crate::studio::Services;
 
     const SAMPLE_RATE: u32 = 48_000;
@@ -1605,5 +1881,228 @@ mod tests {
         assert_eq!(report.clips[0].fade_out_ticks, Tick(48));
         assert_eq!(report.clips[1].fade_in_ticks, Tick(48));
         validate_project(studio.project()).expect("zero-handle fallback must validate");
+    }
+
+    #[test]
+    fn flatten_comp_normalizes_overlapping_and_nested_regions_without_dropping_or_double_counting() {
+        let dir = ScratchDir::new("overlap-regions");
+        let (mut studio, track) = studio_with_track(&dir);
+        let asset_a = add_asset(&mut studio, "audio/ov_a.wav", 'e', BAR_FRAMES);
+        let asset_b = add_asset(&mut studio, "audio/ov_b.wav", 'f', BAR_FRAMES);
+
+        let clip_a = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_a,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: BAR_FRAMES,
+                })
+                .changes
+                .created[0],
+        );
+        let clip_b = ClipId(
+            studio
+                .commit(Command::AddClip {
+                    track,
+                    asset: asset_b,
+                    start: Tick(0),
+                    source_offset: 0,
+                    source_frames: BAR_FRAMES,
+                })
+                .changes
+                .created[0],
+        );
+
+        let lane_a = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take A".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        let lane_b = LaneId(
+            studio
+                .commit(Command::AddTakeLane {
+                    track,
+                    name: "Take B".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_a,
+            source_clip: Some(clip_a),
+        });
+        studio.commit(Command::SetTakeLaneSourceClip {
+            id: lane_b,
+            source_clip: Some(clip_b),
+        });
+
+        // Lane B overlaps inside Lane A (`[PPQ - 48, PPQ * 2)` inside `[0, PPQ * 3)`).
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_a,
+            active_ranges: vec![(Tick(0), Tick(PPQ * 3), clip_a)],
+        });
+        studio.commit(Command::SetCompRegion {
+            take_lane: lane_b,
+            active_ranges: vec![(Tick(PPQ - 48), Tick(PPQ * 2), clip_b)],
+        });
+
+        let report = studio
+            .flatten_comp_with_shape(track, 48, CompCrossfadeCurve::EqualPower)
+            .expect("overlapping active ranges must flatten cleanly");
+        assert_eq!(report.clips.len(), 3);
+        assert_eq!(report.clips[0].start, Tick(0));
+        assert_eq!(report.clips[0].end, Tick(PPQ - 24));
+        assert_eq!(report.clips[0].fade_out_ticks, Tick(48));
+
+        assert_eq!(report.clips[1].start, Tick(PPQ - 72));
+        assert_eq!(report.clips[1].end, Tick(PPQ * 2 + 24));
+        assert_eq!(report.clips[1].fade_in_ticks, Tick(48));
+        assert_eq!(report.clips[1].fade_out_ticks, Tick(48));
+
+        assert_eq!(report.clips[2].start, Tick(PPQ * 2 - 24));
+        assert_eq!(report.clips[2].end, Tick(PPQ * 3));
+        assert_eq!(report.clips[2].fade_in_ticks, Tick(48));
+        validate_project(studio.project()).expect("normalized overlap project must validate");
+    }
+
+    #[test]
+    fn flatten_comp_with_shape_preserves_equal_power_linear_and_scurve() {
+        for shape in [
+            CompCrossfadeCurve::EqualPower,
+            CompCrossfadeCurve::Linear,
+            CompCrossfadeCurve::SCurve,
+        ] {
+            let dir = ScratchDir::new("shape");
+            let (mut studio, track) = studio_with_track(&dir);
+            let asset = add_asset(&mut studio, "audio/shape.wav", 'g', BAR_FRAMES * 2);
+            studio
+                .split_recording_into_take_lanes(
+                    track,
+                    asset,
+                    Tick(0),
+                    Tick(BAR_TICKS),
+                    BAR_TICKS * 2,
+                )
+                .expect("2-pass split");
+            studio
+                .swipe_comp_range(track, 0, Tick(0), Tick(PPQ * 2))
+                .expect("swipe 0");
+            studio
+                .swipe_comp_range(track, 1, Tick(PPQ * 2), Tick(BAR_TICKS))
+                .expect("swipe 1");
+
+            let report = studio
+                .flatten_comp_with_shape(track, 48, shape)
+                .expect("shape flatten should succeed");
+            assert_eq!(report.clips.len(), 2);
+
+            let expected = shape.to_curve_f32();
+            let left_mix = studio
+                .project()
+                .clip_mix_props(report.clips[0].clip_id)
+                .expect("left mix props");
+            let right_mix = studio
+                .project()
+                .clip_mix_props(report.clips[1].clip_id)
+                .expect("right mix props");
+            assert!((left_mix.fade_out_curve - expected).abs() < 1e-4);
+            assert!((right_mix.fade_in_curve - expected).abs() < 1e-4);
+            validate_project(studio.project()).expect("curve project must validate");
+        }
+    }
+
+    #[test]
+    fn flatten_comp_clamps_short_middle_region_fades_without_double_counting() {
+        let dir = ScratchDir::new("short-mid");
+        let (mut studio, track) = studio_with_track(&dir);
+        let asset = add_asset(&mut studio, "audio/short.wav", 'h', BAR_FRAMES * 3);
+        studio
+            .split_recording_into_take_lanes(track, asset, Tick(0), Tick(BAR_TICKS), BAR_TICKS * 3)
+            .expect("3-pass split");
+        studio
+            .swipe_comp_range(track, 0, Tick(0), Tick(PPQ))
+            .expect("swipe 0");
+        studio
+            .swipe_comp_range(track, 1, Tick(PPQ), Tick(PPQ + 31))
+            .expect("short middle swipe");
+        studio
+            .swipe_comp_range(track, 2, Tick(PPQ + 31), Tick(PPQ * 2))
+            .expect("swipe 2");
+
+        let report = studio
+            .flatten_comp_with_shape(track, 96, CompCrossfadeCurve::SCurve)
+            .expect("short middle flatten must succeed");
+        assert_eq!(report.clips.len(), 3);
+        for clip in &report.clips {
+            let span = clip.end.0 - clip.start.0;
+            assert!(
+                clip.fade_in_ticks.0 + clip.fade_out_ticks.0 <= span,
+                "fade_in ({}) + fade_out ({}) must not exceed clip span ({span})",
+                clip.fade_in_ticks.0,
+                clip.fade_out_ticks.0
+            );
+        }
+        validate_project(studio.project()).expect("short middle project must validate");
+    }
+
+    #[test]
+    fn comp_time_and_ruler_sync_aligns_non_4_4_and_multi_bar_meters() {
+        let dir = ScratchDir::new("meter-sync");
+        let (mut studio, _track) = studio_with_track(&dir);
+
+        // Pure 3/4 meter: 1 bar = 3 * 960 = 2880 ticks (never 4 * 960 = 3840).
+        let meter_3_4 = Meter::new(3, 4).expect("3/4");
+        studio.commit(Command::SetMeterMap {
+            meter_map: MeterMap::constant(meter_3_4),
+        });
+        assert_eq!(studio.comp_bar_ticks_at(Tick(0)), PPQ * 3);
+        assert_eq!(studio.comp_beat_ticks_at(Tick(0)), PPQ);
+        assert_eq!(studio.comp_bar_beat_to_tick(2, 1.0), Tick(PPQ * 3 * 2 + PPQ));
+        let bb_3_4 = studio.comp_tick_to_bar_beat(Tick(PPQ * 3 * 2 + PPQ));
+        assert_eq!(bb_3_4.bar_index, 2);
+        assert!((bb_3_4.beat_in_bar - 1.0).abs() < 1e-6);
+
+        let marks_3_4 = studio.comp_ruler_marks(Tick(0), Tick(PPQ * 3 - 1));
+        assert_eq!(marks_3_4.len(), 3);
+        assert!(marks_3_4[0].is_bar);
+        assert_eq!(marks_3_4[1].tick, Tick(PPQ));
+        assert_eq!(marks_3_4[2].tick, Tick(PPQ * 2));
+
+        // Mixed multi-bar MeterMap: bars 0..2 in 4/4 (7680 ticks), bar 2 in 3/4 (+2880 = 10560),
+        // bar 3+ in 7/8 (7 * 480 = 3360 ticks/bar).
+        let meter_4_4 = Meter::COMMON;
+        let meter_7_8 = Meter::new(7, 8).expect("7/8");
+        let mixed = MeterMap::new(&[
+            (Tick(0), meter_4_4),
+            (Tick(PPQ * 8), meter_3_4),
+            (Tick(PPQ * 8 + PPQ * 3), meter_7_8),
+        ])
+        .expect("mixed meter map");
+        studio.commit(Command::SetMeterMap { meter_map: mixed });
+
+        assert_eq!(studio.comp_bar_beat_to_tick(2, 0.0), Tick(7_680));
+        assert_eq!(studio.comp_bar_beat_to_tick(3, 0.0), Tick(10_560));
+        assert_eq!(studio.comp_bar_beat_to_tick(4, 2.0), Tick(13_920 + 960));
+
+        let bb_mixed = studio.comp_tick_to_bar_beat(Tick(13_920 + 960));
+        assert_eq!(bb_mixed.bar_index, 4);
+        assert!((bb_mixed.beat_in_bar - 2.0).abs() < 1e-6);
+        assert_eq!(bb_mixed.meter, meter_7_8);
+
+        let (r_start, r_end) = studio.comp_bar_range_to_ticks(2.0, 4.0);
+        assert_eq!(r_start, Tick(7_680));
+        assert_eq!(r_end, Tick(13_920));
+
+        let marks_mixed = studio.comp_ruler_marks(Tick(7_680), Tick(13_920 - 1));
+        assert_eq!(marks_mixed.len(), 3 + 7);
+        assert!(marks_mixed[0].is_bar && marks_mixed[0].tick == Tick(7_680));
+        assert!(marks_mixed[3].is_bar && marks_mixed[3].tick == Tick(10_560));
+        assert_eq!(marks_mixed[4].tick, Tick(10_560 + PPQ / 2));
     }
 }

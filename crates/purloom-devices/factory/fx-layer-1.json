@@ -1,0 +1,72 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.fx-layer","suite_version":1,"name":"FX Layer",
+"suite":{
+"name":"FX Layer",
+"nodes":[
+{"id":1,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":1,"inner":{
+"name":"Layer A (Tone)",
+"nodes":[
+{"id":11,"kind":"purloom.peq","module_version":1,"enabled":true,"params":{"freq":0.5663233347786729,"q":0.32644113380468137,"gain_db":0.5},"def":1},
+{"id":12,"kind":"purloom.gain","module_version":1,"enabled":true,"params":{"gain_db":0.8333333333333334},"def":2}
+],
+"wires":[
+{"id":13,"from":{"key":"audio_in"},"to":{"node":11,"key":"in"},"amount":1.0},
+{"id":14,"from":{"node":11,"key":"out"},"to":{"node":12,"key":"in"},"amount":1.0},
+{"id":15,"from":{"node":12,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"freq","name":"Frequency","node":11,"target":"freq"},{"key":"gain_db","name":"Layer A Gain","node":12,"target":"gain_db"}]
+}},
+{"id":2,"kind":"purloom.suite","module_version":1,"enabled":true,"params":{},"def":2,"inner":{
+"name":"Layer B (Space)",
+"nodes":[
+{"id":21,"kind":"purloom.chorus","module_version":1,"enabled":true,"params":{"mode":0.0,"rate_hz":0.46894,"depth":0.5,"delay_ms":0.67704,"feedback":0.63158,"width":1.0,"mix":0.5},"def":1},
+{"id":22,"kind":"purloom.gain","module_version":1,"enabled":true,"params":{"gain_db":0.75},"def":2}
+],
+"wires":[
+{"id":23,"from":{"key":"audio_in"},"to":{"node":21,"key":"in"},"amount":1.0},
+{"id":24,"from":{"node":21,"key":"out"},"to":{"node":22,"key":"in"},"amount":1.0},
+{"id":25,"from":{"node":22,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[{"key":"mix","name":"Chorus Mix","node":21,"target":"mix"},{"key":"gain_db","name":"Layer B Gain","node":22,"target":"gain_db"}]
+}},
+{"id":3,"kind":"purloom.gain","module_version":1,"enabled":true,"params":{"gain_db":0.8333333333333334},"def":3},
+{"id":4,"kind":"purloom.macro","module_version":1,"enabled":true,"params":{"value":0.5,"polarity":0.0},"def":4}
+],
+"wires":[
+{"id":30,"from":{"key":"audio_in"},"to":{"node":1,"key":"audio_in"},"amount":1.0},
+{"id":31,"from":{"key":"audio_in"},"to":{"node":2,"key":"audio_in"},"amount":1.0},
+{"id":32,"from":{"key":"audio_in"},"to":{"node":3,"key":"in"},"amount":1.0},
+{"id":33,"from":{"node":1,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":34,"from":{"node":2,"key":"audio_out"},"to":{"key":"audio_out"},"amount":1.0},
+{"id":35,"from":{"node":3,"key":"out"},"to":{"key":"audio_out"},"amount":1.0}
+],
+"ports":[{"key":"audio_in","domain":"audio","dir":"in","channels":2},{"key":"audio_out","domain":"audio","dir":"out","channels":2}],
+"exposed":[
+{"key":"dry_gain","name":"Dry Gain","node":3,"target":"gain_db"},
+{"key":"layer_a_gain","name":"Layer A Gain","node":1,"target":"gain_db"},
+{"key":"layer_b_gain","name":"Layer B Gain","node":2,"target":"gain_db"},
+{"key":"layer_a_freq","name":"Layer A Freq","node":1,"target":"freq"},
+{"key":"layer_b_mix","name":"Layer B Mix","node":2,"target":"mix"},
+{"key":"mix","name":"Wet Mix","node":4,"target":"value"}
+],
+"panels":[{"id":36,"name":"FX Layer","schema":1,"bindings":[
+{"control":"dry_gain","exposed":"dry_gain"},
+{"control":"layer_a_gain","exposed":"layer_a_gain"},
+{"control":"layer_b_gain","exposed":"layer_b_gain"},
+{"control":"layer_a_freq","exposed":"layer_a_freq"},
+{"control":"layer_b_mix","exposed":"layer_b_mix"},
+{"control":"mix","exposed":"mix"}
+],"blob":{"layout":"row"}}],
+"presets":[
+{"id":37,"name":"Init","values":{"dry_gain":0.8333333333333334,"layer_a_gain":0.8333333333333334,"layer_b_gain":0.75,"layer_a_freq":0.5663233347786729,"layer_b_mix":0.5,"mix":0.5}},
+{"id":38,"name":"Parallel Warmth","values":{"dry_gain":0.8,"layer_a_gain":0.84,"layer_b_gain":0.62,"layer_a_freq":0.42,"layer_b_mix":0.35,"mix":0.65}},
+{"id":39,"name":"Wide Shimmer","values":{"dry_gain":0.75,"layer_a_gain":0.78,"layer_b_gain":0.86,"layer_a_freq":0.78,"layer_b_mix":0.82,"mix":0.8}},
+{"id":40,"name":"Dry Blend","values":{"dry_gain":0.8333333333333334,"layer_a_gain":0.68,"layer_b_gain":0.58,"layer_a_freq":0.6,"layer_b_mix":0.4,"mix":0.25}}
+],
+"origin":{"kind":"purloom.fx-layer","version":1}
+},
+"renames":[]
+}

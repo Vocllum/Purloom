@@ -7,7 +7,10 @@ use crate::footer;
 use crate::inspector;
 use crate::shell::{ActivePopover, V2Workbench};
 use crate::sidebar;
-use crate::snapshot::{BrowserCategory, ControlPhase, TrackKindVm, V2Action, ViewMode};
+use crate::snapshot::{
+    format_hybrid_input_label, split_hybrid_input_labels, BrowserCategory, ControlPhase,
+    HistogramTargetKind, TrackKindVm, V2Action, ViewMode,
+};
 use crate::topbar;
 
 use super::{cycle_str, SNAP_DIVISIONS};
@@ -17,6 +20,20 @@ const INPUT_OPTIONS: &[&str] = &[
     "单声道输入 1",
     "全部 MIDI · 通道 1",
     "全部 MIDI",
+    "无输入",
+];
+
+const HYBRID_MIDI_OPTIONS: &[&str] = &[
+    "全部 MIDI · 通道 1",
+    "全部 MIDI",
+    "MIDI 通道 2",
+    "无输入",
+];
+
+const HYBRID_AUDIO_OPTIONS: &[&str] = &[
+    "立体声输入 1–2",
+    "立体声输入 3–4",
+    "单声道输入 1",
     "无输入",
 ];
 
@@ -72,6 +89,17 @@ impl V2Workbench {
         } else if id == topbar::ID_AUTOMATION || id == inspector::ID_INSP_AUTO_MODE {
             self.vm.automation_arm = !self.vm.automation_arm;
             actions.push(V2Action::ToggleAutomationArm);
+        } else if id == topbar::ID_CAPTURE_MIDI {
+            actions.push(V2Action::CaptureMidi);
+        } else if id == topbar::ID_AUTO_MODE {
+            actions.push(V2Action::CycleAutoWriteMode);
+        } else if id == topbar::ID_FREEZE_TRACK {
+            actions.push(V2Action::ToggleFreezeSelectedTrack);
+        } else if id == topbar::ID_SETTINGS {
+            self.open_preferences(0);
+            actions.push(V2Action::OpenSettings(
+                crate::dialogs_settings::SettingsTab::General,
+            ));
         } else if id == topbar::ID_BPM_FIELD && click_count >= 2 {
             self.vm.bpm = 120.0;
             actions.push(V2Action::SetBpm {
@@ -237,6 +265,30 @@ impl V2Workbench {
                     input_label: next,
                 });
             }
+        } else if id == inspector::ID_INSP_IO_MIDI_IN {
+            let tid = self.vm.selected_track_id;
+            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                let (cur_midi, cur_audio) = split_hybrid_input_labels(&tr.input_label);
+                let next_midi = cycle_str(HYBRID_MIDI_OPTIONS, &cur_midi);
+                let combined = format_hybrid_input_label(&next_midi, &cur_audio);
+                tr.input_label = combined.clone();
+                actions.push(V2Action::SetTrackInput {
+                    track_id: tid,
+                    input_label: combined,
+                });
+            }
+        } else if id == inspector::ID_INSP_IO_AUDIO_IN {
+            let tid = self.vm.selected_track_id;
+            if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+                let (cur_midi, cur_audio) = split_hybrid_input_labels(&tr.input_label);
+                let next_audio = cycle_str(HYBRID_AUDIO_OPTIONS, &cur_audio);
+                let combined = format_hybrid_input_label(&cur_midi, &next_audio);
+                tr.input_label = combined.clone();
+                actions.push(V2Action::SetTrackInput {
+                    track_id: tid,
+                    input_label: combined,
+                });
+            }
         } else if id == inspector::ID_INSP_IO_OUT {
             let tid = self.vm.selected_track_id;
             let mut opts: Vec<String> = vec![
@@ -326,6 +378,37 @@ impl V2Workbench {
         } else if id == sidebar::ID_PROJ_EXPORT_DAWPROJECT {
             actions.push(V2Action::ExportDawproject { path: None });
         } else {
+            let hist_targets: &[HistogramTargetKind] = if self.vm.view_mode == ViewMode::Edit
+                && self.vm.effective_selected_note_ids().len() > 1
+            {
+                &[
+                    HistogramTargetKind::NoteVelocity,
+                    HistogramTargetKind::NotePitch,
+                    HistogramTargetKind::NoteTimingOffset,
+                    HistogramTargetKind::NoteDuration,
+                ]
+            } else if self.vm.effective_selected_clip_ids().len() > 1 {
+                &[
+                    HistogramTargetKind::ClipGain,
+                    HistogramTargetKind::ClipTranspose,
+                    HistogramTargetKind::ClipPan,
+                    HistogramTargetKind::ClipFades,
+                ]
+            } else {
+                &[
+                    HistogramTargetKind::TrackGain,
+                    HistogramTargetKind::TrackPan,
+                ]
+            };
+            for (idx, &kind) in hist_targets.iter().enumerate() {
+                if id == inspector::ID_INSP_HIST_TARGET_BASE.child(idx as u64) {
+                    self.vm.multi_select.active_histogram = kind;
+                    self.vm.multi_select.hist_offset_delta = 0.0;
+                    self.vm.multi_select.hist_spread_pct = 100.0;
+                    self.vm.multi_select.hist_humanize_pct = 0.0;
+                    return true;
+                }
+            }
             for (i, &(_, prompt)) in sidebar::ASSISTANT_QUICK_PROMPTS.iter().enumerate() {
                 if id == sidebar::ID_ASSISTANT_ACTION_BASE.child(i as u64) {
                     self.vm.assistant_prompt = prompt.to_owned();

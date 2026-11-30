@@ -1,9 +1,651 @@
-use purloom_features::V2Action;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use purloom_audio_io::atomic_write_bytes;
+use purloom_core::{AssetStatus, Command as CoreCommand, DeviceId, EdgeFadeMode, EdgeFades, TrackId};
+use purloom_engine::{PluginDescriptor, PluginStatus, WorkerFence};
+use purloom_features::{
+    ClapPluginEntryVm, ClapPluginStatusVm, SettingsDialogVm, ShortcutEntryVm, V2Action,
+};
+use purloom_plugin_host::{
+    OutOfProcessWorkerProbe, PluginProbeBackend, PluginScanCache, PluginScanner, QuarantineReason,
+    ScanReport, ScannerConfig,
+};
+use purloom_ui_core::{AmbientMode, Key as UiKey, Modifiers, ThemeId, WorkspaceMsg};
+use serde::{Deserialize, Serialize};
+
+use crate::audio::{enumerate_output_devices, DeviceListing};
+use crate::editor::{
+    shortcut_path, ActionChord, ActionId, ActionKey, ActionRegistry, ActionScope, ActionTrigger,
+};
 use crate::lifecycle::Choice;
-use crate::studio::Request;
+use crate::preferences::{
+    preferences_path, AmbientBackdropModePreference, ControlStylePreference, Preferences,
+    ThemePresetPreference,
+};
+use crate::studio::{
+    resolve_project_dir, RecoveryProbe, RecoverySnapshotInfo, Request, Studio,
+};
 
 use super::V2Controller;
+
+const V2_SETTINGS_FILENAME: &str = "v2-settings.json";
+const CLAP_CACHE_FILENAME: &str = "clap-scan-cache.bin";
+const MAX_SETTINGS_FILE_BYTES: u64 = 128 * 1024;
+const AUTOSAVE_INTERVALS_SECS: &[u32] = &[30, 60, 120, 300];
+const COUNT_IN_OPTIONS: &[u8] = &[0, 1, 2, 4];
+const METRONOME_ROUTINGS: &[&str] = &["Master", "Cue Bus", "Master + Cue"];
+
+/// Persistent v2 preferences profile (synchronized with `preferences.json` and `v2-settings.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V2SettingsProfile {
+    pub autosave_enabled: bool,
+    pub autosave_interval_secs: u32,
+    pub auto_recovery_enabled: bool,
+    pub welcome_on_startup: bool,
+    pub default_clip_fades: bool,
+    pub default_fade_ms: f32,
+    pub audio_driver: String,
+    pub output_device: String,
+    pub sample_rate: u32,
+    pub buffer_size: u32,
+    pub metronome_volume_db: f32,
+    pub metronome_muted: bool,
+    pub metronome_routing: String,
+    pub count_in_bars: u8,
+    pub dag_workers: usize,
+    pub theme: ThemeId,
+    pub ambient_mode: AmbientMode,
+    pub reduced_motion: bool,
+    pub reduce_transparency: bool,
+    pub clap_search_paths: Vec<PathBuf>,
+    pub include_default_clap_paths: bool,
+}
+
+impl Default for V2SettingsProfile {
+    fn default() -> Self {
+        let default_driver = if cfg!(target_os = "windows") {
+            "WASAPI"
+        } else if cfg!(target_os = "macos") {
+            "CoreAudio"
+        } else {
+            "ALSA"
+        };
+        Self {
+            autosave_enabled: true,
+            autosave_interval_secs: 60,
+            auto_recovery_enabled: true,
+            welcome_on_startup: true,
+            default_clip_fades: true,
+            default_fade_ms: 2.0,
+            audio_driver: default_driver.to_owned(),
+            output_device: "System Default Output".to_owned(),
+            sample_rate: 48_000,
+            buffer_size: 256,
+            metronome_volume_db: -6.0,
+            metronome_muted: false,
+            metronome_routing: "Master".to_owned(),
+            count_in_bars: 1,
+            dag_workers: 1,
+            theme: ThemeId::Day,
+            ambient_mode: AmbientMode::Calm,
+            reduced_motion: false,
+            reduce_transparency: false,
+            clap_search_paths: Vec::new(),
+            include_default_clap_paths: true,
+        }
+    }
+}
+
+impl V2SettingsProfile {
+    pub fn sanitized(mut self) -> Self {
+        self.autosave_interval_secs = self.autosave_interval_secs.clamp(15, 3600);
+        self.default_fade_ms = if self.default_fade_ms.is_finite() {
+            self.default_fade_ms.clamp(0.0, 50.0)
+        } else {
+            2.0
+        };
+        self.sample_rate = self.sample_rate.clamp(22_050, 384_000);
+        self.buffer_size = self.buffer_size.clamp(32, 4_096);
+        self.metronome_volume_db = if self.metronome_volume_db.is_finite() {
+            self.metronome_volume_db.clamp(-48.0, 0.0)
+        } else {
+            -6.0
+        };
+        self.count_in_bars = self.count_in_bars.min(8);
+        self.dag_workers = self.dag_workers.clamp(1, purloom_engine::MAX_DAG_WORKERS);
+        if self.audio_driver.trim().is_empty() {
+            self.audio_driver = "Null".to_owned();
+        }
+        if self.output_device.trim().is_empty() {
+            self.output_device = "System Default Output".to_owned();
+        }
+        if self.metronome_routing.trim().is_empty() {
+            self.metronome_routing = "Master".to_owned();
+        }
+        self
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        if meta.len() > MAX_SETTINGS_FILE_BYTES {
+            return Err(format!("{} exceeds size limit", path.display()));
+        }
+        let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let parsed: Self = serde_json::from_slice(&raw)
+            .map_err(|e| format!("malformed settings JSON at {}: {e}", path.display()))?;
+        Ok(parsed.sanitized())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        let clean = self.clone().sanitized();
+        let bytes = serde_json::to_vec_pretty(&clean)
+            .map_err(|e| format!("failed to serialize settings: {e}"))?;
+        atomic_write_bytes(path, &bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedClapSlotMeta {
+    pub slot_id: u64,
+    pub device_id: Option<u64>,
+    pub track_id: TrackId,
+    pub plugin_name: String,
+    pub stable_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedClapSlotReport {
+    pub slot_id: u64,
+    pub device_id: Option<u64>,
+    pub track_id: TrackId,
+    pub plugin_name: String,
+    pub stable_id: String,
+    pub status: PluginStatus,
+    pub generation: u64,
+    pub auto_bypassed: bool,
+    pub fault_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutRowData {
+    pub action_id: String,
+    pub label: String,
+    pub group: String,
+    pub scope: &'static str,
+    pub binding: String,
+    pub customized: bool,
+    pub conflict: Option<String>,
+}
+
+/// Self-contained runtime state for v2 Settings, Keymaps, Recovery Auto-Save, and CLAP Management.
+pub struct V2SettingsRuntime {
+    pub profile: V2SettingsProfile,
+    pub registry: ActionRegistry,
+    pub prefs_path: Option<PathBuf>,
+    pub v2_settings_path: Option<PathBuf>,
+    pub shortcuts_path: Option<PathBuf>,
+    pub scan_cache_path: Option<PathBuf>,
+    pub scan_cache: PluginScanCache,
+    pub last_scan_report: Option<ScanReport>,
+    pub last_scan_error: Option<String>,
+    pub hosted_slots: BTreeMap<u64, HostedClapSlotMeta>,
+    pub last_checkpoint_s: Option<f64>,
+    pub last_checkpoint_rev: Option<u64>,
+}
+
+impl Default for V2SettingsRuntime {
+    fn default() -> Self {
+        let prefs_path = preferences_path();
+        let v2_settings_path = prefs_path
+            .as_ref()
+            .map(|p| p.with_file_name(V2_SETTINGS_FILENAME));
+        let shortcuts_path = shortcut_path();
+        let scan_cache_path = prefs_path
+            .as_ref()
+            .map(|p| p.with_file_name(CLAP_CACHE_FILENAME));
+
+        let mut profile = v2_settings_path
+            .as_deref()
+            .and_then(|p| V2SettingsProfile::load_from_path(p).ok())
+            .unwrap_or_default();
+
+        if let Some(pp) = prefs_path.as_deref() {
+            let (prefs, _) = Preferences::load(pp);
+            sync_profile_from_preferences(&mut profile, &prefs);
+        }
+
+        let mut registry = ActionRegistry::builtins();
+        if let Some(sp) = shortcuts_path.as_deref() {
+            let _ = registry.load_shortcuts_into(sp);
+        }
+
+        let scan_cache = scan_cache_path
+            .as_deref()
+            .and_then(|p| PluginScanCache::load_or_default(p).ok())
+            .unwrap_or_default();
+
+        Self {
+            profile,
+            registry,
+            prefs_path,
+            v2_settings_path,
+            shortcuts_path,
+            scan_cache_path,
+            scan_cache,
+            last_scan_report: None,
+            last_scan_error: None,
+            hosted_slots: BTreeMap::new(),
+            last_checkpoint_s: None,
+            last_checkpoint_rev: None,
+        }
+    }
+}
+
+impl V2SettingsRuntime {
+    /// Creates a completely in-memory runtime with no disk persistence paths (ideal for headless tests).
+    pub fn in_memory() -> Self {
+        Self {
+            profile: V2SettingsProfile::default(),
+            registry: ActionRegistry::builtins(),
+            prefs_path: None,
+            v2_settings_path: None,
+            shortcuts_path: None,
+            scan_cache_path: None,
+            scan_cache: PluginScanCache::default(),
+            last_scan_report: None,
+            last_scan_error: None,
+            hosted_slots: BTreeMap::new(),
+            last_checkpoint_s: None,
+            last_checkpoint_rev: None,
+        }
+    }
+
+    /// Creates an isolated runtime rooted inside `dir` (ideal for tests and sandboxed sessions).
+    pub fn in_directory(dir: &Path) -> Self {
+        let prefs_path = Some(dir.join("preferences.json"));
+        let v2_settings_path = Some(dir.join(V2_SETTINGS_FILENAME));
+        let shortcuts_path = Some(dir.join("shortcuts.json"));
+        let scan_cache_path = Some(dir.join(CLAP_CACHE_FILENAME));
+
+        let mut profile = v2_settings_path
+            .as_deref()
+            .and_then(|p| V2SettingsProfile::load_from_path(p).ok())
+            .unwrap_or_default();
+        if let Some(pp) = prefs_path.as_deref() {
+            let (prefs, _) = Preferences::load(pp);
+            sync_profile_from_preferences(&mut profile, &prefs);
+        }
+
+        let mut registry = ActionRegistry::builtins();
+        if let Some(sp) = shortcuts_path.as_deref() {
+            let _ = registry.load_shortcuts_into(sp);
+        }
+        let scan_cache = scan_cache_path
+            .as_deref()
+            .and_then(|p| PluginScanCache::load_or_default(p).ok())
+            .unwrap_or_default();
+
+        Self {
+            profile,
+            registry,
+            prefs_path,
+            v2_settings_path,
+            shortcuts_path,
+            scan_cache_path,
+            scan_cache,
+            last_scan_report: None,
+            last_scan_error: None,
+            hosted_slots: BTreeMap::new(),
+            last_checkpoint_s: None,
+            last_checkpoint_rev: None,
+        }
+    }
+
+    pub fn persist_profile(&self) -> Result<(), String> {
+        if let Some(path) = self.v2_settings_path.as_deref() {
+            self.profile.save_to_path(path)?;
+        }
+        if let Some(pp) = self.prefs_path.as_deref() {
+            let (mut prefs, _) = Preferences::load(pp);
+            apply_profile_to_preferences(&self.profile, &mut prefs);
+            prefs.save(pp)?;
+        }
+        Ok(())
+    }
+
+    pub fn sync_to_vm(&self, vm: &mut purloom_features::StudioViewModel, hosted_reports: &[HostedClapSlotReport]) {
+        let shortcuts = collect_shortcut_rows(&self.registry, cfg!(target_os = "macos"))
+            .into_iter()
+            .map(|r| ShortcutEntryVm {
+                action_id: r.action_id,
+                label: r.label,
+                group: r.group,
+                scope: r.scope.to_owned(),
+                binding: r.binding,
+                customized: r.customized,
+                conflict: r.conflict,
+            })
+            .collect();
+        let mut clap_plugins = Vec::new();
+        for desc in self.scan_cache.verified_descriptors() {
+            let slot = hosted_reports.iter().find(|s| s.stable_id == desc.stable_id);
+            let status = match slot {
+                Some(s) if s.status == PluginStatus::Crashed => ClapPluginStatusVm::Crashed {
+                    slot_id: s.slot_id,
+                    generation: s.generation,
+                    detail: format!("faults: {}", s.fault_count),
+                },
+                Some(s) if s.auto_bypassed || s.status == PluginStatus::Bypassed => {
+                    ClapPluginStatusVm::Bypassed {
+                        slot_id: s.slot_id,
+                        generation: s.generation,
+                    }
+                }
+                Some(s) => ClapPluginStatusVm::Ready {
+                    slot_id: s.slot_id,
+                    generation: s.generation,
+                },
+                None => ClapPluginStatusVm::Verified,
+            };
+            clap_plugins.push(ClapPluginEntryVm {
+                stable_id: desc.stable_id.clone(),
+                name: desc.name.clone(),
+                vendor: desc.vendor.clone(),
+                version: desc.version.clone(),
+                path: desc.path.display().to_string(),
+                slot_id: slot.map(|s| s.slot_id),
+                status,
+            });
+        }
+        for q in self.scan_cache.quarantined_plugins() {
+            clap_plugins.push(ClapPluginEntryVm {
+                stable_id: String::new(),
+                name: q
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Quarantined CLAP")
+                    .to_owned(),
+                vendor: String::new(),
+                version: String::new(),
+                path: q.path.display().to_string(),
+                slot_id: None,
+                status: ClapPluginStatusVm::Quarantined {
+                    reason: format_quarantine_reason(&q.reason),
+                },
+            });
+        }
+        let default_devs = vec!["System Default Output".to_owned()];
+        vm.settings = SettingsDialogVm {
+            autosave_enabled: self.profile.autosave_enabled,
+            autosave_interval_secs: self.profile.autosave_interval_secs,
+            auto_recovery_enabled: self.profile.auto_recovery_enabled,
+            welcome_on_startup: self.profile.welcome_on_startup,
+            default_clip_fades: self.profile.default_clip_fades,
+            default_fade_ms: self.profile.default_fade_ms,
+            driver_name: self.profile.audio_driver.clone(),
+            available_drivers: available_audio_driver_names(),
+            output_device: self.profile.output_device.clone(),
+            available_output_devices: if vm.settings.available_output_devices.is_empty() {
+                default_devs
+            } else {
+                vm.settings.available_output_devices.clone()
+            },
+            sample_rate: vm.audio_summary.sample_rate,
+            buffer_size: vm.audio_summary.buffer_size,
+            latency_ms: vm.latency_ms,
+            metronome_volume_db: self.profile.metronome_volume_db,
+            metronome_muted: self.profile.metronome_muted,
+            metronome_routing: self.profile.metronome_routing.clone(),
+            count_in_bars: self.profile.count_in_bars,
+            dag_workers: self.profile.dag_workers,
+            shortcuts,
+            active_theme: self.profile.theme,
+            ambient_mode: self.profile.ambient_mode,
+            reduced_motion: self.profile.reduced_motion,
+            reduce_transparency: self.profile.reduce_transparency,
+            clap_search_paths: self
+                .profile
+                .clap_search_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            include_default_clap_paths: self.profile.include_default_clap_paths,
+            clap_scan_summary: self.scan_summary(),
+            clap_plugins,
+        };
+    }
+
+    pub fn scan_summary(&self) -> Option<String> {
+        if let Some(err) = &self.last_scan_error {
+            return Some(format!("CLAP scan failed: {err}"));
+        }
+        if let Some(report) = &self.last_scan_report {
+            return Some(format!(
+                "CLAP: {} verified, {} quarantined ({} cached)",
+                report.verified.len(),
+                report.quarantined.len(),
+                report.cache_hits_verified + report.cache_hits_quarantined
+            ));
+        }
+        let verified = self.scan_cache.verified_descriptors().len();
+        let quarantined = self.scan_cache.quarantined_plugins().len();
+        if verified > 0 || quarantined > 0 {
+            Some(format!("CLAP: {verified} verified, {quarantined} quarantined"))
+        } else {
+            None
+        }
+    }
+}
+
+fn sync_profile_from_preferences(profile: &mut V2SettingsProfile, prefs: &Preferences) {
+    profile.dag_workers = prefs.dag_workers();
+    profile.clap_search_paths = prefs.plugins().clap_search_paths.clone();
+    profile.include_default_clap_paths = prefs.plugins().include_default_clap_paths;
+    let t = prefs.theme();
+    profile.theme = if t
+        .custom_theme_id
+        .as_deref()
+        .is_some_and(|id| id.eq_ignore_ascii_case("aluminum"))
+    {
+        ThemeId::Aluminum
+    } else {
+        match t.preset {
+            ThemePresetPreference::Day => ThemeId::Day,
+            ThemePresetPreference::Night => ThemeId::Night,
+            ThemePresetPreference::Meadow => ThemeId::Meadow,
+            ThemePresetPreference::Tide => ThemeId::Tide,
+        }
+    };
+    profile.ambient_mode = match t.ambient_backdrop {
+        AmbientBackdropModePreference::Off => AmbientMode::Off,
+        AmbientBackdropModePreference::Static => AmbientMode::Static,
+        AmbientBackdropModePreference::Auto | AmbientBackdropModePreference::Calm => {
+            AmbientMode::Calm
+        }
+    };
+}
+
+fn apply_profile_to_preferences(profile: &V2SettingsProfile, prefs: &mut Preferences) {
+    let _ = prefs.set_dag_workers(profile.dag_workers);
+    let mut plugins = prefs.plugins().clone();
+    plugins.clap_search_paths = profile.clap_search_paths.clone();
+    plugins.include_default_clap_paths = profile.include_default_clap_paths;
+    prefs.set_plugins(plugins);
+
+    let mut theme = prefs.theme().clone();
+    match profile.theme {
+        ThemeId::Day => {
+            theme.preset = ThemePresetPreference::Day;
+            theme.control_style = ControlStylePreference::Paper;
+            theme.custom_theme_id = None;
+        }
+        ThemeId::Night => {
+            theme.preset = ThemePresetPreference::Night;
+            theme.control_style = ControlStylePreference::Moonlit;
+            theme.custom_theme_id = None;
+        }
+        ThemeId::Meadow => {
+            theme.preset = ThemePresetPreference::Meadow;
+            theme.control_style = ControlStylePreference::Meadow;
+            theme.custom_theme_id = None;
+        }
+        ThemeId::Tide => {
+            theme.preset = ThemePresetPreference::Tide;
+            theme.control_style = ControlStylePreference::Tide;
+            theme.custom_theme_id = None;
+        }
+        ThemeId::Aluminum => {
+            theme.preset = ThemePresetPreference::Day;
+            theme.control_style = ControlStylePreference::Paper;
+            theme.custom_theme_id = Some("aluminum".to_owned());
+        }
+    }
+    theme.ambient_backdrop = match profile.ambient_mode {
+        AmbientMode::Off => AmbientBackdropModePreference::Off,
+        AmbientMode::Static => AmbientBackdropModePreference::Static,
+        AmbientMode::Calm => AmbientBackdropModePreference::Calm,
+    };
+    prefs.set_theme(theme);
+}
+
+/// Maps a v2 `purloom_ui_core::Key` onto `ActionKey` for shortcut capture & rebinding.
+pub fn action_key_from_v2_key(key: UiKey) -> Option<ActionKey> {
+    match key {
+        UiKey::Escape => Some(ActionKey::Escape),
+        UiKey::Tab => Some(ActionKey::Tab),
+        UiKey::Enter => Some(ActionKey::Enter),
+        UiKey::Space => Some(ActionKey::Space),
+        UiKey::Left => Some(ActionKey::Left),
+        UiKey::Right => Some(ActionKey::Right),
+        UiKey::Up => Some(ActionKey::Up),
+        UiKey::Down => Some(ActionKey::Down),
+        UiKey::Delete => Some(ActionKey::Delete),
+        UiKey::Char(ch) => match ch {
+            'a'..='z' => {
+                let idx = usize::from(ch as u8 - b'a');
+                ActionKey::parse_token(&((b'A' + idx as u8) as char).to_string())
+            }
+            'A'..='Z' => ActionKey::parse_token(&ch.to_string()),
+            '0'..='9' => ActionKey::parse_token(&ch.to_string()),
+            // Ctrl+A..Ctrl+Z may arrive as ASCII 0x01..=0x1A from platform key events
+            '\u{01}'..='\u{1a}' => {
+                let letter = (b'A' + (ch as u8 - 1)) as char;
+                ActionKey::parse_token(&letter.to_string())
+            }
+            ',' => Some(ActionKey::Comma),
+            '.' => Some(ActionKey::Period),
+            '/' => Some(ActionKey::Slash),
+            '+' | '=' => Some(ActionKey::Plus),
+            '-' => Some(ActionKey::Minus),
+            '[' => Some(ActionKey::BracketLeft),
+            ']' => Some(ActionKey::BracketRight),
+            '`' => Some(ActionKey::Backquote),
+            _ => None,
+        },
+    }
+}
+
+fn scope_display_label(scope: ActionScope) -> &'static str {
+    match scope {
+        ActionScope::Global => "Global",
+        ActionScope::Arrangement => "Arrangement",
+        ActionScope::Launcher => "Launcher",
+        ActionScope::Mixer => "Mixer",
+        ActionScope::PianoRoll => "Piano Roll",
+        ActionScope::Graph => "Graph",
+        ActionScope::Automation => "Automation",
+        ActionScope::Audio => "Audio",
+        ActionScope::Modal => "Modal",
+    }
+}
+
+pub fn collect_shortcut_rows(registry: &ActionRegistry, mac: bool) -> Vec<ShortcutRowData> {
+    let conflicts = registry.detect_conflicts();
+    registry
+        .all()
+        .map(|desc| {
+            let customized = registry.has_explicit_override(&desc.id);
+            let binding = registry
+                .primary_shortcut_label(&desc.id, mac)
+                .unwrap_or_default();
+            let conflict = conflicts
+                .iter()
+                .find(|c| c.first == desc.id || c.second == desc.id)
+                .map(|c| {
+                    let other = if c.first == desc.id {
+                        &c.second
+                    } else {
+                        &c.first
+                    };
+                    format!("Conflict: {}", other.as_str())
+                });
+            ShortcutRowData {
+                action_id: desc.id.as_str().to_owned(),
+                label: desc.label.to_string(),
+                group: desc.group.to_string(),
+                scope: scope_display_label(desc.scope),
+                binding,
+                customized,
+                conflict,
+            }
+        })
+        .collect()
+}
+
+pub fn available_output_device_names() -> Vec<String> {
+    let mut names = vec!["System Default Output".to_owned()];
+    if let DeviceListing::Devices(devices) = enumerate_output_devices() {
+        for dev in devices {
+            if !dev.description.trim().is_empty() && !names.contains(&dev.description) {
+                names.push(dev.description);
+            }
+        }
+    }
+    names
+}
+
+pub fn available_audio_driver_names() -> Vec<String> {
+    if cfg!(target_os = "windows") {
+        vec!["WASAPI".to_owned(), "ASIO".to_owned(), "Null".to_owned()]
+    } else if cfg!(target_os = "macos") {
+        vec!["CoreAudio".to_owned(), "Null".to_owned()]
+    } else {
+        vec!["ALSA".to_owned(), "PipeWire".to_owned(), "Null".to_owned()]
+    }
+}
+
+pub fn format_quarantine_reason(reason: &QuarantineReason) -> String {
+    match reason {
+        QuarantineReason::LoadFailed(msg) => format!("Load failed: {msg}"),
+        QuarantineReason::ProbeCrashed { exit_code, detail } => match exit_code {
+            Some(code) => format!("Probe crashed (exit {code}): {detail}"),
+            None => format!("Probe crashed: {detail}"),
+        },
+        QuarantineReason::ProbeTimedOut { timeout_ms } => {
+            format!("Probe timed out after {timeout_ms} ms")
+        }
+        QuarantineReason::InvalidProbeOutput(msg) => format!("Invalid probe output: {msg}"),
+        QuarantineReason::NoDescriptorsFound => "No CLAP descriptors found".to_owned(),
+    }
+}
 
 impl V2Controller {
     pub(super) fn apply_settings_action(&mut self, action: &V2Action) {
@@ -53,11 +695,1033 @@ impl V2Controller {
                 }
                 self.record_applied_message(applied.message);
                 if !answered_cancel && (!was_dirty || self.unsaved_choice != Choice::Save) {
+                    let _ = self.studio.mark_recovery_clean_shutdown();
                     self.should_close = true;
+                }
+            }
+
+            V2Action::OpenSettings(tab) => {
+                self.workbench.open_preferences(match tab {
+                    purloom_features::SettingsTab::General => 0,
+                    purloom_features::SettingsTab::Audio => 0,
+                    purloom_features::SettingsTab::Shortcuts => 1,
+                    purloom_features::SettingsTab::Extensions => 2,
+                    purloom_features::SettingsTab::Theme => 3,
+                });
+            }
+            V2Action::ToggleAutosave(enabled) => {
+                self.settings_runtime.profile.autosave_enabled = *enabled;
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::CycleAutosaveInterval => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.cycle_autosave_interval(&mut rt);
+                self.settings_runtime = rt;
+            }
+            V2Action::ToggleAutoRecovery(enabled) => {
+                self.settings_runtime.profile.auto_recovery_enabled = *enabled;
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::ToggleWelcomeOnStartup(enabled) => {
+                self.settings_runtime.profile.welcome_on_startup = *enabled;
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::ToggleDefaultClipFades(enabled) => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.set_default_clip_fades(&mut rt, *enabled);
+                self.settings_runtime = rt;
+            }
+            V2Action::CycleAudioDriver => {
+                let drivers = available_audio_driver_names();
+                if !drivers.is_empty() {
+                    let idx = drivers
+                        .iter()
+                        .position(|d| d == &self.settings_runtime.profile.audio_driver)
+                        .map_or(0, |i| (i + 1) % drivers.len());
+                    let next = drivers[idx].clone();
+                    let mut rt = std::mem::replace(
+                        &mut self.settings_runtime,
+                        V2SettingsRuntime::in_memory(),
+                    );
+                    let _ = self.set_audio_preferences(&mut rt, Some(next), None, None, None);
+                    self.settings_runtime = rt;
+                }
+            }
+            V2Action::CycleOutputDevice => {
+                let devs = available_output_device_names();
+                if !devs.is_empty() {
+                    let idx = devs
+                        .iter()
+                        .position(|d| d == &self.settings_runtime.profile.output_device)
+                        .map_or(0, |i| (i + 1) % devs.len());
+                    let next = devs[idx].clone();
+                    let mut rt = std::mem::replace(
+                        &mut self.settings_runtime,
+                        V2SettingsRuntime::in_memory(),
+                    );
+                    let _ = self.set_audio_preferences(&mut rt, None, Some(next), None, None);
+                    self.settings_runtime = rt;
+                }
+            }
+            V2Action::AdjustMetronomeVolumeDb(db) => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.set_metronome_preferences(&mut rt, Some(*db), None, None, None);
+                self.settings_runtime = rt;
+            }
+            V2Action::ToggleMetronomeMute => {
+                let next = !self.settings_runtime.profile.metronome_muted;
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.set_metronome_preferences(&mut rt, None, Some(next), None, None);
+                self.settings_runtime = rt;
+            }
+            V2Action::CycleMetronomeRouting => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.cycle_metronome_routing(&mut rt);
+                self.settings_runtime = rt;
+            }
+            V2Action::CycleCountInBars => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.cycle_count_in_bars(&mut rt);
+                self.settings_runtime = rt;
+            }
+            V2Action::CycleDagWorkers => {
+                let cur = self.settings_runtime.profile.dag_workers.max(1);
+                let next = if cur >= 8 { 1 } else { cur * 2 };
+                self.settings_runtime.profile.dag_workers = next;
+                let _ = self.studio.set_dag_workers(next);
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::CycleAmbientMode => {
+                let next = match self.workbench.workspace.ambient_mode {
+                    AmbientMode::Calm => AmbientMode::Static,
+                    AmbientMode::Static => AmbientMode::Off,
+                    AmbientMode::Off => AmbientMode::Calm,
+                };
+                self.settings_runtime.profile.ambient_mode = next;
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetAmbientMode(next));
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::ToggleReducedMotion => {
+                let next = !self.workbench.workspace.reduced_motion;
+                self.settings_runtime.profile.reduced_motion = next;
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetReducedMotion(next));
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::ToggleReduceTransparency => {
+                let next = !self.workbench.workspace.reduce_transparency;
+                self.settings_runtime.profile.reduce_transparency = next;
+                self.workbench
+                    .workspace
+                    .update(WorkspaceMsg::SetReduceTransparency(next));
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::RebindShortcut {
+                action_id,
+                key,
+                mods,
+            } => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.rebind_shortcut_from_key(&mut rt, action_id, *key, *mods);
+                self.settings_runtime = rt;
+            }
+            V2Action::ResetShortcut(action_id) => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.reset_shortcut_binding(&mut rt, action_id);
+                self.settings_runtime = rt;
+            }
+            V2Action::ResetAllShortcuts => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.reset_all_shortcut_bindings(&mut rt);
+                self.settings_runtime = rt;
+            }
+            V2Action::ToggleDefaultClapPaths => {
+                self.settings_runtime.profile.include_default_clap_paths =
+                    !self.settings_runtime.profile.include_default_clap_paths;
+                let _ = self.settings_runtime.persist_profile();
+            }
+            V2Action::RemoveClapSearchPath(idx) => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.remove_clap_search_path(&mut rt, *idx);
+                self.settings_runtime = rt;
+            }
+            V2Action::RescanClapPlugins => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.scan_clap_plugins(&mut rt);
+                self.settings_runtime = rt;
+            }
+            V2Action::ReloadClapWorker(slot_id) => {
+                let rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.reload_clap_plugin_worker(&rt, *slot_id);
+                self.settings_runtime = rt;
+            }
+            V2Action::UnquarantineClapPlugin(path) => {
+                let mut rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.unquarantine_clap_plugin(&mut rt, Path::new(path));
+                self.settings_runtime = rt;
+            }
+            V2Action::BypassClapSlot(slot_id) => {
+                let rt = std::mem::replace(
+                    &mut self.settings_runtime,
+                    V2SettingsRuntime::in_memory(),
+                );
+                let _ = self.bypass_clap_plugin_slot(&rt, *slot_id);
+                self.settings_runtime = rt;
+            }
+            V2Action::RecoverLastSession => {
+                if let Some(folder) = self.studio.folder().map(PathBuf::from) {
+                    let _ = self.recover_session_from_journal(&folder);
+                }
+            }
+            V2Action::DiscardRecovery => {
+                if let Some(folder) = self.studio.folder().map(PathBuf::from) {
+                    let _ = self.discard_crash_recovery(&folder);
                 }
             }
 
             _ => {}
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // A12: Crash Recovery Journal Check / Checkpoint / Restore / Discard
+    // -------------------------------------------------------------------------
+
+    pub fn probe_crash_recovery(&self, project_path: &Path) -> RecoveryProbe {
+        Studio::probe_recovery(project_path)
+    }
+
+    pub fn probe_active_project_recovery(&self) -> Option<RecoveryProbe> {
+        self.studio.folder().map(Studio::probe_recovery)
+    }
+
+    pub fn write_recovery_checkpoint_now(&mut self) -> Result<RecoverySnapshotInfo, String> {
+        self.studio
+            .write_recovery_checkpoint()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Periodic auto-save checkpoint tick driven by `V2SettingsRuntime`.
+    /// Returns `true` when a new atomic BLAKE3 checkpoint was staged.
+    pub fn autosave_recovery_checkpoint_tick(
+        &mut self,
+        now_s: f64,
+        runtime: &mut V2SettingsRuntime,
+    ) -> bool {
+        if !runtime.profile.autosave_enabled
+            || !runtime.profile.auto_recovery_enabled
+            || !self.studio.is_open()
+            || !self.studio.is_dirty()
+            || self.studio.folder().is_none()
+        {
+            return false;
+        }
+        let rev = self.studio.revision();
+        if runtime.last_checkpoint_rev == Some(rev) {
+            return false;
+        }
+        let interval = f64::from(runtime.profile.autosave_interval_secs.max(15));
+        let due = runtime
+            .last_checkpoint_s
+            .is_none_or(|prev| now_s < prev || now_s - prev >= interval);
+        if !due {
+            return false;
+        }
+        match self.studio.write_recovery_checkpoint() {
+            Ok(_) => {
+                runtime.last_checkpoint_s = Some(now_s);
+                runtime.last_checkpoint_rev = Some(rev);
+                true
+            }
+            Err(err) => {
+                self.record_error(format!("Auto-save recovery checkpoint failed: {err}"));
+                false
+            }
+        }
+    }
+
+    pub fn recover_session_from_journal(
+        &mut self,
+        project_path: &Path,
+    ) -> Result<RecoverySnapshotInfo, String> {
+        self.finish_active_gesture();
+        let recovered = Studio::recover_from_journal(project_path).map_err(|e| {
+            let msg = e.to_string();
+            self.record_error(msg.clone());
+            msg
+        })?;
+        let project_dir = resolve_project_dir(project_path);
+        let statuses: BTreeMap<purloom_core::AssetId, AssetStatus> = recovered
+            .project
+            .assets()
+            .iter()
+            .map(|(&id, asset)| {
+                let st = if project_dir.join(&asset.rel_path).is_file() {
+                    AssetStatus::Ok
+                } else {
+                    AssetStatus::Missing
+                };
+                (id, st)
+            })
+            .collect();
+        let label = format!(
+            "{} (recovered rev {})",
+            recovered.info.project_identity, recovered.info.revision
+        );
+        self.sync.reset_for_new_project();
+        self.param_mod_overrides.clear();
+        self.auto_record.clear();
+        self.was_playing = false;
+        self.studio
+            .load_imported_project(recovered.project, statuses, project_dir, &label);
+        self.replace_owned_dir(None);
+        self.record_notice(format!("Recovered unsaved session: {label}"));
+        Ok(recovered.info)
+    }
+
+    pub fn discard_crash_recovery(&mut self, project_path: &Path) -> Result<(), String> {
+        Studio::clear_recovery(project_path).map_err(|e| {
+            let msg = e.to_string();
+            self.record_error(msg.clone());
+            msg
+        })?;
+        self.record_notice("Discarded crash recovery journal");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // A12: Preferences Updates (Audio, Theme, General, Auto-Save)
+    // -------------------------------------------------------------------------
+
+    pub fn apply_settings_profile_to_runtime(&mut self, runtime: &V2SettingsRuntime) {
+        let p = &runtime.profile;
+        self.preferred_sample_rate = Some(p.sample_rate);
+        self.preferred_buffer_size = Some(p.buffer_size);
+        self.workbench.vm.audio_summary.driver = p.audio_driver.clone();
+        self.workbench.vm.audio_summary.device_name = p.output_device.clone();
+        self.workbench.vm.audio_summary.sample_rate = p.sample_rate;
+        self.workbench.vm.audio_summary.buffer_size = p.buffer_size;
+        let lat = (p.buffer_size as f32 / p.sample_rate.max(1) as f32) * 1000.0;
+        self.workbench.vm.latency_ms = lat;
+        self.workbench.vm.audio_summary.latency_ms = lat;
+
+        self.studio.set_dag_workers(p.dag_workers);
+        self.workbench.set_theme(p.theme);
+        self.workbench
+            .workspace
+            .update(WorkspaceMsg::SetAmbientMode(p.ambient_mode));
+        self.workbench
+            .workspace
+            .update(WorkspaceMsg::SetReducedMotion(p.reduced_motion));
+        self.workbench
+            .workspace
+            .update(WorkspaceMsg::SetReduceTransparency(p.reduce_transparency));
+    }
+
+    pub fn set_audio_preferences(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        driver: Option<String>,
+        output_device: Option<String>,
+        sample_rate: Option<u32>,
+        buffer_size: Option<u32>,
+    ) -> Result<(), String> {
+        if let Some(d) = driver {
+            if !d.trim().is_empty() {
+                runtime.profile.audio_driver = d.trim().to_owned();
+                self.workbench.vm.audio_summary.driver = runtime.profile.audio_driver.clone();
+            }
+        }
+        if let Some(dev) = output_device {
+            if !dev.trim().is_empty() {
+                runtime.profile.output_device = dev.trim().to_owned();
+                self.workbench.vm.audio_summary.device_name =
+                    runtime.profile.output_device.clone();
+            }
+        }
+        if let Some(sr) = sample_rate {
+            let clamped = sr.clamp(22_050, 384_000);
+            runtime.profile.sample_rate = clamped;
+            self.apply_settings_action(&V2Action::SetAudioSampleRate(clamped));
+        }
+        if let Some(buf) = buffer_size {
+            let clamped = buf.clamp(32, 4_096);
+            runtime.profile.buffer_size = clamped;
+            self.apply_settings_action(&V2Action::SetAudioBufferSize(clamped));
+        }
+        if self.studio.can_restart_audio() {
+            let applied = self.studio.restart_audio();
+            self.record_applied_message(applied.message);
+        }
+        runtime.persist_profile()
+    }
+
+    pub fn set_metronome_preferences(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        volume_db: Option<f32>,
+        muted: Option<bool>,
+        routing: Option<String>,
+        count_in_bars: Option<u8>,
+    ) -> Result<(), String> {
+        if let Some(db) = volume_db.filter(|v| v.is_finite()) {
+            runtime.profile.metronome_volume_db = db.clamp(-48.0, 0.0);
+        }
+        if let Some(m) = muted {
+            runtime.profile.metronome_muted = m;
+        }
+        if let Some(r) = routing {
+            if !r.trim().is_empty() {
+                runtime.profile.metronome_routing = r.trim().to_owned();
+            }
+        }
+        if let Some(bars) = count_in_bars {
+            runtime.profile.count_in_bars = bars.min(8);
+        }
+        runtime.persist_profile()
+    }
+
+    pub fn cycle_autosave_interval(&mut self, runtime: &mut V2SettingsRuntime) -> Result<u32, String> {
+        let cur = runtime.profile.autosave_interval_secs;
+        let idx = AUTOSAVE_INTERVALS_SECS
+            .iter()
+            .position(|&v| v == cur)
+            .map_or(0, |i| (i + 1) % AUTOSAVE_INTERVALS_SECS.len());
+        let next = AUTOSAVE_INTERVALS_SECS[idx];
+        runtime.profile.autosave_interval_secs = next;
+        runtime.persist_profile()?;
+        self.record_notice(format!("Auto-save interval set to {next} s"));
+        Ok(next)
+    }
+
+    pub fn cycle_count_in_bars(&mut self, runtime: &mut V2SettingsRuntime) -> Result<u8, String> {
+        let cur = runtime.profile.count_in_bars;
+        let idx = COUNT_IN_OPTIONS
+            .iter()
+            .position(|&v| v == cur)
+            .map_or(0, |i| (i + 1) % COUNT_IN_OPTIONS.len());
+        let next = COUNT_IN_OPTIONS[idx];
+        runtime.profile.count_in_bars = next;
+        runtime.persist_profile()?;
+        Ok(next)
+    }
+
+    pub fn cycle_metronome_routing(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+    ) -> Result<String, String> {
+        let idx = METRONOME_ROUTINGS
+            .iter()
+            .position(|&r| r == runtime.profile.metronome_routing)
+            .map_or(0, |i| (i + 1) % METRONOME_ROUTINGS.len());
+        let next = METRONOME_ROUTINGS[idx].to_owned();
+        runtime.profile.metronome_routing = next.clone();
+        runtime.persist_profile()?;
+        Ok(next)
+    }
+
+    pub fn set_theme_preference(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        theme: ThemeId,
+    ) -> Result<(), String> {
+        runtime.profile.theme = theme;
+        self.workbench.set_theme(theme);
+        runtime.persist_profile()
+    }
+
+    pub fn set_default_clip_fades(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        enabled: bool,
+    ) -> Result<(), String> {
+        runtime.profile.default_clip_fades = enabled;
+        if self.studio.is_open() {
+            let fades = if enabled {
+                EdgeFades {
+                    length_us: (runtime.profile.default_fade_ms * 1_000.0).round() as u32,
+                    mode: EdgeFadeMode::OnDemand,
+                }
+            } else {
+                EdgeFades {
+                    length_us: 0,
+                    mode: EdgeFadeMode::OnDemand,
+                }
+            };
+            let applied = self.studio.commit(CoreCommand::SetEdgeFades(fades));
+            self.record_applied_message(applied.message);
+        }
+        runtime.persist_profile()
+    }
+
+    // -------------------------------------------------------------------------
+    // A12: Keymap / Shortcut Rebind & Reset
+    // -------------------------------------------------------------------------
+
+    pub fn rebind_shortcut_from_key(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        action_id: &str,
+        key: UiKey,
+        mods: Modifiers,
+    ) -> Result<String, String> {
+        let mac = cfg!(target_os = "macos");
+        let action_key = action_key_from_v2_key(key)
+            .ok_or_else(|| "unsupported key for shortcut binding".to_owned())?;
+        let primary = if mac { mods.meta } else { mods.ctrl };
+        let chord = ActionChord::exact(action_key, primary, mods.shift, mods.alt);
+        let id = ActionId::owned(action_id);
+        runtime
+            .registry
+            .set_user_triggers(&id, vec![ActionTrigger::Key(chord)])
+            .map_err(|e| {
+                let msg = e.to_string();
+                self.record_error(msg.clone());
+                msg
+            })?;
+        if let Some(path) = runtime.shortcuts_path.as_deref() {
+            runtime
+                .registry
+                .save_shortcuts(path)
+                .map_err(|e| e.to_string())?;
+        }
+        let label = chord.label(mac);
+        self.record_notice(format!("Shortcut '{action_id}' updated to {label}"));
+        Ok(label)
+    }
+
+    pub fn reset_shortcut_binding(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        action_id: &str,
+    ) -> Result<(), String> {
+        let id = ActionId::owned(action_id);
+        runtime
+            .registry
+            .try_reset_user_triggers(&id)
+            .map_err(|e| {
+                let msg = e.to_string();
+                self.record_error(msg.clone());
+                msg
+            })?;
+        if let Some(path) = runtime.shortcuts_path.as_deref() {
+            runtime
+                .registry
+                .save_shortcuts(path)
+                .map_err(|e| e.to_string())?;
+        }
+        self.record_notice(format!("Reset shortcut '{action_id}' to default"));
+        Ok(())
+    }
+
+    pub fn reset_all_shortcut_bindings(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+    ) -> Result<(), String> {
+        runtime.registry.reset_all_user_triggers();
+        if let Some(path) = runtime.shortcuts_path.as_deref() {
+            runtime
+                .registry
+                .save_shortcuts(path)
+                .map_err(|e| e.to_string())?;
+        }
+        self.record_notice("Reset all shortcuts to defaults");
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // A13: CLAP Scan, Quarantine Management, Crash Banner & Worker Reload
+    // -------------------------------------------------------------------------
+
+    pub fn scan_clap_plugins(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+    ) -> Result<ScanReport, String> {
+        let mut config = ScannerConfig::default()
+            .with_custom_paths(runtime.profile.clap_search_paths.clone())
+            .with_include_default_paths(runtime.profile.include_default_clap_paths);
+        if let Some(path) = runtime.scan_cache_path.as_deref() {
+            config = config.with_cache_path(path);
+        }
+        let probe = OutOfProcessWorkerProbe::new(config.probe_timeout);
+        self.scan_clap_plugins_with_probe(runtime, config, probe)
+    }
+
+    pub fn scan_clap_plugins_with_probe<P: PluginProbeBackend>(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        config: ScannerConfig,
+        probe: P,
+    ) -> Result<ScanReport, String> {
+        let mut scanner = match PluginScanner::with_probe(config, probe) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                runtime.last_scan_error = Some(msg.clone());
+                self.record_error(format!("CLAP scan init failed: {msg}"));
+                return Err(msg);
+            }
+        };
+        if runtime.scan_cache_path.is_none() && !runtime.scan_cache.is_empty() {
+            *scanner.cache_mut() = runtime.scan_cache.clone();
+        }
+        match scanner.scan() {
+            Ok(report) => {
+                runtime.scan_cache = scanner.cache().clone();
+                if let Some(path) = runtime.scan_cache_path.as_deref() {
+                    let _ = runtime.scan_cache.save_atomic(path);
+                }
+                runtime.last_scan_error = None;
+                runtime.last_scan_report = Some(report.clone());
+                self.record_notice(format!(
+                    "CLAP scan complete: {} verified, {} quarantined",
+                    report.verified.len(),
+                    report.quarantined.len()
+                ));
+                Ok(report)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                runtime.last_scan_error = Some(msg.clone());
+                self.record_error(format!("CLAP scan failed: {msg}"));
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn add_clap_search_path(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        if !path.as_os_str().is_empty() && !runtime.profile.clap_search_paths.contains(&path) {
+            runtime.profile.clap_search_paths.push(path);
+            runtime.persist_profile()?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_clap_search_path(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        index: usize,
+    ) -> Result<(), String> {
+        if index < runtime.profile.clap_search_paths.len() {
+            runtime.profile.clap_search_paths.remove(index);
+            runtime.persist_profile()?;
+        }
+        Ok(())
+    }
+
+    pub fn unquarantine_clap_plugin(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        plugin_path: &Path,
+    ) -> Result<bool, String> {
+        let removed = runtime.scan_cache.unquarantine(plugin_path);
+        if removed {
+            if let Some(cache_path) = runtime.scan_cache_path.as_deref() {
+                runtime
+                    .scan_cache
+                    .save_atomic(cache_path)
+                    .map_err(|e| e.to_string())?;
+            }
+            self.record_notice(format!(
+                "Removed {} from CLAP quarantine",
+                plugin_path.display()
+            ));
+        }
+        Ok(removed)
+    }
+
+    pub fn insert_clap_plugin_slot(
+        &mut self,
+        runtime: &mut V2SettingsRuntime,
+        slot_id: u64,
+        track_id: TrackId,
+        descriptor: PluginDescriptor,
+        device_id: Option<u64>,
+    ) -> Result<WorkerFence, String> {
+        let plugin_name = descriptor.name.clone();
+        let stable_id = descriptor.stable_id.clone();
+        let fence = self
+            .studio
+            .insert_external_plugin(slot_id, track_id, descriptor)
+            .map_err(|e| {
+                let msg = e.to_string();
+                self.record_error(format!("Failed to load CLAP plugin '{plugin_name}': {msg}"));
+                msg
+            })?;
+        runtime.hosted_slots.insert(
+            slot_id,
+            HostedClapSlotMeta {
+                slot_id,
+                device_id,
+                track_id,
+                plugin_name: plugin_name.clone(),
+                stable_id,
+            },
+        );
+        self.record_notice(format!(
+            "Loaded CLAP plugin '{plugin_name}' (worker gen {})",
+            fence.worker_generation.0
+        ));
+        Ok(fence)
+    }
+
+    pub fn poll_hosted_clap_slots(&self, runtime: &V2SettingsRuntime) -> Vec<HostedClapSlotReport> {
+        runtime
+            .hosted_slots
+            .values()
+            .filter_map(|meta| {
+                let monitor = self.studio.external_plugin_monitor(meta.slot_id)?;
+                Some(HostedClapSlotReport {
+                    slot_id: meta.slot_id,
+                    device_id: meta.device_id,
+                    track_id: meta.track_id,
+                    plugin_name: meta.plugin_name.clone(),
+                    stable_id: meta.stable_id.clone(),
+                    status: monitor.status(),
+                    generation: monitor.generation().0,
+                    auto_bypassed: monitor.is_auto_bypassed(),
+                    fault_count: monitor.fault_count(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn reload_clap_plugin_worker(
+        &mut self,
+        runtime: &V2SettingsRuntime,
+        slot_id: u64,
+    ) -> Result<WorkerFence, String> {
+        self.finish_active_gesture();
+        let name = runtime
+            .hosted_slots
+            .get(&slot_id)
+            .map_or("CLAP plugin", |m| m.plugin_name.as_str())
+            .to_owned();
+        match self.studio.recover_external_plugin(slot_id) {
+            Ok((fence, _outcomes)) => {
+                self.record_notice(format!(
+                    "Reloaded '{name}' worker (generation {})",
+                    fence.worker_generation.0
+                ));
+                Ok(fence)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_error(format!("Failed to reload '{name}': {msg}"));
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn bypass_clap_plugin_slot(
+        &mut self,
+        runtime: &V2SettingsRuntime,
+        slot_id: u64,
+    ) -> bool {
+        self.finish_active_gesture();
+        let Some(meta) = runtime.hosted_slots.get(&slot_id) else {
+            return false;
+        };
+        if let Some(did) = meta.device_id {
+            if self.studio.project().device(DeviceId(did)).is_some() {
+                let applied = self.studio.commit(CoreCommand::SetDeviceEnabled {
+                    id: DeviceId(did),
+                    enabled: false,
+                });
+                self.record_applied_message(applied.message);
+                if applied.changed {
+                    self.record_notice(format!("Bypassed '{}'", meta.plugin_name));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use purloom_core::{Command as CoreCommand, Project};
+    use purloom_engine::{PluginDescriptor, PluginFormat, PluginId, WorkerPluginSpec};
+    use purloom_plugin_host::{PluginProbeBackend, ProbeOutcome, ScanError};
+    use purloom_ui_core::{AmbientMode, Key as UiKey, Modifiers, ThemeId};
+
+    use super::*;
+    use crate::studio::{RecoveryProbe, Services, Studio};
+    use crate::v2_app::{V2Controller, V2HeadlessApp};
+
+    struct TempSettingsDir(PathBuf);
+
+    impl TempSettingsDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "purloom-settings-test-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempSettingsDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StubProbe {
+        fail_match: String,
+    }
+
+    impl PluginProbeBackend for StubProbe {
+        fn probe_clap(&mut self, path: &Path) -> Result<ProbeOutcome, ScanError> {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if fname.contains(&self.fail_match) {
+                return Ok(ProbeOutcome::Failed(QuarantineReason::ProbeTimedOut {
+                    timeout_ms: 3000,
+                }));
+            }
+            Ok(ProbeOutcome::Verified(vec![PluginDescriptor {
+                id: PluginId(1),
+                stable_id: format!("test.{fname}"),
+                name: fname,
+                vendor: "TestVendor".to_owned(),
+                version: "1.0.0".to_owned(),
+                format: PluginFormat::Clap,
+                path: path.to_path_buf(),
+                audio_inputs: 2,
+                audio_outputs: 2,
+                supports_note_input: true,
+                supports_param_mod: true,
+                has_gui: false,
+                default_latency_frames: 0,
+            }]))
+        }
+    }
+
+    #[test]
+    fn crash_recovery_journal_autosave_restore_and_discard_round_trip() {
+        let dir = TempSettingsDir::new("recovery");
+        let studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            dir.0.clone(),
+            Services::headless(),
+        );
+        let mut ctrl = V2Controller::new(
+            studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
+        runtime.profile.autosave_interval_secs = 15;
+
+        assert!(ctrl
+            .studio_mut()
+            .commit(CoreCommand::AddTrack {
+                name: "Recovered Pad".to_owned(),
+            })
+            .changed);
+        assert!(ctrl.autosave_recovery_checkpoint_tick(20.0, &mut runtime));
+        assert!(matches!(
+            ctrl.probe_crash_recovery(&dir.0),
+            RecoveryProbe::Available(_)
+        ));
+
+        // Simulate restart into a fresh controller and recover unsaved session
+        let fresh_studio = Studio::create_starter(dir.0.join("fresh"), Services::headless()).unwrap();
+        let mut fresh_ctrl = V2Controller::new(
+            fresh_studio,
+            None,
+            true,
+            Box::new(crate::lifecycle::QueuedV2Dialogs::default()),
+        );
+        let info = fresh_ctrl.recover_session_from_journal(&dir.0).unwrap();
+        assert_eq!(info.revision, 1);
+        assert!(fresh_ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .any(|t| t.name == "Recovered Pad"));
+
+        fresh_ctrl.discard_crash_recovery(&dir.0).unwrap();
+        assert_eq!(fresh_ctrl.probe_crash_recovery(&dir.0), RecoveryProbe::None);
+    }
+
+    #[test]
+    fn preferences_audio_theme_and_shortcut_rebind_persist() {
+        let dir = TempSettingsDir::new("prefs");
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
+
+        app.controller_mut()
+            .set_audio_preferences(
+                &mut runtime,
+                Some("ASIO".to_owned()),
+                Some("Studio DAC".to_owned()),
+                Some(96_000),
+                Some(128),
+            )
+            .unwrap();
+        assert_eq!(app.vm().audio_summary.sample_rate, 96_000);
+        assert_eq!(app.vm().audio_summary.buffer_size, 128);
+        assert_eq!(app.vm().audio_summary.driver, "ASIO");
+
+        app.controller_mut()
+            .set_theme_preference(&mut runtime, ThemeId::Aluminum)
+            .unwrap();
+        assert_eq!(app.workbench().workspace.theme, ThemeId::Aluminum);
+
+        let bound = app
+            .controller_mut()
+            .rebind_shortcut_from_key(
+                &mut runtime,
+                "play_stop",
+                UiKey::Char('k'),
+                Modifiers {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                    meta: false,
+                },
+            )
+            .unwrap();
+        assert!(!bound.is_empty());
+
+        // Verify persisted files reload cleanly
+        let reloaded = V2SettingsRuntime::in_directory(&dir.0);
+        assert_eq!(reloaded.profile.sample_rate, 96_000);
+        assert_eq!(reloaded.profile.buffer_size, 128);
+        assert_eq!(reloaded.profile.theme, ThemeId::Aluminum);
+        assert_eq!(reloaded.profile.ambient_mode, AmbientMode::Calm);
+        assert!(reloaded
+            .registry
+            .has_explicit_override(&ActionId::builtin("play_stop")));
+
+        app.controller_mut()
+            .reset_all_shortcut_bindings(&mut runtime)
+            .unwrap();
+        assert!(!runtime
+            .registry
+            .has_explicit_override(&ActionId::builtin("play_stop")));
+    }
+
+    #[test]
+    fn clap_scan_quarantine_and_worker_reload_work_end_to_end() {
+        let dir = TempSettingsDir::new("clap");
+        let clap_dir = dir.0.join("clap");
+        fs::create_dir_all(&clap_dir).unwrap();
+        let good_clap = clap_dir.join("GoodSynth.clap");
+        let bad_clap = clap_dir.join("BrokenVerb.clap");
+        fs::write(&good_clap, b"mock-clap-good").unwrap();
+        fs::write(&bad_clap, b"mock-clap-bad").unwrap();
+
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).unwrap();
+        let mut runtime = V2SettingsRuntime::in_directory(&dir.0);
+        runtime.profile.clap_search_paths = vec![clap_dir.clone()];
+        runtime.profile.include_default_clap_paths = false;
+
+        let config = ScannerConfig::only_paths(vec![clap_dir]).with_cache_path(
+            runtime.scan_cache_path.as_ref().unwrap(),
+        );
+        let report = app
+            .controller_mut()
+            .scan_clap_plugins_with_probe(
+                &mut runtime,
+                config,
+                StubProbe {
+                    fail_match: "BrokenVerb".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_eq!(report.verified.len(), 1);
+        assert_eq!(report.quarantined.len(), 1);
+
+        let removed = app
+            .controller_mut()
+            .unquarantine_clap_plugin(&mut runtime, &bad_clap)
+            .unwrap();
+        assert!(removed);
+        assert!(runtime.scan_cache.quarantined_plugins().is_empty());
+
+        // Hosted CLAP worker insertion and generation-fenced reload
+        let desc = report.verified[0].clone();
+        app.controller_mut()
+            .studio_mut()
+            .set_plugin_worker_spec(desc.stable_id.clone(), WorkerPluginSpec::Gain(1.0));
+        let track_id = TrackId(app.vm().selected_track_id);
+        let fence1 = app
+            .controller_mut()
+            .insert_clap_plugin_slot(&mut runtime, 101, track_id, desc, None)
+            .unwrap();
+        assert_eq!(fence1.worker_generation.0, 1);
+
+        let slots = app.controller().poll_hosted_clap_slots(&runtime);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].status, PluginStatus::Ready);
+
+        let fence2 = app
+            .controller_mut()
+            .reload_clap_plugin_worker(&runtime, 101)
+            .unwrap();
+        assert_eq!(fence2.worker_generation.0, 2);
     }
 }

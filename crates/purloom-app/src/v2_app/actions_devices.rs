@@ -1,9 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use purloom_core::{
-    Addr, ClipId, Command as CoreCommand, DeviceId, End, ParamKey, Target, Tick, TrackId,
-    TrackInputSource, TrackKind, TrackOutputDest, MAX_TIME,
+    Addr, AssetId, Binding, ClipId, Command as CoreCommand, Device, DeviceId, End, Exposed,
+    ModuleKind, Panel, PanelId, ParamKey, PortDir, PortDomain, Project, Suite, SuiteInit,
+    SuitePort, SuiteRef, Target, Tick, TrackId, TrackInputSource, TrackKind, TrackOutputDest,
+    Wire, WireId, MAX_TIME, SUITE_KIND,
 };
+use purloom_devices::{SAMPLER_KIND, SAMPLE_SLOT};
+use purloom_engine::PluginDescriptor;
 use purloom_features::{ControlPhase, TrackKindVm, V2Action};
 use purloom_ui::views::ArrangementAction;
 use purloom_ui_core::{PeekState, PeekTarget, WorkspaceMsg};
@@ -23,7 +28,9 @@ impl V2Controller {
                     return;
                 }
                 let core_kind = match kind {
-                    TrackKindVm::Audio | TrackKindVm::Midi => TrackKind::AudioOrInstrument,
+                    TrackKindVm::Audio | TrackKindVm::Midi | TrackKindVm::AudioOrInstrument => {
+                        TrackKind::AudioOrInstrument
+                    }
                     TrackKindVm::Group => TrackKind::Group,
                     TrackKindVm::Return => TrackKind::Return,
                     TrackKindVm::Master => {
@@ -318,18 +325,8 @@ impl V2Controller {
             // G. Devices, Presets & Parameters (7 variants)
             V2Action::AddDevice { track_id, kind } => {
                 self.finish_active_gesture();
-                let target = if self.studio.project().track(TrackId(*track_id)).is_some() {
-                    TrackId(*track_id)
-                } else {
-                    TrackId(self.workbench.vm.selected_track_id)
-                };
-                let applied = self.studio.insert_factory_device(kind, target, None);
-                if applied.changed {
-                    if let Some(&new_id) = applied.changes.created.first() {
-                        self.workbench.vm.selected_device_id = new_id;
-                    }
-                }
-                self.record_applied_message(applied.message);
+                let target_hint = (*track_id != 0).then_some(*track_id);
+                let _ = self.insert_device(kind, target_hint, None);
             }
             V2Action::SelectDevice(id) => {
                 if self.studio.project().device(DeviceId(*id)).is_some() {
@@ -499,6 +496,69 @@ impl V2Controller {
                     .then(|| Tick((tick.round() as i64).clamp(0, MAX_TIME - 1)));
                 self.insert_browser_item(*item_id, target_track, target_tick, false);
             }
+            V2Action::AssignModulator {
+                device_id,
+                mod_kind,
+                param_key,
+                depth,
+            } => {
+                let target_key = (!param_key.is_empty()).then_some(param_key.as_str());
+                let _ = self.assign_modulator(DeviceId(*device_id), mod_kind, target_key, *depth);
+            }
+            V2Action::RemoveModulatorSlot {
+                device_id,
+                mod_node_id,
+            } => {
+                let _ = self.remove_modulator_slot(DeviceId(*device_id), DeviceId(*mod_node_id));
+            }
+            V2Action::ClearModulatorRoute {
+                device_id,
+                wire_id,
+                param_key,
+            } => {
+                let target_key = (!param_key.is_empty()).then_some(param_key.as_str());
+                let _ = self.clear_modulator_route(
+                    DeviceId(*device_id),
+                    *wire_id,
+                    target_key,
+                );
+            }
+            V2Action::SetModulatorDepth {
+                device_id,
+                wire_id,
+                param_key,
+                depth,
+                phase,
+            } => {
+                let _ = self.set_modulator_depth(
+                    DeviceId(*device_id),
+                    *wire_id,
+                    param_key,
+                    *depth,
+                    *phase,
+                );
+            }
+            V2Action::SetSidechainSource {
+                track_id,
+                source_label,
+            } => {
+                let _ = self.set_sidechain_source_by_label(*track_id, source_label);
+            }
+            V2Action::InsertClapPlugin {
+                track_id,
+                uid_or_path,
+            } => {
+                let _ = self.insert_clap_plugin_by_id(
+                    uid_or_path,
+                    (*track_id != 0).then_some(*track_id),
+                );
+            }
+            V2Action::StartBrowserAudition(item_id) => {
+                let _ = self.audition_start(*item_id);
+            }
+            V2Action::StopBrowserAudition => {
+                self.audition_stop();
+            }
 
             _ => {}
         }
@@ -618,12 +678,777 @@ impl V2Controller {
                             self.param_mod_overrides.remove(&(device_id.0, key_str));
                             return;
                         }
+                    } else if self
+                        .studio
+                        .project()
+                        .device(device_id)
+                        .is_some_and(|d| d.inner.is_some())
+                    {
+                        if let (Ok(mod_kind), Ok(out_port)) =
+                            (ModuleKind::new("purloom.lfo"), ParamKey::new("out"))
+                        {
+                            let new_mod_id = DeviceId(self.studio.project().next_id());
+                            let cmd = CoreCommand::Batch(vec![
+                                CoreCommand::AddNode {
+                                    owner: device_id,
+                                    kind: mod_kind,
+                                    module_version: 1,
+                                    params: default_modulator_params("purloom.lfo"),
+                                    inner: None,
+                                },
+                                CoreCommand::Connect {
+                                    owner: device_id,
+                                    from: End {
+                                        node: Some(new_mod_id),
+                                        key: out_port,
+                                    },
+                                    to: End {
+                                        node: Some(leaf.device),
+                                        key: leaf.key,
+                                    },
+                                    amount: f64::from(amount),
+                                },
+                            ]);
+                            let before_rev = self.studio.revision();
+                            self.commit_grouped_gesture(tag, phase, cmd);
+                            if self.studio.revision() != before_rev {
+                                self.param_mod_overrides.remove(&(device_id.0, key_str));
+                                return;
+                            }
+                        }
                     }
                 }
                 self.param_mod_overrides
                     .insert((device_id.0, key_str), amount);
             }
         }
+    }
+
+    /// Inserts a built-in factory device, leaf module, or container suite (`FX Layer`,
+    /// `Instrument Layer`, `FX Selector`) onto `track_id` (or the selected/first non-Master track).
+    pub(crate) fn insert_device(
+        &mut self,
+        kind: &str,
+        track_id: Option<u64>,
+        position: Option<usize>,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return false;
+        }
+        let Some(target) = self.resolve_target_track(track_id.map(TrackId), true) else {
+            self.record_error("no target track available for device");
+            return false;
+        };
+
+        if let Some(canonical_container) = normalize_container_kind(kind) {
+            let Some(inner) = build_container_suite_init(canonical_container) else {
+                self.record_error(format!("failed to build container template: {kind}"));
+                return false;
+            };
+            let Ok(suite_kind) = ModuleKind::new(SUITE_KIND) else {
+                return false;
+            };
+            let track_len = self
+                .studio
+                .project()
+                .track(target)
+                .map_or(0, |t| t.devices.len());
+            let insert_pos = position.unwrap_or(track_len).min(track_len);
+            let applied = self.studio.commit(CoreCommand::AddSuiteDevice {
+                track: target,
+                position: insert_pos,
+                kind: suite_kind,
+                module_version: 1,
+                params: BTreeMap::new(),
+                inner,
+            });
+            if applied.changed {
+                self.workbench.vm.selected_track_id = target.0;
+                if let Some(&new_id) = applied.changes.created.first() {
+                    self.workbench.vm.selected_device_id = new_id;
+                }
+            }
+            self.record_applied_message(applied.message);
+            return applied.changed;
+        }
+
+        let applied = self.studio.insert_factory_device(kind, target, position);
+        if applied.changed {
+            self.workbench.vm.selected_track_id = target.0;
+            if let Some(&new_id) = applied.changes.created.first() {
+                self.workbench.vm.selected_device_id = new_id;
+            }
+        }
+        self.record_applied_message(applied.message);
+        applied.changed
+    }
+
+    /// Hosts an external CLAP plugin descriptor on `track_id` (or the active track) via `Studio`.
+    pub(crate) fn insert_clap_plugin(
+        &mut self,
+        descriptor: PluginDescriptor,
+        track_id: Option<u64>,
+    ) -> Option<u64> {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return None;
+        }
+        let Some(target) = self.resolve_target_track(track_id.map(TrackId), true) else {
+            self.record_error("no target track available for external CLAP plugin");
+            return None;
+        };
+        let mut slot_id = self.studio.project().next_id().max(1);
+        while self.studio.external_plugin_monitor(slot_id).is_some() {
+            slot_id = slot_id.saturating_add(1);
+        }
+        let name = descriptor.name.clone();
+        match self
+            .studio
+            .insert_external_plugin(slot_id, target, descriptor)
+        {
+            Ok(_fence) => {
+                self.workbench.vm.selected_track_id = target.0;
+                self.record_notice(format!("Loaded CLAP plugin: {name}"));
+                Some(slot_id)
+            }
+            Err(err) => {
+                self.record_error(format!("CLAP plugin load failed ({name}): {err}"));
+                None
+            }
+        }
+    }
+
+    /// Scans a `.clap` path (or default CLAP search paths) for `uid_or_path` and loads it onto
+    /// `track_id` when found.
+    pub(crate) fn insert_clap_plugin_by_id(
+        &mut self,
+        uid_or_path: &str,
+        track_id: Option<u64>,
+    ) -> Option<u64> {
+        let trimmed = uid_or_path.trim();
+        if trimmed.is_empty() {
+            self.record_error("empty CLAP plugin identifier");
+            return None;
+        }
+        let mut search_paths: Vec<PathBuf> = Vec::new();
+        let candidate = Path::new(trimmed);
+        if candidate.exists() {
+            search_paths.push(candidate.to_path_buf());
+        } else {
+            search_paths.extend(purloom_plugin_host::default_clap_search_paths());
+        }
+        let found = self.studio.scan_external_plugins(&search_paths);
+        let descriptor = found
+            .into_iter()
+            .find(|desc| {
+                desc.stable_id == trimmed
+                    || desc.path.to_string_lossy() == trimmed
+                    || desc.name.eq_ignore_ascii_case(trimmed)
+            })
+            .or_else(|| {
+                if candidate.exists() {
+                    self.studio
+                        .scan_external_plugins(&[candidate.to_path_buf()])
+                        .into_iter()
+                        .next()
+                } else {
+                    None
+                }
+            });
+        let Some(desc) = descriptor else {
+            self.record_error(format!("CLAP plugin not found: {trimmed}"));
+            return None;
+        };
+        self.insert_clap_plugin(desc, track_id)
+    }
+
+    /// Inserts a browser sample/asset/MIDI clip onto a track (optionally creating a track) or
+    /// binds a dropped sample directly into a `purloom.sampler` slot on the device dock.
+    pub(crate) fn insert_sample_as_track_or_clip(
+        &mut self,
+        item_id: u64,
+        track_override: Option<TrackId>,
+        tick_override: Option<Tick>,
+        on_device_dock: bool,
+        create_track_if_missing: bool,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return false;
+        }
+        let catalog_target = self.sync.browser_catalog_target(item_id).cloned();
+        let browser_target = self.sync.browser_target(item_id).cloned();
+        let item_name = self
+            .workbench
+            .vm
+            .browser_items
+            .iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+
+        if on_device_dock {
+            let resolved_asset = match (&catalog_target, &browser_target) {
+                (Some(CatalogEntryId::ProjectAsset(aid)), _) | (_, Some(BrowserId::Asset(aid))) => {
+                    Some(*aid)
+                }
+                (Some(CatalogEntryId::SampleFile(path)), _) => {
+                    asset_id_for_sample_path(self.studio.project(), self.studio.folder(), path)
+                }
+                _ => None,
+            };
+            if let Some(aid) = resolved_asset {
+                let Some(track) = self.resolve_target_track(track_override, false) else {
+                    self.record_error("no track available for Sampler device");
+                    return false;
+                };
+                let Some(sampler_id) = self.ensure_sampler_on_track(track) else {
+                    return false;
+                };
+                let Ok(slot) = ParamKey::new(SAMPLE_SLOT) else {
+                    return false;
+                };
+                let applied = self.studio.commit(CoreCommand::SetDeviceAsset {
+                    id: sampler_id,
+                    slot,
+                    asset: Some(aid),
+                });
+                if applied.changed {
+                    self.workbench.vm.selected_track_id = track.0;
+                    self.workbench.vm.selected_device_id = sampler_id.0;
+                }
+                self.record_applied_message(applied.message);
+                return applied.changed;
+            }
+            if let Some(CatalogEntryId::SampleFile(path)) = catalog_target {
+                let Some(track) = self.resolve_target_track(track_override, false) else {
+                    self.record_error("no track available for Sampler device");
+                    return false;
+                };
+                let Some(sampler_id) = self.ensure_sampler_on_track(track) else {
+                    return false;
+                };
+                let Ok(slot) = ParamKey::new(SAMPLE_SLOT) else {
+                    return false;
+                };
+                let gen = self.studio.generation();
+                match self.studio.begin_device_asset_import(gen, sampler_id, slot) {
+                    Ok(selection) => {
+                        let applied = self.studio.import_device_asset(selection, path);
+                        self.workbench.vm.selected_track_id = track.0;
+                        self.workbench.vm.selected_device_id = sampler_id.0;
+                        self.record_applied_message(applied.message);
+                        return true;
+                    }
+                    Err(err) => {
+                        self.record_error(err);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let explicit_track = track_override
+            .and_then(|tid| self.studio.project().track(tid))
+            .filter(|t| t.kind != TrackKind::Master)
+            .map(|t| t.id);
+        let track = if let Some(tid) = explicit_track {
+            tid
+        } else if create_track_if_missing {
+            let vm_kind = match &catalog_target {
+                Some(CatalogEntryId::MidiFile(_)) => TrackKindVm::Midi,
+                _ => TrackKindVm::Audio,
+            };
+            let track_name =
+                unique_named_track(self.studio.project().tracks(), &item_name, vm_kind);
+            let created =
+                self.studio
+                    .add_track_with_kind(track_name, TrackKind::AudioOrInstrument, None);
+            if !created.changed {
+                self.record_applied_message(created.message);
+                return false;
+            }
+            let Some(&new_tid) = created.changes.created.first() else {
+                return false;
+            };
+            let tid = TrackId(new_tid);
+            self.workbench.vm.selected_track_id = tid.0;
+            self.studio.select_v2_track(tid);
+            tid
+        } else if let Some(tid) = self.resolve_target_track(None, false) {
+            tid
+        } else {
+            let track_name = unique_track_name(self.studio.project().tracks(), TrackKindVm::Audio);
+            let created =
+                self.studio
+                    .add_track_with_kind(track_name, TrackKind::AudioOrInstrument, None);
+            let Some(&new_tid) = created.changes.created.first() else {
+                self.record_applied_message(created.message);
+                return false;
+            };
+            TrackId(new_tid)
+        };
+
+        let at = tick_override.unwrap_or_else(|| self.studio.playhead_tick());
+        let applied = match catalog_target {
+            Some(CatalogEntryId::ProjectAsset(aid)) => self
+                .studio
+                .insert_catalog_entry(&CatalogEntryId::ProjectAsset(aid), track, at),
+            Some(CatalogEntryId::SampleFile(path)) => {
+                if let Some(aid) =
+                    asset_id_for_sample_path(self.studio.project(), self.studio.folder(), &path)
+                {
+                    self.studio
+                        .insert_catalog_entry(&CatalogEntryId::ProjectAsset(aid), track, at)
+                } else {
+                    self.studio
+                        .insert_catalog_entry(&CatalogEntryId::SampleFile(path), track, at)
+                }
+            }
+            Some(CatalogEntryId::MidiFile(path)) => self
+                .studio
+                .insert_catalog_entry(&CatalogEntryId::MidiFile(path), track, at),
+            Some(other) => self.studio.insert_catalog_entry(&other, track, at),
+            None => match browser_target {
+                Some(bid) => self.studio.insert_browser_entry(&bid, track, at),
+                None => return false,
+            },
+        };
+
+        if applied.changed {
+            self.workbench.vm.selected_track_id = track.0;
+            if let Some(&new_id) = applied.changes.created.first() {
+                if self.studio.project().device(DeviceId(new_id)).is_some() {
+                    self.workbench.vm.selected_device_id = new_id;
+                } else if self.studio.project().clips().contains_key(&ClipId(new_id))
+                    || self.studio.project().note_clip(ClipId(new_id)).is_some()
+                {
+                    self.workbench.vm.selected_clip_id = new_id;
+                }
+            }
+        }
+        let ok = applied.message.is_none();
+        self.record_applied_message(applied.message);
+        ok
+    }
+
+    /// Starts isolated Cue Bus audition for a browser clip, project asset, WAV file, or preset.
+    pub(crate) fn audition_start(&mut self, item_id: u64) -> bool {
+        if !self.studio.is_open() {
+            return false;
+        }
+        self.studio.stop_all_cue_audition();
+
+        if let Some(&cid) = self.sync.browser_clip_targets.get(&item_id) {
+            if let Some(clip) = self.studio.project().clips().get(&ClipId(cid)) {
+                let asset = clip.asset;
+                let applied = self.studio.preview_asset(asset);
+                if let Some(msg) = applied.message {
+                    self.record_error(msg);
+                    return false;
+                }
+                self.record_notice(format!("Cue audition clip #{cid}"));
+                return true;
+            }
+            return false;
+        }
+
+        if let Some(cat_id) = self.sync.browser_catalog_target(item_id).cloned() {
+            match cat_id {
+                CatalogEntryId::ProjectAsset(aid) => {
+                    let applied = self.studio.preview_asset(aid);
+                    if let Some(msg) = applied.message {
+                        self.record_error(msg);
+                        return false;
+                    }
+                    self.record_notice(format!("Cue audition asset #{}", aid.0));
+                    return true;
+                }
+                CatalogEntryId::SampleFile(path) => {
+                    let applied = self.studio.preview_file(&path);
+                    if let Some(msg) = applied.message {
+                        self.record_error(msg);
+                        return false;
+                    }
+                    self.record_notice(format!("Cue audition sample: {}", path.display()));
+                    return true;
+                }
+                CatalogEntryId::FactoryPreset {
+                    device_kind,
+                    preset_name,
+                } => {
+                    self.record_notice(format!(
+                        "Cue preset audition: {device_kind} / {preset_name}"
+                    ));
+                    return true;
+                }
+                CatalogEntryId::UserPreset { path, device_kind } => {
+                    self.record_notice(format!(
+                        "Cue user preset audition: {device_kind} ({})",
+                        path.display()
+                    ));
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if let Some(BrowserId::Asset(aid)) = self.sync.browser_target(item_id).cloned() {
+            let applied = self.studio.preview_asset(aid);
+            if let Some(msg) = applied.message {
+                self.record_error(msg);
+                return false;
+            }
+            self.record_notice(format!("Cue audition asset #{}", aid.0));
+            return true;
+        }
+        false
+    }
+
+    /// Stops any active Cue Bus sample or suggestion audition without touching main transport.
+    pub(crate) fn audition_stop(&mut self) {
+        self.studio.stop_all_cue_audition();
+        self.last_audition_hint = None;
+    }
+
+    /// Adds (if missing) a modulator node inside a suite device and wires it to `target_param_key`
+    /// with modulation depth `depth` in a single atomic undoable command.
+    pub(crate) fn assign_modulator(
+        &mut self,
+        device_id: DeviceId,
+        mod_kind: &str,
+        target_param_key: Option<&str>,
+        depth: f32,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() || !depth.is_finite() {
+            return false;
+        }
+        let Some(dev) = self.studio.project().device(device_id) else {
+            self.record_error(format!("device {} not found", device_id.0));
+            return false;
+        };
+        if dev.inner.is_none() {
+            self.record_error("modulator slots require a suite device");
+            return false;
+        }
+
+        let target_addr = target_param_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .and_then(|k| resolve_device_param_target(&self.studio, device_id, k))
+            .or_else(|| default_modulatable_target(&self.studio, device_id));
+        let Some(target) = target_addr else {
+            self.record_error("no modulatable parameter found on target device");
+            return false;
+        };
+
+        let clamped = depth.clamp(-1.0, 1.0);
+        let (canonical_mod, default_port) = normalize_modulator_kind(mod_kind);
+
+        if let Some((src_node, src_key)) =
+            find_suite_modulator_of_kind(self.studio.project(), device_id, target.device, canonical_mod)
+        {
+            if let Some(existing) = self
+                .studio
+                .device_mod_routes(device_id)
+                .into_iter()
+                .find(|r| {
+                    r.source_device == src_node
+                        && r.target_device == target.device
+                        && r.target_key == target.key.as_str()
+                })
+            {
+                let applied = self
+                    .studio
+                    .set_mod_route_amount(existing.wire_id, f64::from(clamped));
+                self.record_applied_message(applied.message);
+                return applied.changed || (existing.amount as f32 - clamped).abs() < 1e-4;
+            }
+            let applied = self.studio.add_mod_route(
+                device_id,
+                src_node,
+                src_key.as_str(),
+                target.device,
+                target.key.as_str(),
+                f64::from(clamped),
+            );
+            self.record_applied_message(applied.message);
+            return applied.changed;
+        }
+
+        let Ok(mod_module_kind) = ModuleKind::new(canonical_mod) else {
+            return false;
+        };
+        let Ok(out_port) = ParamKey::new(default_port) else {
+            return false;
+        };
+        let new_mod_id = DeviceId(self.studio.project().next_id());
+        let applied = self.studio.commit(CoreCommand::Batch(vec![
+            CoreCommand::AddNode {
+                owner: device_id,
+                kind: mod_module_kind,
+                module_version: 1,
+                params: default_modulator_params(canonical_mod),
+                inner: None,
+            },
+            CoreCommand::Connect {
+                owner: device_id,
+                from: End {
+                    node: Some(new_mod_id),
+                    key: out_port,
+                },
+                to: End {
+                    node: Some(target.device),
+                    key: target.key,
+                },
+                amount: f64::from(clamped),
+            },
+        ]));
+        self.record_applied_message(applied.message);
+        applied.changed
+    }
+
+    /// Removes modulation route(s) either by explicit `wire_id` or by target parameter key.
+    pub(crate) fn clear_modulator_route(
+        &mut self,
+        device_id: DeviceId,
+        wire_id: Option<u64>,
+        param_key: Option<&str>,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return false;
+        }
+        if let Some(wid) = wire_id {
+            let applied = self.studio.remove_mod_route(WireId(wid));
+            self.record_applied_message(applied.message);
+            return applied.changed;
+        }
+        let Some(key_raw) = param_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return false;
+        };
+        self.param_mod_overrides
+            .remove(&(device_id.0, key_raw.to_owned()));
+        let resolved = resolve_device_param_target(&self.studio, device_id, key_raw);
+        let wire_ids: Vec<WireId> = self
+            .studio
+            .device_mod_routes(device_id)
+            .into_iter()
+            .filter(|r| match &resolved {
+                Some(addr) => r.target_device == addr.device && r.target_key == addr.key.as_str(),
+                None => r.target_key == key_raw,
+            })
+            .map(|r| r.wire_id)
+            .collect();
+        if wire_ids.is_empty() {
+            return false;
+        }
+        let cmd = if wire_ids.len() == 1 {
+            CoreCommand::Disconnect { id: wire_ids[0] }
+        } else {
+            CoreCommand::Batch(
+                wire_ids
+                    .into_iter()
+                    .map(|id| CoreCommand::Disconnect { id })
+                    .collect(),
+            )
+        };
+        let applied = self.studio.commit(cmd);
+        self.record_applied_message(applied.message);
+        applied.changed
+    }
+
+    /// Removes an internal modulator node slot and any attached modulation wires from a suite device.
+    pub(crate) fn remove_modulator_slot(
+        &mut self,
+        device_id: DeviceId,
+        mod_node_id: DeviceId,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return false;
+        }
+        let belongs = self
+            .studio
+            .project()
+            .device(device_id)
+            .and_then(|d| d.inner.as_deref())
+            .is_some_and(|s| s.nodes.iter().any(|n| n.id == mod_node_id));
+        if !belongs {
+            return false;
+        }
+        let applied = self
+            .studio
+            .commit(CoreCommand::RemoveNode { id: mod_node_id });
+        self.record_applied_message(applied.message);
+        applied.changed
+    }
+
+    /// Updates modulation depth on an existing route (`wire_id`) or parameter (`param_key`).
+    pub(crate) fn set_modulator_depth(
+        &mut self,
+        device_id: DeviceId,
+        wire_id: Option<u64>,
+        param_key: &str,
+        depth: f32,
+        phase: ControlPhase,
+    ) -> bool {
+        if !self.studio.is_open() || !depth.is_finite() {
+            return false;
+        }
+        let clamped = depth.clamp(-1.0, 1.0);
+        if let Some(wid) = wire_id {
+            let tag = ActiveGesture::DeviceModRoute {
+                device: device_id,
+                key: param_key.to_owned(),
+            };
+            let cmd = if clamped.abs() <= 1e-4 {
+                CoreCommand::Disconnect { id: WireId(wid) }
+            } else {
+                CoreCommand::SetWireAmount {
+                    id: WireId(wid),
+                    amount: f64::from(clamped),
+                }
+            };
+            let before_rev = self.studio.revision();
+            self.commit_grouped_gesture(tag, phase, cmd);
+            return self.studio.revision() != before_rev || clamped.abs() > 1e-4;
+        }
+        let range = (clamped.abs() > 1e-4).then_some(clamped);
+        let before_rev = self.studio.revision();
+        self.apply_device_mod_range(device_id, 0, param_key, range, phase);
+        self.studio.revision() != before_rev
+            || self
+                .param_mod_overrides
+                .contains_key(&(device_id.0, param_key.to_owned()))
+    }
+
+    /// Configures a track's sidechain source (`None` clears sidechain; rejects self-sidechain).
+    pub(crate) fn set_sidechain_source(
+        &mut self,
+        track_id: u64,
+        source: Option<TrackId>,
+    ) -> bool {
+        self.finish_active_gesture();
+        if !self.studio.is_open() {
+            return false;
+        }
+        let tid = TrackId(track_id);
+        if self.studio.project().track(tid).is_none() {
+            self.record_error(format!("track {track_id} not found"));
+            return false;
+        }
+        if source == Some(tid) {
+            self.record_error("track cannot sidechain from itself");
+            return false;
+        }
+        let mut io = self.studio.track_io(tid);
+        if io.sidechain_source == source {
+            return true;
+        }
+        io.sidechain_source = source;
+        let applied = self.studio.set_track_io(tid, io);
+        let ok = applied.message.is_none();
+        self.record_applied_message(applied.message);
+        ok
+    }
+
+    /// Resolves a sidechain source track by display name (or `"None"` / `"无"`) and applies it.
+    pub(crate) fn set_sidechain_source_by_label(&mut self, track_id: u64, label: &str) -> bool {
+        let trimmed = label.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower == "none"
+            || lower == "no sidechain"
+            || trimmed == "无"
+            || trimmed == "无侧链"
+        {
+            return self.set_sidechain_source(track_id, None);
+        }
+        let tid = TrackId(track_id);
+        let found = self
+            .studio
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.kind != TrackKind::Master && t.name.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|id| self.studio.project().track(TrackId(id)))
+                    .filter(|t| t.kind != TrackKind::Master)
+            })
+            .map(|t| t.id);
+        match found {
+            Some(src) if src == tid => self.set_sidechain_source(track_id, Some(tid)),
+            Some(src) => self.set_sidechain_source(track_id, Some(src)),
+            None => {
+                self.record_error(format!("unknown sidechain source track: {trimmed}"));
+                false
+            }
+        }
+    }
+
+    fn resolve_target_track(
+        &self,
+        track_override: Option<TrackId>,
+        allow_master: bool,
+    ) -> Option<TrackId> {
+        let accepts = |t: &purloom_core::Track| allow_master || t.kind != TrackKind::Master;
+        track_override
+            .filter(|tid| tid.0 != 0)
+            .and_then(|tid| self.studio.project().track(tid))
+            .filter(|t| accepts(t))
+            .map(|t| t.id)
+            .or_else(|| {
+                self.studio
+                    .project()
+                    .track(TrackId(self.workbench.vm.selected_track_id))
+                    .filter(|t| t.kind != TrackKind::Master || allow_master)
+                    .map(|t| t.id)
+            })
+            .or_else(|| {
+                self.studio
+                    .project()
+                    .tracks()
+                    .iter()
+                    .find(|t| t.kind != TrackKind::Master)
+                    .map(|t| t.id)
+            })
+    }
+
+    fn ensure_sampler_on_track(&mut self, track: TrackId) -> Option<DeviceId> {
+        if let Some(sel) = self
+            .studio
+            .project()
+            .device(DeviceId(self.workbench.vm.selected_device_id))
+        {
+            if sel.inner.is_none()
+                && sel.kind.as_str() == SAMPLER_KIND
+                && self.studio.project().owner_track(sel.id) == Some(track)
+            {
+                return Some(sel.id);
+            }
+        }
+        if let Some(existing) = self.studio.project().track(track).and_then(|t| {
+            t.devices
+                .iter()
+                .find(|d| d.inner.is_none() && d.kind.as_str() == SAMPLER_KIND)
+        }) {
+            return Some(existing.id);
+        }
+        let applied = self.studio.insert_factory_device(SAMPLER_KIND, track, None);
+        if applied.changed {
+            if let Some(&new_id) = applied.changes.created.first() {
+                self.workbench.vm.selected_device_id = new_id;
+                return Some(DeviceId(new_id));
+            }
+        }
+        self.record_applied_message(applied.message);
+        None
     }
 
     fn insert_browser_item(
@@ -637,12 +1462,21 @@ impl V2Controller {
         if allow_clip_select {
             if let Some(&cid) = self.sync.browser_clip_targets.get(&item_id) {
                 self.select_clip_in_app(cid);
-                if self.studio.audio().is_some() {
-                    if let Some(clip) = self.studio.project().clips().get(&ClipId(cid)) {
-                        let asset = clip.asset;
-                        let _ = self.studio.preview_asset(asset);
-                    }
-                }
+                let _ = self.audition_start(item_id);
+                return;
+            }
+        }
+
+        if let Some(entry_key) = self
+            .workbench
+            .vm
+            .browser_items
+            .iter()
+            .find(|i| i.id == item_id)
+            .map(|i| i.entry_key.clone())
+        {
+            if let Some(plugin_id) = entry_key.strip_prefix("plugin:") {
+                let _ = self.insert_clap_plugin_by_id(plugin_id, track_override.map(|t| t.0));
                 return;
             }
         }
@@ -660,50 +1494,43 @@ impl V2Controller {
             return;
         }
 
-        let target_track = track_override
-            .and_then(|tid| self.studio.project().track(tid))
-            .filter(|t| t.kind != TrackKind::Master)
-            .map(|t| t.id)
-            .or_else(|| {
-                self.studio
-                    .project()
-                    .track(TrackId(self.workbench.vm.selected_track_id))
-                    .filter(|t| t.kind != TrackKind::Master)
-                    .map(|t| t.id)
-            })
-            .or_else(|| {
-                self.studio
-                    .project()
-                    .tracks()
-                    .iter()
-                    .find(|t| t.kind != TrackKind::Master)
-                    .map(|t| t.id)
-            });
-        let Some(track) = target_track else {
+        let is_media = matches!(
+            catalog_target,
+            Some(
+                CatalogEntryId::ProjectAsset(_)
+                    | CatalogEntryId::SampleFile(_)
+                    | CatalogEntryId::MidiFile(_)
+            )
+        ) || matches!(self.sync.browser_target(item_id), Some(BrowserId::Asset(_)));
+        if is_media {
+            let create_new = !allow_clip_select
+                && track_override.is_none()
+                && tick_override.is_none();
+            let _ = self.insert_sample_as_track_or_clip(
+                item_id,
+                track_override,
+                tick_override,
+                false,
+                create_new,
+            );
+            return;
+        }
+
+        let Some(track) = self.resolve_target_track(track_override, false) else {
             self.record_error("no target track available for browser item");
             return;
         };
         let at = tick_override.unwrap_or_else(|| self.studio.playhead_tick());
 
         let applied = if let Some(cat_id) = catalog_target {
-            if self.studio.audio().is_some() {
-                match &cat_id {
-                    CatalogEntryId::ProjectAsset(aid) => {
-                        let _ = self.studio.preview_asset(*aid);
-                    }
-                    CatalogEntryId::SampleFile(path) => {
-                        let _ = self.studio.preview_file(path);
-                    }
-                    _ => {}
+            if let CatalogEntryId::FactoryDevice { ref kind, .. } = cat_id {
+                if normalize_container_kind(kind).is_some() {
+                    let _ = self.insert_device(kind, Some(track.0), None);
+                    return;
                 }
             }
             self.studio.insert_catalog_entry(&cat_id, track, at)
         } else if let Some(browser_id) = self.sync.browser_target(item_id).cloned() {
-            if self.studio.audio().is_some() {
-                if let BrowserId::Asset(aid) = &browser_id {
-                    let _ = self.studio.preview_asset(*aid);
-                }
-            }
             self.studio.insert_browser_entry(&browser_id, track, at)
         } else {
             return;
@@ -734,10 +1561,10 @@ impl V2Controller {
             return;
         };
         if text.starts_with("停止试听") {
-            self.studio.stop_preview();
+            self.audition_stop();
             return;
         }
-        if !text.starts_with("试听 ›") || self.studio.audio().is_none() {
+        if !text.starts_with("试听 ›") {
             return;
         }
         let Some(item_id) = self
@@ -750,26 +1577,7 @@ impl V2Controller {
         else {
             return;
         };
-        if let Some(&cid) = self.sync.browser_clip_targets.get(&item_id) {
-            if let Some(clip) = self.studio.project().clips().get(&ClipId(cid)) {
-                let asset = clip.asset;
-                let _ = self.studio.preview_asset(asset);
-            }
-            return;
-        }
-        if let Some(cat_id) = self.sync.browser_catalog_target(item_id).cloned() {
-            match cat_id {
-                CatalogEntryId::ProjectAsset(aid) => {
-                    let _ = self.studio.preview_asset(aid);
-                }
-                CatalogEntryId::SampleFile(path) => {
-                    let _ = self.studio.preview_file(&path);
-                }
-                _ => {}
-            }
-        } else if let Some(BrowserId::Asset(aid)) = self.sync.browser_target(item_id).cloned() {
-            let _ = self.studio.preview_asset(aid);
-        }
+        let _ = self.audition_start(item_id);
     }
 }
 
@@ -785,6 +1593,7 @@ fn unique_track_name(tracks: &[purloom_core::Track], kind: TrackKindVm) -> Strin
     let prefix = match kind {
         TrackKindVm::Midi => "MIDI",
         TrackKindVm::Audio => "Audio",
+        TrackKindVm::AudioOrInstrument => "Hybrid",
         TrackKindVm::Group => "Group",
         TrackKindVm::Return => "Return",
         TrackKindVm::Master => "Master",
@@ -863,7 +1672,7 @@ fn parse_track_output_dest(
 }
 
 fn find_suite_modulator_source(
-    project: &purloom_core::Project,
+    project: &Project,
     suite_id: DeviceId,
     target_node: DeviceId,
 ) -> Option<(DeviceId, ParamKey)> {
@@ -884,4 +1693,1102 @@ fn find_suite_modulator_source(
         }
     }
     None
+}
+
+fn find_suite_modulator_of_kind(
+    project: &Project,
+    suite_id: DeviceId,
+    target_node: DeviceId,
+    canonical_mod_kind: &str,
+) -> Option<(DeviceId, ParamKey)> {
+    let suite = project.device(suite_id)?.inner.as_deref()?;
+    let reg = crate::device_params::registry();
+    for node in &suite.nodes {
+        if node.id == target_node || node.kind.as_str() != canonical_mod_kind {
+            continue;
+        }
+        if let Some(module) = reg.module(node.kind.as_str(), node.module_version) {
+            if let Some(port) = module.description.ports.iter().find(|p| {
+                p.dir == purloom_devices::Dir::Out && p.domain == purloom_devices::Domain::Control
+            }) {
+                if let Ok(key) = ParamKey::new(port.id.as_str()) {
+                    return Some((node.id, key));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unique_named_track(
+    tracks: &[purloom_core::Track],
+    preferred: &str,
+    fallback_kind: TrackKindVm,
+) -> String {
+    let trimmed = preferred.trim();
+    let used: HashSet<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
+    if !trimmed.is_empty() && purloom_core::validate_track_name(trimmed).is_ok() {
+        if !used.contains(trimmed) {
+            return trimmed.to_owned();
+        }
+        if let Some(cand) = (2_u64..)
+            .map(|n| format!("{trimmed} {n}"))
+            .find(|c| purloom_core::validate_track_name(c).is_ok() && !used.contains(c.as_str()))
+        {
+            return cand;
+        }
+    }
+    unique_track_name(tracks, fallback_kind)
+}
+
+fn asset_id_for_sample_path(
+    project: &Project,
+    folder: Option<&Path>,
+    path: &Path,
+) -> Option<AssetId> {
+    let root = folder?;
+    let needle = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for asset in project.assets().values() {
+        let full = root.join(&asset.rel_path);
+        let canon = std::fs::canonicalize(&full).unwrap_or(full);
+        if canon == needle {
+            return Some(asset.id);
+        }
+    }
+    None
+}
+
+fn resolve_device_param_target(
+    studio: &crate::studio::Studio,
+    device_id: DeviceId,
+    key_str: &str,
+) -> Option<Addr> {
+    ParamKey::new(key_str)
+        .ok()
+        .and_then(|k| {
+            studio.project().resolve(&Addr {
+                device: device_id,
+                key: k,
+            })
+        })
+        .or_else(|| {
+            studio.device_rich_spec(device_id).and_then(|spec| {
+                spec.params
+                    .into_iter()
+                    .find(|p| p.key == key_str || p.target_key == key_str)
+                    .and_then(|p| {
+                        ParamKey::new(&p.target_key).ok().map(|k| Addr {
+                            device: p.target_device,
+                            key: k,
+                        })
+                    })
+            })
+        })
+}
+
+fn default_modulatable_target(
+    studio: &crate::studio::Studio,
+    device_id: DeviceId,
+) -> Option<Addr> {
+    let spec = studio.device_rich_spec(device_id)?;
+    let chosen = spec
+        .params
+        .iter()
+        .find(|p| p.modulatable && matches!(p.key.as_str(), "cutoff" | "freq" | "mix" | "gain_db"))
+        .or_else(|| spec.params.iter().find(|p| p.modulatable))
+        .or_else(|| spec.params.first())?;
+    ParamKey::new(&chosen.target_key).ok().map(|k| Addr {
+        device: chosen.target_device,
+        key: k,
+    })
+}
+
+fn normalize_modulator_kind(kind: &str) -> (&'static str, &'static str) {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "adsr" | "purloom.adsr" | "env" | "envelope" => ("purloom.adsr", "env"),
+        "random" | "purloom.random" => ("purloom.random", "out"),
+        "step" | "purloom.step" => ("purloom.step", "out"),
+        "macro" | "purloom.macro" => ("purloom.macro", "out"),
+        "follower" | "purloom.follower" => ("purloom.follower", "out"),
+        _ => ("purloom.lfo", "out"),
+    }
+}
+
+fn default_modulator_params(canonical_kind: &str) -> BTreeMap<ParamKey, f64> {
+    let mut params = BTreeMap::new();
+    match canonical_kind {
+        "purloom.lfo" => {
+            if let Ok(k) = ParamKey::new("rate") {
+                params.insert(k, 0.45);
+            }
+        }
+        "purloom.adsr" => {
+            for (name, val) in [
+                ("attack", 0.05),
+                ("decay", 0.40),
+                ("sustain", 0.70),
+                ("release", 0.35),
+            ] {
+                if let Ok(k) = ParamKey::new(name) {
+                    params.insert(k, val);
+                }
+            }
+        }
+        _ => {}
+    }
+    params
+}
+
+fn normalize_container_kind(kind: &str) -> Option<&'static str> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "fx layer" | "fx-layer" | "fx_layer" | "purloom.fx-layer" => Some("purloom.fx-layer"),
+        "instrument layer"
+        | "instrument-layer"
+        | "instrument_layer"
+        | "purloom.instrument-layer" => Some("purloom.instrument-layer"),
+        "fx selector" | "fx-selector" | "fx_selector" | "purloom.fx-selector" => {
+            Some("purloom.fx-selector")
+        }
+        _ => None,
+    }
+}
+
+fn build_container_suite_init(canonical_kind: &str) -> Option<SuiteInit> {
+    match canonical_kind {
+        "purloom.fx-layer" => {
+            let mut peq_params = BTreeMap::new();
+            peq_params.insert(ParamKey::new("freq").ok()?, 0.56);
+            peq_params.insert(ParamKey::new("q").ok()?, 0.34);
+            peq_params.insert(ParamKey::new("gain_db").ok()?, 0.58);
+
+            let mut gain_params = BTreeMap::new();
+            gain_params.insert(ParamKey::new("gain_db").ok()?, 0.75);
+
+            let mut math_params = BTreeMap::new();
+            math_params.insert(ParamKey::new("op").ok()?, 0.0);
+            math_params.insert(ParamKey::new("mix").ok()?, 0.5);
+
+            let key_a = ParamKey::new("layer_a_gain").ok()?;
+            let key_b = ParamKey::new("layer_b_gain").ok()?;
+            let key_mix = ParamKey::new("mix").ok()?;
+            let gain_db_key = ParamKey::new("gain_db").ok()?;
+
+            Some(SuiteInit(Suite {
+                name: "FX Layer".to_owned(),
+                nodes: vec![
+                    Device {
+                        id: DeviceId(1),
+                        kind: ModuleKind::new("purloom.peq").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: peq_params,
+                        assets: BTreeMap::new(),
+                        def: 1,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(2),
+                        kind: ModuleKind::new("purloom.gain").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: gain_params,
+                        assets: BTreeMap::new(),
+                        def: 2,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(3),
+                        kind: ModuleKind::new("purloom.audio-math").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: math_params,
+                        assets: BTreeMap::new(),
+                        def: 3,
+                        inner: None,
+                    },
+                ],
+                node_positions: BTreeMap::new(),
+                wires: vec![
+                    Wire {
+                        id: WireId(10),
+                        from: End {
+                            node: None,
+                            key: ParamKey::new("audio_in").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(11),
+                        from: End {
+                            node: None,
+                            key: ParamKey::new("audio_in").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(12),
+                        from: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("a").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(13),
+                        from: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("b").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(14),
+                        from: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: None,
+                            key: ParamKey::new("audio_out").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                ],
+                ports: vec![
+                    SuitePort {
+                        key: ParamKey::new("audio_in").ok()?,
+                        domain: PortDomain::Audio,
+                        dir: PortDir::In,
+                        channels: 2,
+                    },
+                    SuitePort {
+                        key: ParamKey::new("audio_out").ok()?,
+                        domain: PortDomain::Audio,
+                        dir: PortDir::Out,
+                        channels: 2,
+                    },
+                ],
+                exposed: vec![
+                    Exposed {
+                        key: key_a.clone(),
+                        name: "Layer A Gain".to_owned(),
+                        node: DeviceId(1),
+                        target: gain_db_key.clone(),
+                    },
+                    Exposed {
+                        key: key_b.clone(),
+                        name: "Layer B Gain".to_owned(),
+                        node: DeviceId(2),
+                        target: gain_db_key,
+                    },
+                    Exposed {
+                        key: key_mix.clone(),
+                        name: "Layer Mix".to_owned(),
+                        node: DeviceId(3),
+                        target: key_mix.clone(),
+                    },
+                ],
+                panels: vec![Panel {
+                    id: PanelId(20),
+                    name: "FX Layer".to_owned(),
+                    schema: 1,
+                    bindings: vec![
+                        Binding {
+                            control: "layer_a_gain".to_owned(),
+                            exposed: key_a,
+                        },
+                        Binding {
+                            control: "layer_b_gain".to_owned(),
+                            exposed: key_b,
+                        },
+                        Binding {
+                            control: "mix".to_owned(),
+                            exposed: key_mix,
+                        },
+                    ],
+                    blob: serde_json::json!({"layout": "row"}),
+                }],
+                presets: Vec::new(),
+                origin: Some(SuiteRef {
+                    kind: ModuleKind::new("purloom.fx-layer").ok()?,
+                    version: 1,
+                }),
+            }))
+        }
+        "purloom.instrument-layer" => {
+            let mut note_params = BTreeMap::new();
+            note_params.insert(ParamKey::new("voices").ok()?, 0.111_111_11);
+
+            let mut osc_a_params = BTreeMap::new();
+            osc_a_params.insert(ParamKey::new("wave").ok()?, 0.333_333_34);
+
+            let mut osc_b_params = BTreeMap::new();
+            osc_b_params.insert(ParamKey::new("wave").ok()?, 0.666_666_7);
+
+            let mut math_params = BTreeMap::new();
+            math_params.insert(ParamKey::new("op").ok()?, 1.0);
+            math_params.insert(ParamKey::new("mix").ok()?, 0.5);
+
+            let mut lp_params = BTreeMap::new();
+            lp_params.insert(ParamKey::new("cutoff").ok()?, 0.62);
+            lp_params.insert(ParamKey::new("q").ok()?, 0.30);
+
+            let mut adsr_params = BTreeMap::new();
+            adsr_params.insert(ParamKey::new("attack").ok()?, 0.05);
+            adsr_params.insert(ParamKey::new("decay").ok()?, 0.45);
+            adsr_params.insert(ParamKey::new("sustain").ok()?, 0.72);
+            adsr_params.insert(ParamKey::new("release").ok()?, 0.42);
+
+            let mix_key = ParamKey::new("mix").ok()?;
+            let cutoff_key = ParamKey::new("cutoff").ok()?;
+            let attack_key = ParamKey::new("attack").ok()?;
+            let release_key = ParamKey::new("release").ok()?;
+
+            Some(SuiteInit(Suite {
+                name: "Instrument Layer".to_owned(),
+                nodes: vec![
+                    Device {
+                        id: DeviceId(1),
+                        kind: ModuleKind::new("purloom.note").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: note_params,
+                        assets: BTreeMap::new(),
+                        def: 1,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(2),
+                        kind: ModuleKind::new("purloom.osc").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: osc_a_params,
+                        assets: BTreeMap::new(),
+                        def: 2,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(3),
+                        kind: ModuleKind::new("purloom.osc").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: osc_b_params,
+                        assets: BTreeMap::new(),
+                        def: 3,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(4),
+                        kind: ModuleKind::new("purloom.audio-math").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: math_params,
+                        assets: BTreeMap::new(),
+                        def: 4,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(5),
+                        kind: ModuleKind::new("purloom.lowpass").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: lp_params,
+                        assets: BTreeMap::new(),
+                        def: 5,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(6),
+                        kind: ModuleKind::new("purloom.adsr").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: adsr_params,
+                        assets: BTreeMap::new(),
+                        def: 6,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(7),
+                        kind: ModuleKind::new("purloom.vca").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: BTreeMap::new(),
+                        assets: BTreeMap::new(),
+                        def: 7,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(8),
+                        kind: ModuleKind::new("purloom.voice-sum").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: BTreeMap::new(),
+                        assets: BTreeMap::new(),
+                        def: 8,
+                        inner: None,
+                    },
+                ],
+                node_positions: BTreeMap::new(),
+                wires: vec![
+                    Wire {
+                        id: WireId(10),
+                        from: End {
+                            node: None,
+                            key: ParamKey::new("notes").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("events").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(11),
+                        from: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("pitch").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("pitch").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(12),
+                        from: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("pitch").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("pitch").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(13),
+                        from: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("gate").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(6)),
+                            key: ParamKey::new("gate").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(14),
+                        from: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(4)),
+                            key: ParamKey::new("a").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(15),
+                        from: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(4)),
+                            key: ParamKey::new("b").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(16),
+                        from: End {
+                            node: Some(DeviceId(4)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(5)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(17),
+                        from: End {
+                            node: Some(DeviceId(5)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(7)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(18),
+                        from: End {
+                            node: Some(DeviceId(6)),
+                            key: ParamKey::new("env").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(7)),
+                            key: ParamKey::new("gain").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(19),
+                        from: End {
+                            node: Some(DeviceId(7)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(8)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(20),
+                        from: End {
+                            node: Some(DeviceId(8)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: None,
+                            key: ParamKey::new("audio_out").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                ],
+                ports: vec![
+                    SuitePort {
+                        key: ParamKey::new("notes").ok()?,
+                        domain: PortDomain::Event,
+                        dir: PortDir::In,
+                        channels: 1,
+                    },
+                    SuitePort {
+                        key: ParamKey::new("audio_out").ok()?,
+                        domain: PortDomain::Audio,
+                        dir: PortDir::Out,
+                        channels: 2,
+                    },
+                ],
+                exposed: vec![
+                    Exposed {
+                        key: mix_key.clone(),
+                        name: "Layer Balance".to_owned(),
+                        node: DeviceId(4),
+                        target: mix_key.clone(),
+                    },
+                    Exposed {
+                        key: cutoff_key.clone(),
+                        name: "Cutoff".to_owned(),
+                        node: DeviceId(5),
+                        target: cutoff_key.clone(),
+                    },
+                    Exposed {
+                        key: attack_key.clone(),
+                        name: "Attack".to_owned(),
+                        node: DeviceId(6),
+                        target: attack_key.clone(),
+                    },
+                    Exposed {
+                        key: release_key.clone(),
+                        name: "Release".to_owned(),
+                        node: DeviceId(6),
+                        target: release_key.clone(),
+                    },
+                ],
+                panels: vec![Panel {
+                    id: PanelId(25),
+                    name: "Instrument Layer".to_owned(),
+                    schema: 1,
+                    bindings: vec![
+                        Binding {
+                            control: "mix".to_owned(),
+                            exposed: mix_key,
+                        },
+                        Binding {
+                            control: "cutoff".to_owned(),
+                            exposed: cutoff_key,
+                        },
+                        Binding {
+                            control: "attack".to_owned(),
+                            exposed: attack_key,
+                        },
+                        Binding {
+                            control: "release".to_owned(),
+                            exposed: release_key,
+                        },
+                    ],
+                    blob: serde_json::json!({"layout": "row"}),
+                }],
+                presets: Vec::new(),
+                origin: Some(SuiteRef {
+                    kind: ModuleKind::new("purloom.instrument-layer").ok()?,
+                    version: 1,
+                }),
+            }))
+        }
+        "purloom.fx-selector" => {
+            let mut lp_params = BTreeMap::new();
+            lp_params.insert(ParamKey::new("cutoff").ok()?, 0.52);
+            lp_params.insert(ParamKey::new("q").ok()?, 0.32);
+
+            let mut peq_params = BTreeMap::new();
+            peq_params.insert(ParamKey::new("freq").ok()?, 0.62);
+            peq_params.insert(ParamKey::new("q").ok()?, 0.38);
+            peq_params.insert(ParamKey::new("gain_db").ok()?, 0.64);
+
+            let mut math_params = BTreeMap::new();
+            math_params.insert(ParamKey::new("op").ok()?, 1.0);
+            math_params.insert(ParamKey::new("mix").ok()?, 0.0);
+
+            let selector_key = ParamKey::new("selector").ok()?;
+            let mix_key = ParamKey::new("mix").ok()?;
+            let cutoff_key = ParamKey::new("cutoff").ok()?;
+            let gain_key = ParamKey::new("gain_db").ok()?;
+
+            Some(SuiteInit(Suite {
+                name: "FX Selector".to_owned(),
+                nodes: vec![
+                    Device {
+                        id: DeviceId(1),
+                        kind: ModuleKind::new("purloom.lowpass").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: lp_params,
+                        assets: BTreeMap::new(),
+                        def: 1,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(2),
+                        kind: ModuleKind::new("purloom.peq").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: peq_params,
+                        assets: BTreeMap::new(),
+                        def: 2,
+                        inner: None,
+                    },
+                    Device {
+                        id: DeviceId(3),
+                        kind: ModuleKind::new("purloom.audio-math").ok()?,
+                        module_version: 1,
+                        enabled: true,
+                        params: math_params,
+                        assets: BTreeMap::new(),
+                        def: 3,
+                        inner: None,
+                    },
+                ],
+                node_positions: BTreeMap::new(),
+                wires: vec![
+                    Wire {
+                        id: WireId(10),
+                        from: End {
+                            node: None,
+                            key: ParamKey::new("audio_in").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(11),
+                        from: End {
+                            node: None,
+                            key: ParamKey::new("audio_in").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("in").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(12),
+                        from: End {
+                            node: Some(DeviceId(1)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("a").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(13),
+                        from: End {
+                            node: Some(DeviceId(2)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("b").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                    Wire {
+                        id: WireId(14),
+                        from: End {
+                            node: Some(DeviceId(3)),
+                            key: ParamKey::new("out").ok()?,
+                        },
+                        to: End {
+                            node: None,
+                            key: ParamKey::new("audio_out").ok()?,
+                        },
+                        amount: 1.0,
+                    },
+                ],
+                ports: vec![
+                    SuitePort {
+                        key: ParamKey::new("audio_in").ok()?,
+                        domain: PortDomain::Audio,
+                        dir: PortDir::In,
+                        channels: 2,
+                    },
+                    SuitePort {
+                        key: ParamKey::new("audio_out").ok()?,
+                        domain: PortDomain::Audio,
+                        dir: PortDir::Out,
+                        channels: 2,
+                    },
+                ],
+                exposed: vec![
+                    Exposed {
+                        key: selector_key.clone(),
+                        name: "Selector".to_owned(),
+                        node: DeviceId(3),
+                        target: mix_key,
+                    },
+                    Exposed {
+                        key: cutoff_key.clone(),
+                        name: "Chain A Cutoff".to_owned(),
+                        node: DeviceId(1),
+                        target: cutoff_key.clone(),
+                    },
+                    Exposed {
+                        key: gain_key.clone(),
+                        name: "Chain B Gain".to_owned(),
+                        node: DeviceId(2),
+                        target: gain_key.clone(),
+                    },
+                ],
+                panels: vec![Panel {
+                    id: PanelId(20),
+                    name: "FX Selector".to_owned(),
+                    schema: 1,
+                    bindings: vec![
+                        Binding {
+                            control: "selector".to_owned(),
+                            exposed: selector_key,
+                        },
+                        Binding {
+                            control: "cutoff".to_owned(),
+                            exposed: cutoff_key,
+                        },
+                        Binding {
+                            control: "gain_db".to_owned(),
+                            exposed: gain_key,
+                        },
+                    ],
+                    blob: serde_json::json!({"layout": "row"}),
+                }],
+                presets: Vec::new(),
+                origin: Some(SuiteRef {
+                    kind: ModuleKind::new("purloom.fx-selector").ok()?,
+                    version: 1,
+                }),
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use purloom_plugin_host::{make_mock_descriptor, PluginFormat};
+
+    use super::*;
+    use crate::lifecycle::QueuedV2Dialogs;
+    use crate::studio::{Services, Studio};
+    use crate::v2_app::V2HeadlessApp;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestScratch(PathBuf);
+
+    impl TestScratch {
+        fn new(name: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "purloom-actions-devices-{}-{}-{seq}",
+                std::process::id(),
+                name
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn insert_device_and_containers_populate_compilable_suites() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter app");
+        let ctrl = app.controller_mut();
+
+        assert!(ctrl.insert_device("FX Layer", None, None));
+        let fx_layer_id = DeviceId(ctrl.vm().selected_device_id);
+        let fx_layer = ctrl
+            .studio()
+            .project()
+            .device(fx_layer_id)
+            .expect("FX Layer device");
+        assert_eq!(fx_layer.inner.as_deref().unwrap().name, "FX Layer");
+
+        assert!(ctrl.insert_device("Instrument Layer", None, None));
+        let inst_layer_id = DeviceId(ctrl.vm().selected_device_id);
+        assert_eq!(
+            ctrl.studio()
+                .project()
+                .device(inst_layer_id)
+                .unwrap()
+                .inner
+                .as_deref()
+                .unwrap()
+                .name,
+            "Instrument Layer"
+        );
+
+        assert!(ctrl.insert_device("FX Selector", None, None));
+        let selector_id = DeviceId(ctrl.vm().selected_device_id);
+        assert_eq!(
+            ctrl.studio()
+                .project()
+                .device(selector_id)
+                .unwrap()
+                .inner
+                .as_deref()
+                .unwrap()
+                .name,
+            "FX Selector"
+        );
+
+        assert!(ctrl.insert_device("purloom.peak-eq", None, None));
+        assert!(purloom_core::validate_project(ctrl.studio().project()).is_ok());
+
+        let folder = ctrl.studio().folder().expect("starter folder");
+        let store = purloom_audio_io::AssetStore::new(
+            folder.to_path_buf(),
+            purloom_audio_io::DEFAULT_BUDGET_BYTES,
+        );
+        let registry = purloom_devices::ModuleRegistry::builtin();
+        assert!(purloom_engine::compile(ctrl.studio().project(), &store, &registry, 48_000).is_ok());
+    }
+
+    #[test]
+    fn assign_set_depth_and_clear_modulator_roundtrip_on_suite_device() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter app");
+        let ctrl = app.controller_mut();
+
+        assert!(ctrl.insert_device("purloom.peak-eq", None, None));
+        let eq_id = DeviceId(ctrl.vm().selected_device_id);
+        assert!(ctrl.studio().device_mod_routes(eq_id).is_empty());
+
+        assert!(ctrl.assign_modulator(eq_id, "lfo", Some("freq"), 0.42));
+        let routes = ctrl.studio().device_mod_routes(eq_id);
+        assert_eq!(routes.len(), 1);
+        let wire_id = routes[0].wire_id;
+        let mod_node_id = routes[0].source_device;
+        assert_eq!(routes[0].target_key, "freq");
+        assert!((routes[0].amount - 0.42).abs() < 1.0e-4);
+
+        assert!(ctrl.set_modulator_depth(
+            eq_id,
+            Some(wire_id.0),
+            "freq",
+            -0.25,
+            ControlPhase::End
+        ));
+        let updated = ctrl.studio().device_mod_routes(eq_id);
+        assert_eq!(updated.len(), 1);
+        assert!((updated[0].amount + 0.25).abs() < 1.0e-4);
+
+        assert!(ctrl.clear_modulator_route(eq_id, Some(wire_id.0), Some("freq")));
+        assert!(ctrl.studio().device_mod_routes(eq_id).is_empty());
+
+        assert!(ctrl.remove_modulator_slot(eq_id, mod_node_id));
+        let has_mod_node = ctrl
+            .studio()
+            .project()
+            .device(eq_id)
+            .unwrap()
+            .inner
+            .as_deref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.id == mod_node_id);
+        assert!(!has_mod_node);
+    }
+
+    #[test]
+    fn sidechain_source_routes_and_rejects_self_sidechain() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter app");
+        let ctrl = app.controller_mut();
+        ctrl.apply_action(&V2Action::AddTrack {
+            kind: TrackKindVm::Audio,
+            name: Some("Kick SC".to_owned()),
+        });
+        ctrl.apply_action(&V2Action::AddTrack {
+            kind: TrackKindVm::Audio,
+            name: Some("Bass SC".to_owned()),
+        });
+
+        let kick = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.name == "Kick SC")
+            .unwrap()
+            .id;
+        let bass = ctrl
+            .studio()
+            .project()
+            .tracks()
+            .iter()
+            .find(|t| t.name == "Bass SC")
+            .unwrap()
+            .id;
+
+        assert!(ctrl.set_sidechain_source(bass.0, Some(kick)));
+        assert_eq!(ctrl.studio().track_io(bass).sidechain_source, Some(kick));
+
+        assert!(!ctrl.set_sidechain_source(bass.0, Some(bass)));
+        assert!(ctrl.last_error().is_some());
+        assert_eq!(ctrl.studio().track_io(bass).sidechain_source, Some(kick));
+
+        assert!(ctrl.set_sidechain_source_by_label(bass.0, "None"));
+        assert_eq!(ctrl.studio().track_io(bass).sidechain_source, None);
+    }
+
+    #[test]
+    fn sample_drop_creates_track_clip_binds_sampler_and_isolates_cue_audition() {
+        let scratch = TestScratch::new("sample-drop-cue");
+        let proj_dir = scratch.0.join("sample");
+        crate::sample::write_sample_project(&proj_dir).expect("write sample project");
+        let studio =
+            Studio::open_folder(&proj_dir, Services::null(Arc::new(|| {}))).expect("open sample");
+        let mut ctrl = V2Controller::new(studio, None, true, Box::new(QueuedV2Dialogs::default()));
+        let _ = ctrl.poll_and_sync(0.0);
+
+        let first_asset = *ctrl
+            .studio()
+            .project()
+            .assets()
+            .keys()
+            .next()
+            .expect("sample project asset");
+        let item_id = 99_001_u64;
+        ctrl.sync
+            .browser_catalog_map
+            .insert(item_id, CatalogEntryId::ProjectAsset(first_asset));
+
+        let tracks_before = ctrl.studio().project().tracks().len();
+        assert!(ctrl.insert_sample_as_track_or_clip(
+            item_id,
+            None,
+            Some(Tick(960)),
+            false,
+            true
+        ));
+        assert_eq!(ctrl.studio().project().tracks().len(), tracks_before + 1);
+        let new_track = TrackId(ctrl.vm().selected_track_id);
+        assert!(ctrl
+            .studio()
+            .project()
+            .clips()
+            .values()
+            .any(|c| c.track == new_track && c.asset == first_asset && c.start == Tick(960)));
+
+        assert!(ctrl.insert_sample_as_track_or_clip(
+            item_id,
+            Some(new_track),
+            None,
+            true,
+            false
+        ));
+        let sampler_id = DeviceId(ctrl.vm().selected_device_id);
+        let sampler = ctrl
+            .studio()
+            .project()
+            .device(sampler_id)
+            .expect("sampler device");
+        assert_eq!(sampler.kind.as_str(), SAMPLER_KIND);
+        let slot = ParamKey::new(SAMPLE_SLOT).unwrap();
+        assert_eq!(sampler.assets.get(&slot).copied(), Some(first_asset));
+
+        assert!(ctrl.audition_start(item_id));
+        assert!(ctrl.studio().preview().is_some());
+        assert!(ctrl.studio().preview_isolation().master_meters_isolated);
+        assert!(ctrl.studio().preview_isolation().history_isolated);
+
+        ctrl.audition_stop();
+        assert!(ctrl.studio().preview().is_none());
+    }
+
+    #[test]
+    fn insert_clap_plugin_handles_missing_and_explicit_descriptor() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter app");
+        let ctrl = app.controller_mut();
+
+        assert!(ctrl.insert_clap_plugin_by_id("nonexistent.clap.id", None).is_none());
+        assert!(ctrl.last_error().is_some());
+
+        let desc = make_mock_descriptor(1, "test.clap.eq", PluginFormat::Clap, 0);
+        match ctrl.insert_clap_plugin(desc, None) {
+            Some(slot_id) => {
+                assert!(ctrl.studio().external_plugin_monitor(slot_id).is_some());
+            }
+            None => {
+                assert!(ctrl.last_error().is_some());
+            }
+        }
+    }
 }

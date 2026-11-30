@@ -1,0 +1,55 @@
+{
+"format":"purloom-suite","version":1,"min_reader":1,
+"kind":"purloom.step","suite_version":1,"name":"Step Sequencer",
+"suite":{
+"name":"Step Sequencer",
+"nodes":[
+{"id":1,"kind":"purloom.step","module_version":1,"enabled":true,"params":{"rate":0.540691053,"sync":1.0,"beats":0.4,"length":0.23809523809523808,"glide":0.0,"polarity":0.0,"step1":1.0,"step2":0.5,"step3":0.75,"step4":0.25,"step5":0.9,"step6":0.4,"step7":0.65,"step8":0.15},"def":1}
+],
+"wires":[
+{"id":2,"from":{"node":1,"key":"out"},"to":{"key":"out"},"amount":1.0}
+],
+"ports":[
+{"key":"out","domain":"control","dir":"out","channels":1}
+],
+"exposed":[
+{"key":"rate","name":"Rate","node":1,"target":"rate"},
+{"key":"sync","name":"Tempo Sync","node":1,"target":"sync"},
+{"key":"beats","name":"Beats","node":1,"target":"beats"},
+{"key":"length","name":"Length","node":1,"target":"length"},
+{"key":"glide","name":"Glide","node":1,"target":"glide"},
+{"key":"polarity","name":"Bipolar","node":1,"target":"polarity"},
+{"key":"step1","name":"Step 1","node":1,"target":"step1"},
+{"key":"step2","name":"Step 2","node":1,"target":"step2"},
+{"key":"step3","name":"Step 3","node":1,"target":"step3"},
+{"key":"step4","name":"Step 4","node":1,"target":"step4"},
+{"key":"step5","name":"Step 5","node":1,"target":"step5"},
+{"key":"step6","name":"Step 6","node":1,"target":"step6"},
+{"key":"step7","name":"Step 7","node":1,"target":"step7"},
+{"key":"step8","name":"Step 8","node":1,"target":"step8"}
+],
+"panels":[{"id":3,"name":"Step Sequencer","schema":1,"bindings":[
+{"control":"sync","exposed":"sync"},
+{"control":"beats","exposed":"beats"},
+{"control":"length","exposed":"length"},
+{"control":"glide","exposed":"glide"},
+{"control":"polarity","exposed":"polarity"},
+{"control":"step1","exposed":"step1"},
+{"control":"step2","exposed":"step2"},
+{"control":"step3","exposed":"step3"},
+{"control":"step4","exposed":"step4"},
+{"control":"step5","exposed":"step5"},
+{"control":"step6","exposed":"step6"},
+{"control":"step7","exposed":"step7"},
+{"control":"step8","exposed":"step8"}
+],"blob":{"layout":"grid"}}],
+"presets":[
+{"id":4,"name":"Init","values":{"rate":0.540691053,"sync":1.0,"beats":0.4,"length":0.23809523809523808,"glide":0.0,"polarity":0.0,"step1":1.0,"step2":0.5,"step3":0.75,"step4":0.25,"step5":0.9,"step6":0.4,"step7":0.65,"step8":0.15}},
+{"id":5,"name":"Four On Floor","values":{"rate":0.540691053,"sync":1.0,"beats":0.4,"length":0.1111111111111111,"glide":0.0,"polarity":0.0,"step1":1.0,"step2":0.2,"step3":0.65,"step4":0.2,"step5":0.9,"step6":0.2,"step7":0.75,"step8":0.35}},
+{"id":6,"name":"Smooth Staircase","values":{"rate":0.540691053,"sync":1.0,"beats":0.5,"length":0.1111111111111111,"glide":0.45,"polarity":0.0,"step1":0.125,"step2":0.25,"step3":0.375,"step4":0.5,"step5":0.625,"step6":0.75,"step7":0.875,"step8":1.0}},
+{"id":7,"name":"Bipolar Accent","values":{"rate":0.540691053,"sync":1.0,"beats":0.3,"length":0.23809523809523808,"glide":0.1,"polarity":1.0,"step1":1.0,"step2":0.5,"step3":0.0,"step4":0.5,"step5":0.85,"step6":0.3,"step7":0.5,"step8":0.1}}
+],
+"origin":{"kind":"purloom.step","version":1}
+},
+"renames":[]
+}

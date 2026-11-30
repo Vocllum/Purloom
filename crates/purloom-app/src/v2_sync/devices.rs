@@ -1,15 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use purloom_core::{Addr, Device, DeviceId, ParamKey, TrackId};
+use purloom_engine::DSP_PROBE_SPECTRUM_BANDS;
 use purloom_features::{
     device_kind_from_id, DeviceKindVm, DeviceParamVm, DevicePresetVm, DeviceVm, StudioViewModel,
 };
 use purloom_widgets::{FilterMode, OscWave};
 
 use crate::device_params;
-use crate::studio::{DeviceCategory, NodeCompileSummary, PresetSource, RichParamSpec, Studio};
+use crate::studio::{
+    DeviceCategory, ModTelemetryBank, NodeCompileSummary, PresetSource, RichParamSpec, Studio,
+};
 
+use super::meter::DspProbeTelemetry;
 use super::V2SyncState;
+
+/// Per-device 60 Hz live DSP telemetry bundle (PDC + GR + FFT spectrum + live modulator values)
+/// for UI overlay rendering (`HighFreqOverlay`) and `DeviceVm` synchronization.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DeviceLiveTelemetry {
+    pub device_id: u64,
+    pub pdc_frames: u32,
+    pub pdc_ms: f32,
+    pub gr_db: Option<f32>,
+    pub spectrum_db: Option<[f32; DSP_PROBE_SPECTRUM_BANDS]>,
+    pub mod_live_params: Vec<(u64, f32)>,
+}
 
 fn resolve_device_kind(kind_id: &str, category: &str) -> DeviceKindVm {
     let tail = kind_id.rsplit('.').next().unwrap_or(kind_id);
@@ -88,7 +105,31 @@ fn device_category_label(cat: DeviceCategory) -> &'static str {
     }
 }
 
+fn format_pdc_suffix(pdc_frames: u32, sample_rate: u32) -> String {
+    let pdc_ms = frames_to_ms(pdc_frames, sample_rate);
+    format!("PDC {pdc_frames} smp ({pdc_ms:.1} ms)")
+}
+
+fn strip_pdc_suffix(subtitle: &str) -> &str {
+    if let Some(idx) = subtitle.find(" · PDC ") {
+        &subtitle[..idx]
+    } else if subtitle.starts_with("PDC ") {
+        ""
+    } else {
+        subtitle
+    }
+}
+
 pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &mut V2SyncState) {
+    enrich_devices_with_telemetry(studio, vm, sync, None);
+}
+
+pub(crate) fn enrich_devices_with_telemetry(
+    studio: &Studio,
+    vm: &mut StudioViewModel,
+    sync: &mut V2SyncState,
+    probe: Option<&DspProbeTelemetry>,
+) {
     sync.param_keys.clear();
     sync.param_addrs.clear();
     sync.device_param_pages.clear();
@@ -105,11 +146,12 @@ pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &m
         .map(|d| (d.id, d.active_param_page))
         .collect();
     let rich_specs = studio.track_devices_rich(track_id);
+    let mod_bank = studio.mod_telemetry_bank();
     let project = studio.project();
     let raw_track = project.track(track_id);
 
     let mut devices = Vec::with_capacity(rich_specs.len());
-    for spec in rich_specs {
+    for (dev_idx, spec) in rich_specs.into_iter().enumerate() {
         let dev_id = spec.id.0;
         let category_str = device_category_label(spec.category);
         let kind = resolve_device_kind(&spec.kind, category_str);
@@ -122,6 +164,14 @@ pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &m
                 *signed_mod
                     .entry((route.target_device, route.target_key.as_str()))
                     .or_insert(0.0) += route.amount as f32;
+            }
+        }
+        let mut bank_mod_by_port: BTreeMap<(Option<DeviceId>, &str), f32> = BTreeMap::new();
+        for entry in mod_bank.for_device(spec.id) {
+            if entry.depth.is_finite() {
+                *bank_mod_by_port
+                    .entry((entry.target_device, entry.target_port.as_str()))
+                    .or_insert(0.0) += entry.depth;
             }
         }
 
@@ -177,13 +227,20 @@ pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &m
                     },
                 );
             }
-            let mod_range = if rp.mod_range.abs() > 1.0e-4 {
+            let bank_signed = bank_mod_by_port
+                .get(&(Some(rp.target_device), rp.target_key.as_str()))
+                .or_else(|| bank_mod_by_port.get(&(Some(spec.id), rp.key.as_str())))
+                .copied()
+                .unwrap_or(0.0);
+            let mod_range = if rp.mod_range.abs() > 1.0e-4 || bank_signed.abs() > 1.0e-4 {
                 let signed = signed_mod
                     .get(&(rp.target_device, rp.target_key.as_str()))
                     .copied()
-                    .unwrap_or(rp.mod_range);
+                    .unwrap_or(0.0);
                 let effective = if signed.abs() > 1.0e-4 {
                     signed
+                } else if bank_signed.abs() > 1.0e-4 {
+                    bank_signed
                 } else {
                     rp.mod_range
                 };
@@ -319,13 +376,18 @@ pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &m
         });
 
         let mut subtitle = spec.subtitle;
+        if kind == DeviceKindVm::Compressor {
+            if let Some(gr_db) = probe.and_then(|p| p.device_gr_db(track_id.0, dev_idx as u16)) {
+                subtitle = format!("GR {gr_db:.1} dB");
+            }
+        }
         let pdc_frames = sync.device_pdc_frames(dev_id);
         if pdc_frames > 0 {
-            let pdc_ms = frames_to_ms(pdc_frames, sync.pdc_sample_rate);
+            let pdc_tag = format_pdc_suffix(pdc_frames, sync.pdc_sample_rate);
             if subtitle.is_empty() {
-                subtitle = format!("PDC {pdc_frames} smp ({pdc_ms:.1} ms)");
+                subtitle = pdc_tag;
             } else {
-                subtitle = format!("{subtitle} · PDC {pdc_frames} smp ({pdc_ms:.1} ms)");
+                subtitle = format!("{subtitle} · {pdc_tag}");
             }
         }
 
@@ -359,6 +421,165 @@ pub(super) fn enrich_devices(studio: &Studio, vm: &mut StudioViewModel, sync: &m
     }
 }
 
+/// 60 Hz lightweight live device telemetry update (GR readouts, PDC suffix, and modulation depth)
+/// without triggering full device re-projection.
+#[allow(dead_code)]
+pub(crate) fn sync_device_live_telemetry(
+    studio: &Studio,
+    vm: &mut StudioViewModel,
+    sync: &V2SyncState,
+    probe: Option<&DspProbeTelemetry>,
+) {
+    if !studio.is_open() || vm.devices.is_empty() {
+        return;
+    }
+    let track_id = vm.selected_track_id;
+    let mod_bank = studio.mod_telemetry_bank();
+
+    for (dev_idx, dev) in vm.devices.iter_mut().enumerate() {
+        let base_sub = strip_pdc_suffix(&dev.subtitle).to_owned();
+        let mut next_base = base_sub;
+        if dev.kind == DeviceKindVm::Compressor {
+            if let Some(gr_db) = probe.and_then(|p| p.device_gr_db(track_id, dev_idx as u16)) {
+                next_base = format!("GR {gr_db:.1} dB");
+            }
+        }
+        let pdc_frames = sync.device_pdc_frames(dev.id);
+        dev.subtitle = if pdc_frames > 0 {
+            let pdc_tag = format_pdc_suffix(pdc_frames, sync.pdc_sample_rate);
+            if next_base.is_empty() {
+                pdc_tag
+            } else {
+                format!("{next_base} · {pdc_tag}")
+            }
+        } else {
+            next_base
+        };
+
+        apply_mod_bank_to_device_params(dev, &mod_bank);
+    }
+}
+
+fn apply_mod_bank_to_device_params(dev: &mut DeviceVm, mod_bank: &ModTelemetryBank) {
+    let entries = mod_bank.for_device(DeviceId(dev.id));
+    if entries.is_empty() {
+        return;
+    }
+    for param in &mut dev.params {
+        let sum: f32 = entries
+            .iter()
+            .filter(|e| {
+                e.depth.is_finite()
+                    && (e.target_port == param.key
+                        || param
+                            .key
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|tail| tail == e.target_port))
+            })
+            .map(|e| e.depth)
+            .sum();
+        if sum.abs() > 1.0e-4 {
+            param.mod_range = Some(sum.clamp(-1.0, 1.0));
+        }
+    }
+}
+
+/// Collects per-device live telemetry bundles (`PDC` + `GR` + `FFT` + live `Modulator` values)
+/// for `HighFreqOverlay` device card rendering.
+#[allow(dead_code)]
+pub(crate) fn collect_device_live_telemetry(
+    vm: &StudioViewModel,
+    studio: &Studio,
+    sync: &V2SyncState,
+    probe: Option<&DspProbeTelemetry>,
+) -> Vec<DeviceLiveTelemetry> {
+    let track_id = vm.selected_track_id;
+    let mod_bank = studio.mod_telemetry_bank();
+    let track_spectrum = probe.and_then(|p| {
+        if !p.has_rt_spectrum {
+            return None;
+        }
+        p.track_spectrum_db
+            .get(&track_id)
+            .copied()
+            .or(Some(p.master_spectrum_db))
+    });
+
+    vm.devices
+        .iter()
+        .enumerate()
+        .map(|(dev_idx, dev)| {
+            let pdc_frames = sync.device_pdc_frames(dev.id);
+            let pdc_ms = frames_to_ms(pdc_frames, sync.pdc_sample_rate);
+            let gr_db = if dev.kind == DeviceKindVm::Compressor {
+                probe.and_then(|p| p.device_gr_db(track_id, dev_idx as u16))
+            } else {
+                None
+            };
+            let spectrum_db = if matches!(
+                dev.kind,
+                DeviceKindVm::Ladder24 | DeviceKindVm::PeakEq | DeviceKindVm::TiltEq
+            ) || matches!(
+                &dev.kind,
+                DeviceKindVm::Generic { suite_id, .. }
+                    if suite_id.contains("peak-eq") || suite_id.contains("lowpass")
+            ) {
+                track_spectrum
+            } else {
+                None
+            };
+            let entries = mod_bank.for_device(DeviceId(dev.id));
+            let mut mod_live_params = Vec::new();
+            for param in &dev.params {
+                if let Some(depth) = param.mod_range.filter(|d| d.abs() > 1.0e-4) {
+                    let probe_live = probe.and_then(|p| {
+                        entries.iter().enumerate().find_map(|(slot_idx, e)| {
+                            let matches_port = e.target_port == param.key
+                                || param
+                                    .key
+                                    .rsplit('.')
+                                    .next()
+                                    .is_some_and(|tail| tail == e.target_port);
+                            if matches_port {
+                                p.modulator_value(track_id, slot_idx as u16)
+                                    .or(e.live_value)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    let fallback_live = entries.iter().find_map(|e| {
+                        let matches_port = e.target_port == param.key
+                            || param
+                                .key
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|tail| tail == e.target_port);
+                        if matches_port {
+                            e.live_value
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(live) = probe_live.or(fallback_live).filter(|v| v.is_finite()) {
+                        let effective = (param.value + live * depth).clamp(0.0, 1.0);
+                        mod_live_params.push((param.id, effective));
+                    }
+                }
+            }
+            DeviceLiveTelemetry {
+                device_id: dev.id,
+                pdc_frames,
+                pdc_ms,
+                gr_db,
+                spectrum_db,
+                mod_live_params,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn frames_to_ms(frames: u32, sample_rate: u32) -> f32 {
     if frames == 0 || sample_rate == 0 {
         0.0
@@ -367,19 +588,35 @@ pub(super) fn frames_to_ms(frames: u32, sample_rate: u32) -> f32 {
     }
 }
 
+fn is_parallel_container_kind(kind: &str) -> bool {
+    kind.contains("layer") || kind.contains("selector") || kind.contains("parallel")
+}
+
 fn compute_device_pdc_frames(device: &Device, nodes: &BTreeMap<u64, NodeCompileSummary>) -> u32 {
     if !device.enabled {
         return 0;
     }
+    if let Some(node_summary) = nodes.get(&device.id.0) {
+        if device.inner.is_none() || node_summary.intrinsic_latency_frames > 0 {
+            return node_summary.intrinsic_latency_frames;
+        }
+    }
     if let Some(suite) = device.inner.as_deref() {
+        let parallel = is_parallel_container_kind(device.kind.as_str())
+            || suite
+                .origin
+                .as_ref()
+                .is_some_and(|o| is_parallel_container_kind(o.kind.as_str()));
         let mut total = 0_u32;
         for node in &suite.nodes {
-            total = total.saturating_add(compute_device_pdc_frames(node, nodes));
+            let child = compute_device_pdc_frames(node, nodes);
+            total = if parallel {
+                total.max(child)
+            } else {
+                total.saturating_add(child)
+            };
         }
         return total;
-    }
-    if let Some(node_summary) = nodes.get(&device.id.0) {
-        return node_summary.intrinsic_latency_frames;
     }
     device_params::registry()
         .module(device.kind.as_str(), device.module_version)
@@ -422,6 +659,9 @@ pub(super) fn refresh_pdc_summary(studio: &Studio, sync: &mut V2SyncState) {
 
 pub(super) fn apply_track_pdc_labels(vm: &mut StudioViewModel, sync: &V2SyncState) {
     for tr in &mut vm.tracks {
+        if tr.routing_label.contains("ms") {
+            continue;
+        }
         let (intrinsic, comp) = sync.track_pdc_frames(tr.id);
         if intrinsic > 0 {
             let ms = frames_to_ms(intrinsic, sync.pdc_sample_rate);
@@ -430,5 +670,94 @@ pub(super) fn apply_track_pdc_labels(vm: &mut StudioViewModel, sync: &V2SyncStat
             let ms = frames_to_ms(comp, sync.pdc_sample_rate);
             tr.routing_label = format!("{} · PDC {ms:.1}ms", tr.routing_label);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use purloom_core::{Command, DeviceId, ModuleKind, ParamKey, Project, TrackId};
+    use purloom_devices::factory::TEMPLATES;
+    use purloom_engine::DSP_PROBE_SPECTRUM_BANDS;
+
+    use super::*;
+    use crate::studio::Services;
+    use crate::v2_sync::meter::SPECTRUM_FLOOR_DB;
+
+    #[test]
+    fn pdc_summary_mod_bank_and_device_live_telemetry_project_cleanly() {
+        let mut studio = Studio::from_project(
+            Project::new(),
+            BTreeMap::new(),
+            PathBuf::from("devices-pdc-ut"),
+            Services::headless(),
+        );
+        let tid = TrackId(
+            studio
+                .commit(Command::AddTrack {
+                    name: "Mix".to_owned(),
+                })
+                .changes
+                .created[0],
+        );
+        for kind in ["purloom.compressor", "purloom.peak-eq"] {
+            assert!(TEMPLATES.iter().any(|t| t.kind == kind));
+            assert!(studio.insert_factory_device(kind, tid, None).changed);
+        }
+
+        let mut vm = StudioViewModel::empty(None);
+        vm.selected_track_id = tid.0;
+        let mut sync = V2SyncState::default();
+        refresh_pdc_summary(&studio, &mut sync);
+        vm.reproject_selection(studio.project());
+
+        let mut probe = DspProbeTelemetry::default();
+        probe.compressor_gr.insert((tid.0, 0), (-4.3, -10.0));
+        probe.has_rt_spectrum = true;
+        probe.master_spectrum_db = [SPECTRUM_FLOOR_DB; DSP_PROBE_SPECTRUM_BANDS];
+        probe.master_spectrum_db[12] = -6.0;
+        probe.modulator_values.insert((tid.0, 0), 0.5);
+
+        enrich_devices_with_telemetry(&studio, &mut vm, &mut sync, Some(&probe));
+        assert_eq!(vm.devices.len(), 2);
+        let comp = vm
+            .devices
+            .iter()
+            .find(|d| d.kind == DeviceKindVm::Compressor)
+            .expect("Compressor device");
+        assert_eq!(comp.subtitle, "GR -4.3 dB");
+
+        let collected = collect_device_live_telemetry(&vm, &studio, &sync, Some(&probe));
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].gr_db, Some(-4.3));
+        assert!(collected[1].spectrum_db.is_some());
+
+        // Verify explicit node latency propagates cleanly into device PDC suffix and sync_device_live_telemetry
+        let dev_id = DeviceId(comp.id);
+        let fake_nodes = BTreeMap::from([(
+            dev_id.0,
+            NodeCompileSummary {
+                node_id: dev_id.0,
+                intrinsic_latency_frames: 240,
+                pdc_delay_frames: 0,
+                feedback_domain: None,
+                audio_rate: false,
+            },
+        )]);
+        let raw_dev = studio
+            .project()
+            .track(tid)
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.id == dev_id)
+            .unwrap();
+        assert_eq!(compute_device_pdc_frames(raw_dev, &fake_nodes), 240);
+
+        sync.pdc_device_latency_frames.insert(dev_id.0, 240);
+        sync_device_live_telemetry(&studio, &mut vm, &sync, Some(&probe));
+        assert!(vm.devices[0].subtitle.contains("PDC 240 smp (5.0 ms)"));
+        let _ = (ModuleKind::new("purloom.peq"), ParamKey::new("freq"));
     }
 }

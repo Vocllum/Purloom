@@ -11,10 +11,10 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, BufferChoice, BusMix, Choice, Clock, DeviceCaps, DriverEvent, EngineConfig,
-    EngineError, HostControl, HostedPluginSlot, LaunchTiming, LauncherAction, LauncherState,
-    Preference, PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS,
-    MAX_PLAN_FRAMES,
+    host_with_midi, BufferChoice, BusMix, Choice, Clock, DeviceCaps, DriverEvent, DspProbeConsumer,
+    EngineConfig, EngineError, HostControl, HostedPluginSlot, LaunchTiming, LauncherAction,
+    LauncherState, Preference, PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry,
+    MAX_DAG_WORKERS, MAX_PLAN_FRAMES,
 };
 
 use super::backend::{driver_bits, Backend, BackendError, EventSink, RunningStream};
@@ -441,6 +441,12 @@ impl Session {
             .map_or_else(LauncherState::default, |host| {
                 host.banks.launcher_state(track)
             })
+    }
+
+    pub(crate) fn take_dsp_probe_consumer(&mut self) -> Option<DspProbeConsumer> {
+        self.host
+            .as_mut()
+            .and_then(|host| host.control.take_dsp_probe_consumer())
     }
 
     pub fn set_muted(&mut self, muted: bool) {

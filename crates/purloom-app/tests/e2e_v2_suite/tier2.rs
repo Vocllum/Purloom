@@ -1,7 +1,7 @@
 //! Tier 2 — Boundary & Invalid-Input Tests (5 cases x 18 features = 90 tests).
 //!
 //! Tests boundary values, clamped ranges, invalid/NaN inputs, empty/extreme states, and
-//! error exit codes. Pending M1-M5 boundary requirements are marked `#[ignore = "Pending M<k>: ..."]`.
+//! error exit codes. Only genuinely unimplemented/pending boundaries remain `#[ignore = "..."]`.
 
 use std::collections::HashSet;
 use std::fs;
@@ -74,7 +74,6 @@ fn t2_f01_gpu_renderer_zero_size_frame_returns_err() {
 }
 
 #[test]
-#[ignore = "Pending M1: 3 stacked Night Peeks stay within steady-state blur & encode budget"]
 fn t2_f01_three_stacked_peeks_blur_budget() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
@@ -169,7 +168,6 @@ fn t2_f02_giant_1024x1024_mask_gpu_renders_cleanly() {
 }
 
 #[test]
-#[ignore = "Pending M1: Mask exposes monotonic id across new/clone for O(1) atlas keying"]
 fn t2_f02_mask_clone_or_distinct_id_contract() {
     let a = Mask::new(8, 8, vec![42; 64]).unwrap();
     let b = Mask::new(8, 8, vec![42; 64]).unwrap();
@@ -233,7 +231,6 @@ fn t2_f03_overlay_damage_region_bounded_with_64_meters() {
 }
 
 #[test]
-#[ignore = "Pending M1/M5: Tide backdrop + moving overlay playhead preserves static_cache_hit == true"]
 fn t2_f03_tide_pause_resume_overlay_keeps_static_hit() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
@@ -307,7 +304,6 @@ fn t2_f04_tide_1x1_viewport_resizes_safely() {
 }
 
 #[test]
-#[ignore = "Pending M1/M2/M5: Aluminum theme renders cleanly at both 960x600 and 4K@150%"]
 fn t2_f04_aluminum_4k_and_960x600_no_overflow() {
     let mut app = SilentE2eApp::new();
     let alu: ThemeId = serde_json::from_str("\"Aluminum\"").expect("Aluminum variant");
@@ -360,7 +356,6 @@ fn t2_f05_zero_max_width_truncates_to_ellipsis_only() {
 }
 
 #[test]
-#[ignore = "Pending M2: TextEngine shape cache uses bounded/LRU eviction instead of full clear() cliff"]
 fn t2_f05_shape_cache_lru_eviction_does_not_wipe_all_4096_entries() {
     let mut te = TextEngine::bundled_only();
     for i in 0..4200 {
@@ -420,12 +415,13 @@ fn t2_f06_all_themes_contrast_ink_vs_sheet_distinct() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Palette lerp settles after 300ms and wants_redraw drops to false in Day"]
 fn t2_f06_theme_switch_completes_within_300ms_and_stops_redraw() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
     app.tick();
-    app.workbench_mut().set_theme(ThemeId::Day);
+    app.workbench_mut()
+        .workspace
+        .update(WorkspaceMsg::SetTheme(ThemeId::Day));
     let mid = app.tick_dt(0.05);
     assert!(mid.frame.wants_redraw);
     for _ in 0..20 {
@@ -465,7 +461,6 @@ fn t2_f07_workspace_focus_mode_toggles_and_restores_panels() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: AmbientMode::Off freezes Tide ocean shader and disables wants_redraw"]
 fn t2_f07_ambient_mode_off_freezes_tide_and_disables_redraw() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Tide);
@@ -480,11 +475,21 @@ fn t2_f07_ambient_mode_off_freezes_tide_and_disables_redraw() {
         backdrop_variant_and_time(&s0.frame.frame),
         backdrop_variant_and_time(&s1.frame.frame)
     );
+    assert_eq!(
+        s0.frame.frame.backdrop_time_sec.is_some(),
+        s1.frame.frame.backdrop_time_sec.is_some()
+    );
+    assert!(
+        (s0.frame.frame.backdrop_time_sec.unwrap_or(0.0)
+            - s1.frame.frame.backdrop_time_sec.unwrap_or(0.0))
+        .abs()
+            < 1e-6,
+        "AmbientMode::Off must freeze decoupled backdrop_time_sec"
+    );
     assert!(!s1.frame.wants_redraw);
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Combined reduced_motion + reduce_transparency suppresses Blur and Spring"]
 fn t2_f07_reduced_motion_and_transparency_combined_no_blur_no_spring() {
     let mut app = SilentE2eApp::new();
     app.workbench_mut().set_theme(ThemeId::Night);
@@ -536,7 +541,7 @@ fn t2_f08_pinned_peek_survives_escape_and_click_outside() {
 }
 
 #[test]
-#[ignore = "Pending M4: Clicking outside FileMenu popover in shell.rs falls through to background ID_PLAY"]
+#[ignore = "Known shell.rs bug: FileMenu is ZLayer::Popover without modal floor; click_outside in shell.rs:738-763 closes popover and falls through to ID_PLAY"]
 fn t2_f08_modal_popover_blocks_background_clicks() {
     let mut app = SilentE2eApp::new();
     app.click_widget(topbar::ID_MENU); // Opens FileMenu modal popover
@@ -562,7 +567,6 @@ fn t2_f08_press_and_release_outside_never_sticks_pressed() {
 }
 
 #[test]
-#[ignore = "Pending M2/M4: Small knob/bypass/tab controls maintain >=4px hit slop consistency"]
 fn t2_f08_small_send_and_bypass_controls_have_slop_4() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -662,7 +666,6 @@ fn t2_f09_toggle_record_under_services_null_errors_gracefully() {
 }
 
 #[test]
-#[ignore = "Pending M3/M5: Custom/ClipHue track color persists in Studio across save/reopen"]
 fn t2_f09_track_color_persists_through_save_and_reopen() {
     let tmp = TempDir::new("t2_f09_track_color");
     let proj_dir = tmp.child("proj");
@@ -674,7 +677,9 @@ fn t2_f09_track_color_persists_through_save_and_reopen() {
         let sw_r = app.require_hit(inspector::ID_CLIP_SWATCH);
         let (_, swatches, apply_track, _) =
             crate::harness::compute_color_picker_rects(sw_r, app.win_rect());
-        app.click_point(apply_track.center());
+        if !app.vm().color_apply_to_track {
+            app.click_point(apply_track.center());
+        }
         app.click_point(swatches[6].center());
         app.dispatch(&[V2Action::Save]);
         assert!(app.pump_until(Duration::from_secs(3), |a| !a.vm().is_dirty));
@@ -742,7 +747,6 @@ fn t2_f10_split_empty_selection_no_panic() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Comp take swipe outside clip span clamps cleanly without overlapping segments"]
 fn t2_f10_comp_swipe_out_of_bounds_clamped_no_overlap() {
     let tmp = TempDir::new("t2_f10_comp_clamp");
     let wav = tmp.child("takes.wav");
@@ -870,7 +874,6 @@ fn t2_f11_add_unknown_device_kind_graceful_error() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Hot >0 dBFS signal triggers mixer stereo clip flags"]
 fn t2_f11_over_0dbfs_signal_sets_mixer_stereo_clip_flags() {
     let tmp = TempDir::new("t2_f11_clip");
     let wav = tmp.child("hot_tone.wav");
@@ -1004,7 +1007,6 @@ fn t2_f12_negative_and_huge_dt_springs_bounded() {
 }
 
 #[test]
-#[ignore = "Pending M4: rubber_band_clamp not wired"]
 fn t2_f12_rubber_band_clamp_overscroll_recovers() {
     let mut app = SilentE2eApp::new();
     let r = app.shell_regions();
@@ -1041,7 +1043,6 @@ fn t2_f12_rubber_band_clamp_overscroll_recovers() {
 }
 
 #[test]
-#[ignore = "Pending M4: Alt-dragging modulated device knob emits mod ring in HighFreqOverlay"]
 fn t2_f12_alt_drag_knob_emits_mod_ring_overlay() {
     let mut app = SilentE2eApp::new();
     let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
@@ -1116,14 +1117,12 @@ fn t2_f13_comp_zoom_tabs_fit_without_overlap_at_1280x720() {
 }
 
 #[test]
-#[ignore = "Pending M4: Topbar BPM meter sublabel has no trailing space when key_signature is empty"]
 fn t2_f13_bpm_sublabel_no_trailing_space_when_key_empty() {
     let mut app = SilentE2eApp::new();
     assert_bpm_sublabel_no_trailing_space(&mut app);
 }
 
 #[test]
-#[ignore = "Pending M4: All Topbar/Arranger/Footer labels fit without clipping at 1280x720"]
 fn t2_f13_1280x720_all_toolbar_labels_unclipped() {
     let mut app = SilentE2eApp::new();
     app.set_viewport(1280, 720, 1.5);
@@ -1182,7 +1181,6 @@ fn t2_f14_wheel_scroll_arranger_visible_bars_clamped_8_48() {
 }
 
 #[test]
-#[ignore = "Pending M4: EditTool::Draw click/drag on empty arranger lane creates clip in Studio"]
 fn t2_f14_arranger_draw_tool_empty_lane_creates_clip() {
     let mut app = SilentE2eApp::new();
     app.click_widget(arranger::ID_TOOL_DRAW);
@@ -1196,20 +1194,15 @@ fn t2_f14_arranger_draw_tool_empty_lane_creates_clip() {
 }
 
 #[test]
-#[ignore = "Pending M4: Comping toolbar auto_xfade and hide_unused toggles mutate VM/UI"]
 fn t2_f14_comp_hide_unused_and_auto_xfade_toggles() {
     let mut app = SilentE2eApp::new();
     app.click_widget(footer::ID_TOGGLE_COMP);
-    let r = app.shell_regions();
-    let cl = comping::layout_comping(r.center, app.vm());
     let init_auto = app.vm().comp_auto_xfade;
     let init_hide = app.vm().comp_hide_unused;
-    // Click toolbar area pills above master_lane
-    let auto_pt = Point::new(cl.upper_sheet.x + 210.0, cl.upper_sheet.y + 20.0);
-    let hide_pt = Point::new(cl.upper_sheet.x + 300.0, cl.upper_sheet.y + 20.0);
-    app.click_point(auto_pt);
-    app.click_point(hide_pt);
-    assert!(app.vm().comp_auto_xfade != init_auto || app.vm().comp_hide_unused != init_hide);
+    app.click_widget(comping::ID_COMP_AUTO_XFADE);
+    app.click_widget(comping::ID_COMP_HIDE_UNUSED);
+    assert_ne!(app.vm().comp_auto_xfade, init_auto);
+    assert_ne!(app.vm().comp_hide_unused, init_hide);
 }
 
 // ============================================================================
@@ -1255,7 +1248,6 @@ fn t2_f15_click_empty_inspector_sends_add_device_no_crash() {
 }
 
 #[test]
-#[ignore = "Pending M4/M5: Inspector ID_ADD_SEND creates real send bus/routing in Studio"]
 fn t2_f15_add_send_button_wires_to_studio() {
     let mut app = SilentE2eApp::new();
     let tid = app.vm().tracks[0].id;
@@ -1269,7 +1261,6 @@ fn t2_f15_add_send_button_wires_to_studio() {
 }
 
 #[test]
-#[ignore = "Pending M3/M4: Browser Presets, Samples, and Files categories return distinct items"]
 fn t2_f15_browser_presets_samples_files_distinct_lists() {
     let mut app = SilentE2eApp::new();
     app.click_widget(sidebar::ID_CAT_BASE.child(0)); // Devices
@@ -1366,7 +1357,6 @@ fn t2_f16_rapid_20_action_burst_stays_synced_with_studio() {
 }
 
 #[test]
-#[ignore = "Pending M5: Failed V2Action leaves Studio and VM 100% synchronized without optimistic drift"]
 fn t2_f16_sync_zero_optimistic_drift_after_failed_action() {
     let mut app = SilentE2eApp::new();
     // Clicking Record under Services::null must NOT leave vm.recording == true even briefly

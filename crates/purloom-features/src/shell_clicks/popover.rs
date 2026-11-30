@@ -2381,7 +2381,7 @@ impl V2Workbench {
                     }
                 }
             }
-            ActivePopover::None => {}
+            ActivePopover::None | ActivePopover::AddModulatorMenu(_) => {}
         }
         false
     }

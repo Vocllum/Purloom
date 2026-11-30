@@ -28,9 +28,14 @@ pub use bus::ClipMap;
 pub use compile::compile as compile_with_project_fades;
 pub use compile::{
     check_connection, compile, compile_events, compile_events_within, compile_lanes, compile_live,
-    compile_track, compile_with_edge_fade, compile_with_event_limit, compile_with_plugin_latencies,
-    compile_with_policy, flatten, place_clip, prepare_assets, Budget, CompileError, Compiled,
-    Diagnostic, DiagnosticKind, LanePlan, Placement, Severity, Subject, TrackBuild, EDGE_FADE_MS,
+    compile_sidechain_plan, compile_sidechain_plan_with_taps, compile_track,
+    compile_with_edge_fade, compile_with_event_limit, compile_with_plugin_latencies,
+    compile_with_policy, compute_flat_pdc, flatten, flatten_with_cross_mod, place_clip,
+    prepare_assets, Budget, CompileError, Compiled, CompiledMixerMod, CompiledSidechainPlan,
+    CompiledSidechainRoute, CrossDeviceModRoute, CrossModFlattenResult, Diagnostic, DiagnosticKind,
+    FlatPdcPlan, LanePlan, MixerModTarget, Placement, Severity, SidechainTap,
+    SidechainTapOverride, SidechainTargetKind, Subject, TrackBuild, TrackPdcBreakdown,
+    EDGE_FADE_MS,
 };
 pub use compile::{
     drum_kit, factory_def, factory_definitions, plan_expand, plan_expand_report, plan_upgrade,
@@ -49,7 +54,12 @@ pub use graph::{
     EVENT_CAP_GLOBAL, EVENT_CAP_VOICE, MAX_FAN_IN, MAX_PLAN_BYTES, MAX_PLAN_COST, MAX_PLAN_NODES,
     MAX_PLAN_WIRES, MAX_VOICES, ROOT_AUDIO_IN, ROOT_AUDIO_OUT, ROOT_NOTES, STEAL_FADE_FRAMES,
 };
-pub use launcher::{LaunchTiming, LauncherAction, LauncherReport, LauncherSource, LauncherState};
+pub use launcher::{
+    evaluate_cycle_operators, repeat_sub_step, ArbitrationOwner, CycleEvalContext, CycleOperators,
+    CyclePrng, EvaluatedNoteAction, FollowAction, FollowActionKind, LaunchTiming, LauncherAction,
+    LauncherReport, LauncherSource, LauncherState, OccurrenceCondition, RecurrenceRule,
+    RepeatsSpec, TrackArbitrationOwner,
+};
 pub use live::{LiveConfig, LiveEvent};
 pub use midi::{
     offset_in_block, parse_midi, MidiConsumers, MidiEvent, MidiParse, MidiPorts, MidiSender,

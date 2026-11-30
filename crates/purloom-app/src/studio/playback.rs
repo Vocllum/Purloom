@@ -395,6 +395,18 @@ impl Studio {
             .map_or([0.0; 2], |port| port.take_peaks())
     }
 
+    pub fn take_dsp_probe_consumer(&mut self) -> Option<purloom_engine::DspProbeConsumer> {
+        let rx = self
+            .audio
+            .port
+            .as_mut()
+            .and_then(|port| port.take_dsp_probe_consumer());
+        if rx.is_some() {
+            self.meter_bank.rt_probe_attached = true;
+        }
+        rx
+    }
+
     /// Latest complete callback's stereo peaks where each track joins the main mix.
     pub fn track_peaks(&self) -> Vec<(TrackId, [f32; 2])> {
         let Some(port) = self.audio.port.as_ref().filter(|_| self.is_open()) else {
