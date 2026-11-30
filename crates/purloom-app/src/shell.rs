@@ -10,7 +10,8 @@ use std::time::Instant;
 use purloom_core::TrackId;
 use purloom_gfx::{
     hash_commands, BackendStats, Color, Command as GfxCommand, CpuSkiaBackend, DeviceDamage,
-    FrameScene, HighFreqOverlay, IRect, Image, OverlayScene, Point, Rect, RetainedLayer, Scene,
+    FrameScene, GpuContext, GpuFrameTimings, GpuRenderer, GpuSurface, HighFreqOverlay, IRect,
+    Image, OverlayScene, Point, Rect, RetainedLayer, Scene, WgpuPowerPreference, WgpuPresentMode,
 };
 use purloom_ui::{CursorIcon, Event, RegisteredSlot, TelemetrySlotKind, TextSystem, Ui};
 use winit::application::ApplicationHandler;
@@ -312,10 +313,24 @@ fn build_telemetry_overlay(
     overlay
 }
 
+enum SurfaceTarget {
+    Gpu {
+        surface: GpuSurface,
+        renderer: GpuRenderer,
+        last_overlay: HighFreqOverlay,
+        last_playhead_color: Color,
+        last_scale: f32,
+        has_frame: bool,
+    },
+    Software {
+        _context: softbuffer::Context<Arc<Window>>,
+        target: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    },
+}
+
 struct Surface {
-    window: Rc<Window>,
-    _context: softbuffer::Context<Rc<Window>>,
-    target: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    window: Arc<Window>,
+    target: SurfaceTarget,
 }
 
 struct Geometry {
@@ -786,11 +801,11 @@ impl WindowShell {
         self.wants_frame_with(host.wants_frame())
     }
 
-    fn render(
+    fn compose_and_sync_ui(
         &mut self,
         geometry: &Geometry,
         host: &Rc<RefCell<StudioHost>>,
-    ) -> Result<bool, ShellError> {
+    ) -> (Scene, HighFreqOverlay, Color, u64) {
         let events = std::mem::take(&mut self.events);
         let extended = std::mem::take(&mut self.extended_events);
         let scene = {
@@ -808,12 +823,7 @@ impl WindowShell {
         }
         let overlay = build_telemetry_overlay(self.ui.telemetry_slots(), &host.borrow(), &self.ui);
         let playhead_color = self.ui.theme().palette.accent_playhead;
-        let rasterized = self.presenter.submit_scene_with_overlay(
-            scene,
-            overlay,
-            playhead_color,
-            self.ui.theme_epoch(),
-        )?;
+        let theme_epoch = self.ui.theme_epoch();
         self.dirty = false;
         let icon = self.ui.cursor();
         if icon != self.cursor {
@@ -822,7 +832,18 @@ impl WindowShell {
             }
             self.cursor = icon;
         }
-        Ok(rasterized)
+        (scene, overlay, playhead_color, theme_epoch)
+    }
+
+    fn render(
+        &mut self,
+        geometry: &Geometry,
+        host: &Rc<RefCell<StudioHost>>,
+    ) -> Result<bool, ShellError> {
+        let (scene, overlay, playhead_color, theme_epoch) =
+            self.compose_and_sync_ui(geometry, host);
+        self.presenter
+            .submit_scene_with_overlay(scene, overlay, playhead_color, theme_epoch)
     }
 
     fn redraw(&mut self, host: &Rc<RefCell<StudioHost>>) -> Result<(), ShellError> {
@@ -836,21 +857,92 @@ impl WindowShell {
         else {
             return Ok(());
         };
+        let is_gpu = self
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.target, SurfaceTarget::Gpu { .. }));
+        if is_gpu {
+            let wants = self.wants_frame(&host.borrow());
+            let frame_start = Instant::now();
+            if wants {
+                let compose_start = Instant::now();
+                let (scene, overlay, playhead_color, theme_epoch) =
+                    self.compose_and_sync_ui(&geometry, host);
+                let compose_us = compose_start.elapsed().as_micros() as u64;
+                let mut frame = FrameScene::new(scene);
+                frame.overlay = overlay.clone();
+                if let Some(Surface {
+                    target:
+                        SurfaceTarget::Gpu {
+                            surface: gpu_surface,
+                            renderer,
+                            last_overlay,
+                            last_playhead_color,
+                            last_scale,
+                            has_frame,
+                        },
+                    ..
+                }) = self.surface.as_mut()
+                {
+                    let timings = renderer
+                        .render_to_surface(gpu_surface, &frame, theme_epoch, playhead_color)
+                        .map_err(failure)?;
+                    *last_overlay = overlay;
+                    *last_playhead_color = playhead_color;
+                    *last_scale = geometry.scale as f32;
+                    *has_frame = true;
+                    self.buffer_size = physical;
+                    log_gpu_frame_csv(
+                        self.drawn,
+                        compose_us,
+                        timings,
+                        frame_start.elapsed().as_micros() as u64,
+                    );
+                }
+            } else if let Some(Surface {
+                target:
+                    SurfaceTarget::Gpu {
+                        surface: gpu_surface,
+                        renderer,
+                        last_overlay,
+                        last_playhead_color,
+                        last_scale,
+                        has_frame,
+                    },
+                ..
+            }) = self.surface.as_mut()
+            {
+                if *has_frame {
+                    let ov = OverlayScene::from_high_freq(last_overlay, *last_playhead_color);
+                    let _ = renderer
+                        .render_overlay_to_surface(gpu_surface, &ov, *last_scale)
+                        .map_err(failure)?;
+                }
+            }
+            self.drawn = self.drawn.saturating_add(1);
+            self.frames_left = self.frames_left.saturating_sub(1);
+            return Ok(());
+        }
+
         let rendered_this_redraw = if self.wants_frame(&host.borrow()) {
             let _ = self.render(&geometry, host)?;
             true
         } else {
             false
         };
-        let Some(surface) = self.surface.as_mut() else {
+        let Some(Surface {
+            target: SurfaceTarget::Software { target, .. },
+            ..
+        }) = self.surface.as_mut()
+        else {
             return Ok(());
         };
         if self.buffer_size != physical {
-            surface.target.resize(width, height).map_err(failure)?;
+            target.resize(width, height).map_err(failure)?;
             self.buffer_size = physical;
             self.presenter.mark_surface_dirty();
         }
-        let mut buffer = surface.target.buffer_mut().map_err(failure)?;
+        let mut buffer = target.buffer_mut().map_err(failure)?;
         let age = buffer.age();
         let (plan, sb_damage) =
             self.presenter
@@ -872,10 +964,48 @@ impl WindowShell {
     }
 }
 
+fn log_gpu_frame_csv(frame_idx: u32, compose_us: u64, t: GpuFrameTimings, wall_us: u64) {
+    let Ok(path) = std::env::var("PURLOOM_FRAME_CSV") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    use std::io::Write;
+    let exists = std::path::Path::new(&path).exists();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        if !exists {
+            let _ = writeln!(
+                file,
+                "frame,backend,compose_us,encode_us,submit_us,gpu_total_us,wall_us,draw_calls,sdf_instances,atlas_instances,path_vertices,blur_passes,atlas_uploads,static_hit"
+            );
+        }
+        let _ = writeln!(
+            file,
+            "{frame_idx},wgpu,{compose_us},{},{},{},{wall_us},{},{},{},{},{},{},{}",
+            t.encode_us,
+            t.submit_us,
+            t.total_us,
+            t.draw_calls,
+            t.sdf_instances,
+            t.atlas_instances,
+            t.path_vertices,
+            t.blur_passes,
+            t.atlas_uploads,
+            u8::from(t.static_cache_hit),
+        );
+    }
+}
+
 /// Multi-window-ready winit `ApplicationHandler` holding one shared `Rc<RefCell<StudioHost>>` and
 /// a `WindowId`-keyed map of independent `WindowShell` instances.
 struct ShellApp {
     host: Rc<RefCell<StudioHost>>,
+    gpu_ctx: Option<Arc<GpuContext>>,
     windows: HashMap<WindowId, WindowShell>,
     primary_window: Option<WindowId>,
     pending_primary: Option<WindowShell>,
@@ -889,6 +1019,7 @@ impl ShellApp {
         let primary = WindowShell::new(WindowRole::Primary, ui, args);
         Self {
             host,
+            gpu_ctx: None,
             windows: HashMap::new(),
             primary_window: None,
             pending_primary: Some(primary),
@@ -898,6 +1029,7 @@ impl ShellApp {
     }
 
     fn create_surface(
+        &mut self,
         event_loop: &ActiveEventLoop,
         title: String,
     ) -> Result<(WindowId, Surface), ShellError> {
@@ -907,15 +1039,57 @@ impl ShellApp {
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
         let window = event_loop.create_window(attributes).map_err(failure)?;
         let window_id = window.id();
-        let window = Rc::new(window);
+        let window = Arc::new(window);
+        let force_cpu = std::env::var("PURLOOM_CPU_RENDER")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !force_cpu {
+            if self.gpu_ctx.is_none() {
+                if let Ok(ctx) = GpuContext::new(WgpuPowerPreference::HighPerformance)
+                    .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
+                {
+                    self.gpu_ctx = Some(Arc::new(ctx));
+                }
+            }
+            if let Some(ctx) = self.gpu_ctx.clone() {
+                let sz = window.inner_size();
+                let present_mode = if std::env::var("PURLOOM_PRESENT_IMMEDIATE")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                {
+                    WgpuPresentMode::Immediate
+                } else {
+                    WgpuPresentMode::Mailbox
+                };
+                if let Ok(gpu_surface) =
+                    ctx.create_surface(window.clone(), sz.width, sz.height, present_mode)
+                {
+                    let renderer = GpuRenderer::new(ctx);
+                    return Ok((
+                        window_id,
+                        Surface {
+                            window,
+                            target: SurfaceTarget::Gpu {
+                                surface: gpu_surface,
+                                renderer,
+                                last_overlay: HighFreqOverlay::default(),
+                                last_playhead_color: HighFreqOverlay::DEFAULT_PLAYHEAD_COLOR,
+                                last_scale: 1.0,
+                                has_frame: false,
+                            },
+                        },
+                    ));
+                }
+            }
+        }
         let context = softbuffer::Context::new(window.clone()).map_err(failure)?;
         let target = softbuffer::Surface::new(&context, window.clone()).map_err(failure)?;
         Ok((
             window_id,
             Surface {
                 window,
-                _context: context,
-                target,
+                target: SurfaceTarget::Software {
+                    _context: context,
+                    target,
+                },
             },
         ))
     }
@@ -927,7 +1101,7 @@ impl ShellApp {
         ui: Ui,
     ) -> Result<WindowId, ShellError> {
         let title = self.host.borrow().title();
-        let (window_id, surface) = Self::create_surface(event_loop, title.clone())?;
+        let (window_id, surface) = self.create_surface(event_loop, title.clone())?;
         let args = WindowArgs {
             folder: None,
             device_chain: false,
@@ -1006,7 +1180,7 @@ impl ApplicationHandler<UserEvent> for ShellApp {
         };
         let title = self.host.borrow().title();
         primary.title.clone_from(&title);
-        match Self::create_surface(event_loop, title) {
+        match self.create_surface(event_loop, title) {
             Ok((window_id, surface)) => {
                 primary.translator.set_scale(surface.window.scale_factor());
                 surface.window.request_redraw();

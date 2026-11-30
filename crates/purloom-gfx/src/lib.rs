@@ -2,6 +2,8 @@ mod backend;
 mod cache;
 mod damage;
 mod geometry;
+#[cfg(feature = "wgpu")]
+pub mod gpu;
 mod motion;
 mod raster;
 mod scene;
@@ -20,6 +22,8 @@ pub use damage::{
     DamagePlan, DamageRegionSet, DeviceDamage, DEFAULT_FULL_REDRAW_THRESHOLD, MAX_DAMAGE_RECTS,
 };
 pub use geometry::{Color, IRect, Point, Rect};
+#[cfg(feature = "wgpu")]
+pub use gpu::{GpuContext, GpuFrameTimings, GpuRenderer, GpuSurface};
 pub use motion::{
     DampingRegime, MotionPolicy, Spring, Spring2D, SpringRect, SpringSpec, MAX_SPRING_DT,
 };

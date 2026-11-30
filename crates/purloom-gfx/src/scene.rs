@@ -320,6 +320,32 @@ pub enum Command {
         backdrop: Option<Backdrop>,
     },
     PopLayer,
+    /// Analytic inner shadow or crisp inner highlight (Figma `I1 Well` and `E1/E2/E4` top sheen).
+    InnerShadow {
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        spread: f32,
+        offset: Point,
+        color: Color,
+    },
+    /// Per-corner rounded rectangle (`radii = [tl, tr, br, bl]`) with optional inset border.
+    RoundedRect {
+        rect: Rect,
+        radii: [f32; 4],
+        fill: Color,
+        border_width: f32,
+        border_color: Color,
+    },
+    /// GPU procedural atmosphere backdrop (`0=Day`, `1=Night`, `2=Meadow`, `3=Tide Ocean`).
+    BackdropShader {
+        rect: Rect,
+        radius: f32,
+        variant: u32,
+        time_sec: f32,
+        primary: Color,
+        secondary: Color,
+    },
 }
 
 impl Command {
@@ -338,7 +364,10 @@ impl Command {
             | Self::Gradient { rect, .. }
             | Self::LinearGradient { rect, .. }
             | Self::Tile { rect, .. }
-            | Self::Image { rect, .. } => (!rect.is_empty()).then_some(*rect),
+            | Self::Image { rect, .. }
+            | Self::InnerShadow { rect, .. }
+            | Self::RoundedRect { rect, .. }
+            | Self::BackdropShader { rect, .. } => (!rect.is_empty()).then_some(*rect),
             Self::Line {
                 from, to, width, ..
             } => {
@@ -1554,6 +1583,54 @@ fn hash_command(h: &mut FnvHasher, command: &Command) {
         }
         Command::PopLayer => {
             h.write_u8(19);
+        }
+        Command::InnerShadow {
+            rect,
+            radius,
+            blur,
+            spread,
+            offset,
+            color,
+        } => {
+            h.write_u8(20);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            h.write_f32(*blur);
+            h.write_f32(*spread);
+            hash_point(h, *offset);
+            hash_color(h, *color);
+        }
+        Command::RoundedRect {
+            rect,
+            radii,
+            fill,
+            border_width,
+            border_color,
+        } => {
+            h.write_u8(21);
+            hash_rect(h, *rect);
+            for &r in radii {
+                h.write_f32(r);
+            }
+            hash_color(h, *fill);
+            h.write_f32(*border_width);
+            hash_color(h, *border_color);
+        }
+        Command::BackdropShader {
+            rect,
+            radius,
+            variant,
+            time_sec,
+            primary,
+            secondary,
+        } => {
+            h.write_u8(22);
+            hash_rect(h, *rect);
+            h.write_f32(*radius);
+            h.write_u32(*variant);
+            h.write_f32(*time_sec);
+            hash_color(h, *primary);
+            hash_color(h, *secondary);
         }
     }
 }

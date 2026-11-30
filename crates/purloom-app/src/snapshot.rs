@@ -285,10 +285,37 @@ pub fn render_device_chain(model: &mut DeviceRackModel) -> Scene {
     ui.end_frame()
 }
 
+fn rasterize_snapshot_scene(scene: &Scene, use_gpu: bool) -> Result<purloom_gfx::Image, DemoError> {
+    if use_gpu {
+        let ctx = std::sync::Arc::new(
+            purloom_gfx::GpuContext::new(purloom_gfx::WgpuPowerPreference::HighPerformance)
+                .or_else(|_| {
+                    purloom_gfx::GpuContext::new(purloom_gfx::WgpuPowerPreference::LowPower)
+                })
+                .map_err(DemoError::Raster)?,
+        );
+        let mut renderer = purloom_gfx::GpuRenderer::new(ctx);
+        let frame = purloom_gfx::FrameScene::new(scene.clone());
+        let (img, _) = renderer
+            .render_headless(
+                &frame,
+                1,
+                purloom_gfx::HighFreqOverlay::DEFAULT_PLAYHEAD_COLOR,
+            )
+            .map_err(DemoError::Raster)?;
+        return Ok(img);
+    }
+    rasterize(scene).map_err(DemoError::Raster)
+}
+
 pub fn write_ui_snapshot(dir: &Path) -> Result<PathBuf, DemoError> {
+    write_ui_snapshot_with_backend(dir, false)
+}
+
+fn write_ui_snapshot_with_backend(dir: &Path, use_gpu: bool) -> Result<PathBuf, DemoError> {
     std::fs::create_dir_all(dir).map_err(DemoError::Io)?;
     let mut model = sample_chain();
-    let image = rasterize(&render_device_chain(&mut model)).map_err(DemoError::Raster)?;
+    let image = rasterize_snapshot_scene(&render_device_chain(&mut model), use_gpu)?;
     let path = dir.join("device-chain.png");
     std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
     Ok(path)
@@ -304,9 +331,13 @@ pub fn render_workbench(workbench: &mut Workbench, width: u32, height: u32, scal
     ui.end_frame()
 }
 
-fn write_workbench_snapshot(dir: &Path, workbench: &mut Workbench) -> Result<PathBuf, DemoError> {
+fn write_workbench_snapshot(
+    dir: &Path,
+    workbench: &mut Workbench,
+    use_gpu: bool,
+) -> Result<PathBuf, DemoError> {
     let scene = render_workbench(workbench, SNAPSHOT_WIDTH, ARRANGEMENT_SNAPSHOT_HEIGHT, 1.0);
-    let image = rasterize(&scene).map_err(DemoError::Raster)?;
+    let image = rasterize_snapshot_scene(&scene, use_gpu)?;
     let path = dir.join("arrangement.png");
     std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
     Ok(path)
@@ -315,6 +346,7 @@ fn write_workbench_snapshot(dir: &Path, workbench: &mut Workbench) -> Result<Pat
 fn write_pictures(
     dir: &Path,
     project: Option<&Path>,
+    use_gpu: bool,
     stdout: &mut dyn Write,
 ) -> Result<(), DemoError> {
     let mut workbench = project
@@ -325,10 +357,10 @@ fn write_pictures(
         workbench.load_waveforms(|| {});
         workbench.wait_waveforms();
     }
-    let path = write_ui_snapshot(dir)?;
+    let path = write_ui_snapshot_with_backend(dir, use_gpu)?;
     let _ = writeln!(stdout, "picture: {}", path.display());
     if let Some(workbench) = workbench.as_mut() {
-        let path = write_workbench_snapshot(dir, workbench)?;
+        let path = write_workbench_snapshot(dir, workbench, use_gpu)?;
         let _ = writeln!(stdout, "picture: {}", path.display());
     }
     Ok(())
@@ -340,15 +372,22 @@ pub fn snapshot_command(
     stderr: &mut dyn Write,
 ) -> u8 {
     let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_ref()).collect();
-    let (dir, project) = match args.as_slice() {
-        [dir] => (dir, None),
-        [dir, option, folder] if *option == "--project" => (dir, Some(Path::new(folder))),
+    let (dir, project, use_gpu) = match args.as_slice() {
+        [dir] => (dir, None, false),
+        [dir, flag] if *flag == "--gpu" => (dir, None, true),
+        [dir, option, folder] if *option == "--project" => (dir, Some(Path::new(folder)), false),
+        [dir, option, folder, flag] if *option == "--project" && *flag == "--gpu" => {
+            (dir, Some(Path::new(folder)), true)
+        }
+        [dir, flag, option, folder] if *flag == "--gpu" && *option == "--project" => {
+            (dir, Some(Path::new(folder)), true)
+        }
         _ => {
             let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
             return 2;
         }
     };
-    match write_pictures(Path::new(dir), project, stdout) {
+    match write_pictures(Path::new(dir), project, use_gpu, stdout) {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(stderr, "ui snapshot failed: {error}");

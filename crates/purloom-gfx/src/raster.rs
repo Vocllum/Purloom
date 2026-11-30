@@ -619,6 +619,37 @@ impl Painter {
                 image,
                 filter,
             } => self.draw_image(*rect, image, *filter),
+            Command::InnerShadow {
+                rect,
+                radius,
+                color,
+                ..
+            } => {
+                // Lightweight software reference fallback for inner shadow/sheen.
+                self.outline(*rect, *radius, 1.0, *color);
+            }
+            Command::RoundedRect {
+                rect,
+                radii,
+                fill,
+                border_width,
+                border_color,
+            } => {
+                let r = radii.iter().copied().fold(0.0_f32, f32::max);
+                if fill.a > 0.0 {
+                    self.fill(rounded_rect(*rect, r), &paint(*fill));
+                }
+                if *border_width > 0.0 && border_color.a > 0.0 {
+                    self.outline(*rect, r, *border_width, *border_color);
+                }
+            }
+            Command::BackdropShader {
+                rect,
+                radius,
+                primary,
+                secondary,
+                ..
+            } => self.gradient(*rect, *radius, *primary, *secondary),
             Command::PushClip(_)
             | Command::PushRoundedClip { .. }
             | Command::PopClip
