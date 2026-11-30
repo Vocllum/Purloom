@@ -3,6 +3,8 @@
 #[path = "device_cards.rs"]
 mod cards;
 
+pub use cards::parallel_chain_row_rects;
+
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{
     radius, type_scale, BottomTab, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
@@ -32,6 +34,33 @@ pub struct DeviceCardLayout {
     pub bypass_dot: Rect,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
+    pub is_poly_synth: bool,
+}
+
+/// Shared column geometry for `ParallelRack` (`(macro_x, macro_w, chains_x, chains_w)`).
+/// Guarantees `macro_x + macro_w + 6.0 <= chains_x` and `chains_x + chains_w <= card_r.right() - 8.0`
+/// (when `card_r.width >= 22.0`), with zero overflow across widths.
+pub fn parallel_columns(card_r: Rect) -> (f32, f32, f32, f32) {
+    let pad = 8.0_f32.min((card_r.width * 0.25).max(0.0));
+    let macro_x = card_r.x + pad;
+    let inner_w = (card_r.width - pad * 2.0).max(0.0);
+    let col_gap = 6.0;
+    if inner_w <= col_gap {
+        let chains_x = (macro_x + inner_w).min(card_r.right());
+        return (macro_x, inner_w, chains_x, 0.0);
+    }
+    let avail = inner_w - col_gap;
+    let macro_w = if avail >= 168.0 {
+        let max_macro_w = (avail - 96.0).max(72.0);
+        (card_r.width * 0.34).clamp(72.0, max_macro_w)
+    } else if inner_w >= 100.0 {
+        (card_r.width * 0.34).clamp(32.0_f32.min(avail * 0.45), avail * 0.45)
+    } else {
+        avail * 0.42
+    };
+    let chains_x = macro_x + macro_w + col_gap;
+    let chains_w = (avail - macro_w).max(0.0);
+    (macro_x, macro_w, chains_x, chains_w)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,73 +101,172 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
     }
 
     let gap = 14.0;
-    let weights = [0.24_f32, 0.26, 0.31, 0.19];
-    let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(40.0);
+    let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(0.0);
+    let is_showcase_4 = vm.devices.len() == 4
+        && vm
+            .devices
+            .iter()
+            .any(|d| d.kind == DeviceKindVm::ParallelRack);
+    let raw_weights: Vec<f32> = if is_showcase_4 {
+        vec![0.21, 0.24, 0.36, 0.19]
+    } else {
+        vm.devices
+            .iter()
+            .map(|d| {
+                (d.params.len().clamp(2, 6) as f32) + if d.params.len() > 4 { 1.5 } else { 0.0 }
+            })
+            .collect()
+    };
+    let total_w: f32 = raw_weights.iter().sum::<f32>().max(1.0);
     let mut x = body.x;
     let mut cards_out = Vec::with_capacity(vm.devices.len());
     for (idx, dev) in vm.devices.iter().enumerate() {
-        let w = (avail * weights.get(idx).copied().unwrap_or(0.24)).max(150.0);
-        let card_r = Rect::new(x, body.y, w.min(body.right() - x).max(0.0), body.height);
-        let bypass_dot = Rect::new(card_r.x + 10.0, card_r.y + 9.0, 14.0, 14.0);
+        let share = avail * (raw_weights[idx] / total_w);
+        let w = if !is_showcase_4 && vm.devices.len() <= 2 {
+            share.min(320.0)
+        } else {
+            share
+        };
+        let card_x = x.min(body.right());
+        let card_w = w.min((body.right() - card_x).max(0.0));
+        let card_r = Rect::new(card_x, body.y, card_w, body.height);
+        let bypass_dot = Rect::new(
+            (card_r.x + 10.0).min(card_r.right()),
+            card_r.y + 9.0,
+            14.0_f32.min((card_r.width - 10.0).max(0.0)),
+            14.0_f32.min((card_r.height - 9.0).max(0.0)),
+        );
         let mut knob_rects = Vec::new();
         let mut mode_rects = Vec::new();
+        let is_poly_synth = dev.kind == DeviceKindVm::PolySynth;
 
-        match dev.kind {
+        match &dev.kind {
             DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
                 let mode_y = card_r.y + card_r.height * 0.52;
-                let mw = if dev.kind == DeviceKindVm::Ladder24 {
+                let max_mw = if dev.kind == DeviceKindVm::Ladder24 {
                     46.0
                 } else {
                     34.0
                 };
-                for m in 0..4u8 {
-                    mode_rects.push((
-                        m,
-                        Rect::new(card_r.x + 10.0 + m as f32 * (mw + 4.0), mode_y, mw, 20.0),
-                    ));
+                let mw = ((card_r.width - 20.0 - 12.0).max(0.0) / 4.0).min(max_mw);
+                if mw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
+                    for m in 0..4u8 {
+                        mode_rects.push((
+                            m,
+                            Rect::new(card_r.x + 10.0 + m as f32 * (mw + 4.0), mode_y, mw, 20.0),
+                        ));
+                    }
                 }
                 let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 6.0).clamp(48.0, 74.0);
-                let kw = ((card_r.width - 16.0) / dev.params.len().max(1) as f32).max(28.0);
-                for (pi, p) in dev.params.iter().enumerate() {
-                    knob_rects.push((
-                        p.id,
-                        Rect::new(card_r.x + 8.0 + pi as f32 * kw, knob_y, kw, knob_h),
-                    ));
+                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 74.0);
+                let pad_x = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+                let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                let kw = inner_w / dev.params.len().max(1) as f32;
+                if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
+                    for (pi, p) in dev.params.iter().enumerate() {
+                        knob_rects.push((
+                            p.id,
+                            Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
+                        ));
+                    }
                 }
             }
             DeviceKindVm::ParallelRack => {
-                let macro_x = card_r.x + 20.0;
-                let macro_w = (card_r.width * 0.43).max(96.0);
+                let (macro_x, macro_w, _, _) = parallel_columns(card_r);
                 let cell_w = macro_w * 0.5;
-                let row_gap = 12.0;
-                let avail_h = (card_r.height - 52.0 - row_gap).max(88.0);
-                let cell_h = (avail_h * 0.5).clamp(48.0, 66.0);
-                for (pi, p) in dev.params.iter().take(4).enumerate() {
-                    let row = (pi / 2) as f32;
-                    knob_rects.push((
-                        p.id,
-                        Rect::new(
-                            macro_x + (pi % 2) as f32 * cell_w,
-                            card_r.y + 44.0 + row * (cell_h + row_gap),
-                            cell_w,
-                            cell_h,
-                        ),
-                    ));
+                let row_gap = 10.0;
+                let avail_h = (card_r.height - 52.0 - row_gap).max(0.0);
+                let cell_h = (avail_h * 0.5).min(66.0);
+                if cell_h >= 12.0 && cell_w >= 8.0 {
+                    for (pi, p) in dev.params.iter().take(4).enumerate() {
+                        let row = (pi / 2) as f32;
+                        let ky = card_r.y + 44.0 + row * (cell_h + row_gap);
+                        if ky + cell_h <= card_r.bottom() + 0.01 {
+                            knob_rects.push((
+                                p.id,
+                                Rect::new(macro_x + (pi % 2) as f32 * cell_w, ky, cell_w, cell_h),
+                            ));
+                        }
+                    }
                 }
             }
             DeviceKindVm::TiltEq => {
                 let mode_y = card_r.y + card_r.height * 0.52;
-                mode_rects.push((0, Rect::new(card_r.x + 10.0, mode_y, 54.0, 20.0)));
-                mode_rects.push((1, Rect::new(card_r.x + 68.0, mode_y, 62.0, 20.0)));
+                let bw = ((card_r.width - 24.0).max(0.0) / 2.0).min(62.0);
+                if bw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
+                    mode_rects.push((0, Rect::new(card_r.x + 10.0, mode_y, bw, 20.0)));
+                    mode_rects.push((1, Rect::new(card_r.x + 14.0 + bw, mode_y, bw, 20.0)));
+                }
                 let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 6.0).clamp(48.0, 74.0);
-                let kw = ((card_r.width - 16.0) / dev.params.len().max(1) as f32).max(28.0);
-                for (pi, p) in dev.params.iter().enumerate() {
-                    knob_rects.push((
-                        p.id,
-                        Rect::new(card_r.x + 8.0 + pi as f32 * kw, knob_y, kw, knob_h),
-                    ));
+                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 74.0);
+                let pad_x = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+                let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                let kw = inner_w / dev.params.len().max(1) as f32;
+                if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
+                    for (pi, p) in dev.params.iter().enumerate() {
+                        knob_rects.push((
+                            p.id,
+                            Rect::new(card_r.x + pad_x + pi as f32 * kw, knob_y, kw, knob_h),
+                        ));
+                    }
+                }
+            }
+            DeviceKindVm::Generic { .. } => {
+                let count = dev.params.len().min(8);
+                if count > 0 {
+                    let pad_x = if card_r.width < 64.0 { 4.0 } else { 8.0 };
+                    let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
+                    let single_row = count == 1
+                        || (count <= 4 && card_r.width >= count as f32 * 48.0 + 16.0);
+                    let knob_top_off = if card_r.height < 110.0 {
+                        30.0
+                    } else if single_row {
+                        72.0
+                    } else {
+                        70.0
+                    };
+                    let knob_top = card_r.y + knob_top_off;
+                    let inner_h = (card_r.bottom() - knob_top - 4.0).max(0.0);
+                    if inner_w >= 8.0 && inner_h >= 14.0 {
+                        if single_row {
+                            let kw = inner_w / count as f32;
+                            let knob_h = inner_h.min(82.0);
+                            if kw >= 2.0 {
+                                for (pi, p) in dev.params.iter().take(count).enumerate() {
+                                    knob_rects.push((
+                                        p.id,
+                                        Rect::new(
+                                            card_r.x + pad_x + pi as f32 * kw,
+                                            knob_top,
+                                            kw,
+                                            knob_h,
+                                        ),
+                                    ));
+                                }
+                            }
+                        } else {
+                            let cols = count.div_ceil(2).max(1);
+                            let row_gap = if inner_h < 40.0 { 2.0 } else { 6.0 };
+                            let avail_h = (inner_h - row_gap).max(0.0);
+                            let row_h = (avail_h * 0.5).min(70.0);
+                            let kw = inner_w / cols as f32;
+                            if row_h >= 6.0 && kw >= 2.0 {
+                                for (pi, p) in dev.params.iter().take(count).enumerate() {
+                                    let row = (pi / cols) as f32;
+                                    let col = (pi % cols) as f32;
+                                    knob_rects.push((
+                                        p.id,
+                                        Rect::new(
+                                            card_r.x + pad_x + col * kw,
+                                            knob_top + row * (row_h + row_gap),
+                                            kw,
+                                            row_h,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -148,6 +276,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             bypass_dot,
             knob_rects,
             mode_rects,
+            is_poly_synth,
         });
         x += w + gap;
     }
@@ -210,8 +339,8 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
             );
         }
         for &(m, mr) in &card.mode_rects {
-            let id = if card.device_id == 1 {
-                ID_WAVE_BASE.child(u64::from(m))
+            let id = if card.is_poly_synth {
+                ID_WAVE_BASE.child(card.device_id * 16 + u64::from(m))
             } else {
                 ID_FILTER_BASE.child(card.device_id * 16 + u64::from(m))
             };
@@ -289,11 +418,17 @@ pub fn paint_dock(
             radius: 3.0,
             color: track_color,
         });
-        let tr_name = vm.selected_track().map_or("Keys", |t| t.name.as_str());
+        let tr_name = vm.selected_track().map_or("未选择轨道", |t| t.name.as_str());
+        let name_w = ctx
+            .text
+            .measure(tr_name, &type_scale::LABEL_12)
+            .0
+            .ceil()
+            .clamp(24.0, 140.0);
         ctx.text.draw_label(
             tr_name,
             &type_scale::LABEL_12,
-            Rect::new(dot_x + 8.0, layout.header.y, 44.0, layout.header.height),
+            Rect::new(dot_x + 8.0, layout.header.y, name_w, layout.header.height),
             TextAlign::Start,
             pal.ink,
             ctx.cmds,
@@ -302,7 +437,12 @@ pub fn paint_dock(
         ctx.text.draw_label(
             &cnt,
             &type_scale::SMALL_10_5,
-            Rect::new(dot_x + 54.0, layout.header.y, 80.0, layout.header.height),
+            Rect::new(
+                dot_x + 16.0 + name_w,
+                layout.header.y,
+                90.0,
+                layout.header.height,
+            ),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,

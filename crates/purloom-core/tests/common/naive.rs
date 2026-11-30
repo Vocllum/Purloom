@@ -602,6 +602,7 @@ impl Model {
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
+            | Command::SplitNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
@@ -1235,6 +1236,7 @@ impl Model {
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
+            | Command::SplitNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }

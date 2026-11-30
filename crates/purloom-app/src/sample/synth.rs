@@ -1,10 +1,10 @@
 use std::f64::consts::TAU;
 
-pub(super) const A2_HZ: f64 = 110.0;
-pub(super) const C3_HZ: f64 = 130.8128;
-pub(super) const E5_HZ: f64 = 659.2551;
-pub(super) const G5_HZ: f64 = 783.9909;
-pub(super) const A5_HZ: f64 = 880.0;
+pub(crate) const A2_HZ: f64 = 110.0;
+pub(crate) const C3_HZ: f64 = 130.8128;
+pub(crate) const E5_HZ: f64 = 659.2551;
+pub(crate) const G5_HZ: f64 = 783.9909;
+pub(crate) const A5_HZ: f64 = 880.0;
 
 const KICK_START_HZ: f64 = 160.0;
 const KICK_END_HZ: f64 = 48.0;
@@ -39,21 +39,21 @@ const SINE_TERMS: [f64; 8] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Sound {
+pub(crate) enum Sound {
     Kick,
     Bass(f64),
     Lead(f64),
 }
 
 impl Sound {
-    pub(super) fn channels(self) -> u16 {
+    pub(crate) fn channels(self) -> u16 {
         match self {
             Self::Bass(_) => 2,
             Self::Kick | Self::Lead(_) => 1,
         }
     }
 
-    pub(super) fn render(self, rate: u32, frames: usize) -> Vec<f32> {
+    pub(crate) fn render(self, rate: u32, frames: usize) -> Vec<f32> {
         match self {
             Self::Kick => kick(rate, frames),
             Self::Bass(hertz) => bass(rate, frames, hertz),

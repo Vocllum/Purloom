@@ -1,4 +1,5 @@
 mod live;
+mod null;
 mod real;
 mod route;
 mod source;
@@ -19,6 +20,7 @@ pub use crate::audio::Reported;
 use crate::audio::{MidiRouting, PreviewOutput, SessionState};
 
 pub use live::{BackendFactory, LiveConfig, LivePlayback, LiveStats, MidiFactory, SourceFactory};
+pub(crate) use null::null_playback;
 pub(crate) use real::real_playback;
 pub use route::stored_value;
 pub use source::{compile_published, live_compile, Published};
@@ -54,10 +56,14 @@ impl From<SessionState> for PlaybackState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackStatus {
     pub state: PlaybackState,
     pub rate: Option<u32>,
+    pub buffer_frames: Option<u32>,
+    pub muted: bool,
+    pub cpu_pct: f32,
+    pub latency_ms: f32,
     pub playing: bool,
     pub position: Tick,
     pub compiling: bool,

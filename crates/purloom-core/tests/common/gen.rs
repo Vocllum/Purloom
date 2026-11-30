@@ -153,6 +153,7 @@ pub fn command_kind(command: &Command) -> usize {
         | Command::MoveNoteClip { .. }
         | Command::MoveNoteClipTo { .. }
         | Command::ResizeNoteClip { .. }
+        | Command::SplitNoteClip { .. }
         | Command::RemoveNoteClip { .. }
         | Command::AddNotes { .. }
         | Command::RemoveNotes { .. }

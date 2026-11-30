@@ -43,6 +43,10 @@ impl Handle {
         let status = PlaybackStatus {
             state: PlaybackState::Running,
             rate: Some(48_000),
+            buffer_frames: Some(512),
+            muted: false,
+            cpu_pct: 0.0,
+            latency_ms: 0.0,
             playing: false,
             position: Tick(0),
             compiling: false,

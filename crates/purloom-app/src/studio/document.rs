@@ -100,6 +100,66 @@ impl Studio {
         self.warn_batch(notices);
     }
 
+    pub fn save_as(&mut self, folder: std::path::PathBuf) -> Result<(), String> {
+        if !self.is_open() {
+            return Err(super::NO_PROJECT.to_owned());
+        }
+        if self.lifecycle.busy() {
+            return Err(super::lifecycle::BUSY.to_owned());
+        }
+        if folder.as_os_str().is_empty() {
+            return Err("target project folder must not be empty".to_owned());
+        }
+        let target_file = crate::lifecycle::project_file(&folder);
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+        let media_dir = folder.join(crate::lifecycle::MEDIA_DIR);
+        std::fs::create_dir_all(&media_dir)
+            .map_err(|e| format!("cannot create {}: {e}", media_dir.display()))?;
+
+        if let Some(old_folder) = self.folder.clone() {
+            if old_folder != folder {
+                let old_canon = std::fs::canonicalize(&old_folder).ok();
+                let new_canon = std::fs::canonicalize(&folder).ok();
+                if old_canon.is_none() || old_canon != new_canon {
+                    for asset in self.project.assets().values() {
+                        let src = old_folder.join(&asset.rel_path);
+                        let dst = folder.join(&asset.rel_path);
+                        if src.is_file() && src != dst {
+                            if let Some(parent) = dst.parent() {
+                                std::fs::create_dir_all(parent).map_err(|e| {
+                                    format!("cannot create {}: {e}", parent.display())
+                                })?;
+                            }
+                            std::fs::copy(&src, &dst).map_err(|e| {
+                                format!(
+                                    "cannot copy asset {} to {}: {e}",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+
+        purloom_core::save_atomic(&self.project, &target_file)
+            .map_err(|e| format!("cannot save {}: {e}", target_file.display()))?;
+
+        self.folder = Some(folder.clone());
+        self.file_ahead = None;
+        self.history.mark_saved();
+        self.lifecycle.replace_open();
+        let _ = Self::clear_recovery(&folder);
+        self.revision = self.revision.saturating_add(1);
+        self.start_waveforms();
+        self.bind_audio();
+        self.events.push(StudioEvent::Opened { folder });
+        self.events.push(StudioEvent::Saved);
+        Ok(())
+    }
+
     fn import_plan(
         &mut self,
         destination: &ImportDestination,

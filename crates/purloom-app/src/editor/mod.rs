@@ -113,7 +113,7 @@ enum Gesture {
 impl Gesture {
     fn begin(
         project: &Project,
-        (selection, notes, anchor): (&mut Selection, &mut BTreeSet<ClipId>, &mut Option<ClipId>),
+        (selection, anchor): (&mut Selection, &mut Option<ClipId>),
         key: Key,
     ) -> Option<Self> {
         match key {
@@ -122,17 +122,15 @@ impl Gesture {
                 if !audio && project.note_clip(clip).is_none() {
                     return None;
                 }
-                if !selection.clips.contains(&clip) && !notes.contains(&clip) {
+                if !selection.clips.contains(&clip) && !selection.note_clips.contains(&clip) {
                     if audio {
                         selection.replace([clip]);
-                        notes.clear();
                     } else {
-                        selection.clips.clear();
-                        *notes = BTreeSet::from([clip]);
+                        selection.replace_note_clips([clip]);
                     }
                     *anchor = Some(clip);
                 }
-                Drag::begin(project, (&selection.clips, notes), clip).map(Self::Move)
+                Drag::begin(project, (&selection.clips, &selection.note_clips), clip).map(Self::Move)
             }
             Key::Trim(clip, edge) => Trim::begin(project, clip, edge).map(Self::Trim),
         }
@@ -231,6 +229,18 @@ impl Editor {
         self.track_anchor = Some(track);
     }
 
+    pub(crate) fn select_clip_preserving_play_start(&mut self, project: &Project, clip: ClipId) {
+        self.gesture = None;
+        self.looping = None;
+        if project.clips().contains_key(&clip) {
+            self.selection.replace([clip]);
+            self.anchor = Some(clip);
+        } else if project.note_clip(clip).is_some() {
+            self.selection.replace_note_clips([clip]);
+            self.anchor = Some(clip);
+        }
+    }
+
     pub fn loop_enabled(&self) -> bool {
         self.loop_enabled
     }
@@ -259,7 +269,8 @@ impl Editor {
         view.play_start = self.play_start.0;
         let dims = |id| matches!(&self.gesture, Some(Gesture::Move(drag)) if drag.dims(id));
         for clip in &mut view.clips {
-            clip.selected = self.selection.clips.contains(&ClipId(clip.id));
+            clip.selected = self.selection.clips.contains(&ClipId(clip.id))
+                || self.selection.note_clips.contains(&ClipId(clip.id));
             clip.dimmed = dims(clip.id);
         }
         for track in &mut view.tracks {
@@ -280,7 +291,7 @@ impl Editor {
         action: Action,
         ctx: ViewContext,
     ) -> Applied {
-        self.apply_with_note_clips(project, history, action, ctx, &mut BTreeSet::new())
+        self.apply_inner(project, history, action, ctx, None)
     }
 
     pub(crate) fn apply_with_note_clips(
@@ -291,9 +302,24 @@ impl Editor {
         ctx: ViewContext,
         notes: &mut BTreeSet<ClipId>,
     ) -> Applied {
+        self.apply_inner(project, history, action, ctx, Some(notes))
+    }
+
+    fn apply_inner(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        action: Action,
+        ctx: ViewContext,
+        mut notes: Option<&mut BTreeSet<ClipId>>,
+    ) -> Applied {
         self.prune(project);
-        notes.retain(|id| project.note_clip(*id).is_some());
+        if let Some(ext) = notes.as_deref_mut() {
+            ext.retain(|id| project.note_clip(*id).is_some());
+            self.selection.note_clips = ext.clone();
+        }
         let abandoned = self.abandon(project, history, &action);
+        let mut copied = false;
         let applied = match action {
             Action::ClickClip { .. } | Action::ClickEmpty { .. } | Action::Marquee { .. } => {
                 self.gesture = None;
@@ -314,12 +340,14 @@ impl Editor {
                     modifiers,
                 };
                 self.looping = None;
-                self.gesture(
+                let (applied, did_copy) = self.gesture(
                     project,
                     history,
-                    (&ctx, notes),
+                    &ctx,
                     (Key::Move(ClipId(clip)), phase, input),
-                )
+                );
+                copied = did_copy;
+                applied
             }
             Action::Trim {
                 clip,
@@ -337,9 +365,10 @@ impl Editor {
                 self.gesture(
                     project,
                     history,
-                    (&ctx, notes),
+                    &ctx,
                     (Key::Trim(ClipId(clip), edge), phase, input),
                 )
+                .0
             }
             Action::SetPlayStart { tick } => {
                 self.set_play_start(tick);
@@ -380,6 +409,11 @@ impl Editor {
                 return Applied::default();
             }
         };
+        if let Some(ext) = notes {
+            if copied {
+                *ext = self.selection.note_clips.clone();
+            }
+        }
         let applied = abandoned.merged(applied);
         self.message.clone_from(&applied.message);
         applied
@@ -416,24 +450,40 @@ impl Editor {
         match action {
             Action::ClickClip { clip, modifiers } => {
                 let clip = ClipId(clip);
-                let Some(start) = project.clips().get(&clip).map(|clip| clip.start) else {
-                    return;
-                };
-                let selected = if modifiers.primary_for(mac) {
-                    selection.toggle(clip)
-                } else {
-                    if modifiers.shift {
-                        selection.add([clip]);
+                if let Some(start) = project.clips().get(&clip).map(|c| c.start) {
+                    let selected = if modifiers.primary_for(mac) {
+                        selection.toggle(clip)
                     } else {
-                        selection.replace([clip]);
+                        if modifiers.shift {
+                            selection.add([clip]);
+                        } else {
+                            selection.replace([clip]);
+                        }
+                        true
+                    };
+                    if selected {
+                        self.anchor = Some(clip);
                     }
-                    true
-                };
-                if selected {
-                    self.anchor = Some(clip);
-                }
-                if selected && selection.clips.len() == 1 {
-                    self.play_start = start;
+                    if selected && selection.clips.len() == 1 && selection.note_clips.is_empty() {
+                        self.play_start = start;
+                    }
+                } else if let Some(start) = project.note_clip(clip).map(|c| c.start) {
+                    let selected = if modifiers.primary_for(mac) {
+                        selection.toggle_note_clip(clip)
+                    } else {
+                        if modifiers.shift {
+                            selection.add_note_clips([clip]);
+                        } else {
+                            selection.replace_note_clips([clip]);
+                        }
+                        true
+                    };
+                    if selected {
+                        self.anchor = Some(clip);
+                    }
+                    if selected && selection.note_clips.len() == 1 && selection.clips.is_empty() {
+                        self.play_start = start;
+                    }
                 }
             }
             Action::ClickEmpty { modifiers, .. } => {
@@ -451,13 +501,23 @@ impl Editor {
                 if tick_from.is_nan() || tick_to.is_nan() {
                     return;
                 }
-                let found =
-                    selection::inside_marquee(project, (tick_from, tick_to), (row_from, row_to));
-                self.anchor = found.last().copied().or(self.anchor);
+                let (audio, note_clips) = selection::inside_marquee_all(
+                    project,
+                    (tick_from, tick_to),
+                    (row_from, row_to),
+                );
+                self.anchor = note_clips
+                    .last()
+                    .copied()
+                    .or_else(|| audio.last().copied())
+                    .or(self.anchor);
                 if modifiers.shift || modifiers.primary_for(mac) {
-                    selection.add(found);
+                    selection.add(audio);
+                    selection.add_note_clips(note_clips);
                 } else {
-                    selection.replace(found);
+                    selection.clear();
+                    selection.add(audio);
+                    selection.add_note_clips(note_clips);
                 }
             }
             _ => {}
@@ -468,17 +528,17 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        (ctx, notes): (&ViewContext, &mut BTreeSet<ClipId>),
+        ctx: &ViewContext,
         (key, phase, input): (Key, DragPhase, Input),
-    ) -> Applied {
+    ) -> (Applied, bool) {
         if phase == DragPhase::Begin {
-            let held = (&mut self.selection, &mut *notes, &mut self.anchor);
+            let held = (&mut self.selection, &mut self.anchor);
             self.gesture = Gesture::begin(project, held, key);
         } else if self.gesture.as_ref().map(Gesture::key) != Some(key) {
-            return Applied::default();
+            return (Applied::default(), false);
         }
         let Some(mut gesture) = self.gesture.take() else {
-            return Applied::default();
+            return (Applied::default(), false);
         };
         let scene = Scene {
             project,
@@ -489,13 +549,15 @@ impl Editor {
             DragPhase::Begin | DragPhase::Update => {
                 gesture.show(&scene, input);
                 self.gesture = Some(gesture);
-                Applied::default()
+                (Applied::default(), false)
             }
             DragPhase::End => {
                 let (commands, copies) = gesture.commands(&scene, input);
-                self.commit_gesture(project, history, notes, (commands, copies))
+                let applied = self.commit_gesture(project, history, (commands, copies));
+                let changed = applied.changed;
+                (applied, copies && changed)
             }
-            DragPhase::Cancel => Applied::default(),
+            DragPhase::Cancel => (Applied::default(), false),
         }
     }
 
@@ -503,13 +565,12 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        notes: &mut BTreeSet<ClipId>,
         (commands, copies): (Vec<Command>, bool),
     ) -> Applied {
         match self.submit(project, history, commands) {
             Ok(done) => {
                 if copies && done.applied.changed {
-                    self.adopt_copies(project, notes, &done.applied.changes.created);
+                    self.adopt_copies(project, &done.applied.changes.created);
                 }
                 done.applied
             }
@@ -517,7 +578,7 @@ impl Editor {
         }
     }
 
-    fn adopt_copies(&mut self, project: &Project, notes: &mut BTreeSet<ClipId>, created: &[u64]) {
+    fn adopt_copies(&mut self, project: &Project, created: &[u64]) {
         let audio = |id: &ClipId| project.clips().contains_key(id);
         let phrase = |id: &ClipId| project.note_clip(*id).is_some();
         let made: Vec<ClipId> = created
@@ -526,7 +587,8 @@ impl Editor {
             .filter(|id| audio(id) || phrase(id))
             .collect();
         self.anchor = made.last().copied();
-        self.selection.replace(made.iter().copied().filter(audio));
-        *notes = made.into_iter().filter(phrase).collect();
+        self.selection.clear();
+        self.selection.add(made.iter().copied().filter(audio));
+        self.selection.add_note_clips(made.into_iter().filter(phrase));
     }
 }

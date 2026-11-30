@@ -9,13 +9,16 @@ use purloom_ui_core::{
 };
 use purloom_widgets::{
     draw_knob, draw_lufs_meter, draw_stereo_meter, draw_track_msr, draw_vertical_fader, FaderSpec,
-    KnobSpec, KnobStyle, LufsMeterSpec, PaintCtx, StereoMeterSpec, TrackMsrState, WidgetState,
+    KnobSpec, KnobStyle, LufsMeterSpec, MsrSlot, PaintCtx, StereoMeterSpec, TrackMsrState,
+    WidgetState,
 };
 
 use crate::snapshot::{StudioViewModel, TrackKindVm, TrackVm};
 
 pub const ID_MIX_STRIP_BASE: WidgetId = WidgetId::named("mix.strip");
 pub const ID_MIX_FADER_BASE: WidgetId = WidgetId::named("mix.fader");
+pub const ID_MIX_FX_BASE: WidgetId = WidgetId::named("mix.fx");
+pub const ID_MIX_ROOM_BASE: WidgetId = WidgetId::named("mix.room");
 pub const ID_MIX_PAN_BASE: WidgetId = WidgetId::named("mix.pan");
 pub const ID_MIX_MUTE_BASE: WidgetId = WidgetId::named("mix.mute");
 pub const ID_MIX_SOLO_BASE: WidgetId = WidgetId::named("mix.solo");
@@ -27,6 +30,8 @@ pub struct ChannelStripLayout {
     pub rect: Rect,
     pub fader_rect: Rect,
     pub meter_rect: Rect,
+    pub fx_rect: Option<Rect>,
+    pub room_rect: Option<Rect>,
     pub pan_rect: Rect,
     pub mute_rect: Rect,
     pub solo_rect: Rect,
@@ -40,40 +45,68 @@ pub struct MixerLayout {
 }
 
 pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
-    // Figma Night mixer order: children first, then their Group bus (Kick, Snare, Hats, Drums, Bass...)
+    // Structural mixer order: children before their Group bus, then standalone tracks, Return, Master.
     let mut strip_tracks: Vec<&TrackVm> = Vec::with_capacity(vm.tracks.len());
     for tr in &vm.tracks {
-        if tr.name == "Instruments" || tr.kind == TrackKindVm::Group {
+        if matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master) {
             continue;
         }
-        strip_tracks.push(tr);
-        if tr.name == "Hats" {
-            if let Some(drums) = vm.tracks.iter().find(|t| t.name == "Drums") {
-                strip_tracks.push(drums);
+        if tr.kind == TrackKindVm::Group {
+            for child in &vm.tracks {
+                if child.parent_group == Some(tr.id)
+                    && !strip_tracks.iter().any(|s| s.id == child.id)
+                {
+                    strip_tracks.push(child);
+                }
             }
+            if !strip_tracks.iter().any(|s| s.id == tr.id) {
+                strip_tracks.push(tr);
+            }
+        } else if tr.parent_group.is_none() && !strip_tracks.iter().any(|s| s.id == tr.id) {
+            strip_tracks.push(tr);
         }
     }
     for tr in &vm.tracks {
-        if tr.kind == TrackKindVm::Group
-            && tr.name != "Instruments"
+        if !matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master)
             && !strip_tracks.iter().any(|s| s.id == tr.id)
         {
             strip_tracks.push(tr);
         }
     }
+    for tr in &vm.tracks {
+        if tr.kind == TrackKindVm::Return && !strip_tracks.iter().any(|s| s.id == tr.id) {
+            strip_tracks.push(tr);
+        }
+    }
+    for tr in &vm.tracks {
+        if tr.kind == TrackKindVm::Master && !strip_tracks.iter().any(|s| s.id == tr.id) {
+            strip_tracks.push(tr);
+        }
+    }
+
     let count = strip_tracks.len().max(1);
     let loudness_w = 82.0;
     let gap = 5.0;
     let avail_w = (body.width - loudness_w - gap * count as f32).max(100.0);
-    let sw = (avail_w / count as f32).clamp(66.0, 118.0);
+    let sw = (avail_w / count as f32).clamp(52.0, 118.0);
 
     let mut strips = Vec::with_capacity(count);
     let mut x = body.x;
     for tr in strip_tracks {
         let r = Rect::new(x, body.y, sw, body.height);
-        let knobs_y = r.y + 108.0;
-        let pan_rect = Rect::new(r.right() - 26.0, knobs_y, 22.0, 22.0);
-        let fader_top = knobs_y + 38.0;
+        let knob_y = r.y + 106.0;
+        let show_sends = !matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master);
+        let (fx_rect, room_rect, pan_rect) = if show_sends {
+            let kw = ((r.width - 12.0) / 3.0).max(16.0);
+            (
+                Some(Rect::new(r.x + 6.0, knob_y, kw, 32.0)),
+                Some(Rect::new(r.x + 6.0 + kw, knob_y, kw, 32.0)),
+                Rect::new(r.x + 6.0 + kw * 2.0, knob_y, kw, 32.0),
+            )
+        } else {
+            (None, None, Rect::new(r.x + 6.0, knob_y, 26.0, 32.0))
+        };
+        let fader_top = knob_y + 40.0;
         let msr_h = 20.0;
         let num_h = 18.0;
         let fader_h = (r.bottom() - fader_top - msr_h - num_h - 10.0).max(52.0);
@@ -94,6 +127,8 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
             rect: r,
             fader_rect,
             meter_rect,
+            fx_rect,
+            room_rect,
             pan_rect,
             mute_rect,
             solo_rect,
@@ -117,8 +152,12 @@ pub fn layout_mixer(body: Rect, vm: &StudioViewModel) -> MixerLayout {
 pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
     for st in &layout.strips {
         hits.add(
-            HitRegion::new(ID_MIX_STRIP_BASE.child(st.track_id), st.rect, Sense::CLICK)
-                .layer(ZLayer::Base),
+            HitRegion::new(
+                ID_MIX_STRIP_BASE.child(st.track_id),
+                st.rect,
+                Sense::CLICK | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base),
         );
         hits.add(
             HitRegion::new(
@@ -129,11 +168,35 @@ pub fn register_mixer_hits(layout: &MixerLayout, hits: &mut HitStack) {
             .layer(ZLayer::Base)
             .cursor(CursorIcon::ResizeNs),
         );
+        if let Some(fr) = st.fx_rect {
+            hits.add(
+                HitRegion::new(
+                    ID_MIX_FX_BASE.child(st.track_id),
+                    fr,
+                    Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::ResizeNs)
+                .slop(4.0),
+            );
+        }
+        if let Some(rr) = st.room_rect {
+            hits.add(
+                HitRegion::new(
+                    ID_MIX_ROOM_BASE.child(st.track_id),
+                    rr,
+                    Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::ResizeNs)
+                .slop(4.0),
+            );
+        }
         hits.add(
             HitRegion::new(
                 ID_MIX_PAN_BASE.child(st.track_id),
                 st.pan_rect,
-                Sense::CLICK | Sense::DRAG,
+                Sense::CLICK | Sense::DRAG | Sense::FOCUS,
             )
             .layer(ZLayer::Base)
             .cursor(CursorIcon::ResizeNs)
@@ -166,7 +229,7 @@ pub fn paint_mixer(
         let Some(tr) = vm.tracks.iter().find(|t| t.id == st.track_id) else {
             continue;
         };
-        paint_channel_strip(ctx, st, tr, vm.selected_track_id == tr.id, input);
+        paint_channel_strip(ctx, st, tr, vm, vm.selected_track_id == tr.id, input);
     }
 
     // Dedicated Loudness (`响度`) LUFS + True Peak strip on far right
@@ -257,6 +320,7 @@ fn paint_channel_strip(
     ctx: &mut PaintCtx<'_>,
     st: &ChannelStripLayout,
     tr: &TrackVm,
+    vm: &StudioViewModel,
     selected: bool,
     input: &InputState,
 ) {
@@ -300,6 +364,11 @@ fn paint_channel_strip(
     );
 
     // Insert slots (up to 3)
+    let sel_dev_idx = vm
+        .devices
+        .iter()
+        .position(|d| d.id == vm.selected_device_id);
+    let sel_dev_name = vm.selected_device().map(|d| d.name.as_str());
     for (idx, ins) in tr.inserts.iter().take(3).enumerate() {
         let ir = Rect::new(
             r.x + 6.0,
@@ -307,7 +376,7 @@ fn paint_channel_strip(
             r.width - 12.0,
             16.0,
         );
-        let highlight = selected && ins == "Ladder 24";
+        let highlight = selected && (sel_dev_idx == Some(idx) || sel_dev_name == Some(ins.as_str()));
         if highlight {
             ctx.cmds.push(Command::RoundedRect {
                 rect: ir,
@@ -336,30 +405,38 @@ fn paint_channel_strip(
         color: pal.line,
     });
 
-    let show_sends = !matches!(tr.kind, TrackKindVm::Return | TrackKindVm::Master);
-    if show_sends {
-        let kw = ((r.width - 12.0) / 3.0).max(16.0);
-        let items = [
-            (tr.fx_send, false, "FX"),
-            (tr.room_send, false, "Room"),
-            ((tr.pan + 1.0) * 0.5, true, "Pan"),
-        ];
-        for (i, &(val, bip, lbl)) in items.iter().enumerate() {
-            let kr = Rect::new(r.x + 6.0 + i as f32 * kw, knob_y, kw, 32.0);
-            let spec = KnobSpec::new(val, tcol)
-                .bipolar(bip)
-                .style(KnobStyle::Mini)
-                .readout(lbl);
-            let _ = draw_knob(ctx, kr, &spec, WidgetState::NORMAL);
-        }
-    } else {
-        let kr = Rect::new(r.x + 6.0, knob_y, 26.0, 32.0);
-        let spec = KnobSpec::new((tr.pan + 1.0) * 0.5, tcol)
-            .bipolar(true)
+    if let Some(fr) = st.fx_rect {
+        let spec = KnobSpec::new(tr.fx_send, tcol)
             .style(KnobStyle::Mini)
-            .readout("Pan");
-        let _ = draw_knob(ctx, kr, &spec, WidgetState::NORMAL);
+            .readout("FX");
+        let _ = draw_knob(
+            ctx,
+            fr,
+            &spec,
+            WidgetState::from_input(ID_MIX_FX_BASE.child(tr.id), input),
+        );
     }
+    if let Some(rr) = st.room_rect {
+        let spec = KnobSpec::new(tr.room_send, tcol)
+            .style(KnobStyle::Mini)
+            .readout("Room");
+        let _ = draw_knob(
+            ctx,
+            rr,
+            &spec,
+            WidgetState::from_input(ID_MIX_ROOM_BASE.child(tr.id), input),
+        );
+    }
+    let pan_spec = KnobSpec::new((tr.pan + 1.0) * 0.5, tcol)
+        .bipolar(true)
+        .style(KnobStyle::Mini)
+        .readout("Pan");
+    let _ = draw_knob(
+        ctx,
+        st.pan_rect,
+        &pan_spec,
+        WidgetState::from_input(ID_MIX_PAN_BASE.child(tr.id), input),
+    );
 
     // Vertical dB fader with scale ticks + Dual stereo peak meter
     let fader_state = WidgetState::from_input(ID_MIX_FADER_BASE.child(tr.id), input);
@@ -416,6 +493,24 @@ fn paint_channel_strip(
 
     // Bottom M / S / Arm buttons
     let msr_r = Rect::new(r.x + 6.0, st.mute_rect.y, 58.0, 16.0);
+    let msr_hovered = if input.hovered() == Some(ID_MIX_MUTE_BASE.child(tr.id)) {
+        Some(MsrSlot::Mute)
+    } else if input.hovered() == Some(ID_MIX_SOLO_BASE.child(tr.id)) {
+        Some(MsrSlot::Solo)
+    } else if input.hovered() == Some(ID_MIX_ARM_BASE.child(tr.id)) {
+        Some(MsrSlot::Arm)
+    } else {
+        None
+    };
+    let msr_pressed = if input.is_pressed(ID_MIX_MUTE_BASE.child(tr.id)) {
+        Some(MsrSlot::Mute)
+    } else if input.is_pressed(ID_MIX_SOLO_BASE.child(tr.id)) {
+        Some(MsrSlot::Solo)
+    } else if input.is_pressed(ID_MIX_ARM_BASE.child(tr.id)) {
+        Some(MsrSlot::Arm)
+    } else {
+        None
+    };
     let _ = draw_track_msr(
         ctx,
         msr_r,
@@ -424,8 +519,8 @@ fn paint_channel_strip(
             solo: tr.solo,
             arm: tr.arm,
             auto_open: None,
-            hovered: None,
-            pressed: None,
+            hovered: msr_hovered,
+            pressed: msr_pressed,
         },
     );
 }

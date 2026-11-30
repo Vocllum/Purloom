@@ -14,7 +14,7 @@ use purloom_widgets::{
     draw_select_chip, draw_sheet, PaintCtx, SegmentItem, WidgetState,
 };
 
-use crate::snapshot::{StudioViewModel, ViewMode};
+use crate::snapshot::{ClipKindVm, StudioViewModel, TrackKindVm, ViewMode};
 
 pub const ID_TAB_INSPECTOR: WidgetId = WidgetId::named("inspector.tab.inspector");
 pub const ID_TAB_TRACK: WidgetId = WidgetId::named("inspector.tab.track");
@@ -60,16 +60,9 @@ pub fn layout_inspector(rect: Rect, vm: &StudioViewModel) -> InspectorHits {
 
     let mut device_rows = Vec::new();
     y += 18.0; // Devices header
-    let dev_count = if vm.view_mode == ViewMode::Comp {
-        3
-    } else {
-        vm.devices.len()
-    };
-    for i in 0..dev_count {
+    for d in &vm.devices {
         let row = Rect::new(rect.x + pad, y, inner_w, 26.0);
-        if let Some(d) = vm.devices.get(i) {
-            device_rows.push((d.id, row));
-        }
+        device_rows.push((d.id, row));
         y += 28.0;
     }
     let add_device = Rect::new(rect.x + pad, y + 2.0, inner_w, 24.0);
@@ -214,16 +207,32 @@ pub fn paint_inspector(
         radius: 1.25,
         color: track_color,
     });
-    let (clip_title, clip_sub) = if vm.view_mode == ViewMode::Comp {
-        ("Guitar comp", "音频 · Guitar · 5 条")
+    let tr = vm.selected_track();
+    let tr_name = tr.map_or("未选择轨道", |t| t.name.as_str());
+    let (clip_title, clip_sub): (String, String) = if vm.view_mode == ViewMode::Comp {
+        let title = vm
+            .selected_clip()
+            .map(|c| c.title.clone())
+            .or_else(|| tr.map(|t| t.name.clone()))
+            .unwrap_or_else(|| "未选择片段".to_owned());
+        (
+            title,
+            format!("音频 · {} · {} 条", tr_name, vm.comp_takes.len()),
+        )
     } else if let Some(c) = vm.selected_clip() {
-        (c.title.as_str(), "MIDI 片段 · Keys · 40 个音符")
+        let sub = match c.kind {
+            ClipKindVm::Midi => format!("MIDI 片段 · {} · {} 个音符", tr_name, vm.midi_notes.len()),
+            ClipKindVm::Audio => format!("音频片段 · {}", tr_name),
+        };
+        (c.title.clone(), sub)
+    } else if let Some(t) = tr {
+        (t.name.clone(), "未选择片段".to_owned())
     } else {
-        ("Chorus chords", "MIDI 片段 · Keys · 40 个音符")
+        ("未选择片段".to_owned(), "—".to_owned())
     };
     let serif = type_scale::DISPLAY_SERIF_13.with_size(15.5);
     ctx.text.draw_label(
-        clip_title,
+        &clip_title,
         &serif,
         Rect::new(card_r.x + 16.0, card_r.y + 6.0, card_r.width - 56.0, 20.0),
         TextAlign::Start,
@@ -231,7 +240,7 @@ pub fn paint_inspector(
         ctx.cmds,
     );
     ctx.text.draw_label(
-        clip_sub,
+        &clip_sub,
         &type_scale::CAPTION_10,
         Rect::new(card_r.x + 16.0, card_r.y + 27.0, card_r.width - 56.0, 15.0),
         TextAlign::Start,
@@ -249,9 +258,48 @@ pub fn paint_inspector(
 
     let mut y = card_r.bottom() + 10.0;
 
-    // In Edit mode: Note MPE parameter grid (`02_edit_meadow.png`)
+    // In Edit mode: Note MPE parameter grid
     if vm.view_mode == ViewMode::Edit {
-        draw_section_header(ctx, rect.x + pad, y, inner_w, "音符", Some("已选 4"));
+        let sel_notes: Vec<_> = vm.midi_notes.iter().filter(|n| n.selected).collect();
+        let sel_hdr = if sel_notes.is_empty() {
+            "未选音符".to_owned()
+        } else {
+            format!("已选 {}", sel_notes.len())
+        };
+        let vel_str = if sel_notes.is_empty() {
+            "—".to_owned()
+        } else {
+            let vmin = sel_notes.iter().map(|n| n.velocity).min().unwrap_or(0);
+            let vmax = sel_notes.iter().map(|n| n.velocity).max().unwrap_or(0);
+            if vmin == vmax {
+                format!("{vmin}")
+            } else {
+                format!("{vmin}–{vmax}")
+            }
+        };
+        let (rel_str, chance_str, pitch_str, press_str, slide_str) = if sel_notes.is_empty() {
+            ("—", "—", "—".to_owned(), "—".to_owned(), "—".to_owned())
+        } else {
+            let transpose = vm.selected_clip().map_or(0, |c| c.transpose);
+            let mpe_avg = sel_notes
+                .iter()
+                .filter_map(|n| n.mpe_curve.last().map(|&(_, v)| v))
+                .collect::<Vec<_>>();
+            let slide = if mpe_avg.is_empty() {
+                "—".to_owned()
+            } else {
+                let avg = (mpe_avg.iter().sum::<f32>() / mpe_avg.len() as f32).clamp(0.0, 1.0);
+                format!("{:.0}%", avg * 100.0)
+            };
+            (
+                "64",
+                "100%",
+                format!("{:+}.0 半音", transpose),
+                "100%".to_owned(),
+                slide,
+            )
+        };
+        draw_section_header(ctx, rect.x + pad, y, inner_w, "音符", Some(&sel_hdr));
         y += 18.0;
         draw_3col_fields(
             ctx,
@@ -259,9 +307,9 @@ pub fn paint_inspector(
             y,
             inner_w,
             [
-                ("Velocity", "89–102"),
-                ("Release", "64"),
-                ("Chance", "100%"),
+                ("Velocity", vel_str.as_str()),
+                ("Release", rel_str),
+                ("Chance", chance_str),
             ],
         );
         y += 36.0;
@@ -271,33 +319,60 @@ pub fn paint_inspector(
             y,
             inner_w,
             [
-                ("Pitch", "+0.0 半音"),
-                ("Pressure", "71%"),
-                ("Slide", "40%"),
+                ("Pitch", pitch_str.as_str()),
+                ("Pressure", press_str.as_str()),
+                ("Slide", slide_str.as_str()),
             ],
         );
         y += 46.0;
     }
 
     // Clip parameter grid (`片段` / `音频片段`)
-    let clip_hdr = if vm.view_mode == ViewMode::Comp {
+    let clip_hdr = if vm.view_mode == ViewMode::Comp
+        || vm
+            .selected_clip()
+            .is_some_and(|c| c.kind == ClipKindVm::Audio)
+    {
         "音频片段"
     } else {
         "片段"
     };
     draw_section_header(ctx, rect.x + pad, y, inner_w, clip_hdr, None);
     y += 18.0;
-    let start_str = if vm.view_mode == ViewMode::Comp {
-        "17.1.1"
-    } else {
-        "25.1.1"
-    };
+    let meter = vm.meter_num.max(1);
+    let beat_ticks = vm.beat_ticks();
+    let (start_str, len_str, off_str, loop_str, gain_str, trans_str) =
+        if let Some(c) = vm.selected_clip() {
+            let loop_whole = c.loop_bars.floor() as u32;
+            let loop_beats = ((c.loop_bars.fract() * f32::from(meter)).round() as u32) % u32::from(meter);
+            (
+                format_ticks_pos(c.start_tick, meter, beat_ticks),
+                format_ticks_dur(c.length_ticks, meter, beat_ticks),
+                "0.0.0".to_owned(),
+                format!("• {loop_whole}.{loop_beats}.0"),
+                format!("{:.1} dB", c.gain_db),
+                format!("{} 半音", c.transpose),
+            )
+        } else {
+            (
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+            )
+        };
     draw_3col_fields(
         ctx,
         rect.x + pad,
         y,
         inner_w,
-        [("起点", start_str), ("长度", "8.0.0"), ("偏移", "0.0.0")],
+        [
+            ("起点", start_str.as_str()),
+            ("长度", len_str.as_str()),
+            ("偏移", off_str.as_str()),
+        ],
     );
     y += 36.0;
     draw_3col_fields(
@@ -305,16 +380,31 @@ pub fn paint_inspector(
         rect.x + pad,
         y,
         inner_w,
-        [("循环", "• 4.0.0"), ("增益", "0.0 dB"), ("移调", "0 半音")],
+        [
+            ("循环", loop_str.as_str()),
+            ("增益", gain_str.as_str()),
+            ("移调", trans_str.as_str()),
+        ],
     );
     y += 36.0;
 
     // Quantize & Swing (or Elastic & Pitch in Comp)
     let half = (inner_w - 6.0) * 0.5;
-    let (l1, v1, l2, v2) = if vm.view_mode == ViewMode::Comp {
-        ("伸缩", "Elastic · Mono", "Pitch", "0 ct")
+    let (l1, v1, l2, v2): (&str, String, &str, String) = if vm.view_mode == ViewMode::Comp {
+        let elastic = if vm.selected_clip().is_some() {
+            "Elastic · Mono".to_owned()
+        } else {
+            "—".to_owned()
+        };
+        let pitch_ct = vm.selected_clip().map_or(0, |c| c.transpose * 100);
+        ("伸缩", elastic, "Pitch", format!("{pitch_ct} ct"))
     } else {
-        ("量化", "1/16 · 80%", "摇摆", "54%")
+        (
+            "量化",
+            vm.snap_label.clone(),
+            "摇摆",
+            format!("{}%", vm.groove_pct),
+        )
     };
     ctx.text.draw_label(
         l1,
@@ -327,7 +417,7 @@ pub fn paint_inspector(
     draw_select_chip(
         ctx,
         Rect::new(rect.x + pad, y + 14.0, half, 22.0),
-        v1,
+        &v1,
         WidgetState::NORMAL,
     );
     ctx.text.draw_label(
@@ -341,7 +431,7 @@ pub fn paint_inspector(
     draw_scrub_field(
         ctx,
         Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
-        v2,
+        &v2,
         None,
         TextAlign::Start,
         WidgetState::NORMAL,
@@ -349,18 +439,21 @@ pub fn paint_inspector(
     y += 46.0;
 
     // Track I/O
-    let tr_name = if vm.view_mode == ViewMode::Comp {
-        "轨道 · Guitar"
-    } else {
-        "轨道 · Keys"
-    };
-    draw_section_header(ctx, rect.x + pad, y, inner_w, tr_name, None);
+    let tr_hdr = tr.map_or_else(
+        || "轨道 · 未选择".to_owned(),
+        |t| format!("轨道 · {}", t.name),
+    );
+    draw_section_header(ctx, rect.x + pad, y, inner_w, &tr_hdr, None);
     y += 18.0;
-    let in_lbl = if vm.view_mode == ViewMode::Comp {
-        "输入 3 · 单声道"
-    } else {
-        "全部 MIDI · 通道 1"
+    let in_lbl = match tr.map(|t| t.kind) {
+        Some(TrackKindVm::Midi) => "全部 MIDI · 通道 1",
+        Some(TrackKindVm::Audio) => "立体声输入 1–2",
+        Some(TrackKindVm::Group) => "编组总线",
+        Some(TrackKindVm::Return) => "效果返回",
+        Some(TrackKindVm::Master) => "内部总线",
+        None => "—",
     };
+    let out_lbl = tr.map_or("—", |t| t.routing_label.as_str());
     ctx.text.draw_label(
         "输入",
         &type_scale::CAPTION_10,
@@ -386,7 +479,7 @@ pub fn paint_inspector(
     draw_select_chip(
         ctx,
         Rect::new(rect.x + pad + half + 6.0, y + 14.0, half, 22.0),
-        "Master",
+        out_lbl,
         WidgetState::NORMAL,
     );
     y += 48.0;
@@ -459,4 +552,24 @@ fn draw_3col_fields(ctx: &mut PaintCtx<'_>, x: f32, y: f32, w: f32, cols: [(&str
             WidgetState::NORMAL,
         );
     }
+}
+
+fn format_ticks_pos(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
+    let beats = (ticks / beat_ticks.max(1.0)).max(0.0);
+    let m = f64::from(meter_num.max(1));
+    let bar = (beats / m).floor() as u32 + 1;
+    let rem = beats % m;
+    let beat = rem.floor() as u32 + 1;
+    let sub = ((rem.fract() * 4.0).floor() as u32) + 1;
+    format!("{bar}.{beat}.{sub}")
+}
+
+fn format_ticks_dur(ticks: f64, meter_num: u8, beat_ticks: f64) -> String {
+    let beats = (ticks / beat_ticks.max(1.0)).max(0.0);
+    let m = f64::from(meter_num.max(1));
+    let bars = (beats / m).floor() as u32;
+    let rem = beats % m;
+    let beat = rem.floor() as u32;
+    let sub = (rem.fract() * 4.0).floor() as u32;
+    format!("{bars}.{beat}.{sub}")
 }

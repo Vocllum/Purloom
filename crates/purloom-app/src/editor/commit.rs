@@ -24,11 +24,15 @@ pub(super) fn batch(mut commands: Vec<Command>) -> Option<Command> {
 
 fn touched_tracks(project: &Project, command: &Command, found: &mut BTreeSet<TrackId>) {
     let track_of = |id: &ClipId| project.clips().get(id).map(|clip| clip.track);
+    let note_track_of = |id: &ClipId| project.note_clip(*id).map(|clip| clip.track);
     match command {
         Command::Batch(commands) => commands
             .iter()
             .for_each(|command| touched_tracks(project, command, found)),
-        Command::AddClip { track, .. } | Command::DuplicateAudioClip { track, .. } => {
+        Command::AddClip { track, .. }
+        | Command::DuplicateAudioClip { track, .. }
+        | Command::AddNoteClip { track, .. }
+        | Command::DuplicateNoteClip { track, .. } => {
             found.insert(*track);
         }
         Command::CopyToArranger { slot, track, .. }
@@ -42,6 +46,13 @@ fn touched_tracks(project: &Project, command: &Command, found: &mut BTreeSet<Tra
         Command::MoveClip { id, track, .. } => {
             found.insert(*track);
             found.extend(track_of(id));
+        }
+        Command::MoveNoteClip { id, .. } | Command::SplitNoteClip { id, .. } => {
+            found.extend(note_track_of(id));
+        }
+        Command::MoveNoteClipTo { id, track, .. } => {
+            found.insert(*track);
+            found.extend(note_track_of(id));
         }
         Command::TrimClip { id, .. }
         | Command::SetClipStretch { id, .. }
@@ -131,9 +142,14 @@ impl Editor {
             control.changes.merge(changes.clone());
         }
         self.prune(project);
-        let made = project.clips().range(first_new..).map(|(id, _)| *id);
+        let made: Vec<ClipId> = project
+            .clips()
+            .range(first_new..)
+            .map(|(id, _)| *id)
+            .chain(project.note_clips().range(first_new..).map(|(id, _)| *id))
+            .collect();
         Ok(Done {
-            made: made.collect(),
+            made,
             applied: Applied {
                 changed: true,
                 changes,

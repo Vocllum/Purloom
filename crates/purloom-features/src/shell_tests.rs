@@ -1,11 +1,101 @@
 //! Unit tests for `V2Workbench`.
 
-use purloom_gfx::Rect;
-use purloom_ui_core::{InputEvent, Key, Modifiers, PointerButton, ThemeId};
+use std::collections::BTreeMap;
 
-use crate::shell::V2Workbench;
-use crate::snapshot::{StudioViewModel, V2Action, ViewMode};
+use purloom_core::{
+    ClipId, Command as CoreCommand, Device, DeviceId, Exposed, ModuleKind, NewNote, ParamKey,
+    PortDir, PortDomain, Project, Suite, SuiteInit, SuitePort, Tick, SUITE_KIND,
+};
+use purloom_gfx::{Point, Rect};
+use purloom_ui_core::{
+    type_scale, BottomTab, InputEvent, Key, Modifiers, PeekTarget, PointerButton, TextEngine,
+    ThemeId, PPQ,
+};
+use purloom_widgets::OscWave;
+
+use crate::arranger;
+use crate::device_dock::{self, parallel_chain_row_rects, parallel_columns};
+use crate::inspector;
+use crate::piano_roll;
+use crate::shell::{ActivePopover, V2Workbench, ADD_DEVICE_MENU_ITEMS};
+use crate::sidebar::{self, filtered_browser_items};
+use crate::snapshot::{
+    BrowserCategory, ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, EditTool, MidiNoteVm,
+    StudioViewModel, TrackKindVm, V2Action, ViewMode,
+};
 use crate::topbar::{self, TOPBAR_H};
+
+fn click_at(pos: Point) -> [InputEvent; 2] {
+    [
+        InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 0.1,
+        },
+        InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: 0.12,
+        },
+    ]
+}
+
+fn dbl_click_at(pos: Point) -> [InputEvent; 4] {
+    [
+        InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 0.1,
+        },
+        InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: 0.12,
+        },
+        InputEvent::PointerDown {
+            pos,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 0.18,
+        },
+        InputEvent::PointerUp {
+            pos,
+            button: PointerButton::Primary,
+            time: 0.20,
+        },
+    ]
+}
+
+fn drag_events(from: Point, to: Point) -> [InputEvent; 4] {
+    let mid = Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5);
+    [
+        InputEvent::PointerDown {
+            pos: from,
+            button: PointerButton::Primary,
+            mods: Modifiers::default(),
+            time: 0.1,
+        },
+        InputEvent::PointerMove {
+            pos: mid,
+            time: 0.12,
+        },
+        InputEvent::PointerMove {
+            pos: to,
+            time: 0.14,
+        },
+        InputEvent::PointerUp {
+            pos: to,
+            button: PointerButton::Primary,
+            time: 0.16,
+        },
+    ]
+}
+
+fn key_ev(key: Key, mods: Modifiers) -> [InputEvent; 1] {
+    [InputEvent::Key { key, mods }]
+}
 
 #[test]
 fn renders_all_four_figma_showcase_modes_without_panic() {
@@ -95,4 +185,1028 @@ fn hidpi_scene_matches_exact_physical_surface_pixels() {
     assert_eq!(odd.frame.width(), 2161);
     assert_eq!(odd.frame.height(), 1351);
     assert!((odd.frame.scale() - 1.5).abs() < 1e-4);
+}
+
+#[test]
+fn parallel_rack_1440_has_disjoint_labels_and_fits_dock() {
+    let mut te = TextEngine::bundled_only();
+    let vm = StudioViewModel::showcase();
+    for (w, h) in [(1440_u32, 900_u32), (1280, 720), (1920, 1080)] {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut wb = V2Workbench::bundled_for_tests(vm.clone());
+            let out = wb.frame(w, h, scale, 1.0 / 60.0, &[]);
+            assert!(!out.frame.base.commands().is_empty());
+
+            // Mirror ShellRegions bottom rect at logical (w, h)
+            let left_w = wb.workspace.left_width.min(w as f32 * 0.28);
+            let right_w = wb.workspace.right_width.min(w as f32 * 0.28);
+            let mid_w = w as f32 - 16.0 - 16.0 - left_w - right_w;
+            let dock_r = Rect::new(8.0 + left_w + 8.0, 0.0, mid_w, wb.workspace.bottom_height);
+            let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+            assert_eq!(dock_l.cards.len(), 4);
+            assert!(
+                dock_l.cards.last().unwrap().rect.right() <= dock_l.body.right() + 0.01,
+                "cards overflow body at {w}x{h} scale={scale}"
+            );
+            for card in &dock_l.cards {
+                for &(_, kr) in &card.knob_rects {
+                    assert!(
+                        kr.x >= card.rect.x - 0.01 && kr.right() <= card.rect.right() + 0.01,
+                        "knob overflows card at {w}x{h} dev={}",
+                        card.device_id
+                    );
+                }
+                for &(_, mr) in &card.mode_rects {
+                    assert!(
+                        mr.x >= card.rect.x - 0.01 && mr.right() <= card.rect.right() + 0.01,
+                        "mode pill overflows card at {w}x{h} dev={}",
+                        card.device_id
+                    );
+                }
+            }
+
+            let par = dock_l
+                .cards
+                .iter()
+                .find(|c| c.device_id == 3)
+                .expect("ParallelRack card");
+            let (macro_x, macro_w, chains_x, chains_w) = parallel_columns(par.rect);
+            assert!(
+                macro_x + macro_w + 4.0 <= chains_x,
+                "macro overlaps chains at {w}x{h}: {} + {} vs {}",
+                macro_x,
+                macro_w,
+                chains_x
+            );
+            for &(_, kr) in &par.knob_rects {
+                assert!(kr.right() <= chains_x - 4.0 + 0.01);
+            }
+            for (cname, cdb) in [("Stereo Echo", "0.0 dB  C"), ("Room Reverb", "-2.0 dB  C")] {
+                let cr = Rect::new(chains_x, par.rect.y + 48.0, chains_w, 22.0);
+                let db_w = te.measure(cdb, &type_scale::MONO_10_5).0;
+                let (left_r, right_r) = parallel_chain_row_rects(cr, db_w);
+                assert!(
+                    left_r.right() + 4.0 <= right_r.x,
+                    "chain row overlap at {w}x{h}: left_right={} right_x={}",
+                    left_r.right(),
+                    right_r.x
+                );
+                assert!(right_r.right() <= cr.right() + 0.01);
+                if w >= 1440 {
+                    let cname_w = te.measure(cname, &type_scale::SMALL_10_5).0;
+                    assert!(
+                        cname_w <= left_r.width + 0.5,
+                        "chain label truncated at {w}x{h}: {cname} {cname_w} > {}",
+                        left_r.width
+                    );
+                    assert!(
+                        db_w <= right_r.width + 0.5,
+                        "dB readout truncated at {w}x{h}: {cdb} {db_w} > {}",
+                        right_r.width
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn non_showcase_project_renders_dynamic_tracks_devices_and_7_param_compressor() {
+    let mut project = Project::new();
+    let t_lead = project.add_track("Lead").unwrap();
+    let t_kick = project.add_track("Kick B").unwrap();
+    let asset = project
+        .add_asset("media/kick.wav", "b".repeat(64), 2, 48_000, 24_000)
+        .unwrap();
+    let kick_clip = project.add_clip(t_kick, asset, Tick(0), 0, 24_000).unwrap();
+
+    let nc = ClipId(project.next_id());
+    project
+        .apply(CoreCommand::AddNoteClip {
+            track: t_lead,
+            start: Tick(0),
+            length: Tick(3_840),
+        })
+        .unwrap();
+    project
+        .apply(CoreCommand::AddNotes {
+            clip: nc,
+            notes: vec![
+                NewNote {
+                    start: Tick(0),
+                    length: Tick(480),
+                    key: 36,
+                    velocity: 110,
+                },
+                NewNote {
+                    start: Tick(960),
+                    length: Tick(480),
+                    key: 40,
+                    velocity: 95,
+                },
+            ],
+        })
+        .unwrap();
+
+    let mut comp_params = BTreeMap::new();
+    let mut exposed = Vec::new();
+    let leaf_id = DeviceId(200);
+    for (idx, key_name) in [
+        "threshold_db",
+        "ratio",
+        "knee_db",
+        "attack_ms",
+        "release_ms",
+        "makeup_db",
+        "mix",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let k = ParamKey::new(*key_name).unwrap();
+        comp_params.insert(k.clone(), 0.2 + idx as f64 * 0.08);
+        exposed.push(Exposed {
+            key: k.clone(),
+            name: (*key_name).to_owned(),
+            node: leaf_id,
+            target: k,
+        });
+    }
+    let comp_suite = Suite {
+        name: "Compressor".into(),
+        nodes: vec![Device {
+            id: leaf_id,
+            kind: ModuleKind::new("purloom.compressor").unwrap(),
+            module_version: 1,
+            enabled: true,
+            params: comp_params,
+            assets: BTreeMap::new(),
+            def: 0,
+            inner: None,
+        }],
+        ports: vec![SuitePort {
+            key: ParamKey::new("in").unwrap(),
+            dir: PortDir::In,
+            domain: PortDomain::Audio,
+            channels: 2,
+        }],
+        exposed,
+        ..Suite::default()
+    };
+    project
+        .apply(CoreCommand::AddSuiteDevice {
+            track: t_lead,
+            position: 0,
+            kind: ModuleKind::new(SUITE_KIND).unwrap(),
+            module_version: 1,
+            params: BTreeMap::new(),
+            inner: SuiteInit(comp_suite),
+        })
+        .unwrap();
+
+    let vm = StudioViewModel::from_project(&project, Some("Starter Beat"));
+    assert_eq!(vm.project_title, "Starter Beat");
+    assert_eq!(vm.selected_track_id, t_lead.0);
+    assert_eq!(vm.devices.len(), 1);
+    assert_eq!(vm.devices[0].params.len(), 7);
+
+    // Arranger must start at tick 0 when starter clips start at Tick(0)
+    let arr_l = arranger::layout_arranger(Rect::new(0.0, 0.0, 844.0, 500.0), &vm);
+    assert_eq!(arr_l.viewport.origin_tick, 0.0);
+    assert_eq!(arr_l.clip_rects.len(), 2);
+
+    // Device dock renders all 7 Compressor knobs within card & dock bounds
+    let mut wb = V2Workbench::bundled_for_tests(vm);
+    let dock_r = Rect::new(280.0, 550.0, 844.0, 300.0);
+    let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+    assert_eq!(dock_l.cards.len(), 1);
+    assert_eq!(dock_l.cards[0].knob_rects.len(), 7);
+    for &(_, kr) in &dock_l.cards[0].knob_rects {
+        assert!(kr.right() <= dock_l.cards[0].rect.right() + 0.01);
+        assert!(kr.bottom() <= dock_l.cards[0].rect.bottom() + 0.01);
+    }
+
+    // Switching ViewMode never overwrites selected_track_id to showcase IDs 6/8
+    for mode in [ViewMode::Mix, ViewMode::Edit, ViewMode::Comp, ViewMode::Arrange] {
+        wb.set_view_mode(mode);
+        assert_eq!(wb.vm.selected_track_id, t_lead.0);
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        assert!(!out.frame.base.commands().is_empty());
+    }
+
+    // Piano roll dynamic pitch bounds cover Drum/Bass MIDI notes (36, 40)
+    let pr_l = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 844.0, 600.0), &wb.vm);
+    assert!(pr_l.pitch_min <= 36 && pr_l.pitch_max >= 40);
+    assert_eq!(pr_l.note_rects.len(), 2);
+
+    // Switching selected track to Kick B reprojects cleanly with zero Lead devices/notes
+    wb.vm.selected_track_id = t_kick.0;
+    wb.vm.selected_clip_id = kick_clip.0;
+    wb.vm.reproject_selection(&project);
+    assert!(wb.vm.devices.is_empty());
+    assert!(wb.vm.midi_notes.is_empty());
+    for mode in [ViewMode::Arrange, ViewMode::Mix, ViewMode::Edit, ViewMode::Comp] {
+        wb.set_view_mode(mode);
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+        assert!(!out.frame.base.commands().is_empty());
+    }
+}
+
+#[test]
+fn menus_and_shortcuts_emit_project_and_export_actions() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
+
+    // Open File Menu -> Escape closes
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+    // Open File Menu -> click outside closes
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(Point::new(720.0, 500.0)));
+
+    // Open File Menu and click every item
+    let expected_file = [
+        V2Action::NewProject { folder: None },
+        V2Action::OpenProject { folder: None },
+        V2Action::Save,
+        V2Action::SaveAs { folder: None },
+        V2Action::ImportAudio { files: Vec::new() },
+        V2Action::ImportMidi { path: None },
+        V2Action::ImportDawproject { path: None },
+        V2Action::Undo,
+        V2Action::Redo,
+    ];
+    for (idx, exp) in expected_file.into_iter().enumerate() {
+        let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.menu.center()));
+        let item_pt = Point::new(top_l.menu.x + 60.0, top_l.menu.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0);
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
+        assert!(out.actions.contains(&exp), "missing file menu item {idx}: {:?}", out.actions);
+    }
+
+    // Export Menu items
+    let expected_export = [
+        V2Action::ExportWav { path: None },
+        V2Action::ExportMidi { path: None },
+        V2Action::ExportDawproject { path: None },
+    ];
+    for (idx, exp) in expected_export.into_iter().enumerate() {
+        let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(top_l.export.center()));
+        let item_pt = Point::new(top_l.export.x + 60.0, top_l.export.bottom() + 6.0 + 6.0 + idx as f32 * 26.0 + 13.0);
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(item_pt));
+        assert!(out.actions.contains(&exp), "missing export item {idx}");
+    }
+
+    // Global Ctrl shortcuts
+    let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+    let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+    for (k, m, exp) in [
+        (Key::Char('n'), ctrl, V2Action::NewProject { folder: None }),
+        (Key::Char('o'), ctrl, V2Action::OpenProject { folder: None }),
+        (Key::Char('s'), ctrl, V2Action::Save),
+        (Key::Char('s'), ctrl_shift, V2Action::SaveAs { folder: None }),
+        (Key::Char('z'), ctrl, V2Action::Undo),
+        (Key::Char('z'), ctrl_shift, V2Action::Redo),
+        (Key::Char('y'), ctrl, V2Action::Redo),
+    ] {
+        let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(k, m));
+        assert!(out.actions.contains(&exp), "shortcut failed for {k:?}");
+    }
+}
+
+#[test]
+fn track_clip_mixer_and_window_controls_emit_all_actions() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    let left_w = wb.workspace.left_width;
+    let right_w = wb.workspace.right_width;
+    let center_r = Rect::new(
+        8.0 + left_w + 8.0,
+        TOPBAR_H + 8.0,
+        1440.0 - 16.0 - 16.0 - left_w - right_w,
+        900.0 - TOPBAR_H - 32.0 - 16.0 - wb.workspace.bottom_height - 8.0,
+    );
+    let arr_l = arranger::layout_arranger(center_r, &wb.vm);
+
+    // AddTrack popover -> MIDI track
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.add_track.center()));
+    let midi_pt = Point::new(arr_l.add_track.x + 40.0, arr_l.add_track.bottom() + 18.0);
+    let out = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(midi_pt));
+    assert!(out.actions.contains(&V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: None,
+    }));
+
+    // Delete Track & Delete Clip buttons
+    let out_dt = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.del_track.center()));
+    assert!(out_dt.actions.contains(&V2Action::DeleteSelectedTrack));
+    let out_dc = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(arr_l.del_clip.center()));
+    assert!(out_dc.actions.contains(&V2Action::DeleteSelectedClip));
+
+    // Drag Clip -> MoveClip Begin, Update, End
+    let &(cid, cr) = arr_l.clip_rects.first().expect("visible clip");
+    let out_mc = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(cr.center(), Point::new(cr.center().x + 40.0, cr.center().y)),
+    );
+    assert!(out_mc.actions.iter().any(|a| matches!(a, V2Action::MoveClip { clip_id, phase: ControlPhase::Begin, .. } if *clip_id == cid)));
+    assert!(out_mc.actions.iter().any(|a| matches!(a, V2Action::MoveClip { clip_id, phase: ControlPhase::Update, .. } if *clip_id == cid)));
+    assert!(out_mc.actions.iter().any(|a| matches!(a, V2Action::MoveClip { clip_id, phase: ControlPhase::End, .. } if *clip_id == cid)));
+
+    // Topbar Metro, Automation Arm, Window Controls, BPM drag, Position scrub
+    let top_l = topbar::layout_topbar(Rect::new(0.0, 0.0, 1440.0, TOPBAR_H));
+    for (pt, exp) in [
+        (top_l.metronome.center(), V2Action::ToggleMetronome),
+        (top_l.automation.center(), V2Action::ToggleAutomationArm),
+        (top_l.win_min.center(), V2Action::MinimizeWindow),
+        (top_l.win_max.center(), V2Action::MaximizeWindow),
+        (top_l.win_close.center(), V2Action::CloseWindow),
+    ] {
+        let o = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(pt));
+        assert!(o.actions.contains(&exp), "expected {exp:?}");
+    }
+    let out_bpm = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(top_l.bpm_field.center(), Point::new(top_l.bpm_field.center().x, top_l.bpm_field.center().y - 24.0)),
+    );
+    assert!(out_bpm.actions.iter().any(|a| matches!(a, V2Action::SetBpm { phase: ControlPhase::Begin, .. })));
+    assert!(out_bpm.actions.iter().any(|a| matches!(a, V2Action::SetBpm { phase: ControlPhase::End, .. })));
+
+    let out_pos = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(top_l.pos_field.center(), Point::new(top_l.pos_field.center().x, top_l.pos_field.center().y - 18.0)),
+    );
+    assert!(out_pos.actions.iter().any(|a| matches!(a, V2Action::SetPlayheadTick(_))));
+
+    // Mixer Pan, FX Send, Fader drags + Pan dbl-click reset
+    wb.workspace.bottom_tab = BottomTab::Mixer;
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+    let dock_r = Rect::new(
+        8.0 + left_w + 8.0,
+        900.0 - 32.0 - wb.workspace.bottom_height,
+        center_r.width,
+        wb.workspace.bottom_height,
+    );
+    let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+    let mx = dock_l.mixer.expect("mixer layout");
+    let st = mx.strips.iter().find(|s| s.fx_rect.is_some()).expect("strip with sends");
+    let out_pan = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(st.pan_rect.center(), Point::new(st.pan_rect.center().x, st.pan_rect.center().y - 24.0)),
+    );
+    assert!(out_pan.actions.iter().any(|a| matches!(a, V2Action::SetTrackPan { phase: ControlPhase::Begin, .. })));
+    assert!(out_pan.actions.iter().any(|a| matches!(a, V2Action::SetTrackPan { phase: ControlPhase::End, .. })));
+
+    let out_pan_rst = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(st.pan_rect.center()));
+    assert!(out_pan_rst.actions.contains(&V2Action::SetTrackPan {
+        track_id: st.track_id,
+        pan: 0.0,
+        phase: ControlPhase::End,
+    }));
+
+    let fx_r = st.fx_rect.unwrap();
+    let out_fx = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(fx_r.center(), Point::new(fx_r.center().x, fx_r.center().y - 24.0)),
+    );
+    assert!(out_fx.actions.iter().any(|a| matches!(a, V2Action::SetSendGainDb { send_idx: 0, phase: ControlPhase::Begin, .. })));
+    assert!(out_fx.actions.iter().any(|a| matches!(a, V2Action::SetSendGainDb { send_idx: 0, phase: ControlPhase::End, .. })));
+}
+
+#[test]
+fn piano_roll_notes_and_velocity_emit_actions() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    wb.set_view_mode(ViewMode::Edit);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    let left_w = wb.workspace.left_width;
+    let right_w = wb.workspace.right_width;
+    let center_r = Rect::new(
+        8.0 + left_w + 8.0,
+        TOPBAR_H + 8.0,
+        1440.0 - 16.0 - 16.0 - left_w - right_w,
+        900.0 - TOPBAR_H - 32.0 - 16.0,
+    );
+    let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
+
+    // Select Draw tool and click grid -> AddNote
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(pr_l.tool_rects[0].center()));
+    let add_pt = Point::new(pr_l.grid_rect.x + 20.0, pr_l.grid_rect.center().y);
+    let out_add = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(add_pt));
+    assert!(out_add.actions.iter().any(|a| matches!(a, V2Action::AddNote { .. })));
+
+    // Switch to Pointer and drag a note -> EditNote Begin/Update/End
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(pr_l.tool_rects[1].center()));
+    let &(nid, nr) = pr_l.note_rects.first().expect("note rect");
+    let out_edit = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(nr.center(), Point::new(nr.center().x + 30.0, nr.center().y - 12.0)),
+    );
+    assert!(out_edit.actions.iter().any(|a| matches!(a, V2Action::EditNote { note_id, phase: ControlPhase::Begin, .. } if *note_id == nid)));
+    assert!(out_edit.actions.iter().any(|a| matches!(a, V2Action::EditNote { note_id, phase: ControlPhase::End, .. } if *note_id == nid)));
+
+    // Drag velocity stem -> SetNoteVelocity Begin/Update/End
+    let &(snid, sr) = pr_l.expr_stems.last().expect("expr stem");
+    let out_vel = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(sr.center(), Point::new(sr.center().x, sr.y + 8.0)),
+    );
+    assert!(out_vel.actions.iter().any(|a| matches!(a, V2Action::SetNoteVelocity { note_id, phase: ControlPhase::Begin, .. } if *note_id == snid)));
+    assert!(out_vel.actions.iter().any(|a| matches!(a, V2Action::SetNoteVelocity { note_id, phase: ControlPhase::End, .. } if *note_id == snid)));
+
+    // Key::Delete on selected note -> RemoveNote
+    let sel_id = wb.vm.midi_notes.iter().find(|n| n.selected).unwrap().id;
+    let out_del = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    assert!(out_del.actions.contains(&V2Action::RemoveNote {
+        clip_id: wb.vm.selected_clip_id,
+        note_id: sel_id,
+    }));
+}
+
+#[test]
+fn device_rack_and_browser_search_emit_actions() {
+    let mut vm = StudioViewModel::showcase();
+    // Test PolySynth with non-1 device ID (e.g. 42)
+    vm.devices.push(DeviceVm {
+        id: 42,
+        name: "Custom Poly".into(),
+        preset: "Init".into(),
+        subtitle: "Synth".into(),
+        kind: DeviceKindVm::PolySynth,
+        enabled: true,
+        osc_wave: OscWave::Saw,
+        filter_mode: purloom_widgets::FilterMode::LowPass24,
+        tilt_linear: true,
+        params: vec![DeviceParamVm {
+            id: 42_000,
+            key: "detune".into(),
+            label: "Detune".into(),
+            unit: "%".into(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.5,
+            value: 0.5,
+            bipolar: false,
+            mod_range: None,
+            readout: "50%".into(),
+        }],
+    });
+
+    let mut wb = V2Workbench::bundled_for_tests(vm);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    // AddDevice popover -> pick purloom.reverb
+    let insp_r = Rect::new(8.0, TOPBAR_H + 8.0, wb.workspace.left_width, 900.0 - TOPBAR_H - 32.0 - 16.0);
+    let insp_l = inspector::layout_inspector(insp_r, &wb.vm);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(insp_l.add_device.center()));
+    let rev_idx = ADD_DEVICE_MENU_ITEMS
+        .iter()
+        .position(|&(_, k)| k == "purloom.reverb")
+        .unwrap();
+    let rev_pt = Point::new(insp_l.add_device.right() + 40.0, insp_l.add_device.y + 6.0 + rev_idx as f32 * 26.0 + 13.0);
+    let out_add_dev = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(rev_pt));
+    assert!(out_add_dev.actions.contains(&V2Action::AddDevice {
+        track_id: wb.vm.selected_track_id,
+        kind: "purloom.reverb".into(),
+    }));
+
+    // Double-click device card -> OpenDevicePeek + PeekTarget::Device
+    let left_w = wb.workspace.left_width;
+    let right_w = wb.workspace.right_width;
+    let dock_r = Rect::new(
+        8.0 + left_w + 8.0,
+        900.0 - 32.0 - wb.workspace.bottom_height,
+        1440.0 - 16.0 - 16.0 - left_w - right_w,
+        wb.workspace.bottom_height,
+    );
+    let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+    let card2 = dock_l.cards.iter().find(|c| c.device_id == 2).unwrap();
+    let out_peek = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(Point::new(card2.rect.center().x, card2.rect.y + 12.0)));
+    assert!(out_peek.actions.contains(&V2Action::OpenDevicePeek(2)));
+    assert!(wb.workspace.peeks.iter().any(|p| p.target == PeekTarget::Device(2)));
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Escape, Modifiers::default()));
+
+    // Non-1 PolySynth wave button & TiltEq mode button
+    let poly42 = dock_l.cards.iter().find(|c| c.device_id == 42).unwrap();
+    let out_wave = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(poly42.mode_rects[1].1.center()));
+    assert!(out_wave.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { device_id: 42, param_key, .. } if param_key == "waveform")));
+
+    let tilt = dock_l.cards.iter().find(|c| c.device_id == 4).unwrap();
+    let out_tilt = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(tilt.mode_rects[1].1.center()));
+    assert!(out_tilt.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { device_id: 4, param_key, .. } if param_key == "tilt_mode")));
+
+    // Wheel scroll on knob
+    let &(pid, kr) = &card2.knob_rects[0];
+    let out_wheel = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &[InputEvent::Wheel {
+            pos: kr.center(),
+            delta: Point::new(0.0, 1.0),
+            mods: Modifiers::default(),
+        }],
+    );
+    assert!(out_wheel.actions.iter().any(|a| matches!(a, V2Action::SetDeviceParam { param_id, phase: ControlPhase::End, .. } if *param_id == pid)));
+
+    // Browser search focus, typing Space/1/Backspace, live filtering, clear, category, trigger item
+    let side_r = Rect::new(1440.0 - 8.0 - right_w, TOPBAR_H + 8.0, right_w, 900.0 - TOPBAR_H - 32.0 - 16.0);
+    let side_l = sidebar::layout_sidebar(side_r, &wb.vm);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(side_l.search_rect.center()));
+    for k in [Key::Char('r'), Key::Char('e'), Key::Char('v'), Key::Space, Key::Char('1')] {
+        let o = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(k, Modifiers::default()));
+        assert!(!o.actions.contains(&V2Action::TogglePlay));
+        assert!(!o.actions.contains(&V2Action::SetViewMode(ViewMode::Arrange)));
+    }
+    assert_eq!(wb.vm.browser_query, "rev 1");
+    let o_bs = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    assert_eq!(wb.vm.browser_query, "rev ");
+    assert!(o_bs.actions.contains(&V2Action::SetBrowserQuery("rev ".into())));
+    // Filter for "Reverb"
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    assert_eq!(filtered_browser_items(&wb.vm).len(), 1);
+
+    // Search clear button
+    let side_l2 = sidebar::layout_sidebar(side_r, &wb.vm);
+    let clear_pt = side_l2.search_clear.expect("search clear").center();
+    let o_clr = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(clear_pt));
+    assert_eq!(wb.vm.browser_query, "");
+    assert!(o_clr.actions.contains(&V2Action::SetBrowserQuery(String::new())));
+
+    // Category click
+    let o_cat = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(side_l.cat_rects[2].center()));
+    assert!(o_cat.actions.contains(&V2Action::SetBrowserCategory(BrowserCategory::Samples)));
+
+    // Item double-click -> TriggerBrowserItem
+    let &(item_id, item_r) = side_l.item_rects.first().unwrap();
+    let o_trig = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &dbl_click_at(item_r.center()));
+    assert!(o_trig.actions.contains(&V2Action::TriggerBrowserItem(item_id)));
+    let _ = PPQ;
+}
+
+#[test]
+fn piano_roll_extreme_pitches_stay_visible_and_do_not_drop_notes() {
+    let mut vm = StudioViewModel::empty(Some("Extreme Pitches"));
+    vm.midi_notes = vec![
+        MidiNoteVm {
+            id: 1,
+            start_beat: 0.0,
+            len_beats: 1.0,
+            pitch: 24,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+        MidiNoteVm {
+            id: 2,
+            start_beat: 1.0,
+            len_beats: 1.0,
+            pitch: 108,
+            velocity: 110,
+            selected: true,
+            mpe_curve: Vec::new(),
+        },
+    ];
+    let pr_l = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 900.0, 600.0), &vm);
+    assert!(
+        pr_l.pitch_min <= 24 && pr_l.pitch_max >= 108,
+        "bounds {}..={} dropped extreme pitches",
+        pr_l.pitch_min,
+        pr_l.pitch_max
+    );
+    assert_eq!(pr_l.note_rects.len(), 2);
+    for &(_, nr) in &pr_l.note_rects {
+        assert!(nr.height > 0.0 && nr.width > 0.0);
+        assert!(nr.y >= pr_l.grid_rect.y && nr.bottom() <= pr_l.grid_rect.bottom() + 0.01);
+    }
+
+    // Full 0..=127 span renders cleanly without panic or dropped notes
+    vm.midi_notes[0].pitch = 0;
+    vm.midi_notes[1].pitch = 127;
+    vm.view_mode = ViewMode::Edit;
+    let pr_full = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 900.0, 600.0), &vm);
+    assert_eq!((pr_full.pitch_min, pr_full.pitch_max), (0, 127));
+    assert_eq!(pr_full.note_rects.len(), 2);
+    let mut wb = V2Workbench::bundled_for_tests(vm);
+    let out = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+    assert!(!out.frame.base.commands().is_empty());
+}
+
+#[test]
+fn device_dock_eight_generic_devices_never_overflow_at_1280() {
+    let mut vm = StudioViewModel::empty(Some("Eight Devices"));
+    for d in 0..8_u64 {
+        let param_count = (d as usize) + 1; // 1..=8 (and test 9..=10 on last two below)
+        let actual_count = if d >= 6 { (d as usize) + 3 } else { param_count }; // 1..=6, 9, 10
+        let params = (0..actual_count)
+            .map(|p| DeviceParamVm {
+                id: (d + 16) * 1024 + p as u64,
+                key: format!("p{p}"),
+                label: format!("P{p}"),
+                unit: "%".into(),
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                value: 0.5,
+                bipolar: false,
+                mod_range: None,
+                readout: "50%".into(),
+            })
+            .collect();
+        vm.devices.push(DeviceVm {
+            id: d + 16,
+            name: format!("Dev {d}"),
+            preset: "Default".into(),
+            subtitle: "Effect".into(),
+            kind: DeviceKindVm::Generic {
+                suite_id: "purloom.test".into(),
+                category: "Effect".into(),
+            },
+            enabled: true,
+            osc_wave: OscWave::Saw,
+            filter_mode: purloom_widgets::FilterMode::LowPass24,
+            tilt_linear: true,
+            params,
+        });
+    }
+
+    for bottom_h in [300.0_f32, 140.0_f32] {
+        let mut wb = V2Workbench::bundled_for_tests(vm.clone());
+        wb.workspace.bottom_height = bottom_h;
+        let out = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+        assert!(!out.frame.base.commands().is_empty());
+
+        let left_w = wb.workspace.left_width.min(1280.0 * 0.28);
+        let right_w = wb.workspace.right_width.min(1280.0 * 0.28);
+        let mid_w = 1280.0 - 16.0 - 16.0 - left_w - right_w;
+        let dock_r = Rect::new(8.0 + left_w + 8.0, 720.0 - 32.0 - bottom_h, mid_w, bottom_h);
+        let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+        assert_eq!(dock_l.cards.len(), 8);
+
+        for card in &dock_l.cards {
+            assert!(
+                card.rect.x >= dock_l.body.x - 0.01
+                    && card.rect.right() <= dock_l.body.right() + 0.01
+                    && card.rect.y >= dock_l.body.y - 0.01
+                    && card.rect.bottom() <= dock_l.body.bottom() + 0.01,
+                "card {} overflowed dock body at bh={bottom_h}: {:?} vs {:?}",
+                card.device_id,
+                card.rect,
+                dock_l.body
+            );
+            for &(pid, kr) in &card.knob_rects {
+                assert!(
+                    kr.x >= card.rect.x - 0.01
+                        && kr.right() <= card.rect.right() + 0.01
+                        && kr.y >= card.rect.y - 0.01
+                        && kr.bottom() <= card.rect.bottom() + 0.01,
+                    "knob {pid} on card {} overflowed card at bh={bottom_h}: {:?} vs {:?}",
+                    card.device_id,
+                    kr,
+                    card.rect
+                );
+            }
+            for &(m, mr) in &card.mode_rects {
+                assert!(
+                    mr.x >= card.rect.x - 0.01
+                        && mr.right() <= card.rect.right() + 0.01
+                        && mr.y >= card.rect.y - 0.01
+                        && mr.bottom() <= card.rect.bottom() + 0.01,
+                    "mode {m} on card {} overflowed card at bh={bottom_h}: {:?} vs {:?}",
+                    card.device_id,
+                    mr,
+                    card.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn set_view_mode_clears_add_track_popover_and_arranger_toolbar_disjoint_at_1280() {
+    let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+    let _ = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &[]);
+
+    let left_w = wb.workspace.left_width.min(1280.0 * 0.28);
+    let right_w = wb.workspace.right_width.min(1280.0 * 0.28);
+    let center_r = Rect::new(
+        8.0 + left_w + 8.0,
+        TOPBAR_H + 8.0,
+        1280.0 - 16.0 - 16.0 - left_w - right_w,
+        720.0 - TOPBAR_H - 32.0 - 16.0 - wb.workspace.bottom_height - 8.0,
+    );
+    let arr_l = arranger::layout_arranger(center_r, &wb.vm);
+
+    // Arranger toolbar items must stay strictly inside toolbar and pairwise disjoint at 1280px
+    let toolbar_items = [
+        arr_l.tool_rects[0],
+        arr_l.tool_rects[1],
+        arr_l.tool_rects[2],
+        arr_l.split_btn,
+        arr_l.dup_btn,
+        arr_l.consolidate_btn,
+        arr_l.quantize_btn,
+        arr_l.bounce_btn,
+        arr_l.del_clip,
+        arr_l.follow_btn,
+        arr_l.zoom_out,
+        arr_l.zoom_in,
+    ];
+    for (i, &r) in toolbar_items.iter().enumerate() {
+        assert!(
+            r.x >= arr_l.toolbar.x - 0.01 && r.right() <= arr_l.toolbar.right() + 0.01,
+            "toolbar item {i} overflows toolbar at 1280px: {r:?} vs {:?}",
+            arr_l.toolbar
+        );
+        for (j, &other) in toolbar_items.iter().enumerate().skip(i + 1) {
+            let overlap_x = r.x < other.right() - 0.01 && r.right() > other.x + 0.01;
+            let overlap_y = r.y < other.bottom() - 0.01 && r.bottom() > other.y + 0.01;
+            assert!(
+                !(overlap_x && overlap_y),
+                "toolbar items {i} and {j} overlap at 1280px: {r:?} vs {other:?}"
+            );
+        }
+    }
+
+    // Open AddTrackMenu -> set_view_mode(Edit) -> return to Arrange -> popover must stay cleared
+    let _ = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &click_at(arr_l.add_track.center()));
+    assert_eq!(wb.popover, ActivePopover::AddTrackMenu);
+    wb.set_view_mode(ViewMode::Edit);
+    assert_eq!(wb.popover, ActivePopover::None);
+    wb.set_view_mode(ViewMode::Arrange);
+    assert_eq!(wb.popover, ActivePopover::None);
+    let midi_pt = Point::new(arr_l.add_track.x + 40.0, arr_l.add_track.bottom() + 18.0);
+    let out = wb.frame(1280, 720, 1.0, 1.0 / 60.0, &click_at(midi_pt));
+    assert!(
+        !out.actions
+            .iter()
+            .any(|a| matches!(a, V2Action::AddTrack { .. })),
+        "stale AddTrackMenu emitted AddTrack after view mode switch"
+    );
+}
+
+#[test]
+fn parallel_rack_narrow_chains_5_6_8_never_panic_or_overflow_at_1280() {
+    for w_i in 0..=50 {
+        let cr = Rect::new(10.0, 20.0, w_i as f32, 22.0);
+        let (left_r, right_r) = parallel_chain_row_rects(cr, 48.0);
+        assert!(
+            left_r.x >= cr.x - 0.01 && left_r.right() <= cr.right() + 0.01,
+            "left_r overflowed at cr.width={w_i}: {left_r:?} vs {cr:?}"
+        );
+        assert!(
+            right_r.x >= cr.x - 0.01 && right_r.right() <= cr.right() + 0.01,
+            "right_r overflowed at cr.width={w_i}: {right_r:?} vs {cr:?}"
+        );
+        assert!(
+            left_r.right() <= right_r.x + 0.01,
+            "left_r overlapped right_r at cr.width={w_i}: {left_r:?} vs {right_r:?}"
+        );
+    }
+
+    let showcase = StudioViewModel::showcase();
+    for dev_count in [5_usize, 6, 8] {
+        let mut vm = showcase.clone();
+        while vm.devices.len() < dev_count {
+            let idx = vm.devices.len();
+            vm.devices.push(DeviceVm {
+                id: 50 + idx as u64,
+                name: format!("Extra {idx}"),
+                preset: "Init".into(),
+                subtitle: "Effect".into(),
+                kind: DeviceKindVm::Generic {
+                    suite_id: "purloom.test".into(),
+                    category: "Effect".into(),
+                },
+                enabled: true,
+                osc_wave: OscWave::Saw,
+                filter_mode: purloom_widgets::FilterMode::LowPass24,
+                tilt_linear: true,
+                params: (0..3)
+                    .map(|p| DeviceParamVm {
+                        id: (50 + idx as u64) * 100 + p as u64,
+                        key: format!("p{p}"),
+                        label: format!("P{p}"),
+                        unit: "%".into(),
+                        min: 0.0,
+                        max: 1.0,
+                        default: 0.5,
+                        value: 0.5,
+                        bipolar: false,
+                        mod_range: None,
+                        readout: "50%".into(),
+                    })
+                    .collect(),
+            });
+        }
+
+        for (w, h, bottom_h) in [
+            (1280_u32, 720_u32, 300.0_f32),
+            (1280, 720, 140.0),
+            (1440, 900, 300.0),
+        ] {
+            let mut wb = V2Workbench::bundled_for_tests(vm.clone());
+            wb.workspace.bottom_height = bottom_h;
+            let out = wb.frame(w, h, 1.0, 1.0 / 60.0, &[]);
+            assert!(!out.frame.base.commands().is_empty());
+
+            let left_w = wb.workspace.left_width.min(w as f32 * 0.28);
+            let right_w = wb.workspace.right_width.min(w as f32 * 0.28);
+            let mid_w = w as f32 - 16.0 - 16.0 - left_w - right_w;
+            let dock_r = Rect::new(8.0 + left_w + 8.0, h as f32 - 32.0 - bottom_h, mid_w, bottom_h);
+            let dock_l = device_dock::layout_dock(dock_r, &wb.vm, &wb.workspace);
+            assert_eq!(dock_l.cards.len(), dev_count);
+
+            for card in &dock_l.cards {
+                assert!(
+                    card.rect.x >= dock_l.body.x - 0.01
+                        && card.rect.right() <= dock_l.body.right() + 0.01
+                        && card.rect.y >= dock_l.body.y - 0.01
+                        && card.rect.bottom() <= dock_l.body.bottom() + 0.01,
+                    "card {} overflowed body (devs={dev_count} {w}x{h} bh={bottom_h}): {:?} vs {:?}",
+                    card.device_id,
+                    card.rect,
+                    dock_l.body
+                );
+                for &(pid, kr) in &card.knob_rects {
+                    assert!(
+                        kr.x >= card.rect.x - 0.01
+                            && kr.right() <= card.rect.right() + 0.01
+                            && kr.y >= card.rect.y - 0.01
+                            && kr.bottom() <= card.rect.bottom() + 0.01,
+                        "knob {pid} on card {} overflowed card (devs={dev_count} {w}x{h} bh={bottom_h}): {:?} vs {:?}",
+                        card.device_id,
+                        kr,
+                        card.rect
+                    );
+                }
+                for &(m, mr) in &card.mode_rects {
+                    assert!(
+                        mr.x >= card.rect.x - 0.01
+                            && mr.right() <= card.rect.right() + 0.01
+                            && mr.y >= card.rect.y - 0.01
+                            && mr.bottom() <= card.rect.bottom() + 0.01,
+                        "mode {m} on card {} overflowed card (devs={dev_count} {w}x{h} bh={bottom_h}): {:?} vs {:?}",
+                        card.device_id,
+                        mr,
+                        card.rect
+                    );
+                }
+                if card.device_id == 3 {
+                    let (macro_x, macro_w, chains_x, chains_w) = parallel_columns(card.rect);
+                    assert!(macro_x >= card.rect.x - 0.01);
+                    assert!(macro_x + macro_w + 4.0 <= chains_x + 0.01);
+                    assert!(chains_x + chains_w <= card.rect.right() + 0.01);
+                    for &(pid, kr) in &card.knob_rects {
+                        assert!(
+                            kr.right() <= chains_x + 0.01 && kr.right() <= macro_x + macro_w + 0.01,
+                            "ParallelRack knob {pid} leaked into chains (devs={dev_count} {w}x{h}): {kr:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stale_drag_not_replayed_after_click_delete_and_empty_grid_drag() {
+    let mut vm = StudioViewModel::empty(Some("Stale Drag Test"));
+    vm.view_mode = ViewMode::Edit;
+    vm.edit_tool = EditTool::Pointer;
+    vm.selected_clip_id = 55;
+    vm.midi_notes = vec![
+        MidiNoteVm {
+            id: 101,
+            start_beat: 0.0,
+            len_beats: 1.0,
+            pitch: 24,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+        MidiNoteVm {
+            id: 102,
+            start_beat: 2.0,
+            len_beats: 1.0,
+            pitch: 108,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+    ];
+
+    let mut wb = V2Workbench::bundled_for_tests(vm);
+    wb.set_view_mode(ViewMode::Edit);
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &[]);
+
+    let left_w = wb.workspace.left_width;
+    let right_w = wb.workspace.right_width;
+    let center_r = Rect::new(
+        8.0 + left_w + 8.0,
+        TOPBAR_H + 8.0,
+        1440.0 - 16.0 - 16.0 - left_w - right_w,
+        900.0 - TOPBAR_H - 32.0 - 16.0,
+    );
+    let pr_l = piano_roll::layout_piano_roll(center_r, &wb.vm);
+    let r101 = pr_l
+        .note_rects
+        .iter()
+        .find(|&&(id, _)| id == 101)
+        .expect("note 101 rect")
+        .1;
+
+    // 1. Click note 101 (Press sets drag, PointerUp emits Click without DragStart/DragEnd)
+    let _ = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &click_at(r101.center()));
+    // 2. Delete note 101
+    let out_del = wb.frame(1440, 900, 1.0, 1.0 / 60.0, &key_ev(Key::Delete, Modifiers::default()));
+    assert!(out_del.actions.contains(&V2Action::RemoveNote {
+        clip_id: 55,
+        note_id: 101,
+    }));
+
+    // 3. Drag on empty area of ID_PR_GRID in Pointer mode
+    let empty_pt = Point::new(pr_l.grid_rect.x + pr_l.grid_rect.width * 0.75, pr_l.grid_rect.center().y);
+    let out_drag = wb.frame(
+        1440,
+        900,
+        1.0,
+        1.0 / 60.0,
+        &drag_events(empty_pt, Point::new(empty_pt.x + 60.0, empty_pt.y - 20.0)),
+    );
+    assert!(
+        !out_drag
+            .actions
+            .iter()
+            .any(|a| matches!(a, V2Action::EditNote { .. })),
+        "stale drag emitted EditNote on empty grid drag: {:?}",
+        out_drag.actions
+    );
+}
+
+#[test]
+fn piano_roll_small_viewport_900x360_adjacent_semitones_do_not_overlap() {
+    let mut vm = StudioViewModel::empty(Some("Small Viewport"));
+    vm.view_mode = ViewMode::Edit;
+    vm.midi_notes = vec![
+        MidiNoteVm {
+            id: 1,
+            start_beat: 0.0,
+            len_beats: 1.0,
+            pitch: 0,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+        MidiNoteVm {
+            id: 2,
+            start_beat: 0.0,
+            len_beats: 1.0,
+            pitch: 1,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+        MidiNoteVm {
+            id: 3,
+            start_beat: 0.0,
+            len_beats: 1.0,
+            pitch: 127,
+            velocity: 100,
+            selected: false,
+            mpe_curve: Vec::new(),
+        },
+    ];
+    let pr_l = piano_roll::layout_piano_roll(Rect::new(0.0, 0.0, 900.0, 360.0), &vm);
+    assert_eq!((pr_l.pitch_min, pr_l.pitch_max), (0, 127));
+    assert_eq!(pr_l.note_rects.len(), 3);
+    let r0 = pr_l.note_rects.iter().find(|&&(id, _)| id == 1).unwrap().1;
+    let r1 = pr_l.note_rects.iter().find(|&&(id, _)| id == 2).unwrap().1;
+    assert!(
+        r0.y >= r1.bottom() - 0.001,
+        "adjacent semitones 0 and 1 overlapped at 900x360: r0={r0:?} vs r1={r1:?}"
+    );
 }

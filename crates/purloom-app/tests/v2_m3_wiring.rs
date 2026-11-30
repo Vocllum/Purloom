@@ -1,0 +1,963 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use purloom_audio_io::{encode_wav, Dither, OutputFormat};
+use purloom_app::lifecycle::Choice;
+use purloom_app::studio::Services;
+use purloom_app::{QueuedV2Dialogs, V2HeadlessApp};
+use purloom_core::{Addr, ClipId, DeviceId, ParamKey, Tick, TrackId};
+use purloom_features::{
+    BrowserCategory, ControlPhase, StudioViewModel, TrackKindVm, V2Action, ViewMode,
+};
+use purloom_ui_core::{BottomTab, PeekTarget, ThemeId};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "purloom-v2-m3-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn null_services() -> Services {
+    Services::null(Arc::new(|| {}))
+}
+
+fn pump_until(app: &mut V2HeadlessApp, timeout: Duration, mut pred: impl FnMut(&mut V2HeadlessApp) -> bool) -> bool {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    while Instant::now() < deadline {
+        app.poll_and_sync(start.elapsed().as_secs_f64());
+        if pred(app) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
+fn write_test_wav(path: &Path) {
+    let rate = 48_000_u32;
+    let frames = 12_000_usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / rate as f32;
+        let s = (t * 440.0 * std::f32::consts::TAU).sin() * 0.4;
+        samples.push(s);
+        samples.push(s);
+    }
+    let bytes = encode_wav(&samples, 2, rate, OutputFormat::Pcm16, Dither::None).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn starter_launch_is_open_editable_dynamic_and_free_of_showcase_leakage() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    assert!(app.studio().is_open());
+    assert!(!app.studio().is_dirty());
+    assert_ne!(app.vm().project_title, "Quiet Hours");
+    assert_eq!(app.vm().tracks.len(), 4);
+    assert_eq!(app.vm().clips.len(), 8);
+
+    // Wait for waveforms to populate audio clip peaks
+    let peaks_ready = pump_until(&mut app, Duration::from_secs(3), |a| {
+        a.vm()
+            .clips
+            .iter()
+            .filter(|c| c.kind == purloom_features::ClipKindVm::Audio)
+            .all(|c| !c.peaks.is_empty())
+    });
+    assert!(peaks_ready, "expected starter audio clips to receive waveform peaks");
+
+    // Select Keys (MIDI track with 4 devices) vs Kick Audio (Audio track with 0 devices)
+    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let kick_audio_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
+
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+    assert_eq!(app.vm().selected_track_id, keys_id);
+    assert_eq!(app.vm().devices.len(), 4);
+    assert!(!app.vm().midi_notes.is_empty());
+
+    // Enriched DeviceParamVm metadata comes from device_params::registry()
+    let eq_dev = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.name.contains("Peak"))
+        .expect("Keys has Peak EQ");
+    assert!(!eq_dev.params.is_empty());
+    assert!(eq_dev.params.iter().any(|p| p.unit == "Hz" || p.unit == "dB"));
+    assert!(eq_dev.params.iter().any(|p| p.max > 1.0 || p.min < 0.0));
+
+    // Switch to Kick Audio -> Devices and MIDI notes clear immediately!
+    app.dispatch_actions(&[V2Action::SelectTrack(kick_audio_id)]);
+    assert_eq!(app.vm().selected_track_id, kick_audio_id);
+    assert!(app.vm().devices.is_empty());
+    assert!(app.vm().midi_notes.is_empty());
+
+    // Confirm showcase() itself remains isolated and unchanged
+    let sc = StudioViewModel::showcase();
+    assert_eq!(sc.project_title, "Quiet Hours");
+}
+
+#[test]
+fn track_clip_note_device_browser_and_window_actions_all_mutate_and_sync() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+
+    // 1. Track add, mute, solo, arm, fold, auto, gain, pan, delete
+    let init_tracks = app.vm().tracks.len();
+    app.dispatch_actions(&[V2Action::AddTrack {
+        kind: TrackKindVm::Midi,
+        name: Some("Lead Synth".to_owned()),
+    }]);
+    assert_eq!(app.vm().tracks.len(), init_tracks + 1);
+    let lead_id = app.vm().selected_track_id;
+    assert_eq!(app.vm().selected_track().unwrap().name, "Lead Synth");
+
+    app.dispatch_actions(&[
+        V2Action::ToggleTrackMute(lead_id),
+        V2Action::ToggleTrackSolo(lead_id),
+        V2Action::ToggleTrackArm(lead_id),
+        V2Action::ToggleGroupFold(lead_id),
+        V2Action::ToggleTrackAutomation(lead_id),
+        V2Action::SetTrackGainDb {
+            track_id: lead_id,
+            db: -6.0,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetTrackPan {
+            track_id: lead_id,
+            pan: -0.5,
+            phase: ControlPhase::End,
+        },
+    ]);
+    let lead_vm = app.vm().selected_track().unwrap();
+    assert!(lead_vm.mute);
+    assert!(lead_vm.solo);
+    assert!(lead_vm.arm);
+    assert!(lead_vm.folded);
+    assert!(lead_vm.auto_open);
+    assert!((lead_vm.gain_db - -6.0).abs() < 0.25);
+    assert!((lead_vm.pan - -0.5).abs() < 1e-4);
+
+    // Delete added track
+    app.dispatch_actions(&[V2Action::DeleteSelectedTrack]);
+    assert_eq!(app.vm().tracks.len(), init_tracks);
+
+    // 2. Clip ops on BOTH Audio Clip and MIDI NoteClip (Select, Move, Split, Duplicate, Delete, Dock, Peek)
+    let audio_clip_id = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == purloom_features::ClipKindVm::Audio)
+        .unwrap()
+        .id;
+    let midi_clip_id = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.kind == purloom_features::ClipKindVm::Midi)
+        .unwrap()
+        .id;
+
+    // Split MIDI NoteClip at midpoint
+    let nc = app.studio().project().note_clip(ClipId(midi_clip_id)).unwrap();
+    let mid_tick = (nc.start.0 + nc.length.0 / 2) as f64;
+    let nc_count_before = app.studio().project().note_clips().len();
+    app.dispatch_actions(&[
+        V2Action::SelectClip(midi_clip_id),
+        V2Action::SetPlayheadTick(mid_tick),
+        V2Action::SplitSelectedClip,
+    ]);
+    assert_eq!(app.studio().project().note_clips().len(), nc_count_before + 1);
+
+    // Split Audio Clip at midpoint
+    let ac = *app.studio().project().clips().get(&ClipId(audio_clip_id)).unwrap();
+    let ac_end = app.studio().project().clip_end(ClipId(audio_clip_id)).unwrap();
+    let ac_mid = (ac.start.0 + (ac_end.0 - ac.start.0) / 2) as f64;
+    let ac_count_before = app.studio().project().clips().len();
+    app.dispatch_actions(&[
+        V2Action::SelectClip(audio_clip_id),
+        V2Action::SetPlayheadTick(ac_mid),
+        V2Action::SplitSelectedClip,
+    ]);
+    assert_eq!(app.studio().project().clips().len(), ac_count_before + 1);
+
+    // Duplicate & Delete selected audio clip + OpenClipInDock + OpenClipPeek
+    app.dispatch_actions(&[
+        V2Action::SelectClip(audio_clip_id),
+        V2Action::DuplicateSelectedClip,
+    ]);
+    let dup_id = app.vm().selected_clip_id;
+    assert_ne!(dup_id, audio_clip_id);
+    assert_eq!(app.studio().project().clips().len(), ac_count_before + 2);
+
+    app.dispatch_actions(&[V2Action::OpenClipInDock(dup_id)]);
+    assert!(app.workbench().workspace.bottom_open);
+    assert_eq!(app.workbench().workspace.bottom_tab, BottomTab::Clip);
+
+    app.dispatch_actions(&[V2Action::OpenClipPeek(dup_id)]);
+    assert!(app
+        .workbench()
+        .workspace
+        .peeks
+        .iter()
+        .any(|p| p.target == PeekTarget::Clip(dup_id)));
+
+    app.dispatch_actions(&[V2Action::DeleteSelectedClip]);
+    assert_eq!(app.studio().project().clips().len(), ac_count_before + 1);
+
+    // Comping actions: BounceCompNewClip on Kick Audio + FlattenComp graceful error without take lanes
+    let kick_audio_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.name == "Kick Audio")
+        .unwrap()
+        .id;
+    let tracks_before_bounce = app.vm().tracks.len();
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(kick_audio_id),
+        V2Action::BounceCompNewClip,
+    ]);
+    assert_eq!(app.vm().tracks.len(), tracks_before_bounce + 1);
+    app.dispatch_actions(&[V2Action::FlattenComp]);
+    assert!(app.last_error().is_some());
+
+    // 3. Piano Roll Note ops (AddNote, EditNote, SetNoteVelocity, RemoveNote)
+    app.dispatch_actions(&[V2Action::SelectClip(midi_clip_id)]);
+    let notes_before = app.vm().midi_notes.len();
+    app.dispatch_actions(&[V2Action::AddNote {
+        clip_id: midi_clip_id,
+        start_tick: 120,
+        length_ticks: 480,
+        key: 72,
+        velocity: 110,
+    }]);
+    assert_eq!(app.vm().midi_notes.len(), notes_before + 1);
+    let added_note_id = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_clip_id))
+        .unwrap()
+        .notes()
+        .iter()
+        .find(|n| n.key == 72 && n.start == Tick(120))
+        .unwrap()
+        .id
+        .0;
+
+    app.dispatch_actions(&[
+        V2Action::EditNote {
+            clip_id: midi_clip_id,
+            note_id: added_note_id,
+            start_tick: 240,
+            length_ticks: 960,
+            key: 74,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetNoteVelocity {
+            clip_id: midi_clip_id,
+            note_id: added_note_id,
+            velocity: 64,
+            phase: ControlPhase::End,
+        },
+    ]);
+    let edited = app
+        .studio()
+        .project()
+        .note_clip(ClipId(midi_clip_id))
+        .unwrap()
+        .notes()
+        .iter()
+        .find(|n| n.id.0 == added_note_id)
+        .unwrap();
+    assert_eq!(edited.start, Tick(240));
+    assert_eq!(edited.length, Tick(960));
+    assert_eq!(edited.key, 74);
+    assert_eq!(edited.velocity, 64);
+
+    app.dispatch_actions(&[V2Action::RemoveNote {
+        clip_id: midi_clip_id,
+        note_id: added_note_id,
+    }]);
+    assert_eq!(app.vm().midi_notes.len(), notes_before);
+
+    // 4. Device Add, Select, Bypass, Peek & DSP Parameter Sync
+    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+    let devs_before = app.vm().devices.len();
+    app.dispatch_actions(&[V2Action::AddDevice {
+        track_id: keys_id,
+        kind: "purloom.delay".to_owned(),
+    }]);
+    assert_eq!(app.vm().devices.len(), devs_before + 1);
+    let delay_id = app.vm().selected_device_id;
+    let first_param = app.vm().selected_device().unwrap().params[0].clone();
+
+    app.dispatch_actions(&[
+        V2Action::ToggleDeviceBypass(delay_id),
+        V2Action::OpenDevicePeek(delay_id),
+        V2Action::SetDeviceParam {
+            device_id: delay_id,
+            param_id: first_param.id,
+            param_key: first_param.key.clone(),
+            value: 0.77,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert!(!app.vm().selected_device().unwrap().enabled);
+    assert!(app
+        .workbench()
+        .workspace
+        .peeks
+        .iter()
+        .any(|p| p.target == PeekTarget::Device(delay_id)));
+    let addr = Addr {
+        device: DeviceId(delay_id),
+        key: ParamKey::new(&first_param.key).unwrap(),
+    };
+    let live_val = app.studio().device_param_value(&addr).unwrap();
+    assert!((live_val - 0.77).abs() < 1e-4);
+
+    // 5. Browser Search, Category & TriggerBrowserItem
+    app.dispatch_actions(&[
+        V2Action::SetBrowserCategory(BrowserCategory::Devices),
+        V2Action::SetBrowserQuery("Chorus".to_owned()),
+    ]);
+    assert!(!app.vm().browser_items.is_empty());
+    assert!(app
+        .vm()
+        .browser_items
+        .iter()
+        .all(|i| i.name.to_lowercase().contains("chorus") || i.subtitle.to_lowercase().contains("chorus")));
+    let item_id = app.vm().browser_items[0].id;
+    let devs_before_browser = app.vm().devices.len();
+    app.dispatch_actions(&[V2Action::TriggerBrowserItem(item_id)]);
+    assert_eq!(app.vm().devices.len(), devs_before_browser + 1);
+
+    // 6. View, Theme, Metronome, AutomationArm & Window controls (including dirty CloseWindow without deadlock)
+    app.dispatch_actions(&[
+        V2Action::ToggleMetronome,
+        V2Action::ToggleAutomationArm,
+        V2Action::SetTheme(ThemeId::Night),
+        V2Action::SetViewMode(ViewMode::Edit),
+        V2Action::MinimizeWindow,
+        V2Action::MaximizeWindow,
+    ]);
+    assert!(app.vm().metronome);
+    assert!(app.vm().automation_arm);
+    assert_eq!(app.workbench().workspace.theme, ThemeId::Night);
+    assert_eq!(app.vm().view_mode, ViewMode::Edit);
+    assert_eq!(app.window_state(), (true, true, false));
+
+    let step = app.tick(1440, 900, 1.0, 1.0 / 60.0, &[], 0.1);
+    assert!(!step.frame.frame.base.commands().is_empty());
+
+    assert!(app.studio().is_dirty());
+    app.dispatch_actions(&[V2Action::CloseWindow]);
+    assert_eq!(app.window_state(), (true, true, true));
+}
+
+#[test]
+fn control_phase_drags_coalesce_to_single_undo_and_standalone_end_commits_atomically() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+
+    let dev_id = app.vm().devices[0].id;
+    let param = app.vm().devices[0].params[0].clone();
+    let addr = Addr {
+        device: DeviceId(dev_id),
+        key: ParamKey::new(&param.key).unwrap(),
+    };
+    let orig_param = app.studio().device_param_value(&addr).unwrap();
+
+    // Continuous device param drag: Begin -> 5 Updates -> End = 1 Undo step
+    app.dispatch_actions(&[V2Action::SetDeviceParam {
+        device_id: dev_id,
+        param_id: param.id,
+        param_key: param.key.clone(),
+        value: 0.2,
+        phase: ControlPhase::Begin,
+    }]);
+    for step_v in [0.3_f32, 0.4, 0.5, 0.6, 0.8] {
+        app.dispatch_actions(&[V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: step_v,
+            phase: ControlPhase::Update,
+        }]);
+    }
+    app.dispatch_actions(&[V2Action::SetDeviceParam {
+        device_id: dev_id,
+        param_id: param.id,
+        param_key: param.key.clone(),
+        value: 0.85,
+        phase: ControlPhase::End,
+    }]);
+    assert!((app.studio().device_param_value(&addr).unwrap() - 0.85).abs() < 1e-4);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!((app.studio().device_param_value(&addr).unwrap() - orig_param).abs() < 1e-4);
+    app.dispatch_actions(&[V2Action::Redo]);
+    assert!((app.studio().device_param_value(&addr).unwrap() - 0.85).abs() < 1e-4);
+
+    // Standalone ControlPhase::End (double-click reset without Begin) MUST NOT be dropped!
+    app.dispatch_actions(&[V2Action::SetDeviceParam {
+        device_id: dev_id,
+        param_id: param.id,
+        param_key: param.key.clone(),
+        value: param.default,
+        phase: ControlPhase::End,
+    }]);
+    assert!((app.studio().device_param_value(&addr).unwrap() - f64::from(param.default)).abs() < 1e-4);
+
+    // Standalone ControlPhase::End on SetTrackPan
+    app.dispatch_actions(&[V2Action::SetTrackPan {
+        track_id: keys_id,
+        pan: -0.75,
+        phase: ControlPhase::End,
+    }]);
+    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - -0.75).abs() < 1e-4);
+
+    // Grouped BPM drag: Begin -> Update* -> End = 1 Undo step
+    let orig_bpm = app.vm().bpm;
+    app.dispatch_actions(&[
+        V2Action::SetBpm {
+            bpm: 125.0,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetBpm {
+            bpm: 132.0,
+            phase: ControlPhase::Update,
+        },
+        V2Action::SetBpm {
+            bpm: 140.0,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert!((app.vm().bpm - 140.0).abs() < 0.05);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!((app.vm().bpm - orig_bpm).abs() < 0.05);
+
+    // Grouped MoveClip + EditNote + SetNoteVelocity
+    let clip_id = app.vm().selected_clip_id;
+    let orig_start = app.studio().project().note_clip(ClipId(clip_id)).unwrap().start;
+    app.dispatch_actions(&[
+        V2Action::MoveClip {
+            clip_id,
+            start_tick: 480.0,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::MoveClip {
+            clip_id,
+            start_tick: 960.0,
+            phase: ControlPhase::Update,
+        },
+        V2Action::MoveClip {
+            clip_id,
+            start_tick: 1920.0,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().start,
+        Tick(1920)
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().start,
+        orig_start
+    );
+
+    // Grouped SetTrackGainDb, SetTrackPan, EditNote, SetNoteVelocity: Begin -> Update -> End = 1 Undo step each
+    let orig_gain = app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain;
+    app.dispatch_actions(&[
+        V2Action::SetTrackGainDb {
+            track_id: keys_id,
+            db: -3.0,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetTrackGainDb {
+            track_id: keys_id,
+            db: -9.0,
+            phase: ControlPhase::Update,
+        },
+        V2Action::SetTrackGainDb {
+            track_id: keys_id,
+            db: -12.0,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert!(
+        (app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain - orig_gain).abs() > 0.1
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!(
+        (app.studio().project().track(TrackId(keys_id)).unwrap().mix.gain - orig_gain).abs() < 1e-4
+    );
+
+    let orig_pan = app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan;
+    app.dispatch_actions(&[
+        V2Action::SetTrackPan {
+            track_id: keys_id,
+            pan: 0.2,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetTrackPan {
+            track_id: keys_id,
+            pan: 0.6,
+            phase: ControlPhase::Update,
+        },
+        V2Action::SetTrackPan {
+            track_id: keys_id,
+            pan: 0.8,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - 0.8).abs() < 1e-4);
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert!((app.studio().project().track(TrackId(keys_id)).unwrap().mix.pan - orig_pan).abs() < 1e-4);
+
+    let note_before = app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0];
+    app.dispatch_actions(&[
+        V2Action::EditNote {
+            clip_id,
+            note_id: note_before.id.0,
+            start_tick: note_before.start.0 + 120,
+            length_ticks: note_before.length.0,
+            key: note_before.key + 2,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::EditNote {
+            clip_id,
+            note_id: note_before.id.0,
+            start_tick: note_before.start.0 + 240,
+            length_ticks: note_before.length.0,
+            key: note_before.key + 4,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].key,
+        note_before.key + 4
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].key,
+        note_before.key
+    );
+
+    app.dispatch_actions(&[
+        V2Action::SetNoteVelocity {
+            clip_id,
+            note_id: note_before.id.0,
+            velocity: 50,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetNoteVelocity {
+            clip_id,
+            note_id: note_before.id.0,
+            velocity: 120,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].velocity,
+        120
+    );
+    app.dispatch_actions(&[V2Action::Undo]);
+    assert_eq!(
+        app.studio().project().note_clip(ClipId(clip_id)).unwrap().notes()[0].velocity,
+        note_before.velocity
+    );
+}
+
+#[test]
+fn file_lifecycle_and_interchange_roundtrips_work_with_queued_dialogs() {
+    let tmp = TempDir::new("interchange");
+    let save_as_dir = tmp.child("saved_as");
+    let new_dir = tmp.child("fresh_new");
+    let wav_import = tmp.child("import_tone.wav");
+    write_test_wav(&wav_import);
+    let wav_export = tmp.child("mixdown.wav");
+    let midi_export = tmp.child("song.mid");
+    let daw_export = tmp.child("song.dawproject");
+
+    let mut dialogs = QueuedV2Dialogs::default();
+    dialogs.queue_save_as_folder(Some(save_as_dir.clone()));
+    dialogs.queue_audio_files(vec![wav_import.clone()]);
+    dialogs.queue_export_wav(Some(wav_export.clone()));
+    dialogs.queue_export_midi(Some(midi_export.clone()));
+    dialogs.queue_export_dawproject(Some(daw_export.clone()));
+    dialogs.queue_new_folder(Some(new_dir.clone()));
+    dialogs.queue_import_dawproject(Some(daw_export.clone()));
+    dialogs.queue_import_midi(Some(midi_export.clone()));
+    dialogs.queue_open_folder(Some(save_as_dir.clone()));
+
+    let mut app = V2HeadlessApp::new_starter(null_services())
+        .unwrap()
+        .with_queued_dialogs(dialogs);
+
+    // Edit BPM -> SaveAs -> verify clean & media copied
+    app.dispatch_actions(&[
+        V2Action::SetBpm {
+            bpm: 128.0,
+            phase: ControlPhase::End,
+        },
+        V2Action::SaveAs { folder: None },
+    ]);
+    assert!(!app.vm().is_dirty);
+    assert!(save_as_dir.join("project.purloom").is_file());
+    assert!(save_as_dir.join("media/kick.wav").is_file());
+
+    // ImportAudio -> wait for async import job
+    let clips_before = app.studio().project().clips().len();
+    app.dispatch_actions(&[V2Action::ImportAudio { files: Vec::new() }]);
+    let imported = pump_until(&mut app, Duration::from_secs(3), |a| {
+        a.studio().project().clips().len() > clips_before
+    });
+    assert!(imported, "expected ImportAudio to add WAV clip");
+
+    // Save -> wait for Save job
+    app.dispatch_actions(&[V2Action::Save]);
+    let saved = pump_until(&mut app, Duration::from_secs(3), |a| !a.vm().is_dirty);
+    assert!(saved);
+
+    // ExportWav -> wait for export job
+    app.dispatch_actions(&[V2Action::ExportWav { path: None }]);
+    let exported_wav = pump_until(&mut app, Duration::from_secs(5), |_| wav_export.is_file());
+    assert!(exported_wav, "expected ExportWav to produce WAV file");
+    assert!(fs::metadata(&wav_export).unwrap().len() > 44);
+
+    // ExportMidi & ExportDawproject
+    app.dispatch_actions(&[
+        V2Action::ExportMidi { path: None },
+        V2Action::ExportDawproject { path: None },
+    ]);
+    assert!(midi_export.is_file());
+    assert!(daw_export.is_file());
+
+    // NewProject -> creates empty open project (0 tracks, 0 clips)
+    app.dispatch_actions(&[V2Action::NewProject { folder: None }]);
+    assert!(app.studio().is_open());
+    assert!(app.vm().tracks.is_empty());
+    assert!(app.vm().clips.is_empty());
+
+    // ImportDawproject + ImportMidi
+    app.dispatch_actions(&[V2Action::ImportDawproject { path: None }]);
+    assert!(!app.vm().tracks.is_empty());
+    let tracks_before_midi = app.vm().tracks.len();
+    app.dispatch_actions(&[V2Action::ImportMidi { path: None }]);
+    assert!(app.vm().tracks.len() > tracks_before_midi);
+
+    // OpenProject -> reloads save_as_dir
+    app.dispatch_actions(&[V2Action::OpenProject { folder: None }]);
+    let reopened = pump_until(&mut app, Duration::from_secs(3), |a| {
+        a.studio().folder() == Some(save_as_dir.as_path()) && (a.vm().bpm - 128.0).abs() < 0.1
+    });
+    assert!(reopened, "expected OpenProject to reload SaveAs project");
+}
+
+#[test]
+fn d25_silent_playback_advances_transport_updates_meters_and_smooths_telemetry() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+
+    // Ensure Loop is enabled on starter project and start silent playback
+    app.dispatch_actions(&[V2Action::ToggleLoop, V2Action::TogglePlay]);
+    assert!(app.vm().playing);
+    assert!(app.vm().loop_enabled);
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(3);
+    let mut saw_real_telemetry_and_meters = false;
+    while Instant::now() < deadline {
+        let now_s = start.elapsed().as_secs_f64();
+        let step = app.tick(1440, 900, 1.0, 1.0 / 60.0, &[], now_s);
+        let _ = step;
+        if let Some(audio) = app.studio().audio() {
+            assert!(audio.muted, "D25 null backend MUST remain muted");
+            let any_track_meter = app
+                .vm()
+                .tracks
+                .iter()
+                .any(|t| t.meter_l > 0.0 || t.meter_r > 0.0);
+            if audio.playing
+                && app.vm().playhead_tick > 0.0
+                && app.vm().buffer_frames.is_some()
+                && app.vm().latency_ms > 0.0
+                && any_track_meter
+                && app.vm().true_peak_db > -60.0
+            {
+                saw_real_telemetry_and_meters = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_real_telemetry_and_meters,
+        "expected silent NullAudioBackend playback to drive playhead, meters, buffer_frames, and latency_ms"
+    );
+
+    // Stop playback and verify meters decay / playing resets cleanly
+    app.dispatch_actions(&[V2Action::Stop]);
+    let stopped = pump_until(&mut app, Duration::from_secs(2), |a| !a.vm().playing);
+    assert!(stopped);
+}
+
+#[test]
+fn error_paths_and_invalid_inputs_do_not_panic_or_corrupt_state() {
+    let tmp = TempDir::new("errors");
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+
+    // 1. Open missing folder -> error surfaced, studio remains intact
+    let missing_dir = tmp.child("does_not_exist");
+    app.dispatch_actions(&[V2Action::OpenProject {
+        folder: Some(missing_dir),
+    }]);
+    let err_surfaced = pump_until(&mut app, Duration::from_secs(2), |a| !a.notices().is_empty());
+    assert!(err_surfaced);
+    assert!(app.studio().is_open());
+
+    // 2. ToggleRecord under Services::null() -> clean error, no panic
+    app.take_notices();
+    app.dispatch_actions(&[V2Action::ToggleRecord]);
+    assert!(app.last_error().is_some());
+    assert!(!app.vm().recording);
+
+    // 3. Delete Master track -> refused cleanly
+    app.dispatch_actions(&[V2Action::AddTrack {
+        kind: TrackKindVm::Master,
+        name: None,
+    }]);
+    let master_id = app
+        .vm()
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKindVm::Master)
+        .unwrap()
+        .id;
+    let tracks_before = app.vm().tracks.len();
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(master_id),
+        V2Action::DeleteSelectedTrack,
+    ]);
+    assert_eq!(app.vm().tracks.len(), tracks_before);
+
+    // 4. Out-of-range IDs & NaN floats -> safe no-op
+    app.dispatch_actions(&[
+        V2Action::SelectTrack(u64::MAX),
+        V2Action::SelectClip(u64::MAX),
+        V2Action::SelectDevice(u64::MAX),
+        V2Action::SetBpm {
+            bpm: f64::NAN,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetPlayheadTick(-500.0),
+        V2Action::SetTrackGainDb {
+            track_id: u64::MAX,
+            db: f32::INFINITY,
+            phase: ControlPhase::End,
+        },
+        V2Action::SetDeviceParam {
+            device_id: u64::MAX,
+            param_id: u64::MAX,
+            param_key: "cutoff".to_owned(),
+            value: f32::NAN,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert_eq!(app.vm().playhead_tick, 0.0);
+}
+
+#[test]
+fn reselecting_already_selected_track_or_clip_preserves_enriched_device_params() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let keys_clip_id = app
+        .vm()
+        .clips
+        .iter()
+        .find(|c| c.track_id == keys_id)
+        .unwrap()
+        .id;
+
+    // Select Keys and confirm Peak EQ param[0] is enriched (Hz, max > 1.0, readout != "57%")
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+    let eq_before = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.name.contains("Peak"))
+        .expect("Keys has Peak EQ");
+    assert_eq!(eq_before.params[0].unit, "Hz");
+    assert!(eq_before.params[0].max > 1.0);
+    assert_ne!(eq_before.params[0].readout, "57%");
+
+    // Re-selecting already-selected Keys track MUST preserve enriched DeviceParamVm metadata
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+    let eq_after_track = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.name.contains("Peak"))
+        .expect("Keys still has Peak EQ");
+    assert_eq!(eq_after_track.params[0].unit, "Hz");
+    assert!(eq_after_track.params[0].max > 1.0);
+    assert_ne!(eq_after_track.params[0].readout, "57%");
+
+    // Re-selecting already-selected clip (SelectClip & OpenClipInDock) MUST preserve enrichment
+    app.dispatch_actions(&[V2Action::SelectClip(keys_clip_id)]);
+    let eq_after_clip = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.name.contains("Peak"))
+        .expect("Keys still has Peak EQ");
+    assert_eq!(eq_after_clip.params[0].unit, "Hz");
+    assert!(eq_after_clip.params[0].max > 1.0);
+    assert_ne!(eq_after_clip.params[0].readout, "57%");
+
+    app.dispatch_actions(&[V2Action::OpenClipInDock(keys_clip_id)]);
+    let eq_after_dock = app
+        .vm()
+        .devices
+        .iter()
+        .find(|d| d.name.contains("Peak"))
+        .expect("Keys still has Peak EQ");
+    assert_eq!(eq_after_dock.params[0].unit, "Hz");
+    assert!(eq_after_dock.params[0].max > 1.0);
+    assert_ne!(eq_after_dock.params[0].readout, "57%");
+}
+
+#[test]
+fn open_peek_with_u64_max_or_missing_ids_does_not_panic_or_create_bogus_peeks() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    assert!(app.workbench().workspace.peeks.is_empty());
+
+    app.dispatch_actions(&[
+        V2Action::OpenClipPeek(u64::MAX),
+        V2Action::OpenClipPeek(999_999_999),
+        V2Action::OpenDevicePeek(u64::MAX),
+        V2Action::OpenDevicePeek(999_999_999),
+    ]);
+
+    assert!(
+        app.workbench().workspace.peeks.is_empty(),
+        "non-existent clip/device peeks must not create PeekState entries"
+    );
+}
+
+#[test]
+fn set_playhead_tick_mid_device_drag_finishes_gesture_cleanly() {
+    let mut app = V2HeadlessApp::new_starter(null_services()).unwrap();
+    let keys_id = app.vm().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+
+    let dev_id = app.vm().devices[0].id;
+    let param = app.vm().devices[0].params[0].clone();
+    let addr = Addr {
+        device: DeviceId(dev_id),
+        key: ParamKey::new(&param.key).unwrap(),
+    };
+
+    // Start a continuous drag, interrupt with SetPlayheadTick, then perform a fresh drag
+    app.dispatch_actions(&[
+        V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: 0.25,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: 0.45,
+            phase: ControlPhase::Update,
+        },
+        V2Action::SetPlayheadTick(1920.0),
+    ]);
+    assert_eq!(app.vm().playhead_tick, 1920.0);
+    assert!((app.studio().device_param_value(&addr).unwrap() - 0.45).abs() < 1e-4);
+
+    // Subsequent Begin -> Update -> End must not see any stuck gesture or dropped updates
+    app.dispatch_actions(&[
+        V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: 0.70,
+            phase: ControlPhase::Begin,
+        },
+        V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: 0.85,
+            phase: ControlPhase::Update,
+        },
+        V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key.clone(),
+            value: 0.90,
+            phase: ControlPhase::End,
+        },
+    ]);
+    assert!((app.studio().device_param_value(&addr).unwrap() - 0.90).abs() < 1e-4);
+}
+
+#[test]
+fn dirty_close_window_with_choice_save_waits_for_async_save_and_persists() {
+    let tmp = TempDir::new("close_save");
+    let proj_dir = tmp.child("proj");
+    let mut app = V2HeadlessApp::new_starter_in(proj_dir.clone(), null_services()).unwrap();
+    app.controller_mut().set_unsaved_choice(Choice::Save);
+
+    app.dispatch_actions(&[V2Action::SetBpm {
+        bpm: 166.0,
+        phase: ControlPhase::End,
+    }]);
+    assert!(app.studio().is_dirty());
+
+    app.dispatch_actions(&[V2Action::CloseWindow]);
+    let closed = pump_until(&mut app, Duration::from_secs(3), |a| a.window_state().2);
+    assert!(closed, "CloseWindow with Choice::Save should close after async save finishes");
+    assert!(!app.studio().is_dirty());
+    drop(app);
+
+    let reopened = V2HeadlessApp::open_folder(&proj_dir, null_services()).unwrap();
+    assert!((reopened.vm().bpm - 166.0).abs() < 0.05);
+}

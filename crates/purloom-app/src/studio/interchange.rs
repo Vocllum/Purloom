@@ -3,13 +3,13 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use purloom_audio_io::{atomic_write_bytes, ContentDigest};
+use purloom_audio_io::{atomic_write_bytes, import_wav, ContentDigest};
 use purloom_core::{
-    validate_track_name, Addr, ClipId, Command, Device, DeviceId, LanePoint, LauncherClip,
-    LauncherSlot, LoopRange as CoreLoopRange, Meter as CoreMeter, MeterMap, ModuleKind, NewNote,
-    Panel, PanelId, ParamKey, Project, SendSpec, SendTap as CoreSendTap, Shape, Suite, SuiteInit,
-    Target, Tempo, TempoMap, Tick as CoreTick, TrackId, TrackKind as CoreTrackKind, TrackMix,
-    MAX_GAIN, MAX_TEMPO_CHANGES, SUITE_KIND,
+    validate_track_name, Addr, AssetId, AssetStatus, ClipId, Command, Device, DeviceId, History,
+    LanePoint, LauncherClip, LauncherSlot, LoopRange as CoreLoopRange, Meter as CoreMeter,
+    MeterMap, ModuleKind, NewNote, Panel, PanelId, ParamKey, Project, SendSpec,
+    SendTap as CoreSendTap, Shape, Suite, SuiteInit, Target, Tempo, TempoMap, Tick as CoreTick,
+    TrackId, TrackKind as CoreTrackKind, TrackMix, MAX_GAIN, MAX_TEMPO_CHANGES, SUITE_KIND,
 };
 use purloom_devices::ModuleRegistry;
 use purloom_interchange::ump::{scale_16_to_7_velocity, scale_7_to_16};
@@ -28,7 +28,9 @@ use purloom_interchange::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{Studio, NO_PROJECT};
+use super::{NoticeKind, RecordingError, Studio, StudioEvent, NO_PROJECT};
+use crate::editor::{Applied, Editor};
+use crate::lifecycle::MEDIA_DIR;
 use crate::VERSION;
 
 pub const MISSING_PLUGIN_PANEL_NAME: &str = "purloom.missing_plugin_placeholder";
@@ -935,8 +937,98 @@ fn map_ir_track_kind(
 pub fn interchange_to_project(
     ir: &InterchangeProject,
 ) -> Result<(Project, LossReport), InterchangeStudioError> {
+    let (project, _, report) = interchange_to_project_inner(ir, None)?;
+    Ok((project, report))
+}
+
+/// Converts a `purloom_interchange::InterchangeProject` into a validated `purloom_core::Project`,
+/// materializing embedded WAV assets into `folder/media/`.
+pub fn interchange_to_project_in_folder(
+    ir: &InterchangeProject,
+    folder: &Path,
+) -> Result<(Project, BTreeMap<AssetId, AssetStatus>, LossReport), InterchangeStudioError> {
+    interchange_to_project_inner(ir, Some(folder))
+}
+
+fn sanitize_asset_filename(asset: &AssetIr, index: usize) -> String {
+    let raw = Path::new(&asset.original_name)
+        .file_name()
+        .or_else(|| Path::new(&asset.archive_path).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        format!("asset_{index}.wav")
+    } else {
+        cleaned
+    }
+}
+
+fn interchange_to_project_inner(
+    ir: &InterchangeProject,
+    media_folder: Option<&Path>,
+) -> Result<(Project, BTreeMap<AssetId, AssetStatus>, LossReport), InterchangeStudioError> {
     let mut project = Project::new();
     let mut report = LossReport::new();
+    let mut statuses = BTreeMap::new();
+    let mut audio_assets: HashMap<String, (AssetId, i64)> = HashMap::new();
+
+    if let Some(folder) = media_folder.filter(|_| !ir.assets.is_empty()) {
+        let media_dir = folder.join(MEDIA_DIR);
+        fs::create_dir_all(&media_dir).map_err(|source| InterchangeStudioError::Io {
+            path: media_dir.clone(),
+            source,
+        })?;
+        for (idx, asset_ir) in ir.assets.iter().enumerate() {
+            let base_name = sanitize_asset_filename(asset_ir, idx);
+            let mut dest = media_dir.join(&base_name);
+            if dest.exists() {
+                dest = media_dir.join(format!("{idx}_{base_name}"));
+            }
+            if let Err(source) = atomic_write_bytes(&dest, &asset_ir.bytes) {
+                report.push(
+                    LossSeverity::Warning,
+                    LossDomain::Asset,
+                    format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
+                    format!("failed to write audio asset: {source}"),
+                    "skipped audio asset materialization",
+                );
+                continue;
+            }
+            match import_wav(folder, &dest) {
+                Ok(wav) => {
+                    let aid = project.add_asset(
+                        &wav.rel_path,
+                        wav.content_hash,
+                        wav.channels,
+                        wav.sample_rate,
+                        wav.frames,
+                    )?;
+                    statuses.insert(aid, AssetStatus::Ok);
+                    audio_assets.insert(asset_ir.id.clone(), (aid, wav.frames));
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&dest);
+                    report.push(
+                        LossSeverity::Warning,
+                        LossDomain::Asset,
+                        format!("Asset[{}]({})", asset_ir.id, asset_ir.original_name),
+                        format!("unsupported or corrupt audio asset: {err}"),
+                        "skipped audio asset materialization",
+                    );
+                }
+            }
+        }
+    }
 
     // 1. Transport: tempo map
     if !ir.transport.tempo_points.is_empty() {
@@ -1230,7 +1322,14 @@ pub fn interchange_to_project(
 
         // Clips
         for clip in &trk.clips {
-            import_clip_into_track(&mut project, tid, clip, &mut linked_clip_head, &mut report)?;
+            import_clip_into_track(
+                &mut project,
+                tid,
+                clip,
+                &audio_assets,
+                &mut linked_clip_head,
+                &mut report,
+            )?;
         }
 
         // Automation lanes
@@ -1314,7 +1413,7 @@ pub fn interchange_to_project(
         }
     }
 
-    Ok((project, report))
+    Ok((project, statuses, report))
 }
 
 fn convert_notes(notes: &[NoteIr]) -> Vec<NewNote> {
@@ -1333,6 +1432,7 @@ fn import_clip_into_track(
     project: &mut Project,
     track: TrackId,
     clip: &ClipIr,
+    audio_assets: &HashMap<String, (AssetId, i64)>,
     linked_clip_head: &mut HashMap<ClipLinkId, ClipId>,
     report: &mut LossReport,
 ) -> Result<(), InterchangeStudioError> {
@@ -1365,6 +1465,43 @@ fn import_clip_into_track(
             }
         }
         ClipContent::Audio(aud) => {
+            if let Some(&(asset_id, total_frames)) = audio_assets.get(&aud.asset_id) {
+                if total_frames > 0 {
+                    let rate = project
+                        .assets()
+                        .get(&asset_id)
+                        .map_or(48_000, |a| a.sample_rate);
+                    let raw_offset = if aud.source_offset_seconds.is_finite()
+                        && aud.source_offset_seconds > 0.0
+                    {
+                        (aud.source_offset_seconds * f64::from(rate)).round() as i64
+                    } else {
+                        0
+                    };
+                    let source_offset = if raw_offset >= 0 && raw_offset < total_frames {
+                        raw_offset
+                    } else {
+                        0
+                    };
+                    let available = total_frames - source_offset;
+                    let raw_frames = if aud.duration_seconds.is_finite() && aud.duration_seconds > 0.0
+                    {
+                        (aud.duration_seconds * f64::from(rate)).round() as i64
+                    } else {
+                        available
+                    };
+                    let source_frames = raw_frames.clamp(1, available);
+                    let start = CoreTick(clip.start.0.clamp(0, purloom_core::MAX_TIME - 1));
+                    project.apply(Command::AddClip {
+                        track,
+                        asset: asset_id,
+                        start,
+                        source_offset,
+                        source_frames,
+                    })?;
+                    return Ok(());
+                }
+            }
             report.push(
                 LossSeverity::Info,
                 LossDomain::Asset,
@@ -1375,7 +1512,14 @@ fn import_clip_into_track(
         }
         ClipContent::Container(children) => {
             for child in children {
-                import_clip_into_track(project, track, child, linked_clip_head, report)?;
+                import_clip_into_track(
+                    project,
+                    track,
+                    child,
+                    audio_assets,
+                    linked_clip_head,
+                    report,
+                )?;
             }
         }
         ClipContent::Empty => {}
@@ -1431,6 +1575,17 @@ pub fn import_project_dawproject(
     let (project, map_report) = interchange_to_project(&ir)?;
     report.merge(map_report);
     Ok((project, report))
+}
+
+pub fn import_project_dawproject_in_folder(
+    path: &Path,
+    folder: &Path,
+    resolver: &dyn PluginResolver,
+) -> Result<(Project, BTreeMap<AssetId, AssetStatus>, LossReport), InterchangeStudioError> {
+    let (ir, mut report) = import_dawproject_file_with_resolver(path, resolver)?;
+    let (project, statuses, map_report) = interchange_to_project_in_folder(&ir, folder)?;
+    report.merge(map_report);
+    Ok((project, statuses, report))
 }
 
 pub fn export_project_smf(
@@ -1557,6 +1712,104 @@ impl Studio {
         resolver: &dyn PluginResolver,
     ) -> Result<(Project, LossReport), InterchangeStudioError> {
         import_project_dawproject(path, resolver)
+    }
+
+    pub fn import_dawproject_in_folder(
+        path: &Path,
+        folder: &Path,
+    ) -> Result<(Project, BTreeMap<AssetId, AssetStatus>, LossReport), InterchangeStudioError> {
+        import_project_dawproject_in_folder(path, folder, &AllPluginsUnavailable)
+    }
+
+    pub fn load_imported_project(
+        &mut self,
+        project: Project,
+        statuses: BTreeMap<AssetId, AssetStatus>,
+        folder: PathBuf,
+        label: &str,
+    ) {
+        self.stop_export();
+        self.stop_preview();
+        self.clear_suggestion_audition();
+        self.end_recording(RecordingError::TargetChanged);
+        self.set_midi_arm(None);
+        self.file_ahead = None;
+        self.project = project;
+        self.revision = self.revision.saturating_add(1);
+        self.asset_imports.clear();
+        self.history = History::new();
+        self.editor = Editor::default();
+        self.statuses = statuses;
+        self.folder = Some(folder.clone());
+        self.lifecycle.replace_open();
+        self.start_waveforms();
+        self.bind_audio();
+        self.events.push(StudioEvent::Opened { folder });
+        if !label.is_empty() {
+            self.events.push(StudioEvent::Notice {
+                kind: NoticeKind::Info,
+                text: format!("Loaded {label}"),
+            });
+        }
+    }
+
+    pub fn import_midi_tracks(&mut self, imported: &Project, start: CoreTick) -> Applied {
+        if !self.is_open() {
+            return super::refused();
+        }
+        let mut next_id = self.project.next_id();
+        let mut commands = Vec::new();
+        for track in imported.tracks() {
+            let clips: Vec<_> = imported.track_note_clips(track.id).collect();
+            if clips.is_empty() {
+                continue;
+            }
+            let track_id = TrackId(next_id);
+            next_id += 1;
+            commands.push(Command::AddTrack {
+                name: track.name.clone(),
+            });
+            commands.push(Command::SetTrackMix {
+                id: track_id,
+                mix: track.mix,
+            });
+            for nc in clips {
+                let clip_id = ClipId(next_id);
+                next_id += 1;
+                let clip_start = CoreTick(
+                    start
+                        .0
+                        .saturating_add(nc.start.0)
+                        .clamp(0, purloom_core::MAX_TIME - 1),
+                );
+                commands.push(Command::AddNoteClip {
+                    track: track_id,
+                    start: clip_start,
+                    length: nc.length,
+                });
+                let notes: Vec<NewNote> = nc
+                    .notes()
+                    .iter()
+                    .map(|n| NewNote {
+                        start: n.start,
+                        length: n.length,
+                        key: n.key,
+                        velocity: n.velocity,
+                    })
+                    .collect();
+                if !notes.is_empty() {
+                    next_id += notes.len() as u64;
+                    commands.push(Command::AddNotes {
+                        clip: clip_id,
+                        notes,
+                    });
+                }
+            }
+        }
+        if commands.is_empty() {
+            return Applied::default();
+        }
+        self.commit(Command::Batch(commands))
     }
 
     pub fn export_smf(

@@ -1,15 +1,15 @@
 //! Arranger local toolbar, section markers, and beat ruler painters.
 
 use purloom_gfx::{Command, Point, Rect};
-use purloom_ui_core::{radius, type_scale, InputState, TextAlign, PPQ};
+use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
 use purloom_widgets::{
     draw_pill_button, draw_select_chip, Icon, PaintCtx, PillVariant, WidgetState,
 };
 
 use crate::arranger::{
-    ArrangerLayout, ID_ADD_TRACK, ID_BOUNCE, ID_CONSOLIDATE, ID_DUP, ID_FOLLOW, ID_QUANTIZE,
-    ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_SLICE, ID_ZOOM_IN, ID_ZOOM_OUT, RULER_H,
-    TRACK_HEADER_W,
+    ArrangerLayout, ID_ADD_TRACK, ID_BOUNCE, ID_CONSOLIDATE, ID_DEL_CLIP, ID_DEL_TRACK, ID_DUP,
+    ID_FOLLOW, ID_QUANTIZE, ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_SLICE, ID_ZOOM_IN,
+    ID_ZOOM_OUT, RULER_H, TRACK_HEADER_W,
 };
 use crate::snapshot::{EditTool, StudioViewModel};
 
@@ -51,36 +51,68 @@ pub(crate) fn paint_toolbar(
         );
     }
 
-    let sx = layout.tool_rects[2].right() + 10.0;
+    let compact = tb.width < 765.0;
+    let sx = layout.tool_rects[2].right() + if compact { 6.0 } else { 10.0 };
     let by = tb.center().y - 11.0;
-    ctx.text.draw_label(
-        "吸附",
-        &type_scale::CAPTION_10,
-        Rect::new(sx, tb.y, 26.0, tb.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    draw_select_chip(
-        ctx,
-        Rect::new(sx + 28.0, by, 48.0, 22.0),
-        &vm.snap_label,
-        WidgetState::NORMAL,
-    );
-    ctx.text.draw_label(
-        "网格",
-        &type_scale::CAPTION_10,
-        Rect::new(sx + 84.0, tb.y, 26.0, tb.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
-    draw_select_chip(
-        ctx,
-        Rect::new(sx + 112.0, by, 72.0, 22.0),
-        &vm.grid_label,
-        WidgetState::NORMAL,
-    );
+    if compact {
+        ctx.text.draw_label(
+            "吸附",
+            &type_scale::CAPTION_10,
+            Rect::new(sx, tb.y, 24.0, tb.height),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        draw_select_chip(
+            ctx,
+            Rect::new(sx + 24.0, by, 40.0, 22.0),
+            &vm.snap_label,
+            WidgetState::NORMAL,
+        );
+        ctx.text.draw_label(
+            "网格",
+            &type_scale::CAPTION_10,
+            Rect::new(sx + 68.0, tb.y, 24.0, tb.height),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        draw_select_chip(
+            ctx,
+            Rect::new(sx + 92.0, by, 48.0, 22.0),
+            &vm.grid_label,
+            WidgetState::NORMAL,
+        );
+    } else {
+        ctx.text.draw_label(
+            "吸附",
+            &type_scale::CAPTION_10,
+            Rect::new(sx, tb.y, 26.0, tb.height),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        draw_select_chip(
+            ctx,
+            Rect::new(sx + 28.0, by, 48.0, 22.0),
+            &vm.snap_label,
+            WidgetState::NORMAL,
+        );
+        ctx.text.draw_label(
+            "网格",
+            &type_scale::CAPTION_10,
+            Rect::new(sx + 80.0, tb.y, 26.0, tb.height),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+        draw_select_chip(
+            ctx,
+            Rect::new(sx + 108.0, by, 64.0, 22.0),
+            &vm.grid_label,
+            WidgetState::NORMAL,
+        );
+    }
 
     for (id, r, lbl, ic) in [
         (ID_SPLIT, layout.split_btn, "分割", Icon::Split),
@@ -93,21 +125,24 @@ pub(crate) fn paint_toolbar(
         ),
         (ID_QUANTIZE, layout.quantize_btn, "量化", Icon::Quantize),
         (ID_BOUNCE, layout.bounce_btn, "并轨", Icon::Bounce),
+        (ID_DEL_CLIP, layout.del_clip, "删除", Icon::Close),
     ] {
+        let show_lbl = (r.width >= 34.0).then_some(lbl);
         draw_pill_button(
             ctx,
             r,
-            Some(lbl),
+            show_lbl,
             Some(ic),
             PillVariant::Ghost,
             WidgetState::from_input(id, input),
         );
     }
 
+    let follow_lbl = (layout.follow_btn.width >= 44.0).then_some("跟随");
     draw_pill_button(
         ctx,
         layout.follow_btn,
-        Some("跟随"),
+        follow_lbl,
         Some(Icon::Follow),
         PillVariant::Neutral,
         WidgetState::from_input(ID_FOLLOW, input).active(vm.follow_playhead),
@@ -121,10 +156,11 @@ pub(crate) fn paint_toolbar(
         WidgetState::from_input(ID_ZOOM_OUT, input),
     );
     let z = format!("{} 小节", vm.visible_bars);
+    let zoom_lbl_w = (layout.zoom_in.x - layout.zoom_out.right()).max(0.0);
     ctx.text.draw_label(
         &z,
         &type_scale::MONO_10_5,
-        Rect::new(layout.zoom_out.right(), tb.y, 58.0, tb.height),
+        Rect::new(layout.zoom_out.right(), tb.y, zoom_lbl_w, tb.height),
         TextAlign::Center,
         pal.sub,
         ctx.cmds,
@@ -152,6 +188,14 @@ pub(crate) fn paint_ruler_and_sections(
         radius: 0.0,
         color: pal.sheet,
     });
+    draw_pill_button(
+        ctx,
+        layout.del_track,
+        None,
+        Some(Icon::Minus),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_DEL_TRACK, input),
+    );
     draw_pill_button(
         ctx,
         layout.add_track,
@@ -222,7 +266,7 @@ pub(crate) fn paint_ruler_and_sections(
         }
     }
 
-    let bar = PPQ * 4.0;
+    let bar = vm.bar_ticks();
     let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
     for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
         let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
@@ -255,11 +299,12 @@ pub(crate) fn paint_ruler_and_sections(
             radius: radius::CHIP,
             color: pal.playhead,
         });
-        let beats = (vm.playhead_tick / PPQ).max(0.0);
+        let beats = (vm.playhead_tick / vm.beat_ticks()).max(0.0);
+        let meter = f64::from(vm.meter_num.max(1));
         let p_lbl = format!(
             "{}.{}",
-            (beats / 4.0).floor() as u32 + 1,
-            (beats % 4.0).floor() as u32 + 1
+            (beats / meter).floor() as u32 + 1,
+            (beats % meter).floor() as u32 + 1
         );
         ctx.text.draw_label(
             &p_lbl,

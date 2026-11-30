@@ -11,9 +11,10 @@ use purloom_widgets::{
     Icon, PaintCtx, SegmentItem, WidgetState,
 };
 
-use crate::snapshot::{BrowserCategory, StudioViewModel, ViewMode};
+use crate::snapshot::{BrowserCategory, BrowserItemVm, StudioViewModel, TrackKindVm};
 
 pub const ID_SEARCH: WidgetId = WidgetId::named("sidebar.search");
+pub const ID_SEARCH_CLEAR: WidgetId = WidgetId::named("sidebar.search.clear");
 pub const ID_TAB_ASSISTANT: WidgetId = WidgetId::named("sidebar.tab.assistant");
 pub const ID_TAB_BROWSER: WidgetId = WidgetId::named("sidebar.tab.browser");
 pub const ID_TAB_PROJECT: WidgetId = WidgetId::named("sidebar.tab.project");
@@ -23,15 +24,40 @@ pub const ID_ITEM_BASE: WidgetId = WidgetId::named("sidebar.item");
 #[derive(Clone, Debug, Default)]
 pub struct SidebarHits {
     pub search_rect: Rect,
+    pub search_clear: Option<Rect>,
     pub tab_rects: [Rect; 3],
     pub cat_rects: [Rect; 5],
     pub item_rects: Vec<(u64, Rect)>,
+}
+
+pub(crate) fn filtered_browser_items(vm: &StudioViewModel) -> Vec<&BrowserItemVm> {
+    let q = vm.browser_query.trim().to_lowercase();
+    if q.is_empty() {
+        vm.browser_items.iter().collect()
+    } else {
+        vm.browser_items
+            .iter()
+            .filter(|item| {
+                item.name.to_lowercase().contains(&q)
+                    || item.subtitle.to_lowercase().contains(&q)
+                    || item.section.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
 }
 
 pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let pad = 10.0;
     let inner_w = (rect.width - pad * 2.0).max(0.0);
     let search_rect = Rect::new(rect.x + pad, rect.y + 10.0, inner_w, 28.0);
+    let search_clear = (!vm.browser_query.is_empty()).then(|| {
+        Rect::new(
+            search_rect.right() - 8.0 - 14.0,
+            search_rect.center().y - 7.0,
+            14.0,
+            14.0,
+        )
+    });
 
     let tab_r = Rect::new(rect.x + pad, search_rect.bottom() + 10.0, inner_w, 24.0);
     let tw = (tab_r.width - 4.0) / 3.0;
@@ -54,7 +80,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
     let mut item_rects = Vec::new();
     let mut y = cat_y + 30.0;
     let mut last_section = "";
-    for item in &vm.browser_items {
+    for item in filtered_browser_items(vm) {
         if item.section != last_section {
             if !last_section.is_empty() {
                 y += 8.0;
@@ -69,6 +95,7 @@ pub fn layout_sidebar(rect: Rect, vm: &StudioViewModel) -> SidebarHits {
 
     SidebarHits {
         search_rect,
+        search_clear,
         tab_rects,
         cat_rects,
         item_rects,
@@ -81,6 +108,14 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
             .layer(ZLayer::Base)
             .cursor(CursorIcon::Text),
     );
+    if let Some(cr) = layout.search_clear {
+        hits.add(
+            HitRegion::new(ID_SEARCH_CLEAR, cr, Sense::CLICK)
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer)
+                .slop(3.0),
+        );
+    }
     for (id, r) in [
         (ID_TAB_ASSISTANT, layout.tab_rects[0]),
         (ID_TAB_BROWSER, layout.tab_rects[1]),
@@ -102,9 +137,13 @@ pub fn register_sidebar_hits(layout: &SidebarHits, ws: &Workspace, hits: &mut Hi
         }
         for &(id, r) in &layout.item_rects {
             hits.add(
-                HitRegion::new(ID_ITEM_BASE.child(id), r, Sense::CLICK | Sense::DRAG)
-                    .layer(ZLayer::Base)
-                    .cursor(CursorIcon::Pointer),
+                HitRegion::new(
+                    ID_ITEM_BASE.child(id),
+                    r,
+                    Sense::CLICK | Sense::DRAG | Sense::FOCUS,
+                )
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Pointer),
             );
         }
     }
@@ -226,8 +265,9 @@ fn paint_browser(
         color: pal.line,
     });
 
+    let items = filtered_browser_items(vm);
     let mut last_sec = "";
-    for (idx, item) in vm.browser_items.iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
         let Some(&(_, row)) = layout.item_rects.get(idx) else {
             break;
         };
@@ -235,13 +275,8 @@ fn paint_browser(
             break;
         }
         if item.section != last_sec {
-            let sec_title = if idx == 0 && vm.view_mode == ViewMode::Comp {
-                "适用于 Guitar"
-            } else {
-                &item.section
-            };
             ctx.text.draw_label(
-                sec_title,
+                &item.section,
                 &type_scale::CAPTION_10,
                 Rect::new(row.x, row.y - 18.0, row.width, 16.0),
                 TextAlign::Start,
@@ -252,7 +287,7 @@ fn paint_browser(
         }
         let wid = ID_ITEM_BASE.child(item.id);
         let hovered = input.hovered() == Some(wid);
-        let selected = item.selected || (vm.view_mode == ViewMode::Comp && idx == 1);
+        let selected = item.selected;
         let (bg, fg, sub_fg) = if selected {
             (pal.select, pal.on_primary, pal.on_primary.with_alpha(0.90))
         } else if hovered {
@@ -280,17 +315,8 @@ fn paint_browser(
             if selected { pal.on_primary } else { pal.muted },
             ctx.cmds,
         );
-        let (name, sub) = if vm.view_mode == ViewMode::Comp && idx < 3 {
-            match idx {
-                0 => ("Amp Sim", "内置"),
-                1 => ("Cab IR", "2×12 open back"),
-                _ => ("Tuner", "Purloom"),
-            }
-        } else {
-            (item.name.as_str(), item.subtitle.as_str())
-        };
         ctx.text.draw_label(
-            name,
+            &item.name,
             &type_scale::LABEL_12,
             Rect::new(row.x + 26.0, row.y + 3.0, row.width - 32.0, 16.0),
             TextAlign::Start,
@@ -298,7 +324,7 @@ fn paint_browser(
             ctx.cmds,
         );
         ctx.text.draw_label(
-            sub,
+            &item.subtitle,
             &type_scale::CAPTION_10,
             Rect::new(row.x + 26.0, row.y + 19.0, row.width - 32.0, 14.0),
             TextAlign::Start,
@@ -346,12 +372,36 @@ fn paint_assistant_placeholder(ctx: &mut PaintCtx<'_>, rect: Rect, y: f32) {
 
 fn paint_project_tab(ctx: &mut PaintCtx<'_>, rect: Rect, y: f32, vm: &StudioViewModel) {
     let pal = ctx.palette;
+    let status_str = if !vm.save_status.is_empty() {
+        vm.save_status.clone()
+    } else if vm.is_dirty {
+        "未保存".to_owned()
+    } else {
+        "已保存".to_owned()
+    };
+    let tempo_str = format!("{:.2} BPM · {}/{}", vm.bpm, vm.meter_num, vm.meter_den);
+    let key_str = if vm.key_signature.is_empty() {
+        "未设定"
+    } else {
+        vm.key_signature.as_str()
+    };
+    let non_master = vm
+        .tracks
+        .iter()
+        .filter(|t| t.kind != TrackKindVm::Master)
+        .count();
+    let has_master = vm.tracks.iter().any(|t| t.kind == TrackKindVm::Master);
+    let tracks_str = if has_master {
+        format!("{non_master} 条轨道 + Master")
+    } else {
+        format!("{non_master} 条轨道")
+    };
     let rows = [
         ("工程名称", vm.project_title.as_str()),
-        ("状态", vm.save_status.as_str()),
-        ("曲速", "120.00 BPM · 4/4"),
-        ("调性", vm.key_signature.as_str()),
-        ("轨道数量", "10 条轨道 + Master"),
+        ("状态", status_str.as_str()),
+        ("曲速", tempo_str.as_str()),
+        ("调性", key_str),
+        ("轨道数量", tracks_str.as_str()),
     ];
     let mut cy = y;
     for (k, v) in rows {

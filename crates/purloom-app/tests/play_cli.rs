@@ -115,6 +115,8 @@ fn status(state: SessionState, rate: Option<u32>) -> SessionStatus {
     SessionStatus {
         state,
         rate,
+        buffer_frames: rate.map(|_| 512),
+        pdc_latency_frames: 0,
         device: "alsa:default".to_owned(),
         muted: false,
         plan_version: 1,

@@ -1,5 +1,4 @@
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
 
 use purloom_core::{Clip, ClipId, NoteClip, Project, Tick, TrackId};
 
@@ -67,10 +66,10 @@ fn best(anchor: Placed, candidates: &[Placed]) -> Option<Placed> {
 }
 
 impl Editor {
-    fn anchor_clip(&self, project: &Project, notes: &BTreeSet<ClipId>) -> Option<Placed> {
+    fn anchor_clip(&self, project: &Project) -> Option<Placed> {
         let id = self
             .anchor
-            .filter(|id| self.selection.clips.contains(id) || notes.contains(id))?;
+            .filter(|id| self.selection.clips.contains(id) || self.selection.note_clips.contains(id))?;
         placed(project, id)
     }
 
@@ -78,47 +77,57 @@ impl Editor {
         self.anchor = Some(clip);
     }
 
-    fn pick(
-        &mut self,
-        project: &Project,
-        notes: &mut BTreeSet<ClipId>,
-        clip: Placed,
-        extend: bool,
-    ) {
+    fn pick(&mut self, project: &Project, clip: Placed, extend: bool, legacy_track: bool) {
         self.anchor = Some(clip.id);
         if clip.note {
-            if !extend {
-                self.selection.only_track(clip.track);
-                self.track_anchor = Some(clip.track);
-                notes.clear();
+            if extend {
+                self.selection.add_note_clips([clip.id]);
+            } else {
+                self.selection.replace_note_clips([clip.id]);
+                if legacy_track {
+                    self.selection.tracks.insert(clip.track);
+                    self.track_anchor = Some(clip.track);
+                }
             }
-            notes.insert(clip.id);
+            self.follow_play_start(project);
             return;
         }
         if extend {
             self.selection.add([clip.id]);
         } else {
             self.selection.replace([clip.id]);
-            notes.clear();
         }
         self.follow_play_start(project);
     }
 
     fn follow_play_start(&mut self, project: &Project) {
-        let only = self
-            .selection
-            .clips
-            .first()
-            .filter(|_| self.selection.clips.len() == 1);
-        if let Some(clip) = only.and_then(|id| project.clips().get(id)) {
-            self.play_start = clip.start;
+        if self.selection.clips.len() == 1 && self.selection.note_clips.is_empty() {
+            if let Some(clip) = self
+                .selection
+                .clips
+                .first()
+                .and_then(|id| project.clips().get(id))
+            {
+                self.play_start = clip.start;
+            }
+        } else if self.selection.note_clips.len() == 1 && self.selection.clips.is_empty() {
+            if let Some(clip) = self
+                .selection
+                .note_clips
+                .first()
+                .and_then(|id| project.note_clip(*id))
+            {
+                self.play_start = clip.start;
+            }
         }
     }
 
     pub(super) fn select_all(&mut self, project: &Project) -> Applied {
         if self.selection.tracks.is_empty() {
-            let all = project.clips().keys().copied();
-            self.selection.replace(all);
+            let all_audio = project.clips().keys().copied();
+            let all_notes = project.note_clips().keys().copied();
+            self.selection.replace(all_audio);
+            self.selection.add_note_clips(all_notes);
             self.follow_play_start(project);
         } else {
             let all = project.tracks().iter().map(|track| track.id);
@@ -131,10 +140,10 @@ impl Editor {
     pub(super) fn step_clip(
         &mut self,
         project: &Project,
-        notes: &mut BTreeSet<ClipId>,
+        legacy_track: bool,
         (forward, extend): (bool, bool),
     ) -> Applied {
-        let target = match self.anchor_clip(project, notes) {
+        let target = match self.anchor_clip(project) {
             Some(anchor) => {
                 let clips = line(project, anchor.track);
                 let at = clips.iter().position(|clip| clip.id == anchor.id);
@@ -151,7 +160,7 @@ impl Editor {
             }),
         };
         if let Some(clip) = target {
-            self.pick(project, notes, clip, extend);
+            self.pick(project, clip, extend, legacy_track);
         }
         Applied::default()
     }
@@ -159,10 +168,10 @@ impl Editor {
     pub(super) fn step_track(
         &mut self,
         project: &Project,
-        notes: &mut BTreeSet<ClipId>,
+        legacy_track: bool,
         above: bool,
     ) -> Applied {
-        let target = match self.anchor_clip(project, notes) {
+        let target = match self.anchor_clip(project) {
             Some(anchor) => {
                 let tracks = project.tracks();
                 let row = tracks.iter().position(|track| track.id == anchor.track);
@@ -180,7 +189,7 @@ impl Editor {
             None => first_line(project, !above).and_then(|clips| clips.first().copied()),
         };
         if let Some(clip) = target {
-            self.pick(project, notes, clip, false);
+            self.pick(project, clip, false, legacy_track);
         }
         Applied::default()
     }

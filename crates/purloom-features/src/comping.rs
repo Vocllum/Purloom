@@ -7,8 +7,8 @@ mod zoom;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, ClayBudget, ClipHue, CursorIcon, HitRegion, HitStack, InputState, Sense,
-    TextAlign, WidgetId, Workspace, ZLayer,
+    radius, type_scale, ClayBudget, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign,
+    WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
     draw_layout_edit_outline, draw_pill_button, draw_segmented_control, draw_sheet, PaintCtx,
@@ -62,8 +62,19 @@ pub fn layout_comping(rect: Rect, vm: &StudioViewModel) -> CompLayout {
         ));
     }
 
-    // Seam 19.2 (offset 2.25 bars out of 8 bars)
-    let seam_x = master_lane.x + (2.25 / 8.0) * master_lane.width;
+    // First seam or clip start offset
+    let first_seam_bar = vm
+        .comp_takes
+        .iter()
+        .flat_map(|t| t.active_ranges.iter().map(|&(s, _)| s))
+        .filter(|&s| s > 0.01)
+        .min_by(|a, b| a.total_cmp(b))
+        .unwrap_or(2.25);
+    let bar_ticks = vm.bar_ticks();
+    let span_bars = vm
+        .selected_clip()
+        .map_or(8.0, |c| (c.length_ticks / bar_ticks).max(1.0) as f32);
+    let seam_x = master_lane.x + (first_seam_bar / span_bars).clamp(0.0, 1.0) * master_lane.width;
     let xfade_anchor = Rect::new(seam_x - 8.0, master_lane.y + 2.0, 16.0, 16.0);
 
     let new_clip_btn = Rect::new(
@@ -135,7 +146,7 @@ pub fn paint_comping(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let guitar_col = ClipHue::Orange.color(ctx.theme);
+    let track_col = vm.track_color(vm.selected_track_id, ctx.theme);
 
     // 1. Upper Comp & Take Lanes Sheet
     let up = layout.upper_sheet;
@@ -177,8 +188,13 @@ pub fn paint_comping(
     );
     let mut tx = tb.x + 170.0;
     let ty = tb.center().y - 11.0;
+    let take_summary = format!(
+        "循环录音 {} 遍     交叉淡化 {:.0} ms",
+        vm.comp_takes.len(),
+        vm.comp_crossfade_ms
+    );
     ctx.text.draw_label(
-        "循环录音 5 遍     交叉淡化 12 ms",
+        &take_summary,
         &type_scale::SMALL_10_5,
         Rect::new(tx, tb.y, 190.0, tb.height),
         TextAlign::Start,
@@ -189,7 +205,7 @@ pub fn paint_comping(
     for (lbl, active) in [
         ("自动交叉淡化", vm.comp_auto_xfade),
         ("隐藏未用", vm.comp_hide_unused),
-        ("跟随", true),
+        ("跟随", vm.follow_playhead),
         ("试听", false),
     ] {
         let w = if lbl.len() > 12 {
@@ -209,8 +225,26 @@ pub fn paint_comping(
         );
         tx += w + 5.0;
     }
+    let bar_ticks = vm.bar_ticks();
+    let (start_bar, span_bars) = vm.selected_clip().map_or((1_u32, 8_u32), |c| {
+        let s = (c.start_tick / bar_ticks).floor() as u32 + 1;
+        let len = (c.length_ticks / bar_ticks).ceil().max(1.0) as u32;
+        (s, len)
+    });
+    let tr_name = vm.selected_track().map_or("未选择轨道", |t| t.name.as_str());
+    let banner = if let Some(c) = vm.selected_clip() {
+        format!(
+            "• {}  {} · {}–{} 小节",
+            tr_name,
+            c.title,
+            start_bar,
+            start_bar + span_bars
+        )
+    } else {
+        format!("• {} · 未选择录音片段", tr_name)
+    };
     ctx.text.draw_label(
-        "• Guitar  Clean DI · 17–25 小节",
+        &banner,
         &type_scale::SMALL_10_5,
         Rect::new(up.right() - 208.0, tb.y, 196.0, tb.height),
         TextAlign::End,
@@ -224,11 +258,11 @@ pub fn paint_comping(
         color: pal.line,
     });
 
-    // Ruler (bars 17..24)
+    // Ruler
     let ml = layout.master_lane;
-    for b in 0..8 {
-        let bx = ml.x + (b as f32 / 8.0) * ml.width;
-        let lbl = format!("{}", 17 + b);
+    for b in 0..span_bars {
+        let bx = ml.x + (b as f32 / span_bars.max(1) as f32) * ml.width;
+        let lbl = format!("{}", start_bar + b);
         ctx.text.draw_label(
             &lbl,
             &type_scale::MONO_10_5,
@@ -254,25 +288,44 @@ pub fn paint_comping(
         pal.ink,
         ctx.cmds,
     );
-    let comp_peaks = synth_waveform(888, 640, 0.76);
-    draw_waveform_ribbon(
-        ml.inflate_xy(0.0, -6.0),
-        &comp_peaks,
-        guitar_col.with_alpha(0.82),
-        ctx.cmds,
-    );
+    if vm.project_title == "Quiet Hours" {
+        let comp_peaks = synth_waveform(888, 640, 0.76);
+        draw_waveform_ribbon(
+            ml.inflate_xy(0.0, -6.0),
+            &comp_peaks,
+            track_col.with_alpha(0.82),
+            ctx.cmds,
+        );
+    } else if let Some(peaks) = vm
+        .selected_clip()
+        .map(|c| &c.peaks)
+        .filter(|p| !p.is_empty())
+    {
+        draw_waveform_ribbon(
+            ml.inflate_xy(0.0, -6.0),
+            peaks,
+            track_col.with_alpha(0.82),
+            ctx.cmds,
+        );
+    }
 
-    // Crossfade seam lines & badges (`T3`, `T5`, `T1`, `T3`, `T4`)
-    let seams = [
-        (0.0_f32, "T3"),
-        (2.25, "T5"),
-        (3.85, "T1"),
-        (5.45, "T3"),
-        (7.0, "T4"),
-    ];
-    for &(off, tag) in &seams {
-        let sx = ml.x + (off / 8.0) * ml.width;
-        if off > 0.01 {
+    // Crossfade seam lines & badges derived from active take ranges
+    let mut seams: Vec<(f32, String)> = Vec::new();
+    for take in &vm.comp_takes {
+        for &(s, _) in &take.active_ranges {
+            seams.push((s, format!("T{}", take.index)));
+        }
+    }
+    seams.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let span_f = span_bars.max(1) as f32;
+    let first_nonzero = seams
+        .iter()
+        .find(|&&(off, _)| off > 0.01)
+        .map(|&(off, _)| off);
+    for (off, tag) in &seams {
+        let sx = ml.x + (*off / span_f).clamp(0.0, 1.0) * ml.width;
+        let is_primary = first_nonzero.is_some_and(|f| (*off - f).abs() < 0.05);
+        if *off > 0.01 {
             ctx.cmds.push(Command::Line {
                 from: Point::new(sx, ml.y),
                 to: Point::new(sx, ml.bottom()),
@@ -283,11 +336,7 @@ pub fn paint_comping(
             ctx.cmds.push(Command::RoundedRect {
                 rect: badge,
                 radii: [3.0; 4],
-                fill: if (off - 2.25).abs() < 0.05 {
-                    pal.select
-                } else {
-                    pal.raised
-                },
+                fill: if is_primary { pal.select } else { pal.raised },
                 border_width: 1.0,
                 border_color: pal.select,
             });
@@ -296,7 +345,7 @@ pub fn paint_comping(
                 &type_scale::CAPTION_10,
                 badge,
                 TextAlign::Center,
-                if (off - 2.25).abs() < 0.05 {
+                if is_primary {
                     pal.on_primary
                 } else {
                     pal.select
@@ -308,7 +357,7 @@ pub fn paint_comping(
             tag,
             &type_scale::CAPTION_10,
             Rect::new(
-                sx + if off > 0.01 { 12.0 } else { 4.0 },
+                sx + if *off > 0.01 { 12.0 } else { 4.0 },
                 ml.y + 3.0,
                 26.0,
                 14.0,
@@ -319,7 +368,7 @@ pub fn paint_comping(
         );
     }
 
-    // Take 1..5 lanes
+    // Take lanes
     for (idx, &(tid, tr)) in layout.take_lanes.iter().enumerate() {
         let Some(take) = vm.comp_takes.get(idx) else {
             continue;
@@ -368,38 +417,55 @@ pub fn paint_comping(
         draw_waveform_ribbon(
             tr.inflate_xy(0.0, -6.0),
             &take.peaks,
-            guitar_col.with_alpha(alpha),
+            track_col.with_alpha(alpha),
             ctx.cmds,
         );
 
         // Highlighted active swipe segments!
         for &(s_bar, e_bar) in &take.active_ranges {
-            let sx = tr.x + (s_bar / 8.0) * tr.width;
-            let ex = tr.x + (e_bar / 8.0) * tr.width;
+            let sx = tr.x + (s_bar / span_f) * tr.width;
+            let ex = tr.x + (e_bar / span_f) * tr.width;
             let seg = Rect::new(sx, tr.y + 2.0, (ex - sx).max(6.0), tr.height - 4.0);
             ctx.cmds.push(Command::RoundedRect {
                 rect: seg,
                 radii: [radius::CHIP; 4],
-                fill: guitar_col.with_alpha(0.18),
+                fill: track_col.with_alpha(0.18),
                 border_width: 1.25,
-                border_color: guitar_col.with_alpha(0.80),
+                border_color: track_col.with_alpha(0.80),
             });
         }
         let _ = tid;
     }
 
-    // Playhead vertical line at bar 19.2
-    let ph_x = ml.x + (2.25 / 8.0) * ml.width;
-    ctx.cmds.push(Command::Line {
-        from: Point::new(ph_x, tb.bottom() + 14.0),
-        to: Point::new(ph_x, up.bottom() - 4.0),
-        width: 1.5,
-        color: pal.playhead,
-    });
+    // Playhead vertical line
+    let clip_start_tick = vm.selected_clip().map_or(0.0, |c| c.start_tick);
+    let clip_len_ticks = vm
+        .selected_clip()
+        .map_or(8.0 * bar_ticks, |c| c.length_ticks.max(1.0));
+    let ph_norm = (vm.playhead_tick - clip_start_tick) / clip_len_ticks;
+    if (0.0..=1.0).contains(&ph_norm) {
+        let ph_x = ml.x + ph_norm as f32 * ml.width;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(ph_x, tb.bottom() + 14.0),
+            to: Point::new(ph_x, up.bottom() - 4.0),
+            width: 1.5,
+            color: pal.playhead,
+        });
+    }
     ctx.cmds.push(Command::PopClip);
 
     // 2. Lower Enlarged Waveform Zoom Sheet
-    zoom::paint_zoom_sheet(ctx, layout, guitar_col, &seams, clay_budget, input);
+    zoom::paint_zoom_sheet(
+        ctx,
+        layout,
+        vm,
+        track_col,
+        start_bar,
+        span_bars,
+        &seams,
+        clay_budget,
+        input,
+    );
 }
 
 pub(crate) fn draw_waveform_ribbon(

@@ -44,6 +44,7 @@ pub struct LiveConfig {
     pub throttle_ns: u64,
     pub event_limit: usize,
     pub dag_workers: usize,
+    pub muted: bool,
 }
 
 impl LiveConfig {
@@ -59,6 +60,7 @@ impl LiveConfig {
             throttle_ns: DEFAULT_THROTTLE_NS,
             event_limit: EVENT_LIMIT,
             dag_workers: 1,
+            muted: false,
         }
     }
 
@@ -121,6 +123,7 @@ pub struct LivePlayback {
     max_callback_ns: u64,
     stats: LiveStats,
     dag_workers: usize,
+    muted: bool,
 }
 
 impl LivePlayback {
@@ -136,6 +139,7 @@ impl LivePlayback {
             throttle_ns,
             event_limit,
             dag_workers,
+            muted,
         } = config;
         let mut live = Self {
             backend,
@@ -170,6 +174,7 @@ impl LivePlayback {
             max_callback_ns: 0,
             stats: LiveStats::default(),
             dag_workers: dag_workers.clamp(1, MAX_DAG_WORKERS),
+            muted,
         };
         live.begin();
         live
@@ -235,7 +240,7 @@ impl LivePlayback {
                     midi: (self.midi)(),
                     compile,
                     position: live_position(Arc::clone(&self.published)),
-                    muted: false,
+                    muted: self.muted,
                 };
                 let mut session =
                     Session::start_workbench(inputs, tables).with_dag_workers(self.dag_workers);
@@ -532,9 +537,31 @@ impl PlaybackPort for LivePlayback {
             .as_ref()
             .map(|status| status.snapshot)
             .unwrap_or_default();
+        let rate = session.as_ref().and_then(|status| status.rate);
+        let buffer_frames = session.as_ref().and_then(|status| status.buffer_frames);
+        let pdc_latency_frames = session.as_ref().map_or(0, |status| status.pdc_latency_frames);
+        let max_callback_ns = std::mem::take(&mut self.max_callback_ns);
+        let cpu_pct = match (rate, buffer_frames) {
+            (Some(r), Some(b)) if r > 0 && b > 0 => {
+                let budget_ns = (f64::from(b) / f64::from(r)) * 1_000_000_000.0;
+                ((max_callback_ns as f64 / budget_ns) * 100.0).max(0.0) as f32
+            }
+            _ => 0.0,
+        };
+        let latency_ms = match rate {
+            Some(r) if r > 0 => {
+                let total_frames = buffer_frames.unwrap_or(0).saturating_add(pdc_latency_frames);
+                (f64::from(total_frames) / f64::from(r) * 1000.0) as f32
+            }
+            _ => 0.0,
+        };
         PlaybackStatus {
             state: self.state,
-            rate: session.as_ref().and_then(|status| status.rate),
+            rate,
+            buffer_frames,
+            muted: session.as_ref().map_or(self.muted, |status| status.muted),
+            cpu_pct,
+            latency_ms,
             playing: snapshot.playing,
             position: self.position,
             compiling: self.edit_pending
@@ -542,7 +569,7 @@ impl PlaybackPort for LivePlayback {
                 || session.is_some_and(|status| status.compiling),
             deadline_misses: snapshot.deadline_misses,
             late_callbacks: snapshot.late_callbacks,
-            max_callback_ns: std::mem::take(&mut self.max_callback_ns),
+            max_callback_ns,
             notices: std::mem::take(&mut self.fresh),
             banner: banner(self.state, self.newest_notice.as_deref()),
         }

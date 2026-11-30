@@ -152,7 +152,7 @@ impl Editor {
         action: AppAction,
         ctx: ViewContext,
     ) -> Applied {
-        self.perform_with_note_clips(project, history, action, ctx, &mut BTreeSet::new())
+        self.perform_inner(project, history, action, ctx, None)
     }
 
     pub(crate) fn perform_with_note_clips(
@@ -163,33 +163,43 @@ impl Editor {
         ctx: ViewContext,
         notes: &mut BTreeSet<ClipId>,
     ) -> Applied {
+        self.perform_inner(project, history, action, ctx, Some(notes))
+    }
+
+    fn perform_inner(
+        &mut self,
+        project: &mut Project,
+        history: &mut History,
+        action: AppAction,
+        ctx: ViewContext,
+        mut notes: Option<&mut BTreeSet<ClipId>>,
+    ) -> Applied {
         self.prune(project);
+        let legacy_track = notes.is_some();
+        if let Some(ext) = notes.as_deref_mut() {
+            ext.retain(|id| project.note_clip(*id).is_some());
+            self.selection.note_clips = ext.clone();
+        }
         self.renaming = None;
         let applied = match action {
             AppAction::Undo => return self.undo(project, history),
             AppAction::Redo => return self.redo(project, history),
             AppAction::SelectAll => self.select_all(project),
             AppAction::Escape => self.escape(project, history),
-            AppAction::SelectClipPrev { extend } => self.step_clip(project, notes, (false, extend)),
-            AppAction::SelectClipNext { extend } => self.step_clip(project, notes, (true, extend)),
-            AppAction::SelectTrackAbove => self.step_track(project, notes, true),
-            AppAction::SelectTrackBelow => self.step_track(project, notes, false),
+            AppAction::SelectClipPrev { extend } => {
+                self.step_clip(project, legacy_track, (false, extend))
+            }
+            AppAction::SelectClipNext { extend } => {
+                self.step_clip(project, legacy_track, (true, extend))
+            }
+            AppAction::SelectTrackAbove => self.step_track(project, legacy_track, true),
+            AppAction::SelectTrackBelow => self.step_track(project, legacy_track, false),
             AppAction::DeleteSelection => self.delete_selection(project, history),
             AppAction::DuplicateSelection => self.duplicate_selection(project, history),
             AppAction::SplitAtPlayStart => self.split_at_play_start(project, history),
-            AppAction::NudgeLeft { fine } => {
-                self.nudge(project, history, (&ctx, notes), (false, fine))
-            }
-            AppAction::NudgeRight { fine } => {
-                self.nudge(project, history, (&ctx, notes), (true, fine))
-            }
-            AppAction::AddAudioTrack => {
-                let applied = self.add_audio_track(project, history);
-                if applied.changed {
-                    notes.clear();
-                }
-                applied
-            }
+            AppAction::NudgeLeft { fine } => self.nudge(project, history, &ctx, (false, fine)),
+            AppAction::NudgeRight { fine } => self.nudge(project, history, &ctx, (true, fine)),
+            AppAction::AddAudioTrack => self.add_audio_track(project, history),
             AppAction::MoveTrackUp => self.move_track(project, history, false),
             AppAction::MoveTrackDown => self.move_track(project, history, true),
             AppAction::ToggleLoop => {
@@ -205,6 +215,23 @@ impl Editor {
                 ..Applied::default()
             },
         };
+        if let Some(ext) = notes {
+            match action {
+                AppAction::SelectClipPrev { .. }
+                | AppAction::SelectClipNext { .. }
+                | AppAction::SelectTrackAbove
+                | AppAction::SelectTrackBelow
+                | AppAction::DeleteSelection
+                | AppAction::DuplicateSelection
+                | AppAction::SplitAtPlayStart => {
+                    *ext = self.selection.note_clips.clone();
+                }
+                AppAction::AddAudioTrack if applied.changed => {
+                    ext.clear();
+                }
+                _ => {}
+            }
+        }
         self.message.clone_from(&applied.message);
         applied
     }
@@ -217,6 +244,11 @@ impl Editor {
                 .clips
                 .iter()
                 .any(|id| project.clips().contains_key(id))
+                || self
+                    .selection
+                    .note_clips
+                    .iter()
+                    .any(|id| project.note_clip(*id).is_some())
         };
         match action {
             AppAction::Undo => idle && history.undo_len() > 0,
@@ -224,11 +256,13 @@ impl Editor {
             AppAction::SelectAll => {
                 tracks || !project.clips().is_empty() || !project.note_clips().is_empty()
             }
-            AppAction::Escape => !idle || tracks || !self.selection.clips.is_empty(),
+            AppAction::Escape => !idle || tracks || self.selection.has_clips(),
             AppAction::SelectClipPrev { .. }
             | AppAction::SelectClipNext { .. }
             | AppAction::SelectTrackAbove
-            | AppAction::SelectTrackBelow => !project.clips().is_empty(),
+            | AppAction::SelectTrackBelow => {
+                !project.clips().is_empty() || !project.note_clips().is_empty()
+            }
             AppAction::DeleteSelection => idle && (tracks || picked()),
             AppAction::DuplicateSelection => idle && picked(),
             AppAction::SplitAtPlayStart => idle && self.can_split(project),

@@ -27,26 +27,21 @@ pub(crate) fn paint_lower_sections(
     input: &InputState,
 ) {
     let pal = ctx.palette;
-    let (dev_hdr, dev_cnt_lbl) = if vm.view_mode == ViewMode::Comp {
-        ("插入", "3 个设备")
+    let dev_hdr = if vm.view_mode == ViewMode::Comp {
+        "插入"
     } else {
-        ("设备", "4 个设备")
+        "设备"
     };
-    draw_section_header(ctx, rect.x + pad, y, inner_w, dev_hdr, Some(dev_cnt_lbl));
+    let dev_cnt_lbl = format!("{} 个设备", vm.devices.len());
+    draw_section_header(ctx, rect.x + pad, y, inner_w, dev_hdr, Some(&dev_cnt_lbl));
 
-    for (idx, &(dev_id, row)) in layout.device_rows.iter().enumerate() {
-        let (d_name, d_preset) = if vm.view_mode == ViewMode::Comp {
-            match idx {
-                0 => ("Amp Sim", "Clean"),
-                1 => ("Comp", "4:1"),
-                _ => ("Tuner", ""),
-            }
-        } else if let Some(d) = vm.devices.iter().find(|d| d.id == dev_id) {
+    for &(dev_id, row) in &layout.device_rows {
+        let (d_name, d_preset) = if let Some(d) = vm.devices.iter().find(|d| d.id == dev_id) {
             (d.name.as_str(), d.preset.as_str())
         } else {
             ("Device", "")
         };
-        let is_sel = vm.selected_device_id == dev_id && vm.view_mode != ViewMode::Comp;
+        let is_sel = vm.selected_device_id == dev_id;
         let hov = input.hovered() == Some(ID_DEVICE_ROW_BASE.child(dev_id));
         ctx.cmds.push(Command::RoundedRect {
             rect: row,
@@ -146,8 +141,19 @@ pub(crate) fn paint_lower_sections(
     if auto_y + 52.0 < rect.bottom() {
         draw_section_header(ctx, rect.x + pad, auto_y, inner_w, "自动化", None);
         let fy = auto_y + 18.0;
+        let tr = vm.selected_track();
+        let auto_lbl = tr
+            .map(|t| t.auto_label.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未启用");
+        let auto_state = tr.map_or("关闭", |t| if t.auto_open { "读取" } else { "关闭" });
+        let auto_mode = if vm.automation_arm {
+            "锁存"
+        } else {
+            "只读"
+        };
         ctx.text.draw_label(
-            "Filter Cutoff",
+            auto_lbl,
             &type_scale::CAPTION_10,
             Rect::new(rect.x + pad, fy, half, 13.0),
             TextAlign::Start,
@@ -157,7 +163,7 @@ pub(crate) fn paint_lower_sections(
         draw_select_chip(
             ctx,
             Rect::new(rect.x + pad, fy + 14.0, half, 22.0),
-            "读取",
+            auto_state,
             WidgetState::NORMAL,
         );
         ctx.text.draw_label(
@@ -171,7 +177,7 @@ pub(crate) fn paint_lower_sections(
         draw_select_chip(
             ctx,
             Rect::new(rect.x + pad + half + 6.0, fy + 14.0, half, 22.0),
-            "锁存",
+            auto_mode,
             WidgetState::NORMAL,
         );
     }

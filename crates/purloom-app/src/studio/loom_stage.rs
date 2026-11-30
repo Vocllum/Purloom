@@ -1893,6 +1893,10 @@ mod tests {
                 PlaybackStatus {
                     state: PlaybackState::Running,
                     rate: Some(48_000),
+                    buffer_frames: Some(512),
+                    muted: false,
+                    cpu_pct: 0.0,
+                    latency_ms: 0.0,
                     playing: self.playing,
                     compiling: false,
                     position: Tick(self.pos.load(Ordering::Relaxed)),

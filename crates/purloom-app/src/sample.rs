@@ -15,7 +15,7 @@ use synth::Sound;
 
 use crate::lifecycle::{MEDIA_DIR, PROJECT_FILE};
 
-mod synth;
+pub(crate) mod synth;
 
 pub const SAMPLE_PROJECT_USAGE: &str = "usage: purloom sample-project <dir>";
 

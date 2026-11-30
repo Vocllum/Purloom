@@ -16,7 +16,9 @@ pub mod topbar;
 
 pub use shell::{V2FrameOutput, V2Workbench};
 pub use snapshot::{
-    AutoPointVm, BrowserCategory, BrowserItemVm, ChordVm, ClipKindVm, ClipVm, CompTakeVm,
-    CrossfadeCurve, DeviceKindVm, DeviceParamVm, DeviceVm, EditTool, ExprLaneKind, MidiNoteVm,
-    SectionMarkerVm, SendVm, StudioViewModel, TrackKindVm, TrackVm, V2Action, ViewMode,
+    project_comp_takes_for_track, project_devices_for_track, project_notes_for_clip,
+    project_sends_for_track, AutoPointVm, BrowserCategory, BrowserItemVm, ChordVm, ClipKindVm,
+    ClipVm, CompTakeVm, ControlPhase, CrossfadeCurve, DeviceKindVm, DeviceParamVm, DeviceVm,
+    EditTool, ExprLaneKind, MidiNoteVm, SectionMarkerVm, SendVm, StudioViewModel, TrackKindVm,
+    TrackVm, V2Action, ViewMode,
 };

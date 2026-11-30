@@ -63,6 +63,7 @@ pub struct Telemetry {
     pub(crate) playing: AtomicBool,
     pub(crate) callbacks: AtomicU64,
     pub(crate) frames: AtomicU64,
+    pub(crate) buffer_frames: AtomicU32,
     pub(crate) clipped: AtomicU64,
     pub(crate) deadline_misses: AtomicU64,
     pub(crate) late_callbacks: AtomicU64,
@@ -116,6 +117,10 @@ impl Telemetry {
 
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    pub fn buffer_frames(&self) -> u32 {
+        self.buffer_frames.load(Ordering::Relaxed)
     }
 
     /// Frames in which either side went beyond full scale and was clamped.

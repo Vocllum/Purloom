@@ -385,11 +385,15 @@ fn write_v2_snapshot(
     stdout: &mut dyn Write,
 ) -> Result<(), DemoError> {
     let vm = if let Some(folder) = project {
-        let studio =
+        let mut studio =
             crate::studio::Studio::open_folder(folder, crate::studio::Services::headless())
                 .map_err(DemoError::Workbench)?;
-        let title = folder.file_name().map(|n| n.to_string_lossy().into_owned());
-        purloom_features::StudioViewModel::from_project(studio.project(), title.as_deref())
+        studio.start_waveforms();
+        studio.wait_waveforms();
+        let mut sync = crate::v2_sync::V2SyncState::default();
+        let mut vm = purloom_features::StudioViewModel::empty(None);
+        crate::v2_sync::sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
+        vm
     } else {
         purloom_features::StudioViewModel::showcase()
     };

@@ -43,6 +43,7 @@ impl Editor {
         };
         if modifiers.primary_for(mac) {
             self.selection.clips.clear();
+            self.selection.note_clips.clear();
             if !self.selection.tracks.remove(&id) {
                 self.selection.tracks.insert(id);
             }
@@ -69,12 +70,18 @@ impl Editor {
         match target {
             ContextTarget::Clip(id) => {
                 let id = ClipId(id);
-                if !project.clips().contains_key(&id) {
+                if project.clips().contains_key(&id) {
+                    if !self.selection.clips.contains(&id) {
+                        self.selection.replace([id]);
+                        self.anchor = Some(id);
+                    }
+                } else if project.note_clip(id).is_some() {
+                    if !self.selection.note_clips.contains(&id) {
+                        self.selection.replace_note_clips([id]);
+                        self.anchor = Some(id);
+                    }
+                } else {
                     return Applied::default();
-                }
-                if !self.selection.clips.contains(&id) {
-                    self.selection.replace([id]);
-                    self.anchor = Some(id);
                 }
             }
             ContextTarget::Track(row) => {

@@ -25,7 +25,10 @@ pub fn live_compile(published: Published, reported: Reported, media_root: PathBu
         let compiled = compile_live(project, &mut store, &registry, rate)
             .map_err(|error| error.to_string())?;
         let lines = live_diagnostics(project, &compiled.diagnostics);
-        Ok((compiled.plan.into(), lines))
+        let pdc_latency_frames = compiled.summary().total_latency_frames;
+        let mut built: Built = compiled.plan.into();
+        built.pdc_latency_frames = pdc_latency_frames;
+        Ok((built, lines))
     })
 }
 

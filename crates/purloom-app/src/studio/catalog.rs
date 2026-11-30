@@ -164,6 +164,61 @@ impl Studio {
         self.commit(command)
     }
 
+    pub fn insert_factory_device(
+        &mut self,
+        kind: &str,
+        track: TrackId,
+        position: Option<usize>,
+    ) -> Applied {
+        if !self.is_open() {
+            return refused();
+        }
+        let Some(owner) = self
+            .project
+            .tracks()
+            .iter()
+            .find(|candidate| candidate.id == track)
+        else {
+            return Applied::failed(&purloom_core::Error::MissingTrack(track));
+        };
+        let pos = position
+            .unwrap_or(owner.devices.len())
+            .min(owner.devices.len());
+        if let Some(result) = purloom_engine::factory_def(kind, 1) {
+            let def = match result {
+                Ok(def) => def,
+                Err(error) => return Applied::failed(&error),
+            };
+            let module_kind = match ModuleKind::new(SUITE_KIND) {
+                Ok(kind) => kind,
+                Err(error) => return Applied::failed(&error),
+            };
+            return self.commit(Command::AddSuiteDevice {
+                track,
+                position: pos,
+                kind: module_kind,
+                module_version: def.suite_version,
+                params: Default::default(),
+                inner: def.suite,
+            });
+        }
+        if let Some(desc) = self.graph_module(kind, 1) {
+            let module_kind = match ModuleKind::new(desc.kind) {
+                Ok(kind) => kind,
+                Err(error) => return Applied::failed(&error),
+            };
+            return self.commit(Command::AddDevice {
+                track,
+                position: pos,
+                kind: module_kind,
+                module_version: desc.version,
+                enabled: true,
+                params: Default::default(),
+            });
+        }
+        Applied::failed(&format_args!("unknown factory device {kind}"))
+    }
+
     pub fn insert_factory_suite_node(&mut self, id: &BrowserId, owner: DeviceId) -> Applied {
         let Some(def) = suite(id) else {
             return Applied::failed(&"the factory suite no longer exists");

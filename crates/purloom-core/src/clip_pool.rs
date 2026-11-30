@@ -1204,6 +1204,132 @@ impl Project {
                 }
                 Ok(())
             }
+            Command::SplitNoteClip { id, at } => {
+                let container_id = self.container_of_clip(id);
+                if let Some(cid) = container_id {
+                    let c = &self.containers[&cid];
+                    if c.children.len() + c.sub_containers.len() >= MAX_CONTAINER_CHILDREN {
+                        return Err(Error::LimitExceeded("container children"));
+                    }
+                }
+                let original = self
+                    .note_clip(id)
+                    .cloned()
+                    .ok_or(Error::MissingNoteClip(id))?;
+                let end = original
+                    .start
+                    .0
+                    .checked_add(original.length.0)
+                    .ok_or(Error::LimitExceeded("clip end"))?;
+                if at.0 <= original.start.0 || at.0 >= end {
+                    return Err(Error::LimitExceeded(
+                        "split requires a point strictly inside the note clip",
+                    ));
+                }
+                check_note_counts(self.note_clip_count() + 1, 0, 0)?;
+
+                let rel = at.0 - original.start.0;
+                let right_len = end - at.0;
+
+                let mut left_updates = Vec::new();
+                let mut moved_ids = Vec::new();
+                let mut right_notes = Vec::new();
+                for note in original.notes() {
+                    let note_end = note.start.0 + note.length.0;
+                    if note.start.0 < rel && note_end > rel {
+                        let mut left_note = *note;
+                        left_note.length = Tick(rel - note.start.0);
+                        left_updates.push(left_note);
+                        right_notes.push(Note {
+                            id: NoteId(self.allocate_id()?),
+                            start: Tick(0),
+                            length: Tick(note_end - rel),
+                            key: note.key,
+                            velocity: note.velocity,
+                        });
+                    } else if note.start.0 >= rel {
+                        moved_ids.push(note.id);
+                        right_notes.push(Note {
+                            id: note.id,
+                            start: Tick(note.start.0 - rel),
+                            length: note.length,
+                            key: note.key,
+                            velocity: note.velocity,
+                        });
+                    }
+                }
+                right_notes.sort_unstable_by_key(Note::order);
+
+                let right_id = ClipId(self.allocate_id()?);
+                let added_notes = left_updates.len();
+                if added_notes > 0 {
+                    check_note_counts(0, right_notes.len(), self.note_count() + added_notes)?;
+                }
+
+                self.unlink_clip_into(id, steps)?;
+
+                let resize_fwd = Edit::ResizeNoteClip {
+                    id,
+                    length: Tick(rel),
+                };
+                let resize_inv = self.apply_note_edit(&resize_fwd, true)?;
+                steps.push(Step {
+                    forward: resize_fwd,
+                    inverse: resize_inv,
+                    track: None,
+                });
+
+                if !left_updates.is_empty() {
+                    let upd_fwd = Edit::UpdateNotes {
+                        clip: id,
+                        notes: left_updates,
+                    };
+                    let upd_inv = self.apply_note_edit(&upd_fwd, true)?;
+                    steps.push(Step {
+                        forward: upd_fwd,
+                        inverse: upd_inv,
+                        track: None,
+                    });
+                }
+
+                if !moved_ids.is_empty() {
+                    let rem_fwd = Edit::RemoveNotes {
+                        clip: id,
+                        ids: moved_ids,
+                    };
+                    let rem_inv = self.apply_note_edit(&rem_fwd, true)?;
+                    steps.push(Step {
+                        forward: rem_fwd,
+                        inverse: rem_inv,
+                        track: None,
+                    });
+                }
+
+                let right_clip = NoteClip {
+                    id: right_id,
+                    track: original.track,
+                    start: at,
+                    length: Tick(right_len),
+                    notes: right_notes,
+                };
+                let res_fwd = Edit::RestoreNoteClip { clip: right_clip };
+                let res_inv = self.apply_note_edit(&res_fwd, true)?;
+                steps.push(Step {
+                    forward: res_fwd,
+                    inverse: res_inv,
+                    track: None,
+                });
+
+                if let Some(cid) = container_id {
+                    let mut updated = self.containers[&cid].clone();
+                    updated.children.push(right_id);
+                    let container_step =
+                        self.apply_step_checked(Edit::SetContainer { container: updated }, None)?;
+                    steps.push(container_step);
+                }
+
+                Ok(())
+            }
             Command::AddNotes { clip, notes } => {
                 if self.any_note_clip(clip).is_none() {
                     return Err(Error::MissingNoteClip(clip));

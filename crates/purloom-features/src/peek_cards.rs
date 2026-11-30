@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Color, Command, LineCapStyle, PathData, Point, Rect, StrokeStyle};
-use purloom_ui_core::{radius, type_scale, ClipHue, InputState, PeekState, TextAlign};
+use purloom_ui_core::{radius, type_scale, InputState, PeekState, TextAlign};
 use purloom_widgets::{
-    draw_eq_curve, draw_knob, draw_pill_button, draw_scrub_field, draw_toggle_switch, draw_well,
-    EqCurveSpec, Icon, KnobSpec, KnobStyle, PaintCtx, PillVariant, WidgetState,
+    draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_scrub_field,
+    draw_toggle_switch, draw_well, EqCurveSpec, Icon, KnobSpec, KnobStyle, OscDisplaySpec,
+    PaintCtx, PillVariant, WidgetState,
 };
 
 use crate::peek::{
     PeekLayout, ID_PEEK_CLOSE_BASE, ID_PEEK_KNOB_BASE, ID_PEEK_PIN_BASE, ID_PEEK_PROMOTE_BASE,
     ID_XFADE_ZERO,
 };
-use crate::snapshot::{CrossfadeCurve, StudioViewModel};
+use crate::snapshot::{CrossfadeCurve, DeviceKindVm, StudioViewModel};
 
 pub(crate) fn paint_device_peek(
     ctx: &mut PaintCtx<'_>,
@@ -30,22 +31,30 @@ pub(crate) fn paint_device_peek(
         .devices
         .iter()
         .find(|d| d.id == dev_id)
-        .or_else(|| vm.devices.get(1));
+        .or_else(|| vm.selected_device())
+        .or_else(|| vm.devices.first());
+    let dev_idx = dev.and_then(|d| vm.devices.iter().position(|x| x.id == d.id));
+    let tr_name = vm.selected_track().map_or("轨道", |t| t.name.as_str());
 
     ctx.cmds.push(Command::Circle {
         center: Point::new(r.x + 16.0, layout.header.center().y),
         radius: 3.0,
         color: tcol,
     });
+    let left_hdr = if let Some(prev) = dev_idx.and_then(|i| i.checked_sub(1)).and_then(|i| vm.devices.get(i)) {
+        format!("{tr_name} › {}", prev.name)
+    } else {
+        format!("{tr_name} ›")
+    };
     ctx.text.draw_label(
-        "Keys ›  Poly Synth",
+        &left_hdr,
         &type_scale::SMALL_10_5,
         Rect::new(r.x + 24.0, r.y, 118.0, layout.header.height),
         TextAlign::Start,
         pal.muted,
         ctx.cmds,
     );
-    let active_pill = Rect::new(r.x + 136.0, r.y + 6.0, 74.0, 22.0);
+    let active_pill = Rect::new(r.x + 136.0, r.y + 6.0, 96.0, 22.0);
     ctx.cmds.push(Command::RoundedRect {
         rect: active_pill,
         radii: [radius::CHIP; 4],
@@ -53,22 +62,36 @@ pub(crate) fn paint_device_peek(
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
     });
+    let active_name = dev.map_or("未选择设备", |d| d.name.as_str());
     ctx.text.draw_label(
-        "Ladder 24",
+        active_name,
         &type_scale::LABEL_12,
         active_pill,
         TextAlign::Center,
         pal.on_primary,
         ctx.cmds,
     );
-    ctx.text.draw_label(
-        "Parallel   Tilt EQ",
-        &type_scale::SMALL_10_5,
-        Rect::new(active_pill.right() + 10.0, r.y, 110.0, layout.header.height),
-        TextAlign::Start,
-        pal.muted,
-        ctx.cmds,
-    );
+    let trail: String = dev_idx
+        .map(|idx| {
+            vm.devices
+                .iter()
+                .skip(idx + 1)
+                .take(2)
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join("   ")
+        })
+        .unwrap_or_default();
+    if !trail.is_empty() {
+        ctx.text.draw_label(
+            &trail,
+            &type_scale::SMALL_10_5,
+            Rect::new(active_pill.right() + 8.0, r.y, 96.0, layout.header.height),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
 
     draw_pill_button(
         ctx,
@@ -96,8 +119,13 @@ pub(crate) fn paint_device_peek(
     );
 
     let sub_y = layout.header.bottom() + 2.0;
+    let sub_lbl = if let Some(d) = dev {
+        format!("• {} ⌄     {}", d.preset, d.subtitle)
+    } else {
+        "—".to_owned()
+    };
     ctx.text.draw_label(
-        "• Warm LP ⌄     轨道效   发送   自动化",
+        &sub_lbl,
         &type_scale::CAPTION_10,
         Rect::new(r.x + 14.0, sub_y, r.width - 28.0, 18.0),
         TextAlign::Start,
@@ -105,23 +133,72 @@ pub(crate) fn paint_device_peek(
         ctx.cmds,
     );
 
-    let eq_r = Rect::new(r.x + 14.0, sub_y + 24.0, r.width - 28.0, 126.0);
+    let body_r = Rect::new(r.x + 14.0, sub_y + 24.0, r.width - 28.0, 126.0);
     if let Some(d) = dev {
-        let cutoff = d.params.first().map_or(0.69, |p| p.value);
-        let reso = d.params.get(1).map_or(0.18, |p| p.value);
-        let mut spec = EqCurveSpec::new(d.filter_mode, cutoff, reso, tcol);
-        spec.header_readout = Some(&d.subtitle);
-        let _ = draw_eq_curve(ctx, eq_r, &spec, false, false);
+        let accent = if d.enabled { tcol } else { pal.muted };
+        let show_eq = matches!(d.kind, DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq)
+            || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("peak-eq") || suite_id.contains("lowpass"));
+        let show_osc = matches!(d.kind, DeviceKindVm::PolySynth)
+            || matches!(&d.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("basic-synth") || suite_id.contains("wavetable-synth"));
+        if show_eq {
+            let cutoff = d.params.first().map_or(0.69, |p| p.value);
+            let reso = d.params.get(1).map_or(0.18, |p| p.value);
+            let mut spec = EqCurveSpec::new(d.filter_mode, cutoff, reso, accent);
+            spec.header_readout = Some(&d.subtitle);
+            let _ = draw_eq_curve(ctx, body_r, &spec, false, false);
+        } else if show_osc {
+            let detune = d.params.first().map_or(0.35, |p| p.value);
+            draw_osc_display(
+                ctx,
+                body_r,
+                &OscDisplaySpec {
+                    wave: d.osc_wave,
+                    detune_norm: detune,
+                    voices: 5,
+                    accent,
+                    header_readout: Some(&d.subtitle),
+                },
+            );
+        } else {
+            draw_well(body_r, radius::CONTROL, None, pal, ctx.cmds);
+            let (cat, sid) = match &d.kind {
+                DeviceKindVm::Generic { suite_id, category } => {
+                    (category.as_str(), suite_id.as_str())
+                }
+                _ => (d.subtitle.as_str(), d.name.as_str()),
+            };
+            let state_txt = if d.enabled { "已启用" } else { "已旁通" };
+            let summary = format!("{cat} · {sid} · {} · {state_txt}", d.preset);
+            ctx.text.draw_label(
+                &summary,
+                &type_scale::MONO_10_5,
+                body_r.inflate_xy(-12.0, -8.0),
+                TextAlign::Center,
+                pal.sub,
+                ctx.cmds,
+            );
+        }
 
+        let knob_style = if layout.knobs.len() > 5 {
+            KnobStyle::Mini
+        } else {
+            KnobStyle::Standard
+        };
         for &(pid, kr) in &layout.knobs {
             if let Some(p) = d.params.iter().find(|p| p.id == pid) {
                 let wid = ID_PEEK_KNOB_BASE.child(pid);
-                let kspec = KnobSpec::new(p.value, tcol)
-                    .default_value(p.default_value)
-                    .label(&p.name)
+                let kspec = KnobSpec::new(p.value, accent)
+                    .bipolar(p.bipolar)
+                    .default_value(p.default)
+                    .label(&p.label)
                     .readout(&p.readout)
-                    .style(KnobStyle::Standard);
-                let _ = draw_knob(ctx, kr, &kspec, WidgetState::from_input(wid, input));
+                    .style(knob_style);
+                let _ = draw_knob(
+                    ctx,
+                    kr,
+                    &kspec,
+                    WidgetState::from_input(wid, input).disabled(!d.enabled),
+                );
             }
         }
     }
@@ -135,7 +212,7 @@ pub(crate) fn paint_crossfade_peek(
 ) {
     let pal = ctx.palette;
     let r = layout.rect;
-    let guitar_col = ClipHue::Orange.color(ctx.theme);
+    let track_col = vm.track_color(vm.selected_track_id, ctx.theme);
 
     ctx.text.draw_label(
         "交叉淡化",
@@ -145,8 +222,24 @@ pub(crate) fn paint_crossfade_peek(
         pal.ink,
         ctx.cmds,
     );
+    let active_indices: Vec<usize> = vm
+        .comp_takes
+        .iter()
+        .filter(|t| !t.active_ranges.is_empty())
+        .map(|t| t.index)
+        .collect();
+    let seam_lbl = if active_indices.len() >= 2 {
+        format!(
+            "T{} → T{} · {}",
+            active_indices[0],
+            active_indices[1],
+            vm.format_playhead_bar_beat()
+        )
+    } else {
+        vm.format_playhead_bar_beat()
+    };
     ctx.text.draw_label(
-        "T3 → T5 · 19.2.1",
+        &seam_lbl,
         &type_scale::MONO_10_5,
         Rect::new(r.x + 74.0, r.y + 8.0, r.width - 90.0, 18.0),
         TextAlign::Start,
@@ -176,7 +269,7 @@ pub(crate) fn paint_crossfade_peek(
     }
     let mut s1 = StrokeStyle::new(1.5, pal.sub);
     s1.cap = LineCapStyle::Round;
-    let mut s2 = StrokeStyle::new(1.5, guitar_col);
+    let mut s2 = StrokeStyle::new(1.5, track_col);
     s2.cap = LineCapStyle::Round;
     ctx.cmds.push(Command::Path {
         path: Arc::new(c1),

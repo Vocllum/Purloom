@@ -391,6 +391,18 @@ impl Lifecycle {
         self.edits = 0;
         self.imports = 0;
     }
+
+    pub(super) fn replace_open(&mut self) {
+        self.open = true;
+        self.exited = false;
+        self.generation = self.generation.next();
+        self.edits = 0;
+        self.imports = 0;
+        self.saving = None;
+        self.replacing = None;
+        self.pending = None;
+        self.guard = Guard::default();
+    }
 }
 
 #[cfg(test)]

@@ -47,7 +47,7 @@ use crate::device_params;
 use crate::editor::{AppAction, Applied, Editor, ViewContext};
 use crate::export_job::ExportJob;
 use crate::lifecycle::Generation;
-use crate::playback::real_playback;
+use crate::playback::{null_playback, real_playback};
 use crate::waveforms::PyramidWorker;
 use crate::workbench::{locate, WorkbenchError};
 
@@ -159,6 +159,17 @@ impl Services {
             } else {
                 None
             },
+            preview: None,
+            preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
+            preview_poll: None,
+        }
+    }
+
+    pub fn null(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            wake,
+            playback: Some(Box::new(null_playback)),
+            input: None,
             preview: None,
             preview_budget_bytes: preview::PREVIEW_BUDGET_BYTES,
             preview_poll: None,
@@ -346,7 +357,7 @@ impl Studio {
     }
 
     pub fn apply(&mut self, action: ArrangementAction, ctx: ViewContext) -> Applied {
-        self.apply_with_note_clips(action, ctx, &mut BTreeSet::new())
+        self.apply_inner(action, ctx, None)
     }
 
     pub(crate) fn apply_with_note_clips(
@@ -355,8 +366,18 @@ impl Studio {
         ctx: ViewContext,
         notes: &mut BTreeSet<ClipId>,
     ) -> Applied {
-        let applied = self.edit(|editor, project, history| {
-            editor.apply_with_note_clips(project, history, action, ctx, notes)
+        self.apply_inner(action, ctx, Some(notes))
+    }
+
+    fn apply_inner(
+        &mut self,
+        action: ArrangementAction,
+        ctx: ViewContext,
+        notes: Option<&mut BTreeSet<ClipId>>,
+    ) -> Applied {
+        let applied = self.edit(|editor, project, history| match notes {
+            Some(notes) => editor.apply_with_note_clips(project, history, action, ctx, notes),
+            None => editor.apply(project, history, action, ctx),
         });
         if matches!(action, ArrangementAction::SetPlayStart { .. }) {
             self.follow_marker();
@@ -365,7 +386,7 @@ impl Studio {
     }
 
     pub fn perform(&mut self, action: AppAction, ctx: ViewContext) -> Applied {
-        self.perform_with_note_clips(action, ctx, &mut BTreeSet::new())
+        self.perform_inner(action, ctx, None)
     }
 
     pub(crate) fn perform_with_note_clips(
@@ -373,6 +394,15 @@ impl Studio {
         action: AppAction,
         ctx: ViewContext,
         notes: &mut BTreeSet<ClipId>,
+    ) -> Applied {
+        self.perform_inner(action, ctx, Some(notes))
+    }
+
+    fn perform_inner(
+        &mut self,
+        action: AppAction,
+        ctx: ViewContext,
+        notes: Option<&mut BTreeSet<ClipId>>,
     ) -> Applied {
         if let Some(volume) = action.preview_volume() {
             self.adjust_preview_volume(volume);
@@ -388,8 +418,9 @@ impl Studio {
                 ..Applied::default()
             };
         }
-        let applied = self.edit(|editor, project, history| {
-            editor.perform_with_note_clips(project, history, action, ctx, notes)
+        let applied = self.edit(|editor, project, history| match notes {
+            Some(notes) => editor.perform_with_note_clips(project, history, action, ctx, notes),
+            None => editor.perform(project, history, action, ctx),
         });
         match applied.deferred {
             Some(AppAction::PlayStop | AppAction::StopOrHome) => self.transport(action),
@@ -435,11 +466,46 @@ impl Studio {
         })
     }
 
-    pub(crate) fn finish_held_control(&mut self) -> Applied {
+    pub fn finish_held_control(&mut self) -> Applied {
         if !self.is_open() {
             return Applied::default();
         }
         self.edit(|editor, _, history| editor.finish_control(history))
+    }
+
+    pub fn select_v2_track(&mut self, track: TrackId) {
+        if self.is_open() && self.has_track(track) {
+            self.editor.select_track(track);
+        }
+    }
+
+    pub fn select_v2_clip(&mut self, clip: ClipId) {
+        if self.is_open() {
+            self.editor
+                .select_clip_preserving_play_start(&self.project, clip);
+        }
+    }
+
+    pub fn begin_edit_group(&mut self) -> Result<(), String> {
+        if !self.is_open() {
+            return Err(NO_PROJECT.to_owned());
+        }
+        self.history.begin_group().map_err(|e| e.to_string())
+    }
+
+    pub fn end_edit_group(&mut self) -> Result<(), String> {
+        if !self.is_open() {
+            return Err(NO_PROJECT.to_owned());
+        }
+        self.history.end_group().map_err(|e| e.to_string())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.is_open() && self.history.undo_len() > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.is_open() && self.history.redo_len() > 0
     }
 
     pub fn remove_tracks(&mut self, tracks: &[TrackId]) -> Applied {

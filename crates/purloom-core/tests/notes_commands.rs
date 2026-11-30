@@ -233,3 +233,137 @@ fn editing_selected_rows_preserves_ids_and_reorders_by_start_and_id() {
         ChangeSet::default(),
     );
 }
+
+#[test]
+fn splitting_a_note_clip_partitions_notes_preserves_expressions_and_roundtrips() {
+    let mut w = World::new(1);
+    let clip = w.clip(1, 480, 1_920);
+    // Notes: before (0..240), spanning (240..1440 across rel=960), at/after (960..1440, 1440..1680)
+    let ids = w.add(
+        clip,
+        &[
+            (0, 240, 60, 90),
+            (240, 1_200, 62, 100),
+            (960, 480, 64, 110),
+            (1_440, 240, 67, 80),
+        ],
+    );
+    let expr = NoteExpression {
+        release_velocity: 64,
+        pitch_bend_cents: 25.0,
+        chance: 0.8,
+        ..Default::default()
+    };
+    w.run(Command::SetNoteExpression {
+        note: ids[2],
+        expression: Some(expr.clone()),
+    });
+
+    // Out-of-bounds split points must fail cleanly without mutating project
+    let before_err = w.project.snapshot();
+    assert!(w
+        .history
+        .do_changes(
+            &mut w.project,
+            Command::SplitNoteClip {
+                id: clip,
+                at: Tick(480),
+            }
+        )
+        .is_err());
+    assert!(w
+        .history
+        .do_changes(
+            &mut w.project,
+            Command::SplitNoteClip {
+                id: clip,
+                at: Tick(2_400),
+            }
+        )
+        .is_err());
+    assert!(w.project == before_err);
+
+    // Split at absolute tick 1440 (rel = 960)
+    let split_changes = w.run(Command::SplitNoteClip {
+        id: clip,
+        at: Tick(1_440),
+    });
+    assert_eq!(split_changes.created.len(), 1);
+    let right = ClipId(split_changes.created[0]);
+
+    // Left clip keeps before + truncated spanning note
+    assert_eq!(shape(&w.project, clip.0), (1, 480, 960, 2));
+    assert_eq!(
+        rows(&w.project, clip),
+        vec![(ids[0].0, 0, 240, 60, 90), (ids[1].0, 240, 720, 62, 100)]
+    );
+
+    // Right clip gets spanning continuation + shifted right notes keeping their IDs & expressions
+    assert_eq!(shape(&w.project, right.0), (1, 1_440, 960, 3));
+    let right_rows = rows(&w.project, right);
+    assert_eq!(right_rows[0], (ids[2].0, 0, 480, 64, 110));
+    assert_eq!(right_rows[1].1, 0);
+    assert_eq!(right_rows[1].2, 480);
+    assert_eq!(right_rows[1].3, 62);
+    assert_ne!(right_rows[1].0, ids[1].0);
+    assert_eq!(right_rows[2], (ids[3].0, 480, 240, 67, 80));
+    assert_eq!(w.project.note_expression(ids[2]), Some(&expr));
+
+    // Undo and redo round-trip
+    let after_split = save_to_string(&w.project);
+    w.history.undo(&mut w.project).unwrap();
+    validate_project(&w.project).unwrap();
+    assert_eq!(w.project.note_clips().len(), 1);
+    assert_eq!(shape(&w.project, clip.0), (1, 480, 1_920, 4));
+    assert_eq!(w.project.note_expression(ids[2]), Some(&expr));
+
+    w.history.redo(&mut w.project).unwrap();
+    validate_project(&w.project).unwrap();
+    assert_eq!(save_to_string(&w.project), after_split);
+}
+
+#[test]
+fn splitting_linked_and_contained_note_clip_unlinks_and_updates_container() {
+    let mut w = World::new(1);
+    let clip = w.clip(1, 0, 1_920);
+    w.add(clip, &[(0, 480, 60, 100), (960, 480, 64, 100)]);
+
+    // Link a duplicate sibling
+    let link_changes = w.run(Command::DuplicateClipLinked {
+        id: clip,
+        track: TrackId(1),
+        start: Tick(1_920),
+    });
+    let linked_sibling = ClipId(link_changes.created[0]);
+    assert!(matches!(w.project.share_mode(clip), ShareMode::Linked(_)));
+
+    // Nest primary clip into a container
+    let nest_changes = w.run(Command::NestClipsToContainer {
+        track: TrackId(1),
+        children: vec![clip],
+    });
+    let container_id = ContainerId(nest_changes.created[0]);
+
+    // Split primary clip at 960
+    let split_changes = w.run(Command::SplitNoteClip {
+        id: clip,
+        at: Tick(960),
+    });
+    let right = ClipId(split_changes.created[0]);
+
+    // Primary unlinked, sibling intact, container contains both clip and right
+    assert_eq!(w.project.share_mode(clip), ShareMode::Independent);
+    assert_eq!(w.project.note_clip(linked_sibling).unwrap().notes().len(), 2);
+    let container = &w.project.containers()[&container_id];
+    assert!(container.children.contains(&clip));
+    assert!(container.children.contains(&right));
+
+    // Undo / Redo round-trip
+    let saved = save_to_string(&w.project);
+    w.history.undo(&mut w.project).unwrap();
+    validate_project(&w.project).unwrap();
+    assert!(!w.project.containers()[&container_id].children.contains(&right));
+    w.history.redo(&mut w.project).unwrap();
+    validate_project(&w.project).unwrap();
+    assert_eq!(save_to_string(&w.project), saved);
+}

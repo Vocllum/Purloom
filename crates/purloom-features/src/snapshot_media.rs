@@ -213,6 +213,7 @@ pub(crate) fn showcase_browser_items() -> Vec<BrowserItemVm> {
         .enumerate()
         .map(|(i, &(sec, name, sub, ic))| BrowserItemVm {
             id: 900 + i as u64,
+            entry_key: format!("showcase:{i}"),
             section: sec.into(),
             name: name.into(),
             subtitle: sub.into(),
@@ -305,9 +306,13 @@ fn param(
 ) -> DeviceParamVm {
     DeviceParamVm {
         id,
-        name: name.into(),
+        key: name.to_lowercase(),
+        label: name.into(),
+        unit: String::new(),
+        min: 0.0,
+        max: 1.0,
+        default: default_value,
         value,
-        default_value,
         bipolar,
         mod_range,
         readout: readout.into(),

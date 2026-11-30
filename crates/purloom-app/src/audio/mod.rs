@@ -6,6 +6,7 @@ mod diagnostics;
 mod input;
 mod listing;
 mod negotiate;
+mod null_backend;
 mod recovery;
 mod selector;
 mod session;
@@ -25,6 +26,7 @@ pub use listing::{
     devices_command, enumerate_output_devices, format_listing, write_listing, DeviceListing,
     DeviceReport, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE,
 };
+pub use null_backend::NullAudioBackend;
 pub use selector::{DeviceSelector, SelectorError};
 pub use session::{
     tick_position, CompileFn, MidiRouting, PositionFn, PreviewOutput, Session, SessionCounters,

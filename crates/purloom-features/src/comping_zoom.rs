@@ -3,20 +3,24 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Color, Command, PathData, Point, Rect, StrokeStyle};
-use purloom_ui_core::{radius, type_scale, ClayBudget, InputState, TextAlign};
+use purloom_ui_core::{radius, type_scale, ClayBudget, InputState, TextAlign, PPQ};
 use purloom_widgets::{
     draw_pill_button, draw_scrub_field, draw_segmented_control, draw_sheet, PaintCtx, PillVariant,
     SegmentItem, WidgetState,
 };
 
 use crate::comping::{draw_waveform_ribbon, CompLayout, ID_COMP_FLATTEN, ID_COMP_NEW_CLIP};
-use crate::snapshot::synth_waveform;
+use crate::snapshot::{synth_waveform, StudioViewModel};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_zoom_sheet(
     ctx: &mut PaintCtx<'_>,
     layout: &CompLayout,
-    guitar_col: Color,
-    seams: &[(f32, &str)],
+    vm: &StudioViewModel,
+    track_col: Color,
+    start_bar: u32,
+    span_bars: u32,
+    seams: &[(f32, String)],
     clay_budget: &mut ClayBudget,
     input: &InputState,
 ) {
@@ -35,16 +39,32 @@ pub(crate) fn paint_zoom_sheet(
         radius: radius::SHEET,
     });
 
+    let title = vm
+        .selected_clip()
+        .map(|c| c.title.as_str())
+        .or_else(|| vm.selected_track().map(|t| t.name.as_str()))
+        .unwrap_or("Comp");
     ctx.text.draw_label(
-        "Guitar comp",
+        title,
         &type_scale::LABEL_13,
         Rect::new(lo.x + 12.0, lo.y + 12.0, 96.0, 20.0),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
+    let used_takes = vm
+        .comp_takes
+        .iter()
+        .filter(|t| !t.active_ranges.is_empty())
+        .count();
+    let sub_lbl = format!(
+        "音频 · {}–{} 小节 · 取自 {} 条",
+        start_bar,
+        start_bar + span_bars,
+        used_takes
+    );
     ctx.text.draw_label(
-        "音频 · 17–25 小节 · 取自 3 条",
+        &sub_lbl,
         &type_scale::CAPTION_10,
         Rect::new(lo.x + 104.0, lo.y + 13.0, 160.0, 18.0),
         TextAlign::Start,
@@ -83,12 +103,20 @@ pub(crate) fn paint_zoom_sheet(
         WidgetState::from_input(ID_COMP_NEW_CLIP, input),
     );
 
+    let ms_per_tick = 60_000.0 / (vm.bpm.max(20.0) * PPQ);
+    let clip = vm.selected_clip();
+    let gain_str = format!("{:.1} dB", clip.map_or(0.0, |c| c.gain_db));
+    let fi_ms = clip.map_or(0.0, |c| c.fade_in_ticks * ms_per_tick);
+    let fo_ms = clip.map_or(0.0, |c| c.fade_out_ticks * ms_per_tick);
+    let fi_str = format!("{fi_ms:.0} ms");
+    let fo_str = format!("{fo_ms:.0} ms");
+    let xfade_str = format!("{:.0} ms", vm.comp_crossfade_ms);
     let mut fy = lo.y + 48.0;
     for (lbl, val) in [
-        ("增益", "0.0 dB"),
-        ("淡入", "0 ms"),
-        ("淡出", "40 ms"),
-        ("交叉淡化", "12 ms"),
+        ("增益", gain_str.as_str()),
+        ("淡入", fi_str.as_str()),
+        ("淡出", fo_str.as_str()),
+        ("交叉淡化", xfade_str.as_str()),
     ] {
         ctx.text.draw_label(
             lbl,
@@ -117,17 +145,27 @@ pub(crate) fn paint_zoom_sheet(
         border_width: 1.0,
         border_color: pal.line,
     });
-    let big_peaks = synth_waveform(888, 1024, 0.74);
-    draw_waveform_ribbon(
-        zw.inflate_xy(-4.0, -18.0),
-        &big_peaks,
-        guitar_col.with_alpha(0.75),
-        ctx.cmds,
-    );
+    if vm.project_title == "Quiet Hours" {
+        let big_peaks = synth_waveform(888, 1024, 0.74);
+        draw_waveform_ribbon(
+            zw.inflate_xy(-4.0, -18.0),
+            &big_peaks,
+            track_col.with_alpha(0.75),
+            ctx.cmds,
+        );
+    } else if let Some(peaks) = clip.map(|c| &c.peaks).filter(|p| !p.is_empty()) {
+        draw_waveform_ribbon(
+            zw.inflate_xy(-4.0, -18.0),
+            peaks,
+            track_col.with_alpha(0.75),
+            ctx.cmds,
+        );
+    }
 
-    for &(off, tag) in seams {
-        let sx = zw.x + (off / 8.0) * zw.width;
-        if off > 0.01 {
+    let span_f = span_bars.max(1) as f32;
+    for (off, tag) in seams {
+        let sx = zw.x + (*off / span_f).clamp(0.0, 1.0) * zw.width;
+        if *off > 0.01 {
             ctx.cmds.push(Command::Line {
                 from: Point::new(sx, zw.y),
                 to: Point::new(sx, zw.bottom()),

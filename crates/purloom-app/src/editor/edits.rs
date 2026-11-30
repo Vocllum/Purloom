@@ -13,6 +13,20 @@ fn selected_clips(editor: &Editor, project: &Project) -> Vec<Clip> {
         .collect()
 }
 
+fn selected_note_clips<'a>(editor: &Editor, project: &'a Project) -> Vec<&'a NoteClip> {
+    editor
+        .selection
+        .note_clips
+        .iter()
+        .filter_map(|id| project.note_clip(*id))
+        .collect()
+}
+
+fn split_note_command(clip: &NoteClip, at: Tick) -> Option<Command> {
+    let end = clip.start.0.checked_add(clip.length.0)?;
+    (clip.start < at && at.0 < end).then_some(Command::SplitNoteClip { id: clip.id, at })
+}
+
 fn shared_room(project: &Project, clips: &[Clip], phrases: &[&NoteClip], wanted: i64) -> i64 {
     let audio: BTreeSet<ClipId> = clips.iter().map(|clip| clip.id).collect();
     let notes: BTreeSet<ClipId> = phrases.iter().map(|clip| clip.id).collect();
@@ -87,9 +101,19 @@ impl Editor {
     }
 
     pub(super) fn can_split(&self, project: &Project) -> bool {
-        let clips = self.selection.clips.iter();
-        let mut found = clips.filter_map(|id| project.clips().get(id));
-        found.any(|clip| split_commands(project, clip, self.play_start).is_some())
+        let audio = self
+            .selection
+            .clips
+            .iter()
+            .filter_map(|id| project.clips().get(id))
+            .any(|clip| split_commands(project, clip, self.play_start).is_some());
+        let notes = self
+            .selection
+            .note_clips
+            .iter()
+            .filter_map(|id| project.note_clip(*id))
+            .any(|clip| split_note_command(clip, self.play_start).is_some());
+        audio || notes
     }
 
     pub(super) fn delete_selection(
@@ -98,8 +122,17 @@ impl Editor {
         history: &mut History,
     ) -> Applied {
         let commands: Vec<Command> = if self.selection.tracks.is_empty() {
-            let clips = self.selection.clips.iter();
-            clips.map(|id| Command::RemoveClip { id: *id }).collect()
+            self.selection
+                .clips
+                .iter()
+                .map(|id| Command::RemoveClip { id: *id })
+                .chain(
+                    self.selection
+                        .note_clips
+                        .iter()
+                        .map(|id| Command::RemoveNoteClip { id: *id }),
+                )
+                .collect()
         } else {
             removal(project, &self.selection.tracks)
         };
@@ -120,27 +153,53 @@ impl Editor {
         project: &mut Project,
         history: &mut History,
     ) -> Applied {
-        if !self.selection.tracks.is_empty() {
+        if !self.selection.has_clips() && !self.selection.tracks.is_empty() {
             return Applied::failed(&"duplicating tracks is not part of W1");
         }
         let clips = selected_clips(self, project);
+        let note_clips = selected_note_clips(self, project);
         let end_of = |clip: &Clip| project.clip_end(clip.id).map(|end| end.0);
-        let first = clips.iter().map(|clip| clip.start.0).min();
-        let last = clips.iter().filter_map(end_of).max();
+        let first = clips
+            .iter()
+            .map(|clip| clip.start.0)
+            .chain(note_clips.iter().map(|clip| clip.start.0))
+            .min();
+        let last = clips
+            .iter()
+            .filter_map(end_of)
+            .chain(
+                note_clips
+                    .iter()
+                    .filter_map(|clip| clip.start.0.checked_add(clip.length.0)),
+            )
+            .max();
         let (Some(first), Some(last)) = (first, last) else {
             return Applied::failed(&"nothing is selected to duplicate");
         };
         let shift = last - first;
-        let copy = |clip: &Clip| Command::DuplicateAudioClip {
-            id: clip.id,
-            track: clip.track,
-            start: Tick(clip.start.0 + shift),
-        };
-        let commands = clips.iter().map(copy).collect();
+        let commands: Vec<Command> = clips
+            .iter()
+            .map(|clip| Command::DuplicateAudioClip {
+                id: clip.id,
+                track: clip.track,
+                start: Tick(clip.start.0 + shift),
+            })
+            .chain(note_clips.iter().map(|clip| Command::DuplicateNoteClip {
+                id: clip.id,
+                track: clip.track,
+                start: Tick(clip.start.0 + shift),
+            }))
+            .collect();
         match self.submit(project, history, commands) {
             Ok(done) => {
                 self.anchor = done.made.last().copied();
-                self.selection.replace(done.made);
+                let (made_audio, made_notes): (Vec<_>, Vec<_>) = done
+                    .made
+                    .into_iter()
+                    .partition(|id| project.clips().contains_key(id));
+                self.selection.clear();
+                self.selection.add(made_audio);
+                self.selection.add_note_clips(made_notes);
                 done.applied
             }
             Err(refused) => refused,
@@ -154,10 +213,16 @@ impl Editor {
     ) -> Applied {
         let at = self.play_start;
         let clips = selected_clips(self, project);
+        let note_clips = selected_note_clips(self, project);
         let commands: Vec<_> = clips
             .iter()
             .filter_map(|clip| split_commands(project, clip, at))
             .flatten()
+            .chain(
+                note_clips
+                    .iter()
+                    .filter_map(|clip| split_note_command(clip, at)),
+            )
             .collect();
         if commands.is_empty() {
             return Applied::failed(&"no selected clip can be split at the play start");
@@ -165,7 +230,12 @@ impl Editor {
         match self.submit(project, history, commands) {
             Ok(done) => {
                 self.anchor = done.made.last().copied().or(self.anchor);
-                self.selection.add(done.made);
+                let (made_audio, made_notes): (Vec<_>, Vec<_>) = done
+                    .made
+                    .into_iter()
+                    .partition(|id| project.clips().contains_key(id));
+                self.selection.add(made_audio);
+                self.selection.add_note_clips(made_notes);
                 done.applied
             }
             Err(refused) => refused,
@@ -176,14 +246,11 @@ impl Editor {
         &mut self,
         project: &mut Project,
         history: &mut History,
-        (ctx, notes): (&ViewContext, &BTreeSet<ClipId>),
+        ctx: &ViewContext,
         (right, fine): (bool, bool),
     ) -> Applied {
         let clips = selected_clips(self, project);
-        let phrases: Vec<&NoteClip> = notes
-            .iter()
-            .filter_map(|id| project.note_clip(*id))
-            .collect();
+        let phrases = selected_note_clips(self, project);
         let starts = clips
             .iter()
             .map(|clip| clip.start.0)

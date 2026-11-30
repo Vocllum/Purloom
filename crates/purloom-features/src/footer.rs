@@ -208,12 +208,46 @@ pub fn paint_footer(
 
     // Center live hover/selection contextual hint
     let default_hint = match vm.view_mode {
-        ViewMode::Arrange => "Ladder 24 › Cutoff  2.40 kHz  [1.12 kHz]",
-        ViewMode::Mix => "Keys › Fader  -9.0 dB  峰值 -24.0",
-        ViewMode::Edit => "Chorus chords › 4 个音符  B\u{266D}4 · A4 · F4  和弦 B\u{266D}maj7",
-        ViewMode::Comp => "Guitar › Comp  5 次划选  第 3 → 5 条 · 19.2.1",
+        ViewMode::Arrange => {
+            if let Some(d) = vm.selected_device() {
+                if let Some(p) = d.params.first() {
+                    format!("{} › {}  {}", d.name, p.label, p.readout)
+                } else {
+                    format!("{} · {}", d.name, d.subtitle)
+                }
+            } else if let Some(t) = vm.selected_track() {
+                format!("{} · {:.1} dB", t.name, t.gain_db)
+            } else {
+                "就绪".to_owned()
+            }
+        }
+        ViewMode::Mix => {
+            if let Some(t) = vm.selected_track() {
+                format!("{} › Fader  {:.1} dB  峰值 {:.1}", t.name, t.gain_db, t.peak_db)
+            } else {
+                "混音台".to_owned()
+            }
+        }
+        ViewMode::Edit => {
+            let clip_name = vm.selected_clip().map_or("Piano Roll", |c| c.title.as_str());
+            let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
+            if sel_cnt > 0 {
+                format!("{clip_name} › 已选 {sel_cnt} 个音符")
+            } else {
+                format!("{clip_name} › {} 个音符", vm.midi_notes.len())
+            }
+        }
+        ViewMode::Comp => {
+            let tr_name = vm.selected_track().map_or("Comp", |t| t.name.as_str());
+            let used = vm
+                .comp_takes
+                .iter()
+                .filter(|t| !t.active_ranges.is_empty())
+                .count();
+            format!("{tr_name} › Comp  {} 遍  已选 {used} 条", vm.comp_takes.len())
+        }
     };
-    let hint = ws.hover_hint.as_deref().unwrap_or(default_hint);
+    let hint = ws.hover_hint.as_deref().unwrap_or(&default_hint);
     ctx.text.draw_label(
         hint,
         &type_scale::MONO_10_5,
@@ -223,7 +257,7 @@ pub fn paint_footer(
         ctx.cmds,
     );
 
-    // Comp pass badge (03_comp_tide.png)
+    // Comp pass badge
     if let Some(badge) = layout.pass_badge {
         ctx.cmds.push(Command::RoundedRect {
             rect: badge,
@@ -232,8 +266,14 @@ pub fn paint_footer(
             border_width: 1.0,
             border_color: pal.line,
         });
+        let used = vm
+            .comp_takes
+            .iter()
+            .filter(|t| !t.active_ranges.is_empty())
+            .count();
+        let pass_lbl = format!("录音 {} / {}", used, vm.comp_takes.len());
         ctx.text.draw_label(
-            "录音 3 / 5",
+            &pass_lbl,
             &type_scale::MONO_10_5,
             badge,
             TextAlign::Center,
@@ -245,7 +285,7 @@ pub fn paint_footer(
     // Right: engine CPU & latency readout
     let gear = Rect::new(layout.engine_rect.x, rect.center().y - 6.0, 12.0, 12.0);
     draw_icon(Icon::Gear, gear, pal.muted, ctx.cmds);
-    let eng_text = format!("{}%  {:.1} ms", vm.cpu_pct, vm.latency_ms);
+    let eng_text = format!("{:.0}%  {:.1} ms", vm.cpu_pct, vm.latency_ms);
     let eng_r = Rect::new(
         gear.right() + 5.0,
         rect.y,

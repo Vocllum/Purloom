@@ -26,7 +26,7 @@ pub(crate) fn paint_rows_and_clips(
     let pal = ctx.palette;
     ctx.cmds.push(Command::PushClip(layout.body_rect));
 
-    let bar = PPQ * 4.0;
+    let bar = vm.bar_ticks();
     let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
     for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
         let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
@@ -360,8 +360,12 @@ pub(crate) fn paint_master_and_minimap(
         width: 1.0,
         color: pal.line_strong,
     });
+    let master_tr = vm.tracks.iter().find(|t| t.kind == TrackKindVm::Master);
+    let master_name = master_tr.map_or("Master", |t| t.name.as_str());
+    let master_route = master_tr.map_or("输出 1–2", |t| t.routing_label.as_str());
+    let master_gain = format!("{:.1}", master_tr.map_or(0.0, |t| t.gain_db));
     ctx.text.draw_label(
-        "Master",
+        master_name,
         &type_scale::LABEL_12,
         Rect::new(mr.x + 12.0, mr.y, 52.0, mr.height),
         TextAlign::Start,
@@ -369,7 +373,7 @@ pub(crate) fn paint_master_and_minimap(
         ctx.cmds,
     );
     ctx.text.draw_label(
-        "输出 1–2",
+        master_route,
         &type_scale::CAPTION_10,
         Rect::new(mr.x + 62.0, mr.y, 56.0, mr.height),
         TextAlign::Start,
@@ -377,7 +381,7 @@ pub(crate) fn paint_master_and_minimap(
         ctx.cmds,
     );
     ctx.text.draw_label(
-        "0.0",
+        &master_gain,
         &type_scale::MONO_10_5,
         Rect::new(mr.x + TRACK_HEADER_W - 44.0, mr.y, 34.0, mr.height),
         TextAlign::End,
@@ -391,8 +395,22 @@ pub(crate) fn paint_master_and_minimap(
         (mr.width - TRACK_HEADER_W - 8.0).max(4.0),
         mr.height - 10.0,
     );
-    let peaks = synth_waveform(999, 1024, 0.72);
-    purloom_widgets::draw_waveform_columns(wave_r, &peaks, pal.ink.with_alpha(0.76), ctx.cmds);
+    if vm.project_title == "Quiet Hours" {
+        let peaks = synth_waveform(999, 1024, 0.72);
+        purloom_widgets::draw_waveform_columns(wave_r, &peaks, pal.ink.with_alpha(0.76), ctx.cmds);
+    } else {
+        let lvl = master_tr
+            .map_or(0.0, |t| (t.meter_l.max(t.meter_r)).clamp(0.0, 1.0));
+        if lvl > 0.01 {
+            ctx.cmds.push(Command::RoundedRect {
+                rect: Rect::new(wave_r.x, wave_r.center().y - 3.0, wave_r.width * lvl, 6.0),
+                radii: [3.0; 4],
+                fill: pal.ink.with_alpha(0.55),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            });
+        }
+    }
 
     let mm = layout.minimap_rect;
     ctx.cmds.push(Command::Rect {
@@ -406,8 +424,23 @@ pub(crate) fn paint_master_and_minimap(
         width: 1.0,
         color: pal.line,
     });
+    let bar = vm.bar_ticks();
+    let max_clip_end = vm
+        .clips
+        .iter()
+        .map(|c| c.start_tick + c.length_ticks)
+        .fold(0.0_f64, f64::max);
+    let total_ticks = max_clip_end
+        .max(f64::from(vm.visible_bars.max(8)) * bar)
+        .max(vm.loop_end_tick)
+        .max(bar);
+    let total_bars = (total_ticks / bar).ceil().max(1.0) as u32;
+    let total_secs = (total_ticks / PPQ) * (60.0 / vm.bpm.max(20.0));
+    let mins = (total_secs / 60.0).floor() as u32;
+    let rem_secs = total_secs - f64::from(mins) * 60.0;
+    let mm_summary = format!("{total_bars} 小节 · {mins:02}:{rem_secs:06.3}");
     ctx.text.draw_label(
-        "32 小节 · 01:04.000",
+        &mm_summary,
         &type_scale::MONO_10_5,
         Rect::new(mm.x + 12.0, mm.y, 160.0, mm.height),
         TextAlign::Start,
@@ -428,23 +461,37 @@ pub(crate) fn paint_master_and_minimap(
         border_width: 1.0,
         border_color: pal.line,
     });
-    let total_ticks = 32.0 * PPQ * 4.0;
     let vp_x0 = map_r.x + (layout.viewport.origin_tick / total_ticks) as f32 * map_r.width;
-    let vp_w = ((f64::from(vm.visible_bars) * PPQ * 4.0) / total_ticks) as f32 * map_r.width;
+    let vp_w = ((f64::from(vm.visible_bars) * bar) / total_ticks) as f32 * map_r.width;
     let vp_box = Rect::new(
-        vp_x0,
+        vp_x0.clamp(map_r.x, map_r.right() - 12.0),
         map_r.y,
         vp_w.min(map_r.right() - vp_x0).max(12.0),
         map_r.height,
     );
-    for (idx, tr) in vm.tracks.iter().take(6).enumerate() {
+    let non_master: Vec<&TrackVm> = vm
+        .tracks
+        .iter()
+        .filter(|t| !matches!(t.kind, TrackKindVm::Return | TrackKindVm::Master | TrackKindVm::Group))
+        .take(6)
+        .collect();
+    for (idx, tr) in non_master.iter().enumerate() {
         let ly = map_r.y + 2.5 + idx as f32 * 2.5;
-        ctx.cmds.push(Command::Line {
-            from: Point::new(map_r.x + map_r.width * 0.25, ly),
-            to: Point::new(map_r.right() - 6.0, ly),
-            width: 1.25,
-            color: tr.hue.color(ctx.theme).with_alpha(0.7),
-        });
+        let col = tr.hue.color(ctx.theme).with_alpha(0.7);
+        for clip in vm.clips.iter().filter(|c| c.track_id == tr.id) {
+            let cx0 = map_r.x + ((clip.start_tick / total_ticks) as f32 * map_r.width).clamp(0.0, map_r.width);
+            let cx1 = map_r.x
+                + (((clip.start_tick + clip.length_ticks) / total_ticks) as f32 * map_r.width)
+                    .clamp(0.0, map_r.width);
+            if cx1 > cx0 {
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(cx0, ly),
+                    to: Point::new(cx1.max(cx0 + 2.0), ly),
+                    width: 1.5,
+                    color: col,
+                });
+            }
+        }
     }
     ctx.cmds.push(Command::Outline {
         rect: vp_box,

@@ -220,6 +220,10 @@ pub enum Command {
         id: ClipId,
         length: Tick,
     },
+    SplitNoteClip {
+        id: ClipId,
+        at: Tick,
+    },
     RemoveNoteClip {
         id: ClipId,
     },
@@ -1106,6 +1110,7 @@ impl Project {
             command @ (Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
+            | Command::SplitNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }
@@ -1704,6 +1709,7 @@ impl Project {
             | Command::MoveNoteClip { .. }
             | Command::MoveNoteClipTo { .. }
             | Command::ResizeNoteClip { .. }
+            | Command::SplitNoteClip { .. }
             | Command::RemoveNoteClip { .. }
             | Command::AddNotes { .. }
             | Command::RemoveNotes { .. }

@@ -11,6 +11,7 @@ pub(crate) type SyncFn = Box<dyn FnOnce(&RenderPlan) -> MixUpdates + Send>;
 
 pub struct Built {
     pub plan: RenderPlan,
+    pub pdc_latency_frames: u32,
     pub sync: Option<SyncFn>,
     pub(crate) diagnostics: Option<PlanDiagnostics>,
 }
@@ -19,6 +20,7 @@ impl From<RenderPlan> for Built {
     fn from(plan: RenderPlan) -> Self {
         Self {
             plan,
+            pdc_latency_frames: 0,
             sync: None,
             diagnostics: None,
         }
@@ -27,6 +29,7 @@ impl From<RenderPlan> for Built {
 
 pub(super) struct Accepted {
     pub(super) plan: RenderPlan,
+    pub(super) pdc_latency_frames: u32,
     pub(super) banks: Banks,
     pub(super) fixes: MixUpdates,
     pub(super) diagnostics: Option<PlanDiagnostics>,
@@ -36,6 +39,7 @@ impl Accepted {
     pub(super) fn of(built: Built) -> Self {
         let Built {
             plan,
+            pdc_latency_frames,
             sync,
             diagnostics,
         } = built;
@@ -43,6 +47,7 @@ impl Accepted {
         let banks = Banks::new(&plan);
         Self {
             plan,
+            pdc_latency_frames,
             banks,
             fixes,
             diagnostics,

@@ -8,7 +8,7 @@ mod lanes;
 use purloom_gfx::{Command, Rect};
 use purloom_ui_core::{
     radius, CanvasViewport, CursorIcon, HitRegion, HitStack, InputState, Sense, WidgetId,
-    Workspace, ZLayer, PPQ,
+    Workspace, ZLayer,
 };
 use purloom_widgets::{draw_layout_edit_outline, draw_sheet, PaintCtx};
 
@@ -35,6 +35,8 @@ pub const ID_FOLLOW: WidgetId = WidgetId::named("arr.follow");
 pub const ID_ZOOM_OUT: WidgetId = WidgetId::named("arr.zoom_out");
 pub const ID_ZOOM_IN: WidgetId = WidgetId::named("arr.zoom_in");
 pub const ID_ADD_TRACK: WidgetId = WidgetId::named("arr.add_track");
+pub const ID_DEL_TRACK: WidgetId = WidgetId::named("arr.del_track");
+pub const ID_DEL_CLIP: WidgetId = WidgetId::named("arr.del_clip");
 pub const ID_RULER: WidgetId = WidgetId::named("arr.ruler");
 pub const ID_TIMELINE: WidgetId = WidgetId::named("arr.timeline");
 pub const ID_TRACK_BASE: WidgetId = WidgetId::named("arr.track");
@@ -69,10 +71,12 @@ pub struct ArrangerLayout {
     pub consolidate_btn: Rect,
     pub quantize_btn: Rect,
     pub bounce_btn: Rect,
+    pub del_clip: Rect,
     pub follow_btn: Rect,
     pub zoom_out: Rect,
     pub zoom_in: Rect,
     pub add_track: Rect,
+    pub del_track: Rect,
     pub ruler_rect: Rect,
     pub body_rect: Rect,
     pub timeline_rect: Rect,
@@ -93,19 +97,32 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         Rect::new(x + 24.0, by, 22.0, bh),
         Rect::new(x + 48.0, by, 22.0, bh),
     ];
-    let ax = x + 266.0;
-    let split_btn = Rect::new(ax, by, 60.0, bh);
-    let dup_btn = Rect::new(split_btn.right() + 4.0, by, 60.0, bh);
-    let consolidate_btn = Rect::new(dup_btn.right() + 4.0, by, 60.0, bh);
-    let quantize_btn = Rect::new(consolidate_btn.right() + 4.0, by, 60.0, bh);
-    let bounce_btn = Rect::new(quantize_btn.right() + 4.0, by, 60.0, bh);
-
-    let zoom_in = Rect::new(toolbar.right() - 32.0, by, 22.0, bh);
-    let zoom_out = Rect::new(zoom_in.x - 80.0, by, 22.0, bh);
-    let follow_btn = Rect::new(zoom_out.x - 74.0, by, 66.0, bh);
+    let compact = toolbar.width < 765.0;
+    let (zoom_in, zoom_out, follow_btn, ax) = if compact {
+        let zoom_in = Rect::new(toolbar.right() - 28.0, by, 22.0, bh);
+        let zoom_out = Rect::new(zoom_in.x - 66.0, by, 22.0, bh);
+        let follow_btn = Rect::new(zoom_out.x - 60.0, by, 54.0, bh);
+        (zoom_in, zoom_out, follow_btn, x + 222.0)
+    } else {
+        let zoom_in = Rect::new(toolbar.right() - 32.0, by, 22.0, bh);
+        let zoom_out = Rect::new(zoom_in.x - 80.0, by, 22.0, bh);
+        let follow_btn = Rect::new(zoom_out.x - 74.0, by, 66.0, bh);
+        (zoom_in, zoom_out, follow_btn, x + 258.0)
+    };
+    let avail_btns = (follow_btn.x - 6.0 - ax).max(0.0);
+    let btn_gap = 3.0;
+    let btn_w = ((avail_btns - btn_gap * 5.0).max(0.0) / 6.0).min(50.0);
+    let del_w = if compact { btn_w } else { btn_w.min(48.0) };
+    let split_btn = Rect::new(ax, by, btn_w, bh);
+    let dup_btn = Rect::new(split_btn.right() + btn_gap, by, btn_w, bh);
+    let consolidate_btn = Rect::new(dup_btn.right() + btn_gap, by, btn_w, bh);
+    let quantize_btn = Rect::new(consolidate_btn.right() + btn_gap, by, btn_w, bh);
+    let bounce_btn = Rect::new(quantize_btn.right() + btn_gap, by, btn_w, bh);
+    let del_clip = Rect::new(bounce_btn.right() + btn_gap, by, del_w, bh);
 
     let ruler_y = toolbar.bottom();
-    let add_track = Rect::new(rect.x + TRACK_HEADER_W - 68.0, ruler_y + 10.0, 58.0, 22.0);
+    let add_track = Rect::new(rect.x + TRACK_HEADER_W - 64.0, ruler_y + 10.0, 56.0, 22.0);
+    let del_track = Rect::new(add_track.x - 26.0, ruler_y + 10.0, 22.0, 22.0);
     let ruler_rect = Rect::new(
         rect.x + TRACK_HEADER_W,
         ruler_y,
@@ -124,9 +141,17 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         body_h,
     );
 
-    let bar = PPQ * 4.0;
+    let bar = vm.bar_ticks();
     let mut viewport = CanvasViewport::new(timeline_rect);
-    viewport.origin_tick = 8.0 * bar;
+    let min_clip_start = vm
+        .clips
+        .iter()
+        .map(|c| c.start_tick)
+        .fold(f64::INFINITY, f64::min);
+    let use_showcase_origin = !vm.clips.is_empty()
+        && min_clip_start >= 8.0 * bar
+        && vm.playhead_tick >= 8.0 * bar;
+    viewport.origin_tick = if use_showcase_origin { 8.0 * bar } else { 0.0 };
     viewport.px_per_tick =
         f64::from(timeline_rect.width.max(100.0)) / (f64::from(vm.visible_bars.max(4)) * bar);
 
@@ -236,10 +261,12 @@ pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
         consolidate_btn,
         quantize_btn,
         bounce_btn,
+        del_clip,
         follow_btn,
         zoom_out,
         zoom_in,
         add_track,
+        del_track,
         ruler_rect,
         body_rect,
         timeline_rect,
@@ -261,10 +288,12 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
         (ID_CONSOLIDATE, layout.consolidate_btn),
         (ID_QUANTIZE, layout.quantize_btn),
         (ID_BOUNCE, layout.bounce_btn),
+        (ID_DEL_CLIP, layout.del_clip),
         (ID_FOLLOW, layout.follow_btn),
         (ID_ZOOM_OUT, layout.zoom_out),
         (ID_ZOOM_IN, layout.zoom_in),
         (ID_ADD_TRACK, layout.add_track),
+        (ID_DEL_TRACK, layout.del_track),
     ] {
         hits.add(
             HitRegion::new(id, r, Sense::CLICK | Sense::FOCUS)
@@ -292,9 +321,13 @@ pub fn register_arranger_hits(layout: &ArrangerLayout, hits: &mut HitStack) {
             continue;
         }
         hits.add(
-            HitRegion::new(ID_TRACK_BASE.child(row.track_id), row.header, Sense::CLICK)
-                .layer(ZLayer::Base)
-                .cursor(CursorIcon::Pointer),
+            HitRegion::new(
+                ID_TRACK_BASE.child(row.track_id),
+                row.header,
+                Sense::CLICK | Sense::FOCUS,
+            )
+            .layer(ZLayer::Base)
+            .cursor(CursorIcon::Pointer),
         );
         if let Some(r) = row.fold_btn {
             hits.add(

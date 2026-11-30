@@ -11,9 +11,9 @@ use std::sync::Arc;
 use purloom_audio_io::Pcm;
 use purloom_core::TempoMap;
 use purloom_engine::{
-    host_with_midi, BusMix, Choice, Clock, DeviceCaps, DriverEvent, EngineConfig, EngineError,
-    HostControl, HostedPluginSlot, LaunchTiming, LauncherAction, LauncherState, Preference,
-    PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS,
+    host_with_midi, BufferChoice, BusMix, Choice, Clock, DeviceCaps, DriverEvent, EngineConfig,
+    EngineError, HostControl, HostedPluginSlot, LaunchTiming, LauncherAction, LauncherState,
+    Preference, PreviewError, PreviewPhase, PreviewStream, PumpConfig, Telemetry, MAX_DAG_WORKERS,
     MAX_PLAN_FRAMES,
 };
 
@@ -118,6 +118,8 @@ pub struct Snapshot {
 pub struct SessionStatus {
     pub state: SessionState,
     pub rate: Option<u32>,
+    pub buffer_frames: Option<u32>,
+    pub pdc_latency_frames: u32,
     pub device: String,
     pub muted: bool,
     pub plan_version: u64,
@@ -162,6 +164,7 @@ struct Host {
     stream: Box<dyn RunningStream>,
     telemetry: Arc<Telemetry>,
     choice: Choice,
+    pdc_latency_frames: u32,
     realtime_denied: Arc<AtomicBool>,
     banks: Banks,
     swap_limit: usize,
@@ -595,13 +598,28 @@ impl Session {
 
     pub fn status(&self) -> SessionStatus {
         let state = self.state();
-        let (rate, snapshot) = match self.host.as_ref() {
-            Some(host) => (
-                Some(host.choice.rate),
-                snapshot_of(host, &self.callback_telemetry),
-            ),
+        let (rate, buffer_frames, pdc_latency_frames, snapshot) = match self.host.as_ref() {
+            Some(host) => {
+                let raw_buf = host.telemetry.buffer_frames();
+                let buf = if raw_buf > 0 {
+                    Some(raw_buf)
+                } else {
+                    match host.choice.buffer {
+                        BufferChoice::Fixed(n) => Some(n),
+                        BufferChoice::Default => None,
+                    }
+                };
+                (
+                    Some(host.choice.rate),
+                    buf,
+                    host.pdc_latency_frames,
+                    snapshot_of(host, &self.callback_telemetry),
+                )
+            }
             None => (
                 None,
+                None,
+                0,
                 Snapshot {
                     position: self.intent.position,
                     playing: self.intent.playing,
@@ -612,6 +630,8 @@ impl Session {
         SessionStatus {
             state,
             rate,
+            buffer_frames,
+            pdc_latency_frames,
             device: self.selector.to_string(),
             muted: self.intent.muted,
             plan_version: self.plan_version,
@@ -816,6 +836,7 @@ impl Session {
         };
         let Accepted {
             plan,
+            pdc_latency_frames,
             banks,
             fixes,
             diagnostics,
@@ -823,6 +844,7 @@ impl Session {
         match host.control.swap_plan(plan) {
             Ok(()) => {
                 host.banks.replace(banks, host.control.plans_in_flight());
+                host.pdc_latency_frames = pdc_latency_frames;
                 self.counters.swaps += 1;
                 self.plan_version = version;
                 self.flush_midi_arm();
@@ -883,6 +905,7 @@ impl Session {
     fn open_host(&mut self, accepted: Accepted, choice: Choice, version: u64) {
         let Accepted {
             plan,
+            pdc_latency_frames,
             banks,
             fixes,
             diagnostics,
@@ -928,6 +951,7 @@ impl Session {
                     stream,
                     telemetry,
                     choice,
+                    pdc_latency_frames,
                     realtime_denied,
                     banks,
                     swap_limit,

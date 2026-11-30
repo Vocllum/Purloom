@@ -3,8 +3,8 @@
 
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, WidgetId,
-    Workspace, ZLayer,
+    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, Sense, TextAlign, ThemeId,
+    WidgetId, Workspace, ZLayer,
 };
 use purloom_widgets::{
     draw_icon, draw_pill_button, draw_scrub_field, draw_transport_button, Icon, PaintCtx,
@@ -202,7 +202,7 @@ pub fn paint_topbar(
     rect: Rect,
     layout: &TopBarLayout,
     vm: &StudioViewModel,
-    _ws: &Workspace,
+    ws: &Workspace,
     input: &InputState,
 ) {
     let pal = ctx.palette;
@@ -340,10 +340,11 @@ pub fn paint_topbar(
         WidgetState::from_input(ID_BPM_FIELD, input),
     );
 
+    let bar_ticks = vm.bar_ticks();
     let loop_label = format!(
         "{}–{}",
-        (vm.loop_start_tick / (purloom_ui_core::PPQ * 4.0)).round() as u32 + 1,
-        (vm.loop_end_tick / (purloom_ui_core::PPQ * 4.0)).round() as u32 + 1
+        (vm.loop_start_tick / bar_ticks).round() as u32 + 1,
+        (vm.loop_end_tick / bar_ticks).round() as u32 + 1
     );
     draw_pill_button(
         ctx,
@@ -379,22 +380,43 @@ pub fn paint_topbar(
         WidgetState::from_input(ID_GROOVE, input),
     );
 
-    // Right: Studio B remote + Link + Layout preset + Windows caption controls
+    // Right: Audio / Showcase status + Theme preset + Windows caption controls
     if layout.studio_chip.x > layout.groove.right() + 10.0 {
-        draw_status_chip(
-            ctx,
-            layout.studio_chip,
-            Icon::Remote,
-            "Studio B",
-            Some(pal.run),
-        );
-        draw_status_chip(ctx, layout.link_chip, Icon::Link, "Link · 3", None);
+        if vm.project_title == "Quiet Hours" {
+            draw_status_chip(
+                ctx,
+                layout.studio_chip,
+                Icon::Remote,
+                "Studio B",
+                Some(pal.run),
+            );
+            draw_status_chip(ctx, layout.link_chip, Icon::Link, "Link · 3", None);
+        } else {
+            let (audio_lbl, audio_dot) = if vm.buffer_frames.is_some() {
+                ("音频就绪", Some(pal.run))
+            } else {
+                ("音频离线", Some(pal.muted))
+            };
+            draw_status_chip(ctx, layout.studio_chip, Icon::Remote, audio_lbl, audio_dot);
+            let buf_lbl = if let Some(bf) = vm.buffer_frames {
+                format!("{bf} smp")
+            } else {
+                format!("{:.1} ms", vm.latency_ms)
+            };
+            draw_status_chip(ctx, layout.link_chip, Icon::Link, &buf_lbl, None);
+        }
     }
 
+    let theme_lbl = match ws.theme {
+        ThemeId::Day => "Day ⌄",
+        ThemeId::Night => "Night ⌄",
+        ThemeId::Meadow => "Meadow ⌄",
+        ThemeId::Tide => "Tide ⌄",
+    };
     draw_pill_button(
         ctx,
         layout.preset_btn,
-        Some("创作 ⌄"),
+        Some(theme_lbl),
         None,
         PillVariant::Ghost,
         WidgetState::from_input(ID_LAYOUT_PRESET, input),

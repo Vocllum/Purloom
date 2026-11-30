@@ -476,6 +476,9 @@ impl Pump {
         let telemetry = &*self.telemetry;
         telemetry.callbacks.fetch_add(1, Ordering::Relaxed);
         telemetry.frames.fetch_add(frames, Ordering::Relaxed);
+        telemetry
+            .buffer_frames
+            .store(u32::try_from(frames).unwrap_or(u32::MAX), Ordering::Relaxed);
         let duration = ended.saturating_sub(started);
         telemetry
             .max_callback_ns

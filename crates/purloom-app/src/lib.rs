@@ -22,9 +22,11 @@ mod shell;
 mod shell_events;
 mod sketch;
 mod snapshot;
+mod starter;
 pub mod studio;
 mod timeline_map;
-mod v2_app;
+pub mod v2_app;
+pub mod v2_sync;
 mod wav;
 mod waveforms;
 mod window;
@@ -36,9 +38,9 @@ pub use audio::{
     devices_command, driver_bits, enumerate_output_devices, format_listing, lend, open_stream,
     tick_position, write_listing, Backend, BackendError, BackendEvent, Built, Claim, CompileFn,
     DeviceListing, DeviceReport, DeviceSelector, EventSink, InputBackend, Lent, MidiRouting,
-    PositionFn, PreviewOutput, Running, RunningStream, SelectorError, Session, SessionCounters,
-    SessionInputs, SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS, MAX_REOPENS,
-    NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
+    NullAudioBackend, PositionFn, PreviewOutput, Running, RunningStream, SelectorError, Session,
+    SessionCounters, SessionInputs, SessionState, SessionStatus, Snapshot, MAX_RENEGOTIATIONS,
+    MAX_REOPENS, NOT_BUILT_MESSAGE, NO_DEVICES_MESSAGE, REOPEN_INTERVAL_NS,
 };
 pub use chain_state::{apply_chain_action, DeviceRackModel};
 pub use compile::compile;
@@ -54,6 +56,7 @@ pub use editor::{
 pub use export::{export_command, parse_export_args, ExportArgs, EXPORT_USAGE};
 pub use export_job::{ExportEnd, ExportJob, ExportProgress, ExportRequest, ExportSummary};
 pub use ime_sync::{ImeCall, ImeSync};
+pub use lifecycle::{NativeV2Dialogs, QueuedV2Dialogs, V2FileDialogs};
 pub use midi_inputs::{
     MidiBackend, MidiConnection, MidiError, MidiInputs, PortInfo, SCAN_INTERVAL_NS,
 };
@@ -81,7 +84,9 @@ pub use snapshot::{
     render_device_chain, render_workbench, sample_chain, snapshot_command, write_ui_snapshot,
     SNAPSHOT_HEIGHT, SNAPSHOT_USAGE, SNAPSHOT_WIDTH,
 };
+pub use starter::build_starter_project;
 pub use timeline_map::{content_ticks, meters_for_ui, source_frame_at};
+pub use v2_app::{V2Controller, V2FrameStep, V2HeadlessApp};
 pub use wav::encode_wav;
 pub use waveforms::{AssetPeaks, PyramidRequest, PyramidState, PyramidWorker};
 pub use window::{parse_window_args, window_command, WindowArgs, WINDOW_USAGE};

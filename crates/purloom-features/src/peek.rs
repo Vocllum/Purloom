@@ -5,14 +5,15 @@ mod cards;
 
 use purloom_gfx::{Color, Command, Point, Rect};
 use purloom_ui_core::{
-    radius, type_scale, ClipHue, CursorIcon, HitRegion, HitStack, InputState, PeekState,
-    PeekTarget, Sense, TextAlign, WidgetId, ZLayer,
+    radius, type_scale, CursorIcon, HitRegion, HitStack, InputState, PeekState, PeekTarget, Sense,
+    TextAlign, WidgetId, ZLayer, PPQ,
 };
 use purloom_widgets::{
     draw_float_glass, draw_pill_button, draw_well, FloatGlassOptions, Icon, PaintCtx, PillVariant,
     WidgetState,
 };
 
+use crate::piano_roll::{piano_roll_bounds, pitch_label};
 use crate::snapshot::StudioViewModel;
 
 pub const ID_PEEK_HEADER_BASE: WidgetId = WidgetId::named("peek.header");
@@ -87,12 +88,16 @@ pub fn layout_peek(peek: &PeekState, viewport: Rect, vm: &StudioViewModel) -> Pe
                 .devices
                 .iter()
                 .find(|d| d.id == dev_id)
-                .or_else(|| vm.devices.get(1))
+                .or_else(|| vm.selected_device())
+                .or_else(|| vm.devices.first())
             {
-                let ky = rect.bottom() - 80.0;
-                let kw = (rect.width - 28.0) / dev.params.len().max(1) as f32;
-                for (i, p) in dev.params.iter().enumerate() {
-                    knobs.push((p.id, Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0)));
+                let count = dev.params.len().min(8);
+                if count > 0 {
+                    let ky = rect.bottom() - 80.0;
+                    let kw = (rect.width - 28.0) / count as f32;
+                    for (i, p) in dev.params.iter().take(count).enumerate() {
+                        knobs.push((p.id, Rect::new(rect.x + 14.0 + i as f32 * kw, ky, kw, 68.0)));
+                    }
                 }
             }
         }
@@ -237,23 +242,45 @@ fn paint_clip_peek(
 ) {
     let pal = ctx.palette;
     let r = layout.rect;
-    let tcol = ClipHue::Ochre.color(ctx.theme);
+    let clip = match layout.target {
+        PeekTarget::Clip(cid) => vm.clips.iter().find(|c| c.id == cid),
+        _ => None,
+    }
+    .or_else(|| vm.selected_clip());
+    let track = clip
+        .and_then(|c| vm.tracks.iter().find(|t| t.id == c.track_id))
+        .or_else(|| vm.selected_track());
+    let tcol = clip
+        .map(|c| c.color(ctx.theme))
+        .unwrap_or_else(|| vm.track_color(vm.selected_track_id, ctx.theme));
 
     ctx.cmds.push(Command::Circle {
         center: Point::new(r.x + 16.0, layout.header.center().y),
         radius: 3.5,
         color: tcol,
     });
+    let clip_title = clip.map_or("未选择片段", |c| c.title.as_str());
     ctx.text.draw_label(
-        "Chorus chords",
+        clip_title,
         &type_scale::LABEL_13,
         Rect::new(r.x + 26.0, r.y, 112.0, layout.header.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
     );
+    let bar_ticks = vm.bar_ticks();
+    let sub_lbl = if let Some(c) = clip {
+        let s_bar = (c.start_tick / bar_ticks).floor() as u32 + 1;
+        let e_bar = ((c.start_tick + c.length_ticks) / bar_ticks)
+            .ceil()
+            .max(f64::from(s_bar)) as u32;
+        let tr_name = track.map_or("轨道", |t| t.name.as_str());
+        format!("{tr_name} · {s_bar}–{e_bar} 小节")
+    } else {
+        track.map_or("—".to_owned(), |t| t.name.clone())
+    };
     ctx.text.draw_label(
-        "Keys · 25–33 小节",
+        &sub_lbl,
         &type_scale::SMALL_10_5,
         Rect::new(r.x + 128.0, r.y, 118.0, layout.header.height),
         TextAlign::Start,
@@ -297,11 +324,15 @@ fn paint_clip_peek(
         radius: radius::CONTROL,
     });
 
-    let row_h = grid.height / 25.0;
-    let beat_w = (grid.width - 24.0) / 32.0;
+    let (p_min, p_max, clip_start_beat, clip_beats) = piano_roll_bounds(vm);
+    let rows = (p_max - p_min + 1).max(1) as f32;
+    let row_h = grid.height / rows;
+    let beat_w = (grid.width - 24.0) / clip_beats.max(1.0);
     let gx = grid.x + 24.0;
-    for b in 0..8 {
-        let bx = gx + b as f32 * 4.0 * beat_w;
+    let bar_q = (bar_ticks / PPQ) as f32;
+    let num_bars = (clip_beats / bar_q).ceil().max(1.0) as u32;
+    for b in 0..num_bars {
+        let bx = gx + b as f32 * bar_q * beat_w;
         ctx.cmds.push(Command::Line {
             from: Point::new(bx, grid.y),
             to: Point::new(bx, grid.bottom()),
@@ -309,33 +340,30 @@ fn paint_clip_peek(
             color: pal.line.with_alpha(0.55),
         });
     }
-    ctx.cmds.push(Command::Rect {
-        rect: Rect::new(grid.x, grid.y, grid.width, row_h * 2.0),
-        radius: 0.0,
-        color: pal.record.with_alpha(0.08),
-    });
-    ctx.cmds.push(Command::Rect {
-        rect: Rect::new(grid.x, grid.y + row_h * 11.0, grid.width, row_h * 2.0),
-        radius: 0.0,
-        color: pal.record.with_alpha(0.07),
-    });
-    for (p, lbl) in [(74, "D5"), (62, "D4"), (50, "D3")] {
-        ctx.text.draw_label(
-            lbl,
-            &type_scale::CAPTION_10,
-            Rect::new(grid.x + 4.0, grid.y + (74 - p) as f32 * row_h, 20.0, 12.0),
-            TextAlign::Start,
-            pal.muted,
-            ctx.cmds,
-        );
+    for p in [p_max, (p_min + p_max) / 2, p_min] {
+        if let Some(lbl) = pitch_label(p) {
+            ctx.text.draw_label(
+                &lbl,
+                &type_scale::CAPTION_10,
+                Rect::new(
+                    grid.x + 4.0,
+                    grid.y + (p_max - p) as f32 * row_h,
+                    20.0,
+                    12.0,
+                ),
+                TextAlign::Start,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
     }
     for note in &vm.midi_notes {
-        if !(50..=74).contains(&note.pitch) {
+        if !(p_min..=p_max).contains(&note.pitch) {
             continue;
         }
         let nr = Rect::new(
             gx + note.start_beat * beat_w,
-            grid.y + (74 - note.pitch) as f32 * row_h,
+            grid.y + (p_max - note.pitch) as f32 * row_h,
             (note.len_beats * beat_w).max(4.0),
             (row_h - 1.0).max(3.5),
         );
@@ -351,17 +379,37 @@ fn paint_clip_peek(
             },
         });
     }
-    let ph_x = gx + 17.0 * beat_w;
-    ctx.cmds.push(Command::Line {
-        from: Point::new(ph_x, grid.y),
-        to: Point::new(ph_x, grid.bottom()),
-        width: 1.25,
-        color: pal.playhead,
-    });
+    let ph_beats = (vm.playhead_tick / PPQ) as f32 - clip_start_beat;
+    if ph_beats >= 0.0 && ph_beats <= clip_beats {
+        let ph_x = gx + ph_beats * beat_w;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(ph_x, grid.y),
+            to: Point::new(ph_x, grid.bottom()),
+            width: 1.25,
+            color: pal.playhead,
+        });
+    }
     ctx.cmds.push(Command::PopClip);
 
+    let sel_cnt = vm.midi_notes.iter().filter(|n| n.selected).count();
+    let stats_notes: Vec<_> = if sel_cnt > 0 {
+        vm.midi_notes.iter().filter(|n| n.selected).collect()
+    } else {
+        vm.midi_notes.iter().collect()
+    };
+    let footer_lbl = if stats_notes.is_empty() {
+        "0 个音符".to_owned()
+    } else {
+        let vmin = stats_notes.iter().map(|n| n.velocity).min().unwrap_or(0);
+        let vmax = stats_notes.iter().map(|n| n.velocity).max().unwrap_or(0);
+        if sel_cnt > 0 {
+            format!("已选 {} · {} 个音符 · 力度 {}–{}", sel_cnt, vm.midi_notes.len(), vmin, vmax)
+        } else {
+            format!("{} 个音符 · 力度 {}–{}", vm.midi_notes.len(), vmin, vmax)
+        }
+    };
     ctx.text.draw_label(
-        "已选 4 · 力度 89–102 · B\u{266D}4 A4 F4 A4 · B\u{266D}maj7",
+        &footer_lbl,
         &type_scale::CAPTION_10,
         Rect::new(r.x + 14.0, r.bottom() - 26.0, r.width - 28.0, 18.0),
         TextAlign::Start,
