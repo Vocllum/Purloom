@@ -964,6 +964,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "grid"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2040,10 +2046,13 @@ dependencies = [
  "purloom-core",
  "purloom-devices",
  "purloom-engine",
+ "purloom-features",
  "purloom-gfx",
  "purloom-interchange",
  "purloom-plugin-host",
  "purloom-ui",
+ "purloom-ui-core",
+ "purloom-widgets",
  "serde",
  "serde_json",
  "softbuffer",
@@ -2101,6 +2110,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "purloom-features"
+version = "0.1.0"
+dependencies = [
+ "purloom-core",
+ "purloom-gfx",
+ "purloom-ui-core",
+ "purloom-widgets",
+]
+
+[[package]]
 name = "purloom-gfx"
 version = "0.1.0"
 dependencies = [
@@ -2152,6 +2171,26 @@ dependencies = [
  "cosmic-text",
  "purloom-gfx",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "purloom-ui-core"
+version = "0.1.0"
+dependencies = [
+ "cosmic-text",
+ "purloom-gfx",
+ "serde",
+ "serde_json",
+ "taffy",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "purloom-widgets"
+version = "0.1.0"
+dependencies = [
+ "purloom-gfx",
+ "purloom-ui-core",
 ]
 
 [[package]]
@@ -2652,6 +2691,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "taffy"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41ba83ebaf2954d31d05d67340fd46cebe99da2b7133b0dd68d70c65473a437b"
+dependencies = [
+ "arrayvec",
+ "grid",
+ "serde",
+ "slotmap",
 ]
 
 [[package]]

@@ -1,0 +1,458 @@
+//! Pointer / keyboard state over the current frame's [`HitStack`]: capture with grab offset,
+//! velocity history, click counting, drag threshold, hover and Tab focus traversal.
+
+use purloom_gfx::{Point, Rect};
+
+use crate::hit::{dist2, CursorIcon, HitStack, Sense, WidgetId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    Primary,
+    Secondary,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    Escape,
+    Tab,
+    Enter,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    Delete,
+    Char(char),
+}
+
+/// Raw platform input; `time` is seconds on a monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputEvent {
+    PointerMove {
+        pos: Point,
+        time: f64,
+    },
+    PointerDown {
+        pos: Point,
+        button: PointerButton,
+        mods: Modifiers,
+        time: f64,
+    },
+    PointerUp {
+        pos: Point,
+        button: PointerButton,
+        time: f64,
+    },
+    PointerLeave,
+    Wheel {
+        pos: Point,
+        delta: Point,
+        mods: Modifiers,
+    },
+    Key {
+        key: Key,
+        mods: Modifiers,
+    },
+}
+
+/// Resolved, widget-addressed events.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UiEvent {
+    HoverEnter(WidgetId),
+    HoverLeave(WidgetId),
+    /// Fires on pointer-down: highlight immediately, commit later.
+    Press {
+        id: WidgetId,
+        pos: Point,
+        button: PointerButton,
+        mods: Modifiers,
+        click_count: u8,
+    },
+    DragStart {
+        id: WidgetId,
+        origin: Point,
+        grab_offset: Point,
+    },
+    /// `grab_offset` is pointer − region origin at press: keep it to avoid the snap-to-centre jump.
+    DragMove {
+        id: WidgetId,
+        pos: Point,
+        delta: Point,
+        total: Point,
+        grab_offset: Point,
+    },
+    /// Hand `velocity` (px/s) to a spring for a seamless release.
+    DragEnd {
+        id: WidgetId,
+        pos: Point,
+        velocity: Point,
+    },
+    Click {
+        id: WidgetId,
+        button: PointerButton,
+        click_count: u8,
+    },
+    /// Released away from the pressed widget: no commit.
+    Cancel(WidgetId),
+    Scroll {
+        id: WidgetId,
+        delta: Point,
+        mods: Modifiers,
+    },
+    FocusChanged(Option<WidgetId>),
+    Key {
+        focus: Option<WidgetId>,
+        key: Key,
+        mods: Modifiers,
+    },
+    /// Esc nobody consumed: forward to `OverlayStack::escape`.
+    Escape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Capture {
+    id: WidgetId,
+    button: PointerButton,
+    origin: Point,
+    grab_offset: Point,
+    last: Point,
+    dragging: bool,
+    click_count: u8,
+    hit_rect: Rect,
+}
+
+/// Pointer velocity from the last ~100 ms of samples.
+#[derive(Clone, Debug, Default)]
+pub struct VelocityTracker {
+    samples: Vec<(f64, Point)>,
+}
+
+impl VelocityTracker {
+    const WINDOW: f64 = 0.1;
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    pub fn push(&mut self, time: f64, pos: Point) {
+        self.samples.push((time, pos));
+        self.samples.retain(|(t, _)| time - t <= Self::WINDOW);
+    }
+
+    /// px/s; zero when the pointer rested ≥ 50 ms before `now`.
+    pub fn velocity(&self, now: f64) -> Point {
+        let (Some(&(t0, p0)), Some(&(t1, p1))) = (self.samples.first(), self.samples.last()) else {
+            return Point::new(0.0, 0.0);
+        };
+        let dt = t1 - t0;
+        if dt < 1e-4 || now - t1 > 0.05 {
+            return Point::new(0.0, 0.0);
+        }
+        Point::new(
+            ((p1.x - p0.x) as f64 / dt) as f32,
+            ((p1.y - p0.y) as f64 / dt) as f32,
+        )
+    }
+}
+
+/// Pointer capture, hover, focus, click counting and drag detection.
+#[derive(Clone, Debug)]
+pub struct InputState {
+    pub pointer: Option<Point>,
+    pub mods: Modifiers,
+    hovered: Option<WidgetId>,
+    capture: Option<Capture>,
+    focus: Option<WidgetId>,
+    velocity: VelocityTracker,
+    last_click: Option<(WidgetId, Point, f64, u8)>,
+    /// Mouse precision: DAW drags commit after 3 px (Apple's 10 px is for touch).
+    pub drag_threshold: f32,
+    pub double_click_time: f64,
+    pub double_click_distance: f32,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            pointer: None,
+            mods: Modifiers::default(),
+            hovered: None,
+            capture: None,
+            focus: None,
+            velocity: VelocityTracker::default(),
+            last_click: None,
+            drag_threshold: 3.0,
+            double_click_time: 0.4,
+            double_click_distance: 4.0,
+        }
+    }
+}
+
+impl InputState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn hovered(&self) -> Option<WidgetId> {
+        self.hovered
+    }
+
+    pub fn focus(&self) -> Option<WidgetId> {
+        self.focus
+    }
+
+    pub fn captured(&self) -> Option<WidgetId> {
+        self.capture.map(|c| c.id)
+    }
+
+    pub fn is_pressed(&self, id: WidgetId) -> bool {
+        self.capture.is_some_and(|c| c.id == id)
+    }
+
+    pub fn is_dragging(&self, id: WidgetId) -> bool {
+        self.capture.is_some_and(|c| c.id == id && c.dragging)
+    }
+
+    pub fn set_focus(&mut self, id: Option<WidgetId>, out: &mut Vec<UiEvent>) {
+        if self.focus != id {
+            self.focus = id;
+            out.push(UiEvent::FocusChanged(id));
+        }
+    }
+
+    /// Cursor for the current frame: grabbing while dragging, else the hovered region's.
+    pub fn cursor(&self, hits: &HitStack) -> CursorIcon {
+        match self.capture {
+            Some(c) if c.dragging => {
+                let icon = hits.get(c.id).map_or(CursorIcon::Grabbing, |r| r.cursor);
+                if icon == CursorIcon::Grab {
+                    CursorIcon::Grabbing
+                } else {
+                    icon
+                }
+            }
+            _ => self
+                .hovered
+                .and_then(|id| hits.get(id))
+                .map_or(CursorIcon::Default, |r| r.cursor),
+        }
+    }
+
+    /// Re-resolves hover against a freshly built stack (call once per frame after layout).
+    pub fn refresh_hover(&mut self, hits: &HitStack, out: &mut Vec<UiEvent>) {
+        let next = match (self.capture, self.pointer) {
+            (Some(c), _) => Some(c.id),
+            (None, Some(p)) => hits.hit(p, Sense::HOVER).map(|r| r.id),
+            (None, None) => None,
+        };
+        if next != self.hovered {
+            if let Some(old) = self.hovered {
+                out.push(UiEvent::HoverLeave(old));
+            }
+            if let Some(new) = next {
+                out.push(UiEvent::HoverEnter(new));
+            }
+            self.hovered = next;
+        }
+    }
+
+    pub fn handle(&mut self, event: InputEvent, hits: &HitStack) -> Vec<UiEvent> {
+        let mut out = Vec::new();
+        match event {
+            InputEvent::PointerMove { pos, time } => self.on_move(pos, time, hits, &mut out),
+            InputEvent::PointerDown {
+                pos,
+                button,
+                mods,
+                time,
+            } => self.on_down(pos, button, mods, time, hits, &mut out),
+            InputEvent::PointerUp { pos, button, time } => {
+                self.on_up(pos, button, time, hits, &mut out)
+            }
+            InputEvent::PointerLeave => {
+                self.pointer = None;
+                if self.capture.is_none() {
+                    self.refresh_hover(hits, &mut out);
+                }
+            }
+            InputEvent::Wheel { pos, delta, mods } => {
+                if let Some(r) = hits.hit(pos, Sense::SCROLL) {
+                    out.push(UiEvent::Scroll {
+                        id: r.id,
+                        delta,
+                        mods,
+                    });
+                }
+            }
+            InputEvent::Key { key, mods } => self.on_key(key, mods, hits, &mut out),
+        }
+        out
+    }
+
+    fn on_move(&mut self, pos: Point, time: f64, hits: &HitStack, out: &mut Vec<UiEvent>) {
+        self.pointer = Some(pos);
+        self.velocity.push(time, pos);
+        let threshold = self.drag_threshold;
+        if let Some(c) = self.capture.as_mut() {
+            let total = Point::new(pos.x - c.origin.x, pos.y - c.origin.y);
+            let sense_drag = hits.get(c.id).is_none_or(|r| r.sense.contains(Sense::DRAG));
+            if !c.dragging && sense_drag && total.x.hypot(total.y) >= threshold {
+                c.dragging = true;
+                out.push(UiEvent::DragStart {
+                    id: c.id,
+                    origin: c.origin,
+                    grab_offset: c.grab_offset,
+                });
+            }
+            if c.dragging {
+                let delta = Point::new(pos.x - c.last.x, pos.y - c.last.y);
+                out.push(UiEvent::DragMove {
+                    id: c.id,
+                    pos,
+                    delta,
+                    total,
+                    grab_offset: c.grab_offset,
+                });
+            }
+            c.last = pos;
+            return;
+        }
+        self.refresh_hover(hits, out);
+    }
+
+    fn on_down(
+        &mut self,
+        pos: Point,
+        button: PointerButton,
+        mods: Modifiers,
+        time: f64,
+        hits: &HitStack,
+        out: &mut Vec<UiEvent>,
+    ) {
+        self.pointer = Some(pos);
+        self.mods = mods;
+        self.velocity.reset();
+        self.velocity.push(time, pos);
+        let Some(region) = hits
+            .hit(pos, Sense::CLICK)
+            .or_else(|| hits.hit(pos, Sense::DRAG))
+            .copied()
+        else {
+            self.set_focus(None, out);
+            return;
+        };
+        let click_count = match self.last_click {
+            Some((id, p, t, n))
+                if id == region.id
+                    && time - t <= self.double_click_time
+                    && dist2(p, pos).sqrt() <= self.double_click_distance =>
+            {
+                n.saturating_add(1)
+            }
+            _ => 1,
+        };
+        self.last_click = Some((region.id, pos, time, click_count));
+        self.capture = Some(Capture {
+            id: region.id,
+            button,
+            origin: pos,
+            grab_offset: Point::new(pos.x - region.rect.x, pos.y - region.rect.y),
+            last: pos,
+            dragging: false,
+            click_count,
+            hit_rect: region.rect.inflate(region.slop.max(4.0)),
+        });
+        if region.sense.contains(Sense::FOCUS) {
+            self.set_focus(Some(region.id), out);
+        }
+        out.push(UiEvent::Press {
+            id: region.id,
+            pos,
+            button,
+            mods,
+            click_count,
+        });
+    }
+
+    fn on_up(
+        &mut self,
+        pos: Point,
+        button: PointerButton,
+        time: f64,
+        hits: &HitStack,
+        out: &mut Vec<UiEvent>,
+    ) {
+        self.pointer = Some(pos);
+        let Some(c) = self.capture.filter(|c| c.button == button) else {
+            return;
+        };
+        self.capture = None;
+        if c.dragging {
+            out.push(UiEvent::DragEnd {
+                id: c.id,
+                pos,
+                velocity: self.velocity.velocity(time),
+            });
+        } else if c.hit_rect.contains(pos) {
+            out.push(UiEvent::Click {
+                id: c.id,
+                button,
+                click_count: c.click_count,
+            });
+        } else {
+            out.push(UiEvent::Cancel(c.id));
+        }
+        self.refresh_hover(hits, out);
+    }
+
+    fn on_key(&mut self, key: Key, mods: Modifiers, hits: &HitStack, out: &mut Vec<UiEvent>) {
+        match key {
+            Key::Escape => {
+                if let Some(c) = self.capture.take() {
+                    out.push(UiEvent::Cancel(c.id));
+                } else {
+                    out.push(UiEvent::Escape);
+                }
+            }
+            Key::Tab => {
+                let order: Vec<WidgetId> = hits.focus_order().collect();
+                let next = next_focus(&order, self.focus, mods.shift);
+                self.set_focus(next, out);
+            }
+            _ => out.push(UiEvent::Key {
+                focus: self.focus,
+                key,
+                mods,
+            }),
+        }
+    }
+}
+
+/// Next id in `order` after `current` (wrapping); `reverse` walks backwards.
+pub fn next_focus(
+    order: &[WidgetId],
+    current: Option<WidgetId>,
+    reverse: bool,
+) -> Option<WidgetId> {
+    if order.is_empty() {
+        return None;
+    }
+    let n = order.len();
+    let idx = current.and_then(|c| order.iter().position(|&o| o == c));
+    let next = match (idx, reverse) {
+        (None, false) => 0,
+        (None, true) => n - 1,
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+    };
+    Some(order[next])
+}

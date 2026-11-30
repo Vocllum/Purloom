@@ -100,6 +100,23 @@ pub fn window_command(
             return 2;
         }
     };
+    let legacy_ui = std::env::var("PURLOOM_LEGACY_UI")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !legacy_ui && !parsed.device_chain {
+        return match crate::v2_app::run_v2_window(&parsed) {
+            Ok(frames) => {
+                if parsed.frames.is_some() {
+                    let _ = writeln!(stdout, "frames rendered: {frames}");
+                }
+                0
+            }
+            Err(error) => {
+                let _ = writeln!(stderr, "window failed: {error}");
+                1
+            }
+        };
+    }
+
     let mut registry = ActionRegistry::builtins();
     let shortcuts_file = shortcut_path().filter(|_| !parsed.device_chain);
     if let Some(path) = shortcuts_file.as_deref() {

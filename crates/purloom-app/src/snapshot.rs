@@ -17,8 +17,10 @@ use crate::DemoError;
 
 pub const SNAPSHOT_WIDTH: u32 = 1_440;
 pub const SNAPSHOT_HEIGHT: u32 = 560;
+pub const V2_SNAPSHOT_WIDTH: u32 = 1_920;
+pub const V2_SNAPSHOT_HEIGHT: u32 = 1_080;
 const ARRANGEMENT_SNAPSHOT_HEIGHT: u32 = 800;
-pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir> [--project <folder>]";
+pub const SNAPSHOT_USAGE: &str = "usage: purloom ui-snapshot <output-dir|out.png> [--project <folder>] [--gpu] [--v2 [--theme day|night|meadow|tide] [--view arrange|mix|edit|comp] [--peek]]";
 
 fn param(id: u64, label: &str, value: f32, display: &str) -> ParamControlView {
     ParamControlView {
@@ -366,28 +368,209 @@ fn write_pictures(
     Ok(())
 }
 
+struct V2SnapshotOpts {
+    theme: purloom_ui_core::ThemeId,
+    view: purloom_features::ViewMode,
+    peek: bool,
+    width: u32,
+    height: u32,
+    use_cpu: bool,
+}
+
+fn write_v2_snapshot(
+    target: &Path,
+    project: Option<&Path>,
+    opts: &V2SnapshotOpts,
+    stdout: &mut dyn Write,
+) -> Result<(), DemoError> {
+    let vm = if let Some(folder) = project {
+        let studio =
+            crate::studio::Studio::open_folder(folder, crate::studio::Services::headless())
+                .map_err(DemoError::Workbench)?;
+        let title = folder.file_name().map(|n| n.to_string_lossy().into_owned());
+        purloom_features::StudioViewModel::from_project(studio.project(), title.as_deref())
+    } else {
+        purloom_features::StudioViewModel::showcase()
+    };
+    let mut wb = purloom_features::V2Workbench::new(vm);
+    wb.set_theme(opts.theme);
+    wb.set_view_mode(opts.view);
+    if opts.peek {
+        wb.open_showcase_peek();
+    }
+    let out = wb.frame(opts.width, opts.height, 1.0, 1.0 / 60.0, &[]);
+
+    let image = if opts.use_cpu {
+        let flat = out.frame.flatten(out.playhead_color);
+        rasterize(&flat).map_err(DemoError::Raster)?
+    } else {
+        let ctx = std::sync::Arc::new(
+            purloom_gfx::GpuContext::new(purloom_gfx::WgpuPowerPreference::HighPerformance)
+                .or_else(|_| {
+                    purloom_gfx::GpuContext::new(purloom_gfx::WgpuPowerPreference::LowPower)
+                })
+                .map_err(DemoError::Raster)?,
+        );
+        let mut renderer = purloom_gfx::GpuRenderer::new(ctx);
+        let (img, _) = renderer
+            .render_headless(&out.frame, out.theme_epoch, out.playhead_color)
+            .map_err(DemoError::Raster)?;
+        img
+    };
+
+    let path = if target
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(DemoError::Io)?;
+        }
+        target.to_path_buf()
+    } else {
+        std::fs::create_dir_all(target).map_err(DemoError::Io)?;
+        let view_s = match opts.view {
+            purloom_features::ViewMode::Arrange => "arrange",
+            purloom_features::ViewMode::Mix => "mix",
+            purloom_features::ViewMode::Edit => "edit",
+            purloom_features::ViewMode::Comp => "comp",
+        };
+        let theme_s = match opts.theme {
+            purloom_ui_core::ThemeId::Day => "day",
+            purloom_ui_core::ThemeId::Night => "night",
+            purloom_ui_core::ThemeId::Meadow => "meadow",
+            purloom_ui_core::ThemeId::Tide => "tide",
+        };
+        target.join(format!("v2_{view_s}_{theme_s}.png"))
+    };
+    std::fs::write(&path, image.encode_png().map_err(DemoError::Raster)?).map_err(DemoError::Io)?;
+    let _ = writeln!(stdout, "picture: {}", path.display());
+    Ok(())
+}
+
 pub fn snapshot_command(
     args: &[impl AsRef<OsStr>],
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
     let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_ref()).collect();
-    let (dir, project, use_gpu) = match args.as_slice() {
-        [dir] => (dir, None, false),
-        [dir, flag] if *flag == "--gpu" => (dir, None, true),
-        [dir, option, folder] if *option == "--project" => (dir, Some(Path::new(folder)), false),
-        [dir, option, folder, flag] if *option == "--project" && *flag == "--gpu" => {
-            (dir, Some(Path::new(folder)), true)
+    if args.is_empty() {
+        let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+        return 2;
+    }
+
+    let mut target: Option<&Path> = None;
+    let mut project: Option<&Path> = None;
+    let mut use_gpu = false;
+    let mut is_v2 = false;
+    let mut theme = purloom_ui_core::ThemeId::Day;
+    let mut view = purloom_features::ViewMode::Arrange;
+    let mut peek = false;
+    let mut width = V2_SNAPSHOT_WIDTH;
+    let mut height = V2_SNAPSHOT_HEIGHT;
+    let mut use_cpu = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_str() {
+            Some("--gpu") => use_gpu = true,
+            Some("--cpu") => use_cpu = true,
+            Some("--v2") => is_v2 = true,
+            Some("--peek") => peek = true,
+            Some("--project") => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                project = Some(Path::new(val));
+            }
+            Some("--theme") => {
+                i += 1;
+                match args.get(i).and_then(|s| s.to_str()) {
+                    Some("day") => theme = purloom_ui_core::ThemeId::Day,
+                    Some("night") => theme = purloom_ui_core::ThemeId::Night,
+                    Some("meadow") => theme = purloom_ui_core::ThemeId::Meadow,
+                    Some("tide") => theme = purloom_ui_core::ThemeId::Tide,
+                    _ => {
+                        let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                        return 2;
+                    }
+                }
+            }
+            Some("--view") => {
+                i += 1;
+                match args.get(i).and_then(|s| s.to_str()) {
+                    Some("arrange") => view = purloom_features::ViewMode::Arrange,
+                    Some("mix") => view = purloom_features::ViewMode::Mix,
+                    Some("edit") => view = purloom_features::ViewMode::Edit,
+                    Some("comp") => view = purloom_features::ViewMode::Comp,
+                    _ => {
+                        let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                        return 2;
+                    }
+                }
+            }
+            Some("--width") => {
+                i += 1;
+                let Some(w) = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                width = w;
+            }
+            Some("--height") => {
+                i += 1;
+                let Some(h) = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                else {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                };
+                height = h;
+            }
+            Some(flag) if flag.starts_with('-') => {
+                let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                return 2;
+            }
+            _ => {
+                if target.replace(Path::new(args[i])).is_some() {
+                    let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+                    return 2;
+                }
+            }
         }
-        [dir, flag, option, folder] if *flag == "--gpu" && *option == "--project" => {
-            (dir, Some(Path::new(folder)), true)
-        }
-        _ => {
-            let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
-            return 2;
-        }
+        i += 1;
+    }
+
+    let Some(dir) = target else {
+        let _ = writeln!(stderr, "{SNAPSHOT_USAGE}");
+        return 2;
     };
-    match write_pictures(Path::new(dir), project, use_gpu, stdout) {
+
+    let res = if is_v2 {
+        write_v2_snapshot(
+            dir,
+            project,
+            &V2SnapshotOpts {
+                theme,
+                view,
+                peek,
+                width,
+                height,
+                use_cpu,
+            },
+            stdout,
+        )
+    } else {
+        write_pictures(dir, project, use_gpu, stdout)
+    };
+    match res {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(stderr, "ui snapshot failed: {error}");

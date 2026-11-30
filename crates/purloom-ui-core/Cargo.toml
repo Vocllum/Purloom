@@ -1,0 +1,16 @@
+[package]
+name = "purloom-ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cosmic-text = { version = "0.17", default-features = false, features = ["std", "swash"] }
+purloom-gfx = { path = "../purloom-gfx" }
+serde = { version = "1", features = ["derive"] }
+taffy = "0.9"
+unicode-segmentation = "1.13"
+
+[dev-dependencies]
+serde_json = "1"
+

@@ -24,6 +24,7 @@ mod sketch;
 mod snapshot;
 pub mod studio;
 mod timeline_map;
+mod v2_app;
 mod wav;
 mod waveforms;
 mod window;

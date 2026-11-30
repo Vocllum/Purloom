@@ -1,0 +1,279 @@
+//! Arranger local toolbar, section markers, and beat ruler painters.
+
+use purloom_gfx::{Command, Point, Rect};
+use purloom_ui_core::{radius, type_scale, InputState, TextAlign, PPQ};
+use purloom_widgets::{
+    draw_pill_button, draw_select_chip, Icon, PaintCtx, PillVariant, WidgetState,
+};
+
+use crate::arranger::{
+    ArrangerLayout, ID_ADD_TRACK, ID_BOUNCE, ID_CONSOLIDATE, ID_DUP, ID_FOLLOW, ID_QUANTIZE,
+    ID_SPLIT, ID_TOOL_DRAW, ID_TOOL_PTR, ID_TOOL_SLICE, ID_ZOOM_IN, ID_ZOOM_OUT, RULER_H,
+    TRACK_HEADER_W,
+};
+use crate::snapshot::{EditTool, StudioViewModel};
+
+pub(crate) fn paint_toolbar(
+    ctx: &mut PaintCtx<'_>,
+    layout: &ArrangerLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    let tb = layout.toolbar;
+    ctx.cmds.push(Command::Rect {
+        rect: tb,
+        radius: 0.0,
+        color: pal.sheet,
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(tb.x, tb.bottom() - 0.5),
+        to: Point::new(tb.right(), tb.bottom() - 0.5),
+        width: 1.0,
+        color: pal.line,
+    });
+
+    for (i, (id, ic, tool)) in [
+        (ID_TOOL_PTR, Icon::Pointer, EditTool::Pointer),
+        (ID_TOOL_DRAW, Icon::Draw, EditTool::Draw),
+        (ID_TOOL_SLICE, Icon::Slice, EditTool::Slice),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        draw_pill_button(
+            ctx,
+            layout.tool_rects[i],
+            None,
+            Some(ic),
+            PillVariant::Ghost,
+            WidgetState::from_input(id, input).active(vm.edit_tool == tool),
+        );
+    }
+
+    let sx = layout.tool_rects[2].right() + 10.0;
+    let by = tb.center().y - 11.0;
+    ctx.text.draw_label(
+        "吸附",
+        &type_scale::CAPTION_10,
+        Rect::new(sx, tb.y, 26.0, tb.height),
+        TextAlign::Start,
+        pal.muted,
+        ctx.cmds,
+    );
+    draw_select_chip(
+        ctx,
+        Rect::new(sx + 28.0, by, 48.0, 22.0),
+        &vm.snap_label,
+        WidgetState::NORMAL,
+    );
+    ctx.text.draw_label(
+        "网格",
+        &type_scale::CAPTION_10,
+        Rect::new(sx + 84.0, tb.y, 26.0, tb.height),
+        TextAlign::Start,
+        pal.muted,
+        ctx.cmds,
+    );
+    draw_select_chip(
+        ctx,
+        Rect::new(sx + 112.0, by, 72.0, 22.0),
+        &vm.grid_label,
+        WidgetState::NORMAL,
+    );
+
+    for (id, r, lbl, ic) in [
+        (ID_SPLIT, layout.split_btn, "分割", Icon::Split),
+        (ID_DUP, layout.dup_btn, "复制", Icon::Duplicate),
+        (
+            ID_CONSOLIDATE,
+            layout.consolidate_btn,
+            "合并",
+            Icon::Consolidate,
+        ),
+        (ID_QUANTIZE, layout.quantize_btn, "量化", Icon::Quantize),
+        (ID_BOUNCE, layout.bounce_btn, "并轨", Icon::Bounce),
+    ] {
+        draw_pill_button(
+            ctx,
+            r,
+            Some(lbl),
+            Some(ic),
+            PillVariant::Ghost,
+            WidgetState::from_input(id, input),
+        );
+    }
+
+    draw_pill_button(
+        ctx,
+        layout.follow_btn,
+        Some("跟随"),
+        Some(Icon::Follow),
+        PillVariant::Neutral,
+        WidgetState::from_input(ID_FOLLOW, input).active(vm.follow_playhead),
+    );
+    draw_pill_button(
+        ctx,
+        layout.zoom_out,
+        None,
+        Some(Icon::Minus),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_ZOOM_OUT, input),
+    );
+    let z = format!("{} 小节", vm.visible_bars);
+    ctx.text.draw_label(
+        &z,
+        &type_scale::MONO_10_5,
+        Rect::new(layout.zoom_out.right(), tb.y, 58.0, tb.height),
+        TextAlign::Center,
+        pal.sub,
+        ctx.cmds,
+    );
+    draw_pill_button(
+        ctx,
+        layout.zoom_in,
+        None,
+        Some(Icon::Plus),
+        PillVariant::Ghost,
+        WidgetState::from_input(ID_ZOOM_IN, input),
+    );
+}
+
+pub(crate) fn paint_ruler_and_sections(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    layout: &ArrangerLayout,
+    vm: &StudioViewModel,
+    input: &InputState,
+) {
+    let pal = ctx.palette;
+    ctx.cmds.push(Command::Rect {
+        rect: Rect::new(rect.x, layout.ruler_rect.y, TRACK_HEADER_W, RULER_H),
+        radius: 0.0,
+        color: pal.sheet,
+    });
+    draw_pill_button(
+        ctx,
+        layout.add_track,
+        Some("轨道"),
+        Some(Icon::Plus),
+        PillVariant::Neutral,
+        WidgetState::from_input(ID_ADD_TRACK, input),
+    );
+
+    let r = layout.ruler_rect;
+    ctx.cmds.push(Command::Rect {
+        rect: r,
+        radius: 0.0,
+        color: pal.sheet_2,
+    });
+    ctx.cmds.push(Command::Line {
+        from: Point::new(r.x, r.y + 20.0),
+        to: Point::new(r.right(), r.y + 20.0),
+        width: 1.0,
+        color: pal.line,
+    });
+
+    let serif = type_scale::DISPLAY_SERIF_13.with_size(13.0);
+    for sec in &vm.sections {
+        let sx = layout.viewport.tick_to_x(sec.start_tick);
+        if sx < r.x - 40.0 || sx > r.right() {
+            continue;
+        }
+        ctx.cmds.push(Command::Circle {
+            center: Point::new(sx + 6.0, r.y + 10.0),
+            radius: 2.0,
+            color: pal.muted,
+        });
+        let (nw, _) = ctx.text.measure(&sec.name, &serif);
+        ctx.text.draw_label(
+            &sec.name,
+            &serif,
+            Rect::new(sx + 12.0, r.y + 1.0, nw + 8.0, 18.0),
+            TextAlign::Start,
+            pal.ink,
+            ctx.cmds,
+        );
+        ctx.text.draw_label(
+            &sec.range_label,
+            &type_scale::CAPTION_10,
+            Rect::new(sx + 16.0 + nw, r.y + 2.0, 48.0, 16.0),
+            TextAlign::Start,
+            pal.muted,
+            ctx.cmds,
+        );
+    }
+
+    if vm.loop_enabled {
+        let lx0 = layout.viewport.tick_to_x(vm.loop_start_tick).max(r.x);
+        let lx1 = layout.viewport.tick_to_x(vm.loop_end_tick).min(r.right());
+        if lx1 > lx0 {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(lx0, r.y + 20.0, lx1 - lx0, 22.0),
+                radius: 0.0,
+                color: pal.playhead.with_alpha(0.14),
+            });
+            ctx.cmds.push(Command::Line {
+                from: Point::new(lx0, r.y + 21.0),
+                to: Point::new(lx1, r.y + 21.0),
+                width: 2.0,
+                color: pal.playhead,
+            });
+        }
+    }
+
+    let bar = PPQ * 4.0;
+    let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
+    for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
+        let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
+        if bx < r.x - 4.0 || bx > r.right() {
+            continue;
+        }
+        let major = b % 4 == 0;
+        ctx.cmds.push(Command::Line {
+            from: Point::new(bx, r.bottom() - if major { 8.0 } else { 4.0 }),
+            to: Point::new(bx, r.bottom()),
+            width: 1.0,
+            color: if major { pal.line_strong } else { pal.line },
+        });
+        let lbl = format!("{}", b + 1);
+        ctx.text.draw_label(
+            &lbl,
+            &type_scale::MONO_10_5,
+            Rect::new(bx + 4.0, r.y + 22.0, 28.0, 18.0),
+            TextAlign::Start,
+            if major { pal.ink } else { pal.muted },
+            ctx.cmds,
+        );
+    }
+
+    let px = layout.viewport.tick_to_x(vm.playhead_tick);
+    if px >= r.x && px <= r.right() {
+        let pill = Rect::new(px - 18.0, r.y + 23.0, 36.0, 16.0);
+        ctx.cmds.push(Command::Rect {
+            rect: pill,
+            radius: radius::CHIP,
+            color: pal.playhead,
+        });
+        let beats = (vm.playhead_tick / PPQ).max(0.0);
+        let p_lbl = format!(
+            "{}.{}",
+            (beats / 4.0).floor() as u32 + 1,
+            (beats % 4.0).floor() as u32 + 1
+        );
+        ctx.text.draw_label(
+            &p_lbl,
+            &type_scale::CAPTION_10,
+            pill,
+            TextAlign::Center,
+            pal.on_primary,
+            ctx.cmds,
+        );
+    }
+    ctx.cmds.push(Command::Line {
+        from: Point::new(rect.x, r.bottom() - 0.5),
+        to: Point::new(rect.right(), r.bottom() - 0.5),
+        width: 1.0,
+        color: pal.line,
+    });
+}

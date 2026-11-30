@@ -1,0 +1,9 @@
+[package]
+name = "purloom-widgets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+purloom-gfx = { path = "../purloom-gfx" }
+purloom-ui-core = { path = "../purloom-ui-core" }
