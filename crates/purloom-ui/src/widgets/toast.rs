@@ -1,4 +1,4 @@
-use purloom_gfx::{Color, Command, Point, Rect};
+use purloom_gfx::{Backdrop as GfxBackdrop, Color, Command, Point, Rect};
 
 use super::{one_line, reach, window_rect};
 use crate::theme::{
@@ -138,26 +138,89 @@ impl Ui {
             let remaining = lifetime(toast.kind, lines) - age(toast);
             let alpha = (remaining / FADE_SECONDS).clamp(0.0, 1.0) as f32;
             let fade = |color: Color| color.with_alpha(color.a * alpha);
-            let p = self.theme().palette;
-            let r_ctrl = self.theme().radius(self.theme().radii.control);
+            let theme = self.theme().clone();
+            let p = theme.palette;
+            let dark = theme.is_dark();
+            let r_ctrl = theme.radius(theme.radii.control);
+            let r_panel = theme.radius(theme.radii.panel);
+            let blur_radius = theme.material.effective_blur_radius();
             let (scene, system) = self.parts();
-            scene.push(Command::Rect {
-                rect,
-                radius: r_ctrl,
-                color: fade(p.surface_raised),
-            });
-            scene.push(Command::Outline {
-                rect,
-                radius: r_ctrl,
-                width: 1.0,
-                color: fade(p.border_strong),
-            });
-            if toast.kind == ToastKind::Error {
-                scene.push(Command::Rect {
-                    rect: Rect::new(rect.x, rect.y, TOAST_EDGE, rect.height),
-                    radius: 0.0,
-                    color: fade(p.accent_record),
+            if theme.material.allow_glass_blur && blur_radius > 0.5 {
+                scene.push(Command::Shadow {
+                    rect,
+                    radius: r_panel,
+                    blur: if dark { 20.0 } else { 16.0 },
+                    spread: 0.0,
+                    offset: Point::new(0.0, 5.0),
+                    color: fade(p.shadow.with_alpha(if dark { 0.52 } else { 0.14 })),
                 });
+                scene.push(Command::PushRoundedClip {
+                    rect,
+                    radius: r_panel,
+                });
+                scene.push(Command::PushLayer {
+                    bounds: rect,
+                    opacity: 1.0,
+                    backdrop: Some(GfxBackdrop::Blur {
+                        radius: blur_radius.min(14.0),
+                    }),
+                });
+                scene.push(Command::Rect {
+                    rect,
+                    radius: r_panel,
+                    color: fade(
+                        p.surface_floating
+                            .with_alpha(if dark { 0.82 } else { 0.86 }),
+                    ),
+                });
+                scene.push(Command::PopLayer);
+                scene.push(Command::PopClip);
+                scene.push(Command::Outline {
+                    rect,
+                    radius: r_panel,
+                    width: 1.0,
+                    color: fade(p.border_strong.with_alpha(0.60)),
+                });
+                if toast.kind == ToastKind::Error {
+                    scene.push(Command::Rect {
+                        rect: Rect::new(
+                            rect.x,
+                            rect.y + 4.0,
+                            TOAST_EDGE,
+                            (rect.height - 8.0).max(2.0),
+                        ),
+                        radius: 1.0,
+                        color: fade(p.accent_record),
+                    });
+                }
+            } else {
+                // Opaque mode preserves exact command order ([Rect, Outline, ErrorEdge]) for modal_toast tests.
+                scene.push(Command::Rect {
+                    rect,
+                    radius: r_ctrl,
+                    color: fade(p.surface_floating),
+                });
+                scene.push(Command::Outline {
+                    rect,
+                    radius: r_ctrl,
+                    width: 1.0,
+                    color: fade(p.border_strong),
+                });
+                if toast.kind == ToastKind::Error {
+                    scene.push(Command::Rect {
+                        rect: Rect::new(rect.x, rect.y, TOAST_EDGE, rect.height),
+                        radius: 0.0,
+                        color: fade(p.accent_record),
+                    });
+                }
+                if rect.width > r_ctrl * 2.0 + 4.0 {
+                    scene.push(Command::Line {
+                        from: Point::new(rect.x + r_ctrl, rect.y + 0.5),
+                        to: Point::new(rect.right() - r_ctrl, rect.y + 0.5),
+                        width: 1.0,
+                        color: fade(p.highlight.with_alpha(if dark { 0.14 } else { 0.72 })),
+                    });
+                }
             }
             let y = rect.y + (TOAST_HEIGHT - TEXT_13.line_height) / 2.0;
             let origin = Point::new(reach(rect.x + SPACE_3), reach(y));

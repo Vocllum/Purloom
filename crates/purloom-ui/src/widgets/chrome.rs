@@ -4,11 +4,11 @@ use purloom_gfx::{Color, Command, Point, Rect};
 
 use super::modal::Dismissal;
 use super::{
-    place_popup, snapped, window_rect, Align, Axis, Icon, Material, MenuItem, MenuResponse,
-    MenuState, Response, Scroll, FINE_WHEEL_STEP, WHEEL_STEP,
+    place_popup, snapped, window_rect, Align, Axis, Icon, MenuItem, MenuResponse, MenuState,
+    Response, Scroll, FINE_WHEEL_STEP, WHEEL_STEP,
 };
 use crate::layout::{extent, inset, split_left, split_right, tidy};
-use crate::paint::{dashed_rect, raised_styled};
+use crate::paint::{dashed_rect, frosted_surface, tactile_pill};
 use crate::theme::{
     best_text_on, ClipPaletteBank, UserClipPalette, MIN_HIT_SLOP, SPACE_1, SPACE_2, TEXT_10,
     TEXT_11, TEXT_12,
@@ -169,7 +169,7 @@ impl Ui {
         self.scene().push(Command::Rect {
             rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
             radius: 0.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(0.65),
         });
 
         let mut rest = inset(rect, SPACE_2, 0.0);
@@ -317,8 +317,10 @@ impl Ui {
         if rect.width <= 0.0 || rect.height <= 0.0 || tabs.is_empty() {
             return TabStripResponse::default();
         }
-        let p = self.theme().palette;
-        let r_ctrl = self.theme().radius(self.theme().radii.control);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let r_ctrl = theme.radius(theme.radii.control);
         self.scene().push(Command::Rect {
             rect,
             radius: 0.0,
@@ -327,7 +329,7 @@ impl Ui {
         self.scene().push(Command::Rect {
             rect: Rect::new(rect.x, rect.bottom() - 1.0, rect.width, 1.0),
             radius: 0.0,
-            color: p.border_subtle,
+            color: p.border_subtle.with_alpha(0.65),
         });
 
         let mut out = TabStripResponse::default();
@@ -366,35 +368,49 @@ impl Ui {
                 out.selected = Some(index);
             }
 
-            let bg = if is_active {
-                Some(p.surface_raised)
-            } else if hit.hovered || close_hit.is_some_and(|h| h.hovered) {
-                Some(p.surface_hover)
-            } else {
-                None
-            };
-            if let Some(fill) = bg {
-                self.scene().push(Command::Rect {
-                    rect: Rect::new(
-                        cell.x + 1.0,
-                        cell.y + 2.0,
-                        (cell.width - 2.0).max(0.0),
-                        (cell.height - 3.0).max(0.0),
-                    ),
-                    radius: r_ctrl,
-                    color: fill,
-                });
-            }
+            let pill = Rect::new(
+                cell.x + 2.0,
+                cell.y + 3.0,
+                (cell.width - 4.0).max(0.0),
+                (cell.height - 5.0).max(0.0),
+            );
             if is_active {
+                if !dark {
+                    self.scene().push(Command::Shadow {
+                        rect: pill,
+                        radius: r_ctrl,
+                        blur: 4.0,
+                        spread: 0.0,
+                        offset: Point::new(0.0, 1.0),
+                        color: p.shadow.with_alpha(0.08),
+                    });
+                }
+                self.scene().push(Command::Rect {
+                    rect: pill,
+                    radius: r_ctrl,
+                    color: p.surface_raised,
+                });
+                self.scene().push(Command::Outline {
+                    rect: pill,
+                    radius: r_ctrl,
+                    width: 1.0,
+                    color: p.border_subtle.with_alpha(0.65),
+                });
                 self.scene().push(Command::Rect {
                     rect: Rect::new(
-                        cell.x + 4.0,
+                        cell.x + 6.0,
                         cell.bottom() - 2.0,
-                        (cell.width - 8.0).max(0.0),
+                        (cell.width - 12.0).max(0.0),
                         2.0,
                     ),
                     radius: 1.0,
                     color: p.accent_selection,
+                });
+            } else if hit.hovered || close_hit.is_some_and(|h| h.hovered) {
+                self.scene().push(Command::Rect {
+                    rect: pill,
+                    radius: r_ctrl,
+                    color: p.surface_hover.with_alpha(0.75),
                 });
             }
             if let (Some(slot), Some(ch)) = (close_slot, close_hit) {
@@ -552,8 +568,10 @@ impl Ui {
         let hit = self.interact_with_slop(id, rect, min_slop);
         let (hover, press) = self.feedback(id, &hit);
         let shape = snapped(rect);
-        let p = self.theme().palette;
-        let r = self.theme().radius(self.theme().radii.control);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let r = theme.radius(theme.radii.control);
 
         let active_bg = match kind {
             ToggleKeyKind::Neutral => p.surface_active,
@@ -563,39 +581,61 @@ impl Ui {
             ToggleKeyKind::Active => p.state_run,
         };
 
-        let (fill, border, ink) = if on {
+        let ink = if on {
             let bg = active_bg
                 .mix(p.highlight, 0.12 * hover)
-                .mix(p.shadow, 0.18 * press);
+                .mix(p.shadow, 0.16 * press);
             let ink = match kind {
                 ToggleKeyKind::Neutral => p.text_primary,
                 _ => best_text_on(
                     bg,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             };
-            (bg, bg.mix(p.shadow, 0.25), ink)
+            let scene = self.scene();
+            if kind != ToggleKeyKind::Neutral {
+                scene.push(Command::Shadow {
+                    rect: shape,
+                    radius: r,
+                    blur: if dark { 6.0 } else { 4.0 },
+                    spread: 0.0,
+                    offset: Point::new(0.0, 0.0),
+                    color: active_bg.with_alpha(if dark { 0.36 } else { 0.20 }),
+                });
+            }
+            scene.push(Command::Gradient {
+                rect: shape,
+                radius: r,
+                top: bg.mix(p.highlight, 0.14),
+                bottom: bg.mix(p.shadow, 0.08),
+            });
+            if shape.width > r * 2.0 + 2.0 {
+                scene.push(Command::Rect {
+                    rect: Rect::new(shape.x + r, shape.y + 0.5, shape.width - r * 2.0, 1.0),
+                    radius: 0.0,
+                    color: p.highlight.with_alpha(if dark { 0.24 } else { 0.32 }),
+                });
+            }
+            scene.push(Command::Outline {
+                rect: shape,
+                radius: r,
+                width: 1.0,
+                color: bg.mix(p.shadow, if dark { 0.22 } else { 0.16 }),
+            });
+            ink
         } else {
-            let bg = p
-                .raised_bottom
-                .mix(p.surface_hover, hover)
-                .mix(p.surface_active, 0.5 * press);
-            (bg, p.border_subtle, p.text_secondary)
+            tactile_pill(
+                self.scene(),
+                shape,
+                r,
+                false,
+                (hover + press * 0.4).min(1.0),
+                &theme,
+            );
+            p.text_secondary
         };
 
-        let scene = self.scene();
-        scene.push(Command::Rect {
-            rect: shape,
-            radius: r,
-            color: fill,
-        });
-        scene.push(Command::Outline {
-            rect: shape,
-            radius: r,
-            width: 1.0,
-            color: border,
-        });
         self.label(shape, label, TEXT_10.medium(), ink, Align::Center);
         Response::from(hit)
     }
@@ -654,14 +694,30 @@ impl Ui {
         let changed = ((next - cur).abs() > 1.0e-6).then_some(next);
         let edit_requested = hit.clicked && hit.modifiers.primary();
 
-        let p = self.theme().palette;
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
         let shape = snapped(rect);
-        let r = self.theme().radius(self.theme().radii.control);
+        let r = theme.radius(theme.radii.control);
         let scene = self.scene();
-        scene.push(Command::Rect {
+        if hit.active {
+            scene.push(Command::Shadow {
+                rect: shape,
+                radius: r,
+                blur: 4.0,
+                spread: 1.0,
+                offset: Point::new(0.0, 0.0),
+                color: p
+                    .accent_selection
+                    .with_alpha(if dark { 0.34 } else { 0.22 }),
+            });
+        }
+        let base_well = p.shell_inset.mix(p.surface_hover, 0.45 * hover);
+        scene.push(Command::Gradient {
             rect: shape,
             radius: r,
-            color: p.shell_inset.mix(p.surface_hover, 0.5 * hover),
+            top: base_well.mix(p.shadow, if dark { 0.16 } else { 0.04 }),
+            bottom: base_well,
         });
         scene.push(Command::Outline {
             rect: shape,
@@ -670,9 +726,9 @@ impl Ui {
             color: if hit.active {
                 p.accent_selection
             } else if hit.hovered {
-                p.border_strong
+                p.border_strong.with_alpha(0.80)
             } else {
-                p.border_subtle
+                p.border_subtle.with_alpha(0.70)
             },
         });
         let inner = inset(shape, SPACE_2, 0.0);
@@ -722,7 +778,11 @@ impl Ui {
         let p = self.theme().palette;
         let r = self.theme().radius(self.theme().radii.control);
         let (bg, border, ink) = match badge.kind {
-            BadgeKind::Neutral => (p.surface_active, p.border_subtle, p.text_secondary),
+            BadgeKind::Neutral => (
+                p.surface_active,
+                p.border_subtle.with_alpha(0.60),
+                p.text_secondary,
+            ),
             BadgeKind::Selection => (p.accent_selection, p.accent_selection, p.text_on_selection),
             BadgeKind::Primary => (p.accent_primary, p.accent_primary, p.text_on_primary),
             BadgeKind::Run => (
@@ -731,7 +791,7 @@ impl Ui {
                 best_text_on(
                     p.state_run,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::Queued => (
@@ -740,7 +800,7 @@ impl Ui {
                 best_text_on(
                     p.state_queued,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::Warning | BadgeKind::Play | BadgeKind::Diag => (
@@ -749,7 +809,7 @@ impl Ui {
                 best_text_on(
                     p.state_warn,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::Danger => (
@@ -758,7 +818,7 @@ impl Ui {
                 best_text_on(
                     p.state_rec,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::Info => (
@@ -767,7 +827,7 @@ impl Ui {
                 best_text_on(
                     p.accent_info,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::AudioRate => (
@@ -776,7 +836,7 @@ impl Ui {
                 best_text_on(
                     p.signal_audio_rate_mod,
                     Color::rgb(0xFF, 0xFF, 0xFF),
-                    Color::rgb(0x11, 0x14, 0x18),
+                    Color::rgb(0x0E, 0x12, 0x18),
                 ),
             ),
             BadgeKind::SampleHold => (p.surface_active, p.signal_control, p.text_primary),
@@ -789,11 +849,15 @@ impl Ui {
                         best_text_on(
                             p.latency_warn,
                             Color::rgb(0xFF, 0xFF, 0xFF),
-                            Color::rgb(0x11, 0x14, 0x18),
+                            Color::rgb(0x0E, 0x12, 0x18),
                         ),
                     )
                 } else {
-                    (p.surface_active, p.border_subtle, p.latency_ok)
+                    (
+                        p.surface_active,
+                        p.border_subtle.with_alpha(0.60),
+                        p.latency_ok,
+                    )
                 }
             }
         };
@@ -967,7 +1031,7 @@ impl Ui {
             let ink = best_text_on(
                 swatch.color,
                 Color::rgb(0xFF, 0xFF, 0xFF),
-                Color::rgb(0x11, 0x14, 0x18),
+                Color::rgb(0x0E, 0x12, 0x18),
             );
             self.label(
                 cell,
@@ -985,8 +1049,10 @@ impl Ui {
         let rect = tidy(rect);
         let hit = self.interact_with_slop(id, rect, MIN_HIT_SLOP);
         let (hover, _) = self.feedback(id, &hit);
-        let p = self.theme().palette;
-        let r_mark = self.theme().radius(self.theme().radii.mark);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let dark = theme.is_dark();
+        let r_mark = theme.radius(theme.radii.mark).max(3.5);
         let box_size = 16.0_f32.min(rect.height).min(rect.width);
         let box_rect = snapped(Rect::new(
             rect.x,
@@ -997,10 +1063,21 @@ impl Ui {
         {
             let scene = self.scene();
             if checked {
-                scene.push(Command::Rect {
+                scene.push(Command::Shadow {
                     rect: box_rect,
                     radius: r_mark,
-                    color: p.accent_selection.mix(p.highlight, 0.1 * hover),
+                    blur: 4.0,
+                    spread: 0.0,
+                    offset: Point::new(0.0, 1.0),
+                    color: p
+                        .accent_selection
+                        .with_alpha(if dark { 0.30 } else { 0.16 }),
+                });
+                scene.push(Command::Gradient {
+                    rect: box_rect,
+                    radius: r_mark,
+                    top: p.accent_selection.mix(p.highlight, 0.14 + 0.08 * hover),
+                    bottom: p.accent_selection,
                 });
                 let c = box_rect.center();
                 let u = box_size / 16.0;
@@ -1017,16 +1094,7 @@ impl Ui {
                     color: p.text_on_selection,
                 });
             } else {
-                raised_styled(
-                    scene,
-                    box_rect,
-                    r_mark,
-                    p.raised_top.mix(p.surface_hover, hover),
-                    p.raised_bottom.mix(p.surface_hover, hover),
-                    p.highlight,
-                    p.border_strong,
-                    p.shadow,
-                );
+                tactile_pill(scene, box_rect, r_mark, false, hover, &theme);
             }
         }
         let text_rect = Rect::new(
@@ -1122,7 +1190,17 @@ impl Ui {
             })
             .count();
         self.popovers.push(Dismissal { outside, escapes });
-        self.panel(placed, Material::Floating);
+        let theme = self.theme().clone();
+        let r_panel = theme.radius(theme.radii.panel);
+        if placed.width <= 0.0 || placed.height <= 0.0 {
+            self.scene().push(Command::Rect {
+                rect: placed,
+                radius: r_panel,
+                color: theme.palette.surface_floating,
+            });
+        } else {
+            frosted_surface(self.scene(), placed, r_panel, &theme, false);
+        }
         inset(placed, SPACE_2, SPACE_2)
     }
 
@@ -1146,20 +1224,11 @@ impl Ui {
             layout.height() + 2.0 * SPACE_1,
         );
         let placed = snapped(place_popup(anchor, size, window_rect(self)));
-        let p = self.theme().palette;
-        let r = self.theme().radius(self.theme().radii.control);
+        let theme = self.theme().clone();
+        let p = theme.palette;
+        let r = theme.radius(theme.radii.control).max(8.0);
         self.begin_overlay();
-        self.scene().push(Command::Rect {
-            rect: placed,
-            radius: r,
-            color: p.surface_floating,
-        });
-        self.scene().push(Command::Outline {
-            rect: placed,
-            radius: r,
-            width: 1.0,
-            color: p.border_strong,
-        });
+        frosted_surface(self.scene(), placed, r, &theme, false);
         self.paragraph(
             inset(placed, SPACE_2, SPACE_1),
             text,

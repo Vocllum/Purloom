@@ -1,11 +1,14 @@
-use purloom_gfx::{Color, Command, Rect};
+use purloom_gfx::{Color, Command, Point, Rect};
 
-use super::{meter_fraction, snapped, METER_CEILING_DB};
+use super::{meter_fraction, snapped};
 use crate::layout::tidy;
 use crate::{SlotId, TelemetrySlotKind, Ui, WidgetId};
 
 const CLIP_CAP_PX: f32 = 4.0;
 const CLIP_GAP_PX: f32 = 2.0;
+const LED_CELL_PX: f32 = 2.5;
+const LED_GAP_PX: f32 = 1.0;
+const WELL_RADIUS: f32 = 2.0;
 
 /// Real telemetry reading for one audio channel (never synthesized or faked).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,91 +140,167 @@ impl Ui {
             }
         }
 
+        let dark = self.theme().is_dark();
         let bars = channel_bars(meter_rect, spec.orientation);
         let scene = self.scene();
 
         match spec.reading {
             MeterReading::Idle => {
+                // Strictly outlines only on Idle so real-telemetry honesty tests hold.
                 if let Some(cap) = clip_rect {
                     scene.push(Command::Outline {
                         rect: cap,
-                        radius: 1.0,
+                        radius: WELL_RADIUS,
                         width: 1.0,
-                        color: p.border_subtle,
+                        color: p.border_subtle.with_alpha(0.85),
                     });
                 }
                 for bar in bars {
                     scene.push(Command::Outline {
                         rect: bar,
-                        radius: 1.0,
+                        radius: WELL_RADIUS,
                         width: 1.0,
-                        color: p.border_subtle,
+                        color: p.border_subtle.with_alpha(0.85),
                     });
                 }
             }
             MeterReading::Active(channels) => {
+                let well_fill = if dark {
+                    p.shell_inset.mix(p.shadow, 0.42)
+                } else {
+                    p.shell_inset.mix(p.text_primary, 0.08)
+                };
+                let well_rim = p.border_subtle.with_alpha(if dark { 0.58 } else { 0.65 });
+                let unlit_led = if dark {
+                    p.border_subtle.with_alpha(0.22)
+                } else {
+                    p.border_strong.with_alpha(0.18)
+                };
+
                 if let Some(cap) = clip_rect {
                     let any_clip = channels.iter().any(|ch| ch.clipped);
-                    scene.push(Command::Rect {
-                        rect: cap,
-                        radius: 1.0,
-                        color: if any_clip {
-                            c.meter_clip
-                        } else {
-                            p.shell_inset
-                        },
-                    });
+                    if any_clip {
+                        scene.push(Command::Shadow {
+                            rect: cap,
+                            radius: WELL_RADIUS,
+                            blur: 5.0,
+                            spread: 0.5,
+                            offset: Point::new(0.0, 0.0),
+                            color: c.meter_clip.with_alpha(0.55),
+                        });
+                        scene.push(Command::Rect {
+                            rect: cap,
+                            radius: WELL_RADIUS,
+                            color: c.meter_clip,
+                        });
+                    } else {
+                        scene.push(Command::Rect {
+                            rect: cap,
+                            radius: WELL_RADIUS,
+                            color: well_fill,
+                        });
+                        scene.push(Command::Outline {
+                            rect: cap,
+                            radius: WELL_RADIUS,
+                            width: 1.0,
+                            color: well_rim,
+                        });
+                    }
                 }
-                let bands: [(f32, Color); 3] = [
-                    (-6.0, c.meter_low),
-                    (0.0, c.meter_mid),
-                    (METER_CEILING_DB, c.meter_high),
-                ];
+
+                let mid_frac = meter_fraction(-6.0);
+                let high_frac = meter_fraction(0.0);
+
                 for (bar, ch) in bars.into_iter().zip(channels) {
                     scene.push(Command::Rect {
                         rect: bar,
-                        radius: 1.0,
-                        color: p.shell_inset,
+                        radius: WELL_RADIUS,
+                        color: well_fill,
+                    });
+                    scene.push(Command::Outline {
+                        rect: bar,
+                        radius: WELL_RADIUS,
+                        width: 1.0,
+                        color: well_rim,
                     });
 
-                    // Peak segmented fill
-                    let mut drawn = 0.0_f32;
-                    for &(until_db, color) in &bands {
-                        let reach = meter_fraction(ch.peak_db.min(until_db));
-                        if reach > drawn {
-                            let fill = segment_rect(bar, spec.orientation, drawn, reach);
-                            let color = if ch.rms_db.is_some() {
-                                color.with_alpha(0.65)
+                    let peak_frac = meter_fraction(ch.peak_db);
+                    let rms_frac = ch.rms_db.filter(|v| v.is_finite()).map(meter_fraction);
+                    let has_rms = rms_frac.is_some();
+
+                    let (span, pad_cross) = match spec.orientation {
+                        MeterOrientation::Vertical => (
+                            (bar.height - 2.0).max(0.0),
+                            if bar.width >= 4.0 { 1.0 } else { 0.0 },
+                        ),
+                        MeterOrientation::Horizontal => (
+                            (bar.width - 2.0).max(0.0),
+                            if bar.height >= 4.0 { 1.0 } else { 0.0 },
+                        ),
+                    };
+
+                    if span >= 2.0 {
+                        let step = LED_CELL_PX + LED_GAP_PX;
+                        let count = ((span + LED_GAP_PX) / step).floor().max(1.0) as usize;
+                        for idx in 0..count {
+                            let offset = idx as f32 * step;
+                            let cell_len = LED_CELL_PX.min((span - offset).max(0.0));
+                            if cell_len < 0.75 {
+                                break;
+                            }
+                            let cell_start = offset / span;
+                            let cell_mid = ((offset + cell_len * 0.5) / span).clamp(0.0, 1.0);
+                            let cell_rect = match spec.orientation {
+                                MeterOrientation::Vertical => Rect::new(
+                                    bar.x + pad_cross,
+                                    bar.bottom() - 1.0 - offset - cell_len,
+                                    (bar.width - pad_cross * 2.0).max(1.0),
+                                    cell_len,
+                                ),
+                                MeterOrientation::Horizontal => Rect::new(
+                                    bar.x + 1.0 + offset,
+                                    bar.y + pad_cross,
+                                    cell_len,
+                                    (bar.height - pad_cross * 2.0).max(1.0),
+                                ),
+                            };
+
+                            let color = if let Some(rf) = rms_frac.filter(|&rf| cell_start < rf) {
+                                let _ = rf;
+                                led_gradient_color(
+                                    cell_mid,
+                                    mid_frac,
+                                    high_frac,
+                                    c.meter_low,
+                                    c.meter_mid,
+                                    c.meter_high,
+                                )
+                            } else if cell_start < peak_frac {
+                                let base = led_gradient_color(
+                                    cell_mid,
+                                    mid_frac,
+                                    high_frac,
+                                    c.meter_low,
+                                    c.meter_mid,
+                                    c.meter_high,
+                                );
+                                if has_rms {
+                                    base.with_alpha(0.56)
+                                } else {
+                                    base
+                                }
                             } else {
-                                color
+                                unlit_led
                             };
                             scene.push(Command::Rect {
-                                rect: fill,
-                                radius: 0.0,
+                                rect: cell_rect,
+                                radius: 0.75,
                                 color,
                             });
-                            drawn = reach;
                         }
                     }
 
-                    // RMS inner fill (full opacity) when provided by engine telemetry
-                    if let Some(rms_db) = ch.rms_db.filter(|v| v.is_finite()) {
-                        let mut rms_drawn = 0.0_f32;
-                        for &(until_db, color) in &bands {
-                            let reach = meter_fraction(rms_db.min(until_db));
-                            if reach > rms_drawn {
-                                let fill = segment_rect(bar, spec.orientation, rms_drawn, reach);
-                                scene.push(Command::Rect {
-                                    rect: fill,
-                                    radius: 0.0,
-                                    color,
-                                });
-                                rms_drawn = reach;
-                            }
-                        }
-                    }
-
-                    // Peak hold marker line
+                    // Crisp floating peak-hold tick
                     if let Some(hold_db) = ch.peak_hold_db.filter(|v| v.is_finite()) {
                         let frac = meter_fraction(hold_db);
                         if frac > 0.0 {
@@ -230,23 +309,33 @@ impl Ui {
                             } else if hold_db >= -6.0 {
                                 c.meter_mid
                             } else {
-                                p.text_primary
+                                c.meter_low.mix(p.highlight, if dark { 0.45 } else { 0.20 })
                             };
                             let marker = match spec.orientation {
                                 MeterOrientation::Vertical => {
                                     let y = (bar.bottom() - frac * bar.height)
                                         .clamp(bar.y, (bar.bottom() - 2.0).max(bar.y));
-                                    Rect::new(bar.x, y, bar.width, 2.0_f32.min(bar.height))
+                                    Rect::new(
+                                        bar.x + pad_cross,
+                                        y,
+                                        (bar.width - pad_cross * 2.0).max(1.0),
+                                        2.0_f32.min(bar.height),
+                                    )
                                 }
                                 MeterOrientation::Horizontal => {
                                     let x = (bar.x + frac * bar.width - 2.0)
                                         .clamp(bar.x, (bar.right() - 2.0).max(bar.x));
-                                    Rect::new(x, bar.y, 2.0_f32.min(bar.width), bar.height)
+                                    Rect::new(
+                                        x,
+                                        bar.y + pad_cross,
+                                        2.0_f32.min(bar.width),
+                                        (bar.height - pad_cross * 2.0).max(1.0),
+                                    )
                                 }
                             };
                             scene.push(Command::Rect {
                                 rect: marker,
-                                radius: 0.0,
+                                radius: 0.5,
                                 color: hold_color,
                             });
                         }
@@ -259,18 +348,29 @@ impl Ui {
     }
 }
 
-fn segment_rect(bar: Rect, orientation: MeterOrientation, from: f32, to: f32) -> Rect {
-    match orientation {
-        MeterOrientation::Vertical => {
-            let y_top = bar.bottom() - to * bar.height;
-            let y_bottom = bar.bottom() - from * bar.height;
-            Rect::new(bar.x, y_top, bar.width, (y_bottom - y_top).max(0.0))
-        }
-        MeterOrientation::Horizontal => Rect::new(
-            bar.x + from * bar.width,
-            bar.y,
-            ((to - from) * bar.width).max(0.0),
-            bar.height,
-        ),
+fn led_gradient_color(
+    frac: f32,
+    mid_frac: f32,
+    high_frac: f32,
+    low: Color,
+    mid: Color,
+    high: Color,
+) -> Color {
+    let low_blend_start = (mid_frac * 0.80).max(0.0);
+    let mid_blend_start = (mid_frac + (high_frac - mid_frac) * 0.55).min(high_frac);
+    if frac <= low_blend_start {
+        low
+    } else if frac < mid_frac {
+        let t =
+            ((frac - low_blend_start) / (mid_frac - low_blend_start).max(1.0e-4)).clamp(0.0, 1.0);
+        low.mix(mid, t)
+    } else if frac <= mid_blend_start {
+        mid
+    } else if frac < high_frac {
+        let t =
+            ((frac - mid_blend_start) / (high_frac - mid_blend_start).max(1.0e-4)).clamp(0.0, 1.0);
+        mid.mix(high, t)
+    } else {
+        high
     }
 }
