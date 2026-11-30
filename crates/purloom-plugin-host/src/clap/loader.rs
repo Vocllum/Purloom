@@ -1,24 +1,278 @@
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use libloading::Library;
 
 use crate::clap::abi::{
-    clap_version_is_compatible, ClapAudioBuffer, ClapEventHeader, ClapEventList, ClapHost,
-    ClapHostGui, ClapHostLatency, ClapHostParams, ClapHostState, ClapIStream, ClapOStream,
-    ClapOutputEvents, ClapPlugin, ClapPluginEntry, ClapPluginFactory, ClapPluginGui,
-    ClapPluginLatency, ClapPluginParams, ClapPluginState, ClapProcess, ClapWindow,
-    ClapWindowHandle, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_PARAMS, CLAP_EXT_STATE,
-    CLAP_PLUGIN_FACTORY_ID, CLAP_PROCESS_ERROR, CLAP_VERSION,
+    clap_version_is_compatible, ClapAudioBuffer, ClapEventHeader, ClapEventList,
+    ClapEventParamValue, ClapHost, ClapHostGui, ClapHostLatency, ClapHostParams, ClapHostState,
+    ClapIStream, ClapOStream, ClapOutputEvents, ClapParamInfo, ClapPlugin, ClapPluginEntry,
+    ClapPluginFactory, ClapPluginGui, ClapPluginLatency, ClapPluginParams, ClapPluginState,
+    ClapProcess, ClapWindow, ClapWindowHandle, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_PLUGIN_FACTORY_ID,
+    CLAP_PROCESS_ERROR, CLAP_VERSION,
 };
 use crate::editor::EditorSurface;
 use crate::lifecycle::{FlushOutcome, LatencyNotifyOutcome, LifecycleMachine};
 use crate::types::{
     sort_descriptors, EditorSize, Event, ParamModEvent, PluginDescriptor, PluginError,
-    PluginFormat, PluginHostBackend, PluginId, PluginInstance, RawWindowHandle,
+    PluginFormat, PluginHostBackend, PluginId, PluginInstance, PluginParamInfo, RawWindowHandle,
 };
+
+pub const CLAP_PARAM_IS_STEPPED: u32 = 1 << 0;
+pub const CLAP_PARAM_IS_PERIODIC: u32 = 1 << 1;
+pub const CLAP_PARAM_IS_HIDDEN: u32 = 1 << 2;
+pub const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
+pub const CLAP_PARAM_IS_BYPASS: u32 = 1 << 4;
+pub const CLAP_PARAM_IS_AUTOMATABLE: u32 = 1 << 5;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_NOTE_ID: u32 = 1 << 6;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_KEY: u32 = 1 << 7;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_CHANNEL: u32 = 1 << 8;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_PORT: u32 = 1 << 9;
+pub const CLAP_PARAM_IS_MODULATABLE: u32 = 1 << 10;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_NOTE_ID: u32 = 1 << 11;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_KEY: u32 = 1 << 12;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_CHANNEL: u32 = 1 << 13;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_PORT: u32 = 1 << 14;
+pub const CLAP_PARAM_REQUIRES_PROCESS: u32 = 1 << 15;
+pub const CLAP_PARAM_IS_ENUM: u32 = 1 << 16;
+
+pub const CLAP_PARAM_RESCAN_VALUES: u32 = 1 << 0;
+pub const CLAP_PARAM_RESCAN_TEXT: u32 = 1 << 1;
+pub const CLAP_PARAM_RESCAN_INFO: u32 = 1 << 2;
+pub const CLAP_PARAM_RESCAN_ALL: u32 = 1 << 3;
+
+pub const CLAP_PARAM_CLEAR_ALL: u32 = 1 << 0;
+pub const CLAP_PARAM_CLEAR_AUTOMATION: u32 = 1 << 1;
+pub const CLAP_PARAM_CLEAR_MODULATION: u32 = 1 << 2;
+
+pub const CLAP_EVENT_PARAM_GESTURE_BEGIN: u16 = 7;
+pub const CLAP_EVENT_PARAM_GESTURE_END: u16 = 8;
+
+const UI_EVENT_RING_CAP: usize = 256;
+const UI_EVENT_RING_MASK: usize = UI_EVENT_RING_CAP - 1;
+const PARAM_CLEAR_RING_CAP: usize = 64;
+const PARAM_CLEAR_RING_MASK: usize = PARAM_CLEAR_RING_CAP - 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClapEventParamGesture {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClapParamFlags {
+    pub raw: u32,
+}
+
+impl ClapParamFlags {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        Self { raw }
+    }
+
+    #[must_use]
+    pub const fn is_stepped(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_STEPPED) != 0
+    }
+
+    #[must_use]
+    pub const fn is_periodic(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_PERIODIC) != 0
+    }
+
+    #[must_use]
+    pub const fn is_hidden(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_HIDDEN) != 0
+    }
+
+    #[must_use]
+    pub const fn is_readonly(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_READONLY) != 0
+    }
+
+    #[must_use]
+    pub const fn is_bypass(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_BYPASS) != 0
+    }
+
+    #[must_use]
+    pub const fn is_automatable(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_AUTOMATABLE) != 0
+    }
+
+    #[must_use]
+    pub const fn is_modulatable(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_MODULATABLE) != 0
+    }
+
+    #[must_use]
+    pub const fn is_enum(self) -> bool {
+        (self.raw & CLAP_PARAM_IS_ENUM) != 0
+    }
+
+    #[must_use]
+    pub const fn requires_process(self) -> bool {
+        (self.raw & CLAP_PARAM_REQUIRES_PROCESS) != 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClapEnumeratedParam {
+    pub info: PluginParamInfo,
+    pub module: String,
+    pub flags: ClapParamFlags,
+    pub is_stepped: bool,
+    pub is_automatable: bool,
+    pub is_modulatable: bool,
+    pub is_hidden: bool,
+    pub is_readonly: bool,
+    pub is_bypass: bool,
+    pub is_periodic: bool,
+    pub is_enum: bool,
+    pub requires_process: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClapUiParamEvent {
+    BeginGesture {
+        sample_offset: u32,
+        param_id: u32,
+        flags: u32,
+    },
+    ParamValue {
+        sample_offset: u32,
+        flags: u32,
+        param_id: u32,
+        cookie: usize,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        value: f64,
+    },
+    EndGesture {
+        sample_offset: u32,
+        param_id: u32,
+        flags: u32,
+    },
+}
+
+const EMPTY_UI_PARAM_EVENT: ClapUiParamEvent = ClapUiParamEvent::BeginGesture {
+    sample_offset: 0,
+    param_id: 0,
+    flags: 0,
+};
+
+struct ClapUiEventRing {
+    slots: [UnsafeCell<ClapUiParamEvent>; UI_EVENT_RING_CAP],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    dropped: AtomicU64,
+}
+
+// SAFETY: Single-producer (`process`/`flush` under `&mut self`) / single-consumer SPSC ring
+// synchronized via Release/Acquire `head` and `tail` indices.
+unsafe impl Sync for ClapUiEventRing {}
+
+impl ClapUiEventRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| UnsafeCell::new(EMPTY_UI_PARAM_EVENT)),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn try_push(&self, event: ClapUiParamEvent) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= UI_EVENT_RING_CAP {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let idx = head & UI_EVENT_RING_MASK;
+        // SAFETY: `head` owns this slot exclusively until `head` is advanced with Release.
+        unsafe { *self.slots[idx].get() = event };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn try_pop(&self) -> Option<ClapUiParamEvent> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = tail & UI_EVENT_RING_MASK;
+        // SAFETY: `tail` reads this committed slot exclusively until `tail` advances.
+        let event = unsafe { *self.slots[idx].get() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(event)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Acquire)
+    }
+}
+
+struct ClapParamClearRing {
+    slots: [UnsafeCell<(u32, u32)>; PARAM_CLEAR_RING_CAP],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+// SAFETY: Single-producer / single-consumer SPSC ring synchronized via Release/Acquire indices.
+unsafe impl Sync for ClapParamClearRing {}
+
+impl ClapParamClearRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| UnsafeCell::new((0, 0))),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_push(&self, param_id: u32, flags: u32) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= PARAM_CLEAR_RING_CAP {
+            return false;
+        }
+        let idx = head & PARAM_CLEAR_RING_MASK;
+        // SAFETY: `head` owns this slot exclusively until stored below.
+        unsafe { *self.slots[idx].get() = (param_id, flags) };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    fn try_pop(&self) -> Option<(u32, u32)> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = tail & PARAM_CLEAR_RING_MASK;
+        // SAFETY: `tail` reads this committed slot exclusively until stored below.
+        let entry = unsafe { *self.slots[idx].get() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(entry)
+    }
+}
+
+fn fixed_c_char_array_to_string(buf: &[c_char]) -> String {
+    // SAFETY: Reinterpreting `[c_char]` bytes as `[u8]` of identical length for UTF-8 decoding.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
 
 #[must_use]
 pub fn resolve_clap_binary_path(path: &Path) -> PathBuf {
@@ -195,6 +449,9 @@ struct ClapHostStateInner {
     callback_requested: AtomicBool,
     flush_requested: AtomicBool,
     dirty_marked: AtomicBool,
+    rescan_flags: AtomicU32,
+    param_clears: ClapParamClearRing,
+    ui_events: ClapUiEventRing,
     host_latency: ClapHostLatency,
     host_gui: ClapHostGui,
     host_state: ClapHostState,
@@ -214,6 +471,9 @@ impl ClapHostStateInner {
             callback_requested: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             dirty_marked: AtomicBool::new(false),
+            rescan_flags: AtomicU32::new(0),
+            param_clears: ClapParamClearRing::new(),
+            ui_events: ClapUiEventRing::new(),
             host_latency: ClapHostLatency {
                 changed: Some(host_latency_changed),
             },
@@ -373,9 +633,29 @@ unsafe extern "C" fn host_state_mark_dirty(host: *const ClapHost) {
     }
 }
 
-unsafe extern "C" fn host_params_rescan(_host: *const ClapHost, _flags: u32) {}
+unsafe extern "C" fn host_params_rescan(host: *const ClapHost, flags: u32) {
+    if host.is_null() {
+        return;
+    }
+    // SAFETY: `host.host_data` points to `ClapHostStateInner`.
+    let inner_ptr = unsafe { (*host).host_data }.cast::<ClapHostStateInner>();
+    if !inner_ptr.is_null() {
+        // SAFETY: `inner_ptr` is valid for the instance lifetime.
+        unsafe { (*inner_ptr).rescan_flags.fetch_or(flags, Ordering::AcqRel) };
+    }
+}
 
-unsafe extern "C" fn host_params_clear(_host: *const ClapHost, _param_id: u32, _flags: u32) {}
+unsafe extern "C" fn host_params_clear(host: *const ClapHost, param_id: u32, flags: u32) {
+    if host.is_null() {
+        return;
+    }
+    // SAFETY: `host.host_data` points to `ClapHostStateInner`.
+    let inner_ptr = unsafe { (*host).host_data }.cast::<ClapHostStateInner>();
+    if !inner_ptr.is_null() {
+        // SAFETY: `inner_ptr` is valid for the instance lifetime.
+        let _ = unsafe { (*inner_ptr).param_clears.try_push(param_id, flags) };
+    }
+}
 
 unsafe extern "C" fn host_params_request_flush(host: *const ClapHost) {
     if host.is_null() {
@@ -453,10 +733,74 @@ unsafe extern "C" fn istream_read(
 }
 
 unsafe extern "C" fn output_events_try_push(
-    _list: *const ClapOutputEvents,
-    _event: *const ClapEventHeader,
+    list: *const ClapOutputEvents,
+    event: *const ClapEventHeader,
 ) -> bool {
-    true
+    if list.is_null() || event.is_null() {
+        return false;
+    }
+    // SAFETY: `event` is non-null and points to a valid `ClapEventHeader`.
+    let header = unsafe { *event };
+    if header.space_id != CLAP_CORE_EVENT_SPACE_ID {
+        return true;
+    }
+    // SAFETY: `list` is non-null; `ctx` may be null if caller only inspects core output without ring.
+    let ring_ptr = unsafe { (*list).ctx }.cast::<ClapUiEventRing>();
+    if ring_ptr.is_null() {
+        return true;
+    }
+    // SAFETY: `ring_ptr` points to `ClapHostStateInner::ui_events` which outlives `process`/`flush`.
+    let ring = unsafe { &*ring_ptr };
+    match header.r#type {
+        CLAP_EVENT_PARAM_VALUE => {
+            if (header.size as usize) < size_of::<ClapEventParamValue>() {
+                return false;
+            }
+            // SAFETY: Header size validated >= `ClapEventParamValue` above.
+            let pv = unsafe { std::ptr::read_unaligned(event.cast::<ClapEventParamValue>()) };
+            if !pv.value.is_finite() {
+                return false;
+            }
+            ring.try_push(ClapUiParamEvent::ParamValue {
+                sample_offset: pv.header.time,
+                flags: pv.header.flags,
+                param_id: pv.param_id,
+                cookie: pv.cookie as usize,
+                note_id: pv.note_id,
+                port_index: pv.port_index,
+                channel: pv.channel,
+                key: pv.key,
+                value: pv.value,
+            })
+        }
+        CLAP_EVENT_PARAM_GESTURE_BEGIN => {
+            if (header.size as usize) < size_of::<ClapEventParamGesture>() {
+                return false;
+            }
+            // SAFETY: Header size validated >= `ClapEventParamGesture` above.
+            let gesture =
+                unsafe { std::ptr::read_unaligned(event.cast::<ClapEventParamGesture>()) };
+            ring.try_push(ClapUiParamEvent::BeginGesture {
+                sample_offset: gesture.header.time,
+                param_id: gesture.param_id,
+                flags: gesture.header.flags,
+            })
+        }
+        CLAP_EVENT_PARAM_GESTURE_END => {
+            if (header.size as usize) < size_of::<ClapEventParamGesture>() {
+                return false;
+            }
+            // SAFETY: Header size validated >= `ClapEventParamGesture` above.
+            let gesture =
+                unsafe { std::ptr::read_unaligned(event.cast::<ClapEventParamGesture>()) };
+            ring.try_push(ClapUiParamEvent::EndGesture {
+                sample_offset: gesture.header.time,
+                param_id: gesture.param_id,
+                flags: gesture.header.flags,
+            })
+        }
+        _ => true,
+    }
 }
 
 pub struct ClapPluginInstance {
@@ -700,6 +1044,220 @@ impl ClapPluginInstance {
         host_flag || self.lifecycle.pending_restart()
     }
 
+    #[must_use]
+    pub fn flush_requested(&self) -> bool {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).flush_requested.load(Ordering::Acquire) }
+    }
+
+    pub fn take_flush_requested(&self) -> bool {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe {
+            (*self.host_inner)
+                .flush_requested
+                .swap(false, Ordering::AcqRel)
+        }
+    }
+
+    pub fn take_param_rescan_flags(&self) -> u32 {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).rescan_flags.swap(0, Ordering::AcqRel) }
+    }
+
+    pub fn pop_param_clear(&self) -> Option<(u32, u32)> {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).param_clears.try_pop() }
+    }
+
+    pub fn drain_param_clears(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        while let Some(item) = self.pop_param_clear() {
+            out.push(item);
+        }
+        out
+    }
+
+    pub fn take_callback_requested(&self) -> bool {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe {
+            (*self.host_inner)
+                .callback_requested
+                .swap(false, Ordering::AcqRel)
+        }
+    }
+
+    pub fn take_state_dirty(&self) -> bool {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).dirty_marked.swap(false, Ordering::AcqRel) }
+    }
+
+    pub fn pop_ui_param_event(&self) -> Option<ClapUiParamEvent> {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).ui_events.try_pop() }
+    }
+
+    pub fn drain_ui_param_events(&self) -> Vec<ClapUiParamEvent> {
+        let mut out = Vec::new();
+        while let Some(ev) = self.pop_ui_param_event() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn dropped_ui_param_events(&self) -> u64 {
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe { (*self.host_inner).ui_events.dropped() }
+    }
+
+    #[must_use]
+    pub fn enumerate_param_details(&self) -> Vec<ClapEnumeratedParam> {
+        let Some(params_ext) =
+            Self::get_extension::<ClapPluginParams>(self.plugin, CLAP_EXT_PARAMS)
+        else {
+            return Vec::new();
+        };
+        // SAFETY: `params_ext` is non-null and valid for the plugin lifetime.
+        let (Some(count_fn), Some(get_info_fn)) =
+            (unsafe { (*params_ext).count }, unsafe { (*params_ext).get_info })
+        else {
+            return Vec::new();
+        };
+        // SAFETY: `self.plugin` is initialized/activated.
+        let count = unsafe { count_fn(self.plugin) };
+        let mut out = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            // SAFETY: `ClapParamInfo` is a `#[repr(C)]` POD struct zero-initialized before FFI write.
+            let mut raw: ClapParamInfo = unsafe { std::mem::zeroed() };
+            // SAFETY: `raw` is valid writable storage and `index < count`.
+            if !unsafe { get_info_fn(self.plugin, index, &mut raw) } {
+                continue;
+            }
+            let name = fixed_c_char_array_to_string(&raw.name);
+            let module = fixed_c_char_array_to_string(&raw.module);
+            let flags = ClapParamFlags::from_raw(raw.flags);
+            let info = PluginParamInfo {
+                id: raw.id,
+                name,
+                min: raw.min_value,
+                max: raw.max_value,
+                default: raw.default_value,
+                is_modulatable: flags.is_modulatable(),
+                cookie: raw.cookie as usize,
+            };
+            out.push(ClapEnumeratedParam {
+                info,
+                module,
+                flags,
+                is_stepped: flags.is_stepped(),
+                is_automatable: flags.is_automatable(),
+                is_modulatable: flags.is_modulatable(),
+                is_hidden: flags.is_hidden(),
+                is_readonly: flags.is_readonly(),
+                is_bypass: flags.is_bypass(),
+                is_periodic: flags.is_periodic(),
+                is_enum: flags.is_enum(),
+                requires_process: flags.requires_process(),
+            });
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn enumerate_params(&self) -> Vec<PluginParamInfo> {
+        self.enumerate_param_details()
+            .into_iter()
+            .map(|p| p.info)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn get_param_value(&self, param_id: u32) -> Option<f64> {
+        let params_ext = Self::get_extension::<ClapPluginParams>(self.plugin, CLAP_EXT_PARAMS)?;
+        // SAFETY: `params_ext` is non-null.
+        let get_value_fn = unsafe { (*params_ext).get_value }?;
+        let mut out_value = 0.0_f64;
+        // SAFETY: `out_value` is valid writable storage.
+        let ok = unsafe { get_value_fn(self.plugin, param_id, &mut out_value) };
+        if ok && out_value.is_finite() {
+            Some(out_value)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn format_param_value(&self, param_id: u32, value: f64) -> Option<String> {
+        let params_ext = Self::get_extension::<ClapPluginParams>(self.plugin, CLAP_EXT_PARAMS)?;
+        // SAFETY: `params_ext` is non-null.
+        let value_to_text_fn = unsafe { (*params_ext).value_to_text }?;
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: `buf` is a writable 256-byte C char buffer.
+        let ok = unsafe {
+            value_to_text_fn(
+                self.plugin,
+                param_id,
+                value,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if ok {
+            Some(fixed_c_char_array_to_string(&buf))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn parse_param_value(&self, param_id: u32, text: &str) -> Option<f64> {
+        let params_ext = Self::get_extension::<ClapPluginParams>(self.plugin, CLAP_EXT_PARAMS)?;
+        // SAFETY: `params_ext` is non-null.
+        let text_to_value_fn = unsafe { (*params_ext).text_to_value }?;
+        let c_text = CString::new(text).ok()?;
+        let mut out_value = 0.0_f64;
+        // SAFETY: `c_text` is NUL-terminated and `out_value` is writable.
+        let ok = unsafe { text_to_value_fn(self.plugin, param_id, c_text.as_ptr(), &mut out_value) };
+        if ok && out_value.is_finite() {
+            Some(out_value)
+        } else {
+            None
+        }
+    }
+
+    pub fn stop_processing(&mut self) -> Result<(), PluginError> {
+        if self.lifecycle.state() != crate::lifecycle::PluginLifecycleState::Processing {
+            return Err(PluginError::InvalidState {
+                expected: "Processing",
+                actual: format!("{:?}", self.lifecycle.state()),
+            });
+        }
+        // SAFETY: `self.plugin` is valid for the instance lifetime.
+        if let Some(stop_fn) = unsafe { (*self.plugin).stop_processing } {
+            // SAFETY: Calling `plugin.stop_processing` while in `Processing` state.
+            unsafe { stop_fn(self.plugin) };
+        }
+        self.lifecycle.stop_processing()
+    }
+
+    pub fn start_processing(&mut self) -> Result<(), PluginError> {
+        if !matches!(
+            self.lifecycle.state(),
+            crate::lifecycle::PluginLifecycleState::Activated { .. }
+        ) {
+            return Err(PluginError::InvalidState {
+                expected: "Activated",
+                actual: format!("{:?}", self.lifecycle.state()),
+            });
+        }
+        // SAFETY: `self.plugin` is valid for the instance lifetime.
+        let start_fn = unsafe { (*self.plugin).start_processing }
+            .ok_or(PluginError::SymbolMissing("plugin.start_processing"))?;
+        // SAFETY: Calling `plugin.start_processing` while in `Activated` state.
+        let started = unsafe { start_fn(self.plugin) };
+        self.lifecycle.on_start_processing(started)
+    }
+
     pub fn notify_latency_changed_from_plugin(&mut self) -> LatencyNotifyOutcome {
         // SAFETY: `host_inner` is valid for the instance lifetime.
         let in_activate = unsafe {
@@ -723,17 +1281,37 @@ impl ClapPluginInstance {
         &mut self,
         on_audio_thread: bool,
     ) -> Result<FlushOutcome, PluginError> {
+        self.flush_params(&[], &[], on_audio_thread)
+    }
+
+    pub fn flush_params(
+        &mut self,
+        events: &[Event],
+        param_mods: &[ParamModEvent],
+        on_audio_thread: bool,
+    ) -> Result<FlushOutcome, PluginError> {
         let outcome = self.lifecycle.request_flush(on_audio_thread)?;
         if outcome == FlushOutcome::ExecuteImmediate {
+            // SAFETY: `host_inner` stays alive until Drop.
+            unsafe {
+                (*self.host_inner)
+                    .flush_requested
+                    .store(false, Ordering::Release);
+            }
             if let Some(params_ext) =
                 Self::get_extension::<ClapPluginParams>(self.plugin, CLAP_EXT_PARAMS)
             {
                 // SAFETY: `params_ext` is non-null.
                 if let Some(flush_fn) = unsafe { (*params_ext).flush } {
-                    let empty_events = ClapEventList::default();
-                    let in_events = empty_events.as_input_events();
+                    self.event_list.refill_from_host_events(events, param_mods);
+                    let in_events = self.event_list.as_input_events();
+                    // SAFETY: `host_inner` stays alive until Drop; `ui_events` is lock-free SPSC.
+                    let ui_ring_ptr =
+                        unsafe { std::ptr::addr_of!((*self.host_inner).ui_events) }
+                            .cast_mut()
+                            .cast::<c_void>();
                     let out_events = ClapOutputEvents {
-                        ctx: std::ptr::null_mut(),
+                        ctx: ui_ring_ptr,
                         try_push: Some(output_events_try_push),
                     };
                     // SAFETY: Invoking `params.flush` on main thread outside Processing state.
@@ -742,6 +1320,20 @@ impl ClapPluginInstance {
             }
         }
         Ok(outcome)
+    }
+
+    pub fn service_requested_param_flush(
+        &mut self,
+        on_audio_thread: bool,
+        events: &[Event],
+        param_mods: &[ParamModEvent],
+    ) -> Result<Option<FlushOutcome>, PluginError> {
+        if self.flush_requested() || self.lifecycle.pending_flush() {
+            let outcome = self.flush_params(events, param_mods, on_audio_thread)?;
+            Ok(Some(outcome))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn on_dpi_changed(&mut self, new_scale: f32) -> Result<bool, PluginError> {
@@ -850,8 +1442,12 @@ impl PluginInstance for ClapPluginInstance {
 
         self.event_list.refill_from_host_events(events, param_mods);
         let in_events = self.event_list.as_input_events();
+        // SAFETY: `host_inner` stays alive until Drop; `ui_events` is a lock-free SPSC ring.
+        let ui_ring_ptr = unsafe { std::ptr::addr_of!((*self.host_inner).ui_events) }
+            .cast_mut()
+            .cast::<c_void>();
         let out_events = ClapOutputEvents {
-            ctx: std::ptr::null_mut(),
+            ctx: ui_ring_ptr,
             try_push: Some(output_events_try_push),
         };
         let clap_process = ClapProcess {
@@ -878,6 +1474,12 @@ impl PluginInstance for ClapPluginInstance {
         let process_fn = unsafe { (*self.plugin).process }
             .ok_or(PluginError::SymbolMissing("plugin.process"))?;
         let _ = self.lifecycle.consume_pending_flush();
+        // SAFETY: `host_inner` stays alive until Drop.
+        unsafe {
+            (*self.host_inner)
+                .flush_requested
+                .store(false, Ordering::Release);
+        }
         // SAFETY: All pointers inside `clap_process` remain valid for this synchronous call.
         let status = unsafe { process_fn(self.plugin, &clap_process) };
         if status == CLAP_PROCESS_ERROR {
@@ -1158,22 +1760,31 @@ impl PluginHostBackend for ClapHostBackend {
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, c_void, CStr};
+    use std::mem::size_of;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use crate::clap::abi::{
-        ClapEventHeader, ClapHost, ClapIStream, ClapInputEvents, ClapOStream, ClapOutputEvents,
+        ClapEventHeader, ClapEventParamMod, ClapEventParamValue, ClapHost, ClapHostParams,
+        ClapHostState, ClapIStream, ClapInputEvents, ClapOStream, ClapOutputEvents, ClapParamInfo,
         ClapPlugin, ClapPluginDescriptor, ClapPluginEntry, ClapPluginFactory, ClapPluginGui,
         ClapPluginLatency, ClapPluginParams, ClapPluginState, ClapProcess, ClapProcessStatus,
-        ClapWindow, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_MOD,
-        CLAP_EVENT_PARAM_VALUE, CLAP_EXT_GUI, CLAP_EXT_LATENCY, CLAP_EXT_PARAMS, CLAP_EXT_STATE,
-        CLAP_PLUGIN_FACTORY_ID, CLAP_PROCESS_CONTINUE, CLAP_VERSION,
+        ClapWindow, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_IS_LIVE, CLAP_EVENT_NOTE_ON,
+        CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE, CLAP_EXT_GUI, CLAP_EXT_LATENCY,
+        CLAP_EXT_PARAMS, CLAP_EXT_STATE, CLAP_NAME_SIZE, CLAP_PATH_SIZE, CLAP_PLUGIN_FACTORY_ID,
+        CLAP_PROCESS_CONTINUE, CLAP_VERSION,
     };
-    use crate::clap::loader::{ClapLibrary, ClapPluginInstance};
+    use crate::clap::loader::{
+        ClapEventParamGesture, ClapLibrary, ClapPluginInstance, ClapUiParamEvent,
+        CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_PARAM_CLEAR_AUTOMATION,
+        CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_MODULATABLE, CLAP_PARAM_IS_STEPPED,
+        CLAP_PARAM_RESCAN_INFO, CLAP_PARAM_RESCAN_VALUES,
+    };
     use crate::lifecycle::{FlushOutcome, LatencyNotifyOutcome, PluginLifecycleState};
     use crate::types::{
-        Event, EventKind, ParamModEvent, PluginError, PluginInstance, RawWindowHandle,
+        Event, EventKind, ParamModEvent, PluginError, PluginInstance, PluginParamInfo,
+        RawWindowHandle,
     };
 
     static ENTRY_INIT_RESULT: AtomicBool = AtomicBool::new(true);
@@ -1772,5 +2383,545 @@ mod tests {
             Err(PluginError::SymbolMissing("plugin.init"))
         ));
         assert_eq!(NO_INIT_DESTROY_CALLED.load(Ordering::Acquire), 1);
+    }
+
+    fn write_c_bytes<const N: usize>(dst: &mut [c_char; N], src: &[u8]) {
+        dst.fill(0);
+        let count = src.len().min(N.saturating_sub(1));
+        for (idx, byte) in src.iter().take(count).enumerate() {
+            dst[idx] = *byte as c_char;
+        }
+    }
+
+    #[test]
+    fn clap_param_enumeration_mod_and_ui_callbacks_roundtrip() {
+        static HOST_PTR: AtomicPtr<ClapHost> = AtomicPtr::new(std::ptr::null_mut());
+        static PARAM0_VALUE_BITS: AtomicU64 = AtomicU64::new(0x4093_8800_0000_0000); // 1250.0_f64
+        static PARAM1_VALUE_BITS: AtomicU64 = AtomicU64::new(0x4000_0000_0000_0000); // 2.0_f64
+        static LAST_MOD_PARAM_ID: AtomicU32 = AtomicU32::new(0);
+        static LAST_MOD_AMOUNT_BITS: AtomicU64 = AtomicU64::new(0);
+        static FLUSH_MOD_SEEN: AtomicUsize = AtomicUsize::new(0);
+        static EMIT_PROCESS_EDIT: AtomicBool = AtomicBool::new(false);
+
+        static P_ID: &[u8] = b"com.purloom.params.test.clap\0";
+        static P_NAME: &[u8] = b"ParamTestCLAP\0";
+
+        static P_DESC: SyncStatic<ClapPluginDescriptor> = SyncStatic(ClapPluginDescriptor {
+            clap_version: CLAP_VERSION,
+            id: P_ID.as_ptr().cast::<c_char>(),
+            name: P_NAME.as_ptr().cast::<c_char>(),
+            vendor: TEST_VENDOR.as_ptr().cast::<c_char>(),
+            url: std::ptr::null(),
+            manual_url: std::ptr::null(),
+            support_url: std::ptr::null(),
+            version: TEST_VERSION.as_ptr().cast::<c_char>(),
+            description: std::ptr::null(),
+            features: std::ptr::null(),
+        });
+
+        unsafe extern "C" fn p_entry_init(_path: *const c_char) -> bool {
+            true
+        }
+        unsafe extern "C" fn p_entry_deinit() {}
+        unsafe extern "C" fn p_get_factory(factory_id: *const c_char) -> *const c_void {
+            if factory_id.is_null() {
+                return std::ptr::null();
+            }
+            // SAFETY: `factory_id` is NUL-terminated.
+            let req = unsafe { CStr::from_ptr(factory_id) }.to_bytes_with_nul();
+            if req == CLAP_PLUGIN_FACTORY_ID {
+                (&raw const P_FACTORY).cast::<c_void>()
+            } else {
+                std::ptr::null()
+            }
+        }
+        unsafe extern "C" fn p_factory_desc(
+            _factory: *const ClapPluginFactory,
+            index: u32,
+        ) -> *const ClapPluginDescriptor {
+            if index == 0 {
+                &raw const P_DESC.0
+            } else {
+                std::ptr::null()
+            }
+        }
+        unsafe extern "C" fn p_factory_create(
+            _factory: *const ClapPluginFactory,
+            host: *const ClapHost,
+            _plugin_id: *const c_char,
+        ) -> *const ClapPlugin {
+            HOST_PTR.store(host.cast_mut(), Ordering::Release);
+            &raw const P_PLUGIN.0
+        }
+        unsafe extern "C" fn p_init(_plugin: *const ClapPlugin) -> bool {
+            true
+        }
+        unsafe extern "C" fn p_destroy(_plugin: *const ClapPlugin) {}
+        unsafe extern "C" fn p_activate(
+            _plugin: *const ClapPlugin,
+            _rate: f64,
+            _min: u32,
+            _max: u32,
+        ) -> bool {
+            true
+        }
+        unsafe extern "C" fn p_deactivate(_plugin: *const ClapPlugin) {}
+        unsafe extern "C" fn p_start(_plugin: *const ClapPlugin) -> bool {
+            true
+        }
+        unsafe extern "C" fn p_stop(_plugin: *const ClapPlugin) {}
+
+        unsafe extern "C" fn p_process(
+            _plugin: *const ClapPlugin,
+            process: *const ClapProcess,
+        ) -> ClapProcessStatus {
+            // SAFETY: `process` is provided by `ClapPluginInstance::process`.
+            let proc_ref = unsafe { &*process };
+            if !proc_ref.in_events.is_null() {
+                // SAFETY: `in_events` points to `ClapInputEvents`.
+                let list = unsafe { &*proc_ref.in_events };
+                if let (Some(size_fn), Some(get_fn)) = (list.size, list.get) {
+                    // SAFETY: Calling `size` and `get`.
+                    let count = unsafe { size_fn(proc_ref.in_events) };
+                    for idx in 0..count {
+                        // SAFETY: `idx < count`.
+                        let hdr = unsafe { get_fn(proc_ref.in_events, idx) };
+                        if hdr.is_null() {
+                            continue;
+                        }
+                        // SAFETY: `hdr` points to `ClapEventHeader`.
+                        let h = unsafe { *hdr };
+                        if h.space_id == CLAP_CORE_EVENT_SPACE_ID && h.r#type == CLAP_EVENT_PARAM_MOD
+                        {
+                            // SAFETY: `CLAP_EVENT_PARAM_MOD` precedes `ClapEventParamMod`.
+                            let pm = unsafe { *(hdr.cast::<ClapEventParamMod>()) };
+                            LAST_MOD_PARAM_ID.store(pm.param_id, Ordering::Release);
+                            LAST_MOD_AMOUNT_BITS.store(pm.amount.to_bits(), Ordering::Release);
+                        }
+                    }
+                }
+            }
+            if EMIT_PROCESS_EDIT.swap(false, Ordering::AcqRel) && !proc_ref.out_events.is_null() {
+                // SAFETY: `out_events` is valid during `process`.
+                let out_list = unsafe { &*proc_ref.out_events };
+                if let Some(try_push) = out_list.try_push {
+                    let pv = ClapEventParamValue {
+                        header: ClapEventHeader {
+                            size: size_of::<ClapEventParamValue>() as u32,
+                            time: 3,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            r#type: CLAP_EVENT_PARAM_VALUE,
+                            flags: CLAP_EVENT_IS_LIVE,
+                        },
+                        param_id: 101,
+                        cookie: 0x1111 as *mut c_void,
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value: 2400.0,
+                    };
+                    // SAFETY: `pv` starts with `ClapEventHeader`.
+                    let _ = unsafe { try_push(proc_ref.out_events, &raw const pv.header) };
+                }
+            }
+            CLAP_PROCESS_CONTINUE
+        }
+
+        unsafe extern "C" fn p_params_count(_plugin: *const ClapPlugin) -> u32 {
+            2
+        }
+
+        unsafe extern "C" fn p_params_get_info(
+            _plugin: *const ClapPlugin,
+            param_index: u32,
+            param_info: *mut ClapParamInfo,
+        ) -> bool {
+            if param_info.is_null() {
+                return false;
+            }
+            let mut info = ClapParamInfo {
+                id: 0,
+                flags: 0,
+                cookie: std::ptr::null_mut(),
+                name: [0; CLAP_NAME_SIZE],
+                module: [0; CLAP_PATH_SIZE],
+                min_value: 0.0,
+                max_value: 1.0,
+                default_value: 0.0,
+            };
+            match param_index {
+                0 => {
+                    info.id = 101;
+                    info.flags = CLAP_PARAM_IS_AUTOMATABLE | CLAP_PARAM_IS_MODULATABLE;
+                    info.cookie = 0x1111 as *mut c_void;
+                    write_c_bytes(&mut info.name, b"Filter Cutoff");
+                    write_c_bytes(&mut info.module, b"Filter/Main");
+                    info.min_value = 20.0;
+                    info.max_value = 20_000.0;
+                    info.default_value = 1250.0;
+                }
+                1 => {
+                    info.id = 102;
+                    info.flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_AUTOMATABLE;
+                    info.cookie = 0x2222 as *mut c_void;
+                    write_c_bytes(&mut info.name, b"Filter Poles");
+                    write_c_bytes(&mut info.module, b"Filter/Slope");
+                    info.min_value = 1.0;
+                    info.max_value = 4.0;
+                    info.default_value = 2.0;
+                }
+                _ => return false,
+            }
+            // SAFETY: Caller passed a valid writable `ClapParamInfo` pointer.
+            unsafe { *param_info = info };
+            true
+        }
+
+        unsafe extern "C" fn p_params_get_value(
+            _plugin: *const ClapPlugin,
+            param_id: u32,
+            out_value: *mut f64,
+        ) -> bool {
+            if out_value.is_null() {
+                return false;
+            }
+            let val = match param_id {
+                101 => f64::from_bits(PARAM0_VALUE_BITS.load(Ordering::Acquire)),
+                102 => f64::from_bits(PARAM1_VALUE_BITS.load(Ordering::Acquire)),
+                _ => return false,
+            };
+            // SAFETY: `out_value` is valid writable storage.
+            unsafe { *out_value = val };
+            true
+        }
+
+        unsafe extern "C" fn p_params_value_to_text(
+            _plugin: *const ClapPlugin,
+            param_id: u32,
+            value: f64,
+            out_buffer: *mut c_char,
+            out_buffer_capacity: u32,
+        ) -> bool {
+            if out_buffer.is_null() || out_buffer_capacity == 0 {
+                return false;
+            }
+            let formatted = match param_id {
+                101 => format!("{value:.0} Hz"),
+                102 => format!("{value:.0}x"),
+                _ => return false,
+            };
+            let bytes = formatted.as_bytes();
+            let cap = out_buffer_capacity as usize;
+            let count = bytes.len().min(cap.saturating_sub(1));
+            // SAFETY: `out_buffer` has `cap` writable bytes.
+            unsafe {
+                let slice = std::slice::from_raw_parts_mut(out_buffer, cap);
+                slice.fill(0);
+                for (i, b) in bytes.iter().take(count).enumerate() {
+                    slice[i] = *b as c_char;
+                }
+            }
+            true
+        }
+
+        unsafe extern "C" fn p_params_text_to_value(
+            _plugin: *const ClapPlugin,
+            param_id: u32,
+            param_value_text: *const c_char,
+            out_value: *mut f64,
+        ) -> bool {
+            if param_value_text.is_null() || out_value.is_null() || param_id != 101 {
+                return false;
+            }
+            // SAFETY: `param_value_text` is a NUL-terminated string.
+            let text = unsafe { CStr::from_ptr(param_value_text) }.to_string_lossy();
+            let trimmed = text.trim().trim_end_matches("Hz").trim();
+            if let Ok(parsed) = trimmed.parse::<f64>() {
+                // SAFETY: `out_value` is writable.
+                unsafe { *out_value = parsed };
+                true
+            } else {
+                false
+            }
+        }
+
+        unsafe extern "C" fn p_params_flush(
+            _plugin: *const ClapPlugin,
+            in_events: *const ClapInputEvents,
+            out_events: *const ClapOutputEvents,
+        ) {
+            if !in_events.is_null() {
+                // SAFETY: `in_events` points to `ClapInputEvents`.
+                let list = unsafe { &*in_events };
+                if let (Some(size_fn), Some(get_fn)) = (list.size, list.get) {
+                    // SAFETY: Calling `size` and `get`.
+                    let count = unsafe { size_fn(in_events) };
+                    for idx in 0..count {
+                        // SAFETY: `idx < count`.
+                        let hdr = unsafe { get_fn(in_events, idx) };
+                        if !hdr.is_null() {
+                            // SAFETY: `hdr` points to `ClapEventHeader`.
+                            let h = unsafe { *hdr };
+                            if h.space_id == CLAP_CORE_EVENT_SPACE_ID
+                                && h.r#type == CLAP_EVENT_PARAM_MOD
+                            {
+                                FLUSH_MOD_SEEN.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                }
+            }
+            if !out_events.is_null() {
+                // SAFETY: `out_events` is provided by `flush_params`.
+                let out_list = unsafe { &*out_events };
+                if let Some(try_push) = out_list.try_push {
+                    let begin = ClapEventParamGesture {
+                        header: ClapEventHeader {
+                            size: size_of::<ClapEventParamGesture>() as u32,
+                            time: 0,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            r#type: CLAP_EVENT_PARAM_GESTURE_BEGIN,
+                            flags: CLAP_EVENT_IS_LIVE,
+                        },
+                        param_id: 101,
+                    };
+                    let val = ClapEventParamValue {
+                        header: ClapEventHeader {
+                            size: size_of::<ClapEventParamValue>() as u32,
+                            time: 0,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            r#type: CLAP_EVENT_PARAM_VALUE,
+                            flags: CLAP_EVENT_IS_LIVE,
+                        },
+                        param_id: 101,
+                        cookie: 0x1111 as *mut c_void,
+                        note_id: -1,
+                        port_index: -1,
+                        channel: -1,
+                        key: -1,
+                        value: 3300.0,
+                    };
+                    let end = ClapEventParamGesture {
+                        header: ClapEventHeader {
+                            size: size_of::<ClapEventParamGesture>() as u32,
+                            time: 0,
+                            space_id: CLAP_CORE_EVENT_SPACE_ID,
+                            r#type: CLAP_EVENT_PARAM_GESTURE_END,
+                            flags: CLAP_EVENT_IS_LIVE,
+                        },
+                        param_id: 101,
+                    };
+                    // SAFETY: All three events start with `ClapEventHeader`.
+                    unsafe {
+                        let _ = try_push(out_events, &raw const begin.header);
+                        let _ = try_push(out_events, &raw const val.header);
+                        let _ = try_push(out_events, &raw const end.header);
+                    }
+                }
+            }
+        }
+
+        unsafe extern "C" fn p_get_extension(
+            _plugin: *const ClapPlugin,
+            id: *const c_char,
+        ) -> *const c_void {
+            if id.is_null() {
+                return std::ptr::null();
+            }
+            // SAFETY: `id` is NUL-terminated.
+            let ext = unsafe { CStr::from_ptr(id) }.to_bytes_with_nul();
+            if ext == CLAP_EXT_PARAMS {
+                (&raw const P_PARAMS_EXT).cast::<c_void>()
+            } else {
+                std::ptr::null()
+            }
+        }
+
+        static P_PARAMS_EXT: ClapPluginParams = ClapPluginParams {
+            count: Some(p_params_count),
+            get_info: Some(p_params_get_info),
+            get_value: Some(p_params_get_value),
+            value_to_text: Some(p_params_value_to_text),
+            text_to_value: Some(p_params_text_to_value),
+            flush: Some(p_params_flush),
+        };
+        static P_PLUGIN: SyncStatic<ClapPlugin> = SyncStatic(ClapPlugin {
+            desc: &raw const P_DESC.0,
+            plugin_data: std::ptr::null_mut(),
+            init: Some(p_init),
+            destroy: Some(p_destroy),
+            activate: Some(p_activate),
+            deactivate: Some(p_deactivate),
+            start_processing: Some(p_start),
+            stop_processing: Some(p_stop),
+            reset: None,
+            process: Some(p_process),
+            get_extension: Some(p_get_extension),
+            on_main_thread: None,
+        });
+        static P_FACTORY: ClapPluginFactory = ClapPluginFactory {
+            get_plugin_count: Some(test_factory_count),
+            get_plugin_descriptor: Some(p_factory_desc),
+            create_plugin: Some(p_factory_create),
+        };
+        static P_ENTRY: ClapPluginEntry = ClapPluginEntry {
+            clap_version: CLAP_VERSION,
+            init: Some(p_entry_init),
+            deinit: Some(p_entry_deinit),
+            get_factory: Some(p_get_factory),
+        };
+
+        let lib = Arc::new(
+            ClapLibrary::from_in_memory_entry(&raw const P_ENTRY, Path::new("params.clap"))
+                .expect("entry init"),
+        );
+        let descs = lib.descriptors(Path::new("params.clap")).expect("descs");
+        let mut inst =
+            ClapPluginInstance::instantiate_from_library(Arc::clone(&lib), &descs[0], 48_000, 128)
+                .expect("instantiate");
+
+        // 1. Parameter enumeration (`PluginParamInfo` + full metadata flags & module).
+        let basic = inst.enumerate_params();
+        assert_eq!(
+            basic,
+            vec![
+                PluginParamInfo {
+                    id: 101,
+                    name: "Filter Cutoff".to_owned(),
+                    min: 20.0,
+                    max: 20_000.0,
+                    default: 1250.0,
+                    is_modulatable: true,
+                    cookie: 0x1111,
+                },
+                PluginParamInfo {
+                    id: 102,
+                    name: "Filter Poles".to_owned(),
+                    min: 1.0,
+                    max: 4.0,
+                    default: 2.0,
+                    is_modulatable: false,
+                    cookie: 0x2222,
+                },
+            ]
+        );
+
+        let detailed = inst.enumerate_param_details();
+        assert_eq!(detailed[0].module, "Filter/Main");
+        assert!(!detailed[0].is_stepped);
+        assert!(detailed[0].is_automatable);
+        assert!(detailed[0].is_modulatable);
+        assert_eq!(detailed[1].module, "Filter/Slope");
+        assert!(detailed[1].is_stepped);
+        assert!(detailed[1].is_automatable);
+        assert!(!detailed[1].is_modulatable);
+        assert_eq!(inst.get_param_value(101), Some(1250.0));
+        assert_eq!(inst.format_param_value(101, 1250.0), Some("1250 Hz".to_owned()));
+        assert_eq!(inst.parse_param_value(101, "2400 Hz"), Some(2400.0));
+
+        // 2. `CLAP_EVENT_PARAM_MOD` + UI `out_events` edit capture in `process()`.
+        EMIT_PROCESS_EDIT.store(true, Ordering::Release);
+        let mod_ev = [ParamModEvent {
+            sample_offset: 1,
+            param_id: 101,
+            cookie: 0x1111,
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 0,
+            amount: 450.0,
+        }];
+        let in_l = [0.0_f32; 8];
+        let mut out_l = [0.0_f32; 8];
+        inst.process(&[&in_l], &mut [&mut out_l], &[], &mod_ev)
+            .expect("process with mod");
+        assert_eq!(LAST_MOD_PARAM_ID.load(Ordering::Acquire), 101);
+        assert_eq!(
+            f64::from_bits(LAST_MOD_AMOUNT_BITS.load(Ordering::Acquire)),
+            450.0
+        );
+        assert_eq!(
+            inst.drain_ui_param_events(),
+            vec![ClapUiParamEvent::ParamValue {
+                sample_offset: 3,
+                flags: CLAP_EVENT_IS_LIVE,
+                param_id: 101,
+                cookie: 0x1111,
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                value: 2400.0,
+            }]
+        );
+
+        // 3. Plugin-to-host `ClapHostParams` callbacks (`request_flush`, `rescan`, `clear`) & `mark_dirty`.
+        let host = HOST_PTR.load(Ordering::Acquire);
+        assert!(!host.is_null());
+        // SAFETY: `host` points to `ClapHostStateInner::host` while `inst` is alive.
+        unsafe {
+            let get_ext = (*host).get_extension.expect("host get_extension");
+            let host_params =
+                get_ext(host, CLAP_EXT_PARAMS.as_ptr().cast::<c_char>()).cast::<ClapHostParams>();
+            let host_state =
+                get_ext(host, CLAP_EXT_STATE.as_ptr().cast::<c_char>()).cast::<ClapHostState>();
+            assert!(!host_params.is_null());
+            assert!(!host_state.is_null());
+            ((*host_params).rescan.expect("rescan"))(
+                host,
+                CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_INFO,
+            );
+            ((*host_params).clear.expect("clear"))(host, 102, CLAP_PARAM_CLEAR_AUTOMATION);
+            ((*host_params).request_flush.expect("request_flush"))(host);
+            ((*host_state).mark_dirty.expect("mark_dirty"))(host);
+        }
+        assert_eq!(
+            inst.take_param_rescan_flags(),
+            CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_INFO
+        );
+        assert_eq!(
+            inst.drain_param_clears(),
+            vec![(102, CLAP_PARAM_CLEAR_AUTOMATION)]
+        );
+        assert!(inst.take_state_dirty());
+        assert!(inst.flush_requested());
+
+        // Transition to Activated so `service_requested_param_flush` runs `params.flush()` immediately.
+        inst.stop_processing().expect("stop_processing");
+        assert_eq!(
+            inst.service_requested_param_flush(false, &[], &mod_ev)
+                .expect("service flush"),
+            Some(FlushOutcome::ExecuteImmediate)
+        );
+        assert!(!inst.flush_requested());
+        assert_eq!(FLUSH_MOD_SEEN.load(Ordering::Acquire), 1);
+        assert_eq!(
+            inst.drain_ui_param_events(),
+            vec![
+                ClapUiParamEvent::BeginGesture {
+                    sample_offset: 0,
+                    param_id: 101,
+                    flags: CLAP_EVENT_IS_LIVE,
+                },
+                ClapUiParamEvent::ParamValue {
+                    sample_offset: 0,
+                    flags: CLAP_EVENT_IS_LIVE,
+                    param_id: 101,
+                    cookie: 0x1111,
+                    note_id: -1,
+                    port_index: -1,
+                    channel: -1,
+                    key: -1,
+                    value: 3300.0,
+                },
+                ClapUiParamEvent::EndGesture {
+                    sample_offset: 0,
+                    param_id: 101,
+                    flags: CLAP_EVENT_IS_LIVE,
+                },
+            ]
+        );
+        inst.start_processing().expect("start_processing");
     }
 }

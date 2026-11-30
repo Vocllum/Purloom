@@ -869,6 +869,45 @@ impl HighFreqOverlay {
         OverlayScene::from_high_freq(self, playhead_color)
     }
 
+    /// Returns a copy of this overlay with all playheads, meter bars, and dynamic commands
+    /// subtracted or clipped against `occluders` in logical coordinates.
+    pub fn occluded(&self, occluders: &[Rect], scale: f32) -> Self {
+        if occluders.iter().all(|r| r.is_empty()) {
+            return self.clone();
+        }
+        let mut playheads = Vec::with_capacity(self.playheads.len());
+        for &rect in &self.playheads {
+            if rect.is_empty() {
+                continue;
+            }
+            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                playheads.push(rect);
+            } else {
+                playheads.extend(subtract_occluders_from_rect(rect, occluders));
+            }
+        }
+        let mut meter_bars = Vec::with_capacity(self.meter_bars.len());
+        for &(rect, color) in &self.meter_bars {
+            if rect.is_empty() {
+                continue;
+            }
+            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                meter_bars.push((rect, color));
+            } else {
+                for piece in subtract_occluders_from_rect(rect, occluders) {
+                    meter_bars.push((piece, color));
+                }
+            }
+        }
+        let mut drag_ghosts = Vec::with_capacity(self.drag_ghosts.len());
+        append_occluded_commands(&self.drag_ghosts, occluders, scale, &mut drag_ghosts);
+        Self {
+            playheads,
+            meter_bars,
+            drag_ghosts,
+        }
+    }
+
     /// Computes a conservative logical damage set covering all overlay primitives.
     pub fn damage_region(&self, scale: f32) -> DamageRegionSet {
         self.to_overlay_scene(Self::DEFAULT_PLAYHEAD_COLOR)
@@ -1063,6 +1102,47 @@ impl OverlayScene {
         let commands = self.to_commands();
         crate::raster::composite_commands_onto(static_image, scale, &commands)
     }
+
+    /// Returns a copy of this overlay with all playheads, meter bars, and dynamic commands
+    /// subtracted or clipped against `occluders` in logical coordinates.
+    pub fn occluded(&self, occluders: &[Rect], scale: f32) -> Self {
+        if occluders.iter().all(|r| r.is_empty()) {
+            return self.clone();
+        }
+        let mut playheads = Vec::with_capacity(self.playheads.len());
+        for &(rect, color) in &self.playheads {
+            if rect.is_empty() {
+                continue;
+            }
+            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                playheads.push((rect, color));
+            } else {
+                for piece in subtract_occluders_from_rect(rect, occluders) {
+                    playheads.push((piece, color));
+                }
+            }
+        }
+        let mut meter_bars = Vec::with_capacity(self.meter_bars.len());
+        for &(rect, color) in &self.meter_bars {
+            if rect.is_empty() {
+                continue;
+            }
+            if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                meter_bars.push((rect, color));
+            } else {
+                for piece in subtract_occluders_from_rect(rect, occluders) {
+                    meter_bars.push((piece, color));
+                }
+            }
+        }
+        let mut commands = Vec::with_capacity(self.commands.len());
+        append_occluded_commands(&self.commands, occluders, scale, &mut commands);
+        Self {
+            playheads,
+            meter_bars,
+            commands,
+        }
+    }
 }
 
 impl From<&HighFreqOverlay> for OverlayScene {
@@ -1200,6 +1280,9 @@ pub struct FrameScene {
     pub layers: Vec<RetainedLayer>,
     pub dirty_rects: Vec<Rect>,
     pub overlay: HighFreqOverlay,
+    /// Logical-coordinate occluder rectangles (active E4Float Peek/Popover/Modal/Toast)
+    /// subtracted/clipped from `overlay` so playheads and meters never draw over floats.
+    pub overlay_occluders: Vec<Rect>,
     pub backdrop_time_sec: Option<f32>,
 }
 
@@ -1210,6 +1293,7 @@ impl FrameScene {
             layers: Vec::new(),
             dirty_rects: Vec::new(),
             overlay: HighFreqOverlay::default(),
+            overlay_occluders: Vec::new(),
             backdrop_time_sec: None,
         }
     }
@@ -1255,7 +1339,14 @@ impl FrameScene {
             push_balanced(&mut flat, &layer.commands, backdrop_override);
             flat.push(Command::PopClip);
         }
-        push_balanced(&mut flat, &self.overlay.to_commands(playhead_color), None);
+        let overlay_cmds = if self.overlay_occluders.iter().all(|r| r.is_empty()) {
+            self.overlay.to_commands(playhead_color)
+        } else {
+            self.overlay
+                .occluded(&self.overlay_occluders, self.base.scale())
+                .to_commands(playhead_color)
+        };
+        push_balanced(&mut flat, &overlay_cmds, None);
         flat
     }
 }
@@ -1725,5 +1816,215 @@ fn hash_command(h: &mut FnvHasher, command: &Command, ignore_backdrop_time: bool
             hash_color(h, *chamfer_shade);
             h.write_f32(*grain_strength);
         }
+    }
+}
+
+fn subtract_rect(rect: Rect, occluder: Rect, out: &mut Vec<Rect>) {
+    if rect.is_empty() {
+        return;
+    }
+    if occluder.is_empty() || !rect.intersects(occluder) {
+        out.push(rect);
+        return;
+    }
+    let rx0 = rect.x;
+    let ry0 = rect.y;
+    let rx1 = rect.right();
+    let ry1 = rect.bottom();
+    let ox0 = occluder.x.max(rx0);
+    let oy0 = occluder.y.max(ry0);
+    let ox1 = occluder.right().min(rx1);
+    let oy1 = occluder.bottom().min(ry1);
+
+    if ox1 <= ox0 || oy1 <= oy0 {
+        out.push(rect);
+        return;
+    }
+
+    if oy0 > ry0 {
+        let top = Rect::new(rx0, ry0, rx1 - rx0, oy0 - ry0);
+        if !top.is_empty() {
+            out.push(top);
+        }
+    }
+    if ry1 > oy1 {
+        let bot = Rect::new(rx0, oy1, rx1 - rx0, ry1 - oy1);
+        if !bot.is_empty() {
+            out.push(bot);
+        }
+    }
+    if ox0 > rx0 {
+        let left = Rect::new(rx0, oy0, ox0 - rx0, oy1 - oy0);
+        if !left.is_empty() {
+            out.push(left);
+        }
+    }
+    if rx1 > ox1 {
+        let right = Rect::new(ox1, oy0, rx1 - ox1, oy1 - oy0);
+        if !right.is_empty() {
+            out.push(right);
+        }
+    }
+}
+
+fn subtract_occluders_from_rect(rect: Rect, occluders: &[Rect]) -> Vec<Rect> {
+    if rect.is_empty() {
+        return Vec::new();
+    }
+    let mut current = vec![rect];
+    let mut next = Vec::new();
+    for &occ in occluders {
+        if occ.is_empty() {
+            continue;
+        }
+        next.clear();
+        let mut any_hit = false;
+        for &piece in &current {
+            if piece.intersects(occ) {
+                any_hit = true;
+                subtract_rect(piece, occ, &mut next);
+            } else {
+                next.push(piece);
+            }
+        }
+        if any_hit {
+            std::mem::swap(&mut current, &mut next);
+            if current.is_empty() {
+                break;
+            }
+        }
+    }
+    current
+}
+
+fn append_occluded_commands(
+    commands: &[Command],
+    occluders: &[Rect],
+    scale: f32,
+    out: &mut Vec<Command>,
+) {
+    if occluders.iter().all(|o| o.is_empty()) {
+        out.extend(commands.iter().cloned());
+        return;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let aa_pad = 1.5 / scale.max(1.0);
+    for cmd in commands {
+        match cmd {
+            Command::PushClip(_)
+            | Command::PushRoundedClip { .. }
+            | Command::PopClip
+            | Command::PushLayer { .. }
+            | Command::PopLayer => {
+                out.push(cmd.clone());
+            }
+            Command::Rect {
+                rect,
+                radius,
+                color,
+            } if *radius <= 0.0 => {
+                if rect.is_empty() {
+                    continue;
+                }
+                if !occluders.iter().any(|o| !o.is_empty() && rect.intersects(*o)) {
+                    out.push(cmd.clone());
+                } else {
+                    for piece in subtract_occluders_from_rect(*rect, occluders) {
+                        out.push(Command::Rect {
+                            rect: piece,
+                            radius: 0.0,
+                            color: *color,
+                        });
+                    }
+                }
+            }
+            other => {
+                let Some(bounds) = other.bounds(scale) else {
+                    continue;
+                };
+                if !occluders
+                    .iter()
+                    .any(|o| !o.is_empty() && bounds.intersects(*o))
+                {
+                    out.push(other.clone());
+                } else if !subtract_occluders_from_rect(bounds, occluders).is_empty() {
+                    for piece in subtract_occluders_from_rect(bounds.inflate(aa_pad), occluders) {
+                        out.push(Command::PushClip(piece));
+                        out.push(other.clone());
+                        out.push(Command::PopClip);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rasterize;
+
+    #[test]
+    fn frame_scene_defaults_overlay_occluders_empty() {
+        let scene = Scene::new(100, 100, Color::rgb(0x10, 0x10, 0x10));
+        let frame = FrameScene::new(scene.clone());
+        assert!(frame.overlay_occluders.is_empty());
+        assert!(FrameScene::from(scene).overlay_occluders.is_empty());
+    }
+
+    #[test]
+    fn flatten_subtracts_playhead_and_meters_against_overlay_occluders() {
+        let peek = Rect::new(40.0, 40.0, 120.0, 80.0);
+        let toast = Rect::new(170.0, 60.0, 24.0, 40.0);
+        let peek_col = Color::rgb(0x28, 0x32, 0x40);
+        let toast_col = Color::rgb(0x36, 0x42, 0x52);
+        let playhead_col = Color::rgb(0xE0, 0xA0, 0x30);
+        let meter_col = Color::rgb(0x40, 0xC8, 0x70);
+
+        let mut base = Scene::with_scale(220, 160, 1.0, Color::rgb(0x12, 0x14, 0x18));
+        base.push(Command::Rect {
+            rect: peek,
+            radius: 0.0,
+            color: peek_col,
+        });
+        base.push(Command::Rect {
+            rect: toast,
+            radius: 0.0,
+            color: toast_col,
+        });
+
+        let mut frame = FrameScene::new(base);
+        frame.overlay.push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
+        frame
+            .overlay
+            .push_meter_bar(Rect::new(176.0, 20.0, 8.0, 120.0), meter_col);
+        frame.overlay.push_ring(
+            Rect::new(148.0, 64.0, 28.0, 28.0),
+            0.75,
+            3.0,
+            Color::rgb(0x50, 0x90, 0xE0),
+        );
+        frame.overlay_occluders = vec![peek, toast];
+
+        let img = rasterize(&frame.flatten(playhead_col)).expect("cpu rasterize");
+
+        // Above & below Peek: playhead is drawn
+        assert_eq!(img.pixel(101, 20), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        assert_eq!(img.pixel(101, 135), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        // Inside Peek: playhead must NOT draw over Peek
+        assert_eq!(img.pixel(101, 80), Some([0x28, 0x32, 0x40, 0xFF]));
+
+        // Above & below Toast: meter bar is drawn
+        assert_eq!(img.pixel(180, 30), Some([0x40, 0xC8, 0x70, 0xFF]));
+        assert_eq!(img.pixel(180, 120), Some([0x40, 0xC8, 0x70, 0xFF]));
+        // Inside Toast: meter bar must NOT draw over Toast
+        assert_eq!(img.pixel(180, 80), Some([0x36, 0x42, 0x52, 0xFF]));
+
+        // Inside Peek where mod ring overlaps: ring must NOT draw over Peek
+        assert_eq!(img.pixel(155, 78), Some([0x28, 0x32, 0x40, 0xFF]));
     }
 }

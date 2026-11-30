@@ -460,3 +460,612 @@ pub fn draw_color_picker_popover(
         default_btn,
     }
 }
+
+/// Target semantic domain for direct keyboard numeric entry (`[B4]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumericDomain {
+    /// Dimensionless scalar clamped to `[min, max]`.
+    Scalar { min: f32, max: f32 },
+    /// Normalized `[0.0, 1.0]` parameter (`"75%"` -> `0.75`).
+    Normalized,
+    /// Percentage value (`"75%"` -> `75.0`, `"75"` -> `75.0`) clamped to `[min, max]`.
+    Percent { min: f32, max: f32 },
+    /// Frequency in Hertz (`"1.2k"` / `"1.2 kHz"` -> `1200.0`, `"A4"` -> `440.0`).
+    FrequencyHz { min: f32, max: f32 },
+    /// Level in decibels (`"-6"` / `"-6 dB"` -> `-6.0`, `"-inf"` -> `min`).
+    Decibels { min: f32, max: f32 },
+    /// Duration in milliseconds (`"120 ms"` -> `120.0`, `"1.5 s"` -> `1500.0`, `"450m"` -> `0.45`).
+    Milliseconds { min: f32, max: f32 },
+    /// Duration in seconds (`"1.5 s"` -> `1.5`, `"450 ms"` -> `0.45`, `"450m"` -> `0.45`).
+    Seconds { min: f32, max: f32 },
+    /// MIDI note number `0.0..=127.0` (`"A4"` -> `69.0`, `"C#3"` -> `49.0`, `"Bb2"` -> `46.0`).
+    MidiNote,
+    /// Project tempo in BPM (`"120"`, `"128.5 bpm"`).
+    Bpm { min: f32, max: f32 },
+    /// Pitch offset in semitones (`"+12 st"`, `"-7"`).
+    Semitones { min: f32, max: f32 },
+    /// Pitch detune in cents (`"-25 ct"`, `"+10"`).
+    Cents { min: f32, max: f32 },
+    /// Compressor ratio (`"4:1"` -> `4.0`, `"4.0"` -> `4.0`).
+    Ratio { min: f32, max: f32 },
+}
+
+impl NumericDomain {
+    pub const DEFAULT_PERCENT: Self = Self::Percent {
+        min: 0.0,
+        max: 100.0,
+    };
+    pub const DEFAULT_FREQ: Self = Self::FrequencyHz {
+        min: 20.0,
+        max: 20_000.0,
+    };
+    pub const DEFAULT_DB: Self = Self::Decibels {
+        min: -60.0,
+        max: 12.0,
+    };
+    pub const DEFAULT_BPM: Self = Self::Bpm {
+        min: 20.0,
+        max: 300.0,
+    };
+
+    pub fn clamp(self, value: f32) -> f32 {
+        match self {
+            Self::Normalized => value.clamp(0.0, 1.0),
+            Self::MidiNote => value.clamp(0.0, 127.0),
+            Self::Scalar { min, max }
+            | Self::Percent { min, max }
+            | Self::FrequencyHz { min, max }
+            | Self::Decibels { min, max }
+            | Self::Milliseconds { min, max }
+            | Self::Seconds { min, max }
+            | Self::Bpm { min, max }
+            | Self::Semitones { min, max }
+            | Self::Cents { min, max }
+            | Self::Ratio { min, max } => {
+                if min.is_finite() && max.is_finite() && min <= max {
+                    value.clamp(min, max)
+                } else if min.is_finite() && value < min {
+                    min
+                } else if max.is_finite() && value > max {
+                    max
+                } else {
+                    value
+                }
+            }
+        }
+    }
+}
+
+/// Parses a musical MIDI note name (`"A4"` -> `69`, `"C#3"` -> `49`, `"Bb2"` -> `46`, `"C-1"` -> `0`).
+fn parse_midi_note_name(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    let mut chars = s.chars();
+    let letter = chars.next()?;
+    let base_semi: i32 = match letter.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let mut rest = chars.as_str();
+    let accidental: i32 = if let Some(after) = rest
+        .strip_prefix('#')
+        .or_else(|| rest.strip_prefix('♯'))
+    {
+        rest = after;
+        1
+    } else if let Some(after) = rest
+        .strip_prefix('b')
+        .or_else(|| rest.strip_prefix('B'))
+        .or_else(|| rest.strip_prefix('♭'))
+    {
+        rest = after;
+        -1
+    } else {
+        0
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let octave: i32 = rest.parse().ok()?;
+    if !(-1..=9).contains(&octave) {
+        return None;
+    }
+    let midi = (octave + 1) * 12 + base_semi + accidental;
+    Some(midi.clamp(0, 127) as u8)
+}
+
+/// Splits a trimmed string into a leading numeric token and a trimmed trailing suffix.
+fn split_number_and_suffix(s: &str) -> Option<(f32, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits += 1;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            digits += 1;
+            i += 1;
+        }
+        if i == frac_start {
+            return None;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    // Only consume scientific exponent if followed by optional sign + digit (so "1.2e" or "1.2E"
+    // doesn't swallow unit prefixes).
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+            exp_i += 1;
+        }
+        let exp_start = exp_i;
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_start {
+            i = exp_i;
+        }
+    }
+    let num: f32 = s[..i].parse().ok()?;
+    if !num.is_finite() {
+        return None;
+    }
+    Some((num, s[i..].trim()))
+}
+
+/// Parses direct keyboard numeric entry in musical/audio units:
+/// - SI suffixes (`"1.2k"` -> `1200.0`, `"450m"` -> `0.45`, `"2.5M"` -> `2_500_000.0`, `"500u"` -> `0.0005`)
+/// - Decibels (`"-6"`, `"-6 dB"`, `"-inf"`, `"-inf dB"`)
+/// - MIDI note names (`"A4"` -> `69.0`, `"C#3"` -> `49.0`, `"Bb2"` -> `46.0`; in `FrequencyHz` -> concert pitch Hz)
+/// - Percentages (`"75%"` -> `75.0` in `Percent`, `0.75` in `Normalized`)
+/// - Time/freq/BPM/pitch/ratio units (`ms`, `s`, `Hz`, `kHz`, `BPM`, `st`, `ct`, `:1`)
+pub fn parse_numeric_entry(input: &str, domain: NumericDomain) -> Option<f32> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(domain, NumericDomain::Decibels { .. })
+        && matches!(lower.as_str(), "-inf" | "-inf db" | "-∞" | "-∞ db" | "-oo")
+    {
+        let NumericDomain::Decibels { min, .. } = domain else {
+            unreachable!();
+        };
+        return Some(if min.is_finite() {
+            min
+        } else {
+            f32::NEG_INFINITY
+        });
+    }
+
+    if let Some(midi) = parse_midi_note_name(trimmed) {
+        match domain {
+            NumericDomain::MidiNote => return Some(f32::from(midi)),
+            NumericDomain::FrequencyHz { .. } => {
+                let hz = 440.0 * 2.0_f32.powf((f32::from(midi) - 69.0) / 12.0);
+                return Some(domain.clamp(hz));
+            }
+            _ => return None,
+        }
+    }
+
+    let (base, suffix) = split_number_and_suffix(trimmed)?;
+    let suffix_lower = suffix.to_ascii_lowercase();
+
+    let scaled = if suffix.is_empty() {
+        base
+    } else if suffix == "%" {
+        match domain {
+            NumericDomain::Percent { .. } => base,
+            NumericDomain::Normalized | NumericDomain::Scalar { .. } => {
+                (f64::from(base) * 0.01) as f32
+            }
+            _ => return None,
+        }
+    } else if suffix == "k" || suffix == "K" {
+        match domain {
+            NumericDomain::Decibels { .. }
+            | NumericDomain::MidiNote
+            | NumericDomain::Ratio { .. } => return None,
+            _ => base * 1_000.0,
+        }
+    } else if suffix == "m" {
+        match domain {
+            NumericDomain::Decibels { .. }
+            | NumericDomain::MidiNote
+            | NumericDomain::Bpm { .. }
+            | NumericDomain::Ratio { .. } => return None,
+            _ => (f64::from(base) * 0.001) as f32,
+        }
+    } else if suffix == "M" {
+        match domain {
+            NumericDomain::Scalar { .. } | NumericDomain::FrequencyHz { .. } => base * 1_000_000.0,
+            _ => return None,
+        }
+    } else if matches!(suffix, "u" | "µ" | "μ") {
+        match domain {
+            NumericDomain::Scalar { .. }
+            | NumericDomain::Seconds { .. }
+            | NumericDomain::Milliseconds { .. } => (f64::from(base) * 1e-6) as f32,
+            _ => return None,
+        }
+    } else if suffix_lower == "hz" {
+        match domain {
+            NumericDomain::FrequencyHz { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if suffix_lower == "khz" {
+        match domain {
+            NumericDomain::FrequencyHz { .. } | NumericDomain::Scalar { .. } => base * 1_000.0,
+            _ => return None,
+        }
+    } else if suffix == "MHz" {
+        match domain {
+            NumericDomain::FrequencyHz { .. } | NumericDomain::Scalar { .. } => base * 1_000_000.0,
+            _ => return None,
+        }
+    } else if suffix_lower == "db" {
+        match domain {
+            NumericDomain::Decibels { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if suffix_lower == "ms" {
+        match domain {
+            NumericDomain::Milliseconds { .. } | NumericDomain::Scalar { .. } => base,
+            NumericDomain::Seconds { .. } => (f64::from(base) * 0.001) as f32,
+            _ => return None,
+        }
+    } else if suffix_lower == "s" || suffix_lower == "sec" {
+        match domain {
+            NumericDomain::Milliseconds { .. } => base * 1_000.0,
+            NumericDomain::Seconds { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if suffix_lower == "bpm" {
+        match domain {
+            NumericDomain::Bpm { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if matches!(suffix_lower.as_str(), "st" | "semi" | "semitones") || suffix == "半音" {
+        match domain {
+            NumericDomain::Semitones { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if matches!(suffix_lower.as_str(), "ct" | "cents") {
+        match domain {
+            NumericDomain::Cents { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else if suffix.replace(' ', "") == ":1" {
+        match domain {
+            NumericDomain::Ratio { .. } | NumericDomain::Scalar { .. } => base,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+
+    if !scaled.is_finite() {
+        return None;
+    }
+    Some(domain.clamp(scaled))
+}
+
+/// Pure inline keyboard edit buffer for numeric parameter fields (`[B4]`).
+///
+/// Opens with `select_all = true` so immediate typing replaces the pre-populated readout,
+/// while cursor keys or backspace allow fine editing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineNumericEdit {
+    pub buffer: String,
+    pub cursor: usize,
+    pub select_all: bool,
+    pub domain: NumericDomain,
+    pub original_value: f32,
+}
+
+impl InlineNumericEdit {
+    pub fn new(initial_text: impl Into<String>, original_value: f32, domain: NumericDomain) -> Self {
+        let buffer = initial_text.into();
+        let cursor = buffer.len();
+        Self {
+            buffer,
+            cursor,
+            select_all: true,
+            domain,
+            original_value,
+        }
+    }
+
+    pub fn push_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        if self.select_all {
+            self.buffer.clear();
+            self.cursor = 0;
+            self.select_all = false;
+        }
+        let idx = self.cursor.min(self.buffer.len());
+        self.buffer.insert(idx, ch);
+        self.cursor = idx + ch.len_utf8();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.select_all {
+            self.buffer.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        if self.cursor == 0 || self.buffer.is_empty() {
+            return;
+        }
+        let mut prev = self.cursor.min(self.buffer.len()) - 1;
+        while prev > 0 && !self.buffer.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.buffer.drain(prev..self.cursor.min(self.buffer.len()));
+        self.cursor = prev;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.select_all {
+            self.buffer.clear();
+            self.cursor = 0;
+            self.select_all = false;
+            return;
+        }
+        let idx = self.cursor.min(self.buffer.len());
+        if idx >= self.buffer.len() {
+            return;
+        }
+        let mut next = idx + 1;
+        while next < self.buffer.len() && !self.buffer.is_char_boundary(next) {
+            next += 1;
+        }
+        self.buffer.drain(idx..next);
+    }
+
+    pub fn move_left(&mut self) {
+        if self.select_all {
+            self.select_all = false;
+            self.cursor = 0;
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let mut prev = self.cursor.min(self.buffer.len()) - 1;
+        while prev > 0 && !self.buffer.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.cursor = prev;
+    }
+
+    pub fn move_right(&mut self) {
+        if self.select_all {
+            self.select_all = false;
+            self.cursor = self.buffer.len();
+            return;
+        }
+        let len = self.buffer.len();
+        if self.cursor >= len {
+            self.cursor = len;
+            return;
+        }
+        let mut next = self.cursor + 1;
+        while next < len && !self.buffer.is_char_boundary(next) {
+            next += 1;
+        }
+        self.cursor = next;
+    }
+
+    pub fn move_home(&mut self) {
+        self.select_all = false;
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.select_all = false;
+        self.cursor = self.buffer.len();
+    }
+
+    pub fn select_all_text(&mut self) {
+        self.select_all = true;
+        self.cursor = self.buffer.len();
+    }
+
+    pub fn parsed(&self) -> Option<f32> {
+        parse_numeric_entry(&self.buffer, self.domain)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.parsed().is_some()
+    }
+
+    /// Commits the current buffer if valid, returning the parsed domain value.
+    pub fn commit(&self) -> Option<f32> {
+        self.parsed()
+    }
+
+    /// Cancels editing and returns the original value untouched.
+    pub fn cancel(&self) -> f32 {
+        self.original_value
+    }
+}
+
+/// Paints an inline keyboard numeric entry box in a recessed `I1 Well` with Lake focus ring
+/// (or red `record` outline if non-empty input is currently invalid), selection highlight, and caret.
+pub fn draw_inline_numeric_edit(ctx: &mut PaintCtx<'_>, rect: Rect, edit: &InlineNumericEdit) {
+    if rect.is_empty() {
+        return;
+    }
+    let pal = ctx.palette;
+    let r = radius::CONTROL;
+    draw_well(rect, r, Some(pal.well), pal, ctx.cmds);
+
+    let outline_col = if !edit.buffer.trim().is_empty() && !edit.is_valid() {
+        pal.record
+    } else {
+        pal.select
+    };
+    ctx.cmds.push(Command::Outline {
+        rect,
+        radius: r,
+        width: 1.5,
+        color: outline_col,
+    });
+
+    let inner = rect.inflate_xy(-6.0, -2.0);
+    if inner.width < 4.0 || inner.height < 4.0 {
+        return;
+    }
+    let style = &type_scale::READOUT_11;
+    let text_w = ctx.text.measure(&edit.buffer, style).0;
+    if edit.select_all && !edit.buffer.is_empty() {
+        let sel_w = text_w.min(inner.width);
+        let sel_r = Rect::new(inner.x, inner.y + 1.0, sel_w, (inner.height - 2.0).max(2.0));
+        ctx.cmds.push(Command::Rect {
+            rect: sel_r,
+            radius: 2.0,
+            color: pal.select.with_alpha(0.24),
+        });
+    }
+
+    if !edit.buffer.is_empty() {
+        ctx.text
+            .draw_label(&edit.buffer, style, inner, TextAlign::Start, pal.ink, ctx.cmds);
+    }
+
+    if !edit.select_all {
+        let cidx = edit.cursor.min(edit.buffer.len());
+        let caret_offset = if cidx == 0 {
+            0.0
+        } else {
+            ctx.text.measure(&edit.buffer[..cidx], style).0
+        };
+        let cx = (inner.x + caret_offset).min(inner.right() - 1.0);
+        let ch = (inner.height - 4.0).max(8.0);
+        let cy = inner.center().y - ch * 0.5;
+        ctx.cmds.push(Command::Rect {
+            rect: Rect::new(cx, cy, 1.5, ch),
+            radius: 0.75,
+            color: pal.select,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_ui_core::{TextEngine, ThemeCraft};
+
+    #[test]
+    fn parse_si_suffixes_and_frequencies() {
+        let hz = NumericDomain::DEFAULT_FREQ;
+        assert_eq!(parse_numeric_entry("1.2k", hz), Some(1200.0));
+        assert_eq!(parse_numeric_entry("1.2 kHz", hz), Some(1200.0));
+        assert_eq!(parse_numeric_entry("440 Hz", hz), Some(440.0));
+        assert_eq!(parse_numeric_entry("450m", NumericDomain::Scalar { min: 0.0, max: 10.0 }), Some(0.45));
+        assert_eq!(parse_numeric_entry("2.4K", NumericDomain::Scalar { min: 0.0, max: 10_000.0 }), Some(2400.0));
+        // Clamped to audio band in DEFAULT_FREQ
+        assert_eq!(parse_numeric_entry("450m", hz), Some(20.0));
+        assert_eq!(parse_numeric_entry("40k", hz), Some(20_000.0));
+    }
+
+    #[test]
+    fn parse_decibels_and_neg_inf() {
+        let db = NumericDomain::DEFAULT_DB;
+        assert_eq!(parse_numeric_entry("-6", db), Some(-6.0));
+        assert_eq!(parse_numeric_entry("-6 dB", db), Some(-6.0));
+        assert_eq!(parse_numeric_entry("+3.5dB", db), Some(3.5));
+        assert_eq!(parse_numeric_entry("-inf", db), Some(-60.0));
+        assert_eq!(parse_numeric_entry("-INF dB", db), Some(-60.0));
+        assert_eq!(parse_numeric_entry("-∞", db), Some(-60.0));
+        assert_eq!(parse_numeric_entry("0", db), Some(0.0));
+    }
+
+    #[test]
+    fn parse_midi_note_names_and_pitch_to_hz() {
+        assert_eq!(parse_numeric_entry("A4", NumericDomain::MidiNote), Some(69.0));
+        assert_eq!(parse_numeric_entry("C#3", NumericDomain::MidiNote), Some(49.0));
+        assert_eq!(parse_numeric_entry("Bb2", NumericDomain::MidiNote), Some(46.0));
+        assert_eq!(parse_numeric_entry("C4", NumericDomain::MidiNote), Some(60.0));
+        assert_eq!(parse_numeric_entry("C-1", NumericDomain::MidiNote), Some(0.0));
+        assert_eq!(parse_numeric_entry("G9", NumericDomain::MidiNote), Some(127.0));
+        assert_eq!(parse_numeric_entry("69", NumericDomain::MidiNote), Some(69.0));
+
+        let a4_hz = parse_numeric_entry("A4", NumericDomain::DEFAULT_FREQ).unwrap();
+        assert!((a4_hz - 440.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_percentages_ms_bpm_ratio_and_reject_invalid() {
+        assert_eq!(parse_numeric_entry("75%", NumericDomain::DEFAULT_PERCENT), Some(75.0));
+        assert_eq!(parse_numeric_entry("75%", NumericDomain::Normalized), Some(0.75));
+        assert_eq!(parse_numeric_entry("120 ms", NumericDomain::Milliseconds { min: 0.0, max: 2000.0 }), Some(120.0));
+        assert_eq!(parse_numeric_entry("1.5 s", NumericDomain::Milliseconds { min: 0.0, max: 2000.0 }), Some(1500.0));
+        assert_eq!(parse_numeric_entry("450 ms", NumericDomain::Seconds { min: 0.0, max: 10.0 }), Some(0.45));
+        assert_eq!(parse_numeric_entry("128.5 bpm", NumericDomain::DEFAULT_BPM), Some(128.5));
+        assert_eq!(parse_numeric_entry("4:1", NumericDomain::Ratio { min: 1.0, max: 20.0 }), Some(4.0));
+        assert_eq!(parse_numeric_entry("+12 st", NumericDomain::Semitones { min: -24.0, max: 24.0 }), Some(12.0));
+        assert_eq!(parse_numeric_entry("-25 ct", NumericDomain::Cents { min: -50.0, max: 50.0 }), Some(-25.0));
+
+        assert_eq!(parse_numeric_entry("", NumericDomain::DEFAULT_FREQ), None);
+        assert_eq!(parse_numeric_entry("   ", NumericDomain::DEFAULT_DB), None);
+        assert_eq!(parse_numeric_entry("abc", NumericDomain::DEFAULT_BPM), None);
+        assert_eq!(parse_numeric_entry("120 bpm", NumericDomain::DEFAULT_FREQ), None);
+        assert_eq!(parse_numeric_entry("1.2.3", NumericDomain::Normalized), None);
+        assert_eq!(parse_numeric_entry("Z4", NumericDomain::MidiNote), None);
+    }
+
+    #[test]
+    fn inline_numeric_edit_buffer_and_paint() {
+        let mut edit = InlineNumericEdit::new("2.40 kHz", 2400.0, NumericDomain::DEFAULT_FREQ);
+        assert!(edit.select_all);
+        assert_eq!(edit.commit(), Some(2400.0));
+
+        // First typed char replaces selected initial readout
+        edit.push_char('1');
+        assert!(!edit.select_all);
+        assert_eq!(edit.buffer, "1");
+        edit.push_char('.');
+        edit.push_char('2');
+        edit.push_char('k');
+        assert_eq!(edit.commit(), Some(1200.0));
+
+        edit.move_left();
+        edit.backspace();
+        assert_eq!(edit.buffer, "1.k");
+        assert!(!edit.is_valid());
+        edit.push_char('5');
+        assert_eq!(edit.buffer, "1.5k");
+        assert_eq!(edit.commit(), Some(1500.0));
+        assert_eq!(edit.cancel(), 2400.0);
+
+        let theme = ThemeId::Tide;
+        let craft = ThemeCraft::for_theme(theme);
+        let mut text = TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+        draw_inline_numeric_edit(&mut ctx, Rect::new(10.0, 10.0, 96.0, 22.0), &edit);
+        assert!(cmds.iter().any(|c| matches!(c, Command::Outline { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, Command::Mask { .. })));
+    }
+}

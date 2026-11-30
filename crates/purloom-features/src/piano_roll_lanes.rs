@@ -37,10 +37,10 @@ pub const EXPR_PITCH_MAX_CENTS: f32 = 2400.0;
 
 pub(crate) const EXPR_PAD_TOP: f32 = 8.0;
 pub(crate) const EXPR_PAD_BOT: f32 = 6.0;
-const EXPR_TAB_W: f32 = 58.0;
-const EXPR_AXIS_X_OFFSET: f32 = 68.0;
-const EXPR_AXIS_W: f32 = 30.0;
-const EXPR_PLOT_LEFT_INSET: f32 = 100.0;
+const EXPR_TAB_W: f32 = 68.0;
+const EXPR_AXIS_X_OFFSET: f32 = 78.0;
+const EXPR_AXIS_W: f32 = 28.0;
+const EXPR_PLOT_LEFT_INSET: f32 = 110.0;
 
 pub(crate) struct LowerLanesLayout {
     pub expr_list: Vec<(ExprLaneKind, Rect)>,
@@ -118,6 +118,23 @@ pub fn expr_norm_to_y(plot: Rect, norm: f32) -> f32 {
     inner_bot - finite_clamp(norm, 0.0, 1.0, 0.0) * inner_h
 }
 
+/// Returns true when `note.mpe_curve` carries active multi-point expression data for `lane`.
+pub(crate) fn note_has_lane_mpe_curve(note: &MidiNoteVm, lane: ExprLaneKind) -> bool {
+    if note.mpe_curve.len() < 2 {
+        return false;
+    }
+    match lane {
+        ExprLaneKind::Timbre => true,
+        ExprLaneKind::Pressure => {
+            note.pressure > 1e-3
+                || ((note.timbre - 0.5).abs() <= 1e-3
+                    && note.mpe_curve.iter().any(|&(_, v)| v > 1e-3))
+        }
+        ExprLaneKind::Pitch => note.pitch_bend_cents.abs() > 0.5,
+        _ => false,
+    }
+}
+
 pub(crate) fn layout_lower_lanes(
     lower_sheet: Rect,
     vm: &StudioViewModel,
@@ -158,7 +175,7 @@ pub(crate) fn layout_lower_lanes(
             for note in vm.midi_notes.iter().filter(|n| n.selected == sel_pass) {
                 let sx = note_stem_x(plot, note.start_beat, beat_w);
                 stems.push((note.id, Rect::new(sx - 5.0, plot.y, 10.0, plot.height)));
-                if vm.expr_lane == ExprLaneKind::Timbre && note.mpe_curve.len() >= 2 {
+                if note_has_lane_mpe_curve(note, vm.expr_lane) {
                     let ex =
                         (sx + (note.len_beats * beat_w - 4.0).max(6.0)).min(plot.right() - 2.0);
                     let curve_w = (ex - sx).max(6.0);
@@ -402,7 +419,7 @@ fn paint_expression_section(
         ctx.text.draw_label(
             lane_label(kind),
             &type_scale::CAPTION_10,
-            Rect::new(er.x + 7.0, er.y, (er.width - 14.0).max(8.0), er.height),
+            Rect::new(er.x + 7.0, er.y, (er.width - 19.5).max(8.0), er.height),
             TextAlign::Start,
             if active || hovered {
                 pal.ink
@@ -653,8 +670,8 @@ fn paint_expr_note(
             paint_center_ring(ctx, Point::new(sx, sy), cap_r + 0.4, col, pal.raised);
         }
         ExprLaneKind::Timbre => {
-            if note.mpe_curve.len() >= 2 {
-                paint_timbre_mpe_curve(
+            if note_has_lane_mpe_curve(note, lane) {
+                paint_note_mpe_curve(
                     ctx,
                     ep,
                     note,
@@ -690,46 +707,32 @@ fn paint_expr_note(
             }
         }
         ExprLaneKind::Pressure => {
-            let w = (ex - sx).max(4.0);
-            push_rect(
-                ctx.cmds,
-                Rect::new(sx, sy, w, (inner_bot - sy).max(1.5)),
-                2.0,
-                col.with_alpha(if active { 0.30 } else { 0.18 }),
-            );
-            push_line(
-                ctx.cmds,
-                sx,
-                sy,
-                ex,
-                sy,
-                if active { 1.9 } else { 1.4 },
-                col,
-            );
-            ctx.cmds.push(Command::Circle {
-                center: Point::new(sx, sy),
-                radius: cap_r,
-                color: col,
-            });
-        }
-        ExprLaneKind::Pitch => {
-            let w = (ex - sx).max(4.0);
-            let delta = (sy - mid_y).abs();
-            if delta > 0.75 {
+            if note_has_lane_mpe_curve(note, lane) {
+                paint_note_mpe_curve(
+                    ctx,
+                    ep,
+                    note,
+                    sx,
+                    (ex - sx).max(6.0),
+                    inner_bot,
+                    col,
+                    input,
+                );
+            } else {
+                let w = (ex - sx).max(4.0);
                 push_rect(
                     ctx.cmds,
-                    Rect::new(sx, sy.min(mid_y), w, delta),
-                    1.5,
-                    col.with_alpha(if active { 0.26 } else { 0.16 }),
+                    Rect::new(sx, sy, w, (inner_bot - sy).max(1.5)),
+                    2.0,
+                    col.with_alpha(if active { 0.30 } else { 0.18 }),
                 );
-                push_line(ctx.cmds, sx, mid_y, sx, sy, 1.4, col);
                 push_line(
                     ctx.cmds,
                     sx,
                     sy,
                     ex,
                     sy,
-                    if active { 1.9 } else { 1.5 },
+                    if active { 1.9 } else { 1.4 },
                     col,
                 );
                 ctx.cmds.push(Command::Circle {
@@ -737,22 +740,62 @@ fn paint_expr_note(
                     radius: cap_r,
                     color: col,
                 });
+            }
+        }
+        ExprLaneKind::Pitch => {
+            if note_has_lane_mpe_curve(note, lane) {
+                paint_note_mpe_curve(
+                    ctx,
+                    ep,
+                    note,
+                    sx,
+                    (ex - sx).max(6.0),
+                    mid_y,
+                    col,
+                    input,
+                );
             } else {
-                push_line(ctx.cmds, sx, mid_y, ex, mid_y, 1.2, col.with_alpha(0.55));
-                paint_center_ring(ctx, Point::new(sx, mid_y), cap_r, col, pal.raised);
+                let w = (ex - sx).max(4.0);
+                let delta = (sy - mid_y).abs();
+                if delta > 0.75 {
+                    push_rect(
+                        ctx.cmds,
+                        Rect::new(sx, sy.min(mid_y), w, delta),
+                        1.5,
+                        col.with_alpha(if active { 0.26 } else { 0.16 }),
+                    );
+                    push_line(ctx.cmds, sx, mid_y, sx, sy, 1.4, col);
+                    push_line(
+                        ctx.cmds,
+                        sx,
+                        sy,
+                        ex,
+                        sy,
+                        if active { 1.9 } else { 1.5 },
+                        col,
+                    );
+                    ctx.cmds.push(Command::Circle {
+                        center: Point::new(sx, sy),
+                        radius: cap_r,
+                        color: col,
+                    });
+                } else {
+                    push_line(ctx.cmds, sx, mid_y, ex, mid_y, 1.2, col.with_alpha(0.55));
+                    paint_center_ring(ctx, Point::new(sx, mid_y), cap_r, col, pal.raised);
+                }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_timbre_mpe_curve(
+fn paint_note_mpe_curve(
     ctx: &mut PaintCtx<'_>,
     ep: Rect,
     note: &MidiNoteVm,
     sx: f32,
     curve_w: f32,
-    inner_bot: f32,
+    baseline_y: f32,
     col: Color,
     input: &InputState,
 ) {
@@ -766,14 +809,14 @@ fn paint_timbre_mpe_curve(
         last_x = px;
         if pt_idx == 0 {
             stroke_p.move_to(Point::new(px, py));
-            fill_p.move_to(Point::new(px, inner_bot));
+            fill_p.move_to(Point::new(px, baseline_y));
             fill_p.line_to(Point::new(px, py));
         } else {
             stroke_p.line_to(Point::new(px, py));
             fill_p.line_to(Point::new(px, py));
         }
     }
-    fill_p.line_to(Point::new(last_x, inner_bot));
+    fill_p.line_to(Point::new(last_x, baseline_y));
     fill_p.close();
     ctx.cmds.push(Command::Path {
         path: Arc::new(fill_p),
@@ -1054,7 +1097,10 @@ fn paint_automation_section(
     let clip_start_tick = f64::from(layout.clip_start_beat) * PPQ;
     let clip_len_ticks = (f64::from(layout.clip_beats) * PPQ).max(1.0);
     let sampled = sample_auto_curve(auto_pts, clip_start_tick, clip_len_ticks);
-    let pad_y = 3.0_f32.min(ap.height * 0.12);
+    let pad_x = 4.5_f32.min(ap.width * 0.12);
+    let inner_x = ap.x + pad_x;
+    let inner_w = (ap.width - pad_x * 2.0).max(1.0);
+    let pad_y = 4.5_f32.min(ap.height * 0.18);
     let inner_h = (ap.height - pad_y * 2.0).max(1.0);
     let inner_bot = ap.bottom() - pad_y;
     let curve_col = track_color.mix(pal.select, 0.35);
@@ -1063,18 +1109,30 @@ fn paint_automation_section(
         let mut fill_p = PathData::new();
         let mut stroke_p = PathData::new();
         for (i, &(tx, ty, _)) in sampled.iter().enumerate() {
-            let p = Point::new(ap.x + tx * ap.width, inner_bot - ty * inner_h);
+            let p = Point::new(inner_x + tx * inner_w, inner_bot - ty * inner_h);
             if i == 0 {
                 stroke_p.move_to(p);
-                fill_p.move_to(Point::new(p.x, ap.bottom()));
+                if tx <= 1e-3 {
+                    fill_p.move_to(Point::new(ap.x, ap.bottom()));
+                    fill_p.line_to(Point::new(ap.x, p.y));
+                } else {
+                    fill_p.move_to(Point::new(p.x, ap.bottom()));
+                }
                 fill_p.line_to(p);
             } else {
                 stroke_p.line_to(p);
                 fill_p.line_to(p);
             }
         }
-        if let Some(&(last_tx, _, _)) = sampled.last() {
-            fill_p.line_to(Point::new(ap.x + last_tx * ap.width, ap.bottom()));
+        if let Some(&(last_tx, last_ty, _)) = sampled.last() {
+            let last_x = inner_x + last_tx * inner_w;
+            let last_y = inner_bot - last_ty * inner_h;
+            if last_tx >= 1.0 - 1e-3 {
+                fill_p.line_to(Point::new(ap.right(), last_y));
+                fill_p.line_to(Point::new(ap.right(), ap.bottom()));
+            } else {
+                fill_p.line_to(Point::new(last_x, ap.bottom()));
+            }
             fill_p.close();
         }
         ctx.cmds.push(Command::Path {
@@ -1094,7 +1152,7 @@ fn paint_automation_section(
             if is_real {
                 paint_center_ring(
                     ctx,
-                    Point::new(ap.x + tx * ap.width, inner_bot - ty * inner_h),
+                    Point::new(inner_x + tx * inner_w, inner_bot - ty * inner_h),
                     3.0,
                     curve_col,
                     pal.raised,
@@ -1112,7 +1170,7 @@ fn paint_automation_section(
         push_line(ctx.cmds, ap.x, y, ap.right(), y, 1.5, curve_col);
         paint_center_ring(
             ctx,
-            Point::new(ap.x + tx * ap.width, y),
+            Point::new(inner_x + tx * inner_w, y),
             3.0,
             curve_col,
             pal.raised,

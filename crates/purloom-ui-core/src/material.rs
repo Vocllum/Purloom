@@ -194,8 +194,8 @@ impl ThemeCraft {
                 material: Material::TideGlass,
                 backdrop_variant: Some(3),
                 grain: 0.0,
-                float_blur: 18.0,
-                float_opacity: 0.9,
+                float_blur: 22.0,
+                float_opacity: 0.95,
                 ambient_period: 16.0,
                 brushed: None,
             },
@@ -435,4 +435,25 @@ pub fn paper_grain_mask(size: u32, seed: u32) -> Arc<Mask> {
         }
     }
     Arc::new(Mask::new(size, size, coverage).expect("grain mask dimensions are valid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::NIGHT;
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn tide_craft_keeps_high_frosted_legibility_and_night_stays_smoked_glass() {
+        let tide = ThemeCraft::for_theme(ThemeId::Tide);
+        assert_eq!(tide.material, Material::TideGlass);
+        assert!(tide.float_opacity >= 0.93);
+        assert!(tide.float_blur >= 18.0);
+        assert!(tide.is_animated());
+
+        let night = ThemeCraft::for_theme(ThemeId::Night);
+        assert_eq!(night.material, Material::MoonlitGlass);
+        assert!(night.float_blur >= 20.0);
+        assert!(NIGHT.raised.r < 0.25 && NIGHT.raised.g < 0.25 && NIGHT.raised.b < 0.30);
+    }
 }

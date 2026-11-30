@@ -188,7 +188,23 @@ pub fn synth_waveform(seed: u64, count: usize, density: f32) -> Vec<(f32, f32)> 
 pub fn default_auto_points() -> Vec<AutoPointVm> {
     let bar = PPQ * 4.0;
     #[rustfmt::skip]
-    let pts = [(8.0, 0.72), (15.0, 0.72), (16.5, 0.56), (21.0, 0.45), (24.0, 0.86), (32.0, 0.78)];
+    let pts = [
+        (8.0, 0.68),
+        (12.0, 0.68),
+        (15.0, 0.72),
+        (16.5, 0.54),
+        (19.5, 0.42),
+        (22.5, 0.62),
+        (23.75, 0.52),
+        (24.25, 0.74),
+        (25.5, 0.52),
+        (26.75, 0.86),
+        (28.0, 0.58),
+        (29.25, 0.92),
+        (30.5, 0.36),
+        (31.5, 0.78),
+        (32.25, 0.68),
+    ];
     pts.into_iter()
         .map(|(b, value)| AutoPointVm {
             tick: b * bar,
@@ -598,5 +614,42 @@ fn midi_clip(
         stretch_mode: String::new(),
         peaks: Vec::new(),
         mini_notes: notes.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn showcase_automation_curve_has_expressive_chorus_contour() {
+        let bar = PPQ * 4.0;
+        let pts = default_auto_points();
+        let start = 24.0 * bar;
+        let end = 32.0 * bar;
+        let interior: Vec<f32> = pts
+            .iter()
+            .filter(|p| p.tick > start && p.tick < end)
+            .map(|p| p.value)
+            .collect();
+        assert!(
+            interior.len() >= 6,
+            "expected multi-point chorus contour across bars 24..32, got {} pts",
+            interior.len()
+        );
+        let min_v = interior.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = interior.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_v - min_v >= 0.45,
+            "chorus curve must be dynamic, got range {min_v}..{max_v}"
+        );
+        assert!(
+            !pts.iter().any(|p| (p.tick - end).abs() < 1e-3),
+            "no breakpoint right on bar 32 boundary to avoid half-clipped endpoint"
+        );
+        assert!(
+            pts.last().is_some_and(|p| p.tick > end),
+            "trailing point past bar 32 keeps edge interpolation smooth"
+        );
     }
 }

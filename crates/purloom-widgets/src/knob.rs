@@ -4,7 +4,7 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{type_scale, TextAlign};
+use purloom_ui_core::{type_scale, TextAlign, TextEngine, TypeStyle};
 
 use crate::{emit_e1_box, emit_focus_ring, PaintCtx, WidgetState};
 
@@ -133,7 +133,15 @@ pub fn draw_knob(
     let v_pad = if rect.height >= 48.0 { 2.0 } else { 0.0 };
     let gap = if rect.height >= 54.0 { 3.0 } else { 1.5 };
     let label_h = if spec.label.is_some() { 13.0 } else { 0.0 };
-    let readout_h = if spec.readout.is_some() { 13.0 } else { 0.0 };
+    let readout_h = if spec.readout.is_some() {
+        if spec.style == KnobStyle::Mini && rect.height < 42.0 {
+            12.0
+        } else {
+            13.0
+        }
+    } else {
+        0.0
+    };
 
     // Prevent label/readout bands from colliding with the knob cap on short rects.
     let mut show_label = spec.label;
@@ -176,10 +184,32 @@ pub fn draw_knob(
         KnobStyle::Standard => 2.25,
         KnobStyle::Mini => 1.75,
     };
-    let arc_r = (outer_d * 0.5 - arc_w * 0.5).max(4.0);
-    let cap_r = (arc_r - arc_w - 2.0).max(3.5);
+    let (arc_r, cap_r, tick_r0, tick_minor_r1, tick_major_r1) = match spec.style {
+        KnobStyle::Standard if outer_d >= 24.0 => {
+            let ar = (outer_d * 0.5 - arc_w * 0.5 - 2.25).max(4.0);
+            let cr = (ar - arc_w - 1.75).max(3.5);
+            (
+                ar,
+                cr,
+                ar + arc_w * 0.55,
+                ar + arc_w * 0.55 + 1.4,
+                ar + arc_w * 0.55 + 2.4,
+            )
+        }
+        _ => {
+            let ar = (outer_d * 0.5 - arc_w * 0.5 - 1.2).max(4.0);
+            let cr = (ar - arc_w - 1.6).max(3.5);
+            (
+                ar,
+                cr,
+                ar + arc_w * 0.45,
+                ar + arc_w * 0.45 + 1.0,
+                ar + arc_w * 0.45 + 1.7,
+            )
+        }
+    };
 
-    // 1. Track background arc + optional default detent tick
+    // 1. Track background arc + crisp hardware scale ticks & default detent
     ctx.cmds.push(Command::Arc {
         center,
         radius: arc_r,
@@ -188,17 +218,99 @@ pub fn draw_knob(
         width: arc_w,
         color: pal.control_track.with_alpha(pal.control_track.a * alpha_mul),
     });
-    if spec.bipolar || (spec.default_value > 0.01 && spec.default_value < 0.99) {
-        let da = knob_angle(spec.default_value);
-        let (ddx, ddy) = (da.cos(), da.sin());
-        let tick_r0 = arc_r + arc_w * 0.4;
-        let tick_r1 = arc_r + arc_w * 0.4 + 2.5;
-        ctx.cmds.push(Command::Line {
-            from: Point::new(center.x + ddx * tick_r0, center.y + ddy * tick_r0),
-            to: Point::new(center.x + ddx * tick_r1, center.y + ddy * tick_r1),
-            width: 1.25,
-            color: pal.muted.with_alpha(0.75 * alpha_mul),
-        });
+    match spec.style {
+        KnobStyle::Standard if outer_d >= 22.0 => {
+            for step in 0..=10u8 {
+                let norm = f32::from(step) * 0.1;
+                let a = knob_angle(norm);
+                let (dx, dy) = (a.cos(), a.sin());
+                let is_major = step == 0 || step == 10 || (spec.bipolar && step == 5);
+                let (r1, w, col) = if is_major {
+                    (
+                        tick_major_r1,
+                        1.15,
+                        pal.muted.with_alpha(0.85 * alpha_mul),
+                    )
+                } else {
+                    (
+                        tick_minor_r1,
+                        0.85,
+                        pal.line_strong.with_alpha(0.72 * alpha_mul),
+                    )
+                };
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(center.x + dx * tick_r0, center.y + dy * tick_r0),
+                    to: Point::new(center.x + dx * r1, center.y + dy * r1),
+                    width: w,
+                    color: col,
+                });
+            }
+            if spec.default_value > 0.01
+                && spec.default_value < 0.99
+                && !(spec.bipolar && (spec.default_value - 0.5).abs() < 0.02)
+            {
+                let da = knob_angle(spec.default_value);
+                let (ddx, ddy) = (da.cos(), da.sin());
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(center.x + ddx * tick_r0, center.y + ddy * tick_r0),
+                    to: Point::new(
+                        center.x + ddx * (tick_major_r1 + 0.4),
+                        center.y + ddy * (tick_major_r1 + 0.4),
+                    ),
+                    width: 1.25,
+                    color: pal.sub.with_alpha(0.85 * alpha_mul),
+                });
+            }
+        }
+        KnobStyle::Mini if outer_d >= 14.0 => {
+            for norm in [0.0_f32, 0.5, 1.0] {
+                let a = knob_angle(norm);
+                let (dx, dy) = (a.cos(), a.sin());
+                let is_center_bipolar = spec.bipolar && (norm - 0.5).abs() < 0.01;
+                let base_c = if is_center_bipolar {
+                    pal.muted
+                } else {
+                    pal.line_strong
+                };
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(center.x + dx * tick_r0, center.y + dy * tick_r0),
+                    to: Point::new(center.x + dx * tick_major_r1, center.y + dy * tick_major_r1),
+                    width: 0.95,
+                    color: base_c.with_alpha(0.78 * alpha_mul),
+                });
+            }
+            if spec.default_value > 0.01
+                && spec.default_value < 0.99
+                && (spec.default_value - 0.5).abs() >= 0.02
+            {
+                let da = knob_angle(spec.default_value);
+                let (ddx, ddy) = (da.cos(), da.sin());
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(center.x + ddx * tick_r0, center.y + ddy * tick_r0),
+                    to: Point::new(
+                        center.x + ddx * (tick_major_r1 + 0.3),
+                        center.y + ddy * (tick_major_r1 + 0.3),
+                    ),
+                    width: 1.1,
+                    color: pal.muted.with_alpha(0.85 * alpha_mul),
+                });
+            }
+        }
+        _ => {
+            if spec.bipolar || (spec.default_value > 0.01 && spec.default_value < 0.99) {
+                let da = knob_angle(spec.default_value);
+                let (ddx, ddy) = (da.cos(), da.sin());
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(center.x + ddx * tick_r0, center.y + ddy * tick_r0),
+                    to: Point::new(
+                        center.x + ddx * tick_major_r1,
+                        center.y + ddy * tick_major_r1,
+                    ),
+                    width: 1.25,
+                    color: pal.muted.with_alpha(0.75 * alpha_mul),
+                });
+            }
+        }
     }
 
     // 2. Active value sweep arc
@@ -292,19 +404,27 @@ pub fn draw_knob(
         color: pointer_c,
     });
 
-    // 6. Optional label (above) & tabular mono readout (below) with clean vertical rhythm
-    if let Some(label) = show_label {
+    // 6. Optional label (above) & tabular mono readout (below) with adaptive step-down on tight widths
+    let text_avail_w = (rect.width - 1.0).max(0.0);
+    if let Some(label) = show_label.filter(|_| rect.width >= 12.0) {
         let lr = Rect::new(rect.x, rect.y + v_pad, rect.width, label_h);
+        let lbl_style = fit_knob_type_style(
+            ctx.text,
+            label,
+            type_scale::SMALL_10_5,
+            text_avail_w,
+            &[9.5, 9.0, 8.5],
+        );
         ctx.text.draw_label(
             label,
-            &type_scale::SMALL_10_5,
+            &lbl_style,
             lr,
             TextAlign::Center,
             pal.muted.with_alpha(pal.muted.a * alpha_mul),
             ctx.cmds,
         );
     }
-    if let Some(readout) = show_readout {
+    if let Some(readout) = show_readout.filter(|_| rect.width >= 12.0) {
         let rr = Rect::new(
             rect.x,
             rect.bottom() - v_pad - readout_h,
@@ -316,9 +436,21 @@ pub fn draw_knob(
         } else {
             pal.sub
         };
+        let (base_ro, steps): (TypeStyle, &[f32]) = match spec.style {
+            KnobStyle::Standard => (type_scale::READOUT_11, &[10.5, 10.0, 9.5, 9.0, 8.5]),
+            KnobStyle::Mini => (
+                TypeStyle {
+                    size: 10.0,
+                    line_height: 12.5,
+                    ..type_scale::READOUT_11
+                },
+                &[9.5, 9.0, 8.5],
+            ),
+        };
+        let ro_style = fit_knob_type_style(ctx.text, readout, base_ro, text_avail_w, steps);
         ctx.text.draw_label(
             readout,
-            &type_scale::READOUT_11,
+            &ro_style,
             rr,
             TextAlign::Center,
             readout_c.with_alpha(readout_c.a * alpha_mul),
@@ -332,6 +464,115 @@ pub fn draw_knob(
         outer_d,
         outer_d,
     );
-    emit_focus_ring(cap_rect, r, state.focused, pal, ctx.cmds);
+    if !state.disabled {
+        emit_focus_ring(cap_rect, r, state.focused, pal, ctx.cmds);
+    }
     hit_rect
+}
+
+fn fit_knob_type_style(
+    text_engine: &mut TextEngine,
+    text: &str,
+    base: TypeStyle,
+    avail_w: f32,
+    sizes: &[f32],
+) -> TypeStyle {
+    if text_engine.measure(text, &base).0 <= avail_w + 0.01 {
+        return base;
+    }
+    for &sz in sizes {
+        let candidate = TypeStyle {
+            size: sz,
+            line_height: (sz + 2.5).max(sz),
+            ..base
+        };
+        if text_engine.measure(text, &candidate).0 <= avail_w + 0.01 {
+            return candidate;
+        }
+    }
+    let last = *sizes.last().unwrap_or(&base.size);
+    TypeStyle {
+        size: last,
+        line_height: (last + 2.5).max(last),
+        ..base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_ui_core::{ClipHue, ThemeCraft, ThemeId};
+
+    #[test]
+    fn tight_width_readouts_step_down_without_truncating_and_keep_tabular() {
+        let mut text = TextEngine::bundled_only();
+        for (ro, w) in [
+            ("-9.0 dB", 44.0_f32),
+            ("2.40 kHz", 46.0),
+            ("+2.0 dB", 44.0),
+            ("-1.2 dB", 44.0),
+            ("5.2 kHz", 44.0),
+        ] {
+            let styled = fit_knob_type_style(
+                &mut text,
+                ro,
+                type_scale::READOUT_11,
+                w - 1.0,
+                &[10.5, 10.0, 9.5, 9.0, 8.5],
+            );
+            assert!(styled.tabular, "knob readout must stay tabular");
+            let shaped = text.shape_line(ro, &styled, Some(w));
+            assert!(
+                !shaped.truncated,
+                "readout '{ro}' at width {w} truncated to '{}' (style size {})",
+                shaped.text,
+                styled.size
+            );
+        }
+
+        for (lbl, w) in [("FX", 34.0_f32), ("Room", 34.0), ("Plate", 34.0), ("Pan", 34.0)] {
+            let base = TypeStyle {
+                size: 10.0,
+                line_height: 12.5,
+                ..type_scale::READOUT_11
+            };
+            let styled = fit_knob_type_style(&mut text, lbl, base, w - 1.0, &[9.5, 9.0, 8.5]);
+            let shaped = text.shape_line(lbl, &styled, Some(w));
+            assert!(
+                !shaped.truncated,
+                "mini knob label '{lbl}' at width {w} truncated to '{}'",
+                shaped.text
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_tick_scale_renders_across_all_five_themes() {
+        let mut text = TextEngine::bundled_only();
+        for theme in ThemeId::ALL {
+            let craft = ThemeCraft::for_theme(theme);
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(theme, &craft, &mut text, &mut cmds);
+            let spec = KnobSpec::new(0.45, ClipHue::Ochre.color(theme))
+                .default_value(0.25)
+                .label("Cutoff")
+                .readout("2.40 kHz");
+            let hit = draw_knob(
+                &mut ctx,
+                Rect::new(0.0, 0.0, 48.0, 68.0),
+                &spec,
+                WidgetState::NORMAL,
+            );
+            assert!(!hit.is_empty());
+            let tick_count = cmds
+                .iter()
+                .filter(|c| matches!(c, Command::Line { .. }))
+                .count();
+            // 11 hardware scale ticks + 1 default detent + 1 pointer line = 13 lines
+            assert!(
+                tick_count >= 12,
+                "{theme:?}: expected hardware tick scale + pointer, got {tick_count} lines"
+            );
+        }
+    }
 }

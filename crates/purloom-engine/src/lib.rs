@@ -53,7 +53,8 @@ pub use launcher::{LaunchTiming, LauncherAction, LauncherReport, LauncherSource,
 pub use live::{LiveConfig, LiveEvent};
 pub use midi::{
     offset_in_block, parse_midi, MidiConsumers, MidiEvent, MidiParse, MidiPorts, MidiSender,
-    MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
+    CONTROL_ALL_NOTES_OFF, CONTROL_ALL_SOUND_OFF, CONTROL_MOD_WHEEL, CONTROL_SLIDE,
+    CONTROL_SUSTAIN, MAX_MIDI_EVENTS_PER_CALLBACK, MAX_MIDI_PORTS, MIDI_QUEUE_EVENTS,
 };
 pub use mix::{audible, bus_target, pan_gains, BusMix};
 pub use offline::{render_blocks, render_offline, RenderError, MAX_RENDER_BLOCK};
@@ -102,12 +103,21 @@ pub use transport::{
 
 mod capture;
 mod clock;
+mod dsp_probe;
 mod host;
 mod negotiate;
 mod preview;
 mod telemetry;
 
-pub use capture::{capture_queue, CaptureInput, CaptureReader, CaptureSpec};
+pub use capture::{
+    capture_queue, midi_capture_channel, CaptureInput, CaptureReader, CaptureSpec,
+    CapturedMidiEvent, MetronomeConfig, MetronomeSynth, MidiCaptureReceiver, MidiCaptureRing,
+    MidiCaptureSender, DEFAULT_MIDI_CAPTURE_CAPACITY,
+};
+pub use dsp_probe::{
+    DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DEFAULT_DSP_PROBE_CAPACITY,
+    DSP_PROBE_PCM_FRAMES, DSP_PROBE_SPECTRUM_BANDS,
+};
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use host::{
     DeviceFormat, DeviceSample, HostError, Pump, PumpConfig, DEFAULT_STAGE_FRAMES, MAX_STAGE_FRAMES,

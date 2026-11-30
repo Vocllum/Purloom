@@ -11,7 +11,7 @@ use tiny_skia::{IntSize, Pixmap};
 
 use crate::scene::{canonical_f32_bits, hash_rect, hash_scene_static, FnvHasher};
 use crate::{
-    Color, FrameScene, Image, OverlayScene, RasterError, RetainedLayer, WgpuPowerPreference,
+    Color, FrameScene, Image, OverlayScene, RasterError, Rect, RetainedLayer, WgpuPowerPreference,
     WgpuPresentMode,
 };
 
@@ -233,6 +233,7 @@ pub struct GpuRenderer {
     overlay_path_buf: Option<(wgpu::Buffer, usize)>,
     static_pass: EncodedPass,
     overlay_pass: EncodedPass,
+    last_overlay_occluders: Vec<Rect>,
     last_static_sig: Option<u64>,
     last_viewport: (u32, u32),
     last_scale_bits: u32,
@@ -380,6 +381,7 @@ impl GpuRenderer {
             overlay_path_buf: None,
             static_pass: EncodedPass::default(),
             overlay_pass: EncodedPass::default(),
+            last_overlay_occluders: Vec::new(),
             last_static_sig: None,
             last_viewport: (0, 0),
             last_scale_bits: 0,
@@ -568,7 +570,7 @@ impl GpuRenderer {
         let t0 = Instant::now();
         self.atlas.begin_frame();
         self.overlay_pass.clear();
-        {
+        if !overlay.is_empty() {
             let mut enc = SceneEncoder::new(
                 (width, height),
                 scale,
@@ -578,7 +580,14 @@ impl GpuRenderer {
                 &mut self.tess,
                 &mut self.overlay_pass,
             );
-            enc.encode_overlay_scene(overlay);
+            if self.last_overlay_occluders.is_empty() {
+                enc.encode_overlay_scene(overlay);
+            } else {
+                let occluded = overlay.occluded(&self.last_overlay_occluders, scale);
+                if !occluded.is_empty() {
+                    enc.encode_overlay_scene(&occluded);
+                }
+            }
         }
         let backdrop_time = backdrop_time_sec.filter(|t| t.is_finite());
         let backdrop_bits = backdrop_time.map(canonical_f32_bits);
@@ -666,7 +675,7 @@ impl GpuRenderer {
         let t0 = Instant::now();
         self.atlas.begin_frame();
         self.overlay_pass.clear();
-        {
+        if !overlay.is_empty() {
             let mut enc = SceneEncoder::new(
                 (width, height),
                 scale,
@@ -676,7 +685,14 @@ impl GpuRenderer {
                 &mut self.tess,
                 &mut self.overlay_pass,
             );
-            enc.encode_overlay_scene(overlay);
+            if self.last_overlay_occluders.is_empty() {
+                enc.encode_overlay_scene(overlay);
+            } else {
+                let occluded = overlay.occluded(&self.last_overlay_occluders, scale);
+                if !occluded.is_empty() {
+                    enc.encode_overlay_scene(&occluded);
+                }
+            }
         }
         let backdrop_time = backdrop_time_sec.filter(|t| t.is_finite());
         let backdrop_bits = backdrop_time.map(canonical_f32_bits);
@@ -992,6 +1008,14 @@ impl GpuRenderer {
         }
         self.last_backdrop_time = backdrop_time;
         self.last_backdrop_time_bits = backdrop_bits;
+        self.last_overlay_occluders.clear();
+        self.last_overlay_occluders.extend(
+            frame
+                .overlay_occluders
+                .iter()
+                .copied()
+                .filter(|r| !r.is_empty()),
+        );
 
         self.overlay_pass.clear();
         if !frame.overlay.is_empty() {
@@ -1004,7 +1028,16 @@ impl GpuRenderer {
                 &mut self.tess,
                 &mut self.overlay_pass,
             );
-            enc.encode_high_freq_overlay(&frame.overlay, playhead_color);
+            if self.last_overlay_occluders.is_empty() {
+                enc.encode_high_freq_overlay(&frame.overlay, playhead_color);
+            } else {
+                let occluded = frame
+                    .overlay
+                    .occluded(&self.last_overlay_occluders, scale);
+                if !occluded.is_empty() {
+                    enc.encode_high_freq_overlay(&occluded, playhead_color);
+                }
+            }
         }
         (static_hit, backdrop_dirty, 0)
     }
@@ -1538,5 +1571,88 @@ const fn align_to(value: u32, alignment: u32) -> u32 {
         value
     } else {
         value + (alignment - rem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, Scene};
+
+    fn try_context() -> Option<Arc<GpuContext>> {
+        GpuContext::new(WgpuPowerPreference::HighPerformance)
+            .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
+            .ok()
+            .map(Arc::new)
+    }
+
+    #[test]
+    fn gpu_overlay_occluders_block_playhead_and_meters_while_preserving_static_cache() {
+        let Some(ctx) = try_context() else {
+            return;
+        };
+        let mut renderer = GpuRenderer::new(ctx);
+
+        let peek = Rect::new(40.0, 40.0, 120.0, 80.0);
+        let toast = Rect::new(170.0, 60.0, 24.0, 40.0);
+        let peek_col = Color::rgb(0x28, 0x32, 0x40);
+        let toast_col = Color::rgb(0x36, 0x42, 0x52);
+        let playhead_col = Color::rgb(0xE0, 0xA0, 0x30);
+        let meter_col = Color::rgb(0x40, 0xC8, 0x70);
+
+        let mut base = Scene::with_scale(220, 160, 1.0, Color::rgb(0x12, 0x14, 0x18));
+        base.push(Command::Rect {
+            rect: peek,
+            radius: 0.0,
+            color: peek_col,
+        });
+        base.push(Command::Rect {
+            rect: toast,
+            radius: 0.0,
+            color: toast_col,
+        });
+
+        let mut frame = FrameScene::new(base);
+        frame.overlay.push_playhead(Rect::new(80.0, 10.0, 2.0, 140.0));
+        frame
+            .overlay
+            .push_meter_bar(Rect::new(176.0, 20.0, 8.0, 120.0), meter_col);
+        frame.overlay_occluders = vec![peek, toast];
+
+        let (img1, t1) = renderer
+            .render_headless(&frame, 1, playhead_col)
+            .expect("gpu render 1");
+        assert!(!t1.static_cache_hit);
+        assert_eq!(img1.pixel(81, 20), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        assert_eq!(img1.pixel(81, 135), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        assert_eq!(img1.pixel(81, 80), Some([0x28, 0x32, 0x40, 0xFF]));
+        assert_eq!(img1.pixel(180, 30), Some([0x40, 0xC8, 0x70, 0xFF]));
+        assert_eq!(img1.pixel(180, 80), Some([0x36, 0x42, 0x52, 0xFF]));
+
+        // Move playhead on FrameScene with identical static scene & occluders
+        frame.overlay.playheads.clear();
+        frame.overlay.push_playhead(Rect::new(100.0, 10.0, 2.0, 140.0));
+        let (img2, t2) = renderer
+            .render_headless(&frame, 1, playhead_col)
+            .expect("gpu render 2");
+        assert!(t2.static_cache_hit);
+        assert!(t2.draw_calls <= 4);
+        assert_eq!(t2.atlas_uploads, 0);
+        assert_eq!(img2.pixel(101, 20), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        assert_eq!(img2.pixel(101, 80), Some([0x28, 0x32, 0x40, 0xFF]));
+
+        // Fast-path OverlayScene update also respects last_overlay_occluders
+        let mut ov3 = OverlayScene::new();
+        ov3.push_playhead(Rect::new(120.0, 10.0, 2.0, 140.0), playhead_col);
+        ov3.push_meter_bar(Rect::new(176.0, 20.0, 8.0, 120.0), meter_col);
+        let (img3, t3) = renderer
+            .render_overlay_and_backdrop_headless(&ov3, 1.0, None)
+            .expect("gpu fast overlay render 3");
+        assert!(t3.static_cache_hit);
+        assert!(t3.draw_calls <= 4);
+        assert_eq!(t3.atlas_uploads, 0);
+        assert_eq!(img3.pixel(121, 20), Some([0xE0, 0xA0, 0x30, 0xFF]));
+        assert_eq!(img3.pixel(121, 80), Some([0x28, 0x32, 0x40, 0xFF]));
+        assert_eq!(img3.pixel(180, 80), Some([0x36, 0x42, 0x52, 0xFF]));
     }
 }

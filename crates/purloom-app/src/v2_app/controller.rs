@@ -1,0 +1,904 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use purloom_core::{ClipId, Command as CoreCommand, NoteId, Target, TrackId};
+use purloom_features::{
+    ControlPhase, CrossfadeCurve, ExprLaneKind, StudioViewModel, V2Action, V2Workbench,
+};
+use purloom_ui::views::ControlPhase as UiControlPhase;
+use purloom_ui_core::InputEvent;
+
+use crate::lifecycle::{Choice, V2FileDialogs};
+use crate::studio::{AutoRecordSession, AutoWriteMode, NoticeKind, Polled, Services, Studio, StudioEvent};
+use crate::v2_sync::{self, V2SyncState};
+use crate::Applied;
+
+use super::actions_transport::format_key_signature_spec;
+use super::{ActiveGesture, UiLocalVmSnapshot, V2Controller, V2FrameStep};
+
+impl Drop for V2Controller {
+    fn drop(&mut self) {
+        self.finish_active_gesture();
+        self.studio = Studio::empty(Services::headless());
+        if let Some(dir) = self.owned_starter_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl V2Controller {
+    pub fn new(
+        mut studio: Studio,
+        owned_starter_dir: Option<PathBuf>,
+        bundled_text: bool,
+        dialogs: Box<dyn V2FileDialogs>,
+    ) -> Self {
+        studio.start_waveforms();
+        let initial_gen = studio.generation().0;
+        let auto_mode = if studio.automation_write_enabled() {
+            AutoWriteMode::Touch
+        } else {
+            AutoWriteMode::Read
+        };
+        let mut sync = V2SyncState::default();
+        let mut vm = StudioViewModel::empty(None);
+        v2_sync::sync_from_studio(&mut studio, &mut vm, &mut sync, 0.0);
+        let workbench = if bundled_text {
+            V2Workbench::bundled_for_tests(vm)
+        } else {
+            V2Workbench::new(vm)
+        };
+        let mut controller = Self {
+            studio,
+            workbench,
+            sync,
+            dialogs,
+            owned_starter_dir,
+            active_gesture: None,
+            history_group_open: false,
+            auto_record: AutoRecordSession::new(auto_mode),
+            was_playing: false,
+            last_controller_gen: Some(initial_gen),
+            preferred_sample_rate: None,
+            preferred_buffer_size: None,
+            param_mod_overrides: BTreeMap::new(),
+            last_audition_hint: None,
+            minimized: false,
+            maximized: false,
+            should_close: false,
+            minimize_requested: false,
+            maximize_toggled: None,
+            last_error: None,
+            notices: Vec::new(),
+            unsaved_choice: Choice::Discard,
+        };
+        controller.reconcile_vm_with_studio();
+        controller
+    }
+
+    pub fn with_dialogs(mut self, dialogs: Box<dyn V2FileDialogs>) -> Self {
+        self.dialogs = dialogs;
+        self
+    }
+
+    pub fn set_unsaved_choice(&mut self, choice: Choice) {
+        self.unsaved_choice = choice;
+    }
+
+    pub fn dialogs_mut(&mut self) -> &mut dyn V2FileDialogs {
+        self.dialogs.as_mut()
+    }
+
+    pub fn studio(&self) -> &Studio {
+        &self.studio
+    }
+
+    pub fn studio_mut(&mut self) -> &mut Studio {
+        &mut self.studio
+    }
+
+    pub fn vm(&self) -> &StudioViewModel {
+        &self.workbench.vm
+    }
+
+    pub fn vm_mut(&mut self) -> &mut StudioViewModel {
+        &mut self.workbench.vm
+    }
+
+    pub fn workbench(&self) -> &V2Workbench {
+        &self.workbench
+    }
+
+    pub fn workbench_mut(&mut self) -> &mut V2Workbench {
+        &mut self.workbench
+    }
+
+    pub fn sync_state(&self) -> &V2SyncState {
+        &self.sync
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn minimized(&self) -> bool {
+        self.minimized
+    }
+
+    pub fn maximized(&self) -> bool {
+        self.maximized
+    }
+
+    pub fn should_close(&self) -> bool {
+        self.should_close
+    }
+
+    pub fn poll_and_sync(&mut self, now_s: f64) -> Polled {
+        let cur_gen = self.studio.generation().0;
+        let same_gen = self.last_controller_gen == Some(cur_gen);
+        let ui_local = same_gen.then(|| UiLocalVmSnapshot::capture(&self.workbench.vm));
+        if !same_gen {
+            self.last_controller_gen = Some(cur_gen);
+            self.param_mod_overrides.clear();
+            self.auto_record.clear();
+            self.was_playing = false;
+        }
+
+        let polled = self.studio.poll(now_s);
+        self.drain_studio_events();
+        self.update_auto_record_transport();
+
+        v2_sync::sync_from_studio(
+            &mut self.studio,
+            &mut self.workbench.vm,
+            &mut self.sync,
+            now_s,
+        );
+        if let Some(saved) = ui_local {
+            saved.restore_into(&mut self.workbench.vm);
+        }
+        self.reconcile_vm_with_studio();
+        if polled.exit {
+            self.should_close = true;
+        }
+        polled
+    }
+
+    fn update_auto_record_transport(&mut self) {
+        let playing_now = self.studio.audio().is_some_and(|s| s.playing);
+        let armed = self.studio.automation_write_enabled();
+        let tick = self.studio.playhead_tick();
+        if playing_now {
+            if armed {
+                if self.auto_record.mode() != AutoWriteMode::Touch {
+                    self.auto_record.set_mode(AutoWriteMode::Touch);
+                    self.auto_record.start_transport(tick);
+                } else if !self.was_playing {
+                    self.auto_record.start_transport(tick);
+                } else {
+                    self.auto_record.advance_transport(tick);
+                }
+            }
+        } else if self.was_playing {
+            self.auto_record.stop_transport(tick);
+            let flushed = self.studio.flush_auto_record(&mut self.auto_record);
+            self.record_applied_message(flushed.message);
+        }
+        self.was_playing = playing_now;
+    }
+
+    fn reconcile_vm_with_studio(&mut self) {
+        if !self.studio.is_open() {
+            return;
+        }
+        let vm = &mut self.workbench.vm;
+        vm.metronome = self.studio.metronome_enabled();
+        vm.automation_arm = self.studio.automation_write_enabled();
+        vm.groove_pct = self.studio.groove_pct();
+
+        let (snap_opt, grid_opt) = self.studio.snap_and_grid_labels();
+        if let Some(snap) = snap_opt {
+            vm.snap_label = snap.to_owned();
+        }
+        if let Some(grid) = grid_opt {
+            vm.grid_label = grid.to_owned();
+        }
+        if let Some(ks) = self.studio.key_signature() {
+            vm.key_signature = format_key_signature_spec(ks);
+        }
+
+        let comp = self.studio.comp_settings();
+        vm.comp_crossfade_ms = comp.crossfade_ms;
+        vm.comp_curve = if comp.curve <= -0.25 {
+            CrossfadeCurve::Linear
+        } else {
+            CrossfadeCurve::EqualPower
+        };
+        vm.comp_zero_cross = comp.zero_cross;
+        vm.comp_auto_xfade = comp.auto_xfade;
+        vm.comp_hide_unused = comp.hide_unused;
+
+        let selected_tid = TrackId(vm.selected_track_id);
+        let audition_lane = self.studio.audition_take_lane(selected_tid);
+        vm.comp_audition = audition_lane.is_some();
+        for (idx, take) in vm.comp_takes.iter_mut().enumerate() {
+            take.solo = audition_lane == Some(idx);
+        }
+
+        let project = self.studio.project();
+        for tr in &mut vm.tracks {
+            let tid = TrackId(tr.id);
+            if let Some(meta) = project.track_ui_meta(tid) {
+                tr.folded = meta.folded;
+                if let Some(hi) = meta.hue_index {
+                    let hues = purloom_ui_core::ClipHue::ALL;
+                    tr.hue = hues[usize::from(hi) % hues.len()];
+                }
+                tr.custom_color = meta
+                    .custom_color
+                    .map(|[r, g, b, a]| purloom_gfx::Color::rgba(r, g, b, a));
+            } else {
+                tr.folded = false;
+                tr.custom_color = None;
+            }
+        }
+        for clip in &mut vm.clips {
+            let cid = ClipId(clip.id);
+            let tr_custom = vm
+                .tracks
+                .iter()
+                .find(|t| t.id == clip.track_id)
+                .and_then(|t| t.custom_color);
+            clip.custom_color = project
+                .clip_color(cid)
+                .map(|[r, g, b, a]| purloom_gfx::Color::rgba(r, g, b, a))
+                .or(tr_custom);
+        }
+
+        // Project pressure / pitch MPE envelopes into `mpe_curve` when viewing those lanes so
+        // non-timbre MPE curves remain faithfully reflected in the Piano Roll.
+        if matches!(vm.expr_lane, ExprLaneKind::Pressure | ExprLaneKind::Pitch) {
+            if let Some(nc) = project.note_clip(ClipId(vm.selected_clip_id)) {
+                for note_vm in &mut vm.midi_notes {
+                    let Some(expr) = project.note_expression(NoteId(note_vm.id)) else {
+                        continue;
+                    };
+                    let note_len = nc
+                        .notes()
+                        .iter()
+                        .find(|n| n.id == NoteId(note_vm.id))
+                        .map_or(1.0_f32, |n| n.length.0.max(1) as f32);
+                    match vm.expr_lane {
+                        ExprLaneKind::Pressure if !expr.pressure_envelope.is_empty() => {
+                            note_vm.mpe_curve = expr
+                                .pressure_envelope
+                                .iter()
+                                .map(|bp| {
+                                    (
+                                        (bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0),
+                                        bp.value.clamp(0.0, 1.0),
+                                    )
+                                })
+                                .collect();
+                        }
+                        ExprLaneKind::Pitch if !expr.pitch_envelope.is_empty() => {
+                            note_vm.mpe_curve = expr
+                                .pitch_envelope
+                                .iter()
+                                .map(|bp| {
+                                    let norm = ((bp.value
+                                        / purloom_features::piano_roll::EXPR_PITCH_MAX_CENTS)
+                                        * 0.5
+                                        + 0.5)
+                                        .clamp(0.0, 1.0);
+                                    ((bp.offset_ticks.0 as f32 / note_len).clamp(0.0, 1.0), norm)
+                                })
+                                .collect();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Preserve fallback modulation depth indicators for devices without internal suite wires.
+        for dev in &mut vm.devices {
+            for param in &mut dev.params {
+                if param.mod_range.is_none() {
+                    if let Some(&depth) = self.param_mod_overrides.get(&(dev.id, param.key.clone()))
+                    {
+                        param.mod_range = Some(depth);
+                    }
+                }
+            }
+        }
+
+        // Apply user-selected audio engine sample rate / buffer size overrides consistently.
+        if let Some(sr) = self.preferred_sample_rate {
+            vm.audio_summary.sample_rate = sr;
+        }
+        if let Some(buf) = self.preferred_buffer_size {
+            vm.audio_summary.buffer_size = buf;
+            vm.buffer_frames = Some(buf);
+            let sr = vm.audio_summary.sample_rate.max(1) as f32;
+            let lat = (buf as f32 / sr) * 1000.0;
+            vm.audio_summary.latency_ms = lat;
+            vm.latency_ms = lat;
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        phys_w: u32,
+        phys_h: u32,
+        scale: f32,
+        dt: f32,
+        events: &[InputEvent],
+        now_s: f64,
+    ) -> V2FrameStep {
+        let mut polled = self.poll_and_sync(now_s);
+        let mut out = self
+            .workbench
+            .frame_physical(phys_w, phys_h, scale, dt, events);
+        self.sync_browser_audition();
+        if !out.actions.is_empty() {
+            let emitted_actions = out.actions.clone();
+            let prev_ghosts = out.frame.overlay.drag_ghosts.clone();
+            let prev_wants_redraw = out.wants_redraw;
+            self.dispatch_actions(&emitted_actions);
+            polled = self.poll_and_sync(now_s);
+            let mut recomposed = self
+                .workbench
+                .frame_physical(phys_w, phys_h, scale, 0.0, &[]);
+            if recomposed.frame.overlay.drag_ghosts.is_empty() && !prev_ghosts.is_empty() {
+                recomposed.frame.overlay.drag_ghosts = prev_ghosts;
+            }
+            recomposed.actions = emitted_actions;
+            recomposed.wants_redraw |= prev_wants_redraw;
+            out = recomposed;
+        }
+        V2FrameStep {
+            frame: out,
+            polled,
+            minimize_requested: std::mem::take(&mut self.minimize_requested),
+            maximize_toggled: self.maximize_toggled.take(),
+            close_requested: self.should_close,
+        }
+    }
+
+    pub fn step_logical(
+        &mut self,
+        width: u32,
+        height: u32,
+        scale: f32,
+        dt: f32,
+        events: &[InputEvent],
+        now_s: f64,
+    ) -> V2FrameStep {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let phys_w = (width.max(1) as f32 * s).round().max(1.0) as u32;
+        let phys_h = (height.max(1) as f32 * s).round().max(1.0) as u32;
+        self.step(phys_w, phys_h, s, dt, events, now_s)
+    }
+
+    pub fn dispatch_actions(&mut self, actions: &[V2Action]) {
+        let mut idx = 0;
+        while idx < actions.len() {
+            // Coalesce contiguous `RemoveNote` actions targeting the same clip into one atomic
+            // `RemoveNotes` command so multi-note Delete produces a single undo step.
+            if let V2Action::RemoveNote { clip_id, note_id } = actions[idx] {
+                let mut ids = vec![NoteId(note_id)];
+                let mut next = idx + 1;
+                while let Some(&V2Action::RemoveNote {
+                    clip_id: next_cid,
+                    note_id: next_nid,
+                }) = actions.get(next)
+                {
+                    if next_cid != clip_id {
+                        break;
+                    }
+                    let nid = NoteId(next_nid);
+                    if !ids.contains(&nid) {
+                        ids.push(nid);
+                    }
+                    next += 1;
+                }
+                if ids.len() > 1 {
+                    self.remove_notes_batch(clip_id, ids);
+                    idx = next;
+                    continue;
+                }
+            }
+            self.apply_action(&actions[idx]);
+            idx += 1;
+        }
+        self.drain_studio_events();
+    }
+
+    fn drain_studio_events(&mut self) {
+        for ev in self.studio.take_events() {
+            match ev {
+                StudioEvent::Notice { kind, text } => {
+                    let is_error = !matches!(kind, NoticeKind::Info);
+                    if matches!(kind, NoticeKind::Error) {
+                        self.last_error = Some(text.clone());
+                    }
+                    self.notices.push(text.clone());
+                    self.workbench.show_notice(text, is_error);
+                }
+                StudioEvent::Opened { .. } => {
+                    self.studio.start_waveforms();
+                }
+                StudioEvent::Saved => {
+                    self.record_notice("Saved");
+                }
+                StudioEvent::ImportFinished { added, skipped } => {
+                    self.record_notice(format!("Imported {added} file(s), skipped {skipped}"));
+                }
+                StudioEvent::ExportFinished(summary) => {
+                    self.record_notice(format!(
+                        "Exported {} ({} frames)",
+                        summary.path.display(),
+                        summary.frames
+                    ));
+                }
+                StudioEvent::ExportFailed(lines) => {
+                    self.record_error(lines.join("; "));
+                }
+                StudioEvent::ExportCancelled => {
+                    self.record_notice("Export cancelled");
+                }
+                StudioEvent::RecordingFinished {
+                    result: Err(err), ..
+                } => {
+                    self.record_error(format!("Recording error: {err:?}"));
+                }
+                StudioEvent::RecordingFinished { result: Ok(_), .. } => {
+                    self.record_notice("Recording saved");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn record_error(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.last_error = Some(s.clone());
+        self.notices.push(s.clone());
+        self.workbench.show_notice(s, true);
+    }
+
+    pub(super) fn record_notice(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.notices.push(s.clone());
+        self.workbench.show_notice(s, false);
+    }
+
+    pub(super) fn record_applied_message(&mut self, msg: Option<String>) {
+        if let Some(m) = msg {
+            self.last_error = Some(m.clone());
+            self.notices.push(m.clone());
+            self.workbench.show_notice(m, true);
+        }
+    }
+
+    pub(super) fn finish_active_gesture(&mut self) {
+        self.active_gesture = None;
+        let _ = self.studio.finish_held_control();
+        if self.history_group_open {
+            self.history_group_open = false;
+            let _ = self.studio.end_edit_group();
+        }
+    }
+
+    pub(super) fn cancel_active_gesture(&mut self) {
+        self.active_gesture = None;
+        let _ = self.studio.finish_held_control();
+        if self.history_group_open {
+            self.history_group_open = false;
+            let _ = self.studio.end_edit_group();
+        }
+    }
+
+    fn finish_if_different_gesture(&mut self, tag: &ActiveGesture) {
+        if self.active_gesture.as_ref() != Some(tag) {
+            self.finish_active_gesture();
+        }
+    }
+
+    pub(super) fn run_grouped_gesture(
+        &mut self,
+        tag: ActiveGesture,
+        phase: ControlPhase,
+        run: impl FnOnce(&mut Studio) -> Applied,
+    ) {
+        match phase {
+            ControlPhase::Begin => {
+                self.finish_if_different_gesture(&tag);
+                if !self.history_group_open {
+                    if self.studio.begin_edit_group().is_ok() {
+                        self.history_group_open = true;
+                        self.active_gesture = Some(tag);
+                    }
+                } else {
+                    self.active_gesture = Some(tag);
+                }
+                let applied = run(&mut self.studio);
+                self.record_applied_message(applied.message);
+            }
+            ControlPhase::Update => {
+                if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                } else {
+                    self.finish_active_gesture();
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                }
+            }
+            ControlPhase::End => {
+                if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                    self.finish_active_gesture();
+                } else {
+                    self.finish_active_gesture();
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                }
+            }
+            ControlPhase::Cancel => {
+                if self.active_gesture.as_ref() == Some(&tag) && self.history_group_open {
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                    self.cancel_active_gesture();
+                } else {
+                    self.cancel_active_gesture();
+                    let applied = run(&mut self.studio);
+                    self.record_applied_message(applied.message);
+                }
+            }
+        }
+    }
+
+    pub(super) fn commit_grouped_gesture(
+        &mut self,
+        tag: ActiveGesture,
+        phase: ControlPhase,
+        command: CoreCommand,
+    ) {
+        self.run_grouped_gesture(tag, phase, |studio| studio.commit(command));
+    }
+
+    pub(super) fn feed_auto_record_target(
+        &mut self,
+        target: Target,
+        value: f32,
+        phase: ControlPhase,
+    ) {
+        if !self.studio.automation_write_enabled()
+            || !self.studio.audio().is_some_and(|s| s.playing)
+        {
+            return;
+        }
+        let tick = self.studio.playhead_tick();
+        if self.auto_record.mode() != AutoWriteMode::Touch {
+            self.auto_record.set_mode(AutoWriteMode::Touch);
+            self.auto_record.start_transport(tick);
+        }
+        match phase {
+            ControlPhase::Begin => {
+                self.auto_record.begin_touch(target, tick, value);
+            }
+            ControlPhase::Update => {
+                if !self.auto_record.is_touched(&target) {
+                    self.auto_record.begin_touch(target.clone(), tick, value);
+                }
+                self.auto_record.record_sample(target, tick, value);
+            }
+            ControlPhase::End => {
+                if !self.auto_record.is_touched(&target) {
+                    self.auto_record.begin_touch(target.clone(), tick, value);
+                }
+                self.auto_record.record_sample(target.clone(), tick, value);
+                let applied = self.auto_record.end_touch(&mut self.studio, &target, tick);
+                self.record_applied_message(applied.message);
+            }
+            ControlPhase::Cancel => {
+                if self.auto_record.is_touched(&target) {
+                    let applied = self.auto_record.end_touch(&mut self.studio, &target, tick);
+                    self.record_applied_message(applied.message);
+                }
+            }
+        }
+    }
+
+    pub(super) fn replace_owned_dir(&mut self, next: Option<PathBuf>) {
+        if let Some(old) = self.owned_starter_dir.take() {
+            if next.as_ref() != Some(&old) {
+                let _ = std::fs::remove_dir_all(old);
+            }
+        }
+        self.owned_starter_dir = next;
+    }
+
+    pub(super) fn map_editor_control_phase(
+        &mut self,
+        tag: ActiveGesture,
+        phase: ControlPhase,
+    ) -> UiControlPhase {
+        match phase {
+            ControlPhase::Begin => {
+                self.finish_if_different_gesture(&tag);
+                self.active_gesture = Some(tag);
+                UiControlPhase::Begin
+            }
+            ControlPhase::Update => {
+                if self.active_gesture.as_ref() == Some(&tag) {
+                    UiControlPhase::Update
+                } else {
+                    self.finish_active_gesture();
+                    UiControlPhase::Instant
+                }
+            }
+            ControlPhase::End => {
+                if self.active_gesture.as_ref() == Some(&tag) {
+                    self.active_gesture = None;
+                    UiControlPhase::End
+                } else {
+                    self.finish_active_gesture();
+                    UiControlPhase::Instant
+                }
+            }
+            ControlPhase::Cancel => {
+                if self.active_gesture.as_ref() == Some(&tag) {
+                    self.active_gesture = None;
+                } else {
+                    self.cancel_active_gesture();
+                }
+                UiControlPhase::Cancel
+            }
+        }
+    }
+
+    pub(super) fn unique_peek_id(&self, base: u64, offset: u64) -> u64 {
+        let mut candidate = base.wrapping_add(offset);
+        while self
+            .workbench
+            .workspace
+            .peeks
+            .iter()
+            .any(|p| p.id == candidate)
+        {
+            candidate = candidate.wrapping_add(1);
+        }
+        candidate
+    }
+
+    pub(super) fn apply_action(&mut self, action: &V2Action) {
+        match action {
+            // A. Project Lifecycle & Interchange (11 variants), C. History (2), H. Assistant (1)
+            V2Action::NewProject { .. }
+            | V2Action::OpenProject { .. }
+            | V2Action::Save
+            | V2Action::SaveAs { .. }
+            | V2Action::ImportAudio { .. }
+            | V2Action::ImportMidi { .. }
+            | V2Action::ImportDawproject { .. }
+            | V2Action::Export
+            | V2Action::ExportWav { .. }
+            | V2Action::ExportMidi { .. }
+            | V2Action::ExportDawproject { .. }
+            | V2Action::Undo
+            | V2Action::Redo
+            | V2Action::RunAssistantPrompt(_) => self.apply_project_action(action),
+
+            // B. Transport & Global Timing (13 variants), I. View & Theme (2)
+            V2Action::TogglePlay
+            | V2Action::Stop
+            | V2Action::ToggleRecord
+            | V2Action::ToggleLoop
+            | V2Action::ToggleMetronome
+            | V2Action::ToggleAutomationArm
+            | V2Action::SetPlayheadTick(_)
+            | V2Action::SetBpm { .. }
+            | V2Action::SetGroovePct { .. }
+            | V2Action::SetTimeSignature { .. }
+            | V2Action::SetKeySignature(_)
+            | V2Action::SetSnapDivision(_)
+            | V2Action::SetGridDivision(_)
+            | V2Action::SetTheme(_)
+            | V2Action::SetViewMode(_) => self.apply_transport_action(action),
+
+            // E. Clips, Arranger Ops & Comping (19), F. Piano Roll Notes & Expression (8),
+            // D. Track Automation (3)
+            V2Action::SelectClip(_)
+            | V2Action::MoveClip { .. }
+            | V2Action::CreateClip { .. }
+            | V2Action::SetClipColor { .. }
+            | V2Action::SetClipProperties { .. }
+            | V2Action::SplitSelectedClip
+            | V2Action::DuplicateSelectedClip
+            | V2Action::ConsolidateSelectedClips
+            | V2Action::QuantizeSelection
+            | V2Action::BounceSelectionOrTrack
+            | V2Action::DeleteSelectedClip
+            | V2Action::OpenClipInDock(_)
+            | V2Action::OpenClipPeek(_)
+            | V2Action::FlattenComp
+            | V2Action::BounceCompNewClip
+            | V2Action::SwipeCompRange { .. }
+            | V2Action::AuditionTakeLane { .. }
+            | V2Action::SetCompSettings { .. }
+            | V2Action::SetCompClipFades { .. }
+            | V2Action::AddNote { .. }
+            | V2Action::EditNote { .. }
+            | V2Action::RemoveNote { .. }
+            | V2Action::SetNoteVelocity { .. }
+            | V2Action::SetNoteExpression { .. }
+            | V2Action::SetPianoRollAutoPoint { .. }
+            | V2Action::QuantizeNotes { .. }
+            | V2Action::ToggleScaleLock(_)
+            | V2Action::ToggleTrackAutomation(_)
+            | V2Action::SelectTrackAutomationTarget { .. }
+            | V2Action::SetTrackAutoPoint { .. } => self.apply_clip_action(action),
+
+            // D. Tracks, Routing & Mixer (17), G. Devices, Presets & Parameters (7), H. Browser (4)
+            V2Action::AddTrack { .. }
+            | V2Action::DeleteSelectedTrack
+            | V2Action::SelectTrack(_)
+            | V2Action::ToggleTrackMute(_)
+            | V2Action::ToggleTrackSolo(_)
+            | V2Action::ToggleTrackArm(_)
+            | V2Action::SetTrackGainDb { .. }
+            | V2Action::SetTrackPan { .. }
+            | V2Action::SetSendGainDb { .. }
+            | V2Action::AddSend { .. }
+            | V2Action::SetTrackInput { .. }
+            | V2Action::SetTrackOutput { .. }
+            | V2Action::SetTrackColor { .. }
+            | V2Action::ToggleGroupFold(_)
+            | V2Action::ClearTrackClip(_)
+            | V2Action::ClearMasterClip
+            | V2Action::ToggleTrackDeviceBypass { .. }
+            | V2Action::AddDevice { .. }
+            | V2Action::SelectDevice(_)
+            | V2Action::ToggleDeviceBypass(_)
+            | V2Action::OpenDevicePeek(_)
+            | V2Action::SetDeviceParam { .. }
+            | V2Action::SetDeviceParamModRange { .. }
+            | V2Action::LoadDevicePreset { .. }
+            | V2Action::SetBrowserQuery(_)
+            | V2Action::SetBrowserCategory(_)
+            | V2Action::TriggerBrowserItem(_)
+            | V2Action::InsertBrowserItemAt { .. } => self.apply_device_action(action),
+
+            // I. Audio Settings & Window Controls (5)
+            V2Action::SetAudioSampleRate(_)
+            | V2Action::SetAudioBufferSize(_)
+            | V2Action::MinimizeWindow
+            | V2Action::MaximizeWindow
+            | V2Action::CloseWindow => self.apply_settings_action(action),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_core::{Addr, DeviceId, ParamKey};
+    use purloom_features::{ControlPhase, V2Action};
+
+    use crate::studio::Services;
+    use crate::v2_app::{ActiveGesture, V2HeadlessApp};
+
+    #[test]
+    fn control_phase_cancel_closes_grouped_gesture_and_reverts_bpm() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        let orig_bpm = app.vm().bpm;
+
+        app.dispatch_actions(&[
+            V2Action::SetBpm {
+                bpm: 135.0,
+                phase: ControlPhase::Begin,
+            },
+            V2Action::SetBpm {
+                bpm: 142.0,
+                phase: ControlPhase::Update,
+            },
+        ]);
+        assert!(app.controller().history_group_open);
+        assert_eq!(app.controller().active_gesture, Some(ActiveGesture::Bpm));
+
+        app.dispatch_actions(&[V2Action::SetBpm {
+            bpm: orig_bpm,
+            phase: ControlPhase::Cancel,
+        }]);
+        assert!(!app.controller().history_group_open);
+        assert_eq!(app.controller().active_gesture, None);
+        assert!((app.vm().bpm - orig_bpm).abs() < 0.05);
+
+        app.dispatch_actions(&[V2Action::SetBpm {
+            bpm: 150.0,
+            phase: ControlPhase::End,
+        }]);
+        assert!(!app.controller().history_group_open);
+        assert!((app.vm().bpm - 150.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn control_phase_cancel_reverts_editor_mapped_device_param() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        let keys_id = app
+            .vm()
+            .tracks
+            .iter()
+            .find(|t| t.name == "Keys")
+            .expect("Keys track")
+            .id;
+        app.dispatch_actions(&[V2Action::SelectTrack(keys_id)]);
+
+        let dev_id = app.vm().devices[0].id;
+        let param = app.vm().devices[0].params[0].clone();
+        let addr = Addr {
+            device: DeviceId(dev_id),
+            key: ParamKey::new(&param.key).expect("param key"),
+        };
+        let orig_val = app.studio().device_param_value(&addr).expect("param value");
+
+        app.dispatch_actions(&[
+            V2Action::SetDeviceParam {
+                device_id: dev_id,
+                param_id: param.id,
+                param_key: param.key.clone(),
+                value: 0.2,
+                phase: ControlPhase::Begin,
+            },
+            V2Action::SetDeviceParam {
+                device_id: dev_id,
+                param_id: param.id,
+                param_key: param.key.clone(),
+                value: 0.75,
+                phase: ControlPhase::Update,
+            },
+        ]);
+        assert!(app.controller().active_gesture.is_some());
+
+        app.dispatch_actions(&[V2Action::SetDeviceParam {
+            device_id: dev_id,
+            param_id: param.id,
+            param_key: param.key,
+            value: orig_val as f32,
+            phase: ControlPhase::Cancel,
+        }]);
+        assert!(!app.controller().history_group_open);
+        assert_eq!(app.controller().active_gesture, None);
+        let after = app.studio().device_param_value(&addr).expect("param value");
+        assert!((after - orig_val).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cancel_active_gesture_closes_open_history_group() {
+        let mut app = V2HeadlessApp::new_starter(Services::headless()).expect("starter");
+        app.dispatch_actions(&[V2Action::SetBpm {
+            bpm: 130.0,
+            phase: ControlPhase::Begin,
+        }]);
+        assert!(app.controller().history_group_open);
+
+        app.controller_mut().cancel_active_gesture();
+        assert!(!app.controller().history_group_open);
+        assert_eq!(app.controller().active_gesture, None);
+    }
+}

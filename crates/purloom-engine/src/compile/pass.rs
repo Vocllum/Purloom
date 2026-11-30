@@ -1,0 +1,692 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use purloom_audio_io::AssetStore;
+use purloom_core::{DeviceId, LauncherClip, Project, RateMap, Target, Track, TrackId, TrackKind};
+use purloom_devices::ModuleRegistry;
+
+use super::comping::place_track;
+use super::diagnostics;
+use super::events::{self, MAX_TABLE_EVENTS};
+use super::flatten::BypassLatency;
+use super::graph::{self, Budget};
+use super::lanes;
+use super::pdc::{self, BusCompileSummary, BypassPolicy, GraphCompileSummary};
+use super::prepare::prepare;
+use super::sources::Sources;
+use super::{
+    check_rate, ClipFades, CompileError, Compiled, Diagnostic, DiagnosticKind, Subject, TrackBuild,
+};
+use crate::bus::BusState;
+use crate::cue::CuePlan;
+use crate::graph::{GraphDiag, LaneTable, LiveHandle};
+use crate::launcher::{CompiledSlot, Content, LaunchGrid, Launcher};
+use crate::mix::{audible, bus_target};
+use crate::pdc_delay::PdcDelay;
+use crate::plan::{
+    BusLanes, BusMixRoute, CompiledSend, EventTable, MixDest, MixPlan, PlanBus, MAX_PLAN_FRAMES,
+    MIX_BLOCK_FRAMES,
+};
+use crate::RenderPlan;
+
+const MAX_TAIL_SECONDS: u64 = 10;
+
+/// Compiles a render plan from prepared assets without reading disk.
+pub fn compile(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+) -> Result<Compiled, CompileError> {
+    compile_with_policy(
+        project,
+        store,
+        registry,
+        rate,
+        BypassPolicy::LatencyPreservingBypass,
+    )
+}
+
+/// Compiles a render plan using an explicit PDC `BypassPolicy`.
+pub fn compile_with_policy(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    bypass_policy: BypassPolicy,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        false,
+        bypass_policy,
+        &BTreeMap::new(),
+    )
+}
+
+/// Compiles a render plan while incorporating live hosted plugin latencies per bus into
+/// the mixer DAG PDC solver (`DelayPlan` and `GraphCompileSummary`).
+pub fn compile_with_plugin_latencies(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    bypass_policy: BypassPolicy,
+    plugin_latencies: &BTreeMap<u64, u32>,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        false,
+        bypass_policy,
+        plugin_latencies,
+    )
+}
+
+pub fn compile_live(
+    project: &Project,
+    store: &mut AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+) -> Result<Compiled, CompileError> {
+    prepare(project, store, rate, true)?;
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        true,
+        BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
+    )
+}
+
+#[doc(hidden)]
+pub fn compile_with_edge_fade(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    edge_fade_ms: f64,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::OverrideMs(edge_fade_ms),
+        MAX_TABLE_EVENTS,
+        false,
+        BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
+    )
+}
+
+#[doc(hidden)]
+pub fn compile_with_event_limit(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    event_limit: usize,
+) -> Result<Compiled, CompileError> {
+    compile_limited(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        event_limit,
+        false,
+        BypassPolicy::LatencyPreservingBypass,
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_limited(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    edge_fades: ClipFades,
+    event_limit: usize,
+    launcher: bool,
+    bypass_policy: BypassPolicy,
+    plugin_latencies: &BTreeMap<u64, u32>,
+) -> Result<Compiled, CompileError> {
+    let mut pass = Pass::new(
+        project,
+        store,
+        registry,
+        rate,
+        edge_fades,
+        event_limit,
+        bypass_policy,
+    )?;
+    let mut diagnostics = Vec::new();
+    let mut buses = Vec::with_capacity(project.tracks().len());
+    let mut bypass_latencies = Vec::with_capacity(project.tracks().len());
+    let (mut live, mut costs) = (BTreeMap::new(), BTreeMap::new());
+    let mut budget = Budget::new();
+    let (mut content_end, mut tail) = (0_i64, 0_u64);
+    let mut project_summary = GraphCompileSummary {
+        bypass_policy,
+        ..GraphCompileSummary::default()
+    };
+    for track in project.tracks() {
+        let built = pass.build(track, &mut budget);
+        if built.heard {
+            content_end = content_end.max(built.end);
+            tail = tail.max(built.tail);
+        }
+        if let Some(handle) = built.live {
+            live.insert(track.id.0, handle);
+            costs.insert(track.id.0, built.cost);
+        }
+        project_summary.has_audio_rate_subgraphs |= built.summary.has_audio_rate_subgraphs;
+        project_summary.feedback_scc_count = project_summary
+            .feedback_scc_count
+            .saturating_add(built.summary.feedback_scc_count);
+        project_summary
+            .feedback_pairs
+            .extend(built.summary.feedback_pairs.iter().copied());
+        project_summary
+            .nodes
+            .extend(built.summary.nodes.iter().map(|(&k, v)| (k, v.clone())));
+        let feedback_cut_frames = built
+            .summary
+            .feedback_pairs
+            .iter()
+            .map(|p| match p.domain {
+                purloom_devices::FeedbackDomain::BlockCut { period_frames } => period_frames,
+                purloom_devices::FeedbackDomain::SampleCut { .. } => 1,
+            })
+            .max()
+            .unwrap_or(0);
+        project_summary.buses.insert(
+            track.id.0,
+            BusCompileSummary {
+                bus_id: track.id.0,
+                intrinsic_latency_frames: built.summary.total_latency_frames,
+                pdc_compensation_frames: 0,
+                total_path_latency_frames: built.summary.total_latency_frames,
+                feedback_cut_frames,
+                send_delays: Vec::new(),
+            },
+        );
+        diagnostics.extend(built.diagnostics);
+        bypass_latencies.push(BypassLatency {
+            wire_latencies: BTreeMap::new(),
+            chain_latency_frames: built.bypass_chain_latency,
+        });
+        buses.push(built.bus);
+    }
+    if launcher {
+        for (track, bus) in project.tracks().iter().zip(&mut buses) {
+            bus.launcher = pass.build_launcher(track.id, &mut diagnostics);
+        }
+    }
+
+    let mixer_pdc = pdc::solve_mixer_pdc(
+        project,
+        &buses,
+        &bypass_latencies,
+        plugin_latencies,
+        bypass_policy,
+        &mut budget,
+        &mut project_summary,
+        &mut diagnostics,
+    );
+
+    let cue_routing = project.cue_routing();
+    let id_to_idx: BTreeMap<u64, u32> = buses
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i as u32))
+        .collect();
+    let mut cued_flags = vec![false; buses.len()];
+    let mut cued_bus_indices = Vec::new();
+    for track_id in &cue_routing.cued_tracks {
+        if let Some(&idx) = id_to_idx.get(&track_id.0) {
+            cued_flags[idx as usize] = true;
+            cued_bus_indices.push(idx);
+        }
+    }
+    let cue_output_pair = cue_routing
+        .output_bus
+        .and_then(|id| id_to_idx.get(&id.0).map(|_| 1u16));
+    let cue_plan = (!cue_routing.is_default() || !cued_bus_indices.is_empty()).then(|| CuePlan {
+        gain: cue_routing.gain,
+        mute: cue_routing.mute,
+        solo_exclusive: cue_routing.solo_exclusive,
+        output_pair: cue_output_pair,
+        cued_bus_indices: cued_bus_indices.into_boxed_slice(),
+        cued_flags: cued_flags.into_boxed_slice(),
+    });
+
+    let has_hierarchy = project.tracks().iter().any(|t| {
+        t.kind != TrackKind::AudioOrInstrument || t.parent_group.is_some() || !t.sends.is_empty()
+    });
+    let needs_mix_plan =
+        has_hierarchy || mixer_pdc.delay_plan.has_delays() || !cue_routing.cued_tracks.is_empty();
+    let mix_plan = if needs_mix_plan && !buses.is_empty() {
+        let topo_ids = project
+            .topological_mix_order()
+            .unwrap_or_else(|_| project.tracks().iter().map(|t| t.id).collect());
+        let topo_order: Box<[u32]> = topo_ids
+            .iter()
+            .filter_map(|id| id_to_idx.get(&id.0).copied())
+            .collect();
+        let master_idx = project
+            .tracks()
+            .iter()
+            .position(|t| t.kind == TrackKind::Master)
+            .map(|i| i as u32);
+        let mut receives = vec![false; buses.len()];
+        let mut routes = Vec::with_capacity(buses.len());
+        for (i, track) in project.tracks().iter().enumerate() {
+            let dest = if Some(i as u32) == master_idx {
+                MixDest::Output
+            } else if let Some(parent_idx) = track
+                .parent_group
+                .and_then(|id| id_to_idx.get(&id.0).copied())
+            {
+                receives[parent_idx as usize] = true;
+                MixDest::Bus(parent_idx)
+            } else if let Some(m) = master_idx {
+                receives[m as usize] = true;
+                MixDest::Bus(m)
+            } else {
+                MixDest::Output
+            };
+            let mut compiled_sends = Vec::new();
+            for (s_i, send) in track.sends.iter().enumerate() {
+                if let Some(&target_idx) = id_to_idx.get(&send.target.0) {
+                    if send.enabled {
+                        receives[target_idx as usize] = true;
+                    }
+                    let delay_frames = mixer_pdc.send_delays[i]
+                        .iter()
+                        .find(|&&(idx, _)| idx == s_i)
+                        .map_or(0, |&(_, d)| d);
+                    compiled_sends.push(CompiledSend {
+                        target_bus: target_idx,
+                        target_id: send.target.0,
+                        gain: send.gain,
+                        tap: match send.tap {
+                            purloom_core::SendTap::PreFader => crate::plan::MixSendTap::PreFader,
+                            purloom_core::SendTap::PostFader => crate::plan::MixSendTap::PostFader,
+                        },
+                        enabled: send.enabled,
+                        delay: (delay_frames > 0).then(|| PdcDelay::new(delay_frames)),
+                    });
+                }
+            }
+            let solo_safe = matches!(
+                track.kind,
+                TrackKind::Master | TrackKind::Return | TrackKind::Group
+            );
+            let solo_safe_target = bus_target(
+                f64::from(track.mix.gain),
+                f64::from(track.mix.pan),
+                !track.mix.mute,
+            );
+            let mut send_order: Vec<u32> = (0..compiled_sends.len() as u32).collect();
+            send_order.sort_unstable_by_key(|&idx| (compiled_sends[idx as usize].target_id, idx));
+            routes.push(BusMixRoute {
+                id: track.id.0,
+                dest,
+                solo_safe,
+                track_muted: track.mix.mute,
+                soloed: track.mix.solo,
+                solo_safe_state: solo_safe.then(|| BusState::new(solo_safe_target)),
+                solo_safe_target,
+                root_delay: (mixer_pdc.root_delays[i] > 0)
+                    .then(|| PdcDelay::new(mixer_pdc.root_delays[i])),
+                edge_delay: (mixer_pdc.edge_delays[i] > 0)
+                    .then(|| PdcDelay::new(mixer_pdc.edge_delays[i])),
+                sends: compiled_sends.into_boxed_slice(),
+                send_order: send_order.into_boxed_slice(),
+            });
+        }
+        let accum_left: Box<[Box<[f32]>]> = receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let accum_right: Box<[Box<[f32]>]> = receives
+            .iter()
+            .map(|&recv| {
+                if recv {
+                    vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice()
+                } else {
+                    Box::new([])
+                }
+            })
+            .collect();
+        let cue_buf_len = if cue_routing.cued_tracks.is_empty() {
+            0
+        } else {
+            MIX_BLOCK_FRAMES
+        };
+        let bus_ids: Vec<u64> = buses.iter().map(|b| b.id).collect();
+        let mut dag_edges: Vec<(usize, usize)> = Vec::new();
+        for (i, route) in routes.iter().enumerate() {
+            if let MixDest::Bus(parent_idx) = route.dest {
+                let target = parent_idx as usize;
+                if target != i && target < buses.len() {
+                    dag_edges.push((i, target));
+                }
+            }
+            for send in route.sends.iter() {
+                if send.enabled {
+                    let target = send.target_bus as usize;
+                    if target != i && target < buses.len() {
+                        dag_edges.push((i, target));
+                    }
+                }
+            }
+        }
+        let dag_levels =
+            crate::scheduler::DagLevels::build(&bus_ids, &dag_edges).unwrap_or_else(|_| {
+                let seq: Vec<usize> = topo_order.iter().map(|&idx| idx as usize).collect();
+                crate::scheduler::DagLevels::sequential(&bus_ids, &seq)
+                    .expect("topo_order matches bus count")
+            });
+        let topo_order: Box<[u32]> = dag_levels
+            .canonical_topo_order()
+            .into_iter()
+            .map(|idx| idx as u32)
+            .collect();
+        let mut route_order: Vec<u32> = (0..routes.len() as u32).collect();
+        route_order.sort_unstable_by_key(|&idx| routes[idx as usize].id);
+        Some(Box::new(MixPlan {
+            topo_order,
+            dag_levels,
+            routes: routes.into_boxed_slice(),
+            route_order: route_order.into_boxed_slice(),
+            accum_left,
+            accum_right,
+            post_left: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+            post_right: vec![0.0; MIX_BLOCK_FRAMES].into_boxed_slice(),
+            cue_left: vec![0.0; cue_buf_len].into_boxed_slice(),
+            cue_right: vec![0.0; cue_buf_len].into_boxed_slice(),
+            any_solo: pass.any_solo,
+        }))
+    } else {
+        None
+    };
+
+    let mut plan = RenderPlan::empty()
+        .with_buses(rate, buses)
+        .expect("the rate was checked and every track gives one bus with its own id")
+        .with_beats(graph::beat_map(project, &pass.view));
+    plan.delay_plan = mixer_pdc.delay_plan;
+    plan.summary = project_summary.clone();
+    plan.cue_plan = cue_plan;
+    plan.mix_plan = mix_plan;
+    if launcher {
+        plan.launcher_grid = Some(LaunchGrid {
+            rate: pass.view,
+            meter: project.meter_map().clone(),
+        });
+    }
+    report_dangling_lanes(project, &mut diagnostics);
+    diagnostics::sort(&mut diagnostics);
+    let tail_frames = tail
+        .min(MAX_TAIL_SECONDS * u64::from(rate))
+        .saturating_add(u64::from(project_summary.total_latency_frames));
+    Ok(Compiled {
+        plan,
+        diagnostics,
+        live,
+        costs,
+        content_end,
+        tail_frames,
+        summary: project_summary,
+    })
+}
+
+/// Compiles one track against `budget`, as `compile` does for it; the track's mute and solo state reads the whole project.
+pub fn compile_track(
+    project: &Project,
+    store: &AssetStore,
+    registry: &ModuleRegistry,
+    rate: u32,
+    track: TrackId,
+    budget: &mut Budget,
+) -> Result<TrackBuild, CompileError> {
+    let mut pass = Pass::new(
+        project,
+        store,
+        registry,
+        rate,
+        ClipFades::Project(project.edge_fades()),
+        MAX_TABLE_EVENTS,
+        BypassPolicy::LatencyPreservingBypass,
+    )?;
+    let track = project
+        .tracks()
+        .iter()
+        .find(|candidate| candidate.id == track)
+        .ok_or(CompileError::UnknownTrack(track))?;
+    Ok(pass.build(track, budget))
+}
+
+struct Pass<'a> {
+    project: &'a Project,
+    registry: &'a ModuleRegistry,
+    edge_fades: ClipFades,
+    view: RateMap,
+    any_solo: bool,
+    bypass_policy: BypassPolicy,
+    dangling: BTreeMap<TrackId, BTreeSet<DeviceId>>,
+    lane_owners: BTreeMap<TrackId, Vec<lanes::Owned<'a>>>,
+    event_limit: usize,
+    sources: Sources<'a>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(
+        project: &'a Project,
+        store: &'a AssetStore,
+        registry: &'a ModuleRegistry,
+        rate: u32,
+        edge_fades: ClipFades,
+        event_limit: usize,
+        bypass_policy: BypassPolicy,
+    ) -> Result<Self, CompileError> {
+        check_rate(rate)?;
+        let view = project
+            .tempo_map()
+            .at_rate(rate)
+            .map_err(|_| CompileError::Rate(rate))?;
+        Ok(Self {
+            project,
+            registry,
+            edge_fades,
+            view,
+            any_solo: project.tracks().iter().any(|track| track.mix.solo),
+            bypass_policy,
+            dangling: graph::dangling(project),
+            lane_owners: lanes::by_owner(project),
+            event_limit,
+            sources: Sources::new(project, store, rate),
+        })
+    }
+
+    fn build(&mut self, track: &Track, budget: &mut Budget) -> TrackBuild {
+        let mut diagnostics = Vec::new();
+        let placed = place_track(
+            self.project,
+            track,
+            &self.view,
+            &mut self.sources,
+            &mut diagnostics,
+            self.edge_fades,
+        );
+        let mut effects = graph::effects(
+            track,
+            self.registry,
+            &self.sources,
+            budget,
+            self.bypass_policy,
+            &mut diagnostics,
+        );
+        let owned = self
+            .lane_owners
+            .get(&track.id)
+            .map_or(&[][..], Vec::as_slice);
+        let bus_lanes = install_lanes(
+            self.project,
+            &self.view,
+            track,
+            owned,
+            &mut effects,
+            &mut diagnostics,
+        );
+        let owners = self.dangling.get(&track.id).into_iter().flatten();
+        diagnostics.extend(
+            owners.map(|&owner| {
+                Diagnostic::new(Subject::Device(owner), DiagnosticKind::DanglingTarget)
+            }),
+        );
+        let (events, cut) = if effects.graph.is_some() {
+            events::compile_events_within(self.project, &self.view, track.id, self.event_limit)
+        } else {
+            (EventTable::default(), false)
+        };
+        if cut {
+            let too_large = DiagnosticKind::Graph(GraphDiag::TooLarge("events"));
+            diagnostics.push(Diagnostic::new(Subject::Track(track.id), too_large));
+        }
+        let end = placed
+            .end
+            .max(events.events.last().map_or(0, |last| last.frame));
+        let heard = audible(self.any_solo, track.mix.solo, track.mix.mute);
+        let target = bus_target(f64::from(track.mix.gain), f64::from(track.mix.pan), heard);
+        let bus = PlanBus::new_with_warps(
+            track.id.0,
+            placed.clips,
+            placed.warps,
+            effects.chain,
+            target,
+        )
+        .expect("every clip of the bus was checked against its audio and the timeline");
+        let (mut bus, live) = match effects.graph {
+            Some((plan, handle)) => (bus.with_graph(plan, handle.clone()), Some(handle)),
+            None => (bus, None),
+        };
+        bus.events = events;
+        if bus_lanes.iter().any(Option::is_some) {
+            bus = bus.with_lanes(BusLanes {
+                tables: bus_lanes,
+                base: [track.mix.gain, track.mix.pan],
+                audible: heard,
+            });
+        }
+        diagnostics::sort(&mut diagnostics);
+        TrackBuild {
+            bus,
+            live,
+            diagnostics,
+            end,
+            tail: effects.tail,
+            cost: effects.cost,
+            heard,
+            bypass_chain_latency: effects.bypass_chain_latency,
+            summary: effects.summary,
+        }
+    }
+
+    fn build_launcher(&mut self, track: TrackId, diagnostics: &mut Vec<Diagnostic>) -> Launcher {
+        let edge_fades = self.edge_fades.for_launcher();
+        let slots = self
+            .project
+            .launcher_on_track(track)
+            .map(|(slot, clip)| {
+                let (length, content) = match clip {
+                    LauncherClip::Audio(clip) => {
+                        let audio = self
+                            .sources
+                            .plan_clip(&self.view, clip, diagnostics, edge_fades)
+                            .map(|(plan_clip, _)| plan_clip);
+                        audio.map_or((1, Content::Silent), |audio| {
+                            (audio.frames as i64, Content::Audio(audio))
+                        })
+                    }
+                    LauncherClip::Notes(clip) => {
+                        let length = self.view.frame_at(clip.length).clamp(1, MAX_PLAN_FRAMES);
+                        let (events, cut) = events::compile_launcher_notes(
+                            self.project,
+                            clip,
+                            &self.view,
+                            self.event_limit,
+                        );
+                        if cut {
+                            let kind =
+                                DiagnosticKind::Graph(GraphDiag::TooLarge("launcher events"));
+                            diagnostics.push(Diagnostic::new(Subject::Clip(clip.id), kind));
+                        }
+                        (length, Content::Notes(events))
+                    }
+                };
+                CompiledSlot {
+                    id: clip.id(),
+                    scene: slot.scene,
+                    length,
+                    content,
+                }
+            })
+            .collect();
+        Launcher::new(slots)
+    }
+}
+
+fn report_dangling_lanes(project: &Project, diagnostics: &mut Vec<Diagnostic>) {
+    for dangling in project.dangling_lanes() {
+        let subject = match dangling.target {
+            Target::Param(addr) => Subject::Device(addr.device),
+            Target::Gain(track) | Target::Pan(track) => Subject::Track(track),
+        };
+        let found = Diagnostic::new(subject, DiagnosticKind::DanglingTarget);
+        if !diagnostics.contains(&found) {
+            diagnostics.push(found);
+        }
+    }
+}
+
+fn install_lanes(
+    project: &Project,
+    view: &RateMap,
+    track: &Track,
+    owned: &[lanes::Owned<'_>],
+    effects: &mut graph::Effects,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> [Option<LaneTable>; 2] {
+    let empty = LiveHandle::empty();
+    let handle = effects.graph.as_ref().map_or(&empty, |(_, handle)| handle);
+    let mut lanes = lanes::compile_owned(project, view, track.id, owned, handle);
+    if let Some((plan, _)) = effects.graph.as_mut() {
+        for (slot, table) in std::mem::take(&mut lanes.params) {
+            plan.set_lane(slot, Some(Box::new(table)));
+        }
+    }
+    diagnostics.append(&mut lanes.diagnostics);
+    lanes.bus
+}

@@ -1,7 +1,16 @@
-//! Individual device card painting helpers (Poly Synth, Ladder 24, Parallel Rack, Tilt EQ).
+//! Individual device card painting helpers (Poly Synth, Ladder 24, Parallel Rack, Tilt EQ,
+//! Peak EQ) and interactive EQ band node hit/drag/wheel/double-click controller (`[B6]`).
 
-use purloom_gfx::{Color, Command, Point, Rect};
-use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+use purloom_gfx::{
+    Color, Command, LineCapStyle, LineJoinStyle, PathData, Point, Rect, StrokeStyle,
+};
+use purloom_ui_core::{
+    radius, type_scale, Elevation, FontRole, InputState, TextAlign, TextEngine, TypeStyle,
+};
+use purloom_widgets::curve::{freq_hz_to_norm, norm_to_freq_hz};
 use purloom_widgets::{
     draw_eq_curve, draw_knob, draw_osc_display, draw_pill_button, draw_well, EqCurveSpec,
     FilterMode, Icon, KnobSpec, KnobStyle, OscDisplaySpec, OscWave, PaintCtx, PillVariant,
@@ -9,9 +18,754 @@ use purloom_widgets::{
 };
 
 use crate::device_dock::{
-    parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE, ID_DEV_PRESET_BASE,
+    parallel_columns, DeviceCardLayout, ID_DEV_PARAM_BASE, ID_DEV_PRESET_BASE, ID_EQ_CURVE_BASE,
+    ID_EQ_NODE_BASE, ID_FILTER_BASE, ID_WAVE_BASE,
 };
-use crate::snapshot::{DeviceKindVm, DeviceVm, StudioViewModel};
+use crate::snapshot::{
+    ControlPhase, DeviceKindVm, DeviceParamVm, DeviceVm, StudioViewModel, V2Action,
+};
+
+pub const EQ_FREQ_MIN_HZ: f32 = 20.0;
+pub const EQ_FREQ_MAX_HZ: f32 = 20_000.0;
+pub const EQ_GAIN_MIN_DB: f32 = -24.0;
+pub const EQ_GAIN_MAX_DB: f32 = 24.0;
+pub const EQ_Q_MIN: f32 = 0.1;
+pub const EQ_Q_MAX: f32 = 18.0;
+
+const fn style_with_size(mut base: TypeStyle, size: f32) -> TypeStyle {
+    base.size = size;
+    base.line_height = size + 2.5;
+    base
+}
+
+const MODE_LABEL_STYLES: [TypeStyle; 6] = [
+    type_scale::LABEL_12,
+    style_with_size(type_scale::LABEL_12, 11.0),
+    type_scale::SMALL_10_5,
+    type_scale::CAPTION_10,
+    style_with_size(type_scale::CAPTION_10, 9.0),
+    style_with_size(type_scale::CAPTION_10, 8.0),
+];
+
+const READOUT_STYLES: [TypeStyle; 8] = [
+    type_scale::READOUT_11,
+    style_with_size(type_scale::READOUT_11, 10.0),
+    style_with_size(type_scale::READOUT_11, 9.5),
+    TypeStyle {
+        role: FontRole::Ui,
+        tabular: true,
+        ..style_with_size(type_scale::LABEL_12, 10.0)
+    },
+    TypeStyle {
+        role: FontRole::Ui,
+        tabular: true,
+        ..style_with_size(type_scale::LABEL_12, 9.5)
+    },
+    TypeStyle {
+        role: FontRole::Ui,
+        tabular: true,
+        ..style_with_size(type_scale::LABEL_12, 9.0)
+    },
+    TypeStyle {
+        role: FontRole::Ui,
+        tabular: true,
+        ..style_with_size(type_scale::LABEL_12, 8.5)
+    },
+    TypeStyle {
+        role: FontRole::Ui,
+        tabular: true,
+        ..style_with_size(type_scale::LABEL_12, 7.5)
+    },
+];
+
+const KNOB_LABEL_STYLES: [TypeStyle; 5] = [
+    type_scale::SMALL_10_5,
+    type_scale::CAPTION_10,
+    style_with_size(type_scale::SMALL_10_5, 9.5),
+    style_with_size(type_scale::SMALL_10_5, 8.5),
+    style_with_size(type_scale::SMALL_10_5, 7.5),
+];
+
+fn fit_text_style(
+    text: &mut TextEngine,
+    s: &str,
+    max_w: f32,
+    candidates: &[TypeStyle],
+) -> TypeStyle {
+    for &st in candidates {
+        if text.measure(s, &st).0 <= max_w + 0.01 {
+            return st;
+        }
+    }
+    *candidates.last().unwrap_or(&type_scale::CAPTION_10)
+}
+
+pub(crate) fn fitted_mode_label_style(text: &mut TextEngine, label: &str, max_w: f32) -> TypeStyle {
+    fit_text_style(text, label, max_w, &MODE_LABEL_STYLES)
+}
+
+pub(crate) fn fitted_readout_style(text: &mut TextEngine, readout: &str, max_w: f32) -> TypeStyle {
+    fit_text_style(text, readout, max_w, &READOUT_STYLES)
+}
+
+pub fn clamp_eq_freq_hz(hz: f32) -> f32 {
+    if hz.is_finite() {
+        hz.clamp(EQ_FREQ_MIN_HZ, EQ_FREQ_MAX_HZ)
+    } else {
+        1_000.0
+    }
+}
+
+pub fn clamp_eq_gain_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
+    } else {
+        0.0
+    }
+}
+
+pub fn clamp_eq_q(q: f32) -> f32 {
+    if q.is_finite() {
+        q.clamp(EQ_Q_MIN, EQ_Q_MAX)
+    } else {
+        0.707
+    }
+}
+
+pub fn eq_x_to_freq_hz(plot: Rect, x: f32) -> f32 {
+    let norm = ((x - plot.x) / plot.width.max(1.0)).clamp(0.0, 1.0);
+    clamp_eq_freq_hz(norm_to_freq_hz(norm))
+}
+
+pub fn eq_freq_hz_to_x(plot: Rect, hz: f32) -> f32 {
+    let norm = freq_hz_to_norm(clamp_eq_freq_hz(hz));
+    plot.x + norm.clamp(0.0, 1.0) * plot.width
+}
+
+pub fn eq_y_to_gain_db(plot: Rect, y: f32) -> f32 {
+    let norm = ((plot.bottom() - y) / plot.height.max(1.0)).clamp(0.0, 1.0);
+    clamp_eq_gain_db(EQ_GAIN_MIN_DB + norm * (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB))
+}
+
+pub fn eq_gain_db_to_y(plot: Rect, db: f32) -> f32 {
+    let norm = (clamp_eq_gain_db(db) - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB);
+    plot.bottom() - norm.clamp(0.0, 1.0) * plot.height
+}
+
+fn has_real_range(p: &DeviceParamVm) -> bool {
+    p.min.is_finite() && p.max.is_finite() && p.max > p.min && (p.min != 0.0 || p.max != 1.0)
+}
+
+fn param_norm_to_freq_hz(p: &DeviceParamVm) -> f32 {
+    let t = p.value.clamp(0.0, 1.0);
+    let hz = if has_real_range(p) {
+        let raw = if p.min > 0.0 && p.max / p.min >= 10.0 {
+            p.min * (p.max / p.min).powf(t)
+        } else {
+            p.min + (p.max - p.min) * t
+        };
+        if p.unit.eq_ignore_ascii_case("khz") && p.max <= 30.0 {
+            raw * 1000.0
+        } else {
+            raw
+        }
+    } else {
+        norm_to_freq_hz(t)
+    };
+    clamp_eq_freq_hz(hz)
+}
+
+fn freq_hz_to_param_norm(p: &DeviceParamVm, hz: f32) -> f32 {
+    let clamped = clamp_eq_freq_hz(hz);
+    if has_real_range(p) {
+        let target = if p.unit.eq_ignore_ascii_case("khz") && p.max <= 30.0 {
+            clamped / 1000.0
+        } else {
+            clamped
+        };
+        let t = if p.min > 0.0 && p.max / p.min >= 10.0 {
+            (target.clamp(p.min, p.max) / p.min).ln() / (p.max / p.min).ln()
+        } else {
+            (target - p.min) / (p.max - p.min).max(1e-6)
+        };
+        t.clamp(0.0, 1.0)
+    } else {
+        freq_hz_to_norm(clamped).clamp(0.0, 1.0)
+    }
+}
+
+fn param_norm_to_gain_db(p: &DeviceParamVm) -> f32 {
+    let t = p.value.clamp(0.0, 1.0);
+    let db = if has_real_range(p) {
+        p.min + (p.max - p.min) * t
+    } else {
+        // Default bipolar gain span: ±24 dB for PeakEQ, ±12 dB for TiltEQ handled by caller if needed
+        EQ_GAIN_MIN_DB + t * (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB)
+    };
+    clamp_eq_gain_db(db)
+}
+
+fn gain_db_to_param_norm(p: &DeviceParamVm, db: f32) -> f32 {
+    let clamped = clamp_eq_gain_db(db);
+    if has_real_range(p) {
+        ((clamped.clamp(p.min, p.max) - p.min) / (p.max - p.min).max(1e-6)).clamp(0.0, 1.0)
+    } else {
+        ((clamped - EQ_GAIN_MIN_DB) / (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB)).clamp(0.0, 1.0)
+    }
+}
+
+fn param_norm_to_q(p: &DeviceParamVm) -> f32 {
+    let t = p.value.clamp(0.0, 1.0);
+    let q = if has_real_range(p) && p.min > 0.0 {
+        p.min * (p.max / p.min).powf(t)
+    } else {
+        EQ_Q_MIN * (EQ_Q_MAX / EQ_Q_MIN).powf(t)
+    };
+    clamp_eq_q(q)
+}
+
+fn q_to_param_norm(p: &DeviceParamVm, q: f32) -> f32 {
+    let clamped = clamp_eq_q(q);
+    if has_real_range(p) && p.min > 0.0 && p.max > p.min {
+        ((clamped.clamp(p.min, p.max) / p.min).ln() / (p.max / p.min).ln()).clamp(0.0, 1.0)
+    } else {
+        ((clamped / EQ_Q_MIN).ln() / (EQ_Q_MAX / EQ_Q_MIN).ln()).clamp(0.0, 1.0)
+    }
+}
+
+/// Identifies the parameter indices of a single EQ band inside a `DeviceVm`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EqBandTarget {
+    pub freq_idx: Option<usize>,
+    pub gain_idx: Option<usize>,
+    pub q_idx: Option<usize>,
+}
+
+impl EqBandTarget {
+    pub fn resolve(dev: &DeviceVm) -> Option<Self> {
+        let is_eq = matches!(
+            dev.kind,
+            DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq | DeviceKindVm::PeakEq
+        ) || matches!(
+            &dev.kind,
+            DeviceKindVm::Generic { suite_id, .. }
+                if suite_id.contains("peak-eq") || suite_id.contains("lowpass")
+        );
+        if !is_eq || dev.params.is_empty() {
+            return None;
+        }
+        let freq_idx = dev
+            .params
+            .iter()
+            .position(|p| {
+                let k = p.key.to_ascii_lowercase();
+                k.contains("freq") || k.contains("cutoff")
+            })
+            .or(match dev.kind {
+                DeviceKindVm::TiltEq => (dev.params.len() > 1).then_some(1),
+                _ => Some(0),
+            });
+        let gain_idx = dev
+            .params
+            .iter()
+            .position(|p| {
+                let k = p.key.to_ascii_lowercase();
+                k.contains("gain") || k.contains("tilt")
+            });
+        let q_idx = dev
+            .params
+            .iter()
+            .position(|p| {
+                let k = p.key.to_ascii_lowercase();
+                k == "q" || k.ends_with(".q") || k.contains("reso") || k.contains("res")
+            })
+            .or_else(|| {
+                if dev.kind == DeviceKindVm::Ladder24 && dev.params.len() > 1 {
+                    Some(1)
+                } else {
+                    None
+                }
+            });
+        Some(Self {
+            freq_idx,
+            gain_idx,
+            q_idx,
+        })
+    }
+}
+
+/// Returns the shared EQ curve display rectangle for `card_r` and `kind`.
+pub fn eq_display_rect(card_r: Rect, kind: &DeviceKindVm) -> Option<Rect> {
+    match kind {
+        DeviceKindVm::Ladder24 | DeviceKindVm::TiltEq => {
+            if card_r.width < 24.0 || card_r.height < 48.0 {
+                return None;
+            }
+            let mode_y = card_r.y + card_r.height * 0.52;
+            let max_h = (mode_y - (card_r.y + 30.0) - 4.0).max(0.0);
+            let disp_h = (card_r.height * 0.36).clamp(24.0, 96.0).min(max_h);
+            let w = (card_r.width - 16.0).max(0.0);
+            if disp_h < 14.0 || w < 8.0 {
+                return None;
+            }
+            Some(Rect::new(card_r.x + 8.0, card_r.y + 30.0, w, disp_h))
+        }
+        DeviceKindVm::PeakEq => {
+            if card_r.height < 110.0 {
+                return None;
+            }
+            let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+            let well_w = (card_r.width - pad * 2.0).max(0.0);
+            if well_w < 8.0 {
+                return None;
+            }
+            Some(Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0))
+        }
+        DeviceKindVm::Generic { suite_id, .. }
+            if (suite_id.contains("peak-eq") || suite_id.contains("lowpass")) =>
+        {
+            if card_r.height < 110.0 {
+                return None;
+            }
+            let pad = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+            let well_w = (card_r.width - pad * 2.0).max(0.0);
+            if well_w < 8.0 {
+                return None;
+            }
+            Some(Rect::new(card_r.x + pad, card_r.y + 30.0, well_w, 36.0))
+        }
+        _ => None,
+    }
+}
+
+/// Returns the plot sub-rectangle inside `disp_r`, matching `purloom_widgets::draw_eq_curve`.
+pub fn eq_plot_rect(disp_r: Rect, has_header_readout: bool, show_freq_grid: bool) -> Rect {
+    let pad_top = if has_header_readout { 18.0 } else { 8.0 };
+    let pad_bot = if show_freq_grid { 15.0 } else { 6.0 };
+    Rect::new(
+        disp_r.x + 2.0,
+        disp_r.y + pad_top,
+        (disp_r.width - 4.0).max(4.0),
+        (disp_r.height - pad_top - pad_bot).max(8.0),
+    )
+}
+
+fn eq_header_and_grid_flags(kind: &DeviceKindVm) -> (bool, bool) {
+    match kind {
+        DeviceKindVm::Ladder24 => (true, true),
+        DeviceKindVm::TiltEq => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Computes the screen-space EQ band node center for `dev` inside `disp_r`.
+pub fn eq_node_center_for_device(dev: &DeviceVm, disp_r: Rect) -> Point {
+    let (has_hdr, show_grid) = eq_header_and_grid_flags(&dev.kind);
+    let plot = eq_plot_rect(disp_r, has_hdr, show_grid);
+    let Some(target) = EqBandTarget::resolve(dev) else {
+        return plot.center();
+    };
+    let freq_hz = target
+        .freq_idx
+        .and_then(|i| dev.params.get(i))
+        .map_or(1_000.0, param_norm_to_freq_hz);
+    let freq_norm = freq_hz_to_norm(freq_hz).clamp(0.0, 1.0);
+    let nx = plot.x + freq_norm * plot.width;
+
+    if let Some(gi) = target.gain_idx {
+        if let Some(gp) = dev.params.get(gi) {
+            if dev.kind == DeviceKindVm::TiltEq {
+                // Tilt pivot stays at 0 dB (tilt_db = 0 at cutoff)
+                let t = (12.0 - 0.0_f32) / 36.0;
+                return Point::new(nx, plot.y + t * plot.height);
+            }
+            let db = param_norm_to_gain_db(gp);
+            return Point::new(nx, eq_gain_db_to_y(plot, db));
+        }
+    }
+
+    // Filter mode response at cutoff (matches purloom_widgets::curve::filter_response_db)
+    let reso = target
+        .q_idx
+        .and_then(|i| dev.params.get(i))
+        .map_or(0.2, |p| p.value.clamp(0.0, 1.0));
+    let q = 0.707 + reso * 6.5;
+    let db = match dev.filter_mode {
+        FilterMode::LowPass12 | FilterMode::LowPass24 => (20.0 * q.log10()).clamp(-26.0, 14.0),
+        FilterMode::HighPass => (20.0 * q.log10()).clamp(-26.0, 14.0),
+        FilterMode::BandPass => (20.0 * (q / q.max(0.8)).log10() + reso * 6.0).clamp(-26.0, 14.0),
+        FilterMode::Tilt => 0.0,
+    };
+    let t = (12.0 - db.clamp(-24.0, 12.0)) / 36.0;
+    Point::new(nx, plot.y + t * plot.height)
+}
+
+fn format_eq_param_readout(p: &DeviceParamVm, norm: f32) -> String {
+    let t = norm.clamp(0.0, 1.0);
+    let k = p.key.to_ascii_lowercase();
+    let u = p.unit.trim().to_ascii_lowercase();
+    if k.contains("freq") || k.contains("cutoff") || u == "hz" || u == "khz" {
+        let mut copy = p.clone();
+        copy.value = t;
+        let hz = param_norm_to_freq_hz(&copy);
+        if hz >= 1000.0 {
+            format!("{:.2} kHz", hz / 1000.0)
+        } else {
+            format!("{hz:.0} Hz")
+        }
+    } else if k.contains("gain") || k.contains("tilt") || u == "db" {
+        let mut copy = p.clone();
+        copy.value = t;
+        let db = if has_real_range(p) {
+            (p.min + (p.max - p.min) * t).clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
+        } else {
+            param_norm_to_gain_db(&copy)
+        };
+        if p.bipolar || db > 0.05 {
+            format!("{db:+.1} dB")
+        } else {
+            format!("{db:.1} dB")
+        }
+    } else if k == "q" || k.ends_with(".q") {
+        let mut copy = p.clone();
+        copy.value = t;
+        let q = param_norm_to_q(&copy);
+        format!("{q:.2}")
+    } else {
+        format!("{:.0}%", t * 100.0)
+    }
+}
+
+fn refresh_eq_subtitle(dev: &mut DeviceVm, target: EqBandTarget) {
+    let freq_str = target
+        .freq_idx
+        .and_then(|i| dev.params.get(i))
+        .map(|p| p.readout.clone());
+    let second_str = if let Some(gi) = target.gain_idx {
+        dev.params.get(gi).map(|p| p.readout.clone())
+    } else {
+        target
+            .q_idx
+            .and_then(|i| dev.params.get(i))
+            .map(|p| format!("Q {}", p.readout))
+    };
+    match (freq_str, second_str) {
+        (Some(f), Some(s)) => dev.subtitle = format!("{f} · {s}"),
+        (Some(f), None) => dev.subtitle = f,
+        _ => {}
+    }
+}
+
+/// Active drag session for an EQ curve band node (`[B6]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EqDragSession {
+    pub device_id: u64,
+    pub band_index: usize,
+    pub plot_rect: Rect,
+    pub start_freq_norm: Option<f32>,
+    pub start_gain_norm: Option<f32>,
+    pub start_q_norm: Option<f32>,
+    pub start_subtitle: String,
+    pub last_pos: Point,
+}
+
+/// Self-contained interactive state for EQ band node hit/drag/wheel/double-click (`[B6]`).
+#[derive(Clone, Debug, Default)]
+pub struct EqCurveInteractiveState {
+    pub hovered_band: Option<(u64, usize)>,
+    pub dragging: Option<EqDragSession>,
+}
+
+impl EqCurveInteractiveState {
+    pub fn hit_test_band(card: &DeviceCardLayout, pos: Point) -> Option<usize> {
+        for &(band_idx, nr) in &card.eq_node_rects {
+            if nr.inflate(4.0).contains(pos) {
+                return Some(band_idx);
+            }
+        }
+        if card.eq_curve_rect.is_some_and(|r| r.contains(pos)) {
+            return Some(0);
+        }
+        None
+    }
+
+    pub fn begin_drag(
+        &mut self,
+        card: &DeviceCardLayout,
+        dev: &DeviceVm,
+        pos: Point,
+    ) -> Option<EqDragSession> {
+        let eq_r = card.eq_curve_rect?;
+        let band_index = Self::hit_test_band(card, pos)?;
+        let (has_hdr, show_grid) = eq_header_and_grid_flags(&dev.kind);
+        let plot_rect = eq_plot_rect(eq_r, has_hdr, show_grid);
+        let target = EqBandTarget::resolve(dev)?;
+        let session = EqDragSession {
+            device_id: dev.id,
+            band_index,
+            plot_rect,
+            start_freq_norm: target.freq_idx.and_then(|i| dev.params.get(i)).map(|p| p.value),
+            start_gain_norm: target.gain_idx.and_then(|i| dev.params.get(i)).map(|p| p.value),
+            start_q_norm: target.q_idx.and_then(|i| dev.params.get(i)).map(|p| p.value),
+            start_subtitle: dev.subtitle.clone(),
+            last_pos: pos,
+        };
+        self.dragging = Some(session.clone());
+        Some(session)
+    }
+
+    pub fn update_drag(
+        &mut self,
+        dev: &mut DeviceVm,
+        pos: Point,
+        fine: bool,
+    ) -> Vec<V2Action> {
+        let Some(sess) = self.dragging.as_mut() else {
+            return Vec::new();
+        };
+        if sess.device_id != dev.id {
+            return Vec::new();
+        }
+        let prev = sess.last_pos;
+        sess.last_pos = pos;
+        apply_eq_band_drag(
+            dev,
+            sess.plot_rect,
+            pos,
+            fine,
+            Some(prev),
+            ControlPhase::Update,
+        )
+    }
+
+    pub fn end_drag(&mut self, dev: &DeviceVm) -> Vec<V2Action> {
+        let Some(sess) = self.dragging.take() else {
+            return Vec::new();
+        };
+        if sess.device_id != dev.id {
+            return Vec::new();
+        }
+        let Some(target) = EqBandTarget::resolve(dev) else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        for idx in [target.freq_idx, target.gain_idx, target.q_idx].into_iter().flatten() {
+            if let Some(p) = dev.params.get(idx) {
+                actions.push(V2Action::SetDeviceParam {
+                    device_id: dev.id,
+                    param_id: p.id,
+                    param_key: p.key.clone(),
+                    value: p.value.clamp(0.0, 1.0),
+                    phase: ControlPhase::End,
+                });
+            }
+        }
+        actions
+    }
+
+    pub fn cancel_drag(&mut self, dev: &mut DeviceVm) -> Vec<V2Action> {
+        let Some(sess) = self.dragging.take() else {
+            return Vec::new();
+        };
+        if sess.device_id != dev.id {
+            return Vec::new();
+        }
+        let Some(target) = EqBandTarget::resolve(dev) else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        for (idx_opt, start_opt) in [
+            (target.freq_idx, sess.start_freq_norm),
+            (target.gain_idx, sess.start_gain_norm),
+            (target.q_idx, sess.start_q_norm),
+        ] {
+            if let (Some(idx), Some(val)) = (idx_opt, start_opt) {
+                if let Some(p) = dev.params.get_mut(idx) {
+                    p.value = val.clamp(0.0, 1.0);
+                    p.readout = format_eq_param_readout(p, p.value);
+                    actions.push(V2Action::SetDeviceParam {
+                        device_id: dev.id,
+                        param_id: p.id,
+                        param_key: p.key.clone(),
+                        value: p.value,
+                        phase: ControlPhase::Update,
+                    });
+                }
+            }
+        }
+        dev.subtitle = sess.start_subtitle;
+        actions
+    }
+}
+
+/// Applies pointer drag (`pos`, optional `prev_pos` for Shift fine mode) to an EQ band's
+/// frequency (`20..20kHz`) and gain (`±24 dB`) or Q/resonance (`0.1..18`), emitting `SetDeviceParam`.
+pub fn apply_eq_band_drag(
+    dev: &mut DeviceVm,
+    plot: Rect,
+    pos: Point,
+    fine: bool,
+    prev_pos: Option<Point>,
+    phase: ControlPhase,
+) -> Vec<V2Action> {
+    let Some(target) = EqBandTarget::resolve(dev) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    let eff_pos = if fine {
+        if let Some(prev) = prev_pos {
+            Point::new(
+                prev.x + (pos.x - prev.x) * 0.15,
+                prev.y + (pos.y - prev.y) * 0.15,
+            )
+        } else {
+            pos
+        }
+    } else {
+        pos
+    };
+
+    if let Some(fi) = target.freq_idx {
+        if let Some(p) = dev.params.get_mut(fi) {
+            let hz = if let (true, Some(prev)) = (fine, prev_pos) {
+                let cur_x = eq_freq_hz_to_x(plot, param_norm_to_freq_hz(p));
+                let dx = eff_pos.x - prev.x;
+                eq_x_to_freq_hz(plot, cur_x + dx)
+            } else {
+                eq_x_to_freq_hz(plot, eff_pos.x)
+            };
+            let norm = freq_hz_to_param_norm(p, hz);
+            p.value = norm;
+            p.readout = format_eq_param_readout(p, norm);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: norm,
+                phase,
+            });
+        }
+    }
+
+    if let Some(gi) = target.gain_idx {
+        if let Some(p) = dev.params.get_mut(gi) {
+            let db = if let (true, Some(prev)) = (fine, prev_pos) {
+                let cur_y = eq_gain_db_to_y(plot, param_norm_to_gain_db(p));
+                let dy = eff_pos.y - prev.y;
+                eq_y_to_gain_db(plot, cur_y + dy)
+            } else {
+                eq_y_to_gain_db(plot, eff_pos.y)
+            };
+            let norm = gain_db_to_param_norm(p, db);
+            p.value = norm;
+            p.readout = format_eq_param_readout(p, norm);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: norm,
+                phase,
+            });
+        }
+    } else if let Some(qi) = target.q_idx {
+        if let Some(p) = dev.params.get_mut(qi) {
+            let q = if let (true, Some(prev)) = (fine, prev_pos) {
+                let dy = eff_pos.y - prev.y;
+                let cur_q = param_norm_to_q(p);
+                clamp_eq_q(cur_q * 2.0_f32.powf(-dy / 36.0))
+            } else {
+                let t = ((plot.bottom() - eff_pos.y) / plot.height.max(1.0)).clamp(0.0, 1.0);
+                clamp_eq_q(EQ_Q_MIN * (EQ_Q_MAX / EQ_Q_MIN).powf(t))
+            };
+            let norm = q_to_param_norm(p, q);
+            p.value = norm;
+            p.readout = format_eq_param_readout(p, norm);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: norm,
+                phase,
+            });
+        }
+    }
+
+    refresh_eq_subtitle(dev, target);
+    actions
+}
+
+/// Applies mouse-wheel scroll on an EQ band node to adjust Q (`0.1..=18.0` clamped)
+/// or gain if no Q parameter exists, emitting `V2Action::SetDeviceParam`.
+pub fn apply_eq_band_wheel(dev: &mut DeviceVm, wheel_y: f32, fine: bool) -> Vec<V2Action> {
+    if !wheel_y.is_finite() || wheel_y.abs() <= 1e-6 {
+        return Vec::new();
+    }
+    let Some(target) = EqBandTarget::resolve(dev) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    let step = if fine { 0.04 } else { 0.16 } * wheel_y;
+
+    if let Some(qi) = target.q_idx {
+        if let Some(p) = dev.params.get_mut(qi) {
+            let cur_q = param_norm_to_q(p);
+            let next_q = clamp_eq_q(cur_q * 2.0_f32.powf(step));
+            let norm = q_to_param_norm(p, next_q);
+            p.value = norm;
+            p.readout = format_eq_param_readout(p, norm);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: norm,
+                phase: ControlPhase::End,
+            });
+        }
+    } else if let Some(gi) = target.gain_idx {
+        if let Some(p) = dev.params.get_mut(gi) {
+            let cur_db = param_norm_to_gain_db(p);
+            let db_step = if fine { 0.25 } else { 1.0 } * wheel_y;
+            let next_db = clamp_eq_gain_db(cur_db + db_step);
+            let norm = gain_db_to_param_norm(p, next_db);
+            p.value = norm;
+            p.readout = format_eq_param_readout(p, norm);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: norm,
+                phase: ControlPhase::End,
+            });
+        }
+    }
+
+    refresh_eq_subtitle(dev, target);
+    actions
+}
+
+/// Resets an EQ band's frequency, gain, and Q parameters to their default values.
+pub fn apply_eq_band_double_click(dev: &mut DeviceVm) -> Vec<V2Action> {
+    let Some(target) = EqBandTarget::resolve(dev) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for idx in [target.freq_idx, target.gain_idx, target.q_idx].into_iter().flatten() {
+        if let Some(p) = dev.params.get_mut(idx) {
+            let def = p.default.clamp(0.0, 1.0);
+            p.value = def;
+            p.readout = format_eq_param_readout(p, def);
+            actions.push(V2Action::SetDeviceParam {
+                device_id: dev.id,
+                param_id: p.id,
+                param_key: p.key.clone(),
+                value: def,
+                phase: ControlPhase::End,
+            });
+        }
+    }
+    refresh_eq_subtitle(dev, target);
+    actions
+}
 
 pub fn parallel_chain_row_rects(cr: Rect, db_width: f32) -> (Rect, Rect) {
     let left_x = (cr.x + 14.0).min(cr.right());
@@ -43,6 +797,354 @@ fn wave_label(w: OscWave) -> &'static str {
     }
 }
 
+fn draw_compact_mode_pill(
+    ctx: &mut PaintCtx<'_>,
+    rect: Rect,
+    label: &str,
+    state: WidgetState,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    let pal = ctx.palette;
+    let r = radius::CONTROL.min(rect.height * 0.5);
+    let pressed = state.pressed && !state.disabled;
+    let hovered = state.hovered && !state.disabled;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
+    let (fill, border, fg, raised) = if state.active {
+        (pal.raised, pal.line, pal.ink, !pressed)
+    } else if pressed {
+        (pal.sheet_3, pal.line, pal.ink, false)
+    } else if hovered {
+        (pal.sheet_2, pal.line.with_alpha(0.6), pal.ink, false)
+    } else {
+        (Color::TRANSPARENT, Color::TRANSPARENT, pal.muted, false)
+    };
+    if fill.a > 0.001 {
+        if raised && !state.disabled {
+            Elevation::E1Raised.emit(
+                rect,
+                r,
+                fill.with_alpha(fill.a * alpha_mul),
+                pal,
+                ctx.cmds,
+            );
+            if border.a > 0.001 {
+                ctx.cmds.push(Command::Outline {
+                    rect,
+                    radius: r,
+                    width: 1.0,
+                    color: border.with_alpha(border.a * alpha_mul),
+                });
+            }
+        } else {
+            ctx.cmds.push(Command::RoundedRect {
+                rect,
+                radii: [r; 4],
+                fill: fill.with_alpha(fill.a * alpha_mul),
+                border_width: if border.a > 0.001 { 1.0 } else { 0.0 },
+                border_color: border.with_alpha(border.a * alpha_mul),
+            });
+        }
+    }
+    let pad_x = 2.0_f32.min(rect.width * 0.1);
+    let inner = rect.inflate_xy(-pad_x, 0.0);
+    let style = fitted_mode_label_style(ctx.text, label, inner.width);
+    ctx.text.draw_label(
+        label,
+        &style,
+        inner,
+        TextAlign::Center,
+        fg.with_alpha(fg.a * alpha_mul),
+        ctx.cmds,
+    );
+}
+
+fn draw_fitted_knob(
+    ctx: &mut PaintCtx<'_>,
+    kr: Rect,
+    p: &DeviceParamVm,
+    accent: Color,
+    knob_style: KnobStyle,
+    state: WidgetState,
+) {
+    if kr.is_empty() {
+        return;
+    }
+    let mut show_label = kr.height >= 28.0 && kr.width >= 20.0;
+    let mut show_readout = kr.height >= 42.0 && kr.width >= 24.0;
+    let text_w = (kr.width - 2.0).max(0.0);
+    let label_fits_default =
+        !show_label || ctx.text.measure(&p.label, &type_scale::SMALL_10_5).0 <= text_w + 0.01;
+    let readout_fits_default =
+        !show_readout || ctx.text.measure(&p.readout, &type_scale::READOUT_11).0 <= text_w + 0.01;
+
+    if label_fits_default && readout_fits_default {
+        let mut spec = KnobSpec::new(p.value, accent)
+            .bipolar(p.bipolar)
+            .default_value(p.default)
+            .mod_range(p.mod_range)
+            .style(knob_style);
+        if show_label {
+            spec = spec.label(&p.label);
+        }
+        if show_readout {
+            spec = spec.readout(&p.readout);
+        }
+        let _ = draw_knob(ctx, kr, &spec, state);
+        return;
+    }
+
+    let pal = ctx.palette;
+    let alpha_mul = if state.disabled { 0.45 } else { 1.0 };
+    let v_pad = if kr.height >= 48.0 { 2.0 } else { 0.0 };
+    let gap = if kr.height >= 54.0 { 3.0 } else { 1.5 };
+    let label_h = 13.0;
+    let readout_h = 13.0;
+    let avail_h = (kr.height - v_pad * 2.0).max(0.0);
+    let mut need_h = if show_label { label_h + gap } else { 0.0 }
+        + if show_readout { readout_h + gap } else { 0.0 };
+    if avail_h - need_h < 12.0 && show_label && show_readout {
+        show_label = false;
+        need_h = readout_h + gap;
+    }
+    if avail_h - need_h < 12.0 {
+        show_label = false;
+        show_readout = false;
+    }
+
+    let knob_top = kr.y + v_pad + if show_label { label_h + gap } else { 0.0 };
+    let knob_bot = kr.bottom() - v_pad - if show_readout { readout_h + gap } else { 0.0 };
+    let cap_r = Rect::new(kr.x, knob_top, kr.width, (knob_bot - knob_top).max(12.0));
+    let spec = KnobSpec::new(p.value, accent)
+        .bipolar(p.bipolar)
+        .default_value(p.default)
+        .mod_range(p.mod_range)
+        .style(knob_style);
+    let _ = draw_knob(ctx, cap_r, &spec, state);
+
+    if show_label {
+        let lr = Rect::new(kr.x + 1.0, kr.y + v_pad, text_w, label_h);
+        let style = fit_text_style(ctx.text, &p.label, text_w, &KNOB_LABEL_STYLES);
+        ctx.text.draw_label(
+            &p.label,
+            &style,
+            lr,
+            TextAlign::Center,
+            pal.muted.with_alpha(pal.muted.a * alpha_mul),
+            ctx.cmds,
+        );
+    }
+    if show_readout {
+        let rr = Rect::new(kr.x + 1.0, kr.bottom() - v_pad - readout_h, text_w, readout_h);
+        let readout_c = if (state.pressed || state.hovered) && !state.disabled {
+            pal.ink
+        } else {
+            pal.sub
+        };
+        let style = fitted_readout_style(ctx.text, &p.readout, text_w);
+        ctx.text.draw_label(
+            &p.readout,
+            &style,
+            rr,
+            TextAlign::Center,
+            readout_c.with_alpha(readout_c.a * alpha_mul),
+            ctx.cmds,
+        );
+    }
+}
+
+fn peaking_bell_db(hz: f32, fc: f32, q: f32, gain_db: f32) -> f32 {
+    if gain_db.abs() < 0.05 {
+        return 0.0;
+    }
+    let ratio = (hz / fc.max(20.0)).max(1e-4);
+    let oct = ratio.log2();
+    let bw = (1.25 / q.max(0.1)).max(0.08);
+    let bell = (-0.5 * (oct / bw).powi(2)).exp();
+    (gain_db * bell).clamp(EQ_GAIN_MIN_DB, EQ_GAIN_MAX_DB)
+}
+
+fn paint_interactive_eq_curve(
+    ctx: &mut PaintCtx<'_>,
+    dev: &DeviceVm,
+    disp_r: Rect,
+    spec: &EqCurveSpec<'_>,
+    accent: Color,
+    input: &InputState,
+) -> Point {
+    if disp_r.is_empty() {
+        return Point::new(0.0, 0.0);
+    }
+    let pal = ctx.palette;
+    let curve_id = ID_EQ_CURVE_BASE.child(dev.id);
+    let node_id = ID_EQ_NODE_BASE.child(dev.id * 16);
+    let node_hovered = input.hovered() == Some(node_id) || input.hovered() == Some(curve_id);
+    let node_dragging =
+        input.is_dragging(node_id) || input.is_dragging(curve_id) || input.is_pressed(node_id);
+    let focused = input.focus() == Some(node_id) || input.focus() == Some(curve_id);
+
+    let is_peq_bell = dev.kind == DeviceKindVm::PeakEq
+        || matches!(&dev.kind, DeviceKindVm::Generic { suite_id, .. } if suite_id.contains("peak-eq"));
+
+    let mut node_pt = if is_peq_bell {
+        let mut base_spec = EqCurveSpec::new(FilterMode::Tilt, spec.cutoff_norm, 0.0, accent);
+        base_spec.tilt_db = 0.0;
+        base_spec.header_readout = spec.header_readout;
+        base_spec.show_freq_grid = spec.show_freq_grid;
+        let base_pt = draw_eq_curve(ctx, disp_r, &base_spec, false, false);
+        let plot = eq_plot_rect(disp_r, spec.header_readout.is_some(), spec.show_freq_grid);
+        if let Some(target) = EqBandTarget::resolve(dev) {
+            let fc = target
+                .freq_idx
+                .and_then(|i| dev.params.get(i))
+                .map_or(1_000.0, param_norm_to_freq_hz);
+            let gain_db = target
+                .gain_idx
+                .and_then(|i| dev.params.get(i))
+                .map_or(0.0, param_norm_to_gain_db);
+            let q = target
+                .q_idx
+                .and_then(|i| dev.params.get(i))
+                .map_or(1.0, param_norm_to_q);
+
+            ctx.cmds.push(Command::PushRoundedClip {
+                rect: disp_r,
+                radius: radius::CONTROL,
+            });
+            const SAMPLES: usize = 48;
+            let zero_y = eq_gain_db_to_y(plot, 0.0);
+            let mut stroke = PathData::new();
+            let mut fill = PathData::new();
+            for i in 0..=SAMPLES {
+                let t = i as f32 / SAMPLES as f32;
+                let x = plot.x + t * plot.width;
+                let hz = norm_to_freq_hz(t);
+                let db = peaking_bell_db(hz, fc, q, gain_db);
+                let y = eq_gain_db_to_y(plot, db);
+                let pt = Point::new(x, y);
+                if i == 0 {
+                    stroke.move_to(pt);
+                    fill.move_to(Point::new(x, zero_y));
+                    fill.line_to(pt);
+                } else {
+                    stroke.line_to(pt);
+                    fill.line_to(pt);
+                }
+            }
+            fill.line_to(Point::new(plot.right(), zero_y));
+            fill.close();
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(fill),
+                fill: Some(accent.with_alpha(0.18)),
+                stroke: None,
+            });
+            let mut st = StrokeStyle::new(1.75, accent);
+            st.cap = LineCapStyle::Round;
+            st.join = LineJoinStyle::Round;
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(stroke),
+                fill: None,
+                stroke: Some(st),
+            });
+
+            let band_pt = Point::new(eq_freq_hz_to_x(plot, fc), eq_gain_db_to_y(plot, gain_db));
+            if node_hovered || node_dragging {
+                ctx.cmds.push(Command::Circle {
+                    center: band_pt,
+                    radius: if node_dragging { 9.0 } else { 7.5 },
+                    color: accent.with_alpha(0.24),
+                });
+            }
+            let dot_r = if node_dragging { 4.2 } else { 3.6 };
+            ctx.cmds.push(Command::Circle {
+                center: band_pt,
+                radius: dot_r,
+                color: pal.raised,
+            });
+            ctx.cmds.push(Command::Arc {
+                center: band_pt,
+                radius: dot_r,
+                start: 0.0,
+                sweep: TAU,
+                width: 1.75,
+                color: if node_dragging { pal.select } else { accent },
+            });
+            ctx.cmds.push(Command::PopClip);
+            band_pt
+        } else {
+            base_pt
+        }
+    } else {
+        draw_eq_curve(ctx, disp_r, spec, node_hovered, node_dragging)
+    };
+
+    if focused {
+        ctx.cmds.push(Command::Outline {
+            rect: disp_r.inflate(1.0),
+            radius: radius::CONTROL + 1.0,
+            width: 1.5,
+            color: pal.select,
+        });
+    }
+
+    if (node_hovered || node_dragging) && disp_r.width >= 60.0 {
+        if let Some(target) = EqBandTarget::resolve(dev) {
+            let f_txt = target
+                .freq_idx
+                .and_then(|i| dev.params.get(i))
+                .map(|p| p.readout.clone())
+                .unwrap_or_default();
+            let s_txt = target
+                .gain_idx
+                .and_then(|i| dev.params.get(i))
+                .map(|p| p.readout.clone())
+                .or_else(|| {
+                    target
+                        .q_idx
+                        .and_then(|i| dev.params.get(i))
+                        .map(|p| format!("Q {}", p.readout))
+                })
+                .unwrap_or_default();
+            let badge = if s_txt.is_empty() {
+                f_txt
+            } else {
+                format!("{f_txt} · {s_txt}")
+            };
+            if !badge.is_empty() {
+                let tw = ctx.text.measure(&badge, &type_scale::CAPTION_10).0;
+                let bw = (tw + 8.0).min((disp_r.width - 8.0).max(0.0));
+                let bx = (node_pt.x - bw * 0.5).clamp(disp_r.x + 4.0, (disp_r.right() - bw - 4.0).max(disp_r.x + 4.0));
+                let by = if node_pt.y - disp_r.y > 18.0 {
+                    disp_r.y + 2.0
+                } else {
+                    (disp_r.bottom() - 15.0).max(disp_r.y + 2.0)
+                };
+                let br = Rect::new(bx, by, bw, 13.0);
+                ctx.cmds.push(Command::RoundedRect {
+                    rect: br,
+                    radii: [radius::CHIP; 4],
+                    fill: pal.raised.with_alpha(0.92),
+                    border_width: 0.75,
+                    border_color: pal.line,
+                });
+                ctx.text.draw_label(
+                    &badge,
+                    &type_scale::CAPTION_10,
+                    br,
+                    TextAlign::Center,
+                    pal.ink,
+                    ctx.cmds,
+                );
+            }
+        }
+    }
+
+    node_pt.x = node_pt.x.clamp(disp_r.x, disp_r.right());
+    node_pt.y = node_pt.y.clamp(disp_r.y, disp_r.bottom());
+    node_pt
+}
+
 pub(crate) fn paint_device_card(
     ctx: &mut PaintCtx<'_>,
     card: &DeviceCardLayout,
@@ -66,15 +1168,15 @@ pub(crate) fn paint_device_card(
         return;
     }
 
-    // Header: bypass dot + device title + preset dropdown
+    // Header: bypass dot + device title + preset dropdown (guaranteed non-overlapping)
     ctx.cmds.push(Command::Circle {
         center: card.bypass_dot.center(),
         radius: 3.2,
         color: if dev.enabled { pal.select } else { pal.muted },
     });
     let title_x = card.bypass_dot.right() + 4.0;
-    let title_w = if r.width >= 90.0 {
-        (r.width * 0.55).min((r.right() - title_x - 4.0).max(0.0))
+    let title_w = if card.preset_rect.width > 0.0 {
+        (card.preset_rect.x - title_x - 4.0).max(0.0)
     } else {
         (r.right() - title_x - 4.0).max(0.0)
     };
@@ -102,15 +1204,17 @@ pub(crate) fn paint_device_card(
         );
     }
 
-    let disp_h = (r.height * 0.36).clamp(24.0, 96.0).min((r.height - 34.0).max(0.0));
-    let disp_r = Rect::new(r.x + 10.0, r.y + 30.0, (r.width - 20.0).max(0.0), disp_h);
+    let disp_r = eq_display_rect(r, &dev.kind).unwrap_or_else(|| {
+        let disp_h = (r.height * 0.36).clamp(24.0, 96.0).min((r.height - 34.0).max(0.0));
+        Rect::new(r.x + 8.0, r.y + 30.0, (r.width - 16.0).max(0.0), disp_h)
+    });
     let accent = if dev.enabled { track_color } else { pal.muted };
 
     match &dev.kind {
-        DeviceKindVm::PolySynth => paint_poly_synth_body(ctx, card, dev, disp_r, accent),
-        DeviceKindVm::Ladder24 => paint_ladder_body(ctx, card, dev, disp_r, accent),
+        DeviceKindVm::PolySynth => paint_poly_synth_body(ctx, card, dev, disp_r, accent, input),
+        DeviceKindVm::Ladder24 => paint_ladder_body(ctx, card, dev, disp_r, accent, input),
         DeviceKindVm::ParallelRack => paint_parallel_body(ctx, r),
-        DeviceKindVm::TiltEq => paint_tilt_body(ctx, card, dev, disp_r, accent),
+        DeviceKindVm::TiltEq => paint_tilt_body(ctx, card, dev, disp_r, accent, input),
         DeviceKindVm::BasicSynth
         | DeviceKindVm::FmSynth
         | DeviceKindVm::WavetableSynth
@@ -122,7 +1226,7 @@ pub(crate) fn paint_device_card(
             paint_factory_summary_body(ctx, r, dev, "Drums", "16 Pads · Kit", accent);
         }
         DeviceKindVm::PeakEq => {
-            paint_factory_eq_body(ctx, r, dev, accent);
+            paint_factory_eq_body(ctx, r, dev, accent, input);
         }
         DeviceKindVm::Compressor => {
             paint_factory_summary_body(ctx, r, dev, "Dynamics", "Ratio · Thr · GR", accent);
@@ -137,7 +1241,7 @@ pub(crate) fn paint_device_card(
             paint_factory_summary_body(ctx, r, dev, "Time / Mod", "Sync · Mix", accent);
         }
         DeviceKindVm::Generic { suite_id, category } => {
-            paint_generic_body(ctx, r, dev, suite_id, category, accent);
+            paint_generic_body(ctx, r, dev, suite_id, category, accent, input);
         }
     }
 
@@ -149,23 +1253,8 @@ pub(crate) fn paint_device_card(
     for &(pid, kr) in &card.knob_rects {
         if let Some(p) = dev.params.iter().find(|p| p.id == pid) {
             let wid = ID_DEV_PARAM_BASE.child(pid);
-            let mut spec = KnobSpec::new(p.value, accent)
-                .bipolar(p.bipolar)
-                .default_value(p.default)
-                .mod_range(p.mod_range)
-                .style(knob_style);
-            if kr.height >= 28.0 && kr.width >= 20.0 {
-                spec = spec.label(&p.label);
-            }
-            if kr.height >= 42.0 && kr.width >= 24.0 {
-                spec = spec.readout(&p.readout);
-            }
-            let _ = draw_knob(
-                ctx,
-                kr,
-                &spec,
-                WidgetState::from_input(wid, input).disabled(!dev.enabled),
-            );
+            let state = WidgetState::from_input(wid, input).disabled(!dev.enabled);
+            draw_fitted_knob(ctx, kr, p, accent, knob_style, state);
         }
     }
 }
@@ -177,12 +1266,13 @@ fn paint_generic_body(
     suite_id: &str,
     category: &str,
     accent: Color,
+    input: &InputState,
 ) {
     if r.height < 110.0 {
         return;
     }
     let pal = ctx.palette;
-    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
     let well_w = (r.width - pad * 2.0).max(0.0);
     if well_w < 8.0 {
         return;
@@ -203,7 +1293,7 @@ fn paint_generic_body(
             .map_or(0.25, |p| p.value);
         let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, accent);
         spec.show_freq_grid = false;
-        let _ = draw_eq_curve(ctx, well_r, &spec, false, false);
+        let _node = paint_interactive_eq_curve(ctx, dev, well_r, &spec, accent, input);
         return;
     }
     if suite_id.contains("basic-synth") || suite_id.contains("wavetable-synth") {
@@ -269,6 +1359,7 @@ fn paint_poly_synth_body(
     dev: &DeviceVm,
     disp_r: Rect,
     track_color: Color,
+    input: &InputState,
 ) {
     let pal = ctx.palette;
     let detune = dev.params.first().map_or(0.35, |p| p.value);
@@ -291,31 +1382,45 @@ fn paint_poly_synth_body(
     ];
     for (i, &(w, ic)) in waves.iter().enumerate() {
         if let Some(&(_, mr)) = card.mode_rects.get(i) {
+            let wid = ID_WAVE_BASE.child(dev.id * 16 + i as u64);
             draw_pill_button(
                 ctx,
                 mr,
                 None,
                 Some(ic),
                 PillVariant::Ghost,
-                WidgetState::NORMAL.active(dev.osc_wave == w),
+                WidgetState::from_input(wid, input)
+                    .active(dev.osc_wave == w)
+                    .disabled(!dev.enabled),
             );
         }
     }
     if let Some(&(_, last_m)) = card.mode_rects.last() {
-        let osc_lbl = format!("Osc A · {}", wave_label(dev.osc_wave));
-        ctx.text.draw_label(
-            &osc_lbl,
-            &type_scale::MONO_10_5,
-            Rect::new(
-                last_m.right() + 6.0,
-                last_m.y,
-                (card.rect.right() - last_m.right() - 14.0).max(0.0),
-                20.0,
-            ),
-            TextAlign::End,
-            pal.muted,
-            ctx.cmds,
-        );
+        let avail_w = (card.rect.right() - last_m.right() - 10.0).max(0.0);
+        let full_lbl = format!("Osc A · {}", wave_label(dev.osc_wave));
+        let short_lbl = wave_label(dev.osc_wave);
+        let chosen = if ctx.text.measure(&full_lbl, &type_scale::MONO_10_5).0 <= avail_w + 0.01 {
+            Some(full_lbl.as_str())
+        } else if ctx.text.measure(short_lbl, &type_scale::CAPTION_10).0 <= avail_w + 0.01 {
+            Some(short_lbl)
+        } else {
+            None
+        };
+        if let Some(lbl) = chosen {
+            let style = if lbl == full_lbl {
+                &type_scale::MONO_10_5
+            } else {
+                &type_scale::CAPTION_10
+            };
+            ctx.text.draw_label(
+                lbl,
+                style,
+                Rect::new(last_m.right() + 4.0, last_m.y, avail_w, 20.0),
+                TextAlign::End,
+                pal.muted,
+                ctx.cmds,
+            );
+        }
     }
 }
 
@@ -325,27 +1430,29 @@ fn paint_ladder_body(
     dev: &DeviceVm,
     disp_r: Rect,
     track_color: Color,
+    input: &InputState,
 ) {
     let cutoff = dev.params.first().map_or(0.69, |p| p.value);
     let reso = dev.params.get(1).map_or(0.18, |p| p.value);
     let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, track_color);
     spec.header_readout = Some(&dev.subtitle);
-    let _ = draw_eq_curve(ctx, disp_r, &spec, false, false);
+    let _node = paint_interactive_eq_curve(ctx, dev, disp_r, &spec, track_color, input);
     let modes = [
         (FilterMode::LowPass24, "LP 24"),
         (FilterMode::LowPass12, "LP 12"),
-        (FilterMode::BandPass, "BP"),
-        (FilterMode::HighPass, "HP"),
+        (FilterMode::BandPass, "BP 12"),
+        (FilterMode::HighPass, "HP 24"),
     ];
     for (i, &(fm, lbl)) in modes.iter().enumerate() {
         if let Some(&(_, mr)) = card.mode_rects.get(i) {
-            draw_pill_button(
+            let wid = ID_FILTER_BASE.child(dev.id * 16 + i as u64);
+            draw_compact_mode_pill(
                 ctx,
                 mr,
-                Some(lbl),
-                None,
-                PillVariant::Ghost,
-                WidgetState::NORMAL.active(dev.filter_mode == fm),
+                lbl,
+                WidgetState::from_input(wid, input)
+                    .active(dev.filter_mode == fm)
+                    .disabled(!dev.enabled),
             );
         }
     }
@@ -446,7 +1553,7 @@ fn paint_factory_synth_body(
     if r.height < 110.0 {
         return;
     }
-    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
     let well_w = (r.width - pad * 2.0).max(0.0);
     if well_w < 8.0 {
         return;
@@ -471,16 +1578,11 @@ fn paint_factory_eq_body(
     r: Rect,
     dev: &DeviceVm,
     accent: Color,
+    input: &InputState,
 ) {
-    if r.height < 110.0 {
+    let Some(well_r) = eq_display_rect(r, &dev.kind) else {
         return;
-    }
-    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
-    let well_w = (r.width - pad * 2.0).max(0.0);
-    if well_w < 8.0 {
-        return;
-    }
-    let well_r = Rect::new(r.x + pad, r.y + 30.0, well_w, 36.0);
+    };
     let cutoff = dev
         .params
         .iter()
@@ -495,7 +1597,7 @@ fn paint_factory_eq_body(
         .map_or(0.25, |p| p.value);
     let mut spec = EqCurveSpec::new(dev.filter_mode, cutoff, reso, accent);
     spec.show_freq_grid = false;
-    let _ = draw_eq_curve(ctx, well_r, &spec, false, false);
+    let _node = paint_interactive_eq_curve(ctx, dev, well_r, &spec, accent, input);
 }
 
 fn paint_factory_summary_body(
@@ -510,7 +1612,7 @@ fn paint_factory_summary_body(
         return;
     }
     let pal = ctx.palette;
-    let pad = if r.width < 48.0 { 4.0 } else { 10.0 };
+    let pad = if r.width < 48.0 { 4.0 } else { 8.0 };
     let well_w = (r.width - pad * 2.0).max(0.0);
     if well_w < 8.0 {
         return;
@@ -545,6 +1647,7 @@ fn paint_tilt_body(
     dev: &DeviceVm,
     disp_r: Rect,
     track_color: Color,
+    input: &InputState,
 ) {
     let gain_n = dev.params.first().map_or(0.42, |p| p.value);
     let freq_n = dev.params.get(1).map_or(0.80, |p| p.value);
@@ -552,19 +1655,20 @@ fn paint_tilt_body(
     spec.tilt_db = (gain_n - 0.5) * 12.0;
     spec.header_readout = Some(&dev.subtitle);
     spec.show_freq_grid = false;
-    let _ = draw_eq_curve(ctx, disp_r, &spec, false, false);
+    let _node = paint_interactive_eq_curve(ctx, dev, disp_r, &spec, track_color, input);
     for (i, &(lbl, active)) in [("Linear", dev.tilt_linear), ("Natural", !dev.tilt_linear)]
         .iter()
         .enumerate()
     {
         if let Some(&(_, mr)) = card.mode_rects.get(i) {
-            draw_pill_button(
+            let wid = ID_FILTER_BASE.child(dev.id * 16 + i as u64);
+            draw_compact_mode_pill(
                 ctx,
                 mr,
-                Some(lbl),
-                None,
-                PillVariant::Ghost,
-                WidgetState::NORMAL.active(active),
+                lbl,
+                WidgetState::from_input(wid, input)
+                    .active(active)
+                    .disabled(!dev.enabled),
             );
         }
     }

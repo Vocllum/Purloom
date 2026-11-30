@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use purloom_gfx::{Color, Command, LineCapStyle, Mask, PathData, Point, Rect, StrokeStyle};
-use purloom_ui_core::{Elevation, Palette, ShadowKind, ThemeCraft, ThemeId};
+use purloom_ui_core::{Elevation, Material, Palette, ShadowKind, ThemeCraft, ThemeId};
 
 /// Splitter axis orientation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +110,45 @@ pub fn draw_sheet(
             width: 1.0,
             color: palette.line.with_alpha(0.55),
         });
+        for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
+            cmds.push(Command::InnerShadow {
+                rect,
+                radius,
+                blur: l.blur,
+                spread: l.spread,
+                offset: l.offset,
+                color: l.color,
+            });
+        }
+    } else if craft.material == Material::TideGlass {
+        // Sea-glass island framing: ocean-tinted contact shadow for breathing room,
+        // crisp sea-slate outer border, and a 1px inner specular rim.
+        cmds.push(Command::Shadow {
+            rect,
+            radius,
+            blur: 14.0,
+            spread: -2.0,
+            offset: Point::new(0.0, 4.0),
+            color: palette
+                .shade_2
+                .with_alpha((palette.shade_2.a * 1.25).min(0.20)),
+        });
+        cmds.push(Command::RoundedRect {
+            rect,
+            radii: [radius; 4],
+            fill,
+            border_width: 1.0,
+            border_color: palette.line_strong.mix(palette.select, 0.12),
+        });
+        let inner_rim = rect.inflate(-1.0);
+        if !inner_rim.is_empty() {
+            cmds.push(Command::Outline {
+                rect: inner_rim,
+                radius: (radius - 1.0).max(0.0),
+                width: 1.0,
+                color: palette.light.with_alpha(0.75),
+            });
+        }
         for l in layers.iter().filter(|l| l.kind == ShadowKind::Inner) {
             cmds.push(Command::InnerShadow {
                 rect,
@@ -235,21 +274,37 @@ pub fn draw_float_glass(
 
     let base_fill = opts.fill_override.unwrap_or(palette.raised);
     let border = opts.border_color.unwrap_or(palette.line_strong);
+    let tide_border = opts
+        .border_color
+        .unwrap_or_else(|| palette.line_strong.mix(palette.select, 0.22));
     if backdrop.is_some() {
-        // Dark smoked glass (blur >= 20, Night) lets blurred clips softly show through at ~0.72
-        // while keeping inner opaque `I1 Well` displays and high-contrast ink crisp.
-        let alpha = if craft.float_blur >= 20.0 {
-            (craft.float_opacity - 0.14).clamp(0.68, 0.86)
-        } else {
-            (craft.float_opacity - 0.05).clamp(0.76, 0.94)
+        // Dark smoked glass (`MoonlitGlass`, Night) keeps dark `NIGHT.raised` at ~0.72 so
+        // blurred clips show through softly without any light frosted tint.
+        // Sea-glass (`TideGlass`, Tide) keeps high frosted opacity (>= 0.93) over strong
+        // backdrop blur so waveforms behind Crossfade Peek never hurt body text legibility.
+        let (alpha, glass_border) = match craft.material {
+            Material::MoonlitGlass => ((craft.float_opacity - 0.14).clamp(0.68, 0.86), border),
+            Material::TideGlass => (craft.float_opacity.clamp(0.93, 0.98), tide_border),
+            _ => ((craft.float_opacity - 0.05).clamp(0.76, 0.94), border),
         };
         cmds.push(Command::RoundedRect {
             rect,
             radii: [opts.radius; 4],
             fill: base_fill.with_alpha(alpha),
             border_width: 1.0,
-            border_color: border,
+            border_color: glass_border,
         });
+        if craft.material == Material::TideGlass {
+            let inner_rim = rect.inflate(-1.0);
+            if !inner_rim.is_empty() {
+                cmds.push(Command::Outline {
+                    rect: inner_rim,
+                    radius: (opts.radius - 1.0).max(0.0),
+                    width: 1.0,
+                    color: palette.light.with_alpha(0.72),
+                });
+            }
+        }
     } else {
         let fill = base_fill.with_alpha(1.0);
         if craft.brushed.is_some() && opts.fill_override.is_none() {
@@ -260,6 +315,23 @@ pub fn draw_float_glass(
                 width: 1.0,
                 color: border.with_alpha(border.a * 0.65),
             });
+        } else if craft.material == Material::TideGlass {
+            cmds.push(Command::RoundedRect {
+                rect,
+                radii: [opts.radius; 4],
+                fill,
+                border_width: 1.0,
+                border_color: tide_border,
+            });
+            let inner_rim = rect.inflate(-1.0);
+            if !inner_rim.is_empty() {
+                cmds.push(Command::Outline {
+                    rect: inner_rim,
+                    radius: (opts.radius - 1.0).max(0.0),
+                    width: 1.0,
+                    color: palette.light.with_alpha(0.72),
+                });
+            }
         } else {
             cmds.push(Command::RoundedRect {
                 rect,
@@ -373,4 +445,85 @@ pub fn draw_layout_edit_outline(
         fill: Some(palette.select.with_alpha(0.05)),
         stroke: Some(stroke),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_gfx::Backdrop;
+    use purloom_ui_core::tokens::{NIGHT, TIDE};
+
+    use super::*;
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn tide_sea_glass_frames_and_night_smoked_glass_hold_invariants() {
+        let rect = Rect::new(40.0, 40.0, 284.0, 198.0);
+        let tide = ThemeId::Tide;
+        let tide_craft = ThemeCraft::for_theme(tide);
+
+        let mut float_cmds = Vec::new();
+        draw_float_glass(
+            rect,
+            FloatGlassOptions::default(),
+            tide.palette(),
+            &tide_craft,
+            &mut float_cmds,
+        );
+        assert!(float_cmds.iter().any(|c| matches!(
+            c,
+            Command::PushLayer {
+                backdrop: Some(Backdrop::Blur { radius }),
+                ..
+            } if *radius >= 18.0
+        )));
+        assert!(float_cmds.iter().any(|c| matches!(
+            c,
+            Command::RoundedRect { fill, .. }
+                if fill.a >= 0.93
+                    && (fill.r - TIDE.raised.r).abs() < 1e-4
+                    && (fill.g - TIDE.raised.g).abs() < 1e-4
+                    && (fill.b - TIDE.raised.b).abs() < 1e-4
+        )));
+        assert!(float_cmds.iter().any(|c| matches!(
+            c,
+            Command::Outline { rect: r, width, .. }
+                if (*width - 1.0).abs() < 1e-4 && r.x > rect.x && r.right() < rect.right()
+        )));
+
+        let mut sheet_cmds = Vec::new();
+        draw_sheet(rect, 10.0, None, tide.palette(), &tide_craft, &mut sheet_cmds);
+        assert!(sheet_cmds
+            .iter()
+            .filter(|c| matches!(c, Command::Shadow { .. }))
+            .count()
+            >= 3);
+        assert!(sheet_cmds.iter().any(|c| matches!(
+            c,
+            Command::Outline { rect: r, width, .. }
+                if (*width - 1.0).abs() < 1e-4 && r.x > rect.x && r.right() < rect.right()
+        )));
+
+        let night = ThemeId::Night;
+        let night_craft = ThemeCraft::for_theme(night);
+        let mut night_cmds = Vec::new();
+        draw_float_glass(
+            rect,
+            FloatGlassOptions::default(),
+            night.palette(),
+            &night_craft,
+            &mut night_cmds,
+        );
+        assert!(night_cmds.iter().any(|c| matches!(
+            c,
+            Command::RoundedRect { fill, .. }
+                if (0.68..=0.86).contains(&fill.a)
+                    && (fill.r - NIGHT.raised.r).abs() < 1e-4
+                    && (fill.g - NIGHT.raised.g).abs() < 1e-4
+                    && (fill.b - NIGHT.raised.b).abs() < 1e-4
+        )));
+        assert!(
+            NIGHT.ink.r > 0.85 && NIGHT.ink.g > 0.85 && NIGHT.ink.b > 0.85,
+            "NIGHT ink must remain high-contrast"
+        );
+    }
 }

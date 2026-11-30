@@ -94,47 +94,125 @@ pub struct ArrangerLayout {
     pub clip_rects: Vec<(u64, Rect)>,
 }
 
+fn estimate_label_width(label: &str, font_size: f32) -> f32 {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii() {
+                font_size * 0.58
+            } else {
+                font_size * 1.05
+            }
+        })
+        .sum()
+}
+
+fn action_pill_widths(avail: f32, gap: f32, bh: f32, labels: &[&str; 6]) -> [f32; 6] {
+    let icon_s = (bh * 0.56).clamp(11.0, 15.0);
+    let mut text_only_w = [0.0_f32; 6];
+    let mut with_icon_w = [0.0_f32; 6];
+    let mut max_w = [0.0_f32; 6];
+    for (i, &lbl) in labels.iter().enumerate() {
+        let tw = estimate_label_width(lbl, 12.0);
+        // Comfortable horizontal padding (>= 8px per side) so 2-char CJK labels never elide.
+        text_only_w[i] = (tw + 16.0).ceil();
+        // Matches `draw_pill_button` (pad_x <= 8, icon, 5px gap, text, pad_x) + press slack.
+        with_icon_w[i] = (16.0 + icon_s + 5.0 + tw + 2.0).ceil();
+        max_w[i] = with_icon_w[i] + 8.0;
+    }
+    let usable = (avail - gap * 5.0).max(0.0);
+    let sum_icon: f32 = with_icon_w.iter().sum();
+    let sum_text: f32 = text_only_w.iter().sum();
+    let mut out = [0.0_f32; 6];
+    if usable >= sum_icon {
+        let sum_max: f32 = max_w.iter().sum();
+        if usable >= sum_max {
+            out = max_w;
+        } else {
+            let extra = usable - sum_icon;
+            let slack = (sum_max - sum_icon).max(1.0);
+            let t = (extra / slack).clamp(0.0, 1.0);
+            for ((dst, &lo), &hi) in out.iter_mut().zip(&with_icon_w).zip(&max_w) {
+                *dst = lo + (hi - lo) * t;
+            }
+        }
+    } else if usable >= sum_text {
+        // Fit every label cleanly with text-only padding without forcing icons that squeeze text.
+        let per_extra = (usable - sum_text) / 6.0;
+        for ((dst, &lo), &icon_w) in out.iter_mut().zip(&text_only_w).zip(&with_icon_w) {
+            let cap = (icon_w - 1.0).max(lo);
+            *dst = (lo + per_extra).min(cap);
+        }
+    } else if sum_text > 0.0 {
+        let scale = usable / sum_text;
+        for (dst, &lo) in out.iter_mut().zip(&text_only_w) {
+            *dst = lo * scale;
+        }
+    }
+    out
+}
+
 pub fn layout_arranger(rect: Rect, vm: &StudioViewModel) -> ArrangerLayout {
     let toolbar = Rect::new(rect.x, rect.y, rect.width, TOOLBAR_H);
     let bh = 22.0;
     let by = toolbar.center().y - bh * 0.5;
     let x = toolbar.x + 10.0;
     let tool_rects = [
-        Rect::new(x, by, 22.0, bh),
-        Rect::new(x + 24.0, by, 22.0, bh),
-        Rect::new(x + 48.0, by, 22.0, bh),
+        Rect::new(x, by, 24.0, bh),
+        Rect::new(x + 26.0, by, 24.0, bh),
+        Rect::new(x + 52.0, by, 24.0, bh),
     ];
     let compact = toolbar.width < 780.0;
-    let (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, ax) = if compact {
+    let (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, ax, btn_gap) = if compact {
         let sx = tool_rects[2].right() + 6.0;
         let snap_btn = Rect::new(sx, by, 44.0, bh);
-        let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 48.0, bh);
+        let grid_btn = Rect::new(snap_btn.right() + 4.0, by, 51.0, bh);
         let zoom_in = Rect::new(toolbar.right() - 26.0, by, 20.0, bh);
-        let zoom_out = Rect::new(zoom_in.x - 56.0, by, 20.0, bh);
-        let follow_btn = Rect::new(zoom_out.x - 46.0, by, 42.0, bh);
-        (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, grid_btn.right() + 6.0)
+        let zoom_out = Rect::new(zoom_in.x - 62.0, by, 20.0, bh);
+        let follow_btn = Rect::new(zoom_out.x - 48.0, by, 42.0, bh);
+        (
+            snap_btn,
+            grid_btn,
+            zoom_in,
+            zoom_out,
+            follow_btn,
+            grid_btn.right() + 6.0,
+            3.0,
+        )
     } else {
-        let sx = tool_rects[2].right() + 10.0;
-        let snap_btn = Rect::new(sx + 26.0, by, 48.0, bh);
-        let grid_btn = Rect::new(sx + 106.0, by, 62.0, bh);
-        let zoom_in = Rect::new(toolbar.right() - 32.0, by, 22.0, bh);
-        let zoom_out = Rect::new(zoom_in.x - 80.0, by, 22.0, bh);
-        let follow_btn = Rect::new(zoom_out.x - 74.0, by, 66.0, bh);
-        (snap_btn, grid_btn, zoom_in, zoom_out, follow_btn, grid_btn.right() + 10.0)
+        let sx = tool_rects[2].right() + 8.0;
+        let snap_btn = Rect::new(sx + 24.0, by, 46.0, bh);
+        let grid_btn = Rect::new(snap_btn.right() + 30.0, by, 60.0, bh);
+        let zoom_in = Rect::new(toolbar.right() - 30.0, by, 22.0, bh);
+        let zoom_out = Rect::new(zoom_in.x - 70.0, by, 22.0, bh);
+        let follow_btn = Rect::new(zoom_out.x - 72.0, by, 64.0, bh);
+        (
+            snap_btn,
+            grid_btn,
+            zoom_in,
+            zoom_out,
+            follow_btn,
+            grid_btn.right() + 8.0,
+            4.0,
+        )
     };
-    let avail_btns = (follow_btn.x - 6.0 - ax).max(0.0);
-    let btn_gap = 3.0;
-    let btn_w = ((avail_btns - btn_gap * 5.0).max(0.0) / 6.0).min(52.0);
-    let del_w = if compact { btn_w } else { btn_w.min(48.0) };
-    let split_btn = Rect::new(ax, by, btn_w, bh);
-    let dup_btn = Rect::new(split_btn.right() + btn_gap, by, btn_w, bh);
-    let consolidate_btn = Rect::new(dup_btn.right() + btn_gap, by, btn_w, bh);
-    let quantize_btn = Rect::new(consolidate_btn.right() + btn_gap, by, btn_w, bh);
-    let bounce_btn = Rect::new(quantize_btn.right() + btn_gap, by, btn_w, bh);
-    let del_clip = Rect::new(bounce_btn.right() + btn_gap, by, del_w, bh);
+    let right_gap = if compact { 6.0 } else { 8.0 };
+    let avail_btns = (follow_btn.x - right_gap - ax).max(0.0);
+    let widths = action_pill_widths(
+        avail_btns,
+        btn_gap,
+        bh,
+        &["分割", "复制", "合并", "量化", "并轨", "删除"],
+    );
+    let split_btn = Rect::new(ax, by, widths[0], bh);
+    let dup_btn = Rect::new(split_btn.right() + btn_gap, by, widths[1], bh);
+    let consolidate_btn = Rect::new(dup_btn.right() + btn_gap, by, widths[2], bh);
+    let quantize_btn = Rect::new(consolidate_btn.right() + btn_gap, by, widths[3], bh);
+    let bounce_btn = Rect::new(quantize_btn.right() + btn_gap, by, widths[4], bh);
+    let del_clip = Rect::new(bounce_btn.right() + btn_gap, by, widths[5], bh);
 
     let ruler_y = toolbar.bottom();
-    let add_track = Rect::new(rect.x + TRACK_HEADER_W - 64.0, ruler_y + 10.0, 56.0, 22.0);
+    let add_track = Rect::new(rect.x + TRACK_HEADER_W - 72.0, ruler_y + 10.0, 64.0, 22.0);
     let del_track = Rect::new(add_track.x - 26.0, ruler_y + 10.0, 22.0, 22.0);
     let ruler_rect = Rect::new(
         rect.x + TRACK_HEADER_W,
@@ -536,4 +614,143 @@ pub fn paint_arranger(
     });
     ctx.cmds.push(Command::PopClip);
     ph
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::SectionMarkerVm;
+    use purloom_ui_core::{type_scale, TextEngine, ThemeCraft, ThemeId};
+    use purloom_widgets::pill_ideal_width;
+
+    #[test]
+    fn toolbar_action_buttons_fit_cjk_labels_without_truncation_at_1440_and_1280() {
+        let vm = StudioViewModel::showcase();
+        let mut te = TextEngine::new();
+        let labels = ["分割", "复制", "合并", "量化", "并轨", "删除"];
+
+        for (label, center_w) in [("1440x900@1.5x", 844.0_f32), ("1280x720@1.5x", 684.0_f32)] {
+            let layout = layout_arranger(Rect::new(0.0, 0.0, center_w, 520.0), &vm);
+            let btns = [
+                layout.split_btn,
+                layout.dup_btn,
+                layout.consolidate_btn,
+                layout.quantize_btn,
+                layout.bounce_btn,
+                layout.del_clip,
+            ];
+
+            for (r, &txt) in btns.iter().zip(labels.iter()) {
+                assert!(
+                    r.width > 48.0,
+                    "{label}: button `{txt}` squeezed to <= 48px: {}",
+                    r.width
+                );
+                let text_ideal = pill_ideal_width(&mut te, Some(txt), false, r.height);
+                assert!(
+                    r.width + 0.5 >= text_ideal,
+                    "{label}: button `{txt}` width {} < text ideal {text_ideal}",
+                    r.width
+                );
+            }
+
+            // No wide empty void left between action pills and Follow button.
+            assert!(
+                layout.follow_btn.x - layout.del_clip.right() <= 12.0,
+                "{label}: unexpected wide gap before follow_btn: {}..{}",
+                layout.del_clip.right(),
+                layout.follow_btn.x
+            );
+
+            let min_w = btns.iter().map(|r| r.width).fold(f32::INFINITY, f32::min);
+            let max_icon_ideal = btns
+                .iter()
+                .zip(labels.iter())
+                .map(|(r, &txt)| pill_ideal_width(&mut te, Some(txt), true, r.height) + 2.0)
+                .fold(0.0_f32, f32::max);
+            let show_icons = min_w >= max_icon_ideal;
+
+            for (r, &txt) in btns.iter().zip(labels.iter()) {
+                let avail_w = if show_icons {
+                    let pad_x = 8.0_f32.min(r.width * 0.12);
+                    let icon_s = (r.height * 0.56).clamp(11.0, 15.0);
+                    r.width - pad_x * 2.0 - icon_s - 5.0
+                } else {
+                    let pad_x = 6.0_f32.min(r.width * 0.15);
+                    r.width - pad_x * 2.0
+                };
+                let shaped = te.shape_line(txt, &type_scale::LABEL_12, Some(avail_w));
+                assert!(
+                    !shaped.truncated,
+                    "{label}: label `{txt}` truncated inside width={} (avail_w={avail_w}, show_icons={show_icons})",
+                    r.width
+                );
+            }
+
+            let follow_icon_ideal =
+                pill_ideal_width(&mut te, Some("跟随"), true, layout.follow_btn.height) + 2.0;
+            let follow_has_icon = layout.follow_btn.width >= follow_icon_ideal;
+            let follow_avail = if follow_has_icon {
+                let pad_x = 8.0_f32.min(layout.follow_btn.width * 0.12);
+                let icon_s = (layout.follow_btn.height * 0.56).clamp(11.0, 15.0);
+                layout.follow_btn.width - pad_x * 2.0 - icon_s - 5.0
+            } else {
+                let pad_x = 6.0_f32.min(layout.follow_btn.width * 0.15);
+                layout.follow_btn.width - pad_x * 2.0
+            };
+            let follow_shaped = te.shape_line("跟随", &type_scale::LABEL_12, Some(follow_avail));
+            assert!(
+                !follow_shaped.truncated,
+                "{label}: follow label truncated inside width={}",
+                layout.follow_btn.width
+            );
+        }
+    }
+
+    #[test]
+    fn tick_zero_playhead_pill_avoids_bar_one_label_collision() {
+        let mut vm = StudioViewModel::showcase();
+        vm.arranger_origin_tick = 0.0;
+        vm.playhead_tick = 0.0;
+        vm.sections.insert(
+            0,
+            SectionMarkerVm {
+                name: "Intro".into(),
+                range_label: "1–8".into(),
+                start_tick: 0.0,
+                end_tick: 8.0 * vm.bar_ticks(),
+            },
+        );
+        let arr_r = Rect::new(0.0, 0.0, 844.0, 520.0);
+        let layout = layout_arranger(arr_r, &vm);
+        let mut te = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Day);
+        let input = InputState::new();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::new(ThemeId::Day, &craft, &mut te, &mut cmds);
+        chrome::paint_ruler_and_sections(&mut ctx, arr_r, &layout, &vm, &input);
+
+        let playhead_col = ThemeId::Day.palette().playhead;
+        let pill_rect = cmds
+            .iter()
+            .find_map(|c| match c {
+                Command::Rect { rect, color, .. }
+                    if *color == playhead_col && rect.height <= 20.0 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("playhead pill rect emitted");
+        let bar_one_lbl = Rect::new(
+            layout.ruler_rect.x + 4.0,
+            layout.ruler_rect.y + 22.0,
+            28.0,
+            18.0,
+        );
+        assert!(
+            !pill_rect.intersects(bar_one_lbl),
+            "playhead pill {pill_rect:?} collides with bar 1 label {bar_one_lbl:?}"
+        );
+    }
 }

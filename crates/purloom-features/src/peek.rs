@@ -13,8 +13,9 @@ use purloom_widgets::{
     WidgetState,
 };
 
+use crate::arranger::TRACK_HEADER_W;
 use crate::piano_roll::{piano_roll_bounds, pitch_label};
-use crate::snapshot::StudioViewModel;
+use crate::snapshot::{StudioViewModel, ViewMode};
 
 pub const ID_PEEK_HEADER_BASE: WidgetId = WidgetId::named("peek.header");
 pub const ID_PEEK_PIN_BASE: WidgetId = WidgetId::named("peek.pin");
@@ -50,42 +51,70 @@ pub(crate) fn layout_peek_scaled(
     vm: &StudioViewModel,
     scale_t: f32,
 ) -> PeekLayout {
-    let (base_w, base_h) = match peek.target {
+    const PEEK_MARGIN: f32 = 12.0;
+    let (raw_w, raw_h) = match peek.target {
         PeekTarget::Clip(_) => (512.0, 290.0),
         PeekTarget::Device(_) => (528.0, 294.0),
         PeekTarget::Crossfade(_) => (284.0, 198.0),
         PeekTarget::Track(_) => (420.0, 240.0),
     };
+    let margin_x = if viewport.width >= raw_w + PEEK_MARGIN * 2.0 {
+        PEEK_MARGIN
+    } else {
+        ((viewport.width - 120.0) * 0.5).clamp(0.0, PEEK_MARGIN)
+    };
+    let margin_y = if viewport.height >= raw_h + PEEK_MARGIN * 2.0 {
+        PEEK_MARGIN
+    } else {
+        ((viewport.height - 90.0) * 0.5).clamp(0.0, PEEK_MARGIN)
+    };
+    let base_w = raw_w.min((viewport.width - margin_x * 2.0).max(120.0));
+    let base_h = raw_h.min((viewport.height - margin_y * 2.0).max(90.0));
+
+    let min_x = viewport.x + margin_x;
+    let max_x = (viewport.right() - base_w - margin_x).max(min_x);
+    let min_y = viewport.y + margin_y;
+    let max_y = (viewport.bottom() - base_h - margin_y).max(min_y);
+
+    let header_clear_x = if matches!(vm.view_mode, ViewMode::Arrange | ViewMode::Mix) {
+        let candidate = viewport.x + TRACK_HEADER_W + margin_x;
+        if candidate <= max_x {
+            candidate
+        } else {
+            min_x
+        }
+    } else {
+        min_x
+    };
+
     let (base_x, base_y) = match peek.target {
         PeekTarget::Clip(_) => (
-            viewport.x + viewport.width * 0.56,
-            viewport.y + viewport.height * 0.45,
+            header_clear_x + (max_x - header_clear_x) * 0.65,
+            (viewport.y + (viewport.height - base_h) * 0.52).clamp(min_y, max_y),
         ),
         PeekTarget::Device(_) => (
-            viewport.x + (viewport.width - base_w) * 0.48,
-            viewport.y + viewport.height * 0.27,
+            header_clear_x + (max_x - header_clear_x) * 0.5,
+            (viewport.y + (viewport.height - base_h) * 0.5).clamp(min_y, max_y),
         ),
         PeekTarget::Crossfade(_) => (
-            viewport.x + viewport.width * 0.385,
-            viewport.y + viewport.height * 0.195,
+            (viewport.x + (viewport.width - base_w) * 0.5).clamp(min_x, max_x),
+            (viewport.y + (viewport.height - base_h) * 0.25).clamp(min_y, max_y),
         ),
         PeekTarget::Track(_) => (
-            viewport.x + (viewport.width - base_w) * 0.5,
-            viewport.y + viewport.height * 0.35,
+            header_clear_x + (max_x - header_clear_x) * 0.5,
+            (viewport.y + (viewport.height - base_h) * 0.45).clamp(min_y, max_y),
         ),
     };
-    let rx = (base_x + peek.offset[0]).clamp(
-        viewport.x + 12.0,
-        (viewport.right() - base_w - 12.0).max(viewport.x + 12.0),
-    );
-    let ry = (base_y + peek.offset[1]).clamp(
-        viewport.y + 56.0,
-        (viewport.bottom() - base_h - 40.0).max(viewport.y + 56.0),
-    );
+    let rx = (base_x + peek.offset[0]).clamp(min_x, max_x);
+    let ry = (base_y + peek.offset[1]).clamp(min_y, max_y);
     let t = scale_t.clamp(0.0, 1.25);
     let scale = 0.92 + 0.08 * t;
-    let w = (base_w * scale).max(120.0);
-    let h = (base_h * scale).max(90.0);
+    let w = (base_w * scale)
+        .min((viewport.width - margin_x * 2.0).max(120.0))
+        .max(120.0);
+    let h = (base_h * scale)
+        .min((viewport.height - margin_y * 2.0).max(90.0))
+        .max(90.0);
     let dst_cx = rx + base_w * 0.5;
     let dst_cy = ry + base_h * 0.5;
     let (cx, cy) = if t < 0.999 && (peek.anchor[2] > 0.0 || peek.anchor[3] > 0.0) {
@@ -96,7 +125,14 @@ pub(crate) fn layout_peek_scaled(
     } else {
         (dst_cx, dst_cy)
     };
-    let rect = Rect::new(cx - w * 0.5, cy - h * 0.5, w, h);
+    let max_rect_x = (viewport.right() - w - margin_x).max(min_x);
+    let max_rect_y = (viewport.bottom() - h - margin_y).max(min_y);
+    let rect = Rect::new(
+        (cx - w * 0.5).clamp(min_x, max_rect_x),
+        (cy - h * 0.5).clamp(min_y, max_rect_y),
+        w,
+        h,
+    );
 
     let header = Rect::new(rect.x, rect.y, rect.width, 34.0);
     let close_btn = Rect::new(rect.right() - 28.0, rect.y + 7.0, 20.0, 20.0);
@@ -250,8 +286,11 @@ pub fn paint_peek(
     vm: &StudioViewModel,
     input: &InputState,
 ) {
+    let dark = ctx.theme.is_dark();
     let opts = FloatGlassOptions {
         radius: radius::FLOAT,
+        border_color: dark.then_some(ctx.palette.line_strong),
+        fill_override: dark.then_some(ctx.palette.raised),
         reduce_transparency: ctx.reduce_transparency,
         ..FloatGlassOptions::default()
     };
@@ -279,6 +318,11 @@ fn paint_clip_peek(
     input: &InputState,
 ) {
     let pal = ctx.palette;
+    let secondary_ink = if ctx.theme.is_dark() {
+        pal.sub
+    } else {
+        pal.muted
+    };
     let r = layout.rect;
     let clip = match layout.target {
         PeekTarget::Clip(cid) => vm.clips.iter().find(|c| c.id == cid),
@@ -301,7 +345,7 @@ fn paint_clip_peek(
     ctx.text.draw_label(
         clip_title,
         &type_scale::LABEL_13,
-        Rect::new(r.x + 26.0, r.y, 112.0, layout.header.height),
+        Rect::new(r.x + 26.0, r.y, 100.0, layout.header.height),
         TextAlign::Start,
         pal.ink,
         ctx.cmds,
@@ -317,12 +361,14 @@ fn paint_clip_peek(
     } else {
         track.map_or("—".to_owned(), |t| t.name.clone())
     };
+    let sub_x = r.x + 132.0;
+    let sub_w = (layout.promote_btn.x - sub_x - 6.0).max(40.0);
     ctx.text.draw_label(
         &sub_lbl,
         &type_scale::SMALL_10_5,
-        Rect::new(r.x + 128.0, r.y, 118.0, layout.header.height),
+        Rect::new(sub_x, r.y, sub_w, layout.header.height),
         TextAlign::Start,
-        pal.muted,
+        secondary_ink,
         ctx.cmds,
     );
     draw_pill_button(
@@ -390,7 +436,7 @@ fn paint_clip_peek(
                     12.0,
                 ),
                 TextAlign::Start,
-                pal.muted,
+                secondary_ink,
                 ctx.cmds,
             );
         }
@@ -451,7 +497,114 @@ fn paint_clip_peek(
         &type_scale::CAPTION_10,
         Rect::new(r.x + 14.0, r.bottom() - 26.0, r.width - 28.0, 18.0),
         TextAlign::Start,
-        pal.muted,
+        secondary_ink,
         ctx.cmds,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
+
+    fn rel_luminance(c: Color) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn peek_clamps_default_and_extreme_drag_offsets_inside_safe_bounds() {
+        let vm = StudioViewModel::showcase();
+        // Arranger center pane at 1440x900 (2160x1350 @ 1.5x)
+        let center = Rect::new(288.0, 56.0, 844.0, 496.0);
+        for target in [
+            PeekTarget::Clip(vm.selected_clip_id),
+            PeekTarget::Device(vm.selected_device_id),
+            PeekTarget::Crossfade(1),
+            PeekTarget::Track(vm.selected_track_id),
+        ] {
+            for offset in [
+                [0.0, 0.0],
+                [-5000.0, -5000.0],
+                [5000.0, 5000.0],
+                [5000.0, -5000.0],
+                [-5000.0, 5000.0],
+            ] {
+                let mut peek = PeekState::new(1, target, [0.0; 4]);
+                peek.offset = offset;
+                let pl = layout_peek_scaled(&peek, center, &vm, 1.0);
+                assert!(
+                    pl.rect.x >= center.x + 12.0 - 0.01
+                        && pl.rect.right() <= center.right() - 12.0 + 0.01
+                        && pl.rect.y >= center.y + 12.0 - 0.01
+                        && pl.rect.bottom() <= center.bottom() - 12.0 + 0.01,
+                    "peek {target:?} offset={offset:?} overflowed center: {:?} vs {:?}",
+                    pl.rect,
+                    center
+                );
+                if offset == [0.0, 0.0]
+                    && matches!(target, PeekTarget::Clip(_) | PeekTarget::Device(_) | PeekTarget::Track(_))
+                {
+                    assert!(
+                        pl.rect.x >= center.x + TRACK_HEADER_W + 12.0 - 0.01,
+                        "default {target:?} peek covered track headers: {:?} vs header_right={}",
+                        pl.rect,
+                        center.x + TRACK_HEADER_W
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn night_peek_uses_dark_smoked_glass_and_high_contrast_ink() {
+        let night = ThemeId::Night;
+        let pal = night.palette();
+        let craft = ThemeCraft::for_theme(night);
+        let vm = StudioViewModel::showcase();
+        let center = Rect::new(288.0, 56.0, 844.0, 356.0);
+        let peek = PeekState::new(1, PeekTarget::Device(vm.selected_device_id), [0.0; 4]);
+        let layout = layout_peek_scaled(&peek, center, &vm, 1.0);
+
+        let mut text = TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let input = InputState::new();
+        let mut ctx = PaintCtx::with_palette(night, pal, &craft, &mut text, &mut cmds);
+        paint_peek(&mut ctx, &layout, &peek, &vm, &input);
+
+        let glass_fill = cmds.iter().find_map(|c| match c {
+            Command::RoundedRect { rect, fill, .. }
+                if (*rect == layout.rect) && fill.a > 0.5 =>
+            {
+                Some(*fill)
+            }
+            _ => None,
+        });
+        let fill = glass_fill.expect("Night peek must emit smoked glass RoundedRect");
+        assert!(
+            rel_luminance(fill) < 0.08,
+            "Night peek glass fill must be dark smoked glass, got {fill:?}"
+        );
+        assert!(
+            contrast_ratio(pal.ink, pal.raised) >= 7.0,
+            "Night peek primary ink contrast must be >= 7:1"
+        );
+        assert!(
+            contrast_ratio(pal.sub, pal.raised) >= 7.0,
+            "Night peek secondary ink contrast must be >= 7:1"
+        );
+    }
 }

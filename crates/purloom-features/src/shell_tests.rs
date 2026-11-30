@@ -1473,7 +1473,7 @@ fn escape_drag_cancel_reverts_value_without_control_phase_end() {
         V2Action::SetDeviceParam {
             param_id: 201,
             value,
-            phase: ControlPhase::Update,
+            phase: ControlPhase::Cancel,
             ..
         } if (*value - orig_val).abs() < 1e-6
     )));

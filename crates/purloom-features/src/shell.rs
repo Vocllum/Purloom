@@ -1,9 +1,9 @@
 //! Top-level `V2Workbench` composing all 4 regions + Taffy layout + same-frame hit/input
 //! dispatch + `OverlayStack` + `HighFreqOverlay` (playhead & live meters) -> `FrameScene`.
 
-#[path = "shell_clicks.rs"]
+#[path = "shell_clicks/mod.rs"]
 mod clicks;
-#[path = "shell_dispatch.rs"]
+#[path = "shell_dispatch/mod.rs"]
 mod dispatch;
 
 use std::sync::Arc;
@@ -184,6 +184,10 @@ pub struct V2Workbench {
     pub(crate) drag_active: bool,
     pub(crate) last_press_pos: Option<Point>,
     pub(crate) popover: ActivePopover,
+    pub(crate) context_menu: Option<clicks::popover::ContextMenuState>,
+    pub(crate) param_clipboard: Option<f32>,
+    pub(crate) inline_edit: Option<clicks::popover::InlineNumericSession>,
+    pub(crate) eq_interactive: device_dock::EqCurveInteractiveState,
     pub(crate) frame_mod_ring: Option<(Rect, f32)>,
     pub(crate) frame_drag_ghost: Option<Rect>,
     pub(crate) auditioning_browser_item: Option<u64>,
@@ -225,6 +229,10 @@ impl V2Workbench {
             drag_active: false,
             last_press_pos: None,
             popover: ActivePopover::None,
+            context_menu: None,
+            param_clipboard: None,
+            inline_edit: None,
+            eq_interactive: device_dock::EqCurveInteractiveState::default(),
             frame_mod_ring: None,
             frame_drag_ghost: None,
             auditioning_browser_item: None,
@@ -486,7 +494,8 @@ impl V2Workbench {
             .iter()
             .map(|p| {
                 let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
-                peek::layout_peek_scaled(p, win, &self.vm, st)
+                let bounds = peek_safe_bounds(&regions, p.target, &self.workspace);
+                peek::layout_peek_scaled(p, bounds, &self.vm, st)
             })
             .collect();
         let mut pop_l = layout_active_popover(
@@ -505,12 +514,16 @@ impl V2Workbench {
             .color_picker_open
             .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
             .flatten();
+        let mut ctx_l = self
+            .context_menu
+            .as_ref()
+            .map(|cm| clicks::popover::layout_context_menu(cm, win));
         let mut toast_rect = self
             .toast
             .as_ref()
             .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, 1.0));
 
-        self.sync_overlays(&peek_ls, &pop_l, &color_l, toast_rect);
+        self.sync_overlays(&peek_ls, &pop_l, &ctx_l, &color_l, toast_rect);
         self.rebuild_hits(&ShellFrameLayouts {
             regions: &regions,
             top_l: &top_l,
@@ -523,6 +536,7 @@ impl V2Workbench {
             side_l: &side_l,
             peek_ls: &peek_ls,
             pop_l: &pop_l,
+            ctx_l: &ctx_l,
             color_l: &color_l,
             toast_rect,
         });
@@ -531,6 +545,13 @@ impl V2Workbench {
         let mut ui_events = Vec::new();
         for &ev in events {
             if let InputEvent::PointerDown { pos, .. } = ev {
+                if self
+                    .inline_edit
+                    .as_ref()
+                    .is_some_and(|edit| !edit.rect.contains(pos))
+                {
+                    self.inline_edit = None;
+                }
                 for closed in self.overlays.click_outside(pos) {
                     if matches!(
                         closed,
@@ -543,6 +564,8 @@ impl V2Workbench {
                             | OVL_DEVICE_PRESET_MENU
                     ) {
                         self.popover = ActivePopover::None;
+                    } else if closed == clicks::popover::OVL_CONTEXT_MENU {
+                        self.context_menu = None;
                     } else if closed == OVL_COLOR_PICKER {
                         self.vm.color_picker_open = false;
                     } else if closed != OVL_TOAST {
@@ -623,7 +646,8 @@ impl V2Workbench {
                 .iter()
                 .map(|p| {
                     let st = self.springs.get(AnimKey(ANIM_PEEK_BASE ^ p.id)).unwrap_or(1.0);
-                    peek::layout_peek_scaled(p, win, &self.vm, st)
+                    let bounds = peek_safe_bounds(&regions, p.target, &self.workspace);
+                    peek::layout_peek_scaled(p, bounds, &self.vm, st)
                 })
                 .collect();
             pop_l = layout_active_popover(
@@ -642,12 +666,16 @@ impl V2Workbench {
                 .color_picker_open
                 .then(|| insp_l.as_ref().map(|il| layout_color_picker(il.swatch_rect, win)))
                 .flatten();
+            ctx_l = self
+                .context_menu
+                .as_ref()
+                .map(|cm| clicks::popover::layout_context_menu(cm, win));
             let toast_t = self.springs.get(ANIM_TOAST).unwrap_or(1.0);
             toast_rect = self
                 .toast
                 .as_ref()
                 .map(|t| layout_toast_rect(win, regions.footer, &t.message, &mut self.text, toast_t));
-            self.sync_overlays(&peek_ls, &pop_l, &color_l, toast_rect);
+            self.sync_overlays(&peek_ls, &pop_l, &ctx_l, &color_l, toast_rect);
             self.rebuild_hits(&ShellFrameLayouts {
                 regions: &regions,
                 top_l: &top_l,
@@ -660,6 +688,7 @@ impl V2Workbench {
                 side_l: &side_l,
                 peek_ls: &peek_ls,
                 pop_l: &pop_l,
+                ctx_l: &ctx_l,
                 color_l: &color_l,
                 toast_rect,
             });
@@ -818,6 +847,17 @@ impl V2Workbench {
             if let Some(pl) = &pop_l {
                 paint_popover_menu(&mut ctx, pl, &self.input, popover_opaque_over_glass);
             }
+            if let Some(cl) = &ctx_l {
+                clicks::popover::paint_context_menu(
+                    &mut ctx,
+                    cl,
+                    &self.input,
+                    popover_opaque_over_glass,
+                );
+            }
+            if let Some(edit) = &self.inline_edit {
+                clicks::popover::paint_inline_numeric_session(&mut ctx, edit);
+            }
             if let (Some(toast), Some(tr)) = (&self.toast, toast_rect) {
                 paint_toast_pill(&mut ctx, tr, toast, &self.input, toast_opaque_over_glass);
             }
@@ -830,12 +870,51 @@ impl V2Workbench {
             overlay.push_highlight(ghost_r, radius::CONTROL, effective_pal.select.with_alpha(0.24));
         }
 
+        let mut overlay_occluders = Vec::with_capacity(peek_ls.len() + 5);
+        for pl in &peek_ls {
+            if !pl.rect.is_empty() {
+                overlay_occluders.push(pl.rect);
+            }
+        }
+        if let Some(cl) = &color_l {
+            if !cl.rect.is_empty() {
+                overlay_occluders.push(cl.rect);
+            }
+        }
+        if let Some(pl) = &pop_l {
+            if !pl.rect.is_empty() {
+                overlay_occluders.push(pl.rect);
+            }
+        }
+        if let Some(cl) = &ctx_l {
+            if !cl.rect.is_empty() {
+                overlay_occluders.push(cl.rect);
+            }
+        }
+        if self.toast.is_some() {
+            if let Some(tr) = toast_rect {
+                if !tr.is_empty() {
+                    overlay_occluders.push(tr);
+                }
+            }
+        }
+        for entry in self.overlays.iter() {
+            if entry.layer >= ZLayer::FloatPeek
+                && entry.id != OVL_TOAST
+                && !entry.rect.is_empty()
+                && !overlay_occluders.contains(&entry.rect)
+            {
+                overlay_occluders.push(entry.rect);
+            }
+        }
+
         let mut scene = Scene::with_scale(phys_w, phys_h, scale, effective_pal.desk);
         for cmd in cmds {
             scene.push(cmd);
         }
         let mut frame = FrameScene::new(scene);
         frame.overlay = overlay;
+        frame.overlay_occluders = overlay_occluders;
         frame.backdrop_time_sec = backdrop_time_sec;
 
         let ambient_animating = craft.is_animated()
@@ -891,6 +970,12 @@ impl V2Workbench {
         if let Some(pl) = l.pop_l {
             register_popover_hits(pl, &mut self.hits);
         }
+        if let Some(cl) = l.ctx_l {
+            clicks::popover::register_context_menu_hits(cl, &mut self.hits);
+        }
+        if let Some(edit) = &self.inline_edit {
+            clicks::popover::register_inline_numeric_hits(edit, &mut self.hits);
+        }
         if let Some(cl) = l.color_l {
             register_color_picker_hits(cl, &mut self.hits);
         }
@@ -907,6 +992,7 @@ impl V2Workbench {
         &mut self,
         peeks: &[PeekLayout],
         popover: &Option<PopoverLayout>,
+        context_menu: &Option<clicks::popover::ContextMenuLayout>,
         color_picker: &Option<ColorPickerLayout>,
         toast_rect: Option<Rect>,
     ) {
@@ -938,6 +1024,13 @@ impl V2Workbench {
                     .dismiss(Dismiss::TRANSIENT),
             );
         }
+        if let Some(cl) = context_menu {
+            self.overlays.open(
+                OverlayEntry::new(cl.overlay_id, ZLayer::Popover, cl.rect)
+                    .anchored(cl.anchor)
+                    .dismiss(Dismiss::TRANSIENT),
+            );
+        }
         if let Some(tr) = toast_rect {
             self.overlays.open(
                 OverlayEntry::new(OVL_TOAST, ZLayer::Toast, tr).dismiss(Dismiss::PINNED),
@@ -958,6 +1051,7 @@ struct ShellFrameLayouts<'a> {
     side_l: &'a Option<sidebar::SidebarHits>,
     peek_ls: &'a [PeekLayout],
     pop_l: &'a Option<PopoverLayout>,
+    ctx_l: &'a Option<clicks::popover::ContextMenuLayout>,
     color_l: &'a Option<ColorPickerLayout>,
     toast_rect: Option<Rect>,
 }
@@ -1356,6 +1450,18 @@ struct ShellRegions {
     split_bottom: Option<Rect>,
 }
 
+fn peek_safe_bounds(regions: &ShellRegions, target: PeekTarget, ws: &Workspace) -> Rect {
+    if matches!(target, PeekTarget::Device(_))
+        && ws.bottom_tab == purloom_ui_core::BottomTab::Mixer
+        && regions.center.height < 318.0
+    {
+        if let Some(bottom) = regions.bottom {
+            return regions.center.union(bottom);
+        }
+    }
+    regions.center
+}
+
 fn compute_shell_regions(tree: &mut LayoutTree, win: Rect, ws: &Workspace) -> ShellRegions {
     tree.clear();
     let topbar_n = tree.leaf(sty::basis(TOPBAR_H)).expect("taffy leaf");
@@ -1499,3 +1605,64 @@ fn paint_splitters(
 #[cfg(test)]
 #[path = "shell_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w1_2_tests {
+    use super::*;
+
+    #[test]
+    fn frame_physical_collects_all_overlay_occluders_and_clamps_peek_inside_center() {
+        for (w, h, scale) in [(1440_u32, 900_u32, 1.5_f32), (1280, 720, 1.0)] {
+            let mut wb = V2Workbench::bundled_for_tests(StudioViewModel::showcase());
+            wb.workspace.reduced_motion = true;
+            wb.set_view_mode(ViewMode::Arrange);
+            wb.open_showcase_peek();
+            let out = wb.frame(w, h, scale, 1.0 / 60.0, &[]);
+
+            let win = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let regions = compute_shell_regions(&mut wb.layout_tree, win, &wb.workspace);
+            let peek_rect = wb
+                .overlays
+                .iter()
+                .find(|e| e.layer == ZLayer::FloatPeek)
+                .expect("showcase peek overlay")
+                .rect;
+            assert!(
+                out.frame.overlay_occluders.contains(&peek_rect),
+                "peek rect must be in FrameScene::overlay_occluders"
+            );
+            assert!(
+                peek_rect.x >= regions.center.x + 12.0 - 0.01
+                    && peek_rect.right() <= regions.center.right() - 12.0 + 0.01
+                    && peek_rect.y >= regions.center.y + 12.0 - 0.01
+                    && peek_rect.bottom() <= regions.center.bottom() - 12.0 + 0.01,
+                "Clip peek {peek_rect:?} escaped center {:?} at {w}x{h}@{scale}x",
+                regions.center
+            );
+            if let Some(right_r) = regions.right {
+                assert!(peek_rect.intersect(right_r).is_empty());
+            }
+            if let Some(bottom_r) = regions.bottom {
+                assert!(peek_rect.intersect(bottom_r).is_empty());
+            }
+
+            // Also verify Night Mix Device Peek (Ladder 24) occludes playhead and fits center at 1440x900
+            if w == 1440 {
+                wb.workspace.peeks.clear();
+                wb.set_theme(ThemeId::Night);
+                wb.set_view_mode(ViewMode::Mix);
+                wb.open_showcase_peek();
+                wb.popover = ActivePopover::FileMenu;
+                wb.vm.color_picker_open = true;
+                wb.show_notice("测试提示", false);
+                let out_all = wb.frame(w, h, scale, 1.0 / 60.0, &[]);
+                assert_eq!(
+                    out_all.frame.overlay_occluders.len(),
+                    4,
+                    "expected peek + color_picker + popover + toast in overlay_occluders: {:?}",
+                    out_all.frame.overlay_occluders
+                );
+            }
+        }
+    }
+}

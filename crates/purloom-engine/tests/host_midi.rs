@@ -84,16 +84,48 @@ fn parse_table() -> ParseTable {
             kept(0xB0 | channel, 123, 0),
             Some(notes_off(channel)),
         ));
+        kept_rows.push((
+            vec![0xA0 | channel, 60, 50],
+            MidiParse::PolyAftertouch {
+                channel,
+                pitch: 60,
+                pressure: 50,
+            },
+            None,
+        ));
+        kept_rows.push((
+            vec![0xD0 | channel, 50],
+            MidiParse::ChannelAftertouch {
+                channel,
+                pressure: 50,
+            },
+            None,
+        ));
+        kept_rows.push((
+            vec![0xE0 | channel, 0, 64],
+            MidiParse::PitchBend {
+                channel,
+                raw: 0,
+                normalized: 0.0,
+            },
+            None,
+        ));
+        for control in [1_u8, 74] {
+            kept_rows.push((
+                vec![0xB0 | channel, control, 10],
+                MidiParse::ControlChange {
+                    channel,
+                    control,
+                    value: 10,
+                },
+                None,
+            ));
+        }
     }
     let mut unsupported = Vec::new();
     for channel in 0..16_u8 {
-        unsupported.push(vec![0xA0 | channel, 60, 50]);
         unsupported.push(vec![0xC0 | channel, 5]);
-        unsupported.push(vec![0xD0 | channel, 50]);
-        unsupported.push(vec![0xE0 | channel, 0, 64]);
-        for control in [
-            0_u8, 1, 7, 10, 63, 65, 91, 119, 121, 122, 124, 125, 126, 127,
-        ] {
+        for control in [0_u8, 7, 10, 63, 65, 91, 119, 121, 122, 124, 125, 126, 127] {
             unsupported.push(vec![0xB0 | channel, control, 10]);
         }
     }
@@ -147,18 +179,19 @@ fn parse_table() -> ParseTable {
 #[test]
 fn every_kind_of_message_is_classified_as_kept_unsupported_or_invalid() {
     let table = parse_table();
-    assert_eq!(table.kept.len(), 16 * 13);
+    assert_eq!(table.kept.len(), 16 * 18);
     for (bytes, parsed, live) in &table.kept {
         assert_eq!(parse_midi(bytes), *parsed, "{bytes:02X?}");
-        let MidiParse::Event { status, data } = parsed else {
+        let Some((status, data)) = parsed.raw_bytes() else {
             panic!("{bytes:02X?} is in the kept table");
         };
         let event = MidiEvent {
             time_ns: 77,
-            status: *status,
-            data: *data,
+            status,
+            data,
         };
         assert_eq!(event.live(), *live, "{bytes:02X?}");
+        assert_eq!(event.parse(), *parsed, "{bytes:02X?}");
     }
     for bytes in &table.unsupported {
         assert_eq!(parse_midi(bytes), MidiParse::Unsupported, "{bytes:02X?}");

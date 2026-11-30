@@ -1,0 +1,783 @@
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use purloom_features::V2Action;
+use purloom_gfx::{
+    hash_scene, rasterize, FrameScene, GpuContext, GpuFrameTimings, GpuRenderer, GpuSurface, Point,
+    WgpuPowerPreference, WgpuPresentMode,
+};
+use purloom_ui_core::{CursorIcon, InputEvent, Key, Modifiers, PointerButton};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::window::{CursorIcon as WinitCursor, Window, WindowId};
+
+use crate::lifecycle::{NativeV2Dialogs, V2FileDialogs};
+use crate::shell_events::{blit_image_full, xrgb};
+use crate::studio::{Services, Studio};
+use crate::window::WindowArgs;
+
+use super::{create_session_dir, V2Controller};
+
+const WINDOW_WIDTH: u32 = 1_440;
+const WINDOW_HEIGHT: u32 = 900;
+const MIN_WIDTH: u32 = 960;
+const MIN_HEIGHT: u32 = 600;
+
+#[derive(Clone, Copy, Debug)]
+enum V2UserEvent {
+    Wake,
+}
+
+fn frame_static_signature(frame: &FrameScene, theme_epoch: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, theme_epoch);
+    mix(&mut h, hash_scene(&frame.base));
+    mix(&mut h, frame.layers.len() as u64);
+    for layer in &frame.layers {
+        mix(&mut h, layer.id.raw());
+        mix(&mut h, layer.content_hash);
+        mix(&mut h, u64::from(layer.bounds.x.to_bits()));
+        mix(&mut h, u64::from(layer.bounds.y.to_bits()));
+        mix(&mut h, u64::from(layer.bounds.width.to_bits()));
+        mix(&mut h, u64::from(layer.bounds.height.to_bits()));
+    }
+    h
+}
+
+pub fn select_v2_services(wake: Arc<dyn Fn() + Send + Sync>) -> Services {
+    match std::env::var("PURLOOM_AUDIO") {
+        Ok(val)
+            if val.trim().eq_ignore_ascii_case("null")
+                || val.trim().eq_ignore_ascii_case("silent") =>
+        {
+            Services::null(wake)
+        }
+        Ok(val)
+            if val.trim().eq_ignore_ascii_case("headless")
+                || val.trim().eq_ignore_ascii_case("none") =>
+        {
+            Services::headless()
+        }
+        _ => Services::real(wake),
+    }
+}
+
+enum V2Target {
+    Gpu {
+        surface: GpuSurface,
+        renderer: GpuRenderer,
+        last_static_sig: Option<u64>,
+        last_size: (u32, u32),
+        last_scale_bits: u32,
+    },
+    Software {
+        _context: softbuffer::Context<Arc<Window>>,
+        surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+        buf_size: (u32, u32),
+    },
+}
+
+enum DialogResponse {
+    Action(V2Action),
+    Cancelled,
+}
+
+struct V2App {
+    controller: V2Controller,
+    window: Option<Arc<Window>>,
+    target: Option<V2Target>,
+    gpu_ctx: Option<Arc<GpuContext>>,
+    events: Vec<InputEvent>,
+    mods: Modifiers,
+    pointer_logical: Point,
+    cursor: CursorIcon,
+    started: Instant,
+    last_frame: Instant,
+    frames_left: u32,
+    exit_when_done: bool,
+    drawn: u32,
+    dirty: bool,
+    error: Option<String>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    dialog_tx: Sender<DialogResponse>,
+    dialog_rx: Receiver<DialogResponse>,
+    dialog_in_flight: bool,
+    next_wake_at: Option<f64>,
+}
+
+impl V2App {
+    fn new(
+        studio: Studio,
+        owned_starter_dir: Option<PathBuf>,
+        args: &WindowArgs,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let controller =
+            V2Controller::new(studio, owned_starter_dir, false, Box::new(NativeV2Dialogs));
+        let (dialog_tx, dialog_rx) = mpsc::channel();
+        let now = Instant::now();
+        Self {
+            controller,
+            window: None,
+            target: None,
+            gpu_ctx: None,
+            events: Vec::new(),
+            mods: Modifiers::default(),
+            pointer_logical: Point::new(0.0, 0.0),
+            cursor: CursorIcon::Default,
+            started: now,
+            last_frame: now,
+            frames_left: args.frames.unwrap_or(0),
+            exit_when_done: args.exit,
+            drawn: 0,
+            dirty: true,
+            error: None,
+            wake,
+            dialog_tx,
+            dialog_rx,
+            dialog_in_flight: false,
+            next_wake_at: None,
+        }
+    }
+
+    fn drain_dialog_responses(&mut self) {
+        let mut resolved = Vec::new();
+        while let Ok(resp) = self.dialog_rx.try_recv() {
+            self.dialog_in_flight = false;
+            if let DialogResponse::Action(act) = resp {
+                resolved.push(act);
+            }
+        }
+        if !resolved.is_empty() {
+            self.controller.dispatch_actions(&resolved);
+            self.dirty = true;
+        }
+    }
+
+    fn spawn_dialog_for_action(&mut self, action: &V2Action) -> bool {
+        enum DialogKind {
+            NewProject,
+            OpenProject,
+            SaveAs,
+            ImportAudio,
+            ImportMidi,
+            ImportDawproject,
+            ExportWav,
+            ExportMidi,
+            ExportDawproject,
+        }
+        let kind = match action {
+            V2Action::NewProject { folder: None } => DialogKind::NewProject,
+            V2Action::OpenProject { folder: None } => DialogKind::OpenProject,
+            V2Action::SaveAs { folder: None } => DialogKind::SaveAs,
+            V2Action::Save if self.controller.studio().folder().is_none() => DialogKind::SaveAs,
+            V2Action::ImportAudio { files } if files.is_empty() => DialogKind::ImportAudio,
+            V2Action::ImportMidi { path: None } => DialogKind::ImportMidi,
+            V2Action::ImportDawproject { path: None } => DialogKind::ImportDawproject,
+            V2Action::Export | V2Action::ExportWav { path: None } => DialogKind::ExportWav,
+            V2Action::ExportMidi { path: None } => DialogKind::ExportMidi,
+            V2Action::ExportDawproject { path: None } => DialogKind::ExportDawproject,
+            _ => return false,
+        };
+        if self.dialog_in_flight {
+            return true;
+        }
+        self.dialog_in_flight = true;
+        let tx = self.dialog_tx.clone();
+        let wake = Arc::clone(&self.wake);
+        std::thread::Builder::new()
+            .name("purloom-v2-dialog".to_owned())
+            .spawn(move || {
+                let mut dialogs = NativeV2Dialogs;
+                let resp = match kind {
+                    DialogKind::NewProject => dialogs.pick_new_project_folder().map_or(
+                        DialogResponse::Cancelled,
+                        |folder| {
+                            DialogResponse::Action(V2Action::NewProject {
+                                folder: Some(folder),
+                            })
+                        },
+                    ),
+                    DialogKind::OpenProject => dialogs.pick_open_project_folder().map_or(
+                        DialogResponse::Cancelled,
+                        |folder| {
+                            DialogResponse::Action(V2Action::OpenProject {
+                                folder: Some(folder),
+                            })
+                        },
+                    ),
+                    DialogKind::SaveAs => {
+                        dialogs
+                            .pick_save_as_folder()
+                            .map_or(DialogResponse::Cancelled, |folder| {
+                                DialogResponse::Action(V2Action::SaveAs {
+                                    folder: Some(folder),
+                                })
+                            })
+                    }
+                    DialogKind::ImportAudio => {
+                        let files = dialogs.pick_import_audio_files();
+                        if files.is_empty() {
+                            DialogResponse::Cancelled
+                        } else {
+                            DialogResponse::Action(V2Action::ImportAudio { files })
+                        }
+                    }
+                    DialogKind::ImportMidi => dialogs
+                        .pick_import_midi_file()
+                        .map_or(DialogResponse::Cancelled, |p| {
+                            DialogResponse::Action(V2Action::ImportMidi { path: Some(p) })
+                        }),
+                    DialogKind::ImportDawproject => dialogs
+                        .pick_import_dawproject_file()
+                        .map_or(DialogResponse::Cancelled, |p| {
+                            DialogResponse::Action(V2Action::ImportDawproject { path: Some(p) })
+                        }),
+                    DialogKind::ExportWav => dialogs
+                        .pick_export_wav_path()
+                        .map_or(DialogResponse::Cancelled, |p| {
+                            DialogResponse::Action(V2Action::ExportWav { path: Some(p) })
+                        }),
+                    DialogKind::ExportMidi => dialogs
+                        .pick_export_midi_path()
+                        .map_or(DialogResponse::Cancelled, |p| {
+                            DialogResponse::Action(V2Action::ExportMidi { path: Some(p) })
+                        }),
+                    DialogKind::ExportDawproject => dialogs
+                        .pick_export_dawproject_path()
+                        .map_or(DialogResponse::Cancelled, |p| {
+                            DialogResponse::Action(V2Action::ExportDawproject { path: Some(p) })
+                        }),
+                };
+                let _ = tx.send(resp);
+                wake();
+            })
+            .ok();
+        true
+    }
+
+    fn redraw(&mut self) {
+        self.drain_dialog_responses();
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let phys = window.inner_size();
+        let (Some(pw), Some(ph)) = (NonZeroU32::new(phys.width), NonZeroU32::new(phys.height))
+        else {
+            return;
+        };
+        let scale = window.scale_factor().max(0.5) as f32;
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_frame = now;
+        let now_s = self.started.elapsed().as_secs_f64();
+
+        let mut polled = self.controller.poll_and_sync(now_s);
+        let events = std::mem::take(&mut self.events);
+        let compose_start = Instant::now();
+        let mut out =
+            self.controller
+                .workbench_mut()
+                .frame_physical(pw.get(), ph.get(), scale, dt, &events);
+        self.controller.sync_browser_audition();
+
+        let mut immediate_dispatched = false;
+        if !out.actions.is_empty() {
+            let mut immediate = Vec::new();
+            for act in &out.actions {
+                if !self.spawn_dialog_for_action(act) {
+                    immediate.push(act.clone());
+                }
+            }
+            if !immediate.is_empty() {
+                let prev_ghosts = out.frame.overlay.drag_ghosts.clone();
+                let prev_wants_redraw = out.wants_redraw;
+                self.controller.dispatch_actions(&immediate);
+                polled = self.controller.poll_and_sync(now_s);
+                let mut recomposed = self.controller.workbench_mut().frame_physical(
+                    pw.get(),
+                    ph.get(),
+                    scale,
+                    0.0,
+                    &[],
+                );
+                if recomposed.frame.overlay.drag_ghosts.is_empty() && !prev_ghosts.is_empty() {
+                    recomposed.frame.overlay.drag_ghosts = prev_ghosts;
+                }
+                recomposed.wants_redraw |= prev_wants_redraw;
+                out = recomposed;
+                immediate_dispatched = true;
+            }
+        }
+        let compose_us = compose_start.elapsed().as_micros() as u64;
+        self.next_wake_at = polled.wake_at;
+
+        if self.controller.minimize_requested {
+            self.controller.minimize_requested = false;
+            window.set_minimized(true);
+        }
+        if let Some(max) = self.controller.maximize_toggled.take() {
+            window.set_maximized(max);
+        }
+
+        if out.cursor != self.cursor {
+            window.set_cursor(map_cursor(out.cursor));
+            self.cursor = out.cursor;
+        }
+
+        let frame_start = Instant::now();
+        let mut gpu_failed = false;
+        match self.target.as_mut() {
+            Some(V2Target::Gpu {
+                surface,
+                renderer,
+                last_static_sig,
+                last_size,
+                last_scale_bits,
+            }) => {
+                let sig = frame_static_signature(&out.frame, out.theme_epoch);
+                let cur_size = (out.frame.width(), out.frame.height());
+                let cur_scale_bits = out.frame.scale().to_bits();
+                let use_overlay_fast_path = *last_static_sig == Some(sig)
+                    && *last_size == cur_size
+                    && *last_scale_bits == cur_scale_bits;
+                let render_result = if use_overlay_fast_path {
+                    let overlay = out.frame.overlay.to_overlay_scene(out.playhead_color);
+                    renderer.render_overlay_and_backdrop_to_surface(
+                        surface,
+                        &overlay,
+                        out.frame.scale(),
+                        out.frame.backdrop_time_sec,
+                    )
+                } else {
+                    let res = renderer.render_to_surface(
+                        surface,
+                        &out.frame,
+                        out.theme_epoch,
+                        out.playhead_color,
+                    );
+                    if res.is_ok() {
+                        *last_static_sig = Some(sig);
+                        *last_size = cur_size;
+                        *last_scale_bits = cur_scale_bits;
+                    }
+                    res
+                };
+                match render_result {
+                    Ok(timings) => {
+                        log_v2_gpu_csv(
+                            self.drawn,
+                            compose_us,
+                            timings,
+                            frame_start.elapsed().as_micros() as u64,
+                        );
+                    }
+                    Err(e) => {
+                        *last_static_sig = None;
+                        eprintln!("purloom v2 gpu present failed ({e}); falling back to CPU");
+                        gpu_failed = true;
+                    }
+                }
+            }
+            Some(V2Target::Software { .. }) | None => {}
+        }
+        if gpu_failed {
+            if let Ok(context) = softbuffer::Context::new(window.clone()) {
+                if let Ok(surface) = softbuffer::Surface::new(&context, window.clone()) {
+                    self.target = Some(V2Target::Software {
+                        _context: context,
+                        surface,
+                        buf_size: (0, 0),
+                    });
+                } else {
+                    self.error = Some("failed to create software fallback surface".to_owned());
+                    return;
+                }
+            } else {
+                self.error = Some("failed to create software fallback context".to_owned());
+                return;
+            }
+        }
+        if let Some(V2Target::Software {
+            surface, buf_size, ..
+        }) = self.target.as_mut()
+        {
+            let flat = out.frame.flatten(out.playhead_color);
+            match rasterize(&flat) {
+                Ok(img) => {
+                    if *buf_size != (pw.get(), ph.get()) {
+                        let _ = surface.resize(pw, ph);
+                        *buf_size = (pw.get(), ph.get());
+                    }
+                    if let Ok(mut buffer) = surface.buffer_mut() {
+                        let bg = xrgb(flat.background());
+                        blit_image_full(&img, &mut buffer, (pw.get(), ph.get()), bg);
+                        let _ = buffer.present();
+                    }
+                }
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return;
+                }
+            }
+        }
+
+        self.drawn = self.drawn.saturating_add(1);
+        self.frames_left = self.frames_left.saturating_sub(1);
+        self.dirty = out.wants_redraw || polled.wants_frame || immediate_dispatched;
+    }
+}
+
+impl ApplicationHandler<V2UserEvent> for V2App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(format!(
+                "Purloom Studio — {}",
+                self.controller.vm().project_title
+            ))
+            .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let force_cpu = std::env::var("PURLOOM_CPU_RENDER")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let mut target = None;
+        if !force_cpu {
+            if self.gpu_ctx.is_none() {
+                if let Ok(ctx) = GpuContext::new(WgpuPowerPreference::HighPerformance)
+                    .or_else(|_| GpuContext::new(WgpuPowerPreference::LowPower))
+                {
+                    self.gpu_ctx = Some(Arc::new(ctx));
+                }
+            }
+            if let Some(ctx) = self.gpu_ctx.clone() {
+                let sz = window.inner_size();
+                let mode = if std::env::var("PURLOOM_PRESENT_IMMEDIATE")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                {
+                    WgpuPresentMode::Immediate
+                } else {
+                    WgpuPresentMode::Fifo
+                };
+                if let Ok(surface) = ctx.create_surface(window.clone(), sz.width, sz.height, mode) {
+                    target = Some(V2Target::Gpu {
+                        surface,
+                        renderer: GpuRenderer::new(ctx),
+                        last_static_sig: None,
+                        last_size: (0, 0),
+                        last_scale_bits: 0,
+                    });
+                }
+            }
+        }
+        if target.is_none() {
+            if let Ok(context) = softbuffer::Context::new(window.clone()) {
+                if let Ok(surface) = softbuffer::Surface::new(&context, window.clone()) {
+                    target = Some(V2Target::Software {
+                        _context: context,
+                        surface,
+                        buf_size: (0, 0),
+                    });
+                }
+            }
+        }
+        window.request_redraw();
+        self.window = Some(window);
+        self.target = target;
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: V2UserEvent) {
+        self.drain_dialog_responses();
+        let polled = self
+            .controller
+            .poll_and_sync(self.started.elapsed().as_secs_f64());
+        self.next_wake_at = polled.wake_at;
+        self.dirty = true;
+        if self.controller.should_close() {
+            event_loop.exit();
+            return;
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor()) as f32;
+        let t = self.started.elapsed().as_secs_f64();
+        match event {
+            WindowEvent::CloseRequested => {
+                self.controller.dispatch_actions(&[V2Action::CloseWindow]);
+                if self.controller.should_close() {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::Resized(sz) => {
+                if let Some(V2Target::Gpu {
+                    surface,
+                    last_static_sig,
+                    ..
+                }) = self.target.as_mut()
+                {
+                    *last_static_sig = None;
+                    if let Some(ctx) = &self.gpu_ctx {
+                        surface.resize(ctx, sz.width.max(1), sz.height.max(1));
+                    }
+                }
+                self.dirty = true;
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(V2Target::Gpu {
+                    last_static_sig, ..
+                }) = self.target.as_mut()
+                {
+                    *last_static_sig = None;
+                }
+                self.dirty = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::Focused(true) | WindowEvent::Occluded(false) => {
+                self.dirty = true;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                let next = Modifiers {
+                    shift: s.shift_key(),
+                    ctrl: s.control_key(),
+                    alt: s.alt_key(),
+                    meta: s.super_key(),
+                };
+                self.mods = next;
+                self.events.push(InputEvent::ModifiersChanged(next));
+                self.dirty = true;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pt = Point::new(position.x as f32 / scale, position.y as f32 / scale);
+                self.pointer_logical = pt;
+                self.events
+                    .push(InputEvent::PointerMove { pos: pt, time: t });
+                self.dirty = true;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.events.push(InputEvent::PointerLeave);
+                self.dirty = true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn = match button {
+                    MouseButton::Left => PointerButton::Primary,
+                    MouseButton::Right => PointerButton::Secondary,
+                    MouseButton::Middle => PointerButton::Middle,
+                    _ => return,
+                };
+                match state {
+                    ElementState::Pressed => self.events.push(InputEvent::PointerDown {
+                        pos: self.pointer_logical,
+                        button: btn,
+                        mods: self.mods,
+                        time: t,
+                    }),
+                    ElementState::Released => self.events.push(InputEvent::PointerUp {
+                        pos: self.pointer_logical,
+                        button: btn,
+                        time: t,
+                    }),
+                }
+                self.dirty = true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let d = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => Point::new(x * 24.0, y * 24.0),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        Point::new(p.x as f32 / scale, p.y as f32 / scale)
+                    }
+                };
+                self.events.push(InputEvent::Wheel {
+                    pos: self.pointer_logical,
+                    delta: d,
+                    mods: self.mods,
+                });
+                self.dirty = true;
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if let Some(key) = map_key(&event.logical_key) {
+                    self.events.push(InputEvent::Key {
+                        key,
+                        mods: self.mods,
+                    });
+                    self.dirty = true;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+                if self.error.is_some()
+                    || self.controller.should_close()
+                    || (self.exit_when_done && self.frames_left == 0)
+                {
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drain_dialog_responses();
+        let now_s = self.started.elapsed().as_secs_f64();
+        let polled = self.controller.poll_and_sync(now_s);
+        self.next_wake_at = polled.wake_at;
+        if polled.wants_frame {
+            self.dirty = true;
+        }
+        if self.error.is_some()
+            || self.controller.should_close()
+            || (self.exit_when_done && self.frames_left == 0)
+        {
+            event_loop.exit();
+            return;
+        }
+        if self.dirty || self.frames_left > 0 {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(8),
+            ));
+        } else if let Some(wake_s) = self.next_wake_at {
+            let delay = (wake_s - now_s).clamp(0.005, 0.25);
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_secs_f64(delay),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+}
+
+pub(crate) fn run_v2_window(args: &WindowArgs) -> Result<u32, String> {
+    let event_loop = EventLoop::<V2UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let proxy = Mutex::new(event_loop.create_proxy());
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(p) = proxy.lock() {
+            let _ = p.send_event(V2UserEvent::Wake);
+        }
+    });
+    let services = select_v2_services(Arc::clone(&wake));
+    let (studio, owned_starter_dir) = match args.folder.as_deref() {
+        Some(folder) => (
+            Studio::open_folder(folder, services).map_err(|e| e.to_string())?,
+            None,
+        ),
+        None => {
+            let dir = create_session_dir("starter")?;
+            let studio = match Studio::create_starter(dir.clone(), services) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e.to_string());
+                }
+            };
+            (studio, Some(dir))
+        }
+    };
+    let mut app = V2App::new(studio, owned_starter_dir, args, wake);
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    app.error.map_or(Ok(app.drawn), Err)
+}
+
+fn map_cursor(c: CursorIcon) -> WinitCursor {
+    match c {
+        CursorIcon::Default => WinitCursor::Default,
+        CursorIcon::Pointer => WinitCursor::Pointer,
+        CursorIcon::Grab => WinitCursor::Grab,
+        CursorIcon::Grabbing => WinitCursor::Grabbing,
+        CursorIcon::ResizeEw => WinitCursor::EwResize,
+        CursorIcon::ResizeNs => WinitCursor::NsResize,
+        CursorIcon::Text => WinitCursor::Text,
+        CursorIcon::Crosshair => WinitCursor::Crosshair,
+        CursorIcon::Move => WinitCursor::Move,
+        CursorIcon::NotAllowed => WinitCursor::NotAllowed,
+    }
+}
+
+fn map_key(k: &WinitKey) -> Option<Key> {
+    match k {
+        WinitKey::Named(NamedKey::Escape) => Some(Key::Escape),
+        WinitKey::Named(NamedKey::Tab) => Some(Key::Tab),
+        WinitKey::Named(NamedKey::Enter) => Some(Key::Enter),
+        WinitKey::Named(NamedKey::Space) => Some(Key::Space),
+        WinitKey::Named(NamedKey::ArrowLeft) => Some(Key::Left),
+        WinitKey::Named(NamedKey::ArrowRight) => Some(Key::Right),
+        WinitKey::Named(NamedKey::ArrowUp) => Some(Key::Up),
+        WinitKey::Named(NamedKey::ArrowDown) => Some(Key::Down),
+        WinitKey::Named(NamedKey::Delete | NamedKey::Backspace) => Some(Key::Delete),
+        WinitKey::Character(s) => s.chars().next().map(Key::Char),
+        _ => None,
+    }
+}
+
+fn log_v2_gpu_csv(frame_idx: u32, compose_us: u64, t: GpuFrameTimings, wall_us: u64) {
+    let Ok(path) = std::env::var("PURLOOM_FRAME_CSV") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    use std::io::Write;
+    let exists = Path::new(&path).exists();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        if !exists {
+            let _ = writeln!(
+                file,
+                "frame,backend,compose_us,encode_us,submit_us,gpu_total_us,wall_us,draw_calls,sdf_instances,atlas_instances,path_vertices,blur_passes,atlas_uploads,static_hit"
+            );
+        }
+        let _ = writeln!(
+            file,
+            "{frame_idx},wgpu_v2,{compose_us},{},{},{},{wall_us},{},{},{},{},{},{},{}",
+            t.encode_us,
+            t.submit_us,
+            t.total_us,
+            t.draw_calls,
+            t.sdf_instances,
+            t.atlas_instances,
+            t.path_vertices,
+            t.blur_passes,
+            t.atlas_uploads,
+            u8::from(t.static_cache_hit),
+        );
+    }
+}

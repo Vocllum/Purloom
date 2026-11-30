@@ -12,10 +12,13 @@ pub const MIDI_QUEUE_EVENTS: usize = 1024;
 pub const MAX_MIDI_EVENTS_PER_CALLBACK: usize = 256;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
-const CONTROL_SUSTAIN: u8 = 64;
-const CONTROL_ALL_SOUND_OFF: u8 = 120;
-const CONTROL_ALL_NOTES_OFF: u8 = 123;
+pub const CONTROL_MOD_WHEEL: u8 = 1;
+pub const CONTROL_SUSTAIN: u8 = 64;
+pub const CONTROL_SLIDE: u8 = 74;
+pub const CONTROL_ALL_SOUND_OFF: u8 = 120;
+pub const CONTROL_ALL_NOTES_OFF: u8 = 123;
 const PEDAL_DOWN_FROM: u8 = 64;
+const PITCH_BEND_CENTER: i16 = 8192;
 
 /// A kept channel voice message with the clock reading taken when it arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,16 +59,141 @@ impl MidiEvent {
             _ => None,
         }
     }
+    /// Decodes the stored channel voice bytes back into a structured `MidiParse`.
+    pub fn parse(&self) -> MidiParse {
+        MidiParse::from_event(*self)
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiParse {
-    Event { status: u8, data: [u8; 2] },
+    Event {
+        status: u8,
+        data: [u8; 2],
+    },
+    PitchBend {
+        channel: u8,
+        raw: i16,
+        normalized: f32,
+    },
+    ChannelAftertouch {
+        channel: u8,
+        pressure: u8,
+    },
+    PolyAftertouch {
+        channel: u8,
+        pitch: u8,
+        pressure: u8,
+    },
+    ControlChange {
+        channel: u8,
+        control: u8,
+        value: u8,
+    },
     Unsupported,
     Invalid,
 }
 
-/// Classifies one raw message: kept, well formed but not played (including every system message), or malformed.
+impl MidiParse {
+    /// Reconstructs raw `(status, [data0, data1])` bytes for accepted channel voice messages.
+    pub fn raw_bytes(&self) -> Option<(u8, [u8; 2])> {
+        match *self {
+            Self::Event { status, data } => Some((status, data)),
+            Self::PitchBend { channel, raw, .. } => {
+                let u14 = (raw + PITCH_BEND_CENTER).clamp(0, 16_383) as u16;
+                let lsb = (u14 & 0x7F) as u8;
+                let msb = ((u14 >> 7) & 0x7F) as u8;
+                Some((0xE0 | (channel & 0x0F), [lsb, msb]))
+            }
+            Self::ChannelAftertouch { channel, pressure } => {
+                Some((0xD0 | (channel & 0x0F), [pressure & 0x7F, 0]))
+            }
+            Self::PolyAftertouch {
+                channel,
+                pitch,
+                pressure,
+            } => Some((0xA0 | (channel & 0x0F), [pitch & 0x7F, pressure & 0x7F])),
+            Self::ControlChange {
+                channel,
+                control,
+                value,
+            } => Some((0xB0 | (channel & 0x0F), [control & 0x7F, value & 0x7F])),
+            Self::Unsupported | Self::Invalid => None,
+        }
+    }
+
+    /// Channel (`0..=15`) for any accepted channel voice message.
+    pub fn channel(&self) -> Option<u8> {
+        match *self {
+            Self::Event { status, .. } => Some(status & 0x0F),
+            Self::PitchBend { channel, .. }
+            | Self::ChannelAftertouch { channel, .. }
+            | Self::PolyAftertouch { channel, .. }
+            | Self::ControlChange { channel, .. } => Some(channel & 0x0F),
+            Self::Unsupported | Self::Invalid => None,
+        }
+    }
+
+    /// Normalized value (`-1.0..=1.0` for PitchBend, `0.0..=1.0` for pressure/CC/velocity).
+    pub fn normalized_value(&self) -> Option<f32> {
+        match *self {
+            Self::PitchBend { normalized, .. } => Some(normalized),
+            Self::ChannelAftertouch { pressure, .. } | Self::PolyAftertouch { pressure, .. } => {
+                Some(f32::from(pressure) / 127.0)
+            }
+            Self::ControlChange { value, .. } => Some(f32::from(value) / 127.0),
+            Self::Event { status, data } => match status & 0xF0 {
+                0x90 => Some(f32::from(data[1]) / 127.0),
+                0x80 => Some(0.0),
+                0xB0 if data[0] == CONTROL_SUSTAIN => {
+                    Some(if data[1] >= PEDAL_DOWN_FROM { 1.0 } else { 0.0 })
+                }
+                _ => None,
+            },
+            Self::Unsupported | Self::Invalid => None,
+        }
+    }
+
+    pub fn is_mod_wheel(&self) -> bool {
+        matches!(
+            *self,
+            Self::ControlChange {
+                control: CONTROL_MOD_WHEEL,
+                ..
+            }
+        )
+    }
+
+    pub fn is_mpe_slide(&self) -> bool {
+        matches!(
+            *self,
+            Self::ControlChange {
+                control: CONTROL_SLIDE,
+                ..
+            }
+        )
+    }
+
+    pub fn from_event(event: MidiEvent) -> Self {
+        match event.status & 0xF0 {
+            0xC0 | 0xD0 => parse_midi(&[event.status, event.data[0]]),
+            _ => parse_midi(&[event.status, event.data[0], event.data[1]]),
+        }
+    }
+}
+
+fn decode_pitch_bend(lsb: u8, msb: u8) -> (i16, f32) {
+    let raw_u14 = u16::from(lsb) | (u16::from(msb) << 7);
+    let raw = raw_u14 as i16 - PITCH_BEND_CENTER;
+    let normalized = if raw < 0 {
+        f32::from(raw) / 8192.0
+    } else {
+        f32::from(raw) / 8191.0
+    };
+    (raw, normalized.clamp(-1.0, 1.0))
+}
+
+/// Classifies one raw message: kept channel/expression event, well formed but not played (including every system message), or malformed.
 pub fn parse_midi(bytes: &[u8]) -> MidiParse {
     let Some(&status) = bytes.first() else {
         return MidiParse::Invalid;
@@ -83,15 +211,38 @@ pub fn parse_midi(bytes: &[u8]) -> MidiParse {
     if bytes.len() != 1 + data_bytes || bytes[1..].iter().any(|&byte| byte > 0x7F) {
         return MidiParse::Invalid;
     }
+    let channel = status & 0x0F;
     let data = [bytes[1], bytes.get(2).copied().unwrap_or(0)];
     match status & 0xF0 {
         0x80 | 0x90 => MidiParse::Event { status, data },
+        0xA0 => MidiParse::PolyAftertouch {
+            channel,
+            pitch: data[0],
+            pressure: data[1],
+        },
         0xB0 if matches!(
             data[0],
             CONTROL_SUSTAIN | CONTROL_ALL_SOUND_OFF | CONTROL_ALL_NOTES_OFF
         ) =>
         {
             MidiParse::Event { status, data }
+        }
+        0xB0 if matches!(data[0], CONTROL_MOD_WHEEL | CONTROL_SLIDE) => MidiParse::ControlChange {
+            channel,
+            control: data[0],
+            value: data[1],
+        },
+        0xD0 => MidiParse::ChannelAftertouch {
+            channel,
+            pressure: data[0],
+        },
+        0xE0 => {
+            let (raw, normalized) = decode_pitch_bend(data[0], data[1]);
+            MidiParse::PitchBend {
+                channel,
+                raw,
+                normalized,
+            }
         }
         _ => MidiParse::Unsupported,
     }
@@ -131,22 +282,25 @@ impl MidiSender {
 
     pub fn push_raw(&mut self, bytes: &[u8]) {
         // Real-time: MIDI thread. No allocation, locks or waiting; a full queue drops the new event.
-        match parse_midi(bytes) {
-            MidiParse::Event { status, data } => {
-                let time_ns = self.clock.now_ns();
-                self.enqueue(MidiEvent {
-                    time_ns,
-                    status,
-                    data,
-                });
-            }
-            MidiParse::Unsupported => {
-                self.telemetry
-                    .midi_unsupported
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            MidiParse::Invalid => {
-                self.telemetry.midi_invalid.fetch_add(1, Ordering::Relaxed);
+        let parsed = parse_midi(bytes);
+        if let Some((status, data)) = parsed.raw_bytes() {
+            let time_ns = self.clock.now_ns();
+            self.enqueue(MidiEvent {
+                time_ns,
+                status,
+                data,
+            });
+        } else {
+            match parsed {
+                MidiParse::Unsupported => {
+                    self.telemetry
+                        .midi_unsupported
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                MidiParse::Invalid => {
+                    self.telemetry.midi_invalid.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
     }
@@ -358,4 +512,262 @@ pub(crate) fn take_events<'a>(
     }
     *taken += ready;
     batch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ManualClock;
+
+    #[test]
+    fn parses_pitch_bend_14bit_across_extremes_and_channels() {
+        for ch in 0..16_u8 {
+            let min = parse_midi(&[0xE0 | ch, 0x00, 0x00]);
+            assert_eq!(
+                min,
+                MidiParse::PitchBend {
+                    channel: ch,
+                    raw: -8192,
+                    normalized: -1.0,
+                }
+            );
+            assert_eq!(min.raw_bytes(), Some((0xE0 | ch, [0x00, 0x00])));
+            assert_eq!(min.channel(), Some(ch));
+            assert_eq!(min.normalized_value(), Some(-1.0));
+
+            let center = parse_midi(&[0xE0 | ch, 0x00, 0x40]);
+            assert_eq!(
+                center,
+                MidiParse::PitchBend {
+                    channel: ch,
+                    raw: 0,
+                    normalized: 0.0,
+                }
+            );
+            assert_eq!(center.raw_bytes(), Some((0xE0 | ch, [0x00, 0x40])));
+
+            let max = parse_midi(&[0xE0 | ch, 0x7F, 0x7F]);
+            assert_eq!(
+                max,
+                MidiParse::PitchBend {
+                    channel: ch,
+                    raw: 8191,
+                    normalized: 1.0,
+                }
+            );
+            assert_eq!(max.raw_bytes(), Some((0xE0 | ch, [0x7F, 0x7F])));
+
+            // Asymmetric LSB + MSB round-trip: raw = (0x55 << 7) | 0x2A - 8192 = 2730
+            let mid = parse_midi(&[0xE0 | ch, 0x2A, 0x55]);
+            match mid {
+                MidiParse::PitchBend {
+                    channel,
+                    raw,
+                    normalized,
+                } => {
+                    assert_eq!(channel, ch);
+                    assert_eq!(raw, ((0x55_i16 << 7) | 0x2A) - 8192);
+                    assert!((normalized - (f32::from(raw) / 8191.0)).abs() < 1e-6);
+                }
+                other => panic!("expected PitchBend, got {other:?}"),
+            }
+            assert_eq!(mid.raw_bytes(), Some((0xE0 | ch, [0x2A, 0x55])));
+        }
+    }
+
+    #[test]
+    fn parses_channel_and_poly_aftertouch() {
+        for ch in 0..16_u8 {
+            let ch_at = parse_midi(&[0xD0 | ch, 96]);
+            assert_eq!(
+                ch_at,
+                MidiParse::ChannelAftertouch {
+                    channel: ch,
+                    pressure: 96,
+                }
+            );
+            assert_eq!(ch_at.raw_bytes(), Some((0xD0 | ch, [96, 0])));
+            assert_eq!(ch_at.normalized_value(), Some(96.0 / 127.0));
+
+            let poly_at = parse_midi(&[0xA0 | ch, 64, 127]);
+            assert_eq!(
+                poly_at,
+                MidiParse::PolyAftertouch {
+                    channel: ch,
+                    pitch: 64,
+                    pressure: 127,
+                }
+            );
+            assert_eq!(poly_at.raw_bytes(), Some((0xA0 | ch, [64, 127])));
+            assert_eq!(poly_at.normalized_value(), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn parses_mod_wheel_cc1_and_mpe_slide_cc74_alongside_note_and_sustain() {
+        let cc1 = parse_midi(&[0xB3, 1, 64]);
+        assert_eq!(
+            cc1,
+            MidiParse::ControlChange {
+                channel: 3,
+                control: 1,
+                value: 64,
+            }
+        );
+        assert!(cc1.is_mod_wheel());
+        assert!(!cc1.is_mpe_slide());
+        assert_eq!(cc1.raw_bytes(), Some((0xB3, [1, 64])));
+
+        let cc74 = parse_midi(&[0xB7, 74, 127]);
+        assert_eq!(
+            cc74,
+            MidiParse::ControlChange {
+                channel: 7,
+                control: 74,
+                value: 127,
+            }
+        );
+        assert!(cc74.is_mpe_slide());
+        assert!(!cc74.is_mod_wheel());
+        assert_eq!(cc74.normalized_value(), Some(1.0));
+
+        // Existing NoteOn/NoteOff/CC64/CC120/CC123 remain MidiParse::Event
+        assert_eq!(
+            parse_midi(&[0x90, 60, 100]),
+            MidiParse::Event {
+                status: 0x90,
+                data: [60, 100],
+            }
+        );
+        assert_eq!(
+            parse_midi(&[0x80, 60, 0]),
+            MidiParse::Event {
+                status: 0x80,
+                data: [60, 0],
+            }
+        );
+        assert_eq!(
+            parse_midi(&[0xB0, 64, 127]),
+            MidiParse::Event {
+                status: 0xB0,
+                data: [64, 127],
+            }
+        );
+        assert_eq!(
+            parse_midi(&[0xB0, 120, 0]),
+            MidiParse::Event {
+                status: 0xB0,
+                data: [120, 0],
+            }
+        );
+        assert_eq!(
+            parse_midi(&[0xB0, 123, 0]),
+            MidiParse::Event {
+                status: 0xB0,
+                data: [123, 0],
+            }
+        );
+
+        // Unhandled CCs remain Unsupported
+        assert_eq!(parse_midi(&[0xB0, 7, 100]), MidiParse::Unsupported);
+        assert_eq!(parse_midi(&[0xC0, 5]), MidiParse::Unsupported);
+        assert_eq!(parse_midi(&[0xF8]), MidiParse::Unsupported);
+    }
+
+    #[test]
+    fn rejects_malformed_lengths_and_out_of_range_data_bytes_as_invalid() {
+        let invalid_inputs: [&[u8]; 18] = [
+            &[],
+            &[0x00],
+            &[0x7F, 60, 100],
+            &[0x90, 60],
+            &[0x90, 60, 100, 1],
+            &[0x90, 0x80, 100],
+            &[0x90, 60, 0x80],
+            &[0xA0, 60],
+            &[0xA0, 0x80, 50],
+            &[0xA0, 60, 0xFF],
+            &[0xB0, 1],
+            &[0xB0, 1, 0x80],
+            &[0xB0, 0x81, 74],
+            &[0xD0],
+            &[0xD0, 64, 0],
+            &[0xD0, 0x80],
+            &[0xE0, 0x00],
+            &[0xE0, 0x00, 0x80],
+        ];
+        for bytes in invalid_inputs {
+            assert_eq!(parse_midi(bytes), MidiParse::Invalid, "{bytes:02X?}");
+        }
+    }
+
+    #[test]
+    fn midi_sender_accepts_expression_messages_and_round_trips_via_event() {
+        let clock = Arc::new(ManualClock::new(1_234));
+        let telemetry = Arc::new(Telemetry::new());
+        let (mut ports, mut consumers) = MidiPorts::new(clock, Arc::clone(&telemetry));
+        let mut sender = ports.take_sender(0).unwrap();
+
+        sender.push_raw(&[0xE1, 0x00, 0x40]);
+        sender.push_raw(&[0xD2, 88]);
+        sender.push_raw(&[0xA3, 60, 101]);
+        sender.push_raw(&[0xB4, 1, 42]);
+        sender.push_raw(&[0xB5, 74, 111]);
+        sender.push_raw(&[0xB0, 10, 64]); // unsupported CC10
+        sender.push_raw(&[0xE0, 0x80, 0x40]); // invalid
+
+        assert_eq!(telemetry.midi_accepted(), 5);
+        assert_eq!(telemetry.midi_unsupported(), 1);
+        assert_eq!(telemetry.midi_invalid(), 1);
+
+        let e0 = consumers.queues[0].pop().unwrap();
+        assert_eq!(
+            e0.parse(),
+            MidiParse::PitchBend {
+                channel: 1,
+                raw: 0,
+                normalized: 0.0,
+            }
+        );
+        assert_eq!(e0.live(), None);
+
+        let e1 = consumers.queues[0].pop().unwrap();
+        assert_eq!(
+            e1.parse(),
+            MidiParse::ChannelAftertouch {
+                channel: 2,
+                pressure: 88,
+            }
+        );
+
+        let e2 = consumers.queues[0].pop().unwrap();
+        assert_eq!(
+            e2.parse(),
+            MidiParse::PolyAftertouch {
+                channel: 3,
+                pitch: 60,
+                pressure: 101,
+            }
+        );
+
+        let e3 = consumers.queues[0].pop().unwrap();
+        assert_eq!(
+            e3.parse(),
+            MidiParse::ControlChange {
+                channel: 4,
+                control: 1,
+                value: 42,
+            }
+        );
+
+        let e4 = consumers.queues[0].pop().unwrap();
+        assert_eq!(
+            e4.parse(),
+            MidiParse::ControlChange {
+                channel: 5,
+                control: 74,
+                value: 111,
+            }
+        );
+    }
 }

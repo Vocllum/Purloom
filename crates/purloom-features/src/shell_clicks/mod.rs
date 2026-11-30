@@ -1,0 +1,147 @@
+//! Click dispatch helpers for `V2Workbench`.
+
+mod chrome;
+mod editors;
+pub(super) mod popover;
+mod tracks;
+
+use purloom_ui_core::{PointerButton, WidgetId};
+
+use crate::arranger::ArrangerLayout;
+use crate::comping::CompLayout;
+use crate::device_dock::DockLayout;
+use crate::peek::PeekLayout;
+use crate::piano_roll::PianoRollLayout;
+use crate::shell::{V2Workbench, ID_TOAST_DISMISS};
+use crate::snapshot::{AutoPointVm, V2Action, ViewMode};
+
+pub(super) const SNAP_DIVISIONS: &[&str] = &["1/4", "1/8", "1/16", "1/32", "1/1"];
+
+pub(super) fn cycle_str(list: &[&str], current: &str) -> String {
+    let idx = list.iter().position(|&s| s == current).unwrap_or(0);
+    list[(idx + 1) % list.len()].to_owned()
+}
+
+impl V2Workbench {
+    pub(crate) fn switch_mode(&mut self, mode: ViewMode, actions: &mut Vec<V2Action>) {
+        let prev_tid = self.vm.selected_track_id;
+        let prev_cid = self.vm.selected_clip_id;
+        self.set_view_mode(mode);
+        if self.vm.selected_track_id != prev_tid && self.vm.selected_track_id != 0 {
+            actions.push(V2Action::SelectTrack(self.vm.selected_track_id));
+        }
+        if self.vm.selected_clip_id != prev_cid && self.vm.selected_clip_id != 0 {
+            actions.push(V2Action::SelectClip(self.vm.selected_clip_id));
+        }
+        actions.push(V2Action::SetViewMode(mode));
+    }
+
+    pub(crate) fn emit_comp_settings(&self, actions: &mut Vec<V2Action>) {
+        actions.push(V2Action::SetCompSettings {
+            crossfade_ms: self.vm.comp_crossfade_ms,
+            curve: self.vm.comp_curve,
+            zero_cross: self.vm.comp_zero_cross,
+            auto_xfade: self.vm.comp_auto_xfade,
+            hide_unused: self.vm.comp_hide_unused,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_click(
+        &mut self,
+        id: WidgetId,
+        button: PointerButton,
+        click_count: u8,
+        arr_l: &Option<ArrangerLayout>,
+        pr_l: &Option<PianoRollLayout>,
+        comp_l: &Option<CompLayout>,
+        dock_l: &Option<DockLayout>,
+        peek_ls: &[PeekLayout],
+        actions: &mut Vec<V2Action>,
+    ) {
+        if id == ID_TOAST_DISMISS {
+            self.clear_notice();
+            return;
+        }
+        if self.context_menu.is_some() {
+            let mut menu = self.context_menu.take();
+            let mut clipboard = self.param_clipboard;
+            let handled = self.handle_context_menu_click(id, &mut menu, &mut clipboard, actions);
+            self.context_menu = menu;
+            self.param_clipboard = clipboard;
+            if handled {
+                return;
+            }
+            if button == PointerButton::Secondary {
+                return;
+            }
+        }
+        let is_field_dblclick = click_count >= 2
+            && (id == crate::topbar::ID_BPM_FIELD
+                || id == crate::topbar::ID_GROOVE
+                || id == crate::inspector::ID_INSP_GROOVE
+                || id == crate::inspector::ID_INSP_CLIP_GAIN
+                || id == crate::inspector::ID_INSP_CLIP_TRANSPOSE
+                || id == crate::device_dock::ID_CLIP_DOCK_GAIN
+                || id == crate::device_dock::ID_CLIP_DOCK_TRANSPOSE
+                || id == crate::device_dock::ID_CLIP_DOCK_FADE_IN
+                || id == crate::device_dock::ID_CLIP_DOCK_FADE_OUT
+                || id == crate::comping::ID_COMP_SCRUB_GAIN
+                || id == crate::comping::ID_COMP_SCRUB_FADE_IN
+                || id == crate::comping::ID_COMP_SCRUB_FADE_OUT
+                || id == crate::comping::ID_COMP_SCRUB_XFADE
+                || id == crate::shell::ID_PEEK_XFADE_LEN);
+        let is_ctrl_entry = self.input.mods.ctrl || self.input.mods.meta;
+        if button == PointerButton::Primary && (is_ctrl_entry || is_field_dblclick) {
+            let rect = self.hits.get(id).map(|h| h.rect).unwrap_or_default();
+            if !rect.is_empty() {
+                if let Some(session) = self.begin_inline_numeric_edit(id, rect) {
+                    self.inline_edit = Some(session);
+                    let mut dummy = Vec::new();
+                    self.input
+                        .set_focus(Some(popover::ID_INLINE_NUMERIC_EDIT), &mut dummy);
+                    return;
+                }
+            }
+        }
+        if self.handle_popover_click(id, actions) {
+            return;
+        }
+        if self.handle_chrome_click(id, click_count, actions)
+            || self.handle_peek_click(id, peek_ls, actions)
+        {
+            return;
+        }
+        if self.handle_piano_roll_click(id, button, click_count, pr_l, actions)
+            || self.handle_comping_and_dock_click(id, click_count, comp_l, actions)
+        {
+            return;
+        }
+        if self.handle_arranger_toolbar_click(id, button, arr_l, actions)
+            || self.handle_track_click(id, click_count, arr_l, actions)
+            || self.handle_clip_click(id, click_count, arr_l, actions)
+        {
+            return;
+        }
+        self.handle_device_click(id, click_count, dock_l, actions);
+    }
+
+    pub(crate) fn upsert_piano_roll_auto_point(&mut self, tick: f64, value: f32) {
+        upsert_auto_point(&mut self.vm.piano_roll_auto, tick, value);
+        let tid = self.vm.selected_track_id;
+        if let Some(tr) = self.vm.tracks.iter_mut().find(|t| t.id == tid) {
+            upsert_auto_point(&mut tr.auto_points, tick, value);
+        }
+    }
+}
+
+pub(crate) fn upsert_auto_point(points: &mut Vec<AutoPointVm>, tick: f64, value: f32) {
+    let val = value.clamp(0.0, 1.0);
+    if let Some(existing) = points.iter_mut().find(|p| (p.tick - tick).abs() < 60.0) {
+        existing.tick = tick;
+        existing.value = val;
+    } else {
+        points.push(AutoPointVm { tick, value: val });
+        points.sort_by(|a, b| a.tick.total_cmp(&b.tick));
+    }
+}

@@ -1,0 +1,485 @@
+use purloom_core::{
+    PortDir, PortDomain, Project, Target, Tick, TrackInputSource, TrackKind, TrackOutputDest,
+};
+use purloom_gfx::Color;
+use purloom_ui_core::{ClipHue, ThemeId, PPQ};
+use purloom_widgets::MiniMidiNote;
+
+use super::project::{
+    format_key_signature, format_track_input_label, format_track_output_label, gain_to_db,
+    project_comp_takes_for_track, project_devices_for_track, project_notes_for_clip,
+    project_sends_for_track, short_kind_name,
+};
+use super::showcase;
+use super::types::{
+    AudioEngineSummaryVm, AutoPointVm, BrowserCategory, ClipKindVm, ClipVm, CompToolMode,
+    CompZoomTab, CrossfadeCurve, DeviceVm, EditTool, ExprLaneKind, StudioViewModel, TrackKindVm,
+    TrackVm, ViewMode,
+};
+
+impl Default for StudioViewModel {
+    fn default() -> Self {
+        Self::empty(None)
+    }
+}
+
+impl StudioViewModel {
+    pub fn empty(title: Option<&str>) -> Self {
+        Self {
+            project_title: title
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未命名工程")
+                .to_owned(),
+            save_status: String::new(),
+            is_dirty: false,
+            playing: false,
+            recording: false,
+            loop_enabled: false,
+            metronome: false,
+            automation_arm: false,
+            follow_playhead: false,
+            groove_pct: 0,
+            bpm: 120.0,
+            meter_num: 4,
+            meter_den: 4,
+            key_signature: String::new(),
+            playhead_tick: 0.0,
+            loop_start_tick: 0.0,
+            loop_end_tick: 0.0,
+            visible_bars: 24,
+            arranger_origin_tick: 0.0,
+            arranger_overscroll_tick: 0.0,
+            arranger_scroll_y: 0.0,
+            arr_snap_enabled: true,
+            snap_label: "1/16".to_owned(),
+            grid_label: "自适应".to_owned(),
+            edit_tool: EditTool::Pointer,
+            view_mode: ViewMode::Arrange,
+            selected_track_id: 0,
+            selected_clip_id: 0,
+            selected_device_id: 0,
+            sections: Vec::new(),
+            tracks: Vec::new(),
+            clips: Vec::new(),
+            devices: Vec::new(),
+            sends: Vec::new(),
+            midi_notes: Vec::new(),
+            chords: Vec::new(),
+            expr_lane: ExprLaneKind::Velocity,
+            comp_takes: Vec::new(),
+            comp_crossfade_ms: 12.0,
+            comp_curve: CrossfadeCurve::EqualPower,
+            comp_zero_cross: true,
+            comp_auto_xfade: true,
+            comp_hide_unused: false,
+            comp_mode: CompToolMode::Comp,
+            comp_follow: true,
+            comp_audition: false,
+            comp_zoom_tab: CompZoomTab::ZeroCrossing,
+            comp_clip_gain_db: 0.0,
+            comp_fade_in_ms: 0.0,
+            comp_fade_out_ms: 0.0,
+            browser_query: String::new(),
+            browser_category: BrowserCategory::Devices,
+            browser_items: Vec::new(),
+            browser_scroll_y: 0.0,
+            assistant_prompt: String::new(),
+            assistant_response: String::new(),
+            cpu_pct: 0.0,
+            buffer_frames: None,
+            latency_ms: 0.0,
+            audio_summary: AudioEngineSummaryVm {
+                driver: "Null".to_owned(),
+                device_name: "Default Output".to_owned(),
+                sample_rate: 48_000,
+                buffer_size: 256,
+                latency_ms: 0.0,
+                cpu_pct: 0.0,
+                available_rates: vec![44_100, 48_000, 88_200, 96_000],
+                available_buffers: vec![64, 128, 256, 512, 1024],
+                active: false,
+            },
+            master_lufs: -60.0,
+            momentary_lufs: -60.0,
+            short_lufs: -60.0,
+            lufs_target: -14.0,
+            true_peak_db: -60.0,
+            master_clip_l: false,
+            master_clip_r: false,
+            master_peak_hold_l: 0.0,
+            master_peak_hold_r: 0.0,
+            master_peaks: Vec::new(),
+            mixer_scroll_x: 0.0,
+            mixer_show_inserts: true,
+            mixer_show_sends: true,
+            mixer_show_io: true,
+            pr_scale_lock: false,
+            pr_fold: false,
+            pr_ghost_notes: false,
+            pr_expr_visible: true,
+            pr_follow: true,
+            pr_audition: false,
+            piano_roll_auto: Vec::new(),
+            color_picker_open: false,
+            color_apply_to_track: true,
+        }
+    }
+
+    pub fn showcase() -> Self {
+        showcase::build_showcase()
+    }
+
+    pub fn reproject_selection(&mut self, project: &Project) {
+        self.devices = project_devices_for_track(project, self.selected_track_id);
+        if !self.devices.iter().any(|d| d.id == self.selected_device_id) {
+            self.selected_device_id = self.devices.first().map_or(0, |d| d.id);
+        }
+        self.sends = project_sends_for_track(project, self.selected_track_id);
+        self.midi_notes = project_notes_for_clip(project, self.selected_clip_id);
+        self.comp_takes = project_comp_takes_for_track(project, self.selected_track_id);
+    }
+
+    pub fn from_project(project: &Project, title: Option<&str>) -> Self {
+        let mut vm = Self::empty(title);
+        vm.bpm = project.tempo_map().tempo_at(Tick(0)).bpm();
+        let meter = project.meter_map().meter_at(Tick(0));
+        vm.meter_num = meter.numerator();
+        vm.meter_den = meter.denominator();
+        let flags = project.studio_flags();
+        vm.metronome = flags.metronome_enabled;
+        vm.automation_arm = flags.automation_write_enabled;
+        vm.groove_pct = flags.groove_pct;
+        vm.key_signature = flags
+            .key_signature
+            .map(format_key_signature)
+            .unwrap_or_default();
+        if let Some(snap) = &flags.snap_division {
+            vm.snap_label = snap.clone();
+        }
+        if let Some(grid) = &flags.grid_division {
+            vm.grid_label = grid.clone();
+        }
+        vm.comp_crossfade_ms = flags.comp_settings.crossfade_ms;
+        vm.comp_curve = if flags.comp_settings.curve <= -0.25 {
+            CrossfadeCurve::Linear
+        } else {
+            CrossfadeCurve::EqualPower
+        };
+        vm.comp_zero_cross = flags.comp_settings.zero_cross;
+        vm.comp_auto_xfade = flags.comp_settings.auto_xfade;
+        vm.comp_hide_unused = flags.comp_settings.hide_unused;
+        vm.audio_summary.sample_rate = project.preferred_sample_rate();
+
+        if let Some(lr) = project.loop_range() {
+            vm.loop_start_tick = lr.start.0 as f64;
+            vm.loop_end_tick = lr.end.0 as f64;
+            vm.loop_enabled = true;
+        }
+        if project.tracks().is_empty() {
+            return vm;
+        }
+        let hues = ClipHue::ALL;
+        let mut tracks = Vec::with_capacity(project.tracks().len());
+        for (idx, tr) in project.tracks().iter().enumerate() {
+            let has_midi_input = project.note_clips().values().any(|c| c.track == tr.id)
+                || tr.devices.iter().any(|d| {
+                    d.inner.as_deref().is_some_and(|s| {
+                        s.ports
+                            .iter()
+                            .any(|p| p.dir == PortDir::In && p.domain == PortDomain::Event)
+                    })
+                });
+            let kind = match tr.kind {
+                TrackKind::Group => TrackKindVm::Group,
+                TrackKind::Return => TrackKindVm::Return,
+                TrackKind::Master => TrackKindVm::Master,
+                TrackKind::AudioOrInstrument => {
+                    if has_midi_input {
+                        TrackKindVm::Midi
+                    } else {
+                        TrackKindVm::Audio
+                    }
+                }
+            };
+            let ui_meta = project.track_ui_meta(tr.id);
+            let hue = ui_meta
+                .and_then(|m| m.hue_index)
+                .map_or(hues[idx % hues.len()], |hi| hues[usize::from(hi) % hues.len()]);
+            let custom_color = ui_meta
+                .and_then(|m| m.custom_color)
+                .map(|[r, g, b, a]| Color::rgba(r, g, b, a));
+            let io_route = project.track_io_route(tr.id);
+            let routing_label = match io_route {
+                Some(io) => format_track_output_label(io.output, tr.parent_group, project, kind),
+                None => format_track_output_label(
+                    TrackOutputDest::ParentOrMaster,
+                    tr.parent_group,
+                    project,
+                    kind,
+                ),
+            };
+            let input_label = match io_route {
+                Some(io) => format_track_input_label(io.input, project, kind),
+                None => format_track_input_label(TrackInputSource::None, project, kind),
+            };
+            let sidechain_label = io_route
+                .and_then(|io| io.sidechain_source)
+                .and_then(|tid| project.track(tid))
+                .map_or_else(String::new, |t| t.name.clone());
+
+            let db = gain_to_db(tr.mix.gain);
+            let fx_send = tr.sends.first().map_or(0.0, |s| s.gain.clamp(0.0, 1.0));
+            let room_send = tr.sends.get(1).map_or(0.0, |s| s.gain.clamp(0.0, 1.0));
+            let active_target = ui_meta.and_then(|m| m.active_automation_target.as_ref());
+            let track_lane = active_target
+                .and_then(|t| project.lanes().values().find(|l| &l.target == t))
+                .or_else(|| {
+                    project.lanes().values().find(|lane| match &lane.target {
+                        Target::Gain(tid) | Target::Pan(tid) => *tid == tr.id,
+                        Target::Param(addr) => tr.devices.iter().any(|d| d.id == addr.device),
+                    })
+                });
+            let (auto_label, auto_source, auto_points) = match track_lane {
+                Some(lane) => {
+                    let label = match &lane.target {
+                        Target::Gain(_) => "Volume".to_owned(),
+                        Target::Pan(_) => "Pan".to_owned(),
+                        Target::Param(addr) => addr.key.as_str().to_owned(),
+                    };
+                    let pts: Vec<AutoPointVm> = lane
+                        .points()
+                        .iter()
+                        .map(|pt| AutoPointVm {
+                            tick: pt.tick.0 as f64,
+                            value: pt.value as f32,
+                        })
+                        .collect();
+                    (label, "Automation".to_owned(), pts)
+                }
+                None => (String::new(), String::new(), Vec::new()),
+            };
+            let mut auto_targets = vec!["Volume".to_owned(), "Pan".to_owned()];
+            for dev in &tr.devices {
+                if let Some(suite) = dev.inner.as_deref() {
+                    for exp in suite.exposed.iter().take(4) {
+                        let lbl = if exp.name.is_empty() {
+                            exp.key.as_str().to_owned()
+                        } else {
+                            exp.name.clone()
+                        };
+                        if !auto_targets.contains(&lbl) {
+                            auto_targets.push(lbl);
+                        }
+                    }
+                }
+            }
+            let insert_states: Vec<(u64, String, bool)> = tr
+                .devices
+                .iter()
+                .map(|d| {
+                    let name = d
+                        .inner
+                        .as_deref()
+                        .filter(|s| !s.name.is_empty())
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| short_kind_name(d.kind.as_str()));
+                    (d.id.0, name, d.enabled)
+                })
+                .collect();
+            let inserts = insert_states.iter().map(|(_, n, _)| n.clone()).collect();
+            tracks.push(TrackVm {
+                id: tr.id.0,
+                name: tr.name.clone(),
+                kind,
+                parent_group: tr.parent_group.map(|g| g.0),
+                routing_label,
+                input_label,
+                sidechain_label,
+                hue,
+                custom_color,
+                gain_db: db,
+                pan: tr.mix.pan,
+                fx_send,
+                room_send,
+                mute: tr.mix.mute,
+                solo: tr.mix.solo,
+                arm: false,
+                folded: ui_meta.is_some_and(|m| m.folded),
+                auto_open: ui_meta.is_some_and(|m| m.automation_open) || !auto_points.is_empty(),
+                auto_label,
+                auto_source,
+                auto_readout: String::new(),
+                auto_targets,
+                auto_points,
+                meter_l: 0.0,
+                meter_r: 0.0,
+                peak_hold_l: 0.0,
+                peak_hold_r: 0.0,
+                clip_l: false,
+                clip_r: false,
+                peak_db: -60.0,
+                inserts,
+                insert_states,
+                child_count: project.child_tracks(tr.id).count(),
+            });
+        }
+        let mut clips = Vec::new();
+        for clip in project.clips().values() {
+            let tr_vm = tracks.iter().find(|t| t.id == clip.track.0);
+            let hue = tr_vm.map_or(ClipHue::Blue, |t| t.hue);
+            let len = project
+                .clip_end(clip.id)
+                .map(|end| (end.0 - clip.start.0).max(1) as f64)
+                .unwrap_or_else(|| {
+                    clip.stretch_length
+                        .map_or(PPQ * 4.0, |t| (t.0 as f64).max(1.0))
+                });
+            let title = project
+                .assets()
+                .get(&clip.asset)
+                .and_then(|a| {
+                    std::path::Path::new(&a.rel_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_owned)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Audio {}", clip.id.0));
+            let mix = project.clip_mix_props(clip.id);
+            let clip_custom = project
+                .clip_color(clip.id)
+                .map(|[r, g, b, a]| Color::rgba(r, g, b, a))
+                .or_else(|| tr_vm.and_then(|t| t.custom_color));
+            let stretch_mode = project
+                .clip_warp_spec(clip.id)
+                .map_or_else(|| "Elastic · Mono".to_owned(), |w| format!("{:?}", w.mode));
+            clips.push(ClipVm {
+                id: clip.id.0,
+                track_id: clip.track.0,
+                title,
+                kind: ClipKindVm::Audio,
+                start_tick: clip.start.0 as f64,
+                length_ticks: len,
+                hue,
+                custom_color: clip_custom,
+                muted: false,
+                fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
+                fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_bars: mix
+                    .and_then(|m| m.loop_length_ticks)
+                    .map_or((len / vm.bar_ticks()) as f32, |lt| {
+                        (lt.0 as f64 / vm.bar_ticks()) as f32
+                    }),
+                gain_db: mix.map_or(0.0, |m| m.gain_db),
+                transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                source_offset_ticks: clip.source_offset,
+                loop_enabled: mix.is_some_and(|m| m.loop_enabled),
+                stretch_mode,
+                peaks: Vec::new(),
+                mini_notes: Vec::new(),
+            });
+        }
+        for nc in project.note_clips().values() {
+            let track_vm = tracks.iter().find(|t| t.id == nc.track.0);
+            let hue = track_vm.map_or(ClipHue::Ochre, |t| t.hue);
+            let title = track_vm
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("MIDI {}", nc.id.0));
+            let len = (nc.length.0 as f64).max(1.0);
+            let mix = project.clip_mix_props(nc.id);
+            let clip_custom = project
+                .clip_color(nc.id)
+                .map(|[r, g, b, a]| Color::rgba(r, g, b, a))
+                .or_else(|| track_vm.and_then(|t| t.custom_color));
+            let mini_notes = nc
+                .notes()
+                .iter()
+                .map(|n| MiniMidiNote {
+                    start_norm: (n.start.0 as f64 / len) as f32,
+                    len_norm: (n.length.0 as f64 / len) as f32,
+                    pitch_norm: ((n.key as f32 - 36.0) / 48.0).clamp(0.0, 1.0),
+                })
+                .collect();
+            clips.push(ClipVm {
+                id: nc.id.0,
+                track_id: nc.track.0,
+                title,
+                kind: ClipKindVm::Midi,
+                start_tick: nc.start.0 as f64,
+                length_ticks: len,
+                hue,
+                custom_color: clip_custom,
+                muted: false,
+                fade_in_ticks: mix.map_or(0.0, |m| m.fade_in_ticks.0 as f64),
+                fade_out_ticks: mix.map_or(0.0, |m| m.fade_out_ticks.0 as f64),
+                loop_bars: mix
+                    .and_then(|m| m.loop_length_ticks)
+                    .map_or((len / vm.bar_ticks()) as f32, |lt| {
+                        (lt.0 as f64 / vm.bar_ticks()) as f32
+                    }),
+                gain_db: mix.map_or(0.0, |m| m.gain_db),
+                transpose: mix.map_or(0, |m| m.pitch_semitones.round() as i32),
+                source_offset_ticks: 0,
+                loop_enabled: mix.is_some_and(|m| m.loop_enabled),
+                stretch_mode: String::new(),
+                peaks: Vec::new(),
+                mini_notes,
+            });
+        }
+        vm.selected_track_id = tracks
+            .iter()
+            .find(|t| t.kind != TrackKindVm::Master)
+            .or_else(|| tracks.first())
+            .map_or(0, |t| t.id);
+        vm.selected_clip_id = clips
+            .iter()
+            .find(|c| c.track_id == vm.selected_track_id)
+            .or_else(|| clips.first())
+            .map_or(0, |c| c.id);
+        vm.tracks = tracks;
+        vm.clips = clips;
+        vm.reproject_selection(project);
+        vm
+    }
+
+    pub fn selected_track(&self) -> Option<&TrackVm> {
+        self.tracks.iter().find(|t| t.id == self.selected_track_id)
+    }
+
+    pub fn selected_clip(&self) -> Option<&ClipVm> {
+        self.clips.iter().find(|c| c.id == self.selected_clip_id)
+    }
+
+    pub fn selected_device(&self) -> Option<&DeviceVm> {
+        self.devices
+            .iter()
+            .find(|d| d.id == self.selected_device_id)
+    }
+
+    pub fn track_color(&self, track_id: u64, theme: ThemeId) -> Color {
+        self.tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .map_or(ClipHue::Ochre.color(theme), |t| {
+                t.custom_color.unwrap_or_else(|| t.hue.color(theme))
+            })
+    }
+
+    pub fn beat_ticks(&self) -> f64 {
+        PPQ * 4.0 / f64::from(self.meter_den.max(1))
+    }
+
+    pub fn bar_ticks(&self) -> f64 {
+        self.beat_ticks() * f64::from(self.meter_num.max(1))
+    }
+
+    pub fn format_playhead_bar_beat(&self) -> String {
+        let beats = (self.playhead_tick / self.beat_ticks()).max(0.0);
+        let meter = f64::from(self.meter_num.max(1));
+        let bar = (beats / meter).floor() as u32 + 1;
+        let rem_beats = beats % meter;
+        let beat = rem_beats.floor() as u32 + 1;
+        let sub = ((rem_beats.fract() * 4.0).floor() as u32) + 1;
+        format!("{bar}.{beat}.{sub}")
+    }
+}

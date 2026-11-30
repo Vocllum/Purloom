@@ -14,6 +14,9 @@ use crate::plan::{
 };
 use crate::plugin_node::HostedPluginSlot;
 use crate::scheduler::ParallelMixWorkspace;
+use crate::dsp_probe::{
+    DspProbeConsumer, DspProbePacket, DspProbeProducer, DspProbeRing, DSP_PROBE_SPECTRUM_BANDS,
+};
 use crate::transport::Transport;
 use crate::voice::{NoteOn, Voice};
 use crate::warp_player::{WarpSource, WarpedAudioPlayer};
@@ -100,6 +103,9 @@ pub struct Processor {
     playing: bool,
     looping: Option<LoopRange>,
     parallel: Option<ParallelMixWorkspace>,
+    sample_rate: u32,
+    dsp_probe: Option<DspProbeProducer>,
+    spectrum_probe: MasterSpectrumProbe,
 }
 
 impl Processor {
@@ -136,7 +142,48 @@ impl Processor {
             playing: false,
             looping: None,
             parallel,
+            sample_rate: config.sample_rate,
+            dsp_probe: None,
+            spectrum_probe: MasterSpectrumProbe::new(config.sample_rate),
         }
+    }
+
+    /// Attaches a bounded lock-free RT-to-UI DSP probe producer; call before real-time rendering.
+    pub fn with_dsp_probe(mut self, probe: DspProbeProducer) -> Self {
+        self.dsp_probe = Some(probe);
+        self
+    }
+
+    /// Replaces or detaches the RT-to-UI DSP probe producer.
+    pub fn set_dsp_probe(&mut self, probe: Option<DspProbeProducer>) {
+        self.dsp_probe = probe;
+    }
+
+    /// Allocates and attaches a bounded [`DspProbeRing`] of `capacity` packets, returning the UI consumer.
+    pub fn attach_dsp_probe_ring(&mut self, capacity: usize) -> DspProbeConsumer {
+        let (producer, consumer) = DspProbeRing::new(capacity);
+        self.dsp_probe = Some(producer);
+        consumer
+    }
+
+    /// Detaches and returns the current DSP probe producer, if any.
+    pub fn take_dsp_probe(&mut self) -> Option<DspProbeProducer> {
+        self.dsp_probe.take()
+    }
+
+    pub fn has_dsp_probe(&self) -> bool {
+        self.dsp_probe.is_some()
+    }
+
+    pub fn dsp_probe_mut(&mut self) -> Option<&mut DspProbeProducer> {
+        self.dsp_probe.as_mut()
+    }
+
+    /// Pushes a single DSP telemetry packet onto the attached ring without allocating or blocking.
+    pub fn push_dsp_probe(&mut self, packet: DspProbePacket) -> bool {
+        self.dsp_probe
+            .as_mut()
+            .is_some_and(|probe| probe.push_drop_oldest(packet))
     }
 
     /// Configures the DAG worker thread count (`1` runs inline; `> 1` pre-spawns a fixed pool).
@@ -310,6 +357,13 @@ impl Processor {
         }
         for &(_, event) in pending {
             self.apply_live(event);
+        }
+        if frames > 0 {
+            if let Some(probe) = self.dsp_probe.as_mut() {
+                let stereo = &out[..frames * 2];
+                probe.push_master_pcm(stereo, self.sample_rate);
+                self.spectrum_probe.process_interleaved(stereo, probe);
+            }
         }
     }
 
@@ -1183,10 +1237,121 @@ fn sanitise(block: &mut [f32], stats: &mut ProcessStats) {
     }
 }
 
+/// Fixed-size, stack-allocated 32-band constant-Q biquad spectrum probe for RT master output.
+struct MasterSpectrumProbe {
+    b0: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    a1: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    a2: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    x1: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    x2: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    y1: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    y2: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    sum_sq: [f32; DSP_PROBE_SPECTRUM_BANDS],
+    hop_frames: usize,
+    accum_frames: usize,
+    settled: bool,
+    sent_silent_tail: bool,
+}
+
+impl MasterSpectrumProbe {
+    fn new(sample_rate: u32) -> Self {
+        let sr = f64::from(sample_rate.max(8_000));
+        let f_min = 25.0_f64;
+        let f_max = (sr * 0.44).clamp(100.0, 18_000.0);
+        let q = 4.3185_f64;
+        let mut b0 = [0.0_f32; DSP_PROBE_SPECTRUM_BANDS];
+        let mut a1 = [0.0_f32; DSP_PROBE_SPECTRUM_BANDS];
+        let mut a2 = [0.0_f32; DSP_PROBE_SPECTRUM_BANDS];
+        for i in 0..DSP_PROBE_SPECTRUM_BANDS {
+            let ratio = i as f64 / (DSP_PROBE_SPECTRUM_BANDS - 1) as f64;
+            let freq = f_min * (f_max / f_min).powf(ratio);
+            let w0 = 2.0 * std::f64::consts::PI * freq / sr;
+            let alpha = w0.sin() / (2.0 * q);
+            let a0 = 1.0 + alpha;
+            b0[i] = (alpha / a0) as f32;
+            a1[i] = ((-2.0 * w0.cos()) / a0) as f32;
+            a2[i] = ((1.0 - alpha) / a0) as f32;
+        }
+        Self {
+            b0,
+            a1,
+            a2,
+            x1: [0.0; DSP_PROBE_SPECTRUM_BANDS],
+            x2: [0.0; DSP_PROBE_SPECTRUM_BANDS],
+            y1: [0.0; DSP_PROBE_SPECTRUM_BANDS],
+            y2: [0.0; DSP_PROBE_SPECTRUM_BANDS],
+            sum_sq: [0.0; DSP_PROBE_SPECTRUM_BANDS],
+            hop_frames: ((sample_rate as usize) / 60).clamp(256, 2048),
+            accum_frames: 0,
+            settled: true,
+            sent_silent_tail: true,
+        }
+    }
+
+    fn process_interleaved(&mut self, interleaved: &[f32], probe: &mut DspProbeProducer) {
+        for pair in interleaved.chunks_exact(2) {
+            let mono = 0.5 * (pair[0] + pair[1]);
+            if mono.abs() > 1e-12 {
+                self.settled = false;
+                self.sent_silent_tail = false;
+            }
+            if !self.settled {
+                for i in 0..DSP_PROBE_SPECTRUM_BANDS {
+                    let mut y = self.b0[i] * (mono - self.x2[i])
+                        - self.a1[i] * self.y1[i]
+                        - self.a2[i] * self.y2[i];
+                    if !y.is_finite() || y.abs() < 1e-24 {
+                        y = 0.0;
+                    }
+                    self.x2[i] = self.x1[i];
+                    self.x1[i] = mono;
+                    self.y2[i] = self.y1[i];
+                    self.y1[i] = y;
+                    self.sum_sq[i] += y * y;
+                }
+            }
+            self.accum_frames += 1;
+            if self.accum_frames >= self.hop_frames {
+                let inv_hop = 1.0 / (self.hop_frames as f32);
+                let mut max_sq = 0.0_f32;
+                let mut bands_db = [-120.0_f32; DSP_PROBE_SPECTRUM_BANDS];
+                for (i, band) in bands_db.iter_mut().enumerate() {
+                    let mean_sq = self.sum_sq[i] * inv_hop;
+                    if mean_sq > max_sq {
+                        max_sq = mean_sq;
+                    }
+                    if mean_sq > 1e-12 {
+                        *band = (10.0 * mean_sq.log10()).clamp(-120.0, 12.0);
+                    }
+                    self.sum_sq[i] = 0.0;
+                }
+                self.accum_frames = 0;
+                if max_sq > 1e-12 {
+                    probe.push_eq_spectrum(0, bands_db);
+                } else {
+                    self.x1 = [0.0; DSP_PROBE_SPECTRUM_BANDS];
+                    self.x2 = [0.0; DSP_PROBE_SPECTRUM_BANDS];
+                    self.y1 = [0.0; DSP_PROBE_SPECTRUM_BANDS];
+                    self.y2 = [0.0; DSP_PROBE_SPECTRUM_BANDS];
+                    self.settled = true;
+                    if !self.sent_silent_tail {
+                        self.sent_silent_tail = true;
+                        probe.push_eq_spectrum(0, bands_db);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::Engine;
+    use crate::{
+        DeviceFormat, Engine, Instrument, ManualClock, PlanNote, PlanTrack, Pump, PumpConfig,
+    };
 
     #[test]
     fn advance_wraps_when_position_exceeds_loop_end_and_keeps_past_end_linear() {
@@ -1206,5 +1371,134 @@ mod tests {
         processor.advance(25);
         assert_eq!(processor.position, 1075);
         assert_eq!(processor.restart, RestartKind::None);
+    }
+
+    #[test]
+    fn processor_with_dsp_probe_streams_post_fx_master_pcm_and_spectrum() {
+        let track = PlanTrack {
+            instrument: Instrument::Bell,
+            gain: 0.6,
+            pan: 0.0,
+            notes: vec![PlanNote {
+                start: 0,
+                length: 48_000,
+                pitch: 69,
+                velocity: 0.9,
+            }],
+        };
+        let plan = RenderPlan::new(vec![track]).unwrap();
+        let (mut engine, mut processor) = Engine::new(EngineConfig::new(48_000), plan).unwrap();
+        let mut rx = processor.attach_dsp_probe_ring(128);
+        assert!(processor.has_dsp_probe());
+
+        engine.play().unwrap();
+        let mut out = vec![0.0_f32; 1024 * 2];
+        processor.process(&mut out);
+        assert!(out.iter().any(|&s| s.abs() > 1e-4));
+
+        let mut streamed_pcm = Vec::new();
+        let mut spectrum_frames = 0_usize;
+        let mut max_band_db = -120.0_f32;
+        rx.drain_all(|packet| match packet {
+            DspProbePacket::MasterPcmChunk {
+                frames,
+                len,
+                sample_rate,
+            } => {
+                assert_eq!(sample_rate, 48_000);
+                for frame in &frames[..usize::from(len)] {
+                    streamed_pcm.push(frame[0]);
+                    streamed_pcm.push(frame[1]);
+                }
+            }
+            DspProbePacket::EqSpectrumFrame { track_id, bands_db } => {
+                assert_eq!(track_id, 0);
+                spectrum_frames += 1;
+                for &db in &bands_db {
+                    assert!(db.is_finite());
+                    assert!((-120.0..=12.0).contains(&db));
+                    if db > max_band_db {
+                        max_band_db = db;
+                    }
+                }
+            }
+            _ => {}
+        });
+
+        assert_eq!(streamed_pcm, out);
+        assert!(spectrum_frames >= 1);
+        assert!(max_band_db > -60.0);
+    }
+
+    #[test]
+    fn processor_dsp_probe_overflow_drops_cleanly_without_blocking_audio() {
+        let track = PlanTrack {
+            instrument: Instrument::Pluck,
+            gain: 0.5,
+            pan: -0.25,
+            notes: vec![PlanNote {
+                start: 0,
+                length: 24_000,
+                pitch: 60,
+                velocity: 0.85,
+            }],
+        };
+        let plan = RenderPlan::new(vec![track]).unwrap();
+        let (mut engine, mut processor) = Engine::new(EngineConfig::new(48_000), plan).unwrap();
+        let rx = processor.attach_dsp_probe_ring(2);
+
+        engine.play().unwrap();
+        let mut out = vec![0.0_f32; 1024 * 2];
+        processor.process(&mut out);
+
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert_eq!(rx.pushed(), 2);
+        assert!(rx.dropped() > 0);
+    }
+
+    #[test]
+    fn pump_render_with_dsp_probe_succeeds_without_panics_under_null_audio() {
+        let track = PlanTrack {
+            instrument: Instrument::Pad,
+            gain: 0.4,
+            pan: 0.25,
+            notes: vec![PlanNote {
+                start: 0,
+                length: 24_000,
+                pitch: 64,
+                velocity: 0.8,
+            }],
+        };
+        let plan = RenderPlan::new(vec![track]).unwrap();
+        let (mut engine, processor) = Engine::new(EngineConfig::new(48_000), plan).unwrap();
+        let (tx, mut rx) = DspProbeRing::new(64);
+        let processor = processor.with_dsp_probe(tx);
+        engine.play().unwrap();
+
+        let clock = Arc::new(ManualClock::new(0));
+        let mut pump = Pump::new(
+            processor,
+            48_000,
+            PumpConfig::new(DeviceFormat::F32, 2),
+            clock,
+        )
+        .unwrap();
+
+        let mut out = vec![0.0_f32; 512 * 2];
+        pump.render(&mut out);
+        pump.render(&mut out);
+
+        assert_eq!(pump.telemetry().callbacks(), 2);
+        assert_eq!(pump.telemetry().frames(), 1024);
+        let peaks = pump.telemetry().take_peaks();
+        assert!(peaks[0] > 0.0 || peaks[1] > 0.0);
+
+        let mut pcm_frames = 0_usize;
+        rx.drain_all(|packet| {
+            if let DspProbePacket::MasterPcmChunk { len, .. } = packet {
+                pcm_frames += usize::from(len);
+            }
+        });
+        assert_eq!(pcm_frames, 1024);
     }
 }

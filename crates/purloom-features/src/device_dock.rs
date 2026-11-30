@@ -3,7 +3,13 @@
 #[path = "device_cards.rs"]
 mod cards;
 
-pub use cards::parallel_chain_row_rects;
+pub use cards::{
+    apply_eq_band_double_click, apply_eq_band_drag, apply_eq_band_wheel, clamp_eq_freq_hz,
+    clamp_eq_gain_db, clamp_eq_q, eq_display_rect, eq_freq_hz_to_x, eq_gain_db_to_y,
+    eq_node_center_for_device, eq_plot_rect, eq_x_to_freq_hz, eq_y_to_gain_db,
+    parallel_chain_row_rects, EqBandTarget, EqCurveInteractiveState, EqDragSession,
+    EQ_FREQ_MAX_HZ, EQ_FREQ_MIN_HZ, EQ_GAIN_MAX_DB, EQ_GAIN_MIN_DB, EQ_Q_MAX, EQ_Q_MIN,
+};
 
 use purloom_gfx::{Color, Command, HighFreqOverlay, Point, Rect};
 use purloom_ui_core::{
@@ -30,6 +36,8 @@ pub const ID_DEV_PARAM_BASE: WidgetId = WidgetId::named("dock.dev.param");
 pub const ID_DEV_PRESET_BASE: WidgetId = WidgetId::named("dock.dev.preset");
 pub const ID_WAVE_BASE: WidgetId = WidgetId::named("dock.wave");
 pub const ID_FILTER_BASE: WidgetId = WidgetId::named("dock.filter");
+pub const ID_EQ_CURVE_BASE: WidgetId = WidgetId::named("dock.eq.curve");
+pub const ID_EQ_NODE_BASE: WidgetId = WidgetId::named("dock.eq.node");
 pub const ID_MIX_TOGGLE_IO: WidgetId = WidgetId::named("dock.mix.io");
 pub const ID_MIX_TOGGLE_SENDS: WidgetId = WidgetId::named("dock.mix.sends");
 pub const ID_MIX_TOGGLE_INSERTS: WidgetId = WidgetId::named("dock.mix.inserts");
@@ -48,6 +56,8 @@ pub struct DeviceCardLayout {
     pub preset_rect: Rect,
     pub knob_rects: Vec<(u64, Rect)>,
     pub mode_rects: Vec<(u8, Rect)>,
+    pub eq_curve_rect: Option<Rect>,
+    pub eq_node_rects: Vec<(usize, Rect)>,
     pub is_poly_synth: bool,
 }
 
@@ -77,7 +87,7 @@ pub fn parallel_columns(card_r: Rect) -> (f32, f32, f32, f32) {
     let avail = inner_w - col_gap;
     let macro_w = if avail >= 168.0 {
         let max_macro_w = (avail - 96.0).max(72.0);
-        (card_r.width * 0.34).clamp(72.0, max_macro_w)
+        (card_r.width * 0.30).clamp(72.0, max_macro_w)
     } else if inner_w >= 100.0 {
         (card_r.width * 0.34).clamp(32.0_f32.min(avail * 0.45), avail * 0.45)
     } else {
@@ -131,9 +141,9 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         Rect::new(tab_bar.x + 2.0 + tw * 2.0, tab_bar.y + 2.0, tw, 20.0),
     ];
     let body = Rect::new(
-        rect.x + 10.0,
+        rect.x + 8.0,
         header.bottom() + 4.0,
-        (rect.width - 20.0).max(0.0),
+        (rect.width - 16.0).max(0.0),
         (rect.height - header.height - 12.0).max(0.0),
     );
 
@@ -170,7 +180,7 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         };
     }
 
-    let gap = 14.0;
+    let gap = 10.0;
     let avail = (body.width - gap * (vm.devices.len().saturating_sub(1)) as f32).max(0.0);
     let is_showcase_4 = vm.devices.len() == 4
         && vm
@@ -178,12 +188,19 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             .iter()
             .any(|d| d.kind == DeviceKindVm::ParallelRack);
     let raw_weights: Vec<f32> = if is_showcase_4 {
-        vec![0.21, 0.24, 0.36, 0.19]
+        vec![0.225, 0.265, 0.31, 0.20]
     } else {
         vm.devices
             .iter()
             .map(|d| {
-                (d.params.len().clamp(2, 6) as f32) + if d.params.len() > 4 { 1.5 } else { 0.0 }
+                let extra = match d.kind {
+                    DeviceKindVm::Ladder24 => 0.8,
+                    DeviceKindVm::ParallelRack => 2.0,
+                    _ => 0.0,
+                };
+                (d.params.len().clamp(2, 6) as f32)
+                    + if d.params.len() > 4 { 1.5 } else { 0.0 }
+                    + extra
             })
             .collect()
     };
@@ -207,12 +224,14 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             14.0_f32.min((card_r.height - 9.0).max(0.0)),
         );
         let preset_rect = if card_r.width >= 90.0 {
-            Rect::new(
-                card_r.x + card_r.width * 0.60,
-                card_r.y + 5.0,
-                card_r.width * 0.36,
-                22.0,
-            )
+            let min_px = card_r.center().x + SMALL_TARGET_SLOP + 2.0;
+            let px = (card_r.x + card_r.width * 0.58).max(min_px);
+            let pw = (card_r.right() - 6.0 - px).max(0.0);
+            if pw >= 16.0 {
+                Rect::new(px, card_r.y + 5.0, pw, 22.0)
+            } else {
+                Rect::ZERO
+            }
         } else {
             Rect::ZERO
         };
@@ -223,23 +242,29 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
         match &dev.kind {
             DeviceKindVm::PolySynth | DeviceKindVm::Ladder24 => {
                 let mode_y = card_r.y + card_r.height * 0.52;
-                let max_mw = if dev.kind == DeviceKindVm::Ladder24 {
-                    46.0
+                let (mode_pad, mode_gap, max_mw) = if dev.kind == DeviceKindVm::Ladder24 {
+                    (6.0, 3.0, 54.0)
                 } else {
-                    34.0
+                    (8.0, 3.0, 26.0)
                 };
-                let mw = ((card_r.width - 20.0 - 12.0).max(0.0) / 4.0).min(max_mw);
+                let mw =
+                    ((card_r.width - mode_pad * 2.0 - mode_gap * 3.0).max(0.0) / 4.0).min(max_mw);
                 if mw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
                     for m in 0..4u8 {
                         mode_rects.push((
                             m,
-                            Rect::new(card_r.x + 10.0 + m as f32 * (mw + 4.0), mode_y, mw, 20.0),
+                            Rect::new(
+                                card_r.x + mode_pad + m as f32 * (mw + mode_gap),
+                                mode_y,
+                                mw,
+                                20.0,
+                            ),
                         ));
                     }
                 }
                 let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 74.0);
-                let pad_x = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
+                let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
                 let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
                 let kw = inner_w / dev.params.len().max(1) as f32;
                 if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
@@ -272,14 +297,19 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             }
             DeviceKindVm::TiltEq => {
                 let mode_y = card_r.y + card_r.height * 0.52;
-                let bw = ((card_r.width - 24.0).max(0.0) / 2.0).min(62.0);
+                let mode_pad = 6.0;
+                let mode_gap = 4.0;
+                let bw = ((card_r.width - mode_pad * 2.0 - mode_gap).max(0.0) / 2.0).min(64.0);
                 if bw >= 4.0 && mode_y + 20.0 <= card_r.bottom() {
-                    mode_rects.push((0, Rect::new(card_r.x + 10.0, mode_y, bw, 20.0)));
-                    mode_rects.push((1, Rect::new(card_r.x + 14.0 + bw, mode_y, bw, 20.0)));
+                    mode_rects.push((0, Rect::new(card_r.x + mode_pad, mode_y, bw, 20.0)));
+                    mode_rects.push((
+                        1,
+                        Rect::new(card_r.x + mode_pad + bw + mode_gap, mode_y, bw, 20.0),
+                    ));
                 }
                 let knob_y = mode_y + 24.0;
-                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 74.0);
-                let pad_x = if card_r.width < 48.0 { 4.0 } else { 8.0 };
+                let knob_h = (card_r.bottom() - knob_y - 4.0).clamp(0.0, 76.0);
+                let pad_x = if card_r.width < 48.0 { 2.0 } else { 4.0 };
                 let inner_w = (card_r.width - pad_x * 2.0).max(0.0);
                 let kw = inner_w / dev.params.len().max(1) as f32;
                 if inner_w >= 8.0 && knob_h >= 12.0 && kw >= 2.0 {
@@ -370,6 +400,16 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
                 }
             }
         }
+        let eq_curve_rect = cards::eq_display_rect(card_r, &dev.kind);
+        let eq_node_rects = if let Some(eq_r) = eq_curve_rect {
+            let c = cards::eq_node_center_for_device(dev, eq_r);
+            let half = 8.0_f32.min(eq_r.width * 0.45).min(eq_r.height * 0.45);
+            let nx = (c.x - half).clamp(eq_r.x, (eq_r.right() - half * 2.0).max(eq_r.x));
+            let ny = (c.y - half).clamp(eq_r.y, (eq_r.bottom() - half * 2.0).max(eq_r.y));
+            vec![(0usize, Rect::new(nx, ny, half * 2.0, half * 2.0))]
+        } else {
+            Vec::new()
+        };
         cards_out.push(DeviceCardLayout {
             device_id: dev.id,
             rect: card_r,
@@ -377,6 +417,8 @@ pub fn layout_dock(rect: Rect, vm: &StudioViewModel, ws: &Workspace) -> DockLayo
             preset_rect,
             knob_rects,
             mode_rects,
+            eq_curve_rect,
+            eq_node_rects,
             is_poly_synth,
         });
         x += w + gap;
@@ -449,7 +491,24 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
     }
     for card in &layout.cards {
         // Carve bypass_dot, preset_rect, and knob_rects (+ slop) out of ID_DEV_CARD_BASE
-        // so small-target slop hits are never shadowed by exact card hits.
+        // so small-target slop hits are never shadowed by exact card hits. Register body first
+        // and header second so `HitStack::get(ID_DEV_CARD_BASE)` lands in the unobstructed header.
+        let knobs_top = card
+            .knob_rects
+            .iter()
+            .map(|(_, r)| r.y)
+            .fold(card.rect.bottom(), f32::min);
+        let body_h = (knobs_top - SMALL_TARGET_SLOP - (card.rect.y + 30.0)).max(0.0);
+        if body_h > 4.0 {
+            hits.add(
+                HitRegion::new(
+                    ID_DEV_CARD_BASE.child(card.device_id),
+                    Rect::new(card.rect.x, card.rect.y + 30.0, card.rect.width, body_h),
+                    Sense::CLICK,
+                )
+                .layer(ZLayer::Base),
+            );
+        }
         let header_x = (card.bypass_dot.right() + SMALL_TARGET_SLOP).min(card.rect.right());
         let header_right = if card.preset_rect.width > 0.0 {
             card.preset_rect.x - SMALL_TARGET_SLOP
@@ -466,21 +525,28 @@ pub fn register_dock_hits(layout: &DockLayout, hits: &mut HitStack) {
                 .layer(ZLayer::Base),
             );
         }
-        let knobs_top = card
-            .knob_rects
-            .iter()
-            .map(|(_, r)| r.y)
-            .fold(card.rect.bottom(), f32::min);
-        let body_h = (knobs_top - SMALL_TARGET_SLOP - (card.rect.y + 30.0)).max(0.0);
-        if body_h > 4.0 {
+        if let Some(eq_r) = card.eq_curve_rect {
             hits.add(
                 HitRegion::new(
-                    ID_DEV_CARD_BASE.child(card.device_id),
-                    Rect::new(card.rect.x, card.rect.y + 30.0, card.rect.width, body_h),
-                    Sense::CLICK,
+                    ID_EQ_CURVE_BASE.child(card.device_id),
+                    eq_r,
+                    Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
                 )
-                .layer(ZLayer::Base),
+                .layer(ZLayer::Base)
+                .cursor(CursorIcon::Crosshair),
             );
+            for &(band_idx, nr) in &card.eq_node_rects {
+                hits.add(
+                    HitRegion::new(
+                        ID_EQ_NODE_BASE.child(card.device_id * 16 + band_idx as u64),
+                        nr,
+                        Sense::CLICK | Sense::DRAG | Sense::SCROLL | Sense::FOCUS,
+                    )
+                    .layer(ZLayer::Base)
+                    .cursor(CursorIcon::Grab)
+                    .slop(SMALL_TARGET_SLOP),
+                );
+            }
         }
         hits.add(
             HitRegion::new(
@@ -671,7 +737,7 @@ pub(crate) fn paint_dock_with_overlay(
                 if idx + 1 < layout.cards.len() {
                     draw_icon(
                         Icon::Plus,
-                        Rect::new(card.rect.right() + 2.0, card.rect.y + 10.0, 10.0, 10.0),
+                        Rect::new(card.rect.right(), card.rect.y + 10.0, 10.0, 10.0),
                         pal.muted,
                         ctx.cmds,
                     );
@@ -762,4 +828,248 @@ fn paint_clip_dock_editor(
         PillVariant::Primary,
         WidgetState::from_input(ID_CLIP_DOCK_OPEN_EDIT, input),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{ControlPhase, DeviceParamVm, DeviceVm, V2Action};
+    use purloom_ui_core::{TextEngine, ThemeCraft, ThemeId};
+    use purloom_widgets::{FilterMode, OscWave};
+
+    #[test]
+    fn showcase_ladder_modes_and_knob_readouts_never_truncate_at_1440_and_1280_hidpi() {
+        let vm = StudioViewModel::showcase();
+        let ws = Workspace::default();
+        let mut text = TextEngine::bundled_only();
+        text.set_scale(1.5);
+        let craft = ThemeCraft::for_theme(ThemeId::Night);
+        let input = InputState::new();
+
+        for (win_w, win_h) in [(1440.0_f32, 900.0_f32), (1280.0_f32, 720.0_f32)] {
+            let left_w = ws.left_width.min(win_w * 0.28);
+            let right_w = ws.right_width.min(win_w * 0.28);
+            let mid_w = win_w - 16.0 - 16.0 - left_w - right_w;
+            let dock_r = Rect::new(
+                8.0 + left_w + 8.0,
+                win_h - 32.0 - ws.bottom_height,
+                mid_w,
+                ws.bottom_height,
+            );
+            let dock_l = layout_dock(dock_r, &vm, &ws);
+            assert_eq!(dock_l.cards.len(), 4);
+
+            let ladder = dock_l
+                .cards
+                .iter()
+                .find(|c| c.device_id == 2)
+                .expect("Ladder 24 card");
+            assert_eq!(ladder.mode_rects.len(), 4);
+            for (i, lbl) in ["LP 24", "LP 12", "BP 12", "HP 24"].iter().enumerate() {
+                let mr = ladder.mode_rects[i].1;
+                let inner_w = (mr.width - 2.0 * (2.0_f32.min(mr.width * 0.1))).max(0.0);
+                let style = cards::fitted_mode_label_style(&mut text, lbl, inner_w);
+                let shaped = text.shape_line(lbl, &style, Some(inner_w));
+                assert!(
+                    !shaped.truncated,
+                    "Ladder mode {lbl:?} truncated at {win_w}x{win_h}@1.5x (mr={mr:?}, inner_w={inner_w})"
+                );
+            }
+
+            let tilt = dock_l
+                .cards
+                .iter()
+                .find(|c| c.device_id == 4)
+                .expect("Tilt EQ card");
+            for (i, lbl) in ["Linear", "Natural"].iter().enumerate() {
+                let mr = tilt.mode_rects[i].1;
+                let inner_w = (mr.width - 2.0 * (2.0_f32.min(mr.width * 0.1))).max(0.0);
+                let style = cards::fitted_mode_label_style(&mut text, lbl, inner_w);
+                let shaped = text.shape_line(lbl, &style, Some(inner_w));
+                assert!(
+                    !shaped.truncated,
+                    "Tilt mode {lbl:?} truncated at {win_w}x{win_h}@1.5x (mr={mr:?})"
+                );
+            }
+
+            for card in &dock_l.cards {
+                let dev = vm.devices.iter().find(|d| d.id == card.device_id).unwrap();
+                for &(pid, kr) in &card.knob_rects {
+                    let p = dev.params.iter().find(|p| p.id == pid).unwrap();
+                    let ro_w = (kr.width - 2.0).max(0.0);
+                    let style = cards::fitted_readout_style(&mut text, &p.readout, ro_w);
+                    let shaped = text.shape_line(&p.readout, &style, Some(ro_w));
+                    assert!(
+                        !shaped.truncated,
+                        "Knob readout {:?} on {} truncated at {win_w}x{win_h}@1.5x (kr={kr:?})",
+                        p.readout,
+                        dev.name
+                    );
+                }
+                if let Some(eq_r) = card.eq_curve_rect {
+                    assert!(
+                        eq_r.x >= card.rect.x - 0.01
+                            && eq_r.right() <= card.rect.right() + 0.01
+                            && eq_r.y >= card.rect.y - 0.01
+                            && eq_r.bottom() <= card.rect.bottom() + 0.01
+                    );
+                    for &(_, nr) in &card.eq_node_rects {
+                        assert!(
+                            nr.x >= eq_r.x - 0.01
+                                && nr.right() <= eq_r.right() + 0.01
+                                && nr.y >= eq_r.y - 0.01
+                                && nr.bottom() <= eq_r.bottom() + 0.01
+                        );
+                    }
+                }
+            }
+
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(ThemeId::Night, &craft, &mut text, &mut cmds);
+            paint_dock(&mut ctx, dock_r, &dock_l, &vm, &ws, &input);
+            assert!(!cmds.is_empty());
+        }
+    }
+
+    #[test]
+    fn interactive_eq_band_node_hit_drag_wheel_and_double_click_clamps_domains() {
+        let mut dev = DeviceVm {
+            id: 77,
+            name: "Peak EQ".into(),
+            preset: "Init".into(),
+            subtitle: "1.00 kHz · 0.0 dB".into(),
+            kind: DeviceKindVm::PeakEq,
+            enabled: true,
+            osc_wave: OscWave::Sine,
+            filter_mode: FilterMode::LowPass24,
+            tilt_linear: true,
+            params: vec![
+                DeviceParamVm {
+                    id: 77_000,
+                    key: "freq".into(),
+                    label: "Frequency".into(),
+                    unit: "Hz".into(),
+                    min: 20.0,
+                    max: 20_000.0,
+                    default: 0.5663233,
+                    value: 0.5663233,
+                    bipolar: false,
+                    mod_range: None,
+                    readout: "1.00 kHz".into(),
+                },
+                DeviceParamVm {
+                    id: 77_001,
+                    key: "q".into(),
+                    label: "Q".into(),
+                    unit: String::new(),
+                    min: 0.1,
+                    max: 40.0,
+                    default: 0.3264411,
+                    value: 0.3264411,
+                    bipolar: false,
+                    mod_range: None,
+                    readout: "0.71".into(),
+                },
+                DeviceParamVm {
+                    id: 77_002,
+                    key: "gain_db".into(),
+                    label: "Gain".into(),
+                    unit: "dB".into(),
+                    min: -24.0,
+                    max: 24.0,
+                    default: 0.5,
+                    value: 0.5,
+                    bipolar: true,
+                    mod_range: None,
+                    readout: "0.0 dB".into(),
+                },
+            ],
+            presets: Vec::new(),
+            active_param_page: 0,
+        };
+        let mut vm = StudioViewModel::empty(Some("EQ Test"));
+        vm.devices.push(dev.clone());
+        let ws = Workspace::default();
+        let dock_r = Rect::new(0.0, 0.0, 420.0, 260.0);
+        let dock_l = layout_dock(dock_r, &vm, &ws);
+        let card = &dock_l.cards[0];
+        let eq_r = card.eq_curve_rect.expect("PeakEq curve rect");
+        let node_r = card.eq_node_rects[0].1;
+
+        let mut hits = HitStack::new();
+        register_dock_hits(&dock_l, &mut hits);
+        let hit_node = hits.hit(node_r.center(), Sense::DRAG).expect("EQ node hit");
+        assert_eq!(hit_node.id, ID_EQ_NODE_BASE.child(77 * 16));
+
+        let mut state = EqCurveInteractiveState::default();
+        assert_eq!(
+            EqCurveInteractiveState::hit_test_band(card, node_r.center()),
+            Some(0)
+        );
+        let sess = state
+            .begin_drag(card, &dev, node_r.center())
+            .expect("begin drag");
+
+        // Drag far past top-right corner -> clamped to 20 kHz and +24 dB
+        let far_top_right = Point::new(sess.plot_rect.right() + 50.0, sess.plot_rect.y - 50.0);
+        let upd = state.update_drag(&mut dev, far_top_right, false);
+        assert!(upd.iter().any(|a| matches!(
+            a,
+            V2Action::SetDeviceParam {
+                param_key,
+                value,
+                phase: ControlPhase::Update,
+                ..
+            } if param_key == "freq" && (*value - 1.0).abs() < 1e-4
+        )));
+        assert!(upd.iter().any(|a| matches!(
+            a,
+            V2Action::SetDeviceParam {
+                param_key,
+                value,
+                phase: ControlPhase::Update,
+                ..
+            } if param_key == "gain_db" && (*value - 1.0).abs() < 1e-4
+        )));
+
+        // Drag far past bottom-left corner -> clamped to 20 Hz and -24 dB
+        let far_bot_left = Point::new(sess.plot_rect.x - 50.0, sess.plot_rect.bottom() + 50.0);
+        let _ = state.update_drag(&mut dev, far_bot_left, false);
+        assert!(dev.params[0].value.abs() < 1e-4);
+        assert!(dev.params[2].value.abs() < 1e-4);
+        let end = state.end_drag(&dev);
+        assert!(end.iter().all(|a| matches!(
+            a,
+            V2Action::SetDeviceParam {
+                phase: ControlPhase::End,
+                ..
+            }
+        )));
+
+        // Wheel up repeatedly -> Q clamps strictly <= 18.0 (norm < 1.0 because max is 40.0)
+        for _ in 0..40 {
+            let w_acts = apply_eq_band_wheel(&mut dev, 5.0, false);
+            assert_eq!(w_acts.len(), 1);
+        }
+        let max_q_norm = (18.0_f32 / 0.1).ln() / (40.0_f32 / 0.1).ln();
+        assert!(
+            (dev.params[1].value - max_q_norm).abs() < 1e-4,
+            "Q exceeded 18.0 clamp: norm={}",
+            dev.params[1].value
+        );
+
+        // Wheel down repeatedly -> Q clamps >= 0.1
+        for _ in 0..40 {
+            let _ = apply_eq_band_wheel(&mut dev, -5.0, false);
+        }
+        assert!(dev.params[1].value.abs() < 1e-4);
+
+        // Double-click -> resets freq, Q, gain_db to defaults
+        let rst = apply_eq_band_double_click(&mut dev);
+        assert_eq!(rst.len(), 3);
+        assert!((dev.params[0].value - dev.params[0].default).abs() < 1e-5);
+        assert!((dev.params[1].value - dev.params[1].default).abs() < 1e-5);
+        assert!((dev.params[2].value - dev.params[2].default).abs() < 1e-5);
+        assert!(eq_r.width > 0.0);
+    }
 }

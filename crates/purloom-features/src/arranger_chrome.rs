@@ -3,7 +3,8 @@
 use purloom_gfx::{Command, Point, Rect};
 use purloom_ui_core::{radius, type_scale, InputState, TextAlign};
 use purloom_widgets::{
-    draw_pill_button, draw_select_chip, Icon, PaintCtx, PillVariant, WidgetState,
+    draw_pill_button, draw_select_chip, pill_ideal_width, Icon, PaintCtx, PillVariant,
+    WidgetState,
 };
 
 use crate::arranger::{
@@ -52,7 +53,7 @@ pub(crate) fn paint_toolbar(
     }
 
     let compact = tb.width < 780.0;
-    let sx = layout.tool_rects[2].right() + if compact { 6.0 } else { 10.0 };
+    let sx = layout.tool_rects[2].right() + if compact { 6.0 } else { 8.0 };
     let snap_lbl = if vm.arr_snap_enabled {
         vm.snap_label.as_str()
     } else {
@@ -62,7 +63,7 @@ pub(crate) fn paint_toolbar(
         ctx.text.draw_label(
             "吸附",
             &type_scale::CAPTION_10,
-            Rect::new(sx, tb.y, 26.0, tb.height),
+            Rect::new(sx, tb.y, 24.0, tb.height),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
@@ -70,7 +71,7 @@ pub(crate) fn paint_toolbar(
         ctx.text.draw_label(
             "网格",
             &type_scale::CAPTION_10,
-            Rect::new(layout.snap_btn.right() + 4.0, tb.y, 26.0, tb.height),
+            Rect::new(layout.snap_btn.right() + 6.0, tb.y, 24.0, tb.height),
             TextAlign::Start,
             pal.muted,
             ctx.cmds,
@@ -89,7 +90,7 @@ pub(crate) fn paint_toolbar(
         WidgetState::from_input(ID_GRID_CYCLE, input),
     );
 
-    for (id, r, lbl, ic) in [
+    let action_buttons = [
         (ID_SPLIT, layout.split_btn, "分割", Icon::Split),
         (ID_DUP, layout.dup_btn, "复制", Icon::Duplicate),
         (
@@ -101,9 +102,20 @@ pub(crate) fn paint_toolbar(
         (ID_QUANTIZE, layout.quantize_btn, "量化", Icon::Quantize),
         (ID_BOUNCE, layout.bounce_btn, "并轨", Icon::Bounce),
         (ID_DEL_CLIP, layout.del_clip, "删除", Icon::Close),
-    ] {
-        let icon = (r.width >= 52.0).then_some(ic);
-        let show_lbl = (r.width >= 32.0).then_some(lbl);
+    ];
+    let min_btn_w = action_buttons
+        .iter()
+        .map(|(_, r, _, _)| r.width)
+        .fold(f32::INFINITY, f32::min);
+    let max_icon_ideal = action_buttons
+        .iter()
+        .map(|(_, r, lbl, _)| pill_ideal_width(ctx.text, Some(lbl), true, r.height) + 2.0)
+        .fold(0.0_f32, f32::max);
+    let show_icons = min_btn_w >= max_icon_ideal;
+    for (id, r, lbl, ic) in action_buttons {
+        let text_ideal = pill_ideal_width(ctx.text, Some(lbl), false, r.height);
+        let show_lbl = (r.width + 0.5 >= text_ideal || r.width >= 34.0).then_some(lbl);
+        let icon = (show_icons || show_lbl.is_none()).then_some(ic);
         draw_pill_button(
             ctx,
             r,
@@ -114,8 +126,14 @@ pub(crate) fn paint_toolbar(
         );
     }
 
-    let follow_lbl = (layout.follow_btn.width >= 38.0).then_some("跟随");
-    let follow_icon = (layout.follow_btn.width >= 58.0).then_some(Icon::Follow);
+    let follow_icon_ideal =
+        pill_ideal_width(ctx.text, Some("跟随"), true, layout.follow_btn.height) + 2.0;
+    let follow_text_ideal =
+        pill_ideal_width(ctx.text, Some("跟随"), false, layout.follow_btn.height);
+    let follow_icon = (layout.follow_btn.width >= follow_icon_ideal).then_some(Icon::Follow);
+    let follow_lbl = (layout.follow_btn.width + 0.5 >= follow_text_ideal
+        || layout.follow_btn.width >= 34.0)
+        .then_some("跟随");
     draw_pill_button(
         ctx,
         layout.follow_btn,
@@ -195,10 +213,59 @@ pub(crate) fn paint_ruler_and_sections(
         color: pal.line,
     });
 
+    let bar = vm.bar_ticks();
+    let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
+    let px = layout.viewport.tick_to_x(vm.playhead_tick);
+    let playhead_pill = (px >= r.x && px <= r.right()).then(|| {
+        let beats = (vm.playhead_tick / vm.beat_ticks()).max(0.0);
+        let meter = f64::from(vm.meter_num.max(1));
+        let p_lbl = format!(
+            "{}.{}",
+            (beats / meter).floor() as u32 + 1,
+            (beats % meter).floor() as u32 + 1
+        );
+        let (pw, _) = ctx.text.measure(&p_lbl, &type_scale::CAPTION_10);
+        let pill_w = (pw + 12.0).max(36.0).min((r.width - 4.0).max(16.0));
+        let pill_x =
+            (px - pill_w * 0.5).clamp(r.x + 2.0, (r.right() - pill_w - 2.0).max(r.x + 2.0));
+        let mut pill = Rect::new(pill_x, r.y + 23.0, pill_w, 16.0);
+        // Avoid overlapping bar labels (especially bar "1" at tick 0) on the lower ruler row.
+        let overlaps_bar_label = (start_bar..(start_bar + vm.visible_bars as i32 + 2)).any(|b| {
+            let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
+            if bx < r.x - 4.0 || bx > r.right() {
+                return false;
+            }
+            let lbl = format!("{}", b + 1);
+            let (lw, _) = ctx.text.measure(&lbl, &type_scale::MONO_10_5);
+            let lbl_r = Rect::new(bx + 3.0, r.y + 21.0, lw.max(10.0) + 4.0, 18.0);
+            pill.intersects(lbl_r)
+        });
+        if overlaps_bar_label {
+            pill.y = r.y + 2.0;
+        }
+        (pill, p_lbl)
+    });
+
     let serif = type_scale::DISPLAY_SERIF_13.with_size(13.0);
     for sec in &vm.sections {
-        let sx = layout.viewport.tick_to_x(sec.start_tick);
-        if sx < r.x - 40.0 || sx > r.right() {
+        let raw_sx = layout.viewport.tick_to_x(sec.start_tick);
+        if raw_sx < r.x - 40.0 || raw_sx > r.right() {
+            continue;
+        }
+        let (nw, _) = ctx.text.measure(&sec.name, &serif);
+        let sec_span = 16.0 + nw + 48.0;
+        let sx = match playhead_pill.as_ref() {
+            Some((pill, _))
+                if pill.y < r.y + 20.0
+                    && raw_sx >= r.x - 8.0
+                    && raw_sx + sec_span > pill.x - 2.0
+                    && raw_sx < pill.right() + 4.0 =>
+            {
+                pill.right() + 4.0
+            }
+            _ => raw_sx,
+        };
+        if sx + 12.0 > r.right() {
             continue;
         }
         ctx.cmds.push(Command::Circle {
@@ -206,7 +273,6 @@ pub(crate) fn paint_ruler_and_sections(
             radius: 2.0,
             color: pal.muted,
         });
-        let (nw, _) = ctx.text.measure(&sec.name, &serif);
         ctx.text.draw_label(
             &sec.name,
             &serif,
@@ -243,8 +309,6 @@ pub(crate) fn paint_ruler_and_sections(
         }
     }
 
-    let bar = vm.bar_ticks();
-    let start_bar = (layout.viewport.origin_tick / bar).floor() as i32;
     for b in start_bar..(start_bar + vm.visible_bars as i32 + 2) {
         let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
         if bx < r.x - 4.0 || bx > r.right() {
@@ -268,31 +332,12 @@ pub(crate) fn paint_ruler_and_sections(
         );
     }
 
-    let px = layout.viewport.tick_to_x(vm.playhead_tick);
-    if px >= r.x && px <= r.right() {
-        let pill_x = (px - 18.0).clamp(r.x + 2.0, (r.right() - 36.0).max(r.x + 2.0));
-        let mut pill = Rect::new(pill_x, r.y + 23.0, 36.0, 16.0);
-        // Avoid overlapping major bar labels (especially bar "1" at tick 0) on the lower ruler row.
-        let overlaps_bar_label = (start_bar..(start_bar + vm.visible_bars as i32 + 2)).any(|b| {
-            let bx = layout.viewport.tick_to_x(f64::from(b) * bar);
-            let lbl_r = Rect::new(bx + 2.0, r.y + 21.0, 26.0, 18.0);
-            pill.intersects(lbl_r)
-        });
-        if overlaps_bar_label {
-            pill.y = r.y + 2.0;
-        }
+    if let Some((pill, p_lbl)) = playhead_pill {
         ctx.cmds.push(Command::Rect {
             rect: pill,
             radius: radius::CHIP,
             color: pal.playhead,
         });
-        let beats = (vm.playhead_tick / vm.beat_ticks()).max(0.0);
-        let meter = f64::from(vm.meter_num.max(1));
-        let p_lbl = format!(
-            "{}.{}",
-            (beats / meter).floor() as u32 + 1,
-            (beats % meter).floor() as u32 + 1
-        );
         ctx.text.draw_label(
             &p_lbl,
             &type_scale::CAPTION_10,

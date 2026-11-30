@@ -15,7 +15,134 @@ use crate::arranger::{
     ArrangerLayout, ArrangerRowLayout, ID_ARM_BASE, ID_AUTO_BASE, ID_CLIP_BASE, ID_GAIN_BASE,
     ID_MUTE_BASE, ID_SOLO_BASE, TRACK_HEADER_W,
 };
-use crate::snapshot::{ClipKindVm, StudioViewModel, TrackKindVm, TrackVm};
+use crate::snapshot::{ClipKindVm, ClipVm, EditTool, StudioViewModel, TrackKindVm, TrackVm};
+
+/// Interactive Smart Clip pointer zones (Bitwig / Ableton style) on Arranger clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmartClipZone {
+    TrimLeft,
+    TrimRight,
+    FadeIn,
+    FadeOut,
+    LoopBrace,
+    Move,
+    TimeSelect,
+}
+
+/// Computes `(title_rect, count_badge_rect)` for a Group track header so the right-aligned
+/// track count badge sits cleanly before mute/solo controls and the track title stops at least
+/// `6px` to the left of the badge.
+pub(crate) fn group_header_label_rects(row: &ArrangerRowLayout, cnt_text_w: f32) -> (Rect, Rect) {
+    let title_left = row
+        .fold_btn
+        .map_or(row.header.x + 12.0, |fr| fr.right() + 4.0);
+    let controls_left = [row.auto_btn, row.mute_btn, row.solo_btn, row.arm_btn]
+        .into_iter()
+        .flatten()
+        .map(|r| r.x)
+        .min_by(|a, b| a.total_cmp(b))
+        .unwrap_or(row.header.right() - 8.0);
+    let badge_right = (controls_left - 6.0).max(title_left);
+    let avail = (badge_right - title_left).max(0.0);
+    let badge_w = cnt_text_w.ceil().max(18.0).min(avail);
+    let badge_rect = Rect::new(badge_right - badge_w, row.header.y, badge_w, row.header.height);
+    let title_right = (badge_rect.x - 6.0).max(title_left);
+    let title_rect = Rect::new(
+        title_left,
+        row.header.y,
+        (title_right - title_left).max(0.0),
+        row.header.height,
+    );
+    (title_rect, badge_rect)
+}
+
+/// Resolves which Smart Clip pointer zone a point `pos` hits inside `cr`.
+pub(crate) fn hit_smart_clip_zone(
+    cr: Rect,
+    pos: Point,
+    fade_in_px: f32,
+    fade_out_px: f32,
+) -> SmartClipZone {
+    let header_h = if cr.height >= 34.0 {
+        17.0
+    } else {
+        (cr.height * 0.42).clamp(11.0, 16.0)
+    };
+    let top_y = cr.y + header_h;
+    let max_fade = cr.width * 0.45;
+    let fi = fade_in_px.clamp(0.0, max_fade);
+    let fo = fade_out_px.clamp(0.0, max_fade);
+
+    let edge_w = if cr.width >= 24.0 {
+        6.0
+    } else {
+        (cr.width * 0.22).clamp(2.0, 6.0)
+    };
+    if pos.x <= cr.x + edge_w {
+        return SmartClipZone::TrimLeft;
+    }
+    if pos.x >= cr.right() - edge_w {
+        return SmartClipZone::TrimRight;
+    }
+
+    if cr.width > 28.0 {
+        let fi_c = Point::new(cr.x + fi.max(5.0), top_y + 4.0);
+        if (pos.x - fi_c.x).hypot(pos.y - fi_c.y) <= 7.0
+            || (fi < 6.0 && pos.x >= cr.x + edge_w && pos.x <= cr.x + 14.0 && pos.y <= top_y + 7.0)
+        {
+            return SmartClipZone::FadeIn;
+        }
+        let fo_c = Point::new(cr.right() - fo.max(5.0), top_y + 4.0);
+        if (pos.x - fo_c.x).hypot(pos.y - fo_c.y) <= 7.0
+            || (fo < 6.0
+                && pos.x <= cr.right() - edge_w
+                && pos.x >= cr.right() - 14.0
+                && pos.y <= top_y + 7.0)
+        {
+            return SmartClipZone::FadeOut;
+        }
+    }
+
+    if cr.width > 28.0 && cr.height >= 24.0 && pos.y <= cr.y + 5.0 {
+        return SmartClipZone::LoopBrace;
+    }
+
+    if cr.height >= 28.0 && pos.y > cr.y + cr.height * 0.56 {
+        SmartClipZone::TimeSelect
+    } else {
+        SmartClipZone::Move
+    }
+}
+
+fn clip_loop_dividers_x(clip: &ClipVm, bar_ticks: f64, px_per_tick: f64) -> Vec<f32> {
+    if !clip.loop_enabled || clip.loop_bars <= 0.0 || bar_ticks <= 0.0 || px_per_tick <= 0.0 {
+        return Vec::new();
+    }
+    let loop_ticks = f64::from(clip.loop_bars) * bar_ticks;
+    if loop_ticks <= 1.0 || clip.length_ticks <= loop_ticks + 1.0 {
+        return Vec::new();
+    }
+    let count = ((clip.length_ticks / loop_ticks).floor() as usize).min(64);
+    let mut out = Vec::with_capacity(count);
+    for k in 1..=count {
+        let t = k as f64 * loop_ticks;
+        if t >= clip.length_ticks - 1.0 {
+            break;
+        }
+        out.push((t * px_per_tick) as f32);
+    }
+    out
+}
+
+fn arranger_snap_ticks(vm: &StudioViewModel) -> f64 {
+    let bar_beats = (vm.bar_ticks() / PPQ).max(1.0) as f32;
+    let beats = crate::piano_roll::snap_label_to_beats(&vm.snap_label, bar_beats, 64.0);
+    if beats > 0.0 {
+        f64::from(beats) * PPQ
+    } else {
+        PPQ * 0.25
+    }
+}
 
 pub(crate) fn paint_rows_and_clips(
     ctx: &mut PaintCtx<'_>,
@@ -86,23 +213,31 @@ pub(crate) fn paint_rows_and_clips(
                     ctx.cmds,
                 );
             }
-            ctx.text.draw_label(
-                &tr.name,
-                &type_scale::LABEL_12,
-                Rect::new(row.header.x + 24.0, row.header.y, 78.0, row.header.height),
-                TextAlign::Start,
-                pal.ink,
-                ctx.cmds,
-            );
             let cnt = format!("{} 轨", tr.child_count);
-            ctx.text.draw_label(
-                &cnt,
-                &type_scale::CAPTION_10,
-                Rect::new(row.header.x + 88.0, row.header.y, 38.0, row.header.height),
-                TextAlign::Start,
-                pal.muted,
-                ctx.cmds,
-            );
+            let (cnt_w, _) = ctx.text.measure(&cnt, &type_scale::CAPTION_10);
+            let (title_rect, badge_rect) = group_header_label_rects(row, cnt_w);
+            if title_rect.width >= 4.0 {
+                ctx.cmds.push(Command::PushClip(title_rect));
+                ctx.text.draw_label(
+                    &tr.name,
+                    &type_scale::LABEL_12,
+                    title_rect,
+                    TextAlign::Start,
+                    pal.ink,
+                    ctx.cmds,
+                );
+                ctx.cmds.push(Command::PopClip);
+            }
+            if badge_rect.width >= 4.0 {
+                ctx.text.draw_label(
+                    &cnt,
+                    &type_scale::CAPTION_10,
+                    badge_rect,
+                    TextAlign::End,
+                    pal.muted,
+                    ctx.cmds,
+                );
+            }
             if let Some(mr) = row.mute_btn {
                 paint_msr_letter_btn(
                     ctx,
@@ -285,13 +420,17 @@ pub(crate) fn paint_rows_and_clips(
     });
 
     ctx.cmds.push(Command::PushClip(layout.timeline_rect));
+    let bar_ticks = vm.bar_ticks();
+    let px_per_tick = layout.viewport.px_per_tick;
+    let snap_grid = arranger_snap_ticks(vm);
     for &(clip_id, cr) in &layout.clip_rects {
         if let Some(clip) = vm.clips.iter().find(|c| c.id == clip_id) {
             let content = match clip.kind {
                 ClipKindVm::Audio => ClipContent::AudioWaveform(&clip.peaks),
                 ClipKindVm::Midi => ClipContent::MidiNotes(&clip.mini_notes),
             };
-            let mut spec = ClipSpec::new(&clip.title, clip.color(ctx.theme), content);
+            let clip_col = clip.color(ctx.theme);
+            let mut spec = ClipSpec::new(&clip.title, clip_col, content);
             spec.selected = vm.selected_clip_id == clip.id;
             spec.muted = clip.muted
                 || vm
@@ -299,12 +438,222 @@ pub(crate) fn paint_rows_and_clips(
                     .iter()
                     .find(|t| t.id == clip.track_id)
                     .is_some_and(|t| t.mute);
-            spec.hovered = input.hovered() == Some(ID_CLIP_BASE.child(clip.id));
+            let wid = ID_CLIP_BASE.child(clip.id);
+            spec.hovered = input.hovered() == Some(wid);
+            spec.fade_in_px = (clip.fade_in_ticks * px_per_tick) as f32;
+            spec.fade_out_px = (clip.fade_out_ticks * px_per_tick) as f32;
+            let loop_divs = clip_loop_dividers_x(clip, bar_ticks, px_per_tick);
+            spec.loop_dividers_x = &loop_divs;
             draw_clip(ctx, cr, &spec);
+
+            if clip.loop_enabled && cr.width > 20.0 {
+                ctx.cmds.push(Command::Rect {
+                    rect: Rect::new(cr.x + 4.0, cr.y + 1.0, (cr.width - 8.0).max(0.0), 2.0),
+                    radius: 1.0,
+                    color: clip_col.with_alpha(0.55),
+                });
+            }
+
+            let is_dragging = input.is_dragging(wid);
+            if (spec.hovered || is_dragging) && cr.width > 16.0 {
+                if let Some(pos) = input.pointer {
+                    if vm.edit_tool == EditTool::Slice && cr.contains(pos) {
+                        let raw_t = layout.viewport.x_to_tick(pos.x).max(0.0);
+                        let cut_t = if vm.arr_snap_enabled && !input.mods.shift {
+                            layout.viewport.snap_tick(raw_t, snap_grid, None)
+                        } else {
+                            raw_t
+                        }
+                        .clamp(clip.start_tick, clip.start_tick + clip.length_ticks);
+                        let sx = layout.viewport.tick_to_x(cut_t);
+                        if is_dragging {
+                            ctx.cmds.push(Command::Line {
+                                from: Point::new(sx, layout.timeline_rect.y),
+                                to: Point::new(sx, layout.timeline_rect.bottom()),
+                                width: 1.0,
+                                color: pal.record.with_alpha(0.32),
+                            });
+                        }
+                        ctx.cmds.push(Command::Line {
+                            from: Point::new(sx, cr.y),
+                            to: Point::new(sx, cr.bottom()),
+                            width: 1.5,
+                            color: pal.record.with_alpha(0.88),
+                        });
+                    } else if cr.contains(pos) || is_dragging {
+                        let zone = hit_smart_clip_zone(cr, pos, spec.fade_in_px, spec.fade_out_px);
+                        paint_smart_clip_zone_affordance(
+                            ctx,
+                            cr,
+                            zone,
+                            pos,
+                            spec.fade_in_px,
+                            spec.fade_out_px,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if vm.edit_tool != EditTool::Slice {
+        if let Some(drag_clip) = vm
+            .clips
+            .iter()
+            .find(|c| input.is_dragging(ID_CLIP_BASE.child(c.id)))
+        {
+            paint_snap_alignment_guides(ctx, layout, vm, drag_clip, snap_grid, input.mods.shift);
         }
     }
     ctx.cmds.push(Command::PopClip);
     ctx.cmds.push(Command::PopClip);
+}
+
+fn paint_smart_clip_zone_affordance(
+    ctx: &mut PaintCtx<'_>,
+    cr: Rect,
+    zone: SmartClipZone,
+    pos: Point,
+    fade_in_px: f32,
+    fade_out_px: f32,
+) {
+    let pal = ctx.palette;
+    let header_h = if cr.height >= 34.0 {
+        17.0
+    } else {
+        (cr.height * 0.42).clamp(11.0, 16.0)
+    };
+    let top_y = cr.y + header_h;
+    let max_fade = cr.width * 0.45;
+    let fi = fade_in_px.clamp(0.0, max_fade);
+    let fo = fade_out_px.clamp(0.0, max_fade);
+
+    match zone {
+        SmartClipZone::TrimLeft => {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(cr.x + 1.0, cr.y + 3.0, 3.0, (cr.height - 6.0).max(2.0)),
+                radius: 1.5,
+                color: pal.select,
+            });
+        }
+        SmartClipZone::TrimRight => {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(
+                    cr.right() - 4.0,
+                    cr.y + 3.0,
+                    3.0,
+                    (cr.height - 6.0).max(2.0),
+                ),
+                radius: 1.5,
+                color: pal.select,
+            });
+        }
+        SmartClipZone::FadeIn => {
+            let c = Point::new(cr.x + fi.max(5.0), top_y + 4.0);
+            ctx.cmds.push(Command::Arc {
+                center: c,
+                radius: 4.5,
+                start: 0.0,
+                sweep: std::f32::consts::TAU,
+                width: 1.5,
+                color: pal.select,
+            });
+        }
+        SmartClipZone::FadeOut => {
+            let c = Point::new(cr.right() - fo.max(5.0), top_y + 4.0);
+            ctx.cmds.push(Command::Arc {
+                center: c,
+                radius: 4.5,
+                start: 0.0,
+                sweep: std::f32::consts::TAU,
+                width: 1.5,
+                color: pal.select,
+            });
+        }
+        SmartClipZone::LoopBrace => {
+            ctx.cmds.push(Command::Rect {
+                rect: Rect::new(cr.x + 3.0, cr.y + 1.0, (cr.width - 6.0).max(0.0), 3.0),
+                radius: 1.5,
+                color: pal.select,
+            });
+        }
+        SmartClipZone::TimeSelect => {
+            let split_y = cr.y + cr.height * 0.56;
+            let sel_r = Rect::new(
+                cr.x + 1.0,
+                split_y,
+                (cr.width - 2.0).max(0.0),
+                (cr.bottom() - split_y - 1.0).max(0.0),
+            );
+            ctx.cmds.push(Command::Rect {
+                rect: sel_r,
+                radius: 1.5,
+                color: pal.select.with_alpha(0.14),
+            });
+            let ix = pos.x.clamp(cr.x + 1.0, cr.right() - 1.0);
+            ctx.cmds.push(Command::Line {
+                from: Point::new(ix, split_y + 1.0),
+                to: Point::new(ix, cr.bottom() - 2.0),
+                width: 1.0,
+                color: pal.select.with_alpha(0.75),
+            });
+        }
+        SmartClipZone::Move => {}
+    }
+}
+
+fn paint_snap_alignment_guides(
+    ctx: &mut PaintCtx<'_>,
+    layout: &ArrangerLayout,
+    vm: &StudioViewModel,
+    drag_clip: &ClipVm,
+    snap_grid: f64,
+    fine_shift: bool,
+) {
+    let pal = ctx.palette;
+    let start_t = drag_clip.start_tick;
+    let end_t = drag_clip.start_tick + drag_clip.length_ticks;
+    for edge_t in [start_t, end_t] {
+        let mut aligned_peer = false;
+        for other in &vm.clips {
+            if other.id == drag_clip.id {
+                continue;
+            }
+            if (other.start_tick - edge_t).abs() < 1.0
+                || ((other.start_tick + other.length_ticks) - edge_t).abs() < 1.0
+            {
+                aligned_peer = true;
+                break;
+            }
+        }
+        let aligned_playhead = (vm.playhead_tick - edge_t).abs() < 1.0;
+        let aligned_grid = vm.arr_snap_enabled
+            && !fine_shift
+            && snap_grid > 0.0
+            && (edge_t - (edge_t / snap_grid).round() * snap_grid).abs() < 1.0;
+        if aligned_peer || aligned_playhead || aligned_grid {
+            let x = layout.viewport.tick_to_x(edge_t);
+            if x >= layout.timeline_rect.x && x <= layout.timeline_rect.right() {
+                let color = if aligned_playhead {
+                    pal.playhead.with_alpha(0.75)
+                } else if aligned_peer {
+                    pal.select.with_alpha(0.72)
+                } else {
+                    pal.select.with_alpha(0.32)
+                };
+                ctx.cmds.push(Command::Line {
+                    from: Point::new(x, layout.timeline_rect.y),
+                    to: Point::new(x, layout.timeline_rect.bottom()),
+                    width: if aligned_peer || aligned_playhead {
+                        1.25
+                    } else {
+                        1.0
+                    },
+                    color,
+                });
+            }
+        }
+    }
 }
 
 fn paint_auto_lane(
@@ -620,4 +969,113 @@ fn paint_msr_letter_btn(
         fg,
         ctx.cmds,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arranger::{layout_arranger, register_arranger_hits};
+    use purloom_ui_core::{HitStack, InputEvent, PointerButton, TextEngine, ThemeCraft, ThemeId};
+
+    #[test]
+    fn group_header_instruments_and_4_tracks_never_overlap_and_keep_gap() {
+        let vm = StudioViewModel::showcase();
+        let layout = layout_arranger(Rect::new(0.0, 0.0, 960.0, 600.0), &vm);
+        let mut te = TextEngine::bundled_only();
+        let inst = vm.tracks.iter().find(|t| t.name == "Instruments").unwrap();
+        let row = layout.rows.iter().find(|r| r.track_id == inst.id).unwrap();
+        let cnt = format!("{} 轨", inst.child_count);
+        let (cnt_w, _) = te.measure(&cnt, &type_scale::CAPTION_10);
+        let (title_r, badge_r) = group_header_label_rects(row, cnt_w);
+
+        assert!(
+            title_r.right() + 6.0 <= badge_r.x + 0.01,
+            "title {title_r:?} must sit >= 6px left of badge {badge_r:?}"
+        );
+        let mute_x = row.mute_btn.unwrap().x;
+        assert!(
+            badge_r.right() + 6.0 <= mute_x + 0.01,
+            "badge {badge_r:?} must leave >= 6px padding before mute_btn ({mute_x})"
+        );
+        let (title_w, _) = te.measure(&inst.name, &type_scale::LABEL_12);
+        assert!(
+            title_w <= title_r.width + 0.5,
+            "Instruments ({title_w}px) should fit without truncation in {title_r:?}"
+        );
+    }
+
+    #[test]
+    fn smart_clip_zones_classify_edges_fades_loop_move_and_time_select() {
+        let cr = Rect::new(100.0, 40.0, 180.0, 46.0);
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(102.0, 62.0), 0.0, 0.0),
+            SmartClipZone::TrimLeft
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(278.0, 62.0), 0.0, 0.0),
+            SmartClipZone::TrimRight
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(108.0, 60.0), 0.0, 0.0),
+            SmartClipZone::FadeIn
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(272.0, 60.0), 0.0, 0.0),
+            SmartClipZone::FadeOut
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(190.0, 42.5), 0.0, 0.0),
+            SmartClipZone::LoopBrace
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, cr.center(), 0.0, 0.0),
+            SmartClipZone::Move
+        );
+        assert_eq!(
+            hit_smart_clip_zone(cr, Point::new(190.0, 76.0), 0.0, 0.0),
+            SmartClipZone::TimeSelect
+        );
+    }
+
+    #[test]
+    fn clip_loop_dividers_and_snap_guides_render_without_panic() {
+        let mut vm = StudioViewModel::showcase();
+        if let Some(c) = vm.clips.first_mut() {
+            c.fade_in_ticks = 960.0;
+            c.fade_out_ticks = 960.0;
+            c.loop_enabled = true;
+            c.loop_bars = 2.0;
+        }
+        let layout = layout_arranger(Rect::new(0.0, 0.0, 960.0, 600.0), &vm);
+        let &(cid, cr) = layout.clip_rects.first().unwrap();
+        let mut hits = HitStack::new();
+        register_arranger_hits(&layout, &mut hits);
+        let mut input = InputState::new();
+        let _ = input.handle(
+            InputEvent::PointerDown {
+                pos: cr.center(),
+                button: PointerButton::Primary,
+                mods: Default::default(),
+                time: 0.1,
+            },
+            &hits,
+        );
+        let _ = input.handle(
+            InputEvent::PointerMove {
+                pos: Point::new(cr.center().x + 20.0, cr.center().y),
+                time: 0.12,
+            },
+            &hits,
+        );
+        assert!(input.is_dragging(ID_CLIP_BASE.child(cid)));
+
+        let theme = ThemeId::Day;
+        let pal = *theme.palette();
+        let craft = ThemeCraft::for_theme(theme);
+        let mut te = TextEngine::bundled_only();
+        let mut cmds = Vec::new();
+        let mut ctx = PaintCtx::with_palette(theme, &pal, &craft, &mut te, &mut cmds);
+        paint_rows_and_clips(&mut ctx, &layout, &vm, &input);
+        assert!(!cmds.is_empty());
+    }
 }

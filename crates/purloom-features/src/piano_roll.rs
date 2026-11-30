@@ -1172,39 +1172,108 @@ fn paint_notes(
                 track_color.mix(pal.ink, 0.25)
             },
         );
-        if nr.width >= 26.0 && nr.height >= 12.0 {
-            if let Some(lbl) = pitch_label(note.pitch) {
-                ctx.text.draw_label(
-                    &lbl,
-                    &type_scale::CAPTION_10,
-                    Rect::new(nr.x + 4.0, nr.y, (nr.width - 6.0).max(0.0), nr.height),
-                    TextAlign::Start,
-                    pal.on_primary.with_alpha(0.92),
-                    ctx.cmds,
-                );
-            }
-        }
-        if note.selected && note.mpe_curve.len() >= 2 {
-            let mut path = PathData::new();
-            for (i, &(tn, off)) in note.mpe_curve.iter().enumerate() {
-                let pt = Point::new(
-                    nr.x + 3.0 + tn.clamp(0.0, 1.0) * (nr.width - 6.0).max(2.0),
-                    nr.center().y - (off - 0.5) * nr.height * 0.85,
-                );
-                if i == 0 {
-                    path.move_to(pt);
+        let lbl_opt = (nr.width >= 26.0 && nr.height >= 12.0)
+            .then(|| pitch_label(note.pitch))
+            .flatten();
+        let lbl_w = lbl_opt
+            .as_ref()
+            .map_or(0.0, |lbl| ctx.text.measure(lbl, &type_scale::CAPTION_10).0);
+
+        let curve_region = if note.selected && note.mpe_curve.len() >= 2 {
+            if lbl_opt.is_none() {
+                (nr.width >= 8.0 && nr.height >= 6.0).then(|| {
+                    (
+                        nr.x + 2.5,
+                        nr.right() - 2.5,
+                        nr.y + 2.0,
+                        nr.bottom() - 2.0,
+                        false,
+                    )
+                })
+            } else {
+                let after_x0 = nr.x + 4.0 + lbl_w + 4.0;
+                let after_x1 = nr.right() - 3.0;
+                if after_x1 - after_x0 >= 12.0 {
+                    Some((after_x0, after_x1, nr.y + 2.5, nr.bottom() - 2.5, false))
+                } else if nr.height >= 16.0 && nr.width >= 10.0 {
+                    Some((
+                        nr.x + 3.0,
+                        nr.right() - 3.0,
+                        nr.y + nr.height * 0.58,
+                        nr.bottom() - 2.0,
+                        true,
+                    ))
                 } else {
-                    path.line_to(pt);
+                    None
                 }
             }
-            let mut st = StrokeStyle::new(1.5, pal.select);
+        } else {
+            None
+        };
+
+        if let Some((cx0, cx1, cy_top, cy_bot, _split_band)) = curve_region {
+            let cw = (cx1 - cx0).max(2.0);
+            let ch = (cy_bot - cy_top).max(2.0);
+            let mut stroke_p = PathData::new();
+            let mut fill_p = PathData::new();
+            let mut last_x = cx0;
+            for (i, &(tn, off)) in note.mpe_curve.iter().enumerate() {
+                let px = cx0 + tn.clamp(0.0, 1.0) * cw;
+                let py = cy_bot - off.clamp(0.0, 1.0) * ch;
+                let pt = Point::new(px, py);
+                last_x = px;
+                if i == 0 {
+                    stroke_p.move_to(pt);
+                    fill_p.move_to(Point::new(px, cy_bot));
+                    fill_p.line_to(pt);
+                } else {
+                    stroke_p.line_to(pt);
+                    fill_p.line_to(pt);
+                }
+            }
+            fill_p.line_to(Point::new(last_x, cy_bot));
+            fill_p.close();
+            let curve_col = pal.select.mix(pal.on_primary, 0.35).with_alpha(0.95);
+            ctx.cmds.push(Command::PushRoundedClip {
+                rect: nr,
+                radius: 3.0,
+            });
+            ctx.cmds.push(Command::Path {
+                path: Arc::new(fill_p),
+                fill: Some(curve_col.with_alpha(0.18)),
+                stroke: None,
+            });
+            let mut st = StrokeStyle::new(1.5, curve_col);
             st.cap = LineCapStyle::Round;
             st.join = LineJoinStyle::Round;
             ctx.cmds.push(Command::Path {
-                path: Arc::new(path),
+                path: Arc::new(stroke_p),
                 fill: None,
                 stroke: Some(st),
             });
+            ctx.cmds.push(Command::PopClip);
+        }
+
+        if let Some(lbl) = lbl_opt {
+            let split_band = curve_region.is_some_and(|r| r.4);
+            let lbl_rect = if split_band {
+                Rect::new(
+                    nr.x + 4.0,
+                    nr.y + 1.0,
+                    (nr.width - 6.0).max(0.0),
+                    (nr.height * 0.52).max(10.0),
+                )
+            } else {
+                Rect::new(nr.x + 4.0, nr.y, (nr.width - 6.0).max(0.0), nr.height)
+            };
+            ctx.text.draw_label(
+                &lbl,
+                &type_scale::CAPTION_10,
+                lbl_rect,
+                TextAlign::Start,
+                pal.on_primary.with_alpha(0.94),
+                ctx.cmds,
+            );
         }
     }
 }
@@ -1308,4 +1377,227 @@ pub(crate) fn pitch_label(pitch: i32) -> Option<String> {
         _ => return None,
     };
     Some(format!("{name}{octave}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use purloom_gfx::{Command, Rect};
+    use purloom_ui_core::{type_scale, InputState, TextEngine, ThemeCraft, ThemeId, Workspace, PPQ};
+    use purloom_widgets::PaintCtx;
+
+    use super::*;
+    use crate::snapshot::{AutoPointVm, ExprLaneKind, MidiNoteVm, StudioViewModel};
+
+    #[test]
+    fn pressure_tab_label_has_four_px_clearance_from_activity_dot() {
+        let vm = StudioViewModel::showcase();
+        let rect = Rect::new(0.0, 0.0, 1080.0, 720.0);
+        let layout = layout_piano_roll(rect, &vm);
+        let mut text = TextEngine::bundled_only();
+        let (pw, _) = text.measure("Pressure", &type_scale::CAPTION_10);
+
+        let pressure_rect = layout
+            .expr_list
+            .iter()
+            .find(|(k, _)| *k == ExprLaneKind::Pressure)
+            .map(|(_, r)| *r)
+            .expect("Pressure lane tab must exist");
+
+        let label_left = pressure_rect.x + 7.0;
+        let label_box_w = (pressure_rect.width - 19.5).max(8.0);
+        let dot_left = pressure_rect.right() - 5.5 - 2.0;
+        let text_right = label_left + pw;
+        assert!(
+            pw <= label_box_w,
+            "Pressure label width ({pw}) must fit inside label box ({label_box_w})"
+        );
+        assert!(
+            dot_left - text_right >= 4.0,
+            "Pressure text right ({text_right}) must leave >= 4px before dot left ({dot_left})"
+        );
+    }
+
+    #[test]
+    fn automation_curve_endpoint_rings_are_inset_and_unclipped() {
+        let mut vm = StudioViewModel::showcase();
+        let bar = PPQ * 4.0;
+        vm.piano_roll_auto = vec![
+            AutoPointVm {
+                tick: 24.0 * bar,
+                value: 0.0,
+            },
+            AutoPointVm {
+                tick: 28.0 * bar,
+                value: 0.55,
+            },
+            AutoPointVm {
+                tick: 32.0 * bar,
+                value: 1.0,
+            },
+        ];
+        let rect = Rect::new(0.0, 0.0, 1080.0, 720.0);
+        let layout = layout_piano_roll(rect, &vm);
+        let ap = layout.auto_plot;
+
+        let mut text = TextEngine::bundled_only();
+        let craft = ThemeCraft::for_theme(ThemeId::Meadow);
+        let mut cmds = Vec::new();
+        let ws = Workspace::default();
+        let input = InputState::default();
+        let mut ctx = PaintCtx::new(ThemeId::Meadow, &craft, &mut text, &mut cmds);
+        paint_piano_roll(&mut ctx, &layout, &vm, &ws, &input);
+
+        let rings: Vec<_> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Arc { center, radius, .. } if ap.contains(*center) => {
+                    Some((*center, *radius))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rings.len(), 3, "expected 3 automation breakpoint rings");
+        for (center, radius) in rings {
+            let outer = radius + 0.75;
+            assert!(
+                center.x - outer > ap.x && center.x + outer < ap.right(),
+                "automation ring center.x={} outer={outer} clipped by [{}, {}]",
+                center.x,
+                ap.x,
+                ap.right()
+            );
+            assert!(
+                center.y - outer > ap.y && center.y + outer < ap.bottom(),
+                "automation ring center.y={} outer={outer} clipped by [{}, {}]",
+                center.y,
+                ap.y,
+                ap.bottom()
+            );
+        }
+    }
+
+    #[test]
+    fn multi_lane_switching_reflects_each_expr_lane_kind() {
+        let mut vm = StudioViewModel::showcase();
+        for note in &mut vm.midi_notes {
+            if note.selected {
+                note.pitch_bend_cents = 400.0;
+                note.chance = 0.75;
+                note.gain_db = 6.0;
+                note.pan = -0.5;
+            }
+        }
+        let rect = Rect::new(0.0, 0.0, 1080.0, 720.0);
+        let ws = Workspace::default();
+        let input = InputState::default();
+        let craft = ThemeCraft::for_theme(ThemeId::Meadow);
+        let mut text = TextEngine::bundled_only();
+
+        let mut lane_sigs = Vec::new();
+        for lane in EXPR_LANES {
+            vm.expr_lane = lane;
+            let layout = layout_piano_roll(rect, &vm);
+            if matches!(
+                lane,
+                ExprLaneKind::Timbre | ExprLaneKind::Pressure | ExprLaneKind::Pitch
+            ) {
+                assert!(
+                    !layout.expr_points.is_empty(),
+                    "expected MPE breakpoint hits for {lane:?}"
+                );
+            } else {
+                assert!(layout.expr_points.is_empty());
+            }
+
+            let mut cmds = Vec::new();
+            let mut ctx = PaintCtx::new(ThemeId::Meadow, &craft, &mut text, &mut cmds);
+            paint_piano_roll(&mut ctx, &layout, &vm, &ws, &input);
+
+            let poly_count = cmds
+                .iter()
+                .filter(|c| match c {
+                    Command::Polygon { points, .. } => points
+                        .first()
+                        .is_some_and(|p| layout.expr_plot.contains(*p)),
+                    _ => false,
+                })
+                .count();
+            let path_count = cmds
+                .iter()
+                .filter(|c| match c {
+                    Command::Path { path, .. } => path
+                        .bounds()
+                        .is_some_and(|b| layout.expr_plot.contains(b.center())),
+                    _ => false,
+                })
+                .count();
+            lane_sigs.push((lane, poly_count, path_count, layout.expr_points.len()));
+        }
+
+        // Chance uniquely renders Polygon diamonds in the expression plot
+        assert!(lane_sigs
+            .iter()
+            .any(|(l, poly, _, _)| *l == ExprLaneKind::Chance && *poly > 0));
+        // Timbre, Pressure, and Pitch expose MPE curve paths & breakpoint hit regions
+        for lane in [
+            ExprLaneKind::Timbre,
+            ExprLaneKind::Pressure,
+            ExprLaneKind::Pitch,
+        ] {
+            let entry = lane_sigs.iter().find(|(l, _, _, _)| *l == lane).unwrap();
+            assert!(entry.2 >= 2 && entry.3 > 0, "lane {lane:?} missing curve");
+        }
+    }
+
+    #[test]
+    fn selected_note_mpe_polyline_does_not_overlap_pitch_label() {
+        let mut vm = StudioViewModel::empty(Some("MPE Note Test"));
+        vm.pr_fold = false;
+        vm.midi_notes = vec![MidiNoteVm {
+            id: 1,
+            start_beat: 0.0,
+            len_beats: 2.0,
+            pitch: 60, // C4
+            velocity: 100,
+            selected: true,
+            mpe_curve: vec![(0.0, 0.1), (0.5, 0.9), (1.0, 0.2)],
+            ..MidiNoteVm::default()
+        }];
+        let rect = Rect::new(0.0, 0.0, 1080.0, 720.0);
+        let layout = layout_piano_roll(rect, &vm);
+        let (_, nr) = layout.note_rects[0];
+
+        let mut text = TextEngine::bundled_only();
+        let (lbl_w, _) = text.measure("C4", &type_scale::CAPTION_10);
+        let label_box = Rect::new(nr.x + 4.0, nr.y, lbl_w, nr.height);
+
+        let craft = ThemeCraft::for_theme(ThemeId::Meadow);
+        let mut cmds = Vec::new();
+        let ws = Workspace::default();
+        let input = InputState::default();
+        let mut ctx = PaintCtx::new(ThemeId::Meadow, &craft, &mut text, &mut cmds);
+        paint_piano_roll(&mut ctx, &layout, &vm, &ws, &input);
+
+        let note_paths: Vec<Rect> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                Command::Path {
+                    path,
+                    stroke: Some(_),
+                    ..
+                } => path.bounds().filter(|b| nr.contains(b.center())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !note_paths.is_empty(),
+            "expected selected note MPE stroke path inside note rect {nr:?}"
+        );
+        for pb in note_paths {
+            assert!(
+                !pb.overlaps_or_touches(label_box),
+                "MPE polyline bounds {pb:?} overlapped pitch label {label_box:?}"
+            );
+        }
+    }
 }
